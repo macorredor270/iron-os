@@ -1,0 +1,955 @@
+//! File descriptors and the file-related Linux system calls.
+//!
+//! Every process has a [`Files`] table: descriptor -> shared [`OpenFile`]
+//! (offset and status flags are shared after `dup`, like Linux open file
+//! descriptions). Paths are resolved in the system tree ([`crate::vfs`])
+//! relative to the process' working directory or a directory descriptor.
+//! Device semantics live here: the console goes through the TTY, `/dev/null`,
+//! `/dev/zero` and `/dev/random` behave as on Linux.
+
+extern crate alloc;
+
+use crate::errno::*;
+use crate::linux::{Process, StatLayout, UserSpace};
+use crate::sync::SpinLock;
+use crate::vfs::{self, Device, Ino, Node, ROOT, Stat};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+const PAGE: u64 = 4096;
+pub const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_REMOVEDIR: u64 = 0x200;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const MAX_FILES: usize = 1024;
+/// Largest single read/write handled at once.
+const MAX_TRANSFER: usize = 1 << 20;
+
+const O_ACCMODE: u32 = 3;
+const O_WRONLY: u32 = 1;
+const O_RDWR: u32 = 2;
+const O_CREAT: u32 = 0x40;
+const O_EXCL: u32 = 0x80;
+const O_TRUNC: u32 = 0x200;
+const O_APPEND: u32 = 0x400;
+const O_NONBLOCK: u32 = 0x800;
+const O_CLOEXEC: u32 = 0x80000;
+
+/// Flag values that differ between ABIs: (O_DIRECTORY, O_NOFOLLOW).
+fn arch_flags(layout: StatLayout) -> (u32, u32) {
+    match layout {
+        StatLayout::Generic64 => (0x4000, 0x8000),
+        StatLayout::X86_64 | StatLayout::I386Stat64 => (0x1_0000, 0x2_0000),
+    }
+}
+
+/// An open file description.
+pub struct OpenFile {
+    pub ino: Ino,
+    pub device: Option<Device>,
+    pub directory: bool,
+    offset: SpinLock<u64>,
+    /// Access mode and status flags (O_APPEND, O_NONBLOCK...).
+    flags: SpinLock<u32>,
+}
+
+impl OpenFile {
+    fn readable(&self) -> bool {
+        *self.flags.lock() & O_ACCMODE != O_WRONLY
+    }
+    fn writable(&self) -> bool {
+        matches!(*self.flags.lock() & O_ACCMODE, O_WRONLY | O_RDWR)
+    }
+}
+
+#[derive(Clone)]
+struct Slot {
+    file: Arc<OpenFile>,
+    close_on_exec: bool,
+}
+
+/// Descriptor table of a process.
+#[derive(Clone, Default)]
+pub struct Files {
+    slots: Vec<Option<Slot>>,
+}
+
+impl core::fmt::Debug for Files {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            formatter,
+            "Files({} open)",
+            self.slots.iter().flatten().count()
+        )
+    }
+}
+
+impl Files {
+    /// Descriptors 0, 1 and 2 on `/dev/console`.
+    pub fn standard() -> Self {
+        let mut files = Files::default();
+        let console = vfs::with(|fs| fs.lookup(ROOT, "/dev/console", true).ok()).flatten();
+        let file = Arc::new(OpenFile {
+            ino: console.unwrap_or(0),
+            device: Some(Device::Console),
+            directory: false,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(O_RDWR),
+        });
+        for _ in 0..3 {
+            let _ = files.insert(file.clone(), false, 0);
+        }
+        files
+    }
+
+    fn get(&self, fd: u64) -> Result<Arc<OpenFile>, i64> {
+        let fd = fd as i32;
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        self.slots
+            .get(fd as usize)
+            .and_then(|slot| slot.as_ref())
+            .map(|slot| slot.file.clone())
+            .ok_or(EBADF)
+    }
+
+    fn insert(
+        &mut self,
+        file: Arc<OpenFile>,
+        close_on_exec: bool,
+        minimum: usize,
+    ) -> Result<i64, i64> {
+        let index = (minimum..MAX_FILES)
+            .find(|&index| self.slots.get(index).is_none_or(|slot| slot.is_none()))
+            .ok_or(EMFILE)?;
+        if self.slots.len() <= index {
+            self.slots.resize(index + 1, None);
+        }
+        self.slots[index] = Some(Slot {
+            file,
+            close_on_exec,
+        });
+        Ok(index as i64)
+    }
+
+    fn put(&mut self, fd: usize, file: Arc<OpenFile>, close_on_exec: bool) {
+        if self.slots.len() <= fd {
+            self.slots.resize(fd + 1, None);
+        }
+        self.slots[fd] = Some(Slot {
+            file,
+            close_on_exec,
+        });
+    }
+
+    fn close(&mut self, fd: u64) -> Result<(), i64> {
+        let fd = fd as i32;
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        match self.slots.get_mut(fd as usize) {
+            Some(slot @ Some(_)) => {
+                *slot = None;
+                Ok(())
+            }
+            _ => Err(EBADF),
+        }
+    }
+
+    /// Drops descriptors marked close-on-exec (used by `execve`, H7).
+    pub fn close_on_exec(&mut self) {
+        for slot in self.slots.iter_mut() {
+            if slot.as_ref().is_some_and(|slot| slot.close_on_exec) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// True if `fd` refers to the console (for `isatty`-style checks).
+    pub fn is_console(&self, fd: u64) -> bool {
+        self.get(fd)
+            .is_ok_and(|file| file.device == Some(Device::Console))
+    }
+}
+
+fn with_fs<R>(body: impl FnOnce(&mut vfs::FileSystem) -> Result<R, i64>) -> Result<R, i64> {
+    vfs::with(body).unwrap_or(Err(ENOSYS))
+}
+
+/// Reads a NUL-terminated path from user memory.
+pub fn read_path(user: &mut dyn UserSpace, mut address: u64) -> Result<String, i64> {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = (PAGE - address % PAGE).min(64) as usize;
+        let mut buffer = [0u8; 64];
+        if !user.copy_from_user(address, &mut buffer[..chunk]) {
+            return Err(EFAULT);
+        }
+        if let Some(end) = buffer[..chunk].iter().position(|&byte| byte == 0) {
+            bytes.extend_from_slice(&buffer[..end]);
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..chunk]);
+        if bytes.len() >= vfs::PATH_MAX {
+            return Err(ENAMETOOLONG);
+        }
+        address += chunk as u64;
+    }
+    String::from_utf8(bytes).map_err(|_| EINVAL)
+}
+
+fn cwd(process: &Process) -> Ino {
+    if process.cwd == 0 { ROOT } else { process.cwd }
+}
+
+/// Directory a relative `path` starts from: the working directory or `dirfd`.
+fn base(process: &Process, dirfd: u64, path: &str) -> Result<Ino, i64> {
+    if path.starts_with('/') || dirfd as i32 == AT_FDCWD {
+        return Ok(cwd(process));
+    }
+    let file = process.files.get(dirfd)?;
+    if !file.directory {
+        return Err(ENOTDIR);
+    }
+    Ok(file.ino)
+}
+
+fn result(value: Result<i64, i64>) -> i64 {
+    value.unwrap_or_else(|error| -error)
+}
+
+pub fn openat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    flags: u64,
+    mode: u64,
+) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        let flags = flags as u32;
+        let (o_directory, o_nofollow) = arch_flags(user.stat_layout());
+        let start = base(process, dirfd, &path)?;
+        let umask = process.umask;
+        let ino = with_fs(|fs| {
+            let ino = if flags & O_CREAT != 0 {
+                match fs.lookup(start, &path, flags & o_nofollow == 0) {
+                    Ok(_) if flags & O_EXCL != 0 => return Err(EEXIST),
+                    Ok(ino) => ino,
+                    Err(ENOENT) => fs.create(
+                        start,
+                        &path,
+                        Node::File(Vec::new()),
+                        mode as u32 & !umask & 0o7777,
+                    )?,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                fs.lookup(start, &path, flags & o_nofollow == 0)?
+            };
+            let inode = fs.inode(ino)?;
+            let writing = matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR);
+            match &inode.node {
+                Node::Symlink(_) => return Err(ELOOP),
+                Node::Directory(_) if writing => return Err(EISDIR),
+                node if flags & o_directory != 0 && !matches!(node, Node::Directory(_)) => {
+                    return Err(ENOTDIR);
+                }
+                Node::File(_) if flags & O_TRUNC != 0 && writing => fs.truncate(ino, 0)?,
+                _ => {}
+            }
+            Ok(ino)
+        })?;
+        let (device, directory) = with_fs(|fs| {
+            Ok(match &fs.inode(ino)?.node {
+                Node::Device(device) => (Some(*device), false),
+                Node::Directory(_) => (None, true),
+                _ => (None, false),
+            })
+        })?;
+        let file = Arc::new(OpenFile {
+            ino,
+            device,
+            directory,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
+        });
+        process.files.insert(file, flags & O_CLOEXEC != 0, 0)
+    })())
+}
+
+pub fn close(process: &mut Process, fd: u64) -> i64 {
+    result(process.files.close(fd).map(|_| 0))
+}
+
+/// Reads up to `length` bytes from `file` at its offset (or `at`).
+fn read_file(
+    user: &mut dyn UserSpace,
+    file: &OpenFile,
+    length: usize,
+    at: Option<u64>,
+) -> Result<Vec<u8>, i64> {
+    if !file.readable() {
+        return Err(EBADF);
+    }
+    let length = length.min(MAX_TRANSFER);
+    match file.device {
+        Some(Device::Console) => {
+            let mut buffer = vec![0u8; length.min(4096)];
+            let count = user.console_read(&mut buffer);
+            buffer.truncate(count);
+            Ok(buffer)
+        }
+        Some(Device::Null) => Ok(Vec::new()),
+        Some(Device::Zero) => Ok(vec![0u8; length]),
+        Some(Device::Random) => {
+            let mut bytes = Vec::with_capacity(length + 8);
+            while bytes.len() < length {
+                bytes.extend_from_slice(&user.random().to_le_bytes());
+            }
+            bytes.truncate(length);
+            Ok(bytes)
+        }
+        None if file.directory => Err(EISDIR),
+        None => {
+            let mut offset = file.offset.lock();
+            let position = at.unwrap_or(*offset);
+            let mut buffer = vec![0u8; length];
+            let count = with_fs(|fs| fs.read(file.ino, position, &mut buffer))?;
+            buffer.truncate(count);
+            if at.is_none() {
+                *offset = position + count as u64;
+            }
+            Ok(buffer)
+        }
+    }
+}
+
+fn write_file(
+    user: &mut dyn UserSpace,
+    file: &OpenFile,
+    data: &[u8],
+    at: Option<u64>,
+) -> Result<usize, i64> {
+    if !file.writable() {
+        return Err(EBADF);
+    }
+    match file.device {
+        Some(Device::Console) => {
+            user.console_write(data);
+            Ok(data.len())
+        }
+        Some(_) => Ok(data.len()),
+        None if file.directory => Err(EISDIR),
+        None => {
+            let append = *file.flags.lock() & O_APPEND != 0;
+            let mut offset = file.offset.lock();
+            let count = with_fs(|fs| {
+                let position = match at {
+                    Some(position) => position,
+                    None if append => fs.stat(file.ino)?.size,
+                    None => *offset,
+                };
+                let count = fs.write(file.ino, position, data)?;
+                if at.is_none() {
+                    *offset = position + count as u64;
+                }
+                Ok(count)
+            })?;
+            Ok(count)
+        }
+    }
+}
+
+pub fn read(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    address: u64,
+    length: u64,
+    at: Option<u64>,
+) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        if at.is_some() && file.device.is_some() {
+            return Err(ESPIPE);
+        }
+        let data = read_file(user, &file, length as usize, at)?;
+        if user.copy_to_user(address, &data) {
+            Ok(data.len() as i64)
+        } else {
+            Err(EFAULT)
+        }
+    })())
+}
+
+pub fn write(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    address: u64,
+    length: u64,
+    at: Option<u64>,
+) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        if at.is_some() && file.device.is_some() {
+            return Err(ESPIPE);
+        }
+        let length = (length as usize).min(MAX_TRANSFER);
+        let mut data = vec![0u8; length];
+        if !user.copy_from_user(address, &mut data) {
+            return Err(EFAULT);
+        }
+        Ok(write_file(user, &file, &data, at)? as i64)
+    })())
+}
+
+/// `readv`/`writev`: `vector` points to `count` iovecs of two words.
+pub fn vectored(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    vector: u64,
+    count: u64,
+    writing: bool,
+) -> i64 {
+    if count > 1024 {
+        return -EINVAL;
+    }
+    let word = user.word() as u64;
+    let mut total = 0i64;
+    for index in 0..count {
+        let entry = vector + index * 2 * word;
+        let mut raw = [0u8; 16];
+        if !user.copy_from_user(entry, &mut raw[..2 * word as usize]) {
+            return if total > 0 { total } else { -EFAULT };
+        }
+        let (base, length) = if word == 8 {
+            (
+                u64::from_le_bytes(raw[..8].try_into().unwrap()),
+                u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            )
+        } else {
+            (
+                u32::from_le_bytes(raw[..4].try_into().unwrap()) as u64,
+                u32::from_le_bytes(raw[4..8].try_into().unwrap()) as u64,
+            )
+        };
+        if length == 0 {
+            continue;
+        }
+        let done = if writing {
+            write(process, user, fd, base, length, None)
+        } else {
+            read(process, user, fd, base, length, None)
+        };
+        if done < 0 {
+            return if total > 0 { total } else { done };
+        }
+        total += done;
+        if (done as u64) < length {
+            break; // short read/write
+        }
+    }
+    total
+}
+
+pub fn lseek(process: &mut Process, fd: u64, offset: i64, whence: u64) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        if file.device.is_some() {
+            return Err(ESPIPE);
+        }
+        let size = with_fs(|fs| Ok(fs.stat(file.ino)?.size))?;
+        let mut position = file.offset.lock();
+        let base = match whence {
+            0 => 0i64,
+            1 => *position as i64,
+            2 => size as i64,
+            _ => return Err(EINVAL),
+        };
+        let target = base
+            .checked_add(offset)
+            .filter(|&target| target >= 0)
+            .ok_or(EINVAL)?;
+        *position = target as u64;
+        Ok(target)
+    })())
+}
+
+/// Encodes `struct stat` for the user ABI.
+pub fn stat_bytes(layout: StatLayout, stat: &Stat) -> Vec<u8> {
+    let seconds = stat.modified / 1_000_000_000;
+    let nanoseconds = stat.modified % 1_000_000_000;
+    let blocks = stat.size.div_ceil(512);
+    let mut out = Vec::new();
+    let mut put = |bytes: &[u8]| out.extend_from_slice(bytes);
+    match layout {
+        StatLayout::X86_64 => {
+            put(&1u64.to_le_bytes()); // st_dev
+            put(&stat.ino.to_le_bytes());
+            put(&(stat.links as u64).to_le_bytes());
+            put(&stat.mode.to_le_bytes());
+            put(&stat.uid.to_le_bytes());
+            put(&stat.gid.to_le_bytes());
+            put(&0u32.to_le_bytes());
+            put(&stat.rdev.to_le_bytes());
+            put(&stat.size.to_le_bytes());
+            put(&4096u64.to_le_bytes());
+            put(&blocks.to_le_bytes());
+            for _ in 0..3 {
+                put(&seconds.to_le_bytes());
+                put(&nanoseconds.to_le_bytes());
+            }
+            put(&[0u8; 24]);
+        }
+        StatLayout::Generic64 => {
+            put(&1u64.to_le_bytes());
+            put(&stat.ino.to_le_bytes());
+            put(&stat.mode.to_le_bytes());
+            put(&stat.links.to_le_bytes());
+            put(&stat.uid.to_le_bytes());
+            put(&stat.gid.to_le_bytes());
+            put(&stat.rdev.to_le_bytes());
+            put(&0u64.to_le_bytes());
+            put(&stat.size.to_le_bytes());
+            put(&4096u32.to_le_bytes());
+            put(&0u32.to_le_bytes());
+            put(&blocks.to_le_bytes());
+            for _ in 0..3 {
+                put(&seconds.to_le_bytes());
+                put(&nanoseconds.to_le_bytes());
+            }
+            put(&[0u8; 8]);
+        }
+        StatLayout::I386Stat64 => {
+            put(&1u64.to_le_bytes()); // st_dev
+            put(&[0u8; 4]);
+            put(&(stat.ino as u32).to_le_bytes()); // __st_ino
+            put(&stat.mode.to_le_bytes());
+            put(&stat.links.to_le_bytes());
+            put(&stat.uid.to_le_bytes());
+            put(&stat.gid.to_le_bytes());
+            put(&stat.rdev.to_le_bytes());
+            put(&[0u8; 4]);
+            put(&stat.size.to_le_bytes());
+            put(&4096u32.to_le_bytes());
+            put(&blocks.to_le_bytes());
+            for _ in 0..3 {
+                put(&(seconds as u32).to_le_bytes());
+                put(&(nanoseconds as u32).to_le_bytes());
+            }
+            put(&stat.ino.to_le_bytes()); // st_ino (64-bit)
+        }
+    }
+    out
+}
+
+fn copy_stat(user: &mut dyn UserSpace, address: u64, ino: Ino) -> Result<i64, i64> {
+    let stat = with_fs(|fs| fs.stat(ino))?;
+    let bytes = stat_bytes(user.stat_layout(), &stat);
+    if user.copy_to_user(address, &bytes) {
+        Ok(0)
+    } else {
+        Err(EFAULT)
+    }
+}
+
+pub fn fstat(process: &mut Process, user: &mut dyn UserSpace, fd: u64, address: u64) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        stat_open(user, address, &file)
+    })())
+}
+
+/// Stat of an open file; the console works even without a file tree.
+fn stat_open(user: &mut dyn UserSpace, address: u64, file: &OpenFile) -> Result<i64, i64> {
+    if file.device == Some(Device::Console) {
+        let console = vfs::with(|fs| fs.lookup(ROOT, "/dev/console", true).ok()).flatten();
+        if let Some(ino) = console {
+            return copy_stat(user, address, ino);
+        }
+        let bytes = crate::linux::console_stat(user.stat_layout());
+        return if user.copy_to_user(address, &bytes) {
+            Ok(0)
+        } else {
+            Err(EFAULT)
+        };
+    }
+    copy_stat(user, address, file.ino)
+}
+
+/// `fstatat`/`newfstatat`/`fstatat64`, and `stat`/`lstat` (dirfd = AT_FDCWD).
+pub fn fstatat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    address: u64,
+    flags: u64,
+) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        if path.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            if dirfd as i32 == AT_FDCWD {
+                return copy_stat(user, address, cwd(process));
+            }
+            let file = process.files.get(dirfd)?;
+            return stat_open(user, address, &file);
+        }
+        let start = base(process, dirfd, &path)?;
+        let ino = with_fs(|fs| fs.lookup(start, &path, flags & AT_SYMLINK_NOFOLLOW == 0))?;
+        copy_stat(user, address, ino)
+    })())
+}
+
+/// `getdents64`: `struct linux_dirent64` records; the offset is the index of
+/// the next entry.
+pub fn getdents64(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    address: u64,
+    length: u64,
+) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        if !file.directory {
+            return Err(ENOTDIR);
+        }
+        let entries = with_fs(|fs| fs.entries(file.ino))?;
+        let mut offset = file.offset.lock();
+        let mut out = Vec::new();
+        let mut index = *offset as usize;
+        while let Some(entry) = entries.get(index) {
+            let record = (19 + entry.name.len() + 1).next_multiple_of(8);
+            if out.len() + record > length as usize {
+                if out.is_empty() {
+                    return Err(EINVAL);
+                }
+                break;
+            }
+            out.extend_from_slice(&entry.ino.to_le_bytes());
+            out.extend_from_slice(&((index + 1) as u64).to_le_bytes());
+            out.extend_from_slice(&(record as u16).to_le_bytes());
+            out.push(entry.kind as u8);
+            out.extend_from_slice(entry.name.as_bytes());
+            out.resize(out.len() + record - 19 - entry.name.len(), 0);
+            index += 1;
+        }
+        if !user.copy_to_user(address, &out) {
+            return Err(EFAULT);
+        }
+        *offset = index as u64;
+        Ok(out.len() as i64)
+    })())
+}
+
+pub fn mkdirat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    mode: u64,
+) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        let start = base(process, dirfd, &path)?;
+        let umask = process.umask;
+        with_fs(|fs| fs.mkdir(start, &path, mode as u32 & !umask & 0o7777)).map(|_| 0)
+    })())
+}
+
+pub fn unlinkat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    flags: u64,
+) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        let start = base(process, dirfd, &path)?;
+        with_fs(|fs| {
+            if flags & AT_REMOVEDIR != 0 {
+                fs.rmdir(start, &path)
+            } else {
+                fs.unlink(start, &path)
+            }
+        })
+        .map(|_| 0)
+    })())
+}
+
+pub fn renameat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    old_dirfd: u64,
+    old: u64,
+    new_dirfd: u64,
+    new: u64,
+) -> i64 {
+    result((|| {
+        let old = read_path(user, old)?;
+        let new = read_path(user, new)?;
+        let old_start = base(process, old_dirfd, &old)?;
+        let new_start = base(process, new_dirfd, &new)?;
+        // Resolve both names to absolute paths in one tree.
+        with_fs(|fs| {
+            let old = absolute(fs, old_start, &old)?;
+            let new = absolute(fs, new_start, &new)?;
+            fs.rename(ROOT, &old, &new)
+        })
+        .map(|_| 0)
+    })())
+}
+
+fn absolute(fs: &vfs::FileSystem, start: Ino, path: &str) -> Result<String, i64> {
+    if path.starts_with('/') {
+        return Ok(String::from(path));
+    }
+    let mut base = fs.path_of(start)?;
+    if !base.ends_with('/') {
+        base.push('/');
+    }
+    base.push_str(path);
+    Ok(base)
+}
+
+pub fn symlinkat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    target: u64,
+    dirfd: u64,
+    path: u64,
+) -> i64 {
+    result((|| {
+        let target = read_path(user, target)?;
+        let path = read_path(user, path)?;
+        let start = base(process, dirfd, &path)?;
+        with_fs(|fs| fs.symlink(start, &target, &path)).map(|_| 0)
+    })())
+}
+
+pub fn readlinkat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    address: u64,
+    size: u64,
+) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        if size == 0 || size as i64 > i32::MAX as i64 {
+            return Err(EINVAL);
+        }
+        // /proc/self/exe: the running program's path.
+        if path == "/proc/self/exe" {
+            let name = process.executable.clone();
+            let bytes = &name.as_bytes()[..name.len().min(size as usize)];
+            return if user.copy_to_user(address, bytes) {
+                Ok(bytes.len() as i64)
+            } else {
+                Err(EFAULT)
+            };
+        }
+        let start = base(process, dirfd, &path)?;
+        let target = with_fs(|fs| {
+            let ino = fs.lookup(start, &path, false)?;
+            Ok(String::from(fs.readlink(ino)?))
+        })?;
+        let bytes = &target.as_bytes()[..target.len().min(size as usize)];
+        if user.copy_to_user(address, bytes) {
+            Ok(bytes.len() as i64)
+        } else {
+            Err(EFAULT)
+        }
+    })())
+}
+
+pub fn getcwd(process: &mut Process, user: &mut dyn UserSpace, address: u64, size: u64) -> i64 {
+    result((|| {
+        let path = with_fs(|fs| fs.path_of(cwd(process)))?;
+        if (size as usize) < path.len() + 1 {
+            return Err(ERANGE);
+        }
+        let mut bytes = path.into_bytes();
+        bytes.push(0);
+        if user.copy_to_user(address, &bytes) {
+            Ok(bytes.len() as i64)
+        } else {
+            Err(EFAULT)
+        }
+    })())
+}
+
+pub fn chdir(process: &mut Process, user: &mut dyn UserSpace, path: u64) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        let start = cwd(process);
+        let ino = with_fs(|fs| {
+            let ino = fs.lookup(start, &path, true)?;
+            if fs.is_directory(ino) {
+                Ok(ino)
+            } else {
+                Err(ENOTDIR)
+            }
+        })?;
+        process.cwd = ino;
+        Ok(0)
+    })())
+}
+
+pub fn fchdir(process: &mut Process, fd: u64) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        if !file.directory {
+            return Err(ENOTDIR);
+        }
+        process.cwd = file.ino;
+        Ok(0)
+    })())
+}
+
+pub fn dup(process: &mut Process, fd: u64) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        process.files.insert(file, false, 0)
+    })())
+}
+
+/// `dup2` (flags = None) and `dup3` (flags may hold O_CLOEXEC).
+pub fn dup3(process: &mut Process, old: u64, new: u64, flags: Option<u64>) -> i64 {
+    result((|| {
+        let file = process.files.get(old)?;
+        let new_fd = new as i32;
+        if new_fd < 0 || new_fd as usize >= MAX_FILES {
+            return Err(EBADF);
+        }
+        if old as i32 == new_fd {
+            return if flags.is_some() {
+                Err(EINVAL)
+            } else {
+                Ok(new_fd as i64)
+            };
+        }
+        let close_on_exec = flags.is_some_and(|flags| flags as u32 & O_CLOEXEC != 0);
+        process.files.put(new_fd as usize, file, close_on_exec);
+        Ok(new_fd as i64)
+    })())
+}
+
+pub fn fcntl(process: &mut Process, fd: u64, command: u64, argument: u64) -> i64 {
+    const F_DUPFD: u64 = 0;
+    const F_GETFD: u64 = 1;
+    const F_SETFD: u64 = 2;
+    const F_GETFL: u64 = 3;
+    const F_SETFL: u64 = 4;
+    const F_DUPFD_CLOEXEC: u64 = 1030;
+    const FD_CLOEXEC: u64 = 1;
+    result((|| {
+        let file = process.files.get(fd)?;
+        let index = fd as usize;
+        match command {
+            F_DUPFD | F_DUPFD_CLOEXEC => {
+                process
+                    .files
+                    .insert(file, command == F_DUPFD_CLOEXEC, argument as usize)
+            }
+            F_GETFD => Ok(process.files.slots[index]
+                .as_ref()
+                .is_some_and(|slot| slot.close_on_exec) as i64),
+            F_SETFD => {
+                if let Some(slot) = process.files.slots[index].as_mut() {
+                    slot.close_on_exec = argument & FD_CLOEXEC != 0;
+                }
+                Ok(0)
+            }
+            F_GETFL => Ok(*file.flags.lock() as i64),
+            F_SETFL => {
+                let mut flags = file.flags.lock();
+                *flags = (*flags & O_ACCMODE) | (argument as u32 & (O_APPEND | O_NONBLOCK));
+                Ok(0)
+            }
+            _ => Err(EINVAL),
+        }
+    })())
+}
+
+pub fn ftruncate(process: &mut Process, fd: u64, length: u64) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        if !file.writable() {
+            return Err(EINVAL);
+        }
+        if file.device.is_some() || file.directory {
+            return Err(EINVAL);
+        }
+        with_fs(|fs| fs.truncate(file.ino, length)).map(|_| 0)
+    })())
+}
+
+pub fn truncate(process: &mut Process, user: &mut dyn UserSpace, path: u64, length: u64) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        let start = cwd(process);
+        with_fs(|fs| {
+            let ino = fs.lookup(start, &path, true)?;
+            fs.truncate(ino, length)
+        })
+        .map(|_| 0)
+    })())
+}
+
+/// `faccessat`: the caller is root, so existence is what matters.
+pub fn faccessat(process: &mut Process, user: &mut dyn UserSpace, dirfd: u64, path: u64) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        let start = base(process, dirfd, &path)?;
+        with_fs(|fs| fs.lookup(start, &path, true)).map(|_| 0)
+    })())
+}
+
+pub fn fchmodat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    mode: u64,
+) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        let start = base(process, dirfd, &path)?;
+        with_fs(|fs| {
+            let ino = fs.lookup(start, &path, true)?;
+            fs.chmod(ino, mode as u32)
+        })
+        .map(|_| 0)
+    })())
+}
+
+pub fn fchmod(process: &mut Process, fd: u64, mode: u64) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        with_fs(|fs| fs.chmod(file.ino, mode as u32)).map(|_| 0)
+    })())
+}
+
+/// Console descriptor check for terminal ioctls.
+pub fn is_console(process: &Process, fd: u64) -> bool {
+    process.files.is_console(fd)
+}
+
+/// Exists for `poll`: true if `fd` is open.
+pub fn is_open(process: &Process, fd: u64) -> bool {
+    process.files.get(fd).is_ok()
+}

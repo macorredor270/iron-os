@@ -100,9 +100,11 @@ CFG
         "$qemu" -machine pc,accel=tcg "${QEMU_CPU[@]}" -m 256M -cdrom "$dir/test.iso" -boot d \
         -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
     set -e
-    expect "$arch unmodified static glibc program (printf, malloc, uname, TLS)" "$log" \
+    expect "$arch unmodified static glibc program (printf, malloc, uname, TLS, files)" "$log" \
         "[OK] Boot module: hello-glibc" "Hola desde glibc estático en IRON OS (ñ€😀)" \
-        "argv[0]=hello-glibc argc=1 sistema=Linux máquina=$machine malloc ok" "[exit code 7]"
+        "argv[0]=hello-glibc argc=1 sistema=Linux máquina=$machine malloc ok" \
+        'archivos: NAME="IRON OS" cwd=/tmp/prueba tamaño=10 leído="línea 42" entradas=3 borrado=sí' \
+        "[exit code 7]"
 }
 
 QEMU_CPU=()

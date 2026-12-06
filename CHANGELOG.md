@@ -4,6 +4,14 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+### Added
+- **Files (H6).** In-memory file tree (tmpfs) with Linux path rules, created at boot with `/bin`, `/dev`, `/etc`, `/home`, `/root`, `/tmp`, `/usr` and `/var`.
+- **File system calls** on x86-64, i386 and AArch64: per-process descriptors, `openat`, `read`/`write`, `readv`/`writev`, `pread64`/`pwrite64`, `lseek`, `getdents64`, `stat` family, `mkdir`, `unlink`, `rename`, `symlink`, `readlink`, `getcwd`, `chdir`, `dup`, `fcntl`, `truncate`, `access`, `chmod` and `umask`.
+- Devices `/dev/null`, `/dev/zero`, `/dev/random` and `/dev/console`; the console answers terminal requests (`isatty`).
+
+### Changed
+- Kernels are optimized for size (`opt-level = "s"`): the x86-64 kernel code shrank from 321 KB to 121 KB.
+
 ## [0.1.0] - 2026-12-06
 
 First public version: the base of the system on three architectures.

@@ -7,13 +7,15 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 pub use crate::errno::*;
+use crate::files::{self, AT_FDCWD, Files};
+
+const CWD: u64 = AT_FDCWD as i64 as u64;
 
 const PAGE: u64 = 4096;
-/// Largest single write/read transfer handled at once.
-const MAX_TRANSFER: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Sys {
@@ -55,6 +57,51 @@ pub enum Sys {
     Fstat,
     /// `newfstatat` / `fstatat64`: only `AT_EMPTY_PATH` on a descriptor.
     Fstatat,
+    // Files (H6). `*at` forms take a directory descriptor first; the old
+    // forms are the same call relative to the working directory.
+    Open,
+    Openat,
+    Creat,
+    Readv,
+    Pread64,
+    Pwrite64,
+    Lseek,
+    /// i386 `_llseek(fd, high, low, result, whence)`.
+    Llseek,
+    Getdents64,
+    Stat,
+    Lstat,
+    Mkdir,
+    Mkdirat,
+    Unlink,
+    Rmdir,
+    Unlinkat,
+    Rename,
+    Renameat,
+    Renameat2,
+    Symlink,
+    Symlinkat,
+    Readlink,
+    Getcwd,
+    Chdir,
+    Fchdir,
+    Dup,
+    Dup2,
+    Dup3,
+    Fcntl,
+    Truncate,
+    Ftruncate,
+    /// i386 `truncate64`/`ftruncate64`: length split in two registers.
+    Truncate64,
+    Ftruncate64,
+    Access,
+    Faccessat,
+    Chmod,
+    Fchmod,
+    Fchmodat,
+    Umask,
+    Fsync,
+    Utimensat,
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
     Unknown(u64),
@@ -101,7 +148,7 @@ pub enum StatLayout {
 }
 
 /// Fills a `struct stat` describing a character device (the console).
-fn console_stat(layout: StatLayout) -> Vec<u8> {
+pub(crate) fn console_stat(layout: StatLayout) -> Vec<u8> {
     const S_IFCHR: u32 = 0o020_000;
     let mode = S_IFCHR | 0o620;
     let rdev: u64 = (136 << 8) | 0; // /dev/pts/0
@@ -169,6 +216,27 @@ pub struct Process {
     pub mmap_top: u64,
     pub clear_child_tid: u64,
     pub exit_code: Option<i32>,
+    /// Open descriptors.
+    pub files: Files,
+    /// Working directory (0 means the root).
+    pub cwd: crate::vfs::Ino,
+    pub umask: u32,
+    /// Path reported by `/proc/self/exe`.
+    pub executable: String,
+}
+
+impl Process {
+    /// A process with the console on descriptors 0-2, in `/`, umask 022.
+    pub fn new(pid: u32, executable: &str) -> Self {
+        Process {
+            pid,
+            files: Files::standard(),
+            cwd: crate::vfs::ROOT,
+            umask: 0o022,
+            executable: String::from(executable),
+            ..Default::default()
+        }
+    }
 }
 
 pub enum Outcome {
@@ -178,27 +246,6 @@ pub enum Outcome {
 
 fn page_round(value: u64) -> Option<u64> {
     value.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
-}
-
-fn read_word(user: &mut dyn UserSpace, address: u64) -> Option<u64> {
-    let word = user.word();
-    let mut bytes = [0u8; 8];
-    user.copy_from_user(address, &mut bytes[..word])
-        .then(|| u64::from_le_bytes(bytes))
-}
-
-fn write_all(user: &mut dyn UserSpace, fd: u64, address: u64, length: u64) -> i64 {
-    if fd != 1 && fd != 2 {
-        return -EBADF;
-    }
-    let length = (length as usize).min(MAX_TRANSFER);
-    let mut buffer = Vec::new();
-    buffer.resize(length, 0u8);
-    if !user.copy_from_user(address, &mut buffer) {
-        return -EFAULT;
-    }
-    user.console_write(&buffer);
-    length as i64
 }
 
 fn uname(user: &mut dyn UserSpace, address: u64) -> i64 {
@@ -304,60 +351,92 @@ pub fn dispatch(
     args: [u64; 6],
 ) -> Outcome {
     let result = match sys {
-        Sys::Write => write_all(user, args[0], args[1], args[2]),
-        Sys::Writev => {
-            let word = user.word() as u64;
-            let (fd, vector, count) = (args[0], args[1], args[2]);
-            if count > 1024 {
+        Sys::Read => files::read(process, user, args[0], args[1], args[2], None),
+        Sys::Write => files::write(process, user, args[0], args[1], args[2], None),
+        Sys::Readv => files::vectored(process, user, args[0], args[1], args[2], false),
+        Sys::Writev => files::vectored(process, user, args[0], args[1], args[2], true),
+        Sys::Pread64 | Sys::Pwrite64 => {
+            // i386 passes the 64-bit offset in two registers.
+            let offset = if user.word() == 4 {
+                args[3] | (args[4] << 32)
+            } else {
+                args[3]
+            };
+            if (offset as i64) < 0 {
                 -EINVAL
+            } else if sys == Sys::Pread64 {
+                files::read(process, user, args[0], args[1], args[2], Some(offset))
             } else {
-                let mut total = 0i64;
-                let mut failed = None;
-                for index in 0..count {
-                    let entry = vector + index * 2 * word;
-                    let (Some(base), Some(length)) =
-                        (read_word(user, entry), read_word(user, entry + word))
-                    else {
-                        failed = Some(-EFAULT);
-                        break;
-                    };
-                    if length == 0 {
-                        continue;
-                    }
-                    let written = write_all(user, fd, base, length);
-                    if written < 0 {
-                        failed = Some(written);
-                        break;
-                    }
-                    total += written;
-                }
-                match failed {
-                    Some(error) if total == 0 => error,
-                    _ => total,
-                }
+                files::write(process, user, args[0], args[1], args[2], Some(offset))
             }
         }
-        Sys::Read => {
-            if args[0] != 0 {
-                -EBADF
+        Sys::Close => files::close(process, args[0]),
+        Sys::Open => files::openat(process, user, CWD, args[0], args[1], args[2]),
+        Sys::Creat => files::openat(process, user, CWD, args[0], 0x241, args[1]),
+        Sys::Openat => files::openat(process, user, args[0], args[1], args[2], args[3]),
+        Sys::Lseek => {
+            let offset = if user.word() == 4 {
+                args[1] as i32 as i64
             } else {
-                let mut buffer = [0u8; 256];
-                let length = (args[2] as usize).min(buffer.len());
-                let read = user.console_read(&mut buffer[..length]);
-                if user.copy_to_user(args[1], &buffer[..read]) {
-                    read as i64
-                } else {
-                    -EFAULT
-                }
-            }
+                args[1] as i64
+            };
+            files::lseek(process, args[0], offset, args[2])
         }
-        Sys::Close => {
-            if args[0] <= 2 {
+        Sys::Llseek => {
+            let offset = ((args[1] << 32) | (args[2] & 0xffff_ffff)) as i64;
+            let position = files::lseek(process, args[0], offset, args[4]);
+            if position < 0 {
+                position
+            } else if user.copy_to_user(args[3], &position.to_le_bytes()) {
                 0
             } else {
-                -EBADF
+                -EFAULT
             }
         }
+        Sys::Getdents64 => files::getdents64(process, user, args[0], args[1], args[2]),
+        Sys::Stat => files::fstatat(process, user, CWD, args[0], args[1], 0),
+        Sys::Lstat => files::fstatat(process, user, CWD, args[0], args[1], 0x100),
+        Sys::Mkdir => files::mkdirat(process, user, CWD, args[0], args[1]),
+        Sys::Mkdirat => files::mkdirat(process, user, args[0], args[1], args[2]),
+        Sys::Unlink => files::unlinkat(process, user, CWD, args[0], 0),
+        Sys::Rmdir => files::unlinkat(process, user, CWD, args[0], 0x200),
+        Sys::Unlinkat => files::unlinkat(process, user, args[0], args[1], args[2]),
+        Sys::Rename => files::renameat(process, user, CWD, args[0], CWD, args[1]),
+        Sys::Renameat => files::renameat(process, user, args[0], args[1], args[2], args[3]),
+        Sys::Renameat2 => {
+            if args[4] != 0 {
+                -EINVAL // RENAME_NOREPLACE / EXCHANGE: not yet
+            } else {
+                files::renameat(process, user, args[0], args[1], args[2], args[3])
+            }
+        }
+        Sys::Symlink => files::symlinkat(process, user, args[0], CWD, args[1]),
+        Sys::Symlinkat => files::symlinkat(process, user, args[0], args[1], args[2]),
+        Sys::Readlink => files::readlinkat(process, user, CWD, args[0], args[1], args[2]),
+        Sys::Readlinkat => files::readlinkat(process, user, args[0], args[1], args[2], args[3]),
+        Sys::Getcwd => files::getcwd(process, user, args[0], args[1]),
+        Sys::Chdir => files::chdir(process, user, args[0]),
+        Sys::Fchdir => files::fchdir(process, args[0]),
+        Sys::Dup => files::dup(process, args[0]),
+        Sys::Dup2 => files::dup3(process, args[0], args[1], None),
+        Sys::Dup3 => files::dup3(process, args[0], args[1], Some(args[2])),
+        Sys::Fcntl => files::fcntl(process, args[0], args[1], args[2]),
+        Sys::Truncate => files::truncate(process, user, args[0], args[1]),
+        Sys::Ftruncate => files::ftruncate(process, args[0], args[1]),
+        Sys::Truncate64 => files::truncate(process, user, args[0], args[1] | (args[2] << 32)),
+        Sys::Ftruncate64 => files::ftruncate(process, args[0], args[1] | (args[2] << 32)),
+        Sys::Access => files::faccessat(process, user, CWD, args[0]),
+        Sys::Faccessat => files::faccessat(process, user, args[0], args[1]),
+        Sys::Chmod => files::fchmodat(process, user, CWD, args[0], args[1]),
+        Sys::Fchmod => files::fchmod(process, args[0], args[1]),
+        Sys::Fchmodat => files::fchmodat(process, user, args[0], args[1], args[2]),
+        Sys::Umask => {
+            let old = process.umask;
+            process.umask = args[0] as u32 & 0o777;
+            old as i64
+        }
+        // Everything lives in memory: nothing to flush, times are not kept.
+        Sys::Fsync | Sys::Utimensat => 0,
         Sys::Exit | Sys::ExitGroup => {
             let code = args[0] as i32 & 0xff;
             process.exit_code = Some(code);
@@ -382,20 +461,44 @@ pub fn dispatch(
         Sys::Mprotect | Sys::Madvise => 0,
         Sys::Ioctl => {
             const TCGETS: u64 = 0x5401;
+            const TCSETSF: u64 = 0x5404;
             const TIOCGWINSZ: u64 = 0x5413;
-            match (args[0], args[1]) {
-                (0..=2, TIOCGWINSZ) => {
-                    // rows, columns, xpixel, ypixel
-                    let size: [u16; 4] = [25, 80, 0, 0];
-                    let bytes: Vec<u8> = size.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    if user.copy_to_user(args[2], &bytes) {
-                        0
-                    } else {
-                        -EFAULT
+            if !files::is_open(process, args[0]) {
+                -EBADF
+            } else if !files::is_console(process, args[0]) {
+                -ENOTTY
+            } else {
+                match args[1] {
+                    TIOCGWINSZ => {
+                        // rows, columns, xpixel, ypixel
+                        let size: [u16; 4] = [25, 80, 0, 0];
+                        let bytes: Vec<u8> = size.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        if user.copy_to_user(args[2], &bytes) {
+                            0
+                        } else {
+                            -EFAULT
+                        }
                     }
+                    TCGETS => {
+                        // struct termios: iflag ICRNL, oflag OPOST|ONLCR,
+                        // cflag CS8|CREAD|B38400, lflag ISIG|ICANON|ECHO|ECHOE.
+                        let mut termios = [0u8; 36];
+                        let flags: [u32; 4] = [0o400, 0o5, 0o277, 0o13];
+                        for (index, flag) in flags.iter().enumerate() {
+                            termios[index * 4..index * 4 + 4].copy_from_slice(&flag.to_le_bytes());
+                        }
+                        termios[17 + 2] = 0x7f; // VERASE
+                        termios[17 + 4] = 4; // VEOF
+                        if user.copy_to_user(args[2], &termios) {
+                            0
+                        } else {
+                            -EFAULT
+                        }
+                    }
+                    // Line settings are fixed for now; accept the request.
+                    0x5402..=TCSETSF => 0,
+                    _ => -ENOTTY,
                 }
-                (0..=2, TCGETS) => -ENOTTY,
-                _ => -ENOTTY,
             }
         }
         Sys::Poll | Sys::Ppoll => {
@@ -410,11 +513,16 @@ pub fn dispatch(
                 }
                 let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
                 let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
-                let revents: u16 = if (0..=2).contains(&fd) {
+                // Console: writable; files: always ready; else POLLNVAL.
+                let revents: u16 = if fd < 0 {
+                    0
+                } else if files::is_console(process, fd as u64) {
                     events & 0x4
+                } else if files::is_open(process, fd as u64) {
+                    events & 0x5
                 } else {
                     0x20
-                }; // POLLOUT / POLLNVAL
+                };
                 entry[6..8].copy_from_slice(&revents.to_le_bytes());
                 if revents != 0 {
                     ready += 1;
@@ -483,8 +591,6 @@ pub fn dispatch(
         Sys::SetRobustList => 0,
         // glibc falls back cleanly when restartable sequences are missing.
         Sys::Rseq => -ENOSYS,
-        // No filesystem yet (H6): /proc/self/exe and friends do not exist.
-        Sys::Readlinkat => -ENOENT,
         Sys::Prlimit64 => {
             // prlimit64(pid, resource, new, old): report limits, accept none.
             const RLIMIT_STACK: u64 = 3;
@@ -510,33 +616,8 @@ pub fn dispatch(
                 }
             }
         }
-        Sys::Fstat => {
-            if args[0] > 2 {
-                -EBADF
-            } else {
-                let bytes = console_stat(user.stat_layout());
-                if user.copy_to_user(args[1], &bytes) {
-                    0
-                } else {
-                    -EFAULT
-                }
-            }
-        }
-        Sys::Fstatat => {
-            const AT_EMPTY_PATH: u64 = 0x1000;
-            let mut first = [0u8; 1];
-            let empty = user.copy_from_user(args[1], &mut first) && first[0] == 0;
-            if args[3] & AT_EMPTY_PATH != 0 && empty && args[0] <= 2 {
-                let bytes = console_stat(user.stat_layout());
-                if user.copy_to_user(args[2], &bytes) {
-                    0
-                } else {
-                    -EFAULT
-                }
-            } else {
-                -ENOENT
-            }
-        }
+        Sys::Fstat => files::fstat(process, user, args[0], args[1]),
+        Sys::Fstatat => files::fstatat(process, user, args[0], args[1], args[2], args[3]),
         Sys::Arch(_) | Sys::Unknown(_) => -ENOSYS,
     };
     Outcome::Return(result)
@@ -635,11 +716,10 @@ mod tests {
 
     fn process() -> Process {
         Process {
-            pid: 7,
             brk_start: 0x60_0000,
             brk_end: 0x60_0000,
             mmap_top: 0x7f00_0000_0000,
-            ..Default::default()
+            ..Process::new(7, "/bin/test")
         }
     }
 
@@ -785,5 +865,259 @@ mod tests {
             Outcome::Exit(44)
         ));
         assert_eq!(p.exit_code, Some(44));
+    }
+
+    fn put_path(user: &mut Fake, address: u64, path: &str) -> u64 {
+        let mut bytes = path.as_bytes().to_vec();
+        bytes.push(0);
+        user.poke(address, &bytes);
+        address
+    }
+
+    fn file_setup(word: usize) -> (Fake, Process) {
+        crate::vfs::init(|| 0);
+        let mut user = Fake::new(word);
+        user.map_anonymous(0x40_0000, 0x4000, true, false);
+        (user, process())
+    }
+
+    #[test]
+    fn files_open_write_read_seek_and_stat() {
+        for word in [8usize, 4] {
+            let (mut user, mut p) = file_setup(word);
+            let dir = alloc::format!("/tmp/files-{word}");
+            let path = put_path(&mut user, 0x40_0000, &dir);
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Mkdir, [path, 0o755, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Chdir, [path, 0, 0, 0, 0, 0]),
+                0
+            );
+            let name = put_path(&mut user, 0x40_0100, "nota.txt");
+            // O_WRONLY|O_CREAT|O_TRUNC, relative to the working directory.
+            let fd = call(
+                &mut p,
+                &mut user,
+                Sys::Openat,
+                [CWD, name, 0x241, 0o644, 0, 0],
+            );
+            assert_eq!(fd, 3);
+            user.poke(0x40_0200, "hola ñ".as_bytes());
+            let fd = fd as u64;
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Write, [fd, 0x40_0200, 7, 0, 0, 0]),
+                7
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Read, [fd, 0x40_0300, 7, 0, 0, 0]),
+                -EBADF
+            );
+            assert_eq!(call(&mut p, &mut user, Sys::Close, [fd, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Close, [fd, 0, 0, 0, 0, 0]),
+                -EBADF
+            );
+
+            let fd = call(&mut p, &mut user, Sys::Open, [name, 2, 0, 0, 0, 0]) as u64;
+            assert_eq!(call(&mut p, &mut user, Sys::Lseek, [fd, 5, 0, 0, 0, 0]), 5);
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Read, [fd, 0x40_0300, 64, 0, 0, 0]),
+                2
+            );
+            let mut got = [0u8; 2];
+            user.copy_from_user(0x40_0300, &mut got);
+            assert_eq!(&got, "ñ".as_bytes());
+            // pread does not move the offset; the next read hits end of file.
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Pread64, [fd, 0x40_0300, 4, 0, 0, 0]),
+                4
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Read, [fd, 0x40_0300, 64, 0, 0, 0]),
+                0
+            );
+            // dup shares the offset.
+            let copy = call(&mut p, &mut user, Sys::Dup, [fd, 0, 0, 0, 0, 0]) as u64;
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Lseek, [copy, 0, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(call(&mut p, &mut user, Sys::Lseek, [fd, 0, 1, 0, 0, 0]), 0);
+
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Fstat, [fd, 0x40_1000, 0, 0, 0, 0]),
+                0
+            );
+            let layout = user.stat_layout();
+            let (mode_at, size_at) = match layout {
+                StatLayout::X86_64 => (24, 48),
+                _ => (16, 44),
+            };
+            let mut mode = [0u8; 4];
+            let mut size = [0u8; 8];
+            user.copy_from_user(0x40_1000 + mode_at, &mut mode);
+            user.copy_from_user(0x40_1000 + size_at, &mut size);
+            assert_eq!(u32::from_le_bytes(mode), 0o100_644);
+            assert_eq!(u64::from_le_bytes(size), 7);
+
+            let missing = put_path(&mut user, 0x40_0400, "no-existe");
+            assert_eq!(
+                call(
+                    &mut p,
+                    &mut user,
+                    Sys::Stat,
+                    [missing, 0x40_1000, 0, 0, 0, 0]
+                ),
+                -ENOENT
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Getcwd, [0x40_0500, 256, 0, 0, 0, 0]),
+                dir.len() as i64 + 1
+            );
+            let mut cwd = alloc::vec![0u8; dir.len()];
+            user.copy_from_user(0x40_0500, &mut cwd);
+            assert_eq!(cwd, dir.as_bytes());
+        }
+    }
+
+    #[test]
+    fn files_directories_links_and_devices() {
+        let (mut user, mut p) = file_setup(8);
+        let dir = put_path(&mut user, 0x40_0000, "/tmp/arbol");
+        let a = put_path(&mut user, 0x40_0100, "/tmp/arbol/a");
+        let b = put_path(&mut user, 0x40_0200, "/tmp/arbol/b");
+        let link = put_path(&mut user, 0x40_0300, "/tmp/arbol/l");
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Mkdir, [dir, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Mkdir, [dir, 0o755, 0, 0, 0, 0]),
+            -EEXIST
+        );
+        let fd = call(&mut p, &mut user, Sys::Creat, [a, 0o600, 0, 0, 0, 0]);
+        assert!(fd >= 3);
+        assert_eq!(call(&mut p, &mut user, Sys::Rename, [a, b, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Symlink, [b, link, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Readlink,
+                [link, 0x40_0400, 64, 0, 0, 0]
+            ),
+            12
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Rmdir, [dir, 0, 0, 0, 0, 0]),
+            -ENOTEMPTY
+        );
+
+        // getdents64 lists ., .., b and l.
+        let fd = call(
+            &mut p,
+            &mut user,
+            Sys::Openat,
+            [CWD, dir, 0x1_0000, 0, 0, 0],
+        ) as u64;
+        let length = call(
+            &mut p,
+            &mut user,
+            Sys::Getdents64,
+            [fd, 0x40_1000, 4096, 0, 0, 0],
+        );
+        assert!(length > 0);
+        let mut raw = alloc::vec![0u8; length as usize];
+        user.copy_from_user(0x40_1000, &mut raw);
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at < raw.len() {
+            let record = u16::from_le_bytes([raw[at + 16], raw[at + 17]]) as usize;
+            let name = &raw[at + 19..at + record];
+            let end = name.iter().position(|&byte| byte == 0).unwrap();
+            names.push(std::string::String::from_utf8(name[..end].to_vec()).unwrap());
+            at += record;
+        }
+        assert_eq!(names, [".", "..", "b", "l"]);
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Getdents64,
+                [fd, 0x40_1000, 4096, 0, 0, 0]
+            ),
+            0
+        );
+
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Unlink, [link, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Unlinkat, [CWD, b, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Unlinkat, [CWD, dir, 0x200, 0, 0, 0]),
+            0
+        );
+
+        // /dev/zero reads zeros, /dev/null swallows writes.
+        let zero = put_path(&mut user, 0x40_0500, "/dev/zero");
+        let fd = call(&mut p, &mut user, Sys::Open, [zero, 0, 0, 0, 0, 0]) as u64;
+        user.poke(0x40_2000, &[7u8; 16]);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Read, [fd, 0x40_2000, 16, 0, 0, 0]),
+            16
+        );
+        let mut bytes = [1u8; 16];
+        user.copy_from_user(0x40_2000, &mut bytes);
+        assert_eq!(bytes, [0u8; 16]);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Lseek, [fd, 0, 0, 0, 0, 0]),
+            -ESPIPE
+        );
+        // dup2 onto stdout redirects it.
+        let null = put_path(&mut user, 0x40_0600, "/dev/null");
+        let fd = call(&mut p, &mut user, Sys::Open, [null, 1, 0, 0, 0, 0]) as u64;
+        assert_eq!(call(&mut p, &mut user, Sys::Dup2, [fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Write, [1, 0x40_2000, 16, 0, 0, 0]),
+            16
+        );
+        assert!(user.console.is_empty());
+        // The console is a terminal; files are not.
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Ioctl,
+                [2, 0x5401, 0x40_3000, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Ioctl,
+                [fd, 0x5401, 0x40_3000, 0, 0, 0]
+            ),
+            -ENOTTY
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Ioctl,
+                [99, 0x5401, 0x40_3000, 0, 0, 0]
+            ),
+            -EBADF
+        );
     }
 }

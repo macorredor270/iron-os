@@ -515,3 +515,12 @@ fn panic(info: &PanicInfo) -> ! {
     puts("\n");
     halt()
 }
+
+/// The prebuilt i686 `alloc` library keeps unwinding landing pads. The kernel
+/// is built with `panic = "abort"`, so they are never reached; if one ever
+/// were, stop instead of continuing in an undefined state.
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_Resume() -> ! {
+    puts("\n[PANIC] unexpected unwind\n");
+    halt()
+}

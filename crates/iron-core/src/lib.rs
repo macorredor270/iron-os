@@ -1,5 +1,7 @@
 #![no_std]
 pub mod errno;
+#[cfg(feature = "alloc")]
+pub mod files;
 pub mod frame_allocator;
 pub mod heap;
 #[cfg(feature = "alloc")]

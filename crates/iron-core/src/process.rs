@@ -77,6 +77,21 @@ fn platform() -> &'static dyn Platform {
 
 pub fn init(arch: &'static dyn Platform) {
     *PLATFORM.lock() = Some(arch);
+    crate::vfs::init(clock);
+    if let Some(count) = crate::vfs::with(|fs| fs.inode_count()) {
+        let mut line = alloc::string::String::new();
+        let _ = core::fmt::write(
+            &mut line,
+            format_args!("[OK] File tree ready: tmpfs at /, {count} entries\n"),
+        );
+        log(&line);
+    }
+}
+
+/// Clock for file times: nanoseconds since boot.
+fn clock() -> u64 {
+    let arch = *PLATFORM.lock();
+    arch.map_or(0, |arch| arch.uptime_ns())
 }
 
 /// Per-process state, owned by the process' kernel thread.
@@ -368,11 +383,10 @@ fn start(argument: usize) {
         tls: 0,
         name: launch.name,
         process: Process {
-            pid,
             brk_start: brk,
             brk_end: brk,
             mmap_top: abi.mmap_top,
-            ..Default::default()
+            ..Process::new(pid, &alloc::format!("/bin/{}", launch.name))
         },
         random: arch.uptime_ns() ^ 0x9e37_79b9_7f4a_7c15 ^ ((pid as u64) << 32),
     });

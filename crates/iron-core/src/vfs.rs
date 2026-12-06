@@ -588,6 +588,65 @@ impl FileSystem {
     }
 }
 
+/// The system-wide tree.
+static FS: crate::sync::SpinLock<Option<FileSystem>> = crate::sync::SpinLock::new(None);
+
+/// Creates the root file system with the standard layout:
+/// `/bin /dev /etc /home /root /tmp /usr/bin /var`, the device nodes and
+/// a few files in `/etc`. Calling it again keeps the existing tree.
+pub fn init(clock: fn() -> u64) {
+    let mut guard = FS.lock();
+    if guard.is_some() {
+        return;
+    }
+    let mut fs = FileSystem::new(clock);
+    for (path, permissions) in [
+        ("/bin", 0o755),
+        ("/dev", 0o755),
+        ("/etc", 0o755),
+        ("/home", 0o755),
+        ("/root", 0o700),
+        ("/tmp", 0o1777),
+        ("/usr/bin", 0o755),
+        ("/var/log", 0o755),
+    ] {
+        let _ = fs.mkdir_all(path, permissions);
+    }
+    for (name, device) in [
+        ("null", Device::Null),
+        ("zero", Device::Zero),
+        ("random", Device::Random),
+        ("urandom", Device::Random),
+        ("console", Device::Console),
+        ("tty", Device::Console),
+    ] {
+        let path = alloc::format!("/dev/{name}");
+        let permissions = if device == Device::Console {
+            0o620
+        } else {
+            0o666
+        };
+        let _ = fs.create(ROOT, &path, Node::Device(device), permissions);
+    }
+    for (path, contents) in [
+        ("/etc/hostname", "iron\n"),
+        (
+            "/etc/os-release",
+            "NAME=\"IRON OS\"\nID=iron\nPRETTY_NAME=\"IRON OS 0.1.0\"\nVERSION_ID=0.1.0\n\
+             HOME_URL=\"https://github.com/macorredor270/iron-os\"\n",
+        ),
+        ("/etc/motd", "Bienvenido a IRON OS.\n"),
+    ] {
+        let _ = fs.write_file(path, contents.as_bytes(), 0o644);
+    }
+    *guard = Some(fs);
+}
+
+/// Runs `body` with the system tree; `None` before [`init`].
+pub fn with<R>(body: impl FnOnce(&mut FileSystem) -> R) -> Option<R> {
+    FS.lock().as_mut().map(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
