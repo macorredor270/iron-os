@@ -1,6 +1,7 @@
 //! x86-64 side of the scheduler: context switch, first frame of a new
-//! thread and interrupt masking. The kernel is built soft-float (no SSE), so
-//! only the System V callee-saved registers need saving.
+//! thread and interrupt masking. The kernel itself is soft-float, but user
+//! programs use SSE, so every switch saves the x87/SSE state (FXSAVE64) next
+//! to the System V callee-saved registers.
 
 use core::arch::{asm, global_asm};
 use iron64_kernel_core::sched::{self, ArchOps};
@@ -16,8 +17,12 @@ iron64_switch:                   // rdi = where to save RSP, rsi = RSP to load
     push r13
     push r14
     push r15
+    sub rsp, 520                 // RSP = 0 mod 16 here: FXSAVE area
+    fxsave64 [rsp]
     mov [rdi], rsp
     mov rsp, rsi
+    fxrstor64 [rsp]
+    add rsp, 520
     pop r15
     pop r14
     pop r13
@@ -29,8 +34,7 @@ iron64_switch:                   // rdi = where to save RSP, rsi = RSP to load
     .global iron64_thread_start
 iron64_thread_start:             // r12 = entry, r13 = argument
     sti
-    mov rdi, r13
-    sub rsp, 8                   // 16-byte alignment at the call
+    mov rdi, r13                 // RSP = 0 mod 16 here: aligned call
     call r12
     call iron64_thread_exit
     ud2
@@ -52,9 +56,13 @@ unsafe fn switch(save: *mut usize, load: usize) {
     unsafe { iron64_switch(save, load) };
 }
 
+/// Size of the FXSAVE area plus padding kept below the saved registers.
+const FPU_AREA: usize = 520;
+
 fn prepare(top: usize, entry: fn(usize), argument: usize) -> usize {
-    // Layout (growing down): alignment slot, return address, then the six
-    // registers popped by iron64_switch.
+    // Layout (growing down): return address at TOP-8 (= 8 mod 16, exactly
+    // where a call would leave it), the six registers popped by
+    // iron64_switch, then the 16-byte aligned FXSAVE area.
     let top = top & !0xf;
     let frame = [
         0,                                         // r15
@@ -64,12 +72,39 @@ fn prepare(top: usize, entry: fn(usize), argument: usize) -> usize {
         0,                                         // rbx
         0,                                         // rbp
         iron64_thread_start as *const () as usize, // return address of iron64_switch
-        0,                                         // keeps RSP = 8 mod 16 at entry
     ];
-    let start = top - size_of_val(&frame);
+    let registers = top - size_of_val(&frame);
+    let start = registers - FPU_AREA;
     // SAFETY: the stack memory belongs to the new thread and is unused.
-    unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), start as *mut usize, frame.len()) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(frame.as_ptr(), registers as *mut usize, frame.len());
+        // Default x87/SSE state: FCW 0x037F, MXCSR 0x1F80 (all masked).
+        core::ptr::write_bytes(start as *mut u8, 0, FPU_AREA);
+        (start as *mut u16).write(0x037f);
+        ((start + 24) as *mut u32).write(0x1f80);
+    }
     start
+}
+
+/// Lets user programs use SSE: CR0.EM off, CR0.MP on, CR4.OSFXSR and
+/// CR4.OSXMMEXCPT on. AVX stays disabled (no OSXSAVE), so programs only see
+/// the state FXSAVE covers.
+pub fn enable_sse() {
+    // SAFETY: control-register setup during boot.
+    unsafe {
+        asm!(
+            "mov {tmp}, cr0",
+            "and {tmp}, ~(1 << 2)",
+            "or {tmp}, (1 << 1)",
+            "mov cr0, {tmp}",
+            "mov {tmp}, cr4",
+            "or {tmp}, (1 << 9) | (1 << 10)",
+            "mov cr4, {tmp}",
+            "fninit",
+            tmp = out(reg) _,
+            options(nostack)
+        );
+    }
 }
 
 fn disable_interrupts() -> bool {
@@ -92,6 +127,7 @@ fn wait_for_interrupt() {
 }
 
 pub fn init(hz: u64) {
+    enable_sse();
     sched::init(
         ArchOps {
             switch,
@@ -99,6 +135,7 @@ pub fn init(hz: u64) {
             disable_interrupts,
             restore_interrupts,
             wait_for_interrupt,
+            activate: crate::user::activate,
         },
         hz,
     );

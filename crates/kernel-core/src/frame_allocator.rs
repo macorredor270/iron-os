@@ -205,6 +205,23 @@ impl<'a> FrameAllocator<'a> {
         Err(FrameError::OutOfMemory)
     }
 
+    /// Moves the bitmaps' virtual address by `offset` bytes, for example
+    /// from the boot identity mapping to the higher-half direct map.
+    ///
+    /// # Safety
+    /// The bitmaps must be readable and writable at their old address plus
+    /// `offset` (same physical memory), for as long as the allocator lives.
+    pub unsafe fn relocate(&mut self, offset: usize) {
+        let length = self.allocated.len();
+        // SAFETY: caller contract; both slices keep their length.
+        unsafe {
+            let allocated = (self.allocated.as_mut_ptr() as usize).wrapping_add(offset) as *mut u8;
+            let managed = (self.managed.as_mut_ptr() as usize).wrapping_add(offset) as *mut u8;
+            self.allocated = core::slice::from_raw_parts_mut(allocated, length);
+            self.managed = core::slice::from_raw_parts_mut(managed, length);
+        }
+    }
+
     /// Bytes needed for each of the two bitmaps of `frame_count` frames.
     pub const fn bitmap_bytes(frame_count: usize) -> usize {
         frame_count.div_ceil(8)

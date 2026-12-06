@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iron64_kernel_core::MemoryInfo;
@@ -9,6 +11,7 @@ mod interrupts;
 mod mm;
 mod serial;
 mod threads;
+mod user;
 
 const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 const IRON64_BOOT_MAGIC: u32 = 0x4952_4F4E;
@@ -40,6 +43,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
 
     match mm::init(boot) {
         Ok(()) => {
+            register_boot_modules();
             if memory_self_test() {
                 serial::write_str(
                     "[OK] Memory self-test passed (frames, HHDM, page mapper, heap)\n",
@@ -59,6 +63,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         Ok(()) => {
             INTERRUPTS_READY.store(true, Ordering::Release);
             threads::init(interrupts::HZ);
+            user::init();
             match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
                 Ok(switches) => {
                     serial::write_str(
@@ -81,9 +86,67 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         }
     }
 
+    if INTERRUPTS_READY.load(Ordering::Acquire) {
+        user_self_test();
+    }
+
     serial::write_str("\n[READY] IRON64 kernel initialized. Entering native terminal.\n");
     let mut console = X86Console;
     iron64_kernel_core::terminal::run(&mut console, "0.1.0", "x86_64")
+}
+
+/// Makes Multiboot2 modules runnable (`run <name>`). Their memory is
+/// reserved in the memory map and reachable through the HHDM.
+fn register_boot_modules() {
+    let info = mm::multiboot2_info();
+    if info == 0 {
+        return;
+    }
+    // SAFETY: the information structure is reserved and mapped by the HHDM.
+    unsafe {
+        iron64_kernel_core::boot_info::for_each_module(
+            mm::phys_to_virt(info),
+            |start, end, name| {
+                let Ok(name) = core::str::from_utf8(name) else {
+                    return;
+                };
+                let name: &'static str =
+                    alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
+                let image =
+                    core::slice::from_raw_parts(mm::phys_to_virt(start), (end - start) as usize);
+                user::register_module(name, image);
+                serial::write_str("[OK] Boot module: ");
+                serial::write_str(name);
+                serial::write_str(" (");
+                serial::write_dec(end - start);
+                serial::write_str(" bytes)\n");
+            },
+        );
+    }
+}
+
+/// Runs the embedded Linux test programs: one must exit normally with 42,
+/// the other must be killed by its NULL dereference while the kernel lives.
+fn user_self_test() {
+    let free_before = mm::free_frame_bytes();
+    let hello = user::run("hello", user::HELLO);
+    let crash = user::run("crash", user::CRASH);
+    // Let the reaper free the finished threads' stacks.
+    iron64_kernel_core::sched::yield_now();
+    let leaked = free_before.saturating_sub(mm::free_frame_bytes());
+    if hello == 42 && crash == 139 && leaked == 0 {
+        serial::write_str(
+            "[OK] User mode self-test passed (ELF load, ring 3, syscalls, fault isolation, no leaks)\n",
+        );
+    } else {
+        serial::write_str("[FAIL] User mode self-test: hello exit ");
+        serial::write_dec(hello as u64);
+        serial::write_str(", crash exit ");
+        serial::write_dec(crash as u64);
+        serial::write_str(", leaked bytes ");
+        serial::write_dec(leaked);
+        serial::write_str("\n");
+    }
 }
 
 struct X86Memory;
@@ -161,6 +224,22 @@ impl iron64_kernel_core::Console for X86Console {
     }
     fn arch_command(&mut self, command: &str, arguments: &str) -> bool {
         match command {
+            "run" => {
+                let Some((name, image)) = user::find_program(arguments) else {
+                    serial::write_str("Programs:");
+                    user::for_each_program(|name| {
+                        serial::write_str(" ");
+                        serial::write_str(name);
+                    });
+                    serial::write_str("\nUsage: run <program>\n");
+                    return true;
+                };
+                let code = user::run(name, image);
+                serial::write_str("[exit code ");
+                serial::write_dec(code as u64);
+                serial::write_str("]\n");
+                true
+            }
             "fault" => {
                 if !interrupts::trigger(arguments) {
                     serial::write_str("Usage: fault pf|ud|de|df|bp\n");

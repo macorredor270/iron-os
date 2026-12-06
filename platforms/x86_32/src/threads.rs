@@ -85,6 +85,10 @@ fn wait_for_interrupt() {
     unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
 }
 
+/// No user processes on this architecture yet: every thread uses the
+/// kernel address space.
+fn activate(_kernel_stack_top: usize, _address_space: usize) {}
+
 pub fn init(hz: u64) {
     sched::init(
         ArchOps {
@@ -93,6 +97,7 @@ pub fn init(hz: u64) {
             disable_interrupts,
             restore_interrupts,
             wait_for_interrupt,
+            activate,
         },
         hz,
     );

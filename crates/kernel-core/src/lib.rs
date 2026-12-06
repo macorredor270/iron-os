@@ -1,6 +1,8 @@
 #![no_std]
 pub mod frame_allocator;
 pub mod heap;
+#[cfg(feature = "alloc")]
+pub mod linux;
 pub mod memory;
 pub mod memtest;
 pub mod runtime;
@@ -47,6 +49,9 @@ pub trait Console {
 
 pub mod boot_info;
 pub mod crypto;
+pub mod elf;
+#[cfg(feature = "alloc")]
+pub mod exec;
 pub mod fdt;
 pub mod ssh;
 

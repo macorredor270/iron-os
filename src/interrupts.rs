@@ -16,14 +16,19 @@ pub const HZ: u64 = 100;
 const TIMER_VECTOR: u8 = 0x20;
 const SPURIOUS_VECTOR: u8 = 0xff;
 const PIC_BASE: u8 = 0xe0;
-const KERNEL_CODE: u16 = 0x18;
-const TSS_SELECTOR: u16 = 0x20;
+pub const KERNEL_CODE: u16 = 0x08;
+pub const KERNEL_DATA: u16 = 0x10;
+/// User selectors (RPL 3). Order fixed by SYSRET: data at STAR+8, code at STAR+16.
+pub const USER_DATA: u16 = 0x18 | 3;
+pub const USER_CODE: u16 = 0x20 | 3;
+const TSS_SELECTOR: u16 = 0x28;
 const IST_STACK_SIZE: usize = 16 * 1024;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
 static LAPIC: AtomicU64 = AtomicU64::new(0);
+static TSC_BOOT: AtomicU64 = AtomicU64::new(0);
 
 /// Register state pushed by the assembly stubs (lowest address first).
 #[repr(C)]
@@ -185,13 +190,14 @@ static mut TSS: Tss = Tss {
     reserved3: 0,
     iomap_base: size_of::<Tss>() as u16,
 };
-static mut GDT: [u64; 6] = [
+static mut GDT: [u64; 7] = [
     0,
-    0x00cf_9a00_0000_ffff, // 0x08: 32-bit code (boot)
-    0x00cf_9200_0000_ffff, // 0x10: data
-    0x00af_9a00_0000_ffff, // 0x18: 64-bit code
-    0,                     // 0x20: TSS low
-    0,                     // 0x28: TSS high
+    0x00af_9a00_0000_ffff, // 0x08: kernel 64-bit code
+    0x00cf_9200_0000_ffff, // 0x10: kernel data
+    0x00cf_f200_0000_ffff, // 0x18: user data (DPL 3)
+    0x00af_fa00_0000_ffff, // 0x20: user 64-bit code (DPL 3)
+    0,                     // 0x28: TSS low
+    0,                     // 0x30: TSS high
 ];
 static mut IST_STACKS: [Stack; 3] = [const { Stack([0; IST_STACK_SIZE]) }; 3];
 
@@ -257,19 +263,32 @@ fn load_gdt_and_tss() {
         let base = tss as u64;
         let limit = (size_of::<Tss>() - 1) as u64;
         let gdt = &raw mut GDT;
-        (*gdt)[4] = (limit & 0xffff)
+        (*gdt)[5] = (limit & 0xffff)
             | ((base & 0xff_ffff) << 16)
             | (0x89 << 40) // present, 64-bit available TSS
             | (((limit >> 16) & 0xf) << 48)
             | (((base >> 24) & 0xff) << 56);
-        (*gdt)[5] = base >> 32;
+        (*gdt)[6] = base >> 32;
         let pointer = DescriptorPointer {
-            limit: (size_of::<[u64; 6]>() - 1) as u16,
+            limit: (size_of::<[u64; 7]>() - 1) as u16,
             base: gdt as u64,
         };
-        // The selectors keep their values (same layout as the boot GDT), so
-        // CS and the data segments stay valid without a far reload.
         asm!("lgdt [{}]", in(reg) &pointer, options(readonly, nostack));
+        // The kernel code selector changes (0x18 -> 0x08): reload CS with a
+        // far return, then the data segments.
+        asm!(
+            "push {code}",
+            "lea {scratch}, [rip + 2f]",
+            "push {scratch}",
+            "retfq",
+            "2:",
+            "mov ss, {data:x}",
+            "mov ds, {data:x}",
+            "mov es, {data:x}",
+            code = in(reg) KERNEL_CODE as u64,
+            data = in(reg) KERNEL_DATA as u64,
+            scratch = out(reg) _,
+        );
         asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nomem, nostack));
     }
 }
@@ -382,6 +401,7 @@ pub fn init() -> Result<(), &'static str> {
         return Err("LAPIC timer calibration failed");
     }
     TSC_PER_MS.store(tsc_10ms / 10, Ordering::Relaxed);
+    TSC_BOOT.store(rdtsc(), Ordering::Relaxed);
     lapic_write(0x3e0, 0x3);
     lapic_write(0x320, TIMER_VECTOR as u32 | (1 << 17)); // periodic
     lapic_write(0x380, (ticks_10ms as u64 * 100 / HZ) as u32);
@@ -410,6 +430,22 @@ pub fn init() -> Result<(), &'static str> {
     }
     serial::write_str("[OK] Timer interrupts arriving\n");
     Ok(())
+}
+
+/// Kernel stack used when the CPU enters ring 0 from user mode.
+pub fn set_kernel_stack(top: u64) {
+    // SAFETY: single CPU; only the scheduler calls this, interrupts off.
+    unsafe { (*(&raw mut TSS)).rsp[0] = top };
+}
+
+/// High-resolution time since the timer was calibrated.
+pub fn uptime_ns() -> u64 {
+    let per_ms = TSC_PER_MS.load(Ordering::Relaxed);
+    if per_ms == 0 {
+        return 0;
+    }
+    let elapsed = rdtsc().wrapping_sub(TSC_BOOT.load(Ordering::Relaxed));
+    (elapsed as u128 * 1_000_000 / per_ms as u128) as u64
 }
 
 pub fn uptime_ms() -> u64 {
@@ -478,6 +514,25 @@ extern "C" fn iron64_interrupt(frame: &mut Frame) {
 }
 
 fn fatal(frame: &Frame, vector: u64) -> ! {
+    if frame.cs & 3 == 3 {
+        // A user program faulted: kill it, never the kernel.
+        let address: u64;
+        // SAFETY: reading CR2.
+        unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
+        crate::user::kill_current(
+            NAMES
+                .get(vector as usize)
+                .copied()
+                .unwrap_or("unexpected interrupt"),
+            frame.rip,
+            if vector == 14 { Some(address) } else { None },
+            if vector == 14 || vector == 13 {
+                139
+            } else {
+                132
+            },
+        );
+    }
     serial::write_str("\n[EXCEPTION] ");
     serial::write_str(
         NAMES

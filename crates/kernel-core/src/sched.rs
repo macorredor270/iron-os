@@ -35,6 +35,10 @@ pub struct ArchOps {
     pub restore_interrupts: fn(bool),
     /// Waits for the next interrupt (used by the idle thread).
     pub wait_for_interrupt: fn(),
+    /// Called (interrupts off) before switching to a thread: installs its
+    /// address space (0 = kernel only) and the top of its kernel stack, used
+    /// when it traps from user mode.
+    pub activate: fn(kernel_stack_top: usize, address_space: usize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +77,8 @@ struct Thread {
     stack: Option<Box<[StackChunk]>>,
     ticks: u64,
     idle: bool,
+    kernel_stack_top: usize,
+    address_space: usize,
 }
 
 struct Scheduler {
@@ -133,6 +139,8 @@ pub fn init(arch: ArchOps, hz: u64) {
         stack: None,
         ticks: 0,
         idle: false,
+        kernel_stack_top: 0,
+        address_space: 0,
     });
     let mut threads = Vec::new();
     threads.push(main);
@@ -172,6 +180,8 @@ pub fn spawn(name: &'static str, entry: fn(usize), argument: usize) -> ThreadId 
             stack: Some(stack),
             ticks: 0,
             idle: false,
+            kernel_stack_top: top,
+            address_space: 0,
         }));
         id
     })
@@ -180,7 +190,7 @@ pub fn spawn(name: &'static str, entry: fn(usize), argument: usize) -> ThreadId 
 impl Scheduler {
     /// Picks the next thread and returns the switch addresses, or `None` to
     /// keep running the current one.
-    fn pick_next(&mut self) -> Option<(*mut usize, usize)> {
+    fn pick_next(&mut self) -> Option<(*mut usize, usize, usize, usize)> {
         // Free threads that died earlier (never the current one).
         let current_id = self.threads[self.current].id;
         self.threads
@@ -217,8 +227,12 @@ impl Scheduler {
         self.threads[next].state = State::Running;
         let save: *mut usize = &mut self.threads[self.current].stack_pointer;
         let load = self.threads[next].stack_pointer;
+        let (stack_top, space) = (
+            self.threads[next].kernel_stack_top,
+            self.threads[next].address_space,
+        );
         self.current = next;
-        Some((save, load))
+        Some((save, load, stack_top, space))
     }
 }
 
@@ -227,8 +241,9 @@ pub fn schedule() {
     let ops = ops();
     let enabled = (ops.disable_interrupts)();
     let switch = SCHEDULER.lock().as_mut().and_then(Scheduler::pick_next);
-    if let Some((save, load)) = switch {
+    if let Some((save, load, stack_top, space)) = switch {
         SWITCHES.fetch_add(1, Ordering::Relaxed);
+        (ops.activate)(stack_top, space);
         // SAFETY: both stack pointers belong to live threads; interrupts are
         // off and the scheduler lock was released above.
         unsafe { (ops.switch)(save, load) };
@@ -256,6 +271,23 @@ pub fn tick() {
     if preemption_allowed() {
         schedule();
     }
+}
+
+/// Sets the address space of the current thread and activates it now.
+/// Returns the top of the current thread's kernel stack.
+pub fn set_address_space(space: usize) -> usize {
+    let ops = ops();
+    let enabled = (ops.disable_interrupts)();
+    let stack_top = {
+        let mut guard = SCHEDULER.lock();
+        let scheduler = guard.as_mut().expect("scheduler not initialized");
+        let current = scheduler.current;
+        scheduler.threads[current].address_space = space;
+        scheduler.threads[current].kernel_stack_top
+    };
+    (ops.activate)(stack_top, space);
+    (ops.restore_interrupts)(enabled);
+    stack_top
 }
 
 pub fn current_id() -> ThreadId {
@@ -421,6 +453,8 @@ mod tests {
             stack: Some(Box::new([StackChunk([0; 16])])),
             ticks: 0,
             idle,
+            kernel_stack_top: 0,
+            address_space: 0,
         })
     }
 
@@ -444,7 +478,7 @@ mod tests {
         ]);
         let order: Vec<u32> = (0..4)
             .map(|_| {
-                let (_, load) = s.pick_next().unwrap();
+                let (_, load, _, _) = s.pick_next().unwrap();
                 (load / 0x1000) as u32
             })
             .collect();
@@ -467,11 +501,11 @@ mod tests {
         // Current is runnable and is the only real thread: keep running.
         assert!(s.pick_next().is_none());
         s.threads[0].state = State::Sleeping { until: 5 };
-        let (_, load) = s.pick_next().unwrap();
+        let (_, load, _, _) = s.pick_next().unwrap();
         assert_eq!(load, 0x1000);
         // Wake-up happens once the tick count reaches the deadline.
         s.ticks = 5;
-        let (_, load) = s.pick_next().unwrap();
+        let (_, load, _, _) = s.pick_next().unwrap();
         assert_eq!(load, 0);
     }
 
@@ -483,7 +517,7 @@ mod tests {
             thread(2, State::Dead, false),
         ]);
         s.threads[0].state = State::Dead;
-        let (_, load) = s.pick_next().unwrap(); // switches to idle
+        let (_, load, _, _) = s.pick_next().unwrap(); // switches to idle
         assert_eq!(load, 0x1000);
         // Thread 2 was reaped; thread 0 survives until it is no longer current.
         assert_eq!(s.threads.iter().map(|t| t.id).collect::<Vec<_>>(), [0, 1]);

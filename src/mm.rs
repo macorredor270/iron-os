@@ -28,6 +28,7 @@ const MAX_REGIONS: usize = 160;
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -40,6 +41,19 @@ static HHDM_READY: AtomicBool = AtomicBool::new(false);
 static NX: AtomicU64 = AtomicU64::new(0);
 static HEAP_TOP: SpinLock<u64> = SpinLock::new(HEAP_BASE);
 static USABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static MULTIBOOT2_INFO: AtomicU64 = AtomicU64::new(0);
+
+/// Physical address of the Multiboot2 information (0 for the native loader).
+pub fn multiboot2_info() -> u64 {
+    MULTIBOOT2_INFO.load(Ordering::Relaxed)
+}
+/// Kernel-only page tables: low 2 MiB (kernel image) + the upper half.
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// User mappings live in [USER_START, USER_END): above the kernel's low
+/// 2 MiB page and inside the canonical lower half.
+pub const USER_START: u64 = 0x20_0000;
+pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
 static mut BUILDER: MemoryMapBuilder<MAX_REGIONS> = MemoryMapBuilder::new();
 
 /// Where the boot memory map comes from.
@@ -98,6 +112,7 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
             serial::write_str(" entries\n");
         }
         BootInfo::Multiboot2(address) => {
+            MULTIBOOT2_INFO.store(address as u64, Ordering::Relaxed);
             unsafe {
                 boot_info::add_multiboot2(address as usize as *const u8, address as u64, builder)?
             };
@@ -164,7 +179,197 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
 
     build_hhdm(map.regions())?;
     init_heap()?;
+    enter_kernel_space()
+}
+
+/// Leaves the boot identity map: the bitmaps move to the HHDM and the
+/// kernel switches to page tables that only keep the low 2 MiB (kernel
+/// image, boot stacks) plus the shared upper half. Everything above 2 MiB in
+/// the lower half is then free for user processes.
+fn enter_kernel_space() -> Result<(), &'static str> {
+    // SAFETY: the bitmaps are RAM covered by the HHDM.
+    unsafe {
+        FRAMES
+            .lock()
+            .as_mut()
+            .ok_or("no frame allocator")?
+            .relocate(HHDM_BASE as usize)
+    };
+    let boot_root = read_cr3();
+    let root = new_table()?;
+    let pdpt = new_table()?;
+    let pd = new_table()?;
+    // SAFETY: fresh tables reached through the HHDM.
+    unsafe {
+        let root_entries = phys_to_virt(root).cast::<u64>();
+        let boot_entries = phys_to_virt(boot_root).cast::<u64>();
+        for slot in 256..512 {
+            root_entries.add(slot).write(boot_entries.add(slot).read());
+        }
+        root_entries.write(pdpt | PRESENT | WRITABLE);
+        phys_to_virt(pdpt)
+            .cast::<u64>()
+            .write(pd | PRESENT | WRITABLE);
+        // Kernel image, boot data and IST stacks: supervisor only.
+        phys_to_virt(pd)
+            .cast::<u64>()
+            .write(PRESENT | WRITABLE | HUGE);
+        core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack));
+    }
+    KERNEL_ROOT.store(root, Ordering::Relaxed);
+    serial::write_str("[OK] Kernel address space: identity map dropped; user range ");
+    serial::write_hex64(USER_START);
+    serial::write_str(" - ");
+    serial::write_hex64(USER_END);
+    serial::write_str("\n");
     Ok(())
+}
+
+pub fn kernel_root() -> u64 {
+    KERNEL_ROOT.load(Ordering::Relaxed)
+}
+
+/// New user address space sharing the kernel's mappings. Returns its root.
+pub fn create_address_space() -> Option<u64> {
+    let kernel = kernel_root();
+    let root = new_table().ok()?;
+    let pdpt = new_table().ok()?;
+    let pd = new_table().ok()?;
+    // SAFETY: fresh tables reached through the HHDM.
+    unsafe {
+        let entries = phys_to_virt(root).cast::<u64>();
+        let kernel_entries = phys_to_virt(kernel).cast::<u64>();
+        for slot in 256..512 {
+            entries.add(slot).write(kernel_entries.add(slot).read());
+        }
+        entries.write(pdpt | PRESENT | WRITABLE | USER);
+        phys_to_virt(pdpt)
+            .cast::<u64>()
+            .write(pd | PRESENT | WRITABLE | USER);
+        phys_to_virt(pd)
+            .cast::<u64>()
+            .write(PRESENT | WRITABLE | HUGE);
+    }
+    Some(root)
+}
+
+/// Frees every user page and table of an address space (not the shared
+/// kernel half). The space must not be active.
+pub fn destroy_address_space(root: u64) {
+    fn free_level(table: u64, level: u32, first: usize, last: usize) {
+        let entries = phys_to_virt(table).cast::<u64>();
+        for slot in first..last {
+            // SAFETY: walking a valid table owned by the address space.
+            let value = unsafe { entries.add(slot).read() };
+            if value & PRESENT == 0 || value & HUGE != 0 {
+                continue; // absent, or the shared kernel 2 MiB page
+            }
+            let next = value & ADDRESS_MASK;
+            if level > 0 {
+                free_level(next, level - 1, 0, 512);
+            }
+            free_frame(next);
+        }
+    }
+    free_level(root, 3, 0, 256);
+    free_frame(root);
+}
+
+/// Maps a user page in `root`. Intermediate tables get USER|WRITABLE; the
+/// leaf carries the real permissions.
+pub fn map_user(
+    root: u64,
+    virtual_address: u64,
+    physical: u64,
+    writable: bool,
+    executable: bool,
+) -> bool {
+    if !(USER_START..USER_END).contains(&virtual_address) {
+        return false;
+    }
+    let walk = || -> Result<u64, &'static str> {
+        let pdpt = next_table_with(root, index(virtual_address, 3), USER)?;
+        let pd = next_table_with(pdpt, index(virtual_address, 2), USER)?;
+        next_table_with(pd, index(virtual_address, 1), USER)
+    };
+    let Ok(pt) = walk() else {
+        return false;
+    };
+    let entry = phys_to_virt(pt)
+        .cast::<u64>()
+        .wrapping_add(index(virtual_address, 0));
+    let mut flags = PRESENT | USER;
+    if writable {
+        flags |= WRITABLE;
+    }
+    if !executable {
+        flags |= NX.load(Ordering::Relaxed);
+    }
+    // SAFETY: valid page table entry.
+    unsafe {
+        if entry.read_volatile() & PRESENT != 0 {
+            return false;
+        }
+        entry.write_volatile(physical | flags);
+    }
+    if read_cr3() == root {
+        invalidate(virtual_address);
+    }
+    true
+}
+
+/// Unmaps a user page and returns its frame to the allocator.
+pub fn unmap_user(root: u64, virtual_address: u64) {
+    let Some(entry) = user_entry(root, virtual_address) else {
+        return;
+    };
+    // SAFETY: valid leaf entry of a user address space.
+    unsafe {
+        let value = entry.read_volatile();
+        if value & PRESENT == 0 {
+            return;
+        }
+        entry.write_volatile(0);
+        free_frame(value & ADDRESS_MASK);
+    }
+    if read_cr3() == root {
+        invalidate(virtual_address);
+    }
+}
+
+/// Leaf entry pointer for a user address, if all intermediate tables exist.
+fn user_entry(root: u64, virtual_address: u64) -> Option<*mut u64> {
+    if !(USER_START..USER_END).contains(&virtual_address) {
+        return None;
+    }
+    let mut table = root;
+    for level in (1..4).rev() {
+        let entry = phys_to_virt(table)
+            .cast::<u64>()
+            .wrapping_add(index(virtual_address, level));
+        // SAFETY: walking valid tables.
+        let value = unsafe { entry.read_volatile() };
+        if value & PRESENT == 0 || value & HUGE != 0 || value & USER == 0 {
+            return None;
+        }
+        table = value & ADDRESS_MASK;
+    }
+    Some(
+        phys_to_virt(table)
+            .cast::<u64>()
+            .wrapping_add(index(virtual_address, 0)),
+    )
+}
+
+/// Physical address behind a user address, checking user (and write) rights.
+pub fn user_translate(root: u64, virtual_address: u64, write: bool) -> Option<u64> {
+    let entry = user_entry(root, virtual_address)?;
+    // SAFETY: valid leaf entry.
+    let value = unsafe { entry.read_volatile() };
+    if value & PRESENT == 0 || value & USER == 0 || (write && value & WRITABLE == 0) {
+        return None;
+    }
+    Some((value & ADDRESS_MASK) | (virtual_address & 0xfff))
 }
 
 fn print_map(regions: &[iron64_kernel_core::memory::MemoryRegion]) {
@@ -229,6 +434,10 @@ fn new_table() -> Result<u64, &'static str> {
 
 /// Returns the next-level table for `entry`, creating it when absent.
 fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
+    next_table_with(table, index, 0)
+}
+
+fn next_table_with(table: u64, index: usize, extra: u64) -> Result<u64, &'static str> {
     let entry = phys_to_virt(table).cast::<u64>().wrapping_add(index);
     // SAFETY: `table` is a valid page-table frame.
     let value = unsafe { entry.read_volatile() };
@@ -241,7 +450,7 @@ fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
     let frame = new_table()?;
     // Intermediate entries are permissive; leaf entries carry the real rights.
     // SAFETY: writing a valid table entry.
-    unsafe { entry.write_volatile(frame | PRESENT | WRITABLE) };
+    unsafe { entry.write_volatile(frame | PRESENT | WRITABLE | extra) };
     Ok(frame)
 }
 

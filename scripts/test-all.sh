@@ -12,6 +12,7 @@ cargo test --manifest-path "$ROOT/crates/kernel-core/Cargo.toml" --target x86_64
 "$ROOT/scripts/test-native-boot.sh"
 "$ROOT/scripts/test-memory.sh"
 "$ROOT/scripts/test-interrupts.sh"
+"$ROOT/scripts/test-user.sh"
 # x86 32-bit: own BIOS loader always; GRUB compatibility when installed.
 "$ROOT/platforms/x86_32/test-qemu.sh"
 # Optional compatibility check: boot the x86-64 ELF through an external GRUB.

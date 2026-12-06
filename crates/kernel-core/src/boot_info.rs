@@ -82,6 +82,21 @@ pub unsafe fn add_multiboot2<const N: usize>(
         if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
             break;
         }
+        if tag_type == 3 && tag_size >= 16 {
+            // Module: its memory must never be handed out as free frames.
+            // SAFETY: inside the tag.
+            let (start, end) = unsafe {
+                (
+                    ptr::read_unaligned(base.add(offset + 8).cast::<u32>()) as u64,
+                    ptr::read_unaligned(base.add(offset + 12).cast::<u32>()) as u64,
+                )
+            };
+            if end > start {
+                builder
+                    .add(start, end - start, MemoryKind::BootloaderReclaimable)
+                    .map_err(|_| "memory map too large")?;
+            }
+        }
         if tag_type == 6 && tag_size >= 16 {
             // SAFETY: inside the tag.
             let entry_size =
@@ -110,6 +125,36 @@ pub unsafe fn add_multiboot2<const N: usize>(
         Ok(())
     } else {
         Err("Multiboot2 loader provided no memory map")
+    }
+}
+
+/// Calls `visit(start, end, name)` for every Multiboot2 module (tag 3).
+///
+/// # Safety
+/// Same contract as [`add_multiboot2`].
+pub unsafe fn for_each_module(base: *const u8, mut visit: impl FnMut(u64, u64, &[u8])) {
+    // SAFETY: caller contract; every access is bounded by `total`/tag size.
+    unsafe {
+        let total = ptr::read_unaligned(base.cast::<u32>()) as usize;
+        if !(16..=1024 * 1024).contains(&total) {
+            return;
+        }
+        let mut offset = 8usize;
+        while offset + 8 <= total {
+            let tag_type = ptr::read_unaligned(base.add(offset).cast::<u32>());
+            let tag_size = ptr::read_unaligned(base.add(offset + 4).cast::<u32>()) as usize;
+            if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
+                return;
+            }
+            if tag_type == 3 && tag_size >= 17 {
+                let start = ptr::read_unaligned(base.add(offset + 8).cast::<u32>()) as u64;
+                let end = ptr::read_unaligned(base.add(offset + 12).cast::<u32>()) as u64;
+                let name = core::slice::from_raw_parts(base.add(offset + 16), tag_size - 16);
+                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+                visit(start, end, name);
+            }
+            offset += tag_size.next_multiple_of(8);
+        }
     }
 }
 
@@ -174,6 +219,32 @@ mod tests {
             &MemoryRegion::new(0x200000, total, MemoryKind::BootloaderReclaimable).unwrap()
         ));
         assert_eq!(map.usable_bytes(), 0x9fc00 + 0x7f00000 - total);
+
+        // A module tag reserves its memory and is listed by name.
+        let mut with_module = info[..info.len() - 8].to_vec();
+        with_module.extend_from_slice(&3u32.to_le_bytes());
+        with_module.extend_from_slice(&(16u32 + 6).to_le_bytes());
+        with_module.extend_from_slice(&0x300000u32.to_le_bytes());
+        with_module.extend_from_slice(&0x310000u32.to_le_bytes());
+        with_module.extend_from_slice(b"hola\0\0");
+        with_module.resize(with_module.len().next_multiple_of(8), 0);
+        with_module.extend_from_slice(&0u32.to_le_bytes());
+        with_module.extend_from_slice(&8u32.to_le_bytes());
+        let total = with_module.len() as u32;
+        with_module[..4].copy_from_slice(&total.to_le_bytes());
+        let mut builder = MemoryMapBuilder::<16>::new();
+        unsafe { add_multiboot2(with_module.as_ptr(), 0x200000, &mut builder) }.unwrap();
+        let map = builder.build().unwrap();
+        assert!(map.regions().contains(
+            &MemoryRegion::new(0x300000, 0x10000, MemoryKind::BootloaderReclaimable).unwrap()
+        ));
+        let mut modules = Vec::new();
+        unsafe {
+            super::for_each_module(with_module.as_ptr(), |start, end, name| {
+                modules.push((start, end, name.to_vec()))
+            })
+        };
+        assert_eq!(modules, [(0x300000, 0x310000, b"hola".to_vec())]);
 
         // A structure without a memory map is rejected.
         let mut bare = Vec::new();
