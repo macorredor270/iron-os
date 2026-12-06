@@ -105,7 +105,7 @@ On a real PC:
 2. **Full processes and IRON Shell:** `fork`/`exec`, pipes and per-program sandbox (H7).
 3. **Disk:** drivers and filesystem; the Guardian becomes untouchable (H8).
 4. **Multiple CPUs and threads** (H9).
-5. **Network → SSH → Claude Code → Docker** (H10–H13).
+5. **Network → Claude Code → SSH → Docker** (H10, H12, H11, H13).
 6. **UEFI and real servers → Raspberry Pi → desktop** (H14–H16).
 
 Full detail in [`docs/PLAN.md`](docs/PLAN.md).

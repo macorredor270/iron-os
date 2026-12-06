@@ -2,11 +2,34 @@
 
 Objetivos finales, por orden de llegada:
 
-1. **Texto Unicode normal**: UTF-8 y UTF-16 correctos en todo el sistema.
-2. **SSH** funcionando (cliente y servidor).
-3. **Node.js** ejecutándose sin modificar.
-4. **Claude Code** funcionando dentro de IRON OS.
+1. ✅ **Texto Unicode normal**: UTF-8 y UTF-16 correctos en todo el sistema.
+2. **Node.js** ejecutándose sin modificar.
+3. **Claude Code** funcionando dentro de IRON OS.
+4. **SSH** funcionando (cliente y servidor).
 5. **Docker** (contenedores Linux) funcionando.
+6. **Hardware real:** servidores y VPS → Raspberry Pi → escritorio.
+
+Claude Code va antes que SSH: en cuanto hay red, Node.js y Claude Code ya pueden funcionar, y SSH no los bloquea.
+
+## Orden de trabajo
+
+Cada paso se cierra con pruebas en QEMU en x86-64, x86-32 y AArch64.
+
+| # | Hito | Qué aporta | Estado |
+|---|---|---|---|
+| 1 | H6 — Archivos | VFS, llamadas de archivos, initramfs y programas propios en `/bin` | ⏳ falta H6.4 |
+| 2 | H7 — Procesos y terminal | `fork`/`exec`/`wait`, tuberías, señales, pty, cargador dinámico, IRON Shell, sandbox | ⏳ |
+| 3 | H8 — Disco | virtio-blk, caché y ext2: los datos sobreviven al reinicio | ⏳ |
+| 4 | G2 — Guardian intocable | zona protegida del disco que el sistema no puede escribir | ⏳ |
+| 5 | H9 — Runtime de Node.js | hilos, `futex`, `epoll`, JIT, varias CPUs → `node` arranca | ⏳ |
+| 6 | H10 — Red | virtio-net, TCP/IP, DHCP, DNS y sockets → `fetch` HTTPS desde Node | ⏳ |
+| 7 | **H12 — Claude Code** | `git`, `rg`, `bash` y la sesión completa | ⏳ |
+| 8 | H11 — SSH | cliente y servidor OpenSSH | ⏳ |
+| 9 | G3 — Instantáneas | copias del sistema restaurables desde el Guardian | ⏳ |
+| 10 | H13 — Docker | namespaces, cgroups, overlayfs | ⏳ |
+| 11 | H14 — Servidores y VPS | UEFI, ACPI, drivers de servidor, Oracle Cloud | ⏳ |
+| 12 | H15 — Raspberry Pi 4 y 5 | arranque y SSH en Pi físicas | ⏳ |
+| 13 | H16 — Escritorio | consola gráfica, USB, ratón y audio | ⏳ |
 
 ## Decisiones de base
 
@@ -44,7 +67,7 @@ IRON OS se orienta primero a **desarrollo y servidores sin pantalla**, no a uso 
 
 ## Prioridades actuales
 
-- **El núcleo y los hitos H2 a H11 van por delante de todo lo demás.**
+- **El núcleo y los hitos hasta Claude Code (H6 → H12, ver «Orden de trabajo») van por delante de todo lo demás.**
 - **El cargador UEFI puede esperar hasta H14.** QEMU arranca por BIOS y no bloquea ningún hito. Pero es **obligatorio para la nube**: las VPS modernas (por ejemplo las AArch64 de Oracle Cloud) sólo arrancan por UEFI. Se hará antes de desplegar en una VPS real.
 - **El TLS propio e `iron-curl` dejan de ser urgentes.** Node trae OpenSSL y OpenSSH trae su criptografía, así que para HTTPS y SSH basta con que el kernel dé sockets TCP. Quedan como objetivo opcional a largo plazo, igual que el SSH propio.
 - **Orden de hardware real:** servidores y VPS (H14) → Raspberry Pi (H15) → escritorio (H16).
@@ -285,9 +308,11 @@ Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 despué
 
 ```text
 H1 ─┐
-H2 → H3 → H4 → H5 → T → G1 → H6 → H7 → H9 → H12
-                            │     └→ H8 → G2 → G3
-                            └──────→ H10 → H11
+H2 → H3 → H4 → H5 → T → G1 → H6 → H7 → H9 ─┐
+                                  │           ├→ H12 (Claude Code) → H11 (SSH)
+                                  ├→ H8 → G2  │
+                                  │      └→ G3│
+                                  └→ H10 ─────┘
                                          H9 + H10 → H13
 H14 (servidores/VPS) en paralelo a partir de H8; H15 (Pi) después de H14; H16 (escritorio) al final
 ```

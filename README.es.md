@@ -103,7 +103,7 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 2. **Procesos completos e IRON Shell:** `fork`/`exec`, tuberías y sandbox por programa (H7).
 3. **Disco:** drivers y sistema de ficheros; el Guardian pasa a ser intocable (H8).
 4. **Varias CPUs e hilos** (H9).
-5. **Red → SSH → Claude Code → Docker** (H10–H13).
+5. **Red → Claude Code → SSH → Docker** (H10, H12, H11, H13).
 6. **UEFI y servidores reales → Raspberry Pi → escritorio** (H14–H16).
 
 Detalle completo en [`docs/PLAN.md`](docs/PLAN.md).
