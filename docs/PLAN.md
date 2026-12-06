@@ -37,7 +37,7 @@ Objetivos finales, por orden de llegada:
 
 IRON64 se orienta primero a **desarrollo y servidores sin pantalla**, no a uso doméstico. En la práctica:
 
-- **La consola es el puerto serie y SSH.** No hay escritorio, consola gráfica, teclado ni ratón hasta la fase doméstica.
+- **La consola es el puerto serie, la pantalla de texto con teclado (consola local de servidor) y, más adelante, SSH.** No hay escritorio gráfico ni ratón hasta la fase doméstica.
 - **El hardware prioritario son las máquinas virtuales y los servidores:** QEMU/KVM, VPS en la nube y servidores x86-64 y AArch64. Los drivers primero son los virtio (red, disco, consola) y después NVMe/AHCI y NICs de servidor.
 - **Funciones de servidor por delante:** red estable, SSH, almacenamiento fiable, procesos en segundo plano, logs, relojes precisos y contenedores.
 - **Raspberry Pi y escritorio, después** (H15 y H16).
@@ -51,18 +51,26 @@ IRON64 se orienta primero a **desarrollo y servidores sin pantalla**, no a uso d
 
 ## Niveles de privilegio
 
-De menos a más poder:
+De menos a más poder (sin hipervisor: ver «Decisión: sin hipervisor»):
 
 1. **Usuario (ring 3 / EL0).** Los programas de siempre.
-2. **Sandbox por programa.** Cada programa corre encerrado y no puede salir:
-   - El kernel le da sólo los permisos que declara (ficheros, red, dispositivos) y filtra sus syscalls; por defecto, nada.
-   - Modo reforzado: el programa corre en su propia máquina virtual ligera del Guardián, así que ni un fallo del kernel le deja escapar.
-3. **Root / kernel (ring 0 / EL1).** El usuario dueño de la máquina tiene control total del sistema.
-4. **Guardián (hipervisor: VMX root / SVM / EL2).** Por encima de todo:
-   - Desde el sistema no se puede leer, modificar, borrar ni apagar; él sí puede ver y controlar el sistema.
-   - Su función principal es el rescate, como el modo seguro de una consola: si el sistema se rompe, se borra todo o un ransomware cifra el disco, se arranca el Guardián y se recupera.
-   - Sólo se entra arrancando la máquina, con contraseña. Después sigue vigilando con una consola propia que IRON64 no ve.
-   - Sólo se actualiza desde fuera (medio de instalación firmado), nunca desde IRON64.
+2. **Sandbox por programa.** Cada programa corre encerrado por el kernel y no puede salir: sólo tiene los permisos que declara (ficheros, red, dispositivos), sus syscalls se filtran y ve su propio árbol de ficheros y procesos. Por defecto, nada.
+3. **Root / kernel (ring 0 / EL1).** El usuario dueño de la máquina tiene control total del sistema, salvo una cosa: no puede tocar al Guardián.
+4. **Guardián.** Entorno de rescate propio, como el modo seguro de una consola:
+   - Sólo se entra arrancando la máquina, con contraseña.
+   - El sistema no puede borrarlo ni modificarlo: el kernel de IRON64 se niega a escribir su zona del disco, también para root, y no hay forma de quitar esa regla desde dentro.
+   - Sirve para recuperar la máquina: kernels verificados con SHA-256, copia buena protegida e instantáneas que el sistema no puede borrar (contra borrados y ransomware).
+   - Sólo se actualiza desde fuera (medio de instalación), nunca desde IRON64.
+   - Opcional para blindarlo del todo: llevarlo en un USB o una SD con protección física de escritura.
+
+### Decisión: sin hipervisor
+Se descartó que el Guardián fuera un hipervisor siempre activo:
+- No funcionaría en los VPS: ya son máquinas virtuales y casi ningún proveedor da virtualización anidada.
+- Los PCs de 2000-2005 no tienen VT-x/AMD-V.
+- El coste es enorme, y sin IOMMU la protección se puede saltar con DMA.
+- Chocaría con Docker.
+
+Es el mismo enfoque que el modo seguro de las consolas, el recovery de Android o el de ChromeOS: arranque verificado más una zona de rescate que el sistema no puede escribir.
 
 ## Hitos
 
@@ -144,20 +152,32 @@ Prueba negativa: quitando `fxsave`, el test falla.
 - Programas propios en ensamblador en las tres arquitecturas activas (AArch64 entrando en EL1 y en EL2): `write`, `uname`, `brk`, TLS, `exit_group(42)`, y un proceso que lee la dirección 0 y muere con 139 sin tumbar el kernel ni perder memoria.
 - El mismo programa C con glibc estática **sin modificar** en x86-64 e i386: `printf` UTF-8, `malloc`, `uname`, TLS y código de salida 7.
 
-### G — Guardián ⏳ (antes de H6: define qué hardware ve IRON64)
-- **G1. Arranque y rescate (x86).** ✅ El MBR carga el Guardián, no el kernel. Un mismo disco (`guardian/build.sh` → `build/iron64-disk.img`) arranca x86-64 o x86-32 según la CPU. Consola serie + pantalla VGA + teclado PS/2.
-  - Disco propio (ATA PIO) con zona protegida: copia buena del kernel, hash de la contraseña (PBKDF2-HMAC-SHA256) y registro.
-  - Al arrancar ofrece entrar; con contraseña abre la terminal de rescate: estado, comprobar hashes, restaurar el kernel, cambiar contraseña, arrancar.
-  - Si no se entra, carga IRON64 por Multiboot2 (x86-64 si la CPU tiene modo largo; si no, x86-32) reservándose su memoria.
-  - **Prueba (superada):** `scripts/test-guardian.py`. Crear contraseña (sin eco, mínimo 6), integridad OK y arranque de x86-64; kernel activo dañado en disco → arranca la copia protegida; contraseña errónea rechazada; `restore` repara el área del sistema; el mismo disco en un Atom N270 arranca x86-32.
-  - **Pendiente en G1:** AArch64 (llega con G2, porque allí el Guardián vive en EL2); AHCI/NVMe (H8); arrancar desde USB.
-- **G2. AArch64 en EL2 con stage-2.** IRON64 pasa a ser invitado y no puede ver la memoria del Guardián.
-- **G3. x86-64 con AMD-V y luego VT-x.** Lo mismo con NPT/EPT. En CPUs sin virtualización (x86 antiguos), modo degradado avisado.
-- **G4. Recuperación completa.**
-  - El Guardián controla disco y red; IRON64 sólo ve su parte.
-  - Instantáneas del sistema que IRON64 no puede tocar (contra borrados y ransomware).
-  - Auditoría inalterable, políticas y congelar/inspeccionar/matar.
-- **Límites conocidos:** sin IOMMU un dispositivo con DMA podría escribir en su memoria, y con el disco robado se lee (cifrado más adelante). VT-x no se puede probar en esta máquina (AMD): necesita un PC Intel.
+### T — Terminal en un PC real 🔄 (antes de H6)
+Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON64 en la pantalla con el teclado.
+- Consola en pantalla (VGA texto) y teclado (PS/2 y teclado USB en modo legacy) en los kernels x86-64 y x86-32, a la vez que el puerto serie.
+- El Guardián lee y escribe el disco por la BIOS (int 13h) cuando no hay disco ATA: arranca desde USB y desde discos SATA/NVMe en modo legacy.
+- `scripts/install-usb.sh` graba el disco completo (Guardián + kernels).
+- **Requisito:** arranque Legacy/CSM en la BIOS del PC. UEFI llega en H14.
+
+**Prueba:** QEMU arrancando desde un USB emulado (sin ATA), terminal en pantalla y teclado; después, un PC real.
+
+### G — Guardián (rescate) 🔄
+- **G1. Arranque y rescate (x86).** ✅
+  - El MBR carga el Guardián, no el kernel.
+  - Un mismo disco (`guardian/build.sh` → `build/iron64-disk.img`) arranca x86-64 o x86-32 según la CPU.
+  - Consola serie, pantalla VGA y teclado PS/2.
+  - Zona protegida en disco con la copia buena de los kernels y el hash de la contraseña (PBKDF2-HMAC-SHA256).
+  - Arranque verificado: si el kernel activo está dañado, arranca la copia protegida.
+  - Terminal de rescate: `status`, `restore`, `boot`, `passwd`, `reboot`.
+  - **Prueba (superada):** `scripts/test-guardian.py`.
+    - Se crea la contraseña (sin eco, mínimo 6 caracteres) y arranca x86-64.
+    - Con el kernel activo dañado en disco, arranca la copia protegida.
+    - Una contraseña errónea se rechaza y `restore` repara el área del sistema.
+    - El mismo disco en un Atom N270 arranca x86-32.
+- **G2. Zona intocable (con H8).** Los drivers de disco de IRON64 se niegan a escribir la zona del Guardián, también para root. Prueba: root intenta borrarla y no puede.
+- **G3. Instantáneas.** Copias del sistema y de los datos que IRON64 no puede borrar; se restauran desde el Guardián. Prueba: se cifra o borra todo y se recupera.
+- **G4. Guardián en ARM y desde USB protegido.** Raspberry Pi y Oracle (AArch64); medio con protección física de escritura.
+- **Límite conocido:** un disco robado se puede leer; el cifrado llega más adelante.
 
 ### H6 — VFS e initramfs ⏳
 - VFS: montajes, inodos, descriptores, `openat`/`read`/`write`/`lseek`/`getdents64`/`stat`.
@@ -168,8 +188,9 @@ Prueba negativa: quitando `fxsave`, el test falla.
 ### H7 — Procesos completos y terminal ⏳
 - `clone`/`fork`, `execve`, `wait4`, pipes, `dup`, señales y grupos de procesos.
 - TTY con línea y modo raw (termios), pty (`/dev/ptmx`, `/dev/pts`) y job control.
+- **Sandbox por programa (nivel 2):** permisos declarados por programa (ficheros, red, dispositivos), filtro de syscalls y vista propia de ficheros y procesos. Por defecto, nada.
 
-**Prueba:** shell interactiva de busybox, tuberías y scripts.
+**Prueba:** shell interactiva de busybox, tuberías y scripts; un programa en sandbox no puede leer fuera de lo que se le dio ni escapar.
 
 ### H8 — Almacenamiento ⏳
 Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 después). AHCI y NVMe para hardware real.
@@ -236,10 +257,10 @@ Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 despué
 
 ```text
 H1 ─┐
-H2 → H3 → H4 → H5 → H6 → H7 → H9 → H12
-                     │     └→ H8      ↑
-                     └──────→ H10 → H11
-                                  H9 + H10 → H13
+H2 → H3 → H4 → H5 → T → G1 → H6 → H7 → H9 → H12
+                            │     └→ H8 → G2 → G3
+                            └──────→ H10 → H11
+                                         H9 + H10 → H13
 H14 (servidores/VPS) en paralelo a partir de H8; H15 (Pi) después de H14; H16 (escritorio) al final
 ```
 
