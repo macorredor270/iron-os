@@ -1,0 +1,4 @@
+[build]
+target = "i686-unknown-linux-gnu"
+[target.i686-unknown-linux-gnu]
+rustflags = ["-C", "linker=rust-lld", "-C", "link-arg=-Tlinker.ld", "-C", "link-arg=-nostdlib", "-C", "link-arg=-static", "-C", "relocation-model=static"]

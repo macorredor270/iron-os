@@ -1,0 +1,13 @@
+[package]
+name = "iron64-kernel-core"
+version = "0.1.0"
+edition = "2024"
+[lib]
+path = "src/lib.rs"
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+[features]
+# Heap-backed helpers (memory self-test). Enabled by architectures with a heap.
+alloc = []

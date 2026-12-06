@@ -1,0 +1,18 @@
+[package]
+name = "iron64-armv7"
+version = "0.1.0"
+edition = "2024"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = false
+
+[dependencies]
+iron64-kernel-core = { path = "../../crates/kernel-core" }

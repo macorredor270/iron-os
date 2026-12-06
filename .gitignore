@@ -1,0 +1,11 @@
+/target/
+/build/
+*.img
+*.iso
+*.log
+
+# Nested architecture build directories
+**/target/
+
+# Nested platform lockfiles
+platforms/*/Cargo.lock

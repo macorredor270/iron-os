@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Formatting of every crate.
+for manifest in Cargo.toml crates/kernel-core/Cargo.toml platforms/x86_32/Cargo.toml \
+    platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml; do
+    cargo fmt --manifest-path "$ROOT/$manifest" --check
+done
+
+cargo test --manifest-path "$ROOT/crates/kernel-core/Cargo.toml" --target x86_64-unknown-linux-gnu
+"$ROOT/scripts/test-native-boot.sh"
+"$ROOT/scripts/test-memory.sh"
+"$ROOT/scripts/test-interrupts.sh"
+# x86 32-bit: own BIOS loader always; GRUB compatibility when installed.
+"$ROOT/platforms/x86_32/test-qemu.sh"
+# Optional compatibility check: boot the x86-64 ELF through an external GRUB.
+# GRUB is only a test harness here; it is never part of IRON64 output.
+if command -v grub-mkrescue >/dev/null; then
+    "$ROOT/scripts/test-grub-boot.sh"
+else
+    echo "SKIP: GRUB Multiboot2 -> x86-64 (grub-mkrescue not installed)"
+fi
+"$ROOT/platforms/aarch64/build.sh"
+"$ROOT/platforms/armv7/build.sh"
+# Interactive serial tests: x86_64, x86_32 and, when QEMU ARM is installed, AArch64/ARMv7.
+python3 "$ROOT/scripts/test-terminal.py"
+echo "All boot tests, terminal tests and cross-architecture builds passed (see SKIP lines above, if any)."

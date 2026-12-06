@@ -1,0 +1,197 @@
+# IRON64 — plan maestro
+
+Objetivos finales, por orden de llegada:
+
+1. **Texto Unicode normal**: UTF-8 y UTF-16 correctos en todo el sistema.
+2. **SSH** funcionando (cliente y servidor).
+3. **Node.js** ejecutándose sin modificar.
+4. **Claude Code** funcionando dentro de IRON64.
+5. **Docker** (contenedores Linux) funcionando.
+
+## Decisiones de base
+
+- **El kernel es 100 % propio.** Los programas que corren encima (Node.js, OpenSSH, Git, Docker, Claude Code…) son de terceros y se ejecutan sin modificar, como en cualquier sistema operativo. Eso no afecta a la licencia de IRON64.
+- **Compatibilidad con el ABI de Linux.** Para ejecutar Node, OpenSSH o Docker sin portarlos, el kernel implementa las syscalls de Linux, el formato ELF y la semántica de procesos, ficheros, sockets y terminales de Linux. Es el mismo enfoque que gVisor o el *linuxulator* de FreeBSD.
+- **Tres arquitecturas activas: x86-64, x86-32 y AArch64.** Avanzan juntas en cada hito:
+  - Todo lo que pueda ser común va en `crates/kernel-core`: memoria, scheduler, VFS, red, syscalls, texto y terminal. Así cada mejora llega a las tres a la vez.
+  - Cada arquitectura sólo implementa su capa propia: tablas de páginas, excepciones e interrupciones, timer, cambio de contexto, entrada de syscalls y arranque.
+  - **Un hito no se cierra hasta que `scripts/test-all.sh` pasa en las tres.**
+- **ARMv7 congelada: sólo arranque.** Se mantiene lo que ya tiene (arranque en QEMU `virt`, MMU identity, terminal serie y UTF-8) y la suite comprueba en cada cambio que sigue compilando y arrancando. No recibe funciones nuevas ni ABI de Linux. Se puede reactivar si algún día interesa la industria o los routers (i.MX6 y similares).
+- **Orden de trabajo dentro de cada hito: x86-64 → AArch64 → x86-32.** x86-64 es la arquitectura de referencia: cada pieza se diseña y depura primero allí y después se porta a las demás antes de cerrar el hito.
+- **ABI de Linux en las tres activas.** Cada una usa el ABI de Linux de su arquitectura: x86-64 `syscall`, AArch64 `svc #0` e i386 `int 0x80`/`sysenter`, con sus propias tablas de números.
+- **Lo que depende de terceros no está en nuestra mano.** Que un programa exista para una arquitectura lo decide su proyecto, no IRON64:
+
+  | Programa | x86-64 | AArch64 | x86-32 |
+  |---|---|---|---|
+  | busybox, shell, Git, OpenSSH | sí | sí | sí |
+  | Node.js | oficial | oficial | sin builds oficiales: compilar desde fuente |
+  | Claude Code | sí | sí | no publicado |
+  | Docker | oficial | oficial | no publicado |
+
+  El kernel ofrecerá lo mismo en las tres; los objetivos H9–H13 se prueban en cada arquitectura en la que exista el programa.
+- **Rust estable y `core`/`alloc`.** No hay crates externos.
+- **Cada hito acaba con un test automático en QEMU.** Nada se marca hecho sin prueba.
+- **Hardware objetivo:** PCs de 2000 en adelante (x86-32 con SSE2, x86-64) y ARM de 64 bits (servidores, VPS y Raspberry Pi 4/5). ARMv7 sólo como target congelado. Sin targets de 16 bits.
+
+## Uso objetivo: desarrollo y servidores
+
+IRON64 se orienta primero a **desarrollo y servidores sin pantalla**, no a uso doméstico. En la práctica:
+
+- **La consola es el puerto serie y SSH.** No hay escritorio, consola gráfica, teclado ni ratón hasta la fase doméstica.
+- **El hardware prioritario son las máquinas virtuales y los servidores:** QEMU/KVM, VPS en la nube y servidores x86-64 y AArch64. Los drivers primero son los virtio (red, disco, consola) y después NVMe/AHCI y NICs de servidor.
+- **Funciones de servidor por delante:** red estable, SSH, almacenamiento fiable, procesos en segundo plano, logs, relojes precisos y contenedores.
+- **Raspberry Pi y escritorio, después** (H15 y H16).
+
+## Prioridades actuales
+
+- **El núcleo y los hitos H2 a H11 van por delante de todo lo demás.**
+- **El cargador UEFI puede esperar hasta H14.** QEMU arranca por BIOS y no bloquea ningún hito. Pero es **obligatorio para la nube**: las VPS modernas (por ejemplo las AArch64 de Oracle Cloud) sólo arrancan por UEFI. Se hará antes de desplegar en una VPS real.
+- **El TLS propio e `iron-curl` dejan de ser urgentes.** Node trae OpenSSL y OpenSSH trae su criptografía, así que para HTTPS y SSH basta con que el kernel dé sockets TCP. Quedan como objetivo opcional a largo plazo, igual que el SSH propio.
+- **Orden de hardware real:** servidores y VPS (H14) → Raspberry Pi (H15) → escritorio (H16).
+
+## Hitos
+
+Estado: ✅ hecho · 🔄 en curso · ⏳ pendiente.
+
+### H0 — Base ✅
+Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels de 4 arquitecturas, terminal serie, SHA-256, framing SSH, frame allocator prototipo y suite de tests en QEMU.
+
+### H1 — Texto Unicode (UTF-8 / UTF-16) ✅ (consola serie)
+- Codificador y decodificador UTF-8 estrictos: rechazan sobrelargos, surrogates, valores > U+10FFFF y secuencias truncadas.
+- Decodificador incremental byte a byte para la entrada de terminal.
+- UTF-16 LE/BE con pares surrogate; conversión UTF-8 ↔ UTF-16 sin heap.
+- Ancho de columna: combinantes con ancho 0 y CJK/emoji con ancho 2.
+- La terminal acepta y edita UTF-8: el borrado elimina el carácter entero y no un byte suelto.
+- Después (con H16, escritorio): fuente bitmap propia para la consola gráfica.
+
+**Prueba (superada):** los 1.112.064 valores escalares codificados y decodificados contra `core` en UTF-8 y UTF-16, validación UTF-8 cotejada con `core` en todos los patrones de 1–3 bytes, y QEMU con `ñandú € 日本 😀`, borrado de caracteres anchos y un byte inválido en la terminal de las 4 arquitecturas (incluida ARMv7). Código: `crates/kernel-core/src/text/` y `terminal.rs`. La consola gráfica con fuente propia queda para H16.
+
+### H2 — Memoria ✅
+- Mapa de memoria normalizado: solapamientos resueltos a favor de la clasificación más restrictiva. Fuentes:
+  - x86: BIOS E820, obtenido por el trampolín de 16 bits del cargador propio, o Multiboot2.
+  - AArch64: Device Tree (nodos `memory`, `/memreserve/`, `/reserved-memory`), con parser FDT propio.
+- Reservas: primer MiB en x86, imagen del kernel, DTB, estructura Multiboot2 y bitmaps del allocator.
+- Frame allocator integrado; los bitmaps se colocan en RAM libre.
+- Mapa directo de toda la RAM (sin los huecos de dispositivos):
+  - x86-64: HHDM en `0xFFFF800000000000` con NX.
+  - AArch64: HHDM vía TTBR1 con XN.
+  - x86-32: identidad hasta 3 GiB con páginas PSE de 4 MiB (sin PAE no hay NX ni RAM por encima de 4 GiB).
+- Mapeador de páginas de 4 KiB y `translate` (en AArch64 con `AT S1E1R`).
+- Heap del kernel propio (lista libre con fusión), ampliable bajo demanda; habilita `alloc` (`Vec`, `String`, `BTreeMap`).
+- **Movido a H5:** kernel en la mitad alta, W^X del propio kernel y guard pages, porque dependen de separar el espacio de usuario.
+
+**Prueba (superada):** QEMU con 64 MiB, 128 MiB, 512 MiB y 6 GiB en las tres arquitecturas activas: frames únicos escritos y leídos por el mapa directo, doble liberación rechazada, `translate`, un `Vec` de 4–16 MiB que obliga a crecer al heap, `String` UTF-8 y `BTreeMap`, con todo devuelto al final. Comando `mem` en la terminal. `scripts/test-memory.sh`.
+
+### H3 — Interrupciones y tiempo ✅ (base)
+- **x86-64:** GDT con TSS e IST (NMI, #DF y #MC en pilas propias), IDT con las 32 excepciones, Local APIC con timer periódico de 100 Hz calibrado con el PIT, TSC calibrado, PIC 8259 reubicado y enmascarado, `hlt` en reposo.
+- **x86-32:** lo mismo con IDT de 32 bits; el #DF se atiende por puerta de tarea (TSS propia con pila y CR3 propios).
+- **AArch64:** tabla de vectores `VBAR_EL1`, GICv2 localizado por el Device Tree, timer genérico virtual (PPI 27) a 100 Hz, `wfi` en reposo; funciona entrando en EL1 o en EL2.
+- **Fallos:** volcado de registros (RIP/ELR, CR2/FAR, código de error/ESR) y parada controlada. #BP/BRK vuelven y continúan.
+- **Terminal:** comandos `uptime` y `fault pf|ud|de|df|bp`.
+- **Pendiente** (se hará cuando lo necesite un driver, H8/H10/H14):
+  - IOAPIC y tablas ACPI (MADT), IRQ de la UART.
+  - GICv3: lo necesitan servidores ARM como Ampere y Graviton.
+  - Reloj de pared (RTC).
+
+**Prueba (superada):** `scripts/test-interrupts.sh`. Timer, `uptime` y breakpoint que vuelve en las tres arquitecturas; page fault, opcode inválido, división por cero y double fault con pila rota diagnosticados en x86-64 y x86-32; data abort e instrucción indefinida en AArch64; AArch64 entrando en EL2.
+
+### H4 — Scheduler ⏳
+Threads de kernel, context switch, scheduler preemptivo y sincronización. SMP más adelante, en H9.
+
+**Prueba:** varios threads intercalados por el timer.
+
+### H5 — Modo usuario, syscalls y ELF ⏳
+- Ring 3, `syscall`/`sysret` y espacios de direcciones por proceso.
+- Cargador ELF64 estático con pila inicial al estilo Linux (argv, envp, auxv).
+- Primeras syscalls de Linux: `write`, `exit_group`, `brk`, `mmap`, `arch_prctl`, `uname`…
+
+**Prueba:** un "hola mundo" estático de Linux sin modificar.
+
+### H6 — VFS e initramfs ⏳
+- VFS: montajes, inodos, descriptores, `openat`/`read`/`write`/`lseek`/`getdents64`/`stat`.
+- Initramfs en formato cpio newc, tmpfs, devfs (`/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/console`) y procfs mínimo.
+
+**Prueba:** `busybox ls`, `busybox cat`.
+
+### H7 — Procesos completos y terminal ⏳
+- `clone`/`fork`, `execve`, `wait4`, pipes, `dup`, señales y grupos de procesos.
+- TTY con línea y modo raw (termios), pty (`/dev/ptmx`, `/dev/pts`) y job control.
+
+**Prueba:** shell interactiva de busybox, tuberías y scripts.
+
+### H8 — Almacenamiento ⏳
+Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 después). AHCI y NVMe para hardware real.
+
+**Prueba:** escribir, reiniciar y leer los mismos datos.
+
+### H9 — Runtime completo para Node.js ⏳
+- Threads POSIX: `clone` con TLS, `futex`, `set_robust_list`.
+- `mmap`/`mprotect` con páginas ejecutables (JIT de V8), `madvise`.
+- `epoll`, `eventfd`, `timerfd`, `signalfd`, `getrandom` y relojes de alta resolución.
+- ELF dinámico: `ld-linux` y glibc en el initramfs.
+- SMP: varias CPUs.
+
+**Prueba:** `node -e "console.log('hola ñ😀')"`; después `npm --version`.
+
+### H10 — Red ⏳
+- Driver virtio-net.
+- Ethernet, ARP, IPv4, ICMP, UDP y TCP (retransmisión, ventanas, timeouts).
+- Cliente DHCP, loopback y API de sockets de Linux (`socket`, `connect`, `bind`, `listen`, `accept4`, `poll`/`epoll`). DNS por `/etc/resolv.conf`, que resuelve la libc.
+- IPv6 después.
+
+**Prueba:** `ping`, y un `fetch('https://…')` desde Node (el TLS lo pone OpenSSL dentro de Node).
+
+### H11 — SSH ⏳
+- Cliente OpenSSH sin modificar: `ssh usuario@host`.
+- Servidor `sshd`: usuarios, `/etc/passwd`, pty y `setuid`.
+- Opcional a largo plazo: SSH propio a partir del framing RFC 4253 existente.
+
+**Prueba:** IRON64 → SSH a un Linux, y Linux → SSH a IRON64.
+
+### H12 — Claude Code ⏳
+- Lo que necesita Claude Code: pty en modo raw, `git`, `ripgrep`, `bash`, HTTPS a la API y ficheros grandes.
+
+**Prueba:** sesión de Claude Code en QEMU que lee y edita un archivo y ejecuta un comando.
+
+### H13 — Docker ⏳
+- Namespaces: mount, PID, UTS, IPC, red y usuario.
+- cgroups v2, overlayfs, `pivot_root`.
+- veth, bridge y NAT (netfilter/nftables).
+- seccomp-bpf, capabilities, `/proc` y `/sys` completos.
+- Runtime de Go: señales, futex y epoll.
+
+**Prueba:** `docker run hello-world` (o podman/crun como paso intermedio).
+
+### H14 — Servidores y VPS reales ⏳
+- Cargador UEFI propio para x86-64 y AArch64, sin código de 16 bits.
+- ACPI (tablas, apagado, CPUs) y Device Tree en ARM.
+- Drivers virtio completos para KVM y la nube; NVMe/AHCI; NICs de servidor (Intel e1000e/igb, Realtek r8169).
+- Consola serie del firmware y de la nube.
+
+**Prueba:** IRON64 arrancando en una VPS AArch64 de Oracle Cloud y en un servidor x86-64 físico, accesible por SSH.
+
+### H15 — Raspberry Pi 4 y 5 ⏳
+- Arranque con el firmware de cada modelo, UART, GIC, timer, SD/eMMC, PCIe, Ethernet y Wi-Fi propios de cada Pi.
+
+**Prueba:** arranque y SSH en una Pi 4 y una Pi 5 físicas.
+
+### H16 — Uso doméstico / escritorio ⏳
+- Consola gráfica con fuente propia (UTF-8 completo en pantalla), teclado PS/2 y USB (xHCI), ratón y audio. Más adelante, entorno gráfico.
+
+**Prueba:** uso interactivo con pantalla y teclado en un PC físico.
+
+## Dependencias entre hitos
+
+```text
+H1 ─┐
+H2 → H3 → H4 → H5 → H6 → H7 → H9 → H12
+                     │     └→ H8      ↑
+                     └──────→ H10 → H11
+                                  H9 + H10 → H13
+H14 (servidores/VPS) en paralelo a partir de H8; H15 (Pi) después de H14; H16 (escritorio) al final
+```
+
+## Principios que no cambian
+- No declarar nada hecho sin test en QEMU (y en hardware cuando aplique).
+- No inventar criptografía; seguir estándares y vectores de prueba.
+- Sin código de terceros en el kernel.

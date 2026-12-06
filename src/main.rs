@@ -1,0 +1,169 @@
+#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
+use iron64_kernel_core::MemoryInfo;
+
+mod interrupts;
+mod mm;
+mod serial;
+
+const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
+const IRON64_BOOT_MAGIC: u32 = 0x4952_4F4E;
+
+static INTERRUPTS_READY: AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
+    serial::init();
+
+    serial::write_str("\n========================================\n");
+    serial::write_str(" IRON64 | x86-64 kernel\n");
+    serial::write_str("========================================\n");
+
+    serial::write_str("[OK] Rust kernel executing in 64-bit long mode\n");
+
+    let boot = if magic == IRON64_BOOT_MAGIC {
+        serial::write_str("[OK] Handoff: native IRON64 BIOS bootloader\n");
+        mm::BootInfo::E820(boot_info_address)
+    } else if magic == MULTIBOOT2_MAGIC {
+        serial::write_str("[OK] Handoff: Multiboot2 loader\n");
+        mm::BootInfo::Multiboot2(boot_info_address)
+    } else {
+        serial::write_str("[FAIL] Unknown boot protocol, magic=");
+        serial::write_hex32(magic);
+        serial::write_str("\n");
+        halt();
+    };
+
+    match mm::init(boot) {
+        Ok(()) => {
+            if memory_self_test() {
+                serial::write_str(
+                    "[OK] Memory self-test passed (frames, HHDM, page mapper, heap)\n",
+                );
+            } else {
+                serial::write_str("[FAIL] Memory self-test failed\n");
+            }
+        }
+        Err(message) => {
+            serial::write_str("[FAIL] Memory management disabled: ");
+            serial::write_str(message);
+            serial::write_str("\n");
+        }
+    }
+
+    match interrupts::init() {
+        Ok(()) => INTERRUPTS_READY.store(true, Ordering::Release),
+        Err(message) => {
+            serial::write_str("[FAIL] Interrupts disabled: ");
+            serial::write_str(message);
+            serial::write_str("\n");
+        }
+    }
+
+    serial::write_str("\n[READY] IRON64 kernel initialized. Entering native terminal.\n");
+    let mut console = X86Console;
+    iron64_kernel_core::terminal::run(&mut console, "0.1.0", "x86_64")
+}
+
+struct X86Memory;
+
+impl iron64_kernel_core::memtest::PhysicalMemory for X86Memory {
+    fn allocate_frame(&self) -> Option<u64> {
+        mm::allocate_frame()
+    }
+    fn free_frame(&self, physical: u64) -> bool {
+        mm::free_frame(physical)
+    }
+    fn free_frame_bytes(&self) -> u64 {
+        mm::free_frame_bytes()
+    }
+    fn phys_to_virt(&self, physical: u64) -> *mut u8 {
+        mm::phys_to_virt(physical)
+    }
+    fn translate(&self, virtual_address: u64) -> Option<u64> {
+        mm::translate(virtual_address)
+    }
+}
+
+/// Frames through the HHDM, the page mapper, and a 16 MiB vector that forces
+/// the heap to grow past its initial 1 MiB.
+fn memory_self_test() -> bool {
+    iron64_kernel_core::memtest::frames(&X86Memory)
+        && iron64_kernel_core::memtest::heap(&mm::HEAP, 2 * 1024 * 1024)
+}
+
+fn halt() -> ! {
+    loop {
+        // Interrupts remain disabled until a valid IDT and exception handlers exist.
+        unsafe {
+            core::arch::asm!("cli; hlt", options(nomem, nostack));
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    serial::write_str("\n[PANIC] IRON64 stopped");
+    if let Some(location) = info.location() {
+        serial::write_str(" at ");
+        serial::write_str(location.file());
+        serial::write_str(":");
+        serial::write_dec(location.line() as u64);
+    }
+    serial::write_str("\n");
+    halt()
+}
+
+struct X86Console;
+
+impl iron64_kernel_core::Console for X86Console {
+    fn write_byte(&mut self, byte: u8) {
+        serial::write_byte(byte);
+    }
+    fn read_byte(&mut self) -> Option<u8> {
+        serial::read_byte()
+    }
+    fn halt(&mut self) -> ! {
+        halt()
+    }
+    fn idle(&mut self) {
+        if INTERRUPTS_READY.load(Ordering::Acquire) {
+            interrupts::idle();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    fn uptime_ms(&mut self) -> Option<u64> {
+        INTERRUPTS_READY
+            .load(Ordering::Acquire)
+            .then(interrupts::uptime_ms)
+    }
+    fn arch_command(&mut self, command: &str, arguments: &str) -> bool {
+        match command {
+            "fault" => {
+                if !interrupts::trigger(arguments) {
+                    serial::write_str("Usage: fault pf|ud|de|df|bp\n");
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    fn memory_info(&mut self) -> Option<MemoryInfo> {
+        let usable = mm::usable_bytes();
+        if usable == 0 {
+            return None;
+        }
+        let (heap_bytes, heap_used_bytes, heap_free_blocks) = mm::HEAP.stats();
+        Some(MemoryInfo {
+            usable_bytes: usable,
+            free_frame_bytes: mm::free_frame_bytes(),
+            heap_bytes,
+            heap_used_bytes,
+            heap_free_blocks,
+        })
+    }
+}

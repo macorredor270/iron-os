@@ -1,0 +1,363 @@
+//! AArch64 exceptions, interrupts and timer.
+//!
+//! - VBAR_EL1 vector table (16 entries): every exception saves x0-x30,
+//!   ELR_EL1 and SPSR_EL1 and calls Rust. BRK returns; other synchronous
+//!   exceptions print ESR/ELR/FAR and the registers, then halt.
+//! - GICv2 (distributor + CPU interface) found through the Device Tree.
+//! - ARM generic timer (virtual timer, PPI 27) at `HZ`.
+
+use crate::{mm, put_dec, put_hex, puts};
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub const HZ: u64 = 100;
+const VIRTUAL_TIMER_PPI: u32 = 27;
+const SPURIOUS: u32 = 1023;
+
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
+static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);
+static GICD: AtomicU64 = AtomicU64::new(0);
+static GICC: AtomicU64 = AtomicU64::new(0);
+
+/// Saved state, lowest address first (matches the assembly below).
+#[repr(C)]
+pub struct Frame {
+    x: [u64; 31],
+    elr: u64,
+    spsr: u64,
+    _pad: u64,
+}
+
+global_asm!(
+    r#"
+    .macro VECTOR kind
+    .balign 0x80
+    sub sp, sp, #272
+    stp x0, x1, [sp, #0]
+    mov x0, #\kind
+    b iron64_vector_common
+    .endm
+
+    .section .text
+    .balign 0x800
+    .global iron64_vectors
+iron64_vectors:
+    VECTOR 0
+    VECTOR 1
+    VECTOR 2
+    VECTOR 3
+    VECTOR 4
+    VECTOR 5
+    VECTOR 6
+    VECTOR 7
+    VECTOR 8
+    VECTOR 9
+    VECTOR 10
+    VECTOR 11
+    VECTOR 12
+    VECTOR 13
+    VECTOR 14
+    VECTOR 15
+
+iron64_vector_common:
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
+    mrs x2, elr_el1
+    mrs x3, spsr_el1
+    stp x30, x2, [sp, #240]
+    str x3, [sp, #256]
+    mov x1, sp
+    bl iron64_exception
+    ldp x30, x2, [sp, #240]
+    ldr x3, [sp, #256]
+    msr elr_el1, x2
+    msr spsr_el1, x3
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x19, [sp, #144]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldp x26, x27, [sp, #208]
+    ldp x28, x29, [sp, #224]
+    add sp, sp, #272
+    eret
+"#
+);
+
+unsafe extern "C" {
+    static iron64_vectors: u8;
+}
+
+fn mmio_write(address: u64, value: u32) {
+    // SAFETY: GIC registers in the identity-mapped device region.
+    unsafe { (address as *mut u32).write_volatile(value) };
+}
+
+fn mmio_read(address: u64) -> u32 {
+    // SAFETY: as above.
+    unsafe { (address as *const u32).read_volatile() }
+}
+
+fn counter_frequency() -> u64 {
+    let frequency: u64;
+    // SAFETY: CNTFRQ_EL0 is readable at EL1.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack)) };
+    frequency
+}
+
+fn counter() -> u64 {
+    let value: u64;
+    // SAFETY: virtual counter, readable at EL1.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) value, options(nomem, nostack)) };
+    value
+}
+
+fn arm_timer() {
+    let interval = TIMER_INTERVAL.load(Ordering::Relaxed);
+    // SAFETY: programming the EL1 virtual timer.
+    unsafe {
+        asm!(
+            "msr cntv_tval_el0, {interval}",
+            "msr cntv_ctl_el0, {enable}",
+            "isb",
+            interval = in(reg) interval,
+            enable = in(reg) 1u64,
+            options(nomem, nostack)
+        );
+    }
+}
+
+pub fn init() -> Result<(), &'static str> {
+    // SAFETY: the vector table is 2 KiB aligned by the assembly.
+    unsafe {
+        asm!("msr vbar_el1, {}", "isb", in(reg) &raw const iron64_vectors, options(nostack));
+    }
+    puts("[OK] Exception vectors installed (VBAR_EL1)\n");
+
+    // SAFETY: handled by the vector table; the handler skips the BRK.
+    unsafe { asm!("brk #0x64", options(nomem, nostack)) };
+    if BREAKPOINTS.load(Ordering::Relaxed) != 1 {
+        return Err("breakpoint exception did not return");
+    }
+    puts("[OK] Exception path verified: BRK handled and returned\n");
+
+    let tree = mm::device_tree().ok_or("no Device Tree")?;
+    let mut ranges = [(0u64, 0u64); 2];
+    let mut count = 0;
+    let version = tree
+        .find_compatible(
+            &[
+                b"arm,gic-400",
+                b"arm,cortex-a15-gic",
+                b"arm,cortex-a9-gic",
+                b"arm,gic-v3",
+            ],
+            |base, size| {
+                if count < 2 {
+                    ranges[count] = (base, size);
+                }
+                count += 1;
+            },
+        )
+        .map_err(|_| "invalid interrupt-controller node")?
+        .ok_or("no interrupt controller in the Device Tree")?;
+    if version == b"arm,gic-v3" {
+        return Err("GICv3 is not supported yet (GICv2 only)");
+    }
+    if count < 2 || ranges[0].0 >= 1 << 30 || ranges[1].0 >= 1 << 30 {
+        return Err("unexpected GICv2 register layout");
+    }
+    let (gicd, gicc) = (ranges[0].0, ranges[1].0);
+    GICD.store(gicd, Ordering::Relaxed);
+    GICC.store(gicc, Ordering::Relaxed);
+
+    // Distributor: enable, PPI 27 enabled with a middle priority.
+    mmio_write(gicd, 1);
+    mmio_write(gicd + 0x100, 1 << VIRTUAL_TIMER_PPI);
+    // SAFETY: byte-wide priority register for INTID 27.
+    unsafe { ((gicd + 0x400 + VIRTUAL_TIMER_PPI as u64) as *mut u8).write_volatile(0xa0) };
+    // CPU interface: accept all priorities, enable.
+    mmio_write(gicc + 0x04, 0xf0);
+    mmio_write(gicc, 1);
+
+    let frequency = counter_frequency();
+    if frequency == 0 {
+        return Err("generic timer frequency not set by firmware");
+    }
+    TIMER_INTERVAL.store(frequency / HZ, Ordering::Relaxed);
+    arm_timer();
+    // SAFETY: vectors and GIC are ready; unmask IRQs.
+    unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
+
+    puts("[OK] GICv2 distributor ");
+    put_hex(gicd);
+    puts(", CPU interface ");
+    put_hex(gicc);
+    puts("\n[OK] Generic timer ");
+    put_dec(frequency / 1_000_000);
+    puts(" MHz, tick ");
+    put_dec(HZ);
+    puts(" Hz (virtual timer, PPI 27)\n");
+
+    let start = TICKS.load(Ordering::Relaxed);
+    let deadline = counter() + frequency * 5;
+    while TICKS.load(Ordering::Relaxed) < start + 5 {
+        // SAFETY: the timer interrupt wakes the CPU.
+        unsafe { asm!("wfi", options(nomem, nostack)) };
+        if counter() > deadline {
+            return Err("timer interrupts are not arriving");
+        }
+    }
+    puts("[OK] Timer interrupts arriving\n");
+    Ok(())
+}
+
+pub fn uptime_ms() -> u64 {
+    TICKS.load(Ordering::Relaxed) * 1000 / HZ
+}
+
+pub fn idle() {
+    // SAFETY: IRQs are unmasked; the next tick resumes execution.
+    unsafe { asm!("wfi", options(nomem, nostack)) };
+}
+
+fn irq() {
+    let gicc = GICC.load(Ordering::Relaxed);
+    let acknowledge = mmio_read(gicc + 0x0c);
+    let id = acknowledge & 0x3ff;
+    if id == SPURIOUS {
+        return;
+    }
+    if id == VIRTUAL_TIMER_PPI {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+        arm_timer();
+    }
+    mmio_write(gicc + 0x10, acknowledge);
+}
+
+fn exception_class(class: u64) -> &'static str {
+    match class {
+        0x00 => "unknown reason (undefined instruction)",
+        0x01 => "WFI/WFE trapped",
+        0x07 => "SIMD/FP access trapped",
+        0x0e => "illegal execution state",
+        0x15 => "SVC from AArch64",
+        0x18 => "MSR/MRS trapped",
+        0x20 => "instruction abort from a lower EL",
+        0x21 => "instruction abort",
+        0x22 => "PC alignment fault",
+        0x24 => "data abort from a lower EL",
+        0x25 => "data abort",
+        0x26 => "SP alignment fault",
+        0x2f => "SError",
+        0x3c => "BRK instruction",
+        _ => "other exception",
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn iron64_exception(kind: u64, frame: &mut Frame) {
+    let syndrome: u64;
+    // SAFETY: reading ESR_EL1.
+    unsafe { asm!("mrs {}, esr_el1", out(reg) syndrome, options(nomem, nostack)) };
+    match kind {
+        // Synchronous exception at EL1 using SP_EL1.
+        4 if syndrome >> 26 == 0x3c => {
+            BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+            frame.elr += 4;
+        }
+        // IRQ at EL1.
+        5 => irq(),
+        _ => fatal(kind, syndrome, frame),
+    }
+}
+
+fn fatal(kind: u64, syndrome: u64, frame: &Frame) -> ! {
+    let fault_address: u64;
+    // SAFETY: reading FAR_EL1.
+    unsafe { asm!("mrs {}, far_el1", out(reg) fault_address, options(nomem, nostack)) };
+    let class = syndrome >> 26;
+    puts("\n[EXCEPTION] ");
+    puts(exception_class(class));
+    puts(" (vector ");
+    put_dec(kind);
+    puts(", EC ");
+    put_hex(class);
+    puts(", ESR ");
+    put_hex(syndrome);
+    puts(")\n");
+    if matches!(class, 0x20 | 0x21 | 0x24 | 0x25) {
+        puts("  faulting address (FAR) ");
+        put_hex(fault_address);
+        puts(if syndrome & (1 << 6) != 0 {
+            ", write\n"
+        } else {
+            ", read\n"
+        });
+    }
+    puts("  ELR=");
+    put_hex(frame.elr);
+    puts("  SPSR=");
+    put_hex(frame.spsr);
+    puts("\n");
+    for (index, value) in frame.x.iter().enumerate() {
+        puts("  x");
+        put_dec(index as u64);
+        puts(if index < 10 { "= " } else { "=" });
+        put_hex(*value);
+        if index % 3 == 2 {
+            puts("\n");
+        }
+    }
+    puts("\n[HALTED] Kernel stopped after an unrecoverable exception\n");
+    loop {
+        // SAFETY: mask everything and stop.
+        unsafe { asm!("msr daifset, #0xf", "wfe", options(nomem, nostack)) };
+    }
+}
+
+/// Deliberately triggers an exception (diagnostics / tests).
+pub fn trigger(kind: &str) -> bool {
+    match kind {
+        "pf" => {
+            // Beyond the 39-bit TTBR0 range: translation fault.
+            let pointer = 0x0000_0080_0000_0000u64 as *const u64;
+            // SAFETY: intentionally faults; the handler halts.
+            unsafe { pointer.read_volatile() };
+            true
+        }
+        "ud" => {
+            // SAFETY: permanently undefined instruction.
+            unsafe { asm!("udf #0", options(nomem, nostack)) };
+            true
+        }
+        "bp" => {
+            // SAFETY: handled and returns.
+            unsafe { asm!("brk #1", options(nomem, nostack)) };
+            puts("Breakpoint handled; execution continued\n");
+            true
+        }
+        _ => false,
+    }
+}

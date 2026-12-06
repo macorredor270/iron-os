@@ -1,0 +1,388 @@
+//! x86-64 memory management: boot memory map, physical frame allocator,
+//! higher-half direct map (HHDM) of all RAM, 4-level page mapper and the
+//! kernel heap.
+//!
+//! Virtual layout (4-level paging, 48-bit):
+//!   0x0000_0000_0000_0000 .. 4 GiB   bootstrap identity map (kernel lives here
+//!                                    until the higher-half move in H5)
+//!   0xFFFF_8000_0000_0000 ..         HHDM: physical address + HHDM_BASE, NX
+//!   0xFFFF_C000_0000_0000 ..         kernel heap, 4 KiB pages, NX
+
+use crate::serial;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use iron64_kernel_core::boot_info;
+use iron64_kernel_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
+use iron64_kernel_core::heap::KernelHeap;
+use iron64_kernel_core::memory::{MemoryKind, MemoryMapBuilder};
+use iron64_kernel_core::sync::SpinLock;
+
+pub const HHDM_BASE: u64 = 0xffff_8000_0000_0000;
+pub const HEAP_BASE: u64 = 0xffff_c000_0000_0000;
+const HEAP_LIMIT: u64 = 64 << 30;
+const HEAP_INITIAL: u64 = 1 << 20;
+const HEAP_GROW_MIN: u64 = 1 << 20;
+const IDENTITY_LIMIT: u64 = 4 << 30;
+const FIRST_MIB: u64 = 1 << 20;
+const MAX_REGIONS: usize = 160;
+
+const PRESENT: u64 = 1 << 0;
+const WRITABLE: u64 = 1 << 1;
+const HUGE: u64 = 1 << 7;
+const NO_EXECUTE: u64 = 1 << 63;
+const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+#[global_allocator]
+pub static HEAP: KernelHeap = KernelHeap::new();
+
+static FRAMES: SpinLock<Option<FrameAllocator<'static>>> = SpinLock::new(None);
+static HHDM_READY: AtomicBool = AtomicBool::new(false);
+static NX: AtomicU64 = AtomicU64::new(0);
+static HEAP_TOP: SpinLock<u64> = SpinLock::new(HEAP_BASE);
+static USABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static mut BUILDER: MemoryMapBuilder<MAX_REGIONS> = MemoryMapBuilder::new();
+
+/// Where the boot memory map comes from.
+pub enum BootInfo {
+    /// IRON64 native loader: E820 table at this physical address.
+    E820(u32),
+    /// Multiboot2 information structure at this physical address.
+    Multiboot2(u32),
+}
+
+pub fn usable_bytes() -> u64 {
+    USABLE_BYTES.load(Ordering::Relaxed)
+}
+
+pub fn free_frame_bytes() -> u64 {
+    FRAMES
+        .lock()
+        .as_ref()
+        .map_or(0, |frames| frames.free_frames() as u64 * FRAME_SIZE)
+}
+
+/// Translates a physical address to a kernel-accessible pointer.
+pub fn phys_to_virt(physical: u64) -> *mut u8 {
+    if HHDM_READY.load(Ordering::Acquire) {
+        (physical + HHDM_BASE) as *mut u8
+    } else {
+        debug_assert!(physical < IDENTITY_LIMIT);
+        physical as *mut u8
+    }
+}
+
+pub fn allocate_frame() -> Option<u64> {
+    FRAMES.lock().as_mut()?.allocate().ok()
+}
+
+pub fn free_frame(physical: u64) -> bool {
+    FRAMES
+        .lock()
+        .as_mut()
+        .is_some_and(|frames| frames.free(physical).is_ok())
+}
+
+/// Builds the memory map, the frame allocator, the HHDM and the heap.
+/// Returns an error message when memory management cannot be enabled.
+pub fn init(boot: BootInfo) -> Result<(), &'static str> {
+    enable_nx();
+    // SAFETY: single-threaded early boot; BUILDER is only used here.
+    let builder = unsafe { &mut *(&raw mut BUILDER) };
+    // SAFETY: both structures lie in the identity-mapped first 4 GiB and
+    // were written by the loader that entered the kernel.
+    match boot {
+        BootInfo::E820(address) => {
+            let count = unsafe { boot_info::add_e820(address as usize as *const u8, builder)? };
+            serial::write_str("[OK] Memory map: BIOS E820, ");
+            serial::write_dec(count as u64);
+            serial::write_str(" entries\n");
+        }
+        BootInfo::Multiboot2(address) => {
+            unsafe {
+                boot_info::add_multiboot2(address as usize as *const u8, address as u64, builder)?
+            };
+            serial::write_str("[OK] Memory map: Multiboot2\n");
+        }
+    }
+    // Real-mode IVT/BDA, our loader, the kernel image (0x10000..), the E820
+    // buffer, EBDA, VGA and BIOS ROM all live in the first MiB.
+    builder
+        .add(0, FIRST_MIB, MemoryKind::Reserved)
+        .map_err(|_| "memory map too large")?;
+    let map = builder.build().map_err(|_| "memory map too large")?;
+    print_map(map.regions());
+
+    let usable = map.usable_bytes();
+    let end = map.usable_end();
+    if usable == 0 || end <= FIRST_MIB {
+        return Err("no usable RAM above 1 MiB");
+    }
+    let frame_count = usize::try_from(end / FRAME_SIZE).map_err(|_| "RAM too large")?;
+    let bitmap_bytes = FrameAllocator::bitmap_bytes(frame_count) as u64;
+    let storage = (2 * bitmap_bytes).div_ceil(FRAME_SIZE) * FRAME_SIZE;
+
+    // Bitmaps go in the first usable region, below 4 GiB (identity-mapped),
+    // that can hold them.
+    let bitmap_base = map
+        .regions()
+        .iter()
+        .filter(|region| region.is_usable())
+        .find_map(|region| {
+            let start = region.base.max(FIRST_MIB).next_multiple_of(FRAME_SIZE);
+            let end = region.end()?.min(IDENTITY_LIMIT);
+            (start + storage <= end).then_some(start)
+        })
+        .ok_or("no room for the frame bitmaps")?;
+
+    // SAFETY: the range is usable RAM, identity-mapped, and reserved below
+    // before any frame is handed out.
+    let (allocated, managed) = unsafe {
+        let base = bitmap_base as *mut u8;
+        (
+            core::slice::from_raw_parts_mut(base, bitmap_bytes as usize),
+            core::slice::from_raw_parts_mut(base.add(bitmap_bytes as usize), bitmap_bytes as usize),
+        )
+    };
+    let mut frames = FrameAllocator::new(0, frame_count, allocated, managed)
+        .map_err(|_| "allocator setup failed")?;
+    for region in map.regions().iter().filter(|region| region.is_usable()) {
+        frames
+            .add_usable_region(*region)
+            .map_err(|_| "allocator region failed")?;
+    }
+    frames
+        .reserve_range(bitmap_base, storage)
+        .map_err(|_| "bitmap reservation failed")?;
+    *FRAMES.lock() = Some(frames);
+    USABLE_BYTES.store(usable, Ordering::Relaxed);
+
+    serial::write_str("[OK] Frame allocator: ");
+    serial::write_dec(free_frame_bytes() / (1024 * 1024));
+    serial::write_str(" MiB free in 4 KiB frames; bitmaps at ");
+    serial::write_hex64(bitmap_base);
+    serial::write_str("\n");
+
+    build_hhdm(map.regions())?;
+    init_heap()?;
+    Ok(())
+}
+
+fn print_map(regions: &[iron64_kernel_core::memory::MemoryRegion]) {
+    for region in regions {
+        serial::write_str("       ");
+        serial::write_hex64(region.base);
+        serial::write_str(" - ");
+        serial::write_hex64(region.base + region.length);
+        serial::write_str(" ");
+        serial::write_str(region.kind.name());
+        serial::write_str("\n");
+    }
+}
+
+fn enable_nx() {
+    // SAFETY: CPUID and EFER access are architectural in long mode.
+    unsafe {
+        let max_extended = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_extended < 0x8000_0001 {
+            return;
+        }
+        if core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 20) == 0 {
+            return;
+        }
+        let (low, high): (u32, u32);
+        core::arch::asm!("rdmsr", in("ecx") 0xC000_0080u32, out("eax") low, out("edx") high, options(nomem, nostack));
+        core::arch::asm!("wrmsr", in("ecx") 0xC000_0080u32, in("eax") low | (1 << 11), in("edx") high, options(nomem, nostack));
+    }
+    NX.store(NO_EXECUTE, Ordering::Relaxed);
+}
+
+fn read_cr3() -> u64 {
+    let value: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) value, options(nomem, nostack)) };
+    value & ADDRESS_MASK
+}
+
+fn invalidate(virtual_address: u64) {
+    // SAFETY: invlpg only drops a TLB entry.
+    unsafe { core::arch::asm!("invlpg [{}]", in(reg) virtual_address, options(nostack)) };
+}
+
+/// Allocates and zeroes a page-table frame. Before the HHDM exists the frame
+/// must be identity-mapped (below 4 GiB).
+fn new_table() -> Result<u64, &'static str> {
+    let hhdm_ready = HHDM_READY.load(Ordering::Acquire);
+    let frame = {
+        let mut frames = FRAMES.lock();
+        let frames = frames.as_mut().ok_or("no frame allocator")?;
+        if hhdm_ready {
+            frames.allocate()
+        } else {
+            frames.allocate_below(IDENTITY_LIMIT)
+        }
+    }
+    .map_err(|_| "out of memory for page tables")?;
+    // SAFETY: freshly allocated frame, accessible through the current mapping.
+    unsafe { ptr::write_bytes(phys_to_virt(frame), 0, FRAME_SIZE as usize) };
+    Ok(frame)
+}
+
+/// Returns the next-level table for `entry`, creating it when absent.
+fn next_table(table: u64, index: usize) -> Result<u64, &'static str> {
+    let entry = phys_to_virt(table).cast::<u64>().wrapping_add(index);
+    // SAFETY: `table` is a valid page-table frame.
+    let value = unsafe { entry.read_volatile() };
+    if value & PRESENT != 0 {
+        if value & HUGE != 0 {
+            return Err("address already covered by a huge page");
+        }
+        return Ok(value & ADDRESS_MASK);
+    }
+    let frame = new_table()?;
+    // Intermediate entries are permissive; leaf entries carry the real rights.
+    // SAFETY: writing a valid table entry.
+    unsafe { entry.write_volatile(frame | PRESENT | WRITABLE) };
+    Ok(frame)
+}
+
+const fn index(address: u64, level: u32) -> usize {
+    ((address >> (12 + 9 * level)) & 0x1ff) as usize
+}
+
+/// Maps a 2 MiB page (used for the HHDM).
+fn map_2m(virtual_address: u64, physical: u64, flags: u64) -> Result<(), &'static str> {
+    let pml4 = read_cr3();
+    let pdpt = next_table(pml4, index(virtual_address, 3))?;
+    let pd = next_table(pdpt, index(virtual_address, 2))?;
+    let entry = phys_to_virt(pd)
+        .cast::<u64>()
+        .wrapping_add(index(virtual_address, 1));
+    // SAFETY: valid page directory entry.
+    unsafe { entry.write_volatile(physical | flags | HUGE | PRESENT) };
+    Ok(())
+}
+
+/// Maps one 4 KiB page.
+pub fn map_4k(virtual_address: u64, physical: u64, flags: u64) -> Result<(), &'static str> {
+    let pml4 = read_cr3();
+    let pdpt = next_table(pml4, index(virtual_address, 3))?;
+    let pd = next_table(pdpt, index(virtual_address, 2))?;
+    let pt = next_table(pd, index(virtual_address, 1))?;
+    let entry = phys_to_virt(pt)
+        .cast::<u64>()
+        .wrapping_add(index(virtual_address, 0));
+    // SAFETY: valid page table entry.
+    unsafe {
+        if entry.read_volatile() & PRESENT != 0 {
+            return Err("page already mapped");
+        }
+        entry.write_volatile(physical | flags | PRESENT);
+    }
+    invalidate(virtual_address);
+    Ok(())
+}
+
+/// Physical address mapped at `virtual_address`, if any.
+pub fn translate(virtual_address: u64) -> Option<u64> {
+    let mut table = read_cr3();
+    for level in (0..4).rev() {
+        let entry = phys_to_virt(table)
+            .cast::<u64>()
+            .wrapping_add(index(virtual_address, level));
+        // SAFETY: walking valid tables.
+        let value = unsafe { entry.read_volatile() };
+        if value & PRESENT == 0 {
+            return None;
+        }
+        if level == 0 || value & HUGE != 0 {
+            let page_size = 1u64 << (12 + 9 * level);
+            let base = value & ADDRESS_MASK & !(page_size - 1);
+            return Some(base + (virtual_address & (page_size - 1)));
+        }
+        table = value & ADDRESS_MASK;
+    }
+    None
+}
+
+/// Maps every 2 MiB chunk that contains RAM. Gaps and firmware "reserved"
+/// windows (the PCI hole, chipset ranges) are left unmapped so device memory
+/// never gets a cacheable mapping; drivers map those individually, uncached.
+fn build_hhdm(regions: &[iron64_kernel_core::memory::MemoryRegion]) -> Result<(), &'static str> {
+    const CHUNK: u64 = 2 << 20;
+    let nx = NX.load(Ordering::Relaxed);
+    let mut mapped = 0u64;
+    let mut next_unmapped = 0u64;
+    // RAM-backed kinds, plus the first MiB (BIOS data and boot information).
+    let ram = regions.iter().filter(|region| {
+        matches!(
+            region.kind,
+            MemoryKind::Usable
+                | MemoryKind::AcpiReclaimable
+                | MemoryKind::AcpiNvs
+                | MemoryKind::BootloaderReclaimable
+                | MemoryKind::Kernel
+        ) || region.base < FIRST_MIB
+    });
+    for region in ram {
+        let first = (region.base / CHUNK * CHUNK).max(next_unmapped);
+        let end = (region.base + region.length).next_multiple_of(CHUNK);
+        let mut physical = first;
+        while physical < end {
+            map_2m(HHDM_BASE + physical, physical, WRITABLE | nx)?;
+            physical += CHUNK;
+            mapped += CHUNK;
+        }
+        next_unmapped = next_unmapped.max(end);
+    }
+    HHDM_READY.store(true, Ordering::Release);
+    serial::write_str("[OK] HHDM: ");
+    serial::write_dec(mapped / (1024 * 1024));
+    serial::write_str(" MiB of memory mapped at ");
+    serial::write_hex64(HHDM_BASE);
+    serial::write_str(if nx != 0 {
+        " (NX)\n"
+    } else {
+        " (no NX support)\n"
+    });
+    Ok(())
+}
+
+/// Maps `bytes` (rounded up to pages) at the heap top; returns the new range.
+fn grow_heap(bytes: usize) -> Option<(usize, usize)> {
+    let bytes = (bytes as u64)
+        .max(HEAP_GROW_MIN)
+        .next_multiple_of(FRAME_SIZE);
+    let nx = NX.load(Ordering::Relaxed);
+    let mut top = HEAP_TOP.lock();
+    let start = *top;
+    if start + bytes > HEAP_BASE + HEAP_LIMIT {
+        return None;
+    }
+    let mut mapped = 0;
+    while mapped < bytes {
+        let Some(frame) = allocate_frame() else {
+            break;
+        };
+        if map_4k(start + mapped, frame, WRITABLE | nx).is_err() {
+            free_frame(frame);
+            break;
+        }
+        mapped += FRAME_SIZE;
+    }
+    if mapped == 0 {
+        return None;
+    }
+    *top = start + mapped;
+    Some((start as usize, mapped as usize))
+}
+
+fn init_heap() -> Result<(), &'static str> {
+    let (start, size) = grow_heap(HEAP_INITIAL as usize).ok_or("cannot map the initial heap")?;
+    // SAFETY: freshly mapped memory reserved for the heap.
+    unsafe { HEAP.add_region(start, size) };
+    HEAP.set_grow(grow_heap);
+    serial::write_str("[OK] Kernel heap at ");
+    serial::write_hex64(start as u64);
+    serial::write_str(", grows on demand up to 64 GiB\n");
+    Ok(())
+}
