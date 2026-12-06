@@ -22,22 +22,25 @@ Un sistema **seguro, ultraeficaz y rápido**. «Iron» por la solidez, y porque 
 
 ## Logo
 
-Escudo y rayo fundidos en un solo símbolo: el rayo atraviesa el escudo y forma su hueco. Significa seguridad y velocidad a la vez.
+Fichero: `assets/logo/iron-logo.png` (definitivo).
 
-- Diseño: **pendiente de recibir** (imagen del logo).
-- Versión para la terminal: el mismo símbolo hecho con bloques de texto, visible por puerto serie y en la pantalla VGA de un PC (sólo caracteres de la página de códigos 437).
+La palabra **IRON** en mayúsculas gruesas, inclinadas hacia delante. La **I es un rayo**: velocidad y energía dentro del propio nombre. Las letras sólidas y redondeadas transmiten robustez y seguridad.
+
+- Monocromo: blanco sobre negro, o negro sobre blanco.
+- Versión para la terminal: la misma palabra con bloques de texto, visible por puerto serie y en la pantalla VGA de un PC (sólo caracteres de la página de códigos 437).
 
 ## Colores
 
 | Uso | Color |
 |---|---|
-| Principal | Cian eléctrico `#00E5FF` |
-| Fondo | Grafito `#111418` |
-| Acento (rayo) | Amarillo eléctrico |
+| Logo | Blanco `#FFFFFF` sobre negro `#000000` |
+| Acento (terminal, enlaces) | Cian eléctrico `#00E5FF` |
+| Acento (rayo, avisos) | Amarillo eléctrico `#FFD400` |
+| Fondo de interfaz | Grafito `#111418` |
 
-En la pantalla de texto (16 colores) se aproximan con cian claro, negro y amarillo.
+En la pantalla de texto (16 colores) se aproximan con blanco brillante, cian claro y amarillo.
 
 ## Notas
 
 - El nombre «IronOS» lo usa también el firmware libre de los soldadores Pinecil. Es otro ámbito, pero conviene escribir siempre **IRON OS**, con el espacio, y acompañarlo del logo.
-- El renombrado del código y los textos (hoy «IRON64») se hará de una vez, junto con el logo.
+- El renombrado del código y los textos (hoy «IRON64») está en curso.
