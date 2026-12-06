@@ -9,6 +9,7 @@ use iron64_kernel_core::MemoryInfo;
 mod interrupts;
 mod mm;
 mod threads;
+mod user;
 use core::ptr::{read_volatile, write_volatile};
 
 global_asm!(
@@ -109,22 +110,28 @@ iron64_l1_table:
 
 static INTERRUPTS_READY: AtomicBool = AtomicBool::new(false);
 
-const PL011_BASE: usize = 0x0900_0000;
-const UART_DR: usize = PL011_BASE;
-const UART_FR: usize = PL011_BASE + 0x18;
-const UART_IBRD: usize = PL011_BASE + 0x24;
-const UART_FBRD: usize = PL011_BASE + 0x28;
-const UART_LCRH: usize = PL011_BASE + 0x2c;
-const UART_CR: usize = PL011_BASE + 0x30;
-const UART_IMSC: usize = PL011_BASE + 0x38;
+const PL011_PHYSICAL: usize = 0x0900_0000;
+/// PL011 base: the boot identity mapping first, then an upper-half device
+/// mapping (the lower half belongs to user processes).
+static PL011_BASE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(PL011_PHYSICAL);
+const UART_DR: usize = 0x00;
+const UART_FR: usize = 0x18;
+const UART_IBRD: usize = 0x24;
+const UART_FBRD: usize = 0x28;
+const UART_LCRH: usize = 0x2c;
+const UART_CR: usize = 0x30;
+const UART_IMSC: usize = 0x38;
 
 #[inline(always)]
-unsafe fn mmio_write(address: usize, value: u32) {
+unsafe fn mmio_write(register: usize, value: u32) {
+    let address = PL011_BASE.load(Ordering::Relaxed) + register;
     unsafe { write_volatile(address as *mut u32, value) };
 }
 
 #[inline(always)]
-unsafe fn mmio_read(address: usize) -> u32 {
+unsafe fn mmio_read(register: usize) -> u32 {
+    let address = PL011_BASE.load(Ordering::Relaxed) + register;
     unsafe { read_volatile(address as *const u32) }
 }
 
@@ -148,6 +155,27 @@ fn put_byte(byte: u8) {
         }
         if spins != 0 {
             mmio_write(UART_DR, byte as u32);
+        }
+    }
+}
+
+/// Console output for user processes: `\n` becomes `\r\n` (like a tty).
+pub fn write_bytes(bytes: &[u8]) {
+    for &byte in bytes {
+        if byte == b'\n' {
+            put_byte(b'\r');
+        }
+        put_byte(byte);
+    }
+}
+
+pub fn read_byte() -> Option<u8> {
+    // SAFETY: PL011 registers.
+    unsafe {
+        if mmio_read(UART_FR) & (1 << 4) == 0 {
+            Some(mmio_read(UART_DR) as u8)
+        } else {
+            None
         }
     }
 }
@@ -220,6 +248,9 @@ impl iron64_kernel_core::Console for Arm64Console {
             .then(interrupts::uptime_ms)
     }
     fn arch_command(&mut self, command: &str, arguments: &str) -> bool {
+        if iron64_kernel_core::process::command(command, arguments) {
+            return true;
+        }
         match command {
             "fault" => {
                 if !interrupts::trigger(arguments) {
@@ -274,6 +305,29 @@ impl iron64_kernel_core::memtest::PhysicalMemory for Arm64Memory {
     }
 }
 
+/// Runs the built-in Linux test programs: one exits with 42, the other is
+/// killed by its NULL dereference while the kernel keeps running.
+fn user_self_test() {
+    let free_before = mm::free_frame_bytes();
+    let hello = iron64_kernel_core::process::run("hello", user::HELLO);
+    let crash = iron64_kernel_core::process::run("crash", user::CRASH);
+    iron64_kernel_core::sched::yield_now();
+    let leaked = free_before.saturating_sub(mm::free_frame_bytes());
+    if hello == 42 && crash == 139 && leaked == 0 {
+        puts(
+            "[OK] User mode self-test passed (ELF load, EL0, syscalls, fault isolation, no leaks)\n",
+        );
+    } else {
+        puts("[FAIL] User mode self-test: hello exit ");
+        put_dec(hello as u64);
+        puts(", crash exit ");
+        put_dec(crash as u64);
+        puts(", leaked bytes ");
+        put_dec(leaked);
+        puts("\n");
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
     uart_init();
@@ -286,6 +340,10 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
 
     match mm::init(dtb_register) {
         Ok(()) => {
+            match mm::map_device(PL011_PHYSICAL as u64, 0x1000) {
+                Some(base) => PL011_BASE.store(base as usize, Ordering::Release),
+                None => puts("[FAIL] Cannot map the UART in the upper half\n"),
+            }
             if iron64_kernel_core::memtest::frames(&Arm64Memory)
                 && iron64_kernel_core::memtest::heap(&mm::HEAP, 2 * 1024 * 1024)
             {
@@ -305,6 +363,7 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
         Ok(()) => {
             INTERRUPTS_READY.store(true, Ordering::Release);
             threads::init(interrupts::HZ);
+            user::init();
             match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
                 Ok(switches) => {
                     puts(
@@ -325,6 +384,10 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
             puts(message);
             puts("\n");
         }
+    }
+
+    if INTERRUPTS_READY.load(Ordering::Acquire) {
+        user_self_test();
     }
 
     puts("[READY] AArch64 bootstrap online\n");

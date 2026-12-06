@@ -340,6 +340,22 @@ pub fn map_4k(virtual_address: u64, physical: u64, attributes: u64) -> Result<()
     Ok(())
 }
 
+/// Maps device registers (Device-nGnRnE, never executable) in the upper
+/// half at HHDM_BASE + physical, and returns that virtual address.
+pub fn map_device(physical: u64, size: u64) -> Option<u64> {
+    const DEVICE: u64 = ACCESS_FLAG | PXN | UXN; // AttrIdx 0 = Device-nGnRnE
+    let start = physical & !0xfff;
+    let end = (physical + size).next_multiple_of(0x1000);
+    let mut page = start;
+    while page < end {
+        if translate(HHDM_BASE + page) != Some(page) {
+            map_4k(HHDM_BASE + page, page, DEVICE).ok()?;
+        }
+        page += 0x1000;
+    }
+    Some(HHDM_BASE + physical)
+}
+
 /// Hardware translation (AT S1E1R) of a kernel virtual address.
 pub fn translate(virtual_address: u64) -> Option<u64> {
     let par: u64;
@@ -436,4 +452,198 @@ fn init_heap() -> Result<(), &'static str> {
     put_hex(start as u64);
     puts(", grows on demand up to 64 GiB\n");
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// User address spaces (TTBR0, 39-bit, 3 levels: L1 1 GiB, L2 2 MiB, L3 4 KiB).
+//
+// Every process table keeps L1 slot 1 = the kernel's 1 GiB RAM block
+// (0x4000_0000..0x8000_0000: kernel image, boot stack, vectors, DTB) as an
+// EL1-only, never-EL0-executable block. Everything else in the lower half
+// belongs to the process. Devices are reached through TTBR1 (map_device).
+
+/// First user address and the exclusive end of the 39-bit lower half.
+pub const USER_START: u64 = 0x1_0000;
+pub const USER_END: u64 = 1 << 39;
+const KERNEL_HOLE: core::ops::Range<u64> = 0x4000_0000..0x8000_0000;
+const AP_EL0: u64 = 1 << 6; // EL0 may access
+const AP_READ_ONLY: u64 = 1 << 7;
+const NOT_GLOBAL: u64 = 1 << 11;
+
+static KERNEL_TTBR0: AtomicU64 = AtomicU64::new(0);
+
+fn ttbr0() -> u64 {
+    let value: u64;
+    // SAFETY: reading TTBR0_EL1.
+    unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) value, options(nomem, nostack)) };
+    value & ADDRESS_MASK
+}
+
+/// The boot TTBR0 table: kernel block + identity used by kernel threads.
+pub fn kernel_ttbr0() -> u64 {
+    let value = KERNEL_TTBR0.load(Ordering::Relaxed);
+    if value != 0 {
+        return value;
+    }
+    let value = ttbr0();
+    KERNEL_TTBR0.store(value, Ordering::Relaxed);
+    value
+}
+
+fn user_index(address: u64, level: u32) -> usize {
+    // level 1: bits 38:30, level 2: 29:21, level 3: 20:12
+    ((address >> (12 + 9 * (3 - level))) & 0x1ff) as usize
+}
+
+pub fn create_address_space() -> Option<u64> {
+    let kernel = kernel_ttbr0();
+    let root = new_table().ok()?;
+    // SAFETY: fresh table and the boot table, both reached through the HHDM.
+    unsafe {
+        let block = phys_to_virt(kernel).cast::<u64>().add(1).read();
+        phys_to_virt(root).cast::<u64>().add(1).write(block | UXN);
+    }
+    Some(root)
+}
+
+pub fn destroy_address_space(root: u64) {
+    fn free_level(table: u64, level: u32) {
+        let entries = phys_to_virt(table).cast::<u64>();
+        for slot in 0..512 {
+            if level == 1 && slot == 1 {
+                continue; // shared kernel block
+            }
+            // SAFETY: walking a table owned by this address space.
+            let value = unsafe { entries.add(slot).read() };
+            if value & VALID == 0 || (level < 3 && value & TABLE == 0) {
+                continue;
+            }
+            let next = value & ADDRESS_MASK;
+            if level < 3 {
+                free_level(next, level + 1);
+            }
+            free_frame(next);
+        }
+    }
+    free_level(root, 1);
+    free_frame(root);
+}
+
+fn in_user_range(address: u64) -> bool {
+    (USER_START..USER_END).contains(&address) && !KERNEL_HOLE.contains(&address)
+}
+
+fn flush_user(root: u64, address: u64) {
+    if ttbr0() == root {
+        // SAFETY: TLB maintenance for one lower-half address.
+        unsafe {
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi vaae1is, {page}",
+                "dsb ish",
+                "isb",
+                page = in(reg) (address >> 12) & 0xfff_ffff_ffff,
+                options(nostack)
+            );
+        }
+    }
+}
+
+pub fn map_user(root: u64, address: u64, frame: u64, writable: bool, executable: bool) -> bool {
+    if !in_user_range(address) {
+        return false;
+    }
+    let Ok(level2) = next_table(root, user_index(address, 1)) else {
+        return false;
+    };
+    let Ok(level3) = next_table(level2, user_index(address, 2)) else {
+        return false;
+    };
+    let entry = phys_to_virt(level3)
+        .cast::<u64>()
+        .wrapping_add(user_index(address, 3));
+    let mut attributes = ATTR_NORMAL | INNER_SHAREABLE | ACCESS_FLAG | NOT_GLOBAL | AP_EL0 | PXN;
+    if !writable {
+        attributes |= AP_READ_ONLY;
+    }
+    if !executable {
+        attributes |= UXN;
+    }
+    // SAFETY: valid level-3 table.
+    unsafe {
+        if entry.read_volatile() & VALID != 0 {
+            return false;
+        }
+        entry.write_volatile(frame | attributes | TABLE | VALID);
+    }
+    flush_user(root, address);
+    true
+}
+
+fn user_leaf(root: u64, address: u64) -> Option<*mut u64> {
+    if !in_user_range(address) {
+        return None;
+    }
+    let mut table = root;
+    for level in 1..3 {
+        let entry = phys_to_virt(table)
+            .cast::<u64>()
+            .wrapping_add(user_index(address, level));
+        // SAFETY: walking valid tables.
+        let value = unsafe { entry.read_volatile() };
+        if value & VALID == 0 || value & TABLE == 0 {
+            return None;
+        }
+        table = value & ADDRESS_MASK;
+    }
+    Some(
+        phys_to_virt(table)
+            .cast::<u64>()
+            .wrapping_add(user_index(address, 3)),
+    )
+}
+
+pub fn unmap_user(root: u64, address: u64) {
+    let Some(entry) = user_leaf(root, address) else {
+        return;
+    };
+    // SAFETY: valid leaf of a user address space.
+    unsafe {
+        let value = entry.read_volatile();
+        if value & VALID == 0 {
+            return;
+        }
+        entry.write_volatile(0);
+        flush_user(root, address);
+        free_frame(value & ADDRESS_MASK);
+    }
+}
+
+pub fn user_translate(root: u64, address: u64, write: bool) -> Option<u64> {
+    let entry = user_leaf(root, address)?;
+    // SAFETY: valid leaf entry.
+    let value = unsafe { entry.read_volatile() };
+    if value & VALID == 0 || value & AP_EL0 == 0 || (write && value & AP_READ_ONLY != 0) {
+        return None;
+    }
+    Some((value & ADDRESS_MASK) | (address & 0xfff))
+}
+
+/// Installs a process table (or the kernel's) in TTBR0.
+pub fn switch_ttbr0(root: u64) {
+    if ttbr0() == root {
+        return;
+    }
+    // SAFETY: the new table maps the kernel block like the old one.
+    unsafe {
+        core::arch::asm!(
+            "msr ttbr0_el1, {root}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb ish",
+            "isb",
+            root = in(reg) root,
+            options(nostack)
+        );
+    }
 }

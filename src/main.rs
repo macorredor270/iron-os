@@ -114,7 +114,7 @@ fn register_boot_modules() {
                     alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
                 let image =
                     core::slice::from_raw_parts(mm::phys_to_virt(start), (end - start) as usize);
-                user::register_module(name, image);
+                iron64_kernel_core::process::register_program(name, image);
                 serial::write_str("[OK] Boot module: ");
                 serial::write_str(name);
                 serial::write_str(" (");
@@ -129,8 +129,8 @@ fn register_boot_modules() {
 /// the other must be killed by its NULL dereference while the kernel lives.
 fn user_self_test() {
     let free_before = mm::free_frame_bytes();
-    let hello = user::run("hello", user::HELLO);
-    let crash = user::run("crash", user::CRASH);
+    let hello = iron64_kernel_core::process::run("hello", user::HELLO);
+    let crash = iron64_kernel_core::process::run("crash", user::CRASH);
     // Let the reaper free the finished threads' stacks.
     iron64_kernel_core::sched::yield_now();
     let leaked = free_before.saturating_sub(mm::free_frame_bytes());
@@ -223,23 +223,10 @@ impl iron64_kernel_core::Console for X86Console {
             .then(interrupts::uptime_ms)
     }
     fn arch_command(&mut self, command: &str, arguments: &str) -> bool {
+        if iron64_kernel_core::process::command(command, arguments) {
+            return true;
+        }
         match command {
-            "run" => {
-                let Some((name, image)) = user::find_program(arguments) else {
-                    serial::write_str("Programs:");
-                    user::for_each_program(|name| {
-                        serial::write_str(" ");
-                        serial::write_str(name);
-                    });
-                    serial::write_str("\nUsage: run <program>\n");
-                    return true;
-                };
-                let code = user::run(name, image);
-                serial::write_str("[exit code ");
-                serial::write_dec(code as u64);
-                serial::write_str("]\n");
-                true
-            }
             "fault" => {
                 if !interrupts::trigger(arguments) {
                     serial::write_str("Usage: fault pf|ud|de|df|bp\n");

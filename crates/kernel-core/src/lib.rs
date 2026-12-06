@@ -5,6 +5,8 @@ pub mod heap;
 pub mod linux;
 pub mod memory;
 pub mod memtest;
+#[cfg(feature = "alloc")]
+pub mod process;
 pub mod runtime;
 #[cfg(feature = "alloc")]
 pub mod sched;

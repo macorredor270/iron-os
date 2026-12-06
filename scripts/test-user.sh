@@ -34,6 +34,24 @@ expect "x86_64 user mode: built-in ELF programs, syscalls, fault isolation" "$lo
     "machine: x86_64" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
     "Programs: hello crash"
 
+# AArch64: built-in programs at EL1 entry and when entered at EL2.
+if command -v qemu-system-aarch64 >/dev/null; then
+    for machine in virt virt,virtualization=on; do
+        log="$ROOT/build/user-aarch64-${machine%%,*}.log"
+        set +e
+        (sleep 8; printf 'run hello\rrun crash\r'; sleep 3) | timeout 16s \
+            qemu-system-aarch64 -machine "$machine" -cpu cortex-a72 -m 256M \
+            -kernel "$ROOT/build/aarch64/iron64-aarch64.elf" \
+            -display none -monitor none -serial stdio >"$log" 2>&1
+        set -e
+        expect "aarch64 ($machine) user mode: built-in ELF programs, syscalls, TLS, fault isolation" "$log" \
+            "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON64 (ñ€😀)" \
+            "machine: aarch64" "[exit code 42]" "crash killed: data abort from a lower EL" "[exit code 139]"
+    done
+else
+    echo "SKIP: aarch64 user mode (qemu-system-aarch64 not installed)"
+fi
+
 if ! command -v gcc >/dev/null || ! command -v grub-mkrescue >/dev/null; then
     echo "SKIP: static glibc program (gcc or grub-mkrescue not installed)"
     exit 0

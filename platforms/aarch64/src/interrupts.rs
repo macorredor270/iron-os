@@ -23,9 +23,13 @@ static GICC: AtomicU64 = AtomicU64::new(0);
 /// Saved state, lowest address first (matches the assembly below).
 #[repr(C)]
 pub struct Frame {
-    x: [u64; 31],
-    elr: u64,
-    spsr: u64,
+    pub x: [u64; 31],
+    pub elr: u64,
+    pub spsr: u64,
+    /// User stack and thread pointer: saved on every exception so that each
+    /// user thread keeps its own values across context switches.
+    pub sp_el0: u64,
+    pub tpidr_el0: u64,
     _pad: u64,
 }
 
@@ -33,7 +37,7 @@ global_asm!(
     r#"
     .macro VECTOR kind
     .balign 0x80
-    sub sp, sp, #272
+    sub sp, sp, #288
     stp x0, x1, [sp, #0]
     mov x0, #\kind
     b iron64_vector_common
@@ -79,6 +83,9 @@ iron64_vector_common:
     mrs x3, spsr_el1
     stp x30, x2, [sp, #240]
     str x3, [sp, #256]
+    mrs x2, sp_el0
+    mrs x3, tpidr_el0
+    stp x2, x3, [sp, #264]
     // Rust handlers may use FP/SIMD registers: save the interrupted code's
     // q0-q31, FPSR and FPCR (they are part of every thread's context).
     sub sp, sp, #528
@@ -123,6 +130,9 @@ iron64_vector_common:
     ldp q28, q29, [sp, #464]
     ldp q30, q31, [sp, #496]
     add sp, sp, #528
+    ldp x2, x3, [sp, #264]
+    msr sp_el0, x2
+    msr tpidr_el0, x3
     ldp x30, x2, [sp, #240]
     ldr x3, [sp, #256]
     msr elr_el1, x2
@@ -142,7 +152,7 @@ iron64_vector_common:
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
-    add sp, sp, #272
+    add sp, sp, #288
     eret
 "#
 );
@@ -227,10 +237,14 @@ pub fn init() -> Result<(), &'static str> {
     if version == b"arm,gic-v3" {
         return Err("GICv3 is not supported yet (GICv2 only)");
     }
-    if count < 2 || ranges[0].0 >= 1 << 30 || ranges[1].0 >= 1 << 30 {
+    if count < 2 {
         return Err("unexpected GICv2 register layout");
     }
-    let (gicd, gicc) = (ranges[0].0, ranges[1].0);
+    // Access the GIC through upper-half device mappings.
+    let gicd = mm::map_device(ranges[0].0, ranges[0].1.max(0x1000))
+        .ok_or("cannot map the GIC distributor")?;
+    let gicc = mm::map_device(ranges[1].0, ranges[1].1.max(0x2000))
+        .ok_or("cannot map the GIC CPU interface")?;
     GICD.store(gicd, Ordering::Relaxed);
     GICC.store(gicc, Ordering::Relaxed);
 
@@ -253,9 +267,9 @@ pub fn init() -> Result<(), &'static str> {
     unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
 
     puts("[OK] GICv2 distributor ");
-    put_hex(gicd);
+    put_hex(ranges[0].0);
     puts(", CPU interface ");
-    put_hex(gicc);
+    put_hex(ranges[1].0);
     puts("\n[OK] Generic timer ");
     put_dec(frequency / 1_000_000);
     puts(" MHz, tick ");
@@ -273,6 +287,15 @@ pub fn init() -> Result<(), &'static str> {
     }
     puts("[OK] Timer interrupts arriving\n");
     Ok(())
+}
+
+/// Time since boot from the generic counter, in nanoseconds.
+pub fn uptime_ns() -> u64 {
+    let frequency = counter_frequency();
+    if frequency == 0 {
+        return 0;
+    }
+    (counter() as u128 * 1_000_000_000 / frequency as u128) as u64
 }
 
 pub fn uptime_ms() -> u64 {
@@ -332,8 +355,27 @@ extern "C" fn iron64_exception(kind: u64, frame: &mut Frame) {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
             frame.elr += 4;
         }
-        // IRQ at EL1.
-        5 => irq(),
+        // IRQ at EL1 or from EL0.
+        5 | 9 => irq(),
+        // Synchronous exception from EL0 (AArch64): SVC or a user fault.
+        8 if syndrome >> 26 == 0x15 => crate::user::syscall(frame),
+        8 => {
+            let fault_address: u64;
+            // SAFETY: reading FAR_EL1.
+            unsafe { asm!("mrs {}, far_el1", out(reg) fault_address, options(nomem, nostack)) };
+            let class = syndrome >> 26;
+            let is_abort = matches!(class, 0x20 | 0x24);
+            iron64_kernel_core::process::kill_current(
+                exception_class(class),
+                frame.elr,
+                is_abort.then_some(fault_address),
+                if is_abort || matches!(class, 0x22 | 0x26) {
+                    139
+                } else {
+                    132
+                },
+            )
+        }
         _ => fatal(kind, syndrome, frame),
     }
 }
