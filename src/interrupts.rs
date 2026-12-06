@@ -464,7 +464,10 @@ extern "C" fn iron64_interrupt(frame: &mut Frame) {
         }
         vector if vector == TIMER_VECTOR as u64 => {
             TICKS.fetch_add(1, Ordering::Relaxed);
-            lapic_write(0xb0, 0); // EOI
+            lapic_write(0xb0, 0); // EOI before a possible context switch
+            if iron64_kernel_core::sched::is_initialized() {
+                iron64_kernel_core::sched::tick();
+            }
         }
         vector if vector == SPURIOUS_VECTOR as u64 => {}
         vector if (PIC_BASE as u64..PIC_BASE as u64 + 16).contains(&vector) => {

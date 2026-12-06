@@ -233,7 +233,7 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
     match command {
         "help" => write_str(
             console,
-            "Commands: help, version, clear, mem, uptime, echo <text>, unicode <text>, utf-test, crypto-test, ssh-info, halt\n",
+            "Commands: help, version, clear, mem, uptime, ps, echo <text>, unicode <text>, utf-test, crypto-test, ssh-info, halt\n",
         ),
         "version" => {
             write_str(console, "IRON64 ");
@@ -265,6 +265,30 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
             }
             None => write_str(console, "No timer on this architecture\n"),
         },
+        #[cfg(feature = "alloc")]
+        "ps" if crate::sched::is_initialized() => {
+            write_str(console, "  ID  STATE     TICKS  NAME\n");
+            crate::sched::for_each_thread(|thread| {
+                write_str(console, if thread.current { "* " } else { "  " });
+                let id = thread.id as usize;
+                if id < 10 {
+                    write_str(console, " ");
+                }
+                write_decimal(console, id);
+                write_str(console, "  ");
+                write_str(console, thread.state.name());
+                for _ in thread.state.name().len()..10 {
+                    write_str(console, " ");
+                }
+                write_decimal(console, thread.ticks as usize);
+                write_str(console, "  ");
+                write_str(console, thread.name);
+                write_str(console, "\n");
+            });
+            write_str(console, "context switches: ");
+            write_decimal(console, crate::sched::context_switches() as usize);
+            write_str(console, "\n");
+        }
         "mem" => match console.memory_info() {
             Some(info) => {
                 write_str(console, "RAM usable: ");

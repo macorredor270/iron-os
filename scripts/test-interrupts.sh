@@ -9,7 +9,7 @@ boot_and_type() {
     local log="$1" input="$2"
     shift 2
     set +e
-    (sleep 6; printf '%b' "$input"; sleep 3) | timeout 12s "$@" \
+    (sleep 8; printf '%b' "$input"; sleep 3) | timeout 16s "$@" \
         -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
     local status=$?
     set -e
@@ -33,10 +33,12 @@ case_arch() {
     local arch="$1" faults="$2"
     shift 2
     local log="$ROOT/build/interrupts-$arch.log"
-    boot_and_type "$log" 'uptime\rfault bp\ruptime\r' "$@"
+    boot_and_type "$log" 'uptime\rfault bp\ruptime\rps\r' "$@"
     expect "$arch timer, uptime and returning breakpoint" "$log" \
         "Exception path verified" "[OK] Timer interrupts arriving" \
         "Breakpoint handled; execution continued" "up "
+    expect "$arch scheduler (preemption, FP/SIMD state, sleep, exit, ps)" "$log" \
+        "[OK] Scheduler self-test passed" "  ID  STATE     TICKS  NAME" "context switches: "
     grep -aq '\[FAIL\]' "$log" && { echo "FAIL: $arch reported a failure" >&2; cat "$log" >&2; exit 1; }
     for fault in $faults; do
         log="$ROOT/build/interrupts-$arch-$fault.log"

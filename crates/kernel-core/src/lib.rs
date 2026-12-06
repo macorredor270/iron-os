@@ -4,6 +4,8 @@ pub mod heap;
 pub mod memory;
 pub mod memtest;
 pub mod runtime;
+#[cfg(feature = "alloc")]
+pub mod sched;
 pub mod sync;
 pub mod terminal;
 pub mod text;

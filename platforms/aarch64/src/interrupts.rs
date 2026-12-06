@@ -79,8 +79,50 @@ iron64_vector_common:
     mrs x3, spsr_el1
     stp x30, x2, [sp, #240]
     str x3, [sp, #256]
-    mov x1, sp
+    // Rust handlers may use FP/SIMD registers: save the interrupted code's
+    // q0-q31, FPSR and FPCR (they are part of every thread's context).
+    sub sp, sp, #528
+    stp q0, q1, [sp, #16]
+    stp q2, q3, [sp, #48]
+    stp q4, q5, [sp, #80]
+    stp q6, q7, [sp, #112]
+    stp q8, q9, [sp, #144]
+    stp q10, q11, [sp, #176]
+    stp q12, q13, [sp, #208]
+    stp q14, q15, [sp, #240]
+    stp q16, q17, [sp, #272]
+    stp q18, q19, [sp, #304]
+    stp q20, q21, [sp, #336]
+    stp q22, q23, [sp, #368]
+    stp q24, q25, [sp, #400]
+    stp q26, q27, [sp, #432]
+    stp q28, q29, [sp, #464]
+    stp q30, q31, [sp, #496]
+    mrs x9, fpsr
+    mrs x10, fpcr
+    stp x9, x10, [sp, #0]
+    add x1, sp, #528
     bl iron64_exception
+    ldp x9, x10, [sp, #0]
+    msr fpsr, x9
+    msr fpcr, x10
+    ldp q0, q1, [sp, #16]
+    ldp q2, q3, [sp, #48]
+    ldp q4, q5, [sp, #80]
+    ldp q6, q7, [sp, #112]
+    ldp q8, q9, [sp, #144]
+    ldp q10, q11, [sp, #176]
+    ldp q12, q13, [sp, #208]
+    ldp q14, q15, [sp, #240]
+    ldp q16, q17, [sp, #272]
+    ldp q18, q19, [sp, #304]
+    ldp q20, q21, [sp, #336]
+    ldp q22, q23, [sp, #368]
+    ldp q24, q25, [sp, #400]
+    ldp q26, q27, [sp, #432]
+    ldp q28, q29, [sp, #464]
+    ldp q30, q31, [sp, #496]
+    add sp, sp, #528
     ldp x30, x2, [sp, #240]
     ldr x3, [sp, #256]
     msr elr_el1, x2
@@ -249,11 +291,14 @@ fn irq() {
     if id == SPURIOUS {
         return;
     }
+    mmio_write(gicc + 0x10, acknowledge); // EOI before a possible switch
     if id == VIRTUAL_TIMER_PPI {
         TICKS.fetch_add(1, Ordering::Relaxed);
         arm_timer();
+        if iron64_kernel_core::sched::is_initialized() {
+            iron64_kernel_core::sched::tick();
+        }
     }
-    mmio_write(gicc + 0x10, acknowledge);
 }
 
 fn exception_class(class: u64) -> &'static str {

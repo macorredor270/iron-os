@@ -8,6 +8,7 @@ use iron64_kernel_core::MemoryInfo;
 mod interrupts;
 mod mm;
 mod serial;
+mod threads;
 
 const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 const IRON64_BOOT_MAGIC: u32 = 0x4952_4F4E;
@@ -55,7 +56,24 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
     }
 
     match interrupts::init() {
-        Ok(()) => INTERRUPTS_READY.store(true, Ordering::Release),
+        Ok(()) => {
+            INTERRUPTS_READY.store(true, Ordering::Release);
+            threads::init(interrupts::HZ);
+            match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
+                Ok(switches) => {
+                    serial::write_str(
+                        "[OK] Scheduler self-test passed (preemption, FP/SIMD state, sleep, exit; ",
+                    );
+                    serial::write_dec(switches);
+                    serial::write_str(" context switches)\n");
+                }
+                Err(message) => {
+                    serial::write_str("[FAIL] Scheduler self-test: ");
+                    serial::write_str(message);
+                    serial::write_str("\n");
+                }
+            }
+        }
         Err(message) => {
             serial::write_str("[FAIL] Interrupts disabled: ");
             serial::write_str(message);

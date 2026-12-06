@@ -6,7 +6,17 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Number of spin locks currently held. The scheduler never preempts a
+/// thread while this is non-zero: on a single CPU, switching away from a lock
+/// holder would make the next thread that wants the lock spin forever.
+static LOCKS_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// True when no spin lock is held, so preemption is safe.
+pub fn preemption_allowed() -> bool {
+    LOCKS_HELD.load(Ordering::Acquire) == 0
+}
 
 pub struct SpinLock<T> {
     locked: AtomicBool,
@@ -26,6 +36,7 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        LOCKS_HELD.fetch_add(1, Ordering::AcqRel);
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -39,10 +50,17 @@ impl<T> SpinLock<T> {
     }
 
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        self.locked
+        LOCKS_HELD.fetch_add(1, Ordering::AcqRel);
+        let acquired = self
+            .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| SpinLockGuard { lock: self })
+            .is_ok();
+        if acquired {
+            Some(SpinLockGuard { lock: self })
+        } else {
+            LOCKS_HELD.fetch_sub(1, Ordering::AcqRel);
+            None
+        }
     }
 }
 
@@ -68,6 +86,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        LOCKS_HELD.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -84,5 +103,6 @@ mod tests {
             assert!(lock.try_lock().is_none());
         }
         assert_eq!(*lock.try_lock().unwrap(), 6);
+        assert!(super::preemption_allowed());
     }
 }

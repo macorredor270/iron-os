@@ -8,6 +8,7 @@ use iron64_kernel_core::MemoryInfo;
 
 mod interrupts;
 mod mm;
+mod threads;
 use core::ptr::{read_volatile, write_volatile};
 
 global_asm!(
@@ -301,7 +302,24 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
     }
 
     match interrupts::init() {
-        Ok(()) => INTERRUPTS_READY.store(true, Ordering::Release),
+        Ok(()) => {
+            INTERRUPTS_READY.store(true, Ordering::Release);
+            threads::init(interrupts::HZ);
+            match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
+                Ok(switches) => {
+                    puts(
+                        "[OK] Scheduler self-test passed (preemption, FP/SIMD state, sleep, exit; ",
+                    );
+                    put_dec(switches);
+                    puts(" context switches)\n");
+                }
+                Err(message) => {
+                    puts("[FAIL] Scheduler self-test: ");
+                    puts(message);
+                    puts("\n");
+                }
+            }
+        }
         Err(message) => {
             puts("[FAIL] Interrupts disabled: ");
             puts(message);

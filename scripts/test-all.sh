@@ -8,7 +8,7 @@ for manifest in Cargo.toml crates/kernel-core/Cargo.toml platforms/x86_32/Cargo.
     cargo fmt --manifest-path "$ROOT/$manifest" --check
 done
 
-cargo test --manifest-path "$ROOT/crates/kernel-core/Cargo.toml" --target x86_64-unknown-linux-gnu
+cargo test --manifest-path "$ROOT/crates/kernel-core/Cargo.toml" --target x86_64-unknown-linux-gnu --features alloc
 "$ROOT/scripts/test-native-boot.sh"
 "$ROOT/scripts/test-memory.sh"
 "$ROOT/scripts/test-interrupts.sh"

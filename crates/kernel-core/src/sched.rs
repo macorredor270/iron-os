@@ -1,0 +1,493 @@
+//! Preemptive round-robin scheduler for kernel threads (single CPU).
+//!
+//! The policy and bookkeeping live here; each architecture supplies the
+//! low-level pieces through [`ArchOps`]: the context switch, the initial
+//! stack of a new thread, and interrupt masking.
+//!
+//! Rules:
+//! - Scheduler state is only touched with interrupts disabled.
+//! - The timer interrupt calls [`tick`]; it preempts the current thread only
+//!   when no spin lock is held (see `sync::preemption_allowed`).
+//! - A thread that returns from its entry function exits; its stack is freed
+//!   later by another thread (a thread can never free the stack it runs on).
+
+extern crate alloc;
+
+use crate::sync::{SpinLock, preemption_allowed};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub type ThreadId = u32;
+
+/// Architecture hooks.
+#[derive(Clone, Copy)]
+pub struct ArchOps {
+    /// Saves the callee-saved state on the current stack, stores the stack
+    /// pointer through `save`, switches to `load` and restores from there.
+    pub switch: unsafe fn(save: *mut usize, load: usize),
+    /// Builds the first frame of a new thread on a stack ending at `top` so
+    /// that the first switch to it calls `entry(argument)` with interrupts
+    /// enabled, and then `exit_current()`. Returns the initial stack pointer.
+    pub prepare: fn(top: usize, entry: fn(usize), argument: usize) -> usize,
+    /// Disables interrupts, returning whether they were enabled.
+    pub disable_interrupts: fn() -> bool,
+    pub restore_interrupts: fn(bool),
+    /// Waits for the next interrupt (used by the idle thread).
+    pub wait_for_interrupt: fn(),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Ready,
+    Running,
+    Sleeping { until: u64 },
+    Dead,
+}
+
+impl State {
+    pub const fn name(self) -> &'static str {
+        match self {
+            State::Ready => "ready",
+            State::Running => "running",
+            State::Sleeping { .. } => "sleeping",
+            State::Dead => "dead",
+        }
+    }
+}
+
+const STACK_SIZE: usize = 64 * 1024;
+
+/// 16-byte aligned stack storage.
+#[repr(C, align(16))]
+struct StackChunk([u8; 16]);
+
+struct Thread {
+    id: ThreadId,
+    name: &'static str,
+    state: State,
+    stack_pointer: usize,
+    /// Owns the thread's stack (freed when the thread is reaped). `None` for
+    /// the boot thread, which keeps the boot stack.
+    #[allow(dead_code)]
+    stack: Option<Box<[StackChunk]>>,
+    ticks: u64,
+    idle: bool,
+}
+
+struct Scheduler {
+    /// Boxed so `stack_pointer` addresses stay stable while the vector grows.
+    threads: Vec<Box<Thread>>,
+    current: usize,
+    next_id: ThreadId,
+    ticks: u64,
+    hz: u64,
+}
+
+/// Snapshot of one thread for `ps`.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadInfo {
+    pub id: ThreadId,
+    pub name: &'static str,
+    pub state: State,
+    pub ticks: u64,
+    pub current: bool,
+}
+
+static SCHEDULER: SpinLock<Option<Scheduler>> = SpinLock::new(None);
+static OPS: SpinLock<Option<ArchOps>> = SpinLock::new(None);
+static SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+fn ops() -> ArchOps {
+    OPS.lock().expect("scheduler not initialized")
+}
+
+/// Runs `body` with interrupts disabled and the scheduler locked.
+fn with_scheduler<R>(body: impl FnOnce(&mut Scheduler) -> R) -> R {
+    let ops = ops();
+    let enabled = (ops.disable_interrupts)();
+    let result = {
+        let mut guard = SCHEDULER.lock();
+        body(guard.as_mut().expect("scheduler not initialized"))
+    };
+    (ops.restore_interrupts)(enabled);
+    result
+}
+
+fn idle_thread(_: usize) {
+    let wait = ops().wait_for_interrupt;
+    loop {
+        wait();
+    }
+}
+
+/// Turns the running boot context into thread 0 ("main") and starts the
+/// idle thread. `hz` is the timer frequency.
+pub fn init(arch: ArchOps, hz: u64) {
+    *OPS.lock() = Some(arch);
+    let main = Box::new(Thread {
+        id: 0,
+        name: "main",
+        state: State::Running,
+        stack_pointer: 0,
+        stack: None,
+        ticks: 0,
+        idle: false,
+    });
+    let mut threads = Vec::new();
+    threads.push(main);
+    *SCHEDULER.lock() = Some(Scheduler {
+        threads,
+        current: 0,
+        next_id: 1,
+        ticks: 0,
+        hz,
+    });
+    let id = spawn("idle", idle_thread, 0);
+    with_scheduler(|scheduler| {
+        if let Some(thread) = scheduler.threads.iter_mut().find(|thread| thread.id == id) {
+            thread.idle = true;
+        }
+    });
+}
+
+pub fn is_initialized() -> bool {
+    OPS.lock().is_some()
+}
+
+/// Creates a ready thread that runs `entry(argument)`.
+pub fn spawn(name: &'static str, entry: fn(usize), argument: usize) -> ThreadId {
+    let chunks = STACK_SIZE / size_of::<StackChunk>();
+    let mut stack: Box<[StackChunk]> = (0..chunks).map(|_| StackChunk([0; 16])).collect();
+    let top = stack.as_mut_ptr() as usize + STACK_SIZE;
+    let stack_pointer = (ops().prepare)(top, entry, argument);
+    with_scheduler(|scheduler| {
+        let id = scheduler.next_id;
+        scheduler.next_id += 1;
+        scheduler.threads.push(Box::new(Thread {
+            id,
+            name,
+            state: State::Ready,
+            stack_pointer,
+            stack: Some(stack),
+            ticks: 0,
+            idle: false,
+        }));
+        id
+    })
+}
+
+impl Scheduler {
+    /// Picks the next thread and returns the switch addresses, or `None` to
+    /// keep running the current one.
+    fn pick_next(&mut self) -> Option<(*mut usize, usize)> {
+        // Free threads that died earlier (never the current one).
+        let current_id = self.threads[self.current].id;
+        self.threads
+            .retain(|thread| thread.state != State::Dead || thread.id == current_id);
+        self.current = self
+            .threads
+            .iter()
+            .position(|thread| thread.id == current_id)
+            .unwrap_or(0);
+
+        let ticks = self.ticks;
+        for thread in self.threads.iter_mut() {
+            if let State::Sleeping { until } = thread.state
+                && until <= ticks
+            {
+                thread.state = State::Ready;
+            }
+        }
+
+        let count = self.threads.len();
+        let runnable = |thread: &Thread| matches!(thread.state, State::Ready | State::Running);
+        let next = (1..=count)
+            .map(|offset| (self.current + offset) % count)
+            .find(|&index| runnable(&self.threads[index]) && !self.threads[index].idle)
+            .or_else(|| {
+                (0..count).find(|&index| runnable(&self.threads[index]) && self.threads[index].idle)
+            })?;
+        if next == self.current {
+            return None;
+        }
+        if self.threads[self.current].state == State::Running {
+            self.threads[self.current].state = State::Ready;
+        }
+        self.threads[next].state = State::Running;
+        let save: *mut usize = &mut self.threads[self.current].stack_pointer;
+        let load = self.threads[next].stack_pointer;
+        self.current = next;
+        Some((save, load))
+    }
+}
+
+/// Gives up the CPU if another thread is ready.
+pub fn schedule() {
+    let ops = ops();
+    let enabled = (ops.disable_interrupts)();
+    let switch = SCHEDULER.lock().as_mut().and_then(Scheduler::pick_next);
+    if let Some((save, load)) = switch {
+        SWITCHES.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: both stack pointers belong to live threads; interrupts are
+        // off and the scheduler lock was released above.
+        unsafe { (ops.switch)(save, load) };
+    }
+    (ops.restore_interrupts)(enabled);
+}
+
+pub fn yield_now() {
+    schedule();
+}
+
+/// Timer interrupt hook: counts the tick, wakes sleepers and preempts.
+/// Must be called with interrupts disabled, after the interrupt EOI.
+pub fn tick() {
+    let Some(mut guard) = SCHEDULER.try_lock() else {
+        return;
+    };
+    let Some(scheduler) = guard.as_mut() else {
+        return;
+    };
+    scheduler.ticks += 1;
+    let current = scheduler.current;
+    scheduler.threads[current].ticks += 1;
+    drop(guard);
+    if preemption_allowed() {
+        schedule();
+    }
+}
+
+pub fn current_id() -> ThreadId {
+    with_scheduler(|scheduler| scheduler.threads[scheduler.current].id)
+}
+
+/// Sleeps for at least `milliseconds` (rounded up to whole ticks).
+pub fn sleep_ms(milliseconds: u64) {
+    with_scheduler(|scheduler| {
+        let ticks = (milliseconds * scheduler.hz).div_ceil(1000).max(1);
+        let until = scheduler.ticks + ticks;
+        let current = scheduler.current;
+        scheduler.threads[current].state = State::Sleeping { until };
+    });
+    schedule();
+}
+
+/// Ends the current thread. Called when an entry function returns.
+pub fn exit_current() -> ! {
+    with_scheduler(|scheduler| {
+        let current = scheduler.current;
+        scheduler.threads[current].state = State::Dead;
+    });
+    schedule();
+    unreachable!("a dead thread was scheduled again");
+}
+
+/// Waits until thread `id` has finished.
+pub fn join(id: ThreadId) {
+    loop {
+        let alive = with_scheduler(|scheduler| {
+            scheduler
+                .threads
+                .iter()
+                .any(|thread| thread.id == id && thread.state != State::Dead)
+        });
+        if !alive {
+            return;
+        }
+        sleep_ms(1);
+    }
+}
+
+pub fn context_switches() -> u64 {
+    SWITCHES.load(Ordering::Relaxed)
+}
+
+/// Calls `visit` for every thread (for `ps`).
+pub fn for_each_thread(mut visit: impl FnMut(ThreadInfo)) {
+    let snapshot: Vec<ThreadInfo> = with_scheduler(|scheduler| {
+        scheduler
+            .threads
+            .iter()
+            .enumerate()
+            .map(|(index, thread)| ThreadInfo {
+                id: thread.id,
+                name: thread.name,
+                state: thread.state,
+                ticks: thread.ticks,
+                current: index == scheduler.current,
+            })
+            .collect()
+    });
+    for info in snapshot {
+        visit(info);
+    }
+}
+
+/// Boot self-test: two threads that never yield must both make progress
+/// (proves timer preemption), two preempted floating-point threads must get
+/// bit-exact results (FP/SIMD state preserved), a sleeper must wake on time,
+/// and every thread must exit and be reaped.
+pub fn self_test(uptime_ms: fn() -> u64) -> Result<u64, &'static str> {
+    static BUSY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static WAKEUPS: AtomicU64 = AtomicU64::new(0);
+    static STOP: AtomicU64 = AtomicU64::new(0);
+    static FLOAT_RESULTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    const FLOAT_STEPS: u32 = 2_000_000;
+
+    /// Long floating-point computation whose intermediate values live in
+    /// FP/SIMD registers; any register corruption by an interrupt or a
+    /// context switch changes the final bits.
+    fn float_work(seed: usize) -> u64 {
+        let mut accumulator = core::hint::black_box(seed as f64 + 0.25);
+        let mut other = core::hint::black_box(1.0f64 / (seed as f64 + 3.0));
+        for step in 0..FLOAT_STEPS {
+            accumulator = accumulator * 0.999_999 + other * (step as f64);
+            other = other * 1.000_001 - accumulator * 1e-12;
+        }
+        (accumulator + other).to_bits()
+    }
+    fn float_thread(slot: usize) {
+        FLOAT_RESULTS[slot].store(float_work(slot + 1), Ordering::Relaxed);
+    }
+
+    fn busy(slot: usize) {
+        while STOP.load(Ordering::Relaxed) == 0 {
+            BUSY[slot].fetch_add(1, Ordering::Relaxed);
+            core::hint::spin_loop();
+        }
+    }
+    fn sleeper(_: usize) {
+        for _ in 0..3 {
+            sleep_ms(50);
+            WAKEUPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Reference values, computed before any other thread exists.
+    let expected = [float_work(1), float_work(2)];
+
+    let start = uptime_ms();
+    let f0 = spawn("float-0", float_thread, 0);
+    let f1 = spawn("float-1", float_thread, 1);
+    let a = spawn("busy-a", busy, 0);
+    let b = spawn("busy-b", busy, 1);
+    let c = spawn("sleeper", sleeper, 0);
+    sleep_ms(300);
+    STOP.store(1, Ordering::Relaxed);
+    join(a);
+    join(b);
+    join(c);
+    join(f0);
+    join(f1);
+    let elapsed = uptime_ms() - start;
+    if BUSY[0].load(Ordering::Relaxed) == 0 || BUSY[1].load(Ordering::Relaxed) == 0 {
+        return Err("a busy thread never ran: no preemption");
+    }
+    for (slot, value) in expected.iter().enumerate() {
+        if FLOAT_RESULTS[slot].load(Ordering::Relaxed) != *value {
+            return Err("FP/SIMD state was corrupted across preemption");
+        }
+    }
+    if WAKEUPS.load(Ordering::Relaxed) != 3 {
+        return Err("the sleeping thread did not wake three times");
+    }
+    if elapsed < 150 {
+        return Err("sleeps returned too early");
+    }
+    // Let the reaper run once more, then only main and idle may remain.
+    yield_now();
+    let mut remaining = 0;
+    for_each_thread(|_| remaining += 1);
+    if remaining != 2 {
+        return Err("finished threads were not reaped");
+    }
+    Ok(context_switches())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Scheduler, StackChunk, State, Thread};
+    extern crate std;
+    use std::boxed::Box;
+    use std::vec::Vec;
+
+    fn thread(id: u32, state: State, idle: bool) -> Box<Thread> {
+        Box::new(Thread {
+            id,
+            name: "t",
+            state,
+            stack_pointer: 0x1000 * id as usize,
+            stack: Some(Box::new([StackChunk([0; 16])])),
+            ticks: 0,
+            idle,
+        })
+    }
+
+    fn scheduler(threads: Vec<Box<Thread>>) -> Scheduler {
+        Scheduler {
+            threads,
+            current: 0,
+            next_id: 10,
+            ticks: 0,
+            hz: 100,
+        }
+    }
+
+    #[test]
+    fn round_robin_skips_idle_while_work_exists() {
+        let mut s = scheduler(std::vec![
+            thread(0, State::Running, false),
+            thread(1, State::Ready, true),
+            thread(2, State::Ready, false),
+            thread(3, State::Ready, false),
+        ]);
+        let order: Vec<u32> = (0..4)
+            .map(|_| {
+                let (_, load) = s.pick_next().unwrap();
+                (load / 0x1000) as u32
+            })
+            .collect();
+        assert_eq!(order, [2, 3, 0, 2]);
+        assert_eq!(
+            s.threads
+                .iter()
+                .filter(|t| t.state == State::Running)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn idle_runs_only_when_nothing_else_can() {
+        let mut s = scheduler(std::vec![
+            thread(0, State::Running, false),
+            thread(1, State::Ready, true),
+        ]);
+        // Current is runnable and is the only real thread: keep running.
+        assert!(s.pick_next().is_none());
+        s.threads[0].state = State::Sleeping { until: 5 };
+        let (_, load) = s.pick_next().unwrap();
+        assert_eq!(load, 0x1000);
+        // Wake-up happens once the tick count reaches the deadline.
+        s.ticks = 5;
+        let (_, load) = s.pick_next().unwrap();
+        assert_eq!(load, 0);
+    }
+
+    #[test]
+    fn dead_threads_are_reaped_but_never_the_current_one() {
+        let mut s = scheduler(std::vec![
+            thread(0, State::Running, false),
+            thread(1, State::Ready, true),
+            thread(2, State::Dead, false),
+        ]);
+        s.threads[0].state = State::Dead;
+        let (_, load) = s.pick_next().unwrap(); // switches to idle
+        assert_eq!(load, 0x1000);
+        // Thread 2 was reaped; thread 0 survives until it is no longer current.
+        assert_eq!(s.threads.iter().map(|t| t.id).collect::<Vec<_>>(), [0, 1]);
+        assert!(s.pick_next().is_none());
+        assert_eq!(s.threads.iter().map(|t| t.id).collect::<Vec<_>>(), [1]);
+    }
+}

@@ -95,10 +95,24 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 
 **Prueba (superada):** `scripts/test-interrupts.sh`. Timer, `uptime` y breakpoint que vuelve en las tres arquitecturas; page fault, opcode inválido, división por cero y double fault con pila rota diagnosticados en x86-64 y x86-32; data abort e instrucción indefinida en AArch64; AArch64 entrando en EL2.
 
-### H4 — Scheduler ⏳
-Threads de kernel, context switch, scheduler preemptivo y sincronización. SMP más adelante, en H9.
+### H4 — Scheduler ✅ (una CPU)
+- Planificador round-robin preemptivo común (`crates/kernel-core/src/sched.rs`): hilos del kernel con pila propia de 64 KiB, quantum de un tick (10 ms), `sleep_ms`, `yield_now`, `join`, salida al volver de la función, liberación diferida de pilas y un hilo `idle` que sólo corre cuando no hay nada más.
+- Cambio de contexto por arquitectura:
+  - x86-64: registros callee-saved; el kernel es soft-float.
+  - x86-32: EBX/ESI/EDI/EBP, más `fxsave`/`fxrstor` en cada interrupción.
+  - AArch64: x19–x30 y d8–d15, más q0–q31/FPSR/FPCR en cada excepción.
+- **Expulsión segura:** el timer no expulsa a un hilo que tiene un spinlock cogido. Así se evita el interbloqueo en una sola CPU, por ejemplo con el heap.
+- **Bug corregido de H3:** los manejadores de interrupción podían pisar los registros SSE (x86-32) o NEON (AArch64) del código interrumpido.
+- Comando `ps`.
+- **Pendiente:** SMP, en H9, con locks que deshabiliten interrupciones y colas por CPU.
 
-**Prueba:** varios threads intercalados por el timer.
+**Prueba (superada):** en las tres arquitecturas activas:
+- Dos hilos que nunca ceden la CPU avanzan los dos (expulsión por el timer).
+- Dos hilos de coma flotante, expulsados a mitad de cálculo, obtienen el resultado bit a bit exacto.
+- Un hilo que duerme despierta 3 veces a tiempo.
+- Todos los hilos terminados se liberan.
+
+Prueba negativa: quitando `fxsave`, el test falla.
 
 ### H5 — Modo usuario, syscalls y ELF ⏳
 - Ring 3, `syscall`/`sysret` y espacios de direcciones por proceso.

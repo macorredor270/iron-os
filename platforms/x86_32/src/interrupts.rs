@@ -69,10 +69,14 @@ iron32_isr_common:
     pushad
     mov ebp, esp
     and esp, -16                 /* the i686 Rust ABI expects 16-byte alignment */
+    sub esp, 512                 /* Rust uses SSE2: save the interrupted x87/SSE state */
+    fxsave [esp]
     sub esp, 12
     push ebp
     cld
     call iron32_interrupt
+    add esp, 16
+    fxrstor [esp]
     mov esp, ebp
     popad
     add esp, 8
@@ -411,7 +415,10 @@ extern "C" fn iron32_interrupt(frame: &mut Frame) {
         }
         TIMER_VECTOR => {
             TICKS.fetch_add(1, Ordering::Relaxed);
-            lapic_write(0xb0, 0);
+            lapic_write(0xb0, 0); // EOI before a possible context switch
+            if iron64_kernel_core::sched::is_initialized() {
+                iron64_kernel_core::sched::tick();
+            }
         }
         SPURIOUS_VECTOR => {}
         vector if (PIC_BASE as u32..PIC_BASE as u32 + 16).contains(&vector) => {}
