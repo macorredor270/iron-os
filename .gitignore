@@ -9,3 +9,4 @@
 
 # Nested platform lockfiles
 platforms/*/Cargo.lock
+guardian/Cargo.lock

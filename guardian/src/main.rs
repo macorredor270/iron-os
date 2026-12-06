@@ -1,0 +1,282 @@
+//! IRON64 Guardian: the level above the whole system.
+//!
+//! G1 (this stage): loaded by IRON64's own MBR before anything else. It owns
+//! the protected disk zone (known-good kernels, password), offers a rescue
+//! terminal reachable only at boot and with a password, and launches IRON64
+//! through Multiboot2: the 64-bit kernel when the CPU has long mode, the
+//! 32-bit one otherwise. Hardware isolation (hypervisor) arrives in G2/G3.
+
+#![no_std]
+#![no_main]
+extern crate alloc;
+
+mod ata;
+mod console;
+mod launch;
+mod rescue;
+mod store;
+
+use alloc::vec::Vec;
+use console::{put_dec, puts};
+use core::arch::global_asm;
+use core::panic::PanicInfo;
+use iron64_kernel_core::heap::KernelHeap;
+
+global_asm!(
+    r#"
+    .section .boot16, "ax"
+    .code16
+    .global guardian_boot16
+guardian_boot16:
+    cli
+    cld
+    mov ax, cs
+    mov ds, ax
+    xor ax, ax
+    mov ss, ax
+    mov sp, 0x7c00
+    in al, 0x92                  /* A20 through the fast gate */
+    or al, 0x02
+    and al, 0xfe
+    out 0x92, al
+    /* BIOS E820 map at 0x1000: +0 count, +4 entry size (24), +8 entries. */
+    xor ax, ax
+    mov es, ax
+    mov di, 0x1008
+    xor ebx, ebx
+    xor bp, bp
+    sti
+2:
+    mov eax, 0xe820
+    mov edx, 0x534d4150
+    mov ecx, 24
+    mov dword ptr es:[di + 20], 1
+    int 0x15
+    jc 4f
+    cmp eax, 0x534d4150
+    jne 4f
+    jcxz 3f
+    inc bp
+    add di, 24
+3:
+    test ebx, ebx
+    jz 4f
+    cmp bp, 128
+    jb 2b
+4:
+    cli
+    mov word ptr es:[0x1000], bp
+    mov word ptr es:[0x1002], 0
+    mov dword ptr es:[0x1004], 24
+    .byte 0x0f, 0x01, 0x16       /* lgdt [disp16], DS base = 0x10000 */
+    .short guardian_boot_gdt_pointer - guardian_boot16
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    .byte 0x66, 0xea             /* jmp dword 0x08:guardian_pm */
+    .long guardian_pm
+    .short 0x08
+    .code32
+guardian_pm:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, 0x7c00
+    /* CPUID and SSE2 are required by the Rust code. */
+    pushfd
+    pop eax
+    mov ecx, eax
+    xor eax, 0x00200000
+    push eax
+    popfd
+    pushfd
+    pop eax
+    cmp eax, ecx
+    je 9f
+    mov eax, 1
+    cpuid
+    test edx, 0x04000000
+    jz 9f
+    /* Move the payload to its link address (8 MiB), clear BSS and stack. */
+    mov esi, offset __payload_load
+    mov edi, offset __payload_start
+    mov ecx, offset __payload_end
+    sub ecx, edi
+    rep movsb
+    mov edi, offset __bss_start
+    mov ecx, offset __stack_top
+    sub ecx, edi
+    xor eax, eax
+    rep stosb
+    mov eax, cr0
+    and eax, 0xfffffffb
+    or eax, 0x00000002
+    mov cr0, eax
+    mov eax, cr4
+    or eax, 0x00000600
+    mov cr4, eax
+    /* From here on nothing below 1 MiB is needed: kernels get loaded there. */
+    lgdt [guardian_gdt_pointer]
+    .byte 0xea                   /* jmp 0x08:guardian_reload */
+    .long guardian_reload
+    .short 0x08
+9:  mov esi, offset guardian_no_sse2
+    mov dx, 0x3f8
+8:  lodsb
+    test al, al
+    jz 7f
+    out dx, al
+    jmp 8b
+7:  cli
+    hlt
+    jmp 7b
+guardian_no_sse2:
+    .asciz "\r\nIRON64 Guardian: CPU without CPUID/SSE2 is not supported\r\n"
+
+    .balign 8
+guardian_boot_gdt:
+    .quad 0x0000000000000000
+    .quad 0x00cf9a000000ffff
+    .quad 0x00cf92000000ffff
+guardian_boot_gdt_end:
+guardian_boot_gdt_pointer:
+    .short guardian_boot_gdt_end - guardian_boot_gdt - 1
+    .long guardian_boot_gdt
+
+    .section .text.guardian_entry, "ax"
+guardian_reload:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, offset __stack_top
+    and esp, -16
+    sub esp, 12
+    push 0x1000
+    call guardian_main
+6:  cli
+    hlt
+    jmp 6b
+
+    .section .rodata.guardian_gdt, "a"
+    .balign 8
+guardian_gdt:
+    .quad 0x0000000000000000
+    .quad 0x00cf9a000000ffff     /* 0x08: ring-0 32-bit code, flat */
+    .quad 0x00cf92000000ffff     /* 0x10: ring-0 data, flat */
+guardian_gdt_end:
+guardian_gdt_pointer:
+    .short guardian_gdt_end - guardian_gdt - 1
+    .long guardian_gdt
+"#
+);
+
+/// Start of the memory the Guardian keeps for itself (never given to IRON64).
+pub const GUARDIAN_BASE: u64 = 0x0080_0000;
+pub const GUARDIAN_SIZE: u64 = 0x0080_0000;
+
+const HEAP_SIZE: usize = 4 << 20;
+
+#[global_allocator]
+static HEAP: KernelHeap = KernelHeap::new();
+
+#[repr(C, align(16))]
+struct HeapMemory([u8; HEAP_SIZE]);
+static mut HEAP_MEMORY: HeapMemory = HeapMemory([0; HEAP_SIZE]);
+
+/// One BIOS E820 entry: base, length, type.
+#[derive(Clone, Copy)]
+pub struct E820 {
+    pub base: u64,
+    pub length: u64,
+    pub kind: u32,
+}
+
+fn read_e820(address: usize) -> Vec<E820> {
+    // SAFETY: written by the real-mode trampoline; bounded to 128 entries.
+    unsafe {
+        let count = ((address as *const u16).read_volatile() as usize).min(128);
+        (0..count)
+            .map(|index| {
+                let entry = (address + 8 + index * 24) as *const u8;
+                E820 {
+                    base: entry.cast::<u64>().read_unaligned(),
+                    length: entry.add(8).cast::<u64>().read_unaligned(),
+                    kind: entry.add(16).cast::<u32>().read_unaligned(),
+                }
+            })
+            .collect()
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn guardian_main(e820_address: u32) -> ! {
+    console::init();
+    puts("\n========================================\n");
+    puts(" IRON64 Guardian\n");
+    puts("========================================\n");
+    // SAFETY: the static buffer is used only by the heap.
+    unsafe { HEAP.add_region((&raw mut HEAP_MEMORY) as usize, HEAP_SIZE) };
+    let memory = read_e820(e820_address as usize);
+    let ram: u64 = memory
+        .iter()
+        .filter(|entry| entry.kind == 1)
+        .map(|entry| entry.length)
+        .sum();
+    puts("[guardian] RAM ");
+    put_dec(ram >> 20);
+    puts(" MiB, CPU ");
+    puts(if launch::long_mode() {
+        "with 64-bit long mode\n"
+    } else {
+        "32-bit only\n"
+    });
+    if ram < 32 << 20 {
+        puts("[guardian] at least 32 MiB of RAM are required\n");
+    }
+
+    match ata::init() {
+        Ok(sectors) => {
+            puts("[guardian] disk: ");
+            put_dec(sectors / 2048);
+            puts(" MiB (ATA)\n");
+        }
+        Err(message) => {
+            puts("[guardian] disk error: ");
+            puts(message);
+            puts("\n");
+            rescue::enter(&memory);
+        }
+    }
+
+    if rescue::offer() {
+        rescue::enter(&memory);
+    }
+    if let Err(message) = launch::boot_default(&memory) {
+        puts("[guardian] cannot start IRON64: ");
+        puts(message);
+        puts("\n");
+    }
+    rescue::enter(&memory)
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    puts("\n[guardian] PANIC");
+    if let Some(location) = info.location() {
+        puts(" at ");
+        puts(location.file());
+        puts(":");
+        put_dec(location.line() as u64);
+    }
+    puts("\n");
+    loop {
+        // SAFETY: stop for good.
+        unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}

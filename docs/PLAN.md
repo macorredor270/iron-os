@@ -49,6 +49,21 @@ IRON64 se orienta primero a **desarrollo y servidores sin pantalla**, no a uso d
 - **El TLS propio e `iron-curl` dejan de ser urgentes.** Node trae OpenSSL y OpenSSH trae su criptografía, así que para HTTPS y SSH basta con que el kernel dé sockets TCP. Quedan como objetivo opcional a largo plazo, igual que el SSH propio.
 - **Orden de hardware real:** servidores y VPS (H14) → Raspberry Pi (H15) → escritorio (H16).
 
+## Niveles de privilegio
+
+De menos a más poder:
+
+1. **Usuario (ring 3 / EL0).** Los programas de siempre.
+2. **Sandbox por programa.** Cada programa corre encerrado y no puede salir:
+   - El kernel le da sólo los permisos que declara (ficheros, red, dispositivos) y filtra sus syscalls; por defecto, nada.
+   - Modo reforzado: el programa corre en su propia máquina virtual ligera del Guardián, así que ni un fallo del kernel le deja escapar.
+3. **Root / kernel (ring 0 / EL1).** El usuario dueño de la máquina tiene control total del sistema.
+4. **Guardián (hipervisor: VMX root / SVM / EL2).** Por encima de todo:
+   - Desde el sistema no se puede leer, modificar, borrar ni apagar; él sí puede ver y controlar el sistema.
+   - Su función principal es el rescate, como el modo seguro de una consola: si el sistema se rompe, se borra todo o un ransomware cifra el disco, se arranca el Guardián y se recupera.
+   - Sólo se entra arrancando la máquina, con contraseña. Después sigue vigilando con una consola propia que IRON64 no ve.
+   - Sólo se actualiza desde fuera (medio de instalación firmado), nunca desde IRON64.
+
 ## Hitos
 
 Estado: ✅ hecho · 🔄 en curso · ⏳ pendiente.
@@ -128,6 +143,21 @@ Prueba negativa: quitando `fxsave`, el test falla.
 **Prueba (superada):** `scripts/test-user.sh`.
 - Programas propios en ensamblador en las tres arquitecturas activas (AArch64 entrando en EL1 y en EL2): `write`, `uname`, `brk`, TLS, `exit_group(42)`, y un proceso que lee la dirección 0 y muere con 139 sin tumbar el kernel ni perder memoria.
 - El mismo programa C con glibc estática **sin modificar** en x86-64 e i386: `printf` UTF-8, `malloc`, `uname`, TLS y código de salida 7.
+
+### G — Guardián ⏳ (antes de H6: define qué hardware ve IRON64)
+- **G1. Arranque y rescate (x86).** ✅ El MBR carga el Guardián, no el kernel. Un mismo disco (`guardian/build.sh` → `build/iron64-disk.img`) arranca x86-64 o x86-32 según la CPU. Consola serie + pantalla VGA + teclado PS/2.
+  - Disco propio (ATA PIO) con zona protegida: copia buena del kernel, hash de la contraseña (PBKDF2-HMAC-SHA256) y registro.
+  - Al arrancar ofrece entrar; con contraseña abre la terminal de rescate: estado, comprobar hashes, restaurar el kernel, cambiar contraseña, arrancar.
+  - Si no se entra, carga IRON64 por Multiboot2 (x86-64 si la CPU tiene modo largo; si no, x86-32) reservándose su memoria.
+  - **Prueba (superada):** `scripts/test-guardian.py`. Crear contraseña (sin eco, mínimo 6), integridad OK y arranque de x86-64; kernel activo dañado en disco → arranca la copia protegida; contraseña errónea rechazada; `restore` repara el área del sistema; el mismo disco en un Atom N270 arranca x86-32.
+  - **Pendiente en G1:** AArch64 (llega con G2, porque allí el Guardián vive en EL2); AHCI/NVMe (H8); arrancar desde USB.
+- **G2. AArch64 en EL2 con stage-2.** IRON64 pasa a ser invitado y no puede ver la memoria del Guardián.
+- **G3. x86-64 con AMD-V y luego VT-x.** Lo mismo con NPT/EPT. En CPUs sin virtualización (x86 antiguos), modo degradado avisado.
+- **G4. Recuperación completa.**
+  - El Guardián controla disco y red; IRON64 sólo ve su parte.
+  - Instantáneas del sistema que IRON64 no puede tocar (contra borrados y ransomware).
+  - Auditoría inalterable, políticas y congelar/inspeccionar/matar.
+- **Límites conocidos:** sin IOMMU un dispositivo con DMA podría escribir en su memoria, y con el disco robado se lee (cifrado más adelante). VT-x no se puede probar en esta máquina (AMD): necesita un PC Intel.
 
 ### H6 — VFS e initramfs ⏳
 - VFS: montajes, inodos, descriptores, `openat`/`read`/`write`/`lseek`/`getdents64`/`stat`.

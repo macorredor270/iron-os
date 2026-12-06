@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Formatting of every crate.
 for manifest in Cargo.toml crates/kernel-core/Cargo.toml platforms/x86_32/Cargo.toml \
-    platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml; do
+    platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
     cargo fmt --manifest-path "$ROOT/$manifest" --check
 done
 
@@ -24,6 +24,9 @@ else
 fi
 "$ROOT/platforms/aarch64/build.sh"
 "$ROOT/platforms/armv7/build.sh"
+# Guardian (G1): MBR -> Guardian -> IRON64 x86-64/x86-32, password, rescue.
+"$ROOT/guardian/build.sh" >/dev/null
+python3 "$ROOT/scripts/test-guardian.py"
 # Interactive serial tests: x86_64, x86_32 and, when QEMU ARM is installed, AArch64/ARMv7.
 python3 "$ROOT/scripts/test-terminal.py"
 echo "All boot tests, terminal tests and cross-architecture builds passed (see SKIP lines above, if any)."

@@ -1,6 +1,7 @@
 //! IRON64's in-tree cryptographic primitives.
 //! This is an implementation workspace, not yet a security-audited library.
 
+pub mod hmac;
 pub mod sha256;
 
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
