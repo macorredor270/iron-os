@@ -1,65 +1,17 @@
-const COM1: u16 = 0x3F8;
-
-#[inline(always)]
-unsafe fn outb(port: u16, value: u8) {
-    // Port I/O is limited to the legacy/emulated COM1 UART.
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
-#[inline(always)]
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    value
-}
-
+/// COM1 (when present) plus the VGA text screen and the keyboard: the
+/// kernel console on a real PC. Shared implementation in
+/// `iron64_kernel_core::pc::x86`.
 pub fn init() {
-    unsafe {
-        outb(COM1 + 1, 0x00); // Disable UART interrupts.
-        outb(COM1 + 3, 0x80); // Enable divisor latch.
-        outb(COM1, 0x01); // 115200 baud.
-        outb(COM1 + 1, 0x00);
-        outb(COM1 + 3, 0x03); // 8-N-1.
-        outb(COM1 + 2, 0xC7); // Enable and clear FIFO.
-        outb(COM1 + 4, 0x0B); // DTR, RTS, OUT2.
-    }
+    // SAFETY: the low 2 MiB (with 0xB8000) stay mapped for the kernel's life.
+    unsafe { iron64_kernel_core::pc::x86::init(iron64_kernel_core::pc::x86::vga_physical(), 0x07) };
 }
 
 pub fn write_byte(byte: u8) {
-    unsafe {
-        // Bound the wait: a missing UART must never deadlock early boot.
-        for _ in 0..1_000_000 {
-            if inb(COM1 + 5) & 0x20 != 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        outb(COM1, byte);
-    }
+    iron64_kernel_core::pc::x86::write_byte(byte);
 }
 
 pub fn read_byte() -> Option<u8> {
-    unsafe {
-        if inb(COM1 + 5) & 0x01 != 0 {
-            Some(inb(COM1))
-        } else {
-            None
-        }
-    }
+    iron64_kernel_core::pc::x86::read_byte()
 }
 
 pub fn write_str(text: &str) {

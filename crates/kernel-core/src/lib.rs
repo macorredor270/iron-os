@@ -5,6 +5,7 @@ pub mod heap;
 pub mod linux;
 pub mod memory;
 pub mod memtest;
+pub mod pc;
 #[cfg(feature = "alloc")]
 pub mod process;
 pub mod runtime;

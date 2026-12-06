@@ -152,14 +152,21 @@ Prueba negativa: quitando `fxsave`, el test falla.
 - Programas propios en ensamblador en las tres arquitecturas activas (AArch64 entrando en EL1 y en EL2): `write`, `uname`, `brk`, TLS, `exit_group(42)`, y un proceso que lee la dirección 0 y muere con 139 sin tumbar el kernel ni perder memoria.
 - El mismo programa C con glibc estática **sin modificar** en x86-64 e i386: `printf` UTF-8, `malloc`, `uname`, TLS y código de salida 7.
 
-### T — Terminal en un PC real 🔄 (antes de H6)
+### T — Terminal en un PC real ✅
 Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON64 en la pantalla con el teclado.
-- Consola en pantalla (VGA texto) y teclado (PS/2 y teclado USB en modo legacy) en los kernels x86-64 y x86-32, a la vez que el puerto serie.
-- El Guardián lee y escribe el disco por la BIOS (int 13h) cuando no hay disco ATA: arranca desde USB y desde discos SATA/NVMe en modo legacy.
-- `scripts/install-usb.sh` graba el disco completo (Guardián + kernels).
+- **Consola local** (`crates/kernel-core/src/pc.rs`, común a los dos kernels x86 y al Guardián):
+  - Pantalla VGA de texto: UTF-8 convertido a CP437 (ñ, á, ¿, ¡), caracteres anchos en dos celdas, ANSI básico y cursor por hardware.
+  - Teclado PS/2 (y USB vía la emulación legacy de la BIOS) en distribución española, con AltGr y tildes muertas; `keymap es|us` en la terminal.
+  - COM1 sólo si existe un UART: sin puerto serie no entra basura.
+- **El Guardián lee y escribe el disco por la BIOS** (int 13h desde modo protegido mediante un salto a modo real). Usa siempre el disco desde el que arrancó (USB, SATA, NVMe o IDE en modo legacy), así que nunca toca otro disco por error.
+- `sudo scripts/install-usb.sh /dev/sdX` graba `build/iron64-disk.img`, el disco completo con Guardián y kernels.
 - **Requisito:** arranque Legacy/CSM en la BIOS del PC. UEFI llega en H14.
 
-**Prueba:** QEMU arrancando desde un USB emulado (sin ATA), terminal en pantalla y teclado; después, un PC real.
+**Prueba (superada):** `scripts/test-pc-console.py`. QEMU arranca desde un USB emulado (EHCI + usb-storage), sin disco ATA ni puerto serie, en x86-64 y en un Atom N270 de 32 bits. Se teclea por el teclado PS/2 y se lee la memoria de vídeo:
+- colores del Guardián;
+- `echo hola ñ é!` con tilde muerta y Shift;
+- AltGr+2 = @;
+- `keymap us`.
 
 ### G — Guardián (rescate) 🔄
 - **G1. Arranque y rescate (x86).** ✅

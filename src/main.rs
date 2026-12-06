@@ -233,6 +233,15 @@ impl iron64_kernel_core::Console for X86Console {
                 }
                 true
             }
+            "keymap" => {
+                use iron64_kernel_core::pc::{self, x86};
+                let (layout, message) = pc::keymap_command(arguments, x86::layout());
+                if let Some(layout) = layout {
+                    x86::set_layout(layout);
+                }
+                serial::write_str(message);
+                true
+            }
             _ => false,
         }
     }

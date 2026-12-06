@@ -27,6 +27,8 @@ fi
 # Guardian (G1): MBR -> Guardian -> IRON64 x86-64/x86-32, password, rescue.
 "$ROOT/guardian/build.sh" >/dev/null
 python3 "$ROOT/scripts/test-guardian.py"
+# Hito T: USB boot on a PC without serial port, VGA screen and keyboard.
+python3 "$ROOT/scripts/test-pc-console.py"
 # Interactive serial tests: x86_64, x86_32 and, when QEMU ARM is installed, AArch64/ARMv7.
 python3 "$ROOT/scripts/test-terminal.py"
 echo "All boot tests, terminal tests and cross-architecture builds passed (see SKIP lines above, if any)."

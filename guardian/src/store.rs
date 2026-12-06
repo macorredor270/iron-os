@@ -12,7 +12,7 @@
 //! entries of 64 bytes: name[16], lba u32, bytes u32, reserved[8],
 //! sha256[32].
 
-use crate::ata::{self, SECTOR};
+use crate::disk::{self, SECTOR};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -41,7 +41,7 @@ pub struct Entry {
 
 fn read_sector(lba: u64) -> Result<[u8; SECTOR], &'static str> {
     let mut sector = [0u8; SECTOR];
-    ata::read(lba, &mut sector)?;
+    disk::read(lba, &mut sector)?;
     Ok(sector)
 }
 
@@ -85,7 +85,7 @@ pub fn write_table(lba: u64, magic: &[u8; 8], entries: &[Entry]) -> Result<(), &
         raw[20..24].copy_from_slice(&entry.bytes.to_le_bytes());
         raw[32..64].copy_from_slice(&entry.sha256);
     }
-    ata::write(lba, &sector)
+    disk::write(lba, &sector)
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -101,7 +101,7 @@ pub fn load(entry: &Entry) -> Result<Vec<u8>, &'static str> {
         return Err("entry larger than a slot");
     }
     let mut data = vec![0u8; sectors * SECTOR];
-    ata::read(entry.lba, &mut data)?;
+    disk::read(entry.lba, &mut data)?;
     data.truncate(entry.bytes as usize);
     if constant_time_eq(&sha256(&data), &entry.sha256) {
         Ok(data)
@@ -125,7 +125,7 @@ pub fn restore_system() -> Result<usize, &'static str> {
         let lba = SYSTEM_LBA + FIRST_SLOT + slot as u64 * SLOT_SECTORS;
         let mut padded = data.clone();
         padded.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);
-        ata::write(lba, &padded)?;
+        disk::write(lba, &padded)?;
         let entry = Entry {
             lba,
             ..protected.clone()
@@ -179,7 +179,7 @@ pub fn write_password(password: &[u8]) -> Result<(), &'static str> {
     sector[12] = 1;
     sector[16..32].copy_from_slice(&salt);
     sector[32..64].copy_from_slice(&hash);
-    ata::write(PASSWORD_LBA, &sector)
+    disk::write(PASSWORD_LBA, &sector)
 }
 
 pub fn check_password(stored: &Password, attempt: &[u8]) -> bool {

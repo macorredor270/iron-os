@@ -2,7 +2,7 @@
 
 use crate::console::{self, Screen, put, put_dec, put_hex_bytes, puts};
 use crate::store::{self, Entry};
-use crate::{E820, ata, launch};
+use crate::{E820, disk, launch};
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron64_kernel_core::terminal::LineEditor;
@@ -204,7 +204,7 @@ fn status(memory: &[E820]) {
     puts("RAM: ");
     put_dec(ram >> 20);
     puts(" MiB   disk: ");
-    put_dec(ata::sectors() / 2048);
+    put_dec(disk::sectors() / 2048);
     puts(" MiB\n");
     puts("Password: ");
     puts(match store::read_password() {

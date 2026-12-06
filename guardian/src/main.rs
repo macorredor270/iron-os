@@ -10,8 +10,8 @@
 #![no_main]
 extern crate alloc;
 
-mod ata;
 mod console;
+mod disk;
 mod launch;
 mod rescue;
 mod store;
@@ -42,6 +42,7 @@ guardian_boot16:
     /* BIOS E820 map at 0x1000: +0 count, +4 entry size (24), +8 entries. */
     xor ax, ax
     mov es, ax
+    mov byte ptr es:[0x5e0], dl  /* BIOS boot drive, from the MBR */
     mov di, 0x1008
     xor ebx, ebx
     xor bp, bp
@@ -136,6 +137,77 @@ guardian_pm:
 guardian_no_sse2:
     .asciz "\r\nIRON64 Guardian: CPU without CPUID/SSE2 is not supported\r\n"
 
+    /*
+     * guardian_bios_disk(function, drive) -> status | carry << 8
+     * Calls INT 13h in real mode (AH = function, DL = drive, DS:SI = 0:0x600)
+     * and comes back to 32-bit protected mode. Lives here, below 64 KiB of
+     * 0x10000, because real mode needs it; scratch at 0x5F0-0x5FF, real-mode
+     * stack below 0x7000. The GDTR and the real-mode IVT stay valid: the
+     * Guardian never loads an IDT.
+     */
+    .code32
+    .global guardian_bios_disk
+guardian_bios_disk:
+    pushad
+    mov eax, [esp + 36]
+    mov [0x5f0], eax
+    mov eax, [esp + 40]
+    mov [0x5f4], eax
+    mov [0x5f8], esp
+    .byte 0xea                   /* jmp 0x18:guardian_pm16 (16-bit, base 0x10000) */
+    .long guardian_pm16 - guardian_boot16
+    .short 0x18
+    .code16
+guardian_pm16:
+    mov ax, 0x20
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov eax, cr0
+    and eax, 0xfffffffe
+    mov cr0, eax
+    .byte 0xea                   /* jmp 0x1000:guardian_real */
+    .short guardian_real - guardian_boot16
+    .short 0x1000
+guardian_real:
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov sp, 0x7000
+    sti
+    mov ah, byte ptr [0x5f0]
+    xor al, al
+    mov dl, byte ptr [0x5f4]
+    mov si, 0x600
+    int 0x13
+    setc cl
+    cli
+    mov byte ptr [0x5fc], ah
+    mov byte ptr [0x5fd], cl
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    .byte 0x66, 0xea             /* jmp dword 0x08:guardian_back32 */
+    .long guardian_back32
+    .short 0x08
+    .code32
+guardian_back32:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, [0x5f8]
+    popad
+    movzx eax, word ptr [0x5fc]
+    ret
+
     .balign 8
 guardian_boot_gdt:
     .quad 0x0000000000000000
@@ -169,6 +241,8 @@ guardian_gdt:
     .quad 0x0000000000000000
     .quad 0x00cf9a000000ffff     /* 0x08: ring-0 32-bit code, flat */
     .quad 0x00cf92000000ffff     /* 0x10: ring-0 data, flat */
+    .quad 0x00009a010000ffff     /* 0x18: 16-bit code, base 0x10000 (BIOS calls) */
+    .quad 0x000092000000ffff     /* 0x20: 16-bit data, base 0 */
 guardian_gdt_end:
 guardian_gdt_pointer:
     .short guardian_gdt_end - guardian_gdt - 1
@@ -240,11 +314,13 @@ extern "C" fn guardian_main(e820_address: u32) -> ! {
         puts("[guardian] at least 32 MiB of RAM are required\n");
     }
 
-    match ata::init() {
+    match disk::init() {
         Ok(sectors) => {
             puts("[guardian] disk: ");
             put_dec(sectors / 2048);
-            puts(" MiB (ATA)\n");
+            puts(" MiB (BIOS drive ");
+            console::put_hex_bytes(&[disk::drive()]);
+            puts(")\n");
         }
         Err(message) => {
             puts("[guardian] disk error: ");

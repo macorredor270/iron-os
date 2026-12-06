@@ -187,46 +187,19 @@ no_sse2_message:
 
 static INTERRUPTS_READY: AtomicBool = AtomicBool::new(false);
 
-const COM1: u16 = 0x3f8;
 const MULTIBOOT2_MAGIC: u32 = 0x36d7_6289;
 const IRON64_BOOT_MAGIC: u32 = 0x4952_4f4e;
-#[inline(always)]
-unsafe fn outb(port: u16, value: u8) {
-    unsafe {
-        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
-    }
-}
-#[inline(always)]
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
-    }
-    value
-}
+
+/// COM1 (when present) plus the VGA text screen and keyboard.
 fn serial_init() {
-    unsafe {
-        outb(COM1 + 1, 0);
-        outb(COM1 + 3, 0x80);
-        outb(COM1, 1);
-        outb(COM1 + 1, 0);
-        outb(COM1 + 3, 3);
-        outb(COM1 + 2, 0xc7);
-        outb(COM1 + 4, 0x0b);
-    }
+    // SAFETY: 0xB8000 stays identity-mapped (low 4 MiB, supervisor).
+    unsafe { iron64_kernel_core::pc::x86::init(iron64_kernel_core::pc::x86::vga_physical(), 0x07) };
 }
+
 pub fn put(byte: u8) {
-    unsafe {
-        let mut spins = 100_000u32;
-        while inb(COM1 + 5) & 0x20 == 0 && spins != 0 {
-            spins -= 1;
-            core::hint::spin_loop();
-        }
-        if spins != 0 {
-            outb(COM1, byte);
-        }
-    }
+    iron64_kernel_core::pc::x86::write_byte(byte);
 }
+
 pub fn puts(text: &str) {
     for byte in text.bytes() {
         if byte == b'\n' {
@@ -265,8 +238,7 @@ pub fn put_dec(mut value: u64) {
 }
 
 pub fn read_byte() -> Option<u8> {
-    // SAFETY: COM1 line status and data registers.
-    unsafe { (inb(COM1 + 5) & 1 != 0).then(|| inb(COM1)) }
+    iron64_kernel_core::pc::x86::read_byte()
 }
 
 fn halt() -> ! {
@@ -307,6 +279,15 @@ impl iron64_kernel_core::Console for X86_32Console {
                 if !interrupts::trigger(arguments) {
                     puts("Usage: fault pf|ud|de|df|bp\n");
                 }
+                true
+            }
+            "keymap" => {
+                use iron64_kernel_core::pc::{self, x86};
+                let (layout, message) = pc::keymap_command(arguments, x86::layout());
+                if let Some(layout) = layout {
+                    x86::set_layout(layout);
+                }
+                puts(message);
                 true
             }
             _ => iron64_kernel_core::process::command(command, arguments),

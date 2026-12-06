@@ -15,7 +15,11 @@ ELF="$ROOT/guardian/target/i686-unknown-linux-gnu/release/iron64-guardian"
 llvm-objcopy -O binary "$ELF" "$OUT/guardian.bin"
 END="$(llvm-nm "$ELF" | awk '$3 == "__stack_top" { print $1 }')"
 (( 16#$END <= 0x1000000 )) || { echo "Guardian ends at 0x$END, beyond its 8-16 MiB region" >&2; exit 1; }
-SECTORS=$(( ($(stat -c %s "$OUT/guardian.bin") + 511) / 512 ))
+BYTES=$(stat -c %s "$OUT/guardian.bin")
+# Loaded at 0x10000; 0x70000 is the BIOS disk bounce buffer and the
+# real-mode stack lives below 0x7000.
+(( 0x10000 + BYTES <= 0x60000 )) || { echo "Guardian image too large ($BYTES bytes)" >&2; exit 1; }
+SECTORS=$(( (BYTES + 511) / 512 ))
 nasm -f bin -Wall -w-reloc-abs-word -D KERNEL_SECTORS="$SECTORS" "$ROOT/boot/mbr.asm" -o "$OUT/mbr.bin"
 
 # Kernels are stored stripped; the Guardian loads them by their ELF headers.

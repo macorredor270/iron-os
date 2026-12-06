@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="$ROOT/build/iron64.img"
+# Complete disk: IRON64 MBR -> Guardian -> IRON64 x86-64 or x86-32.
+IMAGE="$ROOT/build/iron64-disk.img"
 TARGET="${1:-}"
 
 if [[ $EUID -ne 0 ]]; then
@@ -14,7 +15,7 @@ if [[ -z "$TARGET" || ! -b "$TARGET" ]]; then
     exit 1
 fi
 if [[ ! -f "$IMAGE" ]]; then
-    echo "Missing $IMAGE. Build first: $ROOT/scripts/build.sh" >&2
+    echo "Missing $IMAGE. Build first: $ROOT/guardian/build.sh" >&2
     exit 1
 fi
 if [[ "$(lsblk -dn -o TYPE "$TARGET")" != "disk" ]]; then
@@ -47,4 +48,5 @@ fi
 
 dd if="$IMAGE" of="$TARGET" bs=4M conv=fsync status=progress
 sync
-echo "IRON64 written to $TARGET. This image currently boots in legacy BIOS mode."
+echo "IRON64 written to $TARGET."
+echo "Boot it in Legacy/CSM mode (UEFI is not supported yet); press G during boot for the Guardian."
