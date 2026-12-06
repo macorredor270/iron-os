@@ -2,8 +2,12 @@
 pub mod errno;
 #[cfg(feature = "alloc")]
 pub mod files;
+#[cfg(feature = "alloc")]
+pub mod fileshell;
 pub mod frame_allocator;
 pub mod heap;
+#[cfg(feature = "alloc")]
+pub mod initramfs;
 #[cfg(feature = "alloc")]
 pub mod linux;
 pub mod logo;
@@ -56,7 +60,7 @@ pub const ACTIVE_COMPONENTS: &[(&str, bool)] = &[
     ("Scheduler", true),
     ("User mode", true),
     ("TTY", true),
-    ("Files", false),
+    ("Files", true),
     ("Disk", false),
     ("Network", false),
     ("SSH", false),

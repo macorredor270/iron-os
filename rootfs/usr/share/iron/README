@@ -1,0 +1,6 @@
+IRON OS — sistema seguro, ultra eficiente y rápido, escrito desde cero en Rust.
+
+Este árbol viene del initramfs integrado en el kernel (formato cpio "newc").
+Todo vive en memoria: los cambios se pierden al apagar hasta que llegue el disco (H8).
+
+Comandos: ls, cat, cd, pwd, run <programa>, help.

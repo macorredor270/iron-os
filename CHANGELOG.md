@@ -7,6 +7,8 @@ All notable changes to IRON OS. Dates are UTC.
 ### Added
 - **Files (H6).** In-memory file tree (tmpfs) with Linux path rules, created at boot with `/bin`, `/dev`, `/etc`, `/home`, `/root`, `/tmp`, `/usr` and `/var`.
 - **File system calls** on x86-64, i386 and AArch64: per-process descriptors, `openat`, `read`/`write`, `readv`/`writev`, `pread64`/`pwrite64`, `lseek`, `getdents64`, `stat` family, `mkdir`, `unlink`, `rename`, `symlink`, `readlink`, `getcwd`, `chdir`, `dup`, `fcntl`, `truncate`, `access`, `chmod` and `umask`.
+- **Built-in initramfs.** Own cpio "newc" packer (`build.rs`, from `rootfs/`) and reader; every kernel unpacks `/etc` and `/usr/share/iron` at boot.
+- **Terminal file commands:** `ls [-a] [-l]`, `cat`, `cd` and `pwd`, with colours by file type; the prompt shows the working directory.
 - Devices `/dev/null`, `/dev/zero`, `/dev/random` and `/dev/console`; the console answers terminal requests (`isatty`).
 
 ### Changed

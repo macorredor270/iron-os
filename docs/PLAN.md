@@ -196,10 +196,12 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
   - `test-terminal.py` con ráfagas de entrada; destapó y corrigió una carrera del UART de ARM.
 
 ### H6 — VFS e initramfs ⏳
-- VFS: montajes, inodos, descriptores, `openat`/`read`/`write`/`lseek`/`getdents64`/`stat`.
-- Initramfs en formato cpio newc, tmpfs, devfs (`/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/console`) y procfs mínimo.
+- ✅ **H6.1 VFS:** árbol en memoria (tmpfs) con las reglas de rutas de Linux (`.`, `..`, enlaces simbólicos, errores iguales).
+- ✅ **H6.2 Descriptores y llamadas:** tabla por proceso y `openat`, `read`/`write`, `lseek`, `getdents64`, `stat`, `mkdir`, `unlink`, `rename`, `chdir`, `dup`, `fcntl`… en x86-64, i386 y AArch64. Dispositivos `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/console`.
+- ✅ **H6.3 Initramfs:** cpio newc propio (empaquetado en `build.rs` desde `rootfs/`, lector en `initramfs.rs`) dentro de cada kernel. Terminal con `ls [-a] [-l]`, `cat`, `cd` y `pwd`; el prompt muestra el directorio.
+- ⏳ **H6.4 Programas propios en Rust** (`ls`, `cat`, `mkdir`, `rm`…) en `/bin`, con pruebas en QEMU. Montajes y procfs mínimo.
 
-**Prueba:** `busybox ls`, `busybox cat`.
+**Prueba:** un programa glibc estático sin modificar crea, escribe, renombra, lista y borra archivos (x86-64 e i386); los comandos de la terminal en las tres arquitecturas. Después, `busybox ls` y `busybox cat`.
 
 ### H7 — Procesos completos y terminal ⏳
 - `clone`/`fork`, `execve`, `wait4`, pipes, `dup`, señales y grupos de procesos.

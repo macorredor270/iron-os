@@ -588,12 +588,21 @@ impl FileSystem {
     }
 }
 
+/// Result of unpacking the built-in initramfs at [`init`].
+static INITRAMFS: crate::sync::SpinLock<Option<crate::initramfs::Summary>> =
+    crate::sync::SpinLock::new(None);
+
+/// What the built-in initramfs contributed (`None` if it was damaged).
+pub fn initramfs_summary() -> Option<crate::initramfs::Summary> {
+    *INITRAMFS.lock()
+}
+
 /// The system-wide tree.
 static FS: crate::sync::SpinLock<Option<FileSystem>> = crate::sync::SpinLock::new(None);
 
 /// Creates the root file system with the standard layout:
 /// `/bin /dev /etc /home /root /tmp /usr/bin /var`, the device nodes and
-/// a few files in `/etc`. Calling it again keeps the existing tree.
+/// the contents of the built-in initramfs. Calling it again keeps the existing tree.
 pub fn init(clock: fn() -> u64) {
     let mut guard = FS.lock();
     if guard.is_some() {
@@ -628,17 +637,9 @@ pub fn init(clock: fn() -> u64) {
         };
         let _ = fs.create(ROOT, &path, Node::Device(device), permissions);
     }
-    for (path, contents) in [
-        ("/etc/hostname", "iron\n"),
-        (
-            "/etc/os-release",
-            "NAME=\"IRON OS\"\nID=iron\nPRETTY_NAME=\"IRON OS 0.1.0\"\nVERSION_ID=0.1.0\n\
-             HOME_URL=\"https://github.com/macorredor270/iron-os\"\n",
-        ),
-        ("/etc/motd", "Bienvenido a IRON OS.\n"),
-    ] {
-        let _ = fs.write_file(path, contents.as_bytes(), 0o644);
-    }
+    // The rest (/etc files...) comes from the built-in initramfs.
+    let summary = crate::initramfs::unpack(&mut fs, crate::initramfs::BUILTIN);
+    *INITRAMFS.lock() = summary.ok();
     *guard = Some(fs);
 }
 

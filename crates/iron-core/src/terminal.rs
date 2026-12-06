@@ -201,7 +201,7 @@ pub fn run<C: Console>(console: &mut C, version: &str, architecture: &str) -> ! 
     banner(console, version, architecture);
     let mut editor = LineEditor::new();
     loop {
-        write_str(console, crate::style::PROMPT);
+        write_prompt(console);
         loop {
             let Some(byte) = console.read_byte() else {
                 console.idle();
@@ -214,6 +214,18 @@ pub fn run<C: Console>(console: &mut C, version: &str, architecture: &str) -> ! 
         execute(console, editor.line(), version, architecture);
         editor.clear();
     }
+}
+
+/// `iron ❯`, or `iron /tmp ❯` outside the root directory.
+fn write_prompt<C: Console>(console: &mut C) {
+    #[cfg(feature = "alloc")]
+    if let Some(directory) = crate::fileshell::prompt_directory() {
+        write_str(console, "\x1b[1;96miron\x1b[0m \x1b[1;94m");
+        write_str(console, &directory);
+        write_str(console, "\x1b[0m \x1b[1;93m❯\x1b[0m ");
+        return;
+    }
+    write_str(console, crate::style::PROMPT);
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -370,10 +382,17 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
         None => (line, ""),
     };
     match command {
-        "help" => write_str(
-            console,
-            "Commands: help, version, clear, mem, uptime, ps, echo <text>, unicode <text>, utf-test, crypto-test, ssh-info, halt\n",
-        ),
+        "help" => {
+            write_str(
+                console,
+                "Commands: help, version, clear, mem, uptime, ps, echo <text>, unicode <text>, utf-test, crypto-test, ssh-info, halt\n",
+            );
+            #[cfg(feature = "alloc")]
+            write_str(
+                console,
+                "Files: ls [-a] [-l] [path...], cat <file>..., cd [dir], pwd\n",
+            );
+        }
         "version" => {
             write_str(console, "IRON OS ");
             write_str(console, version);
@@ -476,6 +495,10 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
             write_str(console, "CPU halted. Reset the machine to continue.\n");
             console.halt();
         }
+        #[cfg(feature = "alloc")]
+        _ if crate::fileshell::command(command, arguments, &mut |text| {
+            write_str(console, text)
+        }) => {}
         _ if console.arch_command(command, arguments) => {}
         _ => {
             write_str(console, "Unknown command: ");

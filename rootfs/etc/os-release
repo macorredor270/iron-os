@@ -1,0 +1,5 @@
+NAME="IRON OS"
+ID=iron
+PRETTY_NAME="IRON OS 0.1.0"
+VERSION_ID=0.1.0
+HOME_URL="https://github.com/macorredor270/iron-os"

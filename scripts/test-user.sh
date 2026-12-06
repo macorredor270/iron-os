@@ -23,47 +23,58 @@ expect() {
     echo "PASS: $name"
 }
 
+# File tree and terminal file commands, typed after the programs.
+FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\r'
+FILES_MARKERS=(
+    "[OK] initramfs: 4 directories, 5 files"
+    'PRETTY_NAME="IRON OS 0.1.0"'
+    "iron /usr/share/iron ❯ pwd"
+    "-rw-r--r--  1 root root        22 motd"
+    "lrwxrwxrwx  1 root root        24 README -> ../usr/share/iron/README"
+    "cat: nada: No such file or directory"
+)
+
 # Built-in programs (native loader).
 log="$ROOT/build/user-x86_64.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
+(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 3) | timeout 16s \
     qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
-expect "x86_64 user mode: built-in ELF programs, syscalls, fault isolation" "$log" \
+expect "x86_64 user mode: built-in ELF programs, syscalls, fault isolation, files" "$log" \
     "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
     "machine: x86_64" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
-    "Programs: hello crash lee" "Has escrito: hola ñaa!" "[exit code 11]"
+    "Programs: hello crash lee" "Has escrito: hola ñaa!" "[exit code 11]" "${FILES_MARKERS[@]}"
 
 # x86 32-bit: built-in i386 programs (native loader, Atom N270 = SSE2-era CPU).
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
 log="$ROOT/build/user-x86_32.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
+(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 3) | timeout 16s \
     qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m 256M \
     -drive "file=$ROOT/build/x86_32/iron-x86-32.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
-expect "x86_32 user mode: built-in i386 ELF programs, int 0x80, TLS, fault isolation" "$log" \
+expect "x86_32 user mode: built-in i386 ELF programs, int 0x80, TLS, fault isolation, files" "$log" \
     "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
     "machine: i686" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
-    "Has escrito: hola ñaa!" "[exit code 11]"
+    "Has escrito: hola ñaa!" "[exit code 11]" "${FILES_MARKERS[@]}"
 
 # AArch64: built-in programs at EL1 entry and when entered at EL2.
 if command -v qemu-system-aarch64 >/dev/null; then
     for machine in virt virt,virtualization=on; do
         log="$ROOT/build/user-aarch64-${machine%%,*}.log"
         set +e
-        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
+        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 3) | timeout 16s \
             qemu-system-aarch64 -machine "$machine" -cpu cortex-a72 -m 256M \
             -kernel "$ROOT/build/aarch64/iron-aarch64.elf" \
             -display none -monitor none -serial stdio >"$log" 2>&1
         set -e
-        expect "aarch64 ($machine) user mode: built-in ELF programs, syscalls, TLS, fault isolation" "$log" \
+        expect "aarch64 ($machine) user mode: built-in ELF programs, syscalls, TLS, fault isolation, files" "$log" \
             "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
             "machine: aarch64" "[exit code 42]" "crash killed: data abort from a lower EL" "[exit code 139]" \
-            "Has escrito: hola ñaa!" "[exit code 11]"
+            "Has escrito: hola ñaa!" "[exit code 11]" "${FILES_MARKERS[@]}"
     done
 else
     echo "SKIP: aarch64 user mode (qemu-system-aarch64 not installed)"

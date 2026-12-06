@@ -17,7 +17,7 @@
 
 ---
 
-> **Estado: en desarrollo temprano.** Arranca en hardware x86 y ARM, aísla procesos y ejecuta programas de Linux sencillos, pero todavía no tiene ficheros, disco ni red. No lo uses en producción.
+> **Estado: en desarrollo temprano.** Arranca en hardware x86 y ARM, aísla procesos y ejecuta programas de Linux sencillos, y tiene un árbol de archivos en memoria, pero todavía no tiene disco ni red. No lo uses en producción.
 
 <p align="center">
   <img src="assets/screenshots/iron-os-boot.png" alt="IRON OS arrancando con IRON Guardian" width="720">
@@ -55,9 +55,10 @@ Está pensado primero para **servidores y desarrollo**, después para Raspberry 
 | Multitarea | Planificador preemptivo; esperas por eventos sin gastar CPU. |
 | Procesos | Espacio de direcciones por proceso, ELF estáticos, ABI de Linux (x86-64, i386, AArch64). |
 | Consola | Puerto serie, pantalla de texto VGA y teclado español, todo por interrupciones; TTY con edición de línea UTF-8. |
+| Archivos | Árbol en memoria con las reglas de rutas de Linux, initramfs (cpio) integrado, dispositivos de `/dev` y las llamadas de archivos de Linux. En la terminal: `ls`, `cat`, `cd`, `pwd`. |
 | Texto y cripto | UTF-8/UTF-16 completos; SHA-256, HMAC y PBKDF2 propios con vectores oficiales. |
 
-**Pruebas:** 81 tests unitarios y 48 pruebas de arranque real en QEMU. Cubren tres arquitecturas, RAM de 64 MiB a 6 GiB, arranque por USB sin puerto serie, fallos provocados, programas Linux y un kernel dañado a propósito.
+**Pruebas:** 94 tests unitarios y 48 pruebas de arranque real en QEMU. Cubren tres arquitecturas, RAM de 64 MiB a 6 GiB, arranque por USB sin puerto serie, fallos provocados, programas Linux y un kernel dañado a propósito.
 
 ## Probarlo
 
@@ -98,7 +99,7 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 
 ## Hoja de ruta
 
-1. **Ficheros:** VFS e initramfs (H6).
+1. **Archivos:** VFS ✅, llamadas de archivos ✅, initramfs ✅, programas propios en Rust (H6).
 2. **Procesos completos e IRON Shell:** `fork`/`exec`, tuberías y sandbox por programa (H7).
 3. **Disco:** drivers y sistema de ficheros; el Guardian pasa a ser intocable (H8).
 4. **Varias CPUs e hilos** (H9).

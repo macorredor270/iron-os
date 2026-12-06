@@ -84,6 +84,18 @@ pub fn init(arch: &'static dyn Platform) {
             &mut line,
             format_args!("[OK] File tree ready: tmpfs at /, {count} entries\n"),
         );
+        match crate::vfs::initramfs_summary() {
+            Some(summary) => {
+                let _ = core::fmt::write(
+                    &mut line,
+                    format_args!(
+                        "[OK] initramfs: {} directories, {} files ({} bytes), {} links\n",
+                        summary.directories, summary.files, summary.bytes, summary.links
+                    ),
+                );
+            }
+            None => line.push_str("[WARN] initramfs damaged: only the base tree is available\n"),
+        }
         log(&line);
     }
 }
