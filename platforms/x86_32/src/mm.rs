@@ -1,14 +1,20 @@
 //! x86 32-bit memory management: E820/Multiboot2 memory map, physical frame
-//! allocator, paging and kernel heap.
+//! allocator, paging, kernel heap and user address spaces.
 //!
-//! Classic two-level 32-bit paging with 4 MiB PSE pages (no PAE, so it runs
-//! on every SSE2-era CPU). Without PAE there is no NX bit and physical
-//! addresses stop at 4 GiB.
+//! Classic two-level 32-bit paging with 4 MiB PSE pages for the kernel (no
+//! PAE, so it runs on every SSE2-era CPU). Without PAE there is no NX bit and
+//! physical addresses stop at 4 GiB.
 //!
-//! Virtual layout (until the higher-half split of H5):
-//!   0x0000_0000 .. 0xC000_0000  identity (direct) map of RAM, 4 MiB pages
-//!   0xD000_0000 .. 0xF000_0000  kernel heap, 4 KiB pages
-//! RAM above 3 GiB is not used on this architecture for now.
+//! Virtual layout (2 GiB / 2 GiB split, like Linux `VMSPLIT_2G`):
+//!   0x0000_0000 .. 0x0040_0000  kernel image, boot stack, low memory
+//!                               (identity, supervisor only, in every space)
+//!   0x0040_0000 .. 0x8000_0000  user space (per process)
+//!   0x8000_0000 .. 0xF000_0000  direct map of physical RAM 0 .. 1792 MiB
+//!   0xF000_0000 .. 0xFE00_0000  kernel heap, 4 KiB pages
+//!   0xFE00_0000 .. 0xFFFF_F000  device mappings (Local APIC)
+//! Everything from 0x8000_0000 up is shared by all address spaces: its page
+//! tables are created once at boot, so a process directory copies them.
+//! RAM above 1792 MiB is not used on this architecture for now.
 
 use crate::{put_dec, put_hex, puts};
 use core::ptr;
@@ -19,17 +25,27 @@ use iron64_kernel_core::heap::KernelHeap;
 use iron64_kernel_core::memory::{MemoryKind, MemoryMapBuilder, MemoryRegion};
 use iron64_kernel_core::sync::SpinLock;
 
-pub const DIRECT_LIMIT: u64 = 0xc000_0000;
-pub const HEAP_BASE: u32 = 0xd000_0000;
-const HEAP_END: u32 = 0xf000_0000;
+pub const USER_START: u64 = 0x0040_0000;
+pub const USER_END: u64 = 0x8000_0000;
+const DIRECT_BASE: u32 = 0x8000_0000;
+/// Physical RAM reachable through the direct map.
+pub const DIRECT_LIMIT: u64 = 0x7000_0000;
+pub const HEAP_BASE: u32 = 0xf000_0000;
+const HEAP_END: u32 = 0xfe00_0000;
+/// Virtual address of the Local APIC registers.
+pub const LAPIC_VIRTUAL: u32 = 0xfee0_0000;
+/// First directory slot whose page tables are shared and preallocated.
+const SHARED_TABLES_SLOT: usize = (HEAP_BASE >> 22) as usize;
+const KERNEL_SLOT: usize = (DIRECT_BASE >> 22) as usize;
 const HEAP_INITIAL: u32 = 1 << 20;
 const HEAP_GROW_MIN: u32 = 1 << 20;
 const FIRST_MIB: u64 = 1 << 20;
 const LARGE_PAGE: u64 = 4 << 20;
 const MAX_REGIONS: usize = 160;
 
-const PRESENT: u32 = 1 << 0;
-const WRITABLE: u32 = 1 << 1;
+pub const PRESENT: u32 = 1 << 0;
+pub const WRITABLE: u32 = 1 << 1;
+const USER: u32 = 1 << 2;
 const LARGE: u32 = 1 << 7;
 const ADDRESS_MASK: u32 = 0xffff_f000;
 
@@ -38,6 +54,9 @@ pub static HEAP: KernelHeap = KernelHeap::new();
 
 static FRAMES: SpinLock<Option<FrameAllocator<'static>>> = SpinLock::new(None);
 static PAGE_DIRECTORY: AtomicU32 = AtomicU32::new(0);
+/// Physical-to-virtual offset: 0 before paging, `DIRECT_BASE` after.
+static DIRECT_OFFSET: AtomicU32 = AtomicU32::new(0);
+static MULTIBOOT2_INFO: AtomicU32 = AtomicU32::new(0);
 static HEAP_TOP: SpinLock<u32> = SpinLock::new(HEAP_BASE);
 static USABLE_BYTES: AtomicU64 = AtomicU64::new(0);
 static mut BUILDER: MemoryMapBuilder<MAX_REGIONS> = MemoryMapBuilder::new();
@@ -52,6 +71,11 @@ pub fn page_directory() -> u32 {
     PAGE_DIRECTORY.load(Ordering::Relaxed)
 }
 
+/// Physical address of the Multiboot2 information (0 on the native path).
+pub fn multiboot2_info() -> u64 {
+    MULTIBOOT2_INFO.load(Ordering::Relaxed) as u64
+}
+
 pub fn usable_bytes() -> u64 {
     USABLE_BYTES.load(Ordering::Relaxed)
 }
@@ -63,10 +87,10 @@ pub fn free_frame_bytes() -> u64 {
         .map_or(0, |frames| frames.free_frames() as u64 * FRAME_SIZE)
 }
 
-/// RAM below 3 GiB is identity-mapped, before and after paging.
+/// RAM below `DIRECT_LIMIT`: identity before paging, direct map after.
 pub fn phys_to_virt(physical: u64) -> *mut u8 {
     debug_assert!(physical < DIRECT_LIMIT);
-    physical as usize as *mut u8
+    (physical as u32).wrapping_add(DIRECT_OFFSET.load(Ordering::Relaxed)) as usize as *mut u8
 }
 
 pub fn allocate_frame() -> Option<u64> {
@@ -95,6 +119,7 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
             unsafe {
                 boot_info::add_multiboot2(address as usize as *const u8, address as u64, builder)?
             };
+            MULTIBOOT2_INFO.store(address, Ordering::Relaxed);
             puts("[OK] Memory map: Multiboot2\n");
         }
     }
@@ -158,7 +183,7 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
     put_hex(bitmap_base);
     puts("\n");
     if map.usable_end() > DIRECT_LIMIT {
-        puts("[INFO] RAM above 3 GiB is not used by the 32-bit kernel (no PAE)\n");
+        puts("[INFO] RAM above 1792 MiB is not used by the 32-bit kernel (no PAE)\n");
     }
 
     enable_paging(map.regions())?;
@@ -172,20 +197,25 @@ fn new_table() -> Result<u32, &'static str> {
         .ok_or("no frame allocator")?
         .allocate()
         .map_err(|_| "out of memory for page tables")?;
-    // SAFETY: freshly allocated frame in the identity-mapped range.
+    // SAFETY: freshly allocated frame reachable through `phys_to_virt`.
     unsafe { ptr::write_bytes(phys_to_virt(frame), 0, FRAME_SIZE as usize) };
     Ok(frame as u32)
 }
 
-/// Identity-maps every 4 MiB chunk that contains RAM (plus the first MiB)
-/// and turns paging on.
+fn directory_entries(directory: u32) -> *mut u32 {
+    phys_to_virt(directory as u64).cast::<u32>()
+}
+
+/// Builds the kernel directory (low 4 MiB identity, direct map of RAM,
+/// preallocated heap/device tables), turns paging on and moves every
+/// physical-address user (frame bitmaps) to the direct map.
 fn enable_paging(regions: &[MemoryRegion]) -> Result<(), &'static str> {
     // SAFETY: CPUID is available (checked by the entry code).
     if core::arch::x86::__cpuid(1).edx & (1 << 3) == 0 {
         return Err("CPU without PSE (4 MiB pages)");
     }
     let directory = new_table()?;
-    let entries = phys_to_virt(directory as u64).cast::<u32>();
+    let entries = directory_entries(directory);
     let mut mapped = 0u64;
     let ram = regions.iter().filter(|region| {
         matches!(
@@ -197,27 +227,35 @@ fn enable_paging(regions: &[MemoryRegion]) -> Result<(), &'static str> {
                 | MemoryKind::Kernel
         ) || region.base < FIRST_MIB
     });
-    for region in ram {
-        let start = region.base / LARGE_PAGE * LARGE_PAGE;
-        let end = (region.base + region.length).min(DIRECT_LIMIT);
-        let mut physical = start;
-        while physical < end {
-            let slot = (physical / LARGE_PAGE) as usize;
-            // SAFETY: slot < 768 because physical < 3 GiB.
-            unsafe {
+    // SAFETY: the new directory is ours; slots stay inside 0..1024.
+    unsafe {
+        // Kernel image, boot stack and BIOS data: identity, supervisor only.
+        entries.write_volatile(LARGE | WRITABLE | PRESENT);
+        for region in ram {
+            let start = region.base / LARGE_PAGE * LARGE_PAGE;
+            let end = (region.base + region.length).min(DIRECT_LIMIT);
+            let mut physical = start;
+            while physical < end {
+                let slot = KERNEL_SLOT + (physical / LARGE_PAGE) as usize;
                 if entries.add(slot).read_volatile() & PRESENT == 0 {
                     entries
                         .add(slot)
                         .write_volatile(physical as u32 | LARGE | WRITABLE | PRESENT);
                     mapped += LARGE_PAGE;
                 }
+                physical += LARGE_PAGE;
             }
-            physical += LARGE_PAGE;
+        }
+        for slot in SHARED_TABLES_SLOT..1024 {
+            entries
+                .add(slot)
+                .write_volatile(new_table()? | WRITABLE | PRESENT);
         }
     }
     PAGE_DIRECTORY.store(directory, Ordering::Relaxed);
-    // SAFETY: the directory identity-maps the running kernel, its stack and
-    // all RAM in use, so execution continues at the same addresses.
+    // SAFETY: the directory maps the running kernel and its stack at the same
+    // addresses (low 4 MiB). The bitmaps move to the direct map right after,
+    // before any other allocator use.
     unsafe {
         core::arch::asm!(
             "mov eax, cr4",
@@ -231,26 +269,33 @@ fn enable_paging(regions: &[MemoryRegion]) -> Result<(), &'static str> {
             out("eax") _,
             options(nostack)
         );
+        FRAMES
+            .lock()
+            .as_mut()
+            .ok_or("no frame allocator")?
+            .relocate(DIRECT_BASE as usize);
     }
+    DIRECT_OFFSET.store(DIRECT_BASE, Ordering::Relaxed);
     puts("[OK] Paging: ");
     put_dec(mapped >> 20);
-    puts(" MiB identity-mapped with 4 MiB pages (32-bit, PSE)\n");
+    puts(
+        " MiB direct-mapped at 0x80000000 with 4 MiB pages (32-bit, PSE); user space 0x00400000-0x80000000\n",
+    );
     Ok(())
 }
 
-/// Maps one 4 KiB page.
+/// Maps one 4 KiB kernel page (heap or device) in the shared tables.
 pub fn map_4k(virtual_address: u32, physical: u32, flags: u32) -> Result<(), &'static str> {
-    let directory = phys_to_virt(PAGE_DIRECTORY.load(Ordering::Relaxed) as u64).cast::<u32>();
+    if (virtual_address >> 22) < SHARED_TABLES_SLOT as u32 {
+        return Err("4 KiB kernel pages live above the heap base");
+    }
+    let directory = directory_entries(PAGE_DIRECTORY.load(Ordering::Relaxed));
     let slot = (virtual_address >> 22) as usize;
-    // SAFETY: valid page directory; tables are identity-mapped frames.
+    // SAFETY: valid page directory; tables are reached through the direct map.
     unsafe {
-        let mut entry = directory.add(slot).read_volatile();
-        if entry & PRESENT == 0 {
-            let table = new_table()?;
-            entry = table | WRITABLE | PRESENT;
-            directory.add(slot).write_volatile(entry);
-        } else if entry & LARGE != 0 {
-            return Err("address already covered by a 4 MiB page");
+        let entry = directory.add(slot).read_volatile();
+        if entry & PRESENT == 0 || entry & LARGE != 0 {
+            return Err("missing kernel page table");
         }
         let table = phys_to_virt((entry & ADDRESS_MASK) as u64).cast::<u32>();
         let index = ((virtual_address >> 12) & 0x3ff) as usize;
@@ -258,15 +303,35 @@ pub fn map_4k(virtual_address: u32, physical: u32, flags: u32) -> Result<(), &'s
             return Err("page already mapped");
         }
         table.add(index).write_volatile(physical | flags | PRESENT);
-        core::arch::asm!("invlpg [{}]", in(reg) virtual_address, options(nostack));
+        invalidate(virtual_address);
     }
     Ok(())
 }
 
+fn invalidate(virtual_address: u32) {
+    // SAFETY: flushing one TLB entry.
+    unsafe { core::arch::asm!("invlpg [{}]", in(reg) virtual_address, options(nostack)) };
+}
+
+fn read_cr3() -> u32 {
+    let value: u32;
+    // SAFETY: reading CR3.
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) value, options(nomem, nostack)) };
+    value & ADDRESS_MASK
+}
+
+/// Loads `directory` into CR3 unless it is already active.
+pub fn switch_directory(directory: u32) {
+    if read_cr3() != directory {
+        // SAFETY: every directory shares the kernel mappings.
+        unsafe { core::arch::asm!("mov cr3, {}", in(reg) directory, options(nostack)) };
+    }
+}
+
 pub fn translate(virtual_address: u64) -> Option<u64> {
     let virtual_address = u32::try_from(virtual_address).ok()?;
-    let directory = phys_to_virt(PAGE_DIRECTORY.load(Ordering::Relaxed) as u64).cast::<u32>();
-    // SAFETY: walking valid, identity-mapped tables.
+    let directory = directory_entries(PAGE_DIRECTORY.load(Ordering::Relaxed));
+    // SAFETY: walking valid tables through the direct map.
     unsafe {
         let entry = directory
             .add((virtual_address >> 22) as usize)
@@ -286,6 +351,142 @@ pub fn translate(virtual_address: u64) -> Option<u64> {
         }
         Some(((page & ADDRESS_MASK) | (virtual_address & 0xfff)) as u64)
     }
+}
+
+/// New process directory: empty user half plus the shared kernel mappings.
+pub fn create_address_space() -> Option<u64> {
+    let directory = new_table().ok()?;
+    let entries = directory_entries(directory);
+    let kernel = directory_entries(PAGE_DIRECTORY.load(Ordering::Relaxed));
+    // SAFETY: fresh directory; the kernel directory is valid.
+    unsafe {
+        entries.write(kernel.read());
+        for slot in KERNEL_SLOT..1024 {
+            entries.add(slot).write(kernel.add(slot).read());
+        }
+    }
+    Some(directory as u64)
+}
+
+/// Frees every user page and table of an address space (not the shared
+/// kernel mappings). The space must not be active.
+pub fn destroy_address_space(directory: u64) {
+    let entries = directory_entries(directory as u32);
+    for slot in 1..KERNEL_SLOT {
+        // SAFETY: walking a directory owned by the address space.
+        let entry = unsafe { entries.add(slot).read() };
+        if entry & PRESENT == 0 {
+            continue;
+        }
+        let table = phys_to_virt((entry & ADDRESS_MASK) as u64).cast::<u32>();
+        for index in 0..1024 {
+            // SAFETY: valid page table of the address space.
+            let page = unsafe { table.add(index).read() };
+            if page & PRESENT != 0 {
+                free_frame((page & ADDRESS_MASK) as u64);
+            }
+        }
+        free_frame((entry & ADDRESS_MASK) as u64);
+    }
+    free_frame(directory);
+}
+
+fn user_range(virtual_address: u64) -> bool {
+    (USER_START..USER_END).contains(&virtual_address)
+}
+
+/// Maps a user page. The directory entry gets USER|WRITABLE; the page entry
+/// carries the real permissions (no NX without PAE: readable is executable).
+pub fn map_user(
+    directory: u64,
+    virtual_address: u64,
+    physical: u64,
+    writable: bool,
+    _executable: bool,
+) -> bool {
+    if !user_range(virtual_address) || physical >= DIRECT_LIMIT {
+        return false;
+    }
+    let address = virtual_address as u32;
+    let entries = directory_entries(directory as u32);
+    let slot = (address >> 22) as usize;
+    // SAFETY: valid directory and tables owned by the address space.
+    unsafe {
+        let mut entry = entries.add(slot).read_volatile();
+        if entry & PRESENT == 0 {
+            let Ok(table) = new_table() else {
+                return false;
+            };
+            entry = table | USER | WRITABLE | PRESENT;
+            entries.add(slot).write_volatile(entry);
+        }
+        let page = phys_to_virt((entry & ADDRESS_MASK) as u64)
+            .cast::<u32>()
+            .add(((address >> 12) & 0x3ff) as usize);
+        if page.read_volatile() & PRESENT != 0 {
+            return false;
+        }
+        let mut flags = PRESENT | USER;
+        if writable {
+            flags |= WRITABLE;
+        }
+        page.write_volatile(physical as u32 | flags);
+    }
+    if read_cr3() == directory as u32 {
+        invalidate(address);
+    }
+    true
+}
+
+fn user_entry(directory: u64, virtual_address: u64) -> Option<*mut u32> {
+    if !user_range(virtual_address) {
+        return None;
+    }
+    let address = virtual_address as u32;
+    // SAFETY: walking valid tables.
+    unsafe {
+        let entry = directory_entries(directory as u32)
+            .add((address >> 22) as usize)
+            .read_volatile();
+        if entry & PRESENT == 0 || entry & USER == 0 || entry & LARGE != 0 {
+            return None;
+        }
+        Some(
+            phys_to_virt((entry & ADDRESS_MASK) as u64)
+                .cast::<u32>()
+                .add(((address >> 12) & 0x3ff) as usize),
+        )
+    }
+}
+
+/// Unmaps a user page and returns its frame to the allocator.
+pub fn unmap_user(directory: u64, virtual_address: u64) {
+    let Some(entry) = user_entry(directory, virtual_address) else {
+        return;
+    };
+    // SAFETY: valid page entry of a user address space.
+    unsafe {
+        let value = entry.read_volatile();
+        if value & PRESENT == 0 {
+            return;
+        }
+        entry.write_volatile(0);
+        free_frame((value & ADDRESS_MASK) as u64);
+    }
+    if read_cr3() == directory as u32 {
+        invalidate(virtual_address as u32);
+    }
+}
+
+/// Physical address behind a user address, checking user (and write) rights.
+pub fn user_translate(directory: u64, virtual_address: u64, write: bool) -> Option<u64> {
+    let entry = user_entry(directory, virtual_address)?;
+    // SAFETY: valid page entry.
+    let value = unsafe { entry.read_volatile() };
+    if value & PRESENT == 0 || value & USER == 0 || (write && value & WRITABLE == 0) {
+        return None;
+    }
+    Some(((value & ADDRESS_MASK) | (virtual_address as u32 & 0xfff)) as u64)
 }
 
 fn grow_heap(bytes: usize) -> Option<(usize, usize)> {
@@ -322,6 +523,6 @@ fn init_heap() -> Result<(), &'static str> {
     HEAP.set_grow(grow_heap);
     puts("[OK] Kernel heap at ");
     put_hex(start as u64);
-    puts(", grows on demand up to 512 MiB\n");
+    puts(", grows on demand up to 224 MiB\n");
     Ok(())
 }

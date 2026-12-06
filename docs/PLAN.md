@@ -75,7 +75,7 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 - Mapa directo de toda la RAM (sin los huecos de dispositivos):
   - x86-64: HHDM en `0xFFFF800000000000` con NX.
   - AArch64: HHDM vía TTBR1 con XN.
-  - x86-32: identidad hasta 3 GiB con páginas PSE de 4 MiB (sin PAE no hay NX ni RAM por encima de 4 GiB).
+  - x86-32: mapa directo en `0x80000000` (hasta 1792 MiB de RAM) con páginas PSE de 4 MiB; sin PAE no hay NX ni RAM por encima de 4 GiB.
 - Mapeador de páginas de 4 KiB y `translate` (en AArch64 con `AT S1E1R`).
 - Heap del kernel propio (lista libre con fusión), ampliable bajo demanda; habilita `alloc` (`Vec`, `String`, `BTreeMap`).
 - **Movido a H5:** kernel en la mitad alta, W^X del propio kernel y guard pages, porque dependen de separar el espacio de usuario.
@@ -114,12 +114,20 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 
 Prueba negativa: quitando `fxsave`, el test falla.
 
-### H5 — Modo usuario, syscalls y ELF ⏳
-- Ring 3, `syscall`/`sysret` y espacios de direcciones por proceso.
-- Cargador ELF64 estático con pila inicial al estilo Linux (argv, envp, auxv).
-- Primeras syscalls de Linux: `write`, `exit_group`, `brk`, `mmap`, `arch_prctl`, `uname`…
+### H5 — Modo usuario, syscalls y ELF ✅
+- Capa común `crates/kernel-core/src/process.rs`: carga de ELF estáticos (ELF64 y ELF32, también PIE), pila inicial al estilo Linux (argv, envp, auxv con AT_RANDOM/AT_PLATFORM/AT_EXECFN), copia validada desde y hacia usuario, salida, muerte por fallo y registro de programas (`run <programa>`).
+- Syscalls de Linux comunes (`linux.rs`): `read`, `write`, `writev`, `close`, `brk`, `mmap`/`mmap2`, `munmap`, `mprotect`, `uname`, `fstat`/`fstatat`, `clock_gettime`(64), `getrandom`, `exit_group`… Cada arquitectura sólo traduce su numeración.
+- Por arquitectura:
+  - x86-64: ring 3, `syscall`/`sysret`, TLS con `arch_prctl` (FS). El kernel sólo conserva los 2 MiB bajos (supervisor) y la mitad alta; usuario en `0x200000–0x7FFFFFFFF000`.
+  - x86-32: ring 3, `int 0x80` con la numeración i386, TLS con `set_thread_area` (GDT y %gs), TSS.ESP0 por hilo. Reparto 2/2 GiB: usuario en `0x400000–0x80000000`, mapa directo en `0x80000000`, heap en `0xF0000000`.
+  - AArch64: EL0, `svc`, TTBR0 por proceso y kernel/dispositivos en TTBR1; SP_EL0 y TPIDR_EL0 por excepción.
+- Un fallo en modo usuario mata sólo al proceso (código 139 para fallos de memoria) y el kernel sigue.
+- Los binarios de terceros (glibc, LGPL) sólo se usan en las pruebas como módulo Multiboot2; nunca forman parte de las imágenes de IRON64.
+- **Pendiente:** kernel en la mitad alta en x86-64/AArch64 (hoy usa los 2 MiB bajos / un bloque de 1 GiB sólo de supervisor), W^X del propio kernel y guard pages; `fork`/`execve`/señales (H7); cargador dinámico (H7+); RAM por encima de 1792 MiB en x86-32 (highmem o PAE).
 
-**Prueba:** un "hola mundo" estático de Linux sin modificar.
+**Prueba (superada):** `scripts/test-user.sh`.
+- Programas propios en ensamblador en las tres arquitecturas activas (AArch64 entrando en EL1 y en EL2): `write`, `uname`, `brk`, TLS, `exit_group(42)`, y un proceso que lee la dirección 0 y muere con 139 sin tumbar el kernel ni perder memoria.
+- El mismo programa C con glibc estática **sin modificar** en x86-64 e i386: `printf` UTF-8, `malloc`, `uname`, TLS y código de salida 7.
 
 ### H6 — VFS e initramfs ⏳
 - VFS: montajes, inodos, descriptores, `openat`/`read`/`write`/`lseek`/`getdents64`/`stat`.

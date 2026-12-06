@@ -488,11 +488,11 @@ No se debe llamar a IRON64 “extremadamente seguro” hasta implementar y verif
 | SSH framing | Implementado parcialmente | RFC 4253 framing con alineamiento a 8; no SSH operativo |
 | Memory map types | Implementado parcialmente | Parser Multiboot2 x86-64 y tipos comunes; sin mapa nativo BIOS |
 | Physical frame allocator | Implementado | Integrado en x86-64, x86-32 y AArch64 con mapas E820/Multiboot2/DTB; QEMU 64 MiB–6 GiB |
-| Mapa directo + heap del kernel | Implementado | HHDM (x86-64, AArch64), identidad PSE (x86-32); heap propio ampliable con `alloc` |
-| Virtual memory isolation | No implementado | Mapeador de páginas listo; espacios de usuario en H5 |
-| IDT / ARM exception vectors | No implementado | Interrupciones deshabilitadas; una excepción cuelga la CPU |
-| APIC / GIC / timers | No implementado | — |
-| Scheduler / user processes | No implementado | — |
+| Mapa directo + heap del kernel | Implementado | HHDM (x86-64, AArch64), mapa directo PSE en `0x80000000` (x86-32); heap propio ampliable con `alloc` |
+| Virtual memory isolation | Implementado | Espacio de direcciones por proceso en x86-64, x86-32 y AArch64; kernel sólo de supervisor |
+| IDT / ARM exception vectors | Implementado | Volcado y parada en fallos del kernel; un fallo de usuario mata sólo al proceso |
+| APIC / GIC / timers | Implementado parcialmente | Local APIC (x86), GICv2 (AArch64), timer a 100 Hz; sin IOAPIC/GICv3/RTC |
+| Scheduler / user processes | Implementado parcialmente | Round-robin preemptivo, una CPU; ELF estáticos de Linux (glibc estática sin modificar en x86-64 e i386); sin `fork`/`execve` |
 | VFS / filesystem | No implementado | — |
 | Storage drivers | No implementado | — |
 | Ethernet | No implementado | — |

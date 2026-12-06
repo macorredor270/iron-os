@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +9,7 @@ use iron64_kernel_core::MemoryInfo;
 mod interrupts;
 mod mm;
 mod threads;
+mod user;
 
 global_asm!(
     r#"
@@ -213,7 +215,7 @@ fn serial_init() {
         outb(COM1 + 4, 0x0b);
     }
 }
-fn put(byte: u8) {
+pub fn put(byte: u8) {
     unsafe {
         let mut spins = 100_000u32;
         while inb(COM1 + 5) & 0x20 == 0 && spins != 0 {
@@ -262,6 +264,11 @@ pub fn put_dec(mut value: u64) {
     }
 }
 
+pub fn read_byte() -> Option<u8> {
+    // SAFETY: COM1 line status and data registers.
+    unsafe { (inb(COM1 + 5) & 1 != 0).then(|| inb(COM1)) }
+}
+
 fn halt() -> ! {
     loop {
         unsafe {
@@ -277,13 +284,7 @@ impl iron64_kernel_core::Console for X86_32Console {
         put(byte);
     }
     fn read_byte(&mut self) -> Option<u8> {
-        unsafe {
-            if inb(COM1 + 5) & 1 != 0 {
-                Some(inb(COM1))
-            } else {
-                None
-            }
-        }
+        read_byte()
     }
     fn halt(&mut self) -> ! {
         halt()
@@ -308,7 +309,7 @@ impl iron64_kernel_core::Console for X86_32Console {
                 }
                 true
             }
-            _ => false,
+            _ => iron64_kernel_core::process::command(command, arguments),
         }
     }
     fn memory_info(&mut self) -> Option<MemoryInfo> {
@@ -344,6 +345,63 @@ impl iron64_kernel_core::memtest::PhysicalMemory for X86_32Memory {
     }
     fn translate(&self, virtual_address: u64) -> Option<u64> {
         mm::translate(virtual_address)
+    }
+}
+
+/// Multiboot2 modules become runnable programs (`run <name>`).
+fn register_boot_modules() {
+    let info = mm::multiboot2_info();
+    if info == 0 {
+        return;
+    }
+    // SAFETY: the information structure and modules are reserved RAM.
+    unsafe {
+        iron64_kernel_core::boot_info::for_each_module(
+            mm::phys_to_virt(info),
+            |start, end, name| {
+                let Ok(name) = core::str::from_utf8(name) else {
+                    return;
+                };
+                if end > mm::DIRECT_LIMIT {
+                    puts("[WARN] Boot module outside the direct map ignored\n");
+                    return;
+                }
+                let name: &'static str =
+                    alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
+                let image =
+                    core::slice::from_raw_parts(mm::phys_to_virt(start), (end - start) as usize);
+                iron64_kernel_core::process::register_program(name, image);
+                puts("[OK] Boot module: ");
+                puts(name);
+                puts(" (");
+                put_dec(end - start);
+                puts(" bytes)\n");
+            },
+        );
+    }
+}
+
+/// Runs the embedded Linux i386 test programs: one must exit normally with
+/// 42, the other must be killed by its NULL dereference while the kernel lives.
+fn user_self_test() {
+    let free_before = mm::free_frame_bytes();
+    let hello = iron64_kernel_core::process::run("hello", user::HELLO);
+    let crash = iron64_kernel_core::process::run("crash", user::CRASH);
+    // Let the reaper free the finished threads' stacks.
+    iron64_kernel_core::sched::yield_now();
+    let leaked = free_before.saturating_sub(mm::free_frame_bytes());
+    if hello == 42 && crash == 139 && leaked == 0 {
+        puts(
+            "[OK] User mode self-test passed (ELF load, ring 3, syscalls, TLS, fault isolation, no leaks)\n",
+        );
+    } else {
+        puts("[FAIL] User mode self-test: hello exit ");
+        put_dec(hello as u64);
+        puts(", crash exit ");
+        put_dec(crash as u64);
+        puts(", leaked bytes ");
+        put_dec(leaked);
+        puts("\n");
     }
 }
 
@@ -392,6 +450,8 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
         Ok(()) => {
             INTERRUPTS_READY.store(true, Ordering::Release);
             threads::init(interrupts::HZ);
+            user::init();
+            register_boot_modules();
             match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
                 Ok(switches) => {
                     puts(
@@ -406,6 +466,7 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
                     puts("\n");
                 }
             }
+            user_self_test();
         }
         Err(message) => {
             puts("[FAIL] Interrupts disabled: ");

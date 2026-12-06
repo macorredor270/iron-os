@@ -1,9 +1,12 @@
 //! x86 32-bit exceptions, interrupts and timer.
 //!
-//! - GDT with two TSSs: the main one and a double-fault TSS reached through a
-//!   task gate, so #DF runs on a fresh stack even when ESP is corrupt.
-//! - IDT with every CPU exception (0-31), the Local APIC timer and spurious
-//!   vectors. Faults print a register dump and halt; #BP returns.
+//! - GDT with ring 0/3 segments, a TLS segment and two TSSs: the main one
+//!   (ESP0 for traps from user mode) and a double-fault TSS reached through
+//!   a task gate, so #DF runs on a fresh stack even when ESP is corrupt.
+//! - IDT with every CPU exception (0-31), the Local APIC timer, spurious
+//!   vectors and `int 0x80` (Linux i386 syscalls, callable from ring 3).
+//!   Kernel faults print a register dump and halt; user faults kill the
+//!   process; #BP returns.
 //! - Legacy 8259 PICs remapped to 0xE0-0xEF and fully masked.
 //! - Local APIC timer at `HZ`, calibrated against PIT channel 2.
 
@@ -15,32 +18,47 @@ pub const HZ: u64 = 100;
 const TIMER_VECTOR: u32 = 0x20;
 const SPURIOUS_VECTOR: u32 = 0xff;
 const PIC_BASE: u8 = 0xe0;
+const SYSCALL_VECTOR: u32 = 0x80;
 const KERNEL_CODE: u16 = 0x08;
 const KERNEL_DATA: u16 = 0x10;
 const MAIN_TSS: u16 = 0x18;
 const DOUBLE_FAULT_TSS: u16 = 0x20;
+pub const USER_CODE: u16 = 0x28 | 3;
+pub const USER_DATA: u16 = 0x30 | 3;
+/// GDT index of the TLS segment (`set_thread_area`); selector 0x3b.
+pub const TLS_ENTRY: u32 = 7;
+const GDT_ENTRIES: usize = 8;
 const DOUBLE_FAULT_STACK: usize = 16 * 1024;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static BREAKPOINTS: AtomicU32 = AtomicU32::new(0);
 static LAPIC: AtomicU32 = AtomicU32::new(0);
+static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
+static TSC_BOOT: AtomicU64 = AtomicU64::new(0);
 
 /// Registers saved by the stubs (`pushad` order, lowest address first).
+/// `user_esp`/`user_ss` exist only when the CPU came from ring 3.
 #[repr(C)]
 pub struct Frame {
-    edi: u32,
-    esi: u32,
-    ebp: u32,
+    pub edi: u32,
+    pub esi: u32,
+    pub ebp: u32,
     esp: u32,
-    ebx: u32,
-    edx: u32,
-    ecx: u32,
-    eax: u32,
+    pub ebx: u32,
+    pub edx: u32,
+    pub ecx: u32,
+    pub eax: u32,
+    gs: u32,
+    fs: u32,
+    es: u32,
+    ds: u32,
     vector: u32,
     error: u32,
     eip: u32,
     cs: u32,
     eflags: u32,
+    user_esp: u32,
+    user_ss: u32,
 }
 
 global_asm!(
@@ -58,7 +76,7 @@ iron32_isr_\n:
     .endm
 
     .section .text
-    .irp n, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,32,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,255
+    .irp n, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,32,128,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,255
     STUB_NOERR \n
     .endr
     .irp n, 10,11,12,13,14,17,21,29,30
@@ -66,7 +84,16 @@ iron32_isr_\n:
     .endr
 
 iron32_isr_common:
+    /* 32-bit segment pushes/pops as raw opcodes: the Intel-syntax mnemonics
+       assemble to 16-bit forms (0x66 prefix) here. */
+    .byte 0x1e                   /* push ds */
+    .byte 0x06                   /* push es */
+    .byte 0x0f, 0xa0             /* push fs */
+    .byte 0x0f, 0xa8             /* push gs */
     pushad
+    mov ax, {kernel_data}
+    mov ds, ax
+    mov es, ax
     mov ebp, esp
     and esp, -16                 /* the i686 Rust ABI expects 16-byte alignment */
     sub esp, 512                 /* Rust uses SSE2: save the interrupted x87/SSE state */
@@ -79,6 +106,10 @@ iron32_isr_common:
     fxrstor [esp]
     mov esp, ebp
     popad
+    .byte 0x0f, 0xa9             /* pop gs: reloads the per-process TLS descriptor */
+    .byte 0x0f, 0xa1             /* pop fs */
+    .byte 0x07                   /* pop es */
+    .byte 0x1f                   /* pop ds */
     add esp, 8
     iretd
 
@@ -95,12 +126,13 @@ iron32_double_fault_entry:
     .balign 4
     .global iron32_isr_table
 iron32_isr_table:
-    .irp n, 0,1,2,3,4,5,6,7,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,255
+    .irp n, 0,1,2,3,4,5,6,7,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,128,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,255
     .long \n, iron32_isr_\n
     .endr
     .global iron32_isr_table_end
 iron32_isr_table_end:
-"#
+"#,
+    kernel_data = const KERNEL_DATA,
 );
 
 unsafe extern "C" {
@@ -141,12 +173,15 @@ struct Tss([u32; 26]);
 struct Stack([u8; DOUBLE_FAULT_STACK]);
 
 static mut IDT: [IdtEntry; 256] = [MISSING; 256];
-static mut GDT: [u64; 5] = [
+static mut GDT: [u64; GDT_ENTRIES] = [
     0,
-    0x00cf_9a00_0000_ffff, // 0x08: code
-    0x00cf_9200_0000_ffff, // 0x10: data
+    0x00cf_9a00_0000_ffff, // 0x08: ring-0 code
+    0x00cf_9200_0000_ffff, // 0x10: ring-0 data
     0,                     // 0x18: main TSS
     0,                     // 0x20: double-fault TSS
+    0x00cf_fa00_0000_ffff, // 0x28: ring-3 code
+    0x00cf_f200_0000_ffff, // 0x30: ring-3 data
+    0x00cf_f200_0000_ffff, // 0x38: ring-3 TLS data (base set per process)
 ];
 static mut MAIN: Tss = Tss([0; 26]);
 static mut DOUBLE_FAULT: Tss = Tss([0; 26]);
@@ -197,6 +232,7 @@ fn load_gdt_and_tasks() {
         let main = &raw mut MAIN;
         let double_fault = &raw mut DOUBLE_FAULT;
         (*main).0[25] = (size_of::<Tss>() as u32) << 16; // no I/O bitmap
+        (*main).0[2] = KERNEL_DATA as u32; // SS0
         let stack_top = (&raw mut DOUBLE_FAULT_STACK_MEMORY) as u32 + DOUBLE_FAULT_STACK as u32;
         let fields = &mut (*double_fault).0;
         fields[7] = mm::page_directory(); // CR3
@@ -215,7 +251,7 @@ fn load_gdt_and_tasks() {
         (*gdt)[3] = tss_descriptor(main as u32);
         (*gdt)[4] = tss_descriptor(double_fault as u32);
         let pointer = DescriptorPointer {
-            limit: (size_of::<[u64; 5]>() - 1) as u16,
+            limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
             base: gdt as u32,
         };
         // Same code/data selectors as the boot GDT: no segment reload needed.
@@ -240,6 +276,8 @@ fn load_idt() {
                 offset_high: (handler >> 16) as u16,
             };
         }
+        // int 0x80 is the only gate user code may invoke.
+        (*idt)[SYSCALL_VECTOR as usize].attributes = 0xee;
         // #DF: task gate to the double-fault TSS.
         (*idt)[8] = IdtEntry {
             offset_low: 0,
@@ -321,14 +359,8 @@ pub fn init() -> Result<(), &'static str> {
     let base = low & 0xffff_f000;
     const PWT: u32 = 1 << 3;
     const PCD: u32 = 1 << 4;
-    mm::map_4k(base, base, (1 << 1) | PWT | PCD).or_else(|error| {
-        if mm::translate(base as u64) == Some(base as u64) {
-            Ok(())
-        } else {
-            Err(error)
-        }
-    })?;
-    LAPIC.store(base, Ordering::Relaxed);
+    mm::map_4k(mm::LAPIC_VIRTUAL, base, mm::WRITABLE | PWT | PCD)?;
+    LAPIC.store(mm::LAPIC_VIRTUAL, Ordering::Relaxed);
     lapic_write(0x80, 0);
     lapic_write(0xf0, 0x100 | SPURIOUS_VECTOR);
 
@@ -336,6 +368,8 @@ pub fn init() -> Result<(), &'static str> {
     if ticks_10ms == 0 {
         return Err("LAPIC timer calibration failed");
     }
+    TSC_PER_MS.store((tsc_10ms / 10).max(1), Ordering::Relaxed);
+    TSC_BOOT.store(rdtsc(), Ordering::Relaxed);
     lapic_write(0x3e0, 0x3);
     lapic_write(0x320, TIMER_VECTOR | (1 << 17));
     lapic_write(0x380, (ticks_10ms as u64 * 100 / HZ) as u32);
@@ -361,6 +395,31 @@ pub fn init() -> Result<(), &'static str> {
     }
     puts("[OK] Timer interrupts arriving\n");
     Ok(())
+}
+
+/// Kernel stack used when the CPU enters ring 0 from user mode.
+pub fn set_kernel_stack(top: u32) {
+    // SAFETY: single CPU; ESP0 is read by the CPU only on privilege changes.
+    unsafe { (*(&raw mut MAIN)).0[1] = top };
+}
+
+/// Installs the TLS segment base of the running process (GDT entry 7).
+pub fn set_tls_base(base: u32) {
+    let base = base as u64;
+    let descriptor =
+        0x00cf_f200_0000_ffffu64 | ((base & 0xff_ffff) << 16) | (((base >> 24) & 0xff) << 56);
+    // SAFETY: single CPU; the descriptor is reloaded when GS is.
+    unsafe { (*(&raw mut GDT))[TLS_ENTRY as usize] = descriptor };
+}
+
+/// Nanoseconds since the timer started (TSC-based between ticks).
+pub fn uptime_ns() -> u64 {
+    let per_ms = TSC_PER_MS.load(Ordering::Relaxed);
+    if per_ms == 0 {
+        return 0;
+    }
+    let elapsed = rdtsc().wrapping_sub(TSC_BOOT.load(Ordering::Relaxed));
+    (elapsed / per_ms) * 1_000_000 + (elapsed % per_ms) * 1_000_000 / per_ms
 }
 
 pub fn uptime_ms() -> u64 {
@@ -420,6 +479,7 @@ extern "C" fn iron32_interrupt(frame: &mut Frame) {
                 iron64_kernel_core::sched::tick();
             }
         }
+        SYSCALL_VECTOR if frame.cs & 3 == 3 => crate::user::syscall(frame),
         SPURIOUS_VECTOR => {}
         vector if (PIC_BASE as u32..PIC_BASE as u32 + 16).contains(&vector) => {}
         vector => fatal(frame, vector),
@@ -427,6 +487,25 @@ extern "C" fn iron32_interrupt(frame: &mut Frame) {
 }
 
 fn fatal(frame: &Frame, vector: u32) -> ! {
+    if frame.cs & 3 == 3 {
+        // A user program faulted: kill it, never the kernel.
+        let address: u32;
+        // SAFETY: reading CR2.
+        unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
+        iron64_kernel_core::process::kill_current(
+            NAMES
+                .get(vector as usize)
+                .copied()
+                .unwrap_or("unexpected interrupt"),
+            frame.eip as u64,
+            (vector == 14).then_some(address as u64),
+            if vector == 14 || vector == 13 {
+                139
+            } else {
+                132
+            },
+        );
+    }
     puts("\n[EXCEPTION] ");
     puts(
         NAMES
@@ -506,8 +585,8 @@ extern "C" fn iron32_double_fault() -> ! {
 pub fn trigger(kind: &str) -> bool {
     match kind {
         "pf" => {
-            // Inside the 3-4 GiB window, never mapped.
-            let pointer = 0xe000_0000u32 as *const u32;
+            // User half: never mapped in the kernel directory.
+            let pointer = 0x7000_0000u32 as *const u32;
             // SAFETY: intentionally faults; the handler halts.
             unsafe { pointer.read_volatile() };
             true
@@ -529,7 +608,7 @@ pub fn trigger(kind: &str) -> bool {
             // Unmapped stack: #PF cannot push its frame, so #DF follows and
             // the task gate switches to a known-good stack.
             // SAFETY: intentionally faults.
-            unsafe { asm!("mov esp, 0xe0001000", "push eax", options(noreturn)) };
+            unsafe { asm!("mov esp, 0x70001000", "push eax", options(noreturn)) };
         }
         "bp" => {
             // SAFETY: handled and returns.

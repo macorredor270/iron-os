@@ -34,6 +34,19 @@ expect "x86_64 user mode: built-in ELF programs, syscalls, fault isolation" "$lo
     "machine: x86_64" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
     "Programs: hello crash"
 
+# x86 32-bit: built-in i386 programs (native loader, Atom N270 = SSE2-era CPU).
+"$ROOT/platforms/x86_32/build.sh" >/dev/null
+log="$ROOT/build/user-x86_32.log"
+set +e
+(sleep 8; printf 'run hello\rrun crash\r'; sleep 3) | timeout 16s \
+    qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m 256M \
+    -drive "file=$ROOT/build/x86_32/iron64-x86-32.img,format=raw,if=ide" -boot c \
+    -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
+set -e
+expect "x86_32 user mode: built-in i386 ELF programs, int 0x80, TLS, fault isolation" "$log" \
+    "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON64 (ñ€😀)" \
+    "machine: i686" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]"
+
 # AArch64: built-in programs at EL1 entry and when entered at EL2.
 if command -v qemu-system-aarch64 >/dev/null; then
     for machine in virt virt,virtualization=on; do
@@ -56,14 +69,19 @@ if ! command -v gcc >/dev/null || ! command -v grub-mkrescue >/dev/null; then
     echo "SKIP: static glibc program (gcc or grub-mkrescue not installed)"
     exit 0
 fi
-mkdir -p "$OUT/iso/boot/grub"
-if ! gcc -static -O2 -o "$OUT/hello-glibc" "$ROOT/tests/linux/hello-glibc.c" 2>"$OUT/gcc.log"; then
-    echo "SKIP: static glibc program (static glibc not available)"
-    exit 0
-fi
-cp "$ROOT/target/x86_64-unknown-none/release/iron64" "$OUT/iso/boot/iron64.elf"
-cp "$OUT/hello-glibc" "$OUT/iso/boot/hello-glibc"
-cat > "$OUT/iso/boot/grub/grub.cfg" <<'CFG'
+# Same C source for x86_64 and i386, each passed as a Multiboot2 module.
+glibc_test() {
+    local arch="$1" kernel="$2" qemu="$3" machine="$4"
+    shift 4
+    local dir="$OUT/$arch" log="$ROOT/build/user-glibc-$arch.log"
+    mkdir -p "$dir/iso/boot/grub"
+    if ! gcc "$@" -static -O2 -o "$dir/hello-glibc" "$ROOT/tests/linux/hello-glibc.c" 2>"$dir/gcc.log"; then
+        echo "SKIP: $arch static glibc program (static glibc for $arch not available)"
+        return 0
+    fi
+    cp "$kernel" "$dir/iso/boot/iron64.elf"
+    cp "$dir/hello-glibc" "$dir/iso/boot/hello-glibc"
+    cat > "$dir/iso/boot/grub/grub.cfg" <<'CFG'
 set timeout=0
 set default=0
 menuentry "IRON64 user-mode test" {
@@ -72,13 +90,19 @@ menuentry "IRON64 user-mode test" {
     boot
 }
 CFG
-grub-mkrescue -o "$OUT/test.iso" "$OUT/iso" >/dev/null 2>&1
-log="$ROOT/build/user-glibc.log"
-set +e
-(sleep 10; printf 'run hello-glibc\r'; sleep 4) | timeout 20s \
-    qemu-system-x86_64 -machine pc,accel=tcg -m 256M -cdrom "$OUT/test.iso" -boot d \
-    -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
-set -e
-expect "x86_64 unmodified static glibc program (printf, malloc, uname, TLS)" "$log" \
-    "[OK] Boot module: hello-glibc" "Hola desde glibc estático en IRON64 (ñ€😀)" \
-    "argv[0]=hello-glibc argc=1 sistema=Linux máquina=x86_64 malloc ok" "[exit code 7]"
+    grub-mkrescue -o "$dir/test.iso" "$dir/iso" >/dev/null 2>&1
+    set +e
+    (sleep 10; printf 'run hello-glibc\r'; sleep 4) | timeout 20s \
+        "$qemu" -machine pc,accel=tcg "${QEMU_CPU[@]}" -m 256M -cdrom "$dir/test.iso" -boot d \
+        -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
+    set -e
+    expect "$arch unmodified static glibc program (printf, malloc, uname, TLS)" "$log" \
+        "[OK] Boot module: hello-glibc" "Hola desde glibc estático en IRON64 (ñ€😀)" \
+        "argv[0]=hello-glibc argc=1 sistema=Linux máquina=$machine malloc ok" "[exit code 7]"
+}
+
+QEMU_CPU=()
+glibc_test x86_64 "$ROOT/target/x86_64-unknown-none/release/iron64" qemu-system-x86_64 x86_64
+QEMU_CPU=(-cpu n270)
+glibc_test x86_32 "$ROOT/platforms/x86_32/target/i686-unknown-linux-gnu/release/iron64-x86-32" \
+    qemu-system-i386 i686 -m32

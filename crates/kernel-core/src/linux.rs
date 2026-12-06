@@ -52,6 +52,8 @@ pub enum Sys {
     RtSigprocmask,
     Sigaltstack,
     ClockGettime,
+    /// i386 `clock_gettime64`: 64-bit `timespec` on a 32-bit ABI.
+    ClockGettime64,
     Getrandom,
     SetRobustList,
     Rseq,
@@ -455,11 +457,11 @@ pub fn dispatch(
                 0
             }
         }
-        Sys::ClockGettime => {
+        Sys::ClockGettime | Sys::ClockGettime64 => {
             let now = user.uptime_ns();
             let (seconds, nanoseconds) = (now / 1_000_000_000, now % 1_000_000_000);
             let mut bytes = Vec::new();
-            if user.word() == 8 {
+            if user.word() == 8 || sys == Sys::ClockGettime64 {
                 bytes.extend_from_slice(&seconds.to_le_bytes());
                 bytes.extend_from_slice(&nanoseconds.to_le_bytes());
             } else {
