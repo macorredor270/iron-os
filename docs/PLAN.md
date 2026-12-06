@@ -186,6 +186,15 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON64 en
 - **G4. Guardián en ARM y desde USB protegido.** Raspberry Pi y Oracle (AArch64); medio con protección física de escritura.
 - **Límite conocido:** un disco robado se puede leer; el cifrado llega más adelante.
 
+### Base de H6/H7 — Consola por interrupciones ✅
+- El scheduler puede bloquear un hilo hasta un evento (`wait_until` / `wake`), sin despertares perdidos.
+- TTY común (`crates/kernel-core/src/tty.rs`): los drivers meten la entrada desde su interrupción. La disciplina de línea edita (borrado UTF-8 por columnas, Ctrl-U, Ctrl-C, Ctrl-D) y hace el eco.
+- `read(0)` de los procesos bloquea hasta tener una línea.
+- Drivers por interrupción: teclado (IRQ 1) y COM1 (IRQ 4) por el PIC en x86-64 y x86-32; UART PL011 por el GIC en AArch64 (el número de interrupción sale del Device Tree).
+- **Prueba (superada):**
+  - `run lee` en las tres arquitecturas: se edita la línea, el programa recibe `hola ñaa!` y sale con 11.
+  - `test-terminal.py` con ráfagas de entrada; destapó y corrigió una carrera del UART de ARM.
+
 ### H6 — VFS e initramfs ⏳
 - VFS: montajes, inodos, descriptores, `openat`/`read`/`write`/`lseek`/`getdents64`/`stat`.
 - Initramfs en formato cpio newc, tmpfs, devfs (`/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/console`) y procfs mínimo.

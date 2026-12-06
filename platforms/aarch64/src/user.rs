@@ -10,6 +10,7 @@ use iron64_kernel_core::process::{self, Abi, Platform};
 
 pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
 pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
+pub static LEE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lee"));
 
 global_asm!(
     r#"
@@ -66,6 +67,7 @@ pub fn init() {
     process::init(&AARCH64);
     process::register_program("hello", HELLO);
     process::register_program("crash", CRASH);
+    process::register_program("lee", LEE);
     crate::puts("[OK] EL0 entry ready (Linux AArch64 ABI)\n");
 }
 
@@ -183,9 +185,6 @@ impl Platform for Aarch64Platform {
     }
     fn console_write(&self, bytes: &[u8]) {
         crate::write_bytes(bytes);
-    }
-    fn console_read_byte(&self) -> Option<u8> {
-        crate::read_byte()
     }
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()

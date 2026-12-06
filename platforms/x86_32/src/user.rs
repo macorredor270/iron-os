@@ -11,6 +11,7 @@ use iron64_kernel_core::process::{self, Abi, Platform};
 
 pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
 pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
+pub static LEE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lee"));
 
 global_asm!(
     r#"
@@ -64,6 +65,7 @@ pub fn init() {
     process::init(&X86_32);
     process::register_program("hello", HELLO);
     process::register_program("crash", CRASH);
+    process::register_program("lee", LEE);
     puts("[OK] Ring 3 and int 0x80 ready (Linux i386 ABI)\n");
 }
 
@@ -238,9 +240,6 @@ impl Platform for X86_32Platform {
             }
             crate::put(byte);
         }
-    }
-    fn console_read_byte(&self) -> Option<u8> {
-        crate::read_byte()
     }
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()

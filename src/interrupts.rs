@@ -336,6 +336,47 @@ fn mask_legacy_pics() {
     }
 }
 
+/// Console input through the legacy PIC (virtual-wire mode via LINT0, which
+/// works on every PC and in QEMU): IRQ 1 keyboard, IRQ 4 COM1.
+pub fn enable_console_interrupts() {
+    iron64_kernel_core::pc::x86::enable_input_interrupts();
+    lapic_write(0x350, 0x700); // LVT LINT0: ExtINT, unmasked
+    // SAFETY: unmask IRQ 1 and IRQ 4 on the master PIC; the slave stays masked.
+    unsafe { outb(0x21, !((1 << 1) | (1 << 4))) };
+}
+
+fn legacy_irq(irq: u8) {
+    use iron64_kernel_core::{pc::x86, tty};
+    if irq == 7 || irq == 15 {
+        // Spurious unless the in-service register says otherwise.
+        let port = if irq == 7 { 0x20 } else { 0xa0 };
+        // SAFETY: OCW3 read of the in-service register.
+        let in_service = unsafe {
+            outb(port, 0x0b);
+            inb(port)
+        };
+        if in_service & 0x80 == 0 {
+            if irq == 15 {
+                // SAFETY: the master saw a cascade interrupt: acknowledge it.
+                unsafe { outb(0x20, 0x20) };
+            }
+            return;
+        }
+    }
+    match irq {
+        1 => x86::keyboard_interrupt(tty::input),
+        4 => x86::serial_interrupt(tty::input),
+        _ => {}
+    }
+    // SAFETY: end of interrupt for the PIC(s).
+    unsafe {
+        if irq >= 8 {
+            outb(0xa0, 0x20);
+        }
+        outb(0x20, 0x20);
+    }
+}
+
 /// Measures LAPIC timer ticks (divide 16) and TSC cycles over 10 ms of PIT
 /// channel 2.
 fn calibrate() -> (u32, u64) {
@@ -507,7 +548,7 @@ extern "C" fn iron64_interrupt(frame: &mut Frame) {
         }
         vector if vector == SPURIOUS_VECTOR as u64 => {}
         vector if (PIC_BASE as u64..PIC_BASE as u64 + 16).contains(&vector) => {
-            // Masked legacy PIC: only spurious IRQ 7/15 can arrive. No EOI.
+            legacy_irq((vector - PIC_BASE as u64) as u8);
         }
         vector => fatal(frame, vector),
     }

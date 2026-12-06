@@ -122,6 +122,38 @@ const UART_FBRD: usize = 0x28;
 const UART_LCRH: usize = 0x2c;
 const UART_CR: usize = 0x30;
 const UART_IMSC: usize = 0x38;
+const UART_ICR: usize = 0x44;
+/// Receive and receive-timeout interrupts.
+const UART_RX_INTERRUPTS: u32 = (1 << 4) | (1 << 6);
+/// Console input arrives by interrupts through the TTY (else: polling).
+static CONSOLE_IRQ: AtomicBool = AtomicBool::new(false);
+
+/// UART interrupt: drain the receive FIFO into the TTY.
+pub fn uart_interrupt() {
+    let mut bytes = [0u8; 64];
+    let mut count = 0;
+    // SAFETY: PL011 registers. Clear first, then drain: a byte arriving
+    // after the clear raises the interrupt again instead of being stranded
+    // in the FIFO (QEMU signals RX only when the FIFO becomes non-empty).
+    unsafe {
+        mmio_write(UART_ICR, UART_RX_INTERRUPTS);
+        while mmio_read(UART_FR) & (1 << 4) == 0 {
+            if count == bytes.len() {
+                iron64_kernel_core::tty::input(&bytes);
+                count = 0;
+            }
+            bytes[count] = mmio_read(UART_DR) as u8;
+            count += 1;
+        }
+    }
+    iron64_kernel_core::tty::input(&bytes[..count]);
+}
+
+fn console_output(bytes: &[u8]) {
+    for &byte in bytes {
+        put_byte(byte);
+    }
+}
 
 #[inline(always)]
 unsafe fn mmio_write(register: usize, value: u32) {
@@ -224,19 +256,18 @@ impl iron64_kernel_core::Console for Arm64Console {
         put_byte(byte);
     }
     fn read_byte(&mut self) -> Option<u8> {
-        unsafe {
-            if mmio_read(UART_FR) & (1 << 4) == 0 {
-                Some(mmio_read(UART_DR) as u8)
-            } else {
-                None
-            }
+        if CONSOLE_IRQ.load(Ordering::Acquire) {
+            return iron64_kernel_core::tty::read_raw_byte();
         }
+        read_byte()
     }
     fn halt(&mut self) -> ! {
         halt()
     }
     fn idle(&mut self) {
-        if INTERRUPTS_READY.load(Ordering::Acquire) {
+        if CONSOLE_IRQ.load(Ordering::Acquire) {
+            iron64_kernel_core::tty::wait_for_input();
+        } else if INTERRUPTS_READY.load(Ordering::Acquire) {
             interrupts::idle();
         } else {
             core::hint::spin_loop();
@@ -364,6 +395,22 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
             INTERRUPTS_READY.store(true, Ordering::Release);
             threads::init(interrupts::HZ);
             user::init();
+            iron64_kernel_core::tty::init(console_output);
+            match interrupts::enable_console_interrupts() {
+                Ok(id) => {
+                    // SAFETY: PL011 interrupt mask register.
+                    unsafe { mmio_write(UART_IMSC, UART_RX_INTERRUPTS) };
+                    CONSOLE_IRQ.store(true, Ordering::Release);
+                    puts("[OK] Console input by interrupts (UART, GIC interrupt ");
+                    put_dec(id as u64);
+                    puts(") through the TTY\n");
+                }
+                Err(message) => {
+                    puts("[WARN] Console input stays polled: ");
+                    puts(message);
+                    puts("\n");
+                }
+            }
             match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
                 Ok(switches) => {
                     puts(

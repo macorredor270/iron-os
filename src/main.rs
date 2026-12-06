@@ -17,6 +17,14 @@ const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 const IRON64_BOOT_MAGIC: u32 = 0x4952_4F4E;
 
 static INTERRUPTS_READY: AtomicBool = AtomicBool::new(false);
+/// Console input arrives by interrupts through the TTY (else: polling).
+static CONSOLE_IRQ: AtomicBool = AtomicBool::new(false);
+
+fn console_output(bytes: &[u8]) {
+    for &byte in bytes {
+        serial::write_byte(byte);
+    }
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
@@ -64,6 +72,12 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
             INTERRUPTS_READY.store(true, Ordering::Release);
             threads::init(interrupts::HZ);
             user::init();
+            iron64_kernel_core::tty::init(console_output);
+            interrupts::enable_console_interrupts();
+            CONSOLE_IRQ.store(true, Ordering::Release);
+            serial::write_str(
+                "[OK] Console input by interrupts (keyboard IRQ 1, COM1 IRQ 4) through the TTY\n",
+            );
             match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
                 Ok(switches) => {
                     serial::write_str(
@@ -205,13 +219,19 @@ impl iron64_kernel_core::Console for X86Console {
         serial::write_byte(byte);
     }
     fn read_byte(&mut self) -> Option<u8> {
-        serial::read_byte()
+        if CONSOLE_IRQ.load(Ordering::Acquire) {
+            iron64_kernel_core::tty::read_raw_byte()
+        } else {
+            serial::read_byte()
+        }
     }
     fn halt(&mut self) -> ! {
         halt()
     }
     fn idle(&mut self) {
-        if INTERRUPTS_READY.load(Ordering::Acquire) {
+        if CONSOLE_IRQ.load(Ordering::Acquire) {
+            iron64_kernel_core::tty::wait_for_input();
+        } else if INTERRUPTS_READY.load(Ordering::Acquire) {
             interrupts::idle();
         } else {
             core::hint::spin_loop();

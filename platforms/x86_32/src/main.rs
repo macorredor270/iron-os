@@ -186,6 +186,14 @@ no_sse2_message:
 );
 
 static INTERRUPTS_READY: AtomicBool = AtomicBool::new(false);
+/// Console input arrives by interrupts through the TTY (else: polling).
+static CONSOLE_IRQ: AtomicBool = AtomicBool::new(false);
+
+fn console_output(bytes: &[u8]) {
+    for &byte in bytes {
+        put(byte);
+    }
+}
 
 const MULTIBOOT2_MAGIC: u32 = 0x36d7_6289;
 const IRON64_BOOT_MAGIC: u32 = 0x4952_4f4e;
@@ -256,13 +264,19 @@ impl iron64_kernel_core::Console for X86_32Console {
         put(byte);
     }
     fn read_byte(&mut self) -> Option<u8> {
-        read_byte()
+        if CONSOLE_IRQ.load(Ordering::Acquire) {
+            iron64_kernel_core::tty::read_raw_byte()
+        } else {
+            read_byte()
+        }
     }
     fn halt(&mut self) -> ! {
         halt()
     }
     fn idle(&mut self) {
-        if INTERRUPTS_READY.load(Ordering::Acquire) {
+        if CONSOLE_IRQ.load(Ordering::Acquire) {
+            iron64_kernel_core::tty::wait_for_input();
+        } else if INTERRUPTS_READY.load(Ordering::Acquire) {
             interrupts::idle();
         } else {
             core::hint::spin_loop();
@@ -433,6 +447,10 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
             threads::init(interrupts::HZ);
             user::init();
             register_boot_modules();
+            iron64_kernel_core::tty::init(console_output);
+            interrupts::enable_console_interrupts();
+            CONSOLE_IRQ.store(true, Ordering::Release);
+            puts("[OK] Console input by interrupts (keyboard IRQ 1, COM1 IRQ 4) through the TTY\n");
             match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
                 Ok(switches) => {
                     puts(

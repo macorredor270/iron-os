@@ -288,6 +288,39 @@ impl<'a> Fdt<'a> {
         Ok(Some(matched))
     }
 
+    /// Value of `property` in the first top-level node compatible with one
+    /// of `compatibles` (for example the `interrupts` of a UART).
+    pub fn node_property(
+        &self,
+        compatibles: &[&'static [u8]],
+        property_name: &[u8],
+    ) -> Result<Option<&'a [u8]>, FdtError> {
+        let mut node = None;
+        self.walk_nodes(|id, depth, _, _, property, value| {
+            if node.is_none()
+                && depth == 2
+                && property == b"compatible"
+                && value
+                    .split(|&byte| byte == 0)
+                    .any(|entry| compatibles.contains(&entry))
+            {
+                node = Some(id);
+            }
+            Ok(())
+        })?;
+        let Some(node) = node else {
+            return Ok(None);
+        };
+        let mut found = None;
+        self.walk_nodes(|id, _, _, _, property, value| {
+            if id == node && property == property_name && found.is_none() {
+                found = Some(value);
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
     /// `reg` ranges of `/reserved-memory` children. Assumes the children use
     /// the root cell sizes, which the specification requires for this node.
     pub fn for_each_reserved_memory(

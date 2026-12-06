@@ -24,7 +24,7 @@ fn main() {
 
     // User-mode test programs: static Linux x86-64 ELF executables, written in
     // assembly in this repository, embedded into the kernel image.
-    for program in ["hello", "crash"] {
+    for program in ["hello", "crash", "lee"] {
         let source = format!("user/x86_64/{program}.asm");
         let object = out_dir.join(format!("{program}.o"));
         let executable = out_dir.join(program);

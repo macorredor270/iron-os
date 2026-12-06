@@ -12,6 +12,7 @@ use iron64_kernel_core::process::{self, Abi, Platform};
 
 pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
 pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
+pub static LEE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lee"));
 
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
@@ -138,6 +139,7 @@ pub fn init() {
     process::init(&X86_64);
     process::register_program("hello", HELLO);
     process::register_program("crash", CRASH);
+    process::register_program("lee", LEE);
     serial::write_str("[OK] SYSCALL/SYSRET enabled (Linux x86-64 ABI)\n");
 }
 
@@ -299,9 +301,6 @@ impl Platform for X86_64Platform {
             }
             serial::write_byte(byte);
         }
-    }
-    fn console_read_byte(&self) -> Option<u8> {
-        serial::read_byte()
     }
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()

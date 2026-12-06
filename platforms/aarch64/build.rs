@@ -12,7 +12,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR missing"));
     // User-mode test programs: static Linux AArch64 ELF executables written
     // in assembly in this repository.
-    for program in ["hello", "crash"] {
+    for program in ["hello", "crash", "lee"] {
         let source = format!("../../user/aarch64/{program}.S");
         let object = out_dir.join(format!("{program}.o"));
         let executable = out_dir.join(program);

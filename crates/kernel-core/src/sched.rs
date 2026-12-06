@@ -16,7 +16,7 @@ extern crate alloc;
 use crate::sync::{SpinLock, preemption_allowed};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub type ThreadId = u32;
 
@@ -45,7 +45,13 @@ pub struct ArchOps {
 pub enum State {
     Ready,
     Running,
-    Sleeping { until: u64 },
+    Sleeping {
+        until: u64,
+    },
+    /// Waiting for [`wake`] on `channel` (any stable address works as one).
+    Blocked {
+        channel: usize,
+    },
     Dead,
 }
 
@@ -55,6 +61,7 @@ impl State {
             State::Ready => "ready",
             State::Running => "running",
             State::Sleeping { .. } => "sleeping",
+            State::Blocked { .. } => "blocked",
             State::Dead => "dead",
         }
     }
@@ -101,11 +108,16 @@ pub struct ThreadInfo {
 }
 
 static SCHEDULER: SpinLock<Option<Scheduler>> = SpinLock::new(None);
-static OPS: SpinLock<Option<ArchOps>> = SpinLock::new(None);
+/// Written once by `init` before `INITIALIZED` is published; read-only
+/// afterwards, so interrupt handlers can use it without a lock.
+static mut OPS: Option<ArchOps> = None;
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 
 fn ops() -> ArchOps {
-    OPS.lock().expect("scheduler not initialized")
+    assert!(is_initialized(), "scheduler not initialized");
+    // SAFETY: published before INITIALIZED and never written again.
+    unsafe { (*(&raw const OPS)).expect("scheduler not initialized") }
 }
 
 /// Runs `body` with interrupts disabled and the scheduler locked.
@@ -130,7 +142,9 @@ fn idle_thread(_: usize) {
 /// Turns the running boot context into thread 0 ("main") and starts the
 /// idle thread. `hz` is the timer frequency.
 pub fn init(arch: ArchOps, hz: u64) {
-    *OPS.lock() = Some(arch);
+    assert!(!is_initialized(), "scheduler initialized twice");
+    // SAFETY: single-threaded boot; nobody reads OPS before INITIALIZED.
+    unsafe { *(&raw mut OPS) = Some(arch) };
     let main = Box::new(Thread {
         id: 0,
         name: "main",
@@ -151,6 +165,7 @@ pub fn init(arch: ArchOps, hz: u64) {
         ticks: 0,
         hz,
     });
+    INITIALIZED.store(true, Ordering::Release);
     let id = spawn("idle", idle_thread, 0);
     with_scheduler(|scheduler| {
         if let Some(thread) = scheduler.threads.iter_mut().find(|thread| thread.id == id) {
@@ -160,7 +175,7 @@ pub fn init(arch: ArchOps, hz: u64) {
 }
 
 pub fn is_initialized() -> bool {
-    OPS.lock().is_some()
+    INITIALIZED.load(Ordering::Acquire)
 }
 
 /// Creates a ready thread that runs `entry(argument)`.
@@ -303,6 +318,55 @@ pub fn sleep_ms(milliseconds: u64) {
         scheduler.threads[current].state = State::Sleeping { until };
     });
     schedule();
+}
+
+/// Runs `body` with interrupts disabled (directly if the scheduler is not
+/// running yet). Data shared with interrupt handlers must be locked inside.
+pub fn without_interrupts<R>(body: impl FnOnce() -> R) -> R {
+    if !is_initialized() {
+        return body();
+    }
+    let ops = ops();
+    let enabled = (ops.disable_interrupts)();
+    let result = body();
+    (ops.restore_interrupts)(enabled);
+    result
+}
+
+/// Blocks the current thread until `ready()` returns true. `ready` is
+/// evaluated with interrupts disabled, so a [`wake`] from an interrupt
+/// handler cannot slip in between the check and the block (no lost
+/// wake-ups). `ready` must not use the scheduler.
+pub fn wait_until(channel: usize, ready: impl Fn() -> bool) {
+    loop {
+        let blocked = with_scheduler(|scheduler| {
+            if ready() {
+                return false;
+            }
+            let current = scheduler.current;
+            scheduler.threads[current].state = State::Blocked { channel };
+            true
+        });
+        if !blocked {
+            return;
+        }
+        schedule();
+    }
+}
+
+/// Makes every thread blocked on `channel` ready. Safe from interrupt
+/// handlers.
+pub fn wake(channel: usize) {
+    if !is_initialized() {
+        return;
+    }
+    with_scheduler(|scheduler| {
+        for thread in scheduler.threads.iter_mut() {
+            if thread.state == (State::Blocked { channel }) {
+                thread.state = State::Ready;
+            }
+        }
+    });
 }
 
 /// Ends the current thread. Called when an entry function returns.

@@ -24,7 +24,7 @@ expect() {
 # Built-in programs (native loader).
 log="$ROOT/build/user-x86_64.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\r'; sleep 3) | timeout 16s \
+(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
     qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron64.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
@@ -32,34 +32,36 @@ set -e
 expect "x86_64 user mode: built-in ELF programs, syscalls, fault isolation" "$log" \
     "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON64 (ñ€😀)" \
     "machine: x86_64" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
-    "Programs: hello crash"
+    "Programs: hello crash lee" "Has escrito: hola ñaa!" "[exit code 11]"
 
 # x86 32-bit: built-in i386 programs (native loader, Atom N270 = SSE2-era CPU).
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
 log="$ROOT/build/user-x86_32.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\r'; sleep 3) | timeout 16s \
+(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
     qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m 256M \
     -drive "file=$ROOT/build/x86_32/iron64-x86-32.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
 expect "x86_32 user mode: built-in i386 ELF programs, int 0x80, TLS, fault isolation" "$log" \
     "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON64 (ñ€😀)" \
-    "machine: i686" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]"
+    "machine: i686" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
+    "Has escrito: hola ñaa!" "[exit code 11]"
 
 # AArch64: built-in programs at EL1 entry and when entered at EL2.
 if command -v qemu-system-aarch64 >/dev/null; then
     for machine in virt virt,virtualization=on; do
         log="$ROOT/build/user-aarch64-${machine%%,*}.log"
         set +e
-        (sleep 8; printf 'run hello\rrun crash\r'; sleep 3) | timeout 16s \
+        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
             qemu-system-aarch64 -machine "$machine" -cpu cortex-a72 -m 256M \
             -kernel "$ROOT/build/aarch64/iron64-aarch64.elf" \
             -display none -monitor none -serial stdio >"$log" 2>&1
         set -e
         expect "aarch64 ($machine) user mode: built-in ELF programs, syscalls, TLS, fault isolation" "$log" \
             "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON64 (ñ€😀)" \
-            "machine: aarch64" "[exit code 42]" "crash killed: data abort from a lower EL" "[exit code 139]"
+            "machine: aarch64" "[exit code 42]" "crash killed: data abort from a lower EL" "[exit code 139]" \
+            "Has escrito: hola ñaa!" "[exit code 11]"
     done
 else
     echo "SKIP: aarch64 user mode (qemu-system-aarch64 not installed)"

@@ -14,6 +14,8 @@ pub mod sched;
 pub mod sync;
 pub mod terminal;
 pub mod text;
+#[cfg(feature = "alloc")]
+pub mod tty;
 
 /// Memory statistics reported by the architecture layer.
 #[derive(Clone, Copy, Debug, Default)]

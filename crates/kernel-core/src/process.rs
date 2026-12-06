@@ -60,7 +60,6 @@ pub trait Platform: Sync {
     fn allocate_frame(&self) -> Option<u64>;
     fn free_frame(&self, physical: u64);
     fn console_write(&self, bytes: &[u8]);
-    fn console_read_byte(&self) -> Option<u8>;
     fn uptime_ns(&self) -> u64;
     /// Drops to user mode at `entry` with the user stack `stack`; traps
     /// come back on `kernel_stack_top`.
@@ -211,13 +210,7 @@ impl UserSpace for Context {
         if buffer.is_empty() {
             return 0;
         }
-        loop {
-            if let Some(byte) = platform().console_read_byte() {
-                buffer[0] = if byte == b'\r' { b'\n' } else { byte };
-                return 1;
-            }
-            sched::sleep_ms(10);
-        }
+        crate::tty::read(buffer)
     }
 
     fn uptime_ns(&self) -> u64 {

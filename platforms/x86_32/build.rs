@@ -14,7 +14,7 @@ fn main() {
     // User-mode test programs: static Linux i386 ELF executables, written in
     // assembly in this repository, embedded into the kernel image.
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR missing"));
-    for program in ["hello", "crash"] {
+    for program in ["hello", "crash", "lee"] {
         let source = format!("../../user/x86_32/{program}.asm");
         let object = out_dir.join(format!("{program}.o"));
         let executable = out_dir.join(program);

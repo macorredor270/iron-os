@@ -19,6 +19,8 @@ static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 static TIMER_INTERVAL: AtomicU64 = AtomicU64::new(0);
 static GICD: AtomicU64 = AtomicU64::new(0);
 static GICC: AtomicU64 = AtomicU64::new(0);
+/// GIC interrupt ID of the console UART (0: polled).
+static UART_IRQ: AtomicU64 = AtomicU64::new(0);
 
 /// Saved state, lowest address first (matches the assembly below).
 #[repr(C)]
@@ -302,6 +304,39 @@ pub fn uptime_ms() -> u64 {
     TICKS.load(Ordering::Relaxed) * 1000 / HZ
 }
 
+/// Routes the console UART interrupt (from the Device Tree `interrupts`
+/// property of the PL011 node) to this CPU. Returns the interrupt ID.
+pub fn enable_console_interrupts() -> Result<u32, &'static str> {
+    let tree = mm::device_tree().ok_or("no Device Tree")?;
+    let cells = tree
+        .node_property(&[b"arm,pl011"], b"interrupts")
+        .map_err(|_| "invalid Device Tree")?
+        .ok_or("UART without interrupts property")?;
+    if cells.len() < 8 {
+        return Err("short UART interrupts property");
+    }
+    let cell =
+        |index: usize| u32::from_be_bytes(cells[index * 4..index * 4 + 4].try_into().unwrap());
+    let id = match cell(0) {
+        0 => 32 + cell(1), // SPI
+        1 => 16 + cell(1), // PPI
+        _ => return Err("unknown interrupt type"),
+    };
+    if id >= 1020 {
+        return Err("interrupt ID out of range");
+    }
+    let gicd = GICD.load(Ordering::Relaxed);
+    // SAFETY: GICv2 distributor byte registers for this ID: priority and
+    // target CPU 0; then the set-enable bit.
+    unsafe {
+        ((gicd + 0x400 + id as u64) as *mut u8).write_volatile(0xa0);
+        ((gicd + 0x800 + id as u64) as *mut u8).write_volatile(1);
+    }
+    mmio_write(gicd + 0x100 + 4 * (id as u64 / 32), 1 << (id % 32));
+    UART_IRQ.store(id as u64, Ordering::Relaxed);
+    Ok(id)
+}
+
 pub fn idle() {
     // SAFETY: IRQs are unmasked; the next tick resumes execution.
     unsafe { asm!("wfi", options(nomem, nostack)) };
@@ -315,7 +350,9 @@ fn irq() {
         return;
     }
     mmio_write(gicc + 0x10, acknowledge); // EOI before a possible switch
-    if id == VIRTUAL_TIMER_PPI {
+    if id as u64 == UART_IRQ.load(Ordering::Relaxed) && id != 0 {
+        crate::uart_interrupt();
+    } else if id == VIRTUAL_TIMER_PPI {
         TICKS.fetch_add(1, Ordering::Relaxed);
         arm_timer();
         if iron64_kernel_core::sched::is_initialized() {

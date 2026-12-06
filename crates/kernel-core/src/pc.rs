@@ -838,12 +838,71 @@ pub mod x86 {
         keyboard.pop()
     }
 
+    /// Interrupt-driven input: the UART raises IRQ 4 on received data; the
+    /// keyboard controller already raises IRQ 1. The caller unmasks both.
+    pub fn enable_input_interrupts() {
+        if has_uart() {
+            // SAFETY: COM1 interrupt enable register: received data only.
+            unsafe { outb(COM1 + 1, 0x01) };
+        }
+    }
+
+    /// IRQ 1 handler body: decodes the pending scancode(s) and hands the
+    /// resulting bytes to `deliver`.
+    pub fn keyboard_interrupt(deliver: impl FnOnce(&[u8])) {
+        let mut bytes = [0u8; 16];
+        let mut count = 0;
+        let mut keyboard = KEYBOARD.lock();
+        // SAFETY: 8042 status/data; bit 5 marks mouse data, left alone.
+        for _ in 0..16 {
+            let status = unsafe { inb(0x64) };
+            if status & 0x01 == 0 || status & 0x20 != 0 {
+                break;
+            }
+            keyboard.feed(unsafe { inb(0x60) });
+        }
+        while let Some(byte) = keyboard.pop() {
+            if count < bytes.len() {
+                bytes[count] = byte;
+                count += 1;
+            }
+        }
+        drop(keyboard);
+        deliver(&bytes[..count]);
+    }
+
+    /// IRQ 4 handler body: drains the UART receive FIFO into `deliver`.
+    pub fn serial_interrupt(deliver: impl FnOnce(&[u8])) {
+        let mut bytes = [0u8; 64];
+        let mut count = 0;
+        // SAFETY: COM1 line status and data registers.
+        while has_uart() && count < bytes.len() && unsafe { inb(COM1 + 5) } & 1 != 0 {
+            bytes[count] = unsafe { inb(COM1) };
+            count += 1;
+        }
+        deliver(&bytes[..count]);
+    }
+
+    /// Runs `body` with interrupts off, restoring the previous state: the
+    /// keyboard state is shared with the IRQ 1 handler.
+    fn interrupts_off<R>(body: impl FnOnce() -> R) -> R {
+        let flags: usize;
+        // SAFETY: saves the flags register and clears IF.
+        unsafe { asm!("pushf", "pop {}", "cli", out(reg) flags, options(nomem)) };
+        let result = body();
+        if flags & (1 << 9) != 0 {
+            // SAFETY: interrupts were enabled before.
+            unsafe { asm!("sti", options(nomem, nostack)) };
+        }
+        result
+    }
+
     pub fn set_layout(layout: Layout) {
-        KEYBOARD.lock().set_layout(layout);
+        interrupts_off(|| KEYBOARD.lock().set_layout(layout));
     }
 
     pub fn layout() -> Layout {
-        KEYBOARD.lock().layout()
+        interrupts_off(|| KEYBOARD.lock().layout())
     }
 }
 
