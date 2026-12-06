@@ -14,13 +14,19 @@ pub fn read_byte() -> Option<u8> {
     iron_core::pc::x86::read_byte()
 }
 
-pub fn write_str(text: &str) {
+/// Writes text as is (`\n` becomes `\r\n`).
+pub fn write_raw(text: &str) {
     for byte in text.bytes() {
         if byte == b'\n' {
             write_byte(b'\r');
         }
         write_byte(byte);
     }
+}
+
+/// Kernel log output: the leading tag (`[OK]`, `[FAIL]`...) is coloured.
+pub fn write_str(text: &str) {
+    iron_core::style::write_log(text, write_raw);
 }
 
 pub fn write_hex32(value: u32) {

@@ -18,6 +18,10 @@
 
 > **Status: early development.** It boots on x86 and ARM hardware, isolates processes and runs simple Linux programs, but it has no files, disk or network yet. Do not use it in production.
 
+<p align="center">
+  <img src="assets/screenshots/iron-os-boot.png" alt="IRON OS booting through IRON Guardian" width="720">
+</p>
+
 ## What it is
 
 IRON OS **is not a Linux distribution**. Its bootloader, kernel (IRON Core), rescue environment (IRON Guardian) and drivers are all written in this repository.

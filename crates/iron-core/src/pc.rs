@@ -27,7 +27,10 @@ pub struct TextScreen {
     base: *mut u16,
     row: usize,
     column: usize,
+    /// Attribute for new text (high byte of each cell) and the default one.
     attribute: u16,
+    default_attribute: u16,
+    bright: bool,
     decoder: utf8::Decoder,
     escape: Escape,
     parameters: [u16; 4],
@@ -48,6 +51,8 @@ impl TextScreen {
             row: 0,
             column: 0,
             attribute: (attribute as u16) << 8,
+            default_attribute: (attribute as u16) << 8,
+            bright: false,
             decoder: utf8::Decoder::new(),
             escape: Escape::None,
             parameters: [0; 4],
@@ -65,9 +70,11 @@ impl TextScreen {
     }
 
     pub fn clear(&mut self) {
+        let attribute = core::mem::replace(&mut self.attribute, self.default_attribute);
         for index in 0..COLUMNS * ROWS {
             self.cell(index, b' ');
         }
+        self.attribute = attribute;
         self.row = 0;
         self.column = 0;
     }
@@ -156,9 +163,53 @@ impl TextScreen {
                     self.cell(index, b' ');
                 }
             }
+            b'm' => self.select_graphic_rendition(),
             b'C' => self.column = (self.column + first.max(1)).min(COLUMNS - 1),
             b'D' => self.column = self.column.saturating_sub(first.max(1)),
             _ => {}
+        }
+    }
+
+    /// ANSI SGR: reset, bold (bright), standard and bright foreground and
+    /// background colours. Blinking/bright backgrounds are not used.
+    fn select_graphic_rendition(&mut self) {
+        /// ANSI colour index -> VGA colour index.
+        const VGA: [u16; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+        let count = self.parameter_count.max(1);
+        for index in 0..count {
+            let parameter = if self.parameter_count == 0 {
+                0
+            } else {
+                self.parameters[index]
+            };
+            let foreground = (self.attribute >> 8) & 0x0f;
+            let background = (self.attribute >> 12) & 0x07;
+            let (foreground, background) = match parameter {
+                0 => {
+                    self.bright = false;
+                    let default = self.default_attribute >> 8;
+                    (default & 0x0f, (default >> 4) & 0x07)
+                }
+                1 => {
+                    self.bright = true;
+                    (foreground | 8, background)
+                }
+                22 => {
+                    self.bright = false;
+                    (foreground & 7, background)
+                }
+                30..=37 => (
+                    VGA[(parameter - 30) as usize] | if self.bright { 8 } else { 0 },
+                    background,
+                ),
+                39 => ((self.default_attribute >> 8) & 0x0f, background),
+                40..=47 => (foreground, VGA[(parameter - 40) as usize]),
+                49 => (foreground, (self.default_attribute >> 12) & 0x07),
+                90..=97 => (VGA[(parameter - 90) as usize] | 8, background),
+                100..=107 => (foreground, VGA[(parameter - 100) as usize]),
+                _ => (foreground, background),
+            };
+            self.attribute = (foreground | (background << 4)) << 8;
         }
     }
 
@@ -289,6 +340,27 @@ pub fn cp437(ch: char) -> u8 {
         ('°', 0xf8),
         ('·', 0xfa),
         ('²', 0xfd),
+        ('░', 0xb0),
+        ('▒', 0xb1),
+        ('▓', 0xb2),
+        ('║', 0xba),
+        ('╗', 0xbb),
+        ('╝', 0xbc),
+        ('╚', 0xc8),
+        ('╔', 0xc9),
+        ('═', 0xcd),
+        ('▄', 0xdc),
+        ('▌', 0xdd),
+        ('▐', 0xde),
+        ('▀', 0xdf),
+        ('■', 0xfe),
+        ('✓', 0xfb),
+        ('√', 0xfb),
+        ('●', 0x07),
+        ('•', 0x07),
+        ('○', 0x09),
+        ('❯', 0xaf),
+        ('✗', b'x'),
         ('€', b'E'),
         ('Á', b'A'),
         ('Í', b'I'),
@@ -700,6 +772,13 @@ mod tests {
         }
         assert_eq!(screen.cursor(), 0);
         assert!(cells.iter().all(|cell| *cell as u8 == b' '));
+        // Colours: bright yellow on default, then reset; logo blocks map.
+        for byte in "\x1b[1;93m▀\x1b[0m▄\x1b[44m✓".bytes() {
+            screen.write_byte(byte);
+        }
+        assert_eq!(cells[0], 0x0e00 | 0xdf); // yellow (VGA 14) '▀'
+        assert_eq!(cells[1], 0x0700 | 0xdc); // default grey '▄'
+        assert_eq!(cells[2], 0x1700 | 0xfb); // blue background '√'
     }
 }
 
@@ -766,6 +845,40 @@ pub mod x86 {
         screen.clear();
         *SCREEN.lock() = Some(screen);
         move_cursor(0);
+    }
+
+    /// CPUID processor brand string (48 bytes, NUL-padded), if the CPU has
+    /// one (every SSE2-era CPU does).
+    pub fn cpu_brand() -> Option<[u8; 48]> {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::__cpuid;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::__cpuid;
+        if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+            return None;
+        }
+        let mut brand = [0u8; 48];
+        for (index, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
+            let result = __cpuid(leaf);
+            for (word, value) in [result.eax, result.ebx, result.ecx, result.edx]
+                .into_iter()
+                .enumerate()
+            {
+                let at = index * 16 + word * 4;
+                brand[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        Some(brand)
+    }
+
+    /// Console description for the welcome banner.
+    pub fn console_description() -> &'static str {
+        match (has_uart(), layout()) {
+            (true, Layout::Spanish) => "serial · VGA · keyboard es",
+            (true, Layout::Us) => "serial · VGA · keyboard us",
+            (false, Layout::Spanish) => "VGA · keyboard es",
+            (false, Layout::Us) => "VGA · keyboard us",
+        }
     }
 
     /// Default physical address of the text buffer (identity-mapped users).
@@ -887,8 +1000,17 @@ pub mod x86 {
     /// keyboard state is shared with the IRQ 1 handler.
     fn interrupts_off<R>(body: impl FnOnce() -> R) -> R {
         let flags: usize;
-        // SAFETY: saves the flags register and clears IF.
-        unsafe { asm!("pushf", "pop {}", "cli", out(reg) flags, options(nomem)) };
+        // SAFETY: saves the flags register and clears IF. The explicit
+        // pushfd/pushfq matters: in 32-bit code LLVM assembles a bare
+        // "pushf" as the 16-bit form, which would misalign the stack.
+        #[cfg(target_arch = "x86")]
+        unsafe {
+            asm!("pushfd", "pop {}", "cli", out(reg) flags, options(nomem))
+        };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            asm!("pushfq", "pop {}", "cli", out(reg) flags, options(nomem))
+        };
         let result = body();
         if flags & (1 << 9) != 0 {
             // SAFETY: interrupts were enabled before.

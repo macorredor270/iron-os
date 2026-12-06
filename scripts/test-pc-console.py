@@ -112,9 +112,9 @@ def main():
     if not os.path.exists(DISK):
         sys.exit(f"missing {DISK}: run guardian/build.sh")
     run("PC console x86-64: USB boot, no serial port, VGA screen, Spanish keyboard",
-        True, b"iron> ")
+        True, b"iron \xaf ")
     run("PC console x86-32 (Atom N270): USB boot, no serial port, VGA screen, Spanish keyboard",
-        False, b"iron> ")
+        False, b"iron \xaf ")
 
 
 if __name__ == "__main__":

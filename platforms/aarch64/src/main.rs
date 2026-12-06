@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iron_core::MemoryInfo;
@@ -212,13 +212,19 @@ pub fn read_byte() -> Option<u8> {
     }
 }
 
-pub fn puts(text: &str) {
+/// Writes text as is (`\n` becomes `\r\n`).
+pub fn puts_raw(text: &str) {
     for byte in text.bytes() {
         if byte == b'\n' {
             put_byte(b'\r');
         }
         put_byte(byte);
     }
+}
+
+/// Kernel log output: the leading tag (`[OK]`, `[FAIL]`...) is coloured.
+pub fn puts(text: &str) {
+    iron_core::style::write_log(text, puts_raw);
 }
 
 pub fn put_hex(value: u64) {
@@ -246,6 +252,36 @@ pub fn put_dec(mut value: u64) {
     }
     for &digit in digits[..used].iter().rev() {
         put_byte(digit);
+    }
+}
+
+/// CPU model from MIDR_EL1 (implementer and part number).
+fn cpu_name() -> &'static str {
+    let midr: u64;
+    // SAFETY: MIDR_EL1 is readable at EL1.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
+    let implementer = (midr >> 24) & 0xff;
+    let part = (midr >> 4) & 0xfff;
+    match (implementer, part) {
+        (0x41, 0xd03) => "ARM Cortex-A53",
+        (0x41, 0xd04) => "ARM Cortex-A35",
+        (0x41, 0xd05) => "ARM Cortex-A55",
+        (0x41, 0xd07) => "ARM Cortex-A57",
+        (0x41, 0xd08) => "ARM Cortex-A72",
+        (0x41, 0xd09) => "ARM Cortex-A73",
+        (0x41, 0xd0a) => "ARM Cortex-A75",
+        (0x41, 0xd0b) => "ARM Cortex-A76",
+        (0x41, 0xd0c) => "ARM Neoverse N1",
+        (0x41, 0xd0d) => "ARM Cortex-A77",
+        (0x41, 0xd40) => "ARM Neoverse V1",
+        (0x41, 0xd41) => "ARM Cortex-A78",
+        (0x41, 0xd49) => "ARM Neoverse N2",
+        (0x41, 0xd4f) => "ARM Neoverse V2",
+        (0x41, _) => "ARM Cortex (unknown part)",
+        (0xc0, _) => "Ampere",
+        (0x61, _) => "Apple",
+        (0x51, _) => "Qualcomm",
+        _ => "AArch64 CPU",
     }
 }
 
@@ -291,6 +327,16 @@ impl iron_core::Console for Arm64Console {
             }
             _ => false,
         }
+    }
+    fn system_info(&mut self) -> iron_core::SystemInfo {
+        let mut info = iron_core::SystemInfo::new(
+            cpu_name(),
+            "firmware + Device Tree",
+            "serial (PL011)",
+            false,
+        );
+        info.components = iron_core::ACTIVE_COMPONENTS;
+        info
     }
     fn memory_info(&mut self) -> Option<MemoryInfo> {
         let usable = mm::usable_bytes();
@@ -362,9 +408,7 @@ fn user_self_test() {
 #[unsafe(no_mangle)]
 extern "C" fn iron_aarch64_main(dtb_register: u64) -> ! {
     uart_init();
-    puts("\n========================================\n");
-    puts(" IRON OS | AArch64 kernel\n");
-    puts("========================================\n");
+    iron_core::style::write_header("0.1.0", "AArch64", puts_raw);
     puts("[OK] ARM 64-bit entry reached\n");
     puts("[OK] PL011 UART initialized\n");
     puts("[INFO] QEMU virt bring-up target; Raspberry Pi board support is separate\n");

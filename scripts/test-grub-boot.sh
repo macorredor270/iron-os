@@ -14,6 +14,8 @@ timeout 10s qemu-system-x86_64 \
 STATUS=$?
 set -e
 
+# Boot messages are coloured with ANSI codes: compare plain text.
+sed -i 's/\x1b\[[0-9;]*m//g' "$LOG"
 cat "$LOG"
 if [[ "$STATUS" -ne 0 && "$STATUS" -ne 124 ]]; then
     echo "QEMU failed with exit status $STATUS" >&2

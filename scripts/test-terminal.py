@@ -2,6 +2,7 @@
 """Exercise the shared terminal through QEMU's local Unix serial sockets."""
 import os
 import shutil
+import re
 import socket
 import subprocess
 import tempfile
@@ -38,7 +39,9 @@ def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=N
             def receive_until(marker, timeout=8):
                 data = bytearray()
                 end = time.monotonic() + timeout
-                while marker not in data:
+                # Output is coloured with ANSI codes: compare plain text.
+                plain = lambda: re.sub(rb"\x1b\[[0-9;]*m", b"", bytes(data))
+                while marker not in plain():
                     if time.monotonic() >= end:
                         raise TimeoutError(f"did not receive {marker!r}; got {bytes(data)!r}")
                     try:
@@ -48,9 +51,9 @@ def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=N
                         data.extend(chunk)
                     except socket.timeout:
                         continue
-                return bytes(data)
+                return plain()
 
-            boot = receive_until(b"iron> ")
+            boot = receive_until("iron ❯ ".encode())
             required_boot = [b"[OK] SHA-256 self-test passed", b"[OK] SSH framing self-test passed",
                              b"[OK] UTF-8/UTF-16 self-test passed"]
             if memory:

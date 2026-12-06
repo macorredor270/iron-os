@@ -42,8 +42,13 @@ fn write_decimal<C: Console>(console: &mut C, mut value: usize) {
     }
 }
 
+/// Writes a log message with its leading tag coloured.
+pub fn write_log<C: Console>(console: &mut C, text: &str) {
+    crate::style::write_log(text, |part| write_str(console, part));
+}
+
 fn report<C: Console>(console: &mut C, passed: bool, name: &str) {
-    write_str(console, if passed { "[OK] " } else { "[FAIL] " });
+    write_log(console, if passed { "[OK] " } else { "[FAIL] " });
     write_str(console, name);
     write_str(
         console,
@@ -55,14 +60,148 @@ fn report<C: Console>(console: &mut C, passed: bool, name: &str) {
     );
 }
 
+fn spaces<C: Console>(console: &mut C, count: usize) {
+    for _ in 0..count {
+        console.write_byte(b' ');
+    }
+}
+
+fn field<C: Console>(console: &mut C, label: &str) {
+    use crate::style::{CYAN, RESET};
+    write_str(console, "  ");
+    write_str(console, CYAN);
+    write_str(console, label);
+    write_str(console, RESET);
+    spaces(console, 10usize.saturating_sub(label.len()));
+}
+
+fn write_mib<C: Console>(console: &mut C, bytes: u64) {
+    write_decimal(console, (bytes >> 20) as usize);
+    write_str(console, " MiB");
+}
+
+/// Welcome banner in the style of fastfetch: the IRON logo, the machine and
+/// the state of every component. Fits a 80x25 VGA text screen (23 rows,
+/// prompt included).
+pub fn banner<C: Console>(console: &mut C, version: &str, architecture: &str) {
+    use crate::style::{BOLD_WHITE, GREEN, GREY, RESET};
+    let info = console.system_info();
+    write_str(console, "\n");
+    let indent = 80usize.saturating_sub(crate::logo::WIDTH) / 2;
+    for line in crate::logo::LINES {
+        spaces(console, indent);
+        write_str(console, line);
+        write_str(console, "\n");
+    }
+    write_str(console, "\n  ");
+    write_str(console, BOLD_WHITE);
+    write_str(console, "IRON OS ");
+    write_str(console, version);
+    write_str(console, RESET);
+    write_str(console, GREY);
+    write_str(console, " · ");
+    write_str(console, RESET);
+    write_str(console, "IRON Core");
+    write_str(console, GREY);
+    write_str(console, " · ");
+    write_str(console, RESET);
+    write_str(console, architecture);
+    write_str(console, "\n  ");
+    write_str(console, GREY);
+    write_str(console, "──────────────────────────────────────────────");
+    write_str(console, RESET);
+    write_str(console, "\n");
+
+    field(console, "CPU");
+    write_str(console, info.cpu());
+    write_str(console, "\n");
+    field(console, "Memory");
+    match console.memory_info() {
+        Some(memory) => {
+            write_mib(
+                console,
+                memory.usable_bytes.saturating_sub(memory.free_frame_bytes),
+            );
+            write_str(console, " used / ");
+            write_mib(console, memory.usable_bytes);
+        }
+        None => write_str(console, "not managed"),
+    }
+    write_str(console, "\n");
+    field(console, "Uptime");
+    match console.uptime_ms() {
+        Some(milliseconds) => {
+            write_decimal(console, (milliseconds / 1000) as usize);
+            write_str(console, ".");
+            let hundredths = (milliseconds % 1000 / 10) as usize;
+            if hundredths < 10 {
+                write_str(console, "0");
+            }
+            write_decimal(console, hundredths);
+            write_str(console, " s");
+        }
+        None => write_str(console, "no timer"),
+    }
+    write_str(console, "\n");
+    field(console, "Boot");
+    write_str(console, info.boot);
+    write_str(console, "\n");
+    field(console, "Console");
+    write_str(console, info.console);
+    write_str(console, "\n");
+
+    // Components, wrapped at 76 columns.
+    field(console, "Status");
+    let mut column = 12;
+    let guardian = [("IRON Guardian", true)];
+    let extra: &[(&str, bool)] = if info.guardian { &guardian } else { &[] };
+    // Working components first, then the pending ones.
+    let all = || info.components.iter().chain(extra);
+    let ordered = all()
+        .filter(|(_, working)| *working)
+        .chain(all().filter(|(_, working)| !*working));
+    for &(name, working) in ordered {
+        let width = name.len() + 4;
+        if column + width > 76 {
+            write_str(console, "\n");
+            spaces(console, 12);
+            column = 12;
+        }
+        write_str(console, if working { GREEN } else { GREY });
+        write_str(console, if working { "✓ " } else { "○ " });
+        write_str(console, name);
+        write_str(console, RESET);
+        write_str(console, "  ");
+        column += width;
+    }
+    write_str(console, "\n");
+
+    // Colour palette, like fastfetch: 8 normal and 8 bright colours.
+    spaces(console, 12);
+    for bright in [false, true] {
+        for colour in 0..8u8 {
+            write_str(console, "\x1b[");
+            write_str(console, if bright { "9" } else { "3" });
+            console.write_byte(b'0' + colour);
+            write_str(console, "m██");
+        }
+    }
+    write_str(console, RESET);
+    write_str(console, "\n\n  Type ");
+    write_str(console, BOLD_WHITE);
+    write_str(console, "help");
+    write_str(console, RESET);
+    write_str(console, " to list the commands.\n\n");
+}
+
 pub fn run<C: Console>(console: &mut C, version: &str, architecture: &str) -> ! {
-    write_str(console, "\nIRON Shell | type 'help'\n");
     report(console, crate::crypto::self_test(), "SHA-256");
     report(console, crate::ssh::self_test(), "SSH framing");
     report(console, crate::text::self_test(), "UTF-8/UTF-16");
+    banner(console, version, architecture);
     let mut editor = LineEditor::new();
     loop {
-        write_str(console, "iron> ");
+        write_str(console, crate::style::PROMPT);
         loop {
             let Some(byte) = console.read_byte() else {
                 console.idle();
@@ -310,16 +449,16 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
         },
         "utf-test" => {
             if crate::text::self_test() {
-                write_str(console, "[PASS] UTF-8/UTF-16 known-answer tests\n");
+                write_log(console, "[PASS] UTF-8/UTF-16 known-answer tests\n");
             } else {
-                write_str(console, "[FAIL] UTF-8/UTF-16 self-test\n");
+                write_log(console, "[FAIL] UTF-8/UTF-16 self-test\n");
             }
         }
         "crypto-test" => {
             if crate::crypto::self_test() {
-                write_str(console, "[PASS] SHA-256 known-answer tests\n");
+                write_log(console, "[PASS] SHA-256 known-answer tests\n");
             } else {
-                write_str(console, "[FAIL] SHA-256 self-test\n");
+                write_log(console, "[FAIL] SHA-256 self-test\n");
             }
         }
         "ssh-info" => {
@@ -328,9 +467,9 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
                 "IRON SSH: RFC 4253 packet framing only; no key exchange, authentication or network service.\n",
             );
             if crate::ssh::self_test() {
-                write_str(console, "[PASS] SSH packet framing test\n");
+                write_log(console, "[PASS] SSH packet framing test\n");
             } else {
-                write_str(console, "[FAIL] SSH packet framing test\n");
+                write_log(console, "[FAIL] SSH packet framing test\n");
             }
         }
         "halt" => {

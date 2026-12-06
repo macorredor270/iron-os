@@ -17,6 +17,8 @@ boot() {
         -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
     status=$?
     set -e
+    # Boot messages are coloured with ANSI codes: compare plain text.
+    sed -i 's/\x1b\[[0-9;]*m//g' "$log"
     cat "$log"
     if [[ "$status" -ne 0 && "$status" -ne 124 ]]; then exit "$status"; fi
     grep -aq "Handoff: $handoff" "$log"

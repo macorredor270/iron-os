@@ -186,6 +186,10 @@ no_sse2_message:
 );
 
 static INTERRUPTS_READY: AtomicBool = AtomicBool::new(false);
+/// How this kernel was started, for the welcome banner.
+static BOOT_METHOD: iron_core::sync::SpinLock<&'static str> =
+    iron_core::sync::SpinLock::new("unknown");
+
 /// Console input arrives by interrupts through the TTY (else: polling).
 static CONSOLE_IRQ: AtomicBool = AtomicBool::new(false);
 
@@ -208,13 +212,19 @@ pub fn put(byte: u8) {
     iron_core::pc::x86::write_byte(byte);
 }
 
-pub fn puts(text: &str) {
+/// Writes text as is (`\n` becomes `\r\n`).
+pub fn puts_raw(text: &str) {
     for byte in text.bytes() {
         if byte == b'\n' {
             put(b'\r');
         }
         put(byte);
     }
+}
+
+/// Kernel log output: the leading tag (`[OK]`, `[FAIL]`...) is coloured.
+pub fn puts(text: &str) {
+    iron_core::style::write_log(text, puts_raw);
 }
 
 pub fn put_hex(value: u64) {
@@ -306,6 +316,21 @@ impl iron_core::Console for X86_32Console {
             }
             _ => iron_core::process::command(command, arguments),
         }
+    }
+    fn system_info(&mut self) -> iron_core::SystemInfo {
+        use iron_core::pc::x86;
+        let boot = *BOOT_METHOD.lock();
+        let mut info = iron_core::SystemInfo::new(
+            "x86 CPU",
+            boot,
+            x86::console_description(),
+            boot == "IRON Guardian",
+        );
+        if let Some(brand) = x86::cpu_brand() {
+            info.set_cpu(&brand);
+        }
+        info.components = iron_core::ACTIVE_COMPONENTS;
+        info
     }
     fn memory_info(&mut self) -> Option<MemoryInfo> {
         let usable = mm::usable_bytes();
@@ -400,17 +425,19 @@ fn user_self_test() {
 #[unsafe(no_mangle)]
 extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
     serial_init();
-    puts("\n========================================\n");
-    puts(" IRON OS | x86 32-bit kernel\n");
-    puts("========================================\n");
+    iron_core::style::write_header("0.1.0", "x86 32-bit", puts_raw);
     puts("[OK] Protected-mode entry reached\n");
     let boot = match magic {
         IRON_BOOT_MAGIC => {
             puts("[OK] Handoff: native IRON OS BIOS bootloader\n");
+            *BOOT_METHOD.lock() = "IRON bootloader (BIOS)";
             mm::BootInfo::E820(boot_info)
         }
         MULTIBOOT2_MAGIC => {
             puts("[OK] Handoff: Multiboot2 loader\n");
+            // SAFETY: paging is off: the boot information is identity-mapped.
+            *BOOT_METHOD.lock() =
+                unsafe { iron_core::boot_info::multiboot2_loader(boot_info as usize as *const u8) };
             mm::BootInfo::Multiboot2(boot_info)
         }
         _ => {

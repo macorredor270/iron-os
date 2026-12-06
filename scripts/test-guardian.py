@@ -8,6 +8,7 @@
 4. The same disk on a 32-bit CPU (Atom N270) boots IRON OS x86-32.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,7 +45,8 @@ class Machine:
 
     def text(self):
         with self.lock:
-            return self.output.decode("utf-8", "replace")
+            # Output is coloured with ANSI codes: compare plain text.
+            return re.sub(r"\x1b\[[0-9;]*m", "", self.output.decode("utf-8", "replace"))
 
     def expect(self, marker, timeout=40, after=0):
         deadline = time.time() + timeout
@@ -89,13 +91,13 @@ def first_entry(disk):
     machine.expect("Repeat it: ")
     machine.send(PASSWORD + "\r")
     machine.expect("password saved in the protected zone")
-    at = machine.expect("guardian# ")
+    at = machine.expect("guardian ❯ ")
     if PASSWORD in machine.text():
         raise AssertionError("the password was echoed")
     machine.send("status\r")
     at = machine.expect("System area (IRON OS):", after=at)
     machine.expect("kernel-x86_32", after=at)
-    machine.expect("guardian# ", after=at)
+    machine.expect("guardian ❯ ", after=at)
     if "mismatch" in machine.text():
         raise AssertionError("integrity check failed on a fresh disk")
     machine.send("boot\r")
@@ -127,10 +129,10 @@ def restore(disk):
     at = machine.expect("Wrong password.")
     machine.expect("Guardian password: ", after=at)
     machine.send(PASSWORD + "\r")
-    at = machine.expect("guardian# ")
+    at = machine.expect("guardian ❯ ")
     machine.send("restore\r")
     at = machine.expect("restored 2 kernel(s) from the protected zone", after=at)
-    machine.expect("guardian# ", after=at)
+    machine.expect("guardian ❯ ", after=at)
     machine.send("boot\r")
     machine.expect("active kernel-x86_64 verified (SHA-256)", after=at)
     machine.expect("[READY] IRON OS kernel initialized")

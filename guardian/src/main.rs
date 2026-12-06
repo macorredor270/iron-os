@@ -291,9 +291,28 @@ fn read_e820(address: usize) -> Vec<E820> {
 #[unsafe(no_mangle)]
 extern "C" fn guardian_main(e820_address: u32) -> ! {
     console::init();
-    puts("\n========================================\n");
-    puts(" IRON Guardian\n");
-    puts("========================================\n");
+    {
+        use iron_core::style::{BOLD_WHITE, GREY, RESET, YELLOW};
+        for part in [
+            "\n",
+            BOLD_WHITE,
+            "IRON Guardian",
+            RESET,
+            GREY,
+            " · ",
+            RESET,
+            YELLOW,
+            "rescue and verified boot",
+            RESET,
+            "\n",
+            GREY,
+            "────────────────────────────────────────────────────────────",
+            RESET,
+            "\n",
+        ] {
+            console::puts_raw(part);
+        }
+    }
     // SAFETY: the static buffer is used only by the heap.
     unsafe { HEAP.add_region((&raw mut HEAP_MEMORY) as usize, HEAP_SIZE) };
     let memory = read_e820(e820_address as usize);

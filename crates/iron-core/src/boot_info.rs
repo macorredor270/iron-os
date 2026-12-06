@@ -128,6 +128,44 @@ pub unsafe fn add_multiboot2<const N: usize>(
     }
 }
 
+/// How a kernel started through Multiboot2 describes its loader, from the
+/// boot loader name tag (type 2): IRON Guardian, GRUB or another loader.
+///
+/// # Safety
+/// Same contract as [`add_multiboot2`].
+pub unsafe fn multiboot2_loader(base: *const u8) -> &'static str {
+    let mut found = "Multiboot2 loader";
+    // SAFETY: caller contract; every access is bounded by `total`/tag size.
+    unsafe {
+        let total = ptr::read_unaligned(base.cast::<u32>()) as usize;
+        if !(16..=1024 * 1024).contains(&total) {
+            return found;
+        }
+        let mut offset = 8usize;
+        while offset + 8 <= total {
+            let tag_type = ptr::read_unaligned(base.add(offset).cast::<u32>());
+            let tag_size = ptr::read_unaligned(base.add(offset + 4).cast::<u32>()) as usize;
+            if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
+                break;
+            }
+            if tag_type == 2 {
+                let name = core::slice::from_raw_parts(base.add(offset + 8), tag_size - 8);
+                let contains = |needle: &[u8]| name.windows(needle.len()).any(|w| w == needle);
+                found = if contains(b"IRON Guardian") {
+                    "IRON Guardian"
+                } else if contains(b"GRUB") {
+                    "GRUB (Multiboot2)"
+                } else {
+                    "Multiboot2 loader"
+                };
+                break;
+            }
+            offset += tag_size.next_multiple_of(8);
+        }
+    }
+    found
+}
+
 /// Calls `visit(start, end, name)` for every Multiboot2 module (tag 3).
 ///
 /// # Safety

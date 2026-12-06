@@ -28,6 +28,8 @@ run() {
     timeout 20s "$@" -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
     local status=$?
     set -e
+    # Boot messages are coloured with ANSI codes: compare plain text.
+    sed -i 's/\x1b\[[0-9;]*m//g' "$log"
     [[ "$status" -eq 0 || "$status" -eq 124 ]] || { cat "$log" >&2; exit "$status"; }
 }
 
@@ -37,7 +39,7 @@ for ram in 64M 512M 6G; do
         -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c
     check "x86_64 memory with $ram RAM (native loader, E820)" "$log" \
         "Memory map: BIOS E820" "[OK] Frame allocator" "[OK] HHDM" \
-        "[OK] Memory self-test passed" "iron> "
+        "[OK] Memory self-test passed" "iron ❯ "
 done
 
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
@@ -47,7 +49,7 @@ for ram in 64M 512M 6G; do
         -drive "file=$ROOT/build/x86_32/iron-x86-32.img,format=raw,if=ide" -boot c
     check "x86_32 memory with $ram RAM (native loader, E820, Atom N270)" "$log" \
         "Memory map: BIOS E820" "[OK] Frame allocator" "[OK] Paging" \
-        "[OK] Memory self-test passed" "iron> "
+        "[OK] Memory self-test passed" "iron ❯ "
 done
 
 if command -v qemu-system-aarch64 >/dev/null; then
@@ -58,7 +60,7 @@ if command -v qemu-system-aarch64 >/dev/null; then
             -kernel "$ROOT/build/aarch64/iron-aarch64.elf"
         check "aarch64 memory with $ram RAM (Device Tree)" "$log" \
             "[OK] Device Tree" "[OK] Frame allocator" "[OK] HHDM" \
-            "[OK] Memory self-test passed" "iron> "
+            "[OK] Memory self-test passed" "iron ❯ "
     done
 else
     echo "SKIP: aarch64 memory tests (qemu-system-aarch64 not installed)"

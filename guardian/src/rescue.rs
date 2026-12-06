@@ -7,6 +7,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use iron_core::terminal::LineEditor;
 
+/// Rescue prompt: "guardian ❯ " in yellow and red, unlike IRON Shell.
+const GUARDIAN_PROMPT: &str = "\x1b[1;93mguardian\x1b[0m \x1b[1;91m❯\x1b[0m ";
 const OFFER_SECONDS: u32 = 3;
 const MIN_PASSWORD: usize = 6;
 const ATTEMPTS: u32 = 3;
@@ -142,7 +144,7 @@ pub fn enter(memory: &[E820]) -> ! {
     let mut screen = Screen;
     let mut editor = LineEditor::new();
     loop {
-        puts("guardian# ");
+        console::puts_raw(GUARDIAN_PROMPT);
         loop {
             let Some(byte) = console::read_byte() else {
                 core::hint::spin_loop();

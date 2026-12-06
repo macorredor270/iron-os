@@ -11,6 +11,8 @@ OUT="$ROOT/build/test-user"
 expect() {
     local name="$1" log="$2"
     shift 2
+    # Boot messages are coloured with ANSI codes: compare plain text.
+    sed -i 's/\x1b\[[0-9;]*m//g' "$log"
     for marker in "$@"; do
         grep -aqF -- "$marker" "$log" || {
             echo "FAIL: $name: missing '$marker'" >&2

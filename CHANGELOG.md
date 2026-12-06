@@ -22,7 +22,15 @@ First public version: the base of the system on three architectures.
 - **User mode.** Per-process address spaces and static ELF loading, with the Linux ABI on x86-64, i386 and AArch64. An unmodified static glibc program runs on x86-64 and i386.
 - **Console.** Serial port, VGA text screen and Spanish/US keyboard, all interrupt driven. TTY line discipline with UTF-8 editing; blocking `read()`.
 - **Libraries.** UTF-8/UTF-16. SHA-256, HMAC and PBKDF2 checked against official test vectors.
-- **Tests.** 81 unit tests and 48 QEMU boot tests.
+- **Look and feel.**
+  - Welcome banner in the style of fastfetch: the IRON logo, CPU, memory, uptime, boot path, console and the status of every component.
+  - Coloured boot messages; IRON Shell prompt `iron ❯`; IRON Guardian prompt `guardian ❯`.
+  - ANSI colours on the VGA text screen.
+- **Tests.** 82 unit tests and 48 QEMU boot tests, also run by GitHub Actions on every change.
+
+### Fixed
+- x86-32: interrupt-state save used a 16-bit `pushf` that misaligned the stack by 2 bytes (could crash SSE code).
+- AArch64: UART receive race that could strand input bytes during bursts.
 
 [Unreleased]: https://github.com/macorredor270/iron-os/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/macorredor270/iron-os/releases/tag/v0.1.0

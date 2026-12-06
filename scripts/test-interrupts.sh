@@ -13,6 +13,8 @@ boot_and_type() {
         -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
     local status=$?
     set -e
+    # Boot messages are coloured with ANSI codes: compare plain text.
+    sed -i 's/\x1b\[[0-9;]*m//g' "$log"
     [[ "$status" -eq 0 || "$status" -eq 124 ]] || { cat "$log" >&2; exit "$status"; }
 }
 

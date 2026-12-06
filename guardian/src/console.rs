@@ -25,13 +25,19 @@ pub fn put(byte: u8) {
     x86::write_byte(byte);
 }
 
-pub fn puts(text: &str) {
+/// Writes text as is (`\n` becomes `\r\n`).
+pub fn puts_raw(text: &str) {
     for byte in text.bytes() {
         if byte == b'\n' {
             put(b'\r');
         }
         put(byte);
     }
+}
+
+/// Log output: the leading tag (`[guardian]`...) is coloured.
+pub fn puts(text: &str) {
+    iron_core::style::write_log(text, puts_raw);
 }
 
 pub fn put_dec(mut value: u64) {

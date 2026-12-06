@@ -17,6 +17,10 @@ const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 const IRON_BOOT_MAGIC: u32 = 0x4952_4F4E;
 
 static INTERRUPTS_READY: AtomicBool = AtomicBool::new(false);
+/// How this kernel was started, for the welcome banner.
+static BOOT_METHOD: iron_core::sync::SpinLock<&'static str> =
+    iron_core::sync::SpinLock::new("unknown");
+
 /// Console input arrives by interrupts through the TTY (else: polling).
 static CONSOLE_IRQ: AtomicBool = AtomicBool::new(false);
 
@@ -30,17 +34,20 @@ fn console_output(bytes: &[u8]) {
 pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
     serial::init();
 
-    serial::write_str("\n========================================\n");
-    serial::write_str(" IRON OS | x86-64 kernel\n");
-    serial::write_str("========================================\n");
+    iron_core::style::write_header("0.1.0", "x86-64", serial::write_raw);
 
     serial::write_str("[OK] Rust kernel executing in 64-bit long mode\n");
 
     let boot = if magic == IRON_BOOT_MAGIC {
         serial::write_str("[OK] Handoff: native IRON OS BIOS bootloader\n");
+        *BOOT_METHOD.lock() = "IRON bootloader (BIOS)";
         mm::BootInfo::E820(boot_info_address)
     } else if magic == MULTIBOOT2_MAGIC {
         serial::write_str("[OK] Handoff: Multiboot2 loader\n");
+        // SAFETY: identity-mapped boot information from the loader.
+        *BOOT_METHOD.lock() = unsafe {
+            iron_core::boot_info::multiboot2_loader(boot_info_address as usize as *const u8)
+        };
         mm::BootInfo::Multiboot2(boot_info_address)
     } else {
         serial::write_str("[FAIL] Unknown boot protocol, magic=");
@@ -260,6 +267,21 @@ impl iron_core::Console for X86Console {
             }
             _ => false,
         }
+    }
+    fn system_info(&mut self) -> iron_core::SystemInfo {
+        use iron_core::pc::x86;
+        let boot = *BOOT_METHOD.lock();
+        let mut info = iron_core::SystemInfo::new(
+            "x86-64 CPU",
+            boot,
+            x86::console_description(),
+            boot == "IRON Guardian",
+        );
+        if let Some(brand) = x86::cpu_brand() {
+            info.set_cpu(&brand);
+        }
+        info.components = iron_core::ACTIVE_COMPONENTS;
+        info
     }
     fn memory_info(&mut self) -> Option<MemoryInfo> {
         let usable = mm::usable_bytes();
