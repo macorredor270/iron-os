@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Hito T: IRON64 on a PC without serial port, from a USB stick.
+"""Hito T: IRON OS on a PC without serial port, from a USB stick.
 
-QEMU boots build/iron64-disk.img as USB storage (no ATA disk, no COM1).
+QEMU boots build/iron-disk.img as USB storage (no ATA disk, no COM1).
 Keys are typed on the emulated PS/2 keyboard (Spanish layout: ñ, dead
 acute accent, Shift, AltGr) and the VGA text buffer is read back from
 guest memory to check what the screen shows.
@@ -15,7 +15,7 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DISK = os.path.join(ROOT, "build", "iron64-disk.img")
+DISK = os.path.join(ROOT, "build", "iron-disk.img")
 
 
 class Pc:
@@ -112,9 +112,9 @@ def main():
     if not os.path.exists(DISK):
         sys.exit(f"missing {DISK}: run guardian/build.sh")
     run("PC console x86-64: USB boot, no serial port, VGA screen, Spanish keyboard",
-        True, b"iron64> ")
+        True, b"iron> ")
     run("PC console x86-32 (Atom N270): USB boot, no serial port, VGA screen, Spanish keyboard",
-        False, b"iron64> ")
+        False, b"iron> ")
 
 
 if __name__ == "__main__":

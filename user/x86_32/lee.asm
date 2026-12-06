@@ -1,4 +1,4 @@
-; IRON64 test: read(0) one line through the TTY and print it back.
+; IRON OS test: read(0) one line through the TTY and print it back.
 ; Exit code: number of bytes read.
 BITS 32
 section .text

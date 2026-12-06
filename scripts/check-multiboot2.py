@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the Multiboot2 header of an ELF image (IRON64's own checker).
+"""Validate the Multiboot2 header of an ELF image (IRON OS's own checker).
 
 Multiboot2 specification, section 3.1: the header must be 64-bit aligned,
 lie entirely within the first 32768 bytes of the file, and satisfy

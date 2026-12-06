@@ -1,6 +1,6 @@
-# IRON64 portability and platform architecture
+# IRON OS portability and platform architecture
 
-IRON64 is a multi-architecture operating system project. The project name is retained; it does not imply x86-64-only support.
+IRON OS is a multi-architecture operating system project. The project name is retained; it does not imply x86-64-only support.
 
 ## Supported architecture families
 
@@ -13,7 +13,7 @@ IRON64 is a multi-architecture operating system project. The project name is ret
 
 ## Shared system, separate machine-dependent layer
 
-Implemented shared, architecture-neutral components in `crates/kernel-core`:
+Implemented shared, architecture-neutral components in `crates/iron-core`:
 - byte-console contract and terminal command interpreter;
 - SHA-256 implementation and bounded SSH packet framing (not a complete SSH stack);
 - freestanding memory intrinsics;
@@ -47,4 +47,4 @@ Do not treat all Raspberry Pi boards as one target. The firmware, boot chain, me
 
 ## Current status
 
-The shared `iron64-kernel-core` crate is now used by all four kernel targets. It provides the same terminal interpreter, SHA-256 and SSH framing tests, plus checked architecture-neutral physical-memory region types. The x86-64 BIOS/GRUB paths and x86 32-bit GRUB path boot in QEMU. AArch64 and ARMv7 images compile and use the shared terminal, but their runtime boot has not yet been tested because the ARM QEMU system emulator is not installed. Raspberry Pi board support, a physical-page allocator, virtual-memory manager, interrupt/exception handling and UEFI remain unimplemented.
+The shared `iron-core` crate is now used by all four kernel targets. It provides the same terminal interpreter, SHA-256 and SSH framing tests, plus checked architecture-neutral physical-memory region types. The x86-64 BIOS/GRUB paths and x86 32-bit GRUB path boot in QEMU. AArch64 and ARMv7 images compile and use the shared terminal, but their runtime boot has not yet been tested because the ARM QEMU system emulator is not installed. Raspberry Pi board support, a physical-page allocator, virtual-memory manager, interrupt/exception handling and UEFI remain unimplemented.

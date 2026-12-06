@@ -1,14 +1,14 @@
 //! x86-64 user mode: SYSCALL entry, ring 3 entry, address-space switching
 //! and the Linux x86-64 syscall numbering. Process management and the
-//! syscall semantics are shared (`iron64_kernel_core::process` / `linux`).
+//! syscall semantics are shared (`iron_core::process` / `linux`).
 //!
 //! One CPU: the syscall entry uses plain statics for the kernel stack and
 //! the scratch user RSP (per-CPU data with SWAPGS arrives with SMP).
 
 use crate::{interrupts, mm, serial};
 use core::arch::{asm, global_asm};
-use iron64_kernel_core::linux::{self, StatLayout, Sys};
-use iron64_kernel_core::process::{self, Abi, Platform};
+use iron_core::linux::{self, StatLayout, Sys};
+use iron_core::process::{self, Abi, Platform};
 
 pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
 pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
@@ -16,20 +16,20 @@ pub static LEE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lee"));
 
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
-static mut iron64_kernel_rsp: u64 = 0;
+static mut iron_kernel_rsp: u64 = 0;
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
-static mut iron64_user_rsp: u64 = 0;
+static mut iron_user_rsp: u64 = 0;
 
 // SYSCALL: RCX = user RIP, R11 = user RFLAGS, IF cleared by FMASK.
 global_asm!(
     r#"
     .section .text
-    .global iron64_syscall_entry
-iron64_syscall_entry:
-    mov [rip + iron64_user_rsp], rsp
-    mov rsp, [rip + iron64_kernel_rsp]
-    push qword ptr [rip + iron64_user_rsp]
+    .global iron_syscall_entry
+iron_syscall_entry:
+    mov [rip + iron_user_rsp], rsp
+    mov rsp, [rip + iron_kernel_rsp]
+    push qword ptr [rip + iron_user_rsp]
     push r11
     push rcx
     push rax
@@ -41,7 +41,7 @@ iron64_syscall_entry:
     push r9
     mov rdi, rsp
     sti
-    call iron64_syscall
+    call iron_syscall
     cli
     pop r9
     pop r8
@@ -55,8 +55,8 @@ iron64_syscall_entry:
     pop rsp
     sysretq
 
-    .global iron64_enter_user
-iron64_enter_user:              // rdi = entry, rsi = user stack
+    .global iron_enter_user
+iron_enter_user:              // rdi = entry, rsi = user stack
     cli
     push {user_data}
     push rsi
@@ -85,8 +85,8 @@ iron64_enter_user:              // rdi = entry, rsi = user stack
 );
 
 unsafe extern "C" {
-    fn iron64_syscall_entry();
-    fn iron64_enter_user(entry: u64, stack: u64) -> !;
+    fn iron_syscall_entry();
+    fn iron_enter_user(entry: u64, stack: u64) -> !;
 }
 
 #[repr(C)]
@@ -133,7 +133,7 @@ pub fn init() {
         IA32_STAR,
         (0x10u64 << 48) | ((interrupts::KERNEL_CODE as u64) << 32),
     );
-    wrmsr(IA32_LSTAR, iron64_syscall_entry as *const () as u64);
+    wrmsr(IA32_LSTAR, iron_syscall_entry as *const () as u64);
     // Clear IF, TF, DF, AC, NT and IOPL on entry.
     wrmsr(IA32_FMASK, 0x4_7700);
     process::init(&X86_64);
@@ -147,7 +147,7 @@ pub fn init() {
 pub fn activate(kernel_stack_top: usize, space: usize) {
     let top = kernel_stack_top as u64 & !0xf;
     // SAFETY: single CPU, interrupts are off in the scheduler.
-    unsafe { *(&raw mut iron64_kernel_rsp) = top };
+    unsafe { *(&raw mut iron_kernel_rsp) = top };
     interrupts::set_kernel_stack(top);
     let root = match process::set_current(space) {
         Some(context) => {
@@ -206,7 +206,7 @@ fn map_number(number: u64) -> Sys {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn iron64_syscall(frame: &mut SyscallFrame) -> i64 {
+extern "C" fn iron_syscall(frame: &mut SyscallFrame) -> i64 {
     let args = [
         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
     ];
@@ -251,7 +251,7 @@ impl Platform for X86_64Platform {
             machine: "x86_64",
             platform: "x86_64",
             word: 8,
-            elf_machine: iron64_kernel_core::elf::EM_X86_64,
+            elf_machine: iron_core::elf::EM_X86_64,
             elf_64: true,
             stat: StatLayout::X86_64,
             user_start: mm::USER_START,
@@ -309,7 +309,7 @@ impl Platform for X86_64Platform {
         // The kernel stack for traps is already in the TSS and the syscall
         // entry (set by `activate`).
         // SAFETY: forwarded contract.
-        unsafe { iron64_enter_user(entry, stack) }
+        unsafe { iron_enter_user(entry, stack) }
     }
 }
 

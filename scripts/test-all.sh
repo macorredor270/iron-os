@@ -3,12 +3,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Formatting of every crate.
-for manifest in Cargo.toml crates/kernel-core/Cargo.toml platforms/x86_32/Cargo.toml \
+for manifest in Cargo.toml crates/iron-core/Cargo.toml platforms/x86_32/Cargo.toml \
     platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
     cargo fmt --manifest-path "$ROOT/$manifest" --check
 done
 
-cargo test --manifest-path "$ROOT/crates/kernel-core/Cargo.toml" --target x86_64-unknown-linux-gnu --features alloc
+cargo test --manifest-path "$ROOT/crates/iron-core/Cargo.toml" --target x86_64-unknown-linux-gnu --features alloc
 "$ROOT/scripts/test-native-boot.sh"
 "$ROOT/scripts/test-memory.sh"
 "$ROOT/scripts/test-interrupts.sh"
@@ -16,7 +16,7 @@ cargo test --manifest-path "$ROOT/crates/kernel-core/Cargo.toml" --target x86_64
 # x86 32-bit: own BIOS loader always; GRUB compatibility when installed.
 "$ROOT/platforms/x86_32/test-qemu.sh"
 # Optional compatibility check: boot the x86-64 ELF through an external GRUB.
-# GRUB is only a test harness here; it is never part of IRON64 output.
+# GRUB is only a test harness here; it is never part of IRON OS output.
 if command -v grub-mkrescue >/dev/null; then
     "$ROOT/scripts/test-grub-boot.sh"
 else
@@ -24,7 +24,7 @@ else
 fi
 "$ROOT/platforms/aarch64/build.sh"
 "$ROOT/platforms/armv7/build.sh"
-# Guardian (G1): MBR -> Guardian -> IRON64 x86-64/x86-32, password, rescue.
+# Guardian (G1): MBR -> Guardian -> IRON OS x86-64/x86-32, password, rescue.
 "$ROOT/guardian/build.sh" >/dev/null
 python3 "$ROOT/scripts/test-guardian.py"
 # Hito T: USB boot on a PC without serial port, VGA screen and keyboard.

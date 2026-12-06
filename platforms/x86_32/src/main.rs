@@ -4,7 +4,7 @@ extern crate alloc;
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
-use iron64_kernel_core::MemoryInfo;
+use iron_core::MemoryInfo;
 
 mod interrupts;
 mod mm;
@@ -14,7 +14,7 @@ mod user;
 global_asm!(
     r#"
     /*
-     * Path A: IRON64's own BIOS boot sector (boot/mbr.asm) loads this image at
+     * Path A: IRON OS's own BIOS boot sector (boot/mbr.asm) loads this image at
      * 0x10000 and far-jumps to 0x1000:0000 in real mode. The 16-bit code below
      * is only the BIOS-to-protected-mode trampoline; it runs once.
      * Path B: any Multiboot2 loader enters _start in protected mode.
@@ -83,7 +83,7 @@ iron32_native_entry:
     mov fs, ax
     mov gs, ax
     mov ss, ax
-    mov eax, 0x49524f4e          /* IRON64 native handoff magic */
+    mov eax, 0x49524f4e          /* IRON OS native handoff magic */
     mov ebx, 0x1000              /* E820 table written by the trampoline */
     jmp _start
 
@@ -181,7 +181,7 @@ _start:
     jmp 8b
     .section .rodata.boot, "a"
 no_sse2_message:
-    .asciz "\r\nIRON64 x86_32: CPU without CPUID/SSE2 is not supported\r\n"
+    .asciz "\r\nIRON OS x86_32: CPU without CPUID/SSE2 is not supported\r\n"
 "#
 );
 
@@ -196,16 +196,16 @@ fn console_output(bytes: &[u8]) {
 }
 
 const MULTIBOOT2_MAGIC: u32 = 0x36d7_6289;
-const IRON64_BOOT_MAGIC: u32 = 0x4952_4f4e;
+const IRON_BOOT_MAGIC: u32 = 0x4952_4f4e;
 
 /// COM1 (when present) plus the VGA text screen and keyboard.
 fn serial_init() {
     // SAFETY: 0xB8000 stays identity-mapped (low 4 MiB, supervisor).
-    unsafe { iron64_kernel_core::pc::x86::init(iron64_kernel_core::pc::x86::vga_physical(), 0x07) };
+    unsafe { iron_core::pc::x86::init(iron_core::pc::x86::vga_physical(), 0x07) };
 }
 
 pub fn put(byte: u8) {
-    iron64_kernel_core::pc::x86::write_byte(byte);
+    iron_core::pc::x86::write_byte(byte);
 }
 
 pub fn puts(text: &str) {
@@ -246,7 +246,7 @@ pub fn put_dec(mut value: u64) {
 }
 
 pub fn read_byte() -> Option<u8> {
-    iron64_kernel_core::pc::x86::read_byte()
+    iron_core::pc::x86::read_byte()
 }
 
 fn halt() -> ! {
@@ -259,13 +259,13 @@ fn halt() -> ! {
 
 struct X86_32Console;
 
-impl iron64_kernel_core::Console for X86_32Console {
+impl iron_core::Console for X86_32Console {
     fn write_byte(&mut self, byte: u8) {
         put(byte);
     }
     fn read_byte(&mut self) -> Option<u8> {
         if CONSOLE_IRQ.load(Ordering::Acquire) {
-            iron64_kernel_core::tty::read_raw_byte()
+            iron_core::tty::read_raw_byte()
         } else {
             read_byte()
         }
@@ -275,7 +275,7 @@ impl iron64_kernel_core::Console for X86_32Console {
     }
     fn idle(&mut self) {
         if CONSOLE_IRQ.load(Ordering::Acquire) {
-            iron64_kernel_core::tty::wait_for_input();
+            iron_core::tty::wait_for_input();
         } else if INTERRUPTS_READY.load(Ordering::Acquire) {
             interrupts::idle();
         } else {
@@ -296,7 +296,7 @@ impl iron64_kernel_core::Console for X86_32Console {
                 true
             }
             "keymap" => {
-                use iron64_kernel_core::pc::{self, x86};
+                use iron_core::pc::{self, x86};
                 let (layout, message) = pc::keymap_command(arguments, x86::layout());
                 if let Some(layout) = layout {
                     x86::set_layout(layout);
@@ -304,7 +304,7 @@ impl iron64_kernel_core::Console for X86_32Console {
                 puts(message);
                 true
             }
-            _ => iron64_kernel_core::process::command(command, arguments),
+            _ => iron_core::process::command(command, arguments),
         }
     }
     fn memory_info(&mut self) -> Option<MemoryInfo> {
@@ -325,7 +325,7 @@ impl iron64_kernel_core::Console for X86_32Console {
 
 struct X86_32Memory;
 
-impl iron64_kernel_core::memtest::PhysicalMemory for X86_32Memory {
+impl iron_core::memtest::PhysicalMemory for X86_32Memory {
     fn allocate_frame(&self) -> Option<u64> {
         mm::allocate_frame()
     }
@@ -351,28 +351,25 @@ fn register_boot_modules() {
     }
     // SAFETY: the information structure and modules are reserved RAM.
     unsafe {
-        iron64_kernel_core::boot_info::for_each_module(
-            mm::phys_to_virt(info),
-            |start, end, name| {
-                let Ok(name) = core::str::from_utf8(name) else {
-                    return;
-                };
-                if end > mm::DIRECT_LIMIT {
-                    puts("[WARN] Boot module outside the direct map ignored\n");
-                    return;
-                }
-                let name: &'static str =
-                    alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
-                let image =
-                    core::slice::from_raw_parts(mm::phys_to_virt(start), (end - start) as usize);
-                iron64_kernel_core::process::register_program(name, image);
-                puts("[OK] Boot module: ");
-                puts(name);
-                puts(" (");
-                put_dec(end - start);
-                puts(" bytes)\n");
-            },
-        );
+        iron_core::boot_info::for_each_module(mm::phys_to_virt(info), |start, end, name| {
+            let Ok(name) = core::str::from_utf8(name) else {
+                return;
+            };
+            if end > mm::DIRECT_LIMIT {
+                puts("[WARN] Boot module outside the direct map ignored\n");
+                return;
+            }
+            let name: &'static str =
+                alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
+            let image =
+                core::slice::from_raw_parts(mm::phys_to_virt(start), (end - start) as usize);
+            iron_core::process::register_program(name, image);
+            puts("[OK] Boot module: ");
+            puts(name);
+            puts(" (");
+            put_dec(end - start);
+            puts(" bytes)\n");
+        });
     }
 }
 
@@ -380,10 +377,10 @@ fn register_boot_modules() {
 /// 42, the other must be killed by its NULL dereference while the kernel lives.
 fn user_self_test() {
     let free_before = mm::free_frame_bytes();
-    let hello = iron64_kernel_core::process::run("hello", user::HELLO);
-    let crash = iron64_kernel_core::process::run("crash", user::CRASH);
+    let hello = iron_core::process::run("hello", user::HELLO);
+    let crash = iron_core::process::run("crash", user::CRASH);
     // Let the reaper free the finished threads' stacks.
-    iron64_kernel_core::sched::yield_now();
+    iron_core::sched::yield_now();
     let leaked = free_before.saturating_sub(mm::free_frame_bytes());
     if hello == 42 && crash == 139 && leaked == 0 {
         puts(
@@ -404,12 +401,12 @@ fn user_self_test() {
 extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
     serial_init();
     puts("\n========================================\n");
-    puts(" IRON64 | x86 32-bit kernel\n");
+    puts(" IRON OS | x86 32-bit kernel\n");
     puts("========================================\n");
     puts("[OK] Protected-mode entry reached\n");
     let boot = match magic {
-        IRON64_BOOT_MAGIC => {
-            puts("[OK] Handoff: native IRON64 BIOS bootloader\n");
+        IRON_BOOT_MAGIC => {
+            puts("[OK] Handoff: native IRON OS BIOS bootloader\n");
             mm::BootInfo::E820(boot_info)
         }
         MULTIBOOT2_MAGIC => {
@@ -426,8 +423,8 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
     match mm::init(boot) {
         Ok(()) => {
             // 4 MiB vector: forces heap growth past its initial 1 MiB.
-            if iron64_kernel_core::memtest::frames(&X86_32Memory)
-                && iron64_kernel_core::memtest::heap(&mm::HEAP, 512 * 1024)
+            if iron_core::memtest::frames(&X86_32Memory)
+                && iron_core::memtest::heap(&mm::HEAP, 512 * 1024)
             {
                 puts("[OK] Memory self-test passed (frames, paging, page mapper, heap)\n");
             } else {
@@ -447,11 +444,11 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
             threads::init(interrupts::HZ);
             user::init();
             register_boot_modules();
-            iron64_kernel_core::tty::init(console_output);
+            iron_core::tty::init(console_output);
             interrupts::enable_console_interrupts();
             CONSOLE_IRQ.store(true, Ordering::Release);
             puts("[OK] Console input by interrupts (keyboard IRQ 1, COM1 IRQ 4) through the TTY\n");
-            match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
+            match iron_core::sched::self_test(interrupts::uptime_ms) {
                 Ok(switches) => {
                     puts(
                         "[OK] Scheduler self-test passed (preemption, FP/SIMD state, sleep, exit; ",
@@ -476,12 +473,12 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
 
     puts("[READY] x86 32-bit bootstrap online\n");
     let mut console = X86_32Console;
-    iron64_kernel_core::terminal::run(&mut console, "0.1.0", "x86_32")
+    iron_core::terminal::run(&mut console, "0.1.0", "x86_32")
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    puts("\n[PANIC] IRON64 stopped");
+    puts("\n[PANIC] IRON OS stopped");
     if let Some(location) = info.location() {
         puts(" at ");
         puts(location.file());

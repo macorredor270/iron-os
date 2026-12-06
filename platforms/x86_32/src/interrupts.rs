@@ -313,14 +313,14 @@ fn mask_legacy_pics() {
 /// Console input through the legacy PIC (virtual-wire mode via LINT0):
 /// IRQ 1 keyboard, IRQ 4 COM1.
 pub fn enable_console_interrupts() {
-    iron64_kernel_core::pc::x86::enable_input_interrupts();
+    iron_core::pc::x86::enable_input_interrupts();
     lapic_write(0x350, 0x700); // LVT LINT0: ExtINT, unmasked
     // SAFETY: unmask IRQ 1 and IRQ 4 on the master PIC; the slave stays masked.
     unsafe { outb(0x21, !((1 << 1) | (1 << 4))) };
 }
 
 fn legacy_irq(irq: u8) {
-    use iron64_kernel_core::{pc::x86, tty};
+    use iron_core::{pc::x86, tty};
     if irq == 7 || irq == 15 {
         // Spurious unless the in-service register says otherwise.
         let port = if irq == 7 { 0x20 } else { 0xa0 };
@@ -516,8 +516,8 @@ extern "C" fn iron32_interrupt(frame: &mut Frame) {
         TIMER_VECTOR => {
             TICKS.fetch_add(1, Ordering::Relaxed);
             lapic_write(0xb0, 0); // EOI before a possible context switch
-            if iron64_kernel_core::sched::is_initialized() {
-                iron64_kernel_core::sched::tick();
+            if iron_core::sched::is_initialized() {
+                iron_core::sched::tick();
             }
         }
         SYSCALL_VECTOR if frame.cs & 3 == 3 => crate::user::syscall(frame),
@@ -535,7 +535,7 @@ fn fatal(frame: &Frame, vector: u32) -> ! {
         let address: u32;
         // SAFETY: reading CR2.
         unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
-        iron64_kernel_core::process::kill_current(
+        iron_core::process::kill_current(
             NAMES
                 .get(vector as usize)
                 .copied()

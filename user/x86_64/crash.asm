@@ -1,4 +1,4 @@
-; IRON64 user-mode test: reads address 0. The kernel must kill this process
+; IRON OS user-mode test: reads address 0. The kernel must kill this process
 ; with a segmentation fault and keep running.
 BITS 64
 section .text

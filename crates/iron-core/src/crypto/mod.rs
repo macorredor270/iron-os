@@ -1,4 +1,4 @@
-//! IRON64's in-tree cryptographic primitives.
+//! IRON OS's in-tree cryptographic primitives.
 //! This is an implementation workspace, not yet a security-audited library.
 
 pub mod hmac;

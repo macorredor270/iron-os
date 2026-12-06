@@ -1,4 +1,4 @@
-# IRON64 security direction
+# IRON OS security direction
 
 ## Security goals
 

@@ -1,4 +1,4 @@
-; IRON64's own BIOS/MBR bootloader.
+; IRON OS's own BIOS/MBR bootloader.
 ; It loads the kernel payload from LBA 1 into physical 0x10000 using INT 13h extensions.
 ; KERNEL_SECTORS is supplied by scripts/build.sh.
 
@@ -109,7 +109,7 @@ disk_packet_lba:
     dq 0
 
 error_message:
-    db "IRON64: BIOS disk read failed", 0
+    db "IRON OS: BIOS disk read failed", 0
 
 times 510 - ($ - $$) db 0
 dw 0xAA55

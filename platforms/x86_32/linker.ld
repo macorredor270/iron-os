@@ -3,7 +3,7 @@ OUTPUT_ARCH(i386)
 ENTRY(_start)
 
 /*
- * Linked at 0x10000 so IRON64's real-mode BIOS loader (boot/mbr.asm) can load
+ * Linked at 0x10000 so IRON OS's real-mode BIOS loader (boot/mbr.asm) can load
  * the raw image directly; Multiboot2 loaders place the ELF at the same address.
  * The whole image, including BSS and stack, must end below 0x80000
  * (checked by build.sh).

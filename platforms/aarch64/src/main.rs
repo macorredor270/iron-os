@@ -4,7 +4,7 @@
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
-use iron64_kernel_core::MemoryInfo;
+use iron_core::MemoryInfo;
 
 mod interrupts;
 mod mm;
@@ -68,8 +68,8 @@ _start:
     // QEMU virt layout: 0-1 GiB devices (PL011, GIC), 1-4 GiB RAM.
     // 4 KiB granule, 39-bit VA (T0SZ=25): the walk starts at level 1 and every
     // entry is a 1 GiB block.
-    adrp x0, iron64_l1_table
-    add x0, x0, :lo12:iron64_l1_table
+    adrp x0, iron_l1_table
+    add x0, x0, :lo12:iron_l1_table
     ldr x1, =0x0060000000000401  // 0 GiB: AttrIdx0 Device, AF, UXN|PXN
     str x1, [x0, #0]
     ldr x1, =0x0000000040000705  // 1 GiB: AttrIdx1 Normal, inner shareable, AF
@@ -96,14 +96,14 @@ _start:
     msr sctlr_el1, x1
     isb
     mov x0, x19
-    bl iron64_aarch64_main
+    bl iron_aarch64_main
 .Lpark:
     wfe
     b .Lpark
 
     .section .bss.mmu, "aw", %nobits
     .balign 4096
-iron64_l1_table:
+iron_l1_table:
     .space 4096
 "#
 );
@@ -139,14 +139,14 @@ pub fn uart_interrupt() {
         mmio_write(UART_ICR, UART_RX_INTERRUPTS);
         while mmio_read(UART_FR) & (1 << 4) == 0 {
             if count == bytes.len() {
-                iron64_kernel_core::tty::input(&bytes);
+                iron_core::tty::input(&bytes);
                 count = 0;
             }
             bytes[count] = mmio_read(UART_DR) as u8;
             count += 1;
         }
     }
-    iron64_kernel_core::tty::input(&bytes[..count]);
+    iron_core::tty::input(&bytes[..count]);
 }
 
 fn console_output(bytes: &[u8]) {
@@ -251,13 +251,13 @@ pub fn put_dec(mut value: u64) {
 
 struct Arm64Console;
 
-impl iron64_kernel_core::Console for Arm64Console {
+impl iron_core::Console for Arm64Console {
     fn write_byte(&mut self, byte: u8) {
         put_byte(byte);
     }
     fn read_byte(&mut self) -> Option<u8> {
         if CONSOLE_IRQ.load(Ordering::Acquire) {
-            return iron64_kernel_core::tty::read_raw_byte();
+            return iron_core::tty::read_raw_byte();
         }
         read_byte()
     }
@@ -266,7 +266,7 @@ impl iron64_kernel_core::Console for Arm64Console {
     }
     fn idle(&mut self) {
         if CONSOLE_IRQ.load(Ordering::Acquire) {
-            iron64_kernel_core::tty::wait_for_input();
+            iron_core::tty::wait_for_input();
         } else if INTERRUPTS_READY.load(Ordering::Acquire) {
             interrupts::idle();
         } else {
@@ -279,7 +279,7 @@ impl iron64_kernel_core::Console for Arm64Console {
             .then(interrupts::uptime_ms)
     }
     fn arch_command(&mut self, command: &str, arguments: &str) -> bool {
-        if iron64_kernel_core::process::command(command, arguments) {
+        if iron_core::process::command(command, arguments) {
             return true;
         }
         match command {
@@ -318,7 +318,7 @@ fn halt() -> ! {
 
 struct Arm64Memory;
 
-impl iron64_kernel_core::memtest::PhysicalMemory for Arm64Memory {
+impl iron_core::memtest::PhysicalMemory for Arm64Memory {
     fn allocate_frame(&self) -> Option<u64> {
         mm::allocate_frame()
     }
@@ -340,9 +340,9 @@ impl iron64_kernel_core::memtest::PhysicalMemory for Arm64Memory {
 /// killed by its NULL dereference while the kernel keeps running.
 fn user_self_test() {
     let free_before = mm::free_frame_bytes();
-    let hello = iron64_kernel_core::process::run("hello", user::HELLO);
-    let crash = iron64_kernel_core::process::run("crash", user::CRASH);
-    iron64_kernel_core::sched::yield_now();
+    let hello = iron_core::process::run("hello", user::HELLO);
+    let crash = iron_core::process::run("crash", user::CRASH);
+    iron_core::sched::yield_now();
     let leaked = free_before.saturating_sub(mm::free_frame_bytes());
     if hello == 42 && crash == 139 && leaked == 0 {
         puts(
@@ -360,10 +360,10 @@ fn user_self_test() {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
+extern "C" fn iron_aarch64_main(dtb_register: u64) -> ! {
     uart_init();
     puts("\n========================================\n");
-    puts(" IRON64 | AArch64 kernel\n");
+    puts(" IRON OS | AArch64 kernel\n");
     puts("========================================\n");
     puts("[OK] ARM 64-bit entry reached\n");
     puts("[OK] PL011 UART initialized\n");
@@ -375,8 +375,8 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
                 Some(base) => PL011_BASE.store(base as usize, Ordering::Release),
                 None => puts("[FAIL] Cannot map the UART in the upper half\n"),
             }
-            if iron64_kernel_core::memtest::frames(&Arm64Memory)
-                && iron64_kernel_core::memtest::heap(&mm::HEAP, 2 * 1024 * 1024)
+            if iron_core::memtest::frames(&Arm64Memory)
+                && iron_core::memtest::heap(&mm::HEAP, 2 * 1024 * 1024)
             {
                 puts("[OK] Memory self-test passed (frames, HHDM, page mapper, heap)\n");
             } else {
@@ -395,7 +395,7 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
             INTERRUPTS_READY.store(true, Ordering::Release);
             threads::init(interrupts::HZ);
             user::init();
-            iron64_kernel_core::tty::init(console_output);
+            iron_core::tty::init(console_output);
             match interrupts::enable_console_interrupts() {
                 Ok(id) => {
                     // SAFETY: PL011 interrupt mask register.
@@ -411,7 +411,7 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
                     puts("\n");
                 }
             }
-            match iron64_kernel_core::sched::self_test(interrupts::uptime_ms) {
+            match iron_core::sched::self_test(interrupts::uptime_ms) {
                 Ok(switches) => {
                     puts(
                         "[OK] Scheduler self-test passed (preemption, FP/SIMD state, sleep, exit; ",
@@ -439,12 +439,12 @@ extern "C" fn iron64_aarch64_main(dtb_register: u64) -> ! {
 
     puts("[READY] AArch64 bootstrap online\n");
     let mut console = Arm64Console;
-    iron64_kernel_core::terminal::run(&mut console, "0.1.0", "aarch64")
+    iron_core::terminal::run(&mut console, "0.1.0", "aarch64")
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    puts("\n[PANIC] IRON64 stopped");
+    puts("\n[PANIC] IRON OS stopped");
     if let Some(location) = info.location() {
         puts(" at ");
         puts(location.file());

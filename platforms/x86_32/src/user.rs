@@ -1,13 +1,13 @@
 //! x86 32-bit user mode: ring 3 entry, `int 0x80` with the Linux i386
 //! syscall numbering, TLS through `set_thread_area` (GDT entry 7, %gs) and
 //! address-space switching. Process management and the syscall semantics are
-//! shared (`iron64_kernel_core::process` / `linux`).
+//! shared (`iron_core::process` / `linux`).
 
 use crate::interrupts::{self, Frame};
 use crate::{mm, puts};
 use core::arch::{asm, global_asm};
-use iron64_kernel_core::linux::{self, StatLayout, Sys, UserSpace};
-use iron64_kernel_core::process::{self, Abi, Platform};
+use iron_core::linux::{self, StatLayout, Sys, UserSpace};
+use iron_core::process::{self, Abi, Platform};
 
 pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
 pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
@@ -190,7 +190,7 @@ impl Platform for X86_32Platform {
             machine: "i686",
             platform: "i686",
             word: 4,
-            elf_machine: iron64_kernel_core::elf::EM_386,
+            elf_machine: iron_core::elf::EM_386,
             elf_64: false,
             stat: StatLayout::I386Stat64,
             user_start: mm::USER_START,

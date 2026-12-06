@@ -12,11 +12,11 @@
 use crate::{put_dec, put_hex, puts};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use iron64_kernel_core::fdt::{self, Fdt};
-use iron64_kernel_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
-use iron64_kernel_core::heap::KernelHeap;
-use iron64_kernel_core::memory::{MemoryKind, MemoryMapBuilder, MemoryRegion};
-use iron64_kernel_core::sync::SpinLock;
+use iron_core::fdt::{self, Fdt};
+use iron_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
+use iron_core::heap::KernelHeap;
+use iron_core::memory::{MemoryKind, MemoryMapBuilder, MemoryRegion};
+use iron_core::sync::SpinLock;
 
 pub const HHDM_BASE: u64 = 0xffff_8000_0000_0000;
 pub const HEAP_BASE: u64 = 0xffff_c000_0000_0000;

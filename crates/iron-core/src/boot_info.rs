@@ -1,5 +1,5 @@
 //! Boot memory-map sources shared by the x86 kernels: the BIOS E820 table
-//! written by IRON64's native loader, and the Multiboot2 information
+//! written by IRON OS's native loader, and the Multiboot2 information
 //! structure. Both feed a [`MemoryMapBuilder`].
 
 use crate::frame_allocator::multiboot_memory_kind;
@@ -13,7 +13,7 @@ pub const E820_MAX_ENTRIES: usize = 128;
 /// Adds the native loader's E820 table. Returns the number of entries.
 ///
 /// # Safety
-/// `base` must point to the table written by the IRON64 loader.
+/// `base` must point to the table written by the IRON OS loader.
 pub unsafe fn add_e820<const N: usize>(
     base: *const u8,
     builder: &mut MemoryMapBuilder<N>,

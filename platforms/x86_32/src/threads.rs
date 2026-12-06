@@ -4,7 +4,7 @@
 //! already saved all general and SSE registers on the thread's stack.
 
 use core::arch::{asm, global_asm};
-use iron64_kernel_core::sched::{self, ArchOps};
+use iron_core::sched::{self, ArchOps};
 
 global_asm!(
     r#"

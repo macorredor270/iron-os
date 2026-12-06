@@ -1,12 +1,12 @@
 //! On-disk layout shared with `scripts/make-disk.py` (512-byte sectors):
 //!
 //! ```text
-//! LBA 0            IRON64 MBR (loads the Guardian)
+//! LBA 0            IRON OS MBR (loads the Guardian)
 //! LBA 1..          Guardian image
 //! LBA 2048         Guardian zone (16 MiB): table "IRONGRD1", password
 //!                  record "IRONPWD1", protected (known-good) kernels
 //! LBA 34816        System area: table "IRONSYS1" and the active kernels,
-//!                  which IRON64's root may replace
+//!                  which IRON OS's root may replace
 //! ```
 //! A table is one sector: magic[8], version u32, count u32, then up to 7
 //! entries of 64 bytes: name[16], lba u32, bytes u32, reserved[8],
@@ -16,7 +16,7 @@ use crate::disk::{self, SECTOR};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use iron64_kernel_core::crypto::{constant_time_eq, hmac, sha256::Sha256};
+use iron_core::crypto::{constant_time_eq, hmac, sha256::Sha256};
 
 pub const ZONE_LBA: u64 = 2048;
 pub const ZONE_SECTORS: u64 = 32768;

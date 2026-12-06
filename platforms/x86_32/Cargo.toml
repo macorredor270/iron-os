@@ -1,5 +1,5 @@
 [package]
-name = "iron64-x86-32"
+name = "iron-x86-32"
 version = "0.1.0"
 edition = "2024"
 [profile.dev]
@@ -13,4 +13,4 @@ codegen-units = 1
 strip = false
 
 [dependencies]
-iron64-kernel-core = { path = "../../crates/kernel-core", features = ["alloc"] }
+iron-core = { path = "../../crates/iron-core", features = ["alloc"] }

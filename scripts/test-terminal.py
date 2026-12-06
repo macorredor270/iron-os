@@ -14,7 +14,7 @@ X86_MACHINE = ["-machine", "pc,accel=tcg", "-m", "512M"]
 
 
 def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=None, memory=True):
-    with tempfile.TemporaryDirectory(prefix=f"iron64-{name}-") as temp:
+    with tempfile.TemporaryDirectory(prefix=f"iron-{name}-") as temp:
         sock_path = os.path.join(temp, "serial.sock")
         command = [qemu, *machine, "-display", "none",
                    "-monitor", "none", "-no-reboot", "-serial",
@@ -50,7 +50,7 @@ def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=N
                         continue
                 return bytes(data)
 
-            boot = receive_until(b"iron64> ")
+            boot = receive_until(b"iron> ")
             required_boot = [b"[OK] SHA-256 self-test passed", b"[OK] SSH framing self-test passed",
                              b"[OK] UTF-8/UTF-16 self-test passed"]
             if memory:
@@ -65,7 +65,7 @@ def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=N
                 + "unicode ñ😀\r".encode()
             serial.sendall(utf8_input + b"mem\rversion\rcrypto-test\rssh-info\rutf-test\rhalt\r")
             commands = receive_until(b"CPU halted. Reset the machine to continue.", timeout=5)
-            markers = [b"IRON64 0.1.0", b"[PASS] SHA-256 known-answer tests",
+            markers = [b"IRON OS 0.1.0", b"[PASS] SHA-256 known-answer tests",
                        b"RFC 4253 packet framing only", b"[PASS] SSH packet framing test",
                        "\r\nhola ñandú € 日本 😀\r\n".encode(),
                        b"\r\nok!\r\n",
@@ -90,24 +90,24 @@ def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=N
                 process.wait(timeout=2)
 
 
-run_case("x86_64-native", ["-drive", f"file={ROOT / 'build/iron64.img'},format=raw,if=ide", "-boot", "c"],
+run_case("x86_64-native", ["-drive", f"file={ROOT / 'build/iron.img'},format=raw,if=ide", "-boot", "c"],
          architecture="x86_64")
 run_case("x86_32-native", ["-cpu", "qemu32", "-drive",
-                          f"file={ROOT / 'build/x86_32/iron64-x86-32.img'},format=raw,if=ide", "-boot", "c"],
+                          f"file={ROOT / 'build/x86_32/iron-x86-32.img'},format=raw,if=ide", "-boot", "c"],
          architecture="x86_32")
 
 ARM_CASES = [
     # Entered at EL1 (default) and at EL2 (virtualization=on) to cover both entry paths.
     ("aarch64-virt-el1", "qemu-system-aarch64", ["-machine", "virt", "-cpu", "cortex-a72", "-m", "256M"],
-     "build/aarch64/iron64-aarch64.elf", "aarch64"),
+     "build/aarch64/iron-aarch64.elf", "aarch64"),
     ("aarch64-virt-el2", "qemu-system-aarch64",
      ["-machine", "virt,virtualization=on", "-cpu", "cortex-a72", "-m", "256M"],
-     "build/aarch64/iron64-aarch64.elf", "aarch64"),
+     "build/aarch64/iron-aarch64.elf", "aarch64"),
     ("aarch64-virt-smp4", "qemu-system-aarch64",
      ["-machine", "virt", "-cpu", "cortex-a72", "-smp", "4", "-m", "256M"],
-     "build/aarch64/iron64-aarch64.elf", "aarch64"),
+     "build/aarch64/iron-aarch64.elf", "aarch64"),
     ("armv7-virt", "qemu-system-arm", ["-machine", "virt", "-cpu", "cortex-a15", "-m", "256M"],
-     "build/armv7/iron64-armv7.elf", "armv7"),  # frozen: boot only, no memory management
+     "build/armv7/iron-armv7.elf", "armv7"),  # frozen: boot only, no memory management
 ]
 for name, qemu, machine, kernel, architecture in ARM_CASES:
     if shutil.which(qemu) is None:

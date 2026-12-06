@@ -8,7 +8,7 @@ LOG="$ROOT/build/grub-boot.log"
 set +e
 timeout 10s qemu-system-x86_64 \
     -machine pc,accel=tcg -m 512M \
-    -cdrom "$ROOT/build/iron64-grub.iso" -boot d \
+    -cdrom "$ROOT/build/iron-grub.iso" -boot d \
     -display none -monitor none -serial stdio -no-reboot \
     >"$LOG" 2>&1
 STATUS=$?
@@ -22,7 +22,7 @@ fi
 
 grep -aq "\[OK\] Rust kernel executing in 64-bit long mode" "$LOG"
 grep -aq "Handoff: Multiboot2 loader" "$LOG"
-grep -aq "\[READY\] IRON64 kernel initialized" "$LOG"
+grep -aq "\[READY\] IRON OS kernel initialized" "$LOG"
 grep -aq '\[OK\] SHA-256 self-test passed' "$LOG"
 grep -aq '\[OK\] SSH framing self-test passed' "$LOG"
 grep -aq '\[OK\] Memory self-test passed' "$LOG"

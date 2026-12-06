@@ -56,13 +56,13 @@ fn report<C: Console>(console: &mut C, passed: bool, name: &str) {
 }
 
 pub fn run<C: Console>(console: &mut C, version: &str, architecture: &str) -> ! {
-    write_str(console, "\nIRON64 terminal | type 'help'\n");
+    write_str(console, "\nIRON Shell | type 'help'\n");
     report(console, crate::crypto::self_test(), "SHA-256");
     report(console, crate::ssh::self_test(), "SSH framing");
     report(console, crate::text::self_test(), "UTF-8/UTF-16");
     let mut editor = LineEditor::new();
     loop {
-        write_str(console, "iron64> ");
+        write_str(console, "iron> ");
         loop {
             let Some(byte) = console.read_byte() else {
                 console.idle();
@@ -236,7 +236,7 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
             "Commands: help, version, clear, mem, uptime, ps, echo <text>, unicode <text>, utf-test, crypto-test, ssh-info, halt\n",
         ),
         "version" => {
-            write_str(console, "IRON64 ");
+            write_str(console, "IRON OS ");
             write_str(console, version);
             write_str(console, " | ");
             write_str(console, architecture);

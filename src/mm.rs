@@ -11,11 +11,11 @@
 use crate::serial;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use iron64_kernel_core::boot_info;
-use iron64_kernel_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
-use iron64_kernel_core::heap::KernelHeap;
-use iron64_kernel_core::memory::{MemoryKind, MemoryMapBuilder};
-use iron64_kernel_core::sync::SpinLock;
+use iron_core::boot_info;
+use iron_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
+use iron_core::heap::KernelHeap;
+use iron_core::memory::{MemoryKind, MemoryMapBuilder};
+use iron_core::sync::SpinLock;
 
 pub const HHDM_BASE: u64 = 0xffff_8000_0000_0000;
 pub const HEAP_BASE: u64 = 0xffff_c000_0000_0000;
@@ -58,7 +58,7 @@ static mut BUILDER: MemoryMapBuilder<MAX_REGIONS> = MemoryMapBuilder::new();
 
 /// Where the boot memory map comes from.
 pub enum BootInfo {
-    /// IRON64 native loader: E820 table at this physical address.
+    /// IRON OS native loader: E820 table at this physical address.
     E820(u32),
     /// Multiboot2 information structure at this physical address.
     Multiboot2(u32),
@@ -372,7 +372,7 @@ pub fn user_translate(root: u64, virtual_address: u64, write: bool) -> Option<u6
     Some((value & ADDRESS_MASK) | (virtual_address & 0xfff))
 }
 
-fn print_map(regions: &[iron64_kernel_core::memory::MemoryRegion]) {
+fn print_map(regions: &[iron_core::memory::MemoryRegion]) {
     for region in regions {
         serial::write_str("       ");
         serial::write_hex64(region.base);
@@ -516,7 +516,7 @@ pub fn translate(virtual_address: u64) -> Option<u64> {
 /// Maps every 2 MiB chunk that contains RAM. Gaps and firmware "reserved"
 /// windows (the PCI hole, chipset ranges) are left unmapped so device memory
 /// never gets a cacheable mapping; drivers map those individually, uncached.
-fn build_hhdm(regions: &[iron64_kernel_core::memory::MemoryRegion]) -> Result<(), &'static str> {
+fn build_hhdm(regions: &[iron_core::memory::MemoryRegion]) -> Result<(), &'static str> {
     const CHUNK: u64 = 2 << 20;
     let nx = NX.load(Ordering::Relaxed);
     let mut mapped = 0u64;

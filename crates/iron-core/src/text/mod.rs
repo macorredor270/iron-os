@@ -1,4 +1,4 @@
-//! IRON64 text handling: UTF-8, UTF-16 and terminal column widths.
+//! IRON OS text handling: UTF-8, UTF-16 and terminal column widths.
 //! Every routine works on caller-provided buffers; no heap is required.
 
 pub mod utf16;

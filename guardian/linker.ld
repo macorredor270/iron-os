@@ -3,10 +3,10 @@ OUTPUT_ARCH(i386)
 ENTRY(guardian_boot16)
 
 /*
- * IRON64 Guardian. The MBR loads the whole image at 0x10000 (real mode).
+ * IRON Guardian. The MBR loads the whole image at 0x10000 (real mode).
  * Only .boot16 runs there: it collects E820, enters protected mode and copies
  * the payload to its link address at 8 MiB, which the Guardian keeps
- * reserved for itself (8-16 MiB) when it hands the machine to IRON64.
+ * reserved for itself (8-16 MiB) when it hands the machine to IRON OS.
  */
 SECTIONS {
     . = 0x00010000;

@@ -1,4 +1,4 @@
-# IRON64 boot and firmware compatibility matrix
+# IRON OS boot and firmware compatibility matrix
 
 | Platform class | Firmware / loader | Status | Notes |
 |---|---|---|---|
@@ -11,4 +11,4 @@
 | ARM servers / SBCs | UEFI AArch64 | not implemented | EFI stub/application path where firmware implements the spec |
 | Virtual ARM | QEMU `virt` (`-kernel` ELF) | tested in QEMU | AArch64 (Cortex-A72, EL1/EL2, SMP 4) and ARMv7 (Cortex-A15) boot and pass the interactive terminal test |
 
-Firmware compatibility is not universal. A firmware implementation can be buggy or incomplete. IRON64 will identify supported firmware paths by tested combinations, not claim compatibility with every BIOS.
+Firmware compatibility is not universal. A firmware implementation can be buggy or incomplete. IRON OS will identify supported firmware paths by tested combinations, not claim compatibility with every BIOS.

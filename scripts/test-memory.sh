@@ -34,20 +34,20 @@ run() {
 for ram in 64M 512M 6G; do
     log="$ROOT/build/memory-x86_64-$ram.log"
     run "$log" qemu-system-x86_64 -machine pc,accel=tcg -m "$ram" \
-        -drive "file=$ROOT/build/iron64.img,format=raw,if=ide" -boot c
+        -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c
     check "x86_64 memory with $ram RAM (native loader, E820)" "$log" \
         "Memory map: BIOS E820" "[OK] Frame allocator" "[OK] HHDM" \
-        "[OK] Memory self-test passed" "iron64> "
+        "[OK] Memory self-test passed" "iron> "
 done
 
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
 for ram in 64M 512M 6G; do
     log="$ROOT/build/memory-x86_32-$ram.log"
     run "$log" qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m "$ram" \
-        -drive "file=$ROOT/build/x86_32/iron64-x86-32.img,format=raw,if=ide" -boot c
+        -drive "file=$ROOT/build/x86_32/iron-x86-32.img,format=raw,if=ide" -boot c
     check "x86_32 memory with $ram RAM (native loader, E820, Atom N270)" "$log" \
         "Memory map: BIOS E820" "[OK] Frame allocator" "[OK] Paging" \
-        "[OK] Memory self-test passed" "iron64> "
+        "[OK] Memory self-test passed" "iron> "
 done
 
 if command -v qemu-system-aarch64 >/dev/null; then
@@ -55,10 +55,10 @@ if command -v qemu-system-aarch64 >/dev/null; then
     for ram in 128M 512M 6G; do
         log="$ROOT/build/memory-aarch64-$ram.log"
         run "$log" qemu-system-aarch64 -machine virt -cpu cortex-a72 -smp 2 -m "$ram" \
-            -kernel "$ROOT/build/aarch64/iron64-aarch64.elf"
+            -kernel "$ROOT/build/aarch64/iron-aarch64.elf"
         check "aarch64 memory with $ram RAM (Device Tree)" "$log" \
             "[OK] Device Tree" "[OK] Frame allocator" "[OK] HHDM" \
-            "[OK] Memory self-test passed" "iron64> "
+            "[OK] Memory self-test passed" "iron> "
     done
 else
     echo "SKIP: aarch64 memory tests (qemu-system-aarch64 not installed)"

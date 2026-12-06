@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the IRON64 disk image with the Guardian (layout: guardian/src/store.rs).
+"""Builds the IRON OS disk image with the Guardian (layout: guardian/src/store.rs).
 
 LBA 0 MBR, LBA 1.. Guardian, LBA 2048 Guardian zone (table, password record,
 protected kernels), LBA 34816 system area (table, active kernels).

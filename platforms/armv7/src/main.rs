@@ -36,7 +36,7 @@ _start:
     // and unaligned accesses fault. Short-descriptor 1 MiB sections:
     // below 1 GiB (QEMU virt devices) -> shareable Device, XN;
     // from 1 GiB (RAM) -> Normal write-back write-allocate, shareable.
-    ldr r0, =iron64_l1_table
+    ldr r0, =iron_l1_table
     mov r1, #0
     ldr r3, =0x00000c16          // section | B | XN | AP=0b11 (Device)
     ldr r4, =0x00011c0e          // section | C | B | AP=0b11 | TEX=001 | S
@@ -63,14 +63,14 @@ _start:
     bic r1, r1, #0x2             // A: alignment checks off
     mcr p15, 0, r1, c1, c0, 0
     isb
-    bl iron64_armv7_main
+    bl iron_armv7_main
 3:
     wfi
     b 3b
 
     .section .bss.mmu, "aw", %nobits
     .balign 16384
-iron64_l1_table:
+iron_l1_table:
     .space 16384
 "#
 );
@@ -120,7 +120,7 @@ fn put_byte(byte: u8) {
 
 struct Armv7Console;
 
-impl iron64_kernel_core::Console for Armv7Console {
+impl iron_core::Console for Armv7Console {
     fn write_byte(&mut self, byte: u8) {
         put_byte(byte);
     }
@@ -143,26 +143,20 @@ impl iron64_kernel_core::Console for Armv7Console {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn iron64_armv7_main() -> ! {
+extern "C" fn iron_armv7_main() -> ! {
     uart_init();
     let mut console = Armv7Console;
-    iron64_kernel_core::terminal::write_str(
-        &mut console,
-        "\n========================================\n",
-    );
-    iron64_kernel_core::terminal::write_str(&mut console, " IRON64 | ARMv7 AArch32 kernel\n");
-    iron64_kernel_core::terminal::write_str(
-        &mut console,
-        "========================================\n",
-    );
-    iron64_kernel_core::terminal::write_str(&mut console, "[OK] ARM 32-bit entry reached\n");
-    iron64_kernel_core::terminal::write_str(&mut console, "[OK] PL011 UART initialized\n");
-    iron64_kernel_core::terminal::write_str(
+    iron_core::terminal::write_str(&mut console, "\n========================================\n");
+    iron_core::terminal::write_str(&mut console, " IRON OS | ARMv7 AArch32 kernel\n");
+    iron_core::terminal::write_str(&mut console, "========================================\n");
+    iron_core::terminal::write_str(&mut console, "[OK] ARM 32-bit entry reached\n");
+    iron_core::terminal::write_str(&mut console, "[OK] PL011 UART initialized\n");
+    iron_core::terminal::write_str(
         &mut console,
         "[INFO] QEMU virt bring-up target; board support is separate\n",
     );
-    iron64_kernel_core::terminal::write_str(&mut console, "[READY] ARMv7 bootstrap online\n");
-    iron64_kernel_core::terminal::run(&mut console, "0.1.0", "armv7")
+    iron_core::terminal::write_str(&mut console, "[READY] ARMv7 bootstrap online\n");
+    iron_core::terminal::run(&mut console, "0.1.0", "armv7")
 }
 
 #[panic_handler]

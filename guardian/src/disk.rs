@@ -3,7 +3,7 @@
 //! The Guardian always uses the drive the BIOS booted from (DL from the
 //! MBR), whatever it is: IDE, SATA, NVMe or a USB stick in legacy mode. A
 //! native driver would risk writing to the wrong disk (e.g. the internal
-//! one when booted from USB) and is only needed once IRON64 runs (H8).
+//! one when booted from USB) and is only needed once IRON OS runs (H8).
 
 use core::ptr;
 

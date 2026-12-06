@@ -1,9 +1,9 @@
-# IRON64 x86 32-bit
+# IRON OS x86 32-bit
 
 i686 protected-mode kernel with two boot paths:
 
-- **Native:** IRON64's own BIOS boot sector (`boot/mbr.asm`) loads the image at `0x10000`; the `.boot16` trampoline enables A20, loads the GDT and enters protected mode. Output: `build/x86_32/iron64-x86-32.img`.
-- **Multiboot2:** any Multiboot2 loader can boot `iron64-x86-32.elf`. `./build.sh --grub` builds a GRUB ISO for local compatibility tests only; it is not a release artifact.
+- **Native:** IRON OS's own BIOS boot sector (`boot/mbr.asm`) loads the image at `0x10000`; the `.boot16` trampoline enables A20, loads the GDT and enters protected mode. Output: `build/x86_32/iron-x86-32.img`.
+- **Multiboot2:** any Multiboot2 loader can boot `iron-x86-32.elf`. `./build.sh --grub` builds a GRUB ISO for local compatibility tests only; it is not a release artifact.
 
 Details:
 

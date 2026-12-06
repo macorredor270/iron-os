@@ -1,8 +1,8 @@
-# IRON64 boot protocol
+# IRON OS boot protocol
 
 ## Native path (default)
 
-1. Firmware starts the 512-byte IRON64 boot sector at physical address 0x7C00.
+1. Firmware starts the 512-byte IRON OS boot sector at physical address 0x7C00.
 2. The boot sector checks BIOS EDD/LBA support (INT 13h, AH=41h).
 3. It reads the contiguous kernel payload beginning at LBA 1 into physical address 0x10000. Reads are split into 32-sector chunks so a transfer does not cross a 64 KiB DMA boundary.
 4. It transfers control to 0x1000:0000, the kernel's 16-bit entry.
@@ -18,7 +18,7 @@ The native image is intentionally simple: one boot sector followed by a flat ker
 1. GRUB loads the ELF64 kernel through the Multiboot2 protocol.
 2. The Multiboot2 header is kept near the beginning of the ELF file.
 3. GRUB enters the kernel at `_start32` in 32-bit protected mode and provides the Multiboot2 magic in EAX and the information pointer in EBX.
-4. IRON64 loads its own GDT, creates its own temporary paging structures and enters long mode.
+4. IRON OS loads its own GDT, creates its own temporary paging structures and enters long mode.
 5. The Rust kernel validates the Multiboot2 magic and bounds-checks the information tags before reading the memory map.
 
 GRUB is optional. The native raw disk image does not contain GRUB and does not need it at runtime.

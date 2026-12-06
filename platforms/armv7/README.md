@@ -1,4 +1,4 @@
-# IRON64 ARMv7 bring-up
+# IRON OS ARMv7 bring-up
 
 Separate freestanding AArch32 kernel image.
 

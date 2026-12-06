@@ -19,11 +19,11 @@
 use crate::{put_dec, put_hex, puts};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use iron64_kernel_core::boot_info;
-use iron64_kernel_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
-use iron64_kernel_core::heap::KernelHeap;
-use iron64_kernel_core::memory::{MemoryKind, MemoryMapBuilder, MemoryRegion};
-use iron64_kernel_core::sync::SpinLock;
+use iron_core::boot_info;
+use iron_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
+use iron_core::heap::KernelHeap;
+use iron_core::memory::{MemoryKind, MemoryMapBuilder, MemoryRegion};
+use iron_core::sync::SpinLock;
 
 pub const USER_START: u64 = 0x0040_0000;
 pub const USER_END: u64 = 0x8000_0000;

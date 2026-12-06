@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "iron64"
+name = "iron"
 version = "0.1.0"
 dependencies = [
- "iron64-kernel-core",
+ "iron-core",
 ]
 
 [[package]]
-name = "iron64-kernel-core"
+name = "iron-core"
 version = "0.1.0"

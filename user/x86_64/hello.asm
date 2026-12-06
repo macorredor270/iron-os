@@ -1,4 +1,4 @@
-; IRON64 user-mode test program (Linux x86-64 ABI, static ELF).
+; IRON OS user-mode test program (Linux x86-64 ABI, static ELF).
 ; write(1, ...), uname(), brk() and exit_group(42).
 BITS 64
 section .text
@@ -56,7 +56,7 @@ _start:
     syscall
 
 section .rodata
-greeting: db "Hola desde el espacio de usuario de IRON64 (", 0xc3, 0xb1, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, ")", 10, "machine: "
+greeting: db "Hola desde el espacio de usuario de IRON OS (", 0xc3, 0xb1, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, ")", 10, "machine: "
 greeting_len equ $ - greeting
 newline: db 10
 

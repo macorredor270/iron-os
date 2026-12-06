@@ -1,8 +1,8 @@
-//! IRON64 Guardian: the level above the whole system.
+//! IRON Guardian: the level above the whole system.
 //!
-//! G1 (this stage): loaded by IRON64's own MBR before anything else. It owns
+//! G1 (this stage): loaded by IRON OS's own MBR before anything else. It owns
 //! the protected disk zone (known-good kernels, password), offers a rescue
-//! terminal reachable only at boot and with a password, and launches IRON64
+//! terminal reachable only at boot and with a password, and launches IRON OS
 //! through Multiboot2: the 64-bit kernel when the CPU has long mode, the
 //! 32-bit one otherwise. Hardware isolation (hypervisor) arrives in G2/G3.
 
@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use console::{put_dec, puts};
 use core::arch::global_asm;
 use core::panic::PanicInfo;
-use iron64_kernel_core::heap::KernelHeap;
+use iron_core::heap::KernelHeap;
 
 global_asm!(
     r#"
@@ -135,7 +135,7 @@ guardian_pm:
     hlt
     jmp 7b
 guardian_no_sse2:
-    .asciz "\r\nIRON64 Guardian: CPU without CPUID/SSE2 is not supported\r\n"
+    .asciz "\r\nIRON Guardian: CPU without CPUID/SSE2 is not supported\r\n"
 
     /*
      * guardian_bios_disk(function, drive) -> status | carry << 8
@@ -250,7 +250,7 @@ guardian_gdt_pointer:
 "#
 );
 
-/// Start of the memory the Guardian keeps for itself (never given to IRON64).
+/// Start of the memory the Guardian keeps for itself (never given to IRON OS).
 pub const GUARDIAN_BASE: u64 = 0x0080_0000;
 pub const GUARDIAN_SIZE: u64 = 0x0080_0000;
 
@@ -292,7 +292,7 @@ fn read_e820(address: usize) -> Vec<E820> {
 extern "C" fn guardian_main(e820_address: u32) -> ! {
     console::init();
     puts("\n========================================\n");
-    puts(" IRON64 Guardian\n");
+    puts(" IRON Guardian\n");
     puts("========================================\n");
     // SAFETY: the static buffer is used only by the heap.
     unsafe { HEAP.add_region((&raw mut HEAP_MEMORY) as usize, HEAP_SIZE) };
@@ -334,7 +334,7 @@ extern "C" fn guardian_main(e820_address: u32) -> ! {
         rescue::enter(&memory);
     }
     if let Err(message) = launch::boot_default(&memory) {
-        puts("[guardian] cannot start IRON64: ");
+        puts("[guardian] cannot start IRON OS: ");
         puts(message);
         puts("\n");
     }

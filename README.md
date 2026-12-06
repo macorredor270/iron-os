@@ -3,102 +3,110 @@
 </p>
 
 <p align="center">
-  <b>IRON OS</b> — un sistema operativo seguro, ultraeficaz y rápido, escrito desde cero en Rust.<br>
-  <i>A secure, ultra-efficient and fast operating system, written from scratch in Rust.</i>
+  <b>IRON OS</b> — a secure, ultra-efficient and fast operating system, written from scratch in Rust.
 </p>
+
+<p align="center">
+  <a href="https://github.com/macorredor270/iron-os/actions/workflows/ci.yml"><img src="https://github.com/macorredor270/iron-os/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/arch-x86--64%20%7C%20x86--32%20%7C%20AArch64-informational" alt="Architectures">
+</p>
+
+<p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
 
 ---
 
-> **Estado: en desarrollo temprano.** Arranca en hardware x86 y ARM, aísla procesos y ejecuta programas de Linux sencillos, pero todavía no tiene ficheros, disco ni red. No lo uses en producción.
->
-> En el código el proyecto aún se llama `IRON64`; el renombrado a IRON OS está en curso.
+> **Status: early development.** It boots on x86 and ARM hardware, isolates processes and runs simple Linux programs, but it has no files, disk or network yet. Do not use it in production.
 
-## Qué es
+## What it is
 
-IRON OS **no es una distribución de Linux**: el bootloader, el kernel (IRON Core), el entorno de rescate (IRON Guardian) y los drivers están escritos en este repositorio.
+IRON OS **is not a Linux distribution**. Its bootloader, kernel (IRON Core), rescue environment (IRON Guardian) and drivers are all written in this repository.
 
-Pero **habla el idioma de Linux**: entiende las mismas llamadas al sistema, así que los programas compilados para Linux funcionan sin cambios. Hoy ya corre un programa C con glibc estática sin modificar. Ese es el camino hacia los objetivos grandes: **SSH, Node.js, Claude Code y Docker**.
+It does **speak Linux's language**: it understands the same system calls, so programs built for Linux run unchanged. An unmodified C program linked with static glibc already runs today. That is the road to the big goals: **SSH, Node.js, Claude Code and Docker**.
 
-Está pensado primero para **servidores y desarrollo**, después para Raspberry Pi y, al final, para escritorio.
+It targets **servers and development** first, then Raspberry Pi and, finally, desktop.
 
-## Filosofía
+## Philosophy
 
-1. **Todo propio.** Sin código de terceros dentro del sistema; sólo el propio lenguaje Rust (`core`/`alloc`).
-2. **Compatible con Linux por fuera, propio por dentro.** Se imita el contrato con los programas, no el código.
-3. **Seguridad por capas:**
-   - usuario;
-   - sandbox por programa;
+1. **Everything original.** No third-party code inside the system; only the Rust language itself (`core`/`alloc`).
+2. **Linux-compatible outside, original inside.** It follows the contract with programs, not Linux's code.
+3. **Layered security:**
+   - user;
+   - per-program sandbox;
    - kernel/root;
-   - **IRON Guardian**, el rescate intocable.
-4. **Ligero.** La CPU duerme cuando no hay trabajo, y un programa que falla muere solo.
-5. **Del PC del año 2000 al servidor actual:** x86 de 32 bits (SSE2), x86-64 y AArch64 avanzan a la vez.
-6. **Nada sin prueba.** Cada pieza arranca de verdad en QEMU en las tres arquitecturas antes de darse por hecha.
+   - **IRON Guardian**, the untouchable rescue.
+4. **Lean.** The CPU sleeps when there is no work, and a failing program dies alone.
+5. **From a 2000-era PC to today's servers:** x86 32-bit (SSE2), x86-64 and AArch64 advance together.
+6. **Nothing without proof.** Every piece boots for real in QEMU on all three architectures before it counts as done.
 
-## Qué funciona hoy
+## What works today
 
-| Área | Estado |
+| Area | Status |
 |---|---|
-| Arranque | Bootloader BIOS propio (MBR) → IRON Guardian → kernel. Compatible con GRUB/Multiboot2 (opcional). Device Tree en ARM. |
-| IRON Guardian | Rescate con contraseña (PBKDF2-HMAC-SHA256), kernel verificado con SHA-256, copia protegida y `restore`. Arranca desde USB. |
-| Memoria | Mapa E820/Multiboot2/DTB, frame allocator, paginación, mapa directo, heap propio. |
-| Interrupciones | APIC (x86), GICv2 (ARM), reloj a 100 Hz; los fallos de un programa sólo matan a ese programa. |
-| Multitarea | Planificador preemptivo; esperas por eventos sin gastar CPU. |
-| Procesos | Espacio de direcciones por proceso, ELF estáticos, ABI de Linux (x86-64, i386, AArch64). |
-| Consola | Puerto serie, pantalla de texto VGA y teclado español, todo por interrupciones; TTY con edición de línea UTF-8. |
-| Texto y cripto | UTF-8/UTF-16 completos; SHA-256, HMAC y PBKDF2 propios con vectores oficiales. |
+| Boot | Own BIOS bootloader (MBR) → IRON Guardian → kernel. Optional GRUB/Multiboot2 compatibility. Device Tree on ARM. |
+| IRON Guardian | Password-protected rescue (PBKDF2-HMAC-SHA256). The kernel is verified with SHA-256 against a protected known-good copy, with `restore`. Boots from USB. |
+| Memory | E820/Multiboot2/DTB map, frame allocator, paging, direct map, own heap. |
+| Interrupts | APIC (x86), GICv2 (ARM), 100 Hz timer. A faulting program kills only itself. |
+| Multitasking | Preemptive scheduler; event waits that use no CPU. |
+| Processes | Per-process address spaces, static ELF, Linux ABI (x86-64, i386, AArch64). |
+| Console | Serial port, VGA text screen and Spanish/US keyboard, all interrupt driven. TTY with UTF-8 line editing. |
+| Text and crypto | Full UTF-8/UTF-16. Own SHA-256, HMAC and PBKDF2, checked against official test vectors. |
 
-**Pruebas:** 81 tests unitarios y 48 pruebas de arranque real en QEMU. Cubren tres arquitecturas, RAM de 64 MiB a 6 GiB, arranque por USB sin puerto serie, fallos provocados, programas Linux y un kernel dañado a propósito.
+**Tests:** 81 unit tests and 48 real boot tests in QEMU. They cover three architectures, 64 MiB to 6 GiB of RAM, USB boot without a serial port, deliberate faults, Linux programs and a deliberately damaged kernel.
 
-## Probarlo
+## Try it
 
-Requisitos: Rust (la versión fijada en `rust-toolchain.toml`), NASM, LLVM (`llvm-objcopy`, `ld.lld`), Python 3 y QEMU.
+Requirements: Rust (version pinned in `rust-toolchain.toml`), NASM, LLVM (`llvm-objcopy`, `ld.lld`), Python 3 and QEMU.
 
 ```sh
-# x86-64 con su bootloader propio
+# x86-64 with its own bootloader
 ./scripts/build.sh
 ./scripts/run-qemu.sh
 
-# Disco completo: MBR -> IRON Guardian -> kernel de 64 o 32 bits según la CPU
+# Full disk: MBR -> IRON Guardian -> 64- or 32-bit kernel depending on the CPU
 ./guardian/build.sh
-qemu-system-x86_64 -m 512M -drive file=build/iron64-disk.img,format=raw -serial stdio
+qemu-system-x86_64 -m 512M -drive file=build/iron-disk.img,format=raw -serial stdio
 
 # AArch64
 ./platforms/aarch64/build.sh
 qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 512M \
-    -kernel build/aarch64/iron64-aarch64.elf -serial stdio -display none
+    -kernel build/aarch64/iron-aarch64.elf -serial stdio -display none
 
-# Todas las pruebas
+# Every test
 ./scripts/test-all.sh
 ```
 
-En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y arranca en modo Legacy/CSM. Pulsa `G` durante el arranque para entrar en IRON Guardian.
+On a real PC:
+1. Run `sudo ./scripts/install-usb.sh /dev/sdX`. **This erases that disk.**
+2. Boot it in Legacy/CSM mode.
+3. Press `G` during boot to enter IRON Guardian.
 
-## Estructura
+## Layout
 
-| Carpeta | Contenido |
+| Directory | Contents |
 |---|---|
-| `crates/kernel-core/` | IRON Core común a todas las arquitecturas: memoria, planificador, procesos, ABI de Linux, TTY, texto y cripto |
-| `src/`, `boot/` | Capa x86-64 y bootloader BIOS |
-| `platforms/x86_32/`, `platforms/aarch64/` | Capas x86 de 32 bits y ARM de 64 bits |
-| `platforms/armv7/` | ARM de 32 bits (congelado: sólo arranca) |
+| `crates/iron-core/` | IRON Core, shared by every architecture: memory, scheduler, processes, Linux ABI, TTY, text and crypto |
+| `src/`, `boot/` | x86-64 layer and BIOS bootloader |
+| `platforms/x86_32/`, `platforms/aarch64/` | x86 32-bit and ARM 64-bit layers |
+| `platforms/armv7/` | ARM 32-bit (frozen: boot only) |
 | `guardian/` | IRON Guardian |
-| `user/` | Programas de prueba de usuario |
-| `scripts/` | Construcción, pruebas y grabación en USB |
-| `docs/` | [Plan por hitos](docs/PLAN.md) e [identidad de marca](docs/MARCA.md) |
+| `user/` | User-mode test programs |
+| `scripts/` | Build, tests and USB installer |
+| `docs/` | [How it is built](docs/SISTEMA.md), [milestone plan](docs/PLAN.md) and [brand identity](docs/MARCA.md) (Spanish) |
 
-## Hoja de ruta
+## Roadmap
 
-1. **Ficheros:** VFS e initramfs (H6).
-2. **Procesos completos e IRON Shell:** `fork`/`exec`, tuberías y sandbox por programa (H7).
-3. **Disco:** drivers y sistema de ficheros; el Guardian pasa a ser intocable (H8).
-4. **Varias CPUs e hilos** (H9).
-5. **Red → SSH → Claude Code → Docker** (H10–H13).
-6. **UEFI y servidores reales → Raspberry Pi → escritorio** (H14–H16).
+1. **Files:** VFS and initramfs (H6).
+2. **Full processes and IRON Shell:** `fork`/`exec`, pipes and per-program sandbox (H7).
+3. **Disk:** drivers and filesystem; the Guardian becomes untouchable (H8).
+4. **Multiple CPUs and threads** (H9).
+5. **Network → SSH → Claude Code → Docker** (H10–H13).
+6. **UEFI and real servers → Raspberry Pi → desktop** (H14–H16).
 
-Detalle completo en [`docs/PLAN.md`](docs/PLAN.md).
+Full detail in [`docs/PLAN.md`](docs/PLAN.md).
 
-## Licencia y marca
+## License and trademark
 
-- **Código:** [GPL-3.0](LICENSE). Puedes usarlo, estudiarlo, modificarlo y compartirlo. Si distribuyes una versión modificada, debe seguir siendo GPL-3.0, con su código y con los avisos de autoría originales.
-- **Marca:** «IRON», «IRON OS» y el logo **no** están cubiertos por la licencia del código. Una versión modificada debe usar otro nombre y otro logo. Ver [`TRADEMARK.md`](TRADEMARK.md).
-- **Contribuir:** ver [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- **Code:** [GPL-3.0](LICENSE). Use, study, modify and share it. If you distribute a modified version, it must stay GPL-3.0, with its source and the original authorship notices.
+- **Trademark:** "IRON", "IRON OS" and the logo are **not** covered by the code license. Modified versions must use another name and logo. See [`TRADEMARK.md`](TRADEMARK.md).
+- **Contributing:** see [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) and [`SECURITY.md`](SECURITY.md).

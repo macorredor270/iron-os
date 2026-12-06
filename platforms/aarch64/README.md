@@ -1,4 +1,4 @@
-# IRON64 AArch64 bring-up
+# IRON OS AArch64 bring-up
 
 This is a separate freestanding kernel image for AArch64. It is intentionally not linked into the x86-64 kernel.
 

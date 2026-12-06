@@ -3,13 +3,13 @@
 //! registers: x19-x30 and the low halves of v8-v15 (d8-d15).
 
 use core::arch::{asm, global_asm};
-use iron64_kernel_core::sched::{self, ArchOps};
+use iron_core::sched::{self, ArchOps};
 
 global_asm!(
     r#"
     .section .text
-    .global iron64_switch
-iron64_switch:                   // x0 = where to save SP, x1 = SP to load
+    .global iron_switch
+iron_switch:                   // x0 = where to save SP, x1 = SP to load
     sub sp, sp, #160
     stp x19, x20, [sp, #0]
     stp x21, x22, [sp, #16]
@@ -37,29 +37,29 @@ iron64_switch:                   // x0 = where to save SP, x1 = SP to load
     add sp, sp, #160
     ret
 
-    .global iron64_thread_start
-iron64_thread_start:             // x19 = entry, x20 = argument
+    .global iron_thread_start
+iron_thread_start:             // x19 = entry, x20 = argument
     msr daifclr, #2
     mov x0, x20
     blr x19
-    bl iron64_thread_exit
+    bl iron_thread_exit
     udf #0
 "#
 );
 
 unsafe extern "C" {
-    fn iron64_switch(save: *mut usize, load: usize);
-    fn iron64_thread_start();
+    fn iron_switch(save: *mut usize, load: usize);
+    fn iron_thread_start();
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn iron64_thread_exit() -> ! {
+extern "C" fn iron_thread_exit() -> ! {
     sched::exit_current()
 }
 
 unsafe fn switch(save: *mut usize, load: usize) {
     // SAFETY: forwarded scheduler contract.
-    unsafe { iron64_switch(save, load) };
+    unsafe { iron_switch(save, load) };
 }
 
 fn prepare(top: usize, entry: fn(usize), argument: usize) -> usize {
@@ -70,9 +70,7 @@ fn prepare(top: usize, entry: fn(usize), argument: usize) -> usize {
         core::ptr::write_bytes(frame, 0, 20);
         frame.add(0).write(entry as usize); // x19
         frame.add(1).write(argument); // x20
-        frame
-            .add(11)
-            .write(iron64_thread_start as *const () as usize); // x30
+        frame.add(11).write(iron_thread_start as *const () as usize); // x30
     }
     start
 }

@@ -1,25 +1,25 @@
-# IRON64 — plan maestro
+# IRON OS — plan maestro
 
 Objetivos finales, por orden de llegada:
 
 1. **Texto Unicode normal**: UTF-8 y UTF-16 correctos en todo el sistema.
 2. **SSH** funcionando (cliente y servidor).
 3. **Node.js** ejecutándose sin modificar.
-4. **Claude Code** funcionando dentro de IRON64.
+4. **Claude Code** funcionando dentro de IRON OS.
 5. **Docker** (contenedores Linux) funcionando.
 
 ## Decisiones de base
 
-- **El kernel es 100 % propio.** Los programas que corren encima (Node.js, OpenSSH, Git, Docker, Claude Code…) son de terceros y se ejecutan sin modificar, como en cualquier sistema operativo. Eso no afecta a la licencia de IRON64.
+- **El kernel es 100 % propio.** Los programas que corren encima (Node.js, OpenSSH, Git, Docker, Claude Code…) son de terceros y se ejecutan sin modificar, como en cualquier sistema operativo. Eso no afecta a la licencia de IRON OS.
 - **Compatibilidad con el ABI de Linux.** Para ejecutar Node, OpenSSH o Docker sin portarlos, el kernel implementa las syscalls de Linux, el formato ELF y la semántica de procesos, ficheros, sockets y terminales de Linux. Es el mismo enfoque que gVisor o el *linuxulator* de FreeBSD.
 - **Tres arquitecturas activas: x86-64, x86-32 y AArch64.** Avanzan juntas en cada hito:
-  - Todo lo que pueda ser común va en `crates/kernel-core`: memoria, scheduler, VFS, red, syscalls, texto y terminal. Así cada mejora llega a las tres a la vez.
+  - Todo lo que pueda ser común va en `crates/iron-core`: memoria, scheduler, VFS, red, syscalls, texto y terminal. Así cada mejora llega a las tres a la vez.
   - Cada arquitectura sólo implementa su capa propia: tablas de páginas, excepciones e interrupciones, timer, cambio de contexto, entrada de syscalls y arranque.
   - **Un hito no se cierra hasta que `scripts/test-all.sh` pasa en las tres.**
 - **ARMv7 congelada: sólo arranque.** Se mantiene lo que ya tiene (arranque en QEMU `virt`, MMU identity, terminal serie y UTF-8) y la suite comprueba en cada cambio que sigue compilando y arrancando. No recibe funciones nuevas ni ABI de Linux. Se puede reactivar si algún día interesa la industria o los routers (i.MX6 y similares).
 - **Orden de trabajo dentro de cada hito: x86-64 → AArch64 → x86-32.** x86-64 es la arquitectura de referencia: cada pieza se diseña y depura primero allí y después se porta a las demás antes de cerrar el hito.
 - **ABI de Linux en las tres activas.** Cada una usa el ABI de Linux de su arquitectura: x86-64 `syscall`, AArch64 `svc #0` e i386 `int 0x80`/`sysenter`, con sus propias tablas de números.
-- **Lo que depende de terceros no está en nuestra mano.** Que un programa exista para una arquitectura lo decide su proyecto, no IRON64:
+- **Lo que depende de terceros no está en nuestra mano.** Que un programa exista para una arquitectura lo decide su proyecto, no IRON OS:
 
   | Programa | x86-64 | AArch64 | x86-32 |
   |---|---|---|---|
@@ -35,7 +35,7 @@ Objetivos finales, por orden de llegada:
 
 ## Uso objetivo: desarrollo y servidores
 
-IRON64 se orienta primero a **desarrollo y servidores sin pantalla**, no a uso doméstico. En la práctica:
+IRON OS se orienta primero a **desarrollo y servidores sin pantalla**, no a uso doméstico. En la práctica:
 
 - **La consola es el puerto serie, la pantalla de texto con teclado (consola local de servidor) y, más adelante, SSH.** No hay escritorio gráfico ni ratón hasta la fase doméstica.
 - **El hardware prioritario son las máquinas virtuales y los servidores:** QEMU/KVM, VPS en la nube y servidores x86-64 y AArch64. Los drivers primero son los virtio (red, disco, consola) y después NVMe/AHCI y NICs de servidor.
@@ -58,9 +58,9 @@ De menos a más poder (sin hipervisor: ver «Decisión: sin hipervisor»):
 3. **Root / kernel (ring 0 / EL1).** El usuario dueño de la máquina tiene control total del sistema, salvo una cosa: no puede tocar al Guardián.
 4. **Guardián.** Entorno de rescate propio, como el modo seguro de una consola:
    - Sólo se entra arrancando la máquina, con contraseña.
-   - El sistema no puede borrarlo ni modificarlo: el kernel de IRON64 se niega a escribir su zona del disco, también para root, y no hay forma de quitar esa regla desde dentro.
+   - El sistema no puede borrarlo ni modificarlo: el kernel de IRON OS se niega a escribir su zona del disco, también para root, y no hay forma de quitar esa regla desde dentro.
    - Sirve para recuperar la máquina: kernels verificados con SHA-256, copia buena protegida e instantáneas que el sistema no puede borrar (contra borrados y ransomware).
-   - Sólo se actualiza desde fuera (medio de instalación), nunca desde IRON64.
+   - Sólo se actualiza desde fuera (medio de instalación), nunca desde IRON OS.
    - Opcional para blindarlo del todo: llevarlo en un USB o una SD con protección física de escritura.
 
 ### Decisión: sin hipervisor
@@ -87,7 +87,7 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 - La terminal acepta y edita UTF-8: el borrado elimina el carácter entero y no un byte suelto.
 - Después (con H16, escritorio): fuente bitmap propia para la consola gráfica.
 
-**Prueba (superada):** los 1.112.064 valores escalares codificados y decodificados contra `core` en UTF-8 y UTF-16, validación UTF-8 cotejada con `core` en todos los patrones de 1–3 bytes, y QEMU con `ñandú € 日本 😀`, borrado de caracteres anchos y un byte inválido en la terminal de las 4 arquitecturas (incluida ARMv7). Código: `crates/kernel-core/src/text/` y `terminal.rs`. La consola gráfica con fuente propia queda para H16.
+**Prueba (superada):** los 1.112.064 valores escalares codificados y decodificados contra `core` en UTF-8 y UTF-16, validación UTF-8 cotejada con `core` en todos los patrones de 1–3 bytes, y QEMU con `ñandú € 日本 😀`, borrado de caracteres anchos y un byte inválido en la terminal de las 4 arquitecturas (incluida ARMv7). Código: `crates/iron-core/src/text/` y `terminal.rs`. La consola gráfica con fuente propia queda para H16.
 
 ### H2 — Memoria ✅
 - Mapa de memoria normalizado: solapamientos resueltos a favor de la clasificación más restrictiva. Fuentes:
@@ -119,7 +119,7 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 **Prueba (superada):** `scripts/test-interrupts.sh`. Timer, `uptime` y breakpoint que vuelve en las tres arquitecturas; page fault, opcode inválido, división por cero y double fault con pila rota diagnosticados en x86-64 y x86-32; data abort e instrucción indefinida en AArch64; AArch64 entrando en EL2.
 
 ### H4 — Scheduler ✅ (una CPU)
-- Planificador round-robin preemptivo común (`crates/kernel-core/src/sched.rs`): hilos del kernel con pila propia de 64 KiB, quantum de un tick (10 ms), `sleep_ms`, `yield_now`, `join`, salida al volver de la función, liberación diferida de pilas y un hilo `idle` que sólo corre cuando no hay nada más.
+- Planificador round-robin preemptivo común (`crates/iron-core/src/sched.rs`): hilos del kernel con pila propia de 64 KiB, quantum de un tick (10 ms), `sleep_ms`, `yield_now`, `join`, salida al volver de la función, liberación diferida de pilas y un hilo `idle` que sólo corre cuando no hay nada más.
 - Cambio de contexto por arquitectura:
   - x86-64: registros callee-saved; el kernel es soft-float.
   - x86-32: EBX/ESI/EDI/EBP, más `fxsave`/`fxrstor` en cada interrupción.
@@ -138,14 +138,14 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 Prueba negativa: quitando `fxsave`, el test falla.
 
 ### H5 — Modo usuario, syscalls y ELF ✅
-- Capa común `crates/kernel-core/src/process.rs`: carga de ELF estáticos (ELF64 y ELF32, también PIE), pila inicial al estilo Linux (argv, envp, auxv con AT_RANDOM/AT_PLATFORM/AT_EXECFN), copia validada desde y hacia usuario, salida, muerte por fallo y registro de programas (`run <programa>`).
+- Capa común `crates/iron-core/src/process.rs`: carga de ELF estáticos (ELF64 y ELF32, también PIE), pila inicial al estilo Linux (argv, envp, auxv con AT_RANDOM/AT_PLATFORM/AT_EXECFN), copia validada desde y hacia usuario, salida, muerte por fallo y registro de programas (`run <programa>`).
 - Syscalls de Linux comunes (`linux.rs`): `read`, `write`, `writev`, `close`, `brk`, `mmap`/`mmap2`, `munmap`, `mprotect`, `uname`, `fstat`/`fstatat`, `clock_gettime`(64), `getrandom`, `exit_group`… Cada arquitectura sólo traduce su numeración.
 - Por arquitectura:
   - x86-64: ring 3, `syscall`/`sysret`, TLS con `arch_prctl` (FS). El kernel sólo conserva los 2 MiB bajos (supervisor) y la mitad alta; usuario en `0x200000–0x7FFFFFFFF000`.
   - x86-32: ring 3, `int 0x80` con la numeración i386, TLS con `set_thread_area` (GDT y %gs), TSS.ESP0 por hilo. Reparto 2/2 GiB: usuario en `0x400000–0x80000000`, mapa directo en `0x80000000`, heap en `0xF0000000`.
   - AArch64: EL0, `svc`, TTBR0 por proceso y kernel/dispositivos en TTBR1; SP_EL0 y TPIDR_EL0 por excepción.
 - Un fallo en modo usuario mata sólo al proceso (código 139 para fallos de memoria) y el kernel sigue.
-- Los binarios de terceros (glibc, LGPL) sólo se usan en las pruebas como módulo Multiboot2; nunca forman parte de las imágenes de IRON64.
+- Los binarios de terceros (glibc, LGPL) sólo se usan en las pruebas como módulo Multiboot2; nunca forman parte de las imágenes de IRON OS.
 - **Pendiente:** kernel en la mitad alta en x86-64/AArch64 (hoy usa los 2 MiB bajos / un bloque de 1 GiB sólo de supervisor), W^X del propio kernel y guard pages; `fork`/`execve`/señales (H7); cargador dinámico (H7+); RAM por encima de 1792 MiB en x86-32 (highmem o PAE).
 
 **Prueba (superada):** `scripts/test-user.sh`.
@@ -153,13 +153,13 @@ Prueba negativa: quitando `fxsave`, el test falla.
 - El mismo programa C con glibc estática **sin modificar** en x86-64 e i386: `printf` UTF-8, `malloc`, `uname`, TLS y código de salida 7.
 
 ### T — Terminal en un PC real ✅
-Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON64 en la pantalla con el teclado.
-- **Consola local** (`crates/kernel-core/src/pc.rs`, común a los dos kernels x86 y al Guardián):
+Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS en la pantalla con el teclado.
+- **Consola local** (`crates/iron-core/src/pc.rs`, común a los dos kernels x86 y al Guardián):
   - Pantalla VGA de texto: UTF-8 convertido a CP437 (ñ, á, ¿, ¡), caracteres anchos en dos celdas, ANSI básico y cursor por hardware.
   - Teclado PS/2 (y USB vía la emulación legacy de la BIOS) en distribución española, con AltGr y tildes muertas; `keymap es|us` en la terminal.
   - COM1 sólo si existe un UART: sin puerto serie no entra basura.
 - **El Guardián lee y escribe el disco por la BIOS** (int 13h desde modo protegido mediante un salto a modo real). Usa siempre el disco desde el que arrancó (USB, SATA, NVMe o IDE en modo legacy), así que nunca toca otro disco por error.
-- `sudo scripts/install-usb.sh /dev/sdX` graba `build/iron64-disk.img`, el disco completo con Guardián y kernels.
+- `sudo scripts/install-usb.sh /dev/sdX` graba `build/iron-disk.img`, el disco completo con Guardián y kernels.
 - **Requisito:** arranque Legacy/CSM en la BIOS del PC. UEFI llega en H14.
 
 **Prueba (superada):** `scripts/test-pc-console.py`. QEMU arranca desde un USB emulado (EHCI + usb-storage), sin disco ATA ni puerto serie, en x86-64 y en un Atom N270 de 32 bits. Se teclea por el teclado PS/2 y se lee la memoria de vídeo:
@@ -171,7 +171,7 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON64 en
 ### G — Guardián (rescate) 🔄
 - **G1. Arranque y rescate (x86).** ✅
   - El MBR carga el Guardián, no el kernel.
-  - Un mismo disco (`guardian/build.sh` → `build/iron64-disk.img`) arranca x86-64 o x86-32 según la CPU.
+  - Un mismo disco (`guardian/build.sh` → `build/iron-disk.img`) arranca x86-64 o x86-32 según la CPU.
   - Consola serie, pantalla VGA y teclado PS/2.
   - Zona protegida en disco con la copia buena de los kernels y el hash de la contraseña (PBKDF2-HMAC-SHA256).
   - Arranque verificado: si el kernel activo está dañado, arranca la copia protegida.
@@ -181,14 +181,14 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON64 en
     - Con el kernel activo dañado en disco, arranca la copia protegida.
     - Una contraseña errónea se rechaza y `restore` repara el área del sistema.
     - El mismo disco en un Atom N270 arranca x86-32.
-- **G2. Zona intocable (con H8).** Los drivers de disco de IRON64 se niegan a escribir la zona del Guardián, también para root. Prueba: root intenta borrarla y no puede.
-- **G3. Instantáneas.** Copias del sistema y de los datos que IRON64 no puede borrar; se restauran desde el Guardián. Prueba: se cifra o borra todo y se recupera.
+- **G2. Zona intocable (con H8).** Los drivers de disco de IRON OS se niegan a escribir la zona del Guardián, también para root. Prueba: root intenta borrarla y no puede.
+- **G3. Instantáneas.** Copias del sistema y de los datos que IRON OS no puede borrar; se restauran desde el Guardián. Prueba: se cifra o borra todo y se recupera.
 - **G4. Guardián en ARM y desde USB protegido.** Raspberry Pi y Oracle (AArch64); medio con protección física de escritura.
 - **Límite conocido:** un disco robado se puede leer; el cifrado llega más adelante.
 
 ### Base de H6/H7 — Consola por interrupciones ✅
 - El scheduler puede bloquear un hilo hasta un evento (`wait_until` / `wake`), sin despertares perdidos.
-- TTY común (`crates/kernel-core/src/tty.rs`): los drivers meten la entrada desde su interrupción. La disciplina de línea edita (borrado UTF-8 por columnas, Ctrl-U, Ctrl-C, Ctrl-D) y hace el eco.
+- TTY común (`crates/iron-core/src/tty.rs`): los drivers meten la entrada desde su interrupción. La disciplina de línea edita (borrado UTF-8 por columnas, Ctrl-U, Ctrl-C, Ctrl-D) y hace el eco.
 - `read(0)` de los procesos bloquea hasta tener una línea.
 - Drivers por interrupción: teclado (IRQ 1) y COM1 (IRQ 4) por el PIC en x86-64 y x86-32; UART PL011 por el GIC en AArch64 (el número de interrupción sale del Device Tree).
 - **Prueba (superada):**
@@ -235,7 +235,7 @@ Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 despué
 - Servidor `sshd`: usuarios, `/etc/passwd`, pty y `setuid`.
 - Opcional a largo plazo: SSH propio a partir del framing RFC 4253 existente.
 
-**Prueba:** IRON64 → SSH a un Linux, y Linux → SSH a IRON64.
+**Prueba:** IRON OS → SSH a un Linux, y Linux → SSH a IRON OS.
 
 ### H12 — Claude Code ⏳
 - Lo que necesita Claude Code: pty en modo raw, `git`, `ripgrep`, `bash`, HTTPS a la API y ficheros grandes.
@@ -257,7 +257,7 @@ Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 despué
 - Drivers virtio completos para KVM y la nube; NVMe/AHCI; NICs de servidor (Intel e1000e/igb, Realtek r8169).
 - Consola serie del firmware y de la nube.
 
-**Prueba:** IRON64 arrancando en una VPS AArch64 de Oracle Cloud y en un servidor x86-64 físico, accesible por SSH.
+**Prueba:** IRON OS arrancando en una VPS AArch64 de Oracle Cloud y en un servidor x86-64 físico, accesible por SSH.
 
 ### H15 — Raspberry Pi 4 y 5 ⏳
 - Arranque con el firmware de cada modelo, UART, GIC, timer, SD/eMMC, PCIe, Ethernet y Wi-Fi propios de cada Pi.

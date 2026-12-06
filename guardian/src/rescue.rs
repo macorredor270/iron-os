@@ -5,7 +5,7 @@ use crate::store::{self, Entry};
 use crate::{E820, disk, launch};
 use alloc::string::String;
 use alloc::vec::Vec;
-use iron64_kernel_core::terminal::LineEditor;
+use iron_core::terminal::LineEditor;
 
 const OFFER_SECONDS: u32 = 3;
 const MIN_PASSWORD: usize = 6;
@@ -132,13 +132,13 @@ pub fn enter(memory: &[E820]) -> ! {
     if !authenticate() {
         puts("[guardian] continuing with a normal boot\n");
         if let Err(message) = launch::boot_default(memory) {
-            puts("[guardian] cannot start IRON64: ");
+            puts("[guardian] cannot start IRON OS: ");
             puts(message);
             puts("\n");
         }
         halt();
     }
-    puts("\nIRON64 Guardian rescue terminal | type 'help'\n");
+    puts("\nIRON Guardian rescue terminal | type 'help'\n");
     let mut screen = Screen;
     let mut editor = LineEditor::new();
     loop {
@@ -217,7 +217,7 @@ fn status(memory: &[E820]) {
         store::read_table(store::ZONE_LBA, store::ZONE_MAGIC),
     );
     show_entries(
-        "System area (IRON64)",
+        "System area (IRON OS)",
         store::read_table(store::SYSTEM_LBA, store::SYSTEM_MAGIC),
     );
 }
@@ -249,7 +249,7 @@ fn execute(command: &str, argument: &str, memory: &[E820]) {
         "help" => puts(
             "status          CPU, RAM, disk and integrity of every kernel\n\
              restore         copy the protected kernels back to the system area\n\
-             boot            start IRON64 (active kernel, protected copy if damaged)\n\
+             boot            start IRON OS (active kernel, protected copy if damaged)\n\
              boot protected  start the protected copy directly\n\
              passwd          change the Guardian password\n\
              reboot          restart the machine\n",
@@ -274,7 +274,7 @@ fn execute(command: &str, argument: &str, memory: &[E820]) {
                 launch::boot_default(memory)
             };
             if let Err(message) = result {
-                puts("[guardian] cannot start IRON64: ");
+                puts("[guardian] cannot start IRON OS: ");
                 puts(message);
                 puts("\n");
             }

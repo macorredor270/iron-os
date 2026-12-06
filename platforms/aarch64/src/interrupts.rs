@@ -42,13 +42,13 @@ global_asm!(
     sub sp, sp, #288
     stp x0, x1, [sp, #0]
     mov x0, #\kind
-    b iron64_vector_common
+    b iron_vector_common
     .endm
 
     .section .text
     .balign 0x800
-    .global iron64_vectors
-iron64_vectors:
+    .global iron_vectors
+iron_vectors:
     VECTOR 0
     VECTOR 1
     VECTOR 2
@@ -66,7 +66,7 @@ iron64_vectors:
     VECTOR 14
     VECTOR 15
 
-iron64_vector_common:
+iron_vector_common:
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
     stp x6, x7, [sp, #48]
@@ -111,7 +111,7 @@ iron64_vector_common:
     mrs x10, fpcr
     stp x9, x10, [sp, #0]
     add x1, sp, #528
-    bl iron64_exception
+    bl iron_exception
     ldp x9, x10, [sp, #0]
     msr fpsr, x9
     msr fpcr, x10
@@ -160,7 +160,7 @@ iron64_vector_common:
 );
 
 unsafe extern "C" {
-    static iron64_vectors: u8;
+    static iron_vectors: u8;
 }
 
 fn mmio_write(address: u64, value: u32) {
@@ -205,7 +205,7 @@ fn arm_timer() {
 pub fn init() -> Result<(), &'static str> {
     // SAFETY: the vector table is 2 KiB aligned by the assembly.
     unsafe {
-        asm!("msr vbar_el1, {}", "isb", in(reg) &raw const iron64_vectors, options(nostack));
+        asm!("msr vbar_el1, {}", "isb", in(reg) &raw const iron_vectors, options(nostack));
     }
     puts("[OK] Exception vectors installed (VBAR_EL1)\n");
 
@@ -355,8 +355,8 @@ fn irq() {
     } else if id == VIRTUAL_TIMER_PPI {
         TICKS.fetch_add(1, Ordering::Relaxed);
         arm_timer();
-        if iron64_kernel_core::sched::is_initialized() {
-            iron64_kernel_core::sched::tick();
+        if iron_core::sched::is_initialized() {
+            iron_core::sched::tick();
         }
     }
 }
@@ -382,7 +382,7 @@ fn exception_class(class: u64) -> &'static str {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn iron64_exception(kind: u64, frame: &mut Frame) {
+extern "C" fn iron_exception(kind: u64, frame: &mut Frame) {
     let syndrome: u64;
     // SAFETY: reading ESR_EL1.
     unsafe { asm!("mrs {}, esr_el1", out(reg) syndrome, options(nomem, nostack)) };
@@ -402,7 +402,7 @@ extern "C" fn iron64_exception(kind: u64, frame: &mut Frame) {
             unsafe { asm!("mrs {}, far_el1", out(reg) fault_address, options(nomem, nostack)) };
             let class = syndrome >> 26;
             let is_abort = matches!(class, 0x20 | 0x24);
-            iron64_kernel_core::process::kill_current(
+            iron_core::process::kill_current(
                 exception_class(class),
                 frame.elr,
                 is_abort.then_some(fault_address),

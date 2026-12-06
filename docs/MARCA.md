@@ -11,7 +11,7 @@
 | Recuperación | **IRON Guardian** |
 | Terminal | **IRON Shell** |
 
-- **IRON Core:** el kernel (`crates/kernel-core` más la capa de cada arquitectura).
+- **IRON Core:** el kernel (`crates/iron-core` más la capa de cada arquitectura).
 - **IRON Shield:** todo lo que protege el sistema: aislamiento de procesos, sandbox por programa (nivel 2), permisos y la protección de la zona del Guardian.
 - **IRON Guardian:** el entorno de rescate que arranca antes que el sistema (`guardian/`).
 - **IRON Shell:** la terminal; en H7 pasa a ser un programa de usuario propio.
@@ -43,4 +43,3 @@ En la pantalla de texto (16 colores) se aproximan con blanco brillante, cian cla
 ## Notas
 
 - El nombre «IronOS» lo usa también el firmware libre de los soldadores Pinecil. Es otro ámbito, pero conviene escribir siempre **IRON OS**, con el espacio, y acompañarlo del logo.
-- El renombrado del código y los textos (hoy «IRON64») está en curso.

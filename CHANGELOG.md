@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to IRON OS. Dates are UTC.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-06
+
+First public version: the base of the system on three architectures.
+
+### Added
+- **Boot.** Own BIOS bootloader (MBR). Optional GRUB/Multiboot2 compatibility. Device Tree on ARM.
+- **IRON Guardian.** Rescue environment loaded before the system:
+  - kernel verified with SHA-256 and a protected known-good copy;
+  - password stored with PBKDF2-HMAC-SHA256;
+  - `restore`;
+  - boots from USB;
+  - one disk for 64-bit and 32-bit CPUs.
+- **Memory.** E820/Multiboot2/DTB map, frame allocator, paging, direct map, own heap.
+- **Interrupts.** APIC timer (x86), GICv2 and generic timer (AArch64). Faults in a program kill only that program.
+- **Scheduler.** Preemptive, with event waits that use no CPU.
+- **User mode.** Per-process address spaces and static ELF loading, with the Linux ABI on x86-64, i386 and AArch64. An unmodified static glibc program runs on x86-64 and i386.
+- **Console.** Serial port, VGA text screen and Spanish/US keyboard, all interrupt driven. TTY line discipline with UTF-8 editing; blocking `read()`.
+- **Libraries.** UTF-8/UTF-16. SHA-256, HMAC and PBKDF2 checked against official test vectors.
+- **Tests.** 81 unit tests and 48 QEMU boot tests.
+
+[Unreleased]: https://github.com/macorredor270/iron-os/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/macorredor270/iron-os/releases/tag/v0.1.0

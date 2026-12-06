@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""G1: the IRON64 Guardian on the complete disk image (build/iron64-disk.img).
+"""G1: the IRON Guardian on the complete disk image (build/iron-disk.img).
 
-1. First entry: create the password, check integrity, boot IRON64 x86-64.
+1. First entry: create the password, check integrity, boot IRON OS x86-64.
 2. The active kernel is damaged on disk: the Guardian boots the protected copy.
 3. Wrong password is refused; the right one opens the terminal; `restore`
    repairs the system area and the active kernel boots again.
-4. The same disk on a 32-bit CPU (Atom N270) boots IRON64 x86-32.
+4. The same disk on a 32-bit CPU (Atom N270) boots IRON OS x86-32.
 """
 import os
 import shutil
@@ -16,7 +16,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DISK = os.path.join(ROOT, "build", "iron64-disk.img")
+DISK = os.path.join(ROOT, "build", "iron-disk.img")
 SECTOR = 512
 SYSTEM_LBA = 2048 + 32768
 PASSWORD = "clave-ñ-segura"
@@ -93,14 +93,14 @@ def first_entry(disk):
     if PASSWORD in machine.text():
         raise AssertionError("the password was echoed")
     machine.send("status\r")
-    at = machine.expect("System area (IRON64):", after=at)
+    at = machine.expect("System area (IRON OS):", after=at)
     machine.expect("kernel-x86_32", after=at)
     machine.expect("guardian# ", after=at)
     if "mismatch" in machine.text():
         raise AssertionError("integrity check failed on a fresh disk")
     machine.send("boot\r")
     machine.expect("active kernel-x86_64 verified (SHA-256)")
-    machine.expect("[READY] IRON64 kernel initialized")
+    machine.expect("[READY] IRON OS kernel initialized")
     return machine
 
 
@@ -114,7 +114,7 @@ def protected_fallback(disk):
     machine = Machine(disk)
     machine.expect("WARNING: active kernel-x86_64: SHA-256 mismatch")
     machine.expect("booting the protected copy of kernel-x86_64")
-    machine.expect("[READY] IRON64 kernel initialized")
+    machine.expect("[READY] IRON OS kernel initialized")
     return machine
 
 
@@ -133,7 +133,7 @@ def restore(disk):
     machine.expect("guardian# ", after=at)
     machine.send("boot\r")
     machine.expect("active kernel-x86_64 verified (SHA-256)", after=at)
-    machine.expect("[READY] IRON64 kernel initialized")
+    machine.expect("[READY] IRON OS kernel initialized")
     return machine
 
 
@@ -156,7 +156,7 @@ def main():
         damage_active_kernel(disk)
         scenario("Guardian: damaged active kernel -> protected copy boots", protected_fallback, disk)
         scenario("Guardian: wrong password refused, restore repairs the system", restore, disk)
-        scenario("Guardian: same disk on a 32-bit CPU boots IRON64 x86-32", cpu32, disk)
+        scenario("Guardian: same disk on a 32-bit CPU boots IRON OS x86-32", cpu32, disk)
 
 
 if __name__ == "__main__":

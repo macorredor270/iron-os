@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Complete disk: IRON64 MBR -> Guardian -> IRON64 x86-64 or x86-32.
-IMAGE="$ROOT/build/iron64-disk.img"
+# Complete disk: IRON OS MBR -> Guardian -> IRON OS x86-64 or x86-32.
+IMAGE="$ROOT/build/iron-disk.img"
 TARGET="${1:-}"
 
 if [[ $EUID -ne 0 ]]; then
@@ -48,5 +48,5 @@ fi
 
 dd if="$IMAGE" of="$TARGET" bs=4M conv=fsync status=progress
 sync
-echo "IRON64 written to $TARGET."
+echo "IRON OS written to $TARGET."
 echo "Boot it in Legacy/CSM mode (UEFI is not supported yet); press G during boot for the Guardian."

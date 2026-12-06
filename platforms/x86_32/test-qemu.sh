@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boots the x86 32-bit kernel through IRON64's own BIOS loader and, when GRUB
+# Boots the x86 32-bit kernel through IRON OS's own BIOS loader and, when GRUB
 # is installed, through Multiboot2 as a compatibility check.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,12 +26,12 @@ boot() {
     grep -aq '\[OK\] Memory self-test passed' "$log"
 }
 
-boot native "native IRON64 BIOS bootloader" \
-    -drive "file=$OUT/iron64-x86-32.img,format=raw,if=ide" -boot c
+boot native "native IRON OS BIOS bootloader" \
+    -drive "file=$OUT/iron-x86-32.img,format=raw,if=ide" -boot c
 echo 'PASS: native bootloader -> x86 32-bit Rust kernel'
 
 if (( WITH_GRUB )); then
-    boot grub "Multiboot2 loader" -cdrom "$OUT/iron64-x86-32.iso" -boot d
+    boot grub "Multiboot2 loader" -cdrom "$OUT/iron-x86-32.iso" -boot d
     echo 'PASS: GRUB Multiboot2 -> x86 32-bit Rust kernel (compatibility)'
 else
     echo 'SKIP: GRUB Multiboot2 -> x86 32-bit (grub-mkrescue not installed)'

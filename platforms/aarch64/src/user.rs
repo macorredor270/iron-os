@@ -1,12 +1,12 @@
 //! AArch64 user mode: entering EL0, address-space switching and the Linux
 //! AArch64 (asm-generic) syscall numbering. Process management and the
-//! syscall semantics are shared (`iron64_kernel_core::process` / `linux`).
+//! syscall semantics are shared (`iron_core::process` / `linux`).
 
 use crate::interrupts::{self, Frame};
 use crate::mm;
 use core::arch::global_asm;
-use iron64_kernel_core::linux::{StatLayout, Sys};
-use iron64_kernel_core::process::{self, Abi, Platform};
+use iron_core::linux::{StatLayout, Sys};
+use iron_core::process::{self, Abi, Platform};
 
 pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
 pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
@@ -15,8 +15,8 @@ pub static LEE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lee"));
 global_asm!(
     r#"
     .section .text
-    .global iron64_enter_user
-iron64_enter_user:              // x0 = entry, x1 = user stack, x2 = kernel stack top
+    .global iron_enter_user
+iron_enter_user:              // x0 = entry, x1 = user stack, x2 = kernel stack top
     msr daifset, #0xf
     mov sp, x2                  // exceptions from EL0 start here
     msr sp_el0, x1
@@ -59,7 +59,7 @@ iron64_enter_user:              // x0 = entry, x1 = user stack, x2 = kernel stac
 );
 
 unsafe extern "C" {
-    fn iron64_enter_user(entry: u64, stack: u64, kernel_stack_top: u64) -> !;
+    fn iron_enter_user(entry: u64, stack: u64, kernel_stack_top: u64) -> !;
 }
 
 pub fn init() {
@@ -140,7 +140,7 @@ impl Platform for Aarch64Platform {
             machine: "aarch64",
             platform: "aarch64",
             word: 8,
-            elf_machine: iron64_kernel_core::elf::EM_AARCH64,
+            elf_machine: iron_core::elf::EM_AARCH64,
             elf_64: true,
             stat: StatLayout::Generic64,
             user_start: mm::USER_START,
@@ -191,7 +191,7 @@ impl Platform for Aarch64Platform {
     }
     unsafe fn enter_user(&self, entry: u64, stack: u64, kernel_stack_top: usize) -> ! {
         // SAFETY: forwarded contract.
-        unsafe { iron64_enter_user(entry, stack, kernel_stack_top as u64 & !0xf) }
+        unsafe { iron_enter_user(entry, stack, kernel_stack_top as u64 & !0xf) }
     }
 }
 

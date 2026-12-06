@@ -1,4 +1,4 @@
-// IRON64 user-mode test: reads address 0; must be killed, kernel survives.
+// IRON OS user-mode test: reads address 0; must be killed, kernel survives.
     .text
     .global _start
 _start:

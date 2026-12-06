@@ -213,9 +213,9 @@ fn uname(user: &mut dyn UserSpace, address: u64) -> i64 {
     let mut data = [0u8; 65 * 6];
     let fields: [&str; 6] = [
         "Linux",
-        "iron64",
-        "6.1.0-iron64",
-        "#1 IRON64",
+        "iron",
+        "6.1.0-iron",
+        "#1 IRON OS",
         user.machine(),
         "(none)",
     ];

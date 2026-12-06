@@ -3,7 +3,7 @@
 # The built-in assembly programs run at every boot (self-test). This script
 # also builds a C program against static glibc (third-party code, LGPL) at test
 # time and hands it to the kernel as a Multiboot2 module on a throwaway test
-# ISO. Nothing from glibc is ever part of IRON64's own images.
+# ISO. Nothing from glibc is ever part of IRON OS's own images.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/build/test-user"
@@ -26,11 +26,11 @@ log="$ROOT/build/user-x86_64.log"
 set +e
 (sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
     qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
-    -drive "file=$ROOT/build/iron64.img,format=raw,if=ide" -boot c \
+    -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
 expect "x86_64 user mode: built-in ELF programs, syscalls, fault isolation" "$log" \
-    "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON64 (ñ€😀)" \
+    "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
     "machine: x86_64" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
     "Programs: hello crash lee" "Has escrito: hola ñaa!" "[exit code 11]"
 
@@ -40,11 +40,11 @@ log="$ROOT/build/user-x86_32.log"
 set +e
 (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
     qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m 256M \
-    -drive "file=$ROOT/build/x86_32/iron64-x86-32.img,format=raw,if=ide" -boot c \
+    -drive "file=$ROOT/build/x86_32/iron-x86-32.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
 expect "x86_32 user mode: built-in i386 ELF programs, int 0x80, TLS, fault isolation" "$log" \
-    "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON64 (ñ€😀)" \
+    "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
     "machine: i686" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
     "Has escrito: hola ñaa!" "[exit code 11]"
 
@@ -55,11 +55,11 @@ if command -v qemu-system-aarch64 >/dev/null; then
         set +e
         (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 3) | timeout 16s \
             qemu-system-aarch64 -machine "$machine" -cpu cortex-a72 -m 256M \
-            -kernel "$ROOT/build/aarch64/iron64-aarch64.elf" \
+            -kernel "$ROOT/build/aarch64/iron-aarch64.elf" \
             -display none -monitor none -serial stdio >"$log" 2>&1
         set -e
         expect "aarch64 ($machine) user mode: built-in ELF programs, syscalls, TLS, fault isolation" "$log" \
-            "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON64 (ñ€😀)" \
+            "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
             "machine: aarch64" "[exit code 42]" "crash killed: data abort from a lower EL" "[exit code 139]" \
             "Has escrito: hola ñaa!" "[exit code 11]"
     done
@@ -81,13 +81,13 @@ glibc_test() {
         echo "SKIP: $arch static glibc program (static glibc for $arch not available)"
         return 0
     fi
-    cp "$kernel" "$dir/iso/boot/iron64.elf"
+    cp "$kernel" "$dir/iso/boot/iron.elf"
     cp "$dir/hello-glibc" "$dir/iso/boot/hello-glibc"
     cat > "$dir/iso/boot/grub/grub.cfg" <<'CFG'
 set timeout=0
 set default=0
-menuentry "IRON64 user-mode test" {
-    multiboot2 /boot/iron64.elf
+menuentry "IRON OS user-mode test" {
+    multiboot2 /boot/iron.elf
     module2 /boot/hello-glibc hello-glibc
     boot
 }
@@ -99,12 +99,12 @@ CFG
         -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
     set -e
     expect "$arch unmodified static glibc program (printf, malloc, uname, TLS)" "$log" \
-        "[OK] Boot module: hello-glibc" "Hola desde glibc estático en IRON64 (ñ€😀)" \
+        "[OK] Boot module: hello-glibc" "Hola desde glibc estático en IRON OS (ñ€😀)" \
         "argv[0]=hello-glibc argc=1 sistema=Linux máquina=$machine malloc ok" "[exit code 7]"
 }
 
 QEMU_CPU=()
-glibc_test x86_64 "$ROOT/target/x86_64-unknown-none/release/iron64" qemu-system-x86_64 x86_64
+glibc_test x86_64 "$ROOT/target/x86_64-unknown-none/release/iron" qemu-system-x86_64 x86_64
 QEMU_CPU=(-cpu n270)
-glibc_test x86_32 "$ROOT/platforms/x86_32/target/i686-unknown-linux-gnu/release/iron64-x86-32" \
+glibc_test x86_32 "$ROOT/platforms/x86_32/target/i686-unknown-linux-gnu/release/iron-x86-32" \
     qemu-system-i386 i686 -m32

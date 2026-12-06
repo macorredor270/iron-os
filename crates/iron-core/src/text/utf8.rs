@@ -109,7 +109,7 @@ pub fn validate(input: &[u8]) -> Result<(), Utf8Error> {
     Ok(())
 }
 
-/// Validates and converts bytes to `&str` with IRON64's own decoder.
+/// Validates and converts bytes to `&str` with IRON OS's own decoder.
 pub fn to_str(input: &[u8]) -> Result<&str, Utf8Error> {
     validate(input)?;
     // SAFETY: `validate` accepted exactly the well-formed UTF-8 byte sequences.

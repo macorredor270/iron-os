@@ -1,4 +1,4 @@
-//! Loads an IRON64 kernel ELF at its physical addresses and enters it through
+//! Loads an IRON OS kernel ELF at its physical addresses and enters it through
 //! Multiboot2 (32-bit protected mode, EAX = magic, EBX = information), the
 //! same contract any Multiboot2 loader uses. The memory map handed over marks
 //! the Guardian's own memory as reserved.
@@ -10,7 +10,7 @@ use crate::{E820, GUARDIAN_BASE, GUARDIAN_SIZE};
 const MULTIBOOT2_MAGIC: u32 = 0x36d7_6289;
 /// Lowest address a kernel segment may use (below: IVT, BDA, E820 table).
 const LOAD_MIN: u64 = 0x1_0000;
-const LOADER_NAME: &[u8] = b"IRON64 Guardian\0";
+const LOADER_NAME: &[u8] = b"IRON Guardian\0";
 const INFO_SIZE: usize = 8192;
 /// The Multiboot2 information goes in ordinary RAM right above the
 /// Guardian: kernels reserve it themselves and reach it through their
@@ -224,7 +224,7 @@ fn build_info(memory: &[E820]) -> u32 {
 }
 
 /// Copies the kernel into place and jumps to it. Returns only if the image
-/// is not a valid IRON64 kernel for this machine.
+/// is not a valid IRON OS kernel for this machine.
 pub fn boot(image: &[u8], memory: &[E820]) -> Result<(), &'static str> {
     let usable = |start: u64, end: u64| {
         memory
@@ -236,7 +236,7 @@ pub fn boot(image: &[u8], memory: &[E820]) -> Result<(), &'static str> {
     }
     let (entry, loads) = parse(image).ok_or("not a loadable Multiboot2 kernel ELF")?;
     let info = build_info(memory);
-    puts("[guardian] handing the machine to IRON64\n");
+    puts("[guardian] handing the machine to IRON OS\n");
     for load in loads.iter().flatten() {
         // SAFETY: validated to lie in [LOAD_MIN, GUARDIAN_BASE), RAM the
         // Guardian does not use; the image buffer lives above 8 MiB.

@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn bcmp_reports_equality_only() {
-        let a = *b"iron64";
+        let a = *b"iron";
         let b = *b"iron65";
         unsafe {
             assert_eq!(bcmp(a.as_ptr().cast(), a.as_ptr().cast(), 6), 0);

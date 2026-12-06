@@ -1,4 +1,4 @@
-; IRON64 entry points.
+; IRON OS entry points.
 ; Path A: our BIOS boot sector loads this image at 0x10000 and jumps to boot16_start.
 ; Path B: GRUB loads the ELF using Multiboot2 and enters _start32 in 32-bit protected mode.
 ; The common 32-bit trampoline builds temporary identity paging and enters long mode.
@@ -29,7 +29,7 @@ boot16_start:
     out 0x92, al
 
     ; BIOS E820 memory map, the only reliable RAM map on BIOS machines.
-    ; Layout at physical 0x1000 (IRON64 native boot info):
+    ; Layout at physical 0x1000 (IRON OS native boot info):
     ;   +0 u32 entry count, +4 u32 entry size (24), +8 entries[E820_MAX].
     ; The first MiB is always reserved by the kernel, so this stays intact.
     xor ax, ax
@@ -63,7 +63,7 @@ boot16_start:
 
     ; Handoff values travel in ESI/EDI and are stored by 32-bit code, so no
     ; 16-bit (64 KiB-limited) address of kernel data is ever needed here.
-    mov esi, 0x49524F4E          ; native IRON64 loader magic
+    mov esi, 0x49524F4E          ; native IRON OS loader magic
     mov edi, E820_BUFFER
 
     ; Never trust a firmware/bootloader GDT.

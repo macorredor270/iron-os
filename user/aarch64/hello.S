@@ -1,4 +1,4 @@
-// IRON64 user-mode test program (Linux AArch64 ABI, static ELF).
+// IRON OS user-mode test program (Linux AArch64 ABI, static ELF).
 // write, uname, brk, TLS register and exit_group(42).
     .text
     .global _start
@@ -69,7 +69,7 @@ fail:
 
     .section .rodata
 greeting:
-    .ascii "Hola desde el espacio de usuario de IRON64 (\303\261\342\202\254\360\237\230\200)\nmachine: "
+    .ascii "Hola desde el espacio de usuario de IRON OS (\303\261\342\202\254\360\237\230\200)\nmachine: "
 greeting_end:
 newline:
     .ascii "\n"

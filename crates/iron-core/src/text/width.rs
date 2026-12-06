@@ -170,6 +170,6 @@ mod tests {
         assert_eq!(char_width('😀'), 2);
         assert_eq!(char_width('🚀'), 2);
         assert_eq!(str_width("n\u{0303}"), 1); // decomposed ñ
-        assert_eq!(str_width("IRON64 日本 😀"), 14);
+        assert_eq!(str_width("IRON OS 日本 😀"), 15);
     }
 }

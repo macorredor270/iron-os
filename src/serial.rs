@@ -1,17 +1,17 @@
 /// COM1 (when present) plus the VGA text screen and the keyboard: the
 /// kernel console on a real PC. Shared implementation in
-/// `iron64_kernel_core::pc::x86`.
+/// `iron_core::pc::x86`.
 pub fn init() {
     // SAFETY: the low 2 MiB (with 0xB8000) stay mapped for the kernel's life.
-    unsafe { iron64_kernel_core::pc::x86::init(iron64_kernel_core::pc::x86::vga_physical(), 0x07) };
+    unsafe { iron_core::pc::x86::init(iron_core::pc::x86::vga_physical(), 0x07) };
 }
 
 pub fn write_byte(byte: u8) {
-    iron64_kernel_core::pc::x86::write_byte(byte);
+    iron_core::pc::x86::write_byte(byte);
 }
 
 pub fn read_byte() -> Option<u8> {
-    iron64_kernel_core::pc::x86::read_byte()
+    iron_core::pc::x86::read_byte()
 }
 
 pub fn write_str(text: &str) {

@@ -3,9 +3,9 @@
 //! polled. Also the PIT-based delay and an entropy pool fed by input timing.
 
 use core::arch::asm;
-use iron64_kernel_core::crypto::sha256::Sha256;
+use iron_core::crypto::sha256::Sha256;
 
-use iron64_kernel_core::pc::x86;
+use iron_core::pc::x86;
 
 static mut POOL: Sha256 = Sha256::new();
 
@@ -111,7 +111,7 @@ pub fn sleep_ms(ms: u32) {
 /// `Console` adapter so the shared line editor can be used.
 pub struct Screen;
 
-impl iron64_kernel_core::Console for Screen {
+impl iron_core::Console for Screen {
     fn write_byte(&mut self, byte: u8) {
         put(byte);
     }

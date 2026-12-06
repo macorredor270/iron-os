@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn converts_utf8_to_utf16_and_back() {
-        let text = "IRON64: ñandú, €, 日本語, 😀 y \u{10ffff}";
+        let text = "IRON OS: ñandú, €, 日本語, 😀 y \u{10ffff}";
         let mut units = [0u16; 64];
         let count = from_utf8(text.as_bytes(), &mut units).unwrap();
         assert_eq!(count, text.encode_utf16().count());

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Format and unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Format
+        run: |
+          for manifest in Cargo.toml crates/iron-core/Cargo.toml platforms/x86_32/Cargo.toml \
+              platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
+            cargo fmt --manifest-path "$manifest" --check
+          done
+      - name: Unit tests (IRON Core)
+        run: cargo test --manifest-path crates/iron-core/Cargo.toml --target x86_64-unknown-linux-gnu --features alloc
+
+  boot:
+    name: Boot tests in QEMU (x86-64, x86-32, AArch64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and emulation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm lld llvm clang \
+            qemu-system-x86 qemu-system-arm qemu-utils \
+            grub-common grub-pc-bin xorriso mtools gcc-multilib
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Full test suite
+        run: ./scripts/test-all.sh
+      - name: Logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-logs
+          path: build/**/*.log
+          if-no-files-found: ignore
