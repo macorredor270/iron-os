@@ -199,7 +199,17 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 - ✅ **H6.1 VFS:** árbol en memoria (tmpfs) con las reglas de rutas de Linux (`.`, `..`, enlaces simbólicos, errores iguales).
 - ✅ **H6.2 Descriptores y llamadas:** tabla por proceso y `openat`, `read`/`write`, `lseek`, `getdents64`, `stat`, `mkdir`, `unlink`, `rename`, `chdir`, `dup`, `fcntl`… en x86-64, i386 y AArch64. Dispositivos `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/console`.
 - ✅ **H6.3 Initramfs:** cpio newc propio (empaquetado en `build.rs` desde `rootfs/`, lector en `initramfs.rs`) dentro de cada kernel. Terminal con `ls [-a] [-l]`, `cat`, `cd` y `pwd`; el prompt muestra el directorio.
-- ⏳ **H6.4 Programas propios en Rust** (`ls`, `cat`, `mkdir`, `rm`…) en `/bin`, con pruebas en QEMU. Montajes y procfs mínimo.
+- ⏳ **H6.4 Programas propios en Rust** en `/bin` (aprobado). Pasos:
+  0. **Cargador nativo sin el límite de 512 KiB:** el MBR copia el kernel por encima de 1 MiB, porque los programas integrados lo harán crecer.
+  1. **`iron-rt`:** runtime mínimo propio sin libc (`_start`, `argv` y entorno, syscalls por arquitectura, salida en pánico).
+  2. **Un único binario multiorden** (estilo busybox): `ls`, `cat`, `echo`, `pwd`, `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`, `true`/`false`. `/bin/<orden>` son enlaces a él.
+  3. **Initramfs por arquitectura:** el común (`rootfs/`) más un segundo cpio con los binarios de esa arquitectura en `/bin`. Concatenar cpio es válido, como en Linux.
+  4. **Ejecutar desde archivos:** `run` y los comandos desconocidos buscan en `/bin` y pasan argumentos (`ls -l /etc`), en lugar de la lista fija de programas.
+  5. **Pruebas:**
+     - tests unitarios de la lógica de las órdenes en el PC;
+     - en QEMU, crear, listar, mover y borrar archivos en las tres arquitecturas;
+     - AArch64 queda probado con programas reales.
+  - **Fuera de H6, a H7:** `/proc`, montajes, redirecciones y tuberías, porque necesitan `fork`/`exec` y la IRON Shell.
 
 **Prueba:** un programa glibc estático sin modificar crea, escribe, renombra, lista y borra archivos (x86-64 e i386); los comandos de la terminal en las tres arquitecturas. Después, `busybox ls` y `busybox cat`.
 
