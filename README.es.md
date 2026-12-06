@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/arquitecturas-x86--64%20%7C%20x86--32%20%7C%20AArch64-informational" alt="Arquitecturas">
 </p>
 
-<p align="center"><a href="README.md">English</a> · <b>Español</b></p>
+<p align="center"><a href="README.md">English</a> · <b>Español</b> · <a href="https://macorredor270.github.io/iron-os/">Progreso</a></p>
 
 ---
 

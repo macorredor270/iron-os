@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IRON OS — Progreso</title>
+  <meta name="description" content="Progreso de IRON OS: hoja de ruta, objetivos y documentación.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <img class="logo" src="iron-logo.webp" alt="IRON" width="360" height="120">
+    <p class="tagline">Progreso de <strong>IRON OS</strong>: un sistema operativo propio, escrito desde cero en Rust.</p>
+    <nav class="links">
+      <a href="https://github.com/macorredor270/iron-os">Repositorio</a>
+      <a href="https://github.com/macorredor270/iron-os/blob/main/docs/PLAN.md">Plan completo</a>
+      <a href="https://github.com/macorredor270/iron-os/blob/main/CHANGELOG.md">Cambios</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="stats" aria-label="Resumen">
+      <div class="stat"><span class="value" id="stat-cc">–</span><span class="label">hacia Claude Code</span></div>
+      <div class="stat"><span class="value" id="stat-left">–</span><span class="label">horas estimadas hasta Claude Code</span></div>
+      <div class="stat"><span class="value" id="stat-all">–</span><span class="label">del plan completo</span></div>
+      <div class="stat"><span class="value" id="stat-steps">–</span><span class="label">pasos cerrados</span></div>
+    </section>
+
+    <section class="road" aria-labelledby="road-title">
+      <h2 id="road-title">Hoja de ruta</h2>
+      <p class="hint">Cada tramo mide lo que se estima que cuesta en horas. Las banderas son los objetivos finales.</p>
+      <div class="bar-wrap">
+        <div class="flags" id="flags"></div>
+        <div class="bar" id="bar" role="img"></div>
+        <div class="ticks" id="ticks"></div>
+      </div>
+      <ol class="steps" id="steps"></ol>
+    </section>
+
+    <section class="board" aria-labelledby="docs-title">
+      <h2 id="docs-title">Documentación</h2>
+      <p class="hint">Todos los <code>.md</code> del repositorio. Pulsa una nota para leerla.</p>
+      <div class="notes" id="notes"></div>
+    </section>
+  </main>
+
+  <dialog id="reader" aria-labelledby="reader-title">
+    <div class="reader-head">
+      <h2 id="reader-title"></h2>
+      <a id="reader-link" href="#">Ver en GitHub</a>
+      <button type="button" id="reader-close" aria-label="Cerrar">✕</button>
+    </div>
+    <article class="markdown" id="reader-body"></article>
+  </dialog>
+
+  <footer>Generado a partir de los <code>.md</code> con <code>scripts/build-web.py</code>. GPL-3.0 · «IRON» es una marca: ver TRADEMARK.md.</footer>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

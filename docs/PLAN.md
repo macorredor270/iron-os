@@ -13,23 +13,24 @@ Claude Code va antes que SSH: en cuanto hay red, Node.js y Claude Code ya pueden
 
 ## Orden de trabajo
 
-Cada paso se cierra con pruebas en QEMU en x86-64, x86-32 y AArch64.
+Cada paso se cierra con pruebas en QEMU en x86-64, x86-32 y AArch64. Las horas son estimaciones de trabajo con agente (incluyen esperar a la suite) y se corrigen al cerrar cada paso.
 
-| # | Hito | Qué aporta | Estado |
-|---|---|---|---|
-| 1 | H6 — Archivos | VFS, llamadas de archivos, initramfs y programas propios en `/bin` | ⏳ falta H6.4 |
-| 2 | H7 — Procesos y terminal | `fork`/`exec`/`wait`, tuberías, señales, pty, cargador dinámico, IRON Shell, sandbox | ⏳ |
-| 3 | H8 — Disco | virtio-blk, caché y ext2: los datos sobreviven al reinicio | ⏳ |
-| 4 | G2 — Guardian intocable | zona protegida del disco que el sistema no puede escribir | ⏳ |
-| 5 | H9 — Runtime de Node.js | hilos, `futex`, `epoll`, JIT, varias CPUs → `node` arranca | ⏳ |
-| 6 | H10 — Red | virtio-net, TCP/IP, DHCP, DNS y sockets → `fetch` HTTPS desde Node | ⏳ |
-| 7 | **H12 — Claude Code** | `git`, `rg`, `bash` y la sesión completa | ⏳ |
-| 8 | H11 — SSH | cliente y servidor OpenSSH | ⏳ |
-| 9 | G3 — Instantáneas | copias del sistema restaurables desde el Guardian | ⏳ |
-| 10 | H13 — Docker | namespaces, cgroups, overlayfs | ⏳ |
-| 11 | H14 — Servidores y VPS | UEFI, ACPI, drivers de servidor, Oracle Cloud | ⏳ |
-| 12 | H15 — Raspberry Pi 4 y 5 | arranque y SSH en Pi físicas | ⏳ |
-| 13 | H16 — Escritorio | consola gráfica, USB, ratón y audio | ⏳ |
+| # | Hito | Qué aporta | Horas | Estado |
+|---|---|---|---|---|
+| 0 | Base — H0 a H5, T, G1 y H6.1–H6.3 | arranque, memoria, interrupciones, scheduler, modo usuario, consola, Guardian, archivos | ≈34 hechas | ✅ |
+| 1 | H6 — Archivos | VFS, llamadas de archivos, initramfs y programas propios en `/bin` | 4–6 | ⏳ falta H6.4 |
+| 2 | H7 — Procesos y terminal | `fork`/`exec`/`wait`, tuberías, señales, pty, cargador dinámico, IRON Shell, sandbox | 15–20 | ⏳ |
+| 3 | H8 — Disco | virtio-blk, caché y ext2: los datos sobreviven al reinicio | 8–12 | ⏳ |
+| 4 | G2 — Guardian intocable | zona protegida del disco que el sistema no puede escribir | 2–3 | ⏳ |
+| 5 | H9 — Runtime de Node.js | hilos, `futex`, `epoll`, JIT, varias CPUs → `node` arranca | 20–40 | ⏳ |
+| 6 | H10 — Red | virtio-net, TCP/IP, DHCP, DNS y sockets → `fetch` HTTPS desde Node | 15–30 | ⏳ |
+| 7 | **H12 — Claude Code** | `git`, `rg`, `bash` y la sesión completa | 10–20 | ⏳ |
+| 8 | H11 — SSH | cliente y servidor OpenSSH | 5–10 | ⏳ |
+| 9 | G3 — Instantáneas | copias del sistema restaurables desde el Guardian | 5–10 | ⏳ |
+| 10 | H13 — Docker | namespaces, cgroups, overlayfs | 30–60 | ⏳ |
+| 11 | H14 — Servidores y VPS | UEFI, ACPI, drivers de servidor, Oracle Cloud | 15–25 | ⏳ |
+| 12 | H15 — Raspberry Pi 4 y 5 | arranque y SSH en Pi físicas | 15–30 | ⏳ |
+| 13 | H16 — Escritorio | consola gráfica, USB, ratón y audio | 40–80 | ⏳ |
 
 ## Decisiones de base
 
