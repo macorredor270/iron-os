@@ -9,14 +9,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-pub const EPERM: i64 = 1;
-pub const ENOENT: i64 = 2;
-pub const EBADF: i64 = 9;
-pub const ENOMEM: i64 = 12;
-pub const EFAULT: i64 = 14;
-pub const EINVAL: i64 = 22;
-pub const ENOTTY: i64 = 25;
-pub const ENOSYS: i64 = 38;
+pub use crate::errno::*;
 
 const PAGE: u64 = 4096;
 /// Largest single write/read transfer handled at once.

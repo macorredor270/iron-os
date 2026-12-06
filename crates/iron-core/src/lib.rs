@@ -1,4 +1,5 @@
 #![no_std]
+pub mod errno;
 pub mod frame_allocator;
 pub mod heap;
 #[cfg(feature = "alloc")]
@@ -18,6 +19,8 @@ pub mod terminal;
 pub mod text;
 #[cfg(feature = "alloc")]
 pub mod tty;
+#[cfg(feature = "alloc")]
+pub mod vfs;
 
 /// Memory statistics reported by the architecture layer.
 #[derive(Clone, Copy, Debug, Default)]
