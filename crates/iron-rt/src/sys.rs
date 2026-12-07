@@ -91,6 +91,7 @@ pub const DT_LNK: u8 = 10;
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const EINTR: i64 = 4;
+pub const EIO: i64 = 5;
 pub const E2BIG: i64 = 7;
 pub const ENOEXEC: i64 = 8;
 pub const EBADF: i64 = 9;
@@ -807,13 +808,7 @@ struct Timespec64 {
 
 pub fn clock_getres(clock_id: usize) -> Result<Timespec, i64> {
     let mut resolution = Timespec::default();
-    check(unsafe {
-        syscall2(
-            nr::CLOCK_GETRES,
-            clock_id,
-            (&raw mut resolution) as usize,
-        )
-    })?;
+    check(unsafe { syscall2(nr::CLOCK_GETRES, clock_id, (&raw mut resolution) as usize) })?;
     Ok(resolution)
 }
 
@@ -1161,6 +1156,7 @@ pub fn strerror(errno: i64) -> &'static str {
         EPERM => "Operation not permitted",
         ENOENT => "No such file or directory",
         EINTR => "Interrupted system call",
+        EIO => "I/O error",
         EBADF => "Bad file descriptor",
         ECHILD => "No child processes",
         EAGAIN => "Resource temporarily unavailable",
@@ -1181,5 +1177,19 @@ pub fn strerror(errno: i64) -> &'static str {
         ENOTEMPTY => "Directory not empty",
         ELOOP => "Too many levels of symbolic links",
         _ => "Unknown error",
+    }
+}
+
+#[cfg(test)]
+mod strerror_tests {
+    use super::{EINTR, EIO, ENOENT, EPERM, strerror};
+
+    #[test]
+    fn maps_common_errno_values_without_falling_through() {
+        assert_eq!(strerror(EPERM), "Operation not permitted");
+        assert_eq!(strerror(ENOENT), "No such file or directory");
+        assert_eq!(strerror(EINTR), "Interrupted system call");
+        assert_eq!(strerror(EIO), "I/O error");
+        assert_eq!(strerror(999), "Unknown error");
     }
 }
