@@ -109,6 +109,11 @@ pub struct OpenFile {
     pub ino: Ino,
     pub device: Option<Device>,
     pub pipe: Option<PipeEnd>,
+    /// A network socket (H10); closed when the last descriptor goes away.
+    socket: Option<Arc<SocketHandle>>,
+    /// Holds the display in graphics mode while `/dev/fb0` is open (B7).
+    #[allow(dead_code)] // kept for its Drop (leaves graphics mode)
+    fb: Option<Arc<FbHandle>>,
     eventfd: Option<Arc<EventCounter>>,
     epoll: Option<Arc<Epoll>>,
     pub directory: bool,
@@ -160,6 +165,8 @@ impl Files {
             ino: console.unwrap_or(0),
             device: Some(Device::Console),
             pipe: None,
+            socket: None,
+            fb: None,
             eventfd: None,
             epoll: None,
             directory: false,
@@ -339,10 +346,18 @@ pub fn openat(
                 _ => (None, false),
             })
         })?;
+        let fb = match device {
+            Some(Device::Framebuffer) if crate::fb::acquire() => Some(Arc::new(FbHandle)),
+            Some(Device::Framebuffer) => return Err(ENODEV),
+            Some(Device::Mouse) if !crate::fb::mouse_present() => return Err(ENODEV),
+            _ => None,
+        };
         let file = Arc::new(OpenFile {
             ino,
             device,
             pipe: None,
+            socket: None,
+            fb,
             eventfd: None,
             epoll: None,
             directory,
@@ -364,6 +379,8 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
             ino: 0,
             device: None,
             pipe: None,
+            socket: None,
+            fb: None,
             eventfd: Some(Arc::new(EventCounter {
                 value: SpinLock::new(initial as u64),
                 semaphore,
@@ -387,6 +404,8 @@ pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
             ino: 0,
             device: None,
             pipe: None,
+            socket: None,
+            fb: None,
             eventfd: None,
             epoll: Some(Arc::new(Epoll {
                 interests: SpinLock::new(Vec::new()),
@@ -636,6 +655,8 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             ino: 0,
             device: None,
             pipe: Some(read_end),
+            socket: None,
+            fb: None,
             eventfd: None,
             epoll: None,
             directory: false,
@@ -646,6 +667,8 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             ino: 0,
             device: None,
             pipe: Some(write_end),
+            socket: None,
+            fb: None,
             eventfd: None,
             epoll: None,
             directory: false,
@@ -678,6 +701,7 @@ pub fn close(process: &mut Process, fd: u64) -> i64 {
 
 /// Reads up to `length` bytes from `file` at its offset (or `at`).
 fn read_file(
+    process: &Process,
     user: &mut dyn UserSpace,
     file: &OpenFile,
     length: usize,
@@ -689,6 +713,12 @@ fn read_file(
     let length = length.min(MAX_TRANSFER);
     if file.epoll.is_some() {
         return Err(EINVAL);
+    }
+    if let Some(sock) = &file.socket {
+        let mut buf = vec![0u8; length];
+        let (n, _) = crate::net::recv(sock.id, &mut buf, file.nonblocking())?;
+        buf.truncate(n);
+        return Ok(buf);
     }
     if let Some(event) = &file.eventfd {
         if length < 8 {
@@ -725,17 +755,40 @@ fn read_file(
     match file.device {
         Some(Device::Console) => {
             let mut buffer = vec![0u8; length.min(4096)];
-            let count = user.console_read(&mut buffer, file.nonblocking())?;
+            let count = user.console_read(process, &mut buffer, file.nonblocking())?;
             buffer.truncate(count);
             Ok(buffer)
         }
+        Some(Device::Mouse) => {
+            let mut buffer = vec![0u8; length.min(4096) / 4 * 4];
+            if buffer.is_empty() {
+                return Err(EINVAL);
+            }
+            loop {
+                let n = crate::fb::mouse_read(&mut buffer);
+                if n > 0 {
+                    buffer.truncate(n);
+                    return Ok(buffer);
+                }
+                if file.nonblocking() {
+                    return Err(EAGAIN);
+                }
+                sched::wait_until(crate::fb::mouse_channel(), crate::fb::mouse_readable);
+            }
+        }
+        Some(Device::Framebuffer) => Err(EINVAL),
         Some(Device::Null) => Ok(Vec::new()),
         Some(Device::Zero) => Ok(vec![0u8; length]),
         Some(Device::Random) => {
-            // xorshift64* is useful for non-security simulation only. The
-            // device names `/dev/random` and `/dev/urandom` must not imply a
-            // CSPRNG while hardware/kernel entropy collection is absent.
-            Err(ENOSYS)
+            // Only the seeded ChaCha20 generator (virtio-rng entropy) backs
+            // `/dev/random` and `/dev/urandom`; without a seed they fail
+            // rather than return predictable bytes.
+            let mut buffer = vec![0u8; length.min(4096)];
+            if crate::entropy::fill(&mut buffer) {
+                Ok(buffer)
+            } else {
+                Err(ENOSYS)
+            }
         }
         None if file.directory => Err(EISDIR),
         None => {
@@ -763,6 +816,9 @@ fn write_file(
     }
     if file.epoll.is_some() {
         return Err(EINVAL);
+    }
+    if let Some(sock) = &file.socket {
+        return crate::net::send(sock.id, data, None, file.nonblocking());
     }
     if let Some(event) = &file.eventfd {
         if data.len() != 8 {
@@ -803,6 +859,20 @@ fn write_file(
             user.console_write(data);
             Ok(data.len())
         }
+        Some(Device::Framebuffer) => {
+            let mut offset = file.offset.lock();
+            let position = at.unwrap_or(*offset);
+            let count = crate::fb::write(position, data);
+            if at.is_none() {
+                *offset = position + count as u64;
+            }
+            if count == 0 && !data.is_empty() {
+                Err(ENOSPC)
+            } else {
+                Ok(count)
+            }
+        }
+        Some(Device::Mouse) => Err(EINVAL),
         Some(_) => Ok(data.len()),
         None if file.directory => Err(EISDIR),
         None => {
@@ -839,7 +909,7 @@ pub fn read(
         {
             return Err(ESPIPE);
         }
-        let data = read_file(user, &file, length as usize, at)?;
+        let data = read_file(process, user, &file, length as usize, at)?;
         if user.copy_to_user(address, &data) {
             Ok(data.len() as i64)
         } else {
@@ -858,7 +928,9 @@ pub fn write(
 ) -> i64 {
     result((|| {
         let file = process.files.get(fd)?;
-        if at.is_some() && (file.device.is_some() || file.pipe.is_some()) {
+        if at.is_some()
+            && (file.device.is_some_and(|d| d != Device::Framebuffer) || file.pipe.is_some())
+        {
             return Err(ESPIPE);
         }
         let length = (length as usize).min(MAX_TRANSFER);
@@ -1498,6 +1570,20 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
     if let Some(pipe_end) = &file.pipe {
         return pipe_end.poll_events(requested);
     }
+    if let Some(sock) = &file.socket {
+        let (readable, writable, hup) = crate::net::readiness(sock.id);
+        let mut ready = 0;
+        if readable {
+            ready |= requested & POLLIN;
+        }
+        if writable {
+            ready |= requested & POLLOUT;
+        }
+        if hup {
+            ready |= POLLHUP;
+        }
+        return ready;
+    }
     match file.device {
         Some(Device::Console) => {
             let mut revents = requested & POLLOUT;
@@ -1505,6 +1591,13 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
                 revents |= POLLIN;
             }
             revents
+        }
+        Some(Device::Mouse) => {
+            if crate::fb::mouse_readable() {
+                requested & POLLIN
+            } else {
+                0
+            }
         }
         _ => requested & (POLLIN | POLLOUT),
     }
@@ -1590,4 +1683,259 @@ pub fn is_console(process: &Process, fd: u64) -> bool {
 /// Exists for `poll`: true if `fd` is open.
 pub fn is_open(process: &Process, fd: u64) -> bool {
     process.files.get(fd).is_ok()
+}
+
+// --- Sockets (H10) -------------------------------------------------------------
+
+/// Owner of a kernel socket slot; releases it when the last descriptor
+/// referring to it is closed.
+pub struct SocketHandle {
+    id: usize,
+}
+
+impl Drop for SocketHandle {
+    fn drop(&mut self) {
+        crate::net::close(self.id);
+    }
+}
+
+const AF_INET: u16 = 2;
+const SOCK_STREAM: u64 = 1;
+const SOCK_DGRAM: u64 = 2;
+const SOCK_TYPE_MASK: u64 = 0xf;
+const SOCK_NONBLOCK: u64 = 0o4000;
+const SOCK_CLOEXEC: u64 = 0o2000000;
+
+fn socket_of(process: &Process, fd: u64) -> Result<(usize, Arc<OpenFile>), i64> {
+    let file = process.files.get(fd)?;
+    let id = file.socket.as_ref().ok_or(ENOTSOCK)?.id;
+    Ok((id, file))
+}
+
+fn read_sockaddr(
+    user: &mut dyn UserSpace,
+    address: u64,
+    length: u64,
+) -> Result<(crate::net::Ip, u16), i64> {
+    if length < 8 {
+        return Err(EINVAL);
+    }
+    let mut raw = [0u8; 8];
+    if !user.copy_from_user(address, &mut raw) {
+        return Err(EFAULT);
+    }
+    if u16::from_le_bytes([raw[0], raw[1]]) != AF_INET {
+        return Err(EAFNOSUPPORT);
+    }
+    Ok((
+        [raw[4], raw[5], raw[6], raw[7]],
+        u16::from_be_bytes([raw[2], raw[3]]),
+    ))
+}
+
+fn write_sockaddr(
+    user: &mut dyn UserSpace,
+    address: u64,
+    length_address: u64,
+    ip: crate::net::Ip,
+    port: u16,
+) -> Result<(), i64> {
+    if address == 0 {
+        return Ok(());
+    }
+    let mut len = [0u8; 4];
+    if !user.copy_from_user(length_address, &mut len) {
+        return Err(EFAULT);
+    }
+    let room = u32::from_le_bytes(len) as usize;
+    let mut raw = [0u8; 16];
+    raw[0..2].copy_from_slice(&AF_INET.to_le_bytes());
+    raw[2..4].copy_from_slice(&port.to_be_bytes());
+    raw[4..8].copy_from_slice(&ip);
+    if !user.copy_to_user(address, &raw[..room.min(16)])
+        || !user.copy_to_user(length_address, &16u32.to_le_bytes())
+    {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
+/// `socket(AF_INET, SOCK_STREAM | SOCK_DGRAM [| flags], 0)`.
+pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i64 {
+    result((|| {
+        if domain != AF_INET as u64 {
+            return Err(EAFNOSUPPORT);
+        }
+        let net_kind = match kind & SOCK_TYPE_MASK {
+            SOCK_STREAM if protocol == 0 || protocol == 6 => crate::net::Kind::Stream,
+            SOCK_DGRAM if protocol == 0 || protocol == 17 => crate::net::Kind::Datagram,
+            _ => return Err(EPROTONOSUPPORT),
+        };
+        if !crate::net::is_present() {
+            return Err(ENETDOWN);
+        }
+        let id = crate::net::socket(net_kind)?;
+        let nonblock = if kind & SOCK_NONBLOCK != 0 {
+            O_NONBLOCK
+        } else {
+            0
+        };
+        let file = Arc::new(OpenFile {
+            ino: 0,
+            device: None,
+            pipe: None,
+            socket: Some(Arc::new(SocketHandle { id })),
+            fb: None,
+            eventfd: None,
+            epoll: None,
+            directory: false,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(O_RDWR | nonblock),
+        });
+        process.files.insert(file, kind & SOCK_CLOEXEC != 0, 0)
+    })())
+}
+
+pub fn connect(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    address: u64,
+    length: u64,
+) -> i64 {
+    result((|| {
+        let (id, file) = socket_of(process, fd)?;
+        let (ip, port) = read_sockaddr(user, address, length)?;
+        crate::net::connect(id, ip, port, file.nonblocking()).map(|()| 0)
+    })())
+}
+
+pub fn sendto(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    buffer: u64,
+    length: u64,
+    address: u64,
+    address_length: u64,
+) -> i64 {
+    result((|| {
+        let (id, file) = socket_of(process, fd)?;
+        let to = if address != 0 {
+            Some(read_sockaddr(user, address, address_length)?)
+        } else {
+            None
+        };
+        let mut data = vec![0u8; (length as usize).min(MAX_TRANSFER)];
+        if !user.copy_from_user(buffer, &mut data) {
+            return Err(EFAULT);
+        }
+        crate::net::send(id, &data, to, file.nonblocking()).map(|n| n as i64)
+    })())
+}
+
+pub fn recvfrom(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    buffer: u64,
+    length: u64,
+    address: u64,
+    length_address: u64,
+) -> i64 {
+    result((|| {
+        let (id, file) = socket_of(process, fd)?;
+        let mut data = vec![0u8; (length as usize).min(MAX_TRANSFER)];
+        let (n, from) = crate::net::recv(id, &mut data, file.nonblocking())?;
+        if !user.copy_to_user(buffer, &data[..n]) {
+            return Err(EFAULT);
+        }
+        if let Some((ip, port)) = from {
+            write_sockaddr(user, address, length_address, ip, port)?;
+        }
+        Ok(n as i64)
+    })())
+}
+
+pub fn shutdown(process: &mut Process, fd: u64, how: u64) -> i64 {
+    result((|| {
+        let (id, _) = socket_of(process, fd)?;
+        if how == 1 || how == 2 {
+            crate::net::shutdown_write(id);
+        }
+        Ok(0)
+    })())
+}
+
+/// Socket name (`peer` = false) or peer name.
+pub fn socket_name(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    address: u64,
+    length_address: u64,
+    peer: bool,
+) -> i64 {
+    result((|| {
+        let (id, _) = socket_of(process, fd)?;
+        let (local, remote) = crate::net::endpoints(id).ok_or(EBADF)?;
+        let (ip, port) = if peer { remote.ok_or(ENOTCONN)? } else { local };
+        write_sockaddr(user, address, length_address, ip, port)?;
+        Ok(0)
+    })())
+}
+
+/// `getsockopt`: only `SOL_SOCKET`/`SO_ERROR` and `SO_TYPE` have values.
+pub fn getsockopt(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    level: u64,
+    name: u64,
+    value: u64,
+    length_address: u64,
+) -> i64 {
+    result((|| {
+        let (id, _) = socket_of(process, fd)?;
+        const SOL_SOCKET: u64 = 1;
+        let v: i32 = match (level, name) {
+            (SOL_SOCKET, 4) => crate::net::take_error(id) as i32, // SO_ERROR
+            (SOL_SOCKET, 3) => match crate::net::endpoints(id) {
+                Some(_) => 1,
+                None => 0,
+            }, // SO_TYPE (approximate: stream)
+            _ => return Err(ENOPROTOOPT),
+        };
+        if !user.copy_to_user(value, &v.to_le_bytes())
+            || !user.copy_to_user(length_address, &4u32.to_le_bytes())
+        {
+            return Err(EFAULT);
+        }
+        Ok(0)
+    })())
+}
+
+/// `setsockopt`: accepted and ignored for common options (no-ops here).
+pub fn setsockopt(process: &mut Process, fd: u64) -> i64 {
+    result(socket_of(process, fd).map(|_| 0))
+}
+
+// --- Framebuffer (B7) ------------------------------------------------------------
+
+/// Returns the display to the text console when the last `/dev/fb0`
+/// descriptor is closed.
+pub struct FbHandle;
+
+impl Drop for FbHandle {
+    fn drop(&mut self) {
+        crate::fb::release();
+    }
+}
+
+/// True when `fd` is `/dev/fb0`.
+pub fn is_framebuffer(process: &Process, fd: u64) -> bool {
+    process
+        .files
+        .get(fd)
+        .is_ok_and(|file| file.device == Some(Device::Framebuffer))
 }

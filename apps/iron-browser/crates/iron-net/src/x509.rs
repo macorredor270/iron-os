@@ -70,7 +70,9 @@ impl core::fmt::Display for CertError {
             CertError::BadSignature => "firma del certificado incorrecta",
             CertError::Expired => "certificado caducado",
             CertError::NotYetValid => "certificado aún no válido",
-            CertError::UnknownIssuer => "emisor desconocido (no está en las autoridades de confianza)",
+            CertError::UnknownIssuer => {
+                "emisor desconocido (no está en las autoridades de confianza)"
+            }
             CertError::NotACa => "un intermedio no es autoridad de certificación",
             CertError::NameMismatch => "el certificado no es para este dominio",
             CertError::ChainTooLong => "cadena de certificados demasiado larga",
@@ -110,7 +112,10 @@ pub fn parse_spki(spki: &[u8]) -> Result<Option<Key>, DerError> {
                 OID_P384 => Curve::P384,
                 _ => return Ok(None),
             };
-            Some(Key::Ec { curve, point: key.to_vec() })
+            Some(Key::Ec {
+                curve,
+                point: key.to_vec(),
+            })
         }
         _ => None,
     })
@@ -218,7 +223,11 @@ impl Certificate {
     pub fn verify_signed_by(&self, issuer_key: &Key) -> Result<(), CertError> {
         let alg = self.sig_alg.ok_or(CertError::UnsupportedAlgorithm)?;
         let ok = verify_signature(issuer_key, alg, self.tbs(), &self.signature)?;
-        if ok { Ok(()) } else { Err(CertError::BadSignature) }
+        if ok {
+            Ok(())
+        } else {
+            Err(CertError::BadSignature)
+        }
     }
 
     /// Host name check against the DNS names (one-label `*.` wildcards).
@@ -226,22 +235,35 @@ impl Certificate {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let check = |pattern: &str| {
             if let Some(suffix) = pattern.strip_prefix("*.") {
-                host.split_once('.').is_some_and(|(label, rest)| !label.is_empty() && rest == suffix)
+                host.split_once('.')
+                    .is_some_and(|(label, rest)| !label.is_empty() && rest == suffix)
             } else {
                 pattern == host
             }
         };
         if self.dns_names.is_empty() {
-            return self.common_name.as_deref().is_some_and(|cn| check(&cn.to_ascii_lowercase()));
+            return self
+                .common_name
+                .as_deref()
+                .is_some_and(|cn| check(&cn.to_ascii_lowercase()));
         }
         self.dns_names.iter().any(|n| check(n))
     }
 }
 
 /// Verifies a signature over `message` made with `key` and `alg`.
-pub fn verify_signature(key: &Key, alg: SigAlg, message: &[u8], sig: &[u8]) -> Result<bool, CertError> {
+pub fn verify_signature(
+    key: &Key,
+    alg: SigAlg,
+    message: &[u8],
+    sig: &[u8],
+) -> Result<bool, CertError> {
     Ok(match (key, alg) {
-        (Key::Rsa { n, e }, SigAlg::RsaPkcs1(h)) => PublicKey { n: n.clone(), e: e.clone() }.verify_pkcs1(h, message, sig),
+        (Key::Rsa { n, e }, SigAlg::RsaPkcs1(h)) => PublicKey {
+            n: n.clone(),
+            e: e.clone(),
+        }
+        .verify_pkcs1(h, message, sig),
         (Key::Ec { curve, point }, SigAlg::Ecdsa(h)) => {
             let (r, s) = ec::split_der_signature(sig).ok_or(CertError::Malformed)?;
             ec::verify(*curve, point, &h.digest(message), &r, &s)
@@ -287,7 +309,12 @@ impl RootStore {
 
 /// Validates `chain` (leaf first, as sent by the server) for `host` at time
 /// `now` (seconds since 1970; `None` skips the dates check).
-pub fn verify_chain(chain: &[Certificate], host: &str, roots: &RootStore, now: Option<i64>) -> Result<(), CertError> {
+pub fn verify_chain(
+    chain: &[Certificate],
+    host: &str,
+    roots: &RootStore,
+    now: Option<i64>,
+) -> Result<(), CertError> {
     let leaf = chain.first().ok_or(CertError::Malformed)?;
     if !leaf.matches_host(host) {
         return Err(CertError::NameMismatch);
@@ -315,7 +342,9 @@ pub fn verify_chain(chain: &[Certificate], host: &str, roots: &RootStore, now: O
             }
         }
         // Otherwise climb through an intermediate sent by the server.
-        let next = chain[1..].iter().find(|c| c.subject == current.issuer && !core::ptr::eq(*c, current));
+        let next = chain[1..]
+            .iter()
+            .find(|c| c.subject == current.issuer && !core::ptr::eq(*c, current));
         let Some(next) = next else {
             return Err(last_error);
         };

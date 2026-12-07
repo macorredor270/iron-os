@@ -319,6 +319,25 @@ pub fn enable_console_interrupts() {
     unsafe { outb(0x21, !((1 << 1) | (1 << 4))) };
 }
 
+/// B7: PS/2 mouse on IRQ 12 (slave PIC line 4, through the IRQ 2 cascade).
+/// The 8042 is set up with the keyboard IRQ masked so that its answers are
+/// not taken by the keyboard handler.
+pub fn enable_mouse() -> bool {
+    // SAFETY: PIC mask registers.
+    unsafe { outb(0x21, 0xff) };
+    let ok = iron_core::fb::x86::ps2_mouse_init();
+    // SAFETY: unmask IRQ 1, 2 (cascade) and 4; on the slave, IRQ 12.
+    unsafe {
+        if ok {
+            outb(0x21, !((1 << 1) | (1 << 2) | (1 << 4)));
+            outb(0xa1, !(1 << 4));
+        } else {
+            outb(0x21, !((1 << 1) | (1 << 4)));
+        }
+    }
+    ok
+}
+
 fn legacy_irq(irq: u8) {
     use iron_core::{pc::x86, tty};
     if irq == 7 || irq == 15 {
@@ -340,6 +359,7 @@ fn legacy_irq(irq: u8) {
     match irq {
         1 => x86::keyboard_interrupt(tty::input),
         4 => x86::serial_interrupt(tty::input),
+        12 => iron_core::fb::x86::ps2_mouse_interrupt(),
         _ => {}
     }
     // SAFETY: end of interrupt for the PIC(s).

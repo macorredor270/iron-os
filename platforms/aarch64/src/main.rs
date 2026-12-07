@@ -484,6 +484,13 @@ extern "C" fn iron_aarch64_main(dtb_register: u64) -> ! {
         user_self_test();
     }
 
+    if INTERRUPTS_READY.load(Ordering::Acquire) {
+        start_network();
+        if DESKTOP_REQUESTED.load(Ordering::Acquire) {
+            iron_core::fb::run_desktop(puts);
+        }
+    }
+
     puts("[READY] AArch64 bootstrap online\n");
     let mut console = Arm64Console;
     iron_core::terminal::run(&mut console, "0.1.0", "aarch64")
@@ -500,4 +507,95 @@ fn panic(info: &PanicInfo) -> ! {
     }
     puts("\n");
     halt()
+}
+
+/// H10: VirtIO-MMIO entropy and network devices on QEMU `virt`
+/// (`virtio-rng-device`, `virtio-net-device`) and the network thread.
+/// QEMU boot option `opt/iron/desktop` (fw_cfg) was given.
+static DESKTOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn start_network() {
+    const PL031: u64 = 0x0901_0000;
+    match mm::map_device(PL031, 0x1000)
+        .and_then(|base| iron_core::rtc::pl031_seconds(base as usize))
+    {
+        Some(seconds) => {
+            iron_core::rtc::set(seconds, interrupts::uptime_ns());
+            puts("[OK] Wall clock from the PL031 RTC (CLOCK_REALTIME)\n");
+        }
+        None => puts("[INFO] No PL031 RTC: CLOCK_REALTIME unavailable\n"),
+    }
+    const VIRTIO_MMIO: u64 = 0x0a00_0000;
+    const SLOTS: usize = 32;
+    let Some(base) = mm::map_device(VIRTIO_MMIO, (SLOTS * 0x200) as u64) else {
+        puts("[FAIL] Cannot map the VirtIO-MMIO window\n");
+        return;
+    };
+    let slots: [usize; SLOTS] = core::array::from_fn(|i| base as usize + i * 0x200);
+    let hal = iron_core::virtio::DmaHal {
+        allocate_frame: mm::allocate_frame,
+        phys_to_virt: mm::phys_to_virt,
+    };
+    // B7: ramfb framebuffer (fw_cfg at 0x09020000) and a VirtIO mouse.
+    const FW_CFG: u64 = 0x0902_0000;
+    let fw_cfg = mm::map_device(FW_CFG, 0x1000);
+    if let Some(b) = fw_cfg {
+        DESKTOP_REQUESTED.store(
+            iron_core::fb::ramfb::fw_cfg_has_file(b as usize, iron_core::fb::DESKTOP_OPTION),
+            Ordering::Release,
+        );
+    }
+    match fw_cfg
+        .ok_or("cannot map fw_cfg")
+        .and_then(|b| iron_core::fb::ramfb::init(b as usize, hal))
+    {
+        Ok((base, info)) => {
+            iron_core::fb::register(iron_core::fb::Adapter {
+                base,
+                info,
+                set_graphics: iron_core::fb::ramfb::set_graphics,
+            });
+            puts("[OK] Framebuffer: QEMU ramfb 1024x768x32 as /dev/fb0\n");
+        }
+        Err(message) => {
+            puts("[INFO] No framebuffer: ");
+            puts(message);
+            puts("\n");
+        }
+    }
+    let mut inputs = 0;
+    for &b in slots
+        .iter()
+        .filter(|&&b| iron_core::virtio::Transport::mmio_device_id(b) == Some(18))
+    {
+        use iron_core::fb::virtio_input::{self, Kind};
+        match virtio_input::init(iron_core::virtio::Transport::Mmio { base: b }, hal) {
+            Ok(kind) => {
+                inputs += 1;
+                puts(match kind {
+                    Kind::Mouse => "[OK] VirtIO mouse as /dev/input/mice\n",
+                    Kind::Keyboard => "[OK] VirtIO keyboard as console input\n",
+                });
+            }
+            Err(message) => {
+                puts("[INFO] VirtIO input device skipped: ");
+                puts(message);
+                puts("\n");
+            }
+        }
+    }
+    if inputs == 0 {
+        puts("[INFO] No VirtIO mouse: /dev/input/mice unavailable\n");
+    } else {
+        iron_core::sched::spawn("input", iron_core::fb::virtio_input::thread_main, 0);
+    }
+    iron_core::net::start_mmio(
+        &slots,
+        iron_core::virtio::DmaHal {
+            allocate_frame: mm::allocate_frame,
+            phys_to_virt: mm::phys_to_virt,
+        },
+        interrupts::uptime_ms,
+        puts,
+    );
 }

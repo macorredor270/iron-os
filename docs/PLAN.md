@@ -22,19 +22,19 @@ La red se construye en paralelo con el runtime: Node puede arrancar sin Internet
 | Orden | Hito | Resultado | Horas (estimación) | Estado |
 |---:|---|---|---:|---|
 | 0 | Base — H0–H6, T y G1 | Arranque, memoria, scheduler, modo usuario, Unicode, consola, VFS e initramfs | 34 | ✅ Base completada |
-| 1 | H7 — Procesos y terminal | Pipes, procesos, señales básicas, grupos, shell y terminal | 9–14 | 🔄 2 bloques completos y 2 parciales de 9; pendientes PTY, job control completo, sandbox y validar AArch64 |
+| 1 | H7 — Procesos y terminal | Pipes, procesos, señales, grupos, shell y terminal | 9–14 | 🔄 H7.1 y H7.3.1 completos; H7.2/H7.3.2/H7.4.1/H7.5 parciales; pendientes PTY, sandbox, `rusage` y compatibilidad avanzada |
 | 2 | H8 — Almacenamiento | VirtIO-blk, caché, ext2, persistencia tras reinicio | 8–12 | 🔄 5/7 bloques completos; pendientes montaje VFS en vivo y cobertura ampliada de filesystem |
 | 3 | G2 — Guardian protegido | El kernel bloquea escrituras a la región protegida, también desde root | 2–3 | ✅ Validado en QEMU |
 | 4 | H9 — Plataforma Node.js y desarrollo web | ABI, threads, ELF dinámico, V8, Node, npm y frameworks | 20–40 | 🔄 2 bloques completos y 3 parciales de 14; Node/V8 todavía no iniciado |
-| 5 | H10 — Red | VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS para aplicaciones | 15–30 | ⏳ Pendiente; se solapa con H9 |
+| 5 | H10 — Red | VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS para aplicaciones | 8–18 (restante) | 🔄 VirtIO-net, Ethernet/ARP/IPv4/ICMP/UDP/TCP cliente, DHCP, `/etc/resolv.conf`, sockets cliente, CSPRNG (virtio-rng) y reloj RTC funcionando en QEMU x86-64, x86-32 y AArch64 (el navegador abre HTTPS reales); ⏳ falta servidor TCP (`bind`/`listen`/`accept`), loopback, `sendmsg`/`recvmsg`, interrupciones de red, IPv6 y las pruebas con Node/npm |
 | 6 | H12 — Claude Code | Entorno de desarrollo con Node, Git, herramientas, PTY y HTTPS | 10–20 | ⏳ Pendiente |
 | 7 | H11 — SSH | OpenSSH cliente y servidor | 5–10 | ⏳ Pendiente |
 | 8 | G3 — Instantáneas | Recuperación de sistema y datos desde Guardian | 5–10 | ⏳ Pendiente |
 | 9 | H13 — Docker | Namespaces, cgroups, overlayfs y red de contenedores | 30–60 | ⏳ Pendiente |
 | 10 | H14 — Servidores y VPS | UEFI, ACPI, drivers y despliegue físico/cloud | 15–25 | ⏳ Pendiente |
 | 11 | H15 — Raspberry Pi 4/5 | Arranque y periféricos en hardware real | 15–30 | ⏳ Pendiente |
-| 12 | H16 — Escritorio | Gráficos, USB, ratón y audio | 40–80 | ⏳ Pendiente |
-| 13 | Extra — IRON Browser | Motor HTML/DOM, CSS, layout, renderizado, JavaScript propio y networking | 190–990 (restante) | 🔄 B1 ✅ (Linux e IRON OS en QEMU x86-64, x86-32 y AArch64), navegador interactivo en modo texto; B5 🔄 TLS 1.3, HTTP/1.1 y búsquedas reales funcionando en Linux (en IRON OS falta H10); formularios sin JavaScript; ⏳ falta ventana gráfica (B2/B7), CSS ampliado (B3), JavaScript (B4) |
+| 12 | H16 — Escritorio | Gráficos, USB, ratón y audio | 25–65 (restante) | 🔄 adelanto en QEMU: `/dev/fb0` y `/dev/input/mice` (Bochs/std-VGA + PS/2 en x86, ramfb + VirtIO en AArch64) y escritorio gráfico propio `iron-desktop` (ventanas, navegador y terminal con `/bin/sh`) ✅ en las tres arquitecturas; ⏳ falta PTY, USB, audio y hardware físico |
+| 13 | Extra — IRON Browser | Motor HTML/DOM, CSS, layout, renderizado, JavaScript propio y networking | 170–960 (restante) | 🔄 B1 ✅ (Linux e IRON OS en QEMU x86-64, x86-32 y AArch64), modo texto interactivo; B5 ✅ TLS 1.3, HTTP/1.1, DNS, búsquedas reales y hojas CSS externas en Linux **y en IRON OS** (red propia del kernel, fechas de certificados comprobadas con el RTC); formularios sin JavaScript; B2/B7 🔄 navegador gráfico con ratón y teclado en IRON OS (`iron-browser --window`, las tres arquitecturas en QEMU) y ventana X11 propia en Linux (⏳ falta probarla con un servidor X real); B3 🔄 tablas ✅, posicionamiento ⏳; B5.7 🔄 imágenes PNG/JPEG/GIF/SVG y gzip ✅ (⏳ WebP); ⏳ falta flexbox/grid y JavaScript (B4: Google exige JS) |
 
 **Regla de avance:** trabajar por bloques verificables y cerrar objetivos grandes. Durante el desarrollo se ejecutan pruebas unitarias, de integración y QEMU focalizadas según el cambio. `scripts/test-all.sh` se reserva para el cierre de un hito grande o una validación de release; no se ejecuta tras cada cambio pequeño.
 
@@ -72,20 +72,31 @@ Este extra **no bloquea ni retrasa H9 (Node.js), H10 (red), H12 (Claude Code) ni
 ### Fases del navegador
 
 - ✅ **B1 — HTML y renderizado inicial:** tokenizador/parser HTML, DOM, parser CSS básico, cascada, selectores, box model, layout block/inline, display list y rasterizador por software, con barra monocroma y logo de IRON. Hecho en `apps/iron-browser/`: el CLI de Linux genera PNG/PPM y `/bin/iron-browser` ejecuta el mismo pipeline como proceso de usuario en IRON OS. `scripts/test-iron-browser.sh` comprueba en QEMU x86-64/x86-32 que la salida coincide byte a byte con la de Linux; también en AArch64 desde que hay `qemu-system-aarch64`. Adelanto: `iron-browser` abre un navegador interactivo a pantalla completa en la consola de texto de IRON OS (enlaces, historial, páginas `iron://`, archivos del VFS); la red y las búsquedas muestran que aún no hay conexión.
-- ⏳ **B2 — Plataforma gráfica:** ventana, entrada de teclado/ratón, fuentes, imágenes y salida gráfica mediante una API de plataforma desacoplada.
-- ⏳ **B3 — CSS avanzado:** flexbox, grid, posicionamiento, tipografía, medidas, pseudo-clases y recálculo de layout.
+- 🔄 **B2 — Plataforma gráfica:** ventana, entrada de teclado/ratón, fuentes, imágenes y salida gráfica mediante una API de plataforma desacoplada.
+  - ✅ **B2.1 Interfaz gráfica común** (`iron-browser-core::gui`): barra monocroma con el logo, botón atrás y campo de dirección, página pintada por `iron-paint`, barra de estado, puntero, enlaces y controles de formulario con clic, rueda y teclado. Probada con tests unitarios y en IRON OS.
+  - 🔄 **B2.2 Ventana X11 en Linux** (`iron-browser --window`, también con `ssh -X`): cliente del protocolo X11 escrito desde cero (sin Xlib/XCB), cookie MIT-MAGIC-COOKIE-1, `PutImage`, teclado, ratón y cierre. Envía solo las filas que cambian, junta las ráfagas de eventos del ratón antes de dibujar y usa el formato de píxel del servidor (posición de los canales y orden de bytes; pantallas de 24 y 32 bits). Probada por el usuario con `ssh -X` antes de estos arreglos (iba lenta y el ratón no respondía); ⏳ falta volver a probarla.
+  - 🔄 **B2.3 Imágenes y fuentes escalables:** las imágenes se dibujan escaladas (bilineal) y con transparencia en el navegador gráfico; ⏳ faltan fuentes escalables.
+- 🔄 **B3 — CSS avanzado:** flexbox, grid, posicionamiento, tipografía, medidas, pseudo-clases y recálculo de layout.
+  - ✅ **B3.1 Tablas:** layout automático de columnas (anchos mínimo/máximo, ajuste al ancho, reparto proporcional), `colspan`, `border-spacing`, altura de filas, `vertical-align` y centrado; atributos HTML de presentación (`bgcolor`, `width`, `height`, `align`, `valign`, `cellpadding`, `cellspacing`, `border`, `<font color>`) y modo quirks sin `<!DOCTYPE>`. Hacker News y las tablas de Wikipedia se ven como tablas. Falta `rowspan`.
+  - 🔄 **B3.2 Posicionamiento y desbordamiento:** `position: absolute`/`fixed` todavía no se coloca y esas cajas se omiten (evita solapes de menús ocultos); `overflow: hidden` con altura fija descarta lo que queda debajo, sin recorte por píxel. `flex`/`grid` se tratan como bloques.
+  - ⏳ **B3.3 Flexbox, grid, floats, márgenes en línea, `@media` y fuentes proporcionales.**
 - ⏳ **B4 — JavaScript propio:** lexer, parser, bytecode/VM, objetos, funciones, GC, event loop y bindings DOM. Sin V8, SpiderMonkey, JavaScriptCore ni Boa.
-- 🔄 **B5 — Red:** HTTP, HTTPS, URL, carga de recursos, políticas de origen y certificados, usando la interfaz de red del sistema.
+- ✅ **B5 — Red (salvo subrecursos):** HTTP, HTTPS, URL, carga de recursos, políticas de origen y certificados, usando la interfaz de red del sistema.
   - ✅ **B5.1 Criptografía propia** (`iron-net`): SHA-256/384/512, HMAC, HKDF, X25519, AES-128/256-GCM, ChaCha20-Poly1305, RSA PKCS #1 v1.5 y PSS, ECDSA P-256/P-384, verificadas con los vectores de los RFC y con las raíces del sistema.
   - ✅ **B5.2 TLS 1.3 propio:** handshake, programa de claves (RFC 8448), registros cifrados, X.509, cadena hasta raíces de confianza, nombre de host y fechas. Probado contra Wikipedia, Google, GitHub y DuckDuckGo.
   - ✅ **B5.3 HTTP/1.1 y URLs:** redirecciones, chunked, cookies, POST de formularios, `meta refresh`, ISO-8859-1→UTF-8.
   - ✅ **B5.4 Navegación real en Linux:** direcciones, enlaces relativos y búsquedas (DuckDuckGo Lite por defecto; `!g` Google, `!b` Bing, `!w` Wikipedia) en el navegador de texto.
-  - ⏳ **B5.5 En IRON OS:** necesita la red del kernel (H10: driver, TCP/IP, DNS, sockets).
-  - ⏳ **B5.6 Subrecursos:** hojas CSS externas e imágenes.
+  - ✅ **B5.5 En IRON OS:** sockets del kernel (H10), DNS propio por UDP, `getrandom` y `CLOCK_REALTIME`. `scripts/test-iron-net.sh` abre `https://es.wikipedia.org` desde IRON OS en QEMU x86-64, x86-32 y AArch64.
+  - ✅ **B5.6 Hojas CSS externas:** `<link rel=stylesheet>` (pantalla, sin alternativas ni sólo impresión) se descarga y se aplica en el orden del documento; máximo 8 hojas y 1,5 MiB por página, con caché para atrás/recargar.
+  - 🔄 **B5.7 Imágenes** (crate propio `iron-image`): DEFLATE/zlib/gzip (también para HTTP: `Accept-Encoding: gzip, deflate`), PNG (todos los formatos, transparencia, entrelazado), GIF (LZW, primer fotograma) y JPEG baseline y progresivo, comprobados contra imágenes de prueba (JPEG casi idéntico a ImageMagick: diferencia media 0,04/255). `<img>` (`src`, `srcset`, `data:`) se carga en el navegador gráfico con límites (64 imágenes, 4 MiB por imagen, 16 MiB por página) y se coloca en línea con su tamaño CSS o de atributos, sin pasar del ancho de la línea; si no carga, se muestra su `alt`. SVG propio (formas, trazados con curvas y arcos, transformaciones, `<use>`, `<style>` sencillo, degradados con su primer color, relleno y trazo con antialiasing), también como `<svg>` en línea dentro del HTML. Probado en Linux con Wikipedia, rust-lang.org y la portada de Google (logos SVG); en IRON OS, `test-iron-gui.sh` comprueba en QEMU (x86-64, x86-32 y AArch64) que el icono SVG de la página de inicio se pinta. ⏳ Falta WebP.
 - 🔄 **B6 — Web APIs:** módulos, promesas, timers, eventos, formularios, Canvas 2D y almacenamiento.
   - ✅ **B6.1 Formularios sin JavaScript:** campos de texto, contraseñas, casillas, radios, `select`, `textarea` y botones, con envío GET y POST.
   - ⏳ **B6.2 APIs que necesitan JavaScript** (depende de B4).
-- ⏳ **B7 — Integración IRON OS:** backend de archivos, memoria, procesos, red, gráficos y entrada sobre APIs reales de IRON OS. No se declara integrado hasta que existan y estén probadas las capacidades requeridas.
+- 🔄 **B7 — Integración IRON OS:** backend de archivos, memoria, procesos, red, gráficos y entrada sobre APIs reales de IRON OS. No se declara integrado hasta que existan y estén probadas las capacidades requeridas.
+  - ✅ **B7.1 Archivos, consola y red:** VFS, consola raw, sockets, DNS, entropía y reloj del kernel.
+  - ✅ **B7.2 Gráficos y ratón:** `iron-browser --window` dibuja en `/dev/fb0` y lee `/dev/input/mice`. `scripts/test-iron-gui.sh` mueve el ratón de QEMU sobre un enlace, hace clic y comprueba las capturas en x86-64, x86-32 y AArch64; en x86 vuelve la consola de texto al salir.
+  - ✅ **B7.3 Teclado gráfico en AArch64:** driver VirtIO de entrada genérico (ratón y teclado); el teclado usa el mismo decodificador que el PS/2 del PC y alimenta la consola. `scripts/test-iron-gui.sh` pulsa `b` (atrás) y `q` con el teclado emulado en las tres arquitecturas.
+  - ⏳ **B7.4 Pantalla y ratón en hardware real** (PC físico).
 - ⏳ **B8 — Seguridad y compatibilidad:** aislamiento de páginas, límites de recursos, pruebas de conformidad, estabilidad y compatibilidad progresiva.
 
 ### Reglas de integración
@@ -272,20 +283,20 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
   5. **Pruebas:** tests unitarios en PC (`iron-core` e `iron-box`) y pruebas reales en QEMU en x86-64, x86-32 y AArch64 creando, listando, moviendo y borrando archivos.
   - **Fuera de H6, a H7:** `/proc`, montajes, redirecciones y tuberías, porque necesitan `fork`/`exec` y la IRON Shell.
 
-**Prueba:** binarios propios en Rust (`ironbox`, `/bin/ls`, `/bin/cat`, `/bin/touch`, `/bin/mv`, `/bin/rm`, `busybox ls`, etc.) en las tres arquitecturas. El harness incluye un programa C con glibc estática sin modificar para x86-64 e i386 cuando la libc estática disponible usa una ISA compatible con el target; una libc del host compilada con AVX no es una prueba válida para el baseline de IRON.
+**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones y tuberías en las tres arquitecturas. H7 sigue abierto: faltan PTY y sandbox por programa; `rusage`, señales avanzadas y compatibilidad POSIX completa de la shell tampoco están implementados. `PT_INTERP` se coordina con H9.
 
 ### H7 — Procesos completos y terminal 🔄
 - ✅ **H7.1 Tuberías y `poll` reales:** `crates/iron-core/src/pipe.rs`, `pipe`/`pipe2`, `ioctl(FIONREAD)`, cierre automático por referencia (EOF/`EPIPE`), lectura/escritura bloqueante y no bloqueante, y `poll`/`ppoll` con espera real sobre tuberías y consola TTY.
-- ⏳ **H7.2.1 Procesos privados (`fork`/`execve`/`wait4`):** implementación presente: tabla padre/hijo/zombi (`getppid`, huérfanos y auto-reap), copia de espacios de direcciones, registros completos de usuario, herencia de descriptores, `mprotect`, carga `#!` y espera con `WNOHANG`. El test `iron-check` cubre aislamiento, `fork` + `execve` + tuberías, códigos de salida, reintento de `wait4` tras `EFAULT` y shebang. `WNOHANG` está soportado; estados stopped/continued y `rusage` no están y devuelven `ENOSYS`. Los escenarios x86-64 y x86-32 pasan en este host; falta ejecutar el mismo test en QEMU AArch64 antes de cerrar el paso.
-- ⏳ **H7.2.2 Memoria compartida y `vfork` (implementado; falta validar AArch64):** `vfork` comparte temporalmente el espacio de direcciones con una propiedad contada (`Arc`); el padre queda bloqueado hasta que el hijo completa `execve` o sale. Al ejecutar otro ELF, el hijo cambia a su nuevo espacio y la tabla anterior solo se libera cuando el padre deja de usarla. `iron-check` prueba memoria compartida, `execve` y salida directa; pasa en QEMU x86-64 y x86-32. El wrapper de usuario es una syscall en línea sin marco de pila posterior, requisito para que el hijo no pise la pila del padre. `CLONE_VM` aislado, `CLONE_THREAD`, `CLONE_FILES` y flags compartidos no implementados siguen devolviendo `ENOSYS`. AArch64 compila, pero su ejecución QEMU queda pendiente en este host.
-- ⏳ **H7.3.1 Grupos y sesiones:** `getpgid`, `getpgrp`, `setpgid`, `getsid` y `setsid` ya están implementados en el kernel común y mapeados en x86-64, i386 y AArch64. Se validan PID, sesión, padre/hijo, cambio de grupo antes de `execve`, y restricciones entre sesiones. `iron-check` pasa los casos de ejecución en QEMU x86-64 y x86-32; falta ejecutar el mismo test en QEMU AArch64.
-- 🔄 **H7.3.2 Señales (base implementada):** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, entrega de señales pendientes al volver a usuario, handlers de un argumento, máscaras, acciones por defecto y Ctrl-C (`SIGINT`) al grupo en primer plano. QEMU valida handlers, señales bloqueadas, terminación por defecto y Ctrl-C en x86-64/i386. Pendiente: `SA_SIGINFO`, altstack, señales realmente dirigidas a hilos y estados stop/continue completos.
-- ✅ **H7.4.1 TTY de consola y `termios` básico:** cambio canónico/raw, `TCGETS`/`TCSETS*`, `ICANON`, `ECHO`, `ECHOE`, `ISIG`, `VMIN=1`/`VTIME=0`, `O_NONBLOCK`, `VINTR`/`VQUIT` y señales al grupo en primer plano. Pruebas de entrada serie raw, Ctrl-C y lecturas no bloqueantes superadas en QEMU x86-64/i386. `VMIN`/`VTIME` general y transformaciones adicionales siguen pendientes.
-- ⏳ **H7.4.2 TTY completa y pseudoterminales (`/dev/ptmx`, `/dev/pts`):** la consola tiene grupo en primer plano y `TIOCGPGRP`/`TIOCSPGRP`, restringidos a grupos vivos de la misma sesión; la shell transfiere el terminal a los procesos de primer plano y lo recupera al terminar. Aún faltan estado independiente por terminal, `VMIN`/`VTIME` general, `/dev/ptmx`/`/dev/pts`, sesiones de terminal y señales de job control.
-- 🔄 **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** `iron-shell` de usuario en Rust, publicada como `/bin/sh` y `/bin/shell`. En QEMU x86-64 ejecuta `PATH`, `cd`, `export`, tuberías, redirecciones, grupos de procesos, trabajos básicos en segundo plano y `jobs`. Pendiente: `fg`/`bg`, scripts y expansión completa de sintaxis. La primera transferencia `PT_INTERP` ya está implementada y probada dentro de H9.2; el cargador dinámico completo sigue allí.
+- 🔄 **H7.2.1 Procesos privados (`fork`/`execve`/`wait4`):** tabla padre/hijo/zombi (`getppid`, huérfanos y auto-reap), copia de espacios de direcciones, registros de usuario, herencia de descriptores, `mprotect`, carga `#!`, `WNOHANG`, `WUNTRACED` y `WCONTINUED`. `iron-check` valida aislamiento, `fork`/`execve`/tuberías, códigos de salida, `EFAULT` recuperable en `wait4`, shebang y cambios de estado; probado en QEMU x86-64, i386 y AArch64. `rusage` y contabilidad de recursos por proceso siguen sin implementarse (`ENOSYS` con puntero no nulo).
+- 🔄 **H7.2.2 Memoria compartida y `vfork`:** `vfork` comparte temporalmente el espacio de direcciones (`Arc`); el padre espera a que el hijo haga `execve` o termine. `iron-check` comprueba memoria compartida, `execve` y salida directa; validado en QEMU x86-64, i386 y AArch64. El wrapper de usuario evita ejecutar código de la pila del padre antes de que este pueda reanudar. `CLONE_VM` aislado, `CLONE_THREAD`, `CLONE_FILES` y otros flags compartidos siguen sin implementarse (`ENOSYS`).
+- ✅ **H7.3.1 Grupos y sesiones:** `getpgid`, `getpgrp`, `setpgid`, `getsid` y `setsid` implementados y mapeados en x86-64, i386 y AArch64. `iron-check` valida PID, sesión, padre/hijo, cambios de grupo y restricciones entre sesiones en QEMU en las tres arquitecturas.
+- 🔄 **H7.3.2 Señales y job control:** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, handlers, máscaras y acciones por defecto. Se validan `SIGTSTP` (`Ctrl-Z`), `SIGCONT` (`bg`/`fg`) y `SIGINT` (`Ctrl-C`) al grupo foreground, junto con la reanudación de syscalls, en QEMU x86-64, i386 y AArch64. Siguen pendientes `SA_SIGINFO`, altstack y señales dirigidas a hilos.
+- 🔄 **H7.4.1 TTY de consola y subconjunto de `termios`:** modo canónico/raw, `TCGETS`/`TCSETS*`, `ICANON`, `ECHO`, `ECHOE`, `ISIG`, `O_NONBLOCK`, `VINTR`/`VQUIT` y foreground process group. En modo no canónico están implementadas y probadas las cuatro combinaciones `VMIN/VTIME`: inmediata, timeout desde entrada, mínimo de bytes y timeout interbyte. `scripts/test-job-control.sh` mide el timeout con `CLOCK_MONOTONIC` y valida las cuatro en QEMU x86-64, i386 y AArch64. Quedan pendientes otras transformaciones y opciones de la disciplina de línea Linux.
+- ⏳ **H7.4.2 TTY completa y pseudoterminales (`/dev/ptmx`, `/dev/pts`):** la consola tiene foreground process group y `TIOCGPGRP`/`TIOCSPGRP` con validación de sesión; la shell transfiere el terminal a los procesos foreground y lo recupera. Faltan `/dev/ptmx`/`/dev/pts`, `posix_openpt`/`grantpt`/`unlockpt`, terminales de control y estado `termios` independiente por PTY. Esta parte mantiene H7 abierto.
+- 🔄 **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** `iron-shell` de usuario en Rust, publicada como `/bin/sh` y `/bin/shell`. En QEMU x86-64/i386/AArch64 se validan `PATH`, `cd`, `export`, tuberías, redirecciones, `jobs`, `bg`/`fg`, `sh fichero` y `source fichero`. Los scripts se limitan a 64 KiB, UTF-8 y comandos/líneas compatibles con el parser actual; no es una shell POSIX completa (faltan expansión, variables posicionales, control de flujo y semántica avanzada). La transferencia inicial `PT_INTERP` se coordina con H9.2; el cargador dinámico completo sigue allí.
 - ⏳ **H7.6 Sandbox por programa (nivel 2):** permisos declarados (ficheros, red, dispositivos), filtro de syscalls y vista propia de ficheros y procesos (por defecto, nada).
 
-**Prueba:** `iron-check` valida procesos, señales, grupos/sesiones, tuberías y TTY en QEMU x86-64/i386; el harness prueba la shell con tuberías y redirecciones. AArch64 compila, pero su runtime requiere un emulador de sistema disponible. Para cerrar H7 faltan PTY, job control completo, scripts y sandbox por programa. `PT_INTERP` se coordina con H9 para evitar duplicar el cargador ELF.
+**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones y tuberías en las tres arquitecturas. H7 sigue abierto: faltan PTY y sandbox por programa; `rusage`, señales avanzadas y compatibilidad POSIX completa de la shell tampoco están implementados. `PT_INTERP` se coordina con H9.
 
 ### H8 — Almacenamiento 🔄
 
@@ -350,7 +361,16 @@ El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, tamb
 
 **Dependencia de H10:** el runtime y los frameworks locales se validan primero sin red; la instalación npm y el acceso externo se certifican después de TCP/IP, DNS y TLS. H9 no se cierra hasta completar la matriz anterior en la arquitectura objetivo x86-64.
 
-### H10 — Red y TLS ⏳
+### H10 — Red y TLS 🔄
+- ✅ **H10.1 VirtIO común y virtio-net:** transporte legacy PCI (x86) y MMIO (AArch64), virtqueues con DMA y driver de red por sondeo desde un hilo del kernel (`crates/iron-core/src/virtio.rs`, `net.rs`).
+- ✅ **H10.2 Pila IPv4 propia:** Ethernet, ARP, IPv4, ICMP echo, UDP y TCP cliente (retransmisión con RTO exponencial, ventana, FIN/RST, cierre en segundo plano), DHCP con respaldo estático de QEMU y `/etc/resolv.conf`.
+- ✅ **H10.3 Sockets cliente:** `socket`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `getsockopt(SO_ERROR)`, `read`/`write` y `poll`/`epoll` sobre sockets, en x86-64, i386 y AArch64.
+- ✅ **H10.4 Entropía y reloj:** CSPRNG ChaCha20 sembrado desde virtio-rng para `getrandom` y `/dev/urandom` (sin semilla siguen fallando); `CLOCK_REALTIME` desde el RTC CMOS (x86) o PL031 (AArch64).
+- ✅ **H10.5 Prueba real:** `scripts/test-iron-net.sh` arranca QEMU con red y abre una web HTTPS con el navegador de IRON OS en las tres arquitecturas.
+- ⏳ **H10.6 Servidor y resto del ABI:** `bind`/`listen`/`accept4`, loopback, `sendmsg`/`recvmsg`, interrupciones de red, TCP fuera de orden, IPv6.
+- ⏳ **H10.7 Pruebas con Node/npm** (dependen de H9).
+
+Plan original:
 - Driver virtio-net, colas RX/TX, interrupciones y buffers.
 - Ethernet, ARP, IPv4, ICMP, UDP y TCP con retransmisión, ventanas, timeouts, cierre y backpressure.
 - Loopback, DHCP, sockets Linux (`socket`, `connect`, `bind`, `listen`, `accept4`, `sendmsg`, `recvmsg`) y `poll`/`epoll`.
@@ -364,14 +384,14 @@ El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, tamb
 - Servidor `sshd`: usuarios, `/etc/passwd`, pty y `setuid`.
 - Opcional a largo plazo: SSH propio a partir del framing RFC 4253 existente.
 
-**Prueba:** IRON OS → SSH a un Linux, y Linux → SSH a IRON OS.
+**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones y tuberías en las tres arquitecturas. H7 sigue abierto: faltan PTY y sandbox por programa; `rusage`, señales avanzadas y compatibilidad POSIX completa de la shell tampoco están implementados. `PT_INTERP` se coordina con H9.
 
 ### H12 — Claude Code ⏳
 - Node.js en versión compatible, npm, HTTPS/TLS, CSPRNG y certificados CA.
 - PTY y job control completos; `git`, `ripgrep`, shell, procesos hijos, señales y ficheros grandes.
 - Persistencia fiable y credenciales protegidas; herramientas de desarrollo instalables.
 
-**Prueba:** instalar Claude Code desde npm y completar una sesión que lea/edite archivos, ejecute comandos y mantenga conexión con la API.
+**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones y tuberías en las tres arquitecturas. H7 sigue abierto: faltan PTY y sandbox por programa; `rusage`, señales avanzadas y compatibilidad POSIX completa de la shell tampoco están implementados. `PT_INTERP` se coordina con H9.
 
 ### H13 — Docker ⏳
 - Namespaces: mount, PID, UTS, IPC, red y usuario.
@@ -380,7 +400,7 @@ El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, tamb
 - seccomp-bpf, capabilities, `/proc` y `/sys` completos.
 - Runtime de Go: señales, futex y epoll.
 
-**Prueba:** `docker run hello-world` (o podman/crun como paso intermedio).
+**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones y tuberías en las tres arquitecturas. H7 sigue abierto: faltan PTY y sandbox por programa; `rusage`, señales avanzadas y compatibilidad POSIX completa de la shell tampoco están implementados. `PT_INTERP` se coordina con H9.
 
 ### H14 — Servidores y VPS reales ⏳
 - Cargador UEFI propio para x86-64 y AArch64, sin código de 16 bits.
@@ -388,17 +408,20 @@ El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, tamb
 - Drivers virtio completos para KVM y la nube; NVMe/AHCI; NICs de servidor (Intel e1000e/igb, Realtek r8169).
 - Consola serie del firmware y de la nube.
 
-**Prueba:** IRON OS arrancando en una VPS AArch64 de Oracle Cloud y en un servidor x86-64 físico, accesible por SSH.
+**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones y tuberías en las tres arquitecturas. H7 sigue abierto: faltan PTY y sandbox por programa; `rusage`, señales avanzadas y compatibilidad POSIX completa de la shell tampoco están implementados. `PT_INTERP` se coordina con H9.
 
 ### H15 — Raspberry Pi 4 y 5 ⏳
 - Arranque con el firmware de cada modelo, UART, GIC, timer, SD/eMMC, PCIe, Ethernet y Wi-Fi propios de cada Pi.
 
-**Prueba:** arranque y SSH en una Pi 4 y una Pi 5 físicas.
+**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones y tuberías en las tres arquitecturas. H7 sigue abierto: faltan PTY y sandbox por programa; `rusage`, señales avanzadas y compatibilidad POSIX completa de la shell tampoco están implementados. `PT_INTERP` se coordina con H9.
 
 ### H16 — Uso doméstico / escritorio ⏳
 - Consola gráfica con fuente propia (UTF-8 completo en pantalla), teclado PS/2 y USB (xHCI), ratón y audio. Más adelante, entorno gráfico.
+- 🔄 Adelanto (para el navegador): `/dev/fb0` (tarjeta Bochs/std-VGA de QEMU en x86 con vuelta a la consola de texto; ramfb en AArch64) y `/dev/input/mice` (ratón PS/2 por IRQ 12 en x86, ratón VirtIO en AArch64). Sin probar todavía en un PC físico.
+  - ✅ **H16.1 Escritorio gráfico propio** (`/bin/iron-desktop`, crate `iron-desktop`): pantalla monocroma con el logo, barra superior (Navegador, Terminal, ventanas abiertas, reloj y Salir), ventanas que se mueven, se enfocan y se cierran, IRON Browser como ventana y ventanas de terminal con `/bin/sh` conectada por tuberías. IRON OS arranca en él con la opción de QEMU `-fw_cfg name=opt/iron/desktop,string=1`; "Salir" vuelve a la consola de texto. `scripts/test-iron-desktop.sh` lo prueba con el ratón y el teclado de QEMU en x86-64, x86-32 y AArch64.
+  - ⏳ **H16.2 Terminal completa** (pseudo-terminales para programas interactivos), USB, audio y hardware físico.
 
-**Prueba:** uso interactivo con pantalla y teclado en un PC físico.
+**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones y tuberías en las tres arquitecturas. H7 sigue abierto: faltan PTY y sandbox por programa; `rusage`, señales avanzadas y compatibilidad POSIX completa de la shell tampoco están implementados. `PT_INTERP` se coordina con H9.
 
 ## Dependencias entre hitos
 

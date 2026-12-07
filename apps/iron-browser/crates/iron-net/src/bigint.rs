@@ -34,7 +34,10 @@ pub fn is_zero(a: &[u32]) -> bool {
 pub fn cmp(a: &[u32], b: &[u32]) -> Ordering {
     let n = a.len().max(b.len());
     for i in (0..n).rev() {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
         if x != y {
             return x.cmp(&y);
         }
@@ -120,7 +123,11 @@ impl Modulus {
         let mut r2_in = vec![0u32; 2 * k + 1];
         r2_in[2 * k] = 1;
         let r2 = reduce(&r2_in, &n);
-        Self { n, n0inv: inv.wrapping_neg(), r2 }
+        Self {
+            n,
+            n0inv: inv.wrapping_neg(),
+            r2,
+        }
     }
 
     pub fn len(&self) -> usize {

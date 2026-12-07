@@ -10,8 +10,11 @@ members = [
     "crates/iron-css",
     "crates/iron-layout",
     "crates/iron-paint",
+    "crates/iron-image",
+    "crates/iron-js",
     "crates/iron-net",
     "crates/iron-browser-core",
+    "crates/iron-desktop",
     "crates/iron-browser-linux",
     "crates/iron-browser-iron",
 ]
@@ -21,8 +24,10 @@ default-members = [
     "crates/iron-css",
     "crates/iron-layout",
     "crates/iron-paint",
+    "crates/iron-image",
     "crates/iron-net",
     "crates/iron-browser-core",
+    "crates/iron-desktop",
     "crates/iron-browser-linux",
 ]
 

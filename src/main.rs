@@ -136,6 +136,20 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         user_self_test();
     }
 
+    if INTERRUPTS_READY.load(Ordering::Acquire) {
+        start_wall_clock();
+        start_network();
+        start_graphics();
+    }
+
+    // fw_cfg is probed only on the QEMU/Bochs display (a virtual machine).
+    if INTERRUPTS_READY.load(Ordering::Acquire)
+        && iron_core::fb::info().is_some()
+        && iron_core::fb::x86::fw_cfg_has_file(iron_core::fb::DESKTOP_OPTION)
+    {
+        iron_core::fb::run_desktop(serial::write_str);
+    }
+
     serial::write_str("\n[READY] IRON OS kernel initialized. Entering native terminal.\n");
     let mut console = X86Console;
     iron_core::terminal::run(&mut console, "0.1.0", "x86_64")
@@ -413,5 +427,50 @@ impl iron_core::Console for X86Console {
             heap_used_bytes,
             heap_free_blocks,
         })
+    }
+}
+
+/// H10: VirtIO entropy and network devices (QEMU `virtio-rng-pci` and
+/// `virtio-net-pci`, both with `disable-modern=on`) and the network thread.
+fn start_network() {
+    let hal = iron_core::virtio::DmaHal {
+        allocate_frame: mm::allocate_frame,
+        phys_to_virt: mm::phys_to_virt,
+    };
+    iron_core::net::start_pci(hal, interrupts::uptime_ms, serial::write_str);
+}
+
+/// H10: date from the CMOS real-time clock for CLOCK_REALTIME.
+fn start_wall_clock() {
+    match iron_core::rtc::cmos_seconds() {
+        Some(seconds) => {
+            iron_core::rtc::set(seconds, interrupts::uptime_ns());
+            serial::write_str("[OK] Wall clock from the CMOS RTC (CLOCK_REALTIME)\n");
+        }
+        None => serial::write_str("[INFO] CMOS RTC date not valid: CLOCK_REALTIME unavailable\n"),
+    }
+}
+
+/// B7: QEMU/Bochs display adapter as /dev/fb0 and the PS/2 mouse as
+/// /dev/input/mice.
+fn start_graphics() {
+    match iron_core::fb::x86::bga_find() {
+        Some((physical, size, offset)) => match mm::map_device(physical, size) {
+            Some(base) => {
+                iron_core::fb::register(iron_core::fb::Adapter {
+                    base: (base + offset) as usize,
+                    info: iron_core::fb::x86::info(),
+                    set_graphics: iron_core::fb::x86::bga_set_graphics,
+                });
+                serial::write_str("[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n");
+            }
+            None => serial::write_str("[FAIL] Framebuffer: cannot map video memory\n"),
+        },
+        None => serial::write_str("[INFO] No QEMU/Bochs display adapter: /dev/fb0 unavailable\n"),
+    }
+    if interrupts::enable_mouse() {
+        serial::write_str("[OK] PS/2 mouse on IRQ 12 as /dev/input/mice\n");
+    } else {
+        serial::write_str("[INFO] No PS/2 mouse answered\n");
     }
 }

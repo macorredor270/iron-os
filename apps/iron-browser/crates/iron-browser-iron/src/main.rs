@@ -3,10 +3,16 @@
 //! It runs the same `iron-browser-core` engine as the Linux binary.
 //! System calls used (all verified in the kernel dispatcher and its tests):
 //! `read`, `write`, `openat`, `close`, `ioctl` (`TCGETS`, `TCSETS`,
-//! `TIOCGWINSZ` on the console), `brk` (allocator) and `exit_group`.
+//! `TIOCGWINSZ` on the console), `getcwd`, `brk` (allocator), `exit_group`
+//! and, for the web (H10), `socket`, `connect`, `sendto`, `recvfrom`,
+//! `ppoll` and `getrandom`.
 //!
 //!   iron-browser                         interactive browser, start page
 //!   iron-browser <file.html | iron://x>  interactive browser on that page
+//!   iron-browser --window [page]         graphical browser on /dev/fb0 with
+//!                                        the mouse (/dev/input/mice)
+//!   iron-desktop | iron-browser --desktop  the IRON OS graphical desktop
+//!                                        (windows, browser, terminals)
 //!   iron-browser --text [page]           print the page as text and exit
 //!   iron-browser --dump-layout <file>    layout tree and render summary
 //!   iron-browser --self-test             render the built-in B1 fixture
@@ -17,7 +23,7 @@
 extern crate alloc;
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use iron_browser_core::browser::{self, Browser, KeyDecoder, Loader};
 use iron_browser_core::{self as core_engine, Options};
@@ -28,7 +34,7 @@ iron_rt::entry!(main);
 /// Largest document read from a file (same limit as the HTML parser).
 const MAX_FILE: usize = core_engine::html::MAX_INPUT;
 
-const USAGE: &str = "usage: iron-browser [page] | --text [page] | --dump-layout [--dump-dom] <file> | --self-test\n";
+const USAGE: &str = "usage: iron-browser [page] | --window [page] | --desktop | --text [page] | --dump-layout [--dump-dom] <file> | --self-test\n";
 
 fn out(text: &str) {
     let _ = sys::write_all(1, text.as_bytes());
@@ -59,11 +65,77 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     result.map(|()| data)
 }
 
-struct VfsLoader;
+mod desktop;
+mod net;
+mod window;
+
+/// Files from the VFS and web pages over the IRON kernel network.
+pub struct VfsLoader {
+    client: Option<iron_net::http::Client<net::IronNet>>,
+    /// Console row for progress messages (interactive mode).
+    status_row: Option<usize>,
+}
+
+impl VfsLoader {
+    fn new(status_row: Option<usize>) -> Self {
+        Self {
+            client: None,
+            status_row,
+        }
+    }
+}
 
 impl Loader for VfsLoader {
     fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
         read_file(path)
+    }
+
+    fn fetch(
+        &mut self,
+        url: &str,
+        post: Option<&browser::Post>,
+    ) -> Result<browser::Fetched, String> {
+        let parsed =
+            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
+        if let Some(reason) = net::unavailable() {
+            return Err(reason);
+        }
+        let client = self.client.get_or_insert_with(net::client);
+        if parsed.is_https() && client.roots.is_empty() {
+            return Err(format!(
+                "no hay certificados raíz de confianza en {}",
+                net::ROOTS_PATH
+            ));
+        }
+        let body = post.map(|p| iron_net::http::Body {
+            content_type: &p.content_type,
+            data: &p.body,
+        });
+        let r = client.fetch(&parsed, body)?;
+        let content_type = r.content_type();
+        let text = if content_type.starts_with("text/")
+            || content_type.contains("html")
+            || content_type.contains("xml")
+        {
+            r.text().into_bytes()
+        } else {
+            r.body.clone()
+        };
+        Ok(browser::Fetched {
+            url: r.url.to_string(),
+            status: r.status,
+            content_type,
+            body: text,
+            security: net::describe_security(&r.security),
+        })
+    }
+
+    fn progress(&mut self, message: &str) {
+        if let Some(row) = self.status_row {
+            out(&format!(
+                "\x1b[{row};1H\x1b[0;30;47m {message}\x1b[K\x1b[0m"
+            ));
+        }
     }
 }
 
@@ -95,9 +167,20 @@ fn terminal_size() -> (usize, usize) {
     }
 }
 
-/// Makes a command-line argument an address; relative paths use the cwd.
+/// Makes a command-line argument an address: an existing relative file
+/// becomes an absolute path; URLs, domains and searches are kept as typed.
 fn address_of(arg: &str) -> String {
     if arg.contains("://") || arg.starts_with('/') {
+        return String::from(arg);
+    }
+    let exists = match sys::openat(sys::AT_FDCWD, arg, sys::O_RDONLY, 0) {
+        Ok(fd) => {
+            let _ = sys::close(fd);
+            true
+        }
+        Err(_) => false,
+    };
+    if !exists && !arg.starts_with("./") && !arg.starts_with("../") {
         return String::from(arg);
     }
     let mut buf = [0u8; 256];
@@ -112,6 +195,10 @@ fn address_of(arg: &str) -> String {
 /// Full-screen text browser on the console (noncanonical, no echo, no
 /// signal keys; the original settings are restored on exit).
 fn interactive(start: &str) -> i32 {
+    interactive_with(start, false)
+}
+
+fn interactive_with(start: &str, graphical: bool) -> i32 {
     let mut saved = Termios {
         iflag: 0,
         oflag: 0,
@@ -130,8 +217,20 @@ fn interactive(start: &str) -> i32 {
         err("iron-browser: cannot switch the console to raw mode\n");
         return 1;
     }
+    if graphical {
+        let mut loader = VfsLoader::new(None);
+        let status = match window::run(start, &mut loader) {
+            Ok(status) => status,
+            Err(e) => {
+                err(&format!("iron-browser: {e}\n"));
+                1
+            }
+        };
+        let _ = sys::ioctl(0, TCSETS, (&raw const saved) as usize);
+        return status;
+    }
     let (rows, cols) = terminal_size();
-    let mut loader = VfsLoader;
+    let mut loader = VfsLoader::new(Some(rows));
     let mut b = Browser::new(cols, rows, start, &mut loader);
     let mut screen = String::from("\x1b[0m\x1b[2J");
     screen.push_str(&b.screen());
@@ -158,9 +257,44 @@ fn interactive(start: &str) -> i32 {
     0
 }
 
+/// `/bin/iron-desktop` (or `iron-browser --desktop`): the graphical desktop.
+fn run_desktop() -> i32 {
+    let mut saved = Termios {
+        iflag: 0,
+        oflag: 0,
+        cflag: 0,
+        lflag: 0,
+        line: 0,
+        cc: [0; 19],
+    };
+    let console = sys::ioctl(0, TCGETS, (&raw mut saved) as usize).is_ok();
+    if console {
+        let mut raw = saved;
+        raw.lflag &= !(ICANON | ECHO | ECHOE | ISIG);
+        let _ = sys::ioctl(0, TCSETS, (&raw const raw) as usize);
+    }
+    let mut loader = VfsLoader::new(None);
+    let status = match desktop::run(&mut loader) {
+        Ok(status) => status,
+        Err(e) => {
+            err(&format!("iron-desktop: {e}\n"));
+            1
+        }
+    };
+    if console {
+        let _ = sys::ioctl(0, TCSETS, (&raw const saved) as usize);
+    }
+    status
+}
+
 fn main() -> i32 {
+    let name = iron_rt::args().next().unwrap_or("");
+    if name.rsplit('/').next() == Some("iron-desktop") || iron_rt::args().any(|a| a == "--desktop")
+    {
+        return run_desktop();
+    }
     let mut page = None;
-    let (mut dump, mut dump_dom, mut text) = (false, false, false);
+    let (mut dump, mut dump_dom, mut text, mut graphical) = (false, false, false, false);
     for arg in iron_rt::args().skip(1) {
         match arg {
             "--self-test" => {
@@ -171,6 +305,7 @@ fn main() -> i32 {
             "--dump-layout" => dump = true,
             "--dump-dom" => (dump, dump_dom) = (true, true),
             "--text" => text = true,
+            "--window" | "-g" => graphical = true,
             "-h" | "--help" => {
                 out(USAGE);
                 return 0;
@@ -186,9 +321,15 @@ fn main() -> i32 {
         return dump_layout(page, dump_dom);
     }
     let start = page.map_or_else(|| String::from(browser::HOME), address_of);
+    if graphical {
+        return interactive_with(&start, true);
+    }
     if text || !sys::is_tty(0) {
         let (_, cols) = terminal_size();
-        let b = Browser::new(cols, 25, &start, &mut VfsLoader);
+        let b = Browser::new(cols, 25, &start, &mut VfsLoader::new(None));
+        if !b.message.is_empty() {
+            err(&format!("{}\n", b.message));
+        }
         out(&b.page.plain());
         return 0;
     }

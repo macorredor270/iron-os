@@ -13,4 +13,6 @@ bench = false
 
 [dependencies]
 iron-browser-core = { path = "../iron-browser-core" }
+iron-desktop = { path = "../iron-desktop" }
+iron-net = { path = "../iron-net" }
 iron-rt = { path = "../../../../crates/iron-rt" }

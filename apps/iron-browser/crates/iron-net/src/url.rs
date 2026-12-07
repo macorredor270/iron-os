@@ -38,10 +38,16 @@ impl Url {
         let (authority, path) = rest.split_at(split);
         let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
         let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, p.parse().ok()?),
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                (h, p.parse().ok()?)
+            }
             _ => (authority, port),
         };
-        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
             return None;
         }
         let path = if path.starts_with('?') {
@@ -51,7 +57,13 @@ impl Url {
         } else {
             path.to_string()
         };
-        Some(Url { scheme, host: host.to_ascii_lowercase(), port, path: encode_path(&path), fragment })
+        Some(Url {
+            scheme,
+            host: host.to_ascii_lowercase(),
+            port,
+            path: encode_path(&path),
+            fragment,
+        })
     }
 
     pub fn is_https(&self) -> bool {
@@ -166,7 +178,9 @@ pub fn form_encode(value: &str) -> String {
     let mut s = String::with_capacity(value.len());
     for b in value.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => s.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                s.push(b as char)
+            }
             b' ' => s.push('+'),
             _ => s.push_str(&format!("%{b:02X}")),
         }
@@ -191,7 +205,9 @@ pub fn percent_decode(s: &str, plus: bool) -> String {
     while i < b.len() {
         match b[i] {
             b'%' if i + 2 < b.len() => {
-                let hex = core::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+                let hex = core::str::from_utf8(&b[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok());
                 match hex {
                     Some(v) => {
                         out.push(v);
@@ -216,18 +232,33 @@ mod tests {
     #[test]
     fn parse_and_join() {
         let u = Url::parse("HTTPS://Example.com:8443/a/b/c.html?x=1#top").unwrap();
-        assert_eq!((u.host.as_str(), u.port, u.path.as_str()), ("example.com", 8443, "/a/b/c.html?x=1"));
+        assert_eq!(
+            (u.host.as_str(), u.port, u.path.as_str()),
+            ("example.com", 8443, "/a/b/c.html?x=1")
+        );
         assert_eq!(u.fragment.as_deref(), Some("top"));
-        assert_eq!(u.join("d.html").unwrap().to_string(), "https://example.com:8443/a/b/d.html");
-        assert_eq!(u.join("../e").unwrap().to_string(), "https://example.com:8443/a/e");
+        assert_eq!(
+            u.join("d.html").unwrap().to_string(),
+            "https://example.com:8443/a/b/d.html"
+        );
+        assert_eq!(
+            u.join("../e").unwrap().to_string(),
+            "https://example.com:8443/a/e"
+        );
         assert_eq!(u.join("/root?q=2").unwrap().path, "/root?q=2");
         assert_eq!(u.join("?q=3").unwrap().path, "/a/b/c.html?q=3");
-        assert_eq!(u.join("//other.org/x").unwrap().to_string(), "https://other.org/x");
+        assert_eq!(
+            u.join("//other.org/x").unwrap().to_string(),
+            "https://other.org/x"
+        );
         assert_eq!(u.join("http://h.net").unwrap().to_string(), "http://h.net/");
         assert_eq!(Url::parse("http://h.net?q=1").unwrap().path, "/?q=1");
         assert_eq!(Url::parse("http://h.net/a b").unwrap().path, "/a%20b");
         assert!(Url::parse("ftp://h.net/").is_none());
-        assert_eq!(form_data(&[("q".into(), "rust lenguaje ñ&".into())]), "q=rust+lenguaje+%C3%B1%26");
+        assert_eq!(
+            form_data(&[("q".into(), "rust lenguaje ñ&".into())]),
+            "q=rust+lenguaje+%C3%B1%26"
+        );
         assert_eq!(percent_decode("a%20b+c%C3%B1", true), "a b cñ");
     }
 }

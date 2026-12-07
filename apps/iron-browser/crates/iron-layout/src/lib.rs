@@ -11,11 +11,20 @@
 //!   `white-space: pre`, `text-align` and baseline alignment of mixed sizes;
 //!   inline elements contribute text style and background, not box edges;
 //! - list items get a square (`ul`) or `N.` (`ol`) marker;
+//! - tables use an automatic column layout: each column gets its cells'
+//!   minimum (longest word) and maximum (unwrapped) widths, the table shrinks
+//!   to fit or fills its width, and the free space is shared in proportion to
+//!   what each column can still grow; `colspan`, `border-spacing`, row heights
+//!   and `vertical-align` of cells are honoured (`rowspan` is not yet);
 //! - text uses the IRON bitmap font metrics below (monospaced, integer scale).
 //!
+//! Positioned boxes (`position: absolute | fixed`) are left out; with
+//! `overflow: hidden` and a fixed height, lines and children starting below
+//! the box are dropped (no pixel clipping yet).
+//!
 //! Limits: block nesting deeper than [`MAX_BLOCK_DEPTH`] is laid out as inline
-//! content; percentage heights are treated as `auto`; floats, positioning,
-//! tables and replaced elements (images) are not implemented.
+//! content; percentage heights are treated as `auto`; floats, positioning
+//! and replaced elements (images) are not implemented.
 
 #![no_std]
 
@@ -24,7 +33,9 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-pub use iron_css::{Color, ComputedStyle, Display, Length, StyleMap, TextAlign, WhiteSpace};
+pub use iron_css::{
+    Color, ComputedStyle, Display, Length, StyleMap, TextAlign, VerticalAlign, WhiteSpace,
+};
 use iron_dom::{Document, NodeId, NodeKind};
 
 /// Deepest nesting of block boxes (keeps recursion inside a 256 KiB stack).
@@ -103,6 +114,16 @@ pub struct TextFragment {
     pub rect: Rect,
     pub text: String,
     pub style: TextStyle,
+    /// The `<img>` element drawn in `rect` (then `text` is empty).
+    pub image: Option<NodeId>,
+}
+
+/// Natural size of a loaded image (`<img>` element), if any.
+pub type ImageSizes<'a> = &'a dyn Fn(NodeId) -> Option<(i32, i32)>;
+
+/// No images loaded (text-only layout).
+pub fn no_images(_: NodeId) -> Option<(i32, i32)> {
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +222,13 @@ enum Inline {
         paint: InlinePaint,
     },
     Break(ComputedStyle),
+    /// A loaded `<img>`: its natural size and its own style (CSS size).
+    Image {
+        node: NodeId,
+        natural: (i32, i32),
+        style: ComputedStyle,
+        paint: InlinePaint,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -227,18 +255,18 @@ fn label(doc: &Document, node: NodeId) -> String {
 }
 
 fn is_block(style: &ComputedStyle) -> bool {
-    matches!(style.display, Display::Block | Display::ListItem)
+    !matches!(style.display, Display::Inline | Display::None)
 }
 
 /// Collects inline items from `node` (an inline element or text) into `out`.
 fn collect_inline(
-    doc: &Document,
-    styles: &StyleMap,
+    ctx: &Ctx<'_>,
     node: NodeId,
     parent_style: &ComputedStyle,
     paint: InlinePaint,
     out: &mut Vec<Inline>,
 ) {
+    let (doc, styles) = (ctx.doc, ctx.styles);
     match &doc.node(node).kind {
         NodeKind::Text(t) => out.push(Inline::Text {
             text: t.clone(),
@@ -249,12 +277,23 @@ fn collect_inline(
             let Some(style) = styles.get(node) else {
                 return;
             };
-            if style.display == Display::None {
+            if style.display == Display::None || style.out_of_flow {
                 return;
             }
             if e.tag == "br" {
                 out.push(Inline::Break(*style));
                 return;
+            }
+            if e.tag == "img" {
+                if let Some(natural) = (ctx.images)(node) {
+                    out.push(Inline::Image {
+                        node,
+                        natural,
+                        style: *style,
+                        paint,
+                    });
+                    return;
+                }
             }
             let paint = InlinePaint {
                 background: if style.background.is_transparent() {
@@ -269,7 +308,7 @@ fn collect_inline(
                 },
             };
             for &child in doc.children(node) {
-                collect_inline(doc, styles, child, style, paint, out);
+                collect_inline(ctx, child, style, paint, out);
             }
         }
         _ => {}
@@ -281,12 +320,13 @@ fn is_collapsible_whitespace(items: &[Inline]) -> bool {
         Inline::Text { text, style, .. } => {
             style.white_space == WhiteSpace::Normal && text.chars().all(|c| c.is_ascii_whitespace())
         }
-        Inline::Break(_) => false,
+        Inline::Break(_) | Inline::Image { .. } => false,
     })
 }
 
 /// Splits the children of a block container into blocks and inline runs.
-fn classify_children(doc: &Document, styles: &StyleMap, node: NodeId, depth: usize) -> Vec<Child> {
+fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
+    let (doc, styles) = (ctx.doc, ctx.styles);
     let style = styles.get(node).copied().unwrap_or(ComputedStyle::INITIAL);
     let mut out: Vec<Child> = Vec::new();
     let mut run: Vec<Inline> = Vec::new();
@@ -297,6 +337,9 @@ fn classify_children(doc: &Document, styles: &StyleMap, node: NodeId, depth: usi
         run.clear();
     };
     for &child in doc.children(node) {
+        if styles.get(child).is_some_and(|s| s.out_of_flow) {
+            continue;
+        }
         let block = styles
             .get(child)
             .is_some_and(|s| is_block(s) && depth < MAX_BLOCK_DEPTH);
@@ -308,11 +351,11 @@ fn classify_children(doc: &Document, styles: &StyleMap, node: NodeId, depth: usi
             let mut flat = Vec::new();
             let s = *styles.get(child).unwrap_or(&style);
             for &c in doc.children(child) {
-                collect_inline(doc, styles, c, &s, InlinePaint::NONE, &mut flat);
+                collect_inline(ctx, c, &s, InlinePaint::NONE, &mut flat);
             }
             run.extend(flat);
         } else {
-            collect_inline(doc, styles, child, &style, InlinePaint::NONE, &mut run);
+            collect_inline(ctx, child, &style, InlinePaint::NONE, &mut run);
         }
     }
     flush(&mut run, &mut out);
@@ -357,10 +400,15 @@ impl LineBuilder {
             )
         } else {
             fragments.iter().fold((0, 0), |(a, d), f| {
-                (
-                    a.max(BASELINE * f.style.scale),
-                    d.max((LINE - BASELINE) * f.style.scale),
-                )
+                if f.image.is_some() {
+                    // Images sit on the baseline.
+                    (a.max(f.rect.h), d)
+                } else {
+                    (
+                        a.max(BASELINE * f.style.scale),
+                        d.max((LINE - BASELINE) * f.style.scale),
+                    )
+                }
             })
         };
         let used = fragments.last().map_or(0, |f| f.rect.x + f.rect.w);
@@ -372,7 +420,11 @@ impl LineBuilder {
         let mut fragments = fragments;
         for f in &mut fragments {
             f.rect.x += shift;
-            f.rect.y = ascent - BASELINE * f.style.scale;
+            f.rect.y = if f.image.is_some() {
+                ascent - f.rect.h
+            } else {
+                ascent - BASELINE * f.style.scale
+            };
         }
         self.lines.push(LineBox {
             rect: Rect {
@@ -400,6 +452,7 @@ impl LineBuilder {
         self.pending_space = false;
         if let Some(last) = self.fragments.last_mut()
             && last.style == style
+            && last.image.is_none()
         {
             if need_space {
                 last.text.push(' ');
@@ -423,19 +476,43 @@ impl LineBuilder {
             },
             text: String::from(word),
             style,
+            image: None,
+        });
+        self.x += w;
+    }
+
+    /// Places an image of `w`×`h` like a word.
+    fn push_image(&mut self, node: NodeId, w: i32, h: i32, style: TextStyle) {
+        let space = ADVANCE * style.scale;
+        let need_space = self.pending_space && !self.fragments.is_empty();
+        if !self.fragments.is_empty()
+            && self.x + if need_space { space } else { 0 } + w > self.width
+        {
+            self.finish_line();
+        }
+        if self.pending_space && !self.fragments.is_empty() {
+            self.x += space;
+        }
+        self.pending_space = false;
+        self.fragments.push(TextFragment {
+            rect: Rect {
+                x: self.x,
+                y: 0,
+                w,
+                h,
+            },
+            text: String::new(),
+            style: TextStyle {
+                underline: false,
+                ..style
+            },
+            image: Some(node),
         });
         self.x += w;
     }
 
     fn push_text(&mut self, text: &str, style: &ComputedStyle, paint: InlinePaint) {
-        let ts = TextStyle {
-            color: style.color,
-            scale: font_scale(style.font_size),
-            bold: style.bold,
-            underline: style.underline,
-            background: paint.background,
-            link: paint.link,
-        };
+        let ts = text_style(style, paint);
         if style.white_space == WhiteSpace::Pre {
             let mut first = true;
             for segment in text.split('\n') {
@@ -474,11 +551,51 @@ impl LineBuilder {
     }
 }
 
+fn text_style(style: &ComputedStyle, paint: InlinePaint) -> TextStyle {
+    TextStyle {
+        color: style.color,
+        scale: font_scale(style.font_size),
+        bold: style.bold,
+        underline: style.underline,
+        background: paint.background,
+        link: paint.link,
+    }
+}
+
+/// Used size of an image: CSS `width`/`height` (keeping the aspect ratio
+/// when only one is given), else its natural size; wider than the line
+/// it shrinks to fit (as `max-width: 100%`, which most sites set).
+fn image_size(natural: (i32, i32), style: &ComputedStyle, line: i32) -> (i32, i32) {
+    let (nw, nh) = (natural.0.max(1), natural.1.max(1));
+    let (w, h) = match (style.width.resolve(line), style.height.resolve(line)) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w * nh / nw),
+        (None, Some(h)) => (h * nw / nh, h),
+        (None, None) => (nw, nh),
+    };
+    let (w, h) = (w.clamp(0, 1 << 14), h.clamp(0, 1 << 14));
+    // Table measurement passes a 1-pixel line: keep the full width there.
+    if w > line && line >= 64 {
+        (line, h * line / w.max(1))
+    } else {
+        (w, h)
+    }
+}
+
 fn layout_inline(items: &[Inline], style: &ComputedStyle, width: i32) -> (Vec<LineBox>, i32) {
     let mut b = LineBuilder::new(width, style.text_align, font_scale(style.font_size));
     for item in items {
         match item {
             Inline::Text { text, style, paint } => b.push_text(text, style, *paint),
+            Inline::Image {
+                node,
+                natural,
+                style,
+                paint,
+            } => {
+                let (w, h) = image_size(*natural, style, width);
+                b.push_image(*node, w, h, text_style(style, *paint));
+            }
             Inline::Break(s) => {
                 b.empty_scale = font_scale(s.font_size);
                 b.finish_line();
@@ -504,6 +621,7 @@ fn layout_inline(items: &[Inline], style: &ComputedStyle, width: i32) -> (Vec<Li
 struct Ctx<'a> {
     doc: &'a Document,
     styles: &'a StyleMap,
+    images: ImageSizes<'a>,
 }
 
 fn resolve4(values: [Length; 4], cb: i32) -> [Option<i32>; 4] {
@@ -569,8 +687,18 @@ fn layout_block(
         lines: Vec::new(),
         marker: None,
     };
+    if let (Display::Table, BlockContent::Element(table)) = (style.display, &content) {
+        if depth < MAX_BLOCK_DEPTH {
+            let h = layout_table(ctx, *table, &mut lb, cb, depth);
+            lb.content.h = match style.height {
+                Length::Px(px) => px.max(h),
+                _ => h,
+            };
+            return lb;
+        }
+    }
     let children = match content {
-        BlockContent::Element(element) => classify_children(ctx.doc, ctx.styles, element, depth),
+        BlockContent::Element(element) => classify_children(ctx, element, depth),
         BlockContent::Inline(_) => Vec::new(),
     };
     // A block whose children are all inline-level establishes the inline
@@ -644,10 +772,411 @@ fn layout_block(
         Length::Px(h) => h,
         _ => auto_height.max(0),
     };
+    if style.clips && auto_height > lb.content.h {
+        // Hidden overflow: drop what starts below the padding box.
+        let bottom = lb.content.y + lb.content.h + lb.padding.bottom;
+        lb.lines.retain(|l| l.rect.y < bottom);
+        lb.children.retain(|c| c.border_box().y < bottom);
+    }
     if style.display == Display::ListItem {
         lb.marker = Some(marker(ctx, &lb));
     }
     lb
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+struct TableRow {
+    node: NodeId,
+    /// Cells and their `colspan`.
+    cells: Vec<(NodeId, usize)>,
+}
+
+fn display_of(ctx: &Ctx<'_>, node: NodeId) -> Option<Display> {
+    ctx.doc.element(node)?;
+    ctx.styles.get(node).map(|s| s.display)
+}
+
+/// Rows of `table` (directly, in row groups, or inside wrappers such as a
+/// stray `<form>`), and its captions.
+fn table_rows(ctx: &Ctx<'_>, table: NodeId) -> (Vec<NodeId>, Vec<TableRow>) {
+    fn walk(
+        ctx: &Ctx<'_>,
+        node: NodeId,
+        level: usize,
+        caps: &mut Vec<NodeId>,
+        rows: &mut Vec<TableRow>,
+    ) {
+        for &child in ctx.doc.children(node) {
+            match display_of(ctx, child) {
+                Some(Display::TableRow) => {
+                    let mut cells = Vec::new();
+                    cells_of(ctx, child, 0, &mut cells);
+                    rows.push(TableRow { node: child, cells });
+                }
+                Some(Display::None) | None => {}
+                Some(_) if ctx.doc.element(child).is_some_and(|e| e.tag == "caption") => {
+                    caps.push(child)
+                }
+                Some(Display::Table) => {}
+                Some(_) if level < 3 => walk(ctx, child, level + 1, caps, rows),
+                Some(_) => {}
+            }
+        }
+    }
+    fn cells_of(ctx: &Ctx<'_>, row: NodeId, level: usize, out: &mut Vec<(NodeId, usize)>) {
+        for &child in ctx.doc.children(row) {
+            match display_of(ctx, child) {
+                Some(Display::TableCell) => {
+                    let span = ctx
+                        .doc
+                        .element(child)
+                        .and_then(|e| e.attr("colspan"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 64);
+                    out.push((child, span));
+                }
+                Some(Display::None) | Some(Display::Table) | None => {}
+                Some(_) if level < 2 => cells_of(ctx, child, level + 1, out),
+                Some(_) => {}
+            }
+        }
+    }
+    let mut caps = Vec::new();
+    let mut rows = Vec::new();
+    walk(ctx, table, 0, &mut caps, &mut rows);
+    (caps, rows)
+}
+
+/// Width the content of a laid-out box needs (widest line or child).
+fn extent(lb: &LayoutBox) -> i32 {
+    if lb.style.display == Display::Table {
+        return lb.content.w;
+    }
+    let mut w = 0;
+    for line in &lb.lines {
+        if let (Some(first), Some(last)) = (line.fragments.first(), line.fragments.last()) {
+            w = w.max(last.rect.x + last.rect.w - first.rect.x);
+        }
+    }
+    for c in &lb.children {
+        let inner = match c.style.width {
+            Length::Px(px) => px,
+            _ => extent(c),
+        };
+        let side = |l: Length, used: i32| if l == Length::Auto { 0 } else { used.max(0) };
+        w = w.max(
+            side(c.style.margin[3], c.margin.left)
+                + c.border.left
+                + c.padding.left
+                + inner
+                + c.padding.right
+                + c.border.right
+                + side(c.style.margin[1], c.margin.right),
+        );
+    }
+    w
+}
+
+/// A cell's style as laid out inside its column: no margins, width from the
+/// column.
+fn cell_style(ctx: &Ctx<'_>, cell: NodeId) -> ComputedStyle {
+    let s = ctx
+        .styles
+        .get(cell)
+        .copied()
+        .unwrap_or(ComputedStyle::INITIAL);
+    ComputedStyle {
+        display: Display::Block,
+        margin: [Length::Px(0); 4],
+        width: Length::Auto,
+        ..s
+    }
+}
+
+/// Minimum and maximum border-box widths of a cell.
+fn cell_widths(ctx: &Ctx<'_>, cell: NodeId, depth: usize) -> (i32, i32) {
+    let style = cell_style(ctx, cell);
+    let measure = |cb: i32| {
+        let lb = layout_block(
+            ctx,
+            Some(cell),
+            style,
+            BlockContent::Element(cell),
+            0,
+            0,
+            cb,
+            depth,
+        );
+        extent(&lb) + lb.padding.left + lb.padding.right + lb.border.left + lb.border.right
+    };
+    let min = measure(1);
+    let max = measure(1 << 16).max(min);
+    match ctx.styles.get(cell).map(|s| s.width) {
+        // An explicit width fixes the column (but never below the content).
+        Some(Length::Px(px)) => {
+            let edges = style
+                .padding
+                .iter()
+                .filter_map(|p| p.resolve(0))
+                .sum::<i32>()
+                + style.border[1].used_width()
+                + style.border[3].used_width();
+            let w = (px + edges).max(min);
+            (w, w)
+        }
+        _ => (min, max),
+    }
+}
+
+/// Moves a laid-out box and everything inside it.
+fn translate(lb: &mut LayoutBox, dx: i32, dy: i32) {
+    lb.content.x += dx;
+    lb.content.y += dy;
+    translate_inside(lb, dx, dy);
+}
+
+fn translate_inside(lb: &mut LayoutBox, dx: i32, dy: i32) {
+    for line in &mut lb.lines {
+        line.rect.x += dx;
+        line.rect.y += dy;
+        for f in &mut line.fragments {
+            f.rect.x += dx;
+            f.rect.y += dy;
+        }
+    }
+    match &mut lb.marker {
+        Some(Marker::Square { rect, .. }) => {
+            rect.x += dx;
+            rect.y += dy;
+        }
+        Some(Marker::Text(f)) => {
+            f.rect.x += dx;
+            f.rect.y += dy;
+        }
+        None => {}
+    }
+    for c in &mut lb.children {
+        translate(c, dx, dy);
+    }
+}
+
+/// Lays out the rows and cells of `table` inside `lb`, a box sized for a
+/// containing block `cb` wide; returns the content height. Shrinks `lb` to its columns when its width is `auto`.
+fn layout_table(ctx: &Ctx<'_>, table: NodeId, lb: &mut LayoutBox, cb: i32, depth: usize) -> i32 {
+    let style = lb.style;
+    let sp = style.border_spacing;
+    let (captions, rows) = table_rows(ctx, table);
+    let ncols = rows
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.1).sum::<usize>())
+        .max()
+        .unwrap_or(0)
+        .min(256);
+    // Column minimum and maximum widths.
+    let mut min = alloc::vec![0i32; ncols];
+    let mut max = alloc::vec![0i32; ncols];
+    let mut spanning = Vec::new();
+    for row in &rows {
+        let mut col = 0;
+        for &(cell, span) in &row.cells {
+            if col >= ncols {
+                break;
+            }
+            let span = span.min(ncols - col);
+            let (lo, hi) = cell_widths(ctx, cell, depth + 2);
+            if span == 1 {
+                min[col] = min[col].max(lo);
+                max[col] = max[col].max(hi);
+            } else {
+                spanning.push((col, span, lo, hi));
+            }
+            col += span;
+        }
+    }
+    // Spanning cells widen their columns evenly when they need more room.
+    for (col, span, lo, hi) in spanning {
+        let gaps = sp * (span as i32 - 1);
+        for (w, need) in [(&mut min, lo), (&mut max, hi)] {
+            let have: i32 = w[col..col + span].iter().sum::<i32>() + gaps;
+            if need > have {
+                let extra = need - have;
+                for (i, c) in w[col..col + span].iter_mut().enumerate() {
+                    *c += extra / span as i32 + i32::from((i as i32) < extra % span as i32);
+                }
+            }
+        }
+    }
+    for i in 0..ncols {
+        max[i] = max[i].max(min[i]);
+    }
+    let spacing = sp * (ncols as i32 + 1);
+    let total_min: i32 = min.iter().sum::<i32>() + spacing;
+    let total_max: i32 = max.iter().sum::<i32>() + spacing;
+    // Table content width: explicit, or shrink-to-fit inside the space.
+    let available = lb.content.w;
+    let explicit = style.width != Length::Auto;
+    let width = if explicit {
+        available.max(total_min)
+    } else {
+        total_max.min(available).max(total_min)
+    };
+    let mut cols = min.clone();
+    if width >= total_max {
+        cols.clone_from(&max);
+        let extra = width - total_max;
+        let weight: i64 = max.iter().map(|&m| i64::from(m.max(1))).sum();
+        if extra > 0 && weight > 0 {
+            let mut given = 0;
+            for i in 0..ncols {
+                let share = (i64::from(extra) * i64::from(max[i].max(1)) / weight) as i32;
+                cols[i] += share;
+                given += share;
+            }
+            if let Some(last) = cols.last_mut() {
+                *last += extra - given;
+            }
+        }
+    } else if total_max > total_min {
+        let free = i64::from(width - total_min);
+        let range = i64::from(total_max - total_min);
+        for i in 0..ncols {
+            cols[i] += (i64::from(max[i] - min[i]) * free / range) as i32;
+        }
+    }
+    let table_w = if ncols == 0 {
+        width.min(available)
+    } else {
+        cols.iter().sum::<i32>() + spacing
+    };
+    // Auto margins centre the table in its containing block; so does a
+    // centring parent (`<center>`, `align=center`), as in other browsers.
+    let parent_centres = ctx
+        .doc
+        .parent(table)
+        .and_then(|p| ctx.styles.get(p))
+        .is_some_and(|p| p.text_align == TextAlign::Center);
+    let edges = lb.padding.left + lb.padding.right + lb.border.left + lb.border.right;
+    let auto = (
+        style.margin[3] == Length::Auto,
+        style.margin[1] == Length::Auto,
+    );
+    let left = if auto.1 && !auto.0 {
+        lb.margin.left
+    } else if auto.0 && !auto.1 {
+        cb - table_w - edges - lb.margin.right
+    } else if auto.0 || parent_centres {
+        (cb - table_w - edges) / 2
+    } else {
+        lb.margin.left
+    }
+    .max(0);
+    lb.content.x += left - lb.margin.left;
+    lb.margin.left = left;
+    lb.margin.right = cb - table_w - edges - left;
+    lb.content.w = table_w;
+    let (cx, cy) = (lb.content.x, lb.content.y);
+    let mut y = cy;
+    for cap in captions {
+        let s = ctx
+            .styles
+            .get(cap)
+            .copied()
+            .unwrap_or(ComputedStyle::INITIAL);
+        let s = ComputedStyle {
+            display: Display::Block,
+            ..s
+        };
+        let b = layout_block(
+            ctx,
+            Some(cap),
+            s,
+            BlockContent::Element(cap),
+            cx,
+            y,
+            table_w,
+            depth + 1,
+        );
+        let m = b.margin_box();
+        y = m.y + m.h;
+        lb.children.push(b);
+    }
+    y += sp;
+    for row in &rows {
+        let row_style = ctx
+            .styles
+            .get(row.node)
+            .copied()
+            .unwrap_or(ComputedStyle::INITIAL);
+        let mut cells = Vec::new();
+        let mut x = cx + sp;
+        let mut col = 0;
+        let mut height = match row_style.height {
+            Length::Px(px) => px,
+            _ => 0,
+        };
+        for &(cell, span) in &row.cells {
+            if col >= ncols {
+                break;
+            }
+            let span = span.min(ncols - col);
+            let w = cols[col..col + span].iter().sum::<i32>() + sp * (span as i32 - 1);
+            let s = cell_style(ctx, cell);
+            let b = layout_block(
+                ctx,
+                Some(cell),
+                s,
+                BlockContent::Element(cell),
+                x,
+                y,
+                w,
+                depth + 2,
+            );
+            height = height.max(b.border_box().h);
+            cells.push(b);
+            x += w + sp;
+            col += span;
+        }
+        // Cells stretch to the row; their content moves by vertical-align.
+        for b in &mut cells {
+            let extra = height - b.border_box().h;
+            let dy = match b.style.vertical_align {
+                VerticalAlign::Middle => extra / 2,
+                VerticalAlign::Bottom => extra,
+                VerticalAlign::Top | VerticalAlign::Baseline => 0,
+            };
+            translate_inside(b, 0, dy);
+            b.content.h += extra;
+        }
+        lb.children.push(LayoutBox {
+            node: Some(row.node),
+            label: label(ctx.doc, row.node),
+            style: ComputedStyle {
+                display: Display::Block,
+                margin: [Length::Px(0); 4],
+                padding: [Length::Px(0); 4],
+                border: ComputedStyle::INITIAL.border,
+                ..row_style
+            },
+            content: Rect {
+                x: cx,
+                y,
+                w: table_w,
+                h: height,
+            },
+            padding: Edges::default(),
+            border: Edges::default(),
+            margin: Edges::default(),
+            children: cells,
+            lines: Vec::new(),
+            marker: None,
+        });
+        y = (y + height + sp).min(MAX_HEIGHT);
+    }
+    y - cy
 }
 
 /// Collapses two adjacent vertical margins.
@@ -713,6 +1242,7 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
                 },
                 text,
                 style,
+                image: None,
             })
         }
         None => {
@@ -732,8 +1262,24 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
 
 /// Lays out the document's root element in a `width`×`height` viewport.
 pub fn layout(doc: &Document, styles: &StyleMap, width: i32, height: i32) -> Layout {
+    layout_with_images(doc, styles, width, height, &no_images)
+}
+
+/// Like [`layout`], with the natural sizes of the loaded `<img>` elements
+/// (the others are laid out as their `alt` text by the caller's DOM).
+pub fn layout_with_images(
+    doc: &Document,
+    styles: &StyleMap,
+    width: i32,
+    height: i32,
+    images: ImageSizes<'_>,
+) -> Layout {
     let width = width.max(1);
-    let ctx = Ctx { doc, styles };
+    let ctx = Ctx {
+        doc,
+        styles,
+        images,
+    };
     let root = doc
         .children(Document::ROOT)
         .iter()
@@ -885,15 +1431,16 @@ mod tests {
                 let end = r.find('>').unwrap();
                 let inner = &r[..end];
                 let (tag, attrs) = inner.split_once(' ').unwrap_or((inner, ""));
+                // Attributes: `name="value"` pairs separated by spaces.
                 let mut attributes = Vec::new();
-                if let Some(v) = attrs
-                    .strip_prefix("style=\"")
-                    .and_then(|a| a.strip_suffix('"'))
-                {
+                let mut a = attrs.trim();
+                while let Some((name, r)) = a.split_once("=\"") {
+                    let (value, r) = r.split_once('"').unwrap();
                     attributes.push(iron_dom::Attribute {
-                        name: "style".into(),
-                        value: v.into(),
+                        name: name.trim().into(),
+                        value: value.into(),
                     });
+                    a = r.trim();
                 }
                 let id = doc.append_element(*stack.last().unwrap(), tag, attributes);
                 if tag != "br" {
@@ -907,6 +1454,145 @@ mod tests {
             }
         }
         doc
+    }
+
+    fn table_of(l: &Layout) -> &LayoutBox {
+        &body(l).children[0]
+    }
+
+    fn run_images(html: &str, width: i32) -> Layout {
+        let doc = iron_html_like(html);
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet(&collect_author_css(&doc));
+        let styles = cascade(&doc, &ua, &[author]);
+        // Every <img> is a loaded 100x50 picture.
+        layout_with_images(&doc, &styles, width, 100, &|_| Some((100, 50)))
+    }
+
+    fn images_of(b: &LayoutBox, out: &mut Vec<Rect>) {
+        for line in &b.lines {
+            out.extend(
+                line.fragments
+                    .iter()
+                    .filter(|f| f.image.is_some())
+                    .map(|f| f.rect),
+            );
+        }
+        for c in &b.children {
+            images_of(c, out);
+        }
+    }
+
+    #[test]
+    fn images_are_sized_and_sit_on_the_baseline() {
+        let l = run_images(
+            "<html><body><p>ab<img></img>cd<img width=\"40\"></img></p></body></html>",
+            800,
+        );
+        let mut rects = Vec::new();
+        images_of(l.root.as_ref().unwrap(), &mut rects);
+        assert_eq!(rects.len(), 2);
+        // Natural size, then 40 wide keeping the 2:1 ratio.
+        assert_eq!((rects[0].w, rects[0].h), (100, 50));
+        assert_eq!((rects[1].w, rects[1].h), (40, 20));
+        // Bottoms on the same baseline; the line is as tall as the image
+        // plus the text descent.
+        assert_eq!(rects[0].y + 50, rects[1].y + 20);
+        // Too wide for the line: shrinks to fit.
+        let l = run_images(
+            "<html><body><p><img width=\"2000\"></img></p></body></html>",
+            600,
+        );
+        let mut rects = Vec::new();
+        images_of(l.root.as_ref().unwrap(), &mut rects);
+        assert_eq!(rects[0].w, 600 - 16);
+        assert_eq!(rects[0].h, (600 - 16) / 2);
+    }
+
+    #[test]
+    fn table_shrinks_to_its_columns() {
+        let l = run(
+            "<html><body><table><tr><td>aa</td><td>bbbb</td></tr></table></body></html>",
+            800,
+        );
+        let t = table_of(&l);
+        // Columns 2+24 and 2+48 (padding 1px), border-spacing 2px.
+        assert_eq!(t.content.w, 26 + 50 + 3 * 2);
+        assert_eq!(t.content.h, 2 + 22 + 2);
+        let row = &t.children[0];
+        assert_eq!(row.children.len(), 2);
+        assert_eq!(
+            row.children[0].border_box(),
+            Rect {
+                x: 10,
+                y: 10,
+                w: 26,
+                h: 22
+            }
+        );
+        assert_eq!(row.children[1].border_box().x, 10 + 26 + 2);
+        assert_eq!(row.children[1].lines[0].fragments[0].text, "bbbb");
+    }
+
+    #[test]
+    fn narrow_table_wraps_and_centres_cells_vertically() {
+        let l = run(
+            "<html><body><table><tr><td>aa bb</td><td>cccc</td></tr></table></body></html>",
+            116,
+        );
+        let t = table_of(&l);
+        let row = &t.children[0];
+        // min 26/50, max 62/50: the 18px left over go to the first column.
+        assert_eq!(row.children[0].border_box().w, 44);
+        assert_eq!(row.children[1].border_box().w, 50);
+        assert_eq!(row.children[0].lines.len(), 2);
+        assert_eq!(row.content.h, 42);
+        // The one-line cell is stretched and its text moved to the middle.
+        let c = &row.children[1];
+        assert_eq!(c.border_box().h, 42);
+        assert_eq!(c.lines[0].rect.y, row.content.y + 1 + 10);
+    }
+
+    #[test]
+    fn colspan_widens_the_spanned_columns() {
+        let l = run(
+            "<html><body><table><tr><td colspan=\"2\">wide wide wide</td></tr>\
+             <tr><td>a</td><td>b</td></tr></table></body></html>",
+            800,
+        );
+        let t = table_of(&l);
+        assert_eq!(t.children[0].children[0].border_box().w, 170);
+        assert_eq!(t.children[1].children[0].border_box().w, 84);
+        assert_eq!(t.children[1].children[1].border_box().x, 10 + 84 + 2);
+        assert_eq!(t.content.w, 84 + 84 + 3 * 2);
+    }
+
+    #[test]
+    fn explicit_width_table_in_centred_parent_is_centred() {
+        let l = run(
+            "<html><body><center><table style=\"width: 50%\"><tr><td>x</td></tr></table></center></body></html>",
+            216,
+        );
+        let t = &body(&l).children[0].children[0];
+        assert_eq!(t.content.w, 100);
+        assert_eq!(t.content.x, 8 + 50);
+    }
+
+    #[test]
+    fn positioned_boxes_are_left_out_and_hidden_overflow_is_dropped() {
+        let l = run(
+            "<html><body><div style=\"position: absolute\">menu</div>\
+             <p style=\"margin: 0\">a<span style=\"position: fixed\">X</span>b</p>\
+             <div style=\"height: 20px; overflow: hidden\"><p style=\"margin: 0\">uno</p>\
+             <p style=\"margin: 0\">dos</p></div></body></html>",
+            400,
+        );
+        let b = body(&l);
+        assert_eq!(b.children.len(), 2);
+        assert_eq!(b.children[0].lines[0].fragments[0].text, "ab");
+        let clipped = &b.children[1];
+        assert_eq!(clipped.content.h, 20);
+        assert_eq!(clipped.children.len(), 1);
     }
 
     fn body(l: &Layout) -> &LayoutBox {

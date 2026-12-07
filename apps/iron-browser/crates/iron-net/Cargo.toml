@@ -5,5 +5,6 @@ edition.workspace = true
 description = "IRON Browser networking: original crypto, TLS 1.3, HTTP/1.1 and URLs (no_std + alloc)"
 
 [dependencies]
+iron-image = { path = "../iron-image" }
 
 [dev-dependencies]

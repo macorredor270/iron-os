@@ -71,7 +71,13 @@ impl Poly1305 {
             (w(9) >> 6) & 0x3f03fff,
             (w(12) >> 8) & 0x00fffff,
         ];
-        Self { r, h: [0; 5], pad: [w(16), w(20), w(24), w(28)], buf: [0; 16], used: 0 }
+        Self {
+            r,
+            h: [0; 5],
+            pad: [w(16), w(20), w(24), w(28)],
+            buf: [0; 16],
+            used: 0,
+        }
     }
 
     fn blocks(&mut self, m: &[u8; 16], hibit: u32) {
@@ -222,7 +228,9 @@ mod tests {
             "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
         );
         let pkey: [u8; 32] =
-            unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b").try_into().unwrap();
+            unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+                .try_into()
+                .unwrap();
         let mut p = Poly1305::new(&pkey);
         p.update(b"Cryptographic Forum Research Group");
         assert_eq!(hex(&p.finish()), "a8061dc1305136c6c22b8baf0c0127a9");

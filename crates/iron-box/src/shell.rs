@@ -233,6 +233,47 @@ fn prompt() {
     write(1, " $ ");
 }
 
+/// Reads and executes a bounded shell script in the current shell process.
+/// This preserves built-in state such as cd and export. Syntax is the same
+/// single-command/pipeline grammar accepted by the interactive prompt.
+fn run_script(
+    path: &str,
+    env: &mut Vec<String>,
+    shell_pgid: usize,
+    shell_modes: Option<sys::Termios>,
+    jobs: &mut Vec<Job>,
+) -> Result<(), i64> {
+    const MAX_SCRIPT_BYTES: usize = 64 * 1024;
+    let fd = sys::openat(sys::AT_FDCWD, path, sys::O_RDONLY, 0)?;
+    let mut source = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let read_result = loop {
+        match sys::read(fd, &mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(count) => {
+                if source.len().saturating_add(count) > MAX_SCRIPT_BYTES {
+                    break Err(sys::E2BIG);
+                }
+                source.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    let _ = sys::close(fd);
+    read_result?;
+
+    let text = core::str::from_utf8(&source).map_err(|_| sys::EINVAL)?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        execute(line, env, shell_pgid, shell_modes, jobs);
+        reap_jobs(jobs);
+    }
+    Ok(())
+}
+
 fn builtin(
     command: &Command,
     env: &mut Vec<String>,
@@ -261,6 +302,17 @@ fn builtin(
                 .and_then(|s| s.parse::<i32>().ok())
                 .unwrap_or(0);
             sys::exit_group(code);
+        }
+        "source" | "." => {
+            let Some(path) = command.args.get(1) else {
+                diagnostic("source: expected a script path");
+                return Some(false);
+            };
+            if let Err(error) = run_script(path, env, shell_pgid, shell_modes, jobs) {
+                diagnostic(&format!("source: {path}: {}", sys::strerror(error)));
+                return Some(false);
+            }
+            Some(true)
         }
         "export" => {
             for variable in command.args.iter().skip(1) {
@@ -298,13 +350,14 @@ fn builtin(
                 return Some(false);
             };
             let job = &mut jobs[index];
-            if job.stopped {
-                if let Err(error) = sys::kill(-(job.pgid as isize), sys::SIGCONT) {
-                    diagnostic(&format!("bg: {}", sys::strerror(error)));
-                    return Some(false);
-                }
-                job.stopped = false;
+            // A stop event can arrive between the shell's last WNOHANG poll
+            // and this builtin. SIGCONT is harmless for a running group and
+            // closes that race without trusting the cached `stopped` bit.
+            if let Err(error) = sys::kill(-(job.pgid as isize), sys::SIGCONT) {
+                diagnostic(&format!("bg: {}", sys::strerror(error)));
+                return Some(false);
             }
+            job.stopped = false;
             write(1, &format!("[{}] {} &\n", job.id, job.command));
             Some(true)
         }
@@ -492,9 +545,7 @@ fn next_job_id(jobs: &[Job]) -> usize {
 /// Waits until every member exits or at least one member reports a stop.
 /// A continued event is consumed and waiting continues.
 fn wait_job(job: &mut Job) -> Result<bool, i64> {
-    let mut index = 0;
-    while index < job.pids.len() {
-        let pid = job.pids[index];
+    while let Some(&pid) = job.pids.first() {
         match sys::waitpid(pid, WUNTRACED | WCONTINUED) {
             Ok((_, status)) if status == 0xffff => {
                 job.stopped = false;
@@ -504,13 +555,11 @@ fn wait_job(job: &mut Job) -> Result<bool, i64> {
                 return Ok(true);
             }
             Ok(_) | Err(sys::ECHILD) => {
-                job.pids.remove(index);
-                continue;
+                job.pids.remove(0);
             }
-            Err(sys::EINTR) => continue,
+            Err(sys::EINTR) => {}
             Err(error) => return Err(error),
         }
-        index += 1;
     }
     Ok(false)
 }
@@ -537,16 +586,18 @@ fn foreground_job(
                 return Err(error);
             }
         }
-        if let Err(error) = sys::kill(-(job.pgid as isize), sys::SIGCONT) {
-            let _ = sys::tcsetpgrp(0, shell_pgid);
-            if let Some(modes) = shell_modes.as_ref() {
-                let _ = sys::tcsetattr(0, modes);
-            }
-            jobs.push(job);
-            return Err(error);
-        }
-        job.stopped = false;
     }
+    // Always resume after foregrounding. A fresh WUNTRACED event may not yet
+    // have reached reap_jobs, so `job.stopped` can lag the kernel's state.
+    if let Err(error) = sys::kill(-(job.pgid as isize), sys::SIGCONT) {
+        let _ = sys::tcsetpgrp(0, shell_pgid);
+        if let Some(modes) = shell_modes.as_ref() {
+            let _ = sys::tcsetattr(0, modes);
+        }
+        jobs.push(job);
+        return Err(error);
+    }
+    job.stopped = false;
 
     let stopped = wait_job(&mut job);
     if matches!(stopped, Ok(true)) {
@@ -708,7 +759,12 @@ fn run_pipeline(
     }
 
     if !pipeline.background {
-        sys::tcsetpgrp(0, process_group)?;
+        // Standard input may be a pipe (desktop terminal windows): without a
+        // terminal there is no foreground group to hand over (ENOTTY = 25).
+        match sys::tcsetpgrp(0, process_group) {
+            Ok(()) | Err(25) => {}
+            Err(error) => return Err(error),
+        }
     }
     let release = vec![1u8; count];
     let release_result = sys::write_all(barrier_write, &release);
@@ -769,15 +825,12 @@ fn run_pipeline(
             return Err(error);
         }
     };
-    restore_result?;
+    // No terminal (pipe input): nothing to restore (ENOTTY = 25).
+    match restore_result {
+        Ok(()) | Err(25) => {}
+        Err(error) => return Err(error),
+    }
     modes_restore?;
-    let after_modes = sys::tcgetattr(0)
-        .map(|modes| modes.lflag)
-        .unwrap_or(u32::MAX);
-    write(
-        2,
-        &format!("[debug shell termios restored lflag={after_modes:#x}]\n"),
-    );
     if stopped {
         if jobs.len() >= MAX_JOBS {
             for child in &job.pids {
@@ -828,20 +881,20 @@ fn execute(
 fn main() -> i32 {
     let shell_pgid = sys::getpgrp().unwrap_or(sys::getpid());
     let shell_modes = sys::tcgetattr(0).ok();
-    if let Some(modes) = shell_modes {
-        write(
-            2,
-            &format!("[debug shell termios initial lflag={:#x}]\n", modes.lflag),
-        );
-    } else {
-        write(2, "[debug shell termios initial unavailable]\n");
-    }
     let _ = sys::sigaction(2, on_sigint as *const () as usize, 0);
     let _ = sys::sigaction(sys::SIGTSTP, 1, 0);
     let _ = sys::sigaction(sys::SIGTTIN, 1, 0);
     let _ = sys::sigaction(sys::SIGTTOU, 1, 0);
     let mut environment = vec![String::from("PATH=/bin")];
     let mut jobs: Vec<Job> = Vec::new();
+    if let Some(script) = iron_rt::arg(1) {
+        if let Err(error) = run_script(script, &mut environment, shell_pgid, shell_modes, &mut jobs)
+        {
+            diagnostic(&format!("{script}: {}", sys::strerror(error)));
+            return 126;
+        }
+        return 0;
+    }
     write(1, "IRON OS user shell\nType 'help' for commands.\n");
     loop {
         reap_jobs(&mut jobs);

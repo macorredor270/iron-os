@@ -1,0 +1,12 @@
+[package]
+name = "iron-desktop"
+version.workspace = true
+edition.workspace = true
+
+# IRON OS graphical desktop: windows, top bar, terminal emulator and the
+# browser as a window. `#![no_std]` + `alloc`; the IRON OS host is in
+# `iron-browser-iron` (`/bin/iron-desktop`).
+[dependencies]
+iron-browser-core = { path = "../iron-browser-core" }
+iron-layout = { path = "../iron-layout" }
+iron-paint = { path = "../iron-paint" }

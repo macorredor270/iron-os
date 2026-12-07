@@ -601,3 +601,23 @@ fn init_heap() -> Result<(), &'static str> {
     puts(", grows on demand up to 224 MiB\n");
     Ok(())
 }
+
+/// Kernel window for device memory mappings (framebuffer), below the LAPIC.
+const DEVICE_WINDOW: u32 = 0xfe00_0000;
+const DEVICE_WINDOW_END: u32 = LAPIC_VIRTUAL;
+static DEVICE_NEXT: AtomicU32 = AtomicU32::new(DEVICE_WINDOW);
+
+/// Maps device memory (e.g. a PCI framebuffer BAR) in the shared device
+/// window; returns the kernel virtual address.
+pub fn map_device(physical: u64, size: u64) -> Option<u64> {
+    let start = (physical & !0xfff) as u32;
+    let pages = ((physical + size).next_multiple_of(0x1000) as u32 - start) / 0x1000;
+    let base = DEVICE_NEXT.fetch_add(pages * 0x1000, Ordering::Relaxed);
+    if base.checked_add(pages * 0x1000)? > DEVICE_WINDOW_END {
+        return None;
+    }
+    for i in 0..pages {
+        map_4k(base + i * 0x1000, start + i * 0x1000, WRITABLE).ok()?;
+    }
+    Some(base as u64 + (physical & 0xfff))
+}

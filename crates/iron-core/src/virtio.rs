@@ -3,6 +3,8 @@
 //! split virtqueues in polling mode. Used by the network and entropy
 //! drivers (H10). DMA memory comes from the platform frame allocator.
 
+extern crate alloc;
+
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
@@ -32,40 +34,57 @@ pub enum Transport {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod port {
     pub unsafe fn outb(port: u16, v: u8) {
-        unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nostack, preserves_flags)) }
+        unsafe {
+            core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nostack, preserves_flags))
+        }
     }
     pub unsafe fn outw(port: u16, v: u16) {
-        unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nostack, preserves_flags)) }
+        unsafe {
+            core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nostack, preserves_flags))
+        }
     }
     pub unsafe fn outl(port: u16, v: u32) {
-        unsafe { core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nostack, preserves_flags)) }
+        unsafe {
+            core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nostack, preserves_flags))
+        }
     }
     pub unsafe fn inb(port: u16) -> u8 {
         let v: u8;
-        unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nostack, preserves_flags)) }
+        unsafe {
+            core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nostack, preserves_flags))
+        }
         v
     }
     pub unsafe fn inw(port: u16) -> u16 {
         let v: u16;
-        unsafe { core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nostack, preserves_flags)) }
+        unsafe {
+            core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nostack, preserves_flags))
+        }
         v
     }
     pub unsafe fn inl(port: u16) -> u32 {
         let v: u32;
-        unsafe { core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nostack, preserves_flags)) }
+        unsafe {
+            core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nostack, preserves_flags))
+        }
         v
     }
 }
 
 // Legacy PCI register offsets.
-const PCI_HOST_FEATURES: u16 = 0x00;
-const PCI_GUEST_FEATURES: u16 = 0x04;
-const PCI_QUEUE_PFN: u16 = 0x08;
-const PCI_QUEUE_SIZE: u16 = 0x0c;
-const PCI_QUEUE_SELECT: u16 = 0x0e;
-const PCI_QUEUE_NOTIFY: u16 = 0x10;
-const PCI_STATUS: u16 = 0x12;
-const PCI_CONFIG: u16 = 0x14;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod pci_reg {
+    pub const PCI_HOST_FEATURES: u16 = 0x00;
+    pub const PCI_GUEST_FEATURES: u16 = 0x04;
+    pub const PCI_QUEUE_PFN: u16 = 0x08;
+    pub const PCI_QUEUE_SIZE: u16 = 0x0c;
+    pub const PCI_QUEUE_SELECT: u16 = 0x0e;
+    pub const PCI_QUEUE_NOTIFY: u16 = 0x10;
+    pub const PCI_STATUS: u16 = 0x12;
+    pub const PCI_CONFIG: u16 = 0x14;
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use pci_reg::*;
 
 // MMIO v1 register offsets.
 const MMIO_MAGIC: usize = 0x000;
@@ -155,6 +174,20 @@ impl Transport {
         }
     }
 
+    /// Writes byte `i` of the device-specific configuration.
+    pub fn set_config8(&self, i: usize, value: u8) {
+        match *self {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Transport::Pci { io } => unsafe { port::outb(io + PCI_CONFIG + i as u16, value) },
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            Transport::Pci { .. } => {}
+            Transport::Mmio { base } => {
+                // SAFETY: device configuration space.
+                unsafe { core::ptr::write_volatile((base + MMIO_CONFIG + i) as *mut u8, value) }
+            }
+        }
+    }
+
     /// Selects queue `q` and returns its maximum size (0 = absent).
     fn queue_max(&self, q: u16) -> u16 {
         match *self {
@@ -235,7 +268,8 @@ impl Queue {
         let used_off = (16 * n + 6 + 2 * n).next_multiple_of(4096);
         let bytes = used_off + (6 + 8 * n).next_multiple_of(4096);
         let pages = bytes / 4096;
-        let base = alloc_contiguous(hal, pages).ok_or("no contiguous DMA memory for a virtqueue")?;
+        let base =
+            alloc_contiguous(hal, pages).ok_or("no contiguous DMA memory for a virtqueue")?;
         let virt = (hal.phys_to_virt)(base);
         // SAFETY: freshly allocated frames, reachable through phys_to_virt.
         unsafe { core::ptr::write_bytes(virt, 0, bytes) };
@@ -271,7 +305,10 @@ impl Queue {
         unsafe {
             let idx_ptr = self.avail.add(2) as *mut u16;
             let idx = core::ptr::read_volatile(idx_ptr);
-            core::ptr::write_volatile(self.avail.add(4 + 2 * (idx % self.size) as usize) as *mut u16, i);
+            core::ptr::write_volatile(
+                self.avail.add(4 + 2 * (idx % self.size) as usize) as *mut u16,
+                i,
+            );
             fence(Ordering::SeqCst);
             core::ptr::write_volatile(idx_ptr, idx.wrapping_add(1));
         }
@@ -294,6 +331,11 @@ impl Queue {
             self.free.push(id);
             Some((id, len))
         }
+    }
+
+    /// The descriptor id the next `push` will use.
+    pub fn next_free(&self) -> Option<u16> {
+        self.free.last().copied()
     }
 
     pub fn queue_index(&self) -> u16 {
@@ -325,7 +367,11 @@ pub mod pci {
     use super::port;
 
     fn address(bus: u8, slot: u8, func: u8, off: u8) -> u32 {
-        0x8000_0000 | (bus as u32) << 16 | (slot as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xfc)
+        0x8000_0000
+            | (bus as u32) << 16
+            | (slot as u32) << 11
+            | (func as u32) << 8
+            | (off as u32 & 0xfc)
     }
 
     pub fn read32(bus: u8, slot: u8, func: u8, off: u8) -> u32 {
@@ -373,5 +419,49 @@ pub mod pci {
             }
         }
         None
+    }
+}
+
+/// Reads `want` bytes of entropy from a legacy virtio-rng device (polling)
+/// and resets it afterwards. Returns what the device delivered.
+pub fn rng_read(
+    t: Transport,
+    hal: DmaHal,
+    want: usize,
+    spin_limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    t.set_status(0);
+    t.set_status(STATUS_ACKNOWLEDGE);
+    t.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+    t.set_guest_features(0);
+    let mut q = Queue::new(&t, hal, 0, 8)?;
+    t.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
+    let frame = (hal.allocate_frame)().ok_or("no memory for the entropy buffer")?;
+    let virt = (hal.phys_to_virt)(frame);
+    let mut out = Vec::new();
+    let mut spins = 0;
+    while out.len() < want && spins < spin_limit {
+        q.push(frame, (want - out.len()).min(4096) as u32, true)
+            .ok_or("entropy queue full")?;
+        t.notify(0);
+        loop {
+            if let Some((_, len)) = q.pop_used() {
+                // SAFETY: the device wrote `len` bytes into the buffer.
+                let data = unsafe { core::slice::from_raw_parts(virt, (len as usize).min(4096)) };
+                out.extend_from_slice(data);
+                break;
+            }
+            spins += 1;
+            if spins >= spin_limit {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    t.set_status(0);
+    if out.is_empty() {
+        Err("virtio-rng returned no data")
+    } else {
+        Ok(out)
     }
 }

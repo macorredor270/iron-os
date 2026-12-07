@@ -141,7 +141,9 @@ mod nr {
     pub const EPOLL_PWAIT: usize = 281;
     pub const EPOLL_CTL: usize = 233;
     pub const EPOLL_CREATE1: usize = 291;
+    pub const CLOCK_GETTIME: usize = 228;
     pub const CLOCK_GETRES: usize = 229;
+    pub const GETTIMEOFDAY: usize = 96;
     pub const TGKILL: usize = 234;
     pub const UNAME: usize = 63;
     pub const FCNTL: usize = 72;
@@ -196,7 +198,9 @@ mod nr {
     pub const EPOLL_PWAIT: usize = 319;
     pub const EPOLL_CTL: usize = 255;
     pub const EPOLL_CREATE1: usize = 329;
+    pub const CLOCK_GETTIME: usize = 265;
     pub const CLOCK_GETRES: usize = 266;
+    pub const GETTIMEOFDAY: usize = 78;
     pub const TGKILL: usize = 270;
     pub const CLONE: usize = 120;
     pub const VFORK: usize = 190;
@@ -260,7 +264,9 @@ mod nr {
     pub const EPOLL_PWAIT: usize = 22;
     pub const EPOLL_CTL: usize = 21;
     pub const EPOLL_CREATE1: usize = 20;
+    pub const CLOCK_GETTIME: usize = 113;
     pub const CLOCK_GETRES: usize = 114;
+    pub const GETTIMEOFDAY: usize = 169;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
     pub const CLONE: usize = 220;
@@ -799,11 +805,39 @@ pub struct Timespec {
     pub nsec: i64,
 }
 
+#[cfg(target_pointer_width = "32")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timeval {
+    pub sec: i32,
+    pub usec: i32,
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timeval {
+    pub sec: i64,
+    pub usec: i64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct Timespec64 {
     sec: i64,
     nsec: i64,
+}
+
+pub fn clock_gettime(clock_id: usize) -> Result<Timespec, i64> {
+    let mut time = Timespec::default();
+    check(unsafe { syscall2(nr::CLOCK_GETTIME, clock_id, (&raw mut time) as usize) })?;
+    Ok(time)
+}
+
+pub fn gettimeofday() -> Result<Timeval, i64> {
+    let mut time = Timeval::default();
+    check(unsafe { syscall2(nr::GETTIMEOFDAY, (&raw mut time) as usize, 0) })?;
+    Ok(time)
 }
 
 pub fn clock_getres(clock_id: usize) -> Result<Timespec, i64> {

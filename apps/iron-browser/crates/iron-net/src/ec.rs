@@ -80,15 +80,25 @@ impl Ctx {
 
     fn infinity(&self) -> Point {
         let zero = alloc::vec![0u32; self.f.len()];
-        Point { x: self.f.to_mont(&[1]), y: self.f.to_mont(&[1]), z: zero }
+        Point {
+            x: self.f.to_mont(&[1]),
+            y: self.f.to_mont(&[1]),
+            z: zero,
+        }
     }
 
     fn affine(&self, x: &[u32], y: &[u32]) -> Point {
-        Point { x: self.f.to_mont(x), y: self.f.to_mont(y), z: self.f.to_mont(&[1]) }
+        Point {
+            x: self.f.to_mont(x),
+            y: self.f.to_mont(y),
+            z: self.f.to_mont(&[1]),
+        }
     }
 
     fn on_curve(&self, x: &[u32], y: &[u32]) -> bool {
-        if bigint::cmp(x, &self.f.n) != Ordering::Less || bigint::cmp(y, &self.f.n) != Ordering::Less {
+        if bigint::cmp(x, &self.f.n) != Ordering::Less
+            || bigint::cmp(y, &self.f.n) != Ordering::Less
+        {
             return false;
         }
         let f = &self.f;
@@ -108,7 +118,10 @@ impl Ctx {
         let delta = f.mul(&p.z, &p.z);
         let gamma = f.mul(&p.y, &p.y);
         let beta = f.mul(&p.x, &gamma);
-        let alpha = f.mul(&self.three, &f.mul(&f.sub(&p.x, &delta), &f.add(&p.x, &delta)));
+        let alpha = f.mul(
+            &self.three,
+            &f.mul(&f.sub(&p.x, &delta), &f.add(&p.x, &delta)),
+        );
         let beta4 = f.add(&f.add(&beta, &beta), &f.add(&beta, &beta));
         let x3 = f.sub(&f.mul(&alpha, &alpha), &f.add(&beta4, &beta4));
         let yz = f.add(&p.y, &p.z);
@@ -120,7 +133,11 @@ impl Ctx {
             f.add(&g2x4, &g2x4)
         };
         let y3 = f.sub(&f.mul(&alpha, &f.sub(&beta4, &x3)), &g8);
-        Point { x: x3, y: y3, z: z3 }
+        Point {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
     }
 
     fn add(&self, p: &Point, q: &Point) -> Point {
@@ -138,7 +155,11 @@ impl Ctx {
         let s1 = f.mul(&p.y, &f.mul(&q.z, &z2z2));
         let s2 = f.mul(&q.y, &f.mul(&p.z, &z1z1));
         if u1 == u2 {
-            return if s1 == s2 { self.double(p) } else { self.infinity() };
+            return if s1 == s2 {
+                self.double(p)
+            } else {
+                self.infinity()
+            };
         }
         let h = f.sub(&u2, &u1);
         let r = f.sub(&s2, &s1);
@@ -148,7 +169,11 @@ impl Ctx {
         let x3 = f.sub(&f.sub(&f.mul(&r, &r), &hhh), &f.add(&v, &v));
         let y3 = f.sub(&f.mul(&r, &f.sub(&v, &x3)), &f.mul(&s1, &hhh));
         let z3 = f.mul(&h, &f.mul(&p.z, &q.z));
-        Point { x: x3, y: y3, z: z3 }
+        Point {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
     }
 
     /// u1*G + u2*Q (Shamir's trick).
@@ -186,7 +211,10 @@ pub fn parse_point(curve: Curve, data: &[u8]) -> Option<(Limbs, Limbs)> {
     if data.len() != 1 + 2 * n || data[0] != 4 {
         return None;
     }
-    Some((bigint::from_be(&data[1..1 + n], 0), bigint::from_be(&data[1 + n..], 0)))
+    Some((
+        bigint::from_be(&data[1..1 + n], 0),
+        bigint::from_be(&data[1 + n..], 0),
+    ))
 }
 
 /// Verifies an ECDSA signature given (r, s) as big-endian integers and the
@@ -262,7 +290,11 @@ mod tests {
             nm1[0] -= 1;
             let zero = alloc::vec![0u32; 1];
             let p = ctx.mul2(&nm1, &g, &zero, &g);
-            assert_eq!(ctx.x_affine(&p).unwrap(), ctx.f.from_mont(&g.x), "{curve:?}");
+            assert_eq!(
+                ctx.x_affine(&p).unwrap(),
+                ctx.f.from_mont(&g.x),
+                "{curve:?}"
+            );
         }
     }
 }

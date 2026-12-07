@@ -39,11 +39,11 @@ qemu_case() {
     local arch="$1" log="$OUT/qemu-$1.log"
     shift
     set +e
-    # 1) --self-test; 2) interactive session: start page, Tab to the first
-    # link, Enter opens iron://demo, q quits; 3) a file written by the shell.
+    # 1) --self-test; 2) interactive session: start page, `g` + address
+    # opens iron://demo, q quits; 3) a file written by the shell.
     (sleep 8; printf 'run iron-browser --self-test\r'; sleep 12
      printf 'run iron-browser\r'; sleep 6
-     printf '\t'; sleep 2; printf '\r'; sleep 5; printf 'q'; sleep 2
+     printf 'g'; sleep 1; printf 'iron://demo\r'; sleep 5; printf 'q'; sleep 2
      printf 'sh\r'; sleep 1
      printf "echo '%s' > /tmp/b.html\r" "$HTML"; sleep 1
      printf 'iron-browser --dump-layout /tmp/b.html\r'; sleep 10

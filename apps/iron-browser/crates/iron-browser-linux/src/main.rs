@@ -9,6 +9,8 @@ use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
 usage: iron-browser [file.html | iron://page]      interactive text-mode browser
+       iron-browser --window [address]             graphical window (X11, also `ssh -X`)
+       iron-browser --screenshot <address> <out.png>  graphical view saved as PNG
        iron-browser <file.html> [options]
        iron-browser --self-test
 options:
@@ -29,6 +31,7 @@ fn fail(message: &str) -> ExitCode {
 }
 
 mod net;
+mod x11;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,9 +44,21 @@ fn main() -> ExitCode {
         return match client.fetch(&url, None) {
             Ok(r) => {
                 let text = r.text();
-                let title = core::html::parse(&text).map(|d| core::text::document_title(&d)).unwrap_or_default();
-                println!("url: {}\nstatus: {} {}\nsecurity: {}\nbody: {} bytes ({:?})\ntitle: {}\ncookies: {}\ntime: {} ms",
-                    r.url, r.status, r.reason, r.security, r.body.len(), r.content_type(), title, client.cookies.len(), start.elapsed().as_millis());
+                let title = core::html::parse(&text)
+                    .map(|d| core::text::document_title(&d))
+                    .unwrap_or_default();
+                println!(
+                    "url: {}\nstatus: {} {}\nsecurity: {}\nbody: {} bytes ({:?})\ntitle: {}\ncookies: {}\ntime: {} ms",
+                    r.url,
+                    r.status,
+                    r.reason,
+                    r.security,
+                    r.body.len(),
+                    r.content_type(),
+                    title,
+                    client.cookies.len(),
+                    start.elapsed().as_millis()
+                );
                 if args.iter().any(|a| a == "--body") {
                     println!("{text}");
                 }
@@ -60,6 +75,61 @@ fn main() -> ExitCode {
         } else {
             ExitCode::FAILURE
         };
+    }
+    if let Some(i) = args.iter().position(|a| a == "--desktop-screenshot") {
+        // The IRON OS desktop with a browser and a terminal window, as PNG.
+        let Some(out) = args.get(i + 1) else {
+            return fail("usage: iron-browser --desktop-screenshot <out.png> [address]");
+        };
+        let address = args
+            .get(i + 2)
+            .map_or_else(|| String::from(browser::HOME), |a| address_of(a));
+        let mut loader = LinuxLoader::new(None);
+        let mut desktop = iron_desktop::Desktop::new(1024, 768);
+        desktop.set_clock("12:00");
+        let term = desktop.open_terminal();
+        desktop.terminal_output(
+            term,
+            b"IRON OS user shell\nType 'help' for commands.\n\x1b[1;36miron\x1b[0m / $ ",
+        );
+        for c in "ls /bin".chars() {
+            desktop.handle(iron_desktop::Input::Key(browser::Key::Char(c)), &mut loader);
+        }
+        desktop.open_browser(&address, &mut loader);
+        desktop.handle(iron_desktop::Input::Move(700, 400), &mut loader);
+        let (frame, _) = desktop.frame();
+        if let Err(e) = std::fs::write(out, frame.to_png()) {
+            return fail(&format!("{out}: {e}"));
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--screenshot") {
+        // The graphical interface without a window: one frame as PNG.
+        let (Some(address), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
+            return fail("usage: iron-browser --screenshot <address> <out.png>");
+        };
+        let mut loader = LinuxLoader::new(None);
+        let start = std::time::Instant::now();
+        let mut gui = core::gui::Gui::new(1024, 720, &address_of(address), &mut loader);
+        let frame = gui.frame();
+        if let Err(e) = std::fs::write(out, frame.to_png()) {
+            return fail(&format!("{out}: {e}"));
+        }
+        println!(
+            "{} · {} · {} ms",
+            gui.browser.url,
+            gui.status(),
+            start.elapsed().as_millis()
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--window") {
+        let target = args
+            .iter()
+            .enumerate()
+            .find(|(j, a)| *j != i && !a.starts_with("--"))
+            .map_or_else(|| String::from(browser::HOME), |(_, a)| address_of(a));
+        return run_window(&target);
     }
     let mut input = None;
     let mut png = None;
@@ -178,7 +248,10 @@ struct LinuxLoader {
 
 impl LinuxLoader {
     fn new(status_row: Option<usize>) -> Self {
-        Self { client: None, status_row }
+        Self {
+            client: None,
+            status_row,
+        }
     }
 }
 
@@ -191,16 +264,30 @@ impl Loader for LinuxLoader {
         std::fs::read(path).map_err(|e| e.to_string())
     }
 
-    fn fetch(&mut self, url: &str, post: Option<&browser::Post>) -> Result<browser::Fetched, String> {
-        let parsed = iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
+    fn fetch(
+        &mut self,
+        url: &str,
+        post: Option<&browser::Post>,
+    ) -> Result<browser::Fetched, String> {
+        let parsed =
+            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
         let client = self.client.get_or_insert_with(net::client);
         if client.roots.is_empty() && parsed.is_https() {
-            return Err(format!("no hay certificados raíz de confianza ({})", net::ROOTS_PATH));
+            return Err(format!(
+                "no hay certificados raíz de confianza ({})",
+                net::ROOTS_PATH
+            ));
         }
-        let body = post.map(|p| iron_net::http::Body { content_type: &p.content_type, data: &p.body });
+        let body = post.map(|p| iron_net::http::Body {
+            content_type: &p.content_type,
+            data: &p.body,
+        });
         let r = client.fetch(&parsed, body)?;
         let content_type = r.content_type();
-        let text = if content_type.starts_with("text/") || content_type.contains("html") || content_type.contains("xml") {
+        let text = if content_type.starts_with("text/")
+            || content_type.contains("html")
+            || content_type.contains("xml")
+        {
             r.text().into_bytes()
         } else {
             r.body.clone()
@@ -274,4 +361,144 @@ fn run_interactive(target: &str) -> ExitCode {
     let _ = stdout.flush();
     let _ = stty(&[saved.as_str()]);
     ExitCode::SUCCESS
+}
+
+/// Browser key for an X11 keysym (Latin-1, Unicode and function keys).
+fn key_of(keysym: u32, state: u16) -> Option<browser::Key> {
+    use browser::Key;
+    let ctrl = state & 4 != 0;
+    Some(match keysym {
+        0xff0d | 0xff8d => Key::Enter,
+        0xff09 => Key::Tab,
+        0xfe20 => Key::BackTab,
+        0xff08 => Key::Backspace,
+        0xff1b => Key::Escape,
+        0xff52 => Key::Up,
+        0xff54 => Key::Down,
+        0xff55 => Key::PageUp,
+        0xff56 => Key::PageDown,
+        0xff50 => Key::Home,
+        0xff57 => Key::End,
+        0x63 | 0x43 if ctrl => Key::Interrupt,
+        0x20..=0x7e | 0xa0..=0xff => Key::Char(char::from_u32(keysym)?),
+        0x0100_0100..=0x0110_ffff => Key::Char(char::from_u32(keysym - 0x0100_0000)?),
+        _ => return None,
+    })
+}
+
+/// Graphical browser in an X11 window (B2).
+/// Runs of rows that differ between `old` (empty: nothing shown) and `new`.
+fn changed_rows(old: &[u32], new: &[u32], w: usize, h: usize) -> Vec<(usize, usize)> {
+    let differs = |y: usize| old.is_empty() || old[y * w..(y + 1) * w] != new[y * w..(y + 1) * w];
+    let mut runs = Vec::new();
+    let mut y = 0;
+    while y < h {
+        if !differs(y) {
+            y += 1;
+            continue;
+        }
+        let start = y;
+        while y < h && differs(y) {
+            y += 1;
+        }
+        runs.push((start, y));
+    }
+    runs
+}
+
+fn run_window(target: &str) -> ExitCode {
+    use core::gui::{Event, Gui};
+    let mut display = match x11::Display::open() {
+        Ok(d) => d,
+        Err(e) => return fail(&e),
+    };
+    let (w, h) = (1024, 720);
+    if let Err(e) = display.create_window("IRON Browser", w as u16, h as u16) {
+        return fail(&e);
+    }
+    let mut loader = LinuxLoader::new(None);
+    let mut gui = Gui::new(w, h, target, &mut loader);
+    let mut pixels: Vec<u32> = Vec::new();
+    // What the window shows (to send only the rows that change).
+    let mut on_screen: Vec<u32> = Vec::new();
+    let mut shown = None;
+    'events: loop {
+        // Wait for one event, then take every event already queued (mouse
+        // motion comes in bursts) before drawing once.
+        let mut force = false;
+        let mut first = true;
+        while first || display.pending() {
+            first = false;
+            let event = match display.next_event() {
+                Ok(e) => e,
+                Err(e) => return fail(&e),
+            };
+            let ev = match event {
+                x11::XEvent::Close => break 'events,
+                x11::XEvent::Expose => {
+                    force = true;
+                    on_screen.clear();
+                    None
+                }
+                x11::XEvent::Configure(cw, ch) => {
+                    if (cw, ch) == gui.size() {
+                        None
+                    } else {
+                        force = true;
+                        Some(Event::Resize(cw, ch))
+                    }
+                }
+                x11::XEvent::Motion(x, y) => Some(Event::Move(x, y)),
+                x11::XEvent::Button(1, x, y) => Some(Event::Click(x, y)),
+                x11::XEvent::Button(4, _, _) => Some(Event::Wheel(-1)),
+                x11::XEvent::Button(5, _, _) => Some(Event::Wheel(1)),
+                x11::XEvent::Button(8, _, _) => Some(Event::Key(browser::Key::Backspace)),
+                x11::XEvent::Button(..) => None,
+                x11::XEvent::Key(sym, state) => key_of(sym, state).map(Event::Key),
+            };
+            if let Some(ev) = ev {
+                let generation = gui.browser.generation;
+                if !gui.handle(ev, &mut loader) {
+                    break 'events;
+                }
+                force |= gui.browser.generation != generation || !matches!(ev, Event::Move(..));
+            }
+        }
+        // Pointer moves repaint only when what they point at changes.
+        let state = (gui.hover(), gui.status());
+        if force || shown.as_ref() != Some(&state) {
+            let frame = gui.frame();
+            let (w, h) = (frame.width, frame.height);
+            pixels.resize(w * h, 0);
+            core::gui::to_xrgb(&frame, &mut pixels, w);
+            if on_screen.len() != pixels.len() {
+                on_screen.clear();
+            }
+            for (y0, y1) in changed_rows(&on_screen, &pixels, w, h) {
+                if let Err(e) = display.put_rows(&pixels, w, y0, y1) {
+                    return fail(&e);
+                }
+            }
+            on_screen.clone_from(&pixels);
+            shown = Some(state);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_rows;
+
+    #[test]
+    fn only_changed_rows_are_sent() {
+        let old = vec![0u32; 4 * 5];
+        let mut new = old.clone();
+        new[4 + 1] = 7; // row 1
+        new[2 * 4] = 7; // row 2
+        new[4 * 4 + 3] = 7; // row 4
+        assert_eq!(changed_rows(&old, &new, 4, 5), [(1, 3), (4, 5)]);
+        assert_eq!(changed_rows(&[], &new, 4, 5), [(0, 5)]);
+        assert!(changed_rows(&new, &new, 4, 5).is_empty());
+    }
 }

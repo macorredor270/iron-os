@@ -53,7 +53,10 @@ impl Platform for LinuxNet {
     }
 
     fn now(&self) -> Option<i64> {
-        SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64)
     }
 }
 

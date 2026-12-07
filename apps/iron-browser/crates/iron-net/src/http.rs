@@ -22,6 +22,28 @@ pub trait Platform {
 pub const USER_AGENT: &str = "IRON-Browser/0.1 (IRON OS; motor propio; sin JavaScript)";
 /// Largest body accepted.
 pub const MAX_BODY: usize = 4 << 20;
+/// Largest body after decompression (gzip / deflate).
+pub const MAX_DECODED: usize = 16 << 20;
+
+/// Undoes `Content-Encoding: gzip | deflate` (other codings are refused
+/// in `Accept-Encoding`, so the body is returned as it came).
+pub fn decode_body(encoding: Option<&str>, body: Vec<u8>) -> Result<Vec<u8>, String> {
+    use iron_image::inflate::{InflateError, inflate_gzip, inflate_raw, inflate_zlib};
+    let coding = encoding.unwrap_or("").trim().to_ascii_lowercase();
+    let result = match coding.as_str() {
+        "gzip" | "x-gzip" => inflate_gzip(&body, MAX_DECODED),
+        // "deflate" should be zlib; some servers send raw DEFLATE.
+        "deflate" => inflate_zlib(&body, MAX_DECODED)
+            .or_else(|_| inflate_raw(&body, MAX_DECODED).map(|(d, _)| d)),
+        _ => return Ok(body),
+    };
+    result.map_err(|e| match e {
+        InflateError::TooLarge => {
+            format!("página demasiado grande (más de {} MiB)", MAX_DECODED >> 20)
+        }
+        _ => String::from("la respuesta comprimida está dañada"),
+    })
+}
 const MAX_REDIRECTS: usize = 10;
 
 #[derive(Clone, Debug)]
@@ -37,17 +59,23 @@ pub struct Response {
 
 impl Response {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 
     pub fn content_type(&self) -> String {
-        self.header("content-type").unwrap_or("text/html").to_ascii_lowercase()
+        self.header("content-type")
+            .unwrap_or("text/html")
+            .to_ascii_lowercase()
     }
 
     /// Body as UTF-8 text (ISO-8859-1/Windows-1252 converted).
     pub fn text(&self) -> String {
         let ct = self.content_type();
-        let latin1 = ct.contains("iso-8859-1") || ct.contains("windows-1252") || ct.contains("latin1");
+        let latin1 =
+            ct.contains("iso-8859-1") || ct.contains("windows-1252") || ct.contains("latin1");
         if latin1 || core::str::from_utf8(&self.body).is_err() && !ct.contains("utf-8") {
             self.body.iter().map(|&b| b as char).collect()
         } else {
@@ -104,7 +132,9 @@ impl CookieJar {
                 _ => {}
             }
         }
-        self.cookies.retain(|c| !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path));
+        self.cookies.retain(|c| {
+            !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+        });
         if !expired {
             self.cookies.push(cookie);
         }
@@ -171,7 +201,11 @@ pub struct Body<'a> {
 
 impl<P: Platform> Client<P> {
     pub fn new(platform: P, roots: RootStore) -> Self {
-        Self { platform, roots, cookies: CookieJar::default() }
+        Self {
+            platform,
+            roots,
+            cookies: CookieJar::default(),
+        }
     }
 
     /// GET (or POST with `body`) following redirects.
@@ -179,11 +213,14 @@ impl<P: Platform> Client<P> {
         let mut url = url.clone();
         let mut post = body.map(|b| (b.content_type.to_string(), b.data.to_vec()));
         for _ in 0..=MAX_REDIRECTS {
-            let resp = self.request(&url, post.as_ref().map(|(t, d)| (t.as_str(), d.as_slice())))?;
+            let resp =
+                self.request(&url, post.as_ref().map(|(t, d)| (t.as_str(), d.as_slice())))?;
             let location = resp.header("location").map(String::from);
             match (resp.status, location) {
                 (301 | 302 | 303 | 307 | 308, Some(loc)) => {
-                    let next = url.join(&loc).ok_or_else(|| format!("redirección no válida: {loc}"))?;
+                    let next = url
+                        .join(&loc)
+                        .ok_or_else(|| format!("redirección no válida: {loc}"))?;
                     if !matches!(resp.status, 307 | 308) {
                         post = None;
                     }
@@ -200,8 +237,12 @@ impl<P: Platform> Client<P> {
         let (mut stream, security) = if url.is_https() {
             let mut random = [0u8; 96];
             self.platform.random(&mut random);
-            let config = Config { roots: &self.roots, now: self.platform.now() };
-            let tls = TlsStream::connect(conn, &url.host, &config, &random).map_err(|e: TlsError| e.to_string())?;
+            let config = Config {
+                roots: &self.roots,
+                now: self.platform.now(),
+            };
+            let tls = TlsStream::connect(conn, &url.host, &config, &random)
+                .map_err(|e: TlsError| e.to_string())?;
             let desc = tls::describe(&tls.info);
             (Stream::Tls(Box::new(tls)), desc)
         } else {
@@ -209,7 +250,7 @@ impl<P: Platform> Client<P> {
         };
         let method = if body.is_some() { "POST" } else { "GET" };
         let mut req = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: es-ES,es;q=0.9,en;q=0.6\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: es-ES,es;q=0.9,en;q=0.6\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
             url.path,
             url.authority()
         );
@@ -217,7 +258,10 @@ impl<P: Platform> Client<P> {
             req.push_str(&format!("Cookie: {c}\r\n"));
         }
         if let Some((ct, data)) = body {
-            req.push_str(&format!("Content-Type: {ct}\r\nContent-Length: {}\r\n", data.len()));
+            req.push_str(&format!(
+                "Content-Type: {ct}\r\nContent-Length: {}\r\n",
+                data.len()
+            ));
         }
         req.push_str("\r\n");
         let mut bytes = req.into_bytes();
@@ -249,7 +293,10 @@ impl<P: Platform> Client<P> {
         if !version.starts_with("HTTP/1.") {
             return Err(format!("respuesta no HTTP: {status_line}"));
         }
-        let status: u16 = sp.next().and_then(|s| s.parse().ok()).ok_or("código HTTP inválido")?;
+        let status: u16 = sp
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or("código HTTP inválido")?;
         let reason = sp.next().unwrap_or("").to_string();
         let mut headers = Vec::new();
         for line in lines {
@@ -263,10 +310,17 @@ impl<P: Platform> Client<P> {
             }
         }
         let mut rest = raw[header_end + 4..].to_vec();
-        let get = |name: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
-        let chunked = get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        let chunked =
+            get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
         let length: Option<usize> = get("content-length").and_then(|v| v.parse().ok());
-        let no_body = method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+        let no_body =
+            method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
         let body = if no_body {
             Vec::new()
         } else if chunked {
@@ -280,7 +334,10 @@ impl<P: Platform> Client<P> {
                 }
                 rest.extend_from_slice(&buf[..n]);
                 if rest.len() > MAX_BODY {
-                    return Err(format!("página demasiado grande (más de {} MiB)", MAX_BODY >> 20));
+                    return Err(format!(
+                        "página demasiado grande (más de {} MiB)",
+                        MAX_BODY >> 20
+                    ));
                 }
             }
             rest.truncate(want.min(rest.len()));
@@ -289,7 +346,15 @@ impl<P: Platform> Client<P> {
         if let Stream::Tls(t) = &mut stream {
             t.close();
         }
-        Ok(Response { url: url.clone(), status, reason, headers, body, security })
+        let body = decode_body(get("content-encoding").as_deref(), body)?;
+        Ok(Response {
+            url: url.clone(),
+            status,
+            reason,
+            headers,
+            body,
+            security,
+        })
     }
 }
 
@@ -297,7 +362,10 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn read_chunked<C: Transport>(stream: &mut Stream<C>, mut data: Vec<u8>) -> Result<Vec<u8>, String> {
+fn read_chunked<C: Transport>(
+    stream: &mut Stream<C>,
+    mut data: Vec<u8>,
+) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     let mut buf = [0u8; 16384];
     let mut pos = 0;
@@ -330,7 +398,10 @@ fn read_chunked<C: Transport>(stream: &mut Stream<C>, mut data: Vec<u8>) -> Resu
         }
         body.extend_from_slice(&data[start..start + size]);
         if body.len() > MAX_BODY {
-            return Err(format!("página demasiado grande (más de {} MiB)", MAX_BODY >> 20));
+            return Err(format!(
+                "página demasiado grande (más de {} MiB)",
+                MAX_BODY >> 20
+            ));
         }
         pos = start + size + 2;
     }
@@ -339,6 +410,19 @@ fn read_chunked<C: Transport>(stream: &mut Stream<C>, mut data: Vec<u8>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_bodies() {
+        let text = b"<p>hola</p>".to_vec();
+        assert_eq!(decode_body(None, text.clone()).unwrap(), text);
+        // "hola" as a raw DEFLATE stored block, then as zlib.
+        let raw = alloc::vec![1, 4, 0, 0xfb, 0xff, b'h', b'o', b'l', b'a'];
+        assert_eq!(decode_body(Some("deflate"), raw).unwrap(), b"hola");
+        let mut zlib = alloc::vec![0x78, 0x01, 1, 4, 0, 0xfb, 0xff, b'h', b'o', b'l', b'a'];
+        zlib.extend_from_slice(&iron_image::inflate::adler32(b"hola").to_be_bytes());
+        assert_eq!(decode_body(Some("Deflate"), zlib).unwrap(), b"hola");
+        assert!(decode_body(Some("gzip"), b"not gzip".to_vec()).is_err());
+    }
 
     #[test]
     fn cookies() {
@@ -351,7 +435,11 @@ mod tests {
         assert_eq!(jar.header_for(&u).unwrap(), "SOCS=abc; NID=1");
         let consent = Url::parse("https://consent.google.com/save").unwrap();
         assert_eq!(jar.header_for(&consent).unwrap(), "SOCS=abc");
-        assert!(jar.header_for(&Url::parse("http://www.google.com/").unwrap()).unwrap() == "NID=1");
+        assert!(
+            jar.header_for(&Url::parse("http://www.google.com/").unwrap())
+                .unwrap()
+                == "NID=1"
+        );
         jar.store(&u, "NID=gone; Max-Age=0");
         assert_eq!(jar.header_for(&u).unwrap(), "SOCS=abc");
     }

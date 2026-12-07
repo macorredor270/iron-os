@@ -1,0 +1,80 @@
+//! IRON Browser image decoding, written from scratch (`#![no_std]` +
+//! `alloc`): DEFLATE/zlib/gzip decompression shared with HTTP, and image
+//! formats decoded to 8-bit RGBA.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod gif;
+pub mod inflate;
+pub mod jpeg;
+mod math;
+pub mod png;
+pub mod svg;
+
+use alloc::vec::Vec;
+
+/// Largest image accepted (pixels): 4096 × 4096.
+pub const MAX_PIXELS: usize = 4096 * 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageError {
+    /// Not a format this decoder reads (or a variant it does not support).
+    Unsupported,
+    Truncated,
+    Corrupt,
+    TooLarge,
+}
+
+/// A decoded image: 8-bit RGBA, rows top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+impl Image {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            rgba: alloc::vec![0; width * height * 4],
+        }
+    }
+
+    pub fn get(&self, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * self.width + x) * 4;
+        [
+            self.rgba[i],
+            self.rgba[i + 1],
+            self.rgba[i + 2],
+            self.rgba[i + 3],
+        ]
+    }
+
+    pub fn set(&mut self, x: usize, y: usize, px: [u8; 4]) {
+        if x < self.width && y < self.height {
+            let i = (y * self.width + x) * 4;
+            self.rgba[i..i + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+/// Decodes any supported format, recognised by its first bytes.
+pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
+    if png::is_png(data) {
+        return png::decode(data);
+    }
+    if jpeg::is_jpeg(data) {
+        return jpeg::decode(data);
+    }
+    if gif::is_gif(data) {
+        return gif::decode(data);
+    }
+    if svg::is_svg(data) {
+        return svg::decode(data);
+    }
+    Err(ImageError::Unsupported)
+}

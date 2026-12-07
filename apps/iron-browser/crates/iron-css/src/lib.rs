@@ -23,6 +23,7 @@
 
 extern crate alloc;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_dom::{Document, ElementData, NodeId, NodeKind};
@@ -518,7 +519,13 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
 pub const USER_AGENT_CSS: &str = "
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, header, footer,
 main, nav, section, article, aside, address, blockquote, figure, figcaption,
-form, fieldset, hr, pre, table, tr, center, details, summary { display: block }
+form, fieldset, hr, pre, center, details, summary, caption { display: block }
+table { display: table; border-spacing: 2px }
+thead, tbody, tfoot { display: table-row-group }
+tr { display: table-row }
+td, th { display: table-cell; padding: 1px; vertical-align: middle }
+th { text-align: center }
+caption { text-align: center }
 li { display: list-item }
 head, style, script, title, meta, link, base, template { display: none }
 body { margin: 8px }
@@ -550,6 +557,21 @@ pub enum Display {
     Inline,
     ListItem,
     None,
+    Table,
+    /// `thead`, `tbody`, `tfoot`.
+    TableRowGroup,
+    TableRow,
+    TableCell,
+}
+
+/// `vertical-align`, as far as table cells use it (`baseline` is laid out
+/// as `top`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,6 +624,14 @@ pub struct ComputedStyle {
     pub border: [BorderSide; 4],
     pub width: Length,
     pub height: Length,
+    pub vertical_align: VerticalAlign,
+    /// `border-spacing` in px (inherited; one value for both axes).
+    pub border_spacing: i32,
+    /// `position: absolute | fixed`: taken out of the flow. Positioned
+    /// layout is not implemented yet, so such boxes are not laid out.
+    pub out_of_flow: bool,
+    /// `overflow: hidden | clip` (content past a fixed height is dropped).
+    pub clips: bool,
 }
 
 impl ComputedStyle {
@@ -619,6 +649,10 @@ impl ComputedStyle {
         border: [BORDER_NONE; 4],
         width: Length::Auto,
         height: Length::Auto,
+        vertical_align: VerticalAlign::Baseline,
+        border_spacing: 0,
+        out_of_flow: false,
+        clips: false,
     };
 
     /// Initial values with inherited properties taken from `parent`.
@@ -630,6 +664,7 @@ impl ComputedStyle {
             underline: parent.underline,
             text_align: parent.text_align,
             white_space: parent.white_space,
+            border_spacing: parent.border_spacing,
             ..Self::INITIAL
         }
     }
@@ -687,10 +722,18 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
     match name {
         "display" => {
             style.display = match lower.as_str() {
-                "block" => Display::Block,
-                "inline" | "inline-block" => Display::Inline,
+                "block" | "flex" | "grid" | "flow-root" | "table-caption" => Display::Block,
+                "inline" | "inline-block" | "inline-flex" | "inline-grid" | "contents" => {
+                    Display::Inline
+                }
                 "list-item" => Display::ListItem,
                 "none" => Display::None,
+                "table" | "inline-table" => Display::Table,
+                "table-row-group" | "table-header-group" | "table-footer-group" => {
+                    Display::TableRowGroup
+                }
+                "table-row" => Display::TableRow,
+                "table-cell" => Display::TableCell,
                 _ => return,
             }
         }
@@ -749,6 +792,26 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 style.underline = true;
             } else if lower == "none" {
                 style.underline = false;
+            }
+        }
+        "vertical-align" => {
+            style.vertical_align = match lower.as_str() {
+                "top" | "text-top" => VerticalAlign::Top,
+                "middle" => VerticalAlign::Middle,
+                "bottom" | "text-bottom" => VerticalAlign::Bottom,
+                _ => VerticalAlign::Baseline,
+            }
+        }
+        "position" => style.out_of_flow = matches!(lower.as_str(), "absolute" | "fixed"),
+        "overflow" | "overflow-y" => {
+            style.clips = matches!(
+                words.first().map(|w| w.to_ascii_lowercase()).as_deref(),
+                Some("hidden" | "clip")
+            )
+        }
+        "border-spacing" => {
+            if let Some(Length::Px(px)) = words.first().and_then(|w| parse_length(w, em, false)) {
+                style.border_spacing = px.clamp(0, 100);
             }
         }
         "white-space" => {
@@ -882,6 +945,10 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "text-align" => style.text_align = source.text_align,
         "text-decoration" => style.underline = source.underline,
         "white-space" => style.white_space = source.white_space,
+        "vertical-align" => style.vertical_align = source.vertical_align,
+        "border-spacing" => style.border_spacing = source.border_spacing,
+        "position" => style.out_of_flow = source.out_of_flow,
+        "overflow" | "overflow-y" => style.clips = source.clips,
         "width" => style.width = source.width,
         "height" => style.height = source.height,
         "margin" => style.margin = source.margin,
@@ -912,10 +979,120 @@ impl StyleMap {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
     UserAgent,
+    /// Presentational HTML attributes (`bgcolor`, `width`, `align`…).
+    Hint,
     Author,
     Inline,
     AuthorImportant,
     InlineImportant,
+}
+
+/// HTML length attribute (`width="80%"`, `width=120`) as CSS text.
+fn html_length(value: &str) -> Option<String> {
+    let v = value.trim();
+    let digits = v.trim_end_matches('%').trim_end_matches("px");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(if v.ends_with('%') {
+        format!("{digits}%")
+    } else {
+        format!("{digits}px")
+    })
+}
+
+/// The nearest `<table>` ancestor of a cell or row.
+fn table_of(doc: &Document, mut node: NodeId) -> Option<&ElementData> {
+    for _ in 0..4 {
+        node = doc.parent(node)?;
+        let e = doc.element(node)?;
+        if e.tag == "table" {
+            return Some(e);
+        }
+    }
+    None
+}
+
+/// Declarations equivalent to an element's presentational attributes.
+fn presentational_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
+    let mut out = Vec::new();
+    let Some(e) = doc.element(node) else {
+        return out;
+    };
+    let mut push = |name: &str, value: String| {
+        out.push(Declaration {
+            name: String::from(name),
+            value,
+            important: false,
+        })
+    };
+    let tag = e.tag.as_str();
+    if let Some(c) = e.attr("bgcolor") {
+        push("background-color", String::from(c));
+    }
+    if matches!(tag, "body" | "font") {
+        if let Some(c) = e.attr(if tag == "body" { "text" } else { "color" }) {
+            push("color", String::from(c));
+        }
+    }
+    if matches!(tag, "table" | "td" | "th" | "col" | "hr" | "img" | "iframe") {
+        if let Some(w) = e.attr("width").and_then(html_length) {
+            push("width", w);
+        }
+    }
+    if matches!(tag, "td" | "th" | "tr" | "img") {
+        if let Some(h) = e.attr("height").and_then(html_length) {
+            push("height", h);
+        }
+    }
+    match (tag, e.attr("align").map(str::to_ascii_lowercase).as_deref()) {
+        ("table", Some("center")) => {
+            push("margin-left", String::from("auto"));
+            push("margin-right", String::from("auto"));
+        }
+        ("td" | "th" | "tr" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6", Some(a))
+            if matches!(a, "left" | "center" | "right") =>
+        {
+            push("text-align", String::from(a));
+        }
+        _ => {}
+    }
+    if matches!(tag, "td" | "th" | "tr") {
+        if let Some(v) = e.attr("valign") {
+            push("vertical-align", v.to_ascii_lowercase());
+        }
+    }
+    if tag == "table" {
+        if doc.quirks {
+            // Quirks mode: tables start a new text-align (like other browsers).
+            push("text-align", String::from("left"));
+        }
+        if let Some(sp) = e.attr("cellspacing").and_then(html_length) {
+            push("border-spacing", sp);
+        }
+        if let Some(b) = e
+            .attr("border")
+            .and_then(html_length)
+            .filter(|b| b != "0px")
+        {
+            push("border", format!("{b} solid #808080"));
+        }
+    }
+    if matches!(tag, "td" | "th") {
+        if let Some(table) = table_of(doc, node) {
+            if let Some(p) = table.attr("cellpadding").and_then(html_length) {
+                push("padding", p);
+            }
+            if table
+                .attr("border")
+                .and_then(html_length)
+                .is_some_and(|b| b != "0px")
+            {
+                push("border", String::from("1px solid #808080"));
+            }
+        }
+    }
+    out
 }
 
 /// Concatenated text of every `<style>` element, in document order.
@@ -970,6 +1147,11 @@ pub fn cascade(doc: &Document, user_agent: &Stylesheet, author: &[Stylesheet]) -
                     }
                 }
             }
+        }
+        let hints = presentational_hints(doc, node);
+        for d in &hints {
+            order += 1;
+            matched.push(((Level::Hint, (0, 0, 0), order), d));
         }
         let inline = element
             .attr("style")

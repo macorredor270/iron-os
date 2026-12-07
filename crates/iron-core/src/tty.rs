@@ -88,8 +88,7 @@ impl Termios {
             && self.lflag & !(ICANON | ECHO | ECHOE | ISIG) == 0
             // When echo is enabled, visual erase is implemented only with ECHOE.
             && (self.lflag & ECHO == 0 || self.lflag & ECHOE != 0)
-            && self.cc[VTIME] == 0
-            && self.cc[VMIN] == 1
+            // Noncanonical VMIN/VTIME values are implemented by read().
             && self.cc[VEOF] == default.cc[VEOF]
             && self.cc[VERASE] == default.cc[VERASE]
             && self.cc[VKILL] == default.cc[VKILL]
@@ -405,13 +404,7 @@ fn deliver_tty_signal(signal: u32, settings: Termios) -> bool {
     flush_input();
     LAST_SIGNAL.store(signal, Ordering::Release);
     SIGNAL_EPOCH.fetch_add(1, Ordering::AcqRel);
-    echo(b"[TTY-SIGNAL-QUEUED-BEGIN]\r\n");
-    let queued = crate::process::signal_terminal_foreground_group(signal);
-    echo(if queued.is_ok() {
-        b"[TTY-SIGNAL-QUEUED-OK]\r\n"
-    } else {
-        b"[TTY-SIGNAL-QUEUED-ERR]\r\n"
-    });
+    let _ = crate::process::signal_terminal_foreground_group(signal);
     // Wake a reader of the TTY even when it is blocked in a noncanonical
     // read. It checks the signal epoch and returns EINTR to the syscall edge.
     sched::wake(channel());
@@ -503,10 +496,96 @@ pub fn try_read(buffer: &mut [u8]) -> Result<Option<usize>, i64> {
 /// Process TTY read: blocks until the line discipline can return data. A
 /// zero-length read returns 0 at once, like Linux. Only one reader is expected
 /// at a time (the foreground program).
+/// Noncanonical reads implement all four Linux VMIN/VTIME combinations:
+/// immediate, first-byte timeout, minimum-byte blocking, and inter-byte timeout.
+fn read_noncanonical(buffer: &mut [u8], settings: Termios) -> Result<usize, i64> {
+    let minimum = (settings.cc[VMIN] as usize).min(buffer.len());
+    let timeout_ms = (settings.cc[VTIME] as u64).saturating_mul(100);
+    let mut total = 0usize;
+    let mut first_byte_seen = false;
+    let mut observed_signal = SIGNAL_EPOCH.load(Ordering::Acquire);
+
+    loop {
+        if total < buffer.len() {
+            match try_read(&mut buffer[total..]) {
+                Ok(Some(count)) => {
+                    total += count;
+                    if total == buffer.len() || total >= minimum {
+                        return Ok(total);
+                    }
+                    if count != 0 {
+                        first_byte_seen = true;
+                    }
+                    // VMIN=0 completes as soon as at least one byte is ready.
+                    if minimum == 0 && total != 0 {
+                        return Ok(total);
+                    }
+                }
+                Ok(None) => {}
+                Err(crate::errno::EINTR) if total != 0 => return Ok(total),
+                Err(error) => return Err(error),
+            }
+        }
+
+        // POSIX/Linux cases:
+        // VMIN=0,VTIME=0: return whatever is available, including zero.
+        if minimum == 0 && timeout_ms == 0 {
+            return Ok(total);
+        }
+        // VMIN=0,VTIME>0: timer starts with the read call.
+        // VMIN>0,VTIME=0: wait until the requested minimum is available.
+        // VMIN>0,VTIME>0: wait indefinitely for the first byte, then restart
+        // the inter-byte timer each time additional input arrives.
+        let wait_ms = if timeout_ms == 0 {
+            None
+        } else if minimum == 0 || first_byte_seen {
+            Some(timeout_ms)
+        } else {
+            None
+        };
+        let resumed = sched::wait_until_timeout(channel(), wait_ms, || {
+            raw_pending()
+                || SIGNAL_EPOCH.load(Ordering::Acquire) != observed_signal
+                || crate::process::current_has_unblocked_signal()
+        });
+        if !resumed {
+            return Ok(total);
+        }
+
+        let current_epoch = SIGNAL_EPOCH.load(Ordering::Acquire);
+        if current_epoch != observed_signal {
+            observed_signal = current_epoch;
+            let signal = LAST_SIGNAL.load(Ordering::Acquire);
+            if crate::process::current_signal_interrupts(signal) {
+                return if total != 0 {
+                    Ok(total)
+                } else {
+                    Err(crate::errno::EINTR)
+                };
+            }
+        }
+        if crate::process::current_has_unblocked_signal() {
+            return if total != 0 {
+                Ok(total)
+            } else {
+                Err(crate::errno::EINTR)
+            };
+        }
+    }
+}
+
+/// Process TTY read. Canonical mode waits for a complete line; noncanonical
+/// mode honours VMIN/VTIME. O_NONBLOCK intentionally uses try_read() directly,
+/// returning available bytes immediately or EAGAIN regardless of VMIN/VTIME.
 pub fn read(buffer: &mut [u8]) -> Result<usize, i64> {
     if buffer.is_empty() {
         return Ok(0);
     }
+    let settings = get_termios();
+    if !settings.canonical() {
+        return read_noncanonical(buffer, settings);
+    }
+
     let mut observed_signal = SIGNAL_EPOCH.load(Ordering::Acquire);
     loop {
         if let Some(count) = try_read(buffer)? {
@@ -525,11 +604,6 @@ pub fn read(buffer: &mut [u8]) -> Result<usize, i64> {
             observed_signal = current_epoch;
             let signal = LAST_SIGNAL.load(Ordering::Acquire);
             let interrupts = crate::process::current_signal_interrupts(signal);
-            echo(if interrupts {
-                b"[TTY-READ-EINTR]\r\n"
-            } else {
-                b"[TTY-READ-NOT-INTERRUPTED]\r\n"
-            });
             if interrupts {
                 return Err(crate::errno::EINTR);
             }
@@ -559,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn termios_accepts_canonical_echo_and_minimal_raw_modes_only() {
+    fn termios_accepts_canonical_echo_and_all_vmin_vtime_modes() {
         let default = Termios::default_console();
         assert!(default.supported());
         let raw = Termios {
@@ -567,15 +641,19 @@ mod tests {
             ..default
         };
         assert!(raw.supported());
-        let timed = Termios {
-            cc: {
-                let mut cc = default.cc;
-                cc[VTIME] = 1;
-                cc
-            },
-            ..default
-        };
-        assert!(!timed.supported());
+        for (minimum, time) in [(0, 0), (0, 5), (4, 0), (4, 5)] {
+            let settings = Termios {
+                lflag: 0,
+                cc: {
+                    let mut cc = default.cc;
+                    cc[VMIN] = minimum;
+                    cc[VTIME] = time;
+                    cc
+                },
+                ..default
+            };
+            assert!(settings.supported(), "VMIN={minimum}, VTIME={time}");
+        }
         let echo_without_visual_erase = Termios {
             lflag: ICANON | ECHO,
             ..default

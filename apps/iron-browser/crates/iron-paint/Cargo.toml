@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 iron-layout = { path = "../iron-layout" }
 iron-dom = { path = "../iron-dom" }
+iron-image = { path = "../iron-image" }

@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 pub mod browser;
 pub mod forms;
+pub mod gui;
 pub mod text;
 
 pub use iron_css as css;
@@ -173,6 +174,7 @@ pub fn display_counts(list: &[DisplayItem]) -> (usize, usize, usize) {
         DisplayItem::Rect { .. } => (r + 1, t, l),
         DisplayItem::Text { .. } => (r, t + 1, l),
         DisplayItem::Logo { .. } => (r, t, l + 1),
+        DisplayItem::Image { .. } => (r, t, l),
     })
 }
 

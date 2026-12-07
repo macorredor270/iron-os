@@ -10,3 +10,4 @@ iron-html = { path = "../iron-html" }
 iron-css = { path = "../iron-css" }
 iron-layout = { path = "../iron-layout" }
 iron-paint = { path = "../iron-paint" }
+iron-image = { path = "../iron-image" }

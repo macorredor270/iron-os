@@ -44,6 +44,8 @@ const ICANON: u32 = 0x0002;
 const ECHO: u32 = 0x0008;
 
 fn check_termios_raw() {
+    const VTIME: usize = 5;
+    const VMIN: usize = 6;
     let mut settings = Termios {
         iflag: 0,
         oflag: 0,
@@ -58,18 +60,73 @@ fn check_termios_raw() {
     }
     let canonical = settings;
     settings.lflag &= !(ICANON | ECHO);
-    sys::ioctl(0, TCSETS, (&raw const settings) as usize)
-        .unwrap_or_else(|_| fail("TCSETS raw mode failed"));
-
-    // The test harness sends exactly one byte after this process has switched
-    // to noncanonical mode. With VMIN=1/VTIME=0, read returns that byte at once.
     let mut byte = [0u8; 1];
-    let count = loop {
-        match sys::read(0, &mut byte) {
-            Err(sys::EINTR) => continue,
-            result => break result.unwrap_or_else(|_| fail("raw console read failed")),
-        }
-    };
+    let to_ns = |time: iron_rt::sys::Timespec| (time.sec as i64) * 1_000_000_000 + time.nsec as i64;
+
+    // VMIN=0, VTIME=0 returns immediately when no byte is pending.
+    settings.cc[VMIN] = 0;
+    settings.cc[VTIME] = 0;
+    sys::ioctl(0, TCSETS, (&raw const settings) as usize)
+        .unwrap_or_else(|_| fail("TCSETS VMIN=0/VTIME=0 failed"));
+    let count = sys::read(0, &mut byte).unwrap_or_else(|_| fail("VMIN=0/VTIME=0 read failed"));
+    if count != 0 {
+        fail("VMIN=0/VTIME=0 waited for or consumed input");
+    }
+    let _ = sys::write_all(1, b"TTY-VMIN0-VTIME0-OK\n");
+
+    // VMIN=3, VTIME=0 must wait until all three requested bytes arrive.
+    settings.cc[VMIN] = 3;
+    settings.cc[VTIME] = 0;
+    sys::ioctl(0, TCSETS, (&raw const settings) as usize)
+        .unwrap_or_else(|_| fail("TCSETS VMIN=3 failed"));
+    let mut triple = [0u8; 3];
+    let before =
+        to_ns(sys::clock_gettime(1).unwrap_or_else(|_| fail("CLOCK_MONOTONIC before VMIN failed")));
+    let _ = sys::write_all(1, b"TTY-VMIN3-WAITING\n");
+    let count = sys::read(0, &mut triple).unwrap_or_else(|_| fail("VMIN=3 read failed"));
+    let after =
+        to_ns(sys::clock_gettime(1).unwrap_or_else(|_| fail("CLOCK_MONOTONIC after VMIN failed")));
+    if count != 3 || &triple != b"abc" || after.saturating_sub(before) < 100_000_000 {
+        fail("VMIN=3 did not block for three bytes");
+    }
+    let _ = sys::write_all(1, b"TTY-VMIN3-BLOCKING-OK\n");
+
+    // VMIN=0, VTIME=1 starts its 100 ms timer at read entry and returns zero
+    // when no byte arrives. Check elapsed monotonic time, not just the result.
+    settings.cc[VMIN] = 0;
+    settings.cc[VTIME] = 1;
+    sys::ioctl(0, TCSETS, (&raw const settings) as usize)
+        .unwrap_or_else(|_| fail("TCSETS VMIN=0/VTIME=1 failed"));
+    let before = to_ns(
+        sys::clock_gettime(1).unwrap_or_else(|_| fail("CLOCK_MONOTONIC before VTIME failed")),
+    );
+    let count = sys::read(0, &mut byte).unwrap_or_else(|_| fail("VTIME timeout read failed"));
+    let after =
+        to_ns(sys::clock_gettime(1).unwrap_or_else(|_| fail("CLOCK_MONOTONIC after VTIME failed")));
+    if count != 0 || after.saturating_sub(before) < 70_000_000 {
+        fail("VMIN=0/VTIME=1 did not wait for its timeout");
+    }
+    let _ = sys::write_all(1, b"TTY-VTIME-READ-TIMEOUT-OK\n");
+
+    // VMIN=3, VTIME=5 starts with an indefinite first-byte wait, then uses a
+    // 500 ms inter-byte timer. The harness spaces u/v/w by 150 ms.
+    settings.cc[VMIN] = 3;
+    settings.cc[VTIME] = 5;
+    sys::ioctl(0, TCSETS, (&raw const settings) as usize)
+        .unwrap_or_else(|_| fail("TCSETS inter-byte VTIME failed"));
+    let mut triple = [0u8; 3];
+    let count = sys::read(0, &mut triple).unwrap_or_else(|_| fail("inter-byte VTIME read failed"));
+    if count != 3 || &triple != b"uvw" {
+        fail("inter-byte VTIME did not collect bytes before the idle timeout");
+    }
+    let _ = sys::write_all(1, b"TTY-VTIME-INTERBYTE-OK\n");
+
+    // Restore the traditional immediate one-byte raw mode and verify it too.
+    settings.cc[VMIN] = 1;
+    settings.cc[VTIME] = 0;
+    sys::ioctl(0, TCSETS, (&raw const settings) as usize)
+        .unwrap_or_else(|_| fail("TCSETS VMIN=1/VTIME=0 failed"));
+    let count = sys::read(0, &mut byte).unwrap_or_else(|_| fail("raw console read failed"));
     if count != 1 || byte[0] != b'R' {
         fail("raw console read returned the wrong byte");
     }
@@ -77,7 +134,6 @@ fn check_termios_raw() {
         .unwrap_or_else(|_| fail("TCSETS canonical restore failed"));
     let _ = sys::write_all(1, b"TTY-RAW-OK\n");
 }
-
 fn check_tty_signals() {
     let process_group = sys::getpgrp().unwrap_or_else(|_| fail("getpgrp for TTY failed"));
     if sys::tcgetpgrp(0) != Ok(process_group) {
@@ -93,15 +149,27 @@ fn check_tty_signals() {
     sys::sigaction(2, check_signal_handler as *const () as usize, 0)
         .unwrap_or_else(|_| fail("SIGINT handler install failed"));
     let mut byte = [0u8; 1];
-    let read_result = sys::read(0, &mut byte);
-    if read_result != Err(sys::EINTR) {
-        let reason = match read_result {
-            Ok(count) => alloc::format!("VINTR read returned {count} bytes (first={})", byte[0]),
-            Err(error) => alloc::format!("VINTR read returned errno {error}"),
-        };
-        let _ = sys::write_all(2, reason.as_bytes());
-        let _ = sys::write_all(2, b"\n");
-        fail("VINTR did not interrupt the canonical console read");
+    loop {
+        match sys::read(0, &mut byte) {
+            Err(sys::EINTR) if SIGNAL_SEEN.load(Ordering::SeqCst) == 2 => break,
+            // A foreground job can also see EINTR when SIGTSTP stops it and
+            // the shell later resumes it with SIGCONT. That is not VINTR;
+            // retry the read until the SIGINT handler has actually run.
+            Err(sys::EINTR) => continue,
+            Ok(count) => {
+                let reason =
+                    alloc::format!("VINTR read returned {count} bytes (first={})", byte[0]);
+                let _ = sys::write_all(2, reason.as_bytes());
+                let _ = sys::write_all(2, b"\n");
+                fail("VINTR did not interrupt the canonical console read");
+            }
+            Err(error) => {
+                let reason = alloc::format!("VINTR read returned errno {error}");
+                let _ = sys::write_all(2, reason.as_bytes());
+                let _ = sys::write_all(2, b"\n");
+                fail("VINTR did not interrupt the canonical console read");
+            }
+        }
     }
     if SIGNAL_SEEN.load(Ordering::SeqCst) != 2 {
         fail("VINTR did not deliver SIGINT to the foreground process group");
@@ -274,10 +342,10 @@ fn check_vfork() {
 fn check_process_groups() {
     let parent_pid = sys::getpid();
     let session_id = sys::getsid(0).unwrap_or_else(|_| fail("getsid self failed"));
-    if sys::getpgrp() != Ok(parent_pid)
-        || sys::getpgid(0) != Ok(parent_pid)
-        || session_id != parent_pid
-    {
+    // A shell-launched command is a process-group leader but inherits the
+    // shell's session. Do not assume every group leader is also a session
+    // leader; only setsid() establishes that relationship.
+    if sys::getpgrp() != Ok(parent_pid) || sys::getpgid(0) != Ok(parent_pid) || session_id == 0 {
         fail("initial process group/session mismatch");
     }
 
@@ -541,6 +609,38 @@ fn check_signals() {
         .unwrap_or_else(|_| fail("signal marker write failed"));
 }
 
+fn check_clock_getres() {
+    let resolution =
+        sys::clock_getres(1).unwrap_or_else(|_| fail("clock_getres CLOCK_MONOTONIC failed"));
+    if resolution.sec != 0 || resolution.nsec <= 0 {
+        fail("clock_getres returned an invalid monotonic resolution");
+    }
+    let realtime_resolution =
+        sys::clock_getres(0).unwrap_or_else(|_| fail("clock_getres CLOCK_REALTIME failed"));
+    if realtime_resolution.sec != 0 || realtime_resolution.nsec <= 0 {
+        fail("clock_getres returned an invalid realtime resolution");
+    }
+    if sys::clock_getres(7).is_ok() {
+        fail("clock_getres accepted an invalid clock id");
+    }
+    let wall =
+        sys::clock_gettime(0).unwrap_or_else(|_| fail("clock_gettime CLOCK_REALTIME failed"));
+    let monotonic =
+        sys::clock_gettime(1).unwrap_or_else(|_| fail("clock_gettime CLOCK_MONOTONIC failed"));
+    let timeval = sys::gettimeofday().unwrap_or_else(|_| fail("gettimeofday failed"));
+    if wall.sec < 1_700_000_000
+        || !(0..1_000_000_000).contains(&wall.nsec)
+        || monotonic.sec < 0
+        || !(0..1_000_000_000).contains(&monotonic.nsec)
+        || timeval.sec < 1_700_000_000
+        || !(0..1_000_000).contains(&timeval.usec)
+    {
+        fail("realtime or monotonic clock returned an invalid value");
+    }
+    let _ = sys::write_all(1, b"CLOCK-REALTIME-GETTIMEOFDAY-OK\n");
+    let _ = sys::write_all(1, b"CLOCK-MONOTONIC-GETRES-OK\n");
+}
+
 fn check_eventfd() {
     let fd =
         sys::eventfd(5, sys::EFD_NONBLOCK).unwrap_or_else(|_| fail("eventfd2 creation failed"));
@@ -672,6 +772,8 @@ fn check_private_futex_abi() {
 }
 
 fn main() -> i32 {
+    let _ = sys::write_all(1, b"[check] clock_getres\n");
+    check_clock_getres();
     let _ = sys::write_all(1, b"[check] eventfd\n");
     check_eventfd();
     let _ = sys::write_all(1, b"[check] epoll\n");

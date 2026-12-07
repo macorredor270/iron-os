@@ -14,6 +14,7 @@ pub mod aes;
 pub mod bigint;
 pub mod chacha;
 pub mod der;
+pub mod dns;
 pub mod ec;
 pub mod hmac;
 pub mod http;

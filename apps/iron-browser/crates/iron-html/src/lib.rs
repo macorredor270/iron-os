@@ -587,9 +587,10 @@ pub fn parse(html: &str) -> Result<Document, ParseError> {
         });
     }
     let mut b = Builder::new();
+    let mut doctype = false;
     for token in Tokenizer::new(html) {
         match token {
-            Token::Doctype => {}
+            Token::Doctype => doctype = true,
             Token::StartTag {
                 name,
                 attributes,
@@ -606,6 +607,7 @@ pub fn parse(html: &str) -> Result<Document, ParseError> {
     }
     b.head();
     b.body();
+    b.doc.quirks = !doctype;
     Ok(b.doc)
 }
 

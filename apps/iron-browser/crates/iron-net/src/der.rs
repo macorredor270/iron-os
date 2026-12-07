@@ -105,7 +105,11 @@ impl<'a> Reader<'a> {
 pub fn parse_time(tag: u8, v: &[u8]) -> Result<i64, DerError> {
     let digits = |s: &[u8]| -> Result<i64, DerError> {
         s.iter().try_fold(0i64, |acc, &b| {
-            if b.is_ascii_digit() { Ok(acc * 10 + (b - b'0') as i64) } else { Err(DerError) }
+            if b.is_ascii_digit() {
+                Ok(acc * 10 + (b - b'0') as i64)
+            } else {
+                Err(DerError)
+            }
         })
     };
     let (year, rest) = match tag {
@@ -119,8 +123,13 @@ pub fn parse_time(tag: u8, v: &[u8]) -> Result<i64, DerError> {
     if rest[10] != b'Z' {
         return Err(DerError);
     }
-    let (mo, d, h, mi, s) =
-        (digits(&rest[0..2])?, digits(&rest[2..4])?, digits(&rest[4..6])?, digits(&rest[6..8])?, digits(&rest[8..10])?);
+    let (mo, d, h, mi, s) = (
+        digits(&rest[0..2])?,
+        digits(&rest[2..4])?,
+        digits(&rest[4..6])?,
+        digits(&rest[6..8])?,
+        digits(&rest[8..10])?,
+    );
     Ok(days_from_civil(year, mo, d) * 86400 + h * 3600 + mi * 60 + s)
 }
 
@@ -142,7 +151,10 @@ mod tests {
     #[test]
     fn times() {
         assert_eq!(parse_time(UTC_TIME, b"700101000000Z"), Ok(0));
-        assert_eq!(parse_time(GENERALIZED_TIME, b"20000301000000Z"), Ok(951868800));
+        assert_eq!(
+            parse_time(GENERALIZED_TIME, b"20000301000000Z"),
+            Ok(951868800)
+        );
         assert_eq!(parse_time(UTC_TIME, b"491231235959Z"), Ok(2524607999));
     }
 

@@ -41,6 +41,10 @@ pub enum Device {
     Zero,
     Random,
     Console,
+    /// `/dev/fb0` (B7).
+    Framebuffer,
+    /// `/dev/input/mice` (B7).
+    Mouse,
 }
 
 impl Device {
@@ -51,6 +55,8 @@ impl Device {
             Device::Zero => (1, 5),
             Device::Random => (1, 9),
             Device::Console => (5, 1),
+            Device::Framebuffer => (29, 0),
+            Device::Mouse => (13, 63),
         };
         (major << 8) | minor
     }
@@ -621,6 +627,7 @@ pub fn init(clock: fn() -> u64) {
     for (path, permissions) in [
         ("/bin", 0o755),
         ("/dev", 0o755),
+        ("/dev/input", 0o755),
         ("/etc", 0o755),
         ("/home", 0o755),
         ("/root", 0o700),
@@ -637,6 +644,8 @@ pub fn init(clock: fn() -> u64) {
         ("urandom", Device::Random),
         ("console", Device::Console),
         ("tty", Device::Console),
+        ("fb0", Device::Framebuffer),
+        ("input/mice", Device::Mouse),
     ] {
         let path = alloc::format!("/dev/{name}");
         let permissions = if device == Device::Console {

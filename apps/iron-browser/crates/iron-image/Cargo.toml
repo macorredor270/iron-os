@@ -1,0 +1,6 @@
+[package]
+name = "iron-image"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

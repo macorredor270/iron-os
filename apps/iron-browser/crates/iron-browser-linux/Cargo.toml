@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 iron-browser-core = { path = "../iron-browser-core" }
+iron-desktop = { path = "../iron-desktop" }
 iron-net = { path = "../iron-net" }
 
 [[bin]]

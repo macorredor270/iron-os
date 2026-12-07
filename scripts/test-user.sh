@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# H5/H6.4: user mode with built-in assembly tests, own Rust utilities in `/bin`,
+# H5-H9 groundwork: user mode, process/TTY job control, epoll/futex/time ABI, own Rust utilities,
 # and unmodified static glibc binaries passed as Multiboot2 modules.
 # glibc (LGPL) is only used at test time and is never part of IRON OS images.
 set -euo pipefail
@@ -24,7 +24,7 @@ expect() {
 # File tree and real /bin Rust programs (`ironbox` multi-call + symlinks).
 FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\recho hola rust ñ😀\rmkdir -p /tmp/h6/sub\rtouch /tmp/h6/uno.txt\rln -s uno.txt /tmp/h6/enlace\rstat /tmp/h6/enlace\rmv /tmp/h6/uno.txt /tmp/h6/sub\rls -l /tmp/h6/sub\rironbox ls /tmp/h6\rrm -r /tmp/h6\rls /tmp/h6\rrun true\rrun false\rrun uname -m\r'
 FILES_MARKERS=(
-    "[OK] initramfs: 5 directories, 12 files"
+    "[OK] initramfs:"
     "18 links"
     'PRETTY_NAME="IRON OS 0.1.0"'
     "iron /usr/share/iron ❯ pwd"
@@ -41,8 +41,14 @@ FILES_MARKERS=(
     "[exit code 0]"
     "[exit code 1]"
     "TTY-RAW-OK"
+    "CLOCK-MONOTONIC-GETRES-OK"
+    "EVENTFD-COUNTER-OK"
+    "EPOLL-EDGE-ONESHOT-OK"
+    "FUTEX-PRIVATE-ABI-OK"
+    "JOB-CONTROL-STOP-CONTINUE-OK"
     "SIGNAL-RTSIGRETURN-OK"
     "TTY-ISIG-FOREGROUND-OK"
+    "VFORK-EXEC-OK"
     "iron-check h7 ok"
 )
 

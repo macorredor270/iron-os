@@ -99,7 +99,9 @@ pub trait Platform: Sync {
     fn free_frame(&self, physical: u64);
     fn console_write(&self, bytes: &[u8]);
     fn uptime_ns(&self) -> u64;
-    fn clock_resolution_ns(&self) -> u64 { 1 }
+    fn clock_resolution_ns(&self) -> u64 {
+        1
+    }
     /// Builds clean initial user registers for entry at `entry` with user stack `stack`.
     fn fresh_regs(&self, entry: u64, stack: u64) -> UserRegs;
     /// Writes `value` to the syscall return register in `regs`.
@@ -121,7 +123,7 @@ pub trait Platform: Sync {
         stack: u64,
     );
     /// Rewinds a restartable syscall and restores its ABI syscall-number register.
-    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys) -> bool;
+    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys, args: [u64; 6]) -> bool;
     /// Drops to user mode with the register state in `regs`; traps come back on
     /// `kernel_stack_top`.
     ///
@@ -952,13 +954,23 @@ impl UserSpace for Context {
         platform().console_write(bytes);
     }
 
-    fn console_read(&mut self, buffer: &mut [u8], nonblocking: bool) -> Result<usize, i64> {
+    fn console_read(
+        &mut self,
+        process: &Process,
+        buffer: &mut [u8],
+        nonblocking: bool,
+    ) -> Result<usize, i64> {
         if buffer.is_empty() {
             return Ok(0);
         }
         if nonblocking {
             crate::tty::try_read(buffer)?.ok_or(EAGAIN)
         } else {
+            crate::process::check_tty_read_foreground(
+                process.pid,
+                process.signals.blocked,
+                process.signals.ignored_mask(),
+            )?;
             crate::tty::read(buffer)
         }
     }
@@ -1703,6 +1715,32 @@ pub fn current_signal_interrupts(signal: u32) -> bool {
     context.process.signals.blocked & bit == 0 && context.process.signals.ignored_mask() & bit == 0
 }
 
+/// Enforces the terminal job-control rule for a blocking read from the
+/// controlling console. A background process group receives SIGTTIN; if that
+/// signal is blocked or ignored, Linux reports EIO instead.
+pub fn check_tty_read_foreground(
+    pid: u32,
+    blocked_signals: u64,
+    ignored_signals: u64,
+) -> Result<(), i64> {
+    const SIGTTIN: u32 = 21;
+    let (_, pgid, _) = PROC_TABLE.lock().ids(pid);
+    if pgid == crate::tty::foreground_group() {
+        return Ok(());
+    }
+    let bit = 1u64 << (SIGTTIN - 1);
+    if blocked_signals & bit != 0 || ignored_signals & bit != 0 {
+        return Err(EIO);
+    }
+    let targets = PROC_TABLE.lock().signal_group(pgid, SIGTTIN)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    Err(EINTR)
+}
+
 fn queue_signal(context: &Context, target: i32, signal: u32) -> i64 {
     if signal > 64 {
         return -EINVAL;
@@ -1743,6 +1781,7 @@ fn deliver_pending(
     regs: &mut UserRegs,
     syscall_result: i64,
     sys: Sys,
+    args: [u64; 6],
 ) -> bool {
     const SA_NODEFER: u64 = 0x4000_0000;
     const SA_RESETHAND: u64 = 0x8000_0000;
@@ -1765,6 +1804,15 @@ fn deliver_pending(
                 continue;
             }
             if matches!(signal, 19..=22) {
+                // A background TTY read is stopped by SIGTTIN. Once the shell
+                // foregrounds the job and sends SIGCONT, restart that read so
+                // it can consume input instead of surfacing a spurious EINTR.
+                // A stop signal interrupts a blocking syscall. If the ABI can
+                // restart it, the saved register frame must be applied after
+                // SIGCONT; otherwise the wrapper would overwrite the rewound
+                // PC/syscall number with EINTR and the child would exit early.
+                let restart =
+                    syscall_result == -EINTR && platform().restart_syscall(regs, sys, args);
                 let pid = context.process.pid;
                 if PROC_TABLE.lock().stop(pid, signal) {
                     // Notify wait4(WUNTRACED), then sleep until SIGCONT or
@@ -1773,6 +1821,13 @@ fn deliver_pending(
                     sched::wait_until(process_state_channel(), || {
                         !PROC_TABLE.lock().is_stopped(pid)
                     });
+                }
+                if restart {
+                    // `SyscallResult.exec` tells the architecture entry stub
+                    // to apply this modified register frame rather than write
+                    // the original EINTR result back into the syscall-number
+                    // register. The rewound instruction then retries read().
+                    return true;
                 }
                 continue;
             }
@@ -1796,7 +1851,7 @@ fn deliver_pending(
             // Architectures may opt into restart for an individual syscall.
             // Otherwise retain EINTR; never turn an unsupported restart into
             // a fabricated fault.
-            let _ = arch.restart_syscall(regs, sys);
+            let _ = arch.restart_syscall(regs, sys, args);
         }
         let Some((stack, frame)) = arch.signal_frame(regs, signal as u64, action.restorer) else {
             finish(128 + 11, 11);
@@ -1826,10 +1881,11 @@ fn complete_syscall(
     context: &mut Context,
     regs: &mut UserRegs,
     sys: Sys,
+    args: [u64; 6],
     value: i64,
 ) -> SyscallResult {
     platform().set_syscall_return(regs, value);
-    let delivered = deliver_pending(context, regs, value, sys);
+    let delivered = deliver_pending(context, regs, value, sys, args);
     SyscallResult {
         value,
         exec: delivered,
@@ -1847,11 +1903,11 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
     match sys {
         Sys::Kill => {
             let value = queue_signal(context, args[0] as i32, args[1] as u32);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Tkill => {
             let value = queue_thread_signal(context, args[0] as u32, args[1] as u32);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Tgkill => {
             let tgid = args[0] as u32;
@@ -1861,15 +1917,15 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
             } else {
                 queue_thread_signal(context, tid, args[2] as u32)
             };
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::RtSigreturn => {
             let Some(frame) = context.signal_frames.pop() else {
-                return complete_syscall(context, regs, sys, -EINVAL);
+                return complete_syscall(context, regs, sys, args, -EINVAL);
             };
             context.process.signals.blocked = frame.blocked_mask;
             *regs = frame.regs;
-            let _ = deliver_pending(context, regs, 0, sys);
+            let _ = deliver_pending(context, regs, 0, sys, [0; 6]);
             return SyscallResult {
                 value: 0,
                 exec: true,
@@ -1877,7 +1933,7 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
         }
         Sys::Fork => {
             let value = sys_fork_clone(context, regs, [0; 6]);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Vfork => {
             const SIGCHLD: u64 = 17;
@@ -1888,69 +1944,69 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
                 regs,
                 [SIGCHLD | CLONE_VM | CLONE_VFORK, 0, 0, 0, 0, 0],
             );
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Clone => {
             let value = sys_fork_clone(context, regs, args);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Execve => {
             let result = sys_execve(context, regs, args);
             if result.exec {
-                let _ = deliver_pending(context, regs, result.value, sys);
+                let _ = deliver_pending(context, regs, result.value, sys, args);
                 return SyscallResult {
                     value: result.value,
                     exec: true,
                 };
             }
-            return complete_syscall(context, regs, sys, result.value);
+            return complete_syscall(context, regs, sys, args, result.value);
         }
         Sys::Wait4 => {
             let value = sys_wait(context, args[0] as i32, args[1], args[2], args[3]);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Waitpid => {
             let value = sys_wait(context, args[0] as i32, args[1], args[2], 0);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Getppid => {
             let (ppid, _, _) = PROC_TABLE.lock().ids(context.process.pid);
-            return complete_syscall(context, regs, sys, ppid as i64);
+            return complete_syscall(context, regs, sys, args, ppid as i64);
         }
         Sys::Getpgrp => {
             let value = PROC_TABLE
                 .lock()
                 .getpgid(context.process.pid, 0)
                 .map_or_else(|error| -error, |pgid| pgid as i64);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Getpgid => {
             let value = PROC_TABLE
                 .lock()
                 .getpgid(context.process.pid, args[0] as i32)
                 .map_or_else(|error| -error, |pgid| pgid as i64);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Setpgid => {
             let value = PROC_TABLE
                 .lock()
                 .setpgid(context.process.pid, args[0] as i32, args[1] as i32)
                 .map_or_else(|error| -error, |_| 0);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Getsid => {
             let value = PROC_TABLE
                 .lock()
                 .getsid(context.process.pid, args[0] as i32)
                 .map_or_else(|error| -error, |sid| sid as i64);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Setsid => {
             let value = PROC_TABLE
                 .lock()
                 .setsid(context.process.pid)
                 .map_or_else(|error| -error, |sid| sid as i64);
-            return complete_syscall(context, regs, sys, value);
+            return complete_syscall(context, regs, sys, args, value);
         }
         _ => {}
     }
@@ -1965,7 +2021,7 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
     let outcome = linux::dispatch(&mut process, context, sys, args);
     context.process = process;
     match outcome {
-        Outcome::Return(value) => complete_syscall(context, regs, sys, value),
+        Outcome::Return(value) => complete_syscall(context, regs, sys, args, value),
         Outcome::Exit(code) => finish(code, (code & 0xff) << 8),
     }
 }

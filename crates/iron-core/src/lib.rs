@@ -1,5 +1,8 @@
 #![no_std]
+pub mod entropy;
 pub mod errno;
+#[cfg(feature = "alloc")]
+pub mod fb;
 #[cfg(feature = "alloc")]
 pub mod files;
 #[cfg(feature = "alloc")]
@@ -13,11 +16,14 @@ pub mod linux;
 pub mod logo;
 pub mod memory;
 pub mod memtest;
+#[cfg(feature = "alloc")]
+pub mod net;
 pub mod pc;
 #[cfg(feature = "alloc")]
 pub mod pipe;
 #[cfg(feature = "alloc")]
 pub mod process;
+pub mod rtc;
 pub mod runtime;
 #[cfg(feature = "alloc")]
 pub mod sched;
@@ -29,6 +35,8 @@ pub mod text;
 pub mod tty;
 #[cfg(feature = "alloc")]
 pub mod vfs;
+#[cfg(feature = "alloc")]
+pub mod virtio;
 
 /// Memory statistics reported by the architecture layer.
 #[derive(Clone, Copy, Debug, Default)]

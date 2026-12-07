@@ -1453,7 +1453,8 @@ pub fn persistence_test() -> Result<bool, &'static str> {
     const VFS_UPDATED: &[u8] = b"IRON-EXT2-VFS-SYNC-v1\n";
     const NODE_UPDATED: &[u8] = b"IRON-NODE-STAGED-v0.2\n";
     const CREATED: &[u8] = b"IRON-EXT2-CREATE-AND-ALLOCATE-v1\n";
-    const LONG_LINK_TARGET: &str = "/a/long/symbolic/target/that/exceeds/the/ext2/fast-link/inline/storage/limit/for/testing";
+    const LONG_LINK_TARGET: &str =
+        "/a/long/symbolic/target/that/exceeds/the/ext2/fast-link/inline/storage/limit/for/testing";
     let fs = Ext2::mount()?;
     let contents = fs.read_file("/hello.txt")?;
     let large = fs.read_file("/large.bin")?;
@@ -1475,8 +1476,12 @@ pub fn persistence_test() -> Result<bool, &'static str> {
             return Err("ext2 VFS import omitted fixture files, symlinks or nested directories");
         }
         let links_ok = iron_core::vfs::with(|tree| {
-            let fast = tree.lookup(iron_core::vfs::ROOT, "/mnt/node-link", false).ok()?;
-            let long = tree.lookup(iron_core::vfs::ROOT, "/mnt/long-link", false).ok()?;
+            let fast = tree
+                .lookup(iron_core::vfs::ROOT, "/mnt/node-link", false)
+                .ok()?;
+            let long = tree
+                .lookup(iron_core::vfs::ROOT, "/mnt/long-link", false)
+                .ok()?;
             Some(
                 tree.readlink(fast).ok()? == "app/renamed-node"
                     && tree.readlink(long).ok()? == LONG_LINK_TARGET,
@@ -1488,9 +1493,14 @@ pub fn persistence_test() -> Result<bool, &'static str> {
             return Err("ext2 symbolic links were not imported with their targets");
         }
         let absent = iron_core::vfs::with(|tree| {
-            tree.lookup(iron_core::vfs::ROOT, "/mnt/created.txt", false).is_err()
-                && tree.lookup(iron_core::vfs::ROOT, "/mnt/app/bin", false).is_err()
-                && tree.lookup(iron_core::vfs::ROOT, "/mnt/app/bin/node", false).is_err()
+            tree.lookup(iron_core::vfs::ROOT, "/mnt/created.txt", false)
+                .is_err()
+                && tree
+                    .lookup(iron_core::vfs::ROOT, "/mnt/app/bin", false)
+                    .is_err()
+                && tree
+                    .lookup(iron_core::vfs::ROOT, "/mnt/app/bin/node", false)
+                    .is_err()
         })
         .unwrap_or(false);
         if !absent {
@@ -1554,7 +1564,8 @@ pub fn persistence_test() -> Result<bool, &'static str> {
     iron_core::vfs::with(|tree| -> Result<(), &'static str> {
         tree.write_file("/mnt/app/bin/node", NODE_UPDATED, 0o755)
             .map_err(|_| "could not modify imported nested file")?;
-        let large = tree.lookup(iron_core::vfs::ROOT, "/mnt/created.bin", true)
+        let large = tree
+            .lookup(iron_core::vfs::ROOT, "/mnt/created.bin", true)
             .map_err(|_| "could not find large file for truncate test")?;
         tree.truncate(large, 1024)
             .map_err(|_| "could not truncate imported large file")?;
@@ -1568,18 +1579,10 @@ pub fn persistence_test() -> Result<bool, &'static str> {
         .map_err(|_| "could not rename imported nested file")?;
         tree.rmdir(iron_core::vfs::ROOT, "/mnt/app/bin")
             .map_err(|_| "could not remove empty imported directory")?;
-        tree.symlink(
-            iron_core::vfs::ROOT,
-            "app/renamed-node",
-            "/mnt/node-link",
-        )
-        .map_err(|_| "could not create fast symlink")?;
-        tree.symlink(
-            iron_core::vfs::ROOT,
-            LONG_LINK_TARGET,
-            "/mnt/long-link",
-        )
-        .map_err(|_| "could not create block-backed symlink")?;
+        tree.symlink(iron_core::vfs::ROOT, "app/renamed-node", "/mnt/node-link")
+            .map_err(|_| "could not create fast symlink")?;
+        tree.symlink(iron_core::vfs::ROOT, LONG_LINK_TARGET, "/mnt/long-link")
+            .map_err(|_| "could not create block-backed symlink")?;
         Ok(())
     })
     .ok_or("VFS is not initialized")??;

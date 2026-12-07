@@ -2,6 +2,12 @@
 
 These rules are mandatory for every agent and contributor.
 
+## Several agents at once
+
+Three agents work in this repository at the same time. Before changing anything, read
+`apps/iron-browser/crates/iron-js/COORDINACION.md`: it says who owns each file, how to ask
+for changes outside your area, and to format only your own crates (`cargo fmt -p`, never `--all`).
+
 ## Keep the progress web up to date (every time, no exceptions)
 
 The page in `web/` is generated from the repository's `.md` files. CI fails if it is out of date.

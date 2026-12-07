@@ -123,19 +123,39 @@ pub fn extract(dom: &Document) -> Vec<Form> {
                         (_, v) => v.unwrap_or("").to_string(),
                     };
                     let size = c.attr("size").and_then(|s| s.parse().ok()).unwrap_or(20);
-                    Control { kind, name, value, checked: c.attr("checked").is_some(), size, caption: None, node: cid }
+                    Control {
+                        kind,
+                        name,
+                        value,
+                        checked: c.attr("checked").is_some(),
+                        size,
+                        caption: None,
+                        node: cid,
+                    }
                 }
                 "button" => {
                     let t = attr(c, "type").to_ascii_lowercase();
                     if t == "button" || t == "reset" {
                         continue;
                     }
-                    let mut label = dom.text_content(cid).split_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut label = dom
+                        .text_content(cid)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     if label.is_empty() {
                         label = attr(c, "aria-label");
                     }
                     let value = c.attr("value").map_or_else(|| label.clone(), String::from);
-                    Control { kind: Kind::Submit, name, value, checked: false, size: 0, caption: Some(label), node: cid }
+                    Control {
+                        kind: Kind::Submit,
+                        name,
+                        value,
+                        checked: false,
+                        size: 0,
+                        caption: Some(label),
+                        node: cid,
+                    }
                 }
                 "textarea" => Control {
                     kind: Kind::TextArea,
@@ -154,7 +174,11 @@ pub fn extract(dom: &Document) -> Vec<Form> {
                         if o.tag != "option" {
                             continue;
                         }
-                        let label = dom.text_content(oid).split_whitespace().collect::<Vec<_>>().join(" ");
+                        let label = dom
+                            .text_content(oid)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         let v = o.attr("value").map_or_else(|| label.clone(), String::from);
                         if o.attr("selected").is_some() || value.is_none() && options.is_empty() {
                             value = Some(v.clone());
@@ -185,20 +209,30 @@ fn replace_with_link(dom: &mut Document, id: NodeId, href: String, label: String
     let node = dom.node_mut(id);
     node.kind = NodeKind::Element(ElementData {
         tag: String::from("a"),
-        attributes: alloc::vec![Attribute { name: String::from("href"), value: href }],
+        attributes: alloc::vec![Attribute {
+            name: String::from("href"),
+            value: href
+        }],
     });
     node.children = alloc::vec![text];
 }
 
 /// Rewrites controls (with the current `forms` state) and images.
-pub fn present(dom: &mut Document, forms: &[Form]) {
+/// Turns form controls into links and `<img>` elements into their `alt`
+/// text, except images that `loaded` says are drawn as pictures.
+pub fn present(dom: &mut Document, forms: &[Form], loaded: &dyn Fn(NodeId) -> bool) {
     for (f, form) in forms.iter().enumerate() {
         for (c, control) in form.controls.iter().enumerate() {
             if control.kind == Kind::Hidden {
                 dom.node_mut(control.node).children.clear();
                 continue;
             }
-            replace_with_link(dom, control.node, format!("{SCHEME}{f}:{c}"), control.label());
+            replace_with_link(
+                dom,
+                control.node,
+                format!("{SCHEME}{f}:{c}"),
+                control.label(),
+            );
         }
     }
     let images: Vec<(NodeId, String)> = dom
@@ -206,14 +240,18 @@ pub fn present(dom: &mut Document, forms: &[Form]) {
         .into_iter()
         .filter_map(|id| {
             let e = dom.element(id)?;
-            (e.tag == "img").then(|| (id, e.attr("alt").unwrap_or("").trim().to_string()))
+            (e.tag == "img" && !loaded(id))
+                .then(|| (id, e.attr("alt").unwrap_or("").trim().to_string()))
         })
         .collect();
     for (id, alt) in images {
         if !alt.is_empty() {
             let text = dom.append(id, NodeKind::Text(format!("[{alt}]")));
             let node = dom.node_mut(id);
-            node.kind = NodeKind::Element(ElementData { tag: String::from("span"), attributes: Vec::new() });
+            node.kind = NodeKind::Element(ElementData {
+                tag: String::from("span"),
+                attributes: Vec::new(),
+            });
             node.children = alloc::vec![text];
         }
     }
@@ -289,7 +327,7 @@ mod tests {
         let names: Vec<&str> = data.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["h", "q", "c", "r", "s", "t", "no"]);
         assert_eq!(data[3].1, "a");
-        present(&mut dom, &forms);
+        present(&mut dom, &forms, &|_| false);
         let text = dom.text_content(Document::ROOT);
         assert!(text.contains("[pan rico"), "{text}");
         assert!(text.contains("( )(*)") || text.contains("(*)( )"), "{text}");

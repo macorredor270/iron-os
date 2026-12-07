@@ -1,0 +1,7 @@
+[package]
+name = "iron-js"
+version.workspace = true
+edition.workspace = true
+description = "IRON Browser JavaScript engine, written from scratch (no_std + alloc)"
+
+[dependencies]

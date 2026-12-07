@@ -12,8 +12,11 @@ pub mod font;
 pub mod logo;
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use iron_dom::NodeId;
+pub use iron_image::Image;
 use iron_layout::{
     ADVANCE, ASCENT_PAD, BASELINE, Color, Layout, LayoutBox, Marker, Rect, TextFragment,
 };
@@ -42,12 +45,24 @@ pub enum DisplayItem {
         y: i32,
         color: Color,
     },
+    /// A decoded image scaled into `rect`.
+    Image {
+        rect: Rect,
+        image: Rc<Image>,
+    },
+}
+
+/// The decoded image of an `<img>` element, if loaded.
+pub type Images<'a> = &'a dyn Fn(NodeId) -> Option<Rc<Image>>;
+
+fn no_images(_: NodeId) -> Option<Rc<Image>> {
+    None
 }
 
 impl DisplayItem {
     pub fn translate(&mut self, dx: i32, dy: i32) {
         match self {
-            DisplayItem::Rect { rect, .. } => {
+            DisplayItem::Rect { rect, .. } | DisplayItem::Image { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
             }
@@ -65,8 +80,17 @@ fn push_rect(list: &mut Vec<DisplayItem>, rect: Rect, color: Color) {
     }
 }
 
-fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment) {
+fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'_>) {
     push_rect(list, f.rect, f.style.background);
+    if let Some(node) = f.image {
+        if let Some(image) = images(node) {
+            list.push(DisplayItem::Image {
+                rect: f.rect,
+                image,
+            });
+        }
+        return;
+    }
     list.push(DisplayItem::Text {
         x: f.rect.x,
         y: f.rect.y,
@@ -90,7 +114,7 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment) {
     }
 }
 
-fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
     let bb = b.border_box();
     push_rect(list, bb, b.style.background);
     let e = b.border;
@@ -137,16 +161,16 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox) {
     );
     match &b.marker {
         Some(Marker::Square { rect, color }) => push_rect(list, *rect, *color),
-        Some(Marker::Text(f)) => push_fragment(list, f),
+        Some(Marker::Text(f)) => push_fragment(list, f, images),
         None => {}
     }
     for line in &b.lines {
         for f in &line.fragments {
-            push_fragment(list, f);
+            push_fragment(list, f, images);
         }
     }
     for child in &b.children {
-        paint_box(list, child);
+        paint_box(list, child, images);
     }
 }
 
@@ -168,6 +192,11 @@ pub fn canvas_background(layout: &Layout) -> Color {
 
 /// Builds the display list for a layout, in painting order.
 pub fn build_display_list(layout: &Layout) -> Vec<DisplayItem> {
+    build_display_list_with_images(layout, &no_images)
+}
+
+/// Like [`build_display_list`], drawing the loaded `<img>` elements.
+pub fn build_display_list_with_images(layout: &Layout, images: Images<'_>) -> Vec<DisplayItem> {
     let mut list = Vec::new();
     let (w, _) = layout.viewport;
     push_rect(
@@ -181,7 +210,7 @@ pub fn build_display_list(layout: &Layout) -> Vec<DisplayItem> {
         canvas_background(layout),
     );
     if let Some(root) = &layout.root {
-        paint_box(&mut list, root);
+        paint_box(&mut list, root, images);
     }
     list
 }
@@ -217,6 +246,10 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                     logo::HEIGHT
                 ));
             }
+            DisplayItem::Image { rect, image } => out.push_str(&format!(
+                "image x={} y={} w={} h={} from {}x{}\n",
+                rect.x, rect.y, rect.w, rect.h, image.width, image.height
+            )),
         }
     }
     out
@@ -342,6 +375,52 @@ impl Canvas {
         }
     }
 
+    /// Draws `image` scaled to `rect` (bilinear), blending its alpha over
+    /// what is below; clipped to the canvas.
+    pub fn draw_image(&mut self, rect: Rect, image: &Image) {
+        if rect.w <= 0 || rect.h <= 0 || image.width == 0 || image.height == 0 {
+            return;
+        }
+        let (cw, ch) = (self.width as i32, self.height as i32);
+        let (x0, x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
+        let (y0, y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
+        let (iw, ih) = (image.width as i64, image.height as i64);
+        for y in y0..y1 {
+            // Source position in 1/256 pixels (pixel centres aligned).
+            let sy = (((y - rect.y) as i64 * 2 + 1) * ih * 128 / rect.h as i64 - 128)
+                .clamp(0, (ih - 1) * 256);
+            let (ty, fy) = ((sy >> 8) as usize, (sy & 255) as u32);
+            let ty1 = (ty + 1).min(image.height - 1);
+            for x in x0..x1 {
+                let sx = (((x - rect.x) as i64 * 2 + 1) * iw * 128 / rect.w as i64 - 128)
+                    .clamp(0, (iw - 1) * 256);
+                let (tx, fx) = ((sx >> 8) as usize, (sx & 255) as u32);
+                let tx1 = (tx + 1).min(image.width - 1);
+                let (a, b, c, d) = (
+                    image.get(tx, ty),
+                    image.get(tx1, ty),
+                    image.get(tx, ty1),
+                    image.get(tx1, ty1),
+                );
+                let mut px = [0u32; 4];
+                for k in 0..4 {
+                    let top = a[k] as u32 * (256 - fx) + b[k] as u32 * fx;
+                    let bottom = c[k] as u32 * (256 - fx) + d[k] as u32 * fx;
+                    px[k] = (top * (256 - fy) + bottom * fy) >> 16;
+                }
+                let alpha = px[3];
+                if alpha == 0 {
+                    continue;
+                }
+                let i = (y as usize * self.width + x as usize) * 3;
+                for k in 0..3 {
+                    let below = self.pixels[i + k] as u32;
+                    self.pixels[i + k] = ((px[k] * alpha + below * (255 - alpha)) / 255) as u8;
+                }
+            }
+        }
+    }
+
     pub fn paint(&mut self, list: &[DisplayItem]) {
         for item in list {
             match item {
@@ -355,6 +434,7 @@ impl Canvas {
                     bold,
                 } => self.draw_text(*x, *y, text, *color, *scale, *bold),
                 DisplayItem::Logo { x, y, color } => self.draw_logo(*x, *y, *color),
+                DisplayItem::Image { rect, image } => self.draw_image(*rect, image),
             }
         }
     }

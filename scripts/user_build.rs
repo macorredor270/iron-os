@@ -177,7 +177,36 @@ pub fn pack_arch_initramfs(
         "bin/iron-browser",
         &browser_data,
     );
+    // Trusted root certificates for the browser's TLS (H10). Public data,
+    // not code: taken from the build machine (or IRON_CA_BUNDLE), and left
+    // out when absent so the build stays possible everywhere; the browser
+    // then refuses HTTPS with a clear message.
+    println!("cargo:rerun-if-env-changed=IRON_CA_BUNDLE");
+    let bundle = std::env::var_os("IRON_CA_BUNDLE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into());
+    if let Ok(pem) = fs::read(&bundle) {
+        println!("cargo:rerun-if-changed={}", bundle.display());
+        cpio_entry(&mut archive, next_ino(), 0o040_755, "etc/ssl", &[]);
+        cpio_entry(&mut archive, next_ino(), 0o040_755, "etc/ssl/certs", &[]);
+        cpio_entry(
+            &mut archive,
+            next_ino(),
+            0o100_644,
+            "etc/ssl/certs/ca-certificates.crt",
+            &pem,
+        );
+    }
     cpio_entry(&mut archive, next_ino(), 0o120_777, "bin/sh", b"iron-shell");
+    // The graphical desktop is a mode of the browser executable (shared
+    // engine, fonts and network code), selected by its name.
+    cpio_entry(
+        &mut archive,
+        next_ino(),
+        0o120_777,
+        "bin/iron-desktop",
+        b"iron-browser",
+    );
     cpio_entry(
         &mut archive,
         next_ino(),

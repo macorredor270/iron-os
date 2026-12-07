@@ -126,6 +126,7 @@ fn map_number(number: u64) -> Sys {
         175 => Sys::Geteuid,
         176 => Sys::Getgid,
         177 => Sys::Getegid,
+        169 => Sys::Gettimeofday,
         178 => Sys::Gettid,
         214 => Sys::Brk,
         215 => Sys::Munmap,
@@ -154,6 +155,15 @@ fn map_number(number: u64) -> Sys {
         52 => Sys::Fchmod,
         53 => Sys::Fchmodat,
         56 => Sys::Openat,
+        198 => Sys::Socket,
+        203 => Sys::Connect,
+        204 => Sys::Getsockname,
+        205 => Sys::Getpeername,
+        206 => Sys::Sendto,
+        207 => Sys::Recvfrom,
+        208 => Sys::Setsockopt,
+        209 => Sys::Getsockopt,
+        210 => Sys::Shutdown,
         59 => Sys::Pipe2,
         61 => Sys::Getdents64,
         62 => Sys::Lseek,
@@ -305,15 +315,22 @@ impl Platform for Aarch64Platform {
         regs.words[REG_ELR] = handler;
         regs.words[REG_SP_EL0] = stack;
     }
-    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys) -> bool {
-        if sys != Sys::Wait4 {
-            return false;
-        }
+    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys, args: [u64; 6]) -> bool {
+        let number = match sys {
+            Sys::Read => 63,
+            Sys::Wait4 => 260,
+            _ => return false,
+        };
         let Some(pc) = regs.words[REG_ELR].checked_sub(4) else {
             return false;
         };
+        // AArch64 returns syscall values in x0, which is also argument 0.
+        // complete_syscall writes -EINTR there before signal delivery; without
+        // restoring all original arguments, a restarted read retries with
+        // fd=-EINTR and fails with EBADF (x86 return registers do not alias args).
+        regs.words[..6].copy_from_slice(&args);
         regs.words[REG_ELR] = pc;
-        regs.words[8] = 260; // __NR_wait4
+        regs.words[8] = number;
         true
     }
     fn apply_clone_tls(&self, _root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64> {

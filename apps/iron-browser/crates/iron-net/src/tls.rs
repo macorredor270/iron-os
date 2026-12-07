@@ -11,7 +11,7 @@ use crate::chacha;
 use crate::hmac::{self, Hmac};
 use crate::rsa::{HashAlg, PublicKey};
 use crate::sha2::{Sha256, Sha384};
-use crate::x509::{self, Certificate, CertError, Key, RootStore};
+use crate::x509::{self, CertError, Certificate, Key, RootStore};
 use crate::x25519;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -39,7 +39,11 @@ impl core::fmt::Display for TlsError {
         match self {
             TlsError::Io(e) => write!(f, "error de conexión: {e}"),
             TlsError::Protocol(e) => write!(f, "TLS: {e}"),
-            TlsError::Alert(code) => write!(f, "TLS: el servidor envió la alerta {code} ({})", alert_name(*code)),
+            TlsError::Alert(code) => write!(
+                f,
+                "TLS: el servidor envió la alerta {code} ({})",
+                alert_name(*code)
+            ),
             TlsError::Certificate(e) => write!(f, "certificado no válido: {e}"),
             TlsError::Unsupported(e) => write!(f, "TLS no soportado: {e}"),
         }
@@ -82,8 +86,8 @@ const HS_FINISHED: u8 = 20;
 const HS_KEY_UPDATE: u8 = 24;
 
 const HRR_RANDOM: [u8; 32] = [
-    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11,
-    0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +114,11 @@ impl Suite {
         }
     }
     fn hash(self) -> HashAlg {
-        if self == Suite::Aes256Gcm { HashAlg::Sha384 } else { HashAlg::Sha256 }
+        if self == Suite::Aes256Gcm {
+            HashAlg::Sha384
+        } else {
+            HashAlg::Sha256
+        }
     }
     fn key_len(self) -> usize {
         if self == Suite::Aes128Gcm { 16 } else { 32 }
@@ -175,7 +183,13 @@ impl Protection {
             Suite::ChaCha20Poly1305 => Aead::ChaCha(key.try_into().unwrap()),
             _ => Aead::Gcm(AesGcm::new(&key)),
         };
-        Self { aead, iv, seq: 0, suite, secret: secret.to_vec() }
+        Self {
+            aead,
+            iv,
+            seq: 0,
+            suite,
+            secret: secret.to_vec(),
+        }
     }
 
     fn next_nonce(&mut self) -> [u8; 12] {
@@ -208,8 +222,13 @@ impl Protection {
             Aead::Gcm(g) => g.open(&nonce, header, body),
             Aead::ChaCha(k) => chacha::open(k, &nonce, header, body),
         }
-        .ok_or(TlsError::Protocol("registro cifrado no auténtico (bad_record_mac)"))?;
-        let end = plain.iter().rposition(|&b| b != 0).ok_or(TlsError::Protocol("registro sin tipo"))?;
+        .ok_or(TlsError::Protocol(
+            "registro cifrado no auténtico (bad_record_mac)",
+        ))?;
+        let end = plain
+            .iter()
+            .rposition(|&b| b != 0)
+            .ok_or(TlsError::Protocol("registro sin tipo"))?;
         Ok((plain[end], plain[..end].to_vec()))
     }
 
@@ -263,7 +282,12 @@ fn ext(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
 }
 
 /// Builds the ClientHello handshake message.
-fn client_hello(host: &str, random: &[u8; 32], session_id: &[u8; 32], public: &[u8; 32]) -> Vec<u8> {
+fn client_hello(
+    host: &str,
+    random: &[u8; 32],
+    session_id: &[u8; 32],
+    public: &[u8; 32],
+) -> Vec<u8> {
     let mut body = vec![3, 3];
     body.extend_from_slice(random);
     body.push(32);
@@ -280,7 +304,9 @@ fn client_hello(host: &str, random: &[u8; 32], session_id: &[u8; 32], public: &[
         ext(&mut exts, 0, &sni);
     }
     ext(&mut exts, 10, &[0, 2, 0x00, 0x1d]);
-    let sigs: [u16; 8] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601];
+    let sigs: [u16; 8] = [
+        0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
+    ];
     let mut s = Vec::new();
     put_u16(&mut s, sigs.len() * 2);
     for v in sigs {
@@ -356,7 +382,12 @@ impl<'a> Cursor<'a> {
 impl<T: Transport> TlsStream<T> {
     /// Runs the full handshake over `io` for `host`. `random` supplies 64
     /// fresh random bytes (client random, session id) and 32 for the key.
-    pub fn connect(io: T, host: &str, config: &Config, random: &[u8; 96]) -> Result<Self, TlsError> {
+    pub fn connect(
+        io: T,
+        host: &str,
+        config: &Config,
+        random: &[u8; 96],
+    ) -> Result<Self, TlsError> {
         let mut s = Self {
             io,
             raw: Vec::new(),
@@ -366,7 +397,12 @@ impl<T: Transport> TlsStream<T> {
             plain_pos: 0,
             hs_buf: Vec::new(),
             closed: false,
-            info: SessionInfo { suite: Suite::Aes128Gcm, alpn: None, subject: None, issuer_chain: Vec::new() },
+            info: SessionInfo {
+                suite: Suite::Aes128Gcm,
+                alpn: None,
+                subject: None,
+                issuer_chain: Vec::new(),
+            },
         };
         let client_random: [u8; 32] = random[..32].try_into().unwrap();
         let session_id: [u8; 32] = random[32..64].try_into().unwrap();
@@ -388,10 +424,13 @@ impl<T: Transport> TlsStream<T> {
         let version = c.u16()?;
         let random = c.take(32)?;
         if random == HRR_RANDOM {
-            return Err(TlsError::Unsupported("el servidor pide otro grupo de claves (HelloRetryRequest); sólo X25519"));
+            return Err(TlsError::Unsupported(
+                "el servidor pide otro grupo de claves (HelloRetryRequest); sólo X25519",
+            ));
         }
         c.vec8()?;
-        let suite = Suite::from_id(c.u16()? as u16).ok_or(TlsError::Protocol("suite no ofrecida"))?;
+        let suite =
+            Suite::from_id(c.u16()? as u16).ok_or(TlsError::Protocol("suite no ofrecida"))?;
         c.u8()?;
         let mut exts = Cursor { d: c.vec16()? };
         let (mut tls13, mut server_key) = (false, None);
@@ -450,7 +489,9 @@ impl<T: Transport> TlsStream<T> {
                     }
                 }
                 HS_CERTIFICATE_REQUEST => {
-                    return Err(TlsError::Unsupported("el servidor pide certificado de cliente"));
+                    return Err(TlsError::Unsupported(
+                        "el servidor pide certificado de cliente",
+                    ));
                 }
                 HS_CERTIFICATE => {
                     let mut c = Cursor { d: &msg[4..] };
@@ -461,13 +502,21 @@ impl<T: Transport> TlsStream<T> {
                         list.vec16()?;
                         certs.push(Certificate::parse(der).map_err(TlsError::Certificate)?);
                     }
-                    x509::verify_chain(&certs, host, config.roots, config.now).map_err(TlsError::Certificate)?;
-                    s.info.subject = certs[0].common_name.clone().or_else(|| certs[0].dns_names.first().cloned());
-                    s.info.issuer_chain =
-                        certs[1..].iter().filter_map(|c| c.common_name.clone()).collect();
+                    x509::verify_chain(&certs, host, config.roots, config.now)
+                        .map_err(TlsError::Certificate)?;
+                    s.info.subject = certs[0]
+                        .common_name
+                        .clone()
+                        .or_else(|| certs[0].dns_names.first().cloned());
+                    s.info.issuer_chain = certs[1..]
+                        .iter()
+                        .filter_map(|c| c.common_name.clone())
+                        .collect();
                 }
                 HS_CERTIFICATE_VERIFY => {
-                    let leaf = certs.first().ok_or(TlsError::Protocol("CertificateVerify sin certificado"))?;
+                    let leaf = certs
+                        .first()
+                        .ok_or(TlsError::Protocol("CertificateVerify sin certificado"))?;
                     let mut c = Cursor { d: &msg[4..] };
                     let scheme = c.u16()?;
                     let sig = c.vec16()?;
@@ -480,7 +529,9 @@ impl<T: Transport> TlsStream<T> {
                 }
                 HS_FINISHED => {
                     if certs.is_empty() {
-                        return Err(TlsError::Protocol("Finished sin autenticación del servidor"));
+                        return Err(TlsError::Protocol(
+                            "Finished sin autenticación del servidor",
+                        ));
                     }
                     let fk = expand_label(h, &s_hs, "finished", &[], hlen(h));
                     let expected = mac(h, &fk, &h.digest(&transcript));
@@ -532,7 +583,9 @@ impl<T: Transport> TlsStream<T> {
                     }
                     return match (&mut self.read_prot, kind) {
                         (Some(p), CONTENT_APPDATA) => p.open(header, body),
-                        (Some(_), _) => Err(TlsError::Protocol("registro sin cifrar tras el handshake")),
+                        (Some(_), _) => {
+                            Err(TlsError::Protocol("registro sin cifrar tras el handshake"))
+                        }
                         (None, _) => Ok((kind, body.to_vec())),
                     };
                 }
@@ -550,7 +603,9 @@ impl<T: Transport> TlsStream<T> {
     fn next_handshake(&mut self) -> Result<Vec<u8>, TlsError> {
         loop {
             if self.hs_buf.len() >= 4 {
-                let len = ((self.hs_buf[1] as usize) << 16) | ((self.hs_buf[2] as usize) << 8) | self.hs_buf[3] as usize;
+                let len = ((self.hs_buf[1] as usize) << 16)
+                    | ((self.hs_buf[2] as usize) << 8)
+                    | self.hs_buf[3] as usize;
                 if len > 1 << 17 {
                     return Err(TlsError::Protocol("mensaje de handshake demasiado grande"));
                 }
@@ -562,7 +617,11 @@ impl<T: Transport> TlsStream<T> {
             match kind {
                 CONTENT_HANDSHAKE => self.hs_buf.extend_from_slice(&data),
                 CONTENT_ALERT => return Err(TlsError::Alert(data.get(1).copied().unwrap_or(0))),
-                _ => return Err(TlsError::Protocol("registro inesperado durante el handshake")),
+                _ => {
+                    return Err(TlsError::Protocol(
+                        "registro inesperado durante el handshake",
+                    ));
+                }
             }
         }
     }
@@ -611,7 +670,11 @@ impl<T: Transport> TlsStream<T> {
                                     p.update();
                                 }
                                 if msg.get(4) == Some(&1) {
-                                    let rec = self.write_prot.as_mut().unwrap().seal(CONTENT_HANDSHAKE, &[HS_KEY_UPDATE, 0, 0, 1, 0]);
+                                    let rec = self
+                                        .write_prot
+                                        .as_mut()
+                                        .unwrap()
+                                        .seal(CONTENT_HANDSHAKE, &[HS_KEY_UPDATE, 0, 0, 1, 0]);
                                     self.io.write_all(&rec).map_err(TlsError::Io)?;
                                     self.write_prot.as_mut().unwrap().update();
                                 }
@@ -630,7 +693,10 @@ impl<T: Transport> TlsStream<T> {
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
-        let prot = self.write_prot.as_mut().ok_or(TlsError::Protocol("sin handshake"))?;
+        let prot = self
+            .write_prot
+            .as_mut()
+            .ok_or(TlsError::Protocol("sin handshake"))?;
         let mut out = Vec::new();
         for chunk in data.chunks(16384) {
             out.extend_from_slice(&prot.seal(CONTENT_APPDATA, chunk));
@@ -650,9 +716,27 @@ impl<T: Transport> TlsStream<T> {
 fn verify_cert_verify(key: Option<&Key>, scheme: u16, signed: &[u8], sig: &[u8]) -> bool {
     use crate::ec::{self, Curve};
     match (key, scheme) {
-        (Some(Key::Ec { curve: Curve::P256, point }), 0x0403) | (Some(Key::Ec { curve: Curve::P384, point }), 0x0503) => {
-            let (curve, h) = if scheme == 0x0403 { (Curve::P256, HashAlg::Sha256) } else { (Curve::P384, HashAlg::Sha384) };
-            ec::split_der_signature(sig).is_some_and(|(r, s)| ec::verify(curve, point, &h.digest(signed), &r, &s))
+        (
+            Some(Key::Ec {
+                curve: Curve::P256,
+                point,
+            }),
+            0x0403,
+        )
+        | (
+            Some(Key::Ec {
+                curve: Curve::P384,
+                point,
+            }),
+            0x0503,
+        ) => {
+            let (curve, h) = if scheme == 0x0403 {
+                (Curve::P256, HashAlg::Sha256)
+            } else {
+                (Curve::P384, HashAlg::Sha384)
+            };
+            ec::split_der_signature(sig)
+                .is_some_and(|(r, s)| ec::verify(curve, point, &h.digest(signed), &r, &s))
         }
         (Some(Key::Rsa { n, e }), 0x0804..=0x0806) => {
             let h = match scheme {
@@ -660,7 +744,11 @@ fn verify_cert_verify(key: Option<&Key>, scheme: u16, signed: &[u8], sig: &[u8])
                 0x0805 => HashAlg::Sha384,
                 _ => HashAlg::Sha512,
             };
-            PublicKey { n: n.clone(), e: e.clone() }.verify_pss(h, signed, sig)
+            PublicKey {
+                n: n.clone(),
+                e: e.clone(),
+            }
+            .verify_pss(h, signed, sig)
         }
         _ => false,
     }
@@ -691,10 +779,19 @@ mod tests {
         let shared = unhex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
         let zeros = [0u8; 32];
         let early = extract(h, &[], &zeros);
-        assert_eq!(hex(&early), "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a");
+        assert_eq!(
+            hex(&early),
+            "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"
+        );
         let derived = derive_secret(h, &early, "derived", &[]);
-        assert_eq!(hex(&derived), "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba");
+        assert_eq!(
+            hex(&derived),
+            "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"
+        );
         let hs = extract(h, &derived, &shared);
-        assert_eq!(hex(&hs), "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac");
+        assert_eq!(
+            hex(&hs),
+            "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"
+        );
     }
 }

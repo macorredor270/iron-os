@@ -69,6 +69,9 @@ pub struct Node {
 #[derive(Debug, Clone)]
 pub struct Document {
     nodes: Vec<Node>,
+    /// The page had no `<!DOCTYPE>`: browsers lay it out in quirks mode
+    /// (here: tables do not inherit `text-align`).
+    pub quirks: bool,
 }
 
 impl Default for Document {
@@ -87,6 +90,7 @@ impl Document {
                 parent: None,
                 children: Vec::new(),
             }],
+            quirks: false,
         }
     }
 

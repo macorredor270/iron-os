@@ -426,6 +426,28 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
                 }
             }
             user_self_test();
+            match iron_core::rtc::cmos_seconds() {
+                Some(seconds) => {
+                    iron_core::rtc::set(seconds, interrupts::uptime_ns());
+                    puts("[OK] Wall clock from the CMOS RTC (CLOCK_REALTIME)\n");
+                }
+                None => puts("[INFO] CMOS RTC date not valid: CLOCK_REALTIME unavailable\n"),
+            }
+            iron_core::net::start_pci(
+                iron_core::virtio::DmaHal {
+                    allocate_frame: mm::allocate_frame,
+                    phys_to_virt: mm::phys_to_virt,
+                },
+                interrupts::uptime_ms,
+                puts,
+            );
+            start_graphics();
+            // fw_cfg is probed only on the QEMU/Bochs display (a VM).
+            if iron_core::fb::info().is_some()
+                && iron_core::fb::x86::fw_cfg_has_file(iron_core::fb::DESKTOP_OPTION)
+            {
+                iron_core::fb::run_desktop(puts);
+            }
         }
         Err(message) => {
             puts("[FAIL] Interrupts disabled: ");
@@ -459,4 +481,28 @@ fn panic(info: &PanicInfo) -> ! {
 extern "C" fn _Unwind_Resume() -> ! {
     puts("\n[PANIC] unexpected unwind\n");
     halt()
+}
+
+/// B7: QEMU/Bochs display adapter as /dev/fb0 and the PS/2 mouse as
+/// /dev/input/mice.
+fn start_graphics() {
+    match iron_core::fb::x86::bga_find() {
+        Some((physical, size, offset)) => match mm::map_device(physical, size) {
+            Some(base) => {
+                iron_core::fb::register(iron_core::fb::Adapter {
+                    base: (base + offset) as usize,
+                    info: iron_core::fb::x86::info(),
+                    set_graphics: iron_core::fb::x86::bga_set_graphics,
+                });
+                puts("[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n");
+            }
+            None => puts("[FAIL] Framebuffer: cannot map video memory\n"),
+        },
+        None => puts("[INFO] No QEMU/Bochs display adapter: /dev/fb0 unavailable\n"),
+    }
+    if interrupts::enable_mouse() {
+        puts("[OK] PS/2 mouse on IRQ 12 as /dev/input/mice\n");
+    } else {
+        puts("[INFO] No PS/2 mouse answered\n");
+    }
 }

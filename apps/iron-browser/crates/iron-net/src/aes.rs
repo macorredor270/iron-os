@@ -61,18 +61,31 @@ impl Aes {
     pub fn new(key: &[u8]) -> Self {
         let nk = key.len() / 4;
         let rounds = nk + 6;
-        let mut w: Vec<[u8; 4]> = key.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+        let mut w: Vec<[u8; 4]> = key
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect();
         let mut rcon = 1u8;
         for i in nk..4 * (rounds + 1) {
             let mut t = w[i - 1];
             if i % nk == 0 {
-                t = [SBOX[t[1] as usize] ^ rcon, SBOX[t[2] as usize], SBOX[t[3] as usize], SBOX[t[0] as usize]];
+                t = [
+                    SBOX[t[1] as usize] ^ rcon,
+                    SBOX[t[2] as usize],
+                    SBOX[t[3] as usize],
+                    SBOX[t[0] as usize],
+                ];
                 rcon = xtime(rcon);
             } else if nk > 6 && i % nk == 4 {
                 t = t.map(|b| SBOX[b as usize]);
             }
             let prev = w[i - nk];
-            w.push([prev[0] ^ t[0], prev[1] ^ t[1], prev[2] ^ t[2], prev[3] ^ t[3]]);
+            w.push([
+                prev[0] ^ t[0],
+                prev[1] ^ t[1],
+                prev[2] ^ t[2],
+                prev[3] ^ t[3],
+            ]);
         }
         let round_keys = w
             .chunks_exact(4)
@@ -108,7 +121,12 @@ impl Aes {
             }
             if round != rounds {
                 for c in 0..4 {
-                    let col = [block[c * 4], block[c * 4 + 1], block[c * 4 + 2], block[c * 4 + 3]];
+                    let col = [
+                        block[c * 4],
+                        block[c * 4 + 1],
+                        block[c * 4 + 2],
+                        block[c * 4 + 3],
+                    ];
                     let all = col[0] ^ col[1] ^ col[2] ^ col[3];
                     for r in 0..4 {
                         block[c * 4 + r] = col[r] ^ all ^ xtime(col[r] ^ col[(r + 1) % 4]);
@@ -156,7 +174,10 @@ impl AesGcm {
         let aes = Aes::new(key);
         let mut h = [0u8; 16];
         aes.encrypt_block(&mut h);
-        Self { aes, h: u128::from_be_bytes(h) }
+        Self {
+            aes,
+            h: u128::from_be_bytes(h),
+        }
     }
 
     fn ctr(&self, nonce: &[u8; 12], data: &mut [u8]) {
@@ -210,11 +231,18 @@ mod tests {
     fn fips197_blocks() {
         assert_eq!(SBOX[0x00], 0x63);
         assert_eq!(SBOX[0x53], 0xed);
-        let mut b: [u8; 16] = unhex("00112233445566778899aabbccddeeff").try_into().unwrap();
+        let mut b: [u8; 16] = unhex("00112233445566778899aabbccddeeff")
+            .try_into()
+            .unwrap();
         Aes::new(&unhex("000102030405060708090a0b0c0d0e0f")).encrypt_block(&mut b);
         assert_eq!(hex(&b), "69c4e0d86a7b0430d8cdb78070b4c55a");
-        let mut b: [u8; 16] = unhex("00112233445566778899aabbccddeeff").try_into().unwrap();
-        Aes::new(&unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")).encrypt_block(&mut b);
+        let mut b: [u8; 16] = unhex("00112233445566778899aabbccddeeff")
+            .try_into()
+            .unwrap();
+        Aes::new(&unhex(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        ))
+        .encrypt_block(&mut b);
         assert_eq!(hex(&b), "8ea2b7ca516745bfeafc49904b496089");
     }
 

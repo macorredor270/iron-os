@@ -697,3 +697,19 @@ fn init_heap() -> Result<(), &'static str> {
     serial::write_str(", grows on demand up to 64 GiB\n");
     Ok(())
 }
+
+/// Maps device memory (e.g. a PCI framebuffer BAR) into the HHDM at
+/// `HHDM_BASE + physical`, writable and never executable. Returns the
+/// virtual address.
+pub fn map_device(physical: u64, size: u64) -> Option<u64> {
+    let start = physical & !0xfff;
+    let end = (physical + size).next_multiple_of(0x1000);
+    let mut page = start;
+    while page < end {
+        if translate(HHDM_BASE + page) != Some(page) {
+            map_4k(HHDM_BASE + page, page, WRITABLE | NO_EXECUTE).ok()?;
+        }
+        page += 0x1000;
+    }
+    Some(HHDM_BASE + physical)
+}

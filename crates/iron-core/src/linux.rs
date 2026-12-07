@@ -57,6 +57,10 @@ pub enum Sys {
     RtSigprocmask,
     Sigaltstack,
     ClockGettime,
+    ClockGetres,
+    Gettimeofday,
+    /// i386 `clock_getres_time64`: 64-bit `timespec` on a 32-bit ABI.
+    ClockGetres64,
     /// i386 `clock_gettime64`: 64-bit `timespec` on a 32-bit ABI.
     ClockGettime64,
     Getrandom,
@@ -131,6 +135,16 @@ pub enum Sys {
     RtSigreturn,
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
+    // Sockets (H10).
+    Socket,
+    Connect,
+    Sendto,
+    Recvfrom,
+    Shutdown,
+    Getsockname,
+    Getpeername,
+    Setsockopt,
+    Getsockopt,
     Unknown(u64),
 }
 
@@ -154,9 +168,16 @@ pub trait UserSpace {
     fn console_write(&mut self, bytes: &[u8]);
     /// Reads the console; nonblocking descriptors return `EAGAIN` when no
     /// complete input is available.
-    fn console_read(&mut self, buffer: &mut [u8], nonblocking: bool) -> Result<usize, i64>;
+    fn console_read(
+        &mut self,
+        process: &Process,
+        buffer: &mut [u8],
+        nonblocking: bool,
+    ) -> Result<usize, i64>;
     fn uptime_ns(&self) -> u64;
-    fn clock_resolution_ns(&self) -> u64 { 1 }
+    fn clock_resolution_ns(&self) -> u64 {
+        1
+    }
     fn random(&mut self) -> u64;
     /// `uname` machine string ("x86_64", "aarch64", "i686").
     fn machine(&self) -> &'static str;
@@ -704,6 +725,19 @@ pub fn dispatch(
         }
         Sys::Pipe => files::pipe(process, user, args[0], 0),
         Sys::Pipe2 => files::pipe(process, user, args[0], args[1]),
+        Sys::Socket => files::socket(process, args[0], args[1], args[2]),
+        Sys::Connect => files::connect(process, user, args[0], args[1], args[2]),
+        Sys::Sendto => files::sendto(process, user, args[0], args[1], args[2], args[4], args[5]),
+        Sys::Recvfrom => {
+            files::recvfrom(process, user, args[0], args[1], args[2], args[4], args[5])
+        }
+        Sys::Shutdown => files::shutdown(process, args[0], args[1]),
+        Sys::Getsockname => files::socket_name(process, user, args[0], args[1], args[2], false),
+        Sys::Getpeername => files::socket_name(process, user, args[0], args[1], args[2], true),
+        Sys::Setsockopt => files::setsockopt(process, args[0]),
+        Sys::Getsockopt => {
+            files::getsockopt(process, user, args[0], args[1], args[2], args[3], args[4])
+        }
         Sys::Mprotect => {
             const PROT_READ: u64 = 1;
             const PROT_MASK: u64 = 0x7;
@@ -755,6 +789,22 @@ pub fn dispatch(
                 files::ioctl_fionread(process, user, args[0], args[2])
             } else if !files::is_open(process, args[0]) {
                 -EBADF
+            } else if files::is_framebuffer(process, args[0]) {
+                const FBIOGET_VSCREENINFO: u64 = 0x4600;
+                const FBIOGET_FSCREENINFO: u64 = 0x4602;
+                let Some(info) = crate::fb::info() else {
+                    return Outcome::Return(-ENODEV);
+                };
+                let bytes = match args[1] {
+                    FBIOGET_VSCREENINFO => crate::fb::var_screeninfo(info).to_vec(),
+                    FBIOGET_FSCREENINFO => crate::fb::fix_screeninfo(info, user.word()),
+                    _ => return Outcome::Return(-ENOTTY),
+                };
+                if user.copy_to_user(args[2], &bytes) {
+                    0
+                } else {
+                    -EFAULT
+                }
             } else if !files::is_console(process, args[0]) {
                 -ENOTTY
             } else {
@@ -1089,7 +1139,7 @@ pub fn dispatch(
         }
         Sys::ClockGetres | Sys::ClockGetres64 => {
             const CLOCK_MONOTONIC: u64 = 1;
-            if args[0] != CLOCK_MONOTONIC {
+            if args[0] != CLOCK_MONOTONIC && args[0] != 0 {
                 -EINVAL
             } else if args[1] == 0 {
                 0
@@ -1106,17 +1156,26 @@ pub fn dispatch(
                     bytes.extend_from_slice(&0i32.to_le_bytes());
                     bytes.extend_from_slice(&(resolution as i32).to_le_bytes());
                 }
-                if user.copy_to_user(args[1], &bytes) { 0 } else { -EFAULT }
+                if user.copy_to_user(args[1], &bytes) {
+                    0
+                } else {
+                    -EFAULT
+                }
             }
         }
         Sys::ClockGettime | Sys::ClockGettime64 => {
-            // IRON currently has a monotonic boot clock, not a wall clock.
-            // Returning uptime for CLOCK_REALTIME would silently violate the ABI.
+            // CLOCK_MONOTONIC is the boot clock. CLOCK_REALTIME exists only
+            // once the hardware RTC was read at boot (crate::rtc); without it
+            // the kernel refuses rather than report uptime as epoch time.
+            const CLOCK_REALTIME: u64 = 0;
             const CLOCK_MONOTONIC: u64 = 1;
-            if args[0] != CLOCK_MONOTONIC {
-                -EINVAL
-            } else {
-                let now = user.uptime_ns();
+            let uptime = user.uptime_ns();
+            let now = match args[0] {
+                CLOCK_MONOTONIC => Some(uptime),
+                CLOCK_REALTIME => crate::rtc::now_ns(uptime),
+                _ => None,
+            };
+            if let Some(now) = now {
                 let (seconds, nanoseconds) = (now / 1_000_000_000, now % 1_000_000_000);
                 let mut bytes = Vec::new();
                 if user.word() == 8 || sys == Sys::ClockGettime64 {
@@ -1131,7 +1190,36 @@ pub fn dispatch(
                 } else {
                     -EFAULT
                 }
+            } else {
+                -EINVAL
             }
+        }
+        Sys::Gettimeofday => {
+            let Some(now) = crate::rtc::now_ns(user.uptime_ns()) else {
+                return Outcome::Return(-EINVAL);
+            };
+            if args[0] != 0 {
+                let seconds = now / 1_000_000_000;
+                let microseconds = (now % 1_000_000_000) / 1_000;
+                let mut bytes = Vec::new();
+                if user.word() == 8 {
+                    bytes.extend_from_slice(&(seconds as i64).to_le_bytes());
+                    bytes.extend_from_slice(&(microseconds as i64).to_le_bytes());
+                } else {
+                    if seconds > i32::MAX as u64 {
+                        return Outcome::Return(-EINVAL);
+                    }
+                    bytes.extend_from_slice(&(seconds as i32).to_le_bytes());
+                    bytes.extend_from_slice(&(microseconds as i32).to_le_bytes());
+                }
+                if !user.copy_to_user(args[0], &bytes) {
+                    return Outcome::Return(-EFAULT);
+                }
+            }
+            if args[1] != 0 && !user.copy_to_user(args[1], &[0u8; 8]) {
+                return Outcome::Return(-EFAULT);
+            }
+            0
         }
         Sys::Getrandom => {
             const GRND_NONBLOCK: u64 = 0x01;
@@ -1141,9 +1229,18 @@ pub fn dispatch(
             if args[2] & !KNOWN_FLAGS != 0 {
                 -EINVAL
             } else if args[2] & GRND_INSECURE == 0 {
-                // The current xorshift64* source is not a CSPRNG. Never pass it
-                // off as secure kernel entropy; applications must opt in.
-                -ENOSYS
+                // Secure bytes only from the seeded ChaCha20 generator
+                // (virtio-rng entropy). Without a seed, never pass the
+                // xorshift64* source off as secure: applications must opt in.
+                let length = (args[1] as usize).min(256);
+                let mut bytes = alloc::vec![0u8; length];
+                if !crate::entropy::fill(&mut bytes) {
+                    -ENOSYS
+                } else if user.copy_to_user(args[0], &bytes) {
+                    length as i64
+                } else {
+                    -EFAULT
+                }
             } else if args[2] & GRND_RANDOM != 0 {
                 -EINVAL
             } else {
@@ -1290,7 +1387,7 @@ mod tests {
         fn console_write(&mut self, bytes: &[u8]) {
             self.console.extend_from_slice(bytes);
         }
-        fn console_read(&mut self, _: &mut [u8], _: bool) -> Result<usize, i64> {
+        fn console_read(&mut self, _: &Process, _: &mut [u8], _: bool) -> Result<usize, i64> {
             Ok(0)
         }
         fn uptime_ns(&self) -> u64 {
@@ -1452,10 +1549,7 @@ mod tests {
                 call(&mut process, &mut user, sys, [0, 0x40_0100, 0, 0, 0, 0]),
                 -EINVAL
             );
-            assert_eq!(
-                call(&mut process, &mut user, sys, [1, 0, 0, 0, 0, 0]),
-                0
-            );
+            assert_eq!(call(&mut process, &mut user, sys, [1, 0, 0, 0, 0, 0]), 0);
             assert_eq!(
                 call(&mut process, &mut user, sys, [1, 0x50_0000, 0, 0, 0, 0]),
                 -EFAULT

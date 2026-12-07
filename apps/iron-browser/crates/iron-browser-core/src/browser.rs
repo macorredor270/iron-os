@@ -5,9 +5,11 @@
 //! HTTP/HTTPS through `iron-net`) and feed terminal bytes to [`KeyDecoder`].
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use iron_dom::Document;
+use iron_dom::{Document, NodeId, NodeKind};
+use iron_image::Image;
 use iron_net::url::{self, Url};
 
 use crate::forms::{self, Form, Kind};
@@ -219,6 +221,128 @@ pub fn classify_input(input: &str) -> Target {
 }
 
 /// Resolves a link `href` found on the page at `base`.
+/// Images per page, bytes downloaded per page and per image, decoded pixels
+/// per page (64 MiB of RGBA), cached images.
+const MAX_IMAGES: usize = 64;
+const MAX_IMAGE_TOTAL: usize = 16 << 20;
+const MAX_IMAGE_BYTES: usize = 4 << 20;
+const MAX_IMAGE_PIXELS: usize = 16 << 20;
+const IMAGE_CACHE: usize = 32;
+
+fn inside_svg(dom: &Document, id: NodeId) -> bool {
+    let mut p = dom.node(id).parent;
+    while let Some(n) = p {
+        if dom.element(n).is_some_and(|e| e.tag == "svg") {
+            return true;
+        }
+        p = dom.node(n).parent;
+    }
+    false
+}
+
+/// SVG names the HTML parser lower-cased, back in their real case.
+fn svg_name(name: &str) -> &str {
+    const NAMES: [&str; 20] = [
+        "viewBox",
+        "preserveAspectRatio",
+        "linearGradient",
+        "radialGradient",
+        "gradientUnits",
+        "gradientTransform",
+        "clipPath",
+        "clipPathUnits",
+        "textPath",
+        "foreignObject",
+        "patternUnits",
+        "patternTransform",
+        "stdDeviation",
+        "markerWidth",
+        "markerHeight",
+        "refX",
+        "refY",
+        "spreadMethod",
+        "maskUnits",
+        "feGaussianBlur",
+    ];
+    NAMES
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(name))
+        .copied()
+        .unwrap_or(name)
+}
+
+/// The subtree of an inline `<svg>` as SVG markup.
+fn svg_markup(dom: &Document, id: NodeId) -> String {
+    fn escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+    }
+    fn walk(dom: &Document, id: NodeId, out: &mut String, depth: usize) {
+        if depth > 64 || out.len() > 1 << 20 {
+            return;
+        }
+        match &dom.node(id).kind {
+            NodeKind::Text(t) => out.push_str(&escape(t)),
+            NodeKind::Element(e) => {
+                out.push('<');
+                out.push_str(svg_name(&e.tag));
+                for a in &e.attributes {
+                    out.push_str(&format!(" {}=\"{}\"", svg_name(&a.name), escape(&a.value)));
+                }
+                out.push('>');
+                for &c in dom.children(id) {
+                    walk(dom, c, out, depth + 1);
+                }
+                out.push_str("</");
+                out.push_str(svg_name(&e.tag));
+                out.push('>');
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    walk(dom, id, &mut out, 0);
+    out
+}
+
+/// The address of an `<img>`: `src`, else the first `srcset` candidate.
+fn image_source(e: &iron_dom::ElementData) -> Option<String> {
+    let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty());
+    let set = || {
+        e.attr("srcset")?
+            .split(',')
+            .next()?
+            .split_whitespace()
+            .next()
+            .map(String::from)
+    };
+    src.map(String::from).or_else(set)
+}
+
+/// Bytes of a `data:` URL body (`image/png;base64,....` or percent-encoded).
+fn decode_data_url(data: &str) -> Option<Vec<u8>> {
+    let (meta, body) = data.split_once(',')?;
+    if meta.ends_with(";base64") {
+        iron_net::x509::base64_decode(body.trim())
+    } else {
+        let mut out = Vec::new();
+        let b = body.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                let hex = core::str::from_utf8(&b[i + 1..i + 3]).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        Some(out)
+    }
+}
+
 pub fn resolve_href(base: &str, href: &str) -> Target {
     let href = href.trim();
     if let Some((f, c)) = forms::parse_ref(href) {
@@ -228,7 +352,8 @@ pub fn resolve_href(base: &str, href: &str) -> Target {
         return Target::Fragment;
     }
     let lower = href.to_ascii_lowercase();
-    if lower.starts_with("javascript:") || lower.starts_with("mailto:") || lower.starts_with("tel:") {
+    if lower.starts_with("javascript:") || lower.starts_with("mailto:") || lower.starts_with("tel:")
+    {
         return Target::Unsupported(String::from(href));
     }
     if href.starts_with("iron://") || href.starts_with("file://") {
@@ -304,7 +429,9 @@ fn home_page() -> String {
          <h1>IRON Browser {version}</h1>\
          <p>Navegador propio de IRON OS, escrito desde cero en Rust: HTML, CSS, \
          TLS 1.3 y HTTP sin código de terceros.</p>\
-         <form action='iron://buscar'><input name=q size=40> <input type=submit value=Buscar></form>\
+         <form action='iron://buscar'><svg width=24 height=24 viewBox='0 0 24 24'>\
+         <circle cx=10 cy=10 r=7 fill=none stroke='#575757' stroke-width=3/>\
+         <path d='M15 15 L22 22' stroke='#575757' stroke-width=4/></svg> <input name=q size=40> <input type=submit value=Buscar></form>\
          <p>Pulsa <b>g</b> para escribir una dirección o una búsqueda. \
          <b>Tab</b> recorre los enlaces y <b>Enter</b> los abre.</p>\
          <ul><li><a href='https://es.wikipedia.org/'>Wikipedia</a></li>\
@@ -370,7 +497,10 @@ fn plain_text_page(path: &str, data: &[u8]) -> String {
 fn meta_refresh(dom: &Document) -> Option<String> {
     for id in dom.descendants(Document::ROOT) {
         let Some(e) = dom.element(id) else { continue };
-        if e.tag == "meta" && e.attr("http-equiv").is_some_and(|v| v.eq_ignore_ascii_case("refresh")) {
+        if e.tag == "meta"
+            && e.attr("http-equiv")
+                .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+        {
             let content = e.attr("content")?;
             let (delay, rest) = content.split_once(';').unwrap_or((content, ""));
             if delay.trim().parse::<u32>().ok()? > 5 {
@@ -381,13 +511,40 @@ fn meta_refresh(dom: &Document) -> Option<String> {
                 .strip_prefix("url=")
                 .or_else(|| rest.strip_prefix("URL="))
                 .or_else(|| rest.strip_prefix("Url="))?;
-            return Some(target.trim().trim_matches(|c| c == '\'' || c == '"').to_string());
+            return Some(
+                target
+                    .trim()
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .to_string(),
+            );
         }
     }
     None
 }
 
 /// `<base href>` of the document, if any.
+/// At most this many external sheets per page, each and all together under
+/// these sizes; the last `CSS_CACHE` sheets are kept for back/reload.
+const MAX_STYLESHEETS: usize = 8;
+const MAX_CSS_SHEET: usize = 512 * 1024;
+const MAX_CSS_TOTAL: usize = 1536 * 1024;
+const CSS_CACHE: usize = 16;
+
+/// `<link>` that applies a stylesheet on screens.
+fn is_screen_stylesheet(e: &iron_dom::ElementData) -> bool {
+    let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
+    let mut words = rel.split_ascii_whitespace();
+    if !words.clone().any(|w| w == "stylesheet") || words.any(|w| w == "alternate") {
+        return false;
+    }
+    let media = e.attr("media").unwrap_or("").to_ascii_lowercase();
+    // Media queries with conditions (widths, print…) are not evaluated yet.
+    media.trim().is_empty()
+        || media
+            .split(',')
+            .any(|m| matches!(m.trim(), "all" | "screen" | "only screen"))
+}
+
 fn base_href(dom: &Document) -> Option<String> {
     dom.descendants(Document::ROOT)
         .into_iter()
@@ -431,16 +588,44 @@ pub struct Browser {
     /// Text control being edited.
     pub editing: Option<Editing>,
     pub message: String,
+    /// Increases whenever the displayed document or its form state changes
+    /// (graphical front ends re-run layout then).
+    pub generation: u64,
+    /// Recently fetched external stylesheets (URL, text).
+    css_cache: Vec<(String, String)>,
+    /// Download and decode `<img>` images (graphical front ends).
+    pub load_images: bool,
+    /// Decoded images of the current page.
+    images: Vec<(NodeId, Rc<Image>)>,
+    /// Recently fetched images (URL, image or `None` if it failed).
+    image_cache: Vec<(String, Option<Rc<Image>>)>,
 }
 
 impl Browser {
     /// A browser for a `cols`×`rows` terminal, opening `start`.
     pub fn new(cols: usize, rows: usize, start: &str, loader: &mut dyn Loader) -> Self {
+        Self::with_images(cols, rows, start, loader, false)
+    }
+
+    /// Like [`Browser::new`]; `images` loads `<img>` pictures (graphical
+    /// front ends).
+    pub fn with_images(
+        cols: usize,
+        rows: usize,
+        start: &str,
+        loader: &mut dyn Loader,
+        images: bool,
+    ) -> Self {
         let mut b = Browser {
             cols: cols.clamp(20, 400),
             rows: rows.clamp(5, 200),
             url: String::new(),
-            page: TextPage { title: String::new(), cols, rows: Vec::new(), links: Vec::new() },
+            page: TextPage {
+                title: String::new(),
+                cols,
+                rows: Vec::new(),
+                links: Vec::new(),
+            },
             dom: Document::new(),
             forms: Vec::new(),
             html: String::new(),
@@ -451,6 +636,11 @@ impl Browser {
             input: None,
             editing: None,
             message: String::new(),
+            generation: 0,
+            css_cache: Vec::new(),
+            load_images: images,
+            images: Vec::new(),
+            image_cache: Vec::new(),
         };
         b.open(classify_input(start), loader, false);
         b
@@ -462,14 +652,54 @@ impl Browser {
 
     /// Re-renders the current DOM with the current form state.
     fn render(&mut self) {
-        let mut dom = self.dom.clone();
-        forms::present(&mut dom, &self.forms);
+        let dom = self.presented();
         self.page = text::render_dom(&dom, self.cols);
+        self.generation += 1;
+    }
+
+    /// The current document with form controls turned into links.
+    pub fn presented(&self) -> Document {
+        let mut dom = self.dom.clone();
+        forms::present(&mut dom, &self.forms, &|id| self.image(id).is_some());
+        // Loaded inline <svg> elements are laid out as images.
+        for (id, _) in &self.images {
+            if let NodeKind::Element(e) = &mut dom.node_mut(*id).kind {
+                if e.tag == "svg" {
+                    e.tag = String::from("img");
+                    dom.node_mut(*id).children.clear();
+                }
+            }
+        }
+        dom
+    }
+
+    /// Follows `href` (relative to the page) as a click would.
+    pub fn follow(&mut self, href: &str, loader: &mut dyn Loader) {
+        let target = resolve_href(&self.link_base(), href);
+        self.open(target, loader, true);
+    }
+
+    /// Goes back in the history.
+    pub fn back(&mut self, loader: &mut dyn Loader) {
+        self.go_back(loader);
+    }
+
+    /// Reloads the current address.
+    pub fn reload(&mut self, loader: &mut dyn Loader) {
+        let url = self.url.clone();
+        self.navigate(classify_input(&url), None, loader, 0);
     }
 
     /// Displays `html` as the page at `url`; follows a short meta refresh.
-    fn show(&mut self, url: String, html: String, security: String, loader: &mut dyn Loader, hops: usize) {
-        let dom = match iron_html::parse(&html) {
+    fn show(
+        &mut self,
+        url: String,
+        html: String,
+        security: String,
+        loader: &mut dyn Loader,
+        hops: usize,
+    ) {
+        let mut dom = match iron_html::parse(&html) {
             Ok(dom) => dom,
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
@@ -481,6 +711,12 @@ impl Browser {
                 }
             }
         }
+        self.load_stylesheets(&mut dom, &url, loader);
+        self.images = if self.load_images {
+            self.fetch_images(&dom, &url, loader)
+        } else {
+            Vec::new()
+        };
         self.url = url;
         self.forms = forms::extract(&dom);
         self.dom = dom;
@@ -490,6 +726,147 @@ impl Browser {
         self.scroll = 0;
         self.focus = None;
         self.editing = None;
+    }
+
+    /// The decoded image of `<img>` element `id`, if it was loaded.
+    pub fn image(&self, id: NodeId) -> Option<Rc<Image>> {
+        self.images
+            .iter()
+            .find(|(n, _)| *n == id)
+            .map(|(_, i)| i.clone())
+    }
+
+    /// Downloads and decodes the page's `<img>` images (PNG, JPEG, GIF; a
+    /// `data:` URL counts too), within the page limits. Images that fail
+    /// keep their `alt` text.
+    fn fetch_images(
+        &mut self,
+        dom: &Document,
+        page: &str,
+        loader: &mut dyn Loader,
+    ) -> Vec<(NodeId, Rc<Image>)> {
+        let base = base_href(dom)
+            .and_then(|b| Url::parse(page).and_then(|u| u.join(&b)))
+            .map_or_else(|| String::from(page), |u| u.to_string());
+        let mut out = Vec::new();
+        let (mut bytes, mut pixels) = (0usize, 0usize);
+        for id in dom.descendants(Document::ROOT) {
+            let Some(e) = dom.element(id) else { continue };
+            if out.len() == MAX_IMAGES || bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
+                break;
+            }
+            // Inline <svg> (outermost only): drawn like an image.
+            if e.tag == "svg" && !inside_svg(dom, id) {
+                let markup = svg_markup(dom, id);
+                bytes += markup.len();
+                if let Ok(image) = iron_image::svg::decode(markup.as_bytes()) {
+                    pixels += image.width * image.height;
+                    out.push((id, Rc::new(image)));
+                }
+                continue;
+            }
+            if e.tag != "img" {
+                continue;
+            }
+            let Some(src) = image_source(e) else { continue };
+            let image = if let Some(data) = src.strip_prefix("data:") {
+                decode_data_url(data).and_then(|d| iron_image::decode(&d).ok().map(Rc::new))
+            } else {
+                let key = match resolve_href(&base, &src) {
+                    Target::Network(u) => u,
+                    Target::File(p) => format!("file://{p}"),
+                    _ => continue,
+                };
+                if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == key) {
+                    cached.clone()
+                } else {
+                    let data = if let Some(path) = key.strip_prefix("file://") {
+                        loader.load(path).ok()
+                    } else {
+                        loader.progress(&format!("Cargando imagen {key} …"));
+                        match loader.fetch(&key, None) {
+                            Ok(f) if f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES => {
+                                Some(f.body)
+                            }
+                            _ => None,
+                        }
+                    };
+                    bytes += data.as_ref().map_or(0, |d| d.len());
+                    let image = data.and_then(|d| iron_image::decode(&d).ok().map(Rc::new));
+                    if self.image_cache.len() == IMAGE_CACHE {
+                        self.image_cache.remove(0);
+                    }
+                    self.image_cache.push((key, image.clone()));
+                    image
+                }
+            };
+            if let Some(image) = image {
+                pixels += image.width * image.height;
+                out.push((id, image));
+            }
+        }
+        out
+    }
+
+    /// Fetches the page's `<link rel=stylesheet>` sheets and turns each link
+    /// into a `<style>` element holding the sheet, so the cascade sees them
+    /// in document order. Print-only and alternate sheets are skipped.
+    fn load_stylesheets(&mut self, dom: &mut Document, page: &str, loader: &mut dyn Loader) {
+        let base = base_href(dom)
+            .and_then(|b| Url::parse(page).and_then(|u| u.join(&b)))
+            .map_or_else(|| String::from(page), |u| u.to_string());
+        let mut total = 0usize;
+        let mut count = 0usize;
+        for id in dom.descendants(Document::ROOT) {
+            let Some(e) = dom.element(id) else { continue };
+            if e.tag != "link" || !is_screen_stylesheet(e) {
+                continue;
+            }
+            let Some(href) = e.attr("href") else { continue };
+            if count == MAX_STYLESHEETS || total >= MAX_CSS_TOTAL {
+                break;
+            }
+            count += 1;
+            let target = resolve_href(&base, href);
+            let key = match &target {
+                Target::Network(u) => u.clone(),
+                Target::File(p) => format!("file://{p}"),
+                _ => continue,
+            };
+            let css = if let Some((_, css)) = self.css_cache.iter().find(|(u, _)| *u == key) {
+                css.clone()
+            } else {
+                let css = match target {
+                    Target::Network(u) => {
+                        loader.progress(&format!("Cargando estilos {u} …"));
+                        match loader.fetch(&u, None) {
+                            Ok(f) if f.status < 400 && !f.content_type.contains("html") => {
+                                String::from_utf8_lossy(&f.body).into_owned()
+                            }
+                            _ => String::new(),
+                        }
+                    }
+                    Target::File(p) => loader
+                        .load(&p)
+                        .map(|d| String::from_utf8_lossy(&d).into_owned())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if css.len() > MAX_CSS_SHEET {
+                    continue;
+                }
+                if self.css_cache.len() == CSS_CACHE {
+                    self.css_cache.remove(0);
+                }
+                self.css_cache.push((key, css.clone()));
+                css
+            };
+            total += css.len();
+            if let NodeKind::Element(e) = &mut dom.node_mut(id).kind {
+                e.tag = String::from("style");
+            }
+            dom.append_text(id, &css);
+        }
     }
 
     /// Base for resolving links: `<base href>` or the page URL.
@@ -522,7 +899,13 @@ impl Browser {
         self.navigate(target, None, loader, 0);
     }
 
-    fn navigate(&mut self, target: Target, post: Option<Post>, loader: &mut dyn Loader, hops: usize) {
+    fn navigate(
+        &mut self,
+        target: Target,
+        post: Option<Post>,
+        loader: &mut dyn Loader,
+        hops: usize,
+    ) {
         match target {
             Target::Internal(url) => {
                 if let Some(q) = url.strip_prefix("iron://buscar?q=") {
@@ -535,7 +918,11 @@ impl Browser {
                     "iron://demo" => String::from(crate::SELF_TEST_HTML),
                     _ => error_page(&url, "Página interna desconocida."),
                 };
-                let url = if url == "iron://" || url == "iron://home" { String::from(HOME) } else { url };
+                let url = if url == "iron://" || url == "iron://home" {
+                    String::from(HOME)
+                } else {
+                    url
+                };
                 self.show(url, html, String::from("página interna"), loader, hops);
             }
             Target::File(path) => {
@@ -569,7 +956,10 @@ impl Browser {
                         } else {
                             error_page(
                                 &f.url,
-                                &format!("Tipo de contenido no soportado todavía: {ct} ({} bytes).", f.body.len()),
+                                &format!(
+                                    "Tipo de contenido no soportado todavía: {ct} ({} bytes).",
+                                    f.body.len()
+                                ),
                             )
                         };
                         let status = f.status;
@@ -584,7 +974,13 @@ impl Browser {
                     Err(e) if e == NO_NETWORK => {
                         self.show(url.clone(), offline_page(&url), String::new(), loader, hops);
                     }
-                    Err(e) => self.show(url.clone(), error_page(&url, &e), String::new(), loader, hops),
+                    Err(e) => self.show(
+                        url.clone(),
+                        error_page(&url, &e),
+                        String::new(),
+                        loader,
+                        hops,
+                    ),
                 }
             }
             Target::Fragment | Target::Control(..) | Target::Unsupported(_) => {}
@@ -598,7 +994,11 @@ impl Browser {
         };
         match &control.kind {
             Kind::Text | Kind::Password | Kind::TextArea => {
-                self.editing = Some(Editing { form: f, control: c, value: control.value.clone() });
+                self.editing = Some(Editing {
+                    form: f,
+                    control: c,
+                    value: control.value.clone(),
+                });
             }
             Kind::Checkbox => {
                 let ctl = &mut self.forms[f].controls[c];
@@ -611,7 +1011,10 @@ impl Browser {
             }
             Kind::Select(options) => {
                 if !options.is_empty() {
-                    let i = options.iter().position(|(v, _)| *v == control.value).map_or(0, |i| (i + 1) % options.len());
+                    let i = options
+                        .iter()
+                        .position(|(v, _)| *v == control.value)
+                        .map_or(0, |i| (i + 1) % options.len());
                     let v = options[i].0.clone();
                     self.forms[f].controls[c].value = v;
                     self.render();
@@ -624,10 +1027,16 @@ impl Browser {
 
     /// Submits form `f` (GET query or POST body).
     pub fn submit(&mut self, f: usize, submitter: Option<usize>, loader: &mut dyn Loader) {
-        let Some(form) = self.forms.get(f) else { return };
+        let Some(form) = self.forms.get(f) else {
+            return;
+        };
         let data = url::form_data(&form.data(submitter));
         let base = self.link_base();
-        let action = if form.action.trim().is_empty() { base.clone() } else { form.action.clone() };
+        let action = if form.action.trim().is_empty() {
+            base.clone()
+        } else {
+            form.action.clone()
+        };
         if action.starts_with("iron://") {
             let page = action.split('?').next().unwrap_or(&action).to_string();
             return self.open(Target::Internal(format!("{page}?{data}")), loader, true);
@@ -638,7 +1047,10 @@ impl Browser {
             return;
         };
         if form.post {
-            let post = Post { content_type: String::from("application/x-www-form-urlencoded"), body: data.into_bytes() };
+            let post = Post {
+                content_type: String::from("application/x-www-form-urlencoded"),
+                body: data.into_bytes(),
+            };
             self.history.push(Visited {
                 url: self.url.clone(),
                 html: core::mem::take(&mut self.html),
@@ -732,9 +1144,14 @@ impl Browser {
             Key::Char('j') | Key::Down => self.scroll = (self.scroll + 1).min(self.max_scroll()),
             Key::Char('k') | Key::Up => self.scroll = self.scroll.saturating_sub(1),
             Key::Char(' ') | Key::PageDown => {
-                self.scroll = (self.scroll + self.body_rows().saturating_sub(1)).min(self.max_scroll())
+                self.scroll =
+                    (self.scroll + self.body_rows().saturating_sub(1)).min(self.max_scroll())
             }
-            Key::Char('u') | Key::PageUp => self.scroll = self.scroll.saturating_sub(self.body_rows().saturating_sub(1)),
+            Key::Char('u') | Key::PageUp => {
+                self.scroll = self
+                    .scroll
+                    .saturating_sub(self.body_rows().saturating_sub(1))
+            }
             Key::Home => self.scroll = 0,
             Key::End => self.scroll = self.max_scroll(),
             Key::Tab if links > 0 => {
@@ -766,7 +1183,9 @@ impl Browser {
 
     /// The link or control under focus, if any (href).
     pub fn focused_href(&self) -> Option<&str> {
-        self.focus.and_then(|i| self.page.links.get(i)).map(|l| l.href.as_str())
+        self.focus
+            .and_then(|i| self.page.links.get(i))
+            .map(|l| l.href.as_str())
     }
 
     /// Full-screen ANSI drawing of the current state (monochrome).
@@ -785,7 +1204,11 @@ impl Browser {
         // Header: logo word and address.
         out.push_str("\x1b[1;1H");
         out.push_str(INVERSE);
-        let title = if self.page.title.is_empty() { String::new() } else { format!(" — {}", self.page.title) };
+        let title = if self.page.title.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", self.page.title)
+        };
         out.push_str(&pad(&format!(" IRON │ {}{}", self.url, title), self.cols));
         out.push_str(RESET);
         // Page body.
@@ -816,11 +1239,12 @@ impl Browser {
         out.push_str(&format!("\x1b[{};1H", self.rows));
         out.push_str(INVERSE);
         let status = if let Some(edit) = &self.editing {
-            let shown: String = if self.forms[edit.form].controls[edit.control].kind == Kind::Password {
-                edit.value.chars().map(|_| '*').collect()
-            } else {
-                edit.value.clone()
-            };
+            let shown: String =
+                if self.forms[edit.form].controls[edit.control].kind == Kind::Password {
+                    edit.value.chars().map(|_| '*').collect()
+                } else {
+                    edit.value.clone()
+                };
             format!(" Escribe: {shown}_   (Enter enviar · Tab aceptar · Esc cancelar)")
         } else if let Some(input) = &self.input {
             format!(" Ir a / buscar: {input}_")
@@ -855,7 +1279,6 @@ fn resolve_href_display(base: &str, href: &str) -> String {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,6 +1310,109 @@ mod tests {
             Vec::from(&b"iron <host>\n"[..]),
         );
         Files(m)
+    }
+
+    #[test]
+    fn applies_external_stylesheets_in_order() {
+        let mut f = files();
+        let page = "<link rel=stylesheet href='css/a.css'>\
+                    <link rel='alternate stylesheet' href='css/b.css'>\
+                    <link rel=stylesheet media=print href='css/c.css'>\
+                    <link rel=stylesheet href='css/missing.css'>\
+                    <p class=hidden>oculto</p><p>visible</p>";
+        f.0.insert(String::from("/www/s.html"), Vec::from(page.as_bytes()));
+        f.0.insert(
+            String::from("/www/css/a.css"),
+            Vec::from(&b".hidden { display: none }"[..]),
+        );
+        f.0.insert(
+            String::from("/www/css/b.css"),
+            Vec::from(&b"p { display: none }"[..]),
+        );
+        f.0.insert(
+            String::from("/www/css/c.css"),
+            Vec::from(&b"p { display: none }"[..]),
+        );
+        let b = Browser::new(60, 10, "/www/s.html", &mut f);
+        let css = iron_css::collect_author_css(&b.presented());
+        assert_eq!(css.trim(), ".hidden { display: none }");
+        let text: String = b
+            .page
+            .rows
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.ch))
+            .collect();
+        assert!(
+            text.contains("visible") && !text.contains("oculto"),
+            "{text}"
+        );
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in data.chunks(3) {
+            let n = (c[0] as u32) << 16
+                | (*c.get(1).unwrap_or(&0) as u32) << 8
+                | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                if i <= c.len() {
+                    out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn loads_images_from_files_and_data_urls() {
+        let png = include_bytes!("../../iron-image/fixtures/rgb.png");
+        let gif = include_bytes!("../../iron-image/fixtures/stripes.gif");
+        let mut f = files();
+        let page = format!(
+            "<p><img src='img/a.png' alt='uno'> <img src='data:image/gif;base64,{}' alt='dos'> \
+             <img src='img/missing.png' alt='tres'></p>",
+            base64(gif)
+        );
+        f.0.insert(String::from("/www/i.html"), page.into_bytes());
+        f.0.insert(String::from("/www/img/a.png"), png.to_vec());
+        // Text front ends do not load images.
+        let b = Browser::new(60, 10, "/www/i.html", &mut f);
+        assert!(b.images.is_empty());
+        let b = Browser::with_images(60, 10, "/www/i.html", &mut f, true);
+        let sizes: Vec<(usize, usize)> =
+            b.images.iter().map(|(_, i)| (i.width, i.height)).collect();
+        assert_eq!(sizes, [(10, 7), (40, 30)]);
+        // Loaded images are pictures; the missing one keeps its alt text.
+        let text: String = b
+            .page
+            .rows
+            .iter()
+            .flat_map(|r| r.iter().map(|c| c.ch))
+            .collect();
+        assert!(
+            text.contains("[tres]") && !text.contains("[uno]") && !text.contains("[dos]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn inline_svg_is_drawn_as_an_image() {
+        let mut f = files();
+        let page = "<p>logo: <svg width=40 height=20 viewBox='0 0 4 2'>\
+                    <linearGradient id=g><stop stop-color='#f00'/></linearGradient>\
+                    <rect width=4 height=2 fill='url(#g)'/></svg> fin</p>";
+        f.0.insert(String::from("/www/v.html"), Vec::from(page.as_bytes()));
+        let b = Browser::with_images(60, 10, "/www/v.html", &mut f, true);
+        assert_eq!(b.images.len(), 1);
+        let img = &b.images[0].1;
+        // viewBox and linearGradient survived the HTML parser's lower-casing.
+        assert_eq!((img.width, img.height), (40, 20));
+        assert_eq!(img.get(20, 10), [255, 0, 0, 255]);
+        let dom = b.presented();
+        assert_eq!(dom.element(b.images[0].0).unwrap().tag, "img");
     }
 
     fn keys(b: &mut Browser, l: &mut Files, keys: &[Key]) {
@@ -924,14 +1450,26 @@ mod tests {
 
     #[test]
     fn classifies_addresses_and_resolves_links() {
-        assert_eq!(classify_input("google.com"), Target::Network("https://google.com/".into()));
-        assert_eq!(search_url("!g pan"), "https://www.google.com/search?hl=es&q=pan");
+        assert_eq!(
+            classify_input("google.com"),
+            Target::Network("https://google.com/".into())
+        );
+        assert_eq!(
+            search_url("!g pan"),
+            "https://www.google.com/search?hl=es&q=pan"
+        );
         assert_eq!(
             resolve_href("https://a.org/x/y.html", "../z?q=1#f"),
             Target::Network("https://a.org/z?q=1#f".into())
         );
-        assert_eq!(resolve_href("https://a.org/", "javascript:void(0)"), Target::Unsupported("javascript:void(0)".into()));
-        assert_eq!(resolve_href("https://a.org/", "iron-form:2:3"), Target::Control(2, 3));
+        assert_eq!(
+            resolve_href("https://a.org/", "javascript:void(0)"),
+            Target::Unsupported("javascript:void(0)".into())
+        );
+        assert_eq!(
+            resolve_href("https://a.org/", "iron-form:2:3"),
+            Target::Control(2, 3)
+        );
         assert_eq!(
             classify_input("https://www.google.com/"),
             Target::Network("https://www.google.com/".into())
@@ -958,7 +1496,10 @@ mod tests {
             Target::File("/www/sub/b.html".into())
         );
         assert_eq!(resolve_href("file:///www/a.html", "#x"), Target::Fragment);
-        assert_eq!(resolve_href("iron://inicio", "http://x.org"), Target::Network("http://x.org/".into()));
+        assert_eq!(
+            resolve_href("iron://inicio", "http://x.org"),
+            Target::Network("http://x.org/".into())
+        );
     }
 
     #[test]
@@ -1013,11 +1554,22 @@ mod tests {
     fn without_network_searches_and_sites_are_reported_honestly() {
         let mut l = files();
         let mut b = Browser::new(80, 25, HOME, &mut l);
-        let typed: Vec<Key> = "gpan de masa madre".chars().map(Key::Char).chain([Key::Enter]).collect();
+        let typed: Vec<Key> = "gpan de masa madre"
+            .chars()
+            .map(Key::Char)
+            .chain([Key::Enter])
+            .collect();
         keys(&mut b, &mut l, &typed);
-        assert_eq!(b.url, "https://lite.duckduckgo.com/lite/?q=pan+de+masa+madre");
+        assert_eq!(
+            b.url,
+            "https://lite.duckduckgo.com/lite/?q=pan+de+masa+madre"
+        );
         assert!(b.page.plain().contains("Sin conexión a Internet"));
-        let typed: Vec<Key> = "ggoogle.com".chars().map(Key::Char).chain([Key::Enter]).collect();
+        let typed: Vec<Key> = "ggoogle.com"
+            .chars()
+            .map(Key::Char)
+            .chain([Key::Enter])
+            .collect();
         keys(&mut b, &mut l, &typed);
         assert_eq!(b.url, "https://google.com/");
         assert!(b.page.plain().contains("H10"));
@@ -1034,7 +1586,10 @@ mod tests {
             Err(String::from("no files"))
         }
         fn fetch(&mut self, url: &str, post: Option<&Post>) -> Result<Fetched, String> {
-            self.requests.push((url.to_string(), post.map(|p| String::from_utf8_lossy(&p.body).into_owned())));
+            self.requests.push((
+                url.to_string(),
+                post.map(|p| String::from_utf8_lossy(&p.body).into_owned()),
+            ));
             let body = if url.starts_with("https://consent.example/save") {
                 "<meta http-equiv=refresh content='0; url=https://www.example/search?q=x'>"
             } else if url.starts_with("https://consent.example/") {
@@ -1059,7 +1614,9 @@ mod tests {
 
     #[test]
     fn forms_redirects_and_relative_links_over_the_network() {
-        let mut w = Web { requests: Vec::new() };
+        let mut w = Web {
+            requests: Vec::new(),
+        };
         let mut b = Browser::new(80, 25, "https://consent.example/ml", &mut w);
         assert_eq!(b.page.title, "Consent");
         assert_eq!(b.message, "TLS 1.3 · prueba");
@@ -1072,7 +1629,9 @@ mod tests {
             w.requests[1],
             (
                 String::from("https://consent.example/save"),
-                Some(String::from("continue=https%3A%2F%2Fwww.example%2Fsearch%3Fq%3Dx"))
+                Some(String::from(
+                    "continue=https%3A%2F%2Fwww.example%2Fsearch%3Fq%3Dx"
+                ))
             )
         );
         assert_eq!(b.url, "https://www.example/search?q=x");
@@ -1099,9 +1658,18 @@ mod tests {
         assert_eq!(b.url, "https://www.example/search?q=pan+%C3%B1&btn=Buscar");
         // The home page search box goes through iron://buscar to DuckDuckGo.
         let mut b = Browser::new(80, 25, HOME, &mut w);
-        let first_field = b.page.links.iter().position(|l| l.href.starts_with("iron-form:")).unwrap();
+        let first_field = b
+            .page
+            .links
+            .iter()
+            .position(|l| l.href.starts_with("iron-form:"))
+            .unwrap();
         b.focus = Some(first_field);
-        for k in [Key::Enter].into_iter().chain("rust".chars().map(Key::Char)).chain([Key::Enter]) {
+        for k in [Key::Enter]
+            .into_iter()
+            .chain("rust".chars().map(Key::Char))
+            .chain([Key::Enter])
+        {
             assert!(b.handle(k, &mut w));
         }
         assert_eq!(b.url, "https://lite.duckduckgo.com/lite/?q=rust");

@@ -1,0 +1,617 @@
+//! Graphical browser (B2/B7), shared by the Linux X11 window and the IRON OS
+//! framebuffer: the monochrome IRON chrome (logo, back button, address
+//! field), the laid-out page painted by `iron-paint`, a status bar, a mouse
+//! pointer, clickable links and form controls, wheel and keyboard scrolling.
+//!
+//! Front ends only translate their events into [`Event`]s and copy the
+//! [`Canvas`] returned by [`Gui::frame`] to the screen.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use iron_dom::NodeId;
+use iron_layout::{ADVANCE, Color, LINE, Layout, LayoutBox, Marker, Rect};
+use iron_paint::{Canvas, DisplayItem};
+
+use crate::CHROME_HEIGHT;
+use crate::browser::{Browser, Key, Loader, classify_input};
+
+/// Height of the status bar at the bottom, in pixels.
+pub const STATUS_HEIGHT: i32 = 22;
+const BACK_W: i32 = 36;
+const LOGO_X: i32 = 12 + BACK_W;
+const WHEEL_STEP: i32 = 60;
+
+const BLACK: Color = Color::rgb(0, 0, 0);
+const WHITE: Color = Color::rgb(255, 255, 255);
+const DARK: Color = Color::rgb(24, 24, 24);
+const GREY: Color = Color::rgb(150, 150, 150);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Key(Key),
+    /// Pointer moved to (x, y) in window pixels.
+    Move(i32, i32),
+    /// Primary button pressed at (x, y).
+    Click(i32, i32),
+    /// Wheel: positive scrolls down, in notches.
+    Wheel(i32),
+    Resize(i32, i32),
+}
+
+/// What the pointer is over (front ends may pick a cursor shape).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hover {
+    Nothing,
+    Link,
+    Address,
+    Back,
+}
+
+struct LinkArea {
+    rect: Rect,
+    href: String,
+}
+
+pub struct Gui {
+    pub browser: Browser,
+    width: i32,
+    height: i32,
+    scroll: i32,
+    mouse: (i32, i32),
+    /// Generation and URL the cached layout belongs to.
+    laid_out: Option<(u64, String)>,
+    layout: Option<Layout>,
+    items: Vec<DisplayItem>,
+    background: Color,
+    links: Vec<LinkArea>,
+    /// Draw the pointer into the frame (framebuffers have no cursor).
+    pub draw_pointer: bool,
+}
+
+/// Turns the pixel size of a window into a text grid for the text renderer
+/// that the browser keeps (status, link list, history).
+fn grid(width: i32, height: i32) -> (usize, usize) {
+    ((width / 12).max(20) as usize, (height / 20).max(5) as usize)
+}
+
+impl Gui {
+    pub fn new(width: i32, height: i32, start: &str, loader: &mut dyn Loader) -> Self {
+        let (cols, rows) = grid(width, height);
+        let browser = Browser::with_images(cols, rows, start, loader, true);
+        let mut gui = Gui {
+            browser,
+            width: width.clamp(200, 4096),
+            height: height.clamp(150, 4096),
+            scroll: 0,
+            mouse: (-100, -100),
+            laid_out: None,
+            layout: None,
+            items: Vec::new(),
+            background: WHITE,
+            links: Vec::new(),
+            draw_pointer: false,
+        };
+        gui.relayout();
+        gui
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    fn view_height(&self) -> i32 {
+        (self.height - CHROME_HEIGHT - STATUS_HEIGHT).max(1)
+    }
+
+    fn doc_height(&self) -> i32 {
+        self.layout.as_ref().map_or(0, |l| l.height)
+    }
+
+    fn max_scroll(&self) -> i32 {
+        (self.doc_height() - self.view_height()).max(0)
+    }
+
+    /// Lays the document out again when it, the URL or the width changed.
+    fn relayout(&mut self) {
+        let key = (self.browser.generation, self.browser.url.clone());
+        if self.laid_out.as_ref() == Some(&key)
+            && self
+                .layout
+                .as_ref()
+                .is_some_and(|l| l.viewport.0 == self.width)
+        {
+            return;
+        }
+        if self.laid_out.as_ref().is_none_or(|(_, url)| *url != key.1) {
+            self.scroll = 0;
+        }
+        let dom = self.browser.presented();
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
+        let styles = iron_css::cascade(&dom, &ua, &[author]);
+        let browser = &self.browser;
+        let sizes = |id| browser.image(id).map(|i| (i.width as i32, i.height as i32));
+        let layout =
+            iron_layout::layout_with_images(&dom, &styles, self.width, self.view_height(), &sizes);
+        self.background = iron_paint::canvas_background(&layout);
+        self.items = iron_paint::build_display_list_with_images(&layout, &|id| browser.image(id));
+        self.links.clear();
+        if let Some(root) = &layout.root {
+            collect_links(root, &dom, &mut self.links);
+        }
+        self.layout = Some(layout);
+        self.laid_out = Some(key);
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    fn scroll_by(&mut self, dy: i32) {
+        self.scroll = (self.scroll + dy).clamp(0, self.max_scroll());
+    }
+
+    fn link_at(&self, x: i32, y: i32) -> Option<&LinkArea> {
+        if y < CHROME_HEIGHT || y >= self.height - STATUS_HEIGHT {
+            return None;
+        }
+        let dy = y - CHROME_HEIGHT + self.scroll;
+        self.links.iter().find(|l| contains(l.rect, x, dy))
+    }
+
+    fn address_rect(&self) -> Rect {
+        let x = LOGO_X + iron_paint::logo::WIDTH as i32 + 16;
+        Rect {
+            x,
+            y: 8,
+            w: (self.width - x - 12).max(0),
+            h: CHROME_HEIGHT - 16,
+        }
+    }
+
+    pub fn hover(&self) -> Hover {
+        let (x, y) = self.mouse;
+        if contains(
+            Rect {
+                x: 6,
+                y: 8,
+                w: BACK_W - 4,
+                h: CHROME_HEIGHT - 16,
+            },
+            x,
+            y,
+        ) {
+            Hover::Back
+        } else if contains(self.address_rect(), x, y) {
+            Hover::Address
+        } else if self.link_at(x, y).is_some() {
+            Hover::Link
+        } else {
+            Hover::Nothing
+        }
+    }
+
+    /// Handles one event. Returns `false` when the user quits.
+    pub fn handle(&mut self, event: Event, loader: &mut dyn Loader) -> bool {
+        match event {
+            Event::Resize(w, h) => {
+                self.width = w.clamp(200, 4096);
+                self.height = h.clamp(150, 4096);
+                self.laid_out = None;
+            }
+            Event::Move(x, y) => self.mouse = (x, y),
+            Event::Wheel(n) => self.scroll_by(n * WHEEL_STEP),
+            Event::Click(x, y) => {
+                self.mouse = (x, y);
+                match self.hover() {
+                    Hover::Back => {
+                        self.browser.input = None;
+                        self.browser.editing = None;
+                        self.browser.back(loader);
+                    }
+                    Hover::Address => {
+                        self.browser.editing = None;
+                        self.browser.input = Some(String::new());
+                    }
+                    Hover::Link => {
+                        if let Some(href) = self.link_at(x, y).map(|l| l.href.clone()) {
+                            self.browser.input = None;
+                            // Clicking elsewhere ends a text edit (kept).
+                            if self.browser.editing.is_some() {
+                                self.browser.handle(Key::Tab, loader);
+                            }
+                            self.browser.follow(&href, loader);
+                        }
+                    }
+                    Hover::Nothing => {
+                        self.browser.input = None;
+                        if self.browser.editing.is_some() {
+                            self.browser.handle(Key::Tab, loader);
+                        }
+                    }
+                }
+            }
+            Event::Key(key) => {
+                if self.browser.input.is_some() || self.browser.editing.is_some() {
+                    self.browser.handle(key, loader);
+                } else {
+                    let page = self.view_height() - 40;
+                    match key {
+                        Key::Char('q') | Key::Interrupt => return false,
+                        Key::Down | Key::Char('j') => self.scroll_by(40),
+                        Key::Up | Key::Char('k') => self.scroll_by(-40),
+                        Key::PageDown | Key::Char(' ') => self.scroll_by(page),
+                        Key::PageUp | Key::Char('u') => self.scroll_by(-page),
+                        Key::Home => self.scroll = 0,
+                        Key::End => self.scroll = self.max_scroll(),
+                        Key::Char('g') | Key::Char('/') => self.browser.input = Some(String::new()),
+                        Key::Backspace | Key::Char('b') => self.browser.back(loader),
+                        Key::Char('r') => self.browser.reload(loader),
+                        Key::Char('h') => {
+                            self.browser
+                                .open(classify_input(crate::browser::HOME), loader, true)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.relayout();
+        true
+    }
+
+    /// Text of the status bar.
+    pub fn status(&self) -> String {
+        if let Some(e) = &self.browser.editing {
+            return format!("Escribe: {}_   (Intro envía · Esc cancela)", e.value);
+        }
+        if self.browser.input.is_some() {
+            return String::from(
+                "Escribe una dirección o búsqueda (!g Google, !w Wikipedia) e Intro",
+            );
+        }
+        if let Some(link) = self.link_at(self.mouse.0, self.mouse.1) {
+            return link.href.clone();
+        }
+        if self.browser.message.is_empty() {
+            String::from("Clic: abrir · rueda: desplazar · barra: dirección · < atrás · q: salir")
+        } else {
+            self.browser.message.clone()
+        }
+    }
+
+    /// Paints the whole window.
+    pub fn frame(&mut self) -> Canvas {
+        self.relayout();
+        let (w, h) = (self.width, self.height);
+        let mut canvas = Canvas::new(w, h, self.background)
+            .unwrap_or_else(|_| Canvas::new(1, 1, WHITE).unwrap());
+        // Page, translated by the scroll and clipped to the viewport.
+        let top = CHROME_HEIGHT - self.scroll;
+        let bottom = h - STATUS_HEIGHT;
+        for item in &self.items {
+            let (iy, ih) = item_span(item);
+            if iy + ih + top < CHROME_HEIGHT || iy + top > bottom {
+                continue;
+            }
+            let mut item = item.clone();
+            item.translate(0, top);
+            canvas.paint(core::slice::from_ref(&item));
+        }
+        // Hovered link: underline bar in black/white inverse.
+        if let Some(link) = self.link_at(self.mouse.0, self.mouse.1) {
+            let r = link.rect;
+            canvas.fill_rect(
+                Rect {
+                    x: r.x,
+                    y: r.y + top + r.h - 2,
+                    w: r.w,
+                    h: 2,
+                },
+                BLACK,
+            );
+        }
+        // Chrome.
+        let address = match &self.browser.input {
+            Some(typed) => format!("{typed}_"),
+            None => self.browser.url.clone(),
+        };
+        let mut chrome = crate::chrome_items(w, &address);
+        for item in chrome.iter_mut() {
+            if let DisplayItem::Logo { x, .. } = item {
+                *x = LOGO_X;
+            }
+        }
+        // chrome_items places the field after the default logo position:
+        // repaint it after the back button.
+        canvas.paint(&chrome[..1]);
+        canvas.fill_rect(
+            Rect {
+                x: 6,
+                y: 8,
+                w: BACK_W - 4,
+                h: CHROME_HEIGHT - 16,
+            },
+            WHITE,
+        );
+        canvas.fill_rect(
+            Rect {
+                x: 7,
+                y: 9,
+                w: BACK_W - 6,
+                h: CHROME_HEIGHT - 18,
+            },
+            if self.hover() == Hover::Back {
+                GREY
+            } else {
+                DARK
+            },
+        );
+        canvas.draw_text(
+            6 + (BACK_W - 4 - ADVANCE * 2) / 2,
+            8 + (CHROME_HEIGHT - 16 - LINE * 2) / 2,
+            "<",
+            WHITE,
+            2,
+            true,
+        );
+        canvas.draw_logo(
+            LOGO_X,
+            (CHROME_HEIGHT - iron_paint::logo::HEIGHT as i32) / 2,
+            WHITE,
+        );
+        let field = self.address_rect();
+        if field.w > 24 {
+            canvas.fill_rect(field, WHITE);
+            let inner = Rect {
+                x: field.x + 1,
+                y: field.y + 1,
+                w: field.w - 2,
+                h: field.h - 2,
+            };
+            canvas.fill_rect(
+                inner,
+                if self.browser.input.is_some() {
+                    BLACK
+                } else {
+                    DARK
+                },
+            );
+            let room = ((field.w - 20) / (ADVANCE * 2)).max(0) as usize;
+            let shown: String = if address.chars().count() > room {
+                let skip = address.chars().count() - room;
+                address.chars().skip(skip).collect()
+            } else {
+                address
+            };
+            canvas.draw_text(
+                field.x + 10,
+                field.y + (field.h - LINE * 2) / 2,
+                &shown,
+                WHITE,
+                2,
+                false,
+            );
+        }
+        canvas.fill_rect(
+            Rect {
+                x: 0,
+                y: CHROME_HEIGHT - 1,
+                w,
+                h: 1,
+            },
+            WHITE,
+        );
+        // Status bar and scroll position.
+        let sy = h - STATUS_HEIGHT;
+        canvas.fill_rect(
+            Rect {
+                x: 0,
+                y: sy,
+                w,
+                h: STATUS_HEIGHT,
+            },
+            BLACK,
+        );
+        canvas.fill_rect(
+            Rect {
+                x: 0,
+                y: sy,
+                w,
+                h: 1,
+            },
+            WHITE,
+        );
+        let status = self.status();
+        let room = ((w - 16) / ADVANCE).max(0) as usize;
+        let shown: String = status.chars().take(room).collect();
+        canvas.draw_text(8, sy + (STATUS_HEIGHT - LINE) / 2, &shown, WHITE, 1, false);
+        if self.max_scroll() > 0 {
+            let view = self.view_height();
+            let thumb = (view * view / self.doc_height().max(1)).max(16);
+            let y = CHROME_HEIGHT + (view - thumb) * self.scroll / self.max_scroll();
+            canvas.fill_rect(
+                Rect {
+                    x: w - 5,
+                    y,
+                    w: 4,
+                    h: thumb,
+                },
+                GREY,
+            );
+        }
+        if self.draw_pointer {
+            draw_pointer(
+                &mut canvas,
+                self.mouse.0,
+                self.mouse.1,
+                self.hover() == Hover::Link,
+            );
+        }
+        canvas
+    }
+}
+
+fn contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+fn item_span(item: &DisplayItem) -> (i32, i32) {
+    match item {
+        DisplayItem::Rect { rect, .. } => (rect.y, rect.h),
+        DisplayItem::Text { y, scale, .. } => (*y, LINE * scale),
+        DisplayItem::Logo { y, .. } => (*y, iron_paint::logo::HEIGHT as i32),
+        DisplayItem::Image { rect, .. } => (rect.y, rect.h),
+    }
+}
+
+fn collect_links(b: &LayoutBox, dom: &iron_dom::Document, out: &mut Vec<LinkArea>) {
+    let mut push = |link: Option<NodeId>, rect: Rect| {
+        if let Some(href) = link
+            .and_then(|id| dom.element(id))
+            .and_then(|e| e.attr("href"))
+        {
+            out.push(LinkArea {
+                rect,
+                href: String::from(href),
+            });
+        }
+    };
+    for line in &b.lines {
+        for f in &line.fragments {
+            push(f.style.link, f.rect);
+        }
+    }
+    if let Some(Marker::Text(f)) = &b.marker {
+        push(f.style.link, f.rect);
+    }
+    for c in &b.children {
+        collect_links(c, dom, out);
+    }
+}
+
+/// A monochrome arrow (or hand-like arrow over links) with a black outline.
+pub fn draw_pointer(canvas: &mut Canvas, x: i32, y: i32, link: bool) {
+    const ARROW: [&str; 16] = [
+        "X...........",
+        "XX..........",
+        "XWX.........",
+        "XWWX........",
+        "XWWWX.......",
+        "XWWWWX......",
+        "XWWWWWX.....",
+        "XWWWWWWX....",
+        "XWWWWWWWX...",
+        "XWWWWWWWWX..",
+        "XWWWWWXXXXX.",
+        "XWWXWWX.....",
+        "XWX.XWWX....",
+        "XX..XWWX....",
+        "X....XWWX...",
+        ".....XXX....",
+    ];
+    for (dy, row) in ARROW.iter().enumerate() {
+        for (dx, c) in row.bytes().enumerate() {
+            let color = match (c, link) {
+                (b'X', false) => BLACK,
+                (b'W', false) => WHITE,
+                (b'X', true) => WHITE,
+                (b'W', true) => BLACK,
+                _ => continue,
+            };
+            canvas.fill_rect(
+                Rect {
+                    x: x + dx as i32,
+                    y: y + dy as i32,
+                    w: 1,
+                    h: 1,
+                },
+                color,
+            );
+        }
+    }
+}
+
+/// Copies a canvas to a 32-bit XRGB buffer (`stride` pixels per row).
+pub fn to_xrgb(canvas: &Canvas, out: &mut [u32], stride: usize) {
+    for y in 0..canvas.height {
+        let row = &canvas.pixels[y * canvas.width * 3..(y + 1) * canvas.width * 3];
+        let Some(dst) = out.get_mut(y * stride..y * stride + canvas.width) else {
+            break;
+        };
+        for (d, px) in dst.iter_mut().zip(row.chunks_exact(3)) {
+            *d = (px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::Fetched;
+
+    struct Pages;
+
+    impl Loader for Pages {
+        fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
+            match path {
+                "/a.html" => Ok(b"<h1>A</h1><p><a href=\"b.html\">ir a B</a></p>".to_vec()),
+                "/b.html" => Ok(b"<h1>Pagina B</h1>".to_vec()),
+                _ => Err(String::from("no existe")),
+            }
+        }
+        fn fetch(&mut self, _: &str, _: Option<&crate::browser::Post>) -> Result<Fetched, String> {
+            Err(String::from("sin red"))
+        }
+    }
+
+    #[test]
+    fn click_follows_link_and_back_returns() {
+        let mut gui = Gui::new(640, 400, "/a.html", &mut Pages);
+        assert!(gui.browser.url.ends_with("/a.html"));
+        let link = gui.links.first().map(|l| l.rect).expect("one link");
+        let (x, y) = (link.x + 2, link.y + CHROME_HEIGHT + 2);
+        gui.handle(Event::Move(x, y), &mut Pages);
+        assert_eq!(gui.hover(), Hover::Link);
+        assert_eq!(gui.status(), "b.html");
+        let frame = gui.frame();
+        assert_eq!((frame.width, frame.height), (640, 400));
+        assert_eq!(frame.pixel(0, 0), [0, 0, 0]);
+        gui.handle(Event::Click(x, y), &mut Pages);
+        assert!(gui.browser.url.ends_with("/b.html"), "{}", gui.browser.url);
+        gui.handle(Event::Click(10, 20), &mut Pages);
+        assert!(gui.browser.url.ends_with("/a.html"));
+        // Address field: click, type, Enter.
+        gui.handle(Event::Click(300, 20), &mut Pages);
+        assert!(gui.browser.input.is_some());
+        for c in "/b.html".chars() {
+            gui.handle(Event::Key(Key::Char(c)), &mut Pages);
+        }
+        gui.handle(Event::Key(Key::Enter), &mut Pages);
+        assert!(gui.browser.url.ends_with("/b.html"));
+        assert!(!gui.handle(Event::Key(Key::Char('q')), &mut Pages));
+    }
+
+    #[test]
+    fn wheel_scrolls_long_pages_within_bounds() {
+        struct Long;
+        impl Loader for Long {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                let mut s = String::new();
+                for i in 0..200 {
+                    s.push_str(&format!("<p>linea {i}</p>"));
+                }
+                Ok(s.into_bytes())
+            }
+        }
+        let mut gui = Gui::new(400, 300, "/largo.html", &mut Long);
+        gui.handle(Event::Wheel(3), &mut Long);
+        assert_eq!(gui.scroll, 3 * WHEEL_STEP);
+        gui.handle(Event::Key(Key::End), &mut Long);
+        assert_eq!(gui.scroll, gui.max_scroll());
+        gui.handle(Event::Wheel(-1000), &mut Long);
+        assert_eq!(gui.scroll, 0);
+        gui.draw_pointer = true;
+        gui.handle(Event::Move(50, 100), &mut Long);
+        let frame = gui.frame();
+        assert_eq!(frame.pixel(50, 100), [0, 0, 0]);
+    }
+}

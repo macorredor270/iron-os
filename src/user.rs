@@ -269,6 +269,7 @@ fn map_number(number: u64) -> Sys {
         61 => Sys::Wait4,
         62 => Sys::Kill,
         63 => Sys::Uname,
+        96 => Sys::Gettimeofday,
         102 => Sys::Getuid,
         104 => Sys::Getgid,
         107 => Sys::Geteuid,
@@ -339,6 +340,15 @@ fn map_number(number: u64) -> Sys {
         271 => Sys::Ppoll,
         280 => Sys::Utimensat,
         292 => Sys::Dup3,
+        41 => Sys::Socket,
+        42 => Sys::Connect,
+        44 => Sys::Sendto,
+        45 => Sys::Recvfrom,
+        48 => Sys::Shutdown,
+        51 => Sys::Getsockname,
+        52 => Sys::Getpeername,
+        54 => Sys::Setsockopt,
+        55 => Sys::Getsockopt,
         293 => Sys::Pipe2,
         316 => Sys::Renameat2,
         439 => Sys::Faccessat,
@@ -508,8 +518,9 @@ impl Platform for X86_64Platform {
         regs.words[REG_RIP] = handler;
         regs.words[REG_RSP] = stack;
     }
-    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys) -> bool {
+    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys, _args: [u64; 6]) -> bool {
         let number = match sys {
+            Sys::Read => 0,
             Sys::Wait4 => 61,
             _ => return false,
         };
