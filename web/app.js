@@ -457,6 +457,9 @@ function sanitizeCenteredHtml(block, basePath) {
   template.innerHTML = block;
   const walk = (node) => {
     if (node.nodeType === Node.TEXT_NODE) return escapeHtml(node.textContent);
+    if (node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+      return [...node.childNodes].map(walk).join("");
+    }
     if (node.nodeType !== Node.ELEMENT_NODE) return "";
     const tag = node.tagName.toLowerCase();
     const inner = [...node.childNodes].map(walk).join("");

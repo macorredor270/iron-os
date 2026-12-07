@@ -15,6 +15,7 @@ use crate::sync::SpinLock;
 use crate::vfs::{self, Ino, Node, ROOT};
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
@@ -167,9 +168,22 @@ fn clock() -> u64 {
     arch.map_or(0, |arch| arch.uptime_ns())
 }
 
+/// Counted owner of a page-table root. A vfork child temporarily shares its
+/// parent's address space; the last owner frees the tables and user frames.
+struct SharedAddressSpace {
+    root: u64,
+}
+
+impl Drop for SharedAddressSpace {
+    fn drop(&mut self) {
+        platform().destroy_address_space(self.root);
+    }
+}
+
 /// Per-process state, owned by the process' kernel thread.
 pub struct Context {
     pub root: u64,
+    address_space: Arc<SharedAddressSpace>,
     /// Thread pointer (x86-64 FS base, AArch64 TPIDR_EL0, i386 TLS base).
     pub tls: u64,
     pub name: String,
@@ -205,6 +219,9 @@ struct ProcEntry {
     thread_id: ThreadId,
     state: ProcState,
     auto_reap: bool,
+    /// A parent may move a child into a process group only before the child execs.
+    execed: bool,
+    /// A vfork parent may resume only after the child execs or exits.
     vfork_done: bool,
 }
 
@@ -219,7 +236,16 @@ impl ProcTable {
         }
     }
 
-    fn register(&mut self, pid: u32, ppid: u32, pgid: u32, sid: u32, thread_id: ThreadId) {
+    fn register(
+        &mut self,
+        pid: u32,
+        ppid: u32,
+        pgid: u32,
+        sid: u32,
+        thread_id: ThreadId,
+        execed: bool,
+        vfork_done: bool,
+    ) {
         self.entries.push(ProcEntry {
             pid,
             ppid,
@@ -228,7 +254,8 @@ impl ProcTable {
             thread_id,
             state: ProcState::Running,
             auto_reap: false,
-            vfork_done: false,
+            execed,
+            vfork_done,
         });
     }
 
@@ -245,17 +272,129 @@ impl ProcTable {
             .map_or((0, pid, pid), |e| (e.ppid, e.pgid, e.sid))
     }
 
-    fn mark_vfork_done(&mut self, pid: u32) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.pid == pid) {
+    fn resolve_pid(caller_pid: u32, pid: i32) -> Result<u32, i64> {
+        if pid < 0 {
+            Err(EINVAL)
+        } else if pid == 0 {
+            Ok(caller_pid)
+        } else {
+            Ok(pid as u32)
+        }
+    }
+
+    fn getpgid(&self, caller_pid: u32, pid: i32) -> Result<u32, i64> {
+        let pid = Self::resolve_pid(caller_pid, pid)?;
+        let caller_sid = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == caller_pid)
+            .map(|entry| entry.sid)
+            .ok_or(ESRCH)?;
+        let target = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .ok_or(ESRCH)?;
+        if target.sid != caller_sid {
+            return Err(EPERM);
+        }
+        Ok(target.pgid)
+    }
+
+    fn getsid(&self, caller_pid: u32, pid: i32) -> Result<u32, i64> {
+        let pid = Self::resolve_pid(caller_pid, pid)?;
+        let caller_sid = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == caller_pid)
+            .map(|entry| entry.sid)
+            .ok_or(ESRCH)?;
+        let target = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .ok_or(ESRCH)?;
+        if target.sid != caller_sid {
+            return Err(EPERM);
+        }
+        Ok(target.sid)
+    }
+
+    /// Implements the process/session restrictions from setpgid(2).
+    fn setpgid(&mut self, caller_pid: u32, target: i32, requested_group: i32) -> Result<(), i64> {
+        if requested_group < 0 {
+            return Err(EINVAL);
+        }
+        let target_pid = Self::resolve_pid(caller_pid, target)?;
+        let caller = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == caller_pid)
+            .ok_or(ESRCH)?;
+        let caller_sid = caller.sid;
+        let target_index = self
+            .entries
+            .iter()
+            .position(|entry| entry.pid == target_pid)
+            .ok_or(ESRCH)?;
+        let target_entry = &self.entries[target_index];
+        if !matches!(target_entry.state, ProcState::Running) {
+            return Err(ESRCH);
+        }
+        if target_pid != caller_pid && target_entry.ppid != caller_pid {
+            return Err(ESRCH);
+        }
+        if target_pid != caller_pid && target_entry.execed {
+            return Err(EACCES);
+        }
+        if target_entry.sid != caller_sid || target_entry.sid == target_pid {
+            return Err(EPERM);
+        }
+
+        let pgid = if requested_group == 0 {
+            target_pid
+        } else {
+            requested_group as u32
+        };
+        if pgid != target_pid
+            && !self
+                .entries
+                .iter()
+                .any(|entry| entry.sid == caller_sid && entry.pgid == pgid)
+        {
+            return Err(EPERM);
+        }
+        self.entries[target_index].pgid = pgid;
+        Ok(())
+    }
+
+    /// Creates a new session and process group, as `setsid(2)` does.
+    fn setsid(&mut self, pid: u32) -> Result<u32, i64> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.pid == pid && matches!(entry.state, ProcState::Running))
+            .ok_or(ESRCH)?;
+        if self.entries[index].pgid == pid {
+            return Err(EPERM);
+        }
+        self.entries[index].pgid = pid;
+        self.entries[index].sid = pid;
+        Ok(pid)
+    }
+
+    fn mark_exec(&mut self, pid: u32) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.pid == pid) {
+            entry.execed = true;
             entry.vfork_done = true;
         }
     }
 
-    fn is_vfork_done(&self, pid: u32) -> bool {
+    fn vfork_done(&self, pid: u32) -> bool {
         self.entries
             .iter()
-            .find(|e| e.pid == pid)
-            .is_none_or(|e| e.vfork_done || matches!(e.state, ProcState::Zombie { .. }))
+            .find(|entry| entry.pid == pid)
+            .is_none_or(|entry| entry.vfork_done)
     }
 
     fn mark_exit(&mut self, pid: u32, exit_code: i32, wait_status: i32) {
@@ -268,6 +407,7 @@ impl ProcTable {
         self.entries
             .retain(|e| !(e.auto_reap && matches!(e.state, ProcState::Zombie { .. })));
         if let Some(pos) = self.entries.iter().position(|e| e.pid == pid) {
+            self.entries[pos].vfork_done = true;
             if self.entries[pos].auto_reap {
                 self.entries.swap_remove(pos);
             } else {
@@ -275,7 +415,6 @@ impl ProcTable {
                     exit_code,
                     wait_status,
                 };
-                self.entries[pos].vfork_done = true;
             }
         }
     }
@@ -292,47 +431,43 @@ impl ProcTable {
         }
     }
 
-    fn has_wait_result(&self, ppid: u32, pgid: u32, target: i32) -> bool {
-        let mut any_child = false;
-        for entry in &self.entries {
-            if Self::matches(entry, ppid, pgid, target) {
-                any_child = true;
-                if matches!(entry.state, ProcState::Zombie { .. }) {
-                    return true;
-                }
-            }
-        }
-        !any_child
-    }
-
-    fn try_wait(
-        &mut self,
+    /// Finds a completed child without consuming it. `wait4` must first copy
+    /// status/rusage into user memory; an EFAULT must leave the zombie waitable.
+    fn find_waitable(
+        &self,
         ppid: u32,
         pgid: u32,
         target: i32,
     ) -> Result<Option<(u32, i32, ThreadId)>, i64> {
         let mut any_child = false;
-        let mut zombie_index = None;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if Self::matches(entry, ppid, pgid, target) {
-                any_child = true;
-                if matches!(entry.state, ProcState::Zombie { .. }) {
-                    zombie_index = Some(index);
-                    break;
-                }
+        for entry in &self.entries {
+            if !Self::matches(entry, ppid, pgid, target) {
+                continue;
+            }
+            any_child = true;
+            if let ProcState::Zombie { wait_status, .. } = entry.state {
+                return Ok(Some((entry.pid, wait_status, entry.thread_id)));
             }
         }
-        if !any_child {
-            return Err(ECHILD);
+        if any_child { Ok(None) } else { Err(ECHILD) }
+    }
+
+    fn has_wait_result(&self, ppid: u32, pgid: u32, target: i32) -> bool {
+        match self.find_waitable(ppid, pgid, target) {
+            Ok(None) => false,
+            Ok(Some(_)) | Err(_) => true,
         }
-        let Some(index) = zombie_index else {
-            return Ok(None);
-        };
-        let removed = self.entries.swap_remove(index);
-        let ProcState::Zombie { wait_status, .. } = removed.state else {
-            return Ok(None);
-        };
-        Ok(Some((removed.pid, wait_status, removed.thread_id)))
+    }
+
+    /// Removes a zombie only after the parent has successfully received its
+    /// wait status. Non-null `rusage` is rejected until accounting exists.
+    fn reap(&mut self, ppid: u32, pid: u32) -> Option<ThreadId> {
+        let index = self.entries.iter().position(|entry| {
+            entry.pid == pid
+                && entry.ppid == ppid
+                && matches!(entry.state, ProcState::Zombie { .. })
+        })?;
+        Some(self.entries.swap_remove(index).thread_id)
     }
 
     fn take_run_exit(&mut self, pid: u32) -> Option<(i32, ThreadId)> {
@@ -489,6 +624,12 @@ impl UserSpace for Context {
             page += PAGE;
         }
         true
+    }
+
+    fn user_mapped(&self, address: u64) -> bool {
+        platform()
+            .user_translate(self.root, address, false)
+            .is_some()
     }
 
     fn console_write(&mut self, bytes: &[u8]) {
@@ -796,29 +937,59 @@ fn start_fork(argument: usize) {
 
 /// `fork` / `vfork` / `clone` (canonical arg order: `[flags, stack, ptid, ctid, tls]`).
 fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64 {
+    const SIGCHLD: u64 = 17;
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_SIGHAND: u64 = 0x0000_0800;
     const CLONE_VFORK: u64 = 0x0000_4000;
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
-    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    // CLONE_CHILD_CLEARTID needs a futex wake on exit; H9 has not added futexes.
+    const SUPPORTED: u64 = SIGCHLD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+    const VFORK_FLAGS: u64 = CLONE_VM | CLONE_VFORK;
 
     let [flags, stack, ptid, ctid, tls, _] = args;
-    if flags & CLONE_THREAD != 0 {
+    let is_vfork = flags & VFORK_FLAGS == VFORK_FLAGS;
+    if is_vfork {
+        // Linux vfork: share memory and block the parent until execve or exit.
+        // Descriptor tables remain private; other clone flags are not accepted.
+        if flags & !(VFORK_FLAGS | SIGCHLD) != 0 || (flags & 0xff != 0 && flags & 0xff != SIGCHLD) {
+            return -ENOSYS;
+        }
+    } else if flags & !SUPPORTED != 0
+        || flags & (CLONE_VM | CLONE_FILES | CLONE_SIGHAND | CLONE_VFORK | CLONE_THREAD) != 0
+        || (flags & 0xff != 0 && flags & 0xff != SIGCHLD)
+    {
+        // Other shared-VM/thread flags need the full clone/futex ABI.
         return -ENOSYS;
     }
     let arch = platform();
-    let Some(child_root) = arch.clone_address_space(context.root) else {
-        return -ENOMEM;
+    let child_root = if is_vfork {
+        context.root
+    } else {
+        let Some(root) = arch.clone_address_space(context.root) else {
+            return -ENOMEM;
+        };
+        root
     };
     let mut child_regs = *regs;
     arch.set_syscall_return(&mut child_regs, 0);
     if stack != 0 {
+        if arch.user_translate(child_root, stack - 1, true).is_none() {
+            if !is_vfork {
+                arch.destroy_address_space(child_root);
+            }
+            return -EFAULT;
+        }
         arch.set_child_stack(&mut child_regs, stack);
     }
     let child_tls = if flags & CLONE_SETTLS != 0 {
         let Some(base) = arch.apply_clone_tls(child_root, &mut child_regs, tls) else {
-            arch.destroy_address_space(child_root);
+            if !is_vfork {
+                arch.destroy_address_space(child_root);
+            }
             return -EINVAL;
         };
         base
@@ -829,8 +1000,18 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     let child_pid = NEXT_PID.fetch_add(1, Ordering::Relaxed) as u32;
     let tid_bytes = (child_pid as i32).to_le_bytes();
     if flags & CLONE_PARENT_SETTID != 0 && !context.copy_to_user(ptid, &tid_bytes) {
-        arch.destroy_address_space(child_root);
+        if !is_vfork {
+            arch.destroy_address_space(child_root);
+        }
         return -EFAULT;
+    }
+    if flags & CLONE_CHILD_SETTID != 0 {
+        if ctid == 0 || arch.user_translate(child_root, ctid, true).is_none() {
+            if !is_vfork {
+                arch.destroy_address_space(child_root);
+            }
+            return -EFAULT;
+        }
     }
     if flags & CLONE_CHILD_SETTID != 0
         && !transfer_in(child_root, ctid, 4, true, |target, offset, size| {
@@ -849,11 +1030,6 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         brk_start: context.process.brk_start,
         brk_end: context.process.brk_end,
         mmap_top: context.process.mmap_top,
-        clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
-            ctid
-        } else {
-            0
-        },
         exit_code: None,
         files: context.process.files.clone(),
         cwd: context.process.cwd,
@@ -861,8 +1037,14 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         executable: context.process.executable.clone(),
     };
     let child_name = context.name.clone();
+    let child_address_space = if is_vfork {
+        context.address_space.clone()
+    } else {
+        Arc::new(SharedAddressSpace { root: child_root })
+    };
     let child_context = Box::new(Context {
         root: child_root,
+        address_space: child_address_space,
         tls: child_tls,
         name: child_name.clone(),
         process: child_process,
@@ -875,14 +1057,12 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     sched::without_interrupts(|| {
         PROC_TABLE
             .lock()
-            .register(child_pid, parent_pid, pgid, sid, 0);
+            .register(child_pid, parent_pid, pgid, sid, 0, false, !is_vfork);
         let tid = sched::spawn(&child_name, start_fork, launch as usize);
         PROC_TABLE.lock().set_thread_id(child_pid, tid);
     });
-    if flags & CLONE_VFORK != 0 {
-        sched::wait_until(vfork_channel(), || {
-            PROC_TABLE.lock().is_vfork_done(child_pid)
-        });
+    if is_vfork {
+        sched::wait_until(vfork_channel(), || PROC_TABLE.lock().vfork_done(child_pid));
     }
     child_pid as i64
 }
@@ -924,30 +1104,52 @@ fn sys_execve(context: &mut Context, regs: &mut UserRegs, args: [u64; 6]) -> Sys
         Err(e) => return fail_exec(e),
     };
 
-    let old_root = context.root;
-    sched::without_interrupts(|| {
+    let new_space = Arc::new(SharedAddressSpace { root: loaded.root });
+    let old_space = sched::without_interrupts(|| {
+        // Keep the process metadata and hardware page-table switch atomic with
+        // respect to timer preemption. Otherwise a scheduler switch could see
+        // a new Arc owner paired with the old `context.root` value.
+        let old = core::mem::replace(&mut context.address_space, new_space);
         context.root = loaded.root;
         context.tls = 0;
         arch.switch_address_space(loaded.root, 0);
+        old
     });
-    arch.destroy_address_space(old_root);
+    // Dropping the old reference frees its page tables only if this was the
+    // last vfork participant; otherwise the parent still owns the old space.
+    drop(old_space);
 
     context.process.files.close_on_exec();
     context.process.brk_start = loaded.brk;
     context.process.brk_end = loaded.brk;
     context.process.mmap_top = abi.mmap_top;
-    context.process.clear_child_tid = 0;
     context.process.executable = resolved.clone();
+    PROC_TABLE.lock().mark_exec(context.process.pid);
+    sched::wake(vfork_channel());
     let short = resolved.rsplit('/').next().unwrap_or(&resolved);
     context.name = String::from(short);
     sched::rename_current(short);
-    PROC_TABLE.lock().mark_vfork_done(context.process.pid);
-    sched::wake(vfork_channel());
-
     *regs = arch.fresh_regs(loaded.entry, loaded.stack_pointer);
     SyscallResult {
         value: 0,
         exec: true,
+    }
+}
+
+/// Validates the wait4 option subset implemented by the process table.
+/// Stopped/continued child states do not exist until signal delivery is added.
+fn validate_wait_options(options: u64) -> Result<(), i64> {
+    const WNOHANG: u64 = 1;
+    const WUNTRACED: u64 = 2;
+    const WCONTINUED: u64 = 8;
+    const WALL: u64 = 0x4000_0000;
+    const KNOWN: u64 = WNOHANG | WUNTRACED | WCONTINUED | WALL;
+    if options & !KNOWN != 0 {
+        Err(EINVAL)
+    } else if options & !WNOHANG != 0 {
+        Err(ENOSYS)
+    } else {
+        Ok(())
     }
 }
 
@@ -959,39 +1161,43 @@ fn sys_wait(
     rusage: u64,
 ) -> i64 {
     const WNOHANG: u64 = 1;
-    const WUNTRACED: u64 = 2;
-    const WCONTINUED: u64 = 8;
-    const WALL: u64 = 0x4000_0000;
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WALL) != 0 {
-        return -EINVAL;
+    if let Err(error) = validate_wait_options(options) {
+        return -error;
+    }
+    // Per-child resource accounting is not implemented yet; do not return a
+    // fabricated all-zero `rusage` structure.
+    if rusage != 0 {
+        return -ENOSYS;
     }
     let parent_pid = context.process.pid;
     let (_, pgid, _) = PROC_TABLE.lock().ids(parent_pid);
-    let collected = loop {
-        let status = PROC_TABLE.lock().try_wait(parent_pid, pgid, target_pid);
+    let (child_pid, wait_status) = loop {
+        let status = PROC_TABLE
+            .lock()
+            .find_waitable(parent_pid, pgid, target_pid);
         match status {
             Err(error) => return -error,
-            Ok(Some(child)) => break child,
+            Ok(Some((pid, wait_status, _))) => break (pid, wait_status),
             Ok(None) if options & WNOHANG != 0 => return 0,
             Ok(None) => {
                 sched::wait_until(wait_channel(), || {
-                    PROC_TABLE.lock().has_wait_result(parent_pid, pgid, target_pid)
+                    PROC_TABLE
+                        .lock()
+                        .has_wait_result(parent_pid, pgid, target_pid)
                 });
             }
         }
     };
-    let (child_pid, wait_status, child_tid) = collected;
-    if child_tid != 0 {
-        sched::join(child_tid);
-    }
+    // Do not reap yet: a bad pointer must return EFAULT while leaving the
+    // completed child available to a later wait4 call.
     if wstatus_ptr != 0 && !context.copy_to_user(wstatus_ptr, &wait_status.to_le_bytes()) {
         return -EFAULT;
     }
-    if rusage != 0 {
-        let size = 18 * platform().abi().word;
-        if !context.copy_to_user(rusage, &alloc::vec![0u8; size]) {
-            return -EFAULT;
-        }
+    let Some(child_tid) = PROC_TABLE.lock().reap(parent_pid, child_pid) else {
+        return -ECHILD;
+    };
+    if child_tid != 0 {
+        sched::join(child_tid);
     }
     child_pid as i64
 }
@@ -1012,8 +1218,15 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
             };
         }
         Sys::Vfork => {
+            const SIGCHLD: u64 = 17;
+            const CLONE_VM: u64 = 0x0000_0100;
+            const CLONE_VFORK: u64 = 0x0000_4000;
             return SyscallResult {
-                value: sys_fork_clone(context, regs, [0x4100, 0, 0, 0, 0, 0]),
+                value: sys_fork_clone(
+                    context,
+                    regs,
+                    [SIGCHLD | CLONE_VM | CLONE_VFORK, 0, 0, 0, 0, 0],
+                ),
                 exec: false,
             };
         }
@@ -1043,6 +1256,41 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
                 exec: false,
             };
         }
+        Sys::Getpgrp => {
+            let value = PROC_TABLE
+                .lock()
+                .getpgid(context.process.pid, 0)
+                .map_or_else(|error| -error, |pgid| pgid as i64);
+            return SyscallResult { value, exec: false };
+        }
+        Sys::Getpgid => {
+            let value = PROC_TABLE
+                .lock()
+                .getpgid(context.process.pid, args[0] as i32)
+                .map_or_else(|error| -error, |pgid| pgid as i64);
+            return SyscallResult { value, exec: false };
+        }
+        Sys::Setpgid => {
+            let value = PROC_TABLE
+                .lock()
+                .setpgid(context.process.pid, args[0] as i32, args[1] as i32)
+                .map_or_else(|error| -error, |_| 0);
+            return SyscallResult { value, exec: false };
+        }
+        Sys::Getsid => {
+            let value = PROC_TABLE
+                .lock()
+                .getsid(context.process.pid, args[0] as i32)
+                .map_or_else(|error| -error, |sid| sid as i64);
+            return SyscallResult { value, exec: false };
+        }
+        Sys::Setsid => {
+            let value = PROC_TABLE
+                .lock()
+                .setsid(context.process.pid)
+                .map_or_else(|error| -error, |sid| sid as i64);
+            return SyscallResult { value, exec: false };
+        }
         _ => {}
     }
     if let Sys::Unknown(number) = sys {
@@ -1057,40 +1305,31 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
     context.process = process;
     match outcome {
         Outcome::Return(value) => SyscallResult { value, exec: false },
-        Outcome::Exit(code) => finish(code),
+        Outcome::Exit(code) => finish(code, (code & 0xff) << 8),
     }
 }
 
 /// Ends the current process: frees its address space, records exit status,
 /// reparents orphans, wakes waiters, and terminates the kernel thread.
-fn finish(code: i32) -> ! {
+fn finish(code: i32, wait_status: i32) -> ! {
     let ptr = CURRENT.load(Ordering::Acquire);
     let mut pid = 0u32;
     if !ptr.is_null() {
         // SAFETY: `CURRENT` belongs exclusively to this running thread.
         let context = unsafe { &mut *ptr };
         pid = context.process.pid;
-        if context.process.clear_child_tid != 0 {
-            let addr = context.process.clear_child_tid;
-            let _ = context.copy_to_user(addr, &[0u8; 4]);
-        }
     }
     sched::set_address_space(0);
     if !ptr.is_null() {
-        // SAFETY: context was leaked for this thread only; now safe to drop.
-        let context = unsafe { Box::from_raw(ptr) };
-        platform().destroy_address_space(context.root);
+        // SAFETY: context was leaked for this thread only; dropping it releases
+        // the address-space reference. A vfork parent may still own the root.
+        drop(unsafe { Box::from_raw(ptr) });
     }
-    let wait_status = if code >= 128 {
-        (code - 128) & 0x7f
-    } else {
-        (code & 0xff) << 8
-    };
     if pid != 0 {
         PROC_TABLE.lock().mark_exit(pid, code, wait_status);
     }
-    sched::wake(wait_channel());
     sched::wake(vfork_channel());
+    sched::wake(wait_channel());
     sched::exit_current()
 }
 
@@ -1107,7 +1346,8 @@ pub fn kill_current(reason: &str, pc: u64, address: Option<u64>, code: i32) -> !
         log_number(address, true);
     }
     log("\n");
-    finish(code)
+    let signal = if code >= 128 { (code - 128) & 0x7f } else { 11 };
+    finish(code, signal)
 }
 
 struct Launch {
@@ -1157,6 +1397,7 @@ fn start(argument: usize) {
     process.cwd = launch.cwd;
     let context = Box::new(Context {
         root: loaded.root,
+        address_space: Arc::new(SharedAddressSpace { root: loaded.root }),
         tls: 0,
         name: launch.name.clone(),
         process,
@@ -1181,7 +1422,7 @@ fn spawn_process(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> (
     });
     let launch_ptr = Box::into_raw(launch);
     let tid = sched::without_interrupts(|| {
-        PROC_TABLE.lock().register(pid, 0, pid, pid, 0);
+        PROC_TABLE.lock().register(pid, 0, pid, pid, 0, true, true);
         let tid = sched::spawn(short, start, launch_ptr as usize);
         PROC_TABLE.lock().set_thread_id(pid, tid);
         tid
@@ -1440,20 +1681,88 @@ mod tests {
     }
 
     #[test]
+    fn wait_options_reject_stop_continue_states_until_signals_exist() {
+        assert_eq!(validate_wait_options(0), Ok(()));
+        assert_eq!(validate_wait_options(1), Ok(()));
+        assert_eq!(validate_wait_options(2), Err(ENOSYS));
+        assert_eq!(validate_wait_options(8), Err(ENOSYS));
+        assert_eq!(validate_wait_options(0x4000_0000), Err(ENOSYS));
+        assert_eq!(validate_wait_options(4), Err(EINVAL));
+    }
+
+    #[test]
+    fn process_groups_and_sessions_enforce_parent_and_session_rules() {
+        let mut table = ProcTable::new();
+        table.register(10, 0, 10, 10, 1, true, true);
+        table.register(11, 10, 10, 10, 2, false, true);
+        table.register(12, 10, 10, 10, 3, false, true);
+
+        assert_eq!(table.getpgid(10, 0), Ok(10));
+        assert_eq!(table.getsid(10, 0), Ok(10));
+        assert_eq!(table.getpgid(10, 999), Err(ESRCH));
+        assert_eq!(table.getpgid(10, -1), Err(EINVAL));
+        assert_eq!(table.getsid(10, -1), Err(EINVAL));
+
+        // The parent can move an un-execed child to a new group or an
+        // existing group in the same session.
+        assert_eq!(table.setpgid(10, 11, 11), Ok(()));
+        assert_eq!(table.getpgid(10, 11), Ok(11));
+        assert_eq!(table.setpgid(10, 12, 11), Ok(()));
+        assert_eq!(table.getpgid(10, 12), Ok(11));
+
+        // Once the child has execed, its parent can no longer move it.
+        table.mark_exec(11);
+        assert_eq!(table.setpgid(10, 11, 0), Err(EACCES));
+
+        // A session leader cannot change its process group.
+        assert_eq!(table.setpgid(10, 10, 11), Err(EPERM));
+
+        // A process that is not a group leader can start a new session.
+        assert_eq!(table.setsid(12), Ok(12));
+        assert_eq!(table.setsid(12), Err(EPERM));
+        assert_eq!(table.setpgid(10, 12, 11), Err(EPERM));
+        assert_eq!(table.getpgid(10, 12), Err(EPERM));
+        assert_eq!(table.getsid(10, 12), Err(EPERM));
+        assert_eq!(table.setsid(10), Err(EPERM));
+    }
+
+    #[test]
+    fn vfork_parent_is_released_only_after_exec_or_exit() {
+        let mut table = ProcTable::new();
+        table.register(10, 0, 10, 10, 1, true, true);
+        table.register(11, 10, 10, 10, 2, false, false);
+        assert!(!table.vfork_done(11));
+        table.mark_exec(11);
+        assert!(table.vfork_done(11));
+
+        table.register(12, 10, 10, 10, 3, false, false);
+        assert!(!table.vfork_done(12));
+        table.mark_exit(12, 0, 0);
+        assert!(table.vfork_done(12));
+
+        // Unknown/removed children no longer keep a parent asleep.
+        assert!(table.vfork_done(999));
+    }
+
+    #[test]
     fn process_table_waits_and_reparents_orphans() {
         let mut t = ProcTable::new();
-        t.register(10, 0, 10, 10, 1);
-        t.register(11, 10, 10, 10, 2);
-        t.register(12, 10, 20, 10, 3);
+        t.register(10, 0, 10, 10, 1, true, true);
+        t.register(11, 10, 10, 10, 2, false, true);
+        t.register(12, 10, 20, 10, 3, false, true);
         assert_eq!(t.ids(11), (10, 10, 10));
-        assert_eq!(t.try_wait(10, 10, -1), Ok(None));
-        assert_eq!(t.try_wait(11, 10, -1), Err(ECHILD));
+        assert_eq!(t.find_waitable(10, 10, -1), Ok(None));
+        assert_eq!(t.find_waitable(11, 10, -1), Err(ECHILD));
 
         t.mark_exit(11, 7, 7 << 8);
-        assert_eq!(t.try_wait(10, 10, 12), Ok(None));
-        assert_eq!(t.try_wait(10, 10, 11), Ok(Some((11, 7 << 8, 2))));
+        assert_eq!(t.find_waitable(10, 10, 12), Ok(None));
+        assert_eq!(t.find_waitable(10, 10, 11), Ok(Some((11, 7 << 8, 2))));
+        // Looking at the zombie does not consume it; only a successful wait reaps it.
+        assert_eq!(t.find_waitable(10, 10, 11), Ok(Some((11, 7 << 8, 2))));
+        assert_eq!(t.reap(10, 11), Some(2));
+        assert_eq!(t.find_waitable(10, 10, 11), Err(ECHILD));
         // Only child 12 remains, in pgid 20.
-        assert_eq!(t.try_wait(10, 10, -20), Ok(None));
+        assert_eq!(t.find_waitable(10, 10, -20), Ok(None));
         // If parent 10 exits while child 12 is still running, 12 becomes auto-reap orphan.
         t.mark_exit(10, 0, 0);
         assert_eq!(t.take_run_exit(10), Some((0, 1)));

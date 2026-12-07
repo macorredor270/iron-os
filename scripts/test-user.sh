@@ -22,7 +22,7 @@ expect() {
 }
 
 # File tree and real /bin Rust programs (`ironbox` multi-call + symlinks).
-FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\recho hola rust ñ😀\rmkdir -p /tmp/h6/sub\rtouch /tmp/h6/uno.txt\rln -s uno.txt /tmp/h6/enlace\rstat /tmp/h6/enlace\rmv /tmp/h6/uno.txt /tmp/h6/sub\rls -l /tmp/h6/sub\rironbox ls /tmp/h6\rrm -r /tmp/h6\rls /tmp/h6\rrun true\rrun false\rrun uname -m\rrun iron-check\r'
+FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\recho hola rust ñ😀\rmkdir -p /tmp/h6/sub\rtouch /tmp/h6/uno.txt\rln -s uno.txt /tmp/h6/enlace\rstat /tmp/h6/enlace\rmv /tmp/h6/uno.txt /tmp/h6/sub\rls -l /tmp/h6/sub\rironbox ls /tmp/h6\rrm -r /tmp/h6\rls /tmp/h6\rrun true\rrun false\rrun uname -m\r'
 FILES_MARKERS=(
     "[OK] initramfs: 5 directories, 10 files"
     "16 links"
@@ -40,13 +40,14 @@ FILES_MARKERS=(
     "ls: /tmp/h6: No such file or directory"
     "[exit code 0]"
     "[exit code 1]"
+    "TTY-RAW-OK"
     "iron-check h7 ok"
 )
 
 # Built-in programs + /bin Rust tools (native loader).
 log="$ROOT/build/user-x86_64.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 4) | timeout 22s \
+(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 3) | timeout 25s \
     qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
@@ -60,7 +61,7 @@ expect "x86_64 user mode: /bin Rust programs, syscalls, fault isolation, files" 
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
 log="$ROOT/build/user-x86_32.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 4) | timeout 22s \
+(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 3) | timeout 25s \
     qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m 256M \
     -drive "file=$ROOT/build/x86_32/iron-x86-32.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
@@ -75,7 +76,7 @@ if command -v qemu-system-aarch64 >/dev/null; then
     for machine in virt virt,virtualization=on; do
         log="$ROOT/build/user-aarch64-${machine%%,*}.log"
         set +e
-        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 4) | timeout 22s \
+        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 3) | timeout 25s \
             qemu-system-aarch64 -machine "$machine" -cpu cortex-a72 -m 256M \
             -kernel "$ROOT/build/aarch64/iron-aarch64.elf" \
             -display none -monitor none -serial stdio >"$log" 2>&1
@@ -101,6 +102,15 @@ glibc_test() {
     mkdir -p "$dir/iso/boot/grub"
     if ! gcc "$@" -static -O2 -o "$dir/hello-glibc" "$ROOT/tests/linux/hello-glibc.c" 2>"$dir/gcc.log"; then
         echo "SKIP: $arch static glibc program (static glibc for $arch not available)"
+        return 0
+    fi
+    # Some rolling distributions ship static glibc archives compiled with AVX.
+    # IRON has no AVX/XSAVE context switching yet, and the x86-32 reference CPU
+    # (Atom N270) has no AVX either. Do not execute such a host libc in QEMU.
+    if command -v objdump >/dev/null \
+        && objdump -d "$dir/hello-glibc" 2>/dev/null \
+            | grep -E '^[[:space:]]*[[:xdigit:]]+:[[:space:]]+([[:xdigit:]]{2}[[:space:]]+)+v[a-z0-9]+[[:space:]]' >/dev/null; then
+        echo "SKIP: $arch static glibc (host libc contains AVX instructions; IRON target has no AVX/XSAVE state support)"
         return 0
     fi
     cp "$kernel" "$dir/iso/boot/iron.elf"

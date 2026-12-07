@@ -19,7 +19,7 @@ Cada paso se cierra con pruebas en QEMU en x86-64, x86-32 y AArch64. Las horas s
 |---|---|---|---|---|
 | 0 | Base — H0 a H5, T, G1 y H6.1–H6.3 | arranque, memoria, interrupciones, scheduler, modo usuario, consola, Guardian, archivos | ≈34 hechas | ✅ |
 | 1 | H6 — Archivos | VFS, llamadas de archivos, initramfs y programas propios en `/bin` (`iron-rt` e `ironbox`) | ≈5 hechas | ✅ |
-| 2 | H7 — Procesos y terminal | `fork`/`exec`/`wait`, tuberías, señales, pty, cargador dinámico, IRON Shell, sandbox | 13–18 | 🔄 falta H7.2–H7.6 |
+| 2 | H7 — Procesos y terminal | procesos, grupos/sesiones, señales, pty, cargador dinámico, IRON Shell, sandbox | ≈9–14 restantes | 🔄 falta validar H7.2/H7.3.1/H7.4.1 en AArch64 y H7.3.2/H7.4.2–H7.6 |
 | 3 | H8 — Disco | virtio-blk, caché y ext2: los datos sobreviven al reinicio | 8–12 | ⏳ |
 | 4 | G2 — Guardian intocable | zona protegida del disco que el sistema no puede escribir | 2–3 | ⏳ |
 | 5 | H9 — Runtime de Node.js | hilos, `futex`, `epoll`, JIT, varias CPUs → `node` arranca | 20–40 | ⏳ |
@@ -163,14 +163,14 @@ Prueba negativa: quitando `fxsave`, el test falla.
 
 ### H5 — Modo usuario, syscalls y ELF ✅
 - Capa común `crates/iron-core/src/process.rs`: carga de ELF estáticos (ELF64 y ELF32, también PIE), pila inicial al estilo Linux (argv, envp, auxv con AT_RANDOM/AT_PLATFORM/AT_EXECFN), copia validada desde y hacia usuario, salida, muerte por fallo y registro de programas (`run <programa>`).
-- Syscalls de Linux comunes (`linux.rs`): `read`, `write`, `writev`, `close`, `brk`, `mmap`/`mmap2`, `munmap`, `mprotect`, `uname`, `fstat`/`fstatat`, `clock_gettime`(64), `getrandom`, `exit_group`… Cada arquitectura sólo traduce su numeración.
+- Syscalls de Linux comunes (`linux.rs`): `read`, `write`, `writev`, `close`, `brk`, `mmap`/`mmap2` (solo `MAP_PRIVATE|MAP_ANONYMOUS` con permisos representables), `munmap`, `mprotect`, `madvise` (consejos no mutantes), `uname`, `fstat`/`fstatat`, `clock_gettime`(64), `getrandom`, `exit_group`… `MAP_SHARED`, archivos, `PROT_NONE` y permisos solo-escritura/solo-ejecución aún no se soportan. Cada arquitectura traduce su numeración.
 - Por arquitectura:
   - x86-64: ring 3, `syscall`/`sysret`, TLS con `arch_prctl` (FS). El kernel sólo conserva los 4 MiB bajos (supervisor) y la mitad alta; usuario en `0x400000–0x7FFFFFFFF000`.
   - x86-32: ring 3, `int 0x80` con la numeración i386, TLS con `set_thread_area` (GDT y %gs), TSS.ESP0 por hilo. Reparto 2/2 GiB: usuario en `0x400000–0x80000000`, mapa directo en `0x80000000`, heap en `0xF0000000`.
   - AArch64: EL0, `svc`, TTBR0 por proceso y kernel/dispositivos en TTBR1; SP_EL0 y TPIDR_EL0 por excepción.
 - Un fallo en modo usuario mata sólo al proceso (código 139 para fallos de memoria) y el kernel sigue.
 - Los binarios de terceros (glibc, LGPL) sólo se usan en las pruebas como módulo Multiboot2; nunca forman parte de las imágenes de IRON OS.
-- **Pendiente:** kernel en la mitad alta en x86-64/AArch64 (hoy usa los 2 MiB bajos / un bloque de 1 GiB sólo de supervisor), W^X del propio kernel y guard pages; `fork`/`execve`/señales (H7); cargador dinámico (H7+); RAM por encima de 1792 MiB en x86-32 (highmem o PAE).
+- **Pendiente:** kernel en la mitad alta en x86-64/AArch64 (hoy usa los 2 MiB bajos / un bloque de 1 GiB sólo de supervisor), W^X del propio kernel y guard pages; señales y sincronización de procesos (H7); cargador dinámico (H7+); RAM por encima de 1792 MiB en x86-32 (highmem o PAE).
 
 **Prueba (superada):** `scripts/test-user.sh`.
 - Programas propios en ensamblador en las tres arquitecturas activas (AArch64 entrando en EL1 y en EL2): `write`, `uname`, `brk`, TLS, `exit_group(42)`, y un proceso que lee la dirección 0 y muere con 139 sin tumbar el kernel ni perder memoria.
@@ -221,7 +221,7 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 
 ### H6 — VFS e initramfs ✅
 - ✅ **H6.1 VFS:** árbol en memoria (tmpfs) con las reglas de rutas de Linux (`.`, `..`, enlaces simbólicos, errores iguales).
-- ✅ **H6.2 Descriptores y llamadas:** tabla por proceso y `openat`, `read`/`write`, `lseek`, `getdents64`, `stat`, `mkdir`, `unlink`, `rename`, `chdir`, `dup`, `fcntl`… en x86-64, i386 y AArch64. Dispositivos `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/console`.
+- ✅ **H6.2 Descriptores y llamadas:** tabla por proceso y `openat`, `read`/`write`, `lseek`, `getdents64`, `stat`, `mkdir`, `unlink`, `rename`, `chdir`, `dup`, `fcntl`… en x86-64, i386 y AArch64. `/dev/null`, `/dev/zero` y consola funcionan; `/dev/random`/`urandom` están creados pero sus lecturas devuelven `ENOSYS` hasta disponer de un CSPRNG.
 - ✅ **H6.3 Initramfs:** cpio newc propio (empaquetado en `build.rs` desde `rootfs/`, lector en `initramfs.rs`) dentro de cada kernel. Terminal con `ls [-a] [-l]`, `cat`, `cd` y `pwd`; el prompt muestra el directorio.
 - ✅ **H6.4 Programas propios en Rust** en `/bin`:
   0. **Cargador nativo sin el límite de 512 KiB:** el MBR copia el kernel por encima de 1 MiB (`0x100000`), tanto en x86-64 como en x86-32 (el modo Guardian conserva la carga baja con `-D LOAD_LOW=1`).
@@ -232,17 +232,20 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
   5. **Pruebas:** tests unitarios en PC (`iron-core` e `iron-box`) y pruebas reales en QEMU en x86-64, x86-32 y AArch64 creando, listando, moviendo y borrando archivos.
   - **Fuera de H6, a H7:** `/proc`, montajes, redirecciones y tuberías, porque necesitan `fork`/`exec` y la IRON Shell.
 
-**Prueba:** programas glibc estáticos sin modificar (x86-64 e i386) y binarios propios en Rust (`ironbox`, `/bin/ls`, `/bin/cat`, `/bin/touch`, `/bin/mv`, `/bin/rm`, `busybox ls`, etc.) en las tres arquitecturas.
+**Prueba:** binarios propios en Rust (`ironbox`, `/bin/ls`, `/bin/cat`, `/bin/touch`, `/bin/mv`, `/bin/rm`, `busybox ls`, etc.) en las tres arquitecturas. El harness incluye un programa C con glibc estática sin modificar para x86-64 e i386 cuando la libc estática disponible usa una ISA compatible con el target; una libc del host compilada con AVX no es una prueba válida para el baseline de IRON.
 
 ### H7 — Procesos completos y terminal 🔄
 - ✅ **H7.1 Tuberías y `poll` reales:** `crates/iron-core/src/pipe.rs`, `pipe`/`pipe2`, `ioctl(FIONREAD)`, cierre automático por referencia (EOF/`EPIPE`), lectura/escritura bloqueante y no bloqueante, y `poll`/`ppoll` con espera real sobre tuberías y consola TTY.
-- ⏳ **H7.2 Procesos reales (`fork`/`vfork`/`execve`/`wait4`):** tabla de procesos padre/hijo/zombi (`getppid`, huérfanos, reapropiación), copia de espacios de direcciones, captura y restauración completa de registros de usuario, `mprotect` real y carga `#!`; subprocesos conectados por tuberías en las tres arquitecturas.
-- ⏳ **H7.3 Señales y grupos de procesos:** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, entrega en retorno a usuario, Ctrl-C (`SIGINT`) al grupo en primer plano, `setpgid`/`getpgid`/`getpgrp`/`setsid`.
-- ⏳ **H7.4 TTY (`termios`) y pseudoterminales (`/dev/ptmx`, `/dev/pts`):** modo raw/canónico, `VMIN`/`VTIME`, `TIOCGPGRP`/`TIOCSPGRP` y pseudoterminales para programas interactivos y job control.
+- ⏳ **H7.2.1 Procesos privados (`fork`/`execve`/`wait4`):** implementación presente: tabla padre/hijo/zombi (`getppid`, huérfanos y auto-reap), copia de espacios de direcciones, registros completos de usuario, herencia de descriptores, `mprotect`, carga `#!` y espera con `WNOHANG`. El test `iron-check` cubre aislamiento, `fork` + `execve` + tuberías, códigos de salida, reintento de `wait4` tras `EFAULT` y shebang. `WNOHANG` está soportado; estados stopped/continued y `rusage` no están y devuelven `ENOSYS`. Los escenarios x86-64 y x86-32 pasan en este host; falta ejecutar el mismo test en QEMU AArch64 antes de cerrar el paso.
+- ⏳ **H7.2.2 Memoria compartida y `vfork` (implementado; falta validar AArch64):** `vfork` comparte temporalmente el espacio de direcciones con una propiedad contada (`Arc`); el padre queda bloqueado hasta que el hijo completa `execve` o sale. Al ejecutar otro ELF, el hijo cambia a su nuevo espacio y la tabla anterior solo se libera cuando el padre deja de usarla. `iron-check` prueba memoria compartida, `execve` y salida directa; pasa en QEMU x86-64 y x86-32. El wrapper de usuario es una syscall en línea sin marco de pila posterior, requisito para que el hijo no pise la pila del padre. `CLONE_VM` aislado, `CLONE_THREAD`, `CLONE_FILES` y flags compartidos no implementados siguen devolviendo `ENOSYS`. AArch64 compila, pero su ejecución QEMU queda pendiente en este host.
+- ⏳ **H7.3.1 Grupos y sesiones:** `getpgid`, `getpgrp`, `setpgid`, `getsid` y `setsid` ya están implementados en el kernel común y mapeados en x86-64, i386 y AArch64. Se validan PID, sesión, padre/hijo, cambio de grupo antes de `execve`, y restricciones entre sesiones. `iron-check` pasa los casos de ejecución en QEMU x86-64 y x86-32; falta ejecutar el mismo test en QEMU AArch64.
+- ⏳ **H7.3.2 Señales:** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, entrega al volver a usuario y Ctrl-C (`SIGINT`) al grupo en primer plano. Las operaciones de instalación de handlers/máscaras/altstack devuelven `ENOSYS` hasta tener entrega real; no se simulan como éxito.
+- ⏳ **H7.4.1 TTY de consola y `termios` básico:** implementado el cambio canónico/raw en la consola global mediante `TCGETS`, `TCSETS`, `TCSETSW` y `TCSETSF`; `ICANON`, `ECHO` y `ECHOE`; lectura raw bloqueante con `VMIN=1` y `VTIME=0`; `TCSETSF` vacía la entrada pendiente. Se rechazan con `ENOSYS` `ISIG`, temporizadores, transformaciones de entrada/salida y control characters distintos de los admitidos. `iron-check` cambia a raw, recibe un byte real por serie y restaura el modo canónico; QEMU x86-64/x86-32 pasa en este host. Falta ejecutar el caso AArch64.
+- ⏳ **H7.4.2 TTY completa y pseudoterminales (`/dev/ptmx`, `/dev/pts`):** estado por terminal/proceso, `VMIN`/`VTIME` general, `ISIG`, `termios` completo, `TIOCGPGRP`/`TIOCSPGRP`, pseudoterminales, sesiones de terminal y job control interactivo.
 - ⏳ **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** shell propia en Rust con tuberías, redirecciones, variables y trabajos en segundo plano, carga básica de ELF con intérprete dinámico y prueba en QEMU con `sh`, tuberías y scripts.
 - ⏳ **H7.6 Sandbox por programa (nivel 2):** permisos declarados (ficheros, red, dispositivos), filtro de syscalls y vista propia de ficheros y procesos (por defecto, nada).
 
-**Prueba:** tuberías y `poll` entre procesos, shell interactiva, redirecciones y scripts en las tres arquitecturas; un programa en sandbox no puede leer fuera de lo que se le dio ni escapar.
+**Prueba:** `iron-check` para procesos, grupos/sesiones, tuberías y raw TTY en las tres arquitecturas; después, señales, pseudoterminales, shell interactiva, redirecciones y scripts. El sandbox se valida aparte: un programa no puede leer fuera de los permisos concedidos ni escapar.
 
 ### H8 — Almacenamiento ⏳
 Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 después). AHCI y NVMe para hardware real.

@@ -17,7 +17,7 @@
 
 ---
 
-> **Estado: en desarrollo temprano.** Arranca en hardware x86 y ARM, aísla procesos y ejecuta programas de Linux sencillos, y tiene un árbol de archivos en memoria, pero todavía no tiene disco ni red. No lo uses en producción.
+> **Estado: en desarrollo temprano.** Arranca en QEMU para los targets x86 y ARM, aísla procesos de usuario y ejecuta programas estáticos sencillos de Linux. El sistema de archivos vive en memoria; almacenamiento persistente, red, señales, cargador dinámico y sandbox por programa siguen pendientes. No lo uses en producción.
 
 <p align="center">
   <img src="assets/screenshots/iron-os-boot.png" alt="IRON OS arrancando con IRON Guardian" width="720">
@@ -27,7 +27,7 @@
 
 IRON OS **no es una distribución de Linux**: el bootloader, el kernel (IRON Core), el entorno de rescate (IRON Guardian) y los drivers están escritos en este repositorio.
 
-Pero **habla el idioma de Linux**: entiende las mismas llamadas al sistema, así que los programas compilados para Linux funcionan sin cambios. Hoy ya corre un programa C con glibc estática sin modificar. Ese es el camino hacia los objetivos grandes: **SSH, Node.js, Claude Code y Docker**.
+Pero **habla parte del idioma de Linux**: implementa un subconjunto creciente de syscalls y del contrato ELF. Ya ejecuta programas estáticos de usuario, y el repositorio incluye una prueba de compatibilidad con un programa C sin modificar y glibc estática cuando la libc del toolchain usa la base de instrucciones admitida por IRON. Todavía no es una capa de compatibilidad general para cualquier binario Linux. Ese es el camino hacia los objetivos grandes: **SSH, Node.js, Claude Code y Docker**.
 
 Está pensado primero para **servidores y desarrollo**, después para Raspberry Pi y, al final, para escritorio.
 
@@ -36,10 +36,10 @@ Está pensado primero para **servidores y desarrollo**, después para Raspberry 
 1. **Todo propio.** Sin código de terceros dentro del sistema; sólo el propio lenguaje Rust (`core`/`alloc`).
 2. **Compatible con Linux por fuera, propio por dentro.** Se imita el contrato con los programas, no el código.
 3. **Seguridad por capas:**
-   - usuario;
-   - sandbox por programa;
-   - kernel/root;
-   - **IRON Guardian**, el rescate intocable.
+   - espacios de direcciones separados y frontera entre usuario y kernel;
+   - sandbox por programa (previsto, todavía no implementado);
+   - kernel/root privilegiado;
+   - **IRON Guardian**, entorno de recuperación de arranque. La protección de su zona de disco frente al propio kernel sigue pendiente.
 4. **Ligero.** La CPU duerme cuando no hay trabajo, y un programa que falla muere solo.
 5. **Del PC del año 2000 al servidor actual:** x86 de 32 bits (SSE2), x86-64 y AArch64 avanzan a la vez.
 6. **Nada sin prueba.** Cada pieza arranca de verdad en QEMU en las tres arquitecturas antes de darse por hecha.
@@ -48,17 +48,17 @@ Está pensado primero para **servidores y desarrollo**, después para Raspberry 
 
 | Área | Estado |
 |---|---|
-| Arranque | Bootloader BIOS propio (MBR) → IRON Guardian → kernel. Compatible con GRUB/Multiboot2 (opcional). Device Tree en ARM. |
-| IRON Guardian | Rescate con contraseña (PBKDF2-HMAC-SHA256), kernel verificado con SHA-256, copia protegida y `restore`. Arranca desde USB. |
+| Arranque | MBR BIOS propio → kernel en la imagen nativa; el disco completo de recuperación arranca MBR → IRON Guardian → kernel. GRUB/Multiboot2 es opcional en x86; ARM recibe Device Tree. |
+| IRON Guardian | Rescate con contraseña (PBKDF2-HMAC-SHA256); SHA-256 comprueba el kernel activo frente a una copia conocida y `restore` puede repararlo. La zona de disco todavía no está protegida frente a escrituras del kernel en ejecución. Arranca desde USB. |
 | Memoria | Mapa E820/Multiboot2/DTB, frame allocator, paginación, mapa directo, heap propio. |
 | Interrupciones | APIC (x86), GICv2 (ARM), reloj a 100 Hz; los fallos de un programa sólo matan a ese programa. |
 | Multitarea | Planificador preemptivo; esperas por eventos sin gastar CPU. |
-| Procesos | Espacio de direcciones por proceso, ELF estáticos, ABI de Linux (x86-64, i386, AArch64), tuberías (`pipe`/`pipe2`) y `poll`/`ppoll` reales. |
-| Consola | Puerto serie, pantalla de texto VGA y teclado español, todo por interrupciones; TTY con edición de línea UTF-8. |
-| Archivos | Árbol en memoria con las reglas de rutas de Linux, initramfs (cpio) integrado y por arquitectura, dispositivos `/dev`, llamadas de archivos y utilidades propias en Rust (`iron-rt` e `ironbox` en `/bin`). |
+| Procesos | Espacios de direcciones por proceso, ELF estáticos, `fork`/`vfork`/`execve`/`wait4`, recolección de zombies, grupos/sesiones (`setpgid`, `getpgid`, `getpgrp`, `getsid`, `setsid`), scripts shebang, tuberías y `poll`/`ppoll` reales. Señales, hilos con memoria compartida y ELF dinámico aún no están implementados. |
+| Consola | Puerto serie, VGA y teclado por interrupciones; editor canónico UTF-8 y `termios` básico para alternar consola raw/canónica (`VMIN=1`, `VTIME=0`). Todavía no hay ptys ni entrega de señales. |
+| Archivos | Árbol en memoria con reglas de rutas Linux, initramfs (cpio) común y por arquitectura, llamadas de archivos y utilidades propias (`iron-rt` e `ironbox` en `/bin`). Las lecturas de `/dev/random` y `/dev/urandom` están desactivadas hasta disponer de un CSPRNG. |
 | Texto y cripto | UTF-8/UTF-16 completos; SHA-256, HMAC y PBKDF2 propios con vectores oficiales. |
 
-**Pruebas:** 102 tests unitarios y 48 pruebas de arranque real en QEMU. Cubren tres arquitecturas, RAM de 64 MiB a 6 GiB, arranque por USB sin puerto serie, fallos provocados, programas Linux y un kernel dañado a propósito.
+**Pruebas:** 108 tests unitarios en `iron-core`, 2 en `iron-box` y 48 escenarios de arranque/terminal en QEMU incluidos en la suite del repositorio. Este host puede ejecutar los escenarios de procesos en x86-64 y x86-32; las pruebas ARM necesitan un emulador QEMU de ARM. Los escenarios cubren RAM de 64 MiB a 6 GiB, arranque USB sin puerto serie, fallos provocados, programas Linux y un kernel dañado a propósito.
 
 ## Probarlo
 
@@ -101,8 +101,8 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 ## Hoja de ruta
 
 1. **Archivos:** VFS ✅, llamadas de archivos ✅, initramfs ✅, programas propios en Rust en `/bin` ✅ (H6 ✅).
-2. **Procesos completos e IRON Shell:** tuberías ✅, `fork`/`exec`/`wait`, señales, pty, IRON Shell y sandbox por programa (H7).
-3. **Disco:** drivers y sistema de ficheros; el Guardian pasa a ser intocable (H8).
+2. **Procesos e IRON Shell:** tuberías ✅; `fork`/`vfork`/`execve`/`wait4` y grupos/sesiones básicos probados en x86-64/x86-32; `termios` raw/canónico de consola también pasa pruebas reales de serie en ambos. Señales, ptys, IRON Shell, ELF dinámico y sandbox siguen pendientes en H7.
+3. **Disco:** almacenamiento persistente, drivers de bloques y protección de escritura de la zona Guardian aplicada por el kernel (H8/G2).
 4. **Varias CPUs e hilos** (H9).
 5. **Red → Claude Code → SSH → Docker** (H10, H12, H11, H13).
 6. **UEFI y servidores reales → Raspberry Pi → escritorio** (H14–H16).

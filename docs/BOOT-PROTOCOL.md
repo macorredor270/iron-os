@@ -1,34 +1,57 @@
 # IRON OS boot protocol
 
-## Native path (default)
+IRON OS currently has three boot paths. The native BIOS loader and the full-disk Guardian image are x86 paths; ARM bring-up uses the firmware/QEMU kernel hand-off.
 
-1. Firmware starts the 512-byte IRON OS boot sector at physical address 0x7C00.
-2. The boot sector checks BIOS EDD/LBA support (INT 13h, AH=41h).
-3. It reads the contiguous kernel payload beginning at LBA 1 into physical address 0x10000. Reads are split into 32-sector chunks so a transfer does not cross a 64 KiB DMA boundary.
-4. It transfers control to 0x1000:0000, the kernel's 16-bit entry.
-5. The kernel entry enables A20, loads its own GDT and enters 32-bit protected mode.
-6. The 32-bit trampoline clears BSS, creates PML4/PDPT/PD tables, and temporarily identity-maps the first 4 GiB using 2 MiB pages.
-7. It enables CR4.PAE, IA32_EFER.LME and CR0.PG, then far-jumps through the 64-bit code selector.
-8. The 64-bit entry establishes its stack and calls the Rust `kernel_main` function.
+## Native x86 BIOS path (`scripts/build.sh`)
 
-The native image is intentionally simple: one boot sector followed by a flat kernel payload. It is not yet a partitioned install disk or a general-purpose disk/filesystem loader.
+1. Legacy BIOS loads the 512-byte IRON boot sector at physical address `0x7C00`.
+2. The MBR checks BIOS EDD/LBA support (`INT 13h`, `AH=41h`) and collects up to 128 E820 memory-map entries at physical `0x1000`.
+3. It enables A20, then reads the kernel payload starting at LBA 1 in chunks of at most 32 sectors into a low-memory bounce buffer at `0x20000`.
+4. For each chunk, the boot sector briefly enters 16-bit protected mode and copies the data to physical `0x100000`. It returns to real mode for the next BIOS disk read.
+5. The MBR enters 32-bit protected mode, passes the native magic `0x49524F4E` in EAX and the E820 pointer (`0x1000`) in EBX, then jumps to `0x100000`.
+6. `boot/entry.asm` (`_start32`) installs its own GDT, clears BSS, creates temporary page tables that identity-map the first 4 GiB with 2 MiB pages, enables PAE and long mode, and enters 64-bit mode.
+7. The 64-bit entry establishes the kernel stack and calls `kernel_main` with the saved boot magic and information pointer. The kernel then builds its own address-space layout and later drops the temporary identity mapping.
 
-## Optional GRUB path
+The native `build/iron.img` is a simple raw BIOS image: one MBR sector followed by the flat kernel payload. It is not a partitioned general-purpose disk and the bootloader does not load a kernel through a filesystem.
 
-1. GRUB loads the ELF64 kernel through the Multiboot2 protocol.
-2. The Multiboot2 header is kept near the beginning of the ELF file.
-3. GRUB enters the kernel at `_start32` in 32-bit protected mode and provides the Multiboot2 magic in EAX and the information pointer in EBX.
-4. IRON OS loads its own GDT, creates its own temporary paging structures and enters long mode.
-5. The Rust kernel validates the Multiboot2 magic and bounds-checks the information tags before reading the memory map.
+The x86-32 native build uses the same MBR loading scheme but enters its own 32-bit protected-mode kernel entry; it does not switch to long mode.
 
-GRUB is optional. The native raw disk image does not contain GRUB and does not need it at runtime.
+## Full disk with IRON Guardian (`guardian/build.sh`)
 
-## Architecture scope
+This path inserts IRON Guardian between the MBR and the operating-system kernel.
 
-- CPU mode: x86-64 long mode.
-- Native firmware: legacy BIOS with EDD/LBA extensions.
-- GRUB protocol: Multiboot2 BIOS entry.
-- Not implemented: native UEFI loader, Secure Boot, disk partition parsing, filesystem loading, signature verification, SMP startup.
+1. The MBR is assembled with `LOAD_LOW=1`: it reads the Guardian payload from LBA 1 to physical `0x10000` and jumps to `0x1000:0000` in real mode.
+2. Guardian initializes its own console and disk access, obtains the BIOS E820 map, and presents the boot/rescue choices. Pressing `G` enters the password-gated rescue terminal.
+3. The disk layout is defined jointly by `scripts/make-disk.py` and `guardian/src/store.rs`:
+   - LBA 0: MBR.
+   - LBA 1 onward: Guardian image.
+   - LBA 2048: Guardian zone, including the `IRONGRD1` table, password record and known-good kernel copies.
+   - LBA 34816: system area, including the `IRONSYS1` table and active kernel copies.
+4. Before starting an active kernel, Guardian checks its SHA-256 against the digest stored in the system-area table. If it is missing or does not match, Guardian tries the known-good copy in its zone. `restore` copies verified protected images back into the system area.
+5. Guardian transfers the selected ELF to the kernel through the Multiboot2 hand-off. The shared x86 entry then establishes long mode for x86-64 or continues in protected mode for x86-32.
+
+The SHA-256 tables detect accidental corruption and mismatches against the stored digest. They are not signed, and the disk layout does not provide a cryptographic root of trust against an attacker who can rewrite the disk and its tables. The Guardian zone is not yet enforced as read-only by an IRON OS disk driver; that is part of H8/G2.
+
+## Optional GRUB / Multiboot2 path
+
+1. GRUB loads the x86-64 or x86-32 ELF and enters `_start32` in 32-bit protected mode.
+2. GRUB passes the Multiboot2 magic in EAX and its information pointer in EBX.
+3. The kernel validates the magic and bounds-checks the information tags before using the memory map and optional modules.
+
+GRUB is a test/compatibility loader. It is not embedded in the native IRON OS image.
+
+## ARM bring-up path
+
+- AArch64 starts from the platform firmware or QEMU `virt` `-kernel` loader. The entry receives the Device Tree Blob (DTB) in `x0`, parks secondary CPUs, normalizes EL2 entry to EL1, builds its initial identity map, and enters Rust.
+- ARMv7 uses its separate AArch32 `qemu-system-arm -machine virt` bring-up image. It is frozen at the boot/serial-console stage and is not a supported Raspberry Pi image.
+- Neither ARM path uses the x86 MBR or IRON Guardian disk layout today.
+
+## Current scope and omissions
+
+- x86 native firmware: Legacy BIOS with EDD/LBA extensions.
+- x86 compatibility loader: GRUB 2 / Multiboot2.
+- ARM bring-up: QEMU `virt` / firmware hand-off with Device Tree where applicable.
+- Not implemented: native UEFI loader, Secure Boot, signed image chain, partition/filesystem loading in the native MBR, authenticated Guardian metadata, SMP startup, or Raspberry Pi board-specific boot support.
 
 ## Specification material used
 

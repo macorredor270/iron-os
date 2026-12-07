@@ -2,39 +2,54 @@
 
 IRON OS is a multi-architecture operating system project. The project name is retained; it does not imply x86-64-only support.
 
-## Supported architecture families
+## Active and frozen targets
 
-| Target | ABI / execution mode | Initial boot path | Kernel status |
+| Target | ABI / execution mode | Boot path exercised by the repository | Scope |
 |---|---|---|---|
-| x86 32-bit | protected mode, i686 + SSE2 baseline | GRUB Multiboot2 | separate kernel builds and boots in QEMU |
-| x86-64 | long mode | native BIOS loader / GRUB Multiboot2 | existing bootstrap |
-| ARMv7 32-bit | AArch32, platform-specific exception level | QEMU `virt` initially; board firmware / U-Boot later | separate kernel builds; runtime test pending |
-| AArch64 | AArch64, EL1 target | QEMU `virt` initially; board firmware / U-Boot / UEFI later | separate kernel builds; runtime test pending |
+| x86 32-bit | protected mode, i686 + SSE2 baseline | native BIOS MBR and GRUB Multiboot2 | active kernel; current QEMU user/process tests |
+| x86-64 | long mode | native BIOS MBR, GRUB Multiboot2 and Guardian | active kernel; current QEMU user/process tests |
+| AArch64 | AArch64 EL1, entered from EL2 where needed | QEMU `virt` `-kernel` with DTB | active kernel; shared user/process implementation and QEMU test cases |
+| ARMv7 32-bit | AArch32 | QEMU `virt` `-kernel` | frozen bring-up only: boot and serial terminal, no new features or Linux process ABI target |
+
+A test case being present in a script is not proof that it was executed on every development host. In particular, the M1KE-SERVER environment used for the current work does not have `qemu-system-aarch64` installed; AArch64 builds can be checked there, but ARM runtime cases must run in CI or on a machine with the ARM system emulator.
 
 ## Shared system, separate machine-dependent layer
 
-Implemented shared, architecture-neutral components in `crates/iron-core`:
+Implemented shared, architecture-neutral components in `crates/iron-core` include:
 - byte-console contract and terminal command interpreter;
-- SHA-256 implementation and bounded SSH packet framing (not a complete SSH stack);
+- SHA-256, HMAC and PBKDF2 primitives;
+- bounded SSH packet framing (not a complete SSH stack, key exchange or transport);
 - freestanding memory intrinsics;
-- checked physical-memory region types and memory-map queries.
+- checked physical-memory region types and memory-map queries;
+- ELF loading, process metadata, syscall semantics, VFS, file descriptors, pipes and TTY logic.
 
-Planned shared interfaces, not yet implemented:
-- VFS and filesystem interfaces;
-- process and capability model;
-- package format and service manager;
-- networking API and full SSH transport/authentication/key exchange.
+Still planned or incomplete:
+- full signal delivery and process-group job control;
+- pseudoterminals, per-process terminal state, full `termios`, timed reads and terminal job control (only basic global-console raw/canonical settings are implemented);
+- shared address spaces, POSIX threads and futexes;
+- dynamic ELF loading and the per-program sandbox;
+- persistent filesystem and network stack;
+- package format and service manager.
 
-Architecture-specific components:
-- boot and firmware handoff;
+Architecture-specific components include:
+- boot and firmware hand-off;
 - CPU initialization, exception vectors and interrupt controllers;
-- page tables, MMU and physical memory discovery;
+- page tables, MMU and physical-memory discovery;
 - context switching, atomics and timer sources;
 - device drivers and DMA/IOMMU support.
 
+## QEMU and current runtime notes
+
+- x86-64 is exercised through the native BIOS loader and Multiboot2/Guardian paths.
+- x86 32-bit is exercised through its own BIOS image and Multiboot2 compatibility path; the baseline requires SSE2.
+- AArch64 test cases exercise QEMU `virt` at EL1 and EL2 entry and include a four-vCPU machine configuration. The current kernel parks secondary CPUs: the four-vCPU case checks that startup remains safe, not that SMP scheduling works.
+- ARMv7 test cases exercise QEMU `virt` with Cortex-A15. ARMv7 is frozen and is not a Raspberry Pi support claim.
+
+The current CI/test scripts include ARM boot/terminal cases, but those cases were not executable on M1KE-SERVER during this development session because its ARM system emulator is not installed.
+
 ## Raspberry Pi policy
 
-Do not treat all Raspberry Pi boards as one target. The firmware, boot chain, memory map, interrupt controller, UART, storage and peripheral topology vary by generation and model. Board support must be explicit and tested per model. Initial ARM bring-up should target a documented QEMU `virt` machine and then a selected Raspberry Pi model. Never claim Pi 3/4/5 support merely because AArch64 compiles.
+Do not treat all Raspberry Pi boards as one target. Firmware, boot chain, memory map, interrupt controller, UART, storage and peripheral topology vary by generation and model. Board support must be explicit and tested per model. The first ARM target is QEMU `virt`; a selected Raspberry Pi model can be added later. Never claim Pi 3/4/5 support merely because AArch64 compiles or boots in QEMU.
 
 ## Compatibility policy
 
@@ -45,6 +60,6 @@ Do not treat all Raspberry Pi boards as one target. The firmware, boot chain, me
 - Maintain reproducible build metadata and test each image in emulation and on real hardware.
 - A bootable image is not equivalent to a fully supported device; publish a tested hardware matrix.
 
-## Current status
+## Current limitations
 
-The shared `iron-core` crate is now used by all four kernel targets. It provides the same terminal interpreter, SHA-256 and SSH framing tests, plus checked architecture-neutral physical-memory region types. The x86-64 BIOS/GRUB paths and x86 32-bit GRUB path boot in QEMU. AArch64 and ARMv7 images compile and use the shared terminal, but their runtime boot has not yet been tested because the ARM QEMU system emulator is not installed. Raspberry Pi board support, a physical-page allocator, virtual-memory manager, interrupt/exception handling and UEFI remain unimplemented.
+There is one active CPU, no UEFI path, no Raspberry Pi board support, no persistent disk filesystem, no network stack, no DMA/IOMMU policy and no completed per-program sandbox. x86-32 currently supports at most 1792 MiB of RAM. These are roadmap items, not supported features.

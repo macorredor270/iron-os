@@ -10,12 +10,60 @@ use iron_rt::sys::{
     S_IFMT, WNOHANG,
 };
 
+static mut VFORK_MARKER: u64 = 0;
+
 iron_rt::entry!(main);
 
 fn fail(msg: &str) -> ! {
     let _ = sys::write_all(2, msg.as_bytes());
     let _ = sys::write_all(2, b"\n");
     sys::exit_group(1);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    line: u8,
+    cc: [u8; 19],
+}
+
+const TCGETS: usize = 0x5401;
+const TCSETS: usize = 0x5402;
+const ICANON: u32 = 0x0002;
+const ECHO: u32 = 0x0008;
+
+fn check_termios_raw() {
+    let mut settings = Termios {
+        iflag: 0,
+        oflag: 0,
+        cflag: 0,
+        lflag: 0,
+        line: 0,
+        cc: [0; 19],
+    };
+    sys::ioctl(0, TCGETS, (&raw mut settings) as usize).unwrap_or_else(|_| fail("TCGETS failed"));
+    if settings.lflag & (ICANON | ECHO) != (ICANON | ECHO) {
+        fail("console did not start in canonical/echo mode");
+    }
+    let canonical = settings;
+    settings.lflag &= !(ICANON | ECHO);
+    sys::ioctl(0, TCSETS, (&raw const settings) as usize)
+        .unwrap_or_else(|_| fail("TCSETS raw mode failed"));
+
+    // The test harness sends exactly one byte after this process has switched
+    // to noncanonical mode. With VMIN=1/VTIME=0, read returns that byte at once.
+    let mut byte = [0u8; 1];
+    let count = sys::read(0, &mut byte).unwrap_or_else(|_| fail("raw console read failed"));
+    if count != 1 || byte[0] != b'R' {
+        fail("raw console read returned the wrong byte");
+    }
+    sys::ioctl(0, TCSETS, (&raw const canonical) as usize)
+        .unwrap_or_else(|_| fail("TCSETS canonical restore failed"));
+    let _ = sys::write_all(1, b"TTY-RAW-OK\n");
 }
 
 fn check_pipes() {
@@ -131,6 +179,117 @@ fn read_all(fd: usize) -> Vec<u8> {
     }
 }
 
+fn check_vfork() {
+    // The child writes into the parent's address space, then execs. The
+    // parent must not resume until the execve switch has completed.
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(VFORK_MARKER), 0) };
+    let child = sys::vfork();
+    if child < 0 {
+        fail("vfork exec child failed");
+    }
+    if child == 0 {
+        unsafe {
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(VFORK_MARKER), 0x5646_4f52_4b45_5845);
+        }
+        let error = sys::execve("/bin/echo", &["echo", "VFORK-EXEC-OK"], &[]);
+        sys::exit_group(100 + (error as i32).unsigned_abs() as i32 % 100);
+    }
+    let marker = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VFORK_MARKER)) };
+    if marker != 0x5646_4f52_4b45_5845 {
+        fail("vfork child memory was not shared with parent");
+    }
+    let (reaped, status) =
+        sys::waitpid(child, 0).unwrap_or_else(|_| fail("vfork exec waitpid failed"));
+    if reaped != child as usize || status != 0 {
+        fail("vfork child did not exec and exit successfully");
+    }
+
+    // Exit without exec also releases the parent, preserving shared writes.
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(VFORK_MARKER), 0) };
+    let child = sys::vfork();
+    if child < 0 {
+        fail("vfork exit child failed");
+    }
+    if child == 0 {
+        unsafe {
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(VFORK_MARKER), 0x5646_4f52_4b45_4558);
+        }
+        sys::exit_group(0);
+    }
+    let marker = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VFORK_MARKER)) };
+    if marker != 0x5646_4f52_4b45_4558 {
+        fail("vfork exit did not preserve shared memory");
+    }
+    let (reaped, status) =
+        sys::waitpid(child, 0).unwrap_or_else(|_| fail("vfork exit waitpid failed"));
+    if reaped != child as usize || status != 0 {
+        fail("vfork exit child failed");
+    }
+}
+
+fn check_process_groups() {
+    let parent_pid = sys::getpid();
+    let session_id = sys::getsid(0).unwrap_or_else(|_| fail("getsid self failed"));
+    if sys::getpgrp() != Ok(parent_pid)
+        || sys::getpgid(0) != Ok(parent_pid)
+        || session_id != parent_pid
+    {
+        fail("initial process group/session mismatch");
+    }
+
+    // Keep the child blocked until the parent changes its process group.
+    let (read_fd, write_fd) = sys::pipe2(O_CLOEXEC).unwrap_or_else(|_| fail("group pipe2 failed"));
+    let child = sys::fork().unwrap_or_else(|_| fail("group fork failed"));
+    if child == 0 {
+        let _ = sys::close(write_fd);
+        let mut token = [0u8; 1];
+        if sys::read(read_fd, &mut token) != Ok(1) || token[0] != b'g' {
+            sys::exit_group(80);
+        }
+        let child_pid = sys::getpid();
+        if sys::getpgrp() != Ok(child_pid)
+            || sys::getpgid(0) != Ok(child_pid)
+            || sys::getsid(0) != Ok(session_id)
+        {
+            sys::exit_group(81);
+        }
+        let _ = sys::close(read_fd);
+        sys::exit_group(0);
+    }
+
+    let _ = sys::close(read_fd);
+    if sys::setpgid(child, child).is_err() {
+        fail("parent setpgid(child, child) failed");
+    }
+    if sys::getpgid(child) != Ok(child as usize) || sys::getsid(child) != Ok(session_id) {
+        fail("child process group/session was not updated correctly");
+    }
+    sys::write_all(write_fd, b"g").unwrap_or_else(|_| fail("release process-group child failed"));
+    let _ = sys::close(write_fd);
+    let (reaped, status) = sys::waitpid(child, 0).unwrap_or_else(|_| fail("group waitpid failed"));
+    if reaped != child as usize || status != 0 {
+        fail("process-group child failed");
+    }
+
+    // A non-group-leader child can create a new session for itself.
+    let session_child = sys::fork().unwrap_or_else(|_| fail("setsid fork failed"));
+    if session_child == 0 {
+        let pid = sys::getpid();
+        if sys::setsid() != Ok(pid) || sys::getpgid(0) != Ok(pid) || sys::getsid(0) != Ok(pid) {
+            sys::exit_group(82);
+        }
+        sys::exit_group(0);
+    }
+    let (reaped_session, session_status) =
+        sys::waitpid(session_child, 0).unwrap_or_else(|_| fail("setsid waitpid failed"));
+    if reaped_session != session_child as usize || session_status != 0 {
+        fail("setsid child failed");
+    }
+    if sys::setpgid(0, -1) != Err(sys::EINVAL) {
+        fail("setpgid accepted a negative process-group id");
+    }
+}
+
 fn check_fork_exec_wait() {
     let parent_pid = sys::getpid();
     let mut marker: u32 = 42;
@@ -193,7 +352,31 @@ fn check_fork_exec_wait() {
         fail("child #2 expected exit code 1");
     }
 
-    // 3. #! shebang script via execve + pipe.
+    // 3. An invalid status pointer must not consume the child's zombie record.
+    let pid4 = sys::fork().unwrap_or_else(|_| fail("fork #4 failed"));
+    if pid4 == 0 {
+        sys::exit_group(23);
+    }
+    if sys::waitpid_status_address(pid4, 1, 0) != Err(sys::EFAULT) {
+        fail("waitpid invalid status pointer did not return EFAULT");
+    }
+    let (reaped4, status4) =
+        sys::waitpid(pid4, 0).unwrap_or_else(|_| fail("waitpid #4 retry failed"));
+    if reaped4 != pid4 as usize || status4 != (23 << 8) {
+        fail("waitpid EFAULT consumed the child");
+    }
+
+    // 4. Exit status 139 is still a normal exit, not SIGSEGV.
+    let pid5 = sys::fork().unwrap_or_else(|_| fail("fork #5 failed"));
+    if pid5 == 0 {
+        sys::exit_group(139);
+    }
+    let (reaped5, status5) = sys::waitpid(pid5, 0).unwrap_or_else(|_| fail("waitpid #5 failed"));
+    if reaped5 != pid5 as usize || status5 != (139 << 8) {
+        fail("normal exit status 139 was reported as a signal");
+    }
+
+    // 5. #! shebang script via execve + pipe.
     let script = "/tmp/iron-shebang.sh";
     let fd = sys::openat(AT_FDCWD, script, O_CREAT | O_TRUNC | O_WRONLY, 0o755)
         .unwrap_or_else(|_| fail("create shebang script failed"));
@@ -220,6 +403,12 @@ fn check_fork_exec_wait() {
 }
 
 fn main() -> i32 {
+    let _ = sys::write_all(1, b"[check] termios raw\n");
+    check_termios_raw();
+    let _ = sys::write_all(1, b"[check] vfork\n");
+    check_vfork();
+    let _ = sys::write_all(1, b"[check] process groups\n");
+    check_process_groups();
     let _ = sys::write_all(1, b"[check] pipes\n");
     check_pipes();
     let _ = sys::write_all(1, b"[check] mprotect\n");

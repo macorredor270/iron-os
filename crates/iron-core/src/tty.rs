@@ -3,14 +3,12 @@
 //!
 //! Drivers call [`input`] from their interrupt handlers (keyboard, serial
 //! port). Readers block in the scheduler until input arrives:
-//! - [`read`]: canonical mode (what a shell's `read(0, ...)` sees). Complete
-//!   lines with local editing and echo: Backspace removes a whole UTF-8
-//!   character (and its screen columns), Ctrl-U clears the line, Ctrl-D ends
-//!   input (EOF on an empty line), Ctrl-C discards the line, escape sequences
-//!   (arrow keys) are ignored.
+//! - [`read`]: canonical mode with UTF-8 line editing, or noncanonical raw
+//!   byte reads when the supported `termios` settings request it.
 //! - [`read_raw_byte`] / [`wait_for_input`]: raw bytes for the kernel's own
 //!   terminal.
-//! Raw mode for programs (termios) arrives with the full TTY layer (H7).
+//! This is one global console TTY. Pseudoterminals, foreground process groups,
+//! signal generation and timed `VMIN`/`VTIME` reads are not implemented.
 
 extern crate alloc;
 
@@ -22,6 +20,117 @@ use alloc::vec::Vec;
 
 const RAW_CAPACITY: usize = 4096;
 const LINE_CAPACITY: usize = 4096;
+
+pub const ICANON: u32 = 0x0002;
+pub const ECHO: u32 = 0x0008;
+pub const ECHOE: u32 = 0x0010;
+pub const ISIG: u32 = 0x0001;
+pub const VTIME: usize = 5;
+pub const VMIN: usize = 6;
+pub const VERASE: usize = 2;
+pub const VKILL: usize = 3;
+pub const VEOF: usize = 4;
+
+/// The subset of Linux `termios` used by the single console TTY.
+///
+/// The common state stores 32 control-character slots; the supported Linux
+/// `TCGETS`/`TCSETS` ABI currently marshals the 19-byte asm-generic layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Termios {
+    pub iflag: u32,
+    pub oflag: u32,
+    pub cflag: u32,
+    pub lflag: u32,
+    pub cc: [u8; 32],
+}
+
+impl Termios {
+    pub const fn default_console() -> Self {
+        let mut cc = [0; 32];
+        cc[0] = 3; // VINTR (not delivered until signal support)
+        cc[1] = 0x1c; // VQUIT
+        cc[VERASE] = 0x7f;
+        cc[VKILL] = 0x15;
+        cc[VEOF] = 4;
+        cc[VTIME] = 0;
+        cc[VMIN] = 1;
+        cc[8] = 0x11; // VSTART
+        cc[9] = 0x13; // VSTOP
+        Self {
+            iflag: 0o400, // ICRNL
+            oflag: 0o5,   // OPOST | ONLCR
+            cflag: 0o277,
+            // ISIG is deliberately clear: signal delivery is not implemented.
+            lflag: ICANON | ECHO | ECHOE,
+            cc,
+        }
+    }
+
+    pub const fn canonical(self) -> bool {
+        self.lflag & ICANON != 0
+    }
+
+    pub const fn echo(self) -> bool {
+        self.lflag & ECHO != 0
+    }
+
+    /// Only accept settings whose semantics the current console implements.
+    /// VMIN=1, VTIME=0 gives noncanonical reads that return as soon as one
+    /// byte is available. Input/output transforms, ISIG and timed reads remain
+    /// unsupported and must not be reported as successfully applied.
+    pub fn supported(self) -> bool {
+        let default = Self::default_console();
+        self.iflag == default.iflag
+            && self.oflag == default.oflag
+            && self.cflag == default.cflag
+            && self.lflag & !(ICANON | ECHO | ECHOE) == 0
+            // When echo is enabled, visual erase is implemented only with ECHOE.
+            && (self.lflag & ECHO == 0 || self.lflag & ECHOE != 0)
+            && self.cc[VTIME] == 0
+            && self.cc[VMIN] == 1
+            && self.cc[VEOF] == default.cc[VEOF]
+            && self.cc[VERASE] == default.cc[VERASE]
+            && self.cc[VKILL] == default.cc[VKILL]
+            && self
+                .cc
+                .iter()
+                .enumerate()
+                .all(|(index, value)| matches!(index, VTIME | VMIN) || *value == default.cc[index])
+    }
+}
+
+static TERMIOS: SpinLock<Termios> = SpinLock::new(Termios::default_console());
+
+pub fn get_termios() -> Termios {
+    *TERMIOS.lock()
+}
+
+pub fn set_termios(termios: Termios) -> Result<(), ()> {
+    set_termios_inner(termios, false)
+}
+
+pub fn set_termios_flush(termios: Termios) -> Result<(), ()> {
+    set_termios_inner(termios, true)
+}
+
+fn set_termios_inner(termios: Termios, flush: bool) -> Result<(), ()> {
+    if !termios.supported() {
+        return Err(());
+    }
+    // Apply the setting and (for TCSETSF) flush both input stages atomically
+    // against the keyboard/UART interrupt handlers.
+    sched::without_interrupts(|| {
+        if flush {
+            let mut raw = RAW.lock();
+            raw.head = 0;
+            raw.length = 0;
+            DISCIPLINE.lock().flush();
+        }
+        *TERMIOS.lock() = termios;
+    });
+    crate::files::wake_poll();
+    Ok(())
+}
 
 /// Pure line-editing state, testable on the host.
 #[derive(Default)]
@@ -67,7 +176,7 @@ impl LineDiscipline {
         Some(count)
     }
 
-    fn erase_last(&mut self, echo: &mut impl FnMut(&[u8])) {
+    fn erase_last(&mut self, echo_enabled: bool, echo: &mut impl FnMut(&[u8])) {
         if self.line.is_empty() {
             return;
         }
@@ -80,13 +189,32 @@ impl LineDiscipline {
             Err(_) => 1,
         };
         self.line.truncate(start);
-        for _ in 0..columns {
-            echo(b"\x08 \x08");
+        if echo_enabled {
+            for _ in 0..columns {
+                echo(b"\x08 \x08");
+            }
         }
     }
 
-    /// Processes one input byte, echoing through `echo`.
+    pub fn flush(&mut self) {
+        self.line.clear();
+        self.ready.clear();
+        self.end_of_file = false;
+        self.escape = 0;
+    }
+
+    /// Processes one input byte with canonical echo settings.
     pub fn feed(&mut self, byte: u8, echo: &mut impl FnMut(&[u8])) {
+        self.feed_with_modes(byte, true, true, echo);
+    }
+
+    pub fn feed_with_modes(
+        &mut self,
+        byte: u8,
+        echo_enabled: bool,
+        erase_echo: bool,
+        echo: &mut impl FnMut(&[u8]),
+    ) {
         match self.escape {
             1 => {
                 self.escape = if byte == b'[' || byte == b'O' { 2 } else { 0 };
@@ -102,14 +230,16 @@ impl LineDiscipline {
         }
         match byte {
             b'\r' | b'\n' => {
-                echo(b"\r\n");
+                if echo_enabled {
+                    echo(b"\r\n");
+                }
                 self.ready.extend(self.line.drain(..));
                 self.ready.push_back(b'\n');
             }
-            0x08 | 0x7f => self.erase_last(echo),
+            0x08 | 0x7f => self.erase_last(echo_enabled && erase_echo, echo),
             0x15 => {
                 while !self.line.is_empty() {
-                    self.erase_last(echo);
+                    self.erase_last(echo_enabled && erase_echo, echo);
                 }
             }
             0x04 => {
@@ -119,18 +249,18 @@ impl LineDiscipline {
                     self.ready.extend(self.line.drain(..));
                 }
             }
-            0x03 => {
-                echo(b"^C\r\n");
-                self.line.clear();
-            }
             0x1b => self.escape = 1,
-            byte if byte < 0x20 && byte != b'\t' => {}
+            byte if byte < 0x20 && byte != b'\t' && byte != 0x03 => {}
             byte => {
                 if self.line.len() < LINE_CAPACITY {
                     self.line.push(byte);
-                    echo(&[byte]);
+                    if echo_enabled {
+                        echo(&[byte]);
+                    }
                 } else {
-                    echo(b"\x07");
+                    if echo_enabled {
+                        echo(b"\x07");
+                    }
                 }
             }
         }
@@ -215,17 +345,28 @@ pub fn wait_for_input() {
 }
 
 fn drain_raw() {
+    let settings = get_termios();
+    if !settings.canonical() {
+        return;
+    }
     while let Some(byte) = pop_raw() {
         let mut echoes: Vec<u8> = Vec::new();
-        DISCIPLINE
-            .lock()
-            .feed(byte, &mut |bytes: &[u8]| echoes.extend_from_slice(bytes));
+        DISCIPLINE.lock().feed_with_modes(
+            byte,
+            settings.echo(),
+            settings.lflag & ECHOE != 0,
+            &mut |bytes: &[u8]| echoes.extend_from_slice(bytes),
+        );
         echo(&echoes);
     }
 }
 
-/// True if a canonical `read` on `/dev/console` would complete without blocking.
+/// True if the current TTY mode can complete a read without blocking.
 pub fn poll_readable() -> bool {
+    let settings = get_termios();
+    if !settings.canonical() {
+        return raw_pending();
+    }
     drain_raw();
     DISCIPLINE.lock().readable()
 }
@@ -239,6 +380,35 @@ pub fn read(buffer: &mut [u8]) -> usize {
         return 0;
     }
     loop {
+        let settings = get_termios();
+        if !settings.canonical() {
+            let mut count = 0;
+            while count < buffer.len() {
+                let Some(byte) = pop_raw() else { break };
+                // The only enabled input transform is ICRNL.
+                buffer[count] = if byte == b'\r' && settings.iflag & 0x100 != 0 {
+                    b'\n'
+                } else {
+                    byte
+                };
+                count += 1;
+            }
+            if count > 0 {
+                if settings.echo() {
+                    let mut echoed = Vec::with_capacity(count * 2);
+                    for &byte in &buffer[..count] {
+                        if byte == b'\n' && settings.oflag & 0x5 == 0x5 {
+                            echoed.push(b'\r');
+                        }
+                        echoed.push(byte);
+                    }
+                    echo(&echoed);
+                }
+                return count; // VMIN=1, VTIME=0
+            }
+            wait_for_input();
+            continue;
+        }
         drain_raw();
         if let Some(count) = DISCIPLINE.lock().take(buffer) {
             return count;
@@ -269,6 +439,38 @@ mod tests {
     }
 
     #[test]
+    fn termios_accepts_canonical_echo_and_minimal_raw_modes_only() {
+        let default = Termios::default_console();
+        assert!(default.supported());
+        let raw = Termios {
+            lflag: 0,
+            ..default
+        };
+        assert!(raw.supported());
+        let timed = Termios {
+            cc: {
+                let mut cc = default.cc;
+                cc[VTIME] = 1;
+                cc
+            },
+            ..default
+        };
+        assert!(!timed.supported());
+        let echo_without_visual_erase = Termios {
+            lflag: ICANON | ECHO,
+            ..default
+        };
+        assert!(!echo_without_visual_erase.supported());
+        let with_signals = Termios {
+            lflag: default.lflag | ISIG,
+            ..default
+        };
+        assert!(!with_signals.supported());
+        let changed_input_mapping = Termios { iflag: 0, ..raw };
+        assert!(!changed_input_mapping.supported());
+    }
+
+    #[test]
     fn lines_are_edited_and_echoed() {
         let mut discipline = LineDiscipline::new();
         assert_eq!(feed(&mut discipline, "añ😀".as_bytes()), "añ😀");
@@ -287,10 +489,10 @@ mod tests {
     fn control_keys_and_end_of_file() {
         let mut discipline = LineDiscipline::new();
         assert_eq!(feed(&mut discipline, b"xy\x15"), "xy\x08 \x08\x08 \x08");
-        assert_eq!(feed(&mut discipline, b"zz\x03"), "zz^C\r\n");
+        assert_eq!(feed(&mut discipline, b"zz\x03"), "zz\x03"); // ISIG is not supported
         assert_eq!(take_all(&mut discipline), None);
         feed(&mut discipline, b"ok\x04"); // Ctrl-D with text: deliver it
-        assert_eq!(take_all(&mut discipline).as_deref(), Some("ok"));
+        assert_eq!(take_all(&mut discipline).as_deref(), Some("zz\x03ok"));
         feed(&mut discipline, b"\x04"); // Ctrl-D on an empty line: EOF
         assert_eq!(take_all(&mut discipline).as_deref(), Some(""));
         assert_eq!(take_all(&mut discipline), None);

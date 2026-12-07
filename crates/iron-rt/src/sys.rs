@@ -34,6 +34,8 @@ pub const PROT_EXEC: usize = 0x4;
 pub const MAP_PRIVATE: usize = 0x2;
 pub const MAP_ANONYMOUS: usize = 0x20;
 pub const SIGCHLD: usize = 17;
+pub const CLONE_VM: usize = 0x0000_0100;
+pub const CLONE_VFORK: usize = 0x0000_4000;
 pub const WNOHANG: usize = 1;
 
 #[cfg(target_arch = "aarch64")]
@@ -101,6 +103,7 @@ mod nr {
     pub const DUP: usize = 32;
     pub const GETPID: usize = 39;
     pub const CLONE: usize = 56;
+    pub const VFORK: usize = 58;
     pub const EXECVE: usize = 59;
     pub const WAIT4: usize = 61;
     pub const UNAME: usize = 63;
@@ -108,6 +111,10 @@ mod nr {
     pub const GETCWD: usize = 79;
     pub const CHDIR: usize = 80;
     pub const GETPPID: usize = 110;
+    pub const SETSID: usize = 112;
+    pub const SETPGID: usize = 109;
+    pub const GETPGID: usize = 121;
+    pub const GETSID: usize = 124;
     pub const GETDENTS64: usize = 217;
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
@@ -137,9 +144,14 @@ mod nr {
     pub const BRK: usize = 45;
     pub const IOCTL: usize = 54;
     pub const GETPPID: usize = 64;
+    pub const SETSID: usize = 66;
+    pub const SETPGID: usize = 57;
+    pub const GETPGID: usize = 132;
+    pub const GETSID: usize = 147;
     pub const MUNMAP: usize = 91;
     pub const WAIT4: usize = 114;
     pub const CLONE: usize = 120;
+    pub const VFORK: usize = 190;
     pub const UNAME: usize = 122;
     pub const MPROTECT: usize = 125;
     pub const GETCWD: usize = 183;
@@ -191,6 +203,10 @@ mod nr {
     pub const UNAME: usize = 160;
     pub const GETPID: usize = 172;
     pub const GETPPID: usize = 173;
+    pub const SETPGID: usize = 154;
+    pub const GETPGID: usize = 155;
+    pub const GETSID: usize = 156;
+    pub const SETSID: usize = 157;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
     pub const CLONE: usize = 220;
@@ -650,6 +666,51 @@ pub fn fork() -> Result<isize, i64> {
     check(unsafe { syscall6(nr::CLONE, SIGCHLD, 0, 0, 0, 0, 0) }).map(|pid| pid as isize)
 }
 
+/// Creates a child sharing the current address space; the kernel blocks the
+/// parent until the child successfully execs another image or exits.
+///
+/// This must stay an inline leaf syscall: a normal Rust wrapper would leave a
+/// live stack frame shared by parent and child, which execve could overwrite.
+#[inline(always)]
+pub fn vfork() -> isize {
+    let ret: isize;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") nr::VFORK => ret,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inout("eax") nr::VFORK => ret,
+            lateout("ecx") _,
+            lateout("edx") _,
+            options(nostack),
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") nr::CLONE,
+            inout("x0") (SIGCHLD | CLONE_VM | CLONE_VFORK) => ret,
+            in("x1") 0usize,
+            in("x2") 0usize,
+            in("x3") 0usize,
+            in("x4") 0usize,
+            in("x5") 0usize,
+            options(nostack),
+        );
+    }
+    ret
+}
+
 pub fn getpid() -> usize {
     unsafe { syscall1(nr::GETPID, 0) as usize }
 }
@@ -658,17 +719,40 @@ pub fn getppid() -> usize {
     unsafe { syscall1(nr::GETPPID, 0) as usize }
 }
 
+pub fn getpgid(pid: isize) -> Result<usize, i64> {
+    check(unsafe { syscall1(nr::GETPGID, pid as usize) })
+}
+
+pub fn getpgrp() -> Result<usize, i64> {
+    // POSIX getpgrp() is equivalent to getpgid(0).
+    getpgid(0)
+}
+
+pub fn setpgid(pid: isize, pgid: isize) -> Result<(), i64> {
+    check(unsafe { syscall2(nr::SETPGID, pid as usize, pgid as usize) }).map(|_| ())
+}
+
+pub fn getsid(pid: isize) -> Result<usize, i64> {
+    check(unsafe { syscall1(nr::GETSID, pid as usize) })
+}
+
+pub fn setsid() -> Result<usize, i64> {
+    check(unsafe { syscall1(nr::SETSID, 0) })
+}
+
+/// Calls `wait4` with an explicit user virtual address for the status word.
+/// The kernel validates the address; this function never dereferences it.
+pub fn waitpid_status_address(
+    pid: isize,
+    status_address: usize,
+    options: usize,
+) -> Result<usize, i64> {
+    check(unsafe { syscall4(nr::WAIT4, pid as usize, status_address, options, 0) })
+}
+
 pub fn waitpid(pid: isize, options: usize) -> Result<(usize, i32), i64> {
     let mut status: i32 = 0;
-    let reaped = check(unsafe {
-        syscall4(
-            nr::WAIT4,
-            pid as usize,
-            (&raw mut status) as usize,
-            options,
-            0,
-        )
-    })?;
+    let reaped = waitpid_status_address(pid, (&raw mut status) as usize, options)?;
     Ok((reaped, status))
 }
 
@@ -738,6 +822,10 @@ pub fn munmap(addr: usize, len: usize) -> Result<(), i64> {
 
 pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i64> {
     check(unsafe { syscall3(nr::FCNTL, fd, cmd, arg) })
+}
+
+pub fn ioctl(fd: usize, request: usize, arg: usize) -> Result<usize, i64> {
+    check(unsafe { syscall3(nr::IOCTL, fd, request, arg) })
 }
 
 pub fn ioctl_fionread(fd: usize) -> Result<i32, i64> {

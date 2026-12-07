@@ -114,6 +114,11 @@ pub enum Sys {
     Wait4,
     Waitpid,
     Getppid,
+    Getpgrp,
+    Getpgid,
+    Setpgid,
+    Getsid,
+    Setsid,
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
     Unknown(u64),
@@ -134,6 +139,8 @@ pub trait UserSpace {
     ) -> bool;
     fn unmap(&mut self, address: u64, length: u64);
     fn protect(&mut self, address: u64, length: u64, writable: bool, executable: bool) -> bool;
+    /// Whether a page currently has a user mapping, independent of write permission.
+    fn user_mapped(&self, address: u64) -> bool;
     fn console_write(&mut self, bytes: &[u8]);
     /// Non-blocking console read; returns bytes read.
     fn console_read(&mut self, buffer: &mut [u8]) -> usize;
@@ -227,7 +234,6 @@ pub struct Process {
     pub brk_end: u64,
     /// Next address handed out by `mmap(NULL, ...)`, growing down.
     pub mmap_top: u64,
-    pub clear_child_tid: u64,
     pub exit_code: Option<i32>,
     /// Open descriptors.
     pub files: Files,
@@ -318,27 +324,85 @@ fn uname(user: &mut dyn UserSpace, address: u64) -> i64 {
     }
 }
 
+fn madvise(user: &mut dyn UserSpace, address: u64, length: u64, advice: u64) -> i64 {
+    if address % PAGE != 0 {
+        return -EINVAL;
+    }
+    let Some(length) = page_round(length).filter(|&value| value != 0) else {
+        return -EINVAL;
+    };
+    let (low, high) = user.user_range();
+    let Some(end) = address.checked_add(length) else {
+        return -EINVAL;
+    };
+    if address < low || end > high {
+        return -ENOMEM;
+    }
+    let mut page = address;
+    while page < end {
+        if !user.user_mapped(page) {
+            return -ENOMEM;
+        }
+        page += PAGE;
+    }
+    match advice {
+        // These are advisory hints only; ignoring them is valid.
+        0..=3 => 0, // MADV_NORMAL, RANDOM, SEQUENTIAL, WILLNEED
+        // Known residency/content-changing advice is not implemented.
+        4..=24 => -ENOSYS,
+        _ => -EINVAL,
+    }
+}
+
 fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_offset: bool) -> i64 {
+    const PROT_READ: u64 = 1;
     const PROT_WRITE: u64 = 2;
     const PROT_EXEC: u64 = 4;
+    const PROT_MASK: u64 = 0x7;
+    const MAP_SHARED: u64 = 0x01;
+    const MAP_PRIVATE: u64 = 0x02;
     const MAP_FIXED: u64 = 0x10;
     const MAP_ANONYMOUS: u64 = 0x20;
+    const MAP_STACK: u64 = 0x2_0000; // accepted as a no-op hint
     let [address, length, protection, flags, _fd, offset] = args;
     let offset = if page_offset {
         offset.saturating_mul(PAGE)
     } else {
         offset
     };
+    if protection & !PROT_MASK != 0 {
+        return -EINVAL;
+    }
+    if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
+        return -EPERM; // enforce W^X for user mappings
+    }
+    if protection == 0 || protection & PROT_READ == 0 {
+        // Cannot express PROT_NONE or write/execute-only without granting read.
+        return -ENOSYS;
+    }
+    if flags & MAP_SHARED != 0 && flags & MAP_PRIVATE != 0 {
+        return -EINVAL;
+    }
+    if flags & MAP_SHARED != 0 {
+        return -ENOSYS; // shared backing needs shared page ownership
+    }
+    if flags & MAP_PRIVATE == 0 {
+        return -EINVAL;
+    }
+    if flags & !(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_STACK) != 0 {
+        return -ENOSYS;
+    }
     if flags & MAP_ANONYMOUS == 0 {
-        return -ENOSYS; // file mappings arrive with the VFS (H6)
+        return -ENOSYS; // file mappings arrive with persistent VFS/storage
     }
     let Some(length) = page_round(length).filter(|&l| l != 0) else {
         return -EINVAL;
     };
-    if offset % PAGE != 0 {
-        return -EINVAL;
+    if offset != 0 {
+        return -EINVAL; // anonymous mappings do not have a file offset
     }
     let (low, high) = user.user_range();
+    let old_mmap_top = process.mmap_top;
     let target = if flags & MAP_FIXED != 0 {
         if address % PAGE != 0
             || address < low
@@ -349,10 +413,13 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
         user.unmap(address, length);
         address
     } else {
+        let Some(heap_guard_end) = process.brk_end.checked_add(PAGE) else {
+            return -ENOMEM;
+        };
         let Some(start) = process
             .mmap_top
             .checked_sub(length)
-            .filter(|&s| s >= process.brk_end + PAGE)
+            .filter(|&s| s >= heap_guard_end)
         else {
             return -ENOMEM;
         };
@@ -367,6 +434,9 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
     ) {
         target as i64
     } else {
+        if flags & MAP_FIXED == 0 {
+            process.mmap_top = old_mmap_top;
+        }
         -ENOMEM
     }
 }
@@ -497,26 +567,38 @@ pub fn dispatch(
         Sys::Mmap2 => mmap(process, user, args, true),
         Sys::Munmap => {
             let (low, high) = user.user_range();
-            match page_round(args[1]) {
-                Some(length)
-                    if args[0] % PAGE == 0 && args[0] >= low && args[0] + length <= high =>
-                {
-                    user.unmap(args[0], length);
-                    0
+            if args[0] % PAGE != 0 || args[1] == 0 {
+                -EINVAL
+            } else if let Some(length) = page_round(args[1]) {
+                match args[0].checked_add(length) {
+                    Some(end) if args[0] >= low && end <= high => {
+                        user.unmap(args[0], length);
+                        0
+                    }
+                    _ => -EINVAL,
                 }
-                _ => -EINVAL,
+            } else {
+                -EINVAL
             }
         }
         Sys::Pipe => files::pipe(process, user, args[0], 0),
         Sys::Pipe2 => files::pipe(process, user, args[0], args[1]),
         Sys::Mprotect => {
+            const PROT_READ: u64 = 1;
+            const PROT_MASK: u64 = 0x7;
             const PROT_WRITE: u64 = 2;
             const PROT_EXEC: u64 = 4;
             let (low, high) = user.user_range();
-            if args[0] % PAGE != 0 {
+            if args[2] & !PROT_MASK != 0 {
                 -EINVAL
             } else if args[1] == 0 {
-                0
+                -EINVAL
+            } else if args[0] % PAGE != 0 {
+                -EINVAL
+            } else if args[2] & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
+                -EPERM // enforce W^X for user mappings
+            } else if args[2] == 0 || args[2] & PROT_READ == 0 {
+                -ENOSYS // cannot enforce PROT_NONE or write/execute-only
             } else {
                 match page_round(args[1]) {
                     Some(length)
@@ -538,9 +620,11 @@ pub fn dispatch(
                 }
             }
         }
-        Sys::Madvise => 0,
+        Sys::Madvise => madvise(user, args[0], args[1], args[2]),
         Sys::Ioctl => {
             const TCGETS: u64 = 0x5401;
+            const TCSETS: u64 = 0x5402;
+            const TCSETSW: u64 = 0x5403;
             const TCSETSF: u64 = 0x5404;
             const TIOCGWINSZ: u64 = 0x5413;
             const FIONREAD: u64 = 0x541b;
@@ -563,23 +647,53 @@ pub fn dispatch(
                         }
                     }
                     TCGETS => {
-                        // struct termios: iflag ICRNL, oflag OPOST|ONLCR,
-                        // cflag CS8|CREAD|B38400, lflag ISIG|ICANON|ECHO|ECHOE.
-                        let mut termios = [0u8; 36];
-                        let flags: [u32; 4] = [0o400, 0o5, 0o277, 0o13];
+                        // Linux asm-generic struct termios: four u32 flags,
+                        // one c_line byte and 19 control-character bytes.
+                        let settings = crate::tty::get_termios();
+                        let mut termios = alloc::vec![0u8; 36];
+                        let flags = [
+                            settings.iflag,
+                            settings.oflag,
+                            settings.cflag,
+                            settings.lflag,
+                        ];
                         for (index, flag) in flags.iter().enumerate() {
                             termios[index * 4..index * 4 + 4].copy_from_slice(&flag.to_le_bytes());
                         }
-                        termios[17 + 2] = 0x7f; // VERASE
-                        termios[17 + 4] = 4; // VEOF
+                        termios[17..36].copy_from_slice(&settings.cc[..19]);
                         if user.copy_to_user(args[2], &termios) {
                             0
                         } else {
                             -EFAULT
                         }
                     }
-                    // Line settings are fixed for now; accept the request.
-                    0x5402..=TCSETSF => 0,
+                    TCSETS | TCSETSW | TCSETSF => {
+                        let mut bytes = [0u8; 36];
+                        if !user.copy_from_user(args[2], &mut bytes) {
+                            return Outcome::Return(-EFAULT);
+                        }
+                        if bytes[16] != 0 {
+                            return Outcome::Return(-EINVAL);
+                        }
+                        let mut cc = [0u8; 32];
+                        cc[..19].copy_from_slice(&bytes[17..36]);
+                        let settings = crate::tty::Termios {
+                            iflag: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                            oflag: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                            cflag: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                            lflag: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                            cc,
+                        };
+                        let applied = if args[1] == TCSETSF {
+                            crate::tty::set_termios_flush(settings)
+                        } else {
+                            crate::tty::set_termios(settings)
+                        };
+                        if applied.is_err() {
+                            return Outcome::Return(-ENOSYS);
+                        }
+                        0
+                    }
                     _ => -ENOTTY,
                 }
             }
@@ -595,25 +709,46 @@ pub fn dispatch(
         Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
         Sys::Uname => uname(user, args[0]),
         Sys::SetTidAddress => {
-            process.clear_child_tid = args[0];
-            process.pid as i64
+            // Clearing the TID and waking futex waiters is not implemented.
+            // A null registration is harmless; non-null requests must not
+            // appear to succeed until H9 provides the futex wake path.
+            if args[0] == 0 {
+                process.pid as i64
+            } else {
+                -ENOSYS
+            }
         }
-        Sys::RtSigaction | Sys::RtSigprocmask | Sys::Sigaltstack => {
-            // Signals arrive in H7. Report empty old state where requested.
-            let old = match sys {
-                Sys::RtSigaction => args[2],
-                Sys::RtSigprocmask => args[2],
-                _ => args[1],
-            };
-            let size = match sys {
-                Sys::Sigaltstack => 3 * user.word(),
-                Sys::RtSigprocmask => 8,
-                _ => 4 * user.word() + 8,
-            };
-            if old != 0 && !user.copy_to_user(old, &alloc::vec![0u8; size]) {
+        Sys::RtSigaction => {
+            // Signal delivery/action tables are H7.3. Never report that a new
+            // handler was installed when the kernel cannot deliver signals.
+            if args[1] != 0 {
+                -ENOSYS
+            } else if args[2] != 0
+                && !user.copy_to_user(args[2], &alloc::vec![0u8; 4 * user.word() + 8])
+            {
                 -EFAULT
             } else {
-                0
+                0 // querying an untouched signal returns the default action
+            }
+        }
+        Sys::RtSigprocmask => {
+            if args[1] != 0 {
+                -ENOSYS
+            } else if args[2] != 0 && !user.copy_to_user(args[2], &[0u8; 8]) {
+                -EFAULT
+            } else {
+                0 // no signal mask has been installed
+            }
+        }
+        Sys::Sigaltstack => {
+            if args[0] != 0 {
+                -ENOSYS
+            } else if args[1] != 0
+                && !user.copy_to_user(args[1], &alloc::vec![0u8; 3 * user.word()])
+            {
+                -EFAULT
+            } else {
+                0 // no alternate signal stack is active
             }
         }
         Sys::ClockGettime | Sys::ClockGettime64 => {
@@ -634,38 +769,55 @@ pub fn dispatch(
             }
         }
         Sys::Getrandom => {
-            let length = (args[1] as usize).min(256);
-            let mut bytes = Vec::with_capacity(length);
-            while bytes.len() < length {
-                bytes.extend_from_slice(&user.random().to_le_bytes());
-            }
-            bytes.truncate(length);
-            if user.copy_to_user(args[0], &bytes) {
-                length as i64
+            const GRND_NONBLOCK: u64 = 0x01;
+            const GRND_RANDOM: u64 = 0x02;
+            const GRND_INSECURE: u64 = 0x04;
+            const KNOWN_FLAGS: u64 = GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE;
+            if args[2] & !KNOWN_FLAGS != 0 {
+                -EINVAL
+            } else if args[2] & GRND_INSECURE == 0 {
+                // The current xorshift64* source is not a CSPRNG. Never pass it
+                // off as secure kernel entropy; applications must opt in.
+                -ENOSYS
+            } else if args[2] & GRND_RANDOM != 0 {
+                -EINVAL
             } else {
-                -EFAULT
+                let length = (args[1] as usize).min(256);
+                let mut bytes = Vec::with_capacity(length);
+                while bytes.len() < length {
+                    bytes.extend_from_slice(&user.random().to_le_bytes());
+                }
+                bytes.truncate(length);
+                if user.copy_to_user(args[0], &bytes) {
+                    length as i64
+                } else {
+                    -EFAULT
+                }
             }
         }
-        Sys::SetRobustList => 0,
+        // Robust-futex list registration is not implemented (H9/futex).
+        Sys::SetRobustList => -ENOSYS,
         // glibc falls back cleanly when restartable sequences are missing.
         Sys::Rseq => -ENOSYS,
         Sys::Prlimit64 => {
-            // prlimit64(pid, resource, new, old): report limits, accept none.
+            // Only the initial stack limit is currently modelled. Do not claim
+            // that untracked resources have unlimited limits or that a new
+            // limit was applied.
             const RLIMIT_STACK: u64 = 3;
+            const RLIM_NLIMITS: u64 = 16;
             const RLIM_INFINITY: u64 = u64::MAX;
-            let (resource, new, old) = (args[1], args[2], args[3]);
-            if new != 0 {
-                -EPERM
+            let (pid, resource, new, old) = (args[0], args[1], args[2], args[3]);
+            if resource >= RLIM_NLIMITS {
+                -EINVAL
+            } else if pid != 0 && pid != process.pid as u64 {
+                -ENOSYS
+            } else if resource != RLIMIT_STACK || new != 0 {
+                -ENOSYS
             } else if old == 0 {
                 0
             } else {
-                let current = if resource == RLIMIT_STACK {
-                    8 << 20
-                } else {
-                    RLIM_INFINITY
-                };
                 let mut bytes = Vec::new();
-                bytes.extend_from_slice(&current.to_le_bytes());
+                bytes.extend_from_slice(&(8u64 << 20).to_le_bytes());
                 bytes.extend_from_slice(&RLIM_INFINITY.to_le_bytes());
                 if user.copy_to_user(old, &bytes) {
                     0
@@ -683,6 +835,11 @@ pub fn dispatch(
         | Sys::Wait4
         | Sys::Waitpid
         | Sys::Getppid
+        | Sys::Getpgrp
+        | Sys::Getpgid
+        | Sys::Setpgid
+        | Sys::Getsid
+        | Sys::Setsid
         | Sys::Arch(_)
         | Sys::Unknown(_) => -ENOSYS,
     };
@@ -758,6 +915,9 @@ mod tests {
             }
             true
         }
+        fn user_mapped(&self, address: u64) -> bool {
+            self.pages.contains_key(&(address & !4095))
+        }
         fn console_write(&mut self, bytes: &[u8]) {
             self.console.extend_from_slice(bytes);
         }
@@ -801,6 +961,158 @@ mod tests {
         match dispatch(p, user, sys, args) {
             Outcome::Return(value) => value,
             Outcome::Exit(_) => panic!("unexpected exit"),
+        }
+    }
+
+    #[test]
+    fn termios_get_set_supports_canonical_and_minimal_raw_modes() {
+        let mut user = Fake::new(8);
+        let mut process = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [0, 0x5401, 0x40_0000, 0, 0, 0]
+            ),
+            0
+        );
+        let mut raw = [0u8; 36];
+        assert!(user.copy_from_user(0x40_0000, &mut raw));
+        let lflag = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        assert_eq!(lflag & crate::tty::ICANON, crate::tty::ICANON);
+        assert_eq!(lflag & crate::tty::ECHO, crate::tty::ECHO);
+
+        // Toggle only supported local flags: noncanonical read, no echo.
+        raw[12..16].copy_from_slice(&0u32.to_le_bytes());
+        assert!(user.copy_to_user(0x40_0000, &raw));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [0, 0x5402, 0x40_0000, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(crate::tty::get_termios().lflag, 0);
+
+        // Unsupported ISIG / VTIME semantics are not reported as applied.
+        raw[12..16].copy_from_slice(&(crate::tty::ISIG as u32).to_le_bytes());
+        assert!(user.copy_to_user(0x40_0000, &raw));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [0, 0x5402, 0x40_0000, 0, 0, 0]
+            ),
+            -ENOSYS
+        );
+        raw[12..16].copy_from_slice(&0u32.to_le_bytes());
+        raw[22] = 1; // VTIME
+        assert!(user.copy_to_user(0x40_0000, &raw));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [0, 0x5402, 0x40_0000, 0, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [0, 0x5401, 0x90_0000, 0, 0, 0]
+            ),
+            -EFAULT
+        );
+
+        // Reset the global console state for other tests.
+        let defaults = crate::tty::Termios::default_console();
+        crate::tty::set_termios(defaults).unwrap();
+    }
+
+    #[test]
+    fn signal_configuration_is_not_silently_accepted_before_h73() {
+        for word in [8usize, 4] {
+            let mut user = Fake::new(word);
+            let mut process = process();
+            user.map_anonymous(0x40_0000, 4096, true, false);
+
+            // Installing a handler, signal mask or alternate stack is not
+            // implemented yet. Return ENOSYS rather than claiming success.
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigaction,
+                    [2, 0x40_0000, 0, 8, 0, 0]
+                ),
+                -ENOSYS
+            );
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigprocmask,
+                    [0, 0x40_0000, 0, 8, 0, 0]
+                ),
+                -ENOSYS
+            );
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::Sigaltstack,
+                    [0x40_0000, 0, 0, 0, 0, 0]
+                ),
+                -ENOSYS
+            );
+
+            // Queries with no installed state may return the default/empty
+            // state, and still validate the caller's output pointer.
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigaction,
+                    [2, 0, 0x40_0000, 8, 0, 0]
+                ),
+                0
+            );
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigprocmask,
+                    [0, 0, 0x40_0000, 8, 0, 0]
+                ),
+                0
+            );
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::Sigaltstack,
+                    [0, 0x40_0000, 0, 0, 0, 0]
+                ),
+                0
+            );
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigaction,
+                    [2, 0, 0x90_0000, 8, 0, 0]
+                ),
+                -EFAULT
+            );
         }
     }
 
@@ -895,6 +1207,120 @@ mod tests {
             call(&mut p, &mut user, Sys::Mmap, [0, 0, 3, 0x22, 0, 0]),
             -EINVAL
         );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x21, 0, 0]),
+            -ENOSYS // MAP_SHARED is not a private mapping
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Mmap, [0, 4096, 0, 0x22, 0, 0]),
+            -ENOSYS // PROT_NONE cannot be represented
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x22, 0, PAGE]),
+            -EINVAL // anonymous offset must be zero
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Mmap, [0, 4096, 7, 0x22, 0, 0]),
+            -EPERM // W^X
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Mprotect,
+                [second as u64, 4096, 0, 0, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Mprotect,
+                [second as u64, 4096, 8, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Mprotect,
+                [second as u64, 4096, 2, 0, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Mprotect,
+                [second as u64, 4096, 7, 0, 0, 0]
+            ),
+            -EPERM
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Madvise,
+                [second as u64, 4096, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Madvise,
+                [second as u64, 4096, 4, 0, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Madvise, [0x1000, 4096, 0, 0, 0, 0]),
+            -ENOMEM
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Madvise,
+                [second as u64 + 1, 4096, 0, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Madvise, [0, 4096, 0, 0, 0, 0]),
+            -ENOMEM
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Munmap,
+                [first as u64, 0, 0, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Munmap,
+                [u64::MAX & !(PAGE - 1), 4096, 0, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Madvise,
+                [second as u64, 4096, 4, 0, 0, 0],
+            ),
+            -ENOSYS
+        );
     }
 
     #[test]
@@ -952,6 +1378,74 @@ mod tests {
         let mut limit = [0u8; 8];
         user.copy_from_user(0x40_0300, &mut limit);
         assert_eq!(u64::from_le_bytes(limit), 8 << 20);
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Prlimit64,
+                [0, 7, 0, 0x40_0300, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Prlimit64,
+                [0, 99, 0, 0x40_0300, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Prlimit64,
+                [8, 3, 0, 0x40_0300, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Prlimit64, [0, 3, 1, 0, 0, 0]),
+            -ENOSYS
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::SetTidAddress,
+                [0x40_0400, 0, 0, 0, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(call(&mut p, &mut user, Sys::SetTidAddress, [0; 6]), 7);
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Getrandom,
+                [0x40_0200, 16, 0, 0, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Getrandom,
+                [0x40_0200, 16, 8, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Getrandom,
+                [0x40_0200, 16, 4, 0, 0, 0]
+            ),
+            16
+        );
         assert!(matches!(
             dispatch(&mut p, &mut user, Sys::ExitGroup, [300, 0, 0, 0, 0, 0]),
             Outcome::Exit(44)
@@ -1173,6 +1667,19 @@ mod tests {
         assert_eq!(
             call(&mut p, &mut user, Sys::Lseek, [fd, 0, 0, 0, 0, 0]),
             -ESPIPE
+        );
+        // Random device nodes exist, but reads are unavailable until a CSPRNG exists.
+        let random = put_path(&mut user, 0x40_0580, "/dev/urandom");
+        let random_fd = call(&mut p, &mut user, Sys::Open, [random, 0, 0, 0, 0, 0]);
+        assert!(random_fd >= 0);
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Read,
+                [random_fd as u64, 0x40_2000, 16, 0, 0, 0]
+            ),
+            -ENOSYS
         );
         // dup2 onto stdout redirects it.
         let null = put_path(&mut user, 0x40_0600, "/dev/null");

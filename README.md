@@ -16,7 +16,7 @@
 
 ---
 
-> **Status: early development.** It boots on x86 and ARM hardware, isolates processes and runs simple Linux programs, and has an in-memory file tree, but no disk or network yet. Do not use it in production.
+> **Status: early development.** It boots in QEMU on x86 and ARM targets, isolates user processes and runs simple static Linux programs. The filesystem is in memory; persistent storage, networking, signals, a dynamic loader and the per-program sandbox are still pending. Do not use it in production.
 
 <p align="center">
   <img src="assets/screenshots/iron-os-boot.png" alt="IRON OS booting through IRON Guardian" width="720">
@@ -26,7 +26,7 @@
 
 IRON OS **is not a Linux distribution**. Its bootloader, kernel (IRON Core), rescue environment (IRON Guardian) and drivers are all written in this repository.
 
-It does **speak Linux's language**: it understands the same system calls, so programs built for Linux run unchanged. An unmodified C program linked with static glibc already runs today. That is the road to the big goals: **SSH, Node.js, Claude Code and Docker**.
+It does **speak part of Linux's language**: it implements a growing subset of the Linux syscall and ELF contracts. Statically linked user programs already run, and the repository includes a compatibility test using an unmodified C program with static glibc when the host toolchain's libc matches IRON's CPU baseline. It is not yet a general-purpose Linux binary compatibility layer. That is the road to the big goals: **SSH, Node.js, Claude Code and Docker**.
 
 It targets **servers and development** first, then Raspberry Pi and, finally, desktop.
 
@@ -34,11 +34,11 @@ It targets **servers and development** first, then Raspberry Pi and, finally, de
 
 1. **Everything original.** No third-party code inside the system; only the Rust language itself (`core`/`alloc`).
 2. **Linux-compatible outside, original inside.** It follows the contract with programs, not Linux's code.
-3. **Layered security:**
-   - user;
-   - per-program sandbox;
-   - kernel/root;
-   - **IRON Guardian**, the untouchable rescue.
+3. **Security in layers:**
+   - separate user address spaces and a kernel privilege boundary;
+   - per-program sandbox (planned, not implemented yet);
+   - privileged kernel/root;
+   - **IRON Guardian**, a boot-time recovery environment. Kernel-enforced protection of its disk area is still pending.
 4. **Lean.** The CPU sleeps when there is no work, and a failing program dies alone.
 5. **From a 2000-era PC to today's servers:** x86 32-bit (SSE2), x86-64 and AArch64 advance together.
 6. **Nothing without proof.** Every piece boots for real in QEMU on all three architectures before it counts as done.
@@ -47,17 +47,17 @@ It targets **servers and development** first, then Raspberry Pi and, finally, de
 
 | Area | Status |
 |---|---|
-| Boot | Own BIOS bootloader (MBR) → IRON Guardian → kernel. Optional GRUB/Multiboot2 compatibility. Device Tree on ARM. |
-| IRON Guardian | Password-protected rescue (PBKDF2-HMAC-SHA256). The kernel is verified with SHA-256 against a protected known-good copy, with `restore`. Boots from USB. |
+| Boot | Native BIOS MBR → kernel; the full recovery disk boots MBR → IRON Guardian → kernel. Optional GRUB/Multiboot2 compatibility on x86; Device Tree hand-off on ARM. |
+| IRON Guardian | Password-protected rescue (PBKDF2-HMAC-SHA256). SHA-256 checks the active kernel against a known-good copy and `restore` can repair it. The disk zone is not yet protected from writes by the running kernel. Boots from USB. |
 | Memory | E820/Multiboot2/DTB map, frame allocator, paging, direct map, own heap. |
 | Interrupts | APIC (x86), GICv2 (ARM), 100 Hz timer. A faulting program kills only itself. |
 | Multitasking | Preemptive scheduler; event waits that use no CPU. |
-| Processes | Per-process address spaces, static ELF, Linux ABI (x86-64, i386, AArch64), Unix pipes (`pipe`/`pipe2`) and real `poll`/`ppoll`. |
-| Console | Serial port, VGA text screen and Spanish/US keyboard, all interrupt driven. TTY with UTF-8 line editing. |
-| Files | In-memory file tree with Linux path rules, concatenated built-in/per-arch initramfs (cpio), `/dev` devices, Linux file syscalls and own Rust programs (`iron-rt`, multi-call `ironbox` in `/bin`). |
+| Processes | Per-process address spaces, static ELF, `fork`/`vfork`/`execve`/`wait4`, zombie reaping, process groups/sessions (`setpgid`, `getpgid`, `getpgrp`, `getsid`, `setsid`), shebang scripts, Unix pipes and real `poll`/`ppoll`. Signals, shared-VM threads and dynamic ELF are not implemented. |
+| Console | Serial/VGA/keyboard input by interrupts; UTF-8 canonical editor and basic console `termios` raw/canonical mode (`VMIN=1`, `VTIME=0`). No ptys or signal delivery yet. |
+| Files | In-memory file tree with Linux path rules, built-in/per-arch initramfs (cpio), Linux file syscalls and own Rust programs (`iron-rt`, `ironbox` in `/bin`). `/dev/random` and `/dev/urandom` reads are disabled until a CSPRNG exists. |
 | Text and crypto | Full UTF-8/UTF-16. Own SHA-256, HMAC and PBKDF2, checked against official test vectors. |
 
-**Tests:** 102 unit tests and 48 real boot tests in QEMU. They cover three architectures, 64 MiB to 6 GiB of RAM, USB boot without a serial port, deliberate faults, Linux programs and a deliberately damaged kernel.
+**Tests:** 108 unit tests in `iron-core`, 2 in `iron-box`, and 48 QEMU boot/terminal scenarios in the repository test suite. The current host can run the x86-64 and x86-32 user/process scenarios; ARM runtime coverage requires an ARM QEMU system emulator. The scenarios cover 64 MiB to 6 GiB of RAM, USB boot without a serial port, deliberate faults, Linux programs and a deliberately damaged kernel.
 
 ## Try it
 
@@ -103,8 +103,8 @@ On a real PC:
 ## Roadmap
 
 1. **Files:** VFS ✅, file system calls ✅, initramfs ✅, own Rust programs in `/bin` ✅ (H6 ✅).
-2. **Full processes and IRON Shell:** pipes ✅, `fork`/`exec`/`wait`, signals, pty, IRON Shell and per-program sandbox (H7).
-3. **Disk:** drivers and filesystem; the Guardian becomes untouchable (H8).
+2. **Processes and IRON Shell:** pipes ✅; `fork`/`vfork`/`execve`/`wait4` and basic process groups/sessions are implemented and tested on x86-64/x86-32; console raw/canonical `termios` also passes real serial input tests on both. Signals, ptys, IRON Shell, dynamic ELF and per-program sandbox remain in H7.
+3. **Disk:** persistent storage, block drivers and an OS-enforced write-protected Guardian region (H8/G2).
 4. **Multiple CPUs and threads** (H9).
 5. **Network → Claude Code → SSH → Docker** (H10, H12, H11, H13).
 6. **UEFI and real servers → Raspberry Pi → desktop** (H14–H16).

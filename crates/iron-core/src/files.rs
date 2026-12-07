@@ -4,8 +4,9 @@
 //! (offset and status flags are shared after `dup`, like Linux open file
 //! descriptions). Paths are resolved in the system tree ([`crate::vfs`])
 //! relative to the process' working directory or a directory descriptor.
-//! Device semantics live here: the console goes through the TTY, `/dev/null`,
-//! `/dev/zero` and `/dev/random` behave as on Linux.
+//! Device semantics live here: the console goes through the TTY, `/dev/null`
+//! and `/dev/zero` work; `/dev/random` and `/dev/urandom` exist but reads are
+//! disabled until the kernel has a cryptographically secure random source.
 
 extern crate alloc;
 
@@ -385,12 +386,10 @@ fn read_file(
         Some(Device::Null) => Ok(Vec::new()),
         Some(Device::Zero) => Ok(vec![0u8; length]),
         Some(Device::Random) => {
-            let mut bytes = Vec::with_capacity(length + 8);
-            while bytes.len() < length {
-                bytes.extend_from_slice(&user.random().to_le_bytes());
-            }
-            bytes.truncate(length);
-            Ok(bytes)
+            // xorshift64* is useful for non-security simulation only. The
+            // device names `/dev/random` and `/dev/urandom` must not imply a
+            // CSPRNG while hardware/kernel entropy collection is absent.
+            Err(ENOSYS)
         }
         None if file.directory => Err(EISDIR),
         None => {
