@@ -28,6 +28,18 @@ pub const POLLERR: i16 = 0x0008;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLNVAL: i16 = 0x0020;
 
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLPRI: u32 = 0x002;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLONESHOT: u32 = 1 << 30;
+pub const EPOLLET: u32 = 1 << 31;
+pub const EPOLL_CTL_ADD: usize = 1;
+pub const EPOLL_CTL_DEL: usize = 2;
+pub const EPOLL_CTL_MOD: usize = 3;
+
 pub const PROT_READ: usize = 0x1;
 pub const PROT_WRITE: usize = 0x2;
 pub const PROT_EXEC: usize = 0x4;
@@ -118,6 +130,9 @@ mod nr {
     pub const TKILL: usize = 200;
     pub const FUTEX: usize = 202;
     pub const EVENTFD2: usize = 290;
+    pub const EPOLL_PWAIT: usize = 281;
+    pub const EPOLL_CTL: usize = 233;
+    pub const EPOLL_CREATE1: usize = 291;
     pub const TGKILL: usize = 234;
     pub const UNAME: usize = 63;
     pub const FCNTL: usize = 72;
@@ -169,6 +184,9 @@ mod nr {
     pub const TKILL: usize = 238;
     pub const FUTEX: usize = 240;
     pub const EVENTFD2: usize = 328;
+    pub const EPOLL_PWAIT: usize = 319;
+    pub const EPOLL_CTL: usize = 255;
+    pub const EPOLL_CREATE1: usize = 329;
     pub const TGKILL: usize = 270;
     pub const CLONE: usize = 120;
     pub const VFORK: usize = 190;
@@ -229,6 +247,9 @@ mod nr {
     pub const SETSID: usize = 157;
     pub const FUTEX: usize = 98;
     pub const EVENTFD2: usize = 19;
+    pub const EPOLL_PWAIT: usize = 22;
+    pub const EPOLL_CTL: usize = 21;
+    pub const EPOLL_CREATE1: usize = 20;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
     pub const CLONE: usize = 220;
@@ -423,11 +444,7 @@ pub fn sigaction(signal: usize, handler: usize, flags: usize) -> Result<(), i64>
     .map(|_| ())
 }
 
-pub fn sigprocmask(
-    how: usize,
-    set: Option<&u64>,
-    old_set: Option<&mut u64>,
-) -> Result<(), i64> {
+pub fn sigprocmask(how: usize, set: Option<&u64>, old_set: Option<&mut u64>) -> Result<(), i64> {
     let set_ptr = set.map_or(0, |mask| mask as *const u64 as usize);
     let old_ptr = old_set.map_or(0, |mask| mask as *mut u64 as usize);
     check(unsafe { syscall4(nr::RT_SIGPROCMASK, how, set_ptr, old_ptr, 8) }).map(|_| ())
@@ -861,19 +878,63 @@ pub fn eventfd(initial: u32, flags: usize) -> Result<usize, i64> {
     check(unsafe { syscall2(nr::EVENTFD2, initial as usize, flags) })
 }
 
-/// Linux private futex WAIT/WAKE subset used by early threaded runtimes.
-pub fn futex(address: *const u32, operation: usize, value: usize) -> Result<usize, i64> {
+/// Linux `epoll_event` is a packed 12-byte ABI structure on 64-bit targets too.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub data: u64,
+}
+
+impl EpollEvent {
+    pub const fn new(events: u32, data: u64) -> Self {
+        Self { events, data }
+    }
+
+    pub fn events(self) -> u32 {
+        self.events
+    }
+
+    pub fn data(self) -> u64 {
+        self.data
+    }
+}
+
+pub fn epoll_create1(flags: usize) -> Result<usize, i64> {
+    check(unsafe { syscall1(nr::EPOLL_CREATE1, flags) })
+}
+
+pub fn epoll_ctl(
+    epfd: usize,
+    operation: usize,
+    fd: usize,
+    event: Option<&EpollEvent>,
+) -> Result<(), i64> {
+    let pointer = event.map_or(0, |event| event as *const EpollEvent as usize);
+    check(unsafe { syscall4(nr::EPOLL_CTL, epfd, operation, fd, pointer) }).map(|_| ())
+}
+
+/// Waits through `epoll_pwait` with a NULL temporary signal mask.
+pub fn epoll_wait(epfd: usize, events: &mut [EpollEvent], timeout_ms: i32) -> Result<usize, i64> {
+    if events.is_empty() || events.len() > i32::MAX as usize {
+        return Err(EINVAL);
+    }
     check(unsafe {
         syscall6(
-            nr::FUTEX,
-            address as usize,
-            operation,
-            value,
+            nr::EPOLL_PWAIT,
+            epfd,
+            events.as_mut_ptr() as usize,
+            events.len(),
+            timeout_ms as usize,
             0,
-            0,
-            0,
+            8,
         )
     })
+}
+
+/// Linux private futex WAIT/WAKE subset used by early threaded runtimes.
+pub fn futex(address: *const u32, operation: usize, value: usize) -> Result<usize, i64> {
+    check(unsafe { syscall6(nr::FUTEX, address as usize, operation, value, 0, 0, 0) })
 }
 
 pub fn getsid(pid: isize) -> Result<usize, i64> {
@@ -978,7 +1039,11 @@ pub const TIOCSPGRP: usize = 0x5410;
 pub fn tcgetpgrp(fd: usize) -> Result<usize, i64> {
     let mut pgid = 0i32;
     check(unsafe { syscall3(nr::IOCTL, fd, TIOCGPGRP, (&raw mut pgid) as usize) })?;
-    if pgid <= 0 { Err(EINVAL) } else { Ok(pgid as usize) }
+    if pgid <= 0 {
+        Err(EINVAL)
+    } else {
+        Ok(pgid as usize)
+    }
 }
 
 pub fn tcsetpgrp(fd: usize, pgid: usize) -> Result<(), i64> {

@@ -49,6 +49,10 @@ pub enum Sys {
     SetTidAddress,
     Futex,
     Eventfd2,
+    EpollCreate1,
+    EpollCtl,
+    EpollWait,
+    EpollPwait,
     RtSigaction,
     RtSigprocmask,
     Sigaltstack,
@@ -859,6 +863,30 @@ pub fn dispatch(
                 )
             }
         }
+        Sys::EpollCreate1 => files::epoll_create1(process, args[0]),
+        Sys::EpollCtl => files::epoll_ctl(process, user, args[0], args[1], args[2], args[3]),
+        Sys::EpollWait => files::epoll_wait(
+            process,
+            user,
+            args[0],
+            args[1],
+            args[2],
+            args[3] as i32 as i64,
+        ),
+        Sys::EpollPwait => {
+            if args[4] != 0 {
+                -ENOSYS // temporary signal-mask replacement is not implemented
+            } else {
+                files::epoll_wait(
+                    process,
+                    user,
+                    args[0],
+                    args[1],
+                    args[2],
+                    args[3] as i32 as i64,
+                )
+            }
+        }
         Sys::Futex => {
             const FUTEX_WAIT: u64 = 0;
             const FUTEX_WAKE: u64 = 1;
@@ -1371,6 +1399,256 @@ mod tests {
                 [semaphore as u64, 0x40_0000, 8, 0, 0, 0]
             ),
             -EAGAIN
+        );
+    }
+
+    #[test]
+    fn epoll_level_triggered_repeats_until_descriptor_is_drained() {
+        const EPOLLIN: u32 = 0x001;
+        let mut user = Fake::new(8);
+        let mut process = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+        let epfd = call(&mut process, &mut user, Sys::EpollCreate1, [0; 6]);
+        let eventfd = call(&mut process, &mut user, Sys::Eventfd2, [0; 6]);
+        let mut event = [0u8; 12];
+        event[..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+        event[4..].copy_from_slice(&0x55aa_u64.to_le_bytes());
+        user.poke(0x40_0100, &event);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollCtl,
+                [epfd as u64, 1, eventfd as u64, 0x40_0100, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 1, 0, 0, 0]
+            ),
+            0
+        );
+        user.poke(0x40_0300, &5u64.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Write,
+                [eventfd as u64, 0x40_0300, 8, 0, 0, 0]
+            ),
+            8
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::EpollWait,
+                    [epfd as u64, 0x40_0200, 1, 0, 0, 0]
+                ),
+                1
+            );
+            let mut returned = [0u8; 12];
+            assert!(user.copy_from_user(0x40_0200, &mut returned));
+            assert_eq!(
+                u32::from_le_bytes(returned[..4].try_into().unwrap()),
+                EPOLLIN
+            );
+            assert_eq!(
+                u64::from_le_bytes(returned[4..].try_into().unwrap()),
+                0x55aa
+            );
+        }
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [eventfd as u64, 0x40_0300, 8, 0, 0, 0]
+            ),
+            8
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 1, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn epoll_ctl_wait_edge_triggered_and_oneshot() {
+        const EPOLLIN: u32 = 0x001;
+        const EPOLLET: u32 = 1 << 31;
+        const EPOLLONESHOT: u32 = 1 << 30;
+        const ADD: u64 = 1;
+        const DEL: u64 = 2;
+        const MOD: u64 = 3;
+
+        let mut user = Fake::new(8);
+        let mut process = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+        let epfd = call(&mut process, &mut user, Sys::EpollCreate1, [0; 6]);
+        let eventfd = call(&mut process, &mut user, Sys::Eventfd2, [0; 6]);
+        assert!(epfd >= 3);
+        assert!(eventfd >= 3);
+
+        let make_event = |events: u32, data: u64| {
+            let mut raw = [0u8; 12];
+            raw[..4].copy_from_slice(&events.to_le_bytes());
+            raw[4..].copy_from_slice(&data.to_le_bytes());
+            raw
+        };
+        let edge_data = 0x1122_3344_5566_7788;
+        user.poke(0x40_0100, &make_event(EPOLLIN | EPOLLET, edge_data));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollCtl,
+                [epfd as u64, ADD, eventfd as u64, 0x40_0100, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+            ),
+            0
+        );
+
+        user.poke(0x40_0300, &7u64.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Write,
+                [eventfd as u64, 0x40_0300, 8, 0, 0, 0]
+            ),
+            8
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+            ),
+            1
+        );
+        let mut returned = [0u8; 12];
+        user.copy_from_user(0x40_0200, &mut returned);
+        assert_eq!(
+            u32::from_le_bytes(returned[..4].try_into().unwrap()),
+            EPOLLIN
+        );
+        assert_eq!(
+            u64::from_le_bytes(returned[4..].try_into().unwrap()),
+            edge_data
+        );
+        // Edge-triggered readiness is delivered once until a new wake epoch.
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+            ),
+            0
+        );
+
+        // MOD rearms one-shot even while the target remains ready.
+        user.poke(0x40_0100, &make_event(EPOLLIN | EPOLLONESHOT, 0xaabb_ccdd));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollCtl,
+                [epfd as u64, MOD, eventfd as u64, 0x40_0100, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollCtl,
+                [epfd as u64, MOD, eventfd as u64, 0x40_0100, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+            ),
+            1
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollCtl,
+                [epfd as u64, DEL, eventfd as u64, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [epfd as u64, 0x40_0400, 8, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollCtl,
+                [eventfd as u64, ADD, eventfd as u64, 0x40_0100, 0, 0]
+            ),
+            -EINVAL
         );
     }
 

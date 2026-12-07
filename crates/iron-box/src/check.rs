@@ -85,8 +85,12 @@ fn check_tty_signals() {
     }
 
     SIGNAL_SEEN.store(0, Ordering::SeqCst);
-    sys::sigaction(2, check_signal_handler as *const () as usize, sys::SA_RESTART)
-        .unwrap_or_else(|_| fail("SIGINT handler install failed"));
+    sys::sigaction(
+        2,
+        check_signal_handler as *const () as usize,
+        sys::SA_RESTART,
+    )
+    .unwrap_or_else(|_| fail("SIGINT handler install failed"));
     let mut byte = [0u8; 1];
     if sys::read(0, &mut byte) != Err(sys::EINTR) {
         fail("VINTR did not interrupt the canonical console read");
@@ -493,8 +497,8 @@ fn check_signals() {
 }
 
 fn check_eventfd() {
-    let fd = sys::eventfd(5, sys::EFD_NONBLOCK)
-        .unwrap_or_else(|_| fail("eventfd2 creation failed"));
+    let fd =
+        sys::eventfd(5, sys::EFD_NONBLOCK).unwrap_or_else(|_| fail("eventfd2 creation failed"));
     let mut bytes = [0u8; 8];
     if sys::read(fd, &mut bytes) != Ok(8) || u64::from_le_bytes(bytes) != 5 {
         fail("eventfd counter read returned the wrong value");
@@ -524,6 +528,91 @@ fn check_eventfd() {
     let _ = sys::write_all(1, b"EVENTFD-COUNTER-OK\n");
 }
 
+fn check_epoll() {
+    let epfd = sys::epoll_create1(0).unwrap_or_else(|_| fail("epoll_create1 failed"));
+    let fd =
+        sys::eventfd(0, sys::EFD_NONBLOCK).unwrap_or_else(|_| fail("epoll target eventfd failed"));
+    let level_tag = 0x8877_6655_4433_2211;
+    let level = sys::EpollEvent::new(sys::EPOLLIN, level_tag);
+    sys::epoll_ctl(epfd, sys::EPOLL_CTL_ADD, fd, Some(&level))
+        .unwrap_or_else(|_| fail("epoll_ctl ADD failed"));
+
+    let mut events = [sys::EpollEvent::default(); 4];
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(0) {
+        fail("epoll reported an empty eventfd as ready");
+    }
+    if sys::write(fd, &5u64.to_le_bytes()) != Ok(8) {
+        fail("epoll level-triggered write failed");
+    }
+    for _ in 0..2 {
+        if sys::epoll_wait(epfd, &mut events, 0) != Ok(1)
+            || events[0].events() & sys::EPOLLIN == 0
+            || events[0].data() != level_tag
+        {
+            fail("level-triggered readiness or user data mismatch");
+        }
+    }
+    let mut value = [0u8; 8];
+    if sys::read(fd, &mut value) != Ok(8) || u64::from_le_bytes(value) != 5 {
+        fail("epoll level-triggered drain failed");
+    }
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(0) {
+        fail("level-triggered event remained ready after drain");
+    }
+
+    let edge_tag = 0x1122_3344_5566_7788;
+    let edge = sys::EpollEvent::new(sys::EPOLLIN | sys::EPOLLET, edge_tag);
+    sys::epoll_ctl(epfd, sys::EPOLL_CTL_MOD, fd, Some(&edge))
+        .unwrap_or_else(|_| fail("epoll_ctl MOD to EPOLLET failed"));
+    if sys::write(fd, &9u64.to_le_bytes()) != Ok(8) {
+        fail("epoll edge-triggered write failed");
+    }
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(1)
+        || events[0].events() & sys::EPOLLIN == 0
+        || events[0].data() != edge_tag
+    {
+        fail("epoll edge event or user data mismatch");
+    }
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(0) {
+        fail("EPOLLET repeated an unchanged ready descriptor");
+    }
+
+    if sys::read(fd, &mut value) != Ok(8) || u64::from_le_bytes(value) != 9 {
+        fail("epoll eventfd drain failed");
+    }
+    if sys::write(fd, &3u64.to_le_bytes()) != Ok(8) {
+        fail("epoll eventfd re-arm write failed");
+    }
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(1) {
+        fail("EPOLLET did not report a new readiness transition");
+    }
+
+    let oneshot_tag = 0xaabb_ccdd_eeff_0011;
+    let oneshot = sys::EpollEvent::new(sys::EPOLLIN | sys::EPOLLONESHOT, oneshot_tag);
+    sys::epoll_ctl(epfd, sys::EPOLL_CTL_MOD, fd, Some(&oneshot))
+        .unwrap_or_else(|_| fail("epoll_ctl MOD did not re-arm one-shot"));
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(1) || events[0].data() != oneshot_tag {
+        fail("EPOLLONESHOT first delivery failed");
+    }
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(0) {
+        fail("EPOLLONESHOT was delivered more than once");
+    }
+    sys::epoll_ctl(epfd, sys::EPOLL_CTL_MOD, fd, Some(&oneshot))
+        .unwrap_or_else(|_| fail("epoll_ctl MOD did not re-arm one-shot twice"));
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(1) {
+        fail("EPOLLONESHOT MOD re-arm did not deliver the event");
+    }
+
+    sys::epoll_ctl(epfd, sys::EPOLL_CTL_DEL, fd, None)
+        .unwrap_or_else(|_| fail("epoll_ctl DEL failed"));
+    if sys::epoll_wait(epfd, &mut events, 0) != Ok(0) {
+        fail("epoll delivered a deleted interest");
+    }
+    sys::close(fd).unwrap_or_else(|_| fail("epoll target close failed"));
+    sys::close(epfd).unwrap_or_else(|_| fail("epoll close failed"));
+    let _ = sys::write_all(1, b"EPOLL-EDGE-ONESHOT-OK\n");
+}
+
 fn check_private_futex_abi() {
     const FUTEX_WAIT_PRIVATE: usize = 128;
     const FUTEX_WAKE_PRIVATE: usize = 129;
@@ -540,6 +629,8 @@ fn check_private_futex_abi() {
 fn main() -> i32 {
     let _ = sys::write_all(1, b"[check] eventfd\n");
     check_eventfd();
+    let _ = sys::write_all(1, b"[check] epoll\n");
+    check_epoll();
     let _ = sys::write_all(1, b"[check] private futex ABI\n");
     check_private_futex_abi();
     let _ = sys::write_all(1, b"[check] signals\n");

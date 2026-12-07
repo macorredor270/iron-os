@@ -173,7 +173,11 @@ fn map_number(number: u32) -> Sys {
         224 => Sys::Gettid,
         238 => Sys::Tkill,
         240 => Sys::Futex,
+        255 => Sys::EpollCtl,
+        256 => Sys::EpollWait,
+        319 => Sys::EpollPwait,
         328 => Sys::Eventfd2,
+        329 => Sys::EpollCreate1,
         243 => Sys::Arch(243),
         244 => Sys::Arch(244),
         252 => Sys::ExitGroup,
@@ -437,7 +441,9 @@ impl Platform for X86_32Platform {
             Sys::Waitpid => 7,
             _ => return false,
         };
-        let Some(pc) = regs.words[REG_EIP].checked_sub(2) else { return false; };
+        let Some(pc) = regs.words[REG_EIP].checked_sub(2) else {
+            return false;
+        };
         regs.words[REG_EIP] = pc;
         regs.words[REG_EAX] = number;
         true

@@ -103,6 +103,9 @@ fn map_number(number: u64) -> Sys {
         96 => Sys::SetTidAddress,
         98 => Sys::Futex,
         19 => Sys::Eventfd2,
+        20 => Sys::EpollCreate1,
+        21 => Sys::EpollCtl,
+        22 => Sys::EpollPwait,
         99 => Sys::SetRobustList,
         113 => Sys::ClockGettime,
         129 => Sys::Kill,
@@ -301,7 +304,9 @@ impl Platform for Aarch64Platform {
         if sys != Sys::Wait4 {
             return false;
         }
-        let Some(pc) = regs.words[REG_ELR].checked_sub(4) else { return false; };
+        let Some(pc) = regs.words[REG_ELR].checked_sub(4) else {
+            return false;
+        };
         regs.words[REG_ELR] = pc;
         regs.words[8] = 260; // __NR_wait4
         true

@@ -12,12 +12,12 @@ extern crate alloc;
 
 use crate::errno::*;
 use crate::linux::{Process, StatLayout, UserSpace};
-use crate::pipe::{self, POLLIN, POLLNVAL, POLLOUT, Pipe, PipeEnd};
+use crate::pipe::{self, POLLHUP, POLLIN, POLLNVAL, POLLOUT, Pipe, PipeEnd};
 use crate::sched;
 use crate::sync::SpinLock;
 use crate::vfs::{self, Device, Ino, Node, ROOT, Stat};
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -78,11 +78,39 @@ impl EventCounter {
     }
 }
 
+const EPOLLIN: u32 = 0x001;
+const EPOLLPRI: u32 = 0x002;
+const EPOLLOUT: u32 = 0x004;
+const EPOLLERR: u32 = 0x008;
+const EPOLLHUP: u32 = 0x010;
+const EPOLLRDHUP: u32 = 0x2000;
+const EPOLLONESHOT: u32 = 1 << 30;
+const EPOLLET: u32 = 1 << 31;
+const EPOLL_EVENT_MASK: u32 =
+    EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLONESHOT | EPOLLET;
+
+struct EpollInterest {
+    fd: i32,
+    file: Weak<OpenFile>,
+    events: u32,
+    data: u64,
+    last_ready: bool,
+    last_epoch: u64,
+    disabled: bool,
+}
+
+/// An epoll instance. Target files are weakly held: registrations do not keep
+/// a closed pipe end or other descriptor alive.
+pub struct Epoll {
+    interests: SpinLock<Vec<EpollInterest>>,
+}
+
 pub struct OpenFile {
     pub ino: Ino,
     pub device: Option<Device>,
     pub pipe: Option<PipeEnd>,
     eventfd: Option<Arc<EventCounter>>,
+    epoll: Option<Arc<Epoll>>,
     pub directory: bool,
     offset: SpinLock<u64>,
     /// Access mode and status flags (O_APPEND, O_NONBLOCK...).
@@ -133,6 +161,7 @@ impl Files {
             device: Some(Device::Console),
             pipe: None,
             eventfd: None,
+            epoll: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
@@ -315,6 +344,7 @@ pub fn openat(
             device,
             pipe: None,
             eventfd: None,
+            epoll: None,
             directory,
             offset: SpinLock::new(0),
             flags: SpinLock::new(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
@@ -338,12 +368,258 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
                 value: SpinLock::new(initial as u64),
                 semaphore,
             })),
+            epoll: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK)),
         });
         process.files.insert(file, flags & O_CLOEXEC != 0, 0)
     })())
+}
+
+/// Creates an epoll instance. Linux currently defines only EPOLL_CLOEXEC.
+pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
+    result((|| {
+        if flags & !(O_CLOEXEC as u64) != 0 {
+            return Err(EINVAL);
+        }
+        let file = Arc::new(OpenFile {
+            ino: 0,
+            device: None,
+            pipe: None,
+            eventfd: None,
+            epoll: Some(Arc::new(Epoll {
+                interests: SpinLock::new(Vec::new()),
+            })),
+            directory: false,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(O_RDWR),
+        });
+        process.files.insert(file, flags & O_CLOEXEC as u64 != 0, 0)
+    })())
+}
+
+/// Adds, modifies or removes an epoll interest.
+pub fn epoll_ctl(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    epfd: u64,
+    operation: u64,
+    fd: u64,
+    event_address: u64,
+) -> i64 {
+    result((|| {
+        const EPOLL_CTL_ADD: u64 = 1;
+        const EPOLL_CTL_DEL: u64 = 2;
+        const EPOLL_CTL_MOD: u64 = 3;
+
+        if !matches!(operation, EPOLL_CTL_ADD | EPOLL_CTL_DEL | EPOLL_CTL_MOD) {
+            return Err(EINVAL);
+        }
+        if epfd > i32::MAX as u64 || fd > i32::MAX as u64 {
+            return Err(EBADF);
+        }
+        let epoll_file = process.files.get(epfd)?;
+        let epoll = epoll_file.epoll.as_ref().ok_or(EINVAL)?.clone();
+        if epfd == fd {
+            return Err(EINVAL);
+        }
+        let target = process.files.get(fd)?;
+        // Nested epoll graphs are deliberately not supported in this first
+        // implementation; rejecting them prevents cycles in readiness walks.
+        if target.epoll.is_some() {
+            return Err(ELOOP);
+        }
+
+        let (events, data) = if operation == EPOLL_CTL_DEL {
+            (0, 0)
+        } else {
+            let mut raw = [0u8; 12];
+            if !user.copy_from_user(event_address, &mut raw) {
+                return Err(EFAULT);
+            }
+            let events = u32::from_le_bytes(raw[..4].try_into().unwrap());
+            if events & !EPOLL_EVENT_MASK != 0 {
+                return Err(EINVAL);
+            }
+            (events, u64::from_le_bytes(raw[4..12].try_into().unwrap()))
+        };
+
+        let mut interests = epoll.interests.lock();
+        let index = interests.iter().position(|interest| {
+            interest.fd == fd as i32
+                && interest
+                    .file
+                    .upgrade()
+                    .is_some_and(|registered| Arc::ptr_eq(&registered, &target))
+        });
+        match operation {
+            EPOLL_CTL_ADD => {
+                if index.is_some() {
+                    return Err(EEXIST);
+                }
+                interests.push(EpollInterest {
+                    fd: fd as i32,
+                    file: Arc::downgrade(&target),
+                    events,
+                    data,
+                    last_ready: false,
+                    last_epoch: poll_epoch(),
+                    disabled: false,
+                });
+            }
+            EPOLL_CTL_DEL => {
+                let Some(index) = index else {
+                    return Err(ENOENT);
+                };
+                interests.remove(index);
+            }
+            EPOLL_CTL_MOD => {
+                let Some(index) = index else {
+                    return Err(ENOENT);
+                };
+                let interest = &mut interests[index];
+                interest.events = events;
+                interest.data = data;
+                interest.last_ready = false;
+                interest.last_epoch = poll_epoch();
+                interest.disabled = false;
+            }
+            _ => return Err(EINVAL),
+        }
+        wake_poll();
+        Ok(0)
+    })())
+}
+
+fn epoll_event_mask(revents: u16, requested: u32) -> u32 {
+    let mut events = (revents as u32) & (requested & (EPOLLIN | EPOLLPRI | EPOLLOUT));
+    // Linux reports ERR/HUP even when the caller did not request them.
+    events |= (revents as u32) & (EPOLLERR | EPOLLHUP);
+    if revents & POLLHUP != 0 && requested & EPOLLRDHUP != 0 {
+        events |= EPOLLRDHUP;
+    }
+    events
+}
+
+fn epoll_ready_events(epoll: &Epoll, maximum: usize) -> Vec<[u8; 12]> {
+    let mut output = Vec::with_capacity(maximum);
+    let mut interests = epoll.interests.lock();
+    interests.retain(|interest| interest.file.strong_count() != 0);
+    for interest in interests.iter_mut() {
+        let Some(file) = interest.file.upgrade() else {
+            continue;
+        };
+        let revents = file_poll_events(Some(&file), u16::MAX);
+        let events = epoll_event_mask(revents, interest.events);
+        let ready = events != 0;
+        let epoch = poll_epoch();
+        if !ready {
+            interest.last_ready = false;
+            interest.last_epoch = epoch;
+            continue;
+        }
+        let edge_triggered = interest.events & EPOLLET != 0;
+        // POLL_EPOCH is global, so an unrelated descriptor may cause a
+        // harmless spurious edge. This avoids losing a real false->true
+        // transition that occurs between two epoll_wait calls.
+        let new_edge = !interest.last_ready || interest.last_epoch != epoch;
+        if interest.disabled || (edge_triggered && !new_edge) {
+            continue;
+        }
+        if output.len() >= maximum {
+            // Do not consume an edge when the caller's result array is full.
+            continue;
+        }
+        let mut raw = [0u8; 12];
+        raw[..4].copy_from_slice(&events.to_le_bytes());
+        raw[4..12].copy_from_slice(&interest.data.to_le_bytes());
+        output.push(raw);
+        interest.last_ready = true;
+        interest.last_epoch = epoch;
+        if interest.events & EPOLLONESHOT != 0 {
+            interest.disabled = true;
+        }
+    }
+    output
+}
+
+fn epoll_has_ready(epoll: &Epoll) -> bool {
+    let interests = epoll.interests.lock();
+    interests.iter().any(|interest| {
+        if interest.disabled {
+            return false;
+        }
+        interest.file.upgrade().is_some_and(|file| {
+            let revents = file_poll_events(Some(&file), u16::MAX);
+            let ready = epoll_event_mask(revents, interest.events) != 0;
+            let new_edge = !interest.last_ready || interest.last_epoch != poll_epoch();
+            ready && (interest.events & EPOLLET == 0 || new_edge)
+        })
+    })
+}
+
+/// Waits for ready interests. A negative timeout waits indefinitely; zero polls.
+pub fn epoll_wait(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    epfd: u64,
+    events_address: u64,
+    maximum: u64,
+    timeout_ms: i64,
+) -> i64 {
+    if epfd > i32::MAX as u64 || maximum == 0 || maximum > MAX_FILES as u64 || timeout_ms < -1 {
+        return -EINVAL;
+    }
+    let Some(output_length) = maximum.checked_mul(12) else {
+        return -EINVAL;
+    };
+    if events_address.checked_add(output_length).is_none() {
+        return -EFAULT;
+    }
+    let epoll_file = match process.files.get(epfd) {
+        Ok(file) => file,
+        Err(error) => return -error,
+    };
+    let Some(epoll) = epoll_file.epoll.as_ref().cloned() else {
+        return -EINVAL;
+    };
+    let timeout = if timeout_ms < 0 {
+        None
+    } else {
+        Some(timeout_ms as u64)
+    };
+    let deadline_ns = timeout.map(|ms| {
+        user.uptime_ns()
+            .saturating_add(ms.saturating_mul(1_000_000))
+    });
+
+    loop {
+        let epoch = poll_epoch();
+        let events = epoll_ready_events(&epoll, maximum as usize);
+        if !events.is_empty() {
+            for (index, event) in events.iter().enumerate() {
+                if !user.copy_to_user(events_address + (index * 12) as u64, event) {
+                    return -EFAULT;
+                }
+            }
+            return events.len() as i64;
+        }
+        if timeout == Some(0) || !sched::is_initialized() {
+            return 0;
+        }
+        let remaining_ms = match deadline_ns {
+            None => None,
+            Some(deadline) => {
+                let now = user.uptime_ns();
+                if now >= deadline {
+                    return 0;
+                }
+                Some((deadline - now).div_ceil(1_000_000).max(1))
+            }
+        };
+        let _ = sched::wait_until_timeout(poll_channel(), remaining_ms, || poll_epoch() != epoch);
+    }
 }
 
 /// Creates a connected pipe `(read_fd, write_fd)` and writes both to `fds_addr`.
@@ -361,6 +637,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             device: None,
             pipe: Some(read_end),
             eventfd: None,
+            epoll: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(nonblock),
@@ -370,6 +647,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             device: None,
             pipe: Some(write_end),
             eventfd: None,
+            epoll: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_WRONLY | nonblock),
@@ -409,6 +687,9 @@ fn read_file(
         return Err(EBADF);
     }
     let length = length.min(MAX_TRANSFER);
+    if file.epoll.is_some() {
+        return Err(EINVAL);
+    }
     if let Some(event) = &file.eventfd {
         if length < 8 {
             return Err(EINVAL);
@@ -479,6 +760,9 @@ fn write_file(
 ) -> Result<usize, i64> {
     if !file.writable() {
         return Err(EBADF);
+    }
+    if file.epoll.is_some() {
+        return Err(EINVAL);
     }
     if let Some(event) = &file.eventfd {
         if data.len() != 8 {
@@ -1203,6 +1487,13 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
             ready |= requested & POLLOUT;
         }
         return ready;
+    }
+    if let Some(epoll) = &file.epoll {
+        return if epoll_has_ready(epoll) {
+            requested & POLLIN
+        } else {
+            0
+        };
     }
     if let Some(pipe_end) = &file.pipe {
         return pipe_end.poll_events(requested);
