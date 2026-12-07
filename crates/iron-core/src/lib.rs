@@ -23,8 +23,12 @@ pub mod pc;
 pub mod pipe;
 #[cfg(feature = "alloc")]
 pub mod process;
+#[cfg(feature = "alloc")]
+pub mod pty;
 pub mod rtc;
 pub mod runtime;
+#[cfg(feature = "alloc")]
+pub mod sandbox;
 #[cfg(feature = "alloc")]
 pub mod sched;
 pub mod style;

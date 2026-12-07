@@ -45,6 +45,10 @@ pub enum Device {
     Framebuffer,
     /// `/dev/input/mice` (B7).
     Mouse,
+    /// Unix98 pseudoterminal multiplexer (`/dev/ptmx`).
+    Ptmx,
+    /// Unix98 pseudoterminal slave (`/dev/pts/N`).
+    PtySlave(u32),
 }
 
 impl Device {
@@ -57,8 +61,10 @@ impl Device {
             Device::Console => (5, 1),
             Device::Framebuffer => (29, 0),
             Device::Mouse => (13, 63),
+            Device::Ptmx => (5, 2),
+            Device::PtySlave(number) => (136, number),
         };
-        (major << 8) | minor
+        ((major as u64) << 8) | minor as u64
     }
 }
 
@@ -628,6 +634,7 @@ pub fn init(clock: fn() -> u64) {
         ("/bin", 0o755),
         ("/dev", 0o755),
         ("/dev/input", 0o755),
+        ("/dev/pts", 0o755),
         ("/etc", 0o755),
         ("/home", 0o755),
         ("/root", 0o700),
@@ -646,6 +653,7 @@ pub fn init(clock: fn() -> u64) {
         ("tty", Device::Console),
         ("fb0", Device::Framebuffer),
         ("input/mice", Device::Mouse),
+        ("ptmx", Device::Ptmx),
     ] {
         let path = alloc::format!("/dev/{name}");
         let permissions = if device == Device::Console {

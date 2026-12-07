@@ -4,7 +4,8 @@
 # mouse and keyboard through the monitor:
 #   1. the desktop is drawn (1024x768 screenshot);
 #   2. a click on "Terminal" opens a window running /bin/sh (serial trace);
-#   3. `echo hola` + Enter changes the window, `exit` ends the shell;
+#   3. `echo hola` + Enter changes the window; `cat` + Ctrl-C stops only
+#      the foreground job (the shell runs on a PTY); `exit` ends the shell;
 #   4. a click on "Navegador" opens the browser window;
 #   5. a click on "Salir" returns to the text console.
 #
@@ -90,6 +91,12 @@ run_case() {
         type_text "$sock" "echo hola"
         sleep 4
         monitor "$sock" "screendump $dir/echo.ppm"
+        # Ctrl-C must stop the foreground job (cat), not the shell: the
+        # shell runs on a PTY, so `exit` afterwards ends it with status 0.
+        type_text "$sock" "cat"
+        sleep 3
+        monitor "$sock" "sendkey ctrl-c"
+        sleep 3
         type_text "$sock" "exit"
         sleep 4
         # "Navegador" launcher (x 125..249).
@@ -97,6 +104,12 @@ run_case() {
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 8
         monitor "$sock" "screendump $dir/browser.ppm"
+        # "Imágenes" launcher (x 373..485): the picture folder, with
+        # thumbnails of the sample images (PNG, JPEG, GIF, WebP and SVG).
+        pointer_to "$sock" 420 20
+        monitor "$sock" "mouse_button 1" "mouse_button 0"
+        sleep 10
+        monitor "$sock" "screendump $dir/images.ppm"
         # "Salir" (x 940..1016).
         pointer_to "$sock" 980 20
         monitor "$sock" "mouse_button 1" "mouse_button 0"
@@ -107,16 +120,16 @@ run_case() {
         -fw_cfg name=opt/iron/desktop,string=1 \
         -monitor "unix:$sock,server,nowait" >"$dir/serial.log" 2>&1 || true
     local ok=1 marker
-    for marker in "starting /bin/iron-desktop" "iron-desktop: terminal 1: /bin/sh (pid" \
+    for marker in "starting /bin/iron-desktop" "iron-desktop: terminal 1: /bin/sh (pid" ", pty)" \
         "iron-desktop: terminal 1: la shell ha terminado (código 0)" "Desktop closed: text console"; do
         grep -aqF "$marker" "$dir/serial.log" || { echo "FAIL [$arch]: missing '$marker'"; ok=0; }
     done
     local shot
-    for shot in desktop terminal echo browser; do
+    for shot in desktop terminal echo browser images; do
         [[ "$(size_of "$dir/$shot.ppm")" == 1024x768 ]] || { echo "FAIL [$arch]: $shot frame is $(size_of "$dir/$shot.ppm")"; ok=0; }
     done
     local a b d
-    for pair in "desktop terminal" "terminal echo" "echo browser"; do
+    for pair in "desktop terminal" "terminal echo" "echo browser" "browser images"; do
         read -r a b <<<"$pair"
         d="$(pixels_changed "$dir/$a.ppm" "$dir/$b.ppm")"
         if [[ ! "$d" =~ ^[0-9.e+]+$ ]] || (( ${d%%.*} < 200 )); then
@@ -130,13 +143,13 @@ run_case() {
     fi
     if [[ -n "$KEEP" ]]; then
         mkdir -p "$KEEP/$arch"
-        for shot in desktop terminal echo browser after; do
+        for shot in desktop terminal echo browser images after; do
             [[ -f "$dir/$shot.ppm" ]] && magick "$dir/$shot.ppm" "$KEEP/$arch/$shot.png"
         done
         cp "$dir/serial.log" "$KEEP/$arch/serial.log"
     fi
     if (( ok )); then
-        echo "PASS [$arch]: desktop, terminal window with /bin/sh, browser window, back to the console"
+        echo "PASS [$arch]: desktop, terminal window with /bin/sh, browser window, image folder, back to the console"
     else
         FAIL=1
         tail -n 20 "$dir/serial.log" | sed "s/^/[$arch] /"

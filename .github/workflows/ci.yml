@@ -25,8 +25,8 @@ jobs:
               platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" --check
           done
-      - name: Progress web matches the .md files
-        run: python3 -I scripts/build-web.py --check
+      - name: Website data (docs/PLAN.md parses)
+        run: node web/scripts/check.mjs
       - name: Unit tests (IRON Core & IRON Box)
         run: |
           cargo test --manifest-path crates/iron-core/Cargo.toml --target x86_64-unknown-linux-gnu --features alloc

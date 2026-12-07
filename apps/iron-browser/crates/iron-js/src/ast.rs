@@ -355,6 +355,8 @@ pub enum Expr {
     Spread(Box<Expr>),
     Await(Box<Expr>),
     Yield(Option<Box<Expr>>),
+    /// `yield* iterable`.
+    YieldStar(Box<Expr>),
 }
 
 impl Expr {

@@ -168,5 +168,26 @@ if shutil.which("magick"):
             subprocess.run(["magick", str(src), "-strip", *args, str(jpg)], check=True)
             ref = subprocess.run(["magick", "-define", "jpeg:fancy-upsampling=off", str(jpg), "-depth", "8", "rgb:-"], check=True, capture_output=True).stdout
             write(name + ".rgb", ref)
+        # WebP: lossless (with every transform) and lossy, with and without
+        # alpha. The references are libwebp's own decoding.
+        rgba = pathlib.Path(tmp) / "alpha.png"
+        subprocess.run(["magick", str(src), "(", "-size", "61x45", "radial-gradient:white-black", ")",
+                        "-alpha", "off", "-compose", "CopyOpacity", "-composite", str(rgba)], check=True)
+        few = pathlib.Path(tmp) / "few.png"
+        subprocess.run(["magick", str(src), "-colors", "4", "+dither", str(few)], check=True)
+        for name, source, args in [
+            ("lossless", src, ["-define", "webp:lossless=true"]),
+            ("lossless-alpha", rgba, ["-define", "webp:lossless=true", "-define", "webp:exact=true"]),
+            ("lossless-palette", few, ["-define", "webp:lossless=true"]),
+            ("lossy", src, ["-quality", "80"]),
+            ("lossy-alpha", rgba, ["-quality", "70", "-define", "webp:alpha-quality=100"]),
+            ("lossy-segments", src, ["-quality", "40", "-define", "webp:segments=4", "-define", "webp:sns-strength=80",
+                                     "-define", "webp:filter-strength=60", "-define", "webp:partitions=2"]),
+            ("lossy-simple", src, ["-quality", "60", "-define", "webp:filter-type=0", "-define", "webp:filter-strength=40"]),
+        ]:
+            out = here / (name + ".webp")
+            subprocess.run(["magick", str(source), "-strip", *args, str(out)], check=True)
+            ref = subprocess.run(["magick", str(out), "-depth", "8", "rgba:-"], check=True, capture_output=True).stdout
+            write(name + ".rgba", ref)
 else:
-    print("magick not found: JPEG fixtures not regenerated")
+    print("magick not found: JPEG and WebP fixtures not regenerated")

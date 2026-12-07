@@ -105,21 +105,107 @@ pub struct Epoll {
     interests: SpinLock<Vec<EpollInterest>>,
 }
 
+/// A `timerfd` instance: an expiration on a clock timeline, an optional
+/// interval and the expirations already due.
+pub struct TimerFd {
+    clock: u64,
+    expire_ns: SpinLock<Option<u64>>,
+    interval_ns: SpinLock<u64>,
+    expirations: SpinLock<u64>,
+}
+
+impl TimerFd {
+    fn channel(&self) -> usize {
+        &self.expirations as *const SpinLock<u64> as usize
+    }
+
+    /// Expirations that became due, advancing the next deadline.
+    fn take_due(&self, now: u64) -> Option<u64> {
+        {
+            let mut expirations = self.expirations.lock();
+            if *expirations != 0 {
+                let count = *expirations;
+                *expirations = 0;
+                return Some(count);
+            }
+        }
+        let mut expire = self.expire_ns.lock();
+        let at = (*expire)?;
+        if now < at {
+            return None;
+        }
+        let interval = *self.interval_ns.lock();
+        let ticks = if interval == 0 {
+            *expire = None;
+            1
+        } else {
+            let ticks = (now - at) / interval + 1;
+            *expire = Some(at.saturating_add(ticks.saturating_mul(interval)));
+            ticks
+        };
+        Some(ticks)
+    }
+
+    fn readable(&self, now: u64) -> bool {
+        if *self.expirations.lock() != 0 {
+            return true;
+        }
+        self.expire_ns.lock().is_some_and(|at| now >= at)
+    }
+
+    /// Milliseconds until the next expiration, if any.
+    fn wait_ms(&self, now: u64) -> Option<u64> {
+        let at = (*self.expire_ns.lock())?;
+        Some(at.saturating_sub(now).div_ceil(1_000_000))
+    }
+}
+
+fn timer_now_ns(clock: u64, uptime: u64) -> Option<u64> {
+    match clock {
+        // CLOCK_REALTIME needs the RTC; CLOCK_MONOTONIC and CLOCK_BOOTTIME are
+        // both the boot clock here.
+        0 => crate::rtc::now_ns(uptime),
+        1 | 7 => Some(uptime),
+        _ => None,
+    }
+}
+
 pub struct OpenFile {
     pub ino: Ino,
     pub device: Option<Device>,
     pub pipe: Option<PipeEnd>,
+    /// Shared Unix98 pseudoterminal endpoint, if this descriptor is a PTY.
+    pub pty: Option<Arc<crate::pty::Pty>>,
+    /// True for the master endpoint; false for the slave endpoint.
+    pub pty_master: bool,
     /// A network socket (H10); closed when the last descriptor goes away.
     socket: Option<Arc<SocketHandle>>,
     /// Holds the display in graphics mode while `/dev/fb0` is open (B7).
     #[allow(dead_code)] // kept for its Drop (leaves graphics mode)
     fb: Option<Arc<FbHandle>>,
     eventfd: Option<Arc<EventCounter>>,
+    timerfd: Option<Arc<TimerFd>>,
     epoll: Option<Arc<Epoll>>,
     pub directory: bool,
     offset: SpinLock<u64>,
     /// Access mode and status flags (O_APPEND, O_NONBLOCK...).
     flags: SpinLock<u32>,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let Some(pty) = &self.pty {
+            if self.pty_master {
+                pty.close_master();
+            } else {
+                pty.close_slave();
+            }
+            if pty.fully_closed() {
+                let path = alloc::format!("/dev/pts/{}", pty.id());
+                let _ = with_fs(|fs| fs.unlink(ROOT, &path));
+            }
+        }
+    }
 }
 
 impl OpenFile {
@@ -165,9 +251,12 @@ impl Files {
             ino: console.unwrap_or(0),
             device: Some(Device::Console),
             pipe: None,
+            pty: None,
+            pty_master: false,
             socket: None,
             fb: None,
             eventfd: None,
+            timerfd: None,
             epoll: None,
             directory: false,
             offset: SpinLock::new(0),
@@ -245,8 +334,9 @@ impl Files {
 
     /// True if `fd` refers to the console (for `isatty`-style checks).
     pub fn is_console(&self, fd: u64) -> bool {
-        self.get(fd)
-            .is_ok_and(|file| file.device == Some(Device::Console))
+        self.get(fd).is_ok_and(|file| {
+            file.device == Some(Device::Console) || (file.pty.is_some() && !file.pty_master)
+        })
     }
 }
 
@@ -352,13 +442,21 @@ pub fn openat(
             Some(Device::Mouse) if !crate::fb::mouse_present() => return Err(ENODEV),
             _ => None,
         };
+        let (pty, pty_master) = match device {
+            Some(Device::Ptmx) => (Some(crate::pty::open_master()), true),
+            Some(Device::PtySlave(number)) => (Some(crate::pty::open_slave(number)?), false),
+            _ => (None, false),
+        };
         let file = Arc::new(OpenFile {
             ino,
             device,
             pipe: None,
+            pty,
+            pty_master,
             socket: None,
             fb,
             eventfd: None,
+            timerfd: None,
             epoll: None,
             directory,
             offset: SpinLock::new(0),
@@ -379,18 +477,184 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
             ino: 0,
             device: None,
             pipe: None,
+            pty: None,
+            pty_master: false,
             socket: None,
             fb: None,
             eventfd: Some(Arc::new(EventCounter {
                 value: SpinLock::new(initial as u64),
                 semaphore,
             })),
+            timerfd: None,
             epoll: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK)),
         });
         process.files.insert(file, flags & O_CLOEXEC != 0, 0)
+    })())
+}
+
+pub(crate) fn read_timespec_ns(
+    user: &mut dyn UserSpace,
+    address: u64,
+    force_64: bool,
+) -> Result<i64, i64> {
+    if address == 0 {
+        return Err(EFAULT);
+    }
+    let (seconds, nanoseconds) = if user.word() == 8 || force_64 {
+        let mut raw = [0u8; 16];
+        if !user.copy_from_user(address, &mut raw) {
+            return Err(EFAULT);
+        }
+        (
+            i64::from_le_bytes(raw[..8].try_into().unwrap()),
+            i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        )
+    } else {
+        let mut raw = [0u8; 8];
+        if !user.copy_from_user(address, &mut raw) {
+            return Err(EFAULT);
+        }
+        (
+            i32::from_le_bytes(raw[..4].try_into().unwrap()) as i64,
+            i32::from_le_bytes(raw[4..8].try_into().unwrap()) as i64,
+        )
+    };
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanoseconds) {
+        return Err(EINVAL);
+    }
+    Ok(seconds
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nanoseconds))
+}
+
+fn write_timespec_ns(user: &mut dyn UserSpace, address: u64, ns: u64, force_64: bool) -> bool {
+    let seconds = ns / 1_000_000_000;
+    let nanoseconds = ns % 1_000_000_000;
+    let mut bytes = Vec::new();
+    if user.word() == 8 || force_64 {
+        bytes.extend_from_slice(&(seconds as i64).to_le_bytes());
+        bytes.extend_from_slice(&(nanoseconds as i64).to_le_bytes());
+    } else {
+        if seconds > i32::MAX as u64 {
+            return false;
+        }
+        bytes.extend_from_slice(&(seconds as i32).to_le_bytes());
+        bytes.extend_from_slice(&(nanoseconds as i32).to_le_bytes());
+    }
+    user.copy_to_user(address, &bytes)
+}
+
+fn timer_of(process: &Process, fd: u64) -> Result<Arc<TimerFd>, i64> {
+    process.files.get(fd)?.timerfd.clone().ok_or(EINVAL)
+}
+
+/// `timerfd_settime`: the new itimerspec is (interval, value), in that order.
+pub fn timerfd_settime(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    flags: u64,
+    new_address: u64,
+    old_address: u64,
+    force_64: bool,
+) -> i64 {
+    result((|| {
+        const ABSTIME: u64 = 1;
+        const CANCEL_ON_SET: u64 = 2;
+        if flags & !(ABSTIME | CANCEL_ON_SET) != 0 {
+            return Err(EINVAL);
+        }
+        let timer = timer_of(process, fd)?;
+        let stride = 2 * user.word() as u64;
+        let interval = read_timespec_ns(user, new_address, force_64)?;
+        let value = read_timespec_ns(user, new_address + stride, force_64)?;
+        let now = timer_now_ns(timer.clock, user.uptime_ns()).ok_or(EINVAL)?;
+        let old_interval = *timer.interval_ns.lock();
+        let old_remaining = timer
+            .expire_ns
+            .lock()
+            .map_or(0, |at| at.saturating_sub(now));
+        *timer.expire_ns.lock() = if value == 0 {
+            None
+        } else if flags & ABSTIME != 0 {
+            Some(value as u64)
+        } else {
+            Some(now.saturating_add(value as u64))
+        };
+        *timer.interval_ns.lock() = interval as u64;
+        *timer.expirations.lock() = 0;
+        if old_address != 0
+            && (!write_timespec_ns(user, old_address, old_interval, force_64)
+                || !write_timespec_ns(user, old_address + stride, old_remaining, force_64))
+        {
+            return Err(EFAULT);
+        }
+        sched::wake(timer.channel());
+        wake_poll();
+        Ok(0)
+    })())
+}
+
+/// `timerfd_gettime`: current interval and time remaining.
+pub fn timerfd_gettime(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    address: u64,
+    force_64: bool,
+) -> i64 {
+    result((|| {
+        let timer = timer_of(process, fd)?;
+        let now = timer_now_ns(timer.clock, user.uptime_ns()).ok_or(EINVAL)?;
+        let interval = *timer.interval_ns.lock();
+        let remaining = timer
+            .expire_ns
+            .lock()
+            .map_or(0, |at| at.saturating_sub(now));
+        let stride = 2 * user.word() as u64;
+        if !write_timespec_ns(user, address, interval, force_64)
+            || !write_timespec_ns(user, address + stride, remaining, force_64)
+        {
+            return Err(EFAULT);
+        }
+        Ok(0)
+    })())
+}
+
+/// Creates a `timerfd`. Supported clocks: `CLOCK_REALTIME`, `CLOCK_MONOTONIC`
+/// and `CLOCK_BOOTTIME`; flags: `TFD_NONBLOCK`/`TFD_CLOEXEC`.
+pub fn timerfd_create(process: &mut Process, clock: u64, flags: u64) -> i64 {
+    result((|| {
+        if flags & !((O_CLOEXEC | O_NONBLOCK) as u64) != 0 {
+            return Err(EINVAL);
+        }
+        if clock != 0 && clock != 1 && clock != 7 {
+            return Err(EINVAL);
+        }
+        let file = Arc::new(OpenFile {
+            ino: 0,
+            device: None,
+            pipe: None,
+            pty: None,
+            pty_master: false,
+            socket: None,
+            fb: None,
+            eventfd: None,
+            timerfd: Some(Arc::new(TimerFd {
+                clock,
+                expire_ns: SpinLock::new(None),
+                interval_ns: SpinLock::new(0),
+                expirations: SpinLock::new(0),
+            })),
+            epoll: None,
+            directory: false,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK as u64) as u32),
+        });
+        process.files.insert(file, flags & O_CLOEXEC as u64 != 0, 0)
     })())
 }
 
@@ -404,9 +668,12 @@ pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
             ino: 0,
             device: None,
             pipe: None,
+            pty: None,
+            pty_master: false,
             socket: None,
             fb: None,
             eventfd: None,
+            timerfd: None,
             epoll: Some(Arc::new(Epoll {
                 interests: SpinLock::new(Vec::new()),
             })),
@@ -655,9 +922,12 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             ino: 0,
             device: None,
             pipe: Some(read_end),
+            pty: None,
+            pty_master: false,
             socket: None,
             fb: None,
             eventfd: None,
+            timerfd: None,
             epoll: None,
             directory: false,
             offset: SpinLock::new(0),
@@ -667,9 +937,12 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             ino: 0,
             device: None,
             pipe: Some(write_end),
+            pty: None,
+            pty_master: false,
             socket: None,
             fb: None,
             eventfd: None,
+            timerfd: None,
             epoll: None,
             directory: false,
             offset: SpinLock::new(0),
@@ -720,6 +993,24 @@ fn read_file(
         buf.truncate(n);
         return Ok(buf);
     }
+    if let Some(timer) = &file.timerfd {
+        if length < 8 {
+            return Err(EINVAL);
+        }
+        loop {
+            let now = timer_now_ns(timer.clock, user.uptime_ns()).ok_or(EINVAL)?;
+            if let Some(count) = timer.take_due(now) {
+                sched::wake(timer.channel());
+                wake_poll();
+                return Ok(count.to_le_bytes().to_vec());
+            }
+            if file.nonblocking() {
+                return Err(EAGAIN);
+            }
+            let wait = timer.wait_ms(now).map_or(1_000, |ms| ms.clamp(1, 1_000));
+            sched::sleep_ms(wait);
+        }
+    }
     if let Some(event) = &file.eventfd {
         if length < 8 {
             return Err(EINVAL);
@@ -745,6 +1036,18 @@ fn read_file(
             }
             sched::wait_until(event.channel(), || *event.value.lock() != 0);
         }
+    }
+    if let Some(pty) = &file.pty {
+        if !file.pty_master {
+            crate::process::check_pty_read_foreground(
+                process.pid,
+                pty.foreground_group(),
+                process.signals.blocked,
+                process.signals.ignored_mask(),
+            )?;
+            return pty.read_slave(length, file.nonblocking());
+        }
+        return pty.read_master(length, file.nonblocking());
     }
     if let Some(PipeEnd::Read(pipe)) = &file.pipe {
         let mut buffer = vec![0u8; length.min(pipe::CAPACITY)];
@@ -777,6 +1080,7 @@ fn read_file(
             }
         }
         Some(Device::Framebuffer) => Err(EINVAL),
+        Some(Device::Ptmx | Device::PtySlave(_)) => Err(EIO),
         Some(Device::Null) => Ok(Vec::new()),
         Some(Device::Zero) => Ok(vec![0u8; length]),
         Some(Device::Random) => {
@@ -806,11 +1110,15 @@ fn read_file(
 }
 
 fn write_file(
+    process: &Process,
     user: &mut dyn UserSpace,
     file: &OpenFile,
     data: &[u8],
     at: Option<u64>,
 ) -> Result<usize, i64> {
+    if file.timerfd.is_some() {
+        return Err(EINVAL);
+    }
     if !file.writable() {
         return Err(EBADF);
     }
@@ -851,6 +1159,20 @@ fn write_file(
             });
         }
     }
+    if let Some(pty) = &file.pty {
+        if file.pty_master {
+            return pty.write_master(data, file.nonblocking());
+        }
+        let settings = pty.termios();
+        crate::process::check_pty_write_foreground(
+            process.pid,
+            pty.foreground_group(),
+            process.signals.blocked,
+            process.signals.ignored_mask(),
+            settings.lflag & crate::tty::TOSTOP != 0,
+        )?;
+        return pty.write_slave(data, file.nonblocking());
+    }
     if let Some(PipeEnd::Write(pipe)) = &file.pipe {
         return pipe.write(data, file.nonblocking());
     }
@@ -873,6 +1195,7 @@ fn write_file(
             }
         }
         Some(Device::Mouse) => Err(EINVAL),
+        Some(Device::Ptmx | Device::PtySlave(_)) => Err(EIO),
         Some(_) => Ok(data.len()),
         None if file.directory => Err(EISDIR),
         None => {
@@ -905,7 +1228,11 @@ pub fn read(
 ) -> i64 {
     result((|| {
         let file = process.files.get(fd)?;
-        if at.is_some() && (file.device.is_some() || file.pipe.is_some() || file.eventfd.is_some())
+        if at.is_some()
+            && (file.device.is_some()
+                || file.pipe.is_some()
+                || file.eventfd.is_some()
+                || file.timerfd.is_some())
         {
             return Err(ESPIPE);
         }
@@ -938,7 +1265,7 @@ pub fn write(
         if !user.copy_from_user(address, &mut data) {
             return Err(EFAULT);
         }
-        Ok(write_file(user, &file, &data, at)? as i64)
+        Ok(write_file(process, user, &file, &data, at)? as i64)
     })())
 }
 
@@ -1526,7 +1853,14 @@ pub fn utimensat(
 pub fn ioctl_fionread(process: &Process, user: &mut dyn UserSpace, fd: u64, out_addr: u64) -> i64 {
     result((|| {
         let file = process.files.get(fd)?;
-        let available: i32 = if let Some(pipe_end) = &file.pipe {
+        let available: i32 = if let Some(pty) = &file.pty {
+            if file.pty_master {
+                pty.available_master()
+            } else {
+                pty.available_slave()
+            }
+            .min(i32::MAX as usize) as i32
+        } else if let Some(pipe_end) = &file.pipe {
             pipe_end.pipe().buffered() as i32
         } else if file.device == Some(Device::Console) {
             if crate::tty::poll_readable() { 1 } else { 0 }
@@ -1549,6 +1883,14 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
     let Some(file) = file else {
         return POLLNVAL;
     };
+    if let Some(timer) = &file.timerfd {
+        let now = timer_now_ns(timer.clock, crate::process::now_ns()).unwrap_or(0);
+        return if timer.readable(now) {
+            requested & POLLIN
+        } else {
+            0
+        };
+    }
     if let Some(event) = &file.eventfd {
         let value = *event.value.lock();
         let mut ready = 0;
@@ -1569,6 +1911,13 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
     }
     if let Some(pipe_end) = &file.pipe {
         return pipe_end.poll_events(requested);
+    }
+    if let Some(pty) = &file.pty {
+        return if file.pty_master {
+            pty.poll_master(requested)
+        } else {
+            pty.poll_slave(requested)
+        };
     }
     if let Some(sock) = &file.socket {
         let (readable, writable, hup) = crate::net::readiness(sock.id);
@@ -1661,7 +2010,7 @@ pub fn poll_fds(
         if ready > 0 || timeout == Some(0) || !sched::is_initialized() {
             return ready;
         }
-        let rem_ms = match deadline_ns {
+        let mut rem_ms = match deadline_ns {
             None => None,
             Some(limit) => {
                 let now = user.uptime_ns();
@@ -1671,6 +2020,19 @@ pub fn poll_fds(
                 Some((limit - now).div_ceil(1_000_000).max(1))
             }
         };
+        let now = user.uptime_ns();
+        for (_, _, file) in &specs {
+            let Some(file) = file.as_ref().and_then(|inner| inner.as_deref()) else {
+                continue;
+            };
+            let Some(timer) = &file.timerfd else {
+                continue;
+            };
+            let Some(wait) = timer.wait_ms(now) else {
+                continue;
+            };
+            rem_ms = Some(rem_ms.map_or(wait, |current| current.min(wait)).max(1));
+        }
         let _ = sched::wait_until_timeout(poll_channel(), rem_ms, || poll_epoch() != epoch);
     }
 }
@@ -1678,6 +2040,12 @@ pub fn poll_fds(
 /// Console descriptor check for terminal ioctls.
 pub fn is_console(process: &Process, fd: u64) -> bool {
     process.files.is_console(fd)
+}
+
+/// Returns the PTY attached to a descriptor and whether it is the master.
+pub fn pty_for_fd(process: &Process, fd: u64) -> Option<(Arc<crate::pty::Pty>, bool)> {
+    let file = process.files.get(fd).ok()?;
+    Some((file.pty.as_ref()?.clone(), file.pty_master))
 }
 
 /// Exists for `poll`: true if `fd` is open.
@@ -1784,9 +2152,12 @@ pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i
             ino: 0,
             device: None,
             pipe: None,
+            pty: None,
+            pty_master: false,
             socket: Some(Arc::new(SocketHandle { id })),
             fb: None,
             eventfd: None,
+            timerfd: None,
             epoll: None,
             directory: false,
             offset: SpinLock::new(0),

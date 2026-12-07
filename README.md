@@ -16,7 +16,7 @@
 
 ---
 
-> **Status: early development.** It boots in QEMU on x86 and ARM targets, runs static user programs, has process signals and a user shell, and provides a tested VirtIO/ext2 persistence path with Guardian disk-region write protection. Dynamic ELF, shared-VM threads, server-side networking, Node.js and the per-program sandbox are still incomplete. Do not use it in production.
+> **Status: early development.** It boots in QEMU on x86 and ARM targets, runs static user programs, has process signals and a user shell, and provides a tested VirtIO/ext2 persistence path with Guardian disk-region write protection. Dynamic ELF, shared-VM threads, server-side networking and Node.js are still incomplete. Do not use it in production.
 
 <p align="center">
   <img src="assets/screenshots/iron-os-boot.png" alt="IRON OS booting through IRON Guardian" width="720">
@@ -36,7 +36,7 @@ It targets **servers and development** first, then Raspberry Pi and, finally, de
 2. **Linux-compatible outside, original inside.** It follows the contract with programs, not Linux's code.
 3. **Security in layers:**
    - separate user address spaces and a kernel privilege boundary;
-   - per-program sandbox (planned, not implemented yet);
+   - per-program sandbox policies (H7.6), without a private file/process view yet;
    - privileged kernel/root;
    - **IRON Guardian**, a boot-time recovery environment. Its VirtIO disk region is protected against kernel-issued writes and covered by a QEMU integrity test.
 4. **Lean.** The CPU sleeps when there is no work, and a failing program dies alone.
@@ -52,15 +52,15 @@ It targets **servers and development** first, then Raspberry Pi and, finally, de
 | Memory | E820/Multiboot2/DTB map, frame allocator, paging, direct map, own heap. |
 | Interrupts | APIC (x86), GICv2 (ARM), 100 Hz timer. A faulting program kills only itself. |
 | Multitasking | Preemptive scheduler; event waits that use no CPU. |
-| Processes | Per-process address spaces, static ELF, `fork`/`vfork`/`execve`/`wait4`, groups/sessions, basic signal delivery/handlers, foreground Ctrl-C, Unix pipes and `poll`/`ppoll`. Shared-VM POSIX threads, full PTYs and dynamic ELF remain incomplete. |
-| Console | Serial/VGA/keyboard input by interrupts; UTF-8 editor, raw/canonical `termios`, nonblocking reads, foreground process group and basic signal delivery. PTYs and full job control remain pending. |
-| Files | VFS/initramfs, Rust utilities, VirtIO block, write-back cache and ext2 import/sync; deletes, renames, truncation and symlinks persist. Live-mount semantics, CSPRNG and broader storage drivers remain pending. |
+| Processes | Per-process address spaces, static ELF, `fork`/`vfork`/`execve`/`wait4`, groups/sessions, basic signal delivery/handlers, foreground Ctrl-C, Unix pipes and `poll`/`ppoll`. Shared-VM POSIX threads, and dynamic ELF remain incomplete; `wait4` returns `rusage` with user/system CPU time. |
+| Console | Serial/VGA/keyboard input by interrupts; UTF-8 editor, raw/canonical `termios`, nonblocking reads, foreground process group, job control (`Ctrl-Z`, `bg`/`fg`, `Ctrl-C`) and Unix98 pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`, controlling terminal, window size). |
+| Files | VFS/initramfs, Rust utilities, VirtIO block, write-back cache and ext2 import/sync; deletes, renames, truncation and symlinks persist. Live-mount semantics and broader storage drivers remain pending; `/dev/random` and `/dev/urandom` need virtio-rng entropy to return bytes. |
 | Text and crypto | Full UTF-8/UTF-16. SHA-256, HMAC and PBKDF2 are tested; kernel CSPRNG (ChaCha20) seeded from virtio-rng when that device exists. |
-| H9 groundwork | Private futex wait/wake, `eventfd2`, `epoll` level/edge/one-shot, private file-backed `mmap`, initial `PT_INTERP` handoff and `CLOCK_MONOTONIC`; QEMU x86-64/i386 tested, still insufficient for glibc/Node.js. |
+| H9 groundwork | Private futex wait/wake, `eventfd2`, `epoll` level/edge/one-shot, `nanosleep`/`clock_nanosleep`, `timerfd`, private file-backed `mmap`, initial `PT_INTERP` handoff and the POSIX clocks; still insufficient for glibc/Node.js. |
 | Storage / Guardian | VirtIO/ext2 persistence survives reboot; kernel rejects writes into Guardian's protected disk range. |
 | Networking (H10) | Own VirtIO driver and IPv4 stack (Ethernet, ARP, ICMP, UDP, TCP client, DHCP, `/etc/resolv.conf`), client sockets with `poll`/`epoll`, a ChaCha20 CSPRNG seeded from virtio-rng and `CLOCK_REALTIME` from the RTC, on x86-64, x86-32 and AArch64 in QEMU. Not yet: listening sockets, loopback, IPv6. |
-| Graphics (B7/H16 preview) | `/dev/fb0` (QEMU std-VGA on x86 with return to the text console, `ramfb` on AArch64) and `/dev/input/mice` (PS/2 mouse on x86, VirtIO mouse on AArch64; VirtIO keyboard on AArch64 feeds the console) and an own graphical desktop, `iron-desktop` (windows, browser, terminals with `/bin/sh`), started at boot with QEMU `-fw_cfg name=opt/iron/desktop,string=1`. Not tried on physical hardware yet. |
-| IRON Browser | Own Rust engine in `apps/iron-browser/` (HTML, DOM, CSS cascade, block/inline layout, software rasterizer, monochrome bar with the IRON logo) and own TLS 1.3/HTTP/DNS stack. Typing `iron-browser` in IRON OS opens it in text mode; `iron-browser --window` opens the graphical version with the mouse. Both open real HTTPS sites and searches in IRON OS and on Linux (QEMU x86-64, x86-32 and AArch64). On Linux `--window` uses an own X11 client (also over `ssh -X`; not yet tried against a real X server). It applies external stylesheets and lays out tables (Hacker News, Wikipedia tables). The graphical browser shows PNG, JPEG, GIF and SVG images (own decoders; no WebP yet). No JavaScript yet, so Google search refuses it; no flexbox or positioned layout. |
+| Graphics (B7/H16 preview) | `/dev/fb0` (QEMU std-VGA on x86 with return to the text console, `ramfb` on AArch64) and `/dev/input/mice` (PS/2 mouse on x86, VirtIO mouse on AArch64; VirtIO keyboard on AArch64 feeds the console) and an own graphical desktop, `iron-desktop` (windows, browser, image folder, terminals running `/bin/sh` on a PTY), started at boot with QEMU `-fw_cfg name=opt/iron/desktop,string=1`. Not tried on physical hardware yet. |
+| IRON Browser | Own Rust engine in `apps/iron-browser/` (HTML, DOM, CSS cascade, block/inline layout, software rasterizer, monochrome bar with the IRON logo) and own TLS 1.3/HTTP/DNS stack. Typing `iron-browser` in IRON OS opens it in text mode; `iron-browser --window` opens the graphical version with the mouse. Both open real HTTPS sites and searches in IRON OS and on Linux (QEMU x86-64, x86-32 and AArch64). On Linux `--window` uses an own X11 client (also over `ssh -X`; not yet tried against a real X server). It applies external stylesheets and lays out tables (Hacker News, Wikipedia tables). The graphical browser shows PNG, JPEG, GIF, SVG and WebP images (own decoders), opens image addresses as images and local folders as an index with thumbnails. The own `iron-js` engine exists as a crate but pages do not execute `<script>` yet, so Google search refuses it; no flexbox or positioned layout. |
 
 **Tests:** the repository includes unit, integration and QEMU scenarios for boot, process lifecycle, signals, terminal I/O, storage persistence and Guardian write protection. On the current host, x86-64 and x86-32 user/process scenarios run in QEMU; AArch64 runtime coverage requires `qemu-system-aarch64`. The full `test-all.sh` suite is reserved for major milestone validation.
 
@@ -108,7 +108,7 @@ On a real PC:
 
 ## Roadmap
 
-1. **H7 — Processes and terminal:** core process lifecycle, basic signals, pipes, console `termios` and the first IRON Shell are working. PTYs, full job control, dynamic ELF and per-program sandbox remain.
+1. **H7 — Processes and terminal:** core process lifecycle, basic signals, pipes, console `termios` and the first IRON Shell are working. PTYs, job control and `rusage` work too. Advanced signals (`SA_SIGINFO`, `sigaltstack`), `clone` thread flags and a POSIX shell remain.
 2. **H8 + G2 — Persistent storage and Guardian:** first VirtIO/ext2 persistence path and kernel-enforced protected Guardian disk region are tested in QEMU. Advanced filesystem operations remain.
 3. **H9 — Node.js and web development:** Linux ABI, POSIX threads, dynamic glibc loader, V8/Node, npm, TypeScript, Vite, Astro, React, Express and Next.js. The acceptance target is creating, building and serving real web applications directly from IRON OS.
 4. **H10 — Networking:** VirtIO-net, TCP/IP, sockets, DHCP, DNS and TLS. Built alongside H9; required for npm installs and remote access.

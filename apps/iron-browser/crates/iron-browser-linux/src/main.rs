@@ -256,6 +256,20 @@ impl LinuxLoader {
 }
 
 impl Loader for LinuxLoader {
+    fn list(&mut self, path: &str) -> Option<Vec<core::browser::DirEntry>> {
+        let entries = std::fs::read_dir(path).ok()?;
+        Some(
+            entries
+                .flatten()
+                .take(4096)
+                .map(|e| core::browser::DirEntry {
+                    name: e.file_name().to_string_lossy().into_owned(),
+                    dir: e.file_type().is_ok_and(|t| t.is_dir()),
+                })
+                .collect(),
+        )
+    }
+
     fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
         let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
         if meta.len() > core::html::MAX_INPUT as u64 {

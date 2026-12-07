@@ -571,7 +571,12 @@ extern "C" fn iron_interrupt(frame: &mut Frame) {
             TICKS.fetch_add(1, Ordering::Relaxed);
             lapic_write(0xb0, 0); // EOI before a possible context switch
             if iron_core::sched::is_initialized() {
-                iron_core::sched::tick();
+                // Charge the tick to user or system time (wait4 rusage).
+                if frame.cs & 3 == 3 {
+                    iron_core::sched::tick_user();
+                } else {
+                    iron_core::sched::tick_system();
+                }
             }
         }
         vector if vector == SPURIOUS_VECTOR as u64 => {}

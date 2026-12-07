@@ -17,7 +17,7 @@
 //!   `width`, `height`, `font-size`, `font-weight`, `text-align`,
 //!   `text-decoration`, `white-space` (normal, pre);
 //! - units: `px`, `em`, `rem`, `%`, unitless `0`; colours `#rgb`, `#rrggbb`,
-//!   `rgb()`, `rgba()` (alpha 0 = transparent) and 18 named colours.
+//!   `rgb()`, `rgba()` (with alpha) and 18 named colours.
 
 #![no_std]
 
@@ -179,14 +179,17 @@ pub fn parse_color(text: &str) -> Option<Color> {
             Some(part) => {
                 let (value, unit) = parse_number(part)?;
                 let value = if unit == "%" { value / 100 } else { value };
-                if value <= 0 { 0 } else { 255 }
+                (i64::from(value.clamp(0, 1000)) * 255 + 500) / 1000
             }
             None => 255,
         };
         if alpha == 0 {
             return Some(Color::TRANSPARENT);
         }
-        return Some(Color::rgb(channels[0], channels[1], channels[2]));
+        return Some(Color {
+            a: alpha as u8,
+            ..Color::rgb(channels[0], channels[1], channels[2])
+        });
     }
     NAMED_COLORS
         .iter()
@@ -587,6 +590,62 @@ pub enum WhiteSpace {
     Pre,
 }
 
+/// `position`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+}
+
+/// `justify-content` along the main axis of a flex container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    End,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// `align-items` / `align-self` across the main axis (`baseline` is laid
+/// out as `start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Stretch,
+    Start,
+    End,
+    Center,
+}
+
+/// Flex container properties (`display: flex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flex {
+    /// `flex-direction: column | column-reverse`.
+    pub column: bool,
+    /// `row-reverse` / `column-reverse`.
+    pub reverse: bool,
+    /// `flex-wrap: wrap | wrap-reverse`.
+    pub wrap: bool,
+    pub justify: Justify,
+    pub align: Align,
+    /// `row-gap`, `column-gap`.
+    pub gap: [Length; 2],
+}
+
+impl Flex {
+    pub const INITIAL: Flex = Flex {
+        column: false,
+        reverse: false,
+        wrap: false,
+        justify: Justify::Start,
+        align: Align::Stretch,
+        gap: [Length::Px(0); 2],
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BorderSide {
     pub width: i32,
@@ -627,9 +686,25 @@ pub struct ComputedStyle {
     pub vertical_align: VerticalAlign,
     /// `border-spacing` in px (inherited; one value for both axes).
     pub border_spacing: i32,
-    /// `position: absolute | fixed`: taken out of the flow. Positioned
-    /// layout is not implemented yet, so such boxes are not laid out.
-    pub out_of_flow: bool,
+    pub position: Position,
+    /// `top`, `right`, `bottom`, `left` (for positioned boxes).
+    pub offsets: [Length; 4],
+    /// `display: flex`: the box lays its children out as flex items.
+    pub flex_container: bool,
+    pub flex: Flex,
+    /// `flex-grow` and `flex-shrink` in thousandths (`1` → 1000).
+    pub grow: i32,
+    pub shrink: i32,
+    /// `flex-basis` (`auto` → use `width`/`height`).
+    pub basis: Length,
+    pub align_self: Option<Align>,
+    /// `float: left | right` (laid out as a shrink-to-fit block).
+    pub float: Option<TextAlign>,
+    /// `visibility: visible` (inherited): hidden boxes keep their space
+    /// but are not painted.
+    pub visible: bool,
+    /// `opacity` from 0 to 255 (0: the box and its contents are not painted).
+    pub opacity: u8,
     /// `overflow: hidden | clip` (content past a fixed height is dropped).
     pub clips: bool,
 }
@@ -651,9 +726,24 @@ impl ComputedStyle {
         height: Length::Auto,
         vertical_align: VerticalAlign::Baseline,
         border_spacing: 0,
-        out_of_flow: false,
+        position: Position::Static,
+        offsets: [Length::Auto; 4],
+        flex_container: false,
+        flex: Flex::INITIAL,
+        grow: 0,
+        shrink: 1000,
+        basis: Length::Auto,
+        align_self: None,
+        float: None,
+        visible: true,
+        opacity: 255,
         clips: false,
     };
+
+    /// `position: absolute | fixed`: taken out of the normal flow.
+    pub fn out_of_flow(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+    }
 
     /// Initial values with inherited properties taken from `parent`.
     pub fn inherit_from(parent: &ComputedStyle) -> Self {
@@ -665,6 +755,7 @@ impl ComputedStyle {
             text_align: parent.text_align,
             white_space: parent.white_space,
             border_spacing: parent.border_spacing,
+            visible: parent.visible,
             ..Self::INITIAL
         }
     }
@@ -705,6 +796,26 @@ fn border_style(word: &str) -> Option<bool> {
     }
 }
 
+fn flex_direction(style: &mut ComputedStyle, word: &str) {
+    match word {
+        "row" | "row-reverse" | "column" | "column-reverse" => {
+            style.flex.column = word.starts_with("column");
+            style.flex.reverse = word.ends_with("reverse");
+        }
+        _ => {}
+    }
+}
+
+fn align(word: &str) -> Option<Align> {
+    Some(match word.split_ascii_whitespace().last()? {
+        "stretch" | "normal" => Align::Stretch,
+        "flex-start" | "start" | "self-start" | "baseline" | "first" | "last" => Align::Start,
+        "flex-end" | "end" | "self-end" => Align::End,
+        "center" => Align::Center,
+        _ => return None,
+    })
+}
+
 /// Applies one declaration. `parent` provides `inherit` and `em` for font-size.
 fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
     let lower = value.to_ascii_lowercase();
@@ -721,8 +832,9 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
     let words: Vec<&str> = value.split_ascii_whitespace().collect();
     match name {
         "display" => {
-            style.display = match lower.as_str() {
-                "block" | "flex" | "grid" | "flow-root" | "table-caption" => Display::Block,
+            let display = match lower.as_str() {
+                "flex" => Display::Block,
+                "block" | "grid" | "flow-root" | "table-caption" => Display::Block,
                 "inline" | "inline-block" | "inline-flex" | "inline-grid" | "contents" => {
                     Display::Inline
                 }
@@ -735,7 +847,9 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 "table-row" => Display::TableRow,
                 "table-cell" => Display::TableCell,
                 _ => return,
-            }
+            };
+            style.flex_container = lower == "flex";
+            style.display = display;
         }
         "color" => {
             if let Some(c) = parse_color(value) {
@@ -743,7 +857,14 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             }
         }
         "background" | "background-color" => {
-            if let Some(c) = words.iter().find_map(|w| parse_color(w)) {
+            // Colour functions contain spaces: try them whole first.
+            let function = lower
+                .find("rgb")
+                .and_then(|i| Some(&value[i..=i + lower[i..].find(')')?]));
+            if let Some(c) = function
+                .and_then(parse_color)
+                .or_else(|| words.iter().find_map(|w| parse_color(w)))
+            {
                 style.background = c;
             } else if lower == "none" {
                 style.background = Color::TRANSPARENT;
@@ -802,7 +923,145 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 _ => VerticalAlign::Baseline,
             }
         }
-        "position" => style.out_of_flow = matches!(lower.as_str(), "absolute" | "fixed"),
+        "position" => {
+            style.position = match lower.as_str() {
+                "static" => Position::Static,
+                "relative" | "sticky" => Position::Relative,
+                "absolute" => Position::Absolute,
+                "fixed" => Position::Fixed,
+                _ => return,
+            }
+        }
+        "top" | "right" | "bottom" | "left" => {
+            if let Some(l) = parse_length(value, em, true) {
+                let i = SIDES.iter().position(|s| *s == name).unwrap_or(0);
+                style.offsets[i] = l;
+            }
+        }
+        "inset" => {
+            let values: Option<Vec<Length>> =
+                words.iter().map(|w| parse_length(w, em, true)).collect();
+            if let Some(sides) = values.as_deref().and_then(four) {
+                style.offsets = sides;
+            }
+        }
+        "visibility" => {
+            style.visible = match lower.as_str() {
+                "visible" => true,
+                "hidden" | "collapse" => false,
+                _ => return,
+            }
+        }
+        "opacity" => {
+            let (n, unit) = match parse_number(&lower) {
+                Some((n, "")) => (n, 1000),
+                Some((n, "%")) => (n, 100_000),
+                _ => return,
+            };
+            style.opacity = (i64::from(n.clamp(0, unit)) * 255 / i64::from(unit)) as u8;
+        }
+        "float" => {
+            style.float = match lower.as_str() {
+                "left" | "inline-start" => Some(TextAlign::Left),
+                "right" | "inline-end" => Some(TextAlign::Right),
+                "none" => None,
+                _ => return,
+            }
+        }
+        "flex-direction" => flex_direction(style, &lower),
+        "flex-wrap" => style.flex.wrap = lower.starts_with("wrap"),
+        "flex-flow" => {
+            for w in &words {
+                let w = w.to_ascii_lowercase();
+                if w.starts_with("wrap") || w == "nowrap" {
+                    style.flex.wrap = w != "nowrap";
+                } else {
+                    flex_direction(style, &w);
+                }
+            }
+        }
+        "justify-content" => {
+            style.flex.justify = match words.last().map(|w| w.to_ascii_lowercase()).as_deref() {
+                Some("flex-start" | "start" | "left" | "normal") => Justify::Start,
+                Some("flex-end" | "end" | "right") => Justify::End,
+                Some("center") => Justify::Center,
+                Some("space-between") => Justify::SpaceBetween,
+                Some("space-around") => Justify::SpaceAround,
+                Some("space-evenly") => Justify::SpaceEvenly,
+                _ => return,
+            }
+        }
+        "align-items" => {
+            if let Some(a) = align(&lower) {
+                style.flex.align = a;
+            }
+        }
+        "align-self" => style.align_self = if lower == "auto" { None } else { align(&lower) },
+        "gap" | "grid-gap" | "row-gap" | "column-gap" | "grid-row-gap" | "grid-column-gap" => {
+            let values: Option<Vec<Length>> = words
+                .iter()
+                .map(|w| {
+                    if w.eq_ignore_ascii_case("normal") {
+                        Some(Length::Px(0))
+                    } else {
+                        parse_length(w, em, false)
+                    }
+                })
+                .collect();
+            let Some(values) = values else { return };
+            match (name, values.as_slice()) {
+                ("gap" | "grid-gap", [a]) => style.flex.gap = [*a, *a],
+                ("gap" | "grid-gap", [a, b]) => style.flex.gap = [*a, *b],
+                ("row-gap" | "grid-row-gap", [a]) => style.flex.gap[0] = *a,
+                ("column-gap" | "grid-column-gap", [a]) => style.flex.gap[1] = *a,
+                _ => {}
+            }
+        }
+        "flex-grow" | "flex-shrink" => {
+            if let Some((n, "")) = parse_number(&lower) {
+                if n >= 0 {
+                    if name == "flex-grow" {
+                        style.grow = n
+                    } else {
+                        style.shrink = n
+                    }
+                }
+            }
+        }
+        "flex-basis" => {
+            if lower == "content" {
+                style.basis = Length::Auto;
+            } else if let Some(l) = parse_length(value, em, true) {
+                style.basis = l;
+            }
+        }
+        "flex" => {
+            let (grow, shrink, basis) = match lower.as_str() {
+                "none" => (0, 0, Length::Auto),
+                "auto" => (1000, 1000, Length::Auto),
+                "initial" => (0, 1000, Length::Auto),
+                _ => {
+                    let mut numbers = Vec::new();
+                    let mut basis = None;
+                    for w in &words {
+                        match parse_number(w) {
+                            Some((n, "")) if basis.is_none() || numbers.len() < 2 => {
+                                numbers.push(n.max(0))
+                            }
+                            _ => basis = Some(parse_length(w, em, true).unwrap_or(Length::Auto)),
+                        }
+                    }
+                    match numbers.as_slice() {
+                        [] => (1000, 1000, basis.unwrap_or(Length::Auto)),
+                        [g] => (*g, 1000, basis.unwrap_or(Length::Px(0))),
+                        [g, s, ..] => (*g, *s, basis.unwrap_or(Length::Px(0))),
+                    }
+                }
+            };
+            style.grow = grow;
+            style.shrink = shrink;
+            style.basis = basis;
+        }
         "overflow" | "overflow-y" => {
             style.clips = matches!(
                 words.first().map(|w| w.to_ascii_lowercase()).as_deref(),
@@ -937,7 +1196,10 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
 
 fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) {
     match name {
-        "display" => style.display = source.display,
+        "display" => {
+            style.display = source.display;
+            style.flex_container = source.flex_container;
+        }
         "color" => style.color = source.color,
         "background" | "background-color" => style.background = source.background,
         "font-size" => style.font_size = source.font_size,
@@ -947,7 +1209,22 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "white-space" => style.white_space = source.white_space,
         "vertical-align" => style.vertical_align = source.vertical_align,
         "border-spacing" => style.border_spacing = source.border_spacing,
-        "position" => style.out_of_flow = source.out_of_flow,
+        "position" => style.position = source.position,
+        "top" => style.offsets[0] = source.offsets[0],
+        "right" => style.offsets[1] = source.offsets[1],
+        "bottom" => style.offsets[2] = source.offsets[2],
+        "left" => style.offsets[3] = source.offsets[3],
+        "float" => style.float = source.float,
+        "visibility" => style.visible = source.visible,
+        "opacity" => style.opacity = source.opacity,
+        "flex-direction" | "flex-wrap" | "flex-flow" | "justify-content" | "align-items"
+        | "gap" => style.flex = source.flex,
+        "flex" | "flex-grow" | "flex-shrink" | "flex-basis" => {
+            style.grow = source.grow;
+            style.shrink = source.shrink;
+            style.basis = source.basis;
+        }
+        "align-self" => style.align_self = source.align_self,
         "overflow" | "overflow-y" => style.clips = source.clips,
         "width" => style.width = source.width,
         "height" => style.height = source.height,
@@ -1223,6 +1500,8 @@ mod tests {
         assert_eq!(parse_color("#102030"), Some(Color::rgb(0x10, 0x20, 0x30)));
         assert_eq!(parse_color("rgb(1, 2, 300)"), Some(Color::rgb(1, 2, 255)));
         assert_eq!(parse_color("rgba(1,2,3,0)"), Some(Color::TRANSPARENT));
+        assert_eq!(parse_color("rgba(1,2,3,0.5)").map(|c| c.a), Some(128));
+        assert_eq!(parse_color("rgb(1 2 3 / 25%)").map(|c| c.a), Some(64));
         assert_eq!(parse_color("Navy"), Some(Color::rgb(0, 0, 128)));
         assert_eq!(parse_color("#12"), None);
         assert_eq!(parse_length("1.5em", 20, false), Some(Length::Px(30)));

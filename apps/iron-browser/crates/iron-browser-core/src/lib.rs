@@ -229,6 +229,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_and_transparent_overlays_are_not_painted() {
+        let html = "<html><body style=\"margin: 0\">\
+            <div style=\"position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: #000; opacity: 0\">a</div>\
+            <div style=\"position: absolute; top: 0; left: 0; width: 40px; height: 40px; background: #000; visibility: hidden\"></div>\
+            <div style=\"position: absolute; top: 50px; left: 0; width: 40px; height: 40px; background: rgba(0, 0, 0, 0.5)\"></div>\
+            </body></html>";
+        let mut options = Options::new(200, 100, "x");
+        options.chrome = false;
+        let page = render(html.as_bytes(), &options).unwrap();
+        assert_eq!(page.canvas.pixel(100, 30), [255; 3]);
+        assert_eq!(page.canvas.pixel(10, 10), [255; 3]);
+        // Half-transparent black over white: mid grey.
+        assert_eq!(page.canvas.pixel(10, 60), [127; 3]);
+    }
+
+    #[test]
     fn self_test_is_stable() {
         let (w, h) = SELF_TEST_VIEWPORT;
         let page = render(

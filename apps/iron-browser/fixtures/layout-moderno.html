@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html><head><title>Layout moderno</title>
+<style>
+body { margin: 0; font-family: sans-serif; background: #f4f4f4; }
+header { display: flex; align-items: center; gap: 16px; background: #000; color: #fff; padding: 8px 16px; }
+header .logo { font-weight: bold; }
+header nav { display: flex; gap: 12px; margin-left: auto; }
+header a { color: #ffd400; }
+main { display: flex; gap: 16px; padding: 16px; flex-wrap: wrap; }
+.card { flex: 1 1 200px; background: #fff; border: 1px solid #999; padding: 12px; position: relative; }
+.card .tag { position: absolute; top: 4px; right: 4px; background: #ffd400; padding: 0 4px; }
+.col { display: flex; flex-direction: column; gap: 6px; }
+.fila { display: flex; justify-content: space-between; }
+footer { position: fixed; bottom: 0; left: 0; right: 0; background: #000; color: #fff; padding: 4px 16px; }
+.izq { float: left; width: 120px; background: #ddd; }
+.der { float: right; background: #ccc; }
+</style></head>
+<body>
+<header><span class="logo">IRON</span><span>Navegador</span>
+<nav><a href="#a">Inicio</a><a href="#b">Imágenes</a><a href="#c">Ayuda</a></nav></header>
+<main>
+<div class="card"><span class="tag">nuevo</span><h3>Flexbox</h3><div class="col"><span>fila</span><span>columna</span><span>gap</span></div></div>
+<div class="card"><h3>Position</h3><p>relative, absolute y fixed con top, right, bottom y left.</p></div>
+<div class="card"><h3>Floats</h3><div class="izq">izquierda</div><div class="der">derecha</div></div>
+<div class="card"><div class="fila"><span>izquierda</span><span>centro</span><span>derecha</span></div></div>
+</main>
+<footer>pie fijo abajo</footer>
+</body></html>

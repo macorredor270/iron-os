@@ -114,11 +114,33 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'
     }
 }
 
-fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
+fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alpha: u8) {
+    // `opacity` multiplies down the tree; fully transparent boxes vanish.
+    let alpha = (u16::from(alpha) * u16::from(b.style.opacity) / 255) as u8;
+    if alpha == 0 {
+        return;
+    }
+    if b.style.visible {
+        paint_own(list, b, images, alpha);
+    }
+    for child in &b.children {
+        paint_box(list, child, images, alpha);
+    }
+}
+
+fn fade(c: Color, alpha: u8) -> Color {
+    Color {
+        a: (u16::from(c.a) * u16::from(alpha) / 255) as u8,
+        ..c
+    }
+}
+
+/// Background, borders, marker and text of one box.
+fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alpha: u8) {
     let bb = b.border_box();
-    push_rect(list, bb, b.style.background);
+    push_rect(list, bb, fade(b.style.background, alpha));
     let e = b.border;
-    let c = |i: usize| b.style.border[i].color.unwrap_or(b.style.color);
+    let c = |i: usize| fade(b.style.border[i].color.unwrap_or(b.style.color), alpha);
     push_rect(
         list,
         Rect {
@@ -169,9 +191,6 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
             push_fragment(list, f, images);
         }
     }
-    for child in &b.children {
-        paint_box(list, child, images);
-    }
 }
 
 /// Canvas background: the root's background, else the body's (CSS propagation), else white.
@@ -210,7 +229,7 @@ pub fn build_display_list_with_images(layout: &Layout, images: Images<'_>) -> Ve
         canvas_background(layout),
     );
     if let Some(root) = &layout.root {
-        paint_box(&mut list, root, images);
+        paint_box(&mut list, root, images, 255);
     }
     list
 }
@@ -313,6 +332,7 @@ impl Canvas {
         if color.is_transparent() {
             return;
         }
+        let a = u32::from(color.a);
         let x0 = rect.x.max(0) as usize;
         let y0 = rect.y.max(0) as usize;
         let x1 = (i64::from(rect.x) + i64::from(rect.w)).clamp(0, self.width as i64) as usize;
@@ -320,9 +340,16 @@ impl Canvas {
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = (y * self.width + x) * 3;
-                self.pixels[i] = color.r;
-                self.pixels[i + 1] = color.g;
-                self.pixels[i + 2] = color.b;
+                if a == 255 {
+                    self.pixels[i] = color.r;
+                    self.pixels[i + 1] = color.g;
+                    self.pixels[i + 2] = color.b;
+                } else {
+                    for (k, v) in [color.r, color.g, color.b].into_iter().enumerate() {
+                        let below = u32::from(self.pixels[i + k]);
+                        self.pixels[i + k] = ((u32::from(v) * a + below * (255 - a)) / 255) as u8;
+                    }
+                }
             }
         }
     }

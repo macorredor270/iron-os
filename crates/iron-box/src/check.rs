@@ -758,6 +758,142 @@ fn check_epoll() {
     let _ = sys::write_all(1, b"EPOLL-EDGE-ONESHOT-OK\n");
 }
 
+fn check_timerfd() {
+    let to_ns = |time: iron_rt::sys::Timespec| (time.sec as i64) * 1_000_000_000 + time.nsec as i64;
+    let before = to_ns(
+        sys::clock_gettime(1).unwrap_or_else(|_| fail("CLOCK_MONOTONIC before nanosleep failed")),
+    );
+    sys::nanosleep(0, 50_000_000).unwrap_or_else(|_| fail("nanosleep failed"));
+    let after = to_ns(
+        sys::clock_gettime(1).unwrap_or_else(|_| fail("CLOCK_MONOTONIC after nanosleep failed")),
+    );
+    if after.saturating_sub(before) < 40_000_000 {
+        fail("nanosleep returned before 40 ms");
+    }
+
+    // An absolute deadline already in the past must return at once.
+    let now = to_ns(sys::clock_gettime(1).unwrap_or_else(|_| fail("CLOCK_MONOTONIC failed")));
+    sys::clock_nanosleep(1, sys::TIMER_ABSTIME, 0, (now - 1_000_000) as i64)
+        .unwrap_or_else(|_| fail("clock_nanosleep with a past deadline failed"));
+
+    let fd = sys::timerfd_create(1, 0).unwrap_or_else(|_| fail("timerfd_create failed"));
+    sys::timerfd_settime(fd, 0, (0, 0), (0, 50_000_000))
+        .unwrap_or_else(|_| fail("timerfd_settime failed"));
+    let mut count = [0u8; 8];
+    let read = sys::read(fd, &mut count).unwrap_or_else(|_| fail("timerfd read failed"));
+    if read != 8 || u64::from_le_bytes(count) != 1 {
+        fail("timerfd read did not report one expiration");
+    }
+    let ((interval, _), (remaining, _)) =
+        sys::timerfd_gettime(fd).unwrap_or_else(|_| fail("timerfd_gettime failed"));
+    if interval != 0 || remaining != 0 {
+        fail("one-shot timerfd stayed armed after firing");
+    }
+    let _ = sys::write_all(1, b"TIMERFD-NANOSLEEP-OK\n");
+}
+
+fn check_unix98_pty() {
+    let (master, slave) =
+        sys::openpty().unwrap_or_else(|_| fail("posix_openpt/grantpt/unlockpt failed"));
+    let slave_path = sys::ptsname(master).unwrap_or_else(|_| fail("ptsname/TIOCGPTN failed"));
+    let second_slave = sys::openat(AT_FDCWD, &slave_path, sys::O_RDWR | sys::O_NOCTTY, 0)
+        .unwrap_or_else(|_| fail("opening /dev/pts/N failed"));
+
+    let mut termios = sys::tcgetattr(slave).unwrap_or_else(|_| fail("PTY TCGETS failed"));
+    termios.lflag = ICANON; // canonical input, echo disabled for deterministic output
+    sys::tcsetattr(slave, &termios).unwrap_or_else(|_| fail("PTY TCSETS failed"));
+
+    if sys::write_all(master, b"typed line\n").is_err() {
+        fail("PTY master input write failed");
+    }
+    let mut input = [0u8; 32];
+    let count =
+        sys::read(slave, &mut input).unwrap_or_else(|_| fail("PTY slave canonical read failed"));
+    if &input[..count] != b"typed line\n" {
+        fail("PTY canonical input mismatch");
+    }
+
+    let mut winsize = [30u16, 100, 800, 600];
+    if sys::ioctl(slave, sys::TIOCSWINSZ, winsize.as_mut_ptr() as usize).is_err() {
+        fail("PTY TIOCSWINSZ failed");
+    }
+    let mut actual = [0u16; 4];
+    if sys::ioctl(master, sys::TIOCGWINSZ, actual.as_mut_ptr() as usize).is_err()
+        || actual != winsize
+    {
+        fail("PTY TIOCGWINSZ mismatch");
+    }
+
+    // A forked child becomes a new session leader and acquires the slave as
+    // its controlling terminal, then establishes its foreground process group.
+    let child = sys::fork().unwrap_or_else(|_| fail("PTY fork failed"));
+    if child == 0 {
+        if sys::setsid().is_err() {
+            fail("PTY child setsid failed");
+        }
+        if sys::ioctl(slave, sys::TIOCSCTTY, 0).is_err() {
+            fail("PTY TIOCSCTTY failed");
+        }
+        let pgid = sys::getpgrp().unwrap_or_else(|_| fail("PTY child getpgrp failed"));
+        if sys::tcgetpgrp(slave) != Ok(pgid) {
+            fail("PTY foreground group was not initialized");
+        }
+        if sys::tcsetpgrp(slave, pgid).is_err() {
+            fail("PTY tcsetpgrp failed");
+        }
+        if sys::write_all(slave, b"PTY-CONTROLLING-TTY-OK\n").is_err() {
+            fail("PTY slave output failed");
+        }
+        sys::exit_group(0);
+    }
+    let (reaped, status) = sys::waitpid(child, 0).unwrap_or_else(|_| fail("PTY child wait failed"));
+    if reaped != child as usize || status != 0 {
+        fail("PTY child did not exit cleanly");
+    }
+    let mut output = [0u8; 64];
+    let count =
+        sys::read(master, &mut output).unwrap_or_else(|_| fail("PTY master output read failed"));
+    if &output[..count] != b"PTY-CONTROLLING-TTY-OK\n" {
+        fail("PTY master output mismatch");
+    }
+
+    sys::close(second_slave).unwrap_or_else(|_| fail("PTY second slave close failed"));
+    sys::close(slave).unwrap_or_else(|_| fail("PTY slave close failed"));
+    sys::close(master).unwrap_or_else(|_| fail("PTY master close failed"));
+    let _ = sys::write_all(1, b"UNIX98-PTY-CONTROLLING-TTY-OK\n");
+}
+
+fn check_wait4_rusage() {
+    let child = sys::fork().unwrap_or_else(|_| fail("rusage fork failed"));
+    if child == 0 {
+        let start =
+            sys::clock_gettime(1).unwrap_or_else(|_| fail("rusage clock_gettime start failed"));
+        loop {
+            let now =
+                sys::clock_gettime(1).unwrap_or_else(|_| fail("rusage clock_gettime loop failed"));
+            let elapsed = (now.sec as i64 - start.sec as i64) * 1_000_000_000
+                + (now.nsec as i64 - start.nsec as i64);
+            if elapsed >= 200_000_000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        sys::exit_group(0);
+    }
+    let (reaped, status, usage) =
+        sys::wait4(child, 0).unwrap_or_else(|_| fail("wait4 with rusage failed"));
+    if reaped != child as usize || status != 0 {
+        fail("wait4 rusage child status mismatch");
+    }
+    if usage.utime.sec < 0
+        || usage.utime.usec < 0
+        || (usage.utime.sec == 0 && usage.utime.usec == 0)
+    {
+        fail("wait4 did not report child user CPU time");
+    }
+    let _ = sys::write_all(1, b"WAIT4-RUSAGE-CPU-OK\n");
+}
+
 fn check_private_futex_abi() {
     const FUTEX_WAIT_PRIVATE: usize = 128;
     const FUTEX_WAKE_PRIVATE: usize = 129;
@@ -778,8 +914,13 @@ fn main() -> i32 {
     check_eventfd();
     let _ = sys::write_all(1, b"[check] epoll\n");
     check_epoll();
+    check_timerfd();
     let _ = sys::write_all(1, b"[check] private futex ABI\n");
     check_private_futex_abi();
+    let _ = sys::write_all(1, b"[check] Unix98 PTY\n");
+    check_unix98_pty();
+    let _ = sys::write_all(1, b"[check] wait4 rusage\n");
+    check_wait4_rusage();
     let _ = sys::write_all(1, b"[check] job control\n");
     check_job_control();
     let _ = sys::write_all(1, b"[check] signals\n");

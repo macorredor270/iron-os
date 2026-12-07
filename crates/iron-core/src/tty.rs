@@ -26,6 +26,7 @@ pub const ICANON: u32 = 0x0002;
 pub const ECHO: u32 = 0x0008;
 pub const ECHOE: u32 = 0x0010;
 pub const ISIG: u32 = 0x0001;
+pub const TOSTOP: u32 = 0x0100;
 pub const VTIME: usize = 5;
 pub const VMIN: usize = 6;
 pub const VERASE: usize = 2;
@@ -85,7 +86,7 @@ impl Termios {
         self.iflag == default.iflag
             && self.oflag == default.oflag
             && self.cflag == default.cflag
-            && self.lflag & !(ICANON | ECHO | ECHOE | ISIG) == 0
+            && self.lflag & !(ICANON | ECHO | ECHOE | ISIG | TOSTOP) == 0
             // When echo is enabled, visual erase is implemented only with ECHOE.
             && (self.lflag & ECHO == 0 || self.lflag & ECHOE != 0)
             // Noncanonical VMIN/VTIME values are implemented by read().
@@ -167,6 +168,11 @@ impl LineDiscipline {
     /// True when a read can complete without more input.
     pub fn readable(&self) -> bool {
         !self.ready.is_empty() || self.end_of_file
+    }
+
+    /// Number of completed bytes waiting for a reader (`FIONREAD`).
+    pub fn pending_bytes(&self) -> usize {
+        self.ready.len()
     }
 
     /// Takes up to `buffer.len()` bytes of completed input. `None` when a

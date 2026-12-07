@@ -14,9 +14,9 @@ El objetivo prioritario son servidores y entornos de desarrollo. Después llegar
 2. **Compatible con Linux por fuera, propio por dentro.** Se implementa el contrato ABI (syscalls, ELF y semánticas) sin copiar el código de Linux.
 3. **Aislamiento por etapas.**
    - Los procesos de usuario se ejecutan sin privilegios y con espacios de direcciones separados.
-   - El sandbox por programa, las señales y el control de permisos todavía están en desarrollo.
+   - El sandbox por programa (H7.6) aplica políticas declarativas de ficheros, red, dispositivos, `spawn`, `exec` y señales; las señales siguen siendo parciales.
    - El kernel es privilegiado.
-   - IRON Guardian es un entorno de recuperación separado del sistema normal; no es un quinto nivel de privilegio de CPU. La protección de su zona de disco frente al kernel está pendiente de H8/G2.
+   - IRON Guardian es un entorno de recuperación separado del sistema normal; no es un quinto nivel de privilegio de CPU. La protección de su zona de disco frente al kernel está implementada y probada en QEMU (G2).
 4. **Eficaz y ligero.** La CPU duerme cuando no hay trabajo. Un fallo de usuario termina el proceso afectado, no debería derribar el kernel.
 5. **Del PC x86 con SSE2 al servidor ARM de 64 bits.** x86-64, x86-32 y AArch64 son los targets activos. ARMv7 está congelado en su etapa de arranque.
 6. **Nada se da por hecho sin prueba.** Un paso se cierra con pruebas en QEMU para las arquitecturas activas; compilar un target no equivale a demostrar que arranca.
@@ -81,13 +81,13 @@ Cada arquitectura aporta las piezas específicas de su hardware: tablas de pági
 ## 5. Las piezas de IRON Core
 
 - **Memoria y procesos.** Cada proceso tiene su propio espacio de direcciones. El ELF loader prepara la pila inicial, `argv`, `envp` y `auxv`. `fork` copia las páginas de usuario; `execve` reemplaza la imagen; `wait4` recoge procesos terminados. Los punteros de usuario se validan en los límites de syscall.
-- **Límites de proceso.** Los procesos pueden heredar descriptores y directorio actual. Se conservan estados zombie hasta `wait4`. `vfork` comparte temporalmente la memoria y bloquea al padre hasta `execve` o salida; `CLONE_VM` por sí solo, `CLONE_THREAD`, `CLONE_CHILD_CLEARTID`, futexes y robust-futex registration no están implementados. Los grupos/sesiones tienen syscalls básicas, pero no hay job control ni señales completas.
-- **Page protections.** La API actual solo acepta `mmap` anónimo privado (`MAP_PRIVATE|MAP_ANONYMOUS`) con `PROT_READ` combinado opcionalmente con `PROT_WRITE` o `PROT_EXEC`; nunca permite simultáneamente escritura y ejecución (W^X). `MAP_SHARED`, mapeos de archivo, `PROT_NONE` y permisos solo-escritura/solo-ejecución devuelven `ENOSYS`: no se simulan como memoria privada o más permisiva. `munmap` valida overflow, alineación y longitud no nula; `mprotect` aplica solo permisos representables. `madvise` valida que el rango esté mapeado y solo ignora consejos no mutantes (`NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`); otros consejos conocidos devuelven `ENOSYS`. La protección NX depende de la arquitectura; x86-32 no tiene NX en su modo de paginación.
+- **Límites de proceso.** Los procesos pueden heredar descriptores y directorio actual. Se conservan estados zombie hasta `wait4`, que devuelve `rusage` con CPU de usuario y sistema. `vfork` comparte temporalmente la memoria y bloquea al padre hasta `execve` o salida. Hay futex privado, `eventfd2`, `epoll`, grupos/sesiones y job control (`Ctrl-Z`, `bg`/`fg`, `Ctrl-C`); `CLONE_VM` por sí solo, `CLONE_THREAD`, `CLONE_CHILD_CLEARTID`, futex compartido y robust-futex registration siguen pendientes.
+- **Page protections.** `mmap` acepta mapas anónimos privados y mapas privados de archivos regulares del VFS (`MAP_PRIVATE`), copiando el contenido a páginas privadas. `PROT_READ` se combina opcionalmente con `PROT_WRITE` o `PROT_EXEC`, nunca ambos (W^X). `MAP_SHARED`, `PROT_NONE` y permisos solo-escritura/solo-ejecución devuelven `ENOSYS`. `munmap` valida overflow, alineación y longitud no nula; `mprotect` aplica solo permisos representables y `madvise` solo consejos no mutantes. La protección NX depende de la arquitectura; x86-32 no tiene NX en su modo de paginación.
 - **Interrupciones y tiempo.** APIC en x86 y GICv2/timer genérico en AArch64; tick de 100 Hz. La planificación actual utiliza una CPU. En ARM, los núcleos secundarios se aparcan.
 - **Planificador.** Round-robin preventivo, quantum de 10 ms, `sleep_ms`, `yield_now` y esperas por eventos que no consumen CPU.
-- **VFS y descriptores.** Árbol en memoria con reglas de rutas Linux, initramfs CPIO, descriptores por proceso, enlaces y dispositivos básicos. La información se pierde al reiniciar: H8 añadirá almacenamiento persistente.
-- **Pipes y TTY.** `pipe`/`pipe2`, lectura y escritura bloqueantes/no bloqueantes, EOF/EPIPE y `poll`/`ppoll` con espera. La consola tiene editor canónico UTF-8 y `termios` básico para cambiar entre canónico y raw (`VMIN=1`, `VTIME=0`); `ECHO`/`ECHOE` son configurables. El estado es global para una sola consola. No hay `ISIG`, temporizadores, ptys ni control de trabajos.
-- **Texto y criptografía.** UTF-8/UTF-16, SHA-256, HMAC y PBKDF2 con vectores conocidos. No hay CSPRNG: `getrandom` devuelve `ENOSYS` salvo petición explícita `GRND_INSECURE`, que usa xorshift64*. `/dev/random` y `/dev/urandom` existen pero sus lecturas también devuelven `ENOSYS` hasta disponer de entropía criptográfica.
+- **VFS y descriptores.** Árbol en memoria con reglas de rutas Linux, initramfs CPIO, descriptores por proceso, enlaces y dispositivos básicos. Sobre VirtIO-blk hay caché write-back y ext2 con importación/sync explícito (altas, borrados, renombrados, truncados y symlinks persistentes tras reiniciar); no es todavía un montaje vivo.
+- **Pipes y TTY.** `pipe`/`pipe2`, lectura y escritura bloqueantes/no bloqueantes, EOF/EPIPE y `poll`/`ppoll` con espera. La consola y los PTY Unix98 (`/dev/ptmx`, `/dev/pts/N`) tienen `termios` canónico/raw, `ECHO`/`ECHOE`, `ISIG`, las cuatro combinaciones `VMIN`/`VTIME`, terminal de control y grupos foreground. El job control (`Ctrl-Z`, `bg`/`fg`, `Ctrl-C`) está probado en las tres arquitecturas; faltan opciones menores de la disciplina de línea.
+- **Texto y criptografía.** UTF-8/UTF-16, SHA-256, HMAC y PBKDF2 con vectores conocidos. ChaCha20 sembrado desde virtio-rng respalda `getrandom` seguro, `/dev/random` y `/dev/urandom`; sin semilla devuelven `ENOSYS` en lugar de bytes predecibles. `GRND_INSECURE` usa el xorshift por proceso, apto solo para usos no criptográficos.
 - **IRON Guardian.** Mantiene copias conocidas de kernels en una zona del disco, compara SHA-256, y ofrece recuperación con contraseña PBKDF2-HMAC-SHA256. La contraseña y los hashes no convierten el disco en un arranque autenticado: faltan firmas, Secure Boot y protección de la zona frente al sistema en ejecución.
 
 ## 6. Calidad y pruebas
@@ -102,11 +102,11 @@ Cada arquitectura aporta las piezas específicas de su hardware: tablas de pági
 - Una sola CPU activa; SMP pendiente.
 - Sólo arranque BIOS/Legacy en x86; UEFI previsto en H14.
 - En x86-32 se usan como máximo 1792 MiB de RAM.
-- VFS en RAM e initramfs: sin filesystem persistente ni drivers de disco del sistema.
-- Sin red, sockets, SSH ni servicios de red.
-- Sin señales completas, ptys, shell propia, ELF dinámico o sandbox por programa. El modo raw disponible es solo el subconjunto de consola con `VMIN=1` y `VTIME=0`.
+- VFS en RAM e initramfs, con persistencia VirtIO/ext2 por importación y sync explícitos; faltan el montaje vivo y más drivers de disco.
+- Red cliente (VirtIO-net, IPv4, TCP, DHCP, DNS, sockets con `poll`/`epoll`); faltan servidor TCP (`bind`/`listen`/`accept`), loopback, IPv6, SSH y servicios de red.
+- Señales avanzadas (`SA_SIGINFO`, altstack, señales por hilo) y cargador ELF dinámico completo (relocations, TLS, `DT_NEEDED`) pendientes; la transferencia inicial `PT_INTERP` sí existe. PTY, shell propia, job control y sandbox por programa ya funcionan.
 - Sin usuarios/grupos reales: las syscalls de UID/GID devuelven 0.
-- Sin CSPRNG en el kernel ni cadena de arranque autenticada.
+- CSPRNG ChaCha20 solo cuando virtio-rng aporta semilla; sin cadena de arranque autenticada.
 - Sin soporte validado de Raspberry Pi ni de servidores físicos.
 
 IRON OS es experimental y no debe usarse en producción.

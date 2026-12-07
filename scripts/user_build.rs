@@ -197,6 +197,39 @@ pub fn pack_arch_initramfs(
             &pem,
         );
     }
+    // Sample images (one per decoded format) for the desktop's image
+    // viewer; made by scripts/make-sample-images.sh from IRON's own logo
+    // and screenshots.
+    let images = repo_root.join("assets/imagenes");
+    if let Ok(dir) = fs::read_dir(&images) {
+        let mut files: Vec<_> = dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        cpio_entry(&mut archive, next_ino(), 0o040_755, "usr", &[]);
+        cpio_entry(&mut archive, next_ino(), 0o040_755, "usr/share", &[]);
+        cpio_entry(
+            &mut archive,
+            next_ino(),
+            0o040_755,
+            "usr/share/imagenes",
+            &[],
+        );
+        for path in files {
+            println!("cargo:rerun-if-changed={}", path.display());
+            let data = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let name = path.file_name().unwrap().to_string_lossy();
+            cpio_entry(
+                &mut archive,
+                next_ino(),
+                0o100_644,
+                &format!("usr/share/imagenes/{name}"),
+                &data,
+            );
+        }
+    }
     cpio_entry(&mut archive, next_ino(), 0o120_777, "bin/sh", b"iron-shell");
     // The graphical desktop is a mode of the browser executable (shared
     // engine, fonts and network code), selected by its name.

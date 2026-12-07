@@ -152,9 +152,14 @@ impl Window {
     }
 }
 
+/// Folder of pictures opened by the "Imágenes" launcher: the browser shows
+/// it as an index with thumbnails and opens each image.
+pub const IMAGES: &str = "/usr/share/imagenes/";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BarItem {
     Browser,
+    Images,
     Terminal,
     Window(u32),
     Exit,
@@ -419,6 +424,7 @@ impl Desktop {
         };
         push(&mut x, BarItem::Browser, String::from("Navegador"));
         push(&mut x, BarItem::Terminal, String::from("Terminal"));
+        push(&mut x, BarItem::Images, String::from("Imágenes"));
         x += 10;
         let exit_w = text_width("Salir") + 16;
         let right = self.width - exit_w - 12 - text_width(&self.clock) - 16;
@@ -454,6 +460,9 @@ impl Desktop {
         match item {
             BarItem::Browser => {
                 self.open_browser(HOME, loader);
+            }
+            BarItem::Images => {
+                self.open_browser(IMAGES, loader);
             }
             BarItem::Terminal => {
                 self.open_terminal();
@@ -561,6 +570,9 @@ impl Desktop {
         let Some(i) = self.windows.len().checked_sub(1) else {
             // No window: shortcuts for the launchers.
             match key {
+                Key::Char('i' | 'I') => {
+                    self.open_browser(IMAGES, loader);
+                }
                 Key::Char('n' | 'N') => {
                     self.open_browser(HOME, loader);
                 }
@@ -634,7 +646,7 @@ impl Desktop {
             }
         }
         if self.windows.is_empty() {
-            let hint = "Navegador (n) · Terminal (t) · Salir vuelve a la consola";
+            let hint = "Navegador (n) · Imágenes (i) · Terminal (t) · Salir vuelve a la consola";
             c.draw_text(
                 (sw - text_width(hint)) / 2,
                 ly + lh + 24,
@@ -817,6 +829,29 @@ mod tests {
         let e = item(&d, BarItem::Exit);
         click(&mut d, e.x + 2, e.y + 2);
         assert_eq!(d.take_actions(), [Action::Exit]);
+    }
+
+    #[test]
+    fn images_launcher_opens_the_picture_folder() {
+        struct Folder;
+        impl Loader for Folder {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::from("es una carpeta"))
+            }
+            fn list(&mut self, path: &str) -> Option<Vec<iron_browser_core::browser::DirEntry>> {
+                (path.trim_end_matches('/') == IMAGES.trim_end_matches('/')).then(Vec::new)
+            }
+        }
+        // Keyboard shortcut (no window open yet), then the bar button.
+        let mut d = Desktop::new(1024, 768);
+        d.handle(Input::Key(Key::Char('i')), &mut Folder);
+        let r = item(&d, BarItem::Images);
+        d.handle(Input::Move(r.x + 4, r.y + 4), &mut Folder);
+        d.handle(Input::Press(r.x + 4, r.y + 4), &mut Folder);
+        d.handle(Input::Release(r.x + 4, r.y + 4), &mut Folder);
+        d.frame();
+        let title = format!("Índice de {IMAGES}");
+        assert_eq!(d.titles(), [title.clone(), title]);
     }
 
     #[test]

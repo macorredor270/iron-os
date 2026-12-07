@@ -65,6 +65,36 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     result.map(|()| data)
 }
 
+/// Entries of a folder (getdents64), or `None` if it is not one.
+fn list_dir(path: &str) -> Option<Vec<browser::DirEntry>> {
+    let fd = sys::openat(sys::AT_FDCWD, path, sys::O_RDONLY | sys::O_DIRECTORY, 0).ok()?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 2048];
+    while let Ok(n) = sys::getdents64(fd, &mut buf) {
+        if n == 0 || out.len() > 4096 {
+            break;
+        }
+        let mut at = 0;
+        while at + 19 <= n {
+            let reclen = u16::from_le_bytes([buf[at + 16], buf[at + 17]]) as usize;
+            if reclen < 19 || at + reclen > n {
+                break;
+            }
+            let raw = &buf[at + 19..at + reclen];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            if let Ok(name) = core::str::from_utf8(&raw[..end]) {
+                out.push(browser::DirEntry {
+                    name: String::from(name),
+                    dir: buf[at + 18] == 4,
+                });
+            }
+            at += reclen;
+        }
+    }
+    let _ = sys::close(fd);
+    Some(out)
+}
+
 mod desktop;
 mod net;
 mod window;
@@ -88,6 +118,10 @@ impl VfsLoader {
 impl Loader for VfsLoader {
     fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
         read_file(path)
+    }
+
+    fn list(&mut self, path: &str) -> Option<Vec<browser::DirEntry>> {
+        list_dir(path)
     }
 
     fn fetch(

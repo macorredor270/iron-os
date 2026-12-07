@@ -1,0 +1,256 @@
+//! Semantics that a real engine must get right: temporal dead zones,
+//! per-iteration environments, symbols, iteration of `Map`/`Set`, regular
+//! expressions, `finally` around abrupt completions, generators and dates.
+
+use iron_js::{Engine, Limits};
+
+fn eval(source: &str) -> String {
+    let mut engine = Engine::new(Limits {
+        max_steps: 1_000_000,
+        max_memory: 200_000,
+    });
+    match engine.eval(source) {
+        Ok(value) => value.to_js_string(engine.heap()).to_string(),
+        Err(error) => format!("ERROR: {}", error.message),
+    }
+}
+
+fn check(cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn temporal_dead_zone() {
+    check(&[
+        (
+            "(()=>{try{x;let x=1}catch(e){return e.name}})()",
+            "ReferenceError",
+        ),
+        (
+            "(()=>{try{let x=(()=>x)();}catch(e){return e.name}})()",
+            "ReferenceError",
+        ),
+        ("(()=>{try{typeof x;let x=1}catch(e){return 'no'}})()", "no"),
+        ("(()=>{let a=1;{let a=2}return a})()", "1"),
+        ("(()=>{return y;var y=3})()", "undefined"),
+        (
+            "(()=>{return f();function f(){return 'hoisted'}})()",
+            "hoisted",
+        ),
+    ]);
+}
+
+#[test]
+fn per_iteration_environments() {
+    check(&[
+        (
+            "(()=>{let f=[];for(let i=0;i<3;i++)f.push(()=>i);return f.map(g=>g()).join()})()",
+            "0,1,2",
+        ),
+        (
+            "(()=>{let f=[];for(const x of [1,2,3])f.push(()=>x);return f.map(g=>g()).join()})()",
+            "1,2,3",
+        ),
+        (
+            "(()=>{let f=[];for(const k in {a:1,b:2})f.push(()=>k);return f.map(g=>g()).join()})()",
+            "a,b",
+        ),
+        (
+            "(()=>{let f=[];out:for(const a of [1,2]){for(const b of [1,2]){f.push(()=>a+','+b);if(b==1)continue out}}return f.map(g=>g()).join(';')})()",
+            "1,1;2,1",
+        ),
+        (
+            "(()=>{let s=0;for(const x of [1,2,3]){if(x==2)continue;s+=x}return s})()",
+            "4",
+        ),
+    ]);
+}
+
+#[test]
+fn symbols_are_unique_keys() {
+    check(&[
+        ("(()=>typeof Symbol('a'))()", "symbol"),
+        (
+            "(()=>{const s=Symbol('a');const o={[s]:1};return o[s]})()",
+            "1",
+        ),
+        ("(()=>Symbol('x')===Symbol('x'))()", "false"),
+        ("(()=>Symbol.for('k')===Symbol.for('k'))()", "true"),
+        ("(()=>Symbol.keyFor(Symbol.for('k')))()", "k"),
+        (
+            "(()=>{const o={[Symbol('s')]:1,a:2};return Object.keys(o).join()})()",
+            "a",
+        ),
+        (
+            "(()=>{const o={[Symbol.iterator]:1};return o[Symbol.iterator]})()",
+            "1",
+        ),
+    ]);
+}
+
+#[test]
+fn map_and_set_are_iterable() {
+    check(&[
+        (
+            "(()=>{const m=new Map([['a',1],['b',2]]);return [...m].map(p=>p.join(':')).join(',')})()",
+            "a:1,b:2",
+        ),
+        (
+            "(()=>{const m=new Map([['a',1]]);let out='';m.forEach((v,k)=>out+=k+v);return out})()",
+            "a1",
+        ),
+        (
+            "(()=>{const s=new Set([1,2,2]);return [...s].join()+'/'+s.size})()",
+            "1,2/2",
+        ),
+        (
+            "(()=>{const m=new Map([['a',1]]);let out='';for(const [k,v] of m)out+=k+v;return out})()",
+            "a1",
+        ),
+        (
+            "(()=>{const s=new Set([1,2]);return [...s.entries()].map(p=>p.join()).join('|')})()",
+            "1,1|2,2",
+        ),
+    ]);
+}
+
+#[test]
+fn regular_expressions() {
+    check(&[
+        ("/abc/.test('xxabcxx')", "true"),
+        ("/^a.c$/.test('axxc')", "false"),
+        ("'a1b22c'.match(/\\d+/)[0]", "1"),
+        ("'a1b22c'.match(/\\d+/g).join()", "1,22"),
+        ("'a1b22c'.replace(/\\d+/g, '#')", "a#b#c"),
+        ("'a1b22c'.replace(/(\\d)(\\d)/, '$2$1')", "a1b22c"),
+        ("'x=1;y=2'.split(/[;=]/).join('|')", "x|1|y|2"),
+        ("'hello'.search(/l+/)", "2"),
+        (
+            "(()=>{const m=/(\\w+)@(\\w+)/.exec('joe@mail');return m[1]+'/'+m[2]})()",
+            "joe/mail",
+        ),
+        ("/a/i.test('A') && !/a/.test('A')", "true"),
+        ("/^b/m.test('a\\nb')", "true"),
+        ("/a{2,3}/.exec('aaaa')[0]", "aaa"),
+        ("/(?:ab)+/.exec('ababx')[0]", "abab"),
+        ("/[^a-c]+/.exec('abcdx')[0]", "dx"),
+        ("/\\bcat\\b/.test('a cat!')", "true"),
+        ("/(.)\\1/.test('aa')", "true"),
+        ("String(/ab/gi)", "/ab/gi"),
+        ("new RegExp('a+','g').test('aaa')", "true"),
+    ]);
+}
+
+#[test]
+fn finally_covers_every_completion() {
+    check(&[
+        (
+            "(()=>{let l='';try{l+='a'}finally{l+='b'}return l})()",
+            "ab",
+        ),
+        (
+            "(()=>{const f=()=>{try{return 1}finally{return 2}};return f()})()",
+            "2",
+        ),
+        (
+            "var l='';(()=>{for(let i=0;i<3;i++){try{if(i==1)continue;l+=i}finally{l+='|'}}})();l",
+            "0||2|",
+        ),
+        (
+            "var l='';(()=>{for(let i=0;i<3;i++){try{if(i==1)break;l+=i}finally{l+='|'}}})();l",
+            "0||",
+        ),
+        (
+            "(()=>{let l='';try{throw new Error('x')}catch(e){l+='c'+e.message}finally{l+='f'}return l})()",
+            "cxf",
+        ),
+        (
+            "(()=>{let l='';try{try{throw 1}finally{l+='i'}}catch(e){l+='o'+e}return l})()",
+            "io1",
+        ),
+    ]);
+}
+
+#[test]
+fn generators_delegate_and_close() {
+    check(&[
+        (
+            "(()=>{function* g(){yield 1;yield 2}return [...g()].join()})()",
+            "1,2",
+        ),
+        (
+            "(()=>{function* g(){yield* [1,2,3]}return [...g()].join()})()",
+            "1,2,3",
+        ),
+        (
+            "(()=>{function* a(){yield 1;yield 2}function* b(){yield 0;yield* a();yield 3}return [...b()].join()})()",
+            "0,1,2,3",
+        ),
+        (
+            "(()=>{function* g(){const x=yield 1;yield x+1}const it=g();it.next();return it.next(41).value})()",
+            "42",
+        ),
+        (
+            "var l='';(()=>{function* g(){try{yield 1;yield 2}finally{l+='f'}}const it=g();it.next();it.return(9);return l})()",
+            "f",
+        ),
+        (
+            "var l='';(()=>{function* g(){try{yield 1}finally{l+='f'}}const it=g();it.next();const r=it.return(9);return l+'/'+r.value+'/'+r.done})()",
+            "f/9/true",
+        ),
+        (
+            "(()=>{function* g(){try{yield 1}catch(e){yield 'caught:'+e}}const it=g();it.next();return it.throw('boom').value})()",
+            "caught:boom",
+        ),
+        (
+            "(()=>{function* g(){try{yield 1}finally{yield 'cleanup'}}const it=g();it.next();return it.return(9).value})()",
+            "cleanup",
+        ),
+    ]);
+}
+
+#[test]
+fn date_and_boxed_primitives() {
+    check(&[
+        (
+            "(()=>new Date(0).toISOString())()",
+            "1970-01-01T00:00:00.000Z",
+        ),
+        (
+            "(()=>new Date(86400000).toISOString())()",
+            "1970-01-02T00:00:00.000Z",
+        ),
+        (
+            "(()=>{const d=new Date('2020-03-05T06:07:08.009Z');return d.toISOString()+'/'+d.getFullYear()+'/'+d.getMonth()+'/'+d.getDate()})()",
+            "2020-03-05T06:07:08.009Z/2020/2/5",
+        ),
+        ("(()=>String(new Date(2020,0,1).getDay()))()", "3"),
+        (
+            "(()=>{const s=new String('hi');return typeof s+'/'+s.length+'/'+s[0]+'/'+s.toUpperCase()})()",
+            "object/2/h/HI",
+        ),
+        (
+            "(()=>{const n=new Number(5);return (n+1)+'/'+n.valueOf()})()",
+            "6/5",
+        ),
+        ("(()=>String(new Boolean(false)))()", "false"),
+        ("(()=>({}).toString ? 'has' : 'no')()", "has"),
+        ("({}) instanceof Object", "true"),
+        ("(new Error('x')) instanceof Error", "true"),
+    ]);
+}
+
+#[test]
+fn promise_all_waits_for_every_value() {
+    let mut engine = Engine::new(Limits {
+        max_steps: 1_000_000,
+        max_memory: 200_000,
+    });
+    engine
+        .eval("var out='';Promise.all([Promise.resolve(1),2,Promise.resolve().then(()=>3)]).then(v=>out=v.join());")
+        .expect("first script");
+    let value = engine.eval("out").expect("second script");
+    assert_eq!(value.to_js_string(engine.heap()), "1,2,3");
+}

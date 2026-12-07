@@ -48,6 +48,17 @@ pub trait Loader {
     }
     /// Shows a progress message while a slow operation runs.
     fn progress(&mut self, _message: &str) {}
+    /// Lists a local folder (`None`: not a folder, or not supported).
+    fn list(&mut self, _path: &str) -> Option<Vec<DirEntry>> {
+        None
+    }
+}
+
+/// An entry of a local folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub dir: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -228,6 +239,64 @@ const MAX_IMAGE_TOTAL: usize = 16 << 20;
 const MAX_IMAGE_BYTES: usize = 4 << 20;
 const MAX_IMAGE_PIXELS: usize = 16 << 20;
 const IMAGE_CACHE: usize = 32;
+
+/// The index of a local folder: a link up, thumbnails of its images, then
+/// every entry (folders first).
+fn folder_page(path: &str, mut entries: Vec<DirEntry>) -> String {
+    entries.retain(|e| e.name != "." && e.name != "..");
+    entries.sort_by(|a, b| {
+        b.dir
+            .cmp(&a.dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let title = escape_html(&format!("Índice de {path}"));
+    let mut html = format!("<title>{title}</title><body style='margin: 8px'><h1>{title}</h1>");
+    if path != "/" {
+        let parent = &path[..path[..path.len() - 1].rfind('/').map_or(1, |i| i + 1)];
+        html.push_str(&format!(
+            "<p><a href=\"{}\">.. (carpeta superior)</a></p>",
+            escape_html(parent)
+        ));
+    }
+    let images: Vec<&DirEntry> = entries
+        .iter()
+        .filter(|e| !e.dir && looks_like_image(&e.name.to_ascii_lowercase(), &[]))
+        .collect();
+    if !images.is_empty() {
+        html.push_str("<p>");
+        for e in images {
+            let href = escape_html(&format!("{path}{}", e.name));
+            let name = escape_html(&e.name);
+            html.push_str(&format!("<a href=\"{href}\"><img src=\"{href}\" height=96 alt=\"{name}\" title=\"{name}\"></a> "));
+        }
+        html.push_str("</p>");
+    }
+    html.push_str("<ul>");
+    for e in &entries {
+        let slash = if e.dir { "/" } else { "" };
+        let href = escape_html(&format!("{path}{}{slash}", e.name));
+        html.push_str(&format!(
+            "<li><a href=\"{href}\">{}{slash}</a></li>",
+            escape_html(&e.name)
+        ));
+    }
+    if entries.is_empty() {
+        html.push_str("<li>(carpeta vacía)</li>");
+    }
+    html.push_str("</ul></body>");
+    html
+}
+
+/// Whether a local file is an image: by extension, or by the signature of a
+/// binary format (a text file that mentions `<svg` stays text).
+fn looks_like_image(lower_path: &str, data: &[u8]) -> bool {
+    let ext = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"];
+    ext.iter().any(|e| lower_path.ends_with(e))
+        || iron_image::png::is_png(data)
+        || iron_image::jpeg::is_jpeg(data)
+        || iron_image::gif::is_gif(data)
+        || iron_image::webp::is_webp(data)
+}
 
 fn inside_svg(dom: &Document, id: NodeId) -> bool {
     let mut p = dom.node(id).parent;
@@ -808,6 +877,36 @@ impl Browser {
         out
     }
 
+    /// A page showing the image at `url` (already downloaded as `data`), or
+    /// `None` if it does not decode. The decoded image goes to the cache so
+    /// the page's `<img>` does not download it again.
+    fn image_document(&mut self, url: &str, data: &[u8]) -> Option<String> {
+        let image = Rc::new(iron_image::decode(data).ok()?);
+        let name = url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.split(['?', '#']).next())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(url);
+        let title = format!(
+            "{} ({}×{})",
+            url::percent_decode(name, false),
+            image.width,
+            image.height
+        );
+        self.image_cache.retain(|(u, _)| u != url);
+        if self.image_cache.len() == IMAGE_CACHE {
+            self.image_cache.remove(0);
+        }
+        self.image_cache.push((String::from(url), Some(image)));
+        Some(format!(
+            "<title>{t}</title><body style='margin: 8px'><img src=\"{u}\" alt=\"{t}\"></body>",
+            t = escape_html(&title),
+            u = escape_html(url).replace('"', "&quot;"),
+        ))
+    }
+
     /// Fetches the page's `<link rel=stylesheet>` sheets and turns each link
     /// into a `<style>` element holding the sheet, so the cascade sees them
     /// in document order. Print-only and alternate sheets are skipped.
@@ -927,14 +1026,30 @@ impl Browser {
             }
             Target::File(path) => {
                 let url = format!("file://{path}");
+                if path.ends_with('/') {
+                    if let Some(entries) = loader.list(&path) {
+                        let html = folder_page(&path, entries);
+                        self.show(url, html, String::from("carpeta local"), loader, hops);
+                        return;
+                    }
+                }
                 let html = match loader.load(&path) {
                     Ok(data) => {
                         let lower = path.to_ascii_lowercase();
                         if lower.ends_with(".html") || lower.ends_with(".htm") {
                             String::from_utf8_lossy(&data).into_owned()
+                        } else if let Some(page) = looks_like_image(&lower, &data)
+                            .then(|| self.image_document(&url, &data))
+                            .flatten()
+                        {
+                            page
                         } else {
                             plain_text_page(&path, &data)
                         }
+                    }
+                    Err(_) if !path.ends_with('/') && loader.list(&path).is_some() => {
+                        let folder = Target::File(format!("{path}/"));
+                        return self.navigate(folder, None, loader, hops);
                     }
                     Err(e) => error_page(&path, &e),
                 };
@@ -949,7 +1064,13 @@ impl Browser {
                 match loader.fetch(&url, post.as_ref()) {
                     Ok(f) => {
                         let ct = f.content_type.to_ascii_lowercase();
-                        let html = if ct.is_empty() || ct.contains("html") || ct.contains("xml") {
+                        let image = (ct.starts_with("image/")
+                            || ct.starts_with("application/octet-stream"))
+                        .then(|| self.image_document(&f.url, &f.body))
+                        .flatten();
+                        let html = if let Some(page) = image {
+                            page
+                        } else if ct.is_empty() || ct.contains("html") || ct.contains("xml") {
                             String::from_utf8_lossy(&f.body).into_owned()
                         } else if ct.starts_with("text/") {
                             plain_text_page(&f.url, &f.body)
@@ -1396,6 +1517,80 @@ mod tests {
             text.contains("[tres]") && !text.contains("[uno]") && !text.contains("[dos]"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn image_addresses_open_as_image_documents() {
+        const PNG: &[u8] = include_bytes!("../../iron-image/fixtures/rgb.png");
+        const SVG: &[u8] = b"<svg width='8' height='4'><rect width='8' height='4'/></svg>";
+        struct Pics(usize);
+        impl Loader for Pics {
+            fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
+                match path {
+                    "/fotos/a.png" => Ok(PNG.to_vec()),
+                    "/fotos/notas.txt" => Ok(b"Apuntes: <svg> sin cerrar".to_vec()),
+                    _ => Err(String::from("No such file or directory")),
+                }
+            }
+            fn list(&mut self, path: &str) -> Option<Vec<DirEntry>> {
+                (path.trim_end_matches('/') == "/fotos").then(|| {
+                    ["notas.txt", "a.png", "viejas"]
+                        .iter()
+                        .map(|n| DirEntry {
+                            name: String::from(*n),
+                            dir: *n == "viejas",
+                        })
+                        .collect()
+                })
+            }
+            fn fetch(&mut self, url: &str, _post: Option<&Post>) -> Result<Fetched, String> {
+                self.0 += 1;
+                let (ct, body) = if url.ends_with(".svg") {
+                    ("image/svg+xml", SVG)
+                } else {
+                    ("image/png", PNG)
+                };
+                Ok(Fetched {
+                    url: url.to_string(),
+                    status: 200,
+                    content_type: String::from(ct),
+                    body: body.to_vec(),
+                    security: String::new(),
+                })
+            }
+        }
+        let mut l = Pics(0);
+        for (start, size) in [
+            ("/fotos/a.png", (10, 7)),
+            ("https://img.example/b.png", (10, 7)),
+            ("https://img.example/c.svg", (8, 4)),
+        ] {
+            let b = Browser::with_images(60, 10, start, &mut l, true);
+            assert_eq!(b.images.len(), 1, "{start}");
+            let img = &b.images[0].1;
+            assert_eq!((img.width, img.height), size, "{start}");
+            let dims = format!("{}×{}", size.0, size.1);
+            assert!(b.page.title.contains(&dims), "{}", b.page.title);
+        }
+        // Each network image was downloaded once, not again for the <img>.
+        assert_eq!(l.0, 2);
+        // A folder is an index with thumbnails of its images.
+        let b = Browser::with_images(60, 20, "/fotos/", &mut l, true);
+        assert_eq!(b.page.title, "Índice de /fotos/");
+        let hrefs: Vec<&str> = b.page.links.iter().map(|l| l.href.as_str()).collect();
+        assert!(
+            hrefs.contains(&"/fotos/a.png") && hrefs.contains(&"/fotos/notas.txt"),
+            "{hrefs:?}"
+        );
+        assert!(hrefs.contains(&"/"), "{hrefs:?}"); // parent folder
+        assert_eq!(b.images.len(), 1);
+        // Without a trailing slash, a folder opens the same way.
+        let b = Browser::with_images(60, 20, "/fotos", &mut l, true);
+        assert_eq!(b.page.title, "Índice de /fotos/");
+        // A text file is still text, even if it mentions <svg>.
+        let b = Browser::with_images(60, 10, "/fotos/notas.txt", &mut l, true);
+        assert!(b.images.is_empty());
+        assert!(b.page.plain().contains("Apuntes"));
     }
 
     #[test]

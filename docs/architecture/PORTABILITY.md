@@ -24,11 +24,11 @@ Implemented shared, architecture-neutral components in `crates/iron-core` includ
 - ELF loading, process metadata, syscall semantics, VFS, file descriptors, pipes and TTY logic.
 
 Still planned or incomplete:
-- full signal delivery and process-group job control;
-- pseudoterminals, per-process terminal state, full `termios`, timed reads and terminal job control (only basic global-console raw/canonical settings are implemented);
-- shared address spaces, POSIX threads and futexes;
-- dynamic ELF loading and the per-program sandbox;
-- persistent filesystem and network stack;
+- advanced signals (`SA_SIGINFO`, alternate stacks, thread-directed delivery);
+- dynamic ELF loading (relocations, TLS, `DT_NEEDED`, glibc) beyond the initial `PT_INTERP` handoff;
+- shared address spaces, POSIX threads and shared futexes;
+- live VFS/ext2 mounting, partitions and more storage drivers;
+- listening sockets, loopback, IPv6 and network services;
 - package format and service manager.
 
 Architecture-specific components include:
@@ -62,4 +62,4 @@ Do not treat all Raspberry Pi boards as one target. Firmware, boot chain, memory
 
 ## Current limitations
 
-There is one active CPU, no UEFI path, no Raspberry Pi board support, no persistent disk filesystem, no network stack, no DMA/IOMMU policy and no completed per-program sandbox. x86-32 currently supports at most 1792 MiB of RAM. These are roadmap items, not supported features.
+There is one active CPU, no UEFI path, no Raspberry Pi board support, no live VFS/ext2 mount, no listening network stack, no DMA/IOMMU policy and no private per-process view behind the sandbox policy. x86-32 currently supports at most 1792 MiB of RAM. These are roadmap items, not supported features.

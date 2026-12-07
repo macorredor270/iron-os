@@ -13,7 +13,16 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod ast;
+pub mod bytecode;
+pub mod compiler;
 pub mod lexer;
+pub mod math;
+pub mod parser;
+pub mod regex;
+pub mod stdlib;
+pub mod value;
+pub mod vm;
 
 use alloc::string::String;
 
@@ -48,3 +57,5 @@ impl core::fmt::Display for JsError {
         )
     }
 }
+pub use value::{Attr, Heap, Object, PlainObject, Value};
+pub use vm::{Engine, Limits, NativeFn};

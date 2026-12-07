@@ -138,6 +138,11 @@ pub fn is_initialized() -> bool {
     PLATFORM.lock().is_some()
 }
 
+/// Monotonic boot clock, for code that has no `UserSpace` at hand.
+pub fn now_ns() -> u64 {
+    platform().uptime_ns()
+}
+
 fn platform() -> &'static dyn Platform {
     PLATFORM.lock().expect("process layer not initialized")
 }
@@ -236,8 +241,24 @@ fn vfork_channel() -> usize {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProcState {
     Running,
-    Stopped { signal: u32, reported: bool },
-    Zombie { exit_code: i32, wait_status: i32 },
+    Stopped {
+        signal: u32,
+        reported: bool,
+    },
+    Zombie {
+        exit_code: i32,
+        wait_status: i32,
+        rusage: RUsage,
+    },
+}
+
+/// Resource usage captured when a process exits. Scheduler accounting is
+/// tick based; ticks are currently charged to user CPU (system time is not
+/// split out by the architecture timer yet).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct RUsage {
+    user_ticks: u64,
+    system_ticks: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,6 +267,7 @@ enum WaitEvent {
         pid: u32,
         status: i32,
         tid: ThreadId,
+        rusage: RUsage,
     },
     Stopped {
         pid: u32,
@@ -641,11 +663,16 @@ impl ProcTable {
             }
             any_child = true;
             match entry.state {
-                ProcState::Zombie { wait_status, .. } => {
+                ProcState::Zombie {
+                    wait_status,
+                    rusage,
+                    ..
+                } => {
                     return Ok(Some(WaitEvent::Exited {
                         pid: entry.pid,
                         status: wait_status,
                         tid: entry.thread_id,
+                        rusage,
                     }));
                 }
                 ProcState::Stopped { signal, reported }
@@ -713,7 +740,7 @@ impl ProcTable {
             .is_none_or(|entry| entry.vfork_done)
     }
 
-    fn mark_exit(&mut self, pid: u32, exit_code: i32, wait_status: i32) {
+    fn mark_exit(&mut self, pid: u32, exit_code: i32, wait_status: i32, rusage: RUsage) {
         for child in self.entries.iter_mut() {
             if child.ppid == pid {
                 child.ppid = 0;
@@ -730,6 +757,7 @@ impl ProcTable {
                 self.entries[pos].state = ProcState::Zombie {
                     exit_code,
                     wait_status,
+                    rusage,
                 };
             }
         }
@@ -1473,7 +1501,9 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         cwd: context.process.cwd,
         umask: context.process.umask,
         executable: context.process.executable.clone(),
+        controlling_tty: context.process.controlling_tty,
         signals: context.process.signals.clone(),
+        sandbox: context.process.sandbox.clone(),
     };
     let child_name = context.name.clone();
     let child_address_space = if is_vfork {
@@ -1572,6 +1602,8 @@ fn sys_execve(context: &mut Context, regs: &mut UserRegs, args: [u64; 6]) -> Sys
     context.process.brk_end = loaded.brk;
     context.process.mmap_top = loaded.mmap_top;
     context.process.executable = resolved.clone();
+    // H7.6: the policy follows the executable, not the parent process.
+    context.process.sandbox = crate::sandbox::Sandbox::for_program(&resolved);
     PROC_TABLE.lock().mark_exec(context.process.pid);
     sched::wake(vfork_channel());
     let short = resolved.rsplit('/').next().unwrap_or(&resolved);
@@ -1600,6 +1632,29 @@ fn validate_wait_options(options: u64) -> Result<(), i64> {
     }
 }
 
+fn encode_rusage(usage: RUsage, word: usize, hz: u64) -> alloc::vec::Vec<u8> {
+    let word = if word == 4 { 4 } else { 8 };
+    let mut bytes = alloc::vec![0u8; 18 * word];
+    let write_long = |bytes: &mut [u8], index: usize, value: u64| {
+        let offset = index * word;
+        if word == 8 {
+            bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        } else {
+            bytes[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+    };
+    let hz = hz.max(1);
+    let write_timeval = |bytes: &mut [u8], index: usize, ticks: u64| {
+        let seconds = ticks / hz;
+        let micros = (ticks % hz).saturating_mul(1_000_000) / hz;
+        write_long(bytes, index, seconds);
+        write_long(bytes, index + 1, micros);
+    };
+    write_timeval(&mut bytes, 0, usage.user_ticks);
+    write_timeval(&mut bytes, 2, usage.system_ticks);
+    bytes
+}
+
 fn sys_wait(
     context: &mut Context,
     target_pid: i32,
@@ -1610,11 +1665,6 @@ fn sys_wait(
     const WNOHANG: u64 = 1;
     if let Err(error) = validate_wait_options(options) {
         return -error;
-    }
-    // Per-child resource accounting is not implemented yet; do not return a
-    // fabricated all-zero `rusage` structure.
-    if rusage != 0 {
-        return -ENOSYS;
     }
     let parent_pid = context.process.pid;
     let (_, pgid, _) = PROC_TABLE.lock().ids(parent_pid);
@@ -1649,9 +1699,23 @@ fn sys_wait(
         }
     };
     let wait_status = event.status();
-    // A bad status pointer must leave exit/stop/continue events reportable.
+    // A bad status or rusage pointer must leave an exited child waitable.
     if wstatus_ptr != 0 && !context.copy_to_user(wstatus_ptr, &wait_status.to_le_bytes()) {
         return -EFAULT;
+    }
+    if rusage != 0 {
+        if let WaitEvent::Exited { rusage: usage, .. } = event {
+            let bytes = encode_rusage(usage, context.word(), sched::ticks_per_second());
+            if !context.copy_to_user(rusage, &bytes) {
+                return -EFAULT;
+            }
+        } else {
+            // Linux reports no child resource usage for stop/continue events.
+            let bytes = alloc::vec![0u8; 18 * context.word()];
+            if !context.copy_to_user(rusage, &bytes) {
+                return -EFAULT;
+            }
+        }
     }
     let Some(child_tid) = PROC_TABLE.lock().consume_wait_event(parent_pid, event) else {
         return -ECHILD;
@@ -1686,6 +1750,127 @@ pub fn signal_terminal_foreground_group(signal: u32) -> Result<(), i64> {
         sched::wake(wait_channel());
         sched::wake(process_state_channel());
     }
+    Ok(())
+}
+
+/// Sends a terminal-generated signal to a specific process group.
+pub fn signal_process_group(pgid: u32, signal: u32) -> Result<(), i64> {
+    let targets = PROC_TABLE.lock().signal_group(pgid, signal)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    if signal == 18 {
+        sched::wake(wait_channel());
+        sched::wake(process_state_channel());
+    }
+    Ok(())
+}
+
+/// Sets the foreground group of a PTY slave, enforcing the caller's session.
+pub fn set_pty_foreground_group(
+    caller_pid: u32,
+    pty: &crate::pty::Pty,
+    pgid: u32,
+    blocked: u64,
+    ignored: u64,
+) -> Result<(), i64> {
+    let (_, caller_group, sid) = PROC_TABLE.lock().ids(caller_pid);
+    if pty.session_id() == 0 {
+        return Err(ENOTTY);
+    }
+    if pty.session_id() != sid {
+        return Err(EPERM);
+    }
+    if caller_group != pty.foreground_group() {
+        let bit = 1u64 << (22 - 1);
+        if blocked & bit != 0 || ignored & bit != 0 {
+            return Err(EIO);
+        }
+        let targets = PROC_TABLE.lock().signal_group(caller_group, 22)?; // SIGTTOU
+        for tid in targets {
+            if tid != 0 {
+                sched::wake_thread(tid);
+            }
+        }
+        return Err(EINTR);
+    }
+    PROC_TABLE
+        .lock()
+        .foreground_group_allowed(caller_pid, pgid)?;
+    pty.set_foreground_group(pgid)
+}
+
+/// Enforces SIGTTIN for reads from a background PTY process group.
+pub fn check_pty_read_foreground(
+    pid: u32,
+    foreground: u32,
+    blocked: u64,
+    ignored: u64,
+) -> Result<(), i64> {
+    let (_, pgid, _) = PROC_TABLE.lock().ids(pid);
+    if foreground == 0 || pgid == foreground {
+        return Ok(());
+    }
+    let bit = 1u64 << (21 - 1);
+    if blocked & bit != 0 || ignored & bit != 0 {
+        return Err(EIO);
+    }
+    let targets = PROC_TABLE.lock().signal_group(pgid, 21)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    Err(EINTR)
+}
+
+/// Enforces TOSTOP/SIGTTOU for writes from a background PTY process group.
+pub fn check_pty_write_foreground(
+    pid: u32,
+    foreground: u32,
+    blocked: u64,
+    ignored: u64,
+    tostop: bool,
+) -> Result<(), i64> {
+    let (_, pgid, _) = PROC_TABLE.lock().ids(pid);
+    if !tostop || foreground == 0 || pgid == foreground {
+        return Ok(());
+    }
+    let bit = 1u64 << (22 - 1);
+    if blocked & bit != 0 || ignored & bit != 0 {
+        return Err(EIO);
+    }
+    let targets = PROC_TABLE.lock().signal_group(pgid, 22)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    Err(EINTR)
+}
+
+/// Acquires a PTY slave as the caller's controlling terminal (`TIOCSCTTY`).
+pub fn attach_controlling_tty(
+    process: &mut linux::Process,
+    pty: &crate::pty::Pty,
+) -> Result<(), i64> {
+    let (_, _, sid) = PROC_TABLE.lock().ids(process.pid);
+    if sid != process.pid {
+        return Err(EPERM);
+    }
+    if process.controlling_tty.is_some() {
+        return Err(EPERM);
+    }
+    let owner = pty.session_id();
+    if owner != 0 && owner != sid {
+        return Err(EPERM);
+    }
+    pty.set_session_id(sid);
+    let (_, pgid, _) = PROC_TABLE.lock().ids(process.pid);
+    pty.set_foreground_group(pgid)?;
+    process.controlling_tty = Some(pty.id());
     Ok(())
 }
 
@@ -2006,6 +2191,9 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
                 .lock()
                 .setsid(context.process.pid)
                 .map_or_else(|error| -error, |sid| sid as i64);
+            if value >= 0 {
+                context.process.controlling_tty = None;
+            }
             return complete_syscall(context, regs, sys, args, value);
         }
         _ => {}
@@ -2043,7 +2231,12 @@ fn finish(code: i32, wait_status: i32) -> ! {
         drop(unsafe { Box::from_raw(ptr) });
     }
     if pid != 0 {
-        PROC_TABLE.lock().mark_exit(pid, code, wait_status);
+        let (user_ticks, system_ticks) = sched::thread_usage(sched::current_id());
+        let usage = RUsage {
+            user_ticks,
+            system_ticks,
+        };
+        PROC_TABLE.lock().mark_exit(pid, code, wait_status, usage);
     }
     sched::wake(vfork_channel());
     sched::wake(wait_channel());
@@ -2080,7 +2273,9 @@ fn fail_pid(pid: u32, message: &str, code: i32) {
     log("[process] ");
     log(message);
     log("\n");
-    PROC_TABLE.lock().mark_exit(pid, code, (code & 0xff) << 8);
+    PROC_TABLE
+        .lock()
+        .mark_exit(pid, code, (code & 0xff) << 8, RUsage::default());
     sched::wake(wait_channel());
 }
 
@@ -2467,6 +2662,38 @@ mod tests {
     }
 
     #[test]
+    fn rusage_serializes_timeval_for_32_and_64_bit_abis() {
+        let usage = RUsage {
+            user_ticks: 125,
+            system_ticks: 25,
+        };
+        let bytes64 = encode_rusage(usage, 8, 100);
+        assert_eq!(bytes64.len(), 144);
+        assert_eq!(u64::from_le_bytes(bytes64[0..8].try_into().unwrap()), 1);
+        assert_eq!(
+            u64::from_le_bytes(bytes64[8..16].try_into().unwrap()),
+            250_000
+        );
+        assert_eq!(u64::from_le_bytes(bytes64[16..24].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(bytes64[24..32].try_into().unwrap()),
+            250_000
+        );
+        let bytes32 = encode_rusage(usage, 4, 100);
+        assert_eq!(bytes32.len(), 72);
+        assert_eq!(u32::from_le_bytes(bytes32[0..4].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(bytes32[4..8].try_into().unwrap()),
+            250_000
+        );
+        assert_eq!(u32::from_le_bytes(bytes32[8..12].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(bytes32[12..16].try_into().unwrap()),
+            250_000
+        );
+    }
+
+    #[test]
     fn wait_event_status_matches_linux_stop_continue_encoding() {
         assert_eq!(
             WaitEvent::Stopped { pid: 9, signal: 20 }.status(),
@@ -2477,7 +2704,8 @@ mod tests {
             WaitEvent::Exited {
                 pid: 9,
                 status: 7 << 8,
-                tid: 4
+                tid: 4,
+                rusage: RUsage::default(),
             }
             .status(),
             7 << 8
@@ -2531,7 +2759,7 @@ mod tests {
 
         table.register(12, 10, 10, 10, 3, false, false);
         assert!(!table.vfork_done(12));
-        table.mark_exit(12, 0, 0);
+        table.mark_exit(12, 0, 0, RUsage::default());
         assert!(table.vfork_done(12));
 
         // Unknown/removed children no longer keep a parent asleep.
@@ -2551,6 +2779,7 @@ mod tests {
         table.entries[1].state = ProcState::Zombie {
             exit_code: 0,
             wait_status: 0,
+            rusage: RUsage::default(),
         };
         assert_eq!(table.foreground_group_allowed(10, 11), Err(EPERM));
     }
@@ -2588,9 +2817,29 @@ mod tests {
         assert_eq!(t.find_waitable(10, 10, -1), Ok(None));
         assert_eq!(t.find_waitable(11, 10, -1), Err(ECHILD));
 
-        t.mark_exit(11, 7, 7 << 8);
+        t.mark_exit(
+            11,
+            7,
+            7 << 8,
+            RUsage {
+                user_ticks: 25,
+                system_ticks: 3,
+            },
+        );
         assert_eq!(t.find_waitable(10, 10, 12), Ok(None));
         assert_eq!(t.find_waitable(10, 10, 11), Ok(Some((11, 7 << 8, 2))));
+        assert_eq!(
+            t.find_wait_event(10, 10, 11, 0),
+            Ok(Some(WaitEvent::Exited {
+                pid: 11,
+                status: 7 << 8,
+                tid: 2,
+                rusage: RUsage {
+                    user_ticks: 25,
+                    system_ticks: 3
+                },
+            }))
+        );
         // Looking at the zombie does not consume it; only a successful wait reaps it.
         assert_eq!(t.find_waitable(10, 10, 11), Ok(Some((11, 7 << 8, 2))));
         assert_eq!(t.reap(10, 11), Some(2));
@@ -2598,9 +2847,9 @@ mod tests {
         // Only child 12 remains, in pgid 20.
         assert_eq!(t.find_waitable(10, 10, -20), Ok(None));
         // If parent 10 exits while child 12 is still running, 12 becomes auto-reap orphan.
-        t.mark_exit(10, 0, 0);
+        t.mark_exit(10, 0, 0, RUsage::default());
         assert_eq!(t.take_run_exit(10), Some((0, 1)));
-        t.mark_exit(12, 3, 3 << 8);
+        t.mark_exit(12, 3, 3 << 8, RUsage::default());
         assert!(t.entries.is_empty());
     }
 }

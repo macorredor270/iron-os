@@ -2,10 +2,11 @@
 //! on the kernel framebuffer `/dev/fb0`, with the pointer from
 //! `/dev/input/mice` and the keyboard from the console.
 //!
-//! Terminal windows run `/bin/sh` connected through pipes (IRON OS has no
-//! pseudo-terminals yet): the shell's standard input is a pipe the desktop
-//! writes each typed line to, and its output and errors come back through
-//! another pipe.
+//! Terminal windows run `/bin/sh` on a pseudo-terminal (`/dev/ptmx`): the
+//! shell gets the slave side as its controlling terminal, so job control and
+//! Ctrl-C reach the foreground job. The window still edits the line itself,
+//! so the slave's echo is off and each typed line is written to the master.
+//! Without PTYs the shell falls back to plain pipes.
 
 use alloc::format;
 use alloc::string::String;
@@ -20,6 +21,10 @@ use crate::window::Screen;
 const SIGINT: usize = 2;
 const SIGHUP: usize = 1;
 const CLOCK_REALTIME: usize = 0;
+/// termios local flags the window replaces with its own edit line.
+const ECHO_FLAGS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0040; // ECHO ECHOE ECHOK ECHONL
+/// Interrupt character (VINTR) written to the master for Ctrl-C.
+const CTRL_C: u8 = 0x03;
 
 /// The shell of one terminal window.
 struct Shell {
@@ -27,16 +32,87 @@ struct Shell {
     pid: isize,
     /// Write end of the shell's standard input (closed on hang-up).
     input: Option<usize>,
-    /// Read end of the shell's output (non-blocking).
+    /// Read end of the shell's output (non-blocking). With a PTY, the same
+    /// master descriptor as `input`.
     output: usize,
+    /// Runs on a PTY (Ctrl-C goes through the line discipline).
+    pty: bool,
+}
+
+impl Shell {
+    fn close(&mut self) {
+        if let Some(fd) = self.input.take() {
+            if !self.pty {
+                close_fd(fd);
+            }
+        }
+        close_fd(self.output);
+    }
 }
 
 fn close_fd(fd: usize) {
     let _ = sys::close(fd);
 }
 
-/// Starts `/bin/sh` with pipes for its input and output.
+const SHELL_ENV: [&str; 4] = ["PATH=/bin", "HOME=/root", "TERM=dumb", "IRON_DESKTOP=1"];
+
+/// Starts `/bin/sh` on a new PTY, or with pipes when there is none.
 fn spawn_shell(window: u32) -> Result<Shell, String> {
+    match spawn_on_pty(window) {
+        Ok(shell) => Ok(shell),
+        Err(e) => {
+            crate::err(&format!("iron-desktop: sin PTY ({e}); uso tuberías\n"));
+            spawn_on_pipes(window)
+        }
+    }
+}
+
+/// Starts `/bin/sh` with the slave of a new PTY as its controlling terminal.
+fn spawn_on_pty(window: u32) -> Result<Shell, String> {
+    let err = |what: &str, e: i64| format!("{what}: {}", sys::strerror(e));
+    let (master, slave) = sys::openpty().map_err(|e| err("openpty", e))?;
+    let fail = |what: &str, e: i64| {
+        close_fd(master);
+        close_fd(slave);
+        err(what, e)
+    };
+    // Canonical mode and signals stay; the window echoes and edits.
+    let mut modes = sys::tcgetattr(slave).map_err(|e| fail("tcgetattr", e))?;
+    modes.lflag &= !ECHO_FLAGS;
+    sys::tcsetattr(slave, &modes).map_err(|e| fail("tcsetattr", e))?;
+    let pid = sys::fork().map_err(|e| fail("fork", e))?;
+    if pid == 0 {
+        // Child: new session, the slave as controlling terminal and as the
+        // three standard streams, then the shell.
+        close_fd(master);
+        let ok = sys::setsid().is_ok()
+            && sys::ioctl(slave, sys::TIOCSCTTY, 0).is_ok()
+            && sys::dup2(slave, 0).is_ok()
+            && sys::dup2(slave, 1).is_ok()
+            && sys::dup2(slave, 2).is_ok();
+        if ok {
+            if slave > 2 {
+                close_fd(slave);
+            }
+            sys::execve("/bin/sh", &["sh"], &SHELL_ENV);
+        }
+        let _ = sys::write_all(2, b"iron-desktop: no se puede ejecutar /bin/sh\n");
+        sys::exit_group(127);
+    }
+    close_fd(slave);
+    let flags = sys::fcntl(master, sys::F_GETFL, 0).unwrap_or(0);
+    let _ = sys::fcntl(master, sys::F_SETFL, flags | sys::O_NONBLOCK);
+    Ok(Shell {
+        window,
+        pid,
+        input: Some(master),
+        output: master,
+        pty: true,
+    })
+}
+
+/// Starts `/bin/sh` with pipes for its input and output.
+fn spawn_on_pipes(window: u32) -> Result<Shell, String> {
     let err = |what: &str, e: i64| format!("{what}: {}", sys::strerror(e));
     let (in_r, in_w) = sys::pipe2(sys::O_CLOEXEC).map_err(|e| err("pipe", e))?;
     let (out_r, out_w) = match sys::pipe2(sys::O_CLOEXEC) {
@@ -64,11 +140,7 @@ fn spawn_shell(window: u32) -> Result<Shell, String> {
             && sys::dup2(out_w, 2).is_ok();
         if ok {
             let _ = sys::setsid();
-            sys::execve(
-                "/bin/sh",
-                &["sh"],
-                &["PATH=/bin", "HOME=/root", "TERM=dumb", "IRON_DESKTOP=1"],
-            );
+            sys::execve("/bin/sh", &["sh"], &SHELL_ENV);
         }
         let _ = sys::write_all(2, b"iron-desktop: no se puede ejecutar /bin/sh\n");
         sys::exit_group(127);
@@ -82,6 +154,7 @@ fn spawn_shell(window: u32) -> Result<Shell, String> {
         pid,
         input: Some(in_w),
         output: out_r,
+        pty: false,
     })
 }
 
@@ -203,8 +276,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                 Action::SpawnShell(id) => match spawn_shell(id) {
                     Ok(s) => {
                         crate::err(&format!(
-                            "iron-desktop: terminal {id}: /bin/sh (pid {})\n",
-                            s.pid
+                            "iron-desktop: terminal {id}: /bin/sh (pid {}, {})\n",
+                            s.pid,
+                            if s.pty { "pty" } else { "tuberías" }
                         ));
                         shells.push(s);
                     }
@@ -219,7 +293,16 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                 }
                 Action::Interrupt(id) => {
                     if let Some(s) = shells.iter().find(|s| s.window == id) {
-                        let _ = sys::kill(s.pid, SIGINT);
+                        // On a PTY the line discipline signals the
+                        // foreground job, which may not be the shell.
+                        match s.input.filter(|_| s.pty) {
+                            Some(fd) => {
+                                let _ = sys::write_all(fd, &[CTRL_C]);
+                            }
+                            None => {
+                                let _ = sys::kill(s.pid, SIGINT);
+                            }
+                        }
                     }
                 }
                 Action::Hangup(id) => ended.push(id),
@@ -229,11 +312,8 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         // Finished or closed shells: close their pipes and reap them.
         for id in ended {
             if let Some(i) = shells.iter().position(|s| s.window == id) {
-                let s = shells.remove(i);
-                if let Some(fd) = s.input {
-                    close_fd(fd);
-                }
-                close_fd(s.output);
+                let mut s = shells.remove(i);
+                s.close();
                 let _ = sys::kill(s.pid, SIGHUP);
                 let status = match sys::waitpid(s.pid, sys::WNOHANG) {
                     Ok((pid, status)) if pid as isize == s.pid => Some(status),
@@ -257,11 +337,8 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         );
         desktop.set_clock(&clock());
     }
-    for s in shells {
-        if let Some(fd) = s.input {
-            close_fd(fd);
-        }
-        close_fd(s.output);
+    for mut s in shells {
+        s.close();
         let _ = sys::kill(s.pid, SIGHUP);
         let _ = sys::waitpid(s.pid, 0);
     }

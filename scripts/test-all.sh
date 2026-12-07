@@ -2,8 +2,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# The progress web (web/) must match the .md files.
-python3 -I "$ROOT/scripts/build-web.py" --check
+# The website (web/) must be able to read docs/PLAN.md and the .md files.
+node "$ROOT/web/scripts/check.mjs"
 
 # Formatting of every crate.
 for manifest in Cargo.toml crates/iron-core/Cargo.toml crates/iron-rt/Cargo.toml \

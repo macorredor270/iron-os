@@ -17,7 +17,7 @@
 
 ---
 
-> **Estado: en desarrollo temprano.** Arranca en QEMU para x86 y ARM, ejecuta programas estáticos, dispone de señales básicas y una shell de usuario, y tiene persistencia VirtIO/ext2 y protección de la zona de disco de Guardian probadas. ELF dinámico, hilos con memoria compartida, red de servidor, Node.js y sandbox por programa siguen incompletos. No lo uses en producción.
+> **Estado: en desarrollo temprano.** Arranca en QEMU para x86 y ARM, ejecuta programas estáticos, dispone de señales básicas y una shell de usuario, y tiene persistencia VirtIO/ext2 y protección de la zona de disco de Guardian probadas. ELF dinámico, hilos con memoria compartida, red de servidor y Node.js siguen incompletos. No lo uses en producción.
 
 <p align="center">
   <img src="assets/screenshots/iron-os-boot.png" alt="IRON OS arrancando con IRON Guardian" width="720">
@@ -37,7 +37,7 @@ Está pensado primero para **servidores y desarrollo**, después para Raspberry 
 2. **Compatible con Linux por fuera, propio por dentro.** Se imita el contrato con los programas, no el código.
 3. **Seguridad por capas:**
    - espacios de direcciones separados y frontera entre usuario y kernel;
-   - sandbox por programa (previsto, todavía no implementado);
+   - sandbox por programa (H7.6), sin vista privada de ficheros ni procesos todavía;
    - kernel/root privilegiado;
    - **IRON Guardian**, entorno de recuperación de arranque. El driver VirtIO impide escrituras del kernel en su región protegida y hay una prueba de integridad en QEMU.
 4. **Ligero.** La CPU duerme cuando no hay trabajo, y un programa que falla muere solo.
@@ -54,13 +54,13 @@ Está pensado primero para **servidores y desarrollo**, después para Raspberry 
 | Interrupciones | APIC (x86), GICv2 (ARM), reloj a 100 Hz; los fallos de un programa sólo matan a ese programa. |
 | Multitarea | Planificador preemptivo; esperas por eventos sin gastar CPU. |
 | Procesos | Espacios de direcciones por proceso, ELF estáticos, `fork`/`vfork`/`execve`/`wait4`, grupos/sesiones, señales básicas, handlers, Ctrl-C al grupo en primer plano, tuberías y `poll`/`ppoll`. Hilos POSIX con memoria compartida y ELF dinámico siguen incompletos. |
-| Consola | Puerto serie, VGA y teclado por interrupciones; editor UTF-8, `termios` raw/canónico, lecturas no bloqueantes y señales básicas. PTY y job control completo pendientes. |
-| Archivos | VFS/initramfs, utilidades propias, VirtIO, caché write-back y sync ext2 con borrados, renombrados, truncado y symlinks persistentes. Montaje en vivo, CSPRNG y drivers avanzados pendientes. |
+| Consola | Puerto serie, VGA y teclado por interrupciones; editor UTF-8, `termios` raw/canónico, lecturas no bloqueantes, PTY Unix98 y job control (`Ctrl-Z`, `bg`/`fg`, `Ctrl-C`). |
+| Archivos | VFS/initramfs, utilidades propias, VirtIO, caché write-back y sync ext2 con borrados, renombrados, truncado y symlinks persistentes. Montaje en vivo y drivers avanzados pendientes; `/dev/random` y `/dev/urandom` necesitan entropía de virtio-rng para devolver bytes. |
 | Texto y cripto | UTF-8/UTF-16 completos; SHA-256, HMAC y PBKDF2 propios con vectores oficiales; CSPRNG del kernel (ChaCha20) sembrado desde virtio-rng cuando existe ese dispositivo. |
-| Base H9 | Futex privado WAIT/WAKE, `eventfd2`, `epoll` level/edge/one-shot, `mmap` privado de archivos, arranque inicial `PT_INTERP` y `CLOCK_MONOTONIC`; pruebas QEMU x86-64/i386. Aún no ejecuta glibc ni Node.js. |
+| Base H9 | Futex privado WAIT/WAKE, `eventfd2`, `epoll` level/edge/one-shot, `nanosleep`/`clock_nanosleep`, `timerfd`, `mmap` privado de archivos, arranque inicial `PT_INTERP` y los relojes POSIX. Aún no ejecuta glibc ni Node.js. |
 | Red (H10) | Driver VirtIO y pila IPv4 propios (Ethernet, ARP, ICMP, UDP, TCP cliente, DHCP, `/etc/resolv.conf`), sockets cliente con `poll`/`epoll`, CSPRNG ChaCha20 sembrado desde virtio-rng y `CLOCK_REALTIME` desde el RTC, en x86-64, x86-32 y AArch64 en QEMU. Aún no: sockets de servidor, loopback, IPv6. |
 | Gráficos (adelanto B7/H16) | `/dev/fb0` (std-VGA de QEMU en x86 con vuelta a la consola de texto, `ramfb` en AArch64) y `/dev/input/mice` (ratón PS/2 en x86, ratón VirtIO en AArch64; en AArch64 el teclado VirtIO alimenta la consola) y un escritorio gráfico propio, `iron-desktop` (ventanas, navegador y terminales con `/bin/sh`), que arranca con la opción de QEMU `-fw_cfg name=opt/iron/desktop,string=1`. Sin probar aún en hardware físico. |
-| IRON Browser | Motor propio en Rust en `apps/iron-browser/` (HTML, DOM, cascada CSS, layout block/inline, rasterizador por software, barra monocroma con el logo de IRON) y pila TLS 1.3/HTTP/DNS propia. Escribiendo `iron-browser` en IRON OS se abre en modo texto; `iron-browser --window` abre la versión gráfica con ratón. Ambas abren webs HTTPS reales y búsquedas en IRON OS y en Linux (QEMU x86-64, x86-32 y AArch64). En Linux `--window` usa un cliente X11 propio (también con `ssh -X`; aún sin probar contra un servidor X real). Aplica hojas CSS externas y maqueta tablas (Hacker News, tablas de Wikipedia). El navegador gráfico muestra imágenes PNG, JPEG, GIF y SVG (decodificadores propios; todavía sin WebP). Sin JavaScript todavía, por eso la búsqueda de Google lo rechaza; sin flexbox ni posicionamiento. |
+| IRON Browser | Motor propio en Rust en `apps/iron-browser/` (HTML, DOM, cascada CSS, layout block/inline, rasterizador por software, barra monocroma con el logo de IRON) y pila TLS 1.3/HTTP/DNS propia. Escribiendo `iron-browser` en IRON OS se abre en modo texto; `iron-browser --window` abre la versión gráfica con ratón. Ambas abren webs HTTPS reales y búsquedas en IRON OS y en Linux (QEMU x86-64, x86-32 y AArch64). En Linux `--window` usa un cliente X11 propio (también con `ssh -X`; aún sin probar contra un servidor X real). Aplica hojas CSS externas y maqueta tablas (Hacker News, tablas de Wikipedia). El navegador gráfico muestra imágenes PNG, JPEG, GIF, SVG y WebP (decodificadores propios). El motor propio `iron-js` existe como crate, pero las páginas aún no ejecutan `<script>`, por eso la búsqueda de Google lo rechaza; sin flexbox ni posicionamiento. |
 
 **Pruebas:** el repositorio incluye pruebas unitarias, de integración y escenarios QEMU para arranque, procesos, señales, terminal, persistencia y protección de Guardian. Este host ejecuta escenarios de usuario/procesos x86-64 y x86-32; la cobertura de runtime AArch64 requiere `qemu-system-aarch64`. La suite global se reserva para validar hitos grandes.
 
@@ -105,7 +105,7 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 
 ## Hoja de ruta
 
-1. **H7 — Procesos y terminal:** procesos, señales básicas, pipes, `termios` y primera shell funcionan. Faltan PTY, job control completo, ELF dinámico y sandbox.
+1. **H7 — Procesos y terminal:** procesos, señales básicas, pipes, `termios` y primera shell funcionan. Faltan señales avanzadas, flags de hilos en `clone`, ELF dinámico y una shell POSIX.
 2. **H8 + G2 — Disco y Guardian:** persistencia VirtIO/ext2 y protección de la región Guardian probadas en QEMU. Quedan operaciones avanzadas del filesystem.
 3. **H9 — Node.js y desarrollo web:** ABI Linux, pthreads, cargador glibc, V8/Node, npm, TypeScript, Vite, Astro, React, Express y Next.js. El objetivo es crear, compilar y servir webs reales desde IRON OS.
 4. **H10 — Red:** VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS. Se desarrolla en paralelo con H9 y habilita npm e instalaciones online.

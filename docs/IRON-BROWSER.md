@@ -217,7 +217,7 @@ Depende de que IRON OS disponga de APIs reales para pantalla, entrada y gestión
 - Ejecutar una compilación del binario Linux y una del target IRON OS afectado en los hitos de integración.
 - Añadir smoke test QEMU específico del navegador cuando el binario se integre al initramfs.
 - No ejecutar `scripts/test-all.sh` en cada iteración; reservarlo para hitos grandes o releases.
-- No modificar `web/data.js` manualmente; regenerar con `python3 scripts/build-web.py` y verificar con `python3 scripts/build-web.py --check`.
+- La web (`web/`, Next.js) se construye sola en GitHub Pages a partir de los `.md`; comprobar con `node web/scripts/check.mjs`.
 - Mantener la documentación y el changelog al día.
 - No hacer push a GitHub ni cambiar remotos.
 - No tocar `/home/m1ke/IRON64-live`; es una copia espejo. Trabajar en el workspace abierto de servidor.
@@ -236,7 +236,7 @@ En cada entrega, Claude debe separar claramente:
 
 Ninguna de estas condiciones implica automáticamente las demás. No declarar “navegador funcional” mientras sólo exista el parser o el renderizador inicial.
 
-## 9. Estado real (actualizado al cerrar B1)
+## 9. Estado real (B1 cerrado; B2/B5/B7 en curso)
 
 ### B0 — Auditoría de integración (resultado)
 
@@ -283,10 +283,10 @@ Decisiones: el PNG se escribe con bloques deflate *stored* (sin compresión), co
 | Compila en Linux | ✅ |
 | Se ejecuta en Linux | ✅ CLI: dump de layout/DOM/display list, PNG y PPM |
 | Compila para IRON OS | ✅ x86-64, x86-32 y AArch64 (ELF estático, sin `PT_INTERP`) |
-| Se ejecuta dentro de IRON OS/QEMU | ✅ x86-64 y x86-32: `--self-test` idéntico a Linux y lectura de `/tmp/b.html`; ⏳ AArch64 sin probar (no hay `qemu-system-aarch64` en el servidor) |
-| Tiene interfaz | 🔄 navegador interactivo a pantalla completa en modo texto (consola VGA/serie de IRON OS y terminal de Linux); ❌ sin ventana gráfica (la barra con el logo sólo se pinta en la imagen PNG) |
-| Tiene red/HTTPS | ❌ |
-| Tiene JavaScript | ❌ (`<script>` se analiza como texto y no se ejecuta) |
+| Se ejecuta dentro de IRON OS/QEMU | ✅ x86-64, x86-32 y AArch64: `--self-test`, lectura de ficheros del VFS y navegación HTTPS real |
+| Tiene interfaz | ✅ ventana gráfica con ratón en IRON OS (`--window`) y cliente X11 propio en Linux, además del modo texto a pantalla completa |
+| Tiene red/HTTPS | ✅ TLS 1.3, HTTP/1.1 y DNS propios en Linux y en IRON OS (B5) |
+| Tiene JavaScript | ❌ las páginas no ejecutan `<script>` todavía; el motor propio `iron-js` existe como crate y está pendiente de integración (B4) |
 
 ### Modo texto interactivo (adelanto de B2 y B7 sobre la consola)
 
@@ -294,7 +294,7 @@ Escribir `iron-browser` en IRON OS (desde `run iron-browser` en el terminal del 
 
 - Teclas: `j`/`k` y flechas, `Espacio`/`u` por páginas, `Tab`/`Mayús+Tab` para recorrer enlaces, `Enter` para abrirlos, `g` para escribir una dirección, archivo o búsqueda, `b` atrás, `r` recargar, `h` inicio y `q`/`Ctrl-C` para salir.
 - Páginas internas: `iron://inicio`, `iron://demo` (el fixture B1) e `iron://ayuda`. Los archivos `.html` del VFS se muestran como páginas, el resto como texto; los enlaces relativos se resuelven contra el archivo actual.
-- `http://`, `https://`, nombres de dominio y búsquedas abren una página que explica que todavía no hay red. No se simula ninguna conexión.
+- `http://`, `https://`, nombres de dominio y búsquedas usan la red del sistema (sockets del kernel en IRON OS, TCP del host en Linux); si no hay red, muestran el error real.
 - `iron-browser --text <página>` imprime la página como la mostraría la pantalla, y `--dump-layout` da el informe de B1.
 - En Linux, el mismo navegador se abre en el terminal (modo raw mediante `stty`) al ejecutar `iron-browser` sin opciones.
 - `scripts/test-iron-browser.sh` arranca IRON OS en QEMU, abre `iron-browser`, pulsa `Tab` y `Enter` para entrar en `iron://demo`, sale con `q` y comprueba las pantallas en el log serie (x86-64 y x86-32).
@@ -332,4 +332,4 @@ Desde la raíz del repositorio, `cargo` hereda `target = x86_64-unknown-none` de
 
 ### Siguiente tarea
 
-Red de IRON OS (H10: driver virtio-net, TCP/IP, DNS y sockets) para que el mismo `iron-net` funcione dentro del sistema; después la ventana gráfica con ratón (B2 en Linux, B7 con framebuffer en IRON OS). Para Google hará falta además el motor JavaScript propio (B4).
+Integrar el motor `iron-js` en el navegador (B4: `<script>`, DOM bindings y event loop) y completar B3.3 (flexbox/grid, floats, `@media` y fuentes proporcionales). Para Google hará falta ese JavaScript integrado.

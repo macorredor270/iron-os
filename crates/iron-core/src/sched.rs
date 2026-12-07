@@ -86,6 +86,8 @@ struct Thread {
     #[allow(dead_code)]
     stack: Option<Box<[StackChunk]>>,
     ticks: u64,
+    user_ticks: u64,
+    system_ticks: u64,
     idle: bool,
     kernel_stack_top: usize,
     address_space: usize,
@@ -155,6 +157,8 @@ pub fn init(arch: ArchOps, hz: u64) {
         stack_pointer: 0,
         stack: None,
         ticks: 0,
+        user_ticks: 0,
+        system_ticks: 0,
         idle: false,
         kernel_stack_top: 0,
         address_space: 0,
@@ -197,6 +201,8 @@ pub fn spawn(name: &str, entry: fn(usize), argument: usize) -> ThreadId {
             stack_pointer,
             stack: Some(stack),
             ticks: 0,
+            user_ticks: 0,
+            system_ticks: 0,
             idle: false,
             kernel_stack_top: top,
             address_space: 0,
@@ -275,7 +281,7 @@ pub fn yield_now() {
 
 /// Timer interrupt hook: counts the tick, wakes sleepers and preempts.
 /// Must be called with interrupts disabled, after the interrupt EOI.
-pub fn tick() {
+fn account_tick(user_mode: bool) {
     let Some(mut guard) = SCHEDULER.try_lock() else {
         return;
     };
@@ -284,11 +290,34 @@ pub fn tick() {
     };
     scheduler.ticks += 1;
     let current = scheduler.current;
-    scheduler.threads[current].ticks += 1;
+    let thread = &mut scheduler.threads[current];
+    thread.ticks += 1;
+    if user_mode {
+        thread.user_ticks += 1;
+    } else {
+        thread.system_ticks += 1;
+    }
     drop(guard);
     if preemption_allowed() {
         schedule();
     }
+}
+
+/// Timer interrupt while the interrupted context was executing user code.
+pub fn tick_user() {
+    account_tick(true);
+}
+
+/// Timer interrupt while the interrupted context was executing kernel code.
+pub fn tick_system() {
+    account_tick(false);
+}
+
+/// Compatibility hook for architectures not yet passing the interrupted
+/// privilege level. Until they switch to `tick_user`/`tick_system`, charge the
+/// tick to user time rather than silently reporting zero CPU usage.
+pub fn tick() {
+    tick_user();
 }
 
 /// Sets the address space of the current thread and activates it now.
@@ -310,6 +339,34 @@ pub fn set_address_space(space: usize) -> usize {
 
 pub fn current_id() -> ThreadId {
     with_scheduler(|scheduler| scheduler.threads[scheduler.current].id)
+}
+
+/// CPU ticks charged to a thread since it was created. Dead threads remain
+/// present until their owning process is reaped, so wait4 can snapshot them.
+pub fn thread_ticks(id: ThreadId) -> u64 {
+    with_scheduler(|scheduler| {
+        scheduler
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .map_or(0, |thread| thread.ticks)
+    })
+}
+
+/// (user CPU ticks, kernel CPU ticks) charged to a process thread.
+pub fn thread_usage(id: ThreadId) -> (u64, u64) {
+    with_scheduler(|scheduler| {
+        scheduler
+            .threads
+            .iter()
+            .find(|thread| thread.id == id)
+            .map_or((0, 0), |thread| (thread.user_ticks, thread.system_ticks))
+    })
+}
+
+/// Scheduler tick frequency used to convert CPU accounting to timeval.
+pub fn ticks_per_second() -> u64 {
+    with_scheduler(|scheduler| scheduler.hz.max(1))
 }
 
 /// Updates the current thread's display name (used after `execve`).
@@ -616,6 +673,8 @@ mod tests {
             stack_pointer: 0x1000 * id as usize,
             stack: Some(Box::new([StackChunk([0; 16])])),
             ticks: 0,
+            user_ticks: 0,
+            system_ticks: 0,
             idle,
             kernel_stack_top: 0,
             address_space: 0,

@@ -1,5 +1,7 @@
 //! Raw Linux ABI system calls and binary structures for x86-64, i386 and AArch64.
 
+extern crate alloc;
+
 use core::ffi::c_char;
 
 pub const AT_FDCWD: isize = -100;
@@ -14,6 +16,7 @@ pub const O_CREAT: usize = 0x40;
 pub const O_EXCL: usize = 0x80;
 pub const O_TRUNC: usize = 0x200;
 pub const O_APPEND: usize = 0x400;
+pub const O_NOCTTY: usize = 0x100;
 pub const O_NONBLOCK: usize = 0x800;
 pub const O_CLOEXEC: usize = 0x8_0000;
 
@@ -73,7 +76,11 @@ pub const O_NOFOLLOW: usize = 0x8000;
 #[cfg(not(target_arch = "aarch64"))]
 pub const O_NOFOLLOW: usize = 0x2_0000;
 
+pub const TIOCSCTTY: usize = 0x540e;
 pub const TIOCGWINSZ: usize = 0x5413;
+pub const TIOCSWINSZ: usize = 0x5414;
+pub const TIOCGPTN: usize = 0x8004_5430;
+pub const TIOCSPTLCK: usize = 0x4004_5431;
 pub const FIONREAD: usize = 0x541b;
 
 pub const S_IFMT: u32 = 0o170_000;
@@ -143,6 +150,11 @@ mod nr {
     pub const EPOLL_CREATE1: usize = 291;
     pub const CLOCK_GETTIME: usize = 228;
     pub const CLOCK_GETRES: usize = 229;
+    pub const NANOSLEEP: usize = 35;
+    pub const CLOCK_NANOSLEEP: usize = 230;
+    pub const TIMERFD_CREATE: usize = 283;
+    pub const TIMERFD_SETTIME: usize = 286;
+    pub const TIMERFD_GETTIME: usize = 287;
     pub const GETTIMEOFDAY: usize = 96;
     pub const TGKILL: usize = 234;
     pub const UNAME: usize = 63;
@@ -200,6 +212,11 @@ mod nr {
     pub const EPOLL_CREATE1: usize = 329;
     pub const CLOCK_GETTIME: usize = 265;
     pub const CLOCK_GETRES: usize = 266;
+    pub const NANOSLEEP: usize = 162;
+    pub const CLOCK_NANOSLEEP: usize = 407;
+    pub const TIMERFD_CREATE: usize = 322;
+    pub const TIMERFD_SETTIME: usize = 411;
+    pub const TIMERFD_GETTIME: usize = 410;
     pub const GETTIMEOFDAY: usize = 78;
     pub const TGKILL: usize = 270;
     pub const CLONE: usize = 120;
@@ -266,6 +283,11 @@ mod nr {
     pub const EPOLL_CREATE1: usize = 20;
     pub const CLOCK_GETTIME: usize = 113;
     pub const CLOCK_GETRES: usize = 114;
+    pub const NANOSLEEP: usize = 101;
+    pub const CLOCK_NANOSLEEP: usize = 115;
+    pub const TIMERFD_CREATE: usize = 85;
+    pub const TIMERFD_SETTIME: usize = 86;
+    pub const TIMERFD_GETTIME: usize = 87;
     pub const GETTIMEOFDAY: usize = 169;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
@@ -846,6 +868,79 @@ pub fn clock_getres(clock_id: usize) -> Result<Timespec, i64> {
     Ok(resolution)
 }
 
+/// `clock_nanosleep` and `timerfd_settime` flag for absolute deadlines.
+pub const TIMER_ABSTIME: usize = 1;
+
+pub fn nanosleep(seconds: i64, nanoseconds: i64) -> Result<(), i64> {
+    // i386 needs the time64 entry point for a 64-bit `timespec`.
+    #[cfg(target_arch = "x86")]
+    return clock_nanosleep(1, 0, seconds, nanoseconds);
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let request = Timespec64 {
+            sec: seconds,
+            nsec: nanoseconds,
+        };
+        check(unsafe { syscall2(nr::NANOSLEEP, (&raw const request) as usize, 0) })?;
+        Ok(())
+    }
+}
+
+pub fn clock_nanosleep(
+    clock_id: usize,
+    flags: usize,
+    seconds: i64,
+    nanoseconds: i64,
+) -> Result<(), i64> {
+    let request = Timespec64 {
+        sec: seconds,
+        nsec: nanoseconds,
+    };
+    check(unsafe {
+        syscall4(
+            nr::CLOCK_NANOSLEEP,
+            clock_id,
+            flags,
+            (&raw const request) as usize,
+            0,
+        )
+    })?;
+    Ok(())
+}
+
+pub fn timerfd_create(clock_id: usize, flags: usize) -> Result<usize, i64> {
+    check(unsafe { syscall2(nr::TIMERFD_CREATE, clock_id, flags) })
+}
+
+pub fn timerfd_settime(
+    fd: usize,
+    flags: usize,
+    interval: (i64, i64),
+    value: (i64, i64),
+) -> Result<(), i64> {
+    let spec = [
+        Timespec64 {
+            sec: interval.0,
+            nsec: interval.1,
+        },
+        Timespec64 {
+            sec: value.0,
+            nsec: value.1,
+        },
+    ];
+    check(unsafe { syscall4(nr::TIMERFD_SETTIME, fd, flags, spec.as_ptr() as usize, 0) })?;
+    Ok(())
+}
+
+pub fn timerfd_gettime(fd: usize) -> Result<((i64, i64), (i64, i64)), i64> {
+    let mut spec = [
+        Timespec64 { sec: 0, nsec: 0 },
+        Timespec64 { sec: 0, nsec: 0 },
+    ];
+    check(unsafe { syscall2(nr::TIMERFD_GETTIME, fd, spec.as_mut_ptr() as usize) })?;
+    Ok(((spec[0].sec, spec[0].nsec), (spec[1].sec, spec[1].nsec)))
+}
+
 pub fn pipe2(flags: usize) -> Result<(usize, usize), i64> {
     let mut fds = [0i32; 2];
     check(unsafe { syscall2(nr::PIPE2, fds.as_mut_ptr() as usize, flags) })?;
@@ -1022,6 +1117,44 @@ pub fn waitpid_status_address(
     check(unsafe { syscall4(nr::WAIT4, pid as usize, status_address, options, 0) })
 }
 
+/// Linux `struct rusage`, including the fourteen trailing native `long` fields.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RUsage {
+    pub utime: Timeval,
+    pub stime: Timeval,
+    pub maxrss: isize,
+    pub ixrss: isize,
+    pub idrss: isize,
+    pub isrss: isize,
+    pub minflt: isize,
+    pub majflt: isize,
+    pub nswap: isize,
+    pub inblock: isize,
+    pub oublock: isize,
+    pub msgsnd: isize,
+    pub msgrcv: isize,
+    pub nsignals: isize,
+    pub nvcsw: isize,
+    pub nivcsw: isize,
+}
+
+/// `wait4` with a native-layout `rusage` output structure.
+pub fn wait4(pid: isize, options: usize) -> Result<(usize, i32, RUsage), i64> {
+    let mut status = 0i32;
+    let mut usage = RUsage::default();
+    let reaped = check(unsafe {
+        syscall4(
+            nr::WAIT4,
+            pid as usize,
+            (&raw mut status) as usize,
+            options,
+            (&raw mut usage) as usize,
+        )
+    })?;
+    Ok((reaped, status, usage))
+}
+
 pub fn waitpid(pid: isize, options: usize) -> Result<(usize, i32), i64> {
     let mut status: i32 = 0;
     let reaped = waitpid_status_address(pid, (&raw mut status) as usize, options)?;
@@ -1098,6 +1231,54 @@ pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i64> {
 
 pub fn ioctl(fd: usize, request: usize, arg: usize) -> Result<usize, i64> {
     check(unsafe { syscall3(nr::IOCTL, fd, request, arg) })
+}
+
+/// Opens the Unix98 PTY multiplexer (`/dev/ptmx`).
+pub fn posix_openpt(flags: usize) -> Result<usize, i64> {
+    openat(AT_FDCWD, "/dev/ptmx", O_RDWR | O_NOCTTY | flags, 0)
+}
+
+/// Validates a PTY master. Ownership is uniform in the current single-user
+/// kernel, so no chown/chmod operation is needed for the slave node.
+pub fn grantpt(fd: usize) -> Result<(), i64> {
+    let mut number = 0u32;
+    ioctl(fd, TIOCGPTN, (&raw mut number) as usize).map(|_| ())
+}
+
+/// Unlocks the slave device associated with a PTY master.
+pub fn unlockpt(fd: usize) -> Result<(), i64> {
+    let locked = 0i32;
+    ioctl(fd, TIOCSPTLCK, (&raw const locked) as usize).map(|_| ())
+}
+
+/// Returns the `/dev/pts/N` path for an unlocked PTY master.
+pub fn ptsname(fd: usize) -> Result<alloc::string::String, i64> {
+    let mut number = 0u32;
+    ioctl(fd, TIOCGPTN, (&raw mut number) as usize)?;
+    Ok(alloc::format!("/dev/pts/{number}"))
+}
+
+/// Opens both endpoints of a fresh Unix98 PTY pair.
+pub fn openpty() -> Result<(usize, usize), i64> {
+    let master = posix_openpt(0)?;
+    if let Err(error) = grantpt(master).and_then(|_| unlockpt(master)) {
+        let _ = close(master);
+        return Err(error);
+    }
+    let path = match ptsname(master) {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = close(master);
+            return Err(error);
+        }
+    };
+    match openat(AT_FDCWD, &path, O_RDWR | O_NOCTTY, 0) {
+        Ok(slave) => Ok((master, slave)),
+        Err(error) => {
+            let _ = close(master);
+            Err(error)
+        }
+    }
 }
 
 /// Linux asm-generic/x86 termios layout used by TCGETS/TCSETS.

@@ -12,6 +12,9 @@ pub mod jpeg;
 mod math;
 pub mod png;
 pub mod svg;
+mod vp8;
+mod vp8_tables;
+pub mod webp;
 
 use alloc::vec::Vec;
 
@@ -72,6 +75,9 @@ pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
     }
     if gif::is_gif(data) {
         return gif::decode(data);
+    }
+    if webp::is_webp(data) {
+        return webp::decode(data);
     }
     if svg::is_svg(data) {
         return svg::decode(data);

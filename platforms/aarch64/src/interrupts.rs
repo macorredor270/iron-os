@@ -350,7 +350,8 @@ pub fn idle() {
     unsafe { asm!("wfi", options(nomem, nostack)) };
 }
 
-fn irq() {
+/// `from_user`: the IRQ interrupted EL0 (vector 9) rather than the kernel.
+fn irq(from_user: bool) {
     let gicc = GICC.load(Ordering::Relaxed);
     let acknowledge = mmio_read(gicc + 0x0c);
     let id = acknowledge & 0x3ff;
@@ -364,7 +365,12 @@ fn irq() {
         TICKS.fetch_add(1, Ordering::Relaxed);
         arm_timer();
         if iron_core::sched::is_initialized() {
-            iron_core::sched::tick();
+            // Charge the tick to user or system time (wait4 rusage).
+            if from_user {
+                iron_core::sched::tick_user();
+            } else {
+                iron_core::sched::tick_system();
+            }
         }
     }
 }
@@ -401,7 +407,7 @@ extern "C" fn iron_exception(kind: u64, frame: &mut Frame) {
             frame.elr += 4;
         }
         // IRQ at EL1 or from EL0.
-        5 | 9 => irq(),
+        5 | 9 => irq(kind == 9),
         // Synchronous exception from EL0 (AArch64): SVC or a user fault.
         8 if syndrome >> 26 == 0x15 => crate::user::syscall(frame),
         8 => {

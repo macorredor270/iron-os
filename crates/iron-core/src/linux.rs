@@ -116,6 +116,15 @@ pub enum Sys {
     Umask,
     Fsync,
     Utimensat,
+    // Time and timer foundation (H9), restored after an interrupted edit.
+    Nanosleep,
+    ClockNanosleep,
+    TimerfdCreate,
+    TimerfdGettime,
+    TimerfdSettime,
+    ClockNanosleep64,
+    TimerfdSettime64,
+    TimerfdGettime64,
     // Process lifecycle (H7.2).
     Fork,
     Vfork,
@@ -323,8 +332,13 @@ pub struct Process {
     pub umask: u32,
     /// Path reported by `/proc/self/exe`.
     pub executable: String,
+    /// Controlling Unix98 PTY number, if this process has acquired one.
+    pub controlling_tty: Option<u32>,
     /// Signal dispositions and blocked mask.
     pub signals: SignalState,
+    /// Declared H7.6 permissions; unrestricted unless a policy names this
+    /// program.
+    pub sandbox: crate::sandbox::Sandbox,
 }
 
 impl Process {
@@ -611,6 +625,11 @@ pub fn dispatch(
     sys: Sys,
     args: [u64; 6],
 ) -> Outcome {
+    // H7.6: a program with a declared policy is refused before any generic
+    // handler touches user memory or the file tree.
+    if let Some(error) = process.sandbox.check(process, user, sys, args) {
+        return Outcome::Return(error);
+    }
     let result = match sys {
         Sys::Read => files::read(process, user, args[0], args[1], args[2], None),
         Sys::Write => files::write(process, user, args[0], args[1], args[2], None),
@@ -784,6 +803,10 @@ pub fn dispatch(
             const TIOCGPGRP: u64 = 0x540f;
             const TIOCSPGRP: u64 = 0x5410;
             const TIOCGWINSZ: u64 = 0x5413;
+            const TIOCSWINSZ: u64 = 0x5414;
+            const TIOCSCTTY: u64 = 0x540e;
+            const TIOCGPTN: u64 = 0x8004_5430;
+            const TIOCSPTLCK: u64 = 0x4004_5431;
             const FIONREAD: u64 = 0x541b;
             if args[1] == FIONREAD {
                 files::ioctl_fionread(process, user, args[0], args[2])
@@ -804,6 +827,151 @@ pub fn dispatch(
                     0
                 } else {
                     -EFAULT
+                }
+            } else if let Some((pty, master)) = files::pty_for_fd(process, args[0]) {
+                match args[1] {
+                    TIOCGPTN if master => {
+                        if user.copy_to_user(args[2], &pty.id().to_le_bytes()) {
+                            0
+                        } else {
+                            -EFAULT
+                        }
+                    }
+                    TIOCSPTLCK if master => {
+                        let mut raw = [0u8; 4];
+                        if !user.copy_from_user(args[2], &mut raw) {
+                            return Outcome::Return(-EFAULT);
+                        }
+                        match i32::from_le_bytes(raw) {
+                            0 => {
+                                pty.set_locked(false);
+                                let path = alloc::format!("/dev/pts/{}", pty.id());
+                                let _ = crate::vfs::with(|fs| {
+                                    fs.create(
+                                        crate::vfs::ROOT,
+                                        &path,
+                                        crate::vfs::Node::Device(crate::vfs::Device::PtySlave(
+                                            pty.id(),
+                                        )),
+                                        0o620,
+                                    )
+                                });
+                                0
+                            }
+                            1 => {
+                                pty.set_locked(true);
+                                let path = alloc::format!("/dev/pts/{}", pty.id());
+                                let _ = crate::vfs::with(|fs| fs.unlink(crate::vfs::ROOT, &path));
+                                0
+                            }
+                            _ => -EINVAL,
+                        }
+                    }
+                    TIOCSCTTY if !master => crate::process::attach_controlling_tty(process, &pty)
+                        .map_or_else(|error| -error, |_| 0),
+                    TIOCGPGRP => {
+                        let pgid = pty.foreground_group() as i32;
+                        if user.copy_to_user(args[2], &pgid.to_le_bytes()) {
+                            0
+                        } else {
+                            -EFAULT
+                        }
+                    }
+                    TIOCSPGRP => {
+                        let mut raw = [0u8; 4];
+                        if !user.copy_from_user(args[2], &mut raw) {
+                            return Outcome::Return(-EFAULT);
+                        }
+                        let pgid = i32::from_le_bytes(raw);
+                        if pgid <= 0 {
+                            -EINVAL
+                        } else {
+                            crate::process::set_pty_foreground_group(
+                                process.pid,
+                                &pty,
+                                pgid as u32,
+                                process.signals.blocked,
+                                process.signals.ignored_mask(),
+                            )
+                            .map_or_else(|error| -error, |_| 0)
+                        }
+                    }
+                    TIOCGWINSZ => {
+                        let size = pty.window_size();
+                        let mut bytes = [0u8; 8];
+                        bytes[0..2].copy_from_slice(&size.rows.to_le_bytes());
+                        bytes[2..4].copy_from_slice(&size.columns.to_le_bytes());
+                        bytes[4..6].copy_from_slice(&size.xpixel.to_le_bytes());
+                        bytes[6..8].copy_from_slice(&size.ypixel.to_le_bytes());
+                        if user.copy_to_user(args[2], &bytes) {
+                            0
+                        } else {
+                            -EFAULT
+                        }
+                    }
+                    TIOCSWINSZ => {
+                        let mut bytes = [0u8; 8];
+                        if !user.copy_from_user(args[2], &mut bytes) {
+                            return Outcome::Return(-EFAULT);
+                        }
+                        let size = crate::pty::WindowSize {
+                            rows: u16::from_le_bytes(bytes[0..2].try_into().unwrap()),
+                            columns: u16::from_le_bytes(bytes[2..4].try_into().unwrap()),
+                            xpixel: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+                            ypixel: u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+                        };
+                        let changed = pty.window_size() != size;
+                        pty.set_window_size(size);
+                        if changed {
+                            let pgid = pty.foreground_group();
+                            if pgid != 0 {
+                                let _ = crate::process::signal_process_group(pgid, 28);
+                            }
+                        }
+                        0
+                    }
+                    TCGETS if !master => {
+                        let settings = pty.termios();
+                        let mut termios = alloc::vec![0u8; 36];
+                        let flags = [
+                            settings.iflag,
+                            settings.oflag,
+                            settings.cflag,
+                            settings.lflag,
+                        ];
+                        for (index, flag) in flags.iter().enumerate() {
+                            termios[index * 4..index * 4 + 4].copy_from_slice(&flag.to_le_bytes());
+                        }
+                        termios[17..36].copy_from_slice(&settings.cc[..19]);
+                        if user.copy_to_user(args[2], &termios) {
+                            0
+                        } else {
+                            -EFAULT
+                        }
+                    }
+                    TCSETS | TCSETSW | TCSETSF if !master => {
+                        let mut bytes = [0u8; 36];
+                        if !user.copy_from_user(args[2], &mut bytes) {
+                            return Outcome::Return(-EFAULT);
+                        }
+                        if bytes[16] != 0 {
+                            return Outcome::Return(-EINVAL);
+                        }
+                        let mut cc = [0u8; 32];
+                        cc[..19].copy_from_slice(&bytes[17..36]);
+                        let settings = crate::tty::Termios {
+                            iflag: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                            oflag: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                            cflag: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                            lflag: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                            cc,
+                        };
+                        pty.set_termios(settings, args[1] == TCSETSF).map_or_else(
+                            |error| if error == EINVAL { -ENOSYS } else { -error },
+                            |_| 0,
+                        )
+                    }
+                    _ => -ENOTTY,
                 }
             } else if !files::is_console(process, args[0]) {
                 -ENOTTY
@@ -831,7 +999,6 @@ pub fn dispatch(
                         }
                     }
                     TIOCGWINSZ => {
-                        // rows, columns, xpixel, ypixel
                         let size: [u16; 4] = [25, 80, 0, 0];
                         let bytes: Vec<u8> = size.iter().flat_map(|v| v.to_le_bytes()).collect();
                         if user.copy_to_user(args[2], &bytes) {
@@ -841,8 +1008,6 @@ pub fn dispatch(
                         }
                     }
                     TCGETS => {
-                        // Linux asm-generic struct termios: four u32 flags,
-                        // one c_line byte and 19 control-character bytes.
                         let settings = crate::tty::get_termios();
                         let mut termios = alloc::vec![0u8; 36];
                         let flags = [
@@ -883,10 +1048,7 @@ pub fn dispatch(
                         } else {
                             crate::tty::set_termios(settings)
                         };
-                        if applied.is_err() {
-                            return Outcome::Return(-ENOSYS);
-                        }
-                        0
+                        if applied.is_err() { -ENOSYS } else { 0 }
                     }
                     _ => -ENOTTY,
                 }
@@ -1221,6 +1383,70 @@ pub fn dispatch(
             }
             0
         }
+        Sys::Nanosleep => {
+            let requested = match read_timespec_ms(user, args[0], false) {
+                Ok(Some(ms)) => ms,
+                Ok(None) => return Outcome::Return(-EFAULT),
+                Err(error) => return Outcome::Return(error),
+            };
+            if requested > 0 {
+                crate::sched::sleep_ms(requested as u64);
+            }
+            0
+        }
+        Sys::ClockNanosleep | Sys::ClockNanosleep64 => {
+            const TIMER_ABSTIME: u64 = 1;
+            let clock = args[0];
+            if clock != 0 && clock != 1 && clock != 7 {
+                return Outcome::Return(-EINVAL);
+            }
+            if args[1] & !TIMER_ABSTIME != 0 {
+                return Outcome::Return(-EINVAL);
+            }
+            let requested = match files::read_timespec_ns(
+                user,
+                args[2],
+                matches!(sys, Sys::ClockNanosleep64),
+            ) {
+                Ok(ns) => ns,
+                Err(error) => return Outcome::Return(error),
+            };
+            let uptime = user.uptime_ns();
+            let now = if clock == 0 {
+                crate::rtc::now_ns(uptime)
+            } else {
+                Some(uptime)
+            };
+            let Some(now) = now else {
+                return Outcome::Return(-EINVAL);
+            };
+            let deadline = if args[1] & TIMER_ABSTIME != 0 {
+                requested as u64
+            } else {
+                now.saturating_add(requested as u64)
+            };
+            if deadline > now {
+                crate::sched::sleep_ms((deadline - now).div_ceil(1_000_000).max(1));
+            }
+            0
+        }
+        Sys::TimerfdCreate => files::timerfd_create(process, args[0], args[1]),
+        Sys::TimerfdSettime | Sys::TimerfdSettime64 => files::timerfd_settime(
+            process,
+            user,
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            matches!(sys, Sys::TimerfdSettime64),
+        ),
+        Sys::TimerfdGettime | Sys::TimerfdGettime64 => files::timerfd_gettime(
+            process,
+            user,
+            args[0],
+            args[1],
+            matches!(sys, Sys::TimerfdGettime64),
+        ),
         Sys::Getrandom => {
             const GRND_NONBLOCK: u64 = 0x01;
             const GRND_RANDOM: u64 = 0x02;
@@ -1430,6 +1656,191 @@ mod tests {
         }
     }
 
+    fn timespec_poke(user: &mut Fake, address: u64, seconds: i64, nanoseconds: i64) {
+        let mut raw = [0u8; 16];
+        raw[..8].copy_from_slice(&seconds.to_le_bytes());
+        raw[8..16].copy_from_slice(&nanoseconds.to_le_bytes());
+        user.poke(address, &raw);
+    }
+
+    fn itimerspec_poke(user: &mut Fake, address: u64, interval: (i64, i64), value: (i64, i64)) {
+        timespec_poke(user, address, interval.0, interval.1);
+        timespec_poke(user, address + 16, value.0, value.1);
+    }
+
+    fn itimerspec_read(user: &mut Fake, address: u64) -> ((i64, i64), (i64, i64)) {
+        let mut raw = [0u8; 32];
+        assert!(user.copy_from_user(address, &mut raw));
+        let read = |offset: usize| {
+            (
+                i64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap()),
+                i64::from_le_bytes(raw[offset + 8..offset + 16].try_into().unwrap()),
+            )
+        };
+        (read(0), read(16))
+    }
+
+    #[test]
+    fn nanosleep_rejects_bad_requests_without_sleeping() {
+        let mut user = Fake::new(8);
+        let mut process = process();
+        assert!(user.map_anonymous(0x1000, 4096, true, false));
+        timespec_poke(&mut user, 0x1000, 0, 1_000_000_000);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Nanosleep,
+                [0x1000, 0, 0, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(&mut process, &mut user, Sys::Nanosleep, [0, 0, 0, 0, 0, 0]),
+            -EFAULT
+        );
+
+        timespec_poke(&mut user, 0x1000, 0, 10);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::ClockNanosleep,
+                [8, 0, 0x1000, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::ClockNanosleep,
+                [1, 2, 0x1000, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+    }
+
+    #[test]
+    fn clock_nanosleep_accepts_deadlines_already_in_the_past() {
+        let mut user = Fake::new(8);
+        let mut process = process();
+        assert!(user.map_anonymous(0x1000, 4096, true, false));
+        // Uptime is 1.5 s: an absolute deadline of 1 s needs no sleep.
+        timespec_poke(&mut user, 0x1000, 1, 0);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::ClockNanosleep,
+                [1, 1, 0x1000, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn timerfd_reports_interval_and_remaining_time() {
+        let mut user = Fake::new(8);
+        let mut process = process();
+        assert!(user.map_anonymous(0x1000, 4096, true, false));
+        let fd = call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdCreate,
+            [1, 0, 0, 0, 0, 0],
+        );
+        assert!(fd >= 0);
+        let fd = fd as u64;
+
+        itimerspec_poke(&mut user, 0x1000, (0, 10_000_000), (0, 20_000_000));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::TimerfdSettime,
+                [fd, 0, 0x1000, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(user.map_anonymous(0x2000, 4096, true, false));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::TimerfdGettime,
+                [fd, 0x2000, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let (interval, remaining) = itimerspec_read(&mut user, 0x2000);
+        assert_eq!(interval, (0, 10_000_000));
+        assert_eq!(remaining, (0, 20_000_000));
+
+        // Disarm.
+        itimerspec_poke(&mut user, 0x1000, (0, 10_000_000), (0, 0));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::TimerfdSettime,
+                [fd, 0, 0x1000, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::TimerfdGettime,
+                [fd, 0x2000, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(itimerspec_read(&mut user, 0x2000).1, (0, 0));
+    }
+
+    #[test]
+    fn timerfd_read_reports_due_expirations() {
+        let mut user = Fake::new(8);
+        let mut process = process();
+        assert!(user.map_anonymous(0x1000, 4096, true, false));
+        // TFD_NONBLOCK so the disarmed read reports EAGAIN instead of sleeping.
+        let fd = call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdCreate,
+            [1, 2048, 0, 0, 0, 0],
+        );
+        assert!(fd >= 0);
+        let fd = fd as u64;
+
+        // Absolute MONOTONIC deadline of 1 s, already behind the 1.5 s uptime.
+        itimerspec_poke(&mut user, 0x1000, (0, 0), (1, 0));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::TimerfdSettime,
+                [fd, 1, 0x1000, 0, 0, 0]
+            ),
+            0
+        );
+        assert!(user.map_anonymous(0x2000, 4096, true, false));
+        assert_eq!(
+            call(&mut process, &mut user, Sys::Read, [fd, 0x2000, 8, 0, 0, 0]),
+            8
+        );
+        let mut count = [0u8; 8];
+        assert!(user.copy_from_user(0x2000, &mut count));
+        assert_eq!(u64::from_le_bytes(count), 1);
+        // The one-shot timer is disarmed after firing.
+        assert_eq!(
+            call(&mut process, &mut user, Sys::Read, [fd, 0x2000, 8, 0, 0, 0]),
+            -EAGAIN
+        );
+    }
+
     #[test]
     fn eventfd_supports_counter_and_semaphore_modes() {
         let mut user = Fake::new(8);
@@ -1546,7 +1957,7 @@ mod tests {
                 assert_eq!(i64::from_le_bytes(raw[8..16].try_into().unwrap()), 1);
             }
             assert_eq!(
-                call(&mut process, &mut user, sys, [0, 0x40_0100, 0, 0, 0, 0]),
+                call(&mut process, &mut user, sys, [2, 0x40_0100, 0, 0, 0, 0]),
                 -EINVAL
             );
             assert_eq!(call(&mut process, &mut user, sys, [1, 0, 0, 0, 0, 0]), 0);
@@ -1937,7 +2348,7 @@ mod tests {
                 Sys::Ioctl,
                 [0, 0x5402, 0x40_0000, 0, 0, 0]
             ),
-            -ENOSYS
+            0
         );
         assert_eq!(
             call(
@@ -2501,6 +2912,170 @@ mod tests {
         let mut user = Fake::new(word);
         user.map_anonymous(0x40_0000, 0x4000, true, false);
         (user, process())
+    }
+
+    #[test]
+    fn unix98_pty_open_unlock_termios_and_bidirectional_io() {
+        crate::vfs::init(|| 0);
+        let mut user = Fake::new(8);
+        let mut process = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+        user.poke(0x40_0000, b"/dev/ptmx\0");
+        let master = call(
+            &mut process,
+            &mut user,
+            Sys::Openat,
+            [u64::MAX - 99, 0x40_0000, 2 | 0x800, 0, 0, 0],
+        );
+        assert!(master >= 3);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [master as u64, 0x8004_5430, 0x40_0100, 0, 0, 0]
+            ),
+            0
+        );
+        let mut number = [0u8; 4];
+        assert!(user.copy_from_user(0x40_0100, &mut number));
+        let number = u32::from_le_bytes(number);
+        user.poke(0x40_0104, &0i32.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [master as u64, 0x4004_5431, 0x40_0104, 0, 0, 0]
+            ),
+            0
+        );
+
+        let slave_path = alloc::format!("/dev/pts/{number}");
+        user.poke(0x40_0200, slave_path.as_bytes());
+        user.poke(0x40_0200 + slave_path.len() as u64, &[0]);
+        let slave = call(
+            &mut process,
+            &mut user,
+            Sys::Openat,
+            [u64::MAX - 99, 0x40_0200, 2 | 0x800, 0, 0, 0],
+        );
+        assert!(slave >= 3 && slave != master);
+
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [slave as u64, 0x5401, 0x40_0300, 0, 0, 0]
+            ),
+            0
+        );
+        let mut termios = [0u8; 36];
+        assert!(user.copy_from_user(0x40_0300, &mut termios));
+        termios[12..16].copy_from_slice(&crate::tty::ICANON.to_le_bytes());
+        user.poke(0x40_0300, &termios);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [slave as u64, 0x5402, 0x40_0300, 0, 0, 0]
+            ),
+            0
+        );
+
+        user.poke(0x40_0400, b"hello\n");
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Write,
+                [master as u64, 0x40_0400, 6, 0, 0, 0]
+            ),
+            6
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [slave as u64, 0x40_0500, 32, 0, 0, 0]
+            ),
+            6
+        );
+        let mut received = [0u8; 6];
+        assert!(user.copy_from_user(0x40_0500, &mut received));
+        assert_eq!(&received, b"hello\n");
+
+        user.poke(0x40_0600, b"world\r\n");
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Write,
+                [slave as u64, 0x40_0600, 7, 0, 0, 0]
+            ),
+            7
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [master as u64, 0x40_0700, 32, 0, 0, 0]
+            ),
+            7
+        );
+        let mut received = [0u8; 7];
+        assert!(user.copy_from_user(0x40_0700, &mut received));
+        assert_eq!(&received, b"world\r\n");
+
+        user.poke(0x40_0800, &[30, 0, 100, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [slave as u64, 0x5414, 0x40_0800, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Ioctl,
+                [master as u64, 0x5413, 0x40_0900, 0, 0, 0]
+            ),
+            0
+        );
+        let mut winsize = [0u8; 8];
+        assert!(user.copy_from_user(0x40_0900, &mut winsize));
+        assert_eq!(&winsize[..4], &[30, 0, 100, 0]);
+
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Close,
+                [master as u64, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Close,
+                [slave as u64, 0, 0, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            crate::vfs::with(|fs| fs.lookup(crate::vfs::ROOT, &slave_path, true)),
+            Some(Err(ENOENT))
+        );
     }
 
     #[test]
