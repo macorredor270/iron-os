@@ -58,7 +58,6 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
 
     match mm::init(boot) {
         Ok(()) => {
-            register_boot_modules();
             if memory_self_test() {
                 serial::write_str(
                     "[OK] Memory self-test passed (frames, HHDM, page mapper, heap)\n",
@@ -79,6 +78,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
             INTERRUPTS_READY.store(true, Ordering::Release);
             threads::init(interrupts::HZ);
             user::init();
+            register_boot_modules();
             iron_core::tty::init(console_output);
             interrupts::enable_console_interrupts();
             CONSOLE_IRQ.store(true, Ordering::Release);
@@ -116,7 +116,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
     iron_core::terminal::run(&mut console, "0.1.0", "x86_64")
 }
 
-/// Makes Multiboot2 modules runnable (`run <name>`). Their memory is
+/// Installs Multiboot2 modules into `/bin/<name>`. Their memory is
 /// reserved in the memory map and reachable through the HHDM.
 fn register_boot_modules() {
     let info = mm::multiboot2_info();
@@ -129,11 +129,9 @@ fn register_boot_modules() {
             let Ok(name) = core::str::from_utf8(name) else {
                 return;
             };
-            let name: &'static str =
-                alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
             let image =
                 core::slice::from_raw_parts(mm::phys_to_virt(start), (end - start) as usize);
-            iron_core::process::register_program(name, image);
+            iron_core::process::install_program(name, image);
             serial::write_str("[OK] Boot module: ");
             serial::write_str(name);
             serial::write_str(" (");
@@ -143,21 +141,26 @@ fn register_boot_modules() {
     }
 }
 
-/// Runs the embedded Linux test programs: one must exit normally with 42,
-/// the other must be killed by its NULL dereference while the kernel lives.
+/// Runs the embedded Linux test programs from `/bin`: one must exit normally
+/// with 42, the other must be killed by its NULL dereference while the kernel lives.
 fn user_self_test() {
     let free_before = mm::free_frame_bytes();
-    let hello = iron_core::process::run("hello", user::HELLO);
-    let crash = iron_core::process::run("crash", user::CRASH);
+    let pipe_ok = iron_core::pipe::self_test().is_ok();
+    let hello =
+        iron_core::process::run_path("/bin/hello", &["hello"], iron_core::vfs::ROOT).unwrap_or(-1);
+    let crash =
+        iron_core::process::run_path("/bin/crash", &["crash"], iron_core::vfs::ROOT).unwrap_or(-1);
     // Let the reaper free the finished threads' stacks.
     iron_core::sched::yield_now();
     let leaked = free_before.saturating_sub(mm::free_frame_bytes());
-    if hello == 42 && crash == 139 && leaked == 0 {
+    if pipe_ok && hello == 42 && crash == 139 && leaked == 0 {
         serial::write_str(
-            "[OK] User mode self-test passed (ELF load, ring 3, syscalls, fault isolation, no leaks)\n",
+            "[OK] User mode self-test passed (ELF load, ring 3, syscalls, pipes, fault isolation, no leaks)\n",
         );
     } else {
-        serial::write_str("[FAIL] User mode self-test: hello exit ");
+        serial::write_str("[FAIL] User mode self-test: pipe ");
+        serial::write_dec(pipe_ok as u64);
+        serial::write_str(", hello exit ");
         serial::write_dec(hello as u64);
         serial::write_str(", crash exit ");
         serial::write_dec(crash as u64);
@@ -246,9 +249,6 @@ impl iron_core::Console for X86Console {
             .then(interrupts::uptime_ms)
     }
     fn arch_command(&mut self, command: &str, arguments: &str) -> bool {
-        if iron_core::process::command(command, arguments) {
-            return true;
-        }
         match command {
             "fault" => {
                 if !interrupts::trigger(arguments) {

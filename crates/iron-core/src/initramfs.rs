@@ -26,6 +26,15 @@ pub struct Summary {
     pub bytes: usize,
 }
 
+impl Summary {
+    pub fn add(&mut self, other: Summary) {
+        self.directories += other.directories;
+        self.files += other.files;
+        self.links += other.links;
+        self.bytes += other.bytes;
+    }
+}
+
 fn hex(field: &[u8]) -> Result<u32, i64> {
     let text = core::str::from_utf8(field).map_err(|_| EINVAL)?;
     u32::from_str_radix(text, 16).map_err(|_| EINVAL)
@@ -35,12 +44,21 @@ fn align4(value: usize) -> usize {
     value.next_multiple_of(4)
 }
 
-/// Unpacks `archive` into `fs`. Existing directories keep their permissions;
-/// existing files are replaced. Device nodes and other types are skipped.
+/// Unpacks `archive` (including concatenated cpio "newc" members, as Linux
+/// supports) into `fs`. Existing directories keep their permissions; existing
+/// files are replaced. Device nodes and other types are skipped.
 pub fn unpack(fs: &mut FileSystem, archive: &[u8]) -> Result<Summary, i64> {
     let mut summary = Summary::default();
     let mut at = 0;
-    loop {
+    let mut ended = archive.is_empty();
+    while at < archive.len() {
+        while archive.get(at) == Some(&0) {
+            at += 1;
+        }
+        if at == archive.len() {
+            break;
+        }
+        ended = false;
         let header = archive.get(at..at + HEADER).ok_or(EINVAL)?;
         if &header[..6] != b"070701" && &header[..6] != b"070702" {
             return Err(EINVAL);
@@ -61,7 +79,14 @@ pub fn unpack(fs: &mut FileSystem, archive: &[u8]) -> Result<Summary, i64> {
         let data = archive.get(data_start..data_start + size).ok_or(EINVAL)?;
         at = align4(data_start + size);
         if name == "TRAILER!!!" {
-            return Ok(summary);
+            ended = true;
+            while archive.get(at) == Some(&0) {
+                at += 1;
+            }
+            if at == archive.len() {
+                return Ok(summary);
+            }
+            continue;
         }
         let relative = name.trim_start_matches("./").trim_start_matches('/');
         if relative.is_empty() || relative == "." {
@@ -96,6 +121,7 @@ pub fn unpack(fs: &mut FileSystem, archive: &[u8]) -> Result<Summary, i64> {
             _ => {}
         }
     }
+    if ended { Ok(summary) } else { Err(EINVAL) }
 }
 
 #[cfg(test)]
@@ -188,5 +214,31 @@ mod tests {
         assert_eq!(read(&fs, "/etc/hostname"), b"iron\n");
         assert!(read(&fs, "/etc/os-release").starts_with(b"NAME=\"IRON OS\""));
         assert!(read(&fs, "/etc/README").starts_with("IRON OS".as_bytes()));
+    }
+
+    #[test]
+    fn unpacks_concatenated_archives() {
+        let mut combined = Vec::new();
+        entry(&mut combined, 0o100_644, "etc/uno", b"1");
+        entry(&mut combined, 0, "TRAILER!!!", b"");
+        combined.resize(combined.len() + 512, 0); // simulate 512-byte cpio padding
+        entry(&mut combined, 0o040_755, "bin", b"");
+        entry(&mut combined, 0o100_755, "bin/dos", b"22");
+        entry(&mut combined, 0o120_777, "bin/alias", b"dos");
+        entry(&mut combined, 0, "TRAILER!!!", b"");
+
+        let mut fs = FileSystem::new(|| 0);
+        let summary = unpack(&mut fs, &combined).unwrap();
+        assert_eq!(
+            summary,
+            Summary {
+                directories: 1,
+                files: 2,
+                links: 1,
+                bytes: 3,
+            }
+        );
+        assert_eq!(read(&fs, "/etc/uno"), b"1");
+        assert_eq!(read(&fs, "/bin/alias"), b"22");
     }
 }

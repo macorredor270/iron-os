@@ -14,7 +14,7 @@ boot() {
     local log="$OUT/qemu-$name.log" status
     set +e
     timeout 10s qemu-system-x86_64 -machine pc,accel=tcg -cpu qemu32 -m 256M "$@" \
-        -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
+        -display none -monitor none -serial stdio -no-reboot </dev/null >"$log" 2>&1
     status=$?
     set -e
     # Boot messages are coloured with ANSI codes: compare plain text.

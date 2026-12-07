@@ -10,7 +10,7 @@ timeout 10s qemu-system-x86_64 \
     -machine pc,accel=tcg -m 512M \
     -cdrom "$ROOT/build/iron-grub.iso" -boot d \
     -display none -monitor none -serial stdio -no-reboot \
-    >"$LOG" 2>&1
+    </dev/null >"$LOG" 2>&1
 STATUS=$?
 set -e
 

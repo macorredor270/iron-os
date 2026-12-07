@@ -1,0 +1,799 @@
+//! Raw Linux ABI system calls and binary structures for x86-64, i386 and AArch64.
+
+use core::ffi::c_char;
+
+pub const AT_FDCWD: isize = -100;
+pub const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+pub const AT_REMOVEDIR: usize = 0x200;
+pub const AT_EMPTY_PATH: usize = 0x1000;
+
+pub const O_RDONLY: usize = 0;
+pub const O_WRONLY: usize = 1;
+pub const O_RDWR: usize = 2;
+pub const O_CREAT: usize = 0x40;
+pub const O_EXCL: usize = 0x80;
+pub const O_TRUNC: usize = 0x200;
+pub const O_APPEND: usize = 0x400;
+pub const O_NONBLOCK: usize = 0x800;
+pub const O_CLOEXEC: usize = 0x8_0000;
+
+pub const F_GETFD: usize = 1;
+pub const F_SETFD: usize = 2;
+pub const F_GETFL: usize = 3;
+pub const F_SETFL: usize = 4;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+
+pub const PROT_READ: usize = 0x1;
+pub const PROT_WRITE: usize = 0x2;
+pub const PROT_EXEC: usize = 0x4;
+pub const MAP_PRIVATE: usize = 0x2;
+pub const MAP_ANONYMOUS: usize = 0x20;
+pub const SIGCHLD: usize = 17;
+pub const WNOHANG: usize = 1;
+
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: usize = 0x4000;
+#[cfg(not(target_arch = "aarch64"))]
+pub const O_DIRECTORY: usize = 0x1_0000;
+
+#[cfg(target_arch = "aarch64")]
+pub const O_NOFOLLOW: usize = 0x8000;
+#[cfg(not(target_arch = "aarch64"))]
+pub const O_NOFOLLOW: usize = 0x2_0000;
+
+pub const TIOCGWINSZ: usize = 0x5413;
+pub const FIONREAD: usize = 0x541b;
+
+pub const S_IFMT: u32 = 0o170_000;
+pub const S_IFIFO: u32 = 0o010_000;
+pub const S_IFDIR: u32 = 0o040_000;
+pub const S_IFCHR: u32 = 0o020_000;
+pub const S_IFREG: u32 = 0o100_000;
+pub const S_IFLNK: u32 = 0o120_000;
+
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+pub const EPERM: i64 = 1;
+pub const ENOENT: i64 = 2;
+pub const EINTR: i64 = 4;
+pub const E2BIG: i64 = 7;
+pub const ENOEXEC: i64 = 8;
+pub const EBADF: i64 = 9;
+pub const ECHILD: i64 = 10;
+pub const EAGAIN: i64 = 11;
+pub const ENOMEM: i64 = 12;
+pub const EACCES: i64 = 13;
+pub const EFAULT: i64 = 14;
+pub const EEXIST: i64 = 17;
+pub const ENOTDIR: i64 = 20;
+pub const EISDIR: i64 = 21;
+pub const EINVAL: i64 = 22;
+pub const EFBIG: i64 = 27;
+pub const ENOSPC: i64 = 28;
+pub const ESPIPE: i64 = 29;
+pub const EPIPE: i64 = 32;
+pub const ERANGE: i64 = 34;
+pub const ENAMETOOLONG: i64 = 36;
+pub const ENOSYS: i64 = 38;
+pub const ENOTEMPTY: i64 = 39;
+pub const ELOOP: i64 = 40;
+
+#[cfg(target_arch = "x86_64")]
+mod nr {
+    pub const READ: usize = 0;
+    pub const WRITE: usize = 1;
+    pub const CLOSE: usize = 3;
+    pub const FSTAT: usize = 5;
+    pub const LSEEK: usize = 8;
+    pub const MMAP: usize = 9;
+    pub const MPROTECT: usize = 10;
+    pub const MUNMAP: usize = 11;
+    pub const BRK: usize = 12;
+    pub const IOCTL: usize = 16;
+    pub const DUP: usize = 32;
+    pub const GETPID: usize = 39;
+    pub const CLONE: usize = 56;
+    pub const EXECVE: usize = 59;
+    pub const WAIT4: usize = 61;
+    pub const UNAME: usize = 63;
+    pub const FCNTL: usize = 72;
+    pub const GETCWD: usize = 79;
+    pub const CHDIR: usize = 80;
+    pub const GETPPID: usize = 110;
+    pub const GETDENTS64: usize = 217;
+    pub const EXIT_GROUP: usize = 231;
+    pub const OPENAT: usize = 257;
+    pub const MKDIRAT: usize = 258;
+    pub const FSTATAT: usize = 262;
+    pub const UNLINKAT: usize = 263;
+    pub const RENAMEAT: usize = 264;
+    pub const SYMLINKAT: usize = 266;
+    pub const READLINKAT: usize = 267;
+    pub const FCHMODAT: usize = 268;
+    pub const PPOLL: usize = 271;
+    pub const UTIMENSAT: usize = 280;
+    pub const DUP3: usize = 292;
+    pub const PIPE2: usize = 293;
+}
+
+#[cfg(target_arch = "x86")]
+mod nr {
+    pub const READ: usize = 3;
+    pub const WRITE: usize = 4;
+    pub const CLOSE: usize = 6;
+    pub const CHDIR: usize = 12;
+    pub const EXECVE: usize = 11;
+    pub const LSEEK: usize = 19;
+    pub const GETPID: usize = 20;
+    pub const DUP: usize = 41;
+    pub const BRK: usize = 45;
+    pub const IOCTL: usize = 54;
+    pub const GETPPID: usize = 64;
+    pub const MUNMAP: usize = 91;
+    pub const WAIT4: usize = 114;
+    pub const CLONE: usize = 120;
+    pub const UNAME: usize = 122;
+    pub const MPROTECT: usize = 125;
+    pub const GETCWD: usize = 183;
+    pub const MMAP2: usize = 192;
+    pub const FSTAT64: usize = 197;
+    pub const GETDENTS64: usize = 220;
+    pub const FCNTL: usize = 221;
+    pub const EXIT_GROUP: usize = 252;
+    pub const OPENAT: usize = 295;
+    pub const MKDIRAT: usize = 296;
+    pub const FSTATAT64: usize = 300;
+    pub const UNLINKAT: usize = 301;
+    pub const RENAMEAT: usize = 302;
+    pub const SYMLINKAT: usize = 304;
+    pub const READLINKAT: usize = 305;
+    pub const FCHMODAT: usize = 306;
+    pub const UTIMENSAT: usize = 320;
+    pub const DUP3: usize = 330;
+    pub const PIPE2: usize = 331;
+    pub const PPOLL: usize = 414;
+}
+
+#[cfg(target_arch = "aarch64")]
+mod nr {
+    pub const GETCWD: usize = 17;
+    pub const DUP: usize = 23;
+    pub const DUP3: usize = 24;
+    pub const FCNTL: usize = 25;
+    pub const IOCTL: usize = 29;
+    pub const MKDIRAT: usize = 34;
+    pub const UNLINKAT: usize = 35;
+    pub const SYMLINKAT: usize = 36;
+    pub const RENAMEAT: usize = 38;
+    pub const CHDIR: usize = 49;
+    pub const FCHMODAT: usize = 53;
+    pub const OPENAT: usize = 56;
+    pub const CLOSE: usize = 57;
+    pub const PIPE2: usize = 59;
+    pub const GETDENTS64: usize = 61;
+    pub const LSEEK: usize = 62;
+    pub const READ: usize = 63;
+    pub const WRITE: usize = 64;
+    pub const PPOLL: usize = 73;
+    pub const READLINKAT: usize = 78;
+    pub const FSTATAT: usize = 79;
+    pub const FSTAT: usize = 80;
+    pub const UTIMENSAT: usize = 88;
+    pub const EXIT_GROUP: usize = 94;
+    pub const UNAME: usize = 160;
+    pub const GETPID: usize = 172;
+    pub const GETPPID: usize = 173;
+    pub const BRK: usize = 214;
+    pub const MUNMAP: usize = 215;
+    pub const CLONE: usize = 220;
+    pub const EXECVE: usize = 221;
+    pub const MMAP: usize = 222;
+    pub const MPROTECT: usize = 226;
+    pub const WAIT4: usize = 260;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub unsafe fn syscall6(
+    number: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") number => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "x86")]
+#[inline(always)]
+pub unsafe fn syscall6(
+    number: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let args = [number, a1, a2, a3, a4, a5, a6];
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "push ebx",
+            "push esi",
+            "push ebp",
+            "mov eax, [ecx + 0]",
+            "mov ebx, [ecx + 4]",
+            "mov edx, [ecx + 12]",
+            "mov esi, [ecx + 16]",
+            "mov edi, [ecx + 20]",
+            "mov ebp, [ecx + 24]",
+            "mov ecx, [ecx + 8]",
+            "int 0x80",
+            "pop ebp",
+            "pop esi",
+            "pop ebx",
+            inout("ecx") args.as_ptr() => _,
+            out("eax") ret,
+            out("edx") _,
+            out("edi") _,
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub unsafe fn syscall6(
+    number: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") number,
+            inout("x0") a1 => ret,
+            in("x1") a2,
+            in("x2") a3,
+            in("x3") a4,
+            in("x4") a5,
+            in("x5") a6,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall1(number: usize, a1: usize) -> isize {
+    unsafe { syscall6(number, a1, 0, 0, 0, 0, 0) }
+}
+
+#[inline(always)]
+pub unsafe fn syscall2(number: usize, a1: usize, a2: usize) -> isize {
+    unsafe { syscall6(number, a1, a2, 0, 0, 0, 0) }
+}
+
+#[inline(always)]
+pub unsafe fn syscall3(number: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    unsafe { syscall6(number, a1, a2, a3, 0, 0, 0) }
+}
+
+#[inline(always)]
+pub unsafe fn syscall4(number: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    unsafe { syscall6(number, a1, a2, a3, a4, 0, 0) }
+}
+
+fn check(value: isize) -> Result<usize, i64> {
+    if value < 0 {
+        Err((-value) as i64)
+    } else {
+        Ok(value as usize)
+    }
+}
+
+/// Copies `path` into a stack buffer with a trailing NUL byte (`PATH_MAX` max).
+fn with_cstr<R>(path: &str, body: impl FnOnce(*const c_char) -> Result<R, i64>) -> Result<R, i64> {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4096 {
+        return Err(ENAMETOOLONG);
+    }
+    let mut buf = [0u8; 4096];
+    buf[..bytes.len()].copy_from_slice(bytes);
+    buf[bytes.len()] = 0;
+    body(buf.as_ptr().cast())
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Stat {
+    pub ino: u64,
+    pub mode: u32,
+    pub links: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub size: u64,
+    pub mtime_sec: u64,
+    pub mtime_nsec: u64,
+}
+
+fn u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+fn decode_stat(raw: &[u8]) -> Stat {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Stat {
+            ino: u64_le(raw, 8),
+            links: u64_le(raw, 16) as u32,
+            mode: u32_le(raw, 24),
+            uid: u32_le(raw, 28),
+            gid: u32_le(raw, 32),
+            rdev: u64_le(raw, 40),
+            size: u64_le(raw, 48),
+            mtime_sec: u64_le(raw, 88),
+            mtime_nsec: u64_le(raw, 96),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Stat {
+            ino: u64_le(raw, 8),
+            mode: u32_le(raw, 16),
+            links: u32_le(raw, 20),
+            uid: u32_le(raw, 24),
+            gid: u32_le(raw, 28),
+            rdev: u64_le(raw, 32),
+            size: u64_le(raw, 48),
+            mtime_sec: u64_le(raw, 88),
+            mtime_nsec: u64_le(raw, 96),
+        }
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Stat {
+            ino: u64_le(raw, 88),
+            mode: u32_le(raw, 16),
+            links: u32_le(raw, 20),
+            uid: u32_le(raw, 24),
+            gid: u32_le(raw, 28),
+            rdev: u64_le(raw, 32),
+            size: u64_le(raw, 44),
+            mtime_sec: u32_le(raw, 72) as u64,
+            mtime_nsec: u32_le(raw, 76) as u64,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UtsName {
+    pub sysname: [u8; 65],
+    pub nodename: [u8; 65],
+    pub release: [u8; 65],
+    pub version: [u8; 65],
+    pub machine: [u8; 65],
+    pub domainname: [u8; 65],
+}
+
+impl UtsName {
+    pub fn field_str(field: &[u8; 65]) -> &str {
+        let len = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+        core::str::from_utf8(&field[..len]).unwrap_or("")
+    }
+}
+
+pub fn exit_group(code: i32) -> ! {
+    unsafe {
+        syscall1(nr::EXIT_GROUP, code as usize);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn brk(addr: usize) -> usize {
+    let r = unsafe { syscall1(nr::BRK, addr) };
+    if r < 0 { 0 } else { r as usize }
+}
+
+pub fn read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    check(unsafe { syscall3(nr::READ, fd, buf.as_mut_ptr() as usize, buf.len()) })
+}
+
+pub fn write(fd: usize, buf: &[u8]) -> Result<usize, i64> {
+    check(unsafe { syscall3(nr::WRITE, fd, buf.as_ptr() as usize, buf.len()) })
+}
+
+pub fn write_all(fd: usize, mut buf: &[u8]) -> Result<(), i64> {
+    while !buf.is_empty() {
+        let n = write(fd, buf)?;
+        if n == 0 {
+            return Err(ENOSPC);
+        }
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+pub fn openat(dirfd: isize, path: &str, flags: usize, mode: u32) -> Result<usize, i64> {
+    with_cstr(path, |ptr| {
+        check(unsafe {
+            syscall4(
+                nr::OPENAT,
+                dirfd as usize,
+                ptr as usize,
+                flags,
+                mode as usize,
+            )
+        })
+    })
+}
+
+pub fn close(fd: usize) -> Result<(), i64> {
+    check(unsafe { syscall1(nr::CLOSE, fd) }).map(|_| ())
+}
+
+pub fn lseek(fd: usize, offset: isize, whence: usize) -> Result<usize, i64> {
+    check(unsafe { syscall3(nr::LSEEK, fd, offset as usize, whence) })
+}
+
+pub fn fstat(fd: usize) -> Result<Stat, i64> {
+    let mut raw = [0u8; 160];
+    #[cfg(target_arch = "x86")]
+    let nr_stat = nr::FSTAT64;
+    #[cfg(not(target_arch = "x86"))]
+    let nr_stat = nr::FSTAT;
+    check(unsafe { syscall2(nr_stat, fd, raw.as_mut_ptr() as usize) })?;
+    Ok(decode_stat(&raw))
+}
+
+pub fn fstatat(dirfd: isize, path: &str, follow: bool) -> Result<Stat, i64> {
+    let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    let mut raw = [0u8; 160];
+    #[cfg(target_arch = "x86")]
+    let nr_statat = nr::FSTATAT64;
+    #[cfg(not(target_arch = "x86"))]
+    let nr_statat = nr::FSTATAT;
+    with_cstr(path, |ptr| {
+        check(unsafe {
+            syscall4(
+                nr_statat,
+                dirfd as usize,
+                ptr as usize,
+                raw.as_mut_ptr() as usize,
+                flags,
+            )
+        })
+    })?;
+    Ok(decode_stat(&raw))
+}
+
+pub fn getdents64(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    check(unsafe { syscall3(nr::GETDENTS64, fd, buf.as_mut_ptr() as usize, buf.len()) })
+}
+
+pub fn mkdirat(dirfd: isize, path: &str, mode: u32) -> Result<(), i64> {
+    with_cstr(path, |ptr| {
+        check(unsafe { syscall3(nr::MKDIRAT, dirfd as usize, ptr as usize, mode as usize) })
+    })
+    .map(|_| ())
+}
+
+pub fn unlinkat(dirfd: isize, path: &str, remove_dir: bool) -> Result<(), i64> {
+    let flags = if remove_dir { AT_REMOVEDIR } else { 0 };
+    with_cstr(path, |ptr| {
+        check(unsafe { syscall3(nr::UNLINKAT, dirfd as usize, ptr as usize, flags) })
+    })
+    .map(|_| ())
+}
+
+pub fn renameat(old_dirfd: isize, old: &str, new_dirfd: isize, new: &str) -> Result<(), i64> {
+    with_cstr(old, |old_ptr| {
+        with_cstr(new, |new_ptr| {
+            check(unsafe {
+                syscall4(
+                    nr::RENAMEAT,
+                    old_dirfd as usize,
+                    old_ptr as usize,
+                    new_dirfd as usize,
+                    new_ptr as usize,
+                )
+            })
+        })
+    })
+    .map(|_| ())
+}
+
+pub fn symlinkat(target: &str, new_dirfd: isize, linkpath: &str) -> Result<(), i64> {
+    with_cstr(target, |target_ptr| {
+        with_cstr(linkpath, |link_ptr| {
+            check(unsafe {
+                syscall3(
+                    nr::SYMLINKAT,
+                    target_ptr as usize,
+                    new_dirfd as usize,
+                    link_ptr as usize,
+                )
+            })
+        })
+    })
+    .map(|_| ())
+}
+
+pub fn readlinkat(dirfd: isize, path: &str, buf: &mut [u8]) -> Result<usize, i64> {
+    with_cstr(path, |ptr| {
+        check(unsafe {
+            syscall4(
+                nr::READLINKAT,
+                dirfd as usize,
+                ptr as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+            )
+        })
+    })
+}
+
+pub fn fchmodat(dirfd: isize, path: &str, mode: u32) -> Result<(), i64> {
+    with_cstr(path, |ptr| {
+        check(unsafe { syscall3(nr::FCHMODAT, dirfd as usize, ptr as usize, mode as usize) })
+    })
+    .map(|_| ())
+}
+
+pub fn utimensat(dirfd: isize, path: &str) -> Result<(), i64> {
+    with_cstr(path, |ptr| {
+        check(unsafe { syscall4(nr::UTIMENSAT, dirfd as usize, ptr as usize, 0, 0) })
+    })
+    .map(|_| ())
+}
+
+pub fn getcwd(buf: &mut [u8]) -> Result<usize, i64> {
+    check(unsafe { syscall2(nr::GETCWD, buf.as_mut_ptr() as usize, buf.len()) })
+}
+
+pub fn chdir(path: &str) -> Result<(), i64> {
+    with_cstr(path, |ptr| {
+        check(unsafe { syscall1(nr::CHDIR, ptr as usize) })
+    })
+    .map(|_| ())
+}
+
+pub fn uname() -> Result<UtsName, i64> {
+    let mut info = UtsName {
+        sysname: [0; 65],
+        nodename: [0; 65],
+        release: [0; 65],
+        version: [0; 65],
+        machine: [0; 65],
+        domainname: [0; 65],
+    };
+    check(unsafe { syscall1(nr::UNAME, (&raw mut info) as usize) })?;
+    Ok(info)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Timespec64 {
+    sec: i64,
+    nsec: i64,
+}
+
+pub fn pipe2(flags: usize) -> Result<(usize, usize), i64> {
+    let mut fds = [0i32; 2];
+    check(unsafe { syscall2(nr::PIPE2, fds.as_mut_ptr() as usize, flags) })?;
+    Ok((fds[0] as usize, fds[1] as usize))
+}
+
+pub fn dup(fd: usize) -> Result<usize, i64> {
+    check(unsafe { syscall1(nr::DUP, fd) })
+}
+
+pub fn dup3(oldfd: usize, newfd: usize, flags: usize) -> Result<usize, i64> {
+    check(unsafe { syscall3(nr::DUP3, oldfd, newfd, flags) })
+}
+
+pub fn dup2(oldfd: usize, newfd: usize) -> Result<usize, i64> {
+    if oldfd == newfd {
+        return fcntl(oldfd, F_GETFD, 0).map(|_| newfd);
+    }
+    dup3(oldfd, newfd, 0)
+}
+
+pub fn fork() -> Result<isize, i64> {
+    check(unsafe { syscall6(nr::CLONE, SIGCHLD, 0, 0, 0, 0, 0) }).map(|pid| pid as isize)
+}
+
+pub fn getpid() -> usize {
+    unsafe { syscall1(nr::GETPID, 0) as usize }
+}
+
+pub fn getppid() -> usize {
+    unsafe { syscall1(nr::GETPPID, 0) as usize }
+}
+
+pub fn waitpid(pid: isize, options: usize) -> Result<(usize, i32), i64> {
+    let mut status: i32 = 0;
+    let reaped = check(unsafe {
+        syscall4(
+            nr::WAIT4,
+            pid as usize,
+            (&raw mut status) as usize,
+            options,
+            0,
+        )
+    })?;
+    Ok((reaped, status))
+}
+
+/// Replaces the current process with `path` using stack-allocated argument storage
+/// (`<= 16` args/envs, total `<= 2048` bytes).
+pub fn execve(path: &str, argv: &[&str], envp: &[&str]) -> i64 {
+    if argv.len() > 16 || envp.len() > 16 {
+        return E2BIG;
+    }
+    let mut buf = [0u8; 2048];
+    let mut off = 0usize;
+    let mut push_str = |s: &str| -> Option<*const u8> {
+        let bytes = s.as_bytes();
+        if off + bytes.len() + 1 > buf.len() {
+            return None;
+        }
+        let ptr = buf[off..].as_ptr();
+        buf[off..off + bytes.len()].copy_from_slice(bytes);
+        buf[off + bytes.len()] = 0;
+        off += bytes.len() + 1;
+        Some(ptr)
+    };
+    let Some(path_ptr) = push_str(path) else {
+        return ENAMETOOLONG;
+    };
+    let mut argv_ptrs = [core::ptr::null::<u8>(); 17];
+    for (i, &arg) in argv.iter().enumerate() {
+        let Some(p) = push_str(arg) else {
+            return E2BIG;
+        };
+        argv_ptrs[i] = p;
+    }
+    let mut envp_ptrs = [core::ptr::null::<u8>(); 17];
+    for (i, &env) in envp.iter().enumerate() {
+        let Some(p) = push_str(env) else {
+            return E2BIG;
+        };
+        envp_ptrs[i] = p;
+    }
+    let ret = unsafe {
+        syscall3(
+            nr::EXECVE,
+            path_ptr as usize,
+            argv_ptrs.as_ptr() as usize,
+            envp_ptrs.as_ptr() as usize,
+        )
+    };
+    (-ret) as i64
+}
+
+pub fn mmap_anon(len: usize, prot: usize) -> Result<usize, i64> {
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    #[cfg(target_arch = "x86")]
+    let nr_mmap = nr::MMAP2;
+    #[cfg(not(target_arch = "x86"))]
+    let nr_mmap = nr::MMAP;
+    check(unsafe { syscall6(nr_mmap, 0, len, prot, flags, usize::MAX, 0) })
+}
+
+pub fn mprotect(addr: usize, len: usize, prot: usize) -> Result<(), i64> {
+    check(unsafe { syscall3(nr::MPROTECT, addr, len, prot) }).map(|_| ())
+}
+
+pub fn munmap(addr: usize, len: usize) -> Result<(), i64> {
+    check(unsafe { syscall2(nr::MUNMAP, addr, len) }).map(|_| ())
+}
+
+pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i64> {
+    check(unsafe { syscall3(nr::FCNTL, fd, cmd, arg) })
+}
+
+pub fn ioctl_fionread(fd: usize) -> Result<i32, i64> {
+    let mut available: i32 = 0;
+    check(unsafe { syscall3(nr::IOCTL, fd, FIONREAD, (&raw mut available) as usize) })?;
+    Ok(available)
+}
+
+pub fn ppoll(fds: &mut [PollFd], timeout_ms: Option<u64>) -> Result<usize, i64> {
+    let ts = timeout_ms.map(|ms| Timespec64 {
+        sec: (ms / 1000) as i64,
+        nsec: ((ms % 1000) * 1_000_000) as i64,
+    });
+    let ts_ptr = ts.as_ref().map_or(0, |t| (t as *const Timespec64) as usize);
+    check(unsafe {
+        syscall6(
+            nr::PPOLL,
+            fds.as_mut_ptr() as usize,
+            fds.len(),
+            ts_ptr,
+            0,
+            8,
+            0,
+        )
+    })
+}
+
+pub fn is_tty(fd: usize) -> bool {
+    let mut winsz = [0u16; 4];
+    unsafe { syscall3(nr::IOCTL, fd, TIOCGWINSZ, winsz.as_mut_ptr() as usize) >= 0 }
+}
+
+pub fn strerror(errno: i64) -> &'static str {
+    match errno {
+        EPERM => "Operation not permitted",
+        ENOENT => "No such file or directory",
+        EINTR => "Interrupted system call",
+        EBADF => "Bad file descriptor",
+        ECHILD => "No child processes",
+        EAGAIN => "Resource temporarily unavailable",
+        ENOMEM => "Cannot allocate memory",
+        EACCES => "Permission denied",
+        EFAULT => "Bad address",
+        EEXIST => "File exists",
+        ENOTDIR => "Not a directory",
+        EISDIR => "Is a directory",
+        EINVAL => "Invalid argument",
+        EFBIG => "File too large",
+        ENOSPC => "No space left on device",
+        ESPIPE => "Illegal seek",
+        EPIPE => "Broken pipe",
+        ERANGE => "Result too large",
+        ENAMETOOLONG => "File name too long",
+        ENOSYS => "Function not implemented",
+        ENOTEMPTY => "Directory not empty",
+        ELOOP => "Too many levels of symbolic links",
+        _ => "Unknown error",
+    }
+}

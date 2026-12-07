@@ -184,6 +184,7 @@ pub fn input(bytes: &[u8]) {
         }
     });
     sched::wake(channel());
+    crate::files::wake_poll();
 }
 
 fn pop_raw() -> Option<u8> {
@@ -213,6 +214,22 @@ pub fn wait_for_input() {
     sched::wait_until(channel(), raw_pending);
 }
 
+fn drain_raw() {
+    while let Some(byte) = pop_raw() {
+        let mut echoes: Vec<u8> = Vec::new();
+        DISCIPLINE
+            .lock()
+            .feed(byte, &mut |bytes: &[u8]| echoes.extend_from_slice(bytes));
+        echo(&echoes);
+    }
+}
+
+/// True if a canonical `read` on `/dev/console` would complete without blocking.
+pub fn poll_readable() -> bool {
+    drain_raw();
+    DISCIPLINE.lock().readable()
+}
+
 /// Canonical read for processes: blocks until a line (or end of file) is
 /// ready and returns up to `buffer.len()` bytes of it; the rest stays for
 /// the next read. A zero-length read returns 0 at once, like Linux.
@@ -222,19 +239,11 @@ pub fn read(buffer: &mut [u8]) -> usize {
         return 0;
     }
     loop {
+        drain_raw();
         if let Some(count) = DISCIPLINE.lock().take(buffer) {
             return count;
         }
-        match pop_raw() {
-            Some(byte) => {
-                let mut echoes: Vec<u8> = Vec::new();
-                DISCIPLINE
-                    .lock()
-                    .feed(byte, &mut |bytes: &[u8]| echoes.extend_from_slice(bytes));
-                echo(&echoes);
-            }
-            None => wait_for_input(),
-        }
+        wait_for_input();
     }
 }
 

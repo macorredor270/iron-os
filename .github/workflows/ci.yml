@@ -20,14 +20,17 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Format
         run: |
-          for manifest in Cargo.toml crates/iron-core/Cargo.toml platforms/x86_32/Cargo.toml \
+          for manifest in Cargo.toml crates/iron-core/Cargo.toml crates/iron-rt/Cargo.toml \
+              crates/iron-box/Cargo.toml platforms/x86_32/Cargo.toml \
               platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" --check
           done
       - name: Progress web matches the .md files
         run: python3 -I scripts/build-web.py --check
-      - name: Unit tests (IRON Core)
-        run: cargo test --manifest-path crates/iron-core/Cargo.toml --target x86_64-unknown-linux-gnu --features alloc
+      - name: Unit tests (IRON Core & IRON Box)
+        run: |
+          cargo test --manifest-path crates/iron-core/Cargo.toml --target x86_64-unknown-linux-gnu --features alloc
+          cargo test --manifest-path crates/iron-box/Cargo.toml --target x86_64-unknown-linux-gnu
 
   boot:
     name: Boot tests in QEMU (x86-64, x86-32, AArch64)

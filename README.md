@@ -52,12 +52,12 @@ It targets **servers and development** first, then Raspberry Pi and, finally, de
 | Memory | E820/Multiboot2/DTB map, frame allocator, paging, direct map, own heap. |
 | Interrupts | APIC (x86), GICv2 (ARM), 100 Hz timer. A faulting program kills only itself. |
 | Multitasking | Preemptive scheduler; event waits that use no CPU. |
-| Processes | Per-process address spaces, static ELF, Linux ABI (x86-64, i386, AArch64). |
+| Processes | Per-process address spaces, static ELF, Linux ABI (x86-64, i386, AArch64), Unix pipes (`pipe`/`pipe2`) and real `poll`/`ppoll`. |
 | Console | Serial port, VGA text screen and Spanish/US keyboard, all interrupt driven. TTY with UTF-8 line editing. |
-| Files | In-memory file tree with Linux path rules, built-in initramfs (cpio), `/dev` devices and the Linux file system calls. Terminal `ls`, `cat`, `cd`, `pwd`. |
+| Files | In-memory file tree with Linux path rules, concatenated built-in/per-arch initramfs (cpio), `/dev` devices, Linux file syscalls and own Rust programs (`iron-rt`, multi-call `ironbox` in `/bin`). |
 | Text and crypto | Full UTF-8/UTF-16. Own SHA-256, HMAC and PBKDF2, checked against official test vectors. |
 
-**Tests:** 94 unit tests and 48 real boot tests in QEMU. They cover three architectures, 64 MiB to 6 GiB of RAM, USB boot without a serial port, deliberate faults, Linux programs and a deliberately damaged kernel.
+**Tests:** 102 unit tests and 48 real boot tests in QEMU. They cover three architectures, 64 MiB to 6 GiB of RAM, USB boot without a serial port, deliberate faults, Linux programs and a deliberately damaged kernel.
 
 ## Try it
 
@@ -91,6 +91,7 @@ On a real PC:
 | Directory | Contents |
 |---|---|
 | `crates/iron-core/` | IRON Core, shared by every architecture: memory, scheduler, processes, Linux ABI, TTY, text and crypto |
+| `crates/iron-rt/`, `crates/iron-box/` | Own minimal `#![no_std]` Rust user-space runtime and multi-call `/bin/ironbox` utilities |
 | `src/`, `boot/` | x86-64 layer and BIOS bootloader |
 | `platforms/x86_32/`, `platforms/aarch64/` | x86 32-bit and ARM 64-bit layers |
 | `platforms/armv7/` | ARM 32-bit (frozen: boot only) |
@@ -101,8 +102,8 @@ On a real PC:
 
 ## Roadmap
 
-1. **Files:** VFS ✅, file system calls ✅, initramfs ✅, own Rust programs (H6).
-2. **Full processes and IRON Shell:** `fork`/`exec`, pipes and per-program sandbox (H7).
+1. **Files:** VFS ✅, file system calls ✅, initramfs ✅, own Rust programs in `/bin` ✅ (H6 ✅).
+2. **Full processes and IRON Shell:** pipes ✅, `fork`/`exec`/`wait`, signals, pty, IRON Shell and per-program sandbox (H7).
 3. **Disk:** drivers and filesystem; the Guardian becomes untouchable (H8).
 4. **Multiple CPUs and threads** (H9).
 5. **Network → Claude Code → SSH → Docker** (H10, H12, H11, H13).

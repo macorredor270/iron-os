@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# H5: user mode with real, unmodified Linux binaries.
-# The built-in assembly programs run at every boot (self-test). This script
-# also builds a C program against static glibc (third-party code, LGPL) at test
-# time and hands it to the kernel as a Multiboot2 module on a throwaway test
-# ISO. Nothing from glibc is ever part of IRON OS's own images.
+# H5/H6.4: user mode with built-in assembly tests, own Rust utilities in `/bin`,
+# and unmodified static glibc binaries passed as Multiboot2 modules.
+# glibc (LGPL) is only used at test time and is never part of IRON OS images.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/build/test-user"
@@ -23,55 +21,66 @@ expect() {
     echo "PASS: $name"
 }
 
-# File tree and terminal file commands, typed after the programs.
-FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\r'
+# File tree and real /bin Rust programs (`ironbox` multi-call + symlinks).
+FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\recho hola rust ñ😀\rmkdir -p /tmp/h6/sub\rtouch /tmp/h6/uno.txt\rln -s uno.txt /tmp/h6/enlace\rstat /tmp/h6/enlace\rmv /tmp/h6/uno.txt /tmp/h6/sub\rls -l /tmp/h6/sub\rironbox ls /tmp/h6\rrm -r /tmp/h6\rls /tmp/h6\rrun true\rrun false\rrun uname -m\rrun iron-check\r'
 FILES_MARKERS=(
-    "[OK] initramfs: 4 directories, 5 files"
+    "[OK] initramfs: 5 directories, 10 files"
+    "16 links"
     'PRETTY_NAME="IRON OS 0.1.0"'
     "iron /usr/share/iron ❯ pwd"
+    "/usr/share/iron"
     "-rw-r--r--  1 root root        22 motd"
     "lrwxrwxrwx  1 root root        24 README -> ../usr/share/iron/README"
     "cat: nada: No such file or directory"
+    "hola rust ñ😀"
+    "symbolic link"
+    "-> uno.txt"
+    "-rw-r--r--  1 root root         0 uno.txt"
+    "enlace  sub"
+    "ls: /tmp/h6: No such file or directory"
+    "[exit code 0]"
+    "[exit code 1]"
+    "iron-check h7 ok"
 )
 
-# Built-in programs (native loader).
+# Built-in programs + /bin Rust tools (native loader).
 log="$ROOT/build/user-x86_64.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 3) | timeout 16s \
+(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 4) | timeout 22s \
     qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
-expect "x86_64 user mode: built-in ELF programs, syscalls, fault isolation, files" "$log" \
+expect "x86_64 user mode: /bin Rust programs, syscalls, fault isolation, files" "$log" \
     "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
     "machine: x86_64" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
-    "Programs: hello crash lee" "Has escrito: hola ñaa!" "[exit code 11]" "${FILES_MARKERS[@]}"
+    "Programs in /bin:" "ironbox" "Has escrito: hola ñaa!" "[exit code 11]" "${FILES_MARKERS[@]}"
 
-# x86 32-bit: built-in i386 programs (native loader, Atom N270 = SSE2-era CPU).
+# x86 32-bit: /bin i386 Rust tools + assembly tests (native loader, Atom N270).
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
 log="$ROOT/build/user-x86_32.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 3) | timeout 16s \
+(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 4) | timeout 22s \
     qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m 256M \
     -drive "file=$ROOT/build/x86_32/iron-x86-32.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
-expect "x86_32 user mode: built-in i386 ELF programs, int 0x80, TLS, fault isolation, files" "$log" \
+expect "x86_32 user mode: /bin i386 Rust programs, int 0x80, TLS, fault isolation, files" "$log" \
     "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
     "machine: i686" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
     "Has escrito: hola ñaa!" "[exit code 11]" "${FILES_MARKERS[@]}"
 
-# AArch64: built-in programs at EL1 entry and when entered at EL2.
+# AArch64: real /bin Rust tools + assembly tests at EL1 entry and EL2.
 if command -v qemu-system-aarch64 >/dev/null; then
     for machine in virt virt,virtualization=on; do
         log="$ROOT/build/user-aarch64-${machine%%,*}.log"
         set +e
-        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 3) | timeout 16s \
+        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 4) | timeout 22s \
             qemu-system-aarch64 -machine "$machine" -cpu cortex-a72 -m 256M \
             -kernel "$ROOT/build/aarch64/iron-aarch64.elf" \
             -display none -monitor none -serial stdio >"$log" 2>&1
         set -e
-        expect "aarch64 ($machine) user mode: built-in ELF programs, syscalls, TLS, fault isolation, files" "$log" \
+        expect "aarch64 ($machine) user mode: /bin Rust programs, syscalls, TLS, fault isolation, files" "$log" \
             "[OK] User mode self-test passed" "Hola desde el espacio de usuario de IRON OS (ñ€😀)" \
             "machine: aarch64" "[exit code 42]" "crash killed: data abort from a lower EL" "[exit code 139]" \
             "Has escrito: hola ñaa!" "[exit code 11]" "${FILES_MARKERS[@]}"
@@ -115,6 +124,8 @@ CFG
         "[OK] Boot module: hello-glibc" "Hola desde glibc estático en IRON OS (ñ€😀)" \
         "argv[0]=hello-glibc argc=1 sistema=Linux máquina=$machine malloc ok" \
         'archivos: NAME="IRON OS" cwd=/tmp/prueba tamaño=10 leído="línea 42" entradas=3 borrado=sí' \
+        'pipes: leído="hola-tubo" eagain=sí eof=sí epipe=sí' \
+        "fork: hijo=\"$machine\" exit=0 isolated=sí plain=19" \
         "[exit code 7]"
 }
 

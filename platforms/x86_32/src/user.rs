@@ -7,20 +7,17 @@ use crate::interrupts::{self, Frame};
 use crate::{mm, puts};
 use core::arch::{asm, global_asm};
 use iron_core::linux::{self, StatLayout, Sys, UserSpace};
-use iron_core::process::{self, Abi, Platform};
+use iron_core::process::{self, Abi, Platform, UserRegs};
 
-pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
-pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
-pub static LEE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lee"));
+pub static ARCH_INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.cpio"));
 
 global_asm!(
     r#"
     .section .text
-    .global iron32_enter_user
-iron32_enter_user:              /* [esp+4] = entry, [esp+8] = user stack */
+    .global iron32_enter_user_regs
+iron32_enter_user_regs:         /* [esp+4] = *const [u64; 15] */
     cli
     mov eax, [esp + 4]
-    mov ecx, [esp + 8]
     /* Clean FPU/SSE state: Linux defaults, nothing left from the kernel. */
     fninit
     xorps xmm0, xmm0
@@ -35,22 +32,25 @@ iron32_enter_user:              /* [esp+4] = entry, [esp+8] = user stack */
     ldmxcsr [esp]
     add esp, 4
     push {user_data}
-    push ecx
-    push 0x202
+    push dword ptr [eax + 7*8]
+    push dword ptr [eax + 9*8]
     push {user_code}
-    push eax
-    mov ax, {user_data}
-    mov ds, ax
-    mov es, ax
-    xor eax, eax
-    mov fs, ax
-    mov gs, ax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor edx, edx
-    xor esi, esi
-    xor edi, edi
-    xor ebp, ebp
+    push dword ptr [eax + 8*8]
+    push dword ptr [eax + 10*8]
+    push dword ptr [eax + 11*8]
+    push dword ptr [eax + 12*8]
+    push dword ptr [eax + 13*8]
+    mov ebx, [eax + 1*8]
+    mov ecx, [eax + 2*8]
+    mov edx, [eax + 3*8]
+    mov esi, [eax + 4*8]
+    mov edi, [eax + 5*8]
+    mov ebp, [eax + 6*8]
+    mov eax, [eax + 0*8]
+    .byte 0x0f, 0xa9             /* pop gs */
+    .byte 0x0f, 0xa1             /* pop fs */
+    .byte 0x07                   /* pop es */
+    .byte 0x1f                   /* pop ds */
     iretd
 "#,
     user_data = const interrupts::USER_DATA,
@@ -58,14 +58,64 @@ iron32_enter_user:              /* [esp+4] = entry, [esp+8] = user stack */
 );
 
 unsafe extern "C" {
-    fn iron32_enter_user(entry: u32, stack: u32) -> !;
+    fn iron32_enter_user_regs(regs: *const u64) -> !;
+}
+
+const REG_EAX: usize = 0;
+const REG_EBX: usize = 1;
+const REG_ECX: usize = 2;
+const REG_EDX: usize = 3;
+const REG_ESI: usize = 4;
+const REG_EDI: usize = 5;
+const REG_EBP: usize = 6;
+const REG_ESP: usize = 7;
+const REG_EIP: usize = 8;
+const REG_EFLAGS: usize = 9;
+const REG_DS: usize = 10;
+const REG_ES: usize = 11;
+const REG_FS: usize = 12;
+const REG_GS: usize = 13;
+const REG_TLS: usize = 14;
+
+fn capture_regs(frame: &Frame, tls: u64) -> UserRegs {
+    let mut regs = UserRegs::default();
+    regs.words[REG_EAX] = frame.eax as u64;
+    regs.words[REG_EBX] = frame.ebx as u64;
+    regs.words[REG_ECX] = frame.ecx as u64;
+    regs.words[REG_EDX] = frame.edx as u64;
+    regs.words[REG_ESI] = frame.esi as u64;
+    regs.words[REG_EDI] = frame.edi as u64;
+    regs.words[REG_EBP] = frame.ebp as u64;
+    regs.words[REG_ESP] = frame.user_esp as u64;
+    regs.words[REG_EIP] = frame.eip as u64;
+    regs.words[REG_EFLAGS] = ((frame.eflags as u64) & 0x0025_0dd5) | 0x202;
+    regs.words[REG_DS] = frame.ds as u64;
+    regs.words[REG_ES] = frame.es as u64;
+    regs.words[REG_FS] = frame.fs as u64;
+    regs.words[REG_GS] = frame.gs as u64;
+    regs.words[REG_TLS] = tls;
+    regs
+}
+
+fn apply_regs(frame: &mut Frame, regs: &UserRegs) {
+    frame.eax = regs.words[REG_EAX] as u32;
+    frame.ebx = regs.words[REG_EBX] as u32;
+    frame.ecx = regs.words[REG_ECX] as u32;
+    frame.edx = regs.words[REG_EDX] as u32;
+    frame.esi = regs.words[REG_ESI] as u32;
+    frame.edi = regs.words[REG_EDI] as u32;
+    frame.ebp = regs.words[REG_EBP] as u32;
+    frame.user_esp = regs.words[REG_ESP] as u32;
+    frame.eip = regs.words[REG_EIP] as u32;
+    frame.eflags = ((regs.words[REG_EFLAGS] as u32) & 0x0025_0dd5) | 0x202;
+    frame.ds = regs.words[REG_DS] as u32;
+    frame.es = regs.words[REG_ES] as u32;
+    frame.fs = regs.words[REG_FS] as u32;
+    frame.gs = regs.words[REG_GS] as u32;
 }
 
 pub fn init() {
     process::init(&X86_32);
-    process::register_program("hello", HELLO);
-    process::register_program("crash", CRASH);
-    process::register_program("lee", LEE);
     puts("[OK] Ring 3 and int 0x80 ready (Linux i386 ABI)\n");
 }
 
@@ -85,9 +135,12 @@ pub fn activate(kernel_stack_top: usize, space: usize) {
 fn map_number(number: u32) -> Sys {
     match number {
         1 => Sys::Exit,
+        2 => Sys::Fork,
         3 => Sys::Read,
         4 => Sys::Write,
         6 => Sys::Close,
+        7 => Sys::Waitpid,
+        11 => Sys::Execve,
         20 => Sys::Getpid,
         24 | 199 => Sys::Getuid,
         45 => Sys::Brk,
@@ -95,7 +148,10 @@ fn map_number(number: u32) -> Sys {
         49 | 201 => Sys::Geteuid,
         50 | 202 => Sys::Getegid,
         54 => Sys::Ioctl,
+        64 => Sys::Getppid,
         91 => Sys::Munmap,
+        114 => Sys::Wait4,
+        120 => Sys::Clone,
         122 => Sys::Uname,
         125 => Sys::Mprotect,
         146 => Sys::Writev,
@@ -103,6 +159,7 @@ fn map_number(number: u32) -> Sys {
         174 => Sys::RtSigaction,
         175 => Sys::RtSigprocmask,
         186 => Sys::Sigaltstack,
+        190 => Sys::Vfork,
         192 => Sys::Mmap2,
         197 => Sys::Fstat,
         219 => Sys::Madvise,
@@ -131,6 +188,7 @@ fn map_number(number: u32) -> Sys {
         39 => Sys::Mkdir,
         40 => Sys::Rmdir,
         41 => Sys::Dup,
+        42 => Sys::Pipe,
         55 => Sys::Fcntl,
         60 => Sys::Umask,
         63 => Sys::Dup2,
@@ -162,7 +220,9 @@ fn map_number(number: u32) -> Sys {
         307 => Sys::Faccessat,
         320 => Sys::Utimensat,
         330 => Sys::Dup3,
+        331 => Sys::Pipe2,
         353 => Sys::Renameat2,
+        414 => Sys::PpollTime64,
         439 => Sys::Faccessat,
         other => Sys::Unknown(other as u64),
     }
@@ -206,24 +266,45 @@ fn thread_area(set: bool, address: u64) -> i64 {
 
 /// `int 0x80` from ring 3: EAX = number, EBX, ECX, EDX, ESI, EDI, EBP.
 pub fn syscall(frame: &mut Frame) {
-    let args = [
-        frame.ebx as u64,
-        frame.ecx as u64,
-        frame.edx as u64,
-        frame.esi as u64,
-        frame.edi as u64,
-        frame.ebp as u64,
-    ];
+    let sys = map_number(frame.eax);
+    // i386 clone(flags, stack, ptid, tls, ctid) -> canonical [flags, stack, ptid, ctid, tls].
+    let args = if sys == Sys::Clone {
+        [
+            frame.ebx as u64,
+            frame.ecx as u64,
+            frame.edx as u64,
+            frame.edi as u64,
+            frame.esi as u64,
+            frame.ebp as u64,
+        ]
+    } else {
+        [
+            frame.ebx as u64,
+            frame.ecx as u64,
+            frame.edx as u64,
+            frame.esi as u64,
+            frame.edi as u64,
+            frame.ebp as u64,
+        ]
+    };
+    let tls = process::current().map_or(0, |c| c.tls);
+    let mut regs = capture_regs(frame, tls);
     // SAFETY: the frame is saved; syscalls may block or be preempted.
     unsafe { asm!("sti", options(nomem, nostack)) };
-    let result = match map_number(frame.eax) {
-        Sys::Arch(243) => thread_area(true, args[0]),
-        Sys::Arch(244) => thread_area(false, args[0]),
-        sys => process::syscall(sys, args),
-    };
+    match sys {
+        Sys::Arch(243) => frame.eax = thread_area(true, args[0]) as u32,
+        Sys::Arch(244) => frame.eax = thread_area(false, args[0]) as u32,
+        sys => {
+            let outcome = process::syscall(sys, args, &mut regs);
+            if outcome.exec {
+                apply_regs(frame, &regs);
+            } else {
+                frame.eax = outcome.value as u32;
+            }
+        }
+    }
     // SAFETY: back to the stub with interrupts off, as it was entered.
     unsafe { asm!("cli", options(nomem, nostack)) };
-    frame.eax = result as u32;
 }
 
 struct X86_32Platform;
@@ -246,8 +327,18 @@ impl Platform for X86_32Platform {
             hwcap: core::arch::x86::__cpuid(1).edx as u64,
         }
     }
+    fn initramfs(&self) -> &'static [u8] {
+        ARCH_INITRAMFS
+    }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()
+    }
+    fn clone_address_space(&self, root: u64) -> Option<u64> {
+        mm::clone_address_space(root)
+    }
+    fn switch_address_space(&self, root: u64, tls: u64) {
+        interrupts::set_tls_base(tls as u32);
+        mm::switch_directory(root as u32);
     }
     fn destroy_address_space(&self, root: u64) {
         mm::destroy_address_space(root)
@@ -261,6 +352,9 @@ impl Platform for X86_32Platform {
         executable: bool,
     ) -> bool {
         mm::map_user(root, address, frame, writable, executable)
+    }
+    fn protect_user(&self, root: u64, address: u64, writable: bool, executable: bool) {
+        mm::protect_user(root, address, writable, executable)
     }
     fn unmap_user(&self, root: u64, address: u64) {
         mm::unmap_user(root, address)
@@ -288,10 +382,41 @@ impl Platform for X86_32Platform {
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()
     }
-    unsafe fn enter_user(&self, entry: u64, stack: u64, _kernel_stack_top: usize) -> ! {
+    fn fresh_regs(&self, entry: u64, stack: u64) -> UserRegs {
+        let mut regs = UserRegs::default();
+        regs.words[REG_EIP] = entry;
+        regs.words[REG_ESP] = stack;
+        regs.words[REG_EFLAGS] = 0x202;
+        regs.words[REG_DS] = interrupts::USER_DATA as u64;
+        regs.words[REG_ES] = interrupts::USER_DATA as u64;
+        regs
+    }
+    fn set_syscall_return(&self, regs: &mut UserRegs, value: i64) {
+        regs.words[REG_EAX] = value as i32 as u32 as u64;
+    }
+    fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
+        regs.words[REG_ESP] = stack as u32 as u64;
+    }
+    fn apply_clone_tls(&self, root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64> {
+        let mut desc = [0u8; USER_DESC_SIZE];
+        for (i, slot) in desc.iter_mut().enumerate() {
+            let phys = mm::user_translate(root, tls_arg.checked_add(i as u64)?, false)?;
+            // SAFETY: valid mapped user frame reached through direct map.
+            *slot = unsafe { *mm::phys_to_virt(phys) };
+        }
+        let entry = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+        if entry != u32::MAX && entry != interrupts::TLS_ENTRY {
+            return None;
+        }
+        let base = u32::from_le_bytes(desc[4..8].try_into().unwrap()) as u64;
+        regs.words[REG_GS] = ((interrupts::TLS_ENTRY << 3) | 3) as u64;
+        regs.words[REG_TLS] = base;
+        Some(base)
+    }
+    unsafe fn enter_user_regs(&self, regs: &UserRegs, _kernel_stack_top: usize) -> ! {
         // TSS.ESP0 was set by `activate` for this thread.
         // SAFETY: forwarded contract.
-        unsafe { iron32_enter_user(entry as u32, stack as u32) }
+        unsafe { iron32_enter_user_regs(regs.words.as_ptr()) }
     }
 }
 

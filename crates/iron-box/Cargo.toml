@@ -1,0 +1,29 @@
+[package]
+name = "iron-box"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "ironbox"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "iron-check"
+path = "src/check.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[dependencies]
+iron-rt = { path = "../iron-rt" }
+
+[dev-dependencies]
+iron-core = { path = "../iron-core", features = ["alloc"] }

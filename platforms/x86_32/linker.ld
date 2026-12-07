@@ -3,21 +3,22 @@ OUTPUT_ARCH(i386)
 ENTRY(_start)
 
 /*
- * Linked at 0x10000 so IRON OS's real-mode BIOS loader (boot/mbr.asm) can load
- * the raw image directly; Multiboot2 loaders place the ELF at the same address.
- * The whole image, including BSS and stack, must end below 0x80000
- * (checked by build.sh).
+ * Linked at 0x100000 (1 MiB) so IRON OS's BIOS loader (boot/mbr.asm) copies
+ * the image above the 1 MiB mark without the conventional-memory 512 KiB
+ * limit. The whole image, including BSS and stack, stays in the 0..4 MiB
+ * supervisor window (checked by build.sh).
  */
 SECTIONS {
-    . = 0x00010000;
-    /* Must be first: the native loader jumps to 0x1000:0000. */
-    .boot16 : { KEEP(*(.boot16)) }
-    /* Must stay within the first 32 KiB of the file for Multiboot2. */
+    . = 0x00100000;
+    __kernel_start = .;
+    /* _start sits at 0x100000 for the native MBR; Multiboot2 stays in the first 32 KiB. */
+    .boot : { KEEP(*(.text.boot)) }
     .multiboot2 ALIGN(8) : { KEEP(*(.multiboot2)) }
-    .text ALIGN(16) : { KEEP(*(.text.boot)) *(.text .text.*) }
+    .text ALIGN(16) : { *(.text .text.*) }
     .rodata ALIGN(16) : { *(.rodata .rodata.*) }
     .data ALIGN(16) : { *(.data .data.*) }
     .bss (NOLOAD) : ALIGN(16) { __bss_start = .; *(.bss .bss.* COMMON) __bss_end = .; }
     . = ALIGN(16); __stack_bottom = .; . += 32768; __stack_top = .;
+    __kernel_end = .;
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }
 }

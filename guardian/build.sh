@@ -20,7 +20,7 @@ BYTES=$(stat -c %s "$OUT/guardian.bin")
 # real-mode stack lives below 0x7000.
 (( 0x10000 + BYTES <= 0x60000 )) || { echo "Guardian image too large ($BYTES bytes)" >&2; exit 1; }
 SECTORS=$(( (BYTES + 511) / 512 ))
-nasm -f bin -Wall -w-reloc-abs-word -D KERNEL_SECTORS="$SECTORS" "$ROOT/boot/mbr.asm" -o "$OUT/mbr.bin"
+nasm -f bin -Wall -w-reloc-abs-word -D LOAD_LOW=1 -D KERNEL_SECTORS="$SECTORS" "$ROOT/boot/mbr.asm" -o "$OUT/mbr.bin"
 
 # Kernels are stored stripped; the Guardian loads them by their ELF headers.
 llvm-objcopy --strip-all "$ROOT/build/iron.elf" "$OUT/kernel-x86_64.elf"

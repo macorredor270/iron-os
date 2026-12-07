@@ -629,6 +629,99 @@ pub fn user_translate(root: u64, address: u64, write: bool) -> Option<u64> {
     Some((value & ADDRESS_MASK) | (address & 0xfff))
 }
 
+fn flush_icache() {
+    // SAFETY: cache maintenance after populating/modifying executable EL0 pages.
+    unsafe {
+        core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
+    }
+}
+
+/// Deep-copies all mapped EL0 4 KiB pages into a fresh TTBR0 space (`fork`).
+pub fn clone_address_space(root: u64) -> Option<u64> {
+    let dst = create_address_space()?;
+    let mut copied_exec = false;
+    let l1 = phys_to_virt(root).cast::<u64>();
+    for i1 in 0..512usize {
+        if i1 == 1 {
+            continue; // shared kernel block
+        }
+        // SAFETY: walking valid 3-level TTBR0 tables owned by `root`.
+        let e1 = unsafe { l1.add(i1).read() };
+        if e1 & VALID == 0 || e1 & TABLE == 0 {
+            continue;
+        }
+        let l2 = phys_to_virt(e1 & ADDRESS_MASK).cast::<u64>();
+        for i2 in 0..512usize {
+            let e2 = unsafe { l2.add(i2).read() };
+            if e2 & VALID == 0 || e2 & TABLE == 0 {
+                continue;
+            }
+            let l3 = phys_to_virt(e2 & ADDRESS_MASK).cast::<u64>();
+            for i3 in 0..512usize {
+                let pte = unsafe { l3.add(i3).read() };
+                if pte & VALID == 0 || pte & AP_EL0 == 0 {
+                    continue;
+                }
+                let va = ((i1 as u64) << 30) | ((i2 as u64) << 21) | ((i3 as u64) << 12);
+                if !in_user_range(va) {
+                    continue;
+                }
+                let Some(frame) = allocate_frame() else {
+                    destroy_address_space(dst);
+                    return None;
+                };
+                // SAFETY: copying 4 KiB page through HHDM.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        phys_to_virt(pte & ADDRESS_MASK),
+                        phys_to_virt(frame),
+                        FRAME_SIZE as usize,
+                    );
+                }
+                let writable = pte & AP_READ_ONLY == 0;
+                let executable = pte & UXN == 0;
+                copied_exec |= executable;
+                if !map_user(dst, va, frame, writable, executable) {
+                    free_frame(frame);
+                    destroy_address_space(dst);
+                    return None;
+                }
+            }
+        }
+    }
+    if copied_exec {
+        flush_icache();
+    }
+    Some(dst)
+}
+
+/// Updates EL0 page protection flags if `address` is mapped.
+pub fn protect_user(root: u64, address: u64, writable: bool, executable: bool) {
+    let Some(entry) = user_leaf(root, address) else {
+        return;
+    };
+    // SAFETY: valid level-3 user entry.
+    unsafe {
+        let value = entry.read_volatile();
+        if value & VALID == 0 || value & AP_EL0 == 0 {
+            return;
+        }
+        let mut attributes =
+            ATTR_NORMAL | INNER_SHAREABLE | ACCESS_FLAG | NOT_GLOBAL | AP_EL0 | PXN;
+        if !writable {
+            attributes |= AP_READ_ONLY;
+        }
+        if !executable {
+            attributes |= UXN;
+        }
+        entry.write_volatile((value & ADDRESS_MASK) | attributes | TABLE | VALID);
+    }
+    flush_user(root, address);
+    if executable {
+        flush_icache();
+    }
+}
+
 /// Installs a process table (or the kernel's) in TTBR0.
 pub fn switch_ttbr0(root: u64) {
     if ttbr0() == root {
@@ -640,6 +733,8 @@ pub fn switch_ttbr0(root: u64) {
             "msr ttbr0_el1, {root}",
             "isb",
             "tlbi vmalle1",
+            "dsb ish",
+            "ic ialluis",
             "dsb ish",
             "isb",
             root = in(reg) root,

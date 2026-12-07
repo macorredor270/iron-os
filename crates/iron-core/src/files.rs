@@ -11,12 +11,32 @@ extern crate alloc;
 
 use crate::errno::*;
 use crate::linux::{Process, StatLayout, UserSpace};
+use crate::pipe::{self, POLLIN, POLLNVAL, POLLOUT, Pipe, PipeEnd};
+use crate::sched;
 use crate::sync::SpinLock;
 use crate::vfs::{self, Device, Ino, Node, ROOT, Stat};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static POLL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn poll_channel() -> usize {
+    &POLL_EPOCH as *const AtomicU64 as usize
+}
+
+pub fn poll_epoch() -> u64 {
+    POLL_EPOCH.load(Ordering::Acquire)
+}
+
+/// Wakes any thread currently waiting inside `poll`/`ppoll`.
+/// Safe from interrupt handlers.
+pub fn wake_poll() {
+    POLL_EPOCH.fetch_add(1, Ordering::Release);
+    sched::wake(poll_channel());
+}
 
 const PAGE: u64 = 4096;
 pub const AT_FDCWD: i32 = -100;
@@ -49,6 +69,7 @@ fn arch_flags(layout: StatLayout) -> (u32, u32) {
 pub struct OpenFile {
     pub ino: Ino,
     pub device: Option<Device>,
+    pub pipe: Option<PipeEnd>,
     pub directory: bool,
     offset: SpinLock<u64>,
     /// Access mode and status flags (O_APPEND, O_NONBLOCK...).
@@ -61,6 +82,9 @@ impl OpenFile {
     }
     fn writable(&self) -> bool {
         matches!(*self.flags.lock() & O_ACCMODE, O_WRONLY | O_RDWR)
+    }
+    fn nonblocking(&self) -> bool {
+        *self.flags.lock() & O_NONBLOCK != 0
     }
 }
 
@@ -94,6 +118,7 @@ impl Files {
         let file = Arc::new(OpenFile {
             ino: console.unwrap_or(0),
             device: Some(Device::Console),
+            pipe: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
@@ -274,11 +299,58 @@ pub fn openat(
         let file = Arc::new(OpenFile {
             ino,
             device,
+            pipe: None,
             directory,
             offset: SpinLock::new(0),
             flags: SpinLock::new(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
         });
         process.files.insert(file, flags & O_CLOEXEC != 0, 0)
+    })())
+}
+
+/// Creates a connected pipe `(read_fd, write_fd)` and writes both to `fds_addr`.
+pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flags: u64) -> i64 {
+    result((|| {
+        let flags = flags as u32;
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let cloexec = flags & O_CLOEXEC != 0;
+        let nonblock = flags & O_NONBLOCK;
+        let (read_end, write_end) = Pipe::pair();
+        let read_file = Arc::new(OpenFile {
+            ino: 0,
+            device: None,
+            pipe: Some(read_end),
+            directory: false,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(nonblock),
+        });
+        let write_file = Arc::new(OpenFile {
+            ino: 0,
+            device: None,
+            pipe: Some(write_end),
+            directory: false,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(O_WRONLY | nonblock),
+        });
+        let rfd = process.files.insert(read_file, cloexec, 0)?;
+        let wfd = match process.files.insert(write_file, cloexec, 0) {
+            Ok(wfd) => wfd,
+            Err(error) => {
+                let _ = process.files.close(rfd as u64);
+                return Err(error);
+            }
+        };
+        let mut pair = [0u8; 8];
+        pair[..4].copy_from_slice(&(rfd as i32).to_le_bytes());
+        pair[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
+        if !user.copy_to_user(fds_addr, &pair) {
+            let _ = process.files.close(wfd as u64);
+            let _ = process.files.close(rfd as u64);
+            return Err(EFAULT);
+        }
+        Ok(0)
     })())
 }
 
@@ -297,6 +369,12 @@ fn read_file(
         return Err(EBADF);
     }
     let length = length.min(MAX_TRANSFER);
+    if let Some(PipeEnd::Read(pipe)) = &file.pipe {
+        let mut buffer = vec![0u8; length.min(pipe::CAPACITY)];
+        let count = pipe.read(&mut buffer, file.nonblocking())?;
+        buffer.truncate(count);
+        return Ok(buffer);
+    }
     match file.device {
         Some(Device::Console) => {
             let mut buffer = vec![0u8; length.min(4096)];
@@ -338,6 +416,9 @@ fn write_file(
     if !file.writable() {
         return Err(EBADF);
     }
+    if let Some(PipeEnd::Write(pipe)) = &file.pipe {
+        return pipe.write(data, file.nonblocking());
+    }
     match file.device {
         Some(Device::Console) => {
             user.console_write(data);
@@ -375,7 +456,7 @@ pub fn read(
 ) -> i64 {
     result((|| {
         let file = process.files.get(fd)?;
-        if at.is_some() && file.device.is_some() {
+        if at.is_some() && (file.device.is_some() || file.pipe.is_some()) {
             return Err(ESPIPE);
         }
         let data = read_file(user, &file, length as usize, at)?;
@@ -397,7 +478,7 @@ pub fn write(
 ) -> i64 {
     result((|| {
         let file = process.files.get(fd)?;
-        if at.is_some() && file.device.is_some() {
+        if at.is_some() && (file.device.is_some() || file.pipe.is_some()) {
             return Err(ESPIPE);
         }
         let length = (length as usize).min(MAX_TRANSFER);
@@ -462,7 +543,7 @@ pub fn vectored(
 pub fn lseek(process: &mut Process, fd: u64, offset: i64, whence: u64) -> i64 {
     result((|| {
         let file = process.files.get(fd)?;
-        if file.device.is_some() {
+        if file.device.is_some() || file.pipe.is_some() {
             return Err(ESPIPE);
         }
         let size = with_fs(|fs| Ok(fs.stat(file.ino)?.size))?;
@@ -567,8 +648,26 @@ pub fn fstat(process: &mut Process, user: &mut dyn UserSpace, fd: u64, address: 
     })())
 }
 
-/// Stat of an open file; the console works even without a file tree.
+/// Stat of an open file; pipes and the console work without a VFS entry.
 fn stat_open(user: &mut dyn UserSpace, address: u64, file: &OpenFile) -> Result<i64, i64> {
+    if file.pipe.is_some() {
+        let stat = Stat {
+            ino: 0,
+            mode: 0o010_600,
+            links: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            rdev: 0,
+            modified: 0,
+        };
+        let bytes = stat_bytes(user.stat_layout(), &stat);
+        return if user.copy_to_user(address, &bytes) {
+            Ok(0)
+        } else {
+            Err(EFAULT)
+        };
+    }
     if file.device == Some(Device::Console) {
         let console = vfs::with(|fs| fs.lookup(ROOT, "/dev/console", true).ok()).flatten();
         if let Some(ino) = console {
@@ -891,7 +990,7 @@ pub fn ftruncate(process: &mut Process, fd: u64, length: u64) -> i64 {
         if !file.writable() {
             return Err(EINVAL);
         }
-        if file.device.is_some() || file.directory {
+        if file.device.is_some() || file.pipe.is_some() || file.directory {
             return Err(EINVAL);
         }
         with_fs(|fs| fs.truncate(file.ino, length)).map(|_| 0)
@@ -940,8 +1039,149 @@ pub fn fchmodat(
 pub fn fchmod(process: &mut Process, fd: u64, mode: u64) -> i64 {
     result((|| {
         let file = process.files.get(fd)?;
+        if file.pipe.is_some() || file.ino == 0 {
+            return Ok(0);
+        }
         with_fs(|fs| fs.chmod(file.ino, mode as u32)).map(|_| 0)
     })())
+}
+
+pub fn utimensat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    flags: u64,
+) -> i64 {
+    result((|| {
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let ino = if path == 0 {
+            let file = process.files.get(dirfd)?;
+            if file.pipe.is_some() || file.ino == 0 {
+                return Ok(0);
+            }
+            file.ino
+        } else {
+            let path = read_path(user, path)?;
+            let start = base(process, dirfd, &path)?;
+            with_fs(|fs| fs.lookup(start, &path, follow))?
+        };
+        with_fs(|fs| fs.touch(ino)).map(|_| 0)
+    })())
+}
+
+/// `ioctl(fd, FIONREAD, &int)`: queued bytes on a pipe or unread file bytes.
+pub fn ioctl_fionread(process: &Process, user: &mut dyn UserSpace, fd: u64, out_addr: u64) -> i64 {
+    result((|| {
+        let file = process.files.get(fd)?;
+        let available: i32 = if let Some(pipe_end) = &file.pipe {
+            pipe_end.pipe().buffered() as i32
+        } else if file.device == Some(Device::Console) {
+            if crate::tty::poll_readable() { 1 } else { 0 }
+        } else if !file.directory && file.device.is_none() {
+            let size = with_fs(|fs| Ok(fs.stat(file.ino)?.size))?;
+            let pos = *file.offset.lock();
+            size.saturating_sub(pos).min(i32::MAX as u64) as i32
+        } else {
+            return Err(ENOTTY);
+        };
+        if user.copy_to_user(out_addr, &available.to_le_bytes()) {
+            Ok(0)
+        } else {
+            Err(EFAULT)
+        }
+    })())
+}
+
+fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
+    let Some(file) = file else {
+        return POLLNVAL;
+    };
+    if let Some(pipe_end) = &file.pipe {
+        return pipe_end.poll_events(requested);
+    }
+    match file.device {
+        Some(Device::Console) => {
+            let mut revents = requested & POLLOUT;
+            if requested & POLLIN != 0 && crate::tty::poll_readable() {
+                revents |= POLLIN;
+            }
+            revents
+        }
+        _ => requested & (POLLIN | POLLOUT),
+    }
+}
+
+/// `poll`/`ppoll`: checks pipe, console, and file readiness, waiting until
+/// at least one descriptor is ready or `timeout_ms` elapses (`None` = wait forever).
+pub fn poll_fds(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fds_addr: u64,
+    count: u64,
+    timeout_ms: Option<i64>,
+) -> i64 {
+    if count > MAX_FILES as u64 {
+        return -EINVAL;
+    }
+    let count = count as usize;
+    let mut specs = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut entry = [0u8; 8];
+        if !user.copy_from_user(fds_addr + index as u64 * 8, &mut entry) {
+            return -EFAULT;
+        }
+        let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
+        let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
+        let file = if fd < 0 {
+            None
+        } else {
+            Some(process.files.get(fd as u64).ok())
+        };
+        specs.push((fd, events, file));
+    }
+
+    let timeout = match timeout_ms {
+        None => None,
+        Some(ms) if ms < 0 => None,
+        Some(ms) => Some(ms as u64),
+    };
+    let deadline_ns = timeout.map(|ms| {
+        user.uptime_ns()
+            .saturating_add(ms.saturating_mul(1_000_000))
+    });
+
+    loop {
+        let epoch = poll_epoch();
+        let mut ready = 0i64;
+        for (index, (fd, events, file)) in specs.iter().enumerate() {
+            let revents = if *fd < 0 {
+                0
+            } else {
+                file_poll_events(file.as_ref().and_then(|res| res.as_deref()), *events)
+            };
+            if revents != 0 {
+                ready += 1;
+            }
+            if !user.copy_to_user(fds_addr + index as u64 * 8 + 6, &revents.to_le_bytes()) {
+                return -EFAULT;
+            }
+        }
+        if ready > 0 || timeout == Some(0) || !sched::is_initialized() {
+            return ready;
+        }
+        let rem_ms = match deadline_ns {
+            None => None,
+            Some(limit) => {
+                let now = user.uptime_ns();
+                if now >= limit {
+                    return 0;
+                }
+                Some((limit - now).div_ceil(1_000_000).max(1))
+            }
+        };
+        let _ = sched::wait_until_timeout(poll_channel(), rem_ms, || poll_epoch() != epoch);
+    }
 }
 
 /// Console descriptor check for terminal ioctls.

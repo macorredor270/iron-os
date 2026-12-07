@@ -1,80 +1,25 @@
-; IRON OS entry points.
-; Path A: our BIOS boot sector loads this image at 0x10000 and jumps to boot16_start.
-; Path B: GRUB loads the ELF using Multiboot2 and enters _start32 in 32-bit protected mode.
-; The common 32-bit trampoline builds temporary identity paging and enters long mode.
-
-E820_BUFFER equ 0x1000
-E820_MAX    equ 128
-
-BITS 16
-section .boot16 progbits alloc exec nowrite align=16
-global boot16_start
-
-boot16_start:
-    cli
-    cld
-    mov ax, cs
-    mov ds, ax
-    mov es, ax
-    ; Keep the real-mode stack below the MBR (0x7C00), never inside the
-    ; kernel image that starts at 0x10000.
-    xor ax, ax
-    mov ss, ax
-    mov sp, 0x7C00
-
-    ; Enable A20 through the fast gate.
-    in al, 0x92
-    or al, 0x02
-    and al, 0xFE
-    out 0x92, al
-
-    ; BIOS E820 memory map, the only reliable RAM map on BIOS machines.
-    ; Layout at physical 0x1000 (IRON OS native boot info):
-    ;   +0 u32 entry count, +4 u32 entry size (24), +8 entries[E820_MAX].
-    ; The first MiB is always reserved by the kernel, so this stays intact.
-    xor ax, ax
-    mov es, ax
-    mov di, E820_BUFFER + 8
-    xor ebx, ebx
-    xor bp, bp
-    sti                          ; some BIOSes need interrupts during INT 15h
-.e820_next:
-    mov eax, 0xE820
-    mov edx, 0x534D4150          ; 'SMAP'
-    mov ecx, 24
-    mov dword [es:di + 20], 1    ; valid ACPI 3.x attributes if only 20 bytes return
-    int 0x15
-    jc .e820_done                ; carry: unsupported, or end of list
-    cmp eax, 0x534D4150
-    jne .e820_done
-    jcxz .e820_skip              ; zero-length reply: ignore
-    inc bp
-    add di, 24
-.e820_skip:
-    test ebx, ebx
-    jz .e820_done
-    cmp bp, E820_MAX
-    jb .e820_next
-.e820_done:
-    cli
-    mov word [es:E820_BUFFER], bp
-    mov word [es:E820_BUFFER + 2], 0
-    mov dword [es:E820_BUFFER + 4], 24
-
-    ; Handoff values travel in ESI/EDI and are stored by 32-bit code, so no
-    ; 16-bit (64 KiB-limited) address of kernel data is ever needed here.
-    mov esi, 0x49524F4E          ; native IRON OS loader magic
-    mov edi, E820_BUFFER
-
-    ; Never trust a firmware/bootloader GDT.
-    lgdt [gdt_pointer - 0x10000]
-
-    mov eax, cr0
-    or eax, 1
-    mov cr0, eax
-    jmp dword 0x08:pm_entry
+; IRON OS x86-64 entry point.
+; Path A: our BIOS boot sector loads this image at 0x100000 and enters _start32
+;         in 32-bit protected mode (EAX = 0x49524F4E 'IRON', EBX = 0x1000 E820).
+; Path B: GRUB or IRON Guardian loads the ELF using Multiboot2 and enters
+;         _start32 in 32-bit protected mode (EAX = 0x36D76289, EBX = info).
+; The 32-bit trampoline builds temporary identity paging and enters long mode.
 
 BITS 32
+section .boot32 progbits alloc exec nowrite align=16
+global _start32
+extern kernel_main
+extern __bss_start
+extern __bss_end
+
+_start32:
+    cli
+    cld
+    mov [boot_magic], eax
+    mov [boot_info], ebx
+    lgdt [gdt_pointer]
+    jmp 0x08:pm_continue
+
 section .multiboot2 progbits alloc noexec nowrite align=8
 global multiboot2_header
 multiboot2_header:
@@ -95,23 +40,8 @@ multiboot2_header:
     dd 8
 header_end:
 
-section .boot32 progbits alloc exec nowrite align=16
-global _start32
-extern kernel_main
-extern __bss_start
-extern __bss_end
-
-; GRUB Multiboot2 enters here in 32-bit protected mode.
-_start32:
-    cli
-    cld
-    mov [boot_magic], eax
-    mov [boot_info], ebx
-    lgdt [gdt_pointer]
-    jmp 0x08:grub_pm_continue
-
-pm_entry:
-    ; Reached from our own 16-bit boot path after setting CR0.PE.
+section .boot32
+pm_continue:
     mov ax, 0x10
     mov ds, ax
     mov es, ax
@@ -119,22 +49,6 @@ pm_entry:
     mov gs, ax
     mov ss, ax
     mov esp, 0x90000
-    mov [boot_magic], esi
-    mov [boot_info], edi
-    jmp setup_32
-
-grub_pm_continue:
-    mov ax, 0x10
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
-    mov ss, ax
-    mov esp, 0x90000
-
-setup_32:
-    cli
-    cld
 
     ; Clear every NOLOAD byte before using BSS-backed page tables and stack.
     xor eax, eax

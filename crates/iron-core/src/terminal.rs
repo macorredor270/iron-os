@@ -385,12 +385,12 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
         "help" => {
             write_str(
                 console,
-                "Commands: help, version, clear, mem, uptime, ps, echo <text>, unicode <text>, utf-test, crypto-test, ssh-info, halt\n",
+                "Built-ins: help, version, clear, cd [dir], mem, uptime, ps, echo <text>, unicode <text>, utf-test, crypto-test, ssh-info, halt\n",
             );
             #[cfg(feature = "alloc")]
             write_str(
                 console,
-                "Files: ls [-a] [-l] [path...], cat <file>..., cd [dir], pwd\n",
+                "Programs (/bin): ls, cat, echo, pwd, mkdir, rmdir, rm, mv, ln, touch, stat, uname, true, false, run <prog> [args...]\n",
             );
         }
         "version" => {
@@ -402,6 +402,10 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
         }
         "clear" => write_str(console, "\x1b[2J\x1b[H"),
         "echo" => {
+            #[cfg(feature = "alloc")]
+            if crate::process::try_exec("echo", arguments).is_some() {
+                return;
+            }
             write_str(console, arguments);
             write_str(console, "\n");
         }
@@ -440,7 +444,7 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
                 }
                 write_decimal(console, thread.ticks as usize);
                 write_str(console, "  ");
-                write_str(console, thread.name);
+                write_str(console, &thread.name);
                 write_str(console, "\n");
             });
             write_str(console, "context switches: ");
@@ -500,6 +504,10 @@ fn execute<C: Console>(console: &mut C, line: &str, version: &str, architecture:
             write_str(console, text)
         }) => {}
         _ if console.arch_command(command, arguments) => {}
+        #[cfg(feature = "alloc")]
+        _ if crate::process::command(command, arguments) => {}
+        #[cfg(feature = "alloc")]
+        _ if crate::process::try_exec(command, arguments).is_some() => {}
         _ => {
             write_str(console, "Unknown command: ");
             write_str(console, command);

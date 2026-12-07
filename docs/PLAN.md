@@ -18,8 +18,8 @@ Cada paso se cierra con pruebas en QEMU en x86-64, x86-32 y AArch64. Las horas s
 | # | Hito | Qué aporta | Horas | Estado |
 |---|---|---|---|---|
 | 0 | Base — H0 a H5, T, G1 y H6.1–H6.3 | arranque, memoria, interrupciones, scheduler, modo usuario, consola, Guardian, archivos | ≈34 hechas | ✅ |
-| 1 | H6 — Archivos | VFS, llamadas de archivos, initramfs y programas propios en `/bin` | 4–6 | ⏳ falta H6.4 |
-| 2 | H7 — Procesos y terminal | `fork`/`exec`/`wait`, tuberías, señales, pty, cargador dinámico, IRON Shell, sandbox | 15–20 | ⏳ |
+| 1 | H6 — Archivos | VFS, llamadas de archivos, initramfs y programas propios en `/bin` (`iron-rt` e `ironbox`) | ≈5 hechas | ✅ |
+| 2 | H7 — Procesos y terminal | `fork`/`exec`/`wait`, tuberías, señales, pty, cargador dinámico, IRON Shell, sandbox | 13–18 | 🔄 falta H7.2–H7.6 |
 | 3 | H8 — Disco | virtio-blk, caché y ext2: los datos sobreviven al reinicio | 8–12 | ⏳ |
 | 4 | G2 — Guardian intocable | zona protegida del disco que el sistema no puede escribir | 2–3 | ⏳ |
 | 5 | H9 — Runtime de Node.js | hilos, `futex`, `epoll`, JIT, varias CPUs → `node` arranca | 20–40 | ⏳ |
@@ -165,7 +165,7 @@ Prueba negativa: quitando `fxsave`, el test falla.
 - Capa común `crates/iron-core/src/process.rs`: carga de ELF estáticos (ELF64 y ELF32, también PIE), pila inicial al estilo Linux (argv, envp, auxv con AT_RANDOM/AT_PLATFORM/AT_EXECFN), copia validada desde y hacia usuario, salida, muerte por fallo y registro de programas (`run <programa>`).
 - Syscalls de Linux comunes (`linux.rs`): `read`, `write`, `writev`, `close`, `brk`, `mmap`/`mmap2`, `munmap`, `mprotect`, `uname`, `fstat`/`fstatat`, `clock_gettime`(64), `getrandom`, `exit_group`… Cada arquitectura sólo traduce su numeración.
 - Por arquitectura:
-  - x86-64: ring 3, `syscall`/`sysret`, TLS con `arch_prctl` (FS). El kernel sólo conserva los 2 MiB bajos (supervisor) y la mitad alta; usuario en `0x200000–0x7FFFFFFFF000`.
+  - x86-64: ring 3, `syscall`/`sysret`, TLS con `arch_prctl` (FS). El kernel sólo conserva los 4 MiB bajos (supervisor) y la mitad alta; usuario en `0x400000–0x7FFFFFFFF000`.
   - x86-32: ring 3, `int 0x80` con la numeración i386, TLS con `set_thread_area` (GDT y %gs), TSS.ESP0 por hilo. Reparto 2/2 GiB: usuario en `0x400000–0x80000000`, mapa directo en `0x80000000`, heap en `0xF0000000`.
   - AArch64: EL0, `svc`, TTBR0 por proceso y kernel/dispositivos en TTBR1; SP_EL0 y TPIDR_EL0 por excepción.
 - Un fallo en modo usuario mata sólo al proceso (código 139 para fallos de memoria) y el kernel sigue.
@@ -219,30 +219,30 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
   - `run lee` en las tres arquitecturas: se edita la línea, el programa recibe `hola ñaa!` y sale con 11.
   - `test-terminal.py` con ráfagas de entrada; destapó y corrigió una carrera del UART de ARM.
 
-### H6 — VFS e initramfs ⏳
+### H6 — VFS e initramfs ✅
 - ✅ **H6.1 VFS:** árbol en memoria (tmpfs) con las reglas de rutas de Linux (`.`, `..`, enlaces simbólicos, errores iguales).
 - ✅ **H6.2 Descriptores y llamadas:** tabla por proceso y `openat`, `read`/`write`, `lseek`, `getdents64`, `stat`, `mkdir`, `unlink`, `rename`, `chdir`, `dup`, `fcntl`… en x86-64, i386 y AArch64. Dispositivos `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/console`.
 - ✅ **H6.3 Initramfs:** cpio newc propio (empaquetado en `build.rs` desde `rootfs/`, lector en `initramfs.rs`) dentro de cada kernel. Terminal con `ls [-a] [-l]`, `cat`, `cd` y `pwd`; el prompt muestra el directorio.
-- ⏳ **H6.4 Programas propios en Rust** en `/bin` (aprobado). Pasos:
-  0. **Cargador nativo sin el límite de 512 KiB:** el MBR copia el kernel por encima de 1 MiB, porque los programas integrados lo harán crecer.
-  1. **`iron-rt`:** runtime mínimo propio sin libc (`_start`, `argv` y entorno, syscalls por arquitectura, salida en pánico).
-  2. **Un único binario multiorden** (estilo busybox): `ls`, `cat`, `echo`, `pwd`, `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`, `true`/`false`. `/bin/<orden>` son enlaces a él.
-  3. **Initramfs por arquitectura:** el común (`rootfs/`) más un segundo cpio con los binarios de esa arquitectura en `/bin`. Concatenar cpio es válido, como en Linux.
-  4. **Ejecutar desde archivos:** `run` y los comandos desconocidos buscan en `/bin` y pasan argumentos (`ls -l /etc`), en lugar de la lista fija de programas.
-  5. **Pruebas:**
-     - tests unitarios de la lógica de las órdenes en el PC;
-     - en QEMU, crear, listar, mover y borrar archivos en las tres arquitecturas;
-     - AArch64 queda probado con programas reales.
+- ✅ **H6.4 Programas propios en Rust** en `/bin`:
+  0. **Cargador nativo sin el límite de 512 KiB:** el MBR copia el kernel por encima de 1 MiB (`0x100000`), tanto en x86-64 como en x86-32 (el modo Guardian conserva la carga baja con `-D LOAD_LOW=1`).
+  1. **`iron-rt` (`crates/iron-rt`):** runtime mínimo propio `#![no_std]` sin libc (`_start`, asignador sobre `brk`, syscalls en x86-64, x86-32 `int 0x80` y AArch64, salida limpia en pánico).
+  2. **Binario multiorden `ironbox` (`crates/iron-box`):** `ls`, `cat`, `echo`, `pwd`, `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`, `true`, `false` en un único binario; `/bin/<orden>` y `/bin/busybox` son enlaces a `/bin/ironbox`.
+  3. **Initramfs por arquitectura:** el común (`rootfs/`) concatenado con el `initramfs-arch.cpio` generado para cada arquitectura en `/bin`.
+  4. **Ejecutar desde archivos:** `run` y la terminal buscan en `/bin` (o la ruta indicada) pasando `argv` y respetando el directorio de trabajo.
+  5. **Pruebas:** tests unitarios en PC (`iron-core` e `iron-box`) y pruebas reales en QEMU en x86-64, x86-32 y AArch64 creando, listando, moviendo y borrando archivos.
   - **Fuera de H6, a H7:** `/proc`, montajes, redirecciones y tuberías, porque necesitan `fork`/`exec` y la IRON Shell.
 
-**Prueba:** un programa glibc estático sin modificar crea, escribe, renombra, lista y borra archivos (x86-64 e i386); los comandos de la terminal en las tres arquitecturas. Después, `busybox ls` y `busybox cat`.
+**Prueba:** programas glibc estáticos sin modificar (x86-64 e i386) y binarios propios en Rust (`ironbox`, `/bin/ls`, `/bin/cat`, `/bin/touch`, `/bin/mv`, `/bin/rm`, `busybox ls`, etc.) en las tres arquitecturas.
 
-### H7 — Procesos completos y terminal ⏳
-- `clone`/`fork`, `execve`, `wait4`, pipes, `dup`, señales y grupos de procesos.
-- TTY con línea y modo raw (termios), pty (`/dev/ptmx`, `/dev/pts`) y job control.
-- **Sandbox por programa (nivel 2):** permisos declarados por programa (ficheros, red, dispositivos), filtro de syscalls y vista propia de ficheros y procesos. Por defecto, nada.
+### H7 — Procesos completos y terminal 🔄
+- ✅ **H7.1 Tuberías y `poll` reales:** `crates/iron-core/src/pipe.rs`, `pipe`/`pipe2`, `ioctl(FIONREAD)`, cierre automático por referencia (EOF/`EPIPE`), lectura/escritura bloqueante y no bloqueante, y `poll`/`ppoll` con espera real sobre tuberías y consola TTY.
+- ⏳ **H7.2 Procesos reales (`fork`/`vfork`/`execve`/`wait4`):** tabla de procesos padre/hijo/zombi (`getppid`, huérfanos, reapropiación), copia de espacios de direcciones, captura y restauración completa de registros de usuario, `mprotect` real y carga `#!`; subprocesos conectados por tuberías en las tres arquitecturas.
+- ⏳ **H7.3 Señales y grupos de procesos:** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, entrega en retorno a usuario, Ctrl-C (`SIGINT`) al grupo en primer plano, `setpgid`/`getpgid`/`getpgrp`/`setsid`.
+- ⏳ **H7.4 TTY (`termios`) y pseudoterminales (`/dev/ptmx`, `/dev/pts`):** modo raw/canónico, `VMIN`/`VTIME`, `TIOCGPGRP`/`TIOCSPGRP` y pseudoterminales para programas interactivos y job control.
+- ⏳ **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** shell propia en Rust con tuberías, redirecciones, variables y trabajos en segundo plano, carga básica de ELF con intérprete dinámico y prueba en QEMU con `sh`, tuberías y scripts.
+- ⏳ **H7.6 Sandbox por programa (nivel 2):** permisos declarados (ficheros, red, dispositivos), filtro de syscalls y vista propia de ficheros y procesos (por defecto, nada).
 
-**Prueba:** shell interactiva de busybox, tuberías y scripts; un programa en sandbox no puede leer fuera de lo que se le dio ni escapar.
+**Prueba:** tuberías y `poll` entre procesos, shell interactiva, redirecciones y scripts en las tres arquitecturas; un programa en sandbox no puede leer fuera de lo que se le dio ni escapar.
 
 ### H8 — Almacenamiento ⏳
 Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 después). AHCI y NVMe para hardware real.

@@ -47,14 +47,19 @@ static MULTIBOOT2_INFO: AtomicU64 = AtomicU64::new(0);
 pub fn multiboot2_info() -> u64 {
     MULTIBOOT2_INFO.load(Ordering::Relaxed)
 }
-/// Kernel-only page tables: low 2 MiB (kernel image) + the upper half.
+/// Kernel-only page tables: low 4 MiB (low BIOS/VGA + kernel image) + the upper half.
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// User mappings live in [USER_START, USER_END): above the kernel's low
-/// 2 MiB page and inside the canonical lower half.
-pub const USER_START: u64 = 0x20_0000;
+/// 4 MiB window and inside the canonical lower half.
+pub const USER_START: u64 = 0x40_0000;
 pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
 static mut BUILDER: MemoryMapBuilder<MAX_REGIONS> = MemoryMapBuilder::new();
+
+unsafe extern "C" {
+    static __kernel_start: u8;
+    static __kernel_end: u8;
+}
 
 /// Where the boot memory map comes from.
 pub enum BootInfo {
@@ -119,10 +124,15 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
             serial::write_str("[OK] Memory map: Multiboot2\n");
         }
     }
-    // Real-mode IVT/BDA, our loader, the kernel image (0x10000..), the E820
-    // buffer, EBDA, VGA and BIOS ROM all live in the first MiB.
+    // Real-mode IVT/BDA, the E820 buffer, EBDA, VGA and BIOS ROM all live in
+    // the first MiB; the kernel itself sits at 1 MiB..__kernel_end.
     builder
         .add(0, FIRST_MIB, MemoryKind::Reserved)
+        .map_err(|_| "memory map too large")?;
+    let kernel_start = &raw const __kernel_start as u64;
+    let kernel_end = &raw const __kernel_end as u64;
+    builder
+        .add(kernel_start, kernel_end - kernel_start, MemoryKind::Kernel)
         .map_err(|_| "memory map too large")?;
     let map = builder.build().map_err(|_| "memory map too large")?;
     print_map(map.regions());
@@ -210,10 +220,12 @@ fn enter_kernel_space() -> Result<(), &'static str> {
         phys_to_virt(pdpt)
             .cast::<u64>()
             .write(pd | PRESENT | WRITABLE);
-        // Kernel image, boot data and IST stacks: supervisor only.
-        phys_to_virt(pd)
-            .cast::<u64>()
-            .write(PRESENT | WRITABLE | HUGE);
+        // Kernel image (0x100000..), boot data and IST stacks: supervisor only (0..4 MiB).
+        let pd_entries = phys_to_virt(pd).cast::<u64>();
+        pd_entries.write(PRESENT | WRITABLE | HUGE);
+        pd_entries
+            .add(1)
+            .write((2 << 20) | PRESENT | WRITABLE | HUGE);
         core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack));
     }
     KERNEL_ROOT.store(root, Ordering::Relaxed);
@@ -246,9 +258,11 @@ pub fn create_address_space() -> Option<u64> {
         phys_to_virt(pdpt)
             .cast::<u64>()
             .write(pd | PRESENT | WRITABLE | USER);
-        phys_to_virt(pd)
-            .cast::<u64>()
-            .write(PRESENT | WRITABLE | HUGE);
+        let pd_entries = phys_to_virt(pd).cast::<u64>();
+        pd_entries.write(PRESENT | WRITABLE | HUGE);
+        pd_entries
+            .add(1)
+            .write((2 << 20) | PRESENT | WRITABLE | HUGE);
     }
     Some(root)
 }
@@ -370,6 +384,94 @@ pub fn user_translate(root: u64, virtual_address: u64, write: bool) -> Option<u6
         return None;
     }
     Some((value & ADDRESS_MASK) | (virtual_address & 0xfff))
+}
+
+/// Deep-copies all mapped user 4 KiB pages into a fresh address space (`fork`).
+pub fn clone_address_space(root: u64) -> Option<u64> {
+    let dst = create_address_space()?;
+    let nx = NX.load(Ordering::Relaxed);
+    let pml4 = phys_to_virt(root).cast::<u64>();
+    for i3 in 0..256usize {
+        // SAFETY: walking valid PML4 table owned by `root`.
+        let e3 = unsafe { pml4.add(i3).read() };
+        if e3 & PRESENT == 0 || e3 & HUGE != 0 || e3 & USER == 0 {
+            continue;
+        }
+        let pdpt = phys_to_virt(e3 & ADDRESS_MASK).cast::<u64>();
+        for i2 in 0..512usize {
+            let e2 = unsafe { pdpt.add(i2).read() };
+            if e2 & PRESENT == 0 || e2 & HUGE != 0 || e2 & USER == 0 {
+                continue;
+            }
+            let pd = phys_to_virt(e2 & ADDRESS_MASK).cast::<u64>();
+            for i1 in 0..512usize {
+                let e1 = unsafe { pd.add(i1).read() };
+                if e1 & PRESENT == 0 || e1 & HUGE != 0 || e1 & USER == 0 {
+                    continue;
+                }
+                let pt = phys_to_virt(e1 & ADDRESS_MASK).cast::<u64>();
+                for i0 in 0..512usize {
+                    let pte = unsafe { pt.add(i0).read() };
+                    if pte & PRESENT == 0 || pte & USER == 0 {
+                        continue;
+                    }
+                    let va = ((i3 as u64) << 39)
+                        | ((i2 as u64) << 30)
+                        | ((i1 as u64) << 21)
+                        | ((i0 as u64) << 12);
+                    if !(USER_START..USER_END).contains(&va) {
+                        continue;
+                    }
+                    let Some(frame) = allocate_frame() else {
+                        destroy_address_space(dst);
+                        return None;
+                    };
+                    // SAFETY: copying 4 KiB page through HHDM.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            phys_to_virt(pte & ADDRESS_MASK),
+                            phys_to_virt(frame),
+                            FRAME_SIZE as usize,
+                        );
+                    }
+                    let writable = pte & WRITABLE != 0;
+                    let executable = nx == 0 || pte & nx == 0;
+                    if !map_user(dst, va, frame, writable, executable) {
+                        free_frame(frame);
+                        destroy_address_space(dst);
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(dst)
+}
+
+/// Updates user-page protection flags if `virtual_address` is mapped.
+pub fn protect_user(root: u64, virtual_address: u64, writable: bool, executable: bool) {
+    let Some(entry) = user_entry(root, virtual_address) else {
+        return;
+    };
+    let nx = NX.load(Ordering::Relaxed);
+    // SAFETY: valid leaf PTE of `root`.
+    unsafe {
+        let value = entry.read_volatile();
+        if value & PRESENT == 0 || value & USER == 0 {
+            return;
+        }
+        let mut flags = PRESENT | USER;
+        if writable {
+            flags |= WRITABLE;
+        }
+        if !executable {
+            flags |= nx;
+        }
+        entry.write_volatile((value & ADDRESS_MASK) | flags);
+    }
+    if read_cr3() == root {
+        invalidate(virtual_address);
+    }
 }
 
 fn print_map(regions: &[iron_core::memory::MemoryRegion]) {

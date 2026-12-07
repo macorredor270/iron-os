@@ -10,12 +10,12 @@ PHDRS
 
 SECTIONS
 {
-    . = 0x00010000;
+    . = 0x00100000;
+    __kernel_start = .;
 
-    /* Must remain near the start of the ELF for GRUB Multiboot2 scanning. */
-    .boot16 : { KEEP(*(.boot16)) } :text
+    /* _start32 sits at 0x100000 for the native MBR; Multiboot2 stays in the first 32 KiB. */
+    .boot32 : { KEEP(*(.boot32)) } :text
     .multiboot2 ALIGN(8) : { KEEP(*(.multiboot2)) } :text
-    .boot32 ALIGN(16) : { KEEP(*(.boot32)) } :text
     .bootro ALIGN(16) : { KEEP(*(.bootro)) } :text
     .text ALIGN(0x1000) : { *(.text .text.*) } :text
     .rodata ALIGN(0x1000) : { *(.rodata .rodata.*) } :text
@@ -35,6 +35,7 @@ SECTIONS
         *(.bss .bss.*)
         __bss_end = .;
     } :data
+    __kernel_end = .;
 
     /DISCARD/ :
     {

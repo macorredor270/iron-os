@@ -14,102 +14,11 @@ mod user;
 global_asm!(
     r#"
     /*
-     * Path A: IRON OS's own BIOS boot sector (boot/mbr.asm) loads this image at
-     * 0x10000 and far-jumps to 0x1000:0000 in real mode. The 16-bit code below
-     * is only the BIOS-to-protected-mode trampoline; it runs once.
+     * Path A: IRON OS's own BIOS boot sector (boot/mbr.asm) loads this image
+     * at 0x100000 and enters _start in 32-bit protected mode with EAX=0x49524F4E
+     * and EBX=0x1000 (E820 table).
      * Path B: any Multiboot2 loader enters _start in protected mode.
      */
-    .section .boot16, "ax"
-    .code16
-    .global boot16_start
-boot16_start:
-    cli
-    cld
-    mov ax, cs
-    mov ds, ax
-    xor ax, ax
-    mov ss, ax
-    mov sp, 0x7c00               /* below the MBR, never inside the kernel */
-    in al, 0x92                  /* A20 through the fast gate */
-    or al, 0x02
-    and al, 0xfe
-    out 0x92, al
-    /*
-     * BIOS E820 memory map at physical 0x1000 (same layout as x86-64):
-     * +0 u32 count, +4 u32 entry size (24), +8 entries[128].
-     */
-    xor ax, ax
-    mov es, ax
-    mov di, 0x1008
-    xor ebx, ebx
-    xor bp, bp
-    sti
-2:
-    mov eax, 0xe820
-    mov edx, 0x534d4150
-    mov ecx, 24
-    mov dword ptr es:[di + 20], 1
-    int 0x15
-    jc 4f
-    cmp eax, 0x534d4150
-    jne 4f
-    jcxz 3f
-    inc bp
-    add di, 24
-3:
-    test ebx, ebx
-    jz 4f
-    cmp bp, 128
-    jb 2b
-4:
-    cli
-    mov word ptr es:[0x1000], bp
-    mov word ptr es:[0x1002], 0
-    mov dword ptr es:[0x1004], 24
-    /* DS base is 0x10000 == boot16_start: a same-section constant offset. */
-    .byte 0x0f, 0x01, 0x16       /* lgdt [disp16] */
-    .short iron32_gdt_pointer - boot16_start
-    mov eax, cr0
-    or eax, 1
-    mov cr0, eax
-    .byte 0x66, 0xea             /* jmp dword 0x08:iron32_native_entry */
-    .long iron32_native_entry
-    .short 0x08
-    .code32
-iron32_native_entry:
-    mov ax, 0x10
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
-    mov ss, ax
-    mov eax, 0x49524f4e          /* IRON OS native handoff magic */
-    mov ebx, 0x1000              /* E820 table written by the trampoline */
-    jmp _start
-
-    /* Kept in .boot16 so the 16-bit code can address it through DS=0x1000. */
-    .balign 8
-iron32_gdt:
-    .quad 0x0000000000000000
-    .quad 0x00cf9a000000ffff     /* 0x08: ring-0 32-bit code, flat */
-    .quad 0x00cf92000000ffff     /* 0x10: ring-0 data, flat */
-iron32_gdt_end:
-iron32_gdt_pointer:
-    .short iron32_gdt_end - iron32_gdt - 1
-    .long iron32_gdt
-
-    .section .multiboot2, "a"
-    .align 8
-    .global multiboot2_header
-multiboot2_header:
-    .long 0xe85250d6
-    .long 0
-    .long multiboot2_header_end - multiboot2_header
-    .long -(0xe85250d6 + (multiboot2_header_end - multiboot2_header))
-    .short 0
-    .short 0
-    .long 8
-multiboot2_header_end:
     .section .text.boot, "ax"
     .global _start
     .type _start, @function
@@ -119,7 +28,7 @@ _start:
     /* The i686 Rust ABI uses SSE2. Enable the architectural OS support before Rust. */
     mov esi, eax
     mov edi, ebx
-    /* Multiboot2 does not guarantee a valid GDTR: always load our own GDT. */
+    /* Never trust the incoming GDTR: always load our own flat GDT. */
     lgdt [iron32_gdt_pointer]
     .byte 0xea                   /* jmp 0x08:.Lreload_segments */
     .long .Lreload_segments
@@ -179,7 +88,30 @@ _start:
     jz 1b
     out dx, al
     jmp 8b
+
+    .section .multiboot2, "a"
+    .align 8
+    .global multiboot2_header
+multiboot2_header:
+    .long 0xe85250d6
+    .long 0
+    .long multiboot2_header_end - multiboot2_header
+    .long -(0xe85250d6 + (multiboot2_header_end - multiboot2_header))
+    .short 0
+    .short 0
+    .long 8
+multiboot2_header_end:
+
     .section .rodata.boot, "a"
+    .balign 8
+iron32_gdt:
+    .quad 0x0000000000000000
+    .quad 0x00cf9a000000ffff     /* 0x08: ring-0 32-bit code, flat */
+    .quad 0x00cf92000000ffff     /* 0x10: ring-0 data, flat */
+iron32_gdt_end:
+iron32_gdt_pointer:
+    .short iron32_gdt_end - iron32_gdt - 1
+    .long iron32_gdt
 no_sse2_message:
     .asciz "\r\nIRON OS x86_32: CPU without CPUID/SSE2 is not supported\r\n"
 "#
@@ -314,7 +246,7 @@ impl iron_core::Console for X86_32Console {
                 puts(message);
                 true
             }
-            _ => iron_core::process::command(command, arguments),
+            _ => false,
         }
     }
     fn system_info(&mut self) -> iron_core::SystemInfo {
@@ -368,7 +300,7 @@ impl iron_core::memtest::PhysicalMemory for X86_32Memory {
     }
 }
 
-/// Multiboot2 modules become runnable programs (`run <name>`).
+/// Multiboot2 modules become runnable programs in `/bin/<name>`.
 fn register_boot_modules() {
     let info = mm::multiboot2_info();
     if info == 0 {
@@ -384,11 +316,9 @@ fn register_boot_modules() {
                 puts("[WARN] Boot module outside the direct map ignored\n");
                 return;
             }
-            let name: &'static str =
-                alloc::boxed::Box::leak(alloc::string::String::from(name).into_boxed_str());
             let image =
                 core::slice::from_raw_parts(mm::phys_to_virt(start), (end - start) as usize);
-            iron_core::process::register_program(name, image);
+            iron_core::process::install_program(name, image);
             puts("[OK] Boot module: ");
             puts(name);
             puts(" (");
@@ -398,21 +328,27 @@ fn register_boot_modules() {
     }
 }
 
-/// Runs the embedded Linux i386 test programs: one must exit normally with
-/// 42, the other must be killed by its NULL dereference while the kernel lives.
+/// Runs the embedded Linux i386 test programs from `/bin`: one must exit
+/// normally with 42, the other must be killed by its NULL dereference while
+/// the kernel lives.
 fn user_self_test() {
     let free_before = mm::free_frame_bytes();
-    let hello = iron_core::process::run("hello", user::HELLO);
-    let crash = iron_core::process::run("crash", user::CRASH);
+    let pipe_ok = iron_core::pipe::self_test().is_ok();
+    let hello =
+        iron_core::process::run_path("/bin/hello", &["hello"], iron_core::vfs::ROOT).unwrap_or(-1);
+    let crash =
+        iron_core::process::run_path("/bin/crash", &["crash"], iron_core::vfs::ROOT).unwrap_or(-1);
     // Let the reaper free the finished threads' stacks.
     iron_core::sched::yield_now();
     let leaked = free_before.saturating_sub(mm::free_frame_bytes());
-    if hello == 42 && crash == 139 && leaked == 0 {
+    if pipe_ok && hello == 42 && crash == 139 && leaked == 0 {
         puts(
-            "[OK] User mode self-test passed (ELF load, ring 3, syscalls, TLS, fault isolation, no leaks)\n",
+            "[OK] User mode self-test passed (ELF load, ring 3, syscalls, TLS, pipes, fault isolation, no leaks)\n",
         );
     } else {
-        puts("[FAIL] User mode self-test: hello exit ");
+        puts("[FAIL] User mode self-test: pipe ");
+        put_dec(pipe_ok as u64);
+        puts(", hello exit ");
         put_dec(hello as u64);
         puts(", crash exit ");
         put_dec(crash as u64);

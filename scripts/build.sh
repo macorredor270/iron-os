@@ -37,22 +37,20 @@ python3 -I "$ROOT/scripts/check-multiboot2.py" "$ELF"
 
 BYTES="$(stat -c '%s' "$KERNEL")"
 SECTORS=$(( (BYTES + 511) / 512 ))
-# The native loader runs in real mode and loads the image at 0x10000. The whole
-# image, including NOLOAD BSS (page tables, stack), must stay in conventional
-# memory below 0x80000 so it never overlaps the EBDA/VGA/BIOS area, and below
-# the 32-bit bootstrap stack at 0x90000.
+# The native loader copies the image to 0x100000 (1 MiB). The kernel window
+# (including NOLOAD BSS) stays below USER_START (0x400000 = 4 MiB).
 BSS_END="$(llvm-nm "$ELF" | awk '$3 == "__bss_end" { print $1 }')"
 if [[ -z "$BSS_END" ]]; then
     echo "Cannot find __bss_end in $ELF." >&2
     exit 1
 fi
-if (( SECTORS < 1 || 16#$BSS_END > 0x80000 )); then
-    echo "Kernel image ends at 0x$BSS_END ($SECTORS sectors); native loader limit is 0x80000." >&2
+if (( SECTORS < 1 || 16#$BSS_END > 0x400000 )); then
+    echo "Kernel image ends at 0x$BSS_END ($SECTORS sectors); kernel window limit is 0x400000." >&2
     exit 1
 fi
 
-nasm -f bin -Wall -w-reloc-abs-word -D KERNEL_SECTORS="$SECTORS" \
-    boot/mbr.asm -o build/iron-boot.bin
+nasm -f bin -Wall -w-reloc-abs-word -w-reloc-abs-dword -w-reloc-rel-dword \
+    -D KERNEL_SECTORS="$SECTORS" boot/mbr.asm -o build/iron-boot.bin
 
 # Raw BIOS disk: sector 0 is our bootloader; the kernel begins at LBA 1.
 truncate -s 16M build/iron.img

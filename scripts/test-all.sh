@@ -6,12 +6,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 python3 -I "$ROOT/scripts/build-web.py" --check
 
 # Formatting of every crate.
-for manifest in Cargo.toml crates/iron-core/Cargo.toml platforms/x86_32/Cargo.toml \
+for manifest in Cargo.toml crates/iron-core/Cargo.toml crates/iron-rt/Cargo.toml \
+    crates/iron-box/Cargo.toml platforms/x86_32/Cargo.toml \
     platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
     cargo fmt --manifest-path "$ROOT/$manifest" --check
 done
 
 cargo test --manifest-path "$ROOT/crates/iron-core/Cargo.toml" --target x86_64-unknown-linux-gnu --features alloc
+cargo test --manifest-path "$ROOT/crates/iron-box/Cargo.toml" --target x86_64-unknown-linux-gnu
 "$ROOT/scripts/test-native-boot.sh"
 "$ROOT/scripts/test-memory.sh"
 "$ROOT/scripts/test-interrupts.sh"

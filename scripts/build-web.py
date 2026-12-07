@@ -120,6 +120,84 @@ def outside_code(body):
     return lines
 
 
+FEATURED_DOCS = {
+    "README.es.md",
+    "README.md",
+    "docs/PLAN.md",
+    "docs/SISTEMA.md",
+    "CHANGELOG.md",
+}
+
+TITLE_FALLBACKS = {
+    "README": "README (English)",
+    "README.es": "README (español)",
+    "PULL_REQUEST_TEMPLATE": "Plantilla de Pull Request",
+}
+
+
+def strip_markdown(text):
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"\*([^*]+)\*", r"\1", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_excerpt(prose):
+    """First concise plain-text summary from non-code markdown lines."""
+    chunks = []
+    in_html = False
+    for raw in prose:
+        line = raw.strip()
+        if not line:
+            if chunks and not chunks[-1].endswith(":"):
+                break
+            continue
+        if line.startswith("<"):
+            in_html = not line.endswith(">") and "</" not in line
+            continue
+        if in_html:
+            if "</" in line:
+                in_html = False
+            continue
+        if line.startswith(("#", "---", "|", "[")):
+            if chunks:
+                break
+            continue
+        if line.startswith(">"):
+            line = line.lstrip(">").strip()
+        elif re.match(r"^([-*]|\d+\.)\s+", line):
+            line = re.sub(r"^([-*]|\d+\.)\s+(?:\[[ xX]\]\s+)?", "", line)
+        cleaned = strip_markdown(line)
+        if not cleaned:
+            continue
+        chunks.append(cleaned)
+        if len(" ".join(chunks)) >= 145:
+            break
+    summary = " ".join(chunks)
+    if len(summary) > 155:
+        summary = summary[:152].rsplit(" ", 1)[0].rstrip(".,;:") + "…"
+    return summary
+
+
+def detect_language(path, body):
+    """Detect primary language ('es', 'en', or 'es/en') deterministically."""
+    if path in {"README.es.md", "docs/PLAN.md", "docs/SISTEMA.md", "docs/MARCA.md"}:
+        return "es"
+    if path in {"README.md", "CHANGELOG.md", "CLAUDE.md", "docs/BOOT-PROTOCOL.md", "docs/THREAT-MODEL.md"}:
+        return "en"
+    if path in {"CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "SECURITY.md", "TRADEMARK.md", "platforms/armv7/README.md"}:
+        return "es/en"
+    lower = body.lower()
+    has_es = any(w in lower for w in ("sistema operativo", "arquitectura", "estado:", "objetivo"))
+    has_en = any(w in lower for w in ("the ", "this ", "kernel", "should ", "license"))
+    if has_es and has_en:
+        return "es/en"
+    return "es" if has_es else "en"
+
+
 def documents():
     files = subprocess.run(
         ["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True
@@ -127,21 +205,26 @@ def documents():
     notes = []
     for name in sorted(files, key=lambda f: (f.count("/"), f.lower())):
         if (ROOT / name).is_symlink():
-            continue  # AGENTS.md -> CLAUDE.md
+            continue  # AGENTS.md, GEMINI.md -> CLAUDE.md
         body = (ROOT / name).read_text(encoding="utf-8")
         prose = outside_code(body)
         title = next((l[2:].strip() for l in prose if l.startswith("# ")), None)
         if title is None:
             stem = Path(name).stem
-            title = {"README": "README (English)", "README.es": "README (español)"}.get(stem, stem)
-        sections = [l[3:].strip() for l in prose if l.startswith("## ")]
+            title = TITLE_FALLBACKS.get(stem, stem)
+        sections = [strip_markdown(l[3:]) for l in prose if l.startswith("## ")]
         group = name.split("/")[0] if "/" in name else "raíz"
+        words = len(body.split())
         notes.append({
             "path": name,
-            "title": title,
+            "title": strip_markdown(title),
             "group": group,
-            "sections": sections[:8],
-            "words": len(body.split()),
+            "lang": detect_language(name, body),
+            "featured": name in FEATURED_DOCS,
+            "excerpt": extract_excerpt(prose),
+            "sections": sections[:12],
+            "words": words,
+            "readMin": max(1, round(words / 180)),
             "body": body,
         })
     return notes

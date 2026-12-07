@@ -35,6 +35,10 @@ pub enum Sys {
     Ioctl,
     Poll,
     Ppoll,
+    /// i386/arm32 `ppoll_time64`: 64-bit `timespec` on a 32-bit ABI.
+    PpollTime64,
+    Pipe,
+    Pipe2,
     Getpid,
     Gettid,
     Getuid,
@@ -102,6 +106,14 @@ pub enum Sys {
     Umask,
     Fsync,
     Utimensat,
+    // Process lifecycle (H7.2).
+    Fork,
+    Vfork,
+    Clone,
+    Execve,
+    Wait4,
+    Waitpid,
+    Getppid,
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
     Unknown(u64),
@@ -121,6 +133,7 @@ pub trait UserSpace {
         executable: bool,
     ) -> bool;
     fn unmap(&mut self, address: u64, length: u64);
+    fn protect(&mut self, address: u64, length: u64, writable: bool, executable: bool) -> bool;
     fn console_write(&mut self, bytes: &[u8]);
     /// Non-blocking console read; returns bytes read.
     fn console_read(&mut self, buffer: &mut [u8]) -> usize;
@@ -246,6 +259,42 @@ pub enum Outcome {
 
 fn page_round(value: u64) -> Option<u64> {
     value.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
+}
+
+fn read_timespec_ms(
+    user: &mut dyn UserSpace,
+    address: u64,
+    force_64: bool,
+) -> Result<Option<i64>, i64> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let (seconds, nanoseconds) = if user.word() == 8 || force_64 {
+        let mut raw = [0u8; 16];
+        if !user.copy_from_user(address, &mut raw) {
+            return Err(-EFAULT);
+        }
+        (
+            i64::from_le_bytes(raw[..8].try_into().unwrap()),
+            i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        )
+    } else {
+        let mut raw = [0u8; 8];
+        if !user.copy_from_user(address, &mut raw) {
+            return Err(-EFAULT);
+        }
+        (
+            i32::from_le_bytes(raw[..4].try_into().unwrap()) as i64,
+            i32::from_le_bytes(raw[4..8].try_into().unwrap()) as i64,
+        )
+    };
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanoseconds) {
+        return Err(-EINVAL);
+    }
+    let ms = seconds
+        .saturating_mul(1000)
+        .saturating_add((nanoseconds + 999_999) / 1_000_000);
+    Ok(Some(ms))
 }
 
 fn uname(user: &mut dyn UserSpace, address: u64) -> i64 {
@@ -435,8 +484,9 @@ pub fn dispatch(
             process.umask = args[0] as u32 & 0o777;
             old as i64
         }
-        // Everything lives in memory: nothing to flush, times are not kept.
-        Sys::Fsync | Sys::Utimensat => 0,
+        // Everything lives in memory: nothing to flush.
+        Sys::Fsync => 0,
+        Sys::Utimensat => files::utimensat(process, user, args[0], args[1], args[3]),
         Sys::Exit | Sys::ExitGroup => {
             let code = args[0] as i32 & 0xff;
             process.exit_code = Some(code);
@@ -457,13 +507,46 @@ pub fn dispatch(
                 _ => -EINVAL,
             }
         }
-        // Permissions stay as mapped for now; accepted so runtimes start.
-        Sys::Mprotect | Sys::Madvise => 0,
+        Sys::Pipe => files::pipe(process, user, args[0], 0),
+        Sys::Pipe2 => files::pipe(process, user, args[0], args[1]),
+        Sys::Mprotect => {
+            const PROT_WRITE: u64 = 2;
+            const PROT_EXEC: u64 = 4;
+            let (low, high) = user.user_range();
+            if args[0] % PAGE != 0 {
+                -EINVAL
+            } else if args[1] == 0 {
+                0
+            } else {
+                match page_round(args[1]) {
+                    Some(length)
+                        if args[0] >= low
+                            && args[0].checked_add(length).is_some_and(|e| e <= high) =>
+                    {
+                        if user.protect(
+                            args[0],
+                            length,
+                            args[2] & PROT_WRITE != 0,
+                            args[2] & PROT_EXEC != 0,
+                        ) {
+                            0
+                        } else {
+                            -ENOMEM
+                        }
+                    }
+                    _ => -ENOMEM,
+                }
+            }
+        }
+        Sys::Madvise => 0,
         Sys::Ioctl => {
             const TCGETS: u64 = 0x5401;
             const TCSETSF: u64 = 0x5404;
             const TIOCGWINSZ: u64 = 0x5413;
-            if !files::is_open(process, args[0]) {
+            const FIONREAD: u64 = 0x541b;
+            if args[1] == FIONREAD {
+                files::ioctl_fionread(process, user, args[0], args[2])
+            } else if !files::is_open(process, args[0]) {
                 -EBADF
             } else if !files::is_console(process, args[0]) {
                 -ENOTTY
@@ -501,37 +584,12 @@ pub fn dispatch(
                 }
             }
         }
-        Sys::Poll | Sys::Ppoll => {
-            // struct pollfd { int fd; short events; short revents; }: report
-            // the standard descriptors as ready for what they asked.
-            let (fds, count) = (args[0], args[1].min(64));
-            let mut ready = 0;
-            for index in 0..count {
-                let mut entry = [0u8; 8];
-                if !user.copy_from_user(fds + index * 8, &mut entry) {
-                    return Outcome::Return(-EFAULT);
-                }
-                let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
-                let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
-                // Console: writable; files: always ready; else POLLNVAL.
-                let revents: u16 = if fd < 0 {
-                    0
-                } else if files::is_console(process, fd as u64) {
-                    events & 0x4
-                } else if files::is_open(process, fd as u64) {
-                    events & 0x5
-                } else {
-                    0x20
-                };
-                entry[6..8].copy_from_slice(&revents.to_le_bytes());
-                if revents != 0 {
-                    ready += 1;
-                }
-                if !user.copy_to_user(fds + index * 8 + 6, &entry[6..8]) {
-                    return Outcome::Return(-EFAULT);
-                }
+        Sys::Poll => files::poll_fds(process, user, args[0], args[1], Some(args[2] as i32 as i64)),
+        Sys::Ppoll | Sys::PpollTime64 => {
+            match read_timespec_ms(user, args[2], sys == Sys::PpollTime64) {
+                Ok(timeout_ms) => files::poll_fds(process, user, args[0], args[1], timeout_ms),
+                Err(error) => error,
             }
-            ready
         }
         Sys::Getpid | Sys::Gettid => process.pid as i64,
         Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
@@ -618,7 +676,15 @@ pub fn dispatch(
         }
         Sys::Fstat => files::fstat(process, user, args[0], args[1]),
         Sys::Fstatat => files::fstatat(process, user, args[0], args[1], args[2], args[3]),
-        Sys::Arch(_) | Sys::Unknown(_) => -ENOSYS,
+        Sys::Fork
+        | Sys::Vfork
+        | Sys::Clone
+        | Sys::Execve
+        | Sys::Wait4
+        | Sys::Waitpid
+        | Sys::Getppid
+        | Sys::Arch(_)
+        | Sys::Unknown(_) => -ENOSYS,
     };
     Outcome::Return(result)
 }
@@ -683,6 +749,14 @@ mod tests {
             for page in (address..address + length).step_by(4096) {
                 self.pages.remove(&page);
             }
+        }
+        fn protect(&mut self, address: u64, length: u64, _: bool, _: bool) -> bool {
+            for page in (address..address + length).step_by(4096) {
+                if !self.pages.contains_key(&page) {
+                    return false;
+                }
+            }
+            true
         }
         fn console_write(&mut self, bytes: &[u8]) {
             self.console.extend_from_slice(bytes);
@@ -785,6 +859,24 @@ mod tests {
         assert_eq!(first, 0x7f00_0000_0000 - 3 * 4096);
         let second = call(&mut p, &mut user, Sys::Mmap, anonymous);
         assert_eq!(second, first - 3 * 4096);
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Mprotect,
+                [first as u64, 4096, 1, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Mprotect,
+                [first as u64 + 1, 4096, 1, 0, 0, 0]
+            ),
+            -EINVAL
+        );
         assert_eq!(
             call(
                 &mut p,
@@ -1119,5 +1211,180 @@ mod tests {
             ),
             -EBADF
         );
+    }
+
+    #[test]
+    fn pipes_poll_ioctl_stat_and_cleanup() {
+        for word in [8usize, 4] {
+            let (mut user, mut p) = file_setup(word);
+            // Invalid flags and EFAULT do not leak descriptors (first pipe still gets fd 3).
+            assert_eq!(
+                call(
+                    &mut p,
+                    &mut user,
+                    Sys::Pipe2,
+                    [0x40_0000, 0x1234, 0, 0, 0, 0]
+                ),
+                -EINVAL
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Pipe2, [0x90_0000, 0, 0, 0, 0, 0]),
+                -EFAULT
+            );
+
+            // O_NONBLOCK (0x800) | O_CLOEXEC (0x80000).
+            assert_eq!(
+                call(
+                    &mut p,
+                    &mut user,
+                    Sys::Pipe2,
+                    [0x40_0000, 0x80800, 0, 0, 0, 0]
+                ),
+                0
+            );
+            let mut raw_fds = [0u8; 8];
+            user.copy_from_user(0x40_0000, &mut raw_fds);
+            let rfd = i32::from_le_bytes(raw_fds[..4].try_into().unwrap()) as u64;
+            let wfd = i32::from_le_bytes(raw_fds[4..8].try_into().unwrap()) as u64;
+            assert_eq!((rfd, wfd), (3, 4));
+            assert_eq!(call(&mut p, &mut user, Sys::Fcntl, [rfd, 1, 0, 0, 0, 0]), 1);
+
+            // Empty non-blocking read returns -EAGAIN; lseek/pread return -ESPIPE.
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Read, [rfd, 0x40_0100, 8, 0, 0, 0]),
+                -EAGAIN
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Lseek, [rfd, 0, 0, 0, 0, 0]),
+                -ESPIPE
+            );
+            assert_eq!(
+                call(
+                    &mut p,
+                    &mut user,
+                    Sys::Pread64,
+                    [rfd, 0x40_0100, 8, 0, 0, 0]
+                ),
+                -ESPIPE
+            );
+
+            // fstat reports S_IFIFO (0o010_600).
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Fstat, [rfd, 0x40_1000, 0, 0, 0, 0]),
+                0
+            );
+            let mode_at = if word == 8 { 24 } else { 16 };
+            let mut mode = [0u8; 4];
+            user.copy_from_user(0x40_1000 + mode_at, &mut mode);
+            assert_eq!(u32::from_le_bytes(mode), 0o010_600);
+
+            // Write 5 bytes, check FIONREAD = 5, then poll both ends + console + invalid fd.
+            user.poke(0x40_0200, b"tubo!");
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Write, [wfd, 0x40_0200, 5, 0, 0, 0]),
+                5
+            );
+            assert_eq!(
+                call(
+                    &mut p,
+                    &mut user,
+                    Sys::Ioctl,
+                    [rfd, 0x541b, 0x40_0300, 0, 0, 0]
+                ),
+                0
+            );
+            let mut avail = [0u8; 4];
+            user.copy_from_user(0x40_0300, &mut avail);
+            assert_eq!(i32::from_le_bytes(avail), 5);
+
+            // pollfd[4]: rfd(POLLIN), wfd(POLLOUT), -1(POLLIN), 99(POLLIN).
+            let mut pfds = [0u8; 32];
+            for (i, (fd, ev)) in [
+                (rfd as i32, 1u16),
+                (wfd as i32, 4u16),
+                (-1i32, 1u16),
+                (99i32, 1u16),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                pfds[i * 8..i * 8 + 4].copy_from_slice(&fd.to_le_bytes());
+                pfds[i * 8 + 4..i * 8 + 6].copy_from_slice(&ev.to_le_bytes());
+            }
+            user.poke(0x40_2000, &pfds);
+            let ppoll_sys = if word == 4 {
+                Sys::PpollTime64
+            } else {
+                Sys::Ppoll
+            };
+            user.poke(0x40_2100, &[0u8; 16]); // zero timespec
+            assert_eq!(
+                call(
+                    &mut p,
+                    &mut user,
+                    ppoll_sys,
+                    [0x40_2000, 4, 0x40_2100, 0, 0, 0]
+                ),
+                3
+            );
+            user.copy_from_user(0x40_2000, &mut pfds);
+            assert_eq!(u16::from_le_bytes([pfds[6], pfds[7]]), 0x0001); // POLLIN
+            assert_eq!(u16::from_le_bytes([pfds[14], pfds[15]]), 0x0004); // POLLOUT
+            assert_eq!(u16::from_le_bytes([pfds[22], pfds[23]]), 0x0000); // ignored
+            assert_eq!(u16::from_le_bytes([pfds[30], pfds[31]]), 0x0020); // POLLNVAL
+
+            // dup keeps write end open after closing wfd; closing last write causes EOF + POLLHUP.
+            let wdup = call(&mut p, &mut user, Sys::Dup, [wfd, 0, 0, 0, 0, 0]) as u64;
+            assert_eq!(call(&mut p, &mut user, Sys::Close, [wfd, 0, 0, 0, 0, 0]), 0);
+            let mut out = [0u8; 8];
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Read, [rfd, 0x40_0400, 5, 0, 0, 0]),
+                5
+            );
+            user.copy_from_user(0x40_0400, &mut out[..5]);
+            assert_eq!(&out[..5], b"tubo!");
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Read, [rfd, 0x40_0400, 5, 0, 0, 0]),
+                -EAGAIN
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Close, [wdup, 0, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Read, [rfd, 0x40_0400, 5, 0, 0, 0]),
+                0
+            );
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Poll, [0x40_2000, 1, 0, 0, 0, 0]),
+                1
+            );
+            user.copy_from_user(0x40_2000, &mut pfds[..8]);
+            assert_eq!(u16::from_le_bytes([pfds[6], pfds[7]]), 0x0010); // POLLHUP
+
+            // Closing read end causes POLLERR and -EPIPE on a second pipe.
+            assert_eq!(call(&mut p, &mut user, Sys::Close, [rfd, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Pipe, [0x40_0000, 0, 0, 0, 0, 0]),
+                0
+            );
+            user.copy_from_user(0x40_0000, &mut raw_fds);
+            let r2 = i32::from_le_bytes(raw_fds[..4].try_into().unwrap()) as u64;
+            let w2 = i32::from_le_bytes(raw_fds[4..8].try_into().unwrap()) as u64;
+            assert_eq!(call(&mut p, &mut user, Sys::Close, [r2, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Write, [w2, 0x40_0200, 1, 0, 0, 0]),
+                -EPIPE
+            );
+            pfds[..4].copy_from_slice(&(w2 as i32).to_le_bytes());
+            pfds[4..6].copy_from_slice(&4u16.to_le_bytes());
+            user.poke(0x40_2000, &pfds[..8]);
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Poll, [0x40_2000, 1, 0, 0, 0, 0]),
+                1
+            );
+            user.copy_from_user(0x40_2000, &mut pfds[..8]);
+            assert_eq!(u16::from_le_bytes([pfds[6], pfds[7]]), 0x0008); // POLLERR
+        }
     }
 }

@@ -521,7 +521,16 @@ impl FileSystem {
     }
 
     pub fn chmod(&mut self, ino: Ino, permissions: u32) -> Result<()> {
-        self.inode_mut(ino)?.permissions = permissions & 0o7777;
+        let now = (self.clock)();
+        let inode = self.inode_mut(ino)?;
+        inode.permissions = permissions & 0o7777;
+        inode.modified = now;
+        Ok(())
+    }
+
+    pub fn touch(&mut self, ino: Ino) -> Result<()> {
+        let now = (self.clock)();
+        self.inode_mut(ino)?.modified = now;
         Ok(())
     }
 
@@ -641,6 +650,22 @@ pub fn init(clock: fn() -> u64) {
     let summary = crate::initramfs::unpack(&mut fs, crate::initramfs::BUILTIN);
     *INITRAMFS.lock() = summary.ok();
     *guard = Some(fs);
+}
+
+/// Unpacks an additional cpio archive (such as the architecture's `/bin`
+/// programs) into the already-initialized file tree and folds its counts into
+/// [`initramfs_summary`].
+pub fn unpack_initramfs(archive: &[u8]) -> Result<crate::initramfs::Summary> {
+    if archive.is_empty() {
+        return Ok(crate::initramfs::Summary::default());
+    }
+    let extra = with(|fs| crate::initramfs::unpack(fs, archive)).ok_or(ENOENT)??;
+    let mut summary = INITRAMFS.lock();
+    match summary.as_mut() {
+        Some(total) => total.add(extra),
+        None => *summary = Some(extra),
+    }
+    Ok(extra)
 }
 
 /// Runs `body` with the system tree; `None` before [`init`].

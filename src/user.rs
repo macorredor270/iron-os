@@ -8,11 +8,9 @@
 use crate::{interrupts, mm, serial};
 use core::arch::{asm, global_asm};
 use iron_core::linux::{self, StatLayout, Sys};
-use iron_core::process::{self, Abi, Platform};
+use iron_core::process::{self, Abi, Platform, UserRegs};
 
-pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
-pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
-pub static LEE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lee"));
+pub static ARCH_INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.cpio"));
 
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
@@ -39,45 +37,57 @@ iron_syscall_entry:
     push r10
     push r8
     push r9
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
     mov rdi, rsp
     sti
     call iron_syscall
     cli
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
     pop r9
     pop r8
     pop r10
     pop rdx
     pop rsi
     pop rdi
-    add rsp, 8
+    pop rax
     pop rcx
     pop r11
     pop rsp
     sysretq
 
-    .global iron_enter_user
-iron_enter_user:              // rdi = entry, rsi = user stack
+    .global iron_enter_user_regs
+iron_enter_user_regs:         // rdi = *const [u64; 19]
     cli
     push {user_data}
-    push rsi
-    push 0x202
+    push qword ptr [rdi + 7*8]
+    push qword ptr [rdi + 17*8]
     push {user_code}
-    push rdi
-    xor eax, eax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor edx, edx
-    xor esi, esi
-    xor edi, edi
-    xor ebp, ebp
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
+    push qword ptr [rdi + 16*8]
+    mov rax, [rdi + 0*8]
+    mov rbx, [rdi + 1*8]
+    mov rcx, [rdi + 2*8]
+    mov rdx, [rdi + 3*8]
+    mov rsi, [rdi + 4*8]
+    mov rbp, [rdi + 6*8]
+    mov r8,  [rdi + 8*8]
+    mov r9,  [rdi + 9*8]
+    mov r10, [rdi + 10*8]
+    mov r11, [rdi + 11*8]
+    mov r12, [rdi + 12*8]
+    mov r13, [rdi + 13*8]
+    mov r14, [rdi + 14*8]
+    mov r15, [rdi + 15*8]
+    mov rdi, [rdi + 5*8]
     iretq
 "#,
     user_data = const interrupts::USER_DATA as u64,
@@ -86,11 +96,17 @@ iron_enter_user:              // rdi = entry, rsi = user stack
 
 unsafe extern "C" {
     fn iron_syscall_entry();
-    fn iron_enter_user(entry: u64, stack: u64) -> !;
+    fn iron_enter_user_regs(regs: *const u64) -> !;
 }
 
 #[repr(C)]
 struct SyscallFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    rbp: u64,
+    rbx: u64,
     r9: u64,
     r8: u64,
     r10: u64,
@@ -101,6 +117,69 @@ struct SyscallFrame {
     rip: u64,
     rflags: u64,
     rsp: u64,
+}
+
+const REG_RAX: usize = 0;
+const REG_RBX: usize = 1;
+const REG_RCX: usize = 2;
+const REG_RDX: usize = 3;
+const REG_RSI: usize = 4;
+const REG_RDI: usize = 5;
+const REG_RBP: usize = 6;
+const REG_RSP: usize = 7;
+const REG_R8: usize = 8;
+const REG_R9: usize = 9;
+const REG_R10: usize = 10;
+const REG_R11: usize = 11;
+const REG_R12: usize = 12;
+const REG_R13: usize = 13;
+const REG_R14: usize = 14;
+const REG_R15: usize = 15;
+const REG_RIP: usize = 16;
+const REG_RFLAGS: usize = 17;
+const REG_TLS: usize = 18;
+
+fn capture_regs(frame: &SyscallFrame, tls: u64) -> UserRegs {
+    let mut regs = UserRegs::default();
+    regs.words[REG_RAX] = frame.number;
+    regs.words[REG_RBX] = frame.rbx;
+    regs.words[REG_RCX] = frame.rip;
+    regs.words[REG_RDX] = frame.rdx;
+    regs.words[REG_RSI] = frame.rsi;
+    regs.words[REG_RDI] = frame.rdi;
+    regs.words[REG_RBP] = frame.rbp;
+    regs.words[REG_RSP] = frame.rsp;
+    regs.words[REG_R8] = frame.r8;
+    regs.words[REG_R9] = frame.r9;
+    regs.words[REG_R10] = frame.r10;
+    regs.words[REG_R11] = frame.rflags;
+    regs.words[REG_R12] = frame.r12;
+    regs.words[REG_R13] = frame.r13;
+    regs.words[REG_R14] = frame.r14;
+    regs.words[REG_R15] = frame.r15;
+    regs.words[REG_RIP] = frame.rip;
+    regs.words[REG_RFLAGS] = (frame.rflags & 0x0025_0dd5) | 0x202;
+    regs.words[REG_TLS] = tls;
+    regs
+}
+
+fn apply_regs(frame: &mut SyscallFrame, regs: &UserRegs) {
+    frame.number = regs.words[REG_RAX];
+    frame.rbx = regs.words[REG_RBX];
+    frame.rdx = regs.words[REG_RDX];
+    frame.rsi = regs.words[REG_RSI];
+    frame.rdi = regs.words[REG_RDI];
+    frame.rbp = regs.words[REG_RBP];
+    frame.rsp = regs.words[REG_RSP];
+    frame.r8 = regs.words[REG_R8];
+    frame.r9 = regs.words[REG_R9];
+    frame.r10 = regs.words[REG_R10];
+    frame.r12 = regs.words[REG_R12];
+    frame.r13 = regs.words[REG_R13];
+    frame.r14 = regs.words[REG_R14];
+    frame.r15 = regs.words[REG_R15];
+    frame.rip = regs.words[REG_RIP];
+    frame.rflags = (regs.words[REG_RFLAGS] & 0x0025_0dd5) | 0x202;
 }
 
 fn wrmsr(msr: u32, value: u64) {
@@ -137,9 +216,6 @@ pub fn init() {
     // Clear IF, TF, DF, AC, NT and IOPL on entry.
     wrmsr(IA32_FMASK, 0x4_7700);
     process::init(&X86_64);
-    process::register_program("hello", HELLO);
-    process::register_program("crash", CRASH);
-    process::register_program("lee", LEE);
     serial::write_str("[OK] SYSCALL/SYSRET enabled (Linux x86-64 ABI)\n");
 }
 
@@ -181,14 +257,21 @@ fn map_number(number: u64) -> Sys {
         14 => Sys::RtSigprocmask,
         16 => Sys::Ioctl,
         20 => Sys::Writev,
+        22 => Sys::Pipe,
         28 => Sys::Madvise,
         39 => Sys::Getpid,
+        56 => Sys::Clone,
+        57 => Sys::Fork,
+        58 => Sys::Vfork,
+        59 => Sys::Execve,
         60 => Sys::Exit,
+        61 => Sys::Wait4,
         63 => Sys::Uname,
         102 => Sys::Getuid,
         104 => Sys::Getgid,
         107 => Sys::Geteuid,
         108 => Sys::Getegid,
+        110 => Sys::Getppid,
         131 => Sys::Sigaltstack,
         158 => Sys::Arch(158),
         186 => Sys::Gettid,
@@ -237,8 +320,10 @@ fn map_number(number: u64) -> Sys {
         266 => Sys::Symlinkat,
         268 => Sys::Fchmodat,
         269 => Sys::Faccessat,
+        271 => Sys::Ppoll,
         280 => Sys::Utimensat,
         292 => Sys::Dup3,
+        293 => Sys::Pipe2,
         316 => Sys::Renameat2,
         439 => Sys::Faccessat,
         other => Sys::Unknown(other),
@@ -246,7 +331,7 @@ fn map_number(number: u64) -> Sys {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn iron_syscall(frame: &mut SyscallFrame) -> i64 {
+extern "C" fn iron_syscall(frame: &mut SyscallFrame) {
     let args = [
         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
     ];
@@ -256,9 +341,10 @@ extern "C" fn iron_syscall(frame: &mut SyscallFrame) -> i64 {
         const ARCH_SET_FS: u64 = 0x1002;
         const ARCH_GET_FS: u64 = 0x1003;
         let Some(context) = process::current() else {
-            return -linux::ENOSYS;
+            frame.number = (-linux::ENOSYS) as u64;
+            return;
         };
-        return match args[0] {
+        frame.number = (match args[0] {
             ARCH_SET_FS if args[1] < mm::USER_END => {
                 context.tls = args[1];
                 wrmsr(IA32_FS_BASE, args[1]);
@@ -273,9 +359,17 @@ extern "C" fn iron_syscall(frame: &mut SyscallFrame) -> i64 {
                 }
             }
             _ => -linux::EINVAL,
-        };
+        }) as u64;
+        return;
     }
-    process::syscall(sys, args)
+    let tls = process::current().map_or(0, |c| c.tls);
+    let mut regs = capture_regs(frame, tls);
+    let outcome = process::syscall(sys, args, &mut regs);
+    if outcome.exec {
+        apply_regs(frame, &regs);
+    } else {
+        frame.number = outcome.value as u64;
+    }
 }
 
 /// Called by the exception handler when user code faults.
@@ -303,8 +397,19 @@ impl Platform for X86_64Platform {
             hwcap: 0,
         }
     }
+    fn initramfs(&self) -> &'static [u8] {
+        ARCH_INITRAMFS
+    }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()
+    }
+    fn clone_address_space(&self, root: u64) -> Option<u64> {
+        mm::clone_address_space(root)
+    }
+    fn switch_address_space(&self, root: u64, tls: u64) {
+        wrmsr(IA32_FS_BASE, tls);
+        // SAFETY: switching to valid page tables sharing the kernel half.
+        unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack)) };
     }
     fn destroy_address_space(&self, root: u64) {
         mm::destroy_address_space(root)
@@ -318,6 +423,9 @@ impl Platform for X86_64Platform {
         executable: bool,
     ) -> bool {
         mm::map_user(root, address, frame, writable, executable)
+    }
+    fn protect_user(&self, root: u64, address: u64, writable: bool, executable: bool) {
+        mm::protect_user(root, address, writable, executable)
     }
     fn unmap_user(&self, root: u64, address: u64) {
         mm::unmap_user(root, address)
@@ -345,11 +453,29 @@ impl Platform for X86_64Platform {
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()
     }
-    unsafe fn enter_user(&self, entry: u64, stack: u64, _kernel_stack_top: usize) -> ! {
-        // The kernel stack for traps is already in the TSS and the syscall
-        // entry (set by `activate`).
-        // SAFETY: forwarded contract.
-        unsafe { iron_enter_user(entry, stack) }
+    fn fresh_regs(&self, entry: u64, stack: u64) -> UserRegs {
+        let mut regs = UserRegs::default();
+        regs.words[REG_RIP] = entry;
+        regs.words[REG_RSP] = stack;
+        regs.words[REG_RFLAGS] = 0x202;
+        regs
+    }
+    fn set_syscall_return(&self, regs: &mut UserRegs, value: i64) {
+        regs.words[REG_RAX] = value as u64;
+    }
+    fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
+        regs.words[REG_RSP] = stack;
+    }
+    fn apply_clone_tls(&self, _root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64> {
+        if tls_arg >= mm::USER_END {
+            return None;
+        }
+        regs.words[REG_TLS] = tls_arg;
+        Some(tls_arg)
+    }
+    unsafe fn enter_user_regs(&self, regs: &UserRegs, _kernel_stack_top: usize) -> ! {
+        // SAFETY: forwarded contract; stack/TSS.RSP0 set by `activate`.
+        unsafe { iron_enter_user_regs(regs.words.as_ptr()) }
     }
 }
 

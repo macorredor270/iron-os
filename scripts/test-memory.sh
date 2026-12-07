@@ -25,7 +25,7 @@ run() {
     local log="$1"
     shift
     set +e
-    timeout 20s "$@" -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
+    timeout 20s "$@" -display none -monitor none -serial stdio -no-reboot </dev/null >"$log" 2>&1
     local status=$?
     set -e
     # Boot messages are coloured with ANSI codes: compare plain text.

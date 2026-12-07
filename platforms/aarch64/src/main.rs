@@ -315,9 +315,6 @@ impl iron_core::Console for Arm64Console {
             .then(interrupts::uptime_ms)
     }
     fn arch_command(&mut self, command: &str, arguments: &str) -> bool {
-        if iron_core::process::command(command, arguments) {
-            return true;
-        }
         match command {
             "fault" => {
                 if !interrupts::trigger(arguments) {
@@ -382,20 +379,25 @@ impl iron_core::memtest::PhysicalMemory for Arm64Memory {
     }
 }
 
-/// Runs the built-in Linux test programs: one exits with 42, the other is
-/// killed by its NULL dereference while the kernel keeps running.
+/// Runs the built-in Linux test programs from `/bin`: one exits with 42, the
+/// other is killed by its NULL dereference while the kernel keeps running.
 fn user_self_test() {
     let free_before = mm::free_frame_bytes();
-    let hello = iron_core::process::run("hello", user::HELLO);
-    let crash = iron_core::process::run("crash", user::CRASH);
+    let pipe_ok = iron_core::pipe::self_test().is_ok();
+    let hello =
+        iron_core::process::run_path("/bin/hello", &["hello"], iron_core::vfs::ROOT).unwrap_or(-1);
+    let crash =
+        iron_core::process::run_path("/bin/crash", &["crash"], iron_core::vfs::ROOT).unwrap_or(-1);
     iron_core::sched::yield_now();
     let leaked = free_before.saturating_sub(mm::free_frame_bytes());
-    if hello == 42 && crash == 139 && leaked == 0 {
+    if pipe_ok && hello == 42 && crash == 139 && leaked == 0 {
         puts(
-            "[OK] User mode self-test passed (ELF load, EL0, syscalls, fault isolation, no leaks)\n",
+            "[OK] User mode self-test passed (ELF load, EL0, syscalls, pipes, fault isolation, no leaks)\n",
         );
     } else {
-        puts("[FAIL] User mode self-test: hello exit ");
+        puts("[FAIL] User mode self-test: pipe ");
+        put_dec(pipe_ok as u64);
+        puts(", hello exit ");
         put_dec(hello as u64);
         puts(", crash exit ");
         put_dec(crash as u64);

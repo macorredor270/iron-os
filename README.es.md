@@ -53,12 +53,12 @@ Está pensado primero para **servidores y desarrollo**, después para Raspberry 
 | Memoria | Mapa E820/Multiboot2/DTB, frame allocator, paginación, mapa directo, heap propio. |
 | Interrupciones | APIC (x86), GICv2 (ARM), reloj a 100 Hz; los fallos de un programa sólo matan a ese programa. |
 | Multitarea | Planificador preemptivo; esperas por eventos sin gastar CPU. |
-| Procesos | Espacio de direcciones por proceso, ELF estáticos, ABI de Linux (x86-64, i386, AArch64). |
+| Procesos | Espacio de direcciones por proceso, ELF estáticos, ABI de Linux (x86-64, i386, AArch64), tuberías (`pipe`/`pipe2`) y `poll`/`ppoll` reales. |
 | Consola | Puerto serie, pantalla de texto VGA y teclado español, todo por interrupciones; TTY con edición de línea UTF-8. |
-| Archivos | Árbol en memoria con las reglas de rutas de Linux, initramfs (cpio) integrado, dispositivos de `/dev` y las llamadas de archivos de Linux. En la terminal: `ls`, `cat`, `cd`, `pwd`. |
+| Archivos | Árbol en memoria con las reglas de rutas de Linux, initramfs (cpio) integrado y por arquitectura, dispositivos `/dev`, llamadas de archivos y utilidades propias en Rust (`iron-rt` e `ironbox` en `/bin`). |
 | Texto y cripto | UTF-8/UTF-16 completos; SHA-256, HMAC y PBKDF2 propios con vectores oficiales. |
 
-**Pruebas:** 94 tests unitarios y 48 pruebas de arranque real en QEMU. Cubren tres arquitecturas, RAM de 64 MiB a 6 GiB, arranque por USB sin puerto serie, fallos provocados, programas Linux y un kernel dañado a propósito.
+**Pruebas:** 102 tests unitarios y 48 pruebas de arranque real en QEMU. Cubren tres arquitecturas, RAM de 64 MiB a 6 GiB, arranque por USB sin puerto serie, fallos provocados, programas Linux y un kernel dañado a propósito.
 
 ## Probarlo
 
@@ -89,6 +89,7 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 | Carpeta | Contenido |
 |---|---|
 | `crates/iron-core/` | IRON Core común a todas las arquitecturas: memoria, planificador, procesos, ABI de Linux, TTY, texto y cripto |
+| `crates/iron-rt/`, `crates/iron-box/` | Runtime mínimo `#![no_std]` en Rust y utilidades multiorden `/bin/ironbox` |
 | `src/`, `boot/` | Capa x86-64 y bootloader BIOS |
 | `platforms/x86_32/`, `platforms/aarch64/` | Capas x86 de 32 bits y ARM de 64 bits |
 | `platforms/armv7/` | ARM de 32 bits (congelado: sólo arranca) |
@@ -99,8 +100,8 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 
 ## Hoja de ruta
 
-1. **Archivos:** VFS ✅, llamadas de archivos ✅, initramfs ✅, programas propios en Rust (H6).
-2. **Procesos completos e IRON Shell:** `fork`/`exec`, tuberías y sandbox por programa (H7).
+1. **Archivos:** VFS ✅, llamadas de archivos ✅, initramfs ✅, programas propios en Rust en `/bin` ✅ (H6 ✅).
+2. **Procesos completos e IRON Shell:** tuberías ✅, `fork`/`exec`/`wait`, señales, pty, IRON Shell y sandbox por programa (H7).
 3. **Disco:** drivers y sistema de ficheros; el Guardian pasa a ser intocable (H8).
 4. **Varias CPUs e hilos** (H9).
 5. **Red → Claude Code → SSH → Docker** (H10, H12, H11, H13).

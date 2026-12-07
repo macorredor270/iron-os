@@ -15,6 +15,8 @@ pub mod memory;
 pub mod memtest;
 pub mod pc;
 #[cfg(feature = "alloc")]
+pub mod pipe;
+#[cfg(feature = "alloc")]
 pub mod process;
 pub mod runtime;
 #[cfg(feature = "alloc")]

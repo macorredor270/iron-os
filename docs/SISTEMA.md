@@ -45,6 +45,8 @@ Encender → BIOS
 | Carpeta | Qué hay |
 |---|---|
 | `crates/iron-core/` | **IRON Core común** (la mayor parte de la lógica), igual para todas las arquitecturas: memoria, planificador, procesos, llamadas de Linux, consola, texto y criptografía |
+| `crates/iron-rt/` | **Runtime mínimo propio** `#![no_std]` para programas de usuario en Rust (arranque, `brk`, syscalls por arquitectura y salida en pánico) |
+| `crates/iron-box/` | **Utilidades multiorden `ironbox`** en `/bin` (`ls`, `cat`, `echo`, `mkdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`…) |
 | `src/` + `boot/` | Capa de **x86-64**: arranque, interrupciones, paginación y modo usuario |
 | `platforms/x86_32/` | Capa de **x86 de 32 bits** |
 | `platforms/aarch64/` | Capa de **ARM de 64 bits** |

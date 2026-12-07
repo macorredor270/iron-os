@@ -61,6 +61,11 @@ static HEAP_TOP: SpinLock<u32> = SpinLock::new(HEAP_BASE);
 static USABLE_BYTES: AtomicU64 = AtomicU64::new(0);
 static mut BUILDER: MemoryMapBuilder<MAX_REGIONS> = MemoryMapBuilder::new();
 
+unsafe extern "C" {
+    static __kernel_start: u8;
+    static __kernel_end: u8;
+}
+
 pub enum BootInfo {
     E820(u32),
     Multiboot2(u32),
@@ -125,6 +130,11 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
     }
     builder
         .add(0, FIRST_MIB, MemoryKind::Reserved)
+        .map_err(|_| "memory map too large")?;
+    let kernel_start = &raw const __kernel_start as u64;
+    let kernel_end = &raw const __kernel_end as u64;
+    builder
+        .add(kernel_start, kernel_end - kernel_start, MemoryKind::Kernel)
         .map_err(|_| "memory map too large")?;
     let map = builder.build().map_err(|_| "memory map too large")?;
     for region in map.regions() {
@@ -487,6 +497,71 @@ pub fn user_translate(directory: u64, virtual_address: u64, write: bool) -> Opti
         return None;
     }
     Some(((value & ADDRESS_MASK) | (virtual_address as u32 & 0xfff)) as u64)
+}
+
+/// Deep-copies all mapped user 4 KiB pages into a fresh 32-bit directory (`fork`).
+pub fn clone_address_space(directory: u64) -> Option<u64> {
+    let dst = create_address_space()?;
+    let entries = directory_entries(directory as u32);
+    for slot in 1..KERNEL_SLOT {
+        // SAFETY: walking valid page directory owned by `directory`.
+        let entry = unsafe { entries.add(slot).read() };
+        if entry & PRESENT == 0 || entry & USER == 0 || entry & LARGE != 0 {
+            continue;
+        }
+        let table = phys_to_virt((entry & ADDRESS_MASK) as u64).cast::<u32>();
+        for index in 0..1024usize {
+            let page = unsafe { table.add(index).read() };
+            if page & PRESENT == 0 || page & USER == 0 {
+                continue;
+            }
+            let va = ((slot as u64) << 22) | ((index as u64) << 12);
+            if !user_range(va) {
+                continue;
+            }
+            let Some(frame) = allocate_frame() else {
+                destroy_address_space(dst);
+                return None;
+            };
+            // SAFETY: copying 4 KiB frame through direct map.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    phys_to_virt((page & ADDRESS_MASK) as u64),
+                    phys_to_virt(frame),
+                    FRAME_SIZE as usize,
+                );
+            }
+            let writable = page & WRITABLE != 0;
+            if !map_user(dst, va, frame, writable, true) {
+                free_frame(frame);
+                destroy_address_space(dst);
+                return None;
+            }
+        }
+    }
+    Some(dst)
+}
+
+/// Updates user-page write protection if `virtual_address` is mapped.
+pub fn protect_user(directory: u64, virtual_address: u64, writable: bool, _executable: bool) {
+    let Some(entry) = user_entry(directory, virtual_address) else {
+        return;
+    };
+    // SAFETY: valid user leaf entry.
+    unsafe {
+        let value = entry.read_volatile();
+        if value & PRESENT == 0 || value & USER == 0 {
+            return;
+        }
+        let mut flags = PRESENT | USER;
+        if writable {
+            flags |= WRITABLE;
+        }
+        entry.write_volatile((value & ADDRESS_MASK) | flags);
+    }
+    if read_cr3() == directory as u32 {
+        invalidate(virtual_address as u32);
+    }
 }
 
 fn grow_heap(bytes: usize) -> Option<(usize, usize)> {

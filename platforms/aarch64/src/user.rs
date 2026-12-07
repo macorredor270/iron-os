@@ -6,68 +6,75 @@ use crate::interrupts::{self, Frame};
 use crate::mm;
 use core::arch::global_asm;
 use iron_core::linux::{StatLayout, Sys};
-use iron_core::process::{self, Abi, Platform};
+use iron_core::process::{self, Abi, Platform, UserRegs};
 
-pub static HELLO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello"));
-pub static CRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crash"));
-pub static LEE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lee"));
+pub static ARCH_INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.cpio"));
 
 global_asm!(
     r#"
     .section .text
-    .global iron_enter_user
-iron_enter_user:              // x0 = entry, x1 = user stack, x2 = kernel stack top
+    .global iron_enter_user_regs
+iron_enter_user_regs:         // x0 = *const [u64; 35], x1 = kernel stack top
     msr daifset, #0xf
-    mov sp, x2                  // exceptions from EL0 start here
-    msr sp_el0, x1
-    msr elr_el1, x0
-    msr spsr_el1, xzr           // EL0t, all interrupts unmasked
-    msr tpidr_el0, xzr
-    mov x0, #0
-    mov x1, #0
-    mov x2, #0
-    mov x3, #0
-    mov x4, #0
-    mov x5, #0
-    mov x6, #0
-    mov x7, #0
-    mov x8, #0
-    mov x9, #0
-    mov x10, #0
-    mov x11, #0
-    mov x12, #0
-    mov x13, #0
-    mov x14, #0
-    mov x15, #0
-    mov x16, #0
-    mov x17, #0
-    mov x18, #0
-    mov x19, #0
-    mov x20, #0
-    mov x21, #0
-    mov x22, #0
-    mov x23, #0
-    mov x24, #0
-    mov x25, #0
-    mov x26, #0
-    mov x27, #0
-    mov x28, #0
-    mov x29, #0
-    mov x30, #0
+    mov sp, x1                  // exceptions from EL0 start here
+    ldr x2, [x0, #33*8]
+    msr sp_el0, x2
+    ldr x2, [x0, #31*8]
+    msr elr_el1, x2
+    ldr x2, [x0, #32*8]
+    msr spsr_el1, x2
+    ldr x2, [x0, #34*8]
+    msr tpidr_el0, x2
+    ldp x2,  x3,  [x0, #2*8]
+    ldp x4,  x5,  [x0, #4*8]
+    ldp x6,  x7,  [x0, #6*8]
+    ldp x8,  x9,  [x0, #8*8]
+    ldp x10, x11, [x0, #10*8]
+    ldp x12, x13, [x0, #12*8]
+    ldp x14, x15, [x0, #14*8]
+    ldp x16, x17, [x0, #16*8]
+    ldp x18, x19, [x0, #18*8]
+    ldp x20, x21, [x0, #20*8]
+    ldp x22, x23, [x0, #22*8]
+    ldp x24, x25, [x0, #24*8]
+    ldp x26, x27, [x0, #26*8]
+    ldp x28, x29, [x0, #28*8]
+    ldr x30, [x0, #30*8]
+    ldp x0,  x1,  [x0, #0*8]
     eret
 "#
 );
 
 unsafe extern "C" {
-    fn iron_enter_user(entry: u64, stack: u64, kernel_stack_top: u64) -> !;
+    fn iron_enter_user_regs(regs: *const u64, kernel_stack_top: u64) -> !;
+}
+
+const REG_ELR: usize = 31;
+const REG_SPSR: usize = 32;
+const REG_SP_EL0: usize = 33;
+const REG_TPIDR: usize = 34;
+
+fn capture_regs(frame: &Frame) -> UserRegs {
+    let mut regs = UserRegs::default();
+    regs.words[..31].copy_from_slice(&frame.x);
+    regs.words[REG_ELR] = frame.elr;
+    regs.words[REG_SPSR] = frame.spsr & 0xf000_0000;
+    regs.words[REG_SP_EL0] = frame.sp_el0;
+    regs.words[REG_TPIDR] = frame.tpidr_el0;
+    regs
+}
+
+fn apply_regs(frame: &mut Frame, regs: &UserRegs) {
+    frame.x.copy_from_slice(&regs.words[..31]);
+    frame.elr = regs.words[REG_ELR];
+    frame.spsr = regs.words[REG_SPSR] & 0xf000_0000;
+    frame.sp_el0 = regs.words[REG_SP_EL0];
+    frame.tpidr_el0 = regs.words[REG_TPIDR];
 }
 
 pub fn init() {
     mm::kernel_ttbr0();
     process::init(&AARCH64);
-    process::register_program("hello", HELLO);
-    process::register_program("crash", CRASH);
-    process::register_program("lee", LEE);
     crate::puts("[OK] EL0 entry ready (Linux AArch64 ABI)\n");
 }
 
@@ -101,6 +108,7 @@ fn map_number(number: u64) -> Sys {
         135 => Sys::RtSigprocmask,
         160 => Sys::Uname,
         172 => Sys::Getpid,
+        173 => Sys::Getppid,
         174 => Sys::Getuid,
         175 => Sys::Geteuid,
         176 => Sys::Getgid,
@@ -108,9 +116,12 @@ fn map_number(number: u64) -> Sys {
         178 => Sys::Gettid,
         214 => Sys::Brk,
         215 => Sys::Munmap,
+        220 => Sys::Clone,
+        221 => Sys::Execve,
         222 => Sys::Mmap,
         226 => Sys::Mprotect,
         233 => Sys::Madvise,
+        260 => Sys::Wait4,
         261 => Sys::Prlimit64,
         278 => Sys::Getrandom,
         293 => Sys::Rseq,
@@ -130,6 +141,7 @@ fn map_number(number: u64) -> Sys {
         52 => Sys::Fchmod,
         53 => Sys::Fchmodat,
         56 => Sys::Openat,
+        59 => Sys::Pipe2,
         61 => Sys::Getdents64,
         62 => Sys::Lseek,
         65 => Sys::Readv,
@@ -140,6 +152,7 @@ fn map_number(number: u64) -> Sys {
         88 => Sys::Utimensat,
         166 => Sys::Umask,
         276 => Sys::Renameat2,
+        414 => Sys::PpollTime64,
         439 => Sys::Faccessat,
         other => Sys::Unknown(other),
     }
@@ -147,16 +160,29 @@ fn map_number(number: u64) -> Sys {
 
 /// SVC from EL0: number in x8, arguments in x0-x5, result in x0.
 pub fn syscall(frame: &mut Frame) {
-    let args = [
-        frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
-    ];
+    let sys = map_number(frame.x[8]);
+    // AArch64 clone(flags, stack, ptid, tls, ctid) -> canonical [flags, stack, ptid, ctid, tls].
+    let args = if sys == Sys::Clone {
+        [
+            frame.x[0], frame.x[1], frame.x[2], frame.x[4], frame.x[3], frame.x[5],
+        ]
+    } else {
+        [
+            frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
+        ]
+    };
+    let mut regs = capture_regs(frame);
     // Let other threads (and the timer) run while the call executes.
     // SAFETY: the frame is saved; IRQs may nest from here on.
     unsafe { core::arch::asm!("msr daifclr, #2", options(nomem, nostack)) };
-    let result = process::syscall(map_number(frame.x[8]), args);
+    let outcome = process::syscall(sys, args, &mut regs);
     // SAFETY: mask IRQs again before the exception return path.
     unsafe { core::arch::asm!("msr daifset, #2", options(nomem, nostack)) };
-    frame.x[0] = result as u64;
+    if outcome.exec {
+        apply_regs(frame, &regs);
+    } else {
+        frame.x[0] = outcome.value as u64;
+    }
 }
 
 struct Aarch64Platform;
@@ -179,8 +205,17 @@ impl Platform for Aarch64Platform {
             hwcap: 0,
         }
     }
+    fn initramfs(&self) -> &'static [u8] {
+        ARCH_INITRAMFS
+    }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()
+    }
+    fn clone_address_space(&self, root: u64) -> Option<u64> {
+        mm::clone_address_space(root)
+    }
+    fn switch_address_space(&self, root: u64, _tls: u64) {
+        mm::switch_ttbr0(root);
     }
     fn destroy_address_space(&self, root: u64) {
         mm::destroy_address_space(root)
@@ -194,6 +229,9 @@ impl Platform for Aarch64Platform {
         executable: bool,
     ) -> bool {
         mm::map_user(root, address, frame, writable, executable)
+    }
+    fn protect_user(&self, root: u64, address: u64, writable: bool, executable: bool) {
+        mm::protect_user(root, address, writable, executable)
     }
     fn unmap_user(&self, root: u64, address: u64) {
         mm::unmap_user(root, address)
@@ -216,9 +254,28 @@ impl Platform for Aarch64Platform {
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()
     }
-    unsafe fn enter_user(&self, entry: u64, stack: u64, kernel_stack_top: usize) -> ! {
+    fn fresh_regs(&self, entry: u64, stack: u64) -> UserRegs {
+        let mut regs = UserRegs::default();
+        regs.words[REG_ELR] = entry;
+        regs.words[REG_SP_EL0] = stack;
+        regs
+    }
+    fn set_syscall_return(&self, regs: &mut UserRegs, value: i64) {
+        regs.words[0] = value as u64;
+    }
+    fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
+        regs.words[REG_SP_EL0] = stack;
+    }
+    fn apply_clone_tls(&self, _root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64> {
+        if tls_arg >= mm::USER_END {
+            return None;
+        }
+        regs.words[REG_TPIDR] = tls_arg;
+        Some(tls_arg)
+    }
+    unsafe fn enter_user_regs(&self, regs: &UserRegs, kernel_stack_top: usize) -> ! {
         // SAFETY: forwarded contract.
-        unsafe { iron_enter_user(entry, stack, kernel_stack_top as u64 & !0xf) }
+        unsafe { iron_enter_user_regs(regs.words.as_ptr(), kernel_stack_top as u64 & !0xf) }
     }
 }
 

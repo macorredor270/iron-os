@@ -15,6 +15,7 @@ extern crate alloc;
 
 use crate::sync::{SpinLock, preemption_allowed};
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -48,9 +49,11 @@ pub enum State {
     Sleeping {
         until: u64,
     },
-    /// Waiting for [`wake`] on `channel` (any stable address works as one).
+    /// Waiting for [`wake`] on `channel` (any stable address works as one),
+    /// optionally until a tick `deadline`.
     Blocked {
         channel: usize,
+        deadline: Option<u64>,
     },
     Dead,
 }
@@ -75,7 +78,7 @@ struct StackChunk([u8; 16]);
 
 struct Thread {
     id: ThreadId,
-    name: &'static str,
+    name: String,
     state: State,
     stack_pointer: usize,
     /// Owns the thread's stack (freed when the thread is reaped). `None` for
@@ -98,10 +101,10 @@ struct Scheduler {
 }
 
 /// Snapshot of one thread for `ps`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ThreadInfo {
     pub id: ThreadId,
-    pub name: &'static str,
+    pub name: String,
     pub state: State,
     pub ticks: u64,
     pub current: bool,
@@ -147,7 +150,7 @@ pub fn init(arch: ArchOps, hz: u64) {
     unsafe { *(&raw mut OPS) = Some(arch) };
     let main = Box::new(Thread {
         id: 0,
-        name: "main",
+        name: String::from("main"),
         state: State::Running,
         stack_pointer: 0,
         stack: None,
@@ -179,7 +182,7 @@ pub fn is_initialized() -> bool {
 }
 
 /// Creates a ready thread that runs `entry(argument)`.
-pub fn spawn(name: &'static str, entry: fn(usize), argument: usize) -> ThreadId {
+pub fn spawn(name: &str, entry: fn(usize), argument: usize) -> ThreadId {
     let chunks = STACK_SIZE / size_of::<StackChunk>();
     let mut stack: Box<[StackChunk]> = (0..chunks).map(|_| StackChunk([0; 16])).collect();
     let top = stack.as_mut_ptr() as usize + STACK_SIZE;
@@ -189,7 +192,7 @@ pub fn spawn(name: &'static str, entry: fn(usize), argument: usize) -> ThreadId 
         scheduler.next_id += 1;
         scheduler.threads.push(Box::new(Thread {
             id,
-            name,
+            name: String::from(name),
             state: State::Ready,
             stack_pointer,
             stack: Some(stack),
@@ -218,9 +221,9 @@ impl Scheduler {
 
         let ticks = self.ticks;
         for thread in self.threads.iter_mut() {
-            if let State::Sleeping { until } = thread.state
-                && until <= ticks
-            {
+            let expired = matches!(thread.state, State::Sleeping { until } if until <= ticks)
+                || matches!(thread.state, State::Blocked { deadline: Some(until), .. } if until <= ticks);
+            if expired {
                 thread.state = State::Ready;
             }
         }
@@ -309,6 +312,15 @@ pub fn current_id() -> ThreadId {
     with_scheduler(|scheduler| scheduler.threads[scheduler.current].id)
 }
 
+/// Updates the current thread's display name (used after `execve`).
+pub fn rename_current(name: &str) {
+    with_scheduler(|scheduler| {
+        let current = scheduler.current;
+        scheduler.threads[current].name.clear();
+        scheduler.threads[current].name.push_str(name);
+    });
+}
+
 /// Sleeps for at least `milliseconds` (rounded up to whole ticks).
 pub fn sleep_ms(milliseconds: u64) {
     with_scheduler(|scheduler| {
@@ -338,17 +350,39 @@ pub fn without_interrupts<R>(body: impl FnOnce() -> R) -> R {
 /// handler cannot slip in between the check and the block (no lost
 /// wake-ups). `ready` must not use the scheduler.
 pub fn wait_until(channel: usize, ready: impl Fn() -> bool) {
+    let _ = wait_until_timeout(channel, None, ready);
+}
+
+/// Blocks until `ready()` returns true or `timeout_ms` milliseconds elapse.
+/// Returns `true` if `ready()` became true, or `false` on timeout.
+pub fn wait_until_timeout(
+    channel: usize,
+    timeout_ms: Option<u64>,
+    ready: impl Fn() -> bool,
+) -> bool {
+    if timeout_ms == Some(0) {
+        return ready();
+    }
+    let deadline = timeout_ms.map(|ms| {
+        with_scheduler(|scheduler| {
+            let ticks = (ms.saturating_mul(scheduler.hz)).div_ceil(1000).max(1);
+            scheduler.ticks.saturating_add(ticks)
+        })
+    });
     loop {
-        let blocked = with_scheduler(|scheduler| {
+        let done = with_scheduler(|scheduler| {
             if ready() {
-                return false;
+                return Some(true);
+            }
+            if deadline.is_some_and(|until| scheduler.ticks >= until) {
+                return Some(false);
             }
             let current = scheduler.current;
-            scheduler.threads[current].state = State::Blocked { channel };
-            true
+            scheduler.threads[current].state = State::Blocked { channel, deadline };
+            None
         });
-        if !blocked {
-            return;
+        if let Some(result) = done {
+            return result;
         }
         schedule();
     }
@@ -362,7 +396,11 @@ pub fn wake(channel: usize) {
     }
     with_scheduler(|scheduler| {
         for thread in scheduler.threads.iter_mut() {
-            if thread.state == (State::Blocked { channel }) {
+            if let State::Blocked {
+                channel: waiting, ..
+            } = thread.state
+                && waiting == channel
+            {
                 thread.state = State::Ready;
             }
         }
@@ -408,7 +446,7 @@ pub fn for_each_thread(mut visit: impl FnMut(ThreadInfo)) {
             .enumerate()
             .map(|(index, thread)| ThreadInfo {
                 id: thread.id,
-                name: thread.name,
+                name: thread.name.clone(),
                 state: thread.state,
                 ticks: thread.ticks,
                 current: index == scheduler.current,
@@ -506,12 +544,13 @@ mod tests {
     use super::{Scheduler, StackChunk, State, Thread};
     extern crate std;
     use std::boxed::Box;
+    use std::string::String;
     use std::vec::Vec;
 
     fn thread(id: u32, state: State, idle: bool) -> Box<Thread> {
         Box::new(Thread {
             id,
-            name: "t",
+            name: String::from("t"),
             state,
             stack_pointer: 0x1000 * id as usize,
             stack: Some(Box::new([StackChunk([0; 16])])),
