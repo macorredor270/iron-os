@@ -379,7 +379,7 @@ fn read_file(
     match file.device {
         Some(Device::Console) => {
             let mut buffer = vec![0u8; length.min(4096)];
-            let count = user.console_read(&mut buffer);
+            let count = user.console_read(&mut buffer, file.nonblocking())?;
             buffer.truncate(count);
             Ok(buffer)
         }

@@ -101,7 +101,7 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 ## Hoja de ruta
 
 1. **Archivos:** VFS ✅, llamadas de archivos ✅, initramfs ✅, programas propios en Rust en `/bin` ✅ (H6 ✅).
-2. **Procesos e IRON Shell:** tuberías ✅; `fork`/`vfork`/`execve`/`wait4` y grupos/sesiones básicos probados en x86-64/x86-32; `termios` raw/canónico de consola también pasa pruebas reales de serie en ambos. Señales, ptys, IRON Shell, ELF dinámico y sandbox siguen pendientes en H7.
+2. **Procesos e IRON Shell:** tuberías ✅; `fork`/`vfork`/`execve`/`wait4` y grupos/sesiones básicos probados en x86-64/x86-32; `termios` raw/canónico de consola (incluida lectura no bloqueante) también pasa pruebas unitarias y de serie real en ambos. Señales, ptys, IRON Shell, ELF dinámico y sandbox siguen pendientes en H7.
 3. **Disco:** almacenamiento persistente, drivers de bloques y protección de escritura de la zona Guardian aplicada por el kernel (H8/G2).
 4. **Varias CPUs e hilos** (H9).
 5. **Red → Claude Code → SSH → Docker** (H10, H12, H11, H13).

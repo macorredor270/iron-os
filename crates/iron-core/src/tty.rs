@@ -371,46 +371,54 @@ pub fn poll_readable() -> bool {
     DISCIPLINE.lock().readable()
 }
 
-/// Canonical read for processes: blocks until a line (or end of file) is
-/// ready and returns up to `buffer.len()` bytes of it; the rest stays for
-/// the next read. A zero-length read returns 0 at once, like Linux.
-/// Only one reader is expected at a time (the foreground program).
+/// Attempts one TTY read without sleeping. `None` means that the current
+/// line discipline cannot yet satisfy the request; this is what `O_NONBLOCK`
+/// must expose as `EAGAIN` instead of entering the scheduler wait path.
+pub fn try_read(buffer: &mut [u8]) -> Option<usize> {
+    if buffer.is_empty() {
+        return Some(0);
+    }
+    let settings = get_termios();
+    if !settings.canonical() {
+        let mut count = 0;
+        while count < buffer.len() {
+            let Some(byte) = pop_raw() else { break };
+            // The only enabled input transform is ICRNL.
+            buffer[count] = if byte == b'\r' && settings.iflag & 0x100 != 0 {
+                b'\n'
+            } else {
+                byte
+            };
+            count += 1;
+        }
+        if count == 0 {
+            return None; // VMIN=1, VTIME=0
+        }
+        if settings.echo() {
+            let mut echoed = Vec::with_capacity(count * 2);
+            for &byte in &buffer[..count] {
+                if byte == b'\n' && settings.oflag & 0x5 == 0x5 {
+                    echoed.push(b'\r');
+                }
+                echoed.push(byte);
+            }
+            echo(&echoed);
+        }
+        return Some(count);
+    }
+    drain_raw();
+    DISCIPLINE.lock().take(buffer)
+}
+
+/// Process TTY read: blocks until the line discipline can return data. A
+/// zero-length read returns 0 at once, like Linux. Only one reader is expected
+/// at a time (the foreground program).
 pub fn read(buffer: &mut [u8]) -> usize {
     if buffer.is_empty() {
         return 0;
     }
     loop {
-        let settings = get_termios();
-        if !settings.canonical() {
-            let mut count = 0;
-            while count < buffer.len() {
-                let Some(byte) = pop_raw() else { break };
-                // The only enabled input transform is ICRNL.
-                buffer[count] = if byte == b'\r' && settings.iflag & 0x100 != 0 {
-                    b'\n'
-                } else {
-                    byte
-                };
-                count += 1;
-            }
-            if count > 0 {
-                if settings.echo() {
-                    let mut echoed = Vec::with_capacity(count * 2);
-                    for &byte in &buffer[..count] {
-                        if byte == b'\n' && settings.oflag & 0x5 == 0x5 {
-                            echoed.push(b'\r');
-                        }
-                        echoed.push(byte);
-                    }
-                    echo(&echoed);
-                }
-                return count; // VMIN=1, VTIME=0
-            }
-            wait_for_input();
-            continue;
-        }
-        drain_raw();
-        if let Some(count) = DISCIPLINE.lock().take(buffer) {
+        if let Some(count) = try_read(buffer) {
             return count;
         }
         wait_for_input();
@@ -496,6 +504,32 @@ mod tests {
         feed(&mut discipline, b"\x04"); // Ctrl-D on an empty line: EOF
         assert_eq!(take_all(&mut discipline).as_deref(), Some(""));
         assert_eq!(take_all(&mut discipline), None);
+    }
+
+    #[test]
+    fn try_read_never_waits_for_incomplete_input() {
+        let canonical = Termios::default_console();
+        set_termios_flush(canonical).unwrap();
+        let mut buffer = [0u8; 16];
+        assert_eq!(try_read(&mut buffer), None);
+
+        input(b"line");
+        assert_eq!(try_read(&mut buffer), None);
+        input(b"\n");
+        assert_eq!(try_read(&mut buffer), Some(5));
+        assert_eq!(&buffer[..5], b"line\n");
+
+        let raw = Termios {
+            lflag: 0,
+            ..canonical
+        };
+        set_termios_flush(raw).unwrap();
+        assert_eq!(try_read(&mut buffer), None);
+        input(b"x");
+        assert_eq!(try_read(&mut buffer), Some(1));
+        assert_eq!(buffer[0], b'x');
+
+        set_termios_flush(canonical).unwrap();
     }
 
     #[test]

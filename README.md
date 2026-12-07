@@ -103,7 +103,7 @@ On a real PC:
 ## Roadmap
 
 1. **Files:** VFS ✅, file system calls ✅, initramfs ✅, own Rust programs in `/bin` ✅ (H6 ✅).
-2. **Processes and IRON Shell:** pipes ✅; `fork`/`vfork`/`execve`/`wait4` and basic process groups/sessions are implemented and tested on x86-64/x86-32; console raw/canonical `termios` also passes real serial input tests on both. Signals, ptys, IRON Shell, dynamic ELF and per-program sandbox remain in H7.
+2. **Processes and IRON Shell:** pipes ✅; `fork`/`vfork`/`execve`/`wait4` and basic process groups/sessions are implemented and tested on x86-64/x86-32; console raw/canonical `termios` (including nonblocking reads) also passes unit tests and real serial input tests on both. Signals, ptys, IRON Shell, dynamic ELF and per-program sandbox remain in H7.
 3. **Disk:** persistent storage, block drivers and an OS-enforced write-protected Guardian region (H8/G2).
 4. **Multiple CPUs and threads** (H9).
 5. **Network → Claude Code → SSH → Docker** (H10, H12, H11, H13).

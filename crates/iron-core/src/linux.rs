@@ -142,8 +142,9 @@ pub trait UserSpace {
     /// Whether a page currently has a user mapping, independent of write permission.
     fn user_mapped(&self, address: u64) -> bool;
     fn console_write(&mut self, bytes: &[u8]);
-    /// Non-blocking console read; returns bytes read.
-    fn console_read(&mut self, buffer: &mut [u8]) -> usize;
+    /// Reads the console; nonblocking descriptors return `EAGAIN` when no
+    /// complete input is available.
+    fn console_read(&mut self, buffer: &mut [u8], nonblocking: bool) -> Result<usize, i64>;
     fn uptime_ns(&self) -> u64;
     fn random(&mut self) -> u64;
     /// `uname` machine string ("x86_64", "aarch64", "i686").
@@ -921,8 +922,8 @@ mod tests {
         fn console_write(&mut self, bytes: &[u8]) {
             self.console.extend_from_slice(bytes);
         }
-        fn console_read(&mut self, _: &mut [u8]) -> usize {
-            0
+        fn console_read(&mut self, _: &mut [u8], _: bool) -> Result<usize, i64> {
+            Ok(0)
         }
         fn uptime_ns(&self) -> u64 {
             1_500_000_000

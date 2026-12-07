@@ -636,11 +636,15 @@ impl UserSpace for Context {
         platform().console_write(bytes);
     }
 
-    fn console_read(&mut self, buffer: &mut [u8]) -> usize {
+    fn console_read(&mut self, buffer: &mut [u8], nonblocking: bool) -> Result<usize, i64> {
         if buffer.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        crate::tty::read(buffer)
+        if nonblocking {
+            crate::tty::try_read(buffer).ok_or(EAGAIN)
+        } else {
+            Ok(crate::tty::read(buffer))
+        }
     }
 
     fn uptime_ns(&self) -> u64 {
