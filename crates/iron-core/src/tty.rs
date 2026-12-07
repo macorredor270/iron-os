@@ -7,8 +7,8 @@
 //!   byte reads when the supported `termios` settings request it.
 //! - [`read_raw_byte`] / [`wait_for_input`]: raw bytes for the kernel's own
 //!   terminal.
-//! This is one global console TTY. Pseudoterminals, foreground process groups,
-//! signal generation and timed `VMIN`/`VTIME` reads are not implemented.
+//! This is one global console TTY. Pseudoterminals and timed `VMIN`/`VTIME`
+//! reads are not implemented.
 
 extern crate alloc;
 
@@ -60,8 +60,7 @@ impl Termios {
             iflag: 0o400, // ICRNL
             oflag: 0o5,   // OPOST | ONLCR
             cflag: 0o277,
-            // ISIG is deliberately clear: signal delivery is not implemented.
-            lflag: ICANON | ECHO | ECHOE,
+            lflag: ICANON | ECHO | ECHOE | ISIG,
             cc,
         }
     }
@@ -76,14 +75,14 @@ impl Termios {
 
     /// Only accept settings whose semantics the current console implements.
     /// VMIN=1, VTIME=0 gives noncanonical reads that return as soon as one
-    /// byte is available. Input/output transforms, ISIG and timed reads remain
+    /// byte is available. Input/output transforms and timed reads remain
     /// unsupported and must not be reported as successfully applied.
     pub fn supported(self) -> bool {
         let default = Self::default_console();
         self.iflag == default.iflag
             && self.oflag == default.oflag
             && self.cflag == default.cflag
-            && self.lflag & !(ICANON | ECHO | ECHOE) == 0
+            && self.lflag & !(ICANON | ECHO | ECHOE | ISIG) == 0
             // When echo is enabled, visual erase is implemented only with ECHOE.
             && (self.lflag & ECHO == 0 || self.lflag & ECHOE != 0)
             && self.cc[VTIME] == 0
@@ -100,6 +99,15 @@ impl Termios {
 }
 
 static TERMIOS: SpinLock<Termios> = SpinLock::new(Termios::default_console());
+static FOREGROUND_GROUP: SpinLock<u32> = SpinLock::new(1);
+
+pub fn foreground_group() -> u32 {
+    *FOREGROUND_GROUP.lock()
+}
+
+pub fn set_foreground_group(pgid: u32) {
+    *FOREGROUND_GROUP.lock() = pgid;
+}
 
 pub fn get_termios() -> Termios {
     *TERMIOS.lock()
@@ -344,12 +352,49 @@ pub fn wait_for_input() {
     sched::wait_until(channel(), raw_pending);
 }
 
-fn drain_raw() {
+fn signal_number(byte: u8, settings: Termios) -> Option<u32> {
+    if settings.lflag & ISIG == 0 {
+        return None;
+    }
+    if byte == settings.cc[0] {
+        Some(2) // SIGINT (VINTR)
+    } else if byte == settings.cc[1] {
+        Some(3) // SIGQUIT (VQUIT)
+    } else {
+        None
+    }
+}
+
+fn flush_input() {
+    sched::without_interrupts(|| {
+        let mut raw = RAW.lock();
+        raw.head = 0;
+        raw.length = 0;
+        DISCIPLINE.lock().flush();
+    });
+}
+
+fn deliver_tty_signal(signal: u32, settings: Termios) -> bool {
+    if settings.echo() {
+        let control = if signal == 2 { b"^C\r\n" } else { b"^\\\r\n" };
+        echo(control);
+    }
+    flush_input();
+    let _ = crate::process::signal_terminal_foreground_group(signal);
+    crate::process::current_signal_interrupts(signal)
+}
+
+fn drain_raw() -> bool {
     let settings = get_termios();
     if !settings.canonical() {
-        return;
+        return false;
     }
+    let mut interrupted = false;
     while let Some(byte) = pop_raw() {
+        if let Some(signal) = signal_number(byte, settings) {
+            interrupted |= deliver_tty_signal(signal, settings);
+            continue;
+        }
         let mut echoes: Vec<u8> = Vec::new();
         DISCIPLINE.lock().feed_with_modes(
             byte,
@@ -359,6 +404,7 @@ fn drain_raw() {
         );
         echo(&echoes);
     }
+    interrupted
 }
 
 /// True if the current TTY mode can complete a read without blocking.
@@ -367,22 +413,30 @@ pub fn poll_readable() -> bool {
     if !settings.canonical() {
         return raw_pending();
     }
-    drain_raw();
+    let _ = drain_raw();
     DISCIPLINE.lock().readable()
 }
 
 /// Attempts one TTY read without sleeping. `None` means that the current
 /// line discipline cannot yet satisfy the request; this is what `O_NONBLOCK`
 /// must expose as `EAGAIN` instead of entering the scheduler wait path.
-pub fn try_read(buffer: &mut [u8]) -> Option<usize> {
+pub fn try_read(buffer: &mut [u8]) -> Result<Option<usize>, i64> {
     if buffer.is_empty() {
-        return Some(0);
+        return Ok(Some(0));
     }
     let settings = get_termios();
     if !settings.canonical() {
         let mut count = 0;
+        let mut interrupted = false;
         while count < buffer.len() {
             let Some(byte) = pop_raw() else { break };
+            if let Some(signal) = signal_number(byte, settings) {
+                interrupted |= deliver_tty_signal(signal, settings);
+                if interrupted {
+                    return Err(crate::errno::EINTR);
+                }
+                continue;
+            }
             // The only enabled input transform is ICRNL.
             buffer[count] = if byte == b'\r' && settings.iflag & 0x100 != 0 {
                 b'\n'
@@ -392,7 +446,7 @@ pub fn try_read(buffer: &mut [u8]) -> Option<usize> {
             count += 1;
         }
         if count == 0 {
-            return None; // VMIN=1, VTIME=0
+            return Ok(None); // VMIN=1, VTIME=0
         }
         if settings.echo() {
             let mut echoed = Vec::with_capacity(count * 2);
@@ -404,22 +458,24 @@ pub fn try_read(buffer: &mut [u8]) -> Option<usize> {
             }
             echo(&echoed);
         }
-        return Some(count);
+        return Ok(Some(count));
     }
-    drain_raw();
-    DISCIPLINE.lock().take(buffer)
+    if drain_raw() {
+        return Err(crate::errno::EINTR);
+    }
+    Ok(DISCIPLINE.lock().take(buffer))
 }
 
 /// Process TTY read: blocks until the line discipline can return data. A
 /// zero-length read returns 0 at once, like Linux. Only one reader is expected
 /// at a time (the foreground program).
-pub fn read(buffer: &mut [u8]) -> usize {
+pub fn read(buffer: &mut [u8]) -> Result<usize, i64> {
     if buffer.is_empty() {
-        return 0;
+        return Ok(0);
     }
     loop {
-        if let Some(count) = try_read(buffer) {
-            return count;
+        if let Some(count) = try_read(buffer)? {
+            return Ok(count);
         }
         wait_for_input();
     }
@@ -473,7 +529,7 @@ mod tests {
             lflag: default.lflag | ISIG,
             ..default
         };
-        assert!(!with_signals.supported());
+        assert!(with_signals.supported());
         let changed_input_mapping = Termios { iflag: 0, ..raw };
         assert!(!changed_input_mapping.supported());
     }
@@ -497,7 +553,9 @@ mod tests {
     fn control_keys_and_end_of_file() {
         let mut discipline = LineDiscipline::new();
         assert_eq!(feed(&mut discipline, b"xy\x15"), "xy\x08 \x08\x08 \x08");
-        assert_eq!(feed(&mut discipline, b"zz\x03"), "zz\x03"); // ISIG is not supported
+        // The TTY layer intercepts VINTR before it reaches this byte-oriented
+        // line discipline when ISIG is enabled.
+        assert_eq!(feed(&mut discipline, b"zz\x03"), "zz\x03");
         assert_eq!(take_all(&mut discipline), None);
         feed(&mut discipline, b"ok\x04"); // Ctrl-D with text: deliver it
         assert_eq!(take_all(&mut discipline).as_deref(), Some("zz\x03ok"));
@@ -507,16 +565,29 @@ mod tests {
     }
 
     #[test]
+    fn isig_maps_vintr_and_vquit_only_when_enabled() {
+        let settings = Termios::default_console();
+        assert_eq!(signal_number(3, settings), Some(2));
+        assert_eq!(signal_number(0x1c, settings), Some(3));
+        assert_eq!(signal_number(b'x', settings), None);
+        let disabled = Termios {
+            lflag: ICANON | ECHO,
+            ..settings
+        };
+        assert_eq!(signal_number(3, disabled), None);
+    }
+
+    #[test]
     fn try_read_never_waits_for_incomplete_input() {
         let canonical = Termios::default_console();
         set_termios_flush(canonical).unwrap();
         let mut buffer = [0u8; 16];
-        assert_eq!(try_read(&mut buffer), None);
+        assert_eq!(try_read(&mut buffer), Ok(None));
 
         input(b"line");
-        assert_eq!(try_read(&mut buffer), None);
+        assert_eq!(try_read(&mut buffer), Ok(None));
         input(b"\n");
-        assert_eq!(try_read(&mut buffer), Some(5));
+        assert_eq!(try_read(&mut buffer), Ok(Some(5)));
         assert_eq!(&buffer[..5], b"line\n");
 
         let raw = Termios {
@@ -524,9 +595,9 @@ mod tests {
             ..canonical
         };
         set_termios_flush(raw).unwrap();
-        assert_eq!(try_read(&mut buffer), None);
+        assert_eq!(try_read(&mut buffer), Ok(None));
         input(b"x");
-        assert_eq!(try_read(&mut buffer), Some(1));
+        assert_eq!(try_read(&mut buffer), Ok(Some(1)));
         assert_eq!(buffer[0], b'x');
 
         set_termios_flush(canonical).unwrap();

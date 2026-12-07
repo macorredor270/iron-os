@@ -24,8 +24,8 @@ expect() {
 # File tree and real /bin Rust programs (`ironbox` multi-call + symlinks).
 FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\recho hola rust ñ😀\rmkdir -p /tmp/h6/sub\rtouch /tmp/h6/uno.txt\rln -s uno.txt /tmp/h6/enlace\rstat /tmp/h6/enlace\rmv /tmp/h6/uno.txt /tmp/h6/sub\rls -l /tmp/h6/sub\rironbox ls /tmp/h6\rrm -r /tmp/h6\rls /tmp/h6\rrun true\rrun false\rrun uname -m\r'
 FILES_MARKERS=(
-    "[OK] initramfs: 5 directories, 10 files"
-    "16 links"
+    "[OK] initramfs: 5 directories, 11 files"
+    "18 links"
     'PRETTY_NAME="IRON OS 0.1.0"'
     "iron /usr/share/iron ❯ pwd"
     "/usr/share/iron"
@@ -41,13 +41,15 @@ FILES_MARKERS=(
     "[exit code 0]"
     "[exit code 1]"
     "TTY-RAW-OK"
+    "SIGNAL-RTSIGRETURN-OK"
+    "TTY-ISIG-FOREGROUND-OK"
     "iron-check h7 ok"
 )
 
 # Built-in programs + /bin Rust tools (native loader).
 log="$ROOT/build/user-x86_64.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 3) | timeout 25s \
+(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 25s \
     qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
@@ -57,11 +59,22 @@ expect "x86_64 user mode: /bin Rust programs, syscalls, fault isolation, files" 
     "machine: x86_64" "[exit code 42]" "crash killed: #PF page fault" "[exit code 139]" \
     "Programs in /bin:" "ironbox" "Has escrito: hola ñaa!" "[exit code 11]" "${FILES_MARKERS[@]}"
 
+# User-space IRON Shell: process groups, PATH, pipelines and file redirection.
+log="$ROOT/build/user-shell-x86_64.log"
+set +e
+(sleep 8; printf 'sh\r'; sleep 1; printf 'echo USER-SHELL-OK\r'; sleep 1; printf 'echo PIPE-OK | cat\r'; sleep 1; printf 'echo REDIR-OK > /tmp/iron-shell-test\r'; sleep 1; printf 'cat < /tmp/iron-shell-test\r'; sleep 1; printf 'exit\r'; sleep 2) | timeout 25s \
+    qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+    -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
+    -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
+set -e
+expect "x86_64 user-space shell: commands, pipelines and redirections" "$log" \
+    "IRON OS user shell" "USER-SHELL-OK" "PIPE-OK" "REDIR-OK"
+
 # x86 32-bit: /bin i386 Rust tools + assembly tests (native loader, Atom N270).
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
 log="$ROOT/build/user-x86_32.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 3) | timeout 25s \
+(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 25s \
     qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m 256M \
     -drive "file=$ROOT/build/x86_32/iron-x86-32.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
@@ -76,7 +89,7 @@ if command -v qemu-system-aarch64 >/dev/null; then
     for machine in virt virt,virtualization=on; do
         log="$ROOT/build/user-aarch64-${machine%%,*}.log"
         set +e
-        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 3) | timeout 25s \
+        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 25s \
             qemu-system-aarch64 -machine "$machine" -cpu cortex-a72 -m 256M \
             -kernel "$ROOT/build/aarch64/iron-aarch64.elf" \
             -display none -monitor none -serial stdio >"$log" 2>&1

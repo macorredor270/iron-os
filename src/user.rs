@@ -255,6 +255,7 @@ fn map_number(number: u64) -> Sys {
         12 => Sys::Brk,
         13 => Sys::RtSigaction,
         14 => Sys::RtSigprocmask,
+        15 => Sys::RtSigreturn,
         16 => Sys::Ioctl,
         20 => Sys::Writev,
         22 => Sys::Pipe,
@@ -266,6 +267,7 @@ fn map_number(number: u64) -> Sys {
         59 => Sys::Execve,
         60 => Sys::Exit,
         61 => Sys::Wait4,
+        62 => Sys::Kill,
         63 => Sys::Uname,
         102 => Sys::Getuid,
         104 => Sys::Getgid,
@@ -280,9 +282,11 @@ fn map_number(number: u64) -> Sys {
         131 => Sys::Sigaltstack,
         158 => Sys::Arch(158),
         186 => Sys::Gettid,
+        200 => Sys::Tkill,
         218 => Sys::SetTidAddress,
         228 => Sys::ClockGettime,
         231 => Sys::ExitGroup,
+        234 => Sys::Tgkill,
         262 => Sys::Fstatat,
         267 => Sys::Readlinkat,
         273 => Sys::SetRobustList,
@@ -470,6 +474,40 @@ impl Platform for X86_64Platform {
     }
     fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
         regs.words[REG_RSP] = stack;
+    }
+    fn signal_frame(
+        &self,
+        regs: &UserRegs,
+        _signal: u64,
+        restorer: u64,
+    ) -> Option<(u64, alloc::vec::Vec<u8>)> {
+        let base = regs.words[REG_RSP].checked_sub(128 + 16)?;
+        let stack = (base & !15) + 8;
+        Some((stack, restorer.to_le_bytes().to_vec()))
+    }
+    fn setup_signal_handler(
+        &self,
+        regs: &mut UserRegs,
+        signal: u64,
+        handler: u64,
+        _restorer: u64,
+        stack: u64,
+    ) {
+        regs.words[REG_RDI] = signal;
+        regs.words[REG_RIP] = handler;
+        regs.words[REG_RSP] = stack;
+    }
+    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys) -> bool {
+        let number = match sys {
+            Sys::Wait4 => 61,
+            _ => return false,
+        };
+        let Some(pc) = regs.words[REG_RIP].checked_sub(2) else {
+            return false;
+        };
+        regs.words[REG_RIP] = pc;
+        regs.words[REG_RAX] = number;
+        true
     }
     fn apply_clone_tls(&self, _root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64> {
         if tls_arg >= mm::USER_END {

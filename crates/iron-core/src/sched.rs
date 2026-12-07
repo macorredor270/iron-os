@@ -388,6 +388,50 @@ pub fn wait_until_timeout(
     }
 }
 
+/// Blocks until `ready()` is true or an unblocked signal is pending.
+/// Returns `true` for readiness and `false` for signal interruption.
+pub fn wait_until_interruptible(
+    channel: usize,
+    ready: impl Fn() -> bool,
+    interrupted: impl Fn() -> bool,
+) -> bool {
+    loop {
+        let done = with_scheduler(|scheduler| {
+            if ready() {
+                return Some(true);
+            }
+            if interrupted() {
+                return Some(false);
+            }
+            let current = scheduler.current;
+            scheduler.threads[current].state = State::Blocked {
+                channel,
+                deadline: None,
+            };
+            None
+        });
+        if let Some(result) = done {
+            return result;
+        }
+        schedule();
+    }
+}
+
+/// Makes a specific thread ready, including a thread blocked on another wait
+/// channel. Used to deliver process-directed signals.
+pub fn wake_thread(id: ThreadId) {
+    if !is_initialized() {
+        return;
+    }
+    with_scheduler(|scheduler| {
+        if let Some(thread) = scheduler.threads.iter_mut().find(|thread| thread.id == id) {
+            if matches!(thread.state, State::Blocked { .. }) {
+                thread.state = State::Ready;
+            }
+        }
+    });
+}
+
 /// Makes every thread blocked on `channel` ready. Safe from interrupt
 /// handlers.
 pub fn wake(channel: usize) {

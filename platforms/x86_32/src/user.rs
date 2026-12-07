@@ -142,6 +142,7 @@ fn map_number(number: u32) -> Sys {
         7 => Sys::Waitpid,
         11 => Sys::Execve,
         20 => Sys::Getpid,
+        37 => Sys::Kill,
         24 | 199 => Sys::Getuid,
         45 => Sys::Brk,
         47 | 200 => Sys::Getgid,
@@ -161,6 +162,7 @@ fn map_number(number: u32) -> Sys {
         146 => Sys::Writev,
         147 => Sys::Getsid,
         168 => Sys::Poll,
+        173 => Sys::RtSigreturn,
         174 => Sys::RtSigaction,
         175 => Sys::RtSigprocmask,
         186 => Sys::Sigaltstack,
@@ -169,11 +171,13 @@ fn map_number(number: u32) -> Sys {
         197 => Sys::Fstat,
         219 => Sys::Madvise,
         224 => Sys::Gettid,
+        238 => Sys::Tkill,
         243 => Sys::Arch(243),
         244 => Sys::Arch(244),
         252 => Sys::ExitGroup,
         258 => Sys::SetTidAddress,
         265 => Sys::ClockGettime,
+        270 => Sys::Tgkill,
         300 => Sys::Fstatat,
         305 => Sys::Readlinkat,
         309 => Sys::Ppoll,
@@ -401,6 +405,40 @@ impl Platform for X86_32Platform {
     }
     fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
         regs.words[REG_ESP] = stack as u32 as u64;
+    }
+    fn signal_frame(
+        &self,
+        regs: &UserRegs,
+        signal: u64,
+        restorer: u64,
+    ) -> Option<(u64, alloc::vec::Vec<u8>)> {
+        let base = (regs.words[REG_ESP] as u32 as u64).checked_sub(24)?;
+        let stack = (base & !15) + 12;
+        let mut frame = (restorer as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&(signal as u32).to_le_bytes());
+        Some((stack, frame))
+    }
+    fn setup_signal_handler(
+        &self,
+        regs: &mut UserRegs,
+        _signal: u64,
+        handler: u64,
+        _restorer: u64,
+        stack: u64,
+    ) {
+        regs.words[REG_EIP] = handler as u32 as u64;
+        regs.words[REG_ESP] = stack as u32 as u64;
+    }
+    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys) -> bool {
+        let number = match sys {
+            Sys::Wait4 => 114,
+            Sys::Waitpid => 7,
+            _ => return false,
+        };
+        let Some(pc) = regs.words[REG_EIP].checked_sub(2) else { return false; };
+        regs.words[REG_EIP] = pc;
+        regs.words[REG_EAX] = number;
+        true
     }
     fn apply_clone_tls(&self, root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64> {
         let mut desc = [0u8; USER_DESC_SIZE];

@@ -41,8 +41,8 @@ impl Default for UserRegs {
 #[derive(Clone, Copy, Debug)]
 pub struct SyscallResult {
     pub value: i64,
-    /// True after a successful `execve`: the arch wrapper restores all registers
-    /// from `UserRegs` before returning to user space.
+    /// True when the saved register set changed (for example after `execve`,
+    /// signal-handler entry or `rt_sigreturn`); the arch wrapper must restore it.
     pub exec: bool,
 }
 
@@ -107,6 +107,20 @@ pub trait Platform: Sync {
     fn set_child_stack(&self, regs: &mut UserRegs, stack: u64);
     /// Applies `CLONE_SETTLS` (`tls_arg`) to `regs` and returns the resolved TLS base.
     fn apply_clone_tls(&self, root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64>;
+    /// Builds the ABI-specific return frame and returns its new stack pointer.
+    /// AArch64 uses LR as the restorer and therefore returns an empty stack frame.
+    fn signal_frame(&self, regs: &UserRegs, signal: u64, restorer: u64) -> Option<(u64, Vec<u8>)>;
+    /// Rewrites the saved user registers to enter a one-argument signal handler.
+    fn setup_signal_handler(
+        &self,
+        regs: &mut UserRegs,
+        signal: u64,
+        handler: u64,
+        restorer: u64,
+        stack: u64,
+    );
+    /// Rewinds a restartable syscall and restores its ABI syscall-number register.
+    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys) -> bool;
     /// Drops to user mode with the register state in `regs`; traps come back on
     /// `kernel_stack_top`.
     ///
@@ -181,6 +195,11 @@ impl Drop for SharedAddressSpace {
 }
 
 /// Per-process state, owned by the process' kernel thread.
+struct SavedSignalFrame {
+    regs: UserRegs,
+    blocked_mask: u64,
+}
+
 pub struct Context {
     pub root: u64,
     address_space: Arc<SharedAddressSpace>,
@@ -189,6 +208,7 @@ pub struct Context {
     pub name: String,
     process: Process,
     random: u64,
+    signal_frames: Vec<SavedSignalFrame>,
 }
 
 static CURRENT: AtomicPtr<Context> = AtomicPtr::new(core::ptr::null_mut());
@@ -223,6 +243,7 @@ struct ProcEntry {
     execed: bool,
     /// A vfork parent may resume only after the child execs or exits.
     vfork_done: bool,
+    pending_signals: u64,
 }
 
 struct ProcTable {
@@ -256,6 +277,7 @@ impl ProcTable {
             auto_reap: false,
             execed,
             vfork_done,
+            pending_signals: 0,
         });
     }
 
@@ -381,6 +403,116 @@ impl ProcTable {
         self.entries[index].pgid = pid;
         self.entries[index].sid = pid;
         Ok(pid)
+    }
+
+    fn signal_targets(
+        &mut self,
+        caller_pid: u32,
+        target: i32,
+        signal: u32,
+    ) -> Result<Vec<ThreadId>, i64> {
+        if signal > 64 {
+            return Err(EINVAL);
+        }
+        if signal == 0 && target == 0 {
+            let (_, pgid, _) = self.ids(caller_pid);
+            let tids = self
+                .entries
+                .iter()
+                .filter(|entry| entry.pgid == pgid && matches!(entry.state, ProcState::Running))
+                .map(|entry| entry.thread_id)
+                .collect::<Vec<_>>();
+            return if tids.is_empty() {
+                Err(ESRCH)
+            } else {
+                Ok(tids)
+            };
+        }
+        let caller_pgid = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == caller_pid && matches!(entry.state, ProcState::Running))
+            .map(|entry| entry.pgid)
+            .ok_or(ESRCH)?;
+        let matches_target = |entry: &ProcEntry| match target {
+            p if p > 0 => entry.pid == p as u32,
+            0 => entry.pgid == caller_pgid,
+            -1 => entry.pid != caller_pid && entry.pid != 1,
+            p => entry.pgid == (-(p as i64)) as u32,
+        };
+        let mut tids = Vec::new();
+        for entry in &mut self.entries {
+            if matches!(entry.state, ProcState::Running) && matches_target(entry) {
+                if signal != 0 {
+                    entry.pending_signals |= 1u64 << (signal - 1);
+                }
+                tids.push(entry.thread_id);
+            }
+        }
+        if tids.is_empty() {
+            Err(ESRCH)
+        } else {
+            Ok(tids)
+        }
+    }
+
+    fn foreground_group_allowed(&self, caller_pid: u32, pgid: u32) -> Result<(), i64> {
+        if pgid == 0 {
+            return Err(EINVAL);
+        }
+        let caller_sid = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == caller_pid && matches!(entry.state, ProcState::Running))
+            .map(|entry| entry.sid)
+            .ok_or(ESRCH)?;
+        if self.entries.iter().any(|entry| {
+            entry.pgid == pgid
+                && entry.sid == caller_sid
+                && matches!(entry.state, ProcState::Running)
+        }) {
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    }
+
+    fn signal_group(&mut self, pgid: u32, signal: u32) -> Result<Vec<ThreadId>, i64> {
+        if !(1..=64).contains(&signal) {
+            return Err(EINVAL);
+        }
+        let mut tids = Vec::new();
+        for entry in &mut self.entries {
+            if entry.pgid == pgid && matches!(entry.state, ProcState::Running) {
+                entry.pending_signals |= 1u64 << (signal - 1);
+                tids.push(entry.thread_id);
+            }
+        }
+        if tids.is_empty() {
+            Err(ESRCH)
+        } else {
+            Ok(tids)
+        }
+    }
+
+    fn take_unblocked_signals(&mut self, pid: u32, blocked: u64) -> u64 {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.pid == pid && matches!(entry.state, ProcState::Running))
+        else {
+            return 0;
+        };
+        let ready = entry.pending_signals & !blocked;
+        entry.pending_signals &= !ready;
+        ready
+    }
+
+    fn has_unblocked_signals(&self, pid: u32, blocked: u64, ignored: u64) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| entry.pid == pid && matches!(entry.state, ProcState::Running))
+            .is_some_and(|entry| entry.pending_signals & !blocked & !ignored != 0)
     }
 
     fn mark_exec(&mut self, pid: u32) {
@@ -641,9 +773,9 @@ impl UserSpace for Context {
             return Ok(0);
         }
         if nonblocking {
-            crate::tty::try_read(buffer).ok_or(EAGAIN)
+            crate::tty::try_read(buffer)?.ok_or(EAGAIN)
         } else {
-            Ok(crate::tty::read(buffer))
+            crate::tty::read(buffer)
         }
     }
 
@@ -1039,6 +1171,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         cwd: context.process.cwd,
         umask: context.process.umask,
         executable: context.process.executable.clone(),
+        signals: context.process.signals.clone(),
     };
     let child_name = context.name.clone();
     let child_address_space = if is_vfork {
@@ -1053,6 +1186,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         name: child_name.clone(),
         process: child_process,
         random: (arch.uptime_ns() ^ 0x9e37_79b9_7f4a_7c15 ^ ((child_pid as u64) << 32)) | 1,
+        signal_frames: Vec::new(),
     });
     let launch = Box::into_raw(Box::new(ForkLaunch {
         context: child_context,
@@ -1124,6 +1258,8 @@ fn sys_execve(context: &mut Context, regs: &mut UserRegs, args: [u64; 6]) -> Sys
     drop(old_space);
 
     context.process.files.close_on_exec();
+    context.process.signals.reset_caught_on_exec();
+    context.signal_frames.clear();
     context.process.brk_start = loaded.brk;
     context.process.brk_end = loaded.brk;
     context.process.mmap_top = abi.mmap_top;
@@ -1184,11 +1320,24 @@ fn sys_wait(
             Ok(Some((pid, wait_status, _))) => break (pid, wait_status),
             Ok(None) if options & WNOHANG != 0 => return 0,
             Ok(None) => {
-                sched::wait_until(wait_channel(), || {
-                    PROC_TABLE
-                        .lock()
-                        .has_wait_result(parent_pid, pgid, target_pid)
-                });
+                let ready = sched::wait_until_interruptible(
+                    wait_channel(),
+                    || {
+                        PROC_TABLE
+                            .lock()
+                            .has_wait_result(parent_pid, pgid, target_pid)
+                    },
+                    || {
+                        PROC_TABLE.lock().has_unblocked_signals(
+                            parent_pid,
+                            context.process.signals.blocked,
+                            context.process.signals.ignored_mask(),
+                        )
+                    },
+                );
+                if !ready {
+                    return -EINTR;
+                }
             }
         }
     };
@@ -1206,6 +1355,165 @@ fn sys_wait(
     child_pid as i64
 }
 
+/// Changes the console's foreground process group. The requested group must
+/// exist in the caller's session, matching the important `tcsetpgrp` rule.
+pub fn set_terminal_foreground_group(caller_pid: u32, pgid: u32) -> Result<(), i64> {
+    PROC_TABLE
+        .lock()
+        .foreground_group_allowed(caller_pid, pgid)?;
+    crate::tty::set_foreground_group(pgid);
+    Ok(())
+}
+
+/// Sends a terminal-generated signal to every live process in its foreground
+/// process group. The scheduler wakeups happen after dropping the process lock.
+pub fn signal_terminal_foreground_group(signal: u32) -> Result<(), i64> {
+    let pgid = crate::tty::foreground_group();
+    let targets = PROC_TABLE.lock().signal_group(pgid, signal)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    Ok(())
+}
+
+/// True when a generated signal is neither blocked nor ignored by this task.
+/// TTY reads use this to distinguish EINTR from an ignored/blocked VINTR byte.
+pub fn current_signal_interrupts(signal: u32) -> bool {
+    if !(1..=64).contains(&signal) {
+        return false;
+    }
+    let Some(context) = current() else {
+        return false;
+    };
+    let bit = 1u64 << (signal - 1);
+    context.process.signals.blocked & bit == 0 && context.process.signals.ignored_mask() & bit == 0
+}
+
+fn queue_signal(context: &Context, target: i32, signal: u32) -> i64 {
+    if signal > 64 {
+        return -EINVAL;
+    }
+    // Stop/continue job-control states are not implemented yet; accepting
+    // these signals without changing scheduler/process state would lie.
+    if matches!(signal, 19..=22) {
+        return -ENOSYS;
+    }
+    let targets = match PROC_TABLE
+        .lock()
+        .signal_targets(context.process.pid, target, signal)
+    {
+        Ok(targets) => targets,
+        Err(error) => return -error,
+    };
+    if signal != 0 {
+        for tid in targets {
+            if tid != 0 {
+                sched::wake_thread(tid);
+            }
+        }
+    }
+    0
+}
+
+fn queue_thread_signal(context: &Context, pid: u32, signal: u32) -> i64 {
+    if pid == 0 {
+        return -EINVAL;
+    }
+    queue_signal(context, pid as i32, signal)
+}
+
+/// Delivers one pending signal before returning to user mode. Caught handlers
+/// use a kernel-owned register frame plus an ABI return trampoline; SA_SIGINFO
+/// and alternate stacks remain unsupported.
+fn deliver_pending(
+    context: &mut Context,
+    regs: &mut UserRegs,
+    syscall_result: i64,
+    sys: Sys,
+) -> bool {
+    const SA_NODEFER: u64 = 0x4000_0000;
+    const SA_RESETHAND: u64 = 0x8000_0000;
+    const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+    let blocked = context.process.signals.blocked;
+    let pending = PROC_TABLE
+        .lock()
+        .take_unblocked_signals(context.process.pid, blocked);
+    for signal in 1..=64u32 {
+        if pending & (1u64 << (signal - 1)) == 0 {
+            continue;
+        }
+        let action = context.process.signals.actions[signal as usize - 1];
+        if action.handler == 1 {
+            continue; // SIG_IGN
+        }
+        if action.handler == 0 {
+            // Linux's default-ignored signals. SIGCONT is harmless here because
+            // this kernel has no stopped task state yet.
+            if matches!(signal, 17 | 18 | 23 | 28 | 29) {
+                continue;
+            }
+            finish(128 + signal as i32, signal as i32);
+        }
+
+        let arch = platform();
+        if arch
+            .user_translate(context.root, action.handler, false)
+            .is_none()
+            || arch
+                .user_translate(context.root, action.restorer, false)
+                .is_none()
+        {
+            finish(128 + 11, 11); // SIGSEGV: invalid handler or restorer address.
+        }
+        // SA_RESTART is meaningful only for syscalls which report EINTR.
+        // Rewind the actual syscall instruction and restore its number before
+        // saving the interrupted register set for rt_sigreturn.
+        if syscall_result == -EINTR && action.flags & 0x1000_0000 != 0 {
+            // Architectures may opt into restart for an individual syscall.
+            // Otherwise retain EINTR; never turn an unsupported restart into
+            // a fabricated fault.
+            let _ = arch.restart_syscall(regs, sys);
+        }
+        let Some((stack, frame)) = arch.signal_frame(regs, signal as u64, action.restorer) else {
+            finish(128 + 11, 11);
+        };
+        if !frame.is_empty() && !context.copy_to_user(stack, &frame) {
+            finish(128 + 11, 11);
+        }
+        context.signal_frames.push(SavedSignalFrame {
+            regs: *regs,
+            blocked_mask: context.process.signals.blocked,
+        });
+        context.process.signals.blocked |= action.mask;
+        if action.flags & SA_NODEFER == 0 {
+            context.process.signals.blocked |= 1u64 << (signal - 1);
+        }
+        context.process.signals.blocked &= !UNBLOCKABLE;
+        if action.flags & SA_RESETHAND != 0 {
+            context.process.signals.actions[signal as usize - 1] = linux::SignalAction::default();
+        }
+        arch.setup_signal_handler(regs, signal as u64, action.handler, action.restorer, stack);
+        return true; // Linux delivers one handler per return-to-user boundary.
+    }
+    false
+}
+
+fn complete_syscall(
+    context: &mut Context,
+    regs: &mut UserRegs,
+    sys: Sys,
+    value: i64,
+) -> SyscallResult {
+    platform().set_syscall_return(regs, value);
+    let delivered = deliver_pending(context, regs, value, sys);
+    SyscallResult {
+        value,
+        exec: delivered,
+    }
+}
+
 /// Runs a generic syscall for the current process. Never returns on exit.
 pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
     let Some(context) = current() else {
@@ -1215,85 +1523,112 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
         };
     };
     match sys {
-        Sys::Fork => {
-            return SyscallResult {
-                value: sys_fork_clone(context, regs, [0; 6]),
-                exec: false,
+        Sys::Kill => {
+            let value = queue_signal(context, args[0] as i32, args[1] as u32);
+            return complete_syscall(context, regs, sys, value);
+        }
+        Sys::Tkill => {
+            let value = queue_thread_signal(context, args[0] as u32, args[1] as u32);
+            return complete_syscall(context, regs, sys, value);
+        }
+        Sys::Tgkill => {
+            let tgid = args[0] as u32;
+            let tid = args[1] as u32;
+            let value = if tgid != tid {
+                -ESRCH
+            } else {
+                queue_thread_signal(context, tid, args[2] as u32)
             };
+            return complete_syscall(context, regs, sys, value);
+        }
+        Sys::RtSigreturn => {
+            let Some(frame) = context.signal_frames.pop() else {
+                return complete_syscall(context, regs, sys, -EINVAL);
+            };
+            context.process.signals.blocked = frame.blocked_mask;
+            *regs = frame.regs;
+            let _ = deliver_pending(context, regs, 0, sys);
+            return SyscallResult {
+                value: 0,
+                exec: true,
+            };
+        }
+        Sys::Fork => {
+            let value = sys_fork_clone(context, regs, [0; 6]);
+            return complete_syscall(context, regs, sys, value);
         }
         Sys::Vfork => {
             const SIGCHLD: u64 = 17;
             const CLONE_VM: u64 = 0x0000_0100;
             const CLONE_VFORK: u64 = 0x0000_4000;
-            return SyscallResult {
-                value: sys_fork_clone(
-                    context,
-                    regs,
-                    [SIGCHLD | CLONE_VM | CLONE_VFORK, 0, 0, 0, 0, 0],
-                ),
-                exec: false,
-            };
+            let value = sys_fork_clone(
+                context,
+                regs,
+                [SIGCHLD | CLONE_VM | CLONE_VFORK, 0, 0, 0, 0, 0],
+            );
+            return complete_syscall(context, regs, sys, value);
         }
         Sys::Clone => {
-            return SyscallResult {
-                value: sys_fork_clone(context, regs, args),
-                exec: false,
-            };
+            let value = sys_fork_clone(context, regs, args);
+            return complete_syscall(context, regs, sys, value);
         }
-        Sys::Execve => return sys_execve(context, regs, args),
+        Sys::Execve => {
+            let result = sys_execve(context, regs, args);
+            if result.exec {
+                let _ = deliver_pending(context, regs, result.value, sys);
+                return SyscallResult {
+                    value: result.value,
+                    exec: true,
+                };
+            }
+            return complete_syscall(context, regs, sys, result.value);
+        }
         Sys::Wait4 => {
-            return SyscallResult {
-                value: sys_wait(context, args[0] as i32, args[1], args[2], args[3]),
-                exec: false,
-            };
+            let value = sys_wait(context, args[0] as i32, args[1], args[2], args[3]);
+            return complete_syscall(context, regs, sys, value);
         }
         Sys::Waitpid => {
-            return SyscallResult {
-                value: sys_wait(context, args[0] as i32, args[1], args[2], 0),
-                exec: false,
-            };
+            let value = sys_wait(context, args[0] as i32, args[1], args[2], 0);
+            return complete_syscall(context, regs, sys, value);
         }
         Sys::Getppid => {
             let (ppid, _, _) = PROC_TABLE.lock().ids(context.process.pid);
-            return SyscallResult {
-                value: ppid as i64,
-                exec: false,
-            };
+            return complete_syscall(context, regs, sys, ppid as i64);
         }
         Sys::Getpgrp => {
             let value = PROC_TABLE
                 .lock()
                 .getpgid(context.process.pid, 0)
                 .map_or_else(|error| -error, |pgid| pgid as i64);
-            return SyscallResult { value, exec: false };
+            return complete_syscall(context, regs, sys, value);
         }
         Sys::Getpgid => {
             let value = PROC_TABLE
                 .lock()
                 .getpgid(context.process.pid, args[0] as i32)
                 .map_or_else(|error| -error, |pgid| pgid as i64);
-            return SyscallResult { value, exec: false };
+            return complete_syscall(context, regs, sys, value);
         }
         Sys::Setpgid => {
             let value = PROC_TABLE
                 .lock()
                 .setpgid(context.process.pid, args[0] as i32, args[1] as i32)
                 .map_or_else(|error| -error, |_| 0);
-            return SyscallResult { value, exec: false };
+            return complete_syscall(context, regs, sys, value);
         }
         Sys::Getsid => {
             let value = PROC_TABLE
                 .lock()
                 .getsid(context.process.pid, args[0] as i32)
                 .map_or_else(|error| -error, |sid| sid as i64);
-            return SyscallResult { value, exec: false };
+            return complete_syscall(context, regs, sys, value);
         }
         Sys::Setsid => {
             let value = PROC_TABLE
                 .lock()
                 .setsid(context.process.pid)
                 .map_or_else(|error| -error, |sid| sid as i64);
-            return SyscallResult { value, exec: false };
+            return complete_syscall(context, regs, sys, value);
         }
         _ => {}
     }
@@ -1308,7 +1643,7 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
     let outcome = linux::dispatch(&mut process, context, sys, args);
     context.process = process;
     match outcome {
-        Outcome::Return(value) => SyscallResult { value, exec: false },
+        Outcome::Return(value) => complete_syscall(context, regs, sys, value),
         Outcome::Exit(code) => finish(code, (code & 0xff) << 8),
     }
 }
@@ -1406,6 +1741,7 @@ fn start(argument: usize) {
         name: launch.name.clone(),
         process,
         random: seed,
+        signal_frames: Vec::new(),
     });
     let regs = arch.fresh_regs(loaded.entry, loaded.stack_pointer);
     let kernel_stack_top = sched::set_address_space(Box::into_raw(context) as usize);
@@ -1427,6 +1763,7 @@ fn spawn_process(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> (
     let launch_ptr = Box::into_raw(launch);
     let tid = sched::without_interrupts(|| {
         PROC_TABLE.lock().register(pid, 0, pid, pid, 0, true, true);
+        crate::tty::set_foreground_group(pid);
         let tid = sched::spawn(short, start, launch_ptr as usize);
         PROC_TABLE.lock().set_thread_id(pid, tid);
         tid
@@ -1685,7 +2022,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_options_reject_stop_continue_states_until_signals_exist() {
+    fn wait_options_reject_stop_continue_states_until_job_control_exists() {
         assert_eq!(validate_wait_options(0), Ok(()));
         assert_eq!(validate_wait_options(1), Ok(()));
         assert_eq!(validate_wait_options(2), Err(ENOSYS));
@@ -1746,6 +2083,46 @@ mod tests {
 
         // Unknown/removed children no longer keep a parent asleep.
         assert!(table.vfork_done(999));
+    }
+
+    #[test]
+    fn foreground_terminal_group_must_be_live_and_in_callers_session() {
+        let mut table = ProcTable::new();
+        table.register(10, 0, 10, 10, 1, true, true);
+        table.register(11, 10, 11, 10, 2, false, true);
+        table.register(20, 0, 20, 20, 3, true, true);
+        assert_eq!(table.foreground_group_allowed(10, 11), Ok(()));
+        assert_eq!(table.foreground_group_allowed(10, 20), Err(EPERM));
+        assert_eq!(table.foreground_group_allowed(10, 99), Err(EPERM));
+        assert_eq!(table.foreground_group_allowed(10, 0), Err(EINVAL));
+        table.entries[1].state = ProcState::Zombie {
+            exit_code: 0,
+            wait_status: 0,
+        };
+        assert_eq!(table.foreground_group_allowed(10, 11), Err(EPERM));
+    }
+
+    #[test]
+    fn process_table_queues_process_group_signals_and_respects_masks() {
+        let mut table = ProcTable::new();
+        table.register(10, 0, 10, 10, 1, true, true);
+        table.register(11, 10, 10, 10, 2, false, true);
+        table.register(12, 10, 20, 10, 3, false, true);
+
+        let tids = table.signal_targets(10, 0, 10).unwrap();
+        assert_eq!(tids, alloc::vec![1, 2]);
+        assert!(table.has_unblocked_signals(10, 0, 0));
+        assert!(!table.has_unblocked_signals(11, 1 << 9, 0));
+        assert!(table.has_unblocked_signals(11, 0, 0));
+        assert_eq!(table.take_unblocked_signals(11, 1 << 9), 0);
+        assert_eq!(table.take_unblocked_signals(11, 0), 1 << 9);
+        assert!(!table.has_unblocked_signals(11, 0, 0));
+        assert_eq!(table.take_unblocked_signals(10, 0), 1 << 9);
+
+        assert_eq!(table.signal_targets(10, -20, 12).unwrap(), alloc::vec![3]);
+        assert_eq!(table.take_unblocked_signals(12, 0), 1 << 11);
+        assert_eq!(table.signal_targets(10, 99, 12), Err(ESRCH));
+        assert_eq!(table.signal_targets(10, 11, 65), Err(EINVAL));
     }
 
     #[test]

@@ -4,11 +4,18 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use iron_rt::sys::{
     self, AT_FDCWD, EAGAIN, ECHILD, EPIPE, ESPIPE, F_GETFD, O_CLOEXEC, O_CREAT, O_NONBLOCK,
     O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN, POLLOUT, PROT_READ, PROT_WRITE, PollFd, S_IFIFO,
     S_IFMT, WNOHANG,
 };
+
+static SIGNAL_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn check_signal_handler(signal: usize) {
+    SIGNAL_SEEN.store(signal, Ordering::SeqCst);
+}
 
 static mut VFORK_MARKER: u64 = 0;
 
@@ -64,6 +71,31 @@ fn check_termios_raw() {
     sys::ioctl(0, TCSETS, (&raw const canonical) as usize)
         .unwrap_or_else(|_| fail("TCSETS canonical restore failed"));
     let _ = sys::write_all(1, b"TTY-RAW-OK\n");
+}
+
+fn check_tty_signals() {
+    let process_group = sys::getpgrp().unwrap_or_else(|_| fail("getpgrp for TTY failed"));
+    if sys::tcgetpgrp(0) != Ok(process_group) {
+        fail("TTY foreground process group did not match launched command");
+    }
+    sys::tcsetpgrp(0, process_group)
+        .unwrap_or_else(|_| fail("TIOCSPGRP could not retain current foreground group"));
+    if sys::tcsetpgrp(0, usize::MAX) != Err(sys::EINVAL) {
+        fail("TIOCSPGRP accepted invalid process group");
+    }
+
+    SIGNAL_SEEN.store(0, Ordering::SeqCst);
+    sys::sigaction(2, check_signal_handler as *const () as usize, sys::SA_RESTART)
+        .unwrap_or_else(|_| fail("SIGINT handler install failed"));
+    let mut byte = [0u8; 1];
+    if sys::read(0, &mut byte) != Err(sys::EINTR) {
+        fail("VINTR did not interrupt the canonical console read");
+    }
+    if SIGNAL_SEEN.load(Ordering::SeqCst) != 2 {
+        fail("VINTR did not deliver SIGINT to the foreground process group");
+    }
+    sys::write_all(1, b"TTY-ISIG-FOREGROUND-OK\n")
+        .unwrap_or_else(|_| fail("TTY ISIG marker write failed"));
 }
 
 fn check_pipes() {
@@ -402,9 +434,71 @@ fn check_fork_exec_wait() {
     }
 }
 
+fn check_signals() {
+    SIGNAL_SEEN.store(0, Ordering::SeqCst);
+    sys::sigaction(
+        sys::SIGUSR1,
+        check_signal_handler as *const () as usize,
+        sys::SA_RESTART,
+    )
+    .unwrap_or_else(|_| fail("rt_sigaction install failed"));
+    sys::kill(sys::getpid() as isize, sys::SIGUSR1)
+        .unwrap_or_else(|_| fail("kill self SIGUSR1 failed"));
+    if SIGNAL_SEEN.load(Ordering::SeqCst) != sys::SIGUSR1 {
+        fail("signal handler or rt_sigreturn did not restore execution");
+    }
+
+    let requested = 1u64 << (sys::SIGUSR1 - 1);
+    let mut previous = u64::MAX;
+    sys::sigprocmask(0, Some(&requested), Some(&mut previous))
+        .unwrap_or_else(|_| fail("rt_sigprocmask block failed"));
+    if previous != 0 {
+        fail("rt_sigprocmask returned incorrect previous mask");
+    }
+    SIGNAL_SEEN.store(0, Ordering::SeqCst);
+    sys::kill(sys::getpid() as isize, sys::SIGUSR1)
+        .unwrap_or_else(|_| fail("queued SIGUSR1 while blocked failed"));
+    if SIGNAL_SEEN.load(Ordering::SeqCst) != 0 {
+        fail("blocked signal was delivered before unblocking");
+    }
+    let mut current = 0u64;
+    sys::sigprocmask(2, None, Some(&mut current))
+        .unwrap_or_else(|_| fail("rt_sigprocmask query failed"));
+    if current != requested {
+        fail("rt_sigprocmask did not retain blocked mask");
+    }
+    sys::sigprocmask(1, Some(&requested), None)
+        .unwrap_or_else(|_| fail("rt_sigprocmask unblock failed"));
+    if SIGNAL_SEEN.load(Ordering::SeqCst) != sys::SIGUSR1 {
+        fail("pending signal was not delivered on unblock");
+    }
+
+    // A process-directed signal must wake and terminate a different process;
+    // wait4 must expose the signal number as the child's wait status.
+    let child = sys::fork().unwrap_or_else(|_| fail("signal child fork failed"));
+    if child == 0 {
+        loop {
+            let _ = sys::getpid();
+        }
+    }
+    sys::kill(child, sys::SIGTERM).unwrap_or_else(|_| fail("kill child SIGTERM failed"));
+    let (reaped, status) =
+        sys::waitpid(child, 0).unwrap_or_else(|_| fail("signal child waitpid failed"));
+    if reaped != child as usize || status != sys::SIGTERM as i32 {
+        fail("default signal did not terminate child with correct wait status");
+    }
+
+    sys::write_all(1, b"SIGNAL-RTSIGRETURN-OK\n")
+        .unwrap_or_else(|_| fail("signal marker write failed"));
+}
+
 fn main() -> i32 {
+    let _ = sys::write_all(1, b"[check] signals\n");
+    check_signals();
     let _ = sys::write_all(1, b"[check] termios raw\n");
     check_termios_raw();
+    let _ = sys::write_all(1, b"[check] tty signals\n");
+    check_tty_signals();
     let _ = sys::write_all(1, b"[check] vfork\n");
     check_vfork();
     let _ = sys::write_all(1, b"[check] process groups\n");

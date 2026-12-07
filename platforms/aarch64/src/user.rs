@@ -103,9 +103,12 @@ fn map_number(number: u64) -> Sys {
         96 => Sys::SetTidAddress,
         99 => Sys::SetRobustList,
         113 => Sys::ClockGettime,
+        129 => Sys::Kill,
+        131 => Sys::Tgkill,
         132 => Sys::Sigaltstack,
         134 => Sys::RtSigaction,
         135 => Sys::RtSigprocmask,
+        139 => Sys::RtSigreturn,
         154 => Sys::Setpgid,
         155 => Sys::Getpgid,
         156 => Sys::Getsid,
@@ -269,6 +272,37 @@ impl Platform for Aarch64Platform {
     }
     fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
         regs.words[REG_SP_EL0] = stack;
+    }
+    fn signal_frame(
+        &self,
+        regs: &UserRegs,
+        _signal: u64,
+        _restorer: u64,
+    ) -> Option<(u64, alloc::vec::Vec<u8>)> {
+        let stack = regs.words[REG_SP_EL0].checked_sub(16)? & !15;
+        Some((stack, alloc::vec::Vec::new()))
+    }
+    fn setup_signal_handler(
+        &self,
+        regs: &mut UserRegs,
+        signal: u64,
+        handler: u64,
+        restorer: u64,
+        stack: u64,
+    ) {
+        regs.words[0] = signal;
+        regs.words[30] = restorer;
+        regs.words[REG_ELR] = handler;
+        regs.words[REG_SP_EL0] = stack;
+    }
+    fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys) -> bool {
+        if sys != Sys::Wait4 {
+            return false;
+        }
+        let Some(pc) = regs.words[REG_ELR].checked_sub(4) else { return false; };
+        regs.words[REG_ELR] = pc;
+        regs.words[8] = 260; // __NR_wait4
+        true
     }
     fn apply_clone_tls(&self, _root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64> {
         if tls_arg >= mm::USER_END {

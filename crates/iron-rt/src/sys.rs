@@ -34,6 +34,12 @@ pub const PROT_EXEC: usize = 0x4;
 pub const MAP_PRIVATE: usize = 0x2;
 pub const MAP_ANONYMOUS: usize = 0x20;
 pub const SIGCHLD: usize = 17;
+pub const SIGUSR1: usize = 10;
+pub const SIGTERM: usize = 15;
+pub const SA_RESTORER: usize = 0x0400_0000;
+pub const SA_RESTART: usize = 0x1000_0000;
+pub const SA_NODEFER: usize = 0x4000_0000;
+pub const SA_RESETHAND: usize = 0x8000_0000;
 pub const CLONE_VM: usize = 0x0000_0100;
 pub const CLONE_VFORK: usize = 0x0000_4000;
 pub const WNOHANG: usize = 1;
@@ -106,6 +112,11 @@ mod nr {
     pub const VFORK: usize = 58;
     pub const EXECVE: usize = 59;
     pub const WAIT4: usize = 61;
+    pub const RT_SIGACTION: usize = 13;
+    pub const RT_SIGPROCMASK: usize = 14;
+    pub const KILL: usize = 62;
+    pub const TKILL: usize = 200;
+    pub const TGKILL: usize = 234;
     pub const UNAME: usize = 63;
     pub const FCNTL: usize = 72;
     pub const GETCWD: usize = 79;
@@ -150,6 +161,11 @@ mod nr {
     pub const GETSID: usize = 147;
     pub const MUNMAP: usize = 91;
     pub const WAIT4: usize = 114;
+    pub const KILL: usize = 37;
+    pub const RT_SIGACTION: usize = 174;
+    pub const RT_SIGPROCMASK: usize = 175;
+    pub const TKILL: usize = 238;
+    pub const TGKILL: usize = 270;
     pub const CLONE: usize = 120;
     pub const VFORK: usize = 190;
     pub const UNAME: usize = 122;
@@ -214,6 +230,10 @@ mod nr {
     pub const MMAP: usize = 222;
     pub const MPROTECT: usize = 226;
     pub const WAIT4: usize = 260;
+    pub const KILL: usize = 129;
+    pub const TGKILL: usize = 131;
+    pub const RT_SIGACTION: usize = 134;
+    pub const RT_SIGPROCMASK: usize = 135;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -330,6 +350,101 @@ pub unsafe fn syscall3(number: usize, a1: usize, a2: usize, a3: usize) -> isize 
 #[inline(always)]
 pub unsafe fn syscall4(number: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
     unsafe { syscall6(number, a1, a2, a3, a4, 0, 0) }
+}
+
+/// Linux `struct sigaction` layout for the three supported ABIs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SigAction {
+    pub handler: usize,
+    pub flags: usize,
+    pub restorer: usize,
+    pub mask: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global iron_rt_sigreturn_trampoline",
+    "iron_rt_sigreturn_trampoline:",
+    "mov rax, 15",
+    "syscall",
+    "ud2",
+);
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(
+    ".global iron_rt_sigreturn_trampoline",
+    "iron_rt_sigreturn_trampoline:",
+    "mov eax, 173",
+    "int 0x80",
+    "ud2",
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global iron_rt_sigreturn_trampoline",
+    "iron_rt_sigreturn_trampoline:",
+    "mov x8, #139",
+    "svc #0",
+    "brk #0",
+);
+
+unsafe extern "C" {
+    fn iron_rt_sigreturn_trampoline();
+}
+
+/// Address of a leaf restorer which enters `rt_sigreturn` without changing the
+/// user signal frame or clobbering its saved ABI state.
+pub fn signal_restorer() -> usize {
+    iron_rt_sigreturn_trampoline as *const () as usize
+}
+
+/// Installs a one-argument signal handler using the runtime's signal restorer.
+pub fn sigaction(signal: usize, handler: usize, flags: usize) -> Result<(), i64> {
+    let action = SigAction {
+        handler,
+        flags: flags | SA_RESTORER,
+        restorer: signal_restorer(),
+        mask: 0,
+    };
+    check(unsafe {
+        syscall4(
+            nr::RT_SIGACTION,
+            signal,
+            &action as *const SigAction as usize,
+            0,
+            8,
+        )
+    })
+    .map(|_| ())
+}
+
+pub fn sigprocmask(
+    how: usize,
+    set: Option<&u64>,
+    old_set: Option<&mut u64>,
+) -> Result<(), i64> {
+    let set_ptr = set.map_or(0, |mask| mask as *const u64 as usize);
+    let old_ptr = old_set.map_or(0, |mask| mask as *mut u64 as usize);
+    check(unsafe { syscall4(nr::RT_SIGPROCMASK, how, set_ptr, old_ptr, 8) }).map(|_| ())
+}
+
+pub fn kill(pid: isize, signal: usize) -> Result<(), i64> {
+    check(unsafe { syscall2(nr::KILL, pid as usize, signal) }).map(|_| ())
+}
+
+pub fn tkill(tid: usize, signal: usize) -> Result<(), i64> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (tid, signal);
+        Err(ENOSYS)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        check(unsafe { syscall2(nr::TKILL, tid, signal) }).map(|_| ())
+    }
+}
+
+pub fn tgkill(tgid: usize, tid: usize, signal: usize) -> Result<(), i64> {
+    check(unsafe { syscall3(nr::TGKILL, tgid, tid, signal) }).map(|_| ())
 }
 
 fn check(value: isize) -> Result<usize, i64> {
@@ -826,6 +941,23 @@ pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i64> {
 
 pub fn ioctl(fd: usize, request: usize, arg: usize) -> Result<usize, i64> {
     check(unsafe { syscall3(nr::IOCTL, fd, request, arg) })
+}
+
+pub const TIOCGPGRP: usize = 0x540f;
+pub const TIOCSPGRP: usize = 0x5410;
+
+pub fn tcgetpgrp(fd: usize) -> Result<usize, i64> {
+    let mut pgid = 0i32;
+    check(unsafe { syscall3(nr::IOCTL, fd, TIOCGPGRP, (&raw mut pgid) as usize) })?;
+    if pgid <= 0 { Err(EINVAL) } else { Ok(pgid as usize) }
+}
+
+pub fn tcsetpgrp(fd: usize, pgid: usize) -> Result<(), i64> {
+    if pgid == 0 || pgid > i32::MAX as usize {
+        return Err(EINVAL);
+    }
+    let pgid = pgid as i32;
+    check(unsafe { syscall3(nr::IOCTL, fd, TIOCSPGRP, (&raw const pgid) as usize) }).map(|_| ())
 }
 
 pub fn ioctl_fionread(fd: usize) -> Result<i32, i64> {

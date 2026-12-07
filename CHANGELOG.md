@@ -2,6 +2,10 @@
 
 All notable changes to IRON OS. Dates are UTC.
 
+- **H7 process signals and terminal control (partial).** Added per-process signal dispositions/masks, pending process-directed signals, `kill`/`tkill`/`tgkill`, one-argument handlers, architecture-specific `rt_sigreturn` trampolines, default termination/ignore rules and interruptible `wait4`. The console now routes `VINTR`/`VQUIT` to the foreground process group, supports `TIOCGPGRP`/`TIOCSPGRP`, and interrupts reads with `EINTR`. QEMU validates caught/blocked/default signals and Ctrl-C on x86-64/i386; AArch64 is compile-only here. `SA_SIGINFO`, alternate signal stacks, real thread-directed signals and stop/continue remain unsupported.
+- **First user-space IRON Shell.** Added `/bin/iron-shell` with `/bin/sh` and `/bin/shell` aliases. The initial Rust shell supports `PATH`, `cd`, `export`, `jobs`, pipelines, input/output/append/stderr redirection and foreground process groups. QEMU x86-64 tests commands, a pipe and file redirection. Job control (`fg`/`bg`), scripts and dynamic ELF (`PT_INTERP`) are not implemented yet.
+- **Build dependency tracking.** The initramfs build helper now tracks every source file below `iron-rt/src` and `iron-box/src`; changes to an applet or user program can no longer leave stale binaries packaged silently.
+
 ## [Unreleased]
 
 ### Added

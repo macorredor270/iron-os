@@ -15,6 +15,12 @@ path = "src/check.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "iron-shell"
+path = "src/shell.rs"
+test = false
+bench = false
+
 [profile.release]
 panic = "abort"
 opt-level = "z"

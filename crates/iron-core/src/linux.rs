@@ -119,6 +119,10 @@ pub enum Sys {
     Setpgid,
     Getsid,
     Setsid,
+    Kill,
+    Tkill,
+    Tgkill,
+    RtSigreturn,
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
     Unknown(u64),
@@ -227,6 +231,54 @@ pub(crate) fn console_stat(layout: StatLayout) -> Vec<u8> {
     out
 }
 
+/// Linux signal disposition as passed to `rt_sigaction` (one 64-bit mask).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SignalAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+/// Signal state inherited by `fork`; pending signals live in the process table
+/// so another process can queue one without borrowing the target context.
+#[derive(Clone, Debug)]
+pub struct SignalState {
+    pub actions: [SignalAction; 64],
+    pub blocked: u64,
+}
+
+impl Default for SignalState {
+    fn default() -> Self {
+        Self {
+            actions: [SignalAction::default(); 64],
+            blocked: 0,
+        }
+    }
+}
+
+impl SignalState {
+    pub fn ignored_mask(&self) -> u64 {
+        let mut ignored = 0u64;
+        for (index, action) in self.actions.iter().enumerate() {
+            if action.handler == 1
+                || (action.handler == 0 && matches!(index + 1, 17 | 18 | 23 | 28 | 29))
+            {
+                ignored |= 1u64 << index;
+            }
+        }
+        ignored
+    }
+
+    pub fn reset_caught_on_exec(&mut self) {
+        for action in &mut self.actions {
+            if action.handler > 1 {
+                *action = SignalAction::default();
+            }
+        }
+    }
+}
+
 /// Per-process state the generic syscalls need.
 #[derive(Debug, Default)]
 pub struct Process {
@@ -243,6 +295,8 @@ pub struct Process {
     pub umask: u32,
     /// Path reported by `/proc/self/exe`.
     pub executable: String,
+    /// Signal dispositions and blocked mask.
+    pub signals: SignalState,
 }
 
 impl Process {
@@ -627,6 +681,8 @@ pub fn dispatch(
             const TCSETS: u64 = 0x5402;
             const TCSETSW: u64 = 0x5403;
             const TCSETSF: u64 = 0x5404;
+            const TIOCGPGRP: u64 = 0x540f;
+            const TIOCSPGRP: u64 = 0x5410;
             const TIOCGWINSZ: u64 = 0x5413;
             const FIONREAD: u64 = 0x541b;
             if args[1] == FIONREAD {
@@ -637,6 +693,27 @@ pub fn dispatch(
                 -ENOTTY
             } else {
                 match args[1] {
+                    TIOCGPGRP => {
+                        let pgid = crate::tty::foreground_group() as i32;
+                        if user.copy_to_user(args[2], &pgid.to_le_bytes()) {
+                            0
+                        } else {
+                            -EFAULT
+                        }
+                    }
+                    TIOCSPGRP => {
+                        let mut raw = [0u8; 4];
+                        if !user.copy_from_user(args[2], &mut raw) {
+                            return Outcome::Return(-EFAULT);
+                        }
+                        let pgid = i32::from_le_bytes(raw);
+                        if pgid <= 0 {
+                            -EINVAL
+                        } else {
+                            crate::process::set_terminal_foreground_group(process.pid, pgid as u32)
+                                .map_or_else(|error| -error, |_| 0)
+                        }
+                    }
                     TIOCGWINSZ => {
                         // rows, columns, xpixel, ypixel
                         let size: [u16; 4] = [25, 80, 0, 0];
@@ -720,25 +797,125 @@ pub fn dispatch(
             }
         }
         Sys::RtSigaction => {
-            // Signal delivery/action tables are H7.3. Never report that a new
-            // handler was installed when the kernel cannot deliver signals.
-            if args[1] != 0 {
-                -ENOSYS
-            } else if args[2] != 0
-                && !user.copy_to_user(args[2], &alloc::vec![0u8; 4 * user.word() + 8])
-            {
-                -EFAULT
+            const SIGKILL: u64 = 9;
+            const SIGSTOP: u64 = 19;
+            const SA_RESTORER: u64 = 0x0400_0000;
+            const SA_RESTART: u64 = 0x1000_0000;
+            const SA_NODEFER: u64 = 0x4000_0000;
+            const SA_RESETHAND: u64 = 0x8000_0000;
+            const SA_SIGINFO: u64 = 0x0000_0004;
+            const SA_ONSTACK: u64 = 0x0800_0000;
+            const KNOWN_FLAGS: u64 =
+                SA_RESTORER | SA_RESTART | SA_NODEFER | SA_RESETHAND | SA_SIGINFO | SA_ONSTACK;
+            let signal = args[0];
+            let size = args[3];
+            let word = user.word();
+            let action_size = 3 * word + 8;
+            if !(1..=64).contains(&signal) || signal == SIGKILL || signal == SIGSTOP {
+                -EINVAL
+            } else if size != 8 {
+                -EINVAL
+            } else if args[1] == 0 && args[2] == 0 {
+                0
             } else {
-                0 // querying an untouched signal returns the default action
+                let requested = if args[1] != 0 {
+                    let mut raw = alloc::vec![0u8; action_size];
+                    if !user.copy_from_user(args[1], &mut raw) {
+                        return Outcome::Return(-EFAULT);
+                    }
+                    let read_word = |offset: usize| -> u64 {
+                        if word == 8 {
+                            u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap())
+                        } else {
+                            u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) as u64
+                        }
+                    };
+                    let mask_offset = 3 * word;
+                    let action = SignalAction {
+                        handler: read_word(0),
+                        flags: read_word(word),
+                        restorer: read_word(2 * word),
+                        mask: u64::from_le_bytes(
+                            raw[mask_offset..mask_offset + 8].try_into().unwrap(),
+                        ),
+                    };
+                    if action.flags & !KNOWN_FLAGS != 0 {
+                        return Outcome::Return(-EINVAL);
+                    }
+                    // SA_SIGINFO needs the full siginfo/ucontext ABI, and
+                    // SA_ONSTACK needs an alternate stack implementation.
+                    if action.flags & (SA_SIGINFO | SA_ONSTACK) != 0 {
+                        return Outcome::Return(-ENOSYS);
+                    }
+                    if action.handler > 1
+                        && (action.flags & SA_RESTORER == 0 || action.restorer == 0)
+                    {
+                        return Outcome::Return(-EINVAL);
+                    }
+                    Some(action)
+                } else {
+                    None
+                };
+                let previous = process.signals.actions[signal as usize - 1];
+                if args[2] != 0 {
+                    let mut raw = alloc::vec![0u8; action_size];
+                    let write_word = |raw: &mut [u8], offset: usize, value: u64| {
+                        if word == 8 {
+                            raw[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+                        } else {
+                            raw[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+                        }
+                    };
+                    write_word(&mut raw, 0, previous.handler);
+                    write_word(&mut raw, word, previous.flags);
+                    write_word(&mut raw, 2 * word, previous.restorer);
+                    raw[3 * word..3 * word + 8].copy_from_slice(&previous.mask.to_le_bytes());
+                    if !user.copy_to_user(args[2], &raw) {
+                        return Outcome::Return(-EFAULT);
+                    }
+                }
+                if let Some(action) = requested {
+                    process.signals.actions[signal as usize - 1] = action;
+                }
+                0
             }
         }
         Sys::RtSigprocmask => {
-            if args[1] != 0 {
-                -ENOSYS
-            } else if args[2] != 0 && !user.copy_to_user(args[2], &[0u8; 8]) {
-                -EFAULT
+            const SIG_BLOCK: u64 = 0;
+            const SIG_UNBLOCK: u64 = 1;
+            const SIG_SETMASK: u64 = 2;
+            const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+            if args[3] != 8 {
+                -EINVAL
+            } else if args[1] == 0 && args[2] == 0 {
+                0
             } else {
-                0 // no signal mask has been installed
+                if args[1] != 0 && args[0] > SIG_SETMASK {
+                    return Outcome::Return(-EINVAL);
+                }
+                let requested = if args[1] != 0 {
+                    let mut raw = [0u8; 8];
+                    if !user.copy_from_user(args[1], &mut raw) {
+                        return Outcome::Return(-EFAULT);
+                    }
+                    Some(u64::from_le_bytes(raw) & !UNBLOCKABLE)
+                } else {
+                    None
+                };
+                if args[2] != 0
+                    && !user.copy_to_user(args[2], &process.signals.blocked.to_le_bytes())
+                {
+                    return Outcome::Return(-EFAULT);
+                }
+                if let Some(mask) = requested {
+                    process.signals.blocked = match args[0] {
+                        SIG_BLOCK => process.signals.blocked | mask,
+                        SIG_UNBLOCK => process.signals.blocked & !mask,
+                        SIG_SETMASK => mask,
+                        _ => return Outcome::Return(-EINVAL),
+                    } & !UNBLOCKABLE;
+                }
+                0
             }
         }
         Sys::Sigaltstack => {
@@ -841,6 +1018,10 @@ pub fn dispatch(
         | Sys::Setpgid
         | Sys::Getsid
         | Sys::Setsid
+        | Sys::Kill
+        | Sys::Tkill
+        | Sys::Tgkill
+        | Sys::RtSigreturn
         | Sys::Arch(_)
         | Sys::Unknown(_) => -ENOSYS,
     };
@@ -1000,7 +1181,7 @@ mod tests {
         );
         assert_eq!(crate::tty::get_termios().lflag, 0);
 
-        // Unsupported ISIG / VTIME semantics are not reported as applied.
+        // ISIG is supported for the controlling foreground process group.
         raw[12..16].copy_from_slice(&(crate::tty::ISIG as u32).to_le_bytes());
         assert!(user.copy_to_user(0x40_0000, &raw));
         assert_eq!(
@@ -1010,8 +1191,9 @@ mod tests {
                 Sys::Ioctl,
                 [0, 0x5402, 0x40_0000, 0, 0, 0]
             ),
-            -ENOSYS
+            0
         );
+        assert_eq!(crate::tty::get_termios().lflag, crate::tty::ISIG);
         raw[12..16].copy_from_slice(&0u32.to_le_bytes());
         raw[22] = 1; // VTIME
         assert!(user.copy_to_user(0x40_0000, &raw));
@@ -1040,79 +1222,155 @@ mod tests {
     }
 
     #[test]
-    fn signal_configuration_is_not_silently_accepted_before_h73() {
+    fn signal_state_distinguishes_ignored_default_and_caught_actions() {
+        let mut state = SignalState::default();
+        let default_ignored = (1 << (17 - 1)) | (1 << (18 - 1)) | (1 << (23 - 1));
+        assert_eq!(state.ignored_mask() & default_ignored, default_ignored);
+        state.actions[9].handler = 1; // SIGUSR1 explicitly ignored.
+        state.actions[11].handler = 0x1234; // SIGUSR2 caught.
+        state.actions[12].handler = 2; // SIGPIPE caught.
+        let ignored = state.ignored_mask();
+        assert_ne!(ignored & (1 << 9), 0);
+        assert_eq!(ignored & (1 << 11), 0);
+        assert_eq!(ignored & (1 << 12), 0);
+        state.reset_caught_on_exec();
+        assert_eq!(state.actions[9].handler, 1);
+        assert_eq!(state.actions[11].handler, 0);
+        assert_eq!(state.actions[12].handler, 0);
+    }
+
+    #[test]
+    fn signal_actions_and_masks_round_trip_for_64_and_32_bit_abis() {
+        const SA_RESTORER: u64 = 0x0400_0000;
+        const SA_SIGINFO: u64 = 0x0000_0004;
+        const SIGKILL_BIT: u64 = 1 << (9 - 1);
+        const SIGSTOP_BIT: u64 = 1 << (19 - 1);
+
         for word in [8usize, 4] {
             let mut user = Fake::new(word);
             let mut process = process();
             user.map_anonymous(0x40_0000, 4096, true, false);
 
-            // Installing a handler, signal mask or alternate stack is not
-            // implemented yet. Return ENOSYS rather than claiming success.
-            assert_eq!(
-                call(
-                    &mut process,
-                    &mut user,
-                    Sys::RtSigaction,
-                    [2, 0x40_0000, 0, 8, 0, 0]
-                ),
-                -ENOSYS
-            );
-            assert_eq!(
-                call(
-                    &mut process,
-                    &mut user,
-                    Sys::RtSigprocmask,
-                    [0, 0x40_0000, 0, 8, 0, 0]
-                ),
-                -ENOSYS
-            );
-            assert_eq!(
-                call(
-                    &mut process,
-                    &mut user,
-                    Sys::Sigaltstack,
-                    [0x40_0000, 0, 0, 0, 0, 0]
-                ),
-                -ENOSYS
-            );
+            let encode_word = |value: u64| {
+                if word == 8 {
+                    value.to_le_bytes().to_vec()
+                } else {
+                    (value as u32).to_le_bytes().to_vec()
+                }
+            };
+            let mut action = Vec::new();
+            action.extend_from_slice(&encode_word(1)); // SIG_IGN
+            action.extend_from_slice(&encode_word(0));
+            action.extend_from_slice(&encode_word(0));
+            action.extend_from_slice(&0u64.to_le_bytes());
+            user.poke(0x40_0000, &action);
 
-            // Queries with no installed state may return the default/empty
-            // state, and still validate the caller's output pointer.
             assert_eq!(
                 call(
                     &mut process,
                     &mut user,
                     Sys::RtSigaction,
-                    [2, 0, 0x40_0000, 8, 0, 0]
+                    [13, 0x40_0000, 0x40_0100, 8, 0, 0]
                 ),
                 0
+            );
+            assert_eq!(process.signals.actions[12].handler, 1);
+            let mut previous_handler = [0u8; 8];
+            assert!(user.copy_from_user(0x40_0100, &mut previous_handler));
+            assert_eq!(u64::from_le_bytes(previous_handler), 0);
+
+            // Install a one-argument user handler with an explicit restorer.
+            let mut action = Vec::new();
+            action.extend_from_slice(&encode_word(0x40_0200));
+            action.extend_from_slice(&encode_word(SA_RESTORER));
+            action.extend_from_slice(&encode_word(0x40_0300));
+            action.extend_from_slice(&(1u64 << 11).to_le_bytes());
+            user.poke(0x40_0000, &action);
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigaction,
+                    [10, 0x40_0000, 0, 8, 0, 0]
+                ),
+                0
+            );
+            assert_eq!(process.signals.actions[9].handler, 0x40_0200);
+            assert_eq!(process.signals.actions[9].restorer, 0x40_0300);
+            assert_eq!(process.signals.actions[9].mask, 1 << 11);
+
+            // SA_SIGINFO and alternate-stack delivery are not partially faked.
+            let mut unsupported = action.clone();
+            let flag_offset = word;
+            unsupported[flag_offset..flag_offset + word]
+                .copy_from_slice(&encode_word(SA_RESTORER | SA_SIGINFO));
+            user.poke(0x40_0000, &unsupported);
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigaction,
+                    [10, 0x40_0000, 0, 8, 0, 0]
+                ),
+                -ENOSYS
+            );
+            assert_eq!(process.signals.actions[9].handler, 0x40_0200);
+
+            // Block SIGUSR1 while ensuring SIGKILL and SIGSTOP stay unblockable.
+            let requested = (1u64 << 9) | SIGKILL_BIT | SIGSTOP_BIT;
+            user.poke(0x40_0080, &requested.to_le_bytes());
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigprocmask,
+                    [0, 0x40_0080, 0x40_0090, 8, 0, 0]
+                ),
+                0
+            );
+            assert_eq!(process.signals.blocked, 1 << 9);
+            let mut old_mask = [0u8; 8];
+            assert!(user.copy_from_user(0x40_0090, &mut old_mask));
+            assert_eq!(u64::from_le_bytes(old_mask), 0);
+
+            // Querying returns the new mask; invalid size/how are rejected.
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigprocmask,
+                    [2, 0, 0x40_0090, 8, 0, 0]
+                ),
+                0
+            );
+            assert!(user.copy_from_user(0x40_0090, &mut old_mask));
+            assert_eq!(u64::from_le_bytes(old_mask), 1 << 9);
+            assert_eq!(
+                call(
+                    &mut process,
+                    &mut user,
+                    Sys::RtSigprocmask,
+                    [3, 0x40_0080, 0, 8, 0, 0]
+                ),
+                -EINVAL
             );
             assert_eq!(
                 call(
                     &mut process,
                     &mut user,
                     Sys::RtSigprocmask,
-                    [0, 0, 0x40_0000, 8, 0, 0]
+                    [0, 0, 0, 4, 0, 0]
                 ),
-                0
-            );
-            assert_eq!(
-                call(
-                    &mut process,
-                    &mut user,
-                    Sys::Sigaltstack,
-                    [0, 0x40_0000, 0, 0, 0, 0]
-                ),
-                0
+                -EINVAL
             );
             assert_eq!(
                 call(
                     &mut process,
                     &mut user,
                     Sys::RtSigaction,
-                    [2, 0, 0x90_0000, 8, 0, 0]
+                    [9, 0x40_0000, 0, 8, 0, 0]
                 ),
-                -EFAULT
+                -EINVAL
             );
         }
     }

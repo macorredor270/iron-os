@@ -50,14 +50,29 @@ fn cpio_entry(out: &mut Vec<u8>, ino: u32, mode: u32, name: &str, data: &[u8]) {
     }
 }
 
+fn emit_rerun_tree(path: &Path) {
+    let entries = fs::read_dir(path)
+        .unwrap_or_else(|error| panic!("read build input directory {}: {error}", path.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|error| panic!("read build input entry: {error}"));
+        let path = entry.path();
+        if path.is_dir() {
+            emit_rerun_tree(&path);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
 pub fn emit_rerun(repo_root: &Path) {
-    for rel in [
-        "crates/iron-rt/Cargo.toml",
-        "crates/iron-rt/src",
-        "crates/iron-box/Cargo.toml",
-        "crates/iron-box/src",
-    ] {
+    for rel in ["crates/iron-rt/Cargo.toml", "crates/iron-box/Cargo.toml"] {
         println!("cargo:rerun-if-changed={}", repo_root.join(rel).display());
+    }
+    // Cargo does not recursively watch file contents when a directory is
+    // passed as a single rerun input. Track every source file so a change to
+    // check.rs, applets.rs or the runtime reliably rebuilds the packaged /bin.
+    for rel in ["crates/iron-rt/src", "crates/iron-box/src"] {
+        emit_rerun_tree(&repo_root.join(rel));
     }
 }
 
@@ -91,6 +106,9 @@ pub fn pack_arch_initramfs(
     let check_path = target_dir.join(target).join("release").join("iron-check");
     let check_data =
         fs::read(&check_path).unwrap_or_else(|e| panic!("read {}: {e}", check_path.display()));
+    let shell_path = target_dir.join(target).join("release").join("iron-shell");
+    let shell_data =
+        fs::read(&shell_path).unwrap_or_else(|e| panic!("read {}: {e}", shell_path.display()));
 
     let mut archive = Vec::new();
     let mut ino = 1000u32;
@@ -113,6 +131,21 @@ pub fn pack_arch_initramfs(
         0o100_755,
         "bin/iron-check",
         &check_data,
+    );
+    cpio_entry(
+        &mut archive,
+        next_ino(),
+        0o100_755,
+        "bin/iron-shell",
+        &shell_data,
+    );
+    cpio_entry(&mut archive, next_ino(), 0o120_777, "bin/sh", b"iron-shell");
+    cpio_entry(
+        &mut archive,
+        next_ino(),
+        0o120_777,
+        "bin/shell",
+        b"iron-shell",
     );
     cpio_entry(
         &mut archive,
