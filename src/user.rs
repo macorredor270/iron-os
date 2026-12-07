@@ -284,6 +284,7 @@ fn map_number(number: u64) -> Sys {
         186 => Sys::Gettid,
         200 => Sys::Tkill,
         202 => Sys::Futex,
+        290 => Sys::Eventfd2,
         218 => Sys::SetTidAddress,
         228 => Sys::ClockGettime,
         231 => Sys::ExitGroup,

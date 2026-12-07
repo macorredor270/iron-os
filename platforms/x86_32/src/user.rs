@@ -173,6 +173,7 @@ fn map_number(number: u32) -> Sys {
         224 => Sys::Gettid,
         238 => Sys::Tkill,
         240 => Sys::Futex,
+        328 => Sys::Eventfd2,
         243 => Sys::Arch(243),
         244 => Sys::Arch(244),
         252 => Sys::ExitGroup,

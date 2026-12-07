@@ -492,6 +492,38 @@ fn check_signals() {
         .unwrap_or_else(|_| fail("signal marker write failed"));
 }
 
+fn check_eventfd() {
+    let fd = sys::eventfd(5, sys::EFD_NONBLOCK)
+        .unwrap_or_else(|_| fail("eventfd2 creation failed"));
+    let mut bytes = [0u8; 8];
+    if sys::read(fd, &mut bytes) != Ok(8) || u64::from_le_bytes(bytes) != 5 {
+        fail("eventfd counter read returned the wrong value");
+    }
+    if sys::read(fd, &mut bytes) != Err(EAGAIN) {
+        fail("empty nonblocking eventfd did not return EAGAIN");
+    }
+    if sys::write(fd, &9u64.to_le_bytes()) != Ok(8)
+        || sys::read(fd, &mut bytes) != Ok(8)
+        || u64::from_le_bytes(bytes) != 9
+    {
+        fail("eventfd counter write/read failed");
+    }
+    sys::close(fd).unwrap_or_else(|_| fail("eventfd close failed"));
+
+    let semaphore = sys::eventfd(2, sys::EFD_NONBLOCK | sys::EFD_SEMAPHORE)
+        .unwrap_or_else(|_| fail("eventfd semaphore creation failed"));
+    for _ in 0..2 {
+        if sys::read(semaphore, &mut bytes) != Ok(8) || u64::from_le_bytes(bytes) != 1 {
+            fail("eventfd semaphore mode did not consume one per read");
+        }
+    }
+    if sys::read(semaphore, &mut bytes) != Err(EAGAIN) {
+        fail("empty eventfd semaphore did not return EAGAIN");
+    }
+    sys::close(semaphore).unwrap_or_else(|_| fail("eventfd semaphore close failed"));
+    let _ = sys::write_all(1, b"EVENTFD-COUNTER-OK\n");
+}
+
 fn check_private_futex_abi() {
     const FUTEX_WAIT_PRIVATE: usize = 128;
     const FUTEX_WAKE_PRIVATE: usize = 129;
@@ -506,6 +538,8 @@ fn check_private_futex_abi() {
 }
 
 fn main() -> i32 {
+    let _ = sys::write_all(1, b"[check] eventfd\n");
+    check_eventfd();
     let _ = sys::write_all(1, b"[check] private futex ABI\n");
     check_private_futex_abi();
     let _ = sys::write_all(1, b"[check] signals\n");

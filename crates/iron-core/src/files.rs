@@ -67,10 +67,22 @@ fn arch_flags(layout: StatLayout) -> (u32, u32) {
 }
 
 /// An open file description.
+pub struct EventCounter {
+    value: SpinLock<u64>,
+    semaphore: bool,
+}
+
+impl EventCounter {
+    fn channel(&self) -> usize {
+        &self.value as *const SpinLock<u64> as usize
+    }
+}
+
 pub struct OpenFile {
     pub ino: Ino,
     pub device: Option<Device>,
     pub pipe: Option<PipeEnd>,
+    eventfd: Option<Arc<EventCounter>>,
     pub directory: bool,
     offset: SpinLock<u64>,
     /// Access mode and status flags (O_APPEND, O_NONBLOCK...).
@@ -120,6 +132,7 @@ impl Files {
             ino: console.unwrap_or(0),
             device: Some(Device::Console),
             pipe: None,
+            eventfd: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
@@ -301,9 +314,33 @@ pub fn openat(
             ino,
             device,
             pipe: None,
+            eventfd: None,
             directory,
             offset: SpinLock::new(0),
             flags: SpinLock::new(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
+        });
+        process.files.insert(file, flags & O_CLOEXEC != 0, 0)
+    })())
+}
+
+/// Creates a Linux eventfd counter. `flags` contains only NONBLOCK/CLOEXEC;
+/// the semaphore mode is supplied separately.
+pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool) -> i64 {
+    result((|| {
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let file = Arc::new(OpenFile {
+            ino: 0,
+            device: None,
+            pipe: None,
+            eventfd: Some(Arc::new(EventCounter {
+                value: SpinLock::new(initial as u64),
+                semaphore,
+            })),
+            directory: false,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK)),
         });
         process.files.insert(file, flags & O_CLOEXEC != 0, 0)
     })())
@@ -323,6 +360,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             ino: 0,
             device: None,
             pipe: Some(read_end),
+            eventfd: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(nonblock),
@@ -331,6 +369,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             ino: 0,
             device: None,
             pipe: Some(write_end),
+            eventfd: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_WRONLY | nonblock),
@@ -370,6 +409,32 @@ fn read_file(
         return Err(EBADF);
     }
     let length = length.min(MAX_TRANSFER);
+    if let Some(event) = &file.eventfd {
+        if length < 8 {
+            return Err(EINVAL);
+        }
+        loop {
+            let value = {
+                let mut counter = event.value.lock();
+                if *counter == 0 {
+                    None
+                } else {
+                    let value = if event.semaphore { 1 } else { *counter };
+                    *counter -= value;
+                    Some(value)
+                }
+            };
+            if let Some(value) = value {
+                sched::wake(event.channel());
+                wake_poll();
+                return Ok(value.to_le_bytes().to_vec());
+            }
+            if file.nonblocking() {
+                return Err(EAGAIN);
+            }
+            sched::wait_until(event.channel(), || *event.value.lock() != 0);
+        }
+    }
     if let Some(PipeEnd::Read(pipe)) = &file.pipe {
         let mut buffer = vec![0u8; length.min(pipe::CAPACITY)];
         let count = pipe.read(&mut buffer, file.nonblocking())?;
@@ -415,6 +480,37 @@ fn write_file(
     if !file.writable() {
         return Err(EBADF);
     }
+    if let Some(event) = &file.eventfd {
+        if data.len() != 8 {
+            return Err(EINVAL);
+        }
+        let value = u64::from_le_bytes(data.try_into().unwrap());
+        if value == u64::MAX {
+            return Err(EINVAL);
+        }
+        loop {
+            let written = {
+                let mut counter = event.value.lock();
+                if value <= u64::MAX - 2 && *counter <= u64::MAX - 2 - value {
+                    *counter += value;
+                    true
+                } else {
+                    false
+                }
+            };
+            if written {
+                sched::wake(event.channel());
+                wake_poll();
+                return Ok(8);
+            }
+            if file.nonblocking() {
+                return Err(EAGAIN);
+            }
+            sched::wait_until(event.channel(), || {
+                value <= u64::MAX - 2 && *event.value.lock() <= u64::MAX - 2 - value
+            });
+        }
+    }
     if let Some(PipeEnd::Write(pipe)) = &file.pipe {
         return pipe.write(data, file.nonblocking());
     }
@@ -455,7 +551,8 @@ pub fn read(
 ) -> i64 {
     result((|| {
         let file = process.files.get(fd)?;
-        if at.is_some() && (file.device.is_some() || file.pipe.is_some()) {
+        if at.is_some() && (file.device.is_some() || file.pipe.is_some() || file.eventfd.is_some())
+        {
             return Err(ESPIPE);
         }
         let data = read_file(user, &file, length as usize, at)?;
@@ -1096,6 +1193,17 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
     let Some(file) = file else {
         return POLLNVAL;
     };
+    if let Some(event) = &file.eventfd {
+        let value = *event.value.lock();
+        let mut ready = 0;
+        if value != 0 {
+            ready |= requested & POLLIN;
+        }
+        if value <= u64::MAX - 2 {
+            ready |= requested & POLLOUT;
+        }
+        return ready;
+    }
     if let Some(pipe_end) = &file.pipe {
         return pipe_end.poll_events(requested);
     }

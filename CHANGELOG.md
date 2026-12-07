@@ -17,6 +17,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 - **H9 foundation: private futex ABI.** Added x86-64/i386/AArch64 syscall mappings for `futex`, `FUTEX_WAIT_PRIVATE` value checks and relative timeouts, `FUTEX_WAKE_PRIVATE` with Linux-style wake limits, scheduler wait/wake support, and an `iron-check` QEMU smoke test. Shared futexes and actual pthread operation remain blocked on shared-VM thread cloning, robust lists, and TID-clear wakeups.
 
+- **H9 eventfd2.** Added counter and semaphore eventfd descriptors, 64-bit read/write semantics, nonblocking `EAGAIN`, close-on-exec, scheduler wakeups and `poll` readiness. Syscall mappings and runtime wrapper cover x86-64, i386 and AArch64. `iron-check` exercises counter accumulation, semaphore decrements and empty nonblocking reads in QEMU x86-64/i386.
+
 ## [Unreleased]
 
 ### Added

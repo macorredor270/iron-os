@@ -117,6 +117,7 @@ mod nr {
     pub const KILL: usize = 62;
     pub const TKILL: usize = 200;
     pub const FUTEX: usize = 202;
+    pub const EVENTFD2: usize = 290;
     pub const TGKILL: usize = 234;
     pub const UNAME: usize = 63;
     pub const FCNTL: usize = 72;
@@ -167,6 +168,7 @@ mod nr {
     pub const RT_SIGPROCMASK: usize = 175;
     pub const TKILL: usize = 238;
     pub const FUTEX: usize = 240;
+    pub const EVENTFD2: usize = 328;
     pub const TGKILL: usize = 270;
     pub const CLONE: usize = 120;
     pub const VFORK: usize = 190;
@@ -226,6 +228,7 @@ mod nr {
     pub const GETSID: usize = 156;
     pub const SETSID: usize = 157;
     pub const FUTEX: usize = 98;
+    pub const EVENTFD2: usize = 19;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
     pub const CLONE: usize = 220;
@@ -848,6 +851,14 @@ pub fn getpgrp() -> Result<usize, i64> {
 
 pub fn setpgid(pid: isize, pgid: isize) -> Result<(), i64> {
     check(unsafe { syscall2(nr::SETPGID, pid as usize, pgid as usize) }).map(|_| ())
+}
+
+pub const EFD_SEMAPHORE: usize = 1;
+pub const EFD_NONBLOCK: usize = 0x800;
+pub const EFD_CLOEXEC: usize = 0x8_0000;
+
+pub fn eventfd(initial: u32, flags: usize) -> Result<usize, i64> {
+    check(unsafe { syscall2(nr::EVENTFD2, initial as usize, flags) })
 }
 
 /// Linux private futex WAIT/WAKE subset used by early threaded runtimes.

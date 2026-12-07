@@ -48,6 +48,7 @@ pub enum Sys {
     Uname,
     SetTidAddress,
     Futex,
+    Eventfd2,
     RtSigaction,
     RtSigprocmask,
     Sigaltstack,
@@ -791,6 +792,21 @@ pub fn dispatch(
                 Err(error) => error,
             }
         }
+        Sys::Eventfd2 => {
+            const EFD_SEMAPHORE: u64 = 1;
+            const EFD_NONBLOCK: u64 = 0x800;
+            const EFD_CLOEXEC: u64 = 0x8_0000;
+            if args[1] & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+                -EINVAL
+            } else {
+                files::eventfd(
+                    process,
+                    args[0] as u32,
+                    (args[1] as u32) & (EFD_NONBLOCK as u32 | EFD_CLOEXEC as u32),
+                    args[1] & EFD_SEMAPHORE != 0,
+                )
+            }
+        }
         Sys::Futex => {
             const FUTEX_WAIT: u64 = 0;
             const FUTEX_WAKE: u64 = 1;
@@ -1205,6 +1221,98 @@ mod tests {
             Outcome::Return(value) => value,
             Outcome::Exit(_) => panic!("unexpected exit"),
         }
+    }
+
+    #[test]
+    fn eventfd_supports_counter_and_semaphore_modes() {
+        let mut user = Fake::new(8);
+        let mut process = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+        let counter = call(
+            &mut process,
+            &mut user,
+            Sys::Eventfd2,
+            [5, 0x800, 0, 0, 0, 0],
+        );
+        assert!(counter >= 3);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [counter as u64, 0x40_0000, 8, 0, 0, 0]
+            ),
+            8
+        );
+        let mut bytes = [0u8; 8];
+        assert!(user.copy_from_user(0x40_0000, &mut bytes));
+        assert_eq!(u64::from_le_bytes(bytes), 5);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [counter as u64, 0x40_0000, 8, 0, 0, 0]
+            ),
+            -EAGAIN
+        );
+        user.poke(0x40_0000, &9u64.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Write,
+                [counter as u64, 0x40_0000, 8, 0, 0, 0]
+            ),
+            8
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [counter as u64, 0x40_0000, 8, 0, 0, 0]
+            ),
+            8
+        );
+        assert!(user.copy_from_user(0x40_0000, &mut bytes));
+        assert_eq!(u64::from_le_bytes(bytes), 9);
+
+        let semaphore = call(
+            &mut process,
+            &mut user,
+            Sys::Eventfd2,
+            [2, 0x801, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [semaphore as u64, 0x40_0000, 8, 0, 0, 0]
+            ),
+            8
+        );
+        assert!(user.copy_from_user(0x40_0000, &mut bytes));
+        assert_eq!(u64::from_le_bytes(bytes), 1);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [semaphore as u64, 0x40_0000, 8, 0, 0, 0]
+            ),
+            8
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Read,
+                [semaphore as u64, 0x40_0000, 8, 0, 0, 0]
+            ),
+            -EAGAIN
+        );
     }
 
     #[test]

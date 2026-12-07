@@ -102,6 +102,7 @@ fn map_number(number: u64) -> Sys {
         94 => Sys::ExitGroup,
         96 => Sys::SetTidAddress,
         98 => Sys::Futex,
+        19 => Sys::Eventfd2,
         99 => Sys::SetRobustList,
         113 => Sys::ClockGettime,
         129 => Sys::Kill,
