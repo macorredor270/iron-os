@@ -25,6 +25,10 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+### Planned
+- **Extra project — IRON Browser.** Added a separate roadmap for a from-scratch Rust browser engine (HTML/DOM, CSS/layout, software rendering, own JavaScript VM, networking and IRON OS integration). It is explicitly non-blocking for the OS milestones and must remain outside the kernel.
+
+
 ### Added
 - **Process lifecycle hardening (H7.2.1).** `fork`/`execve`/`wait4` tests cover a failed status-pointer copy (`EFAULT`) followed by a successful retry, and distinguish a normal exit status of 139 from a process terminated by SIGSEGV. Process-table inspection no longer consumes a zombie; reaping happens only after the wait status has been copied to user memory. Non-null `rusage` pointers and stopped/continued wait options return `ENOSYS` until resource accounting and signal states exist.
 - **Process groups and sessions (H7.3.1, partial).** Implemented `getpgid`, `getpgrp`, `setpgid`, `getsid` and `setsid`, including parent/child, same-session, pre-`execve` and session-leader checks. The cross-architecture `iron-check` covers group changes and new sessions; QEMU runtime passed on x86-64 and x86-32. AArch64 compiles but could not be run on this host because `qemu-system-aarch64` is unavailable.

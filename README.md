@@ -110,6 +110,7 @@ On a real PC:
 4. **H10 — Networking:** VirtIO-net, TCP/IP, sockets, DHCP, DNS and TLS. Built alongside H9; required for npm installs and remote access.
 5. **H12/H11 — Claude Code and SSH:** a usable development environment first, then OpenSSH client/server.
 6. **H13–H16 — Docker, servers/VPS, Raspberry Pi and desktop.**
+7. **Extra — IRON Browser:** an independent, from-scratch Rust browser engine; it does not block the OS milestones.
 
 Full phase breakdown and acceptance tests in [`docs/PLAN.md`](docs/PLAN.md).
 

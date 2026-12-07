@@ -6,33 +6,35 @@ IRON OS debe convertirse en un sistema operativo propio, compatible con el ABI d
 
 Objetivos finales, por orden de llegada:
 
-1. ✅ Unicode correcto y consola usable.
+1. ✅ **Unicode correcto y consola usable.**
 2. **Node.js completo + ecosistema web:** V8, npm, TypeScript, Vite, Astro, React, Express y Next.js, con compilación y ejecución de producción.
 3. **Red de sistema:** TCP/IP, sockets, DHCP, DNS, TLS y acceso real a Internet.
 4. **Claude Code** funcionando en IRON OS, con terminal, Git, herramientas de desarrollo y HTTPS.
 5. **SSH** cliente y servidor.
 6. **Docker / contenedores Linux.**
 7. **Hardware real:** servidores y VPS → Raspberry Pi → escritorio.
+8. **Extra — IRON Browser:** navegador y motor web propios, escritos en Rust desde cero, sin Chromium, WebKit, Gecko, Servo ni motores JavaScript externos. Se desarrolla como proyecto independiente y se integra cuando IRON OS tenga las APIs de usuario necesarias.
 
 La red se construye en paralelo con el runtime: Node puede arrancar sin Internet, pero npm y la instalación de dependencias necesitan red. No se declarará completo el objetivo web hasta que las pruebas de frameworks funcionen en IRON OS.
 
-## Orden de trabajo y estado real
+## Orden de trabajo
 
-| Orden | Hito | Resultado | Estado |
-|---:|---|---|---|
-| 0 | H0–H6, T y G1 | Arranque, memoria, scheduler, modo usuario, Unicode, consola, VFS e initramfs | ✅ Base completada |
-| 1 | H7 — Procesos y terminal | Pipes, procesos, señales básicas, grupos, shell y terminal | 🔄 Base funcional; faltan PTY, job control completo, cargador dinámico y sandbox |
-| 2 | H8 — Almacenamiento | VirtIO-blk, caché, ext2, persistencia tras reinicio | ✅ Primera ruta persistente validada; faltan funciones avanzadas de filesystem |
-| 3 | G2 — Guardian protegido | El kernel bloquea escrituras a la región protegida, también desde root | ✅ Validado en QEMU |
-| 4 | H9 — Plataforma Node.js y desarrollo web | ABI, threads, ELF dinámico, V8, Node, npm y frameworks | 🔄 Primeras piezas: futex privado, eventfd2 y mmap privado de archivos |
-| 5 | H10 — Red | VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS para aplicaciones | ⏳ Pendiente; se solapa con H9 |
-| 6 | H12 — Claude Code | Entorno de desarrollo con Node, Git, herramientas, PTY y HTTPS | ⏳ Pendiente |
-| 7 | H11 — SSH | OpenSSH cliente y servidor | ⏳ Pendiente |
-| 8 | G3 — Instantáneas | Recuperación de sistema y datos desde Guardian | ⏳ Pendiente |
-| 9 | H13 — Docker | Namespaces, cgroups, overlayfs y red de contenedores | ⏳ Pendiente |
-| 10 | H14 — Servidores y VPS | UEFI, ACPI, drivers y despliegue físico/cloud | ⏳ Pendiente |
-| 11 | H15 — Raspberry Pi 4/5 | Arranque y periféricos en hardware real | ⏳ Pendiente |
-| 12 | H16 — Escritorio | Gráficos, USB, ratón y audio | ⏳ Pendiente |
+| Orden | Hito | Resultado | Horas (estimación) | Estado |
+|---:|---|---|---:|---|
+| 0 | Base — H0–H6, T y G1 | Arranque, memoria, scheduler, modo usuario, Unicode, consola, VFS e initramfs | 34 | ✅ Base completada |
+| 1 | H7 — Procesos y terminal | Pipes, procesos, señales básicas, grupos, shell y terminal | 9–14 | 🔄 Base funcional; faltan PTY, job control completo, cargador dinámico y sandbox |
+| 2 | H8 — Almacenamiento | VirtIO-blk, caché, ext2, persistencia tras reinicio | 8–12 | ✅ Primera ruta persistente validada; faltan funciones avanzadas de filesystem |
+| 3 | G2 — Guardian protegido | El kernel bloquea escrituras a la región protegida, también desde root | 2–3 | ✅ Validado en QEMU |
+| 4 | H9 — Plataforma Node.js y desarrollo web | ABI, threads, ELF dinámico, V8, Node, npm y frameworks | 20–40 | 🔄 Primeras piezas: futex privado, eventfd2 y mmap privado de archivos |
+| 5 | H10 — Red | VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS para aplicaciones | 15–30 | ⏳ Pendiente; se solapa con H9 |
+| 6 | H12 — Claude Code | Entorno de desarrollo con Node, Git, herramientas, PTY y HTTPS | 10–20 | ⏳ Pendiente |
+| 7 | H11 — SSH | OpenSSH cliente y servidor | 5–10 | ⏳ Pendiente |
+| 8 | G3 — Instantáneas | Recuperación de sistema y datos desde Guardian | 5–10 | ⏳ Pendiente |
+| 9 | H13 — Docker | Namespaces, cgroups, overlayfs y red de contenedores | 30–60 | ⏳ Pendiente |
+| 10 | H14 — Servidores y VPS | UEFI, ACPI, drivers y despliegue físico/cloud | 15–25 | ⏳ Pendiente |
+| 11 | H15 — Raspberry Pi 4/5 | Arranque y periféricos en hardware real | 15–30 | ⏳ Pendiente |
+| 12 | H16 — Escritorio | Gráficos, USB, ratón y audio | 40–80 | ⏳ Pendiente |
+| 13 | Extra — IRON Browser | Motor HTML/DOM, CSS, layout, renderizado, JavaScript propio y networking | 200–1000 (estimación inicial) | ⏳ Proyecto adicional; no bloquea H9–H16 |
 
 **Regla de avance:** trabajar por bloques verificables y cerrar objetivos grandes. Durante el desarrollo se ejecutan pruebas unitarias, de integración y QEMU focalizadas según el cambio. `scripts/test-all.sh` se reserva para el cierre de un hito grande o una validación de release; no se ejecuta tras cada cambio pequeño.
 
@@ -60,6 +62,32 @@ La red se construye en paralelo con el runtime: Node puede arrancar sin Internet
 - **Rust estable y `core`/`alloc`.** No hay crates externos.
 - **Cada bloque tiene pruebas proporcionadas a su alcance.** Nada se marca hecho sin evidencia; la suite global se reserva para hitos grandes, no para cada modificación.
 - **Hardware objetivo:** PCs de 2000 en adelante (x86-32 con SSE2, x86-64) y ARM de 64 bits (servidores, VPS y Raspberry Pi 4/5). ARMv7 sólo como target congelado. Sin targets de 16 bits.
+
+## Extra — IRON Browser (proyecto independiente)
+
+**Objetivo:** crear un navegador web y un motor de navegador propios para IRON OS. Todo el motor se implementará en Rust. No se utilizarán Chromium/Blink, WebKit, Gecko, Servo, Electron, WebView ni motores JavaScript de terceros. No se copiará ni adaptará el código de esos proyectos.
+
+Este extra **no bloquea ni retrasa H9 (Node.js), H10 (red), H12 (Claude Code) ni los hitos del sistema operativo**. Se desarrolla en un workspace separado y como programa de usuario; nunca se introduce código del navegador en `iron-core` ni en el kernel salvo que una necesidad genérica del sistema esté justificada por su propio hito.
+
+### Fases del navegador
+
+- ⏳ **B1 — HTML y renderizado inicial:** tokenizador/parser HTML, DOM, parser CSS básico, cascada, selectores, box model, layout block/inline, display list y rasterizador por software. Abrir HTML local y generar una imagen PNG en Linux.
+- ⏳ **B2 — Plataforma gráfica:** ventana, entrada de teclado/ratón, fuentes, imágenes y salida gráfica mediante una API de plataforma desacoplada.
+- ⏳ **B3 — CSS avanzado:** flexbox, grid, posicionamiento, tipografía, medidas, pseudo-clases y recálculo de layout.
+- ⏳ **B4 — JavaScript propio:** lexer, parser, bytecode/VM, objetos, funciones, GC, event loop y bindings DOM. Sin V8, SpiderMonkey, JavaScriptCore ni Boa.
+- ⏳ **B5 — Red:** HTTP, HTTPS, URL, carga de recursos, políticas de origen y certificados, usando la interfaz de red del sistema.
+- ⏳ **B6 — Web APIs:** módulos, promesas, timers, eventos, formularios, Canvas 2D y almacenamiento.
+- ⏳ **B7 — Integración IRON OS:** backend de archivos, memoria, procesos, red, gráficos y entrada sobre APIs reales de IRON OS. No se declara integrado hasta que existan y estén probadas las capacidades requeridas.
+- ⏳ **B8 — Seguridad y compatibilidad:** aislamiento de páginas, límites de recursos, pruebas de conformidad, estabilidad y compatibilidad progresiva.
+
+### Reglas de integración
+
+- El motor será independiente del sistema operativo; Linux será la plataforma inicial de desarrollo y pruebas.
+- Mantener `iron-browser/` fuera de `crates/iron-core`; exponer interfaces de plataforma explícitas y documentadas.
+- No asumir ventanas, GPU, sockets, TLS, threads ni APIs gráficas en IRON OS antes de que existan.
+- Dependencias externas sólo se aceptarán para utilidades no equivalentes a un motor web (por ejemplo, tooling de desarrollo); parser, DOM, CSS, VM y renderizador serán código propio.
+- Cada fase tendrá tests focalizados y fixtures reproducibles. `scripts/test-all.sh` seguirá reservado para hitos grandes del sistema operativo.
+- Claude Code puede implementar las fases del extra siguiendo estas reglas; los cambios se revisan y se integran mediante commits, sin tocar el kernel por iniciativa propia.
 
 ## Uso objetivo: desarrollo y servidores
 

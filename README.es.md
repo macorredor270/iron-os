@@ -106,6 +106,7 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 4. **H10 — Red:** VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS. Se desarrolla en paralelo con H9 y habilita npm e instalaciones online.
 5. **H12/H11 — Claude Code y SSH:** primero el entorno de desarrollo; después OpenSSH cliente/servidor.
 6. **H13–H16 — Docker, servidores/VPS, Raspberry Pi y escritorio.**
+7. **Extra — IRON Browser:** motor de navegador propio desde cero en Rust; proyecto independiente que no bloquea los hitos del sistema operativo.
 
 El detalle y las pruebas de aceptación están en [`docs/PLAN.md`](docs/PLAN.md).
 

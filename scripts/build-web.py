@@ -22,10 +22,12 @@ PLAN = ROOT / "docs" / "PLAN.md"
 OBJECTIVE_STEP = {
     "Unicode": "Base",
     "Node.js": "H9",
+    "Red de sistema": "H10",
     "Claude Code": "H12",
     "SSH": "H11",
     "Docker": "H13",
     "Hardware real": "H16",
+    "IRON Browser": "Extra",
 }
 
 
@@ -88,7 +90,7 @@ def roadmap(text):
     if not steps:
         fail("the 'Orden de trabajo' table is empty or malformed")
     objectives = []
-    preamble = text.split("\n## ")[0]
+    preamble = section(text, "Objetivo del proyecto")
     for match in re.finditer(r"^\d+\. (✅ )?\*\*(.+?)\*\*:?(.*)$", preamble, re.M):
         done, title, rest = match.groups()
         key = next((key for key in OBJECTIVE_STEP if key.lower() in title.lower()), None)
