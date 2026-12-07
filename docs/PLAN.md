@@ -205,7 +205,7 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
     - Con el kernel activo dañado en disco, arranca la copia protegida.
     - Una contraseña errónea se rechaza y `restore` repara el área del sistema.
     - El mismo disco en un Atom N270 arranca x86-32.
-- **G2. Zona intocable (con H8).** Los drivers de disco de IRON OS se niegan a escribir la zona del Guardián, también para root. Prueba: root intenta borrarla y no puede.
+- **G2. Zona intocable (VirtIO-blk).** El driver reconoce el formato Guardian validando las tablas `IRONGRD1` y `IRONSYS1`; desde ese momento rechaza escrituras por sector y rangos de bytes que intersecten LBA 2048–34815, también desde root y antes de emitir E/S. La protección cubre escrituras directas, read-modify-write y write-back de la caché. `scripts/test-guardian-protection.py` arranca el kernel desde Guardian con una copia del mismo disco como VirtIO, intenta escribir dentro y cruzando el límite, y comprueba por hash que los 16 MiB no cambian. Prueba QEMU superada. Los futuros drivers ATA/AHCI/NVMe/USB deberán aplicar la misma política.
 - **G3. Instantáneas.** Copias del sistema y de los datos que IRON OS no puede borrar; se restauran desde el Guardián. Prueba: se cifra o borra todo y se recupera.
 - **G4. Guardián en ARM y desde USB protegido.** Raspberry Pi y Oracle (AArch64); medio con protección física de escritura.
 - **Límite conocido:** un disco robado se puede leer; el cifrado llega más adelante.
@@ -247,8 +247,8 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 
 **Prueba:** `iron-check` valida procesos, señales, grupos/sesiones, tuberías y TTY en QEMU x86-64/i386; el harness prueba la shell de usuario x86-64 con tuberías y redirecciones. AArch64 solo compila en este host porque falta `qemu-system-aarch64`. Para cerrar H7 siguen pendientes PTY, job control completo, scripts/`PT_INTERP` y sandbox por programa. El sandbox se valida aparte: un programa no puede leer fuera de los permisos concedidos ni escapar.
 
-### H8 — Almacenamiento ⏳
-Driver virtio-blk, caché de bloques y ext2 de lectura y escritura (ext4 después). AHCI y NVMe para hardware real.
+### H8 — Almacenamiento 🔄
+H8.1: driver PCI VirtIO-blk legacy operativo (256 descriptores DMA), lectura/escritura por sectores, `FLUSH` y E/S por byte con read-modify-write. H8.2: ext2 conservador (bloques de 1/2/4 KiB, grupos, inodos, directorios lineales y bloques directos/indirectos hasta triple indirecto); asigna bloques e inodos, crea directorios/archivos, sobrescribe y amplía archivos, y mantiene bitmaps/contadores. H8.3: caché LRU write-back de 16 páginas de 4 KiB con expulsión dirty y `FLUSH`. H8.4: importación del árbol ext2 a `/mnt` en VFS y sincronización explícita desde VFS a ext2 (`mount-ext2`, `sync-ext2`, `umount-ext2`); el sync recorre directorios anidados y propaga altas/cambios de archivos/directorios, no borrados ni symlinks. `scripts/test-ext2.sh` crea una imagen ext2, escribe un archivo nuevo de 100 KiB (más de 16 páginas de caché), crea `/app/bin/node`, importa a VFS, modifica desde VFS, sincroniza, reinicia y verifica los contenidos; `e2fsck -fn` termina sin errores. `scripts/test-storage.sh` valida persistencia del driver VirtIO. Ambas pruebas pasan en QEMU. Pendiente: montaje VFS en vivo (ahora snapshot + sync), truncado/liberación de bloques, borrado/renombrado, symlinks, particiones/GPT, multigrupo y pruebas concurrentes. ext4, AHCI y NVMe no están implementados.
 
 **Prueba:** escribir, reiniciar y leer los mismos datos.
 
