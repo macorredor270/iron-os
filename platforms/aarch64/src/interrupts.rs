@@ -300,6 +300,14 @@ pub fn uptime_ns() -> u64 {
     (counter() as u128 * 1_000_000_000 / frequency as u128) as u64
 }
 
+pub fn uptime_resolution_ns() -> u64 {
+    let frequency = counter_frequency();
+    if frequency == 0 {
+        return 1_000_000_000;
+    }
+    1_000_000_000u64.div_ceil(frequency)
+}
+
 pub fn uptime_ms() -> u64 {
     TICKS.load(Ordering::Relaxed) * 1000 / HZ
 }

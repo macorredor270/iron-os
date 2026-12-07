@@ -1,0 +1,7 @@
+[package]
+name = "iron-html"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iron-dom = { path = "../iron-dom" }

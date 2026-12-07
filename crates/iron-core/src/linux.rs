@@ -156,6 +156,7 @@ pub trait UserSpace {
     /// complete input is available.
     fn console_read(&mut self, buffer: &mut [u8], nonblocking: bool) -> Result<usize, i64>;
     fn uptime_ns(&self) -> u64;
+    fn clock_resolution_ns(&self) -> u64 { 1 }
     fn random(&mut self) -> u64;
     /// `uname` machine string ("x86_64", "aarch64", "i686").
     fn machine(&self) -> &'static str;
@@ -1086,6 +1087,28 @@ pub fn dispatch(
                 0 // no alternate signal stack is active
             }
         }
+        Sys::ClockGetres | Sys::ClockGetres64 => {
+            const CLOCK_MONOTONIC: u64 = 1;
+            if args[0] != CLOCK_MONOTONIC {
+                -EINVAL
+            } else if args[1] == 0 {
+                0
+            } else {
+                let resolution = user.clock_resolution_ns().max(1);
+                let mut bytes = Vec::new();
+                if user.word() == 8 || sys == Sys::ClockGetres64 {
+                    bytes.extend_from_slice(&0i64.to_le_bytes());
+                    bytes.extend_from_slice(&(resolution as i64).to_le_bytes());
+                } else {
+                    if resolution > i32::MAX as u64 {
+                        return Outcome::Return(-EINVAL);
+                    }
+                    bytes.extend_from_slice(&0i32.to_le_bytes());
+                    bytes.extend_from_slice(&(resolution as i32).to_le_bytes());
+                }
+                if user.copy_to_user(args[1], &bytes) { 0 } else { -EFAULT }
+            }
+        }
         Sys::ClockGettime | Sys::ClockGettime64 => {
             // IRON currently has a monotonic boot clock, not a wall clock.
             // Returning uptime for CLOCK_REALTIME would silently violate the ABI.
@@ -1400,6 +1423,44 @@ mod tests {
             ),
             -EAGAIN
         );
+    }
+
+    #[test]
+    fn clock_getres_reports_native_and_time64_timespec_layouts() {
+        for (word, sys, expected_size) in [
+            (8usize, Sys::ClockGetres, 16usize),
+            (4usize, Sys::ClockGetres, 8usize),
+            (4usize, Sys::ClockGetres64, 16usize),
+        ] {
+            let mut user = Fake::new(word);
+            let mut process = process();
+            user.map_anonymous(0x40_0000, 4096, true, false);
+            assert_eq!(
+                call(&mut process, &mut user, sys, [1, 0x40_0100, 0, 0, 0, 0]),
+                0
+            );
+            let mut raw = [0u8; 16];
+            assert!(user.copy_from_user(0x40_0100, &mut raw[..expected_size]));
+            if expected_size == 8 {
+                assert_eq!(i32::from_le_bytes(raw[..4].try_into().unwrap()), 0);
+                assert_eq!(i32::from_le_bytes(raw[4..8].try_into().unwrap()), 1);
+            } else {
+                assert_eq!(i64::from_le_bytes(raw[..8].try_into().unwrap()), 0);
+                assert_eq!(i64::from_le_bytes(raw[8..16].try_into().unwrap()), 1);
+            }
+            assert_eq!(
+                call(&mut process, &mut user, sys, [0, 0x40_0100, 0, 0, 0, 0]),
+                -EINVAL
+            );
+            assert_eq!(
+                call(&mut process, &mut user, sys, [1, 0, 0, 0, 0, 0]),
+                0
+            );
+            assert_eq!(
+                call(&mut process, &mut user, sys, [1, 0x50_0000, 0, 0, 0, 0]),
+                -EFAULT
+            );
+        }
     }
 
     #[test]

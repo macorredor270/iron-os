@@ -1,0 +1,59 @@
+layout viewport=640x480 document-height=508
+block <html> x=0 y=0 w=640 h=508
+  block <body> x=0 y=0 w=640 h=508 bg=#ffffff
+    block <header> x=0 y=0 w=640 h=78 bg=#000000
+      block <h1> x=16 y=12 w=608 h=30
+        line x=16 y=12 w=608 h=30
+          text "IRON Browser" x=16 y=12 w=216 h=30 color=#ffffff scale=3 bold
+      block <p> x=16 y=46 w=608 h=20
+        line x=16 y=46 w=608 h=20
+          text "Motor propio · Rust · sin dependencias" x=16 y=46 w=456 h=20 color=#bbbbbb scale=2
+    block <main> x=0 y=78 w=640 h=430
+      block <div#estado.card> x=16 y=94 w=608 h=112 bg=#eeeeee border=2,2,2,2
+        block <h2> x=30 y=104 w=580 h=20
+          line x=30 y=104 w=580 h=20
+            text "Estado B1" x=30 y=104 w=108 h=20 color=#111111 scale=2 bold
+        block <p> x=30 y=140 w=580 h=40
+          line x=30 y=140 w=580 h=20
+            text "HTML, DOM, CSS, layout y" x=30 y=140 w=288 h=20 color=#111111 scale=2
+            text "rasterizador" x=330 y=140 w=144 h=20 color=#111111 scale=2 bold
+          line x=30 y=160 w=580 h=20
+            text "funcionando en" x=30 y=160 w=168 h=20 color=#111111 scale=2
+            text "Linux" x=210 y=160 w=60 h=20 color=#111111 scale=2 bold
+            text "y en" x=282 y=160 w=48 h=20 color=#111111 scale=2
+            text "IRON OS" x=342 y=160 w=84 h=20 color=#111111 scale=2 bold
+            text "." x=426 y=160 w=12 h=20 color=#111111 scale=2
+      block <div.card> x=16 y=222 w=608 h=188 border=2,2,2,2
+        block <h2> x=30 y=232 w=580 h=20
+          line x=30 y=232 w=580 h=20
+            text "Componentes" x=30 y=232 w=132 h=20 color=#111111 scale=2 bold
+        block <ul> x=30 y=268 w=580 h=60
+          block <li> x=70 y=268 w=540 h=20
+            marker square x=52 y=276 w=4 h=4
+            line x=70 y=268 w=540 h=20
+              text "Tokenizador y parser HTML" x=70 y=268 w=300 h=20 color=#111111 scale=2
+          block <li> x=70 y=288 w=540 h=20
+            marker square x=52 y=296 w=4 h=4
+            line x=70 y=288 w=540 h=20
+              text "Cascada CSS con herencia" x=70 y=288 w=288 h=20 color=#111111 scale=2
+          block <li> x=70 y=308 w=540 h=20
+            marker square x=52 y=316 w=4 h=4
+            line x=70 y=308 w=540 h=20
+              text "Layout block e inline" x=70 y=308 w=252 h=20 color=#111111 scale=2
+        block <ol> x=30 y=344 w=580 h=40
+          block <li> x=70 y=344 w=540 h=20
+            marker "1." x=34 y=344 w=24 h=20
+            line x=70 y=344 w=540 h=20
+              text "Display list" x=70 y=344 w=144 h=20 color=#111111 scale=2
+          block <li> x=70 y=364 w=540 h=20
+            marker "2." x=34 y=364 w=24 h=20
+            line x=70 y=364 w=540 h=20
+              text "Rasterizador por software" x=70 y=364 w=300 h=20 color=#111111 scale=2
+      block <pre> x=16 y=426 w=608 h=20
+        line x=16 y=426 w=608 h=20
+          text "pipeline:  html -> dom -> css -> layout -> paint" x=16 y=426 w=576 h=20 color=#111111 scale=2
+      block <p.centro> x=16 y=462 w=608 h=30
+        line x=16 y=462 w=608 h=20
+          text "Hecho desde cero © IRON OS" x=164 y=462 w=312 h=20 color=#111111 scale=2
+        line x=16 y=482 w=608 h=10
+          text "Sin red, sin JavaScript y sin GUI todavía." x=194 y=482 w=252 h=10 color=#555555 scale=1

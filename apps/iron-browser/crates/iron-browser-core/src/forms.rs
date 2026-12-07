@@ -1,0 +1,300 @@
+//! HTML forms without JavaScript: extraction of `<form>` controls, their
+//! presentation as focusable links, editing state and submission data
+//! (`application/x-www-form-urlencoded`).
+//!
+//! Each visible control is rewritten in the DOM into
+//! `<a href="iron-form:F:C">label</a>`, so the text and graphical views
+//! can focus and activate it like any link. `<img>` becomes its `alt` text.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use iron_dom::{Attribute, Document, ElementData, NodeId, NodeKind};
+
+pub const SCHEME: &str = "iron-form:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Password,
+    Hidden,
+    Submit,
+    Checkbox,
+    Radio,
+    TextArea,
+    Select(Vec<(String, String)>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Control {
+    pub kind: Kind,
+    pub name: String,
+    pub value: String,
+    pub checked: bool,
+    /// Visible width in characters for text fields.
+    pub size: usize,
+    /// Button text (`<button>` contents), when it differs from the value.
+    pub caption: Option<String>,
+    node: NodeId,
+}
+
+#[derive(Debug, Clone)]
+pub struct Form {
+    pub action: String,
+    pub post: bool,
+    pub controls: Vec<Control>,
+}
+
+impl Control {
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, Kind::Text | Kind::Password | Kind::TextArea)
+    }
+
+    /// The text drawn for the control.
+    pub fn label(&self) -> String {
+        match &self.kind {
+            Kind::Text | Kind::Password | Kind::TextArea => {
+                let shown: String = if self.kind == Kind::Password {
+                    self.value.chars().map(|_| '*').collect()
+                } else {
+                    self.value.chars().filter(|c| *c != '\n').collect()
+                };
+                let width = self.size.clamp(8, 40);
+                let mut s: String = shown.chars().take(width).collect();
+                let len = s.chars().count();
+                for _ in len..width {
+                    s.push('_');
+                }
+                format!("[{s}]")
+            }
+            Kind::Submit => {
+                let v = self.caption.as_deref().unwrap_or(&self.value).trim();
+                let v = if v.is_empty() { "Enviar" } else { v };
+                format!("[ {v} ]")
+            }
+            Kind::Checkbox => String::from(if self.checked { "[x]" } else { "[ ]" }),
+            Kind::Radio => String::from(if self.checked { "(*)" } else { "( )" }),
+            Kind::Select(options) => {
+                let label = options
+                    .iter()
+                    .find(|(v, _)| *v == self.value)
+                    .or(options.first())
+                    .map_or("", |(_, l)| l.as_str());
+                format!("[{label} v]")
+            }
+            Kind::Hidden => String::new(),
+        }
+    }
+}
+
+fn attr(e: &ElementData, name: &str) -> String {
+    e.attr(name).unwrap_or("").to_string()
+}
+
+/// Collects the forms of `dom` with their initial control values.
+pub fn extract(dom: &Document) -> Vec<Form> {
+    let mut forms = Vec::new();
+    for id in dom.descendants(Document::ROOT) {
+        let Some(e) = dom.element(id) else { continue };
+        if e.tag != "form" {
+            continue;
+        }
+        let mut form = Form {
+            action: attr(e, "action"),
+            post: attr(e, "method").eq_ignore_ascii_case("post"),
+            controls: Vec::new(),
+        };
+        for cid in dom.descendants(id) {
+            let Some(c) = dom.element(cid) else { continue };
+            let name = attr(c, "name");
+            let control = match c.tag.as_str() {
+                "input" => {
+                    let kind = match attr(c, "type").to_ascii_lowercase().as_str() {
+                        "hidden" => Kind::Hidden,
+                        "submit" | "image" | "button" | "reset" => Kind::Submit,
+                        "checkbox" => Kind::Checkbox,
+                        "radio" => Kind::Radio,
+                        "password" => Kind::Password,
+                        "file" => continue,
+                        _ => Kind::Text,
+                    };
+                    let value = match (&kind, c.attr("value")) {
+                        (Kind::Checkbox | Kind::Radio, None) => String::from("on"),
+                        (_, v) => v.unwrap_or("").to_string(),
+                    };
+                    let size = c.attr("size").and_then(|s| s.parse().ok()).unwrap_or(20);
+                    Control { kind, name, value, checked: c.attr("checked").is_some(), size, caption: None, node: cid }
+                }
+                "button" => {
+                    let t = attr(c, "type").to_ascii_lowercase();
+                    if t == "button" || t == "reset" {
+                        continue;
+                    }
+                    let mut label = dom.text_content(cid).split_whitespace().collect::<Vec<_>>().join(" ");
+                    if label.is_empty() {
+                        label = attr(c, "aria-label");
+                    }
+                    let value = c.attr("value").map_or_else(|| label.clone(), String::from);
+                    Control { kind: Kind::Submit, name, value, checked: false, size: 0, caption: Some(label), node: cid }
+                }
+                "textarea" => Control {
+                    kind: Kind::TextArea,
+                    name,
+                    value: dom.text_content(cid),
+                    checked: false,
+                    size: c.attr("cols").and_then(|s| s.parse().ok()).unwrap_or(30),
+                    caption: None,
+                    node: cid,
+                },
+                "select" => {
+                    let mut options = Vec::new();
+                    let mut value = None;
+                    for oid in dom.descendants(cid) {
+                        let Some(o) = dom.element(oid) else { continue };
+                        if o.tag != "option" {
+                            continue;
+                        }
+                        let label = dom.text_content(oid).split_whitespace().collect::<Vec<_>>().join(" ");
+                        let v = o.attr("value").map_or_else(|| label.clone(), String::from);
+                        if o.attr("selected").is_some() || value.is_none() && options.is_empty() {
+                            value = Some(v.clone());
+                        }
+                        options.push((v, label));
+                    }
+                    Control {
+                        kind: Kind::Select(options),
+                        name,
+                        value: value.unwrap_or_default(),
+                        checked: false,
+                        size: 0,
+                        caption: None,
+                        node: cid,
+                    }
+                }
+                _ => continue,
+            };
+            form.controls.push(control);
+        }
+        forms.push(form);
+    }
+    forms
+}
+
+fn replace_with_link(dom: &mut Document, id: NodeId, href: String, label: String) {
+    let text = dom.append(id, NodeKind::Text(label));
+    let node = dom.node_mut(id);
+    node.kind = NodeKind::Element(ElementData {
+        tag: String::from("a"),
+        attributes: alloc::vec![Attribute { name: String::from("href"), value: href }],
+    });
+    node.children = alloc::vec![text];
+}
+
+/// Rewrites controls (with the current `forms` state) and images.
+pub fn present(dom: &mut Document, forms: &[Form]) {
+    for (f, form) in forms.iter().enumerate() {
+        for (c, control) in form.controls.iter().enumerate() {
+            if control.kind == Kind::Hidden {
+                dom.node_mut(control.node).children.clear();
+                continue;
+            }
+            replace_with_link(dom, control.node, format!("{SCHEME}{f}:{c}"), control.label());
+        }
+    }
+    let images: Vec<(NodeId, String)> = dom
+        .descendants(Document::ROOT)
+        .into_iter()
+        .filter_map(|id| {
+            let e = dom.element(id)?;
+            (e.tag == "img").then(|| (id, e.attr("alt").unwrap_or("").trim().to_string()))
+        })
+        .collect();
+    for (id, alt) in images {
+        if !alt.is_empty() {
+            let text = dom.append(id, NodeKind::Text(format!("[{alt}]")));
+            let node = dom.node_mut(id);
+            node.kind = NodeKind::Element(ElementData { tag: String::from("span"), attributes: Vec::new() });
+            node.children = alloc::vec![text];
+        }
+    }
+}
+
+/// Parses `iron-form:F:C`.
+pub fn parse_ref(href: &str) -> Option<(usize, usize)> {
+    let (f, c) = href.strip_prefix(SCHEME)?.split_once(':')?;
+    Some((f.parse().ok()?, c.parse().ok()?))
+}
+
+impl Form {
+    /// Name/value pairs to submit; `submitter` is the activated button.
+    pub fn data(&self, submitter: Option<usize>) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        for (i, c) in self.controls.iter().enumerate() {
+            if c.name.is_empty() {
+                continue;
+            }
+            let include = match c.kind {
+                Kind::Submit => submitter == Some(i),
+                Kind::Checkbox | Kind::Radio => c.checked,
+                _ => true,
+            };
+            if include {
+                pairs.push((c.name.clone(), c.value.clone()));
+            }
+        }
+        pairs
+    }
+
+    /// Checks a radio button and unchecks the others of its group.
+    pub fn select_radio(&mut self, index: usize) {
+        let name = self.controls[index].name.clone();
+        for (i, c) in self.controls.iter_mut().enumerate() {
+            if c.kind == Kind::Radio && c.name == name {
+                c.checked = i == index;
+            }
+        }
+    }
+
+    /// Index of the first submit button, used for implicit submission.
+    pub fn default_button(&self) -> Option<usize> {
+        self.controls.iter().position(|c| c.kind == Kind::Submit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_presents_and_submits() {
+        let html = "<form action='/s' method=post><input type=hidden name=h value='1 2'>\
+            <input name=q value=pan><input type=checkbox name=c checked>\
+            <input type=radio name=r value=a><input type=radio name=r value=b checked>\
+            <select name=s><option value=x>Equis<option value=y selected>Ye</select>\
+            <textarea name=t>hola</textarea><button name=go value=1>Buscar ya</button>\
+            <input type=submit value=Rechazar name=no></form><img alt='logo'>";
+        let mut dom = iron_html::parse(html).unwrap();
+        let mut forms = extract(&dom);
+        assert_eq!(forms.len(), 1);
+        let f = &mut forms[0];
+        assert!(f.post);
+        assert_eq!(f.action, "/s");
+        assert_eq!(f.controls.len(), 9);
+        assert_eq!(f.controls[5].label(), "[Ye v]");
+        assert_eq!(f.controls[7].label(), "[ Buscar ya ]");
+        assert_eq!(f.default_button(), Some(7));
+        f.select_radio(3);
+        f.controls[1].value = String::from("pan rico");
+        let data = f.data(Some(8));
+        let names: Vec<&str> = data.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["h", "q", "c", "r", "s", "t", "no"]);
+        assert_eq!(data[3].1, "a");
+        present(&mut dom, &forms);
+        let text = dom.text_content(Document::ROOT);
+        assert!(text.contains("[pan rico"), "{text}");
+        assert!(text.contains("( )(*)") || text.contains("(*)( )"), "{text}");
+        assert!(text.contains("[logo]"));
+        assert!(!text.contains("1 2"));
+        assert_eq!(parse_ref("iron-form:0:7"), Some((0, 7)));
+    }
+}

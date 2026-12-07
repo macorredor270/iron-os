@@ -287,6 +287,7 @@ fn map_number(number: u64) -> Sys {
         290 => Sys::Eventfd2,
         218 => Sys::SetTidAddress,
         228 => Sys::ClockGettime,
+        229 => Sys::ClockGetres,
         232 => Sys::EpollWait,
         233 => Sys::EpollCtl,
         281 => Sys::EpollPwait,
@@ -467,6 +468,10 @@ impl Platform for X86_64Platform {
     }
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()
+    }
+
+    fn clock_resolution_ns(&self) -> u64 {
+        interrupts::uptime_resolution_ns()
     }
     fn fresh_regs(&self, entry: u64, stack: u64) -> UserRegs {
         let mut regs = UserRegs::default();

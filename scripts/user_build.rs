@@ -1,6 +1,8 @@
 //! Shared build helper included by `build.rs`, `platforms/x86_32/build.rs`,
 //! and `platforms/aarch64/build.rs` to compile `crates/iron-box` for the target
 //! architecture and pack the per-architecture `/bin` cpio "newc" archive.
+//! The same archive carries `/bin/iron-browser`, the IRON Browser user-space
+//! executable built from the separate workspace in `apps/iron-browser/`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,6 +76,34 @@ pub fn emit_rerun(repo_root: &Path) {
     for rel in ["crates/iron-rt/src", "crates/iron-box/src"] {
         emit_rerun_tree(&repo_root.join(rel));
     }
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo_root.join("apps/iron-browser/Cargo.toml").display()
+    );
+    for rel in ["apps/iron-browser/crates", "apps/iron-browser/fixtures"] {
+        emit_rerun_tree(&repo_root.join(rel));
+    }
+}
+
+/// Builds the IRON Browser ELF (`apps/iron-browser`) for `target` with the
+/// same static user-space link flags as `iron-box`.
+fn build_browser(repo_root: &Path, out_dir: &Path, target: &str, rustflags: &str) -> Vec<u8> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target_dir = out_dir.join("iron-browser-target");
+    let manifest = repo_root.join("apps/iron-browser/crates/iron-browser-iron/Cargo.toml");
+    let mut cmd = Command::new(cargo);
+    cmd.args(["build", "--release", "--locked", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--target", target, "--target-dir"])
+        .arg(&target_dir)
+        .env("RUSTFLAGS", rustflags)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    run(&mut cmd, &format!("cargo build iron-browser ({target})"));
+    let path = target_dir
+        .join(target)
+        .join("release")
+        .join("iron-browser-iron");
+    fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 /// Builds `crates/iron-box` for `target` with explicit `rustflags` (avoiding
@@ -109,6 +139,7 @@ pub fn pack_arch_initramfs(
     let shell_path = target_dir.join(target).join("release").join("iron-shell");
     let shell_data =
         fs::read(&shell_path).unwrap_or_else(|e| panic!("read {}: {e}", shell_path.display()));
+    let browser_data = build_browser(repo_root, out_dir, target, rustflags);
 
     let mut archive = Vec::new();
     let mut ino = 1000u32;
@@ -138,6 +169,13 @@ pub fn pack_arch_initramfs(
         0o100_755,
         "bin/iron-shell",
         &shell_data,
+    );
+    cpio_entry(
+        &mut archive,
+        next_ino(),
+        0o100_755,
+        "bin/iron-browser",
+        &browser_data,
     );
     cpio_entry(&mut archive, next_ino(), 0o120_777, "bin/sh", b"iron-shell");
     cpio_entry(

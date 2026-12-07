@@ -77,7 +77,7 @@ h2 { font-size: 1.4rem; margin: 42px 0 4px; letter-spacing: -.01em; }
 .stat .label { color: var(--muted); font-size: .88rem; }
 
 /* Progress bar with objective flags */
-.bar-wrap { position: relative; padding: 112px 0 36px; overflow-x: clip; }
+.bar-wrap { position: relative; padding: 236px 0 36px; overflow-x: clip; }
 .bar {
   display: flex; height: 26px; border-radius: 999px; overflow: hidden;
   background: var(--todo); border: 1px solid var(--line);
@@ -97,7 +97,7 @@ h2 { font-size: 1.4rem; margin: 42px 0 4px; letter-spacing: -.01em; }
 .segment .fill { position: absolute; inset: 0 auto 0 0; background: var(--bolt); pointer-events: none; }
 
 .flags, .ticks { position: absolute; left: 0; right: 0; pointer-events: none; }
-.flags { top: 0; height: 108px; }
+.flags { top: 0; height: 236px; }
 .ticks { bottom: 0; height: 28px; }
 
 .flag {
@@ -112,7 +112,8 @@ h2 { font-size: 1.4rem; margin: 42px 0 4px; letter-spacing: -.01em; }
 .flag.done .name { color: var(--done); }
 .flag.next .name { color: var(--bolt); }
 .flag.star .name { font-size: .9rem; color: var(--bolt); }
-.flag.low .pole { height: 56px; }
+.flag.low .pole { height: 94px; }
+.flag.high .pole { height: 166px; }
 .flag.right { transform: translateX(-100%); align-items: flex-end; text-align: right; }
 .flag.left { transform: none; align-items: flex-start; text-align: left; }
 .flag:hover .name, .flag:focus-visible .name { color: var(--cyan); }

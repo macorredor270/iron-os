@@ -1,0 +1,12 @@
+[package]
+name = "iron-browser-linux"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iron-browser-core = { path = "../iron-browser-core" }
+iron-net = { path = "../iron-net" }
+
+[[bin]]
+name = "iron-browser"
+path = "src/main.rs"

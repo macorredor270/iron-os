@@ -116,10 +116,17 @@ impl Pipe {
                 }
                 return result;
             }
-            sched::wait_until(self.channel(), || {
-                let state = self.state.lock();
-                !state.buffer.is_empty() || state.writers == 0
-            });
+            let resumed = sched::wait_until_interruptible(
+                self.channel(),
+                || {
+                    let state = self.state.lock();
+                    !state.buffer.is_empty() || state.writers == 0
+                },
+                crate::process::current_has_unblocked_signal,
+            );
+            if !resumed {
+                return Err(crate::errno::EINTR);
+            }
         }
     }
 
@@ -169,10 +176,21 @@ impl Pipe {
             if let Some(result) = action {
                 return result;
             }
-            sched::wait_until(self.channel(), || {
-                let state = self.state.lock();
-                state.buffer.len() < CAPACITY || state.readers == 0
-            });
+            let resumed = sched::wait_until_interruptible(
+                self.channel(),
+                || {
+                    let state = self.state.lock();
+                    state.buffer.len() < CAPACITY || state.readers == 0
+                },
+                crate::process::current_has_unblocked_signal,
+            );
+            if !resumed {
+                return if written > 0 {
+                    Ok(written)
+                } else {
+                    Err(crate::errno::EINTR)
+                };
+            }
         }
         Ok(written)
     }

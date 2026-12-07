@@ -183,6 +183,7 @@ fn map_number(number: u32) -> Sys {
         252 => Sys::ExitGroup,
         258 => Sys::SetTidAddress,
         265 => Sys::ClockGettime,
+        266 => Sys::ClockGetres,
         270 => Sys::Tgkill,
         300 => Sys::Fstatat,
         305 => Sys::Readlinkat,
@@ -192,6 +193,7 @@ fn map_number(number: u32) -> Sys {
         355 => Sys::Getrandom,
         386 => Sys::Rseq,
         403 => Sys::ClockGettime64,
+        406 => Sys::ClockGetres64,
         5 => Sys::Open,
         8 => Sys::Creat,
         10 => Sys::Unlink,
@@ -396,6 +398,10 @@ impl Platform for X86_32Platform {
     }
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()
+    }
+
+    fn clock_resolution_ns(&self) -> u64 {
+        interrupts::uptime_resolution_ns()
     }
     fn fresh_regs(&self, entry: u64, stack: u64) -> UserRegs {
         let mut regs = UserRegs::default();

@@ -23,7 +23,7 @@ La red se construye en paralelo con el runtime: Node puede arrancar sin Internet
 |---:|---|---|---:|---|
 | 0 | Base — H0–H6, T y G1 | Arranque, memoria, scheduler, modo usuario, Unicode, consola, VFS e initramfs | 34 | ✅ Base completada |
 | 1 | H7 — Procesos y terminal | Pipes, procesos, señales básicas, grupos, shell y terminal | 9–14 | 🔄 2 bloques completos y 2 parciales de 9; pendientes PTY, job control completo, sandbox y validar AArch64 |
-| 2 | H8 — Almacenamiento | VirtIO-blk, caché, ext2, persistencia tras reinicio | 8–12 | ✅ Primera ruta persistente validada; faltan funciones avanzadas de filesystem |
+| 2 | H8 — Almacenamiento | VirtIO-blk, caché, ext2, persistencia tras reinicio | 8–12 | 🔄 5/7 bloques completos; pendientes montaje VFS en vivo y cobertura ampliada de filesystem |
 | 3 | G2 — Guardian protegido | El kernel bloquea escrituras a la región protegida, también desde root | 2–3 | ✅ Validado en QEMU |
 | 4 | H9 — Plataforma Node.js y desarrollo web | ABI, threads, ELF dinámico, V8, Node, npm y frameworks | 20–40 | 🔄 2 bloques completos y 3 parciales de 14; Node/V8 todavía no iniciado |
 | 5 | H10 — Red | VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS para aplicaciones | 15–30 | ⏳ Pendiente; se solapa con H9 |
@@ -34,7 +34,7 @@ La red se construye en paralelo con el runtime: Node puede arrancar sin Internet
 | 10 | H14 — Servidores y VPS | UEFI, ACPI, drivers y despliegue físico/cloud | 15–25 | ⏳ Pendiente |
 | 11 | H15 — Raspberry Pi 4/5 | Arranque y periféricos en hardware real | 15–30 | ⏳ Pendiente |
 | 12 | H16 — Escritorio | Gráficos, USB, ratón y audio | 40–80 | ⏳ Pendiente |
-| 13 | Extra — IRON Browser | Motor HTML/DOM, CSS, layout, renderizado, JavaScript propio y networking | 190–990 (restante) | 🔄 B1 ✅ en Linux y como proceso de usuario en IRON OS (x86-64/x86-32 en QEMU; AArch64 sólo compila), con navegador interactivo en modo texto; ⏳ falta B2–B8 (ventana, CSS ampliado, JavaScript, red/TLS); no bloquea H9–H16 |
+| 13 | Extra — IRON Browser | Motor HTML/DOM, CSS, layout, renderizado, JavaScript propio y networking | 190–990 (restante) | 🔄 B1 ✅ (Linux e IRON OS en QEMU x86-64, x86-32 y AArch64), navegador interactivo en modo texto; B5 🔄 TLS 1.3, HTTP/1.1 y búsquedas reales funcionando en Linux (en IRON OS falta H10); formularios sin JavaScript; ⏳ falta ventana gráfica (B2/B7), CSS ampliado (B3), JavaScript (B4) |
 
 **Regla de avance:** trabajar por bloques verificables y cerrar objetivos grandes. Durante el desarrollo se ejecutan pruebas unitarias, de integración y QEMU focalizadas según el cambio. `scripts/test-all.sh` se reserva para el cierre de un hito grande o una validación de release; no se ejecuta tras cada cambio pequeño.
 
@@ -71,12 +71,20 @@ Este extra **no bloquea ni retrasa H9 (Node.js), H10 (red), H12 (Claude Code) ni
 
 ### Fases del navegador
 
-- ✅ **B1 — HTML y renderizado inicial:** tokenizador/parser HTML, DOM, parser CSS básico, cascada, selectores, box model, layout block/inline, display list y rasterizador por software, con barra monocroma y logo de IRON. Hecho en `apps/iron-browser/`: el CLI de Linux genera PNG/PPM y `/bin/iron-browser` ejecuta el mismo pipeline como proceso de usuario en IRON OS. `scripts/test-iron-browser.sh` comprueba en QEMU x86-64/x86-32 que la salida coincide byte a byte con la de Linux; en AArch64 sólo se ha compilado. Adelanto: `iron-browser` abre un navegador interactivo a pantalla completa en la consola de texto de IRON OS (enlaces, historial, páginas `iron://`, archivos del VFS); la red y las búsquedas muestran que aún no hay conexión.
+- ✅ **B1 — HTML y renderizado inicial:** tokenizador/parser HTML, DOM, parser CSS básico, cascada, selectores, box model, layout block/inline, display list y rasterizador por software, con barra monocroma y logo de IRON. Hecho en `apps/iron-browser/`: el CLI de Linux genera PNG/PPM y `/bin/iron-browser` ejecuta el mismo pipeline como proceso de usuario en IRON OS. `scripts/test-iron-browser.sh` comprueba en QEMU x86-64/x86-32 que la salida coincide byte a byte con la de Linux; también en AArch64 desde que hay `qemu-system-aarch64`. Adelanto: `iron-browser` abre un navegador interactivo a pantalla completa en la consola de texto de IRON OS (enlaces, historial, páginas `iron://`, archivos del VFS); la red y las búsquedas muestran que aún no hay conexión.
 - ⏳ **B2 — Plataforma gráfica:** ventana, entrada de teclado/ratón, fuentes, imágenes y salida gráfica mediante una API de plataforma desacoplada.
 - ⏳ **B3 — CSS avanzado:** flexbox, grid, posicionamiento, tipografía, medidas, pseudo-clases y recálculo de layout.
 - ⏳ **B4 — JavaScript propio:** lexer, parser, bytecode/VM, objetos, funciones, GC, event loop y bindings DOM. Sin V8, SpiderMonkey, JavaScriptCore ni Boa.
-- ⏳ **B5 — Red:** HTTP, HTTPS, URL, carga de recursos, políticas de origen y certificados, usando la interfaz de red del sistema.
-- ⏳ **B6 — Web APIs:** módulos, promesas, timers, eventos, formularios, Canvas 2D y almacenamiento.
+- 🔄 **B5 — Red:** HTTP, HTTPS, URL, carga de recursos, políticas de origen y certificados, usando la interfaz de red del sistema.
+  - ✅ **B5.1 Criptografía propia** (`iron-net`): SHA-256/384/512, HMAC, HKDF, X25519, AES-128/256-GCM, ChaCha20-Poly1305, RSA PKCS #1 v1.5 y PSS, ECDSA P-256/P-384, verificadas con los vectores de los RFC y con las raíces del sistema.
+  - ✅ **B5.2 TLS 1.3 propio:** handshake, programa de claves (RFC 8448), registros cifrados, X.509, cadena hasta raíces de confianza, nombre de host y fechas. Probado contra Wikipedia, Google, GitHub y DuckDuckGo.
+  - ✅ **B5.3 HTTP/1.1 y URLs:** redirecciones, chunked, cookies, POST de formularios, `meta refresh`, ISO-8859-1→UTF-8.
+  - ✅ **B5.4 Navegación real en Linux:** direcciones, enlaces relativos y búsquedas (DuckDuckGo Lite por defecto; `!g` Google, `!b` Bing, `!w` Wikipedia) en el navegador de texto.
+  - ⏳ **B5.5 En IRON OS:** necesita la red del kernel (H10: driver, TCP/IP, DNS, sockets).
+  - ⏳ **B5.6 Subrecursos:** hojas CSS externas e imágenes.
+- 🔄 **B6 — Web APIs:** módulos, promesas, timers, eventos, formularios, Canvas 2D y almacenamiento.
+  - ✅ **B6.1 Formularios sin JavaScript:** campos de texto, contraseñas, casillas, radios, `select`, `textarea` y botones, con envío GET y POST.
+  - ⏳ **B6.2 APIs que necesitan JavaScript** (depende de B4).
 - ⏳ **B7 — Integración IRON OS:** backend de archivos, memoria, procesos, red, gráficos y entrada sobre APIs reales de IRON OS. No se declara integrado hasta que existan y estén probadas las capacidades requeridas.
 - ⏳ **B8 — Seguridad y compatibilidad:** aislamiento de páginas, límites de recursos, pruebas de conformidad, estabilidad y compatibilidad progresiva.
 
@@ -279,10 +287,17 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 
 **Prueba:** `iron-check` valida procesos, señales, grupos/sesiones, tuberías y TTY en QEMU x86-64/i386; el harness prueba la shell con tuberías y redirecciones. AArch64 compila, pero su runtime requiere un emulador de sistema disponible. Para cerrar H7 faltan PTY, job control completo, scripts y sandbox por programa. `PT_INTERP` se coordina con H9 para evitar duplicar el cargador ELF.
 
-### H8 — Almacenamiento ✅ (primera ruta persistente)
-H8.1: driver PCI VirtIO-blk legacy operativo (256 descriptores DMA), lectura/escritura por sectores, `FLUSH` y E/S por byte con read-modify-write. H8.2: ext2 conservador (bloques de 1/2/4 KiB, grupos, inodos, directorios lineales y bloques directos/indirectos hasta triple indirecto); asigna bloques e inodos, crea directorios/archivos, sobrescribe y amplía archivos, y mantiene bitmaps/contadores. H8.3: caché LRU write-back de 16 páginas de 4 KiB con expulsión dirty y `FLUSH`. H8.4: importación del árbol ext2 a `/mnt` en VFS y sincronización explícita desde VFS a ext2 (`mount-ext2`, `sync-ext2`, `umount-ext2`); el sync recorre directorios anidados y propaga altas/cambios de archivos/directorios, no borrados ni symlinks. `scripts/test-ext2.sh` crea una imagen ext2, escribe un archivo nuevo de 100 KiB (más de 16 páginas de caché), crea `/app/bin/node`, importa a VFS, modifica desde VFS, sincroniza, reinicia y verifica los contenidos; `e2fsck -fn` termina sin errores. `scripts/test-storage.sh` valida persistencia del driver VirtIO. Ambas pruebas pasan en QEMU. Pendiente: montaje VFS en vivo (ahora snapshot + sync), truncado/liberación de bloques, borrado/renombrado, symlinks, particiones/GPT, multigrupo y pruebas concurrentes. ext4, AHCI y NVMe no están implementados.
+### H8 — Almacenamiento 🔄
 
-**Prueba superada:** persistencia VirtIO, importación/sync ext2, reinicio, lectura de datos, archivos de más de 100 KiB, expulsión de caché y `e2fsck -fn`. `scripts/test-storage.sh` y `scripts/test-ext2.sh` pasan en QEMU. Pendiente de una fase posterior: montaje VFS en vivo, borrado/renombrado, symlinks, particiones/GPT, ext4 y drivers AHCI/NVMe.
+- ✅ **H8.1 — VirtIO-blk:** driver PCI legacy, negociación de features, virtqueue DMA de 256 descriptores, lectura/escritura por sectores, `FLUSH` y E/S por byte con read-modify-write.
+- ✅ **H8.2 — ext2 base:** bloques de 1/2/4 KiB, grupos, inodos, directorios lineales, bloques directos y hasta triple indirecto; asignación de inodos/bloques y contadores de grupo/superbloque.
+- ✅ **H8.3 — Caché de bloques:** LRU write-back de 16 páginas de 4 KiB, expulsión dirty, `FLUSH` y contadores de hits/misses/writebacks.
+- ✅ **H8.4 — Importación y sync snapshot:** importa directorios/archivos desde ext2 a `/mnt` y sincroniza altas/cambios explícitamente. No es un montaje VFS vivo: el estado se importa y se persiste mediante `sync-ext2`.
+- ✅ **H8.5 — Mutaciones persistentes:** `sync_vfs_files` propaga borrados, renombrados, truncados/reemplazos, directorios vacíos y symlinks rápidos y con bloques. La liberación recursiva recupera bloques directos, indirectos, dobles y triples, inodos y contadores de grupo/superbloque. La prueba QEMU encoge un archivo de 100 KiB a 1 KiB, borra `/created.txt`, mueve `/app/bin/node`, elimina `/app/bin`, crea dos symlinks (uno inline y otro block-backed), reinicia y verifica los resultados; `e2fsck -fn` pasa sin inconsistencias.
+- ⏳ **H8.6 — Montaje VFS en vivo:** coherencia inmediata VFS/ext2, operaciones concurrentes, actualización incremental y recuperación ante cortes durante escrituras. Actualmente se usa importación snapshot + sync explícito.
+- ⏳ **H8.7 — Cobertura de almacenamiento ampliada:** particiones/GPT, multigrupo probado en imágenes mayores, pruebas concurrentes/estrés, ext4 y drivers AHCI/NVMe. No están implementados.
+
+**Pruebas:** `scripts/test-storage.sh` valida persistencia del driver VirtIO. `scripts/test-ext2.sh` valida asignación y liberación, caché, importación/sync de directorios y symlinks, borrados, renombrados, truncado, reinicio y `e2fsck -fn`. Ambos scripts pasan en QEMU x86-64.
 
 ### G2 — Guardian intocable ✅
 El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, también en operaciones por bytes, read-modify-write y write-back de caché. `scripts/test-guardian-protection.py` intenta escrituras dentro y cruzando el límite y verifica que el hash de los 16 MiB protegidos no cambia. Validado en QEMU. Los futuros drivers de almacenamiento deberán aplicar la misma política.

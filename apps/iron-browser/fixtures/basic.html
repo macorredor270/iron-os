@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>IRON Browser &mdash; B1</title>
+  <style>
+    /* Fixture B1: estética monocroma de IRON OS. */
+    body { margin: 0; color: #111111; background: #ffffff }
+    header { background: #000000; color: #ffffff; padding: 12px 16px }
+    header h1 { margin: 0; font-size: 24px }
+    header p { margin: 4px 0 0 0; color: #bbbbbb }
+    main { padding: 0 16px }
+    .card { border: 2px solid #000; padding: 8px 12px; margin: 16px 0 }
+    .card > h2 { margin: 0 0 8px 0; font-size: 16px; text-transform: uppercase }
+    #estado { background: #eeeeee }
+    .ok { font-weight: bold }
+    .nota { color: #555555; font-size: 11px }
+    p.centro { text-align: center }
+    a:hover { color: red }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>IRON Browser</h1>
+    <p>Motor propio &middot; Rust &middot; sin dependencias</p>
+  </header>
+  <main>
+    <div class="card" id="estado">
+      <h2>Estado B1</h2>
+      <p>HTML, DOM, CSS, layout y <span class="ok">rasterizador</span> funcionando en <b>Linux</b> y en <b>IRON OS</b>.</p>
+    </div>
+    <div class="card">
+      <h2>Componentes</h2>
+      <ul>
+        <li>Tokenizador y parser HTML</li>
+        <li>Cascada CSS con herencia</li>
+        <li>Layout block e inline</li>
+      </ul>
+      <ol>
+        <li>Display list</li>
+        <li>Rasterizador por software</li>
+      </ol>
+    </div>
+    <pre>pipeline:  html -&gt; dom -&gt; css -&gt; layout -&gt; paint</pre>
+    <p class="centro">Hecho desde cero &copy; IRON OS<br><span class="nota">Sin red, sin JavaScript y sin GUI todavía.</span></p>
+  </main>
+</body>
+</html>

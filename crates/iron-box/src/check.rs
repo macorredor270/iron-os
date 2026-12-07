@@ -64,7 +64,12 @@ fn check_termios_raw() {
     // The test harness sends exactly one byte after this process has switched
     // to noncanonical mode. With VMIN=1/VTIME=0, read returns that byte at once.
     let mut byte = [0u8; 1];
-    let count = sys::read(0, &mut byte).unwrap_or_else(|_| fail("raw console read failed"));
+    let count = loop {
+        match sys::read(0, &mut byte) {
+            Err(sys::EINTR) => continue,
+            result => break result.unwrap_or_else(|_| fail("raw console read failed")),
+        }
+    };
     if count != 1 || byte[0] != b'R' {
         fail("raw console read returned the wrong byte");
     }
@@ -85,14 +90,17 @@ fn check_tty_signals() {
     }
 
     SIGNAL_SEEN.store(0, Ordering::SeqCst);
-    sys::sigaction(
-        2,
-        check_signal_handler as *const () as usize,
-        sys::SA_RESTART,
-    )
-    .unwrap_or_else(|_| fail("SIGINT handler install failed"));
+    sys::sigaction(2, check_signal_handler as *const () as usize, 0)
+        .unwrap_or_else(|_| fail("SIGINT handler install failed"));
     let mut byte = [0u8; 1];
-    if sys::read(0, &mut byte) != Err(sys::EINTR) {
+    let read_result = sys::read(0, &mut byte);
+    if read_result != Err(sys::EINTR) {
+        let reason = match read_result {
+            Ok(count) => alloc::format!("VINTR read returned {count} bytes (first={})", byte[0]),
+            Err(error) => alloc::format!("VINTR read returned errno {error}"),
+        };
+        let _ = sys::write_all(2, reason.as_bytes());
+        let _ = sys::write_all(2, b"\n");
         fail("VINTR did not interrupt the canonical console read");
     }
     if SIGNAL_SEEN.load(Ordering::SeqCst) != 2 {
@@ -438,6 +446,43 @@ fn check_fork_exec_wait() {
     }
 }
 
+fn check_job_control() {
+    let child = sys::fork().unwrap_or_else(|_| fail("job-control fork failed"));
+    if child == 0 {
+        // Stay in user mode but cross the syscall boundary continuously so
+        // pending signals are observed without depending on an input device.
+        loop {
+            let _ = sys::getpid();
+            core::hint::spin_loop();
+        }
+    }
+
+    sys::kill(child, sys::SIGSTOP).unwrap_or_else(|_| fail("SIGSTOP delivery failed"));
+    let (stopped, stop_status) =
+        sys::waitpid(child, sys::WUNTRACED).unwrap_or_else(|_| fail("waitpid(WUNTRACED) failed"));
+    if stopped != child as usize
+        || stop_status & 0xff != 0x7f
+        || (stop_status >> 8) & 0xff != sys::SIGSTOP as i32
+    {
+        fail("SIGSTOP did not produce the Linux stopped wait status");
+    }
+
+    sys::kill(child, sys::SIGCONT).unwrap_or_else(|_| fail("SIGCONT delivery failed"));
+    let (continued, continue_status) =
+        sys::waitpid(child, sys::WCONTINUED).unwrap_or_else(|_| fail("waitpid(WCONTINUED) failed"));
+    if continued != child as usize || continue_status != 0xffff {
+        fail("SIGCONT did not produce the Linux continued wait status");
+    }
+
+    sys::kill(child, sys::SIGTERM).unwrap_or_else(|_| fail("SIGTERM cleanup failed"));
+    let (reaped, exit_status) =
+        sys::waitpid(child, 0).unwrap_or_else(|_| fail("job-control child reap failed"));
+    if reaped != child as usize || exit_status != sys::SIGTERM as i32 {
+        fail("continued child did not exit with SIGTERM");
+    }
+    let _ = sys::write_all(1, b"JOB-CONTROL-STOP-CONTINUE-OK\n");
+}
+
 fn check_signals() {
     SIGNAL_SEEN.store(0, Ordering::SeqCst);
     sys::sigaction(
@@ -633,6 +678,8 @@ fn main() -> i32 {
     check_epoll();
     let _ = sys::write_all(1, b"[check] private futex ABI\n");
     check_private_futex_abi();
+    let _ = sys::write_all(1, b"[check] job control\n");
+    check_job_control();
     let _ = sys::write_all(1, b"[check] signals\n");
     check_signals();
     let _ = sys::write_all(1, b"[check] termios raw\n");

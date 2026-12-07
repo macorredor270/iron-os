@@ -99,6 +99,7 @@ pub trait Platform: Sync {
     fn free_frame(&self, physical: u64);
     fn console_write(&self, bytes: &[u8]);
     fn uptime_ns(&self) -> u64;
+    fn clock_resolution_ns(&self) -> u64 { 1 }
     /// Builds clean initial user registers for entry at `entry` with user stack `stack`.
     fn fresh_regs(&self, entry: u64, stack: u64) -> UserRegs;
     /// Writes `value` to the syscall return register in `regs`.
@@ -214,11 +215,16 @@ pub struct Context {
 static CURRENT: AtomicPtr<Context> = AtomicPtr::new(core::ptr::null_mut());
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static WAIT_EVENT: AtomicU64 = AtomicU64::new(0);
+static PROCESS_STATE_EVENT: AtomicU64 = AtomicU64::new(0);
 static VFORK_EVENT: AtomicU64 = AtomicU64::new(0);
 static PROC_TABLE: SpinLock<ProcTable> = SpinLock::new(ProcTable::new());
 
 fn wait_channel() -> usize {
     &WAIT_EVENT as *const AtomicU64 as usize
+}
+
+fn process_state_channel() -> usize {
+    &PROCESS_STATE_EVENT as *const AtomicU64 as usize
 }
 
 fn vfork_channel() -> usize {
@@ -228,7 +234,40 @@ fn vfork_channel() -> usize {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProcState {
     Running,
+    Stopped { signal: u32, reported: bool },
     Zombie { exit_code: i32, wait_status: i32 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WaitEvent {
+    Exited {
+        pid: u32,
+        status: i32,
+        tid: ThreadId,
+    },
+    Stopped {
+        pid: u32,
+        signal: u32,
+    },
+    Continued {
+        pid: u32,
+    },
+}
+
+impl WaitEvent {
+    fn pid(self) -> u32 {
+        match self {
+            Self::Exited { pid, .. } | Self::Stopped { pid, .. } | Self::Continued { pid } => pid,
+        }
+    }
+
+    fn status(self) -> i32 {
+        match self {
+            Self::Exited { status, .. } => status,
+            Self::Stopped { signal, .. } => ((signal as i32) << 8) | 0x7f,
+            Self::Continued { .. } => 0xffff,
+        }
+    }
 }
 
 struct ProcEntry {
@@ -244,6 +283,7 @@ struct ProcEntry {
     /// A vfork parent may resume only after the child execs or exits.
     vfork_done: bool,
     pending_signals: u64,
+    continued: bool,
 }
 
 struct ProcTable {
@@ -278,6 +318,7 @@ impl ProcTable {
             execed,
             vfork_done,
             pending_signals: 0,
+            continued: false,
         });
     }
 
@@ -442,9 +483,32 @@ impl ProcTable {
         };
         let mut tids = Vec::new();
         for entry in &mut self.entries {
-            if matches!(entry.state, ProcState::Running) && matches_target(entry) {
+            if matches!(entry.state, ProcState::Zombie { .. }) || !matches_target(entry) {
+                continue;
+            }
+            if signal == 18 {
+                // SIGCONT resumes a stopped process even if SIGCONT itself is
+                // blocked or ignored. It also discards pending stop signals.
+                if matches!(entry.state, ProcState::Stopped { .. }) {
+                    entry.state = ProcState::Running;
+                    entry.continued = true;
+                    entry.pending_signals &=
+                        !((1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21));
+                }
+                entry.pending_signals |= 1u64 << 17;
+                tids.push(entry.thread_id);
+            } else if matches!(entry.state, ProcState::Running)
+                || (signal == 9 && matches!(entry.state, ProcState::Stopped { .. }))
+            {
                 if signal != 0 {
+                    if signal == 9 {
+                        entry.state = ProcState::Running;
+                    }
                     entry.pending_signals |= 1u64 << (signal - 1);
+                    // A pending stop signal supersedes a not-yet-delivered CONT.
+                    if matches!(signal, 19..=22) {
+                        entry.pending_signals &= !(1u64 << 17);
+                    }
                 }
                 tids.push(entry.thread_id);
             }
@@ -469,7 +533,7 @@ impl ProcTable {
         if self.entries.iter().any(|entry| {
             entry.pgid == pgid
                 && entry.sid == caller_sid
-                && matches!(entry.state, ProcState::Running)
+                && !matches!(entry.state, ProcState::Zombie { .. })
         }) {
             Ok(())
         } else {
@@ -483,8 +547,28 @@ impl ProcTable {
         }
         let mut tids = Vec::new();
         for entry in &mut self.entries {
-            if entry.pgid == pgid && matches!(entry.state, ProcState::Running) {
+            if entry.pgid != pgid || matches!(entry.state, ProcState::Zombie { .. }) {
+                continue;
+            }
+            if signal == 18 {
+                if matches!(entry.state, ProcState::Stopped { .. }) {
+                    entry.state = ProcState::Running;
+                    entry.continued = true;
+                    entry.pending_signals &=
+                        !((1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21));
+                }
+                entry.pending_signals |= 1u64 << 17;
+                tids.push(entry.thread_id);
+            } else if matches!(entry.state, ProcState::Running)
+                || (signal == 9 && matches!(entry.state, ProcState::Stopped { .. }))
+            {
+                if signal == 9 {
+                    entry.state = ProcState::Running;
+                }
                 entry.pending_signals |= 1u64 << (signal - 1);
+                if matches!(signal, 19..=22) {
+                    entry.pending_signals &= !(1u64 << 17);
+                }
                 tids.push(entry.thread_id);
             }
         }
@@ -503,16 +587,114 @@ impl ProcTable {
         else {
             return 0;
         };
-        let ready = entry.pending_signals & !blocked;
+        const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+        let ready = entry.pending_signals & (!blocked | UNBLOCKABLE);
         entry.pending_signals &= !ready;
         ready
     }
 
     fn has_unblocked_signals(&self, pid: u32, blocked: u64, ignored: u64) -> bool {
+        const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
         self.entries
             .iter()
             .find(|entry| entry.pid == pid && matches!(entry.state, ProcState::Running))
-            .is_some_and(|entry| entry.pending_signals & !blocked & !ignored != 0)
+            .is_some_and(|entry| entry.pending_signals & (!blocked | UNBLOCKABLE) & !ignored != 0)
+    }
+
+    fn stop(&mut self, pid: u32, signal: u32) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.pid == pid && matches!(entry.state, ProcState::Running))
+        else {
+            return false;
+        };
+        entry.state = ProcState::Stopped {
+            signal,
+            reported: false,
+        };
+        entry.continued = false;
+        true
+    }
+
+    fn is_stopped(&self, pid: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.pid == pid && matches!(entry.state, ProcState::Stopped { .. }))
+    }
+
+    fn find_wait_event(
+        &self,
+        ppid: u32,
+        pgid: u32,
+        target: i32,
+        options: u64,
+    ) -> Result<Option<WaitEvent>, i64> {
+        const WUNTRACED: u64 = 2;
+        const WCONTINUED: u64 = 8;
+        let mut any_child = false;
+        for entry in &self.entries {
+            if !Self::matches(entry, ppid, pgid, target) {
+                continue;
+            }
+            any_child = true;
+            match entry.state {
+                ProcState::Zombie { wait_status, .. } => {
+                    return Ok(Some(WaitEvent::Exited {
+                        pid: entry.pid,
+                        status: wait_status,
+                        tid: entry.thread_id,
+                    }));
+                }
+                ProcState::Stopped { signal, reported }
+                    if options & WUNTRACED != 0 && !reported =>
+                {
+                    return Ok(Some(WaitEvent::Stopped {
+                        pid: entry.pid,
+                        signal,
+                    }));
+                }
+                ProcState::Running if options & WCONTINUED != 0 && entry.continued => {
+                    return Ok(Some(WaitEvent::Continued { pid: entry.pid }));
+                }
+                _ => {}
+            }
+        }
+        if any_child { Ok(None) } else { Err(ECHILD) }
+    }
+
+    fn has_wait_event(&self, ppid: u32, pgid: u32, target: i32, options: u64) -> bool {
+        matches!(
+            self.find_wait_event(ppid, pgid, target, options),
+            Ok(Some(_)) | Err(_)
+        )
+    }
+
+    /// Commits a wait event only after the parent has received its status.
+    /// Returns a thread ID only for exited children, which must then be joined.
+    fn consume_wait_event(&mut self, ppid: u32, event: WaitEvent) -> Option<ThreadId> {
+        match event {
+            WaitEvent::Exited { pid, .. } => self.reap(ppid, pid),
+            WaitEvent::Stopped { pid, .. } => {
+                let entry = self.entries.iter_mut().find(|entry| entry.pid == pid)?;
+                match &mut entry.state {
+                    ProcState::Stopped { reported, .. } => {
+                        *reported = true;
+                        Some(0)
+                    }
+                    _ => None,
+                }
+            }
+            WaitEvent::Continued { pid } => {
+                let entry = self.entries.iter_mut().find(|entry| entry.pid == pid)?;
+                if entry.continued {
+                    entry.continued = false;
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     fn mark_exec(&mut self, pid: u32) {
@@ -565,6 +747,7 @@ impl ProcTable {
 
     /// Finds a completed child without consuming it. `wait4` must first copy
     /// status/rusage into user memory; an EFAULT must leave the zombie waitable.
+    #[cfg(test)]
     fn find_waitable(
         &self,
         ppid: u32,
@@ -584,6 +767,7 @@ impl ProcTable {
         if any_child { Ok(None) } else { Err(ECHILD) }
     }
 
+    #[cfg(test)]
     fn has_wait_result(&self, ppid: u32, pgid: u32, target: i32) -> bool {
         match self.find_waitable(ppid, pgid, target) {
             Ok(None) => false,
@@ -610,7 +794,7 @@ impl ProcTable {
         let removed = self.entries.swap_remove(pos);
         match removed.state {
             ProcState::Zombie { exit_code, .. } => Some((exit_code, removed.thread_id)),
-            ProcState::Running => None,
+            ProcState::Running | ProcState::Stopped { .. } => None,
         }
     }
 }
@@ -781,6 +965,10 @@ impl UserSpace for Context {
 
     fn uptime_ns(&self) -> u64 {
         platform().uptime_ns()
+    }
+
+    fn clock_resolution_ns(&self) -> u64 {
+        platform().clock_resolution_ns()
     }
 
     /// xorshift64*: NOT cryptographically secure (hardware RNG pending).
@@ -1385,7 +1573,6 @@ fn sys_execve(context: &mut Context, regs: &mut UserRegs, args: [u64; 6]) -> Sys
 }
 
 /// Validates the wait4 option subset implemented by the process table.
-/// Stopped/continued child states do not exist until signal delivery is added.
 fn validate_wait_options(options: u64) -> Result<(), i64> {
     const WNOHANG: u64 = 1;
     const WUNTRACED: u64 = 2;
@@ -1394,7 +1581,7 @@ fn validate_wait_options(options: u64) -> Result<(), i64> {
     const KNOWN: u64 = WNOHANG | WUNTRACED | WCONTINUED | WALL;
     if options & !KNOWN != 0 {
         Err(EINVAL)
-    } else if options & !WNOHANG != 0 {
+    } else if options & WALL != 0 {
         Err(ENOSYS)
     } else {
         Ok(())
@@ -1419,13 +1606,13 @@ fn sys_wait(
     }
     let parent_pid = context.process.pid;
     let (_, pgid, _) = PROC_TABLE.lock().ids(parent_pid);
-    let (child_pid, wait_status) = loop {
+    let event = loop {
         let status = PROC_TABLE
             .lock()
-            .find_waitable(parent_pid, pgid, target_pid);
+            .find_wait_event(parent_pid, pgid, target_pid, options);
         match status {
             Err(error) => return -error,
-            Ok(Some((pid, wait_status, _))) => break (pid, wait_status),
+            Ok(Some(event)) => break event,
             Ok(None) if options & WNOHANG != 0 => return 0,
             Ok(None) => {
                 let ready = sched::wait_until_interruptible(
@@ -1433,7 +1620,7 @@ fn sys_wait(
                     || {
                         PROC_TABLE
                             .lock()
-                            .has_wait_result(parent_pid, pgid, target_pid)
+                            .has_wait_event(parent_pid, pgid, target_pid, options)
                     },
                     || {
                         PROC_TABLE.lock().has_unblocked_signals(
@@ -1449,18 +1636,18 @@ fn sys_wait(
             }
         }
     };
-    // Do not reap yet: a bad pointer must return EFAULT while leaving the
-    // completed child available to a later wait4 call.
+    let wait_status = event.status();
+    // A bad status pointer must leave exit/stop/continue events reportable.
     if wstatus_ptr != 0 && !context.copy_to_user(wstatus_ptr, &wait_status.to_le_bytes()) {
         return -EFAULT;
     }
-    let Some(child_tid) = PROC_TABLE.lock().reap(parent_pid, child_pid) else {
+    let Some(child_tid) = PROC_TABLE.lock().consume_wait_event(parent_pid, event) else {
         return -ECHILD;
     };
     if child_tid != 0 {
         sched::join(child_tid);
     }
-    child_pid as i64
+    event.pid() as i64
 }
 
 /// Changes the console's foreground process group. The requested group must
@@ -1483,11 +1670,28 @@ pub fn signal_terminal_foreground_group(signal: u32) -> Result<(), i64> {
             sched::wake_thread(tid);
         }
     }
+    if signal == 18 {
+        sched::wake(wait_channel());
+        sched::wake(process_state_channel());
+    }
     Ok(())
 }
 
 /// True when a generated signal is neither blocked nor ignored by this task.
 /// TTY reads use this to distinguish EINTR from an ignored/blocked VINTR byte.
+/// True when a blocking user syscall must return to the syscall boundary so
+/// `deliver_pending` can process a queued unblocked signal.
+pub fn current_has_unblocked_signal() -> bool {
+    let Some(context) = current() else {
+        return false;
+    };
+    PROC_TABLE.lock().has_unblocked_signals(
+        context.process.pid,
+        context.process.signals.blocked,
+        context.process.signals.ignored_mask(),
+    )
+}
+
 pub fn current_signal_interrupts(signal: u32) -> bool {
     if !(1..=64).contains(&signal) {
         return false;
@@ -1503,11 +1707,6 @@ fn queue_signal(context: &Context, target: i32, signal: u32) -> i64 {
     if signal > 64 {
         return -EINVAL;
     }
-    // Stop/continue job-control states are not implemented yet; accepting
-    // these signals without changing scheduler/process state would lie.
-    if matches!(signal, 19..=22) {
-        return -ENOSYS;
-    }
     let targets = match PROC_TABLE
         .lock()
         .signal_targets(context.process.pid, target, signal)
@@ -1520,6 +1719,10 @@ fn queue_signal(context: &Context, target: i32, signal: u32) -> i64 {
             if tid != 0 {
                 sched::wake_thread(tid);
             }
+        }
+        if signal == 18 {
+            sched::wake(wait_channel());
+            sched::wake(process_state_channel());
         }
     }
     0
@@ -1557,9 +1760,20 @@ fn deliver_pending(
             continue; // SIG_IGN
         }
         if action.handler == 0 {
-            // Linux's default-ignored signals. SIGCONT is harmless here because
-            // this kernel has no stopped task state yet.
+            // Linux's default-ignored signals.
             if matches!(signal, 17 | 18 | 23 | 28 | 29) {
+                continue;
+            }
+            if matches!(signal, 19..=22) {
+                let pid = context.process.pid;
+                if PROC_TABLE.lock().stop(pid, signal) {
+                    // Notify wait4(WUNTRACED), then sleep until SIGCONT or
+                    // SIGKILL changes the process state and wakes this task.
+                    sched::wake(wait_channel());
+                    sched::wait_until(process_state_channel(), || {
+                        !PROC_TABLE.lock().is_stopped(pid)
+                    });
+                }
                 continue;
             }
             finish(128 + signal as i32, signal as i32);
@@ -2146,13 +2360,72 @@ mod tests {
     }
 
     #[test]
-    fn wait_options_reject_stop_continue_states_until_job_control_exists() {
+    fn wait_options_accept_exit_stop_continue_and_nohang_events() {
         assert_eq!(validate_wait_options(0), Ok(()));
         assert_eq!(validate_wait_options(1), Ok(()));
-        assert_eq!(validate_wait_options(2), Err(ENOSYS));
-        assert_eq!(validate_wait_options(8), Err(ENOSYS));
+        assert_eq!(validate_wait_options(2), Ok(()));
+        assert_eq!(validate_wait_options(8), Ok(()));
+        assert_eq!(validate_wait_options(1 | 2 | 8), Ok(()));
         assert_eq!(validate_wait_options(0x4000_0000), Err(ENOSYS));
         assert_eq!(validate_wait_options(4), Err(EINVAL));
+    }
+
+    #[test]
+    fn process_table_reports_stopped_and_continued_wait_events_once() {
+        let mut table = ProcTable::new();
+        table.register(10, 0, 10, 10, 1, true, true);
+        table.register(11, 10, 10, 10, 2, false, true);
+
+        assert!(table.stop(11, 20));
+        assert_eq!(
+            table.find_wait_event(10, 10, -1, 2),
+            Ok(Some(WaitEvent::Stopped {
+                pid: 11,
+                signal: 20
+            }))
+        );
+        assert_eq!(
+            table.consume_wait_event(
+                10,
+                WaitEvent::Stopped {
+                    pid: 11,
+                    signal: 20
+                }
+            ),
+            Some(0)
+        );
+        assert_eq!(table.find_wait_event(10, 10, -1, 2), Ok(None));
+
+        let tids = table.signal_targets(10, 11, 18).unwrap();
+        assert_eq!(tids, alloc::vec![2]);
+        assert!(!table.is_stopped(11));
+        assert_eq!(
+            table.find_wait_event(10, 10, -1, 8),
+            Ok(Some(WaitEvent::Continued { pid: 11 }))
+        );
+        assert_eq!(
+            table.consume_wait_event(10, WaitEvent::Continued { pid: 11 }),
+            Some(0)
+        );
+        assert_eq!(table.find_wait_event(10, 10, -1, 8), Ok(None));
+    }
+
+    #[test]
+    fn wait_event_status_matches_linux_stop_continue_encoding() {
+        assert_eq!(
+            WaitEvent::Stopped { pid: 9, signal: 20 }.status(),
+            (20 << 8) | 0x7f
+        );
+        assert_eq!(WaitEvent::Continued { pid: 9 }.status(), 0xffff);
+        assert_eq!(
+            WaitEvent::Exited {
+                pid: 9,
+                status: 7 << 8,
+                tid: 4
+            }
+            .status(),
+            7 << 8
+        );
     }
 
     #[test]

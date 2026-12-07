@@ -17,6 +17,7 @@ use crate::sync::SpinLock;
 use crate::text::{utf8, width};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const RAW_CAPACITY: usize = 4096;
 const LINE_CAPACITY: usize = 4096;
@@ -30,6 +31,7 @@ pub const VMIN: usize = 6;
 pub const VERASE: usize = 2;
 pub const VKILL: usize = 3;
 pub const VEOF: usize = 4;
+pub const VSUSP: usize = 10;
 
 /// The subset of Linux `termios` used by the single console TTY.
 ///
@@ -56,6 +58,7 @@ impl Termios {
         cc[VMIN] = 1;
         cc[8] = 0x11; // VSTART
         cc[9] = 0x13; // VSTOP
+        cc[VSUSP] = 0x1a; // VSUSP (Ctrl-Z)
         Self {
             iflag: 0o400, // ICRNL
             oflag: 0o5,   // OPOST | ONLCR
@@ -288,6 +291,8 @@ static RAW: SpinLock<Raw> = SpinLock::new(Raw {
 });
 static DISCIPLINE: SpinLock<LineDiscipline> = SpinLock::new(LineDiscipline::new());
 static OUTPUT: SpinLock<Option<fn(&[u8])>> = SpinLock::new(None);
+static SIGNAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+static LAST_SIGNAL: AtomicU32 = AtomicU32::new(0);
 
 fn channel() -> usize {
     &RAW as *const _ as usize
@@ -310,19 +315,30 @@ pub fn input(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    sched::without_interrupts(|| {
-        let mut raw = RAW.lock();
-        for &byte in bytes {
-            if raw.length == RAW_CAPACITY {
-                break; // full: drop, like a real UART overrun
-            }
-            let tail = (raw.head + raw.length) % RAW_CAPACITY;
-            raw.bytes[tail] = byte;
-            raw.length += 1;
+    // Interpret VINTR/VQUIT/VSUSP as soon as input arrives. A foreground
+    // program may be computing or blocked on a pipe rather than reading the
+    // terminal; waiting for its next read would make Ctrl-C/Ctrl-Z ineffective.
+    let settings = get_termios();
+    let mut queued = false;
+    for &byte in bytes {
+        if let Some(signal) = signal_number(byte, settings) {
+            let _ = deliver_tty_signal(signal, settings);
+            continue;
         }
-    });
-    sched::wake(channel());
-    crate::files::wake_poll();
+        sched::without_interrupts(|| {
+            let mut raw = RAW.lock();
+            if raw.length < RAW_CAPACITY {
+                let tail = (raw.head + raw.length) % RAW_CAPACITY;
+                raw.bytes[tail] = byte;
+                raw.length += 1;
+                queued = true;
+            }
+        });
+    }
+    if queued {
+        sched::wake(channel());
+        crate::files::wake_poll();
+    }
 }
 
 fn pop_raw() -> Option<u8> {
@@ -360,6 +376,8 @@ fn signal_number(byte: u8, settings: Termios) -> Option<u32> {
         Some(2) // SIGINT (VINTR)
     } else if byte == settings.cc[1] {
         Some(3) // SIGQUIT (VQUIT)
+    } else if byte == settings.cc[VSUSP] {
+        Some(20) // SIGTSTP (VSUSP)
     } else {
         None
     }
@@ -376,11 +394,27 @@ fn flush_input() {
 
 fn deliver_tty_signal(signal: u32, settings: Termios) -> bool {
     if settings.echo() {
-        let control = if signal == 2 { b"^C\r\n" } else { b"^\\\r\n" };
+        let control = match signal {
+            2 => b"^C\r\n".as_slice(),
+            3 => b"^\\\r\n".as_slice(),
+            20 => b"^Z\r\n".as_slice(),
+            _ => b"^?\r\n".as_slice(),
+        };
         echo(control);
     }
     flush_input();
-    let _ = crate::process::signal_terminal_foreground_group(signal);
+    LAST_SIGNAL.store(signal, Ordering::Release);
+    SIGNAL_EPOCH.fetch_add(1, Ordering::AcqRel);
+    echo(b"[TTY-SIGNAL-QUEUED-BEGIN]\r\n");
+    let queued = crate::process::signal_terminal_foreground_group(signal);
+    echo(if queued.is_ok() {
+        b"[TTY-SIGNAL-QUEUED-OK]\r\n"
+    } else {
+        b"[TTY-SIGNAL-QUEUED-ERR]\r\n"
+    });
+    // Wake a reader of the TTY even when it is blocked in a noncanonical
+    // read. It checks the signal epoch and returns EINTR to the syscall edge.
+    sched::wake(channel());
     crate::process::current_signal_interrupts(signal)
 }
 
@@ -473,11 +507,33 @@ pub fn read(buffer: &mut [u8]) -> Result<usize, i64> {
     if buffer.is_empty() {
         return Ok(0);
     }
+    let mut observed_signal = SIGNAL_EPOCH.load(Ordering::Acquire);
     loop {
         if let Some(count) = try_read(buffer)? {
             return Ok(count);
         }
-        wait_for_input();
+        let resumed = sched::wait_until_interruptible(
+            channel(),
+            || raw_pending() || SIGNAL_EPOCH.load(Ordering::Acquire) != observed_signal,
+            crate::process::current_has_unblocked_signal,
+        );
+        if !resumed {
+            return Err(crate::errno::EINTR);
+        }
+        let current_epoch = SIGNAL_EPOCH.load(Ordering::Acquire);
+        if current_epoch != observed_signal {
+            observed_signal = current_epoch;
+            let signal = LAST_SIGNAL.load(Ordering::Acquire);
+            let interrupts = crate::process::current_signal_interrupts(signal);
+            echo(if interrupts {
+                b"[TTY-READ-EINTR]\r\n"
+            } else {
+                b"[TTY-READ-NOT-INTERRUPTED]\r\n"
+            });
+            if interrupts {
+                return Err(crate::errno::EINTR);
+            }
+        }
     }
 }
 
@@ -565,10 +621,11 @@ mod tests {
     }
 
     #[test]
-    fn isig_maps_vintr_and_vquit_only_when_enabled() {
+    fn isig_maps_vintr_vquit_and_vsusp_only_when_enabled() {
         let settings = Termios::default_console();
         assert_eq!(signal_number(3, settings), Some(2));
         assert_eq!(signal_number(0x1c, settings), Some(3));
+        assert_eq!(signal_number(0x1a, settings), Some(20));
         assert_eq!(signal_number(b'x', settings), None);
         let disabled = Termios {
             lflag: ICANON | ECHO,

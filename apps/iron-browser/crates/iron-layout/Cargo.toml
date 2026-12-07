@@ -1,0 +1,8 @@
+[package]
+name = "iron-layout"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iron-dom = { path = "../iron-dom" }
+iron-css = { path = "../iron-css" }

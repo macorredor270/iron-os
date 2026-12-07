@@ -1,0 +1,6 @@
+[package]
+name = "iron-dom"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

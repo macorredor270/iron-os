@@ -1,0 +1,596 @@
+//! IRON Browser painting: platform-independent display list, software
+//! rasterizer and image encoders (PPM, PNG). `#![no_std]` + `alloc`.
+//!
+//! The PNG encoder writes RGB 8-bit images with stored (uncompressed)
+//! deflate blocks; CRC-32 and Adler-32 are implemented here.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod font;
+pub mod logo;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use iron_layout::{
+    ADVANCE, ASCENT_PAD, BASELINE, Color, Layout, LayoutBox, Marker, Rect, TextFragment,
+};
+
+/// Largest canvas accepted by the rasterizer, in pixels.
+pub const MAX_PIXELS: usize = 4096 * 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayItem {
+    Rect {
+        rect: Rect,
+        color: Color,
+    },
+    /// `y` is the top of the line box slot (glyph row 0 starts `ASCENT_PAD` below).
+    Text {
+        x: i32,
+        y: i32,
+        text: String,
+        color: Color,
+        scale: i32,
+        bold: bool,
+    },
+    /// The 1-bit IRON logo with its top-left corner at (`x`, `y`).
+    Logo {
+        x: i32,
+        y: i32,
+        color: Color,
+    },
+}
+
+impl DisplayItem {
+    pub fn translate(&mut self, dx: i32, dy: i32) {
+        match self {
+            DisplayItem::Rect { rect, .. } => {
+                rect.x += dx;
+                rect.y += dy;
+            }
+            DisplayItem::Text { x, y, .. } | DisplayItem::Logo { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+        }
+    }
+}
+
+fn push_rect(list: &mut Vec<DisplayItem>, rect: Rect, color: Color) {
+    if !color.is_transparent() && rect.w > 0 && rect.h > 0 {
+        list.push(DisplayItem::Rect { rect, color });
+    }
+}
+
+fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment) {
+    push_rect(list, f.rect, f.style.background);
+    list.push(DisplayItem::Text {
+        x: f.rect.x,
+        y: f.rect.y,
+        text: f.text.clone(),
+        color: f.style.color,
+        scale: f.style.scale,
+        bold: f.style.bold,
+    });
+    if f.style.underline {
+        let s = f.style.scale;
+        push_rect(
+            list,
+            Rect {
+                x: f.rect.x,
+                y: f.rect.y + BASELINE * s,
+                w: f.rect.w,
+                h: s,
+            },
+            f.style.color,
+        );
+    }
+}
+
+fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+    let bb = b.border_box();
+    push_rect(list, bb, b.style.background);
+    let e = b.border;
+    let c = |i: usize| b.style.border[i].color.unwrap_or(b.style.color);
+    push_rect(
+        list,
+        Rect {
+            x: bb.x,
+            y: bb.y,
+            w: bb.w,
+            h: e.top,
+        },
+        c(0),
+    );
+    push_rect(
+        list,
+        Rect {
+            x: bb.x + bb.w - e.right,
+            y: bb.y,
+            w: e.right,
+            h: bb.h,
+        },
+        c(1),
+    );
+    push_rect(
+        list,
+        Rect {
+            x: bb.x,
+            y: bb.y + bb.h - e.bottom,
+            w: bb.w,
+            h: e.bottom,
+        },
+        c(2),
+    );
+    push_rect(
+        list,
+        Rect {
+            x: bb.x,
+            y: bb.y,
+            w: e.left,
+            h: bb.h,
+        },
+        c(3),
+    );
+    match &b.marker {
+        Some(Marker::Square { rect, color }) => push_rect(list, *rect, *color),
+        Some(Marker::Text(f)) => push_fragment(list, f),
+        None => {}
+    }
+    for line in &b.lines {
+        for f in &line.fragments {
+            push_fragment(list, f);
+        }
+    }
+    for child in &b.children {
+        paint_box(list, child);
+    }
+}
+
+/// Canvas background: the root's background, else the body's (CSS propagation), else white.
+pub fn canvas_background(layout: &Layout) -> Color {
+    let Some(root) = &layout.root else {
+        return Color::WHITE;
+    };
+    if !root.style.background.is_transparent() {
+        return root.style.background;
+    }
+    root.children
+        .iter()
+        .find(|c| c.label.starts_with("<body"))
+        .map(|b| b.style.background)
+        .filter(|c| !c.is_transparent())
+        .unwrap_or(Color::WHITE)
+}
+
+/// Builds the display list for a layout, in painting order.
+pub fn build_display_list(layout: &Layout) -> Vec<DisplayItem> {
+    let mut list = Vec::new();
+    let (w, _) = layout.viewport;
+    push_rect(
+        &mut list,
+        Rect {
+            x: 0,
+            y: 0,
+            w,
+            h: layout.height,
+        },
+        canvas_background(layout),
+    );
+    if let Some(root) = &layout.root {
+        paint_box(&mut list, root);
+    }
+    list
+}
+
+/// Deterministic text dump of a display list.
+pub fn dump_display_list(list: &[DisplayItem]) -> String {
+    let mut out = String::new();
+    for item in list {
+        match item {
+            DisplayItem::Rect { rect, color } => out.push_str(&format!(
+                "rect x={} y={} w={} h={} {}\n",
+                rect.x, rect.y, rect.w, rect.h, color
+            )),
+            DisplayItem::Text {
+                x,
+                y,
+                text,
+                color,
+                scale,
+                bold,
+            } => {
+                out.push_str(&format!(
+                    "text x={x} y={y} scale={scale} {color}{} ",
+                    if *bold { " bold" } else { "" }
+                ));
+                iron_dom::push_quoted(&mut out, text);
+                out.push('\n');
+            }
+            DisplayItem::Logo { x, y, color } => {
+                out.push_str(&format!(
+                    "logo x={x} y={y} {}x{} {color}\n",
+                    logo::WIDTH,
+                    logo::HEIGHT
+                ));
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Rasterizer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaintError {
+    CanvasTooLarge { width: i32, height: i32 },
+}
+
+impl core::fmt::Display for PaintError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::CanvasTooLarge { width, height } => {
+                write!(f, "canvas {width}x{height} exceeds {MAX_PIXELS} pixels")
+            }
+        }
+    }
+}
+
+/// An RGB framebuffer, 3 bytes per pixel, rows top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+impl Canvas {
+    pub fn new(width: i32, height: i32, fill: Color) -> Result<Self, PaintError> {
+        let too_large = PaintError::CanvasTooLarge { width, height };
+        if width <= 0 || height <= 0 {
+            return Err(too_large);
+        }
+        let (w, h) = (width as usize, height as usize);
+        if w.checked_mul(h).is_none_or(|n| n > MAX_PIXELS) {
+            return Err(too_large);
+        }
+        let mut pixels = Vec::with_capacity(w * h * 3);
+        for _ in 0..w * h {
+            pixels.extend_from_slice(&[fill.r, fill.g, fill.b]);
+        }
+        Ok(Self {
+            width: w,
+            height: h,
+            pixels,
+        })
+    }
+
+    pub fn pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let i = (y * self.width + x) * 3;
+        [self.pixels[i], self.pixels[i + 1], self.pixels[i + 2]]
+    }
+
+    /// Fills `rect` clipped to the canvas. Transparent colours are skipped.
+    pub fn fill_rect(&mut self, rect: Rect, color: Color) {
+        if color.is_transparent() {
+            return;
+        }
+        let x0 = rect.x.max(0) as usize;
+        let y0 = rect.y.max(0) as usize;
+        let x1 = (i64::from(rect.x) + i64::from(rect.w)).clamp(0, self.width as i64) as usize;
+        let y1 = (i64::from(rect.y) + i64::from(rect.h)).clamp(0, self.height as i64) as usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * self.width + x) * 3;
+                self.pixels[i] = color.r;
+                self.pixels[i + 1] = color.g;
+                self.pixels[i + 2] = color.b;
+            }
+        }
+    }
+
+    pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: Color, scale: i32, bold: bool) {
+        let mut pen = x;
+        let top = y + ASCENT_PAD * scale;
+        for c in text.chars() {
+            if pen >= self.width as i32 {
+                break;
+            }
+            let rows = font::glyph(c);
+            for (row, bits) in rows.iter().enumerate() {
+                for col in 0..5 {
+                    if bits & (0b10000 >> col) != 0 {
+                        let px = pen + col * scale;
+                        let py = top + row as i32 * scale;
+                        let w = if bold { scale + (scale + 1) / 2 } else { scale };
+                        self.fill_rect(
+                            Rect {
+                                x: px,
+                                y: py,
+                                w,
+                                h: scale,
+                            },
+                            color,
+                        );
+                    }
+                }
+            }
+            pen += ADVANCE * scale;
+        }
+    }
+
+    pub fn draw_logo(&mut self, x: i32, y: i32, color: Color) {
+        for ly in 0..logo::HEIGHT {
+            for lx in 0..logo::WIDTH {
+                if logo::pixel(lx, ly) {
+                    self.fill_rect(
+                        Rect {
+                            x: x + lx as i32,
+                            y: y + ly as i32,
+                            w: 1,
+                            h: 1,
+                        },
+                        color,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn paint(&mut self, list: &[DisplayItem]) {
+        for item in list {
+            match item {
+                DisplayItem::Rect { rect, color } => self.fill_rect(*rect, *color),
+                DisplayItem::Text {
+                    x,
+                    y,
+                    text,
+                    color,
+                    scale,
+                    bold,
+                } => self.draw_text(*x, *y, text, *color, *scale, *bold),
+                DisplayItem::Logo { x, y, color } => self.draw_logo(*x, *y, *color),
+            }
+        }
+    }
+
+    /// FNV-1a 64 over the RGB bytes: a stable fingerprint of the rendering.
+    pub fn checksum(&self) -> u64 {
+        fnv1a(&self.pixels)
+    }
+
+    /// Binary PPM (P6).
+    pub fn to_ppm(&self) -> Vec<u8> {
+        let header = format!("P6\n{} {}\n255\n", self.width, self.height);
+        let mut out = Vec::with_capacity(header.len() + self.pixels.len());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(&self.pixels);
+        out
+    }
+
+    /// PNG, colour type 2 (RGB), bit depth 8, stored deflate blocks.
+    pub fn to_png(&self) -> Vec<u8> {
+        let stride = self.width * 3;
+        let raw_len = (stride + 1) * self.height;
+        let mut raw = Vec::with_capacity(raw_len);
+        for row in self.pixels.chunks_exact(stride) {
+            raw.push(0); // filter type: None
+            raw.extend_from_slice(row);
+        }
+        let zlib = zlib_stored(&raw);
+        drop(raw);
+        let mut png = Vec::with_capacity(zlib.len() + 64);
+        png.extend_from_slice(&PNG_SIGNATURE);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&(self.width as u32).to_be_bytes());
+        ihdr[4..8].copy_from_slice(&(self.height as u32).to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 2; // colour type RGB
+        png_chunk(&mut png, b"IHDR", &ihdr);
+        png_chunk(&mut png, b"IDAT", &zlib);
+        png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+}
+
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+
+/// CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320), as used by PNG.
+pub fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for part in parts {
+        for &byte in *part {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+    }
+    !crc
+}
+
+pub fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in bytes.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    (b << 16) | a
+}
+
+/// zlib stream (RFC 1950) holding stored deflate blocks (RFC 1951 §3.2.4).
+pub fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let blocks = data.len().div_ceil(65_535).max(1);
+    let mut out = Vec::with_capacity(data.len() + blocks * 5 + 6);
+    out.extend_from_slice(&[0x78, 0x01]);
+    let mut chunks = data.chunks(65_535).peekable();
+    if data.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(chunk) = chunks.next() {
+        out.push(u8::from(chunks.peek().is_none()));
+        let len = chunk.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: Color = Color::rgb(255, 0, 0);
+
+    #[test]
+    fn checksums_match_reference_values() {
+        // Standard check values for CRC-32 and Adler-32.
+        assert_eq!(crc32(&[b"123456789"]), 0xcbf4_3926);
+        assert_eq!(crc32(&[b"IEND"]), 0xae42_6082);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn zlib_stored_blocks_are_well_formed() {
+        let data: Vec<u8> = (0..70_000u32).map(|i| i as u8).collect();
+        let z = zlib_stored(&data);
+        assert_eq!(&z[..2], &[0x78, 0x01]);
+        assert_eq!((u16::from(z[0]) << 8 | u16::from(z[1])) % 31, 0);
+        // First block: not final, 65535 bytes.
+        assert_eq!(z[2], 0);
+        assert_eq!(&z[3..7], &[0xff, 0xff, 0, 0]);
+        // Second block: final, 4465 bytes.
+        let second = 2 + 5 + 65_535;
+        assert_eq!(z[second], 1);
+        assert_eq!(u16::from_le_bytes([z[second + 1], z[second + 2]]), 4465);
+        assert_eq!(z.len(), 2 + 5 + 65_535 + 5 + 4465 + 4);
+        assert_eq!(&z[z.len() - 4..], &adler32(&data).to_be_bytes());
+    }
+
+    #[test]
+    fn png_has_signature_chunks_and_valid_crcs() {
+        let mut c = Canvas::new(3, 2, Color::WHITE).unwrap();
+        c.fill_rect(
+            Rect {
+                x: 1,
+                y: 1,
+                w: 5,
+                h: 5,
+            },
+            RED,
+        );
+        let png = c.to_png();
+        assert_eq!(&png[..8], &PNG_SIGNATURE);
+        let mut pos = 8;
+        let mut kinds = Vec::new();
+        while pos < png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind = &png[pos + 4..pos + 8];
+            let data = &png[pos + 8..pos + 8 + len];
+            let crc = u32::from_be_bytes(png[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            assert_eq!(crc, crc32(&[kind, data]));
+            kinds.push(String::from(core::str::from_utf8(kind).unwrap()));
+            if kind == b"IHDR" {
+                assert_eq!(data, &[0, 0, 0, 3, 0, 0, 0, 2, 8, 2, 0, 0, 0]);
+            }
+            if kind == b"IDAT" {
+                // Raw scanlines: filter byte + 3 RGB pixels.
+                let raw = &data[7..data.len() - 4];
+                assert_eq!(
+                    raw,
+                    &[
+                        0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 0,
+                        0, 255, 0, 0
+                    ]
+                );
+            }
+            pos += 12 + len;
+        }
+        assert_eq!(kinds, ["IHDR", "IDAT", "IEND"]);
+    }
+
+    #[test]
+    fn rasterizes_rects_text_and_logo_with_clipping() {
+        let mut c = Canvas::new(40, 20, Color::WHITE).unwrap();
+        c.fill_rect(
+            Rect {
+                x: -5,
+                y: -5,
+                w: 10,
+                h: 10,
+            },
+            RED,
+        );
+        assert_eq!(c.pixel(4, 4), [255, 0, 0]);
+        assert_eq!(c.pixel(5, 5), [255, 255, 255]);
+        c.fill_rect(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            Color::TRANSPARENT,
+        );
+        assert_eq!(c.pixel(0, 0), [255, 0, 0]);
+        // 'T' at scale 1: top row is five pixels wide at y = ASCENT_PAD.
+        c.draw_text(10, 0, "T", Color::BLACK, 1, false);
+        for x in 10..15 {
+            assert_eq!(c.pixel(x, 1), [0, 0, 0]);
+        }
+        assert_eq!(c.pixel(15, 1), [255, 255, 255]);
+        c.draw_text(30, 10, "WWWW", Color::BLACK, 1, false); // clipped, no panic
+        let mut big = Canvas::new(120, 30, Color::BLACK).unwrap();
+        big.draw_logo(0, 0, Color::WHITE);
+        let lit = big.pixels.chunks(3).filter(|p| p[0] == 255).count();
+        assert!(lit > 500, "logo pixels: {lit}");
+        assert_eq!(
+            Canvas::new(0, 1, RED),
+            Err(PaintError::CanvasTooLarge {
+                width: 0,
+                height: 1
+            })
+        );
+        assert!(Canvas::new(5000, 5000, RED).is_err());
+    }
+
+    #[test]
+    fn ppm_header() {
+        let c = Canvas::new(2, 1, Color::rgb(1, 2, 3)).unwrap();
+        assert_eq!(c.to_ppm(), b"P6\n2 1\n255\n\x01\x02\x03\x01\x02\x03");
+    }
+}

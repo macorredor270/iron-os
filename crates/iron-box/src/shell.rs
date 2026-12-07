@@ -16,7 +16,9 @@ const MAX_LINE: usize = 1024;
 const MAX_COMMANDS: usize = 8;
 const MAX_ARGS: usize = 16;
 const MAX_JOBS: usize = 16;
-const WNOHANG: usize = 1;
+const WNOHANG: usize = sys::WNOHANG;
+const WUNTRACED: usize = sys::WUNTRACED;
+const WCONTINUED: usize = sys::WCONTINUED;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -55,9 +57,12 @@ struct Pipeline {
 }
 
 struct Job {
+    id: usize,
     pgid: usize,
     pids: Vec<isize>,
     command: String,
+    stopped: bool,
+    terminal_modes: Option<sys::Termios>,
 }
 
 fn write(fd: usize, text: &str) {
@@ -210,8 +215,13 @@ fn cwd() -> String {
     let mut buffer = [0u8; 256];
     match sys::getcwd(&mut buffer) {
         Ok(count) => {
-            let end = buffer[..count].iter().position(|&b| b == 0).unwrap_or(count);
-            core::str::from_utf8(&buffer[..end]).unwrap_or("/").to_string()
+            let end = buffer[..count]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(count);
+            core::str::from_utf8(&buffer[..end])
+                .unwrap_or("/")
+                .to_string()
         }
         Err(_) => "/".to_string(),
     }
@@ -227,7 +237,8 @@ fn builtin(
     command: &Command,
     env: &mut Vec<String>,
     shell_pgid: usize,
-    jobs: &[Job],
+    shell_modes: Option<sys::Termios>,
+    jobs: &mut Vec<Job>,
 ) -> Option<bool> {
     if command.args.is_empty() {
         return Some(true);
@@ -244,7 +255,11 @@ fn builtin(
             Some(true)
         }
         "exit" => {
-            let code = command.args.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let code = command
+                .args
+                .get(1)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
             sys::exit_group(code);
         }
         "export" => {
@@ -253,7 +268,10 @@ fn builtin(
                     diagnostic("export requires NAME=VALUE");
                     return Some(false);
                 }
-                if let Some(index) = env.iter().position(|old| old.split('=').next() == variable.split('=').next()) {
+                if let Some(index) = env
+                    .iter()
+                    .position(|old| old.split('=').next() == variable.split('=').next())
+                {
                     env[index] = variable.clone();
                 } else if env.len() < MAX_ARGS {
                     env.push(variable.clone());
@@ -265,14 +283,53 @@ fn builtin(
             Some(true)
         }
         "jobs" => {
-            for job in jobs {
-                write(1, &format!("[running] {} {}\n", job.pgid, job.command));
+            for job in jobs.iter() {
+                let state = if job.stopped { "Stopped" } else { "Running" };
+                write(
+                    1,
+                    &format!("[{}] {state:<7} {} {}\n", job.id, job.pgid, job.command),
+                );
             }
             Some(true)
         }
+        "bg" => {
+            let Some(index) = selected_job(command, jobs) else {
+                diagnostic("bg: no such job");
+                return Some(false);
+            };
+            let job = &mut jobs[index];
+            if job.stopped {
+                if let Err(error) = sys::kill(-(job.pgid as isize), sys::SIGCONT) {
+                    diagnostic(&format!("bg: {}", sys::strerror(error)));
+                    return Some(false);
+                }
+                job.stopped = false;
+            }
+            write(1, &format!("[{}] {} &\n", job.id, job.command));
+            Some(true)
+        }
+        "fg" => {
+            let Some(index) = selected_job(command, jobs) else {
+                diagnostic("fg: no such job");
+                return Some(false);
+            };
+            match foreground_job(index, shell_pgid, shell_modes, jobs) {
+                Ok(()) => Some(true),
+                Err(error) => {
+                    diagnostic(&format!("fg: {}", sys::strerror(error)));
+                    Some(false)
+                }
+            }
+        }
         "help" => {
-            write(1, "Builtins: cd exit export jobs help\nPipelines: cmd | cmd; redirections: < > >> 2>; background: &\n");
-            write(1, "External programs are resolved from PATH (default /bin). Ctrl-C targets the foreground process group.\n");
+            write(
+                1,
+                "Builtins: cd exit export jobs fg bg help\nPipelines: cmd | cmd; redirections: < > >> 2>; background: &\n",
+            );
+            write(
+                1,
+                "Ctrl-C interrupts and Ctrl-Z suspends the foreground process group; use fg/bg to resume jobs.\n",
+            );
             Some(true)
         }
         _ => {
@@ -328,7 +385,10 @@ fn child_exec(
                 let _ = sys::close(opened);
             }
             Err(error) => {
-                write(2, &format!("iron-shell: {path}: {}\n", sys::strerror(error)));
+                write(
+                    2,
+                    &format!("iron-shell: {path}: {}\n", sys::strerror(error)),
+                );
                 sys::exit_group(126);
             }
         }
@@ -342,7 +402,10 @@ fn child_exec(
                 let _ = sys::close(opened);
             }
             Err(error) => {
-                write(2, &format!("iron-shell: {path}: {}\n", sys::strerror(error)));
+                write(
+                    2,
+                    &format!("iron-shell: {path}: {}\n", sys::strerror(error)),
+                );
                 sys::exit_group(126);
             }
         }
@@ -356,7 +419,10 @@ fn child_exec(
                 let _ = sys::close(opened);
             }
             Err(error) => {
-                write(2, &format!("iron-shell: {path}: {}\n", sys::strerror(error)));
+                write(
+                    2,
+                    &format!("iron-shell: {path}: {}\n", sys::strerror(error)),
+                );
                 sys::exit_group(126);
             }
         }
@@ -367,12 +433,18 @@ fn child_exec(
         let _ = sys::close(write_fd);
     }
 
+    let _ = sys::sigaction(sys::SIGTSTP, 0, 0);
+    let _ = sys::sigaction(sys::SIGTTIN, 0, 0);
+    let _ = sys::sigaction(sys::SIGTTOU, 0, 0);
     let arguments: Vec<&str> = command.args.iter().map(String::as_str).collect();
     let environment: Vec<&str> = env.iter().map(String::as_str).collect();
     let executable = &command.args[0];
     if executable.contains('/') {
         let error = sys::execve(executable, &arguments, &environment);
-        write(2, &format!("iron-shell: {executable}: {}\n", sys::strerror(error)));
+        write(
+            2,
+            &format!("iron-shell: {executable}: {}\n", sys::strerror(error)),
+        );
         sys::exit_group(if error == sys::ENOENT { 127 } else { 126 });
     }
     let path = env
@@ -387,7 +459,10 @@ fn child_exec(
         };
         let error = sys::execve(&candidate, &arguments, &environment);
         if error != sys::ENOENT {
-            write(2, &format!("iron-shell: {executable}: {}\n", sys::strerror(error)));
+            write(
+                2,
+                &format!("iron-shell: {executable}: {}\n", sys::strerror(error)),
+            );
             sys::exit_group(if error == sys::EACCES { 126 } else { 127 });
         }
     }
@@ -395,20 +470,146 @@ fn child_exec(
     sys::exit_group(127)
 }
 
+fn selected_job(command: &Command, jobs: &[Job]) -> Option<usize> {
+    if jobs.is_empty() {
+        return None;
+    }
+    let Some(argument) = command.args.get(1) else {
+        return Some(jobs.len() - 1);
+    };
+    let id = argument.trim_start_matches('%').parse::<usize>().ok()?;
+    jobs.iter().position(|job| job.id == id)
+}
+
+fn next_job_id(jobs: &[Job]) -> usize {
+    jobs.iter()
+        .map(|job| job.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+/// Waits until every member exits or at least one member reports a stop.
+/// A continued event is consumed and waiting continues.
+fn wait_job(job: &mut Job) -> Result<bool, i64> {
+    let mut index = 0;
+    while index < job.pids.len() {
+        let pid = job.pids[index];
+        match sys::waitpid(pid, WUNTRACED | WCONTINUED) {
+            Ok((_, status)) if status == 0xffff => {
+                job.stopped = false;
+            }
+            Ok((_, status)) if status & 0xff == 0x7f => {
+                job.stopped = true;
+                return Ok(true);
+            }
+            Ok(_) | Err(sys::ECHILD) => {
+                job.pids.remove(index);
+                continue;
+            }
+            Err(sys::EINTR) => continue,
+            Err(error) => return Err(error),
+        }
+        index += 1;
+    }
+    Ok(false)
+}
+
+fn foreground_job(
+    index: usize,
+    shell_pgid: usize,
+    shell_modes: Option<sys::Termios>,
+    jobs: &mut Vec<Job>,
+) -> Result<(), i64> {
+    let mut job = jobs.remove(index);
+    if let Err(error) = sys::tcsetpgrp(0, job.pgid) {
+        jobs.push(job);
+        return Err(error);
+    }
+    if job.stopped {
+        if let Some(modes) = job.terminal_modes {
+            if let Err(error) = sys::tcsetattr(0, &modes) {
+                let _ = sys::tcsetpgrp(0, shell_pgid);
+                if let Some(shell_modes) = shell_modes.as_ref() {
+                    let _ = sys::tcsetattr(0, shell_modes);
+                }
+                jobs.push(job);
+                return Err(error);
+            }
+        }
+        if let Err(error) = sys::kill(-(job.pgid as isize), sys::SIGCONT) {
+            let _ = sys::tcsetpgrp(0, shell_pgid);
+            if let Some(modes) = shell_modes.as_ref() {
+                let _ = sys::tcsetattr(0, modes);
+            }
+            jobs.push(job);
+            return Err(error);
+        }
+        job.stopped = false;
+    }
+
+    let stopped = wait_job(&mut job);
+    if matches!(stopped, Ok(true)) {
+        job.terminal_modes = sys::tcgetattr(0).ok();
+    }
+    let foreground_restore = sys::tcsetpgrp(0, shell_pgid);
+    let modes_restore = shell_modes
+        .as_ref()
+        .map_or(Ok(()), |modes| sys::tcsetattr(0, modes));
+    match stopped {
+        Ok(true) => {
+            write(1, &format!("[{}] Stopped {}\n", job.id, job.command));
+            jobs.push(job);
+            foreground_restore.and(modes_restore)
+        }
+        Ok(false) => foreground_restore.and(modes_restore),
+        Err(error) => {
+            jobs.push(job);
+            let _ = foreground_restore;
+            let _ = modes_restore;
+            Err(error)
+        }
+    }
+}
+
 fn reap_jobs(jobs: &mut Vec<Job>) {
     let mut index = 0;
     while index < jobs.len() {
         let mut child = 0;
         while child < jobs[index].pids.len() {
-            match sys::waitpid(jobs[index].pids[child], WNOHANG) {
+            let pid = jobs[index].pids[child];
+            match sys::waitpid(pid, WNOHANG | WUNTRACED | WCONTINUED) {
                 Ok((0, _)) | Err(sys::EINTR) => child += 1,
+                Ok((_, status)) if status == 0xffff => {
+                    if jobs[index].stopped {
+                        jobs[index].stopped = false;
+                        write(
+                            1,
+                            &format!("[{}] Continued {}\n", jobs[index].id, jobs[index].command),
+                        );
+                    }
+                    child += 1;
+                }
+                Ok((_, status)) if status & 0xff == 0x7f => {
+                    if !jobs[index].stopped {
+                        jobs[index].stopped = true;
+                        write(
+                            1,
+                            &format!("[{}] Stopped {}\n", jobs[index].id, jobs[index].command),
+                        );
+                    }
+                    child += 1;
+                }
                 Ok((_, _)) | Err(sys::ECHILD) | Err(_) => {
                     jobs[index].pids.remove(child);
                 }
             }
         }
         if jobs[index].pids.is_empty() {
-            write(1, &format!("[done] {} {}\n", jobs[index].pgid, jobs[index].command));
+            write(
+                1,
+                &format!("[{}] Done {}\n", jobs[index].id, jobs[index].command),
+            );
             jobs.remove(index);
         } else {
             index += 1;
@@ -420,6 +621,7 @@ fn run_pipeline(
     pipeline: &Pipeline,
     env: &[String],
     shell_pgid: usize,
+    shell_modes: Option<sys::Termios>,
     jobs: &mut Vec<Job>,
 ) -> Result<i32, i64> {
     let count = pipeline.commands.len();
@@ -454,14 +656,7 @@ fn run_pipeline(
     let mut process_group = 0usize;
     for index in 0..count {
         match sys::fork() {
-            Ok(0) => child_exec(
-                pipeline,
-                index,
-                &pipes,
-                barrier_read,
-                barrier_write,
-                env,
-            ),
+            Ok(0) => child_exec(pipeline, index, &pipes, barrier_read, barrier_write, env),
             Ok(pid) if pid > 0 => {
                 let pid = pid as usize;
                 if process_group == 0 {
@@ -473,7 +668,11 @@ fn run_pipeline(
                     for &child in &children {
                         let _ = sys::kill(child, sys::SIGTERM as usize);
                     }
-                    for child in children.iter().copied().chain(core::iter::once(pid as isize)) {
+                    for child in children
+                        .iter()
+                        .copied()
+                        .chain(core::iter::once(pid as isize))
+                    {
                         let _ = sys::waitpid(child, 0);
                     }
                     let _ = sys::close(barrier_read);
@@ -516,18 +715,23 @@ fn run_pipeline(
     let _ = sys::close(barrier_write);
     release_result?;
 
+    let command = pipeline
+        .commands
+        .iter()
+        .map(|command| command.args.join(" "))
+        .collect::<Vec<_>>()
+        .join(" | ");
+
     if pipeline.background {
         if jobs.len() < MAX_JOBS {
-            let command = pipeline
-                .commands
-                .iter()
-                .map(|command| command.args.join(" "))
-                .collect::<Vec<_>>()
-                .join(" | ");
+            let id = next_job_id(jobs);
             jobs.push(Job {
+                id,
                 pgid: process_group,
                 pids: children,
                 command,
+                stopped: false,
+                terminal_modes: None,
             });
         } else {
             for child in children {
@@ -536,35 +740,64 @@ fn run_pipeline(
             }
             return Err(sys::EAGAIN);
         }
-        write(1, &format!("[background] {}\n", process_group));
+        let id = jobs.last().map_or(0, |job| job.id);
+        write(1, &format!("[{id}] {process_group}\n"));
         return Ok(0);
     }
 
-    let mut last_status = 0;
-    for child in children {
-        loop {
-            match sys::waitpid(child, 0) {
-                Ok((_, status)) => {
-                    last_status = if status & 0x7f == 0 {
-                        (status >> 8) & 0xff
-                    } else {
-                        128 + (status & 0x7f)
-                    };
-                    break;
-                }
-                Err(sys::EINTR) => continue,
-                Err(error) => {
-                    let _ = sys::tcsetpgrp(0, shell_pgid);
-                    return Err(error);
-                }
-            }
-        }
+    let mut job = Job {
+        id: next_job_id(jobs),
+        pgid: process_group,
+        pids: children,
+        command,
+        stopped: false,
+        terminal_modes: None,
+    };
+    let wait_result = wait_job(&mut job);
+    if matches!(wait_result, Ok(true)) {
+        job.terminal_modes = sys::tcgetattr(0).ok();
     }
-    let _ = sys::tcsetpgrp(0, shell_pgid);
-    Ok(last_status)
+    let restore_result = sys::tcsetpgrp(0, shell_pgid);
+    let modes_restore = shell_modes
+        .as_ref()
+        .map_or(Ok(()), |modes| sys::tcsetattr(0, modes));
+    let stopped = match wait_result {
+        Ok(stopped) => stopped,
+        Err(error) => {
+            let _ = restore_result;
+            let _ = modes_restore;
+            return Err(error);
+        }
+    };
+    restore_result?;
+    modes_restore?;
+    let after_modes = sys::tcgetattr(0)
+        .map(|modes| modes.lflag)
+        .unwrap_or(u32::MAX);
+    write(
+        2,
+        &format!("[debug shell termios restored lflag={after_modes:#x}]\n"),
+    );
+    if stopped {
+        if jobs.len() >= MAX_JOBS {
+            for child in &job.pids {
+                let _ = sys::kill(*child, sys::SIGTERM);
+            }
+            return Err(sys::EAGAIN);
+        }
+        write(1, &format!("[{}] Stopped {}\n", job.id, job.command));
+        jobs.push(job);
+    }
+    Ok(0)
 }
 
-fn execute(line: &str, env: &mut Vec<String>, shell_pgid: usize, jobs: &mut Vec<Job>) {
+fn execute(
+    line: &str,
+    env: &mut Vec<String>,
+    shell_pgid: usize,
+    shell_modes: Option<sys::Termios>,
+    jobs: &mut Vec<Job>,
+) {
     let tokens = match tokenize(line) {
         Ok(tokens) => tokens,
         Err(error) => {
@@ -581,12 +814,12 @@ fn execute(line: &str, env: &mut Vec<String>, shell_pgid: usize, jobs: &mut Vec<
         }
     };
     if pipeline.commands.len() == 1 && !pipeline.background {
-        if let Some(result) = builtin(&pipeline.commands[0], env, shell_pgid, jobs) {
+        if let Some(result) = builtin(&pipeline.commands[0], env, shell_pgid, shell_modes, jobs) {
             let _ = result;
             return;
         }
     }
-    match run_pipeline(&pipeline, env, shell_pgid, jobs) {
+    match run_pipeline(&pipeline, env, shell_pgid, shell_modes, jobs) {
         Ok(_) => {}
         Err(error) => diagnostic(&sys::strerror(error).to_string()),
     }
@@ -594,7 +827,19 @@ fn execute(line: &str, env: &mut Vec<String>, shell_pgid: usize, jobs: &mut Vec<
 
 fn main() -> i32 {
     let shell_pgid = sys::getpgrp().unwrap_or(sys::getpid());
+    let shell_modes = sys::tcgetattr(0).ok();
+    if let Some(modes) = shell_modes {
+        write(
+            2,
+            &format!("[debug shell termios initial lflag={:#x}]\n", modes.lflag),
+        );
+    } else {
+        write(2, "[debug shell termios initial unavailable]\n");
+    }
     let _ = sys::sigaction(2, on_sigint as *const () as usize, 0);
+    let _ = sys::sigaction(sys::SIGTSTP, 1, 0);
+    let _ = sys::sigaction(sys::SIGTTIN, 1, 0);
+    let _ = sys::sigaction(sys::SIGTTOU, 1, 0);
     let mut environment = vec![String::from("PATH=/bin")];
     let mut jobs: Vec<Job> = Vec::new();
     write(1, "IRON OS user shell\nType 'help' for commands.\n");
@@ -615,7 +860,10 @@ fn main() -> i32 {
                 continue;
             }
         };
-        let end = buffer[..count].iter().position(|&byte| byte == b'\n').unwrap_or(count);
+        let end = buffer[..count]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(count);
         let line = match core::str::from_utf8(&buffer[..end]) {
             Ok(line) => line,
             Err(_) => {
@@ -623,6 +871,6 @@ fn main() -> i32 {
                 continue;
             }
         };
-        execute(line, &mut environment, shell_pgid, &mut jobs);
+        execute(line, &mut environment, shell_pgid, shell_modes, &mut jobs);
     }
 }

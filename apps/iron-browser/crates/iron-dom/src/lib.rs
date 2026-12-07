@@ -1,0 +1,289 @@
+//! IRON Browser DOM: an arena tree of document, element, text and comment
+//! nodes. `#![no_std]` + `alloc`; no host or platform types.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Index of a node inside a [`Document`] arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NodeId(pub usize);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementData {
+    /// Lower-case tag name.
+    pub tag: String,
+    pub attributes: Vec<Attribute>,
+}
+
+impl ElementData {
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.value.as_str())
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        self.attr("id").filter(|v| !v.is_empty())
+    }
+
+    /// Whitespace-separated class names.
+    pub fn classes(&self) -> impl Iterator<Item = &str> {
+        self.attr("class")
+            .unwrap_or("")
+            .split(|c: char| c.is_ascii_whitespace())
+            .filter(|c| !c.is_empty())
+    }
+
+    pub fn has_class(&self, class: &str) -> bool {
+        self.classes().any(|c| c == class)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeKind {
+    Document,
+    Element(ElementData),
+    Text(String),
+    Comment(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub kind: NodeKind,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+}
+
+/// A DOM document. Node 0 is always the document node.
+#[derive(Debug, Clone)]
+pub struct Document {
+    nodes: Vec<Node>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Document {
+    pub const ROOT: NodeId = NodeId(0);
+
+    pub fn new() -> Self {
+        Self {
+            nodes: alloc::vec![Node {
+                kind: NodeKind::Document,
+                parent: None,
+                children: Vec::new(),
+            }],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id.0]
+    }
+
+    /// Mutable access, for presentation rewrites (form controls, images).
+    pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[id.0]
+    }
+
+    pub fn element(&self, id: NodeId) -> Option<&ElementData> {
+        match &self.nodes[id.0].kind {
+            NodeKind::Element(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn children(&self, id: NodeId) -> &[NodeId] {
+        &self.nodes[id.0].children
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id.0].parent
+    }
+
+    /// Appends a new node as the last child of `parent`.
+    pub fn append(&mut self, parent: NodeId, kind: NodeKind) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        self.nodes.push(Node {
+            kind,
+            parent: Some(parent),
+            children: Vec::new(),
+        });
+        self.nodes[parent.0].children.push(id);
+        id
+    }
+
+    pub fn append_element(
+        &mut self,
+        parent: NodeId,
+        tag: &str,
+        attributes: Vec<Attribute>,
+    ) -> NodeId {
+        self.append(
+            parent,
+            NodeKind::Element(ElementData {
+                tag: String::from(tag),
+                attributes,
+            }),
+        )
+    }
+
+    /// Adds attributes to an element (used for repeated `<html>`/`<body>` tags).
+    pub fn add_attributes(&mut self, id: NodeId, attributes: Vec<Attribute>) {
+        if let NodeKind::Element(e) = &mut self.nodes[id.0].kind {
+            e.attributes.extend(attributes);
+        }
+    }
+
+    /// Appends text, merging with a preceding text sibling.
+    pub fn append_text(&mut self, parent: NodeId, text: &str) -> NodeId {
+        if let Some(&last) = self.nodes[parent.0].children.last()
+            && let NodeKind::Text(existing) = &mut self.nodes[last.0].kind
+        {
+            existing.push_str(text);
+            return last;
+        }
+        self.append(parent, NodeKind::Text(String::from(text)))
+    }
+
+    /// First element child of `parent` with tag `tag`.
+    pub fn child_element(&self, parent: NodeId, tag: &str) -> Option<NodeId> {
+        self.children(parent)
+            .iter()
+            .copied()
+            .find(|&c| self.element(c).is_some_and(|e| e.tag == tag))
+    }
+
+    /// All nodes in document (pre-)order.
+    pub fn descendants(&self, root: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = alloc::vec![root];
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            for &child in self.children(id).iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
+    }
+
+    /// Concatenated text of all descendant text nodes.
+    pub fn text_content(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        for node in self.descendants(id) {
+            if let NodeKind::Text(t) = &self.node(node).kind {
+                out.push_str(t);
+            }
+        }
+        out
+    }
+
+    /// Deterministic indented tree dump, for tests and `--dump-dom`.
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        self.dump_node(Self::ROOT, 0, &mut out);
+        out
+    }
+
+    fn dump_node(&self, id: NodeId, depth: usize, out: &mut String) {
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+        match &self.node(id).kind {
+            NodeKind::Document => out.push_str("#document"),
+            NodeKind::Element(e) => {
+                out.push('<');
+                out.push_str(&e.tag);
+                for a in &e.attributes {
+                    out.push(' ');
+                    out.push_str(&a.name);
+                    out.push_str("=\"");
+                    out.push_str(&a.value);
+                    out.push('"');
+                }
+                out.push('>');
+            }
+            NodeKind::Text(t) => {
+                out.push_str("#text ");
+                push_quoted(out, t);
+            }
+            NodeKind::Comment(t) => {
+                out.push_str("#comment ");
+                push_quoted(out, t);
+            }
+        }
+        out.push('\n');
+        for &child in self.children(id) {
+            self.dump_node(child, depth + 1, out);
+        }
+    }
+}
+
+/// Appends `text` in double quotes, escaping control characters.
+pub fn push_quoted(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push('?'),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn builds_tree_and_merges_text() {
+        let mut doc = Document::new();
+        let html = doc.append_element(Document::ROOT, "html", vec![]);
+        let p = doc.append_element(
+            html,
+            "p",
+            vec![Attribute {
+                name: "class".into(),
+                value: " a  b ".into(),
+            }],
+        );
+        doc.append_text(p, "Hola ");
+        doc.append_text(p, "mundo");
+        doc.append(p, NodeKind::Comment("x".into()));
+        assert_eq!(doc.children(p).len(), 2);
+        assert_eq!(doc.text_content(html), "Hola mundo");
+        let e = doc.element(p).unwrap();
+        assert!(e.has_class("a") && e.has_class("b") && !e.has_class("c"));
+        assert_eq!(doc.parent(p), Some(html));
+        assert_eq!(
+            doc.dump(),
+            "#document\n  <html>\n    <p class=\" a  b \">\n      #text \"Hola mundo\"\n      #comment \"x\"\n"
+        );
+    }
+}

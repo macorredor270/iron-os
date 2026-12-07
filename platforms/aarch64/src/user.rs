@@ -108,6 +108,7 @@ fn map_number(number: u64) -> Sys {
         22 => Sys::EpollPwait,
         99 => Sys::SetRobustList,
         113 => Sys::ClockGettime,
+        114 => Sys::ClockGetres,
         129 => Sys::Kill,
         131 => Sys::Tgkill,
         132 => Sys::Sigaltstack,
@@ -265,6 +266,10 @@ impl Platform for Aarch64Platform {
     }
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()
+    }
+
+    fn clock_resolution_ns(&self) -> u64 {
+        interrupts::uptime_resolution_ns()
     }
     fn fresh_regs(&self, entry: u64, stack: u64) -> UserRegs {
         let mut regs = UserRegs::default();

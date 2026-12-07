@@ -235,3 +235,101 @@ En cada entrega, Claude debe separar claramente:
 - **Tiene JavaScript**
 
 Ninguna de estas condiciones implica automáticamente las demás. No declarar “navegador funcional” mientras sólo exista el parser o el renderizador inicial.
+
+## 9. Estado real (actualizado al cerrar B1)
+
+### B0 — Auditoría de integración (resultado)
+
+Syscalls que usa el ejecutable de IRON OS. Se ha comprobado cada una en el wrapper de `crates/iron-rt/src/sys.rs`, en el mapeo de números de cada arquitectura (`src/user.rs`, `platforms/x86_32/src/user.rs`, `platforms/aarch64/src/user.rs`), en `crates/iron-core/src/linux.rs::dispatch` y en sus tests.
+
+| Syscall | Wrapper `iron-rt` | Número x86-64 / i386 / AArch64 | Implementación en el kernel | Test que la cubre | Resultado |
+|---|---|---|---|---|---|
+| `read` | `sys::read` | 0 / 3 / 63 | `files::read` (VFS, TTY, pipes) | `files_open_write_read_seek_and_stat`; QEMU `run lee`, `cat` | utilizable |
+| `write` | `sys::write`, `write_all` | 1 / 4 / 64 | `files::write` | `write_and_writev_reach_the_console_and_validate_memory`; QEMU `test-user.sh` | utilizable |
+| `openat` | `sys::openat` | 257 / 295 / 56 | `files::openat` | `files_open_write_read_seek_and_stat`; QEMU `cat /etc/os-release` | utilizable |
+| `close` | `sys::close` | 3 / 6 / 57 | `files::close` | `files_open_write_read_seek_and_stat` | utilizable |
+| `brk` | `sys::brk` (allocator `GlobalBrk`) | 12 / 45 / 214 | `linux::brk` | `brk_and_mmap_manage_memory`; todos los binarios Rust de `/bin` | utilizable |
+| `exit_group` | `sys::exit_group` | 231 / 252 / 94 | `Sys::ExitGroup` | `identity_time_and_exit`; QEMU `[exit code N]` | utilizable |
+| `ioctl` (`TCGETS`, `TCSETS`, `TIOCGWINSZ`) | `sys::ioctl`, `sys::is_tty` | 16 / 54 / 29 | `Sys::Ioctl` → `tty::Termios::supported` (sólo `ICANON`/`ECHO`/`ECHOE`/`ISIG`, `VMIN=1`, `VTIME=0`); tamaño fijo 80×25 | QEMU `iron-check` (`TTY-RAW-OK`, `TTY-ISIG-FOREGROUND-OK`) | utilizable |
+| `getcwd` | `sys::getcwd` | 79 / 183 / 17 | `files::getcwd` (longitud con NUL, como Linux) | QEMU `pwd` en `test-user.sh` | utilizable |
+
+No se usan sockets, framebuffer, ventanas, `mmap` ni threads. `ioctl` y `getcwd` se añadieron con el modo texto interactivo. El VFS en memoria permite escribir en `/tmp`, pero B1 no escribe archivos en IRON OS: la salida garantizada es stdout.
+
+Empaquetado: `scripts/user_build.rs::pack_arch_initramfs` compila `apps/iron-browser/crates/iron-browser-iron` con el mismo target y los mismos `RUSTFLAGS` estáticos que `iron-box`, y lo añade al cpio como `/bin/iron-browser`. Cada kernel lo embebe con `include_bytes!`. Se ejecuta desde el terminal del kernel (`run iron-browser --self-test`) o desde `sh` (`iron-browser /tmp/b.html`).
+
+### B1 — Qué existe
+
+Workspace: `apps/iron-browser/` (independiente del `Cargo.toml` raíz; `Cargo.lock` sólo contiene crates propios).
+
+| Crate | Contenido | Entorno |
+|---|---|---|
+| `iron-dom` | Árbol en arena: documento, elementos, texto, comentarios; volcado determinista | `no_std` + `alloc` |
+| `iron-html` | Tokenizador y constructor de árbol (subconjunto documentado en el crate) | `no_std` + `alloc` |
+| `iron-css` | Parser, selectores, especificidad, cascada, herencia, estilos calculados | `no_std` + `alloc` |
+| `iron-layout` | Box model, flujo block/inline, líneas, marcadores de lista | `no_std` + `alloc` |
+| `iron-paint` | Display list, rasterizador, fuente bitmap 5×9 propia, logo de 1 bit, PPM, PNG | `no_std` + `alloc` |
+| `iron-browser-core` | Pipeline único, barra monocroma con logo, informe, self-test, presentación en modo texto (`text`) y navegador interactivo (`browser`) | `no_std` + `alloc` |
+| `iron-browser-linux` | CLI de Linux (`std` sólo para argumentos y archivos) | Linux |
+| `iron-browser-iron` | ELF estático de usuario con `iron-rt` | IRON OS |
+
+Los dos ejecutables llaman a `iron_browser_core::render`. No hay un segundo parser ni un segundo motor. Toda la geometría y el color usan aritmética entera, así que el resultado es idéntico bit a bit en x86-64 y en i386.
+
+Decisiones: el PNG se escribe con bloques deflate *stored* (sin compresión), con CRC-32 y Adler-32 propios probados contra valores de referencia. El fixture se incluye en el binario con `include_str!` (es el mismo archivo `fixtures/basic.html` que lee Linux); la lectura de archivos del VFS se prueba aparte con un HTML creado en `/tmp`. El logo se genera con `apps/iron-browser/tools/logo-to-bitmap.py` a partir de `assets/logo/iron-logo.png`.
+
+### Matriz de honestidad
+
+| Condición | Estado |
+|---|---|
+| Compila en Linux | ✅ |
+| Se ejecuta en Linux | ✅ CLI: dump de layout/DOM/display list, PNG y PPM |
+| Compila para IRON OS | ✅ x86-64, x86-32 y AArch64 (ELF estático, sin `PT_INTERP`) |
+| Se ejecuta dentro de IRON OS/QEMU | ✅ x86-64 y x86-32: `--self-test` idéntico a Linux y lectura de `/tmp/b.html`; ⏳ AArch64 sin probar (no hay `qemu-system-aarch64` en el servidor) |
+| Tiene interfaz | 🔄 navegador interactivo a pantalla completa en modo texto (consola VGA/serie de IRON OS y terminal de Linux); ❌ sin ventana gráfica (la barra con el logo sólo se pinta en la imagen PNG) |
+| Tiene red/HTTPS | ❌ |
+| Tiene JavaScript | ❌ (`<script>` se analiza como texto y no se ejecuta) |
+
+### Modo texto interactivo (adelanto de B2 y B7 sobre la consola)
+
+Escribir `iron-browser` en IRON OS (desde `run iron-browser` en el terminal del kernel o desde `sh`) abre el navegador a pantalla completa sobre la consola de 80×25. Muestra una barra de dirección, el logo de IRON en bloques y una barra de estado, en monocromo. La página pasa por el mismo pipeline con una fuente uniforme de 16 px, y su layout se proyecta sobre una rejilla de celdas de 12×20 px: negrita y subrayado se conservan, los bordes se dibujan con caracteres de caja y las listas con `•`/`N.`.
+
+- Teclas: `j`/`k` y flechas, `Espacio`/`u` por páginas, `Tab`/`Mayús+Tab` para recorrer enlaces, `Enter` para abrirlos, `g` para escribir una dirección, archivo o búsqueda, `b` atrás, `r` recargar, `h` inicio y `q`/`Ctrl-C` para salir.
+- Páginas internas: `iron://inicio`, `iron://demo` (el fixture B1) e `iron://ayuda`. Los archivos `.html` del VFS se muestran como páginas, el resto como texto; los enlaces relativos se resuelven contra el archivo actual.
+- `http://`, `https://`, nombres de dominio y búsquedas abren una página que explica que todavía no hay red. No se simula ninguna conexión.
+- `iron-browser --text <página>` imprime la página como la mostraría la pantalla, y `--dump-layout` da el informe de B1.
+- En Linux, el mismo navegador se abre en el terminal (modo raw mediante `stty`) al ejecutar `iron-browser` sin opciones.
+- `scripts/test-iron-browser.sh` arranca IRON OS en QEMU, abre `iron-browser`, pulsa `Tab` y `Enter` para entrar en `iron://demo`, sale con `q` y comprueba las pantallas en el log serie (x86-64 y x86-32).
+
+### Limitaciones de B1
+
+- HTML: no implementa el algoritmo completo de HTML5 (tablas, reconstrucción de formato, foster parenting, SVG/MathML, templates), y sólo reconoce un conjunto pequeño de entidades con nombre.
+- CSS: sin pseudo-clases, atributos, `text-transform`, `line-height`, fuentes, unidades `pt`/`vh`, `inline-block` real, flexbox, grid, floats ni posicionamiento. Los bordes con cualquier estilo visible se dibujan sólidos; `rgba` con alfa distinto de cero es opaco.
+- Layout: los márgenes padre/hijo no colapsan; las alturas en porcentaje se tratan como `auto`; los elementos inline aportan estilo de texto y fondo, pero no padding ni borde; no hay imágenes; el anidamiento de bloques se limita a 64 niveles.
+- Texto: fuente monoespaciada de escala entera, ASCII más `¡¿·©`, vocales acentuadas y `ñ`; el resto de caracteres se dibuja como una caja vacía.
+- Límites: 1 MiB por documento, 65 536 nodos, lienzo de hasta 4096×4096 píxeles.
+
+### Cómo ejecutarlo
+
+```sh
+cd apps/iron-browser
+cargo test
+cargo run --release -p iron-browser-linux -- fixtures/basic.html --png /tmp/basic.png
+cargo run --release -p iron-browser-linux -- --self-test
+cd ../.. && scripts/test-iron-browser.sh          # QEMU x86-64 + x86-32
+```
+
+Desde la raíz del repositorio, `cargo` hereda `target = x86_64-unknown-none` de `.cargo/config.toml`; ejecútalo dentro de `apps/iron-browser/` o pasa `--target x86_64-unknown-linux-gnu`.
+
+### B5 en curso — red propia (Linux)
+
+`crates/iron-net` (`no_std` + `alloc`) contiene toda la red por encima de TCP, escrita desde cero: hashes SHA-2, HMAC/HKDF, X25519, AES-GCM, ChaCha20-Poly1305, RSA (PKCS #1 v1.5 y PSS), ECDSA P-256/P-384, DER/X.509, cliente TLS 1.3, HTTP/1.1, URLs y cookies. La plataforma sólo aporta la conexión TCP, números aleatorios y la hora (trait `Platform`).
+
+- Probado con los vectores de RFC 8439, 7748, 5869, 4231, FIPS 180-4/197, GCM y el programa de claves de RFC 8448; además, todas las raíces autofirmadas del sistema (71 RSA y 38 ECDSA) verifican su propia firma.
+- En Linux, `iron-browser` abre webs reales por HTTPS (Wikipedia, GitHub, Google…) y busca: cualquier texto que no sea una dirección va a DuckDuckGo Lite, que funciona sin JavaScript. `!g`, `!b` y `!w` buscan en Google, Bing y Wikipedia. Las raíces de confianza se leen de `/etc/ssl/certs/ca-certificates.crt`.
+- Google: el consentimiento de cookies de la UE es un formulario normal y funciona; la búsqueda de Google responde «Tu navegador ya no es compatible» a navegadores sin JavaScript. No se cambia el User-Agent para hacerse pasar por otro navegador: hará falta el motor JavaScript propio (B4).
+- DuckDuckGo HTML puede responder con un desafío antibots (imágenes); IRON Browser no intenta saltárselo.
+- Limitaciones: sólo X25519 (sin HelloRetryRequest a P-256), sin reanudación de sesión, sin HTTP/2, sin compresión, sin caché, sin CSS externo ni imágenes.
+- `iron-browser --fetch <url>` muestra estado HTTP, seguridad (suite, certificado y emisor), tamaño y título.
+
+### Siguiente tarea
+
+Red de IRON OS (H10: driver virtio-net, TCP/IP, DNS y sockets) para que el mismo `iron-net` funcione dentro del sistema; después la ventana gráfica con ratón (B2 en Linux, B7 con framebuffer en IRON OS). Para Google hará falta además el motor JavaScript propio (B4).

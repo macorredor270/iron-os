@@ -11,6 +11,7 @@ for manifest in Cargo.toml crates/iron-core/Cargo.toml crates/iron-rt/Cargo.toml
     platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
     cargo fmt --manifest-path "$ROOT/$manifest" --check
 done
+cargo fmt --manifest-path "$ROOT/apps/iron-browser/Cargo.toml" --all --check
 
 cargo test --manifest-path "$ROOT/crates/iron-core/Cargo.toml" --target x86_64-unknown-linux-gnu --features alloc
 cargo test --manifest-path "$ROOT/crates/iron-box/Cargo.toml" --target x86_64-unknown-linux-gnu
@@ -18,6 +19,9 @@ cargo test --manifest-path "$ROOT/crates/iron-box/Cargo.toml" --target x86_64-un
 "$ROOT/scripts/test-memory.sh"
 "$ROOT/scripts/test-interrupts.sh"
 "$ROOT/scripts/test-user.sh"
+# IRON Browser B1: unit tests, Linux render and the same engine as an IRON OS
+# user process (x86_64, x86_32; AArch64 runs when its QEMU is installed).
+"$ROOT/scripts/test-iron-browser.sh" x86_64 x86_32 aarch64
 # x86 32-bit: own BIOS loader always; GRUB compatibility when installed.
 "$ROOT/platforms/x86_32/test-qemu.sh"
 # Optional compatibility check: boot the x86-64 ELF through an external GRUB.

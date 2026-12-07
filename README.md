@@ -54,10 +54,11 @@ It targets **servers and development** first, then Raspberry Pi and, finally, de
 | Multitasking | Preemptive scheduler; event waits that use no CPU. |
 | Processes | Per-process address spaces, static ELF, `fork`/`vfork`/`execve`/`wait4`, groups/sessions, basic signal delivery/handlers, foreground Ctrl-C, Unix pipes and `poll`/`ppoll`. Shared-VM POSIX threads, full PTYs and dynamic ELF remain incomplete. |
 | Console | Serial/VGA/keyboard input by interrupts; UTF-8 editor, raw/canonical `termios`, nonblocking reads, foreground process group and basic signal delivery. PTYs and full job control remain pending. |
-| Files | VFS/initramfs, own Rust utilities, VirtIO block storage, write-back cache and ext2 import/sync. CSPRNG and complete live-mount semantics remain pending. |
+| Files | VFS/initramfs, Rust utilities, VirtIO block, write-back cache and ext2 import/sync; deletes, renames, truncation and symlinks persist. Live-mount semantics, CSPRNG and broader storage drivers remain pending. |
 | Text and crypto | Full UTF-8/UTF-16. SHA-256, HMAC and PBKDF2 are tested; a cryptographically secure runtime entropy source remains pending. |
-| H9 groundwork | Private futex wait/wake, `eventfd2` counter/semaphore, private file-backed `mmap`, initial `PT_INTERP` handoff tested in QEMU and `CLOCK_MONOTONIC`; still insufficient for glibc/Node.js. |
+| H9 groundwork | Private futex wait/wake, `eventfd2`, `epoll` level/edge/one-shot, private file-backed `mmap`, initial `PT_INTERP` handoff and `CLOCK_MONOTONIC`; QEMU x86-64/i386 tested, still insufficient for glibc/Node.js. |
 | Storage / Guardian | VirtIO/ext2 persistence survives reboot; kernel rejects writes into Guardian's protected disk range. |
+| IRON Browser (B1) | Own Rust engine in `apps/iron-browser/`: HTML parser, DOM, CSS cascade, block/inline layout, display list, software rasterizer and PNG/PPM output, with a monochrome bar and the IRON logo. The same pipeline runs as a Linux CLI and as `/bin/iron-browser`, a user process in IRON OS (QEMU x86-64/x86-32 output identical to Linux; AArch64 build only). Typing `iron-browser` in IRON OS opens an interactive text-mode browser (links, history, files, forms). On Linux it already opens real websites and searches with its own TLS 1.3 and HTTP; IRON OS still needs kernel networking (H10). No graphical window or JavaScript yet. |
 
 **Tests:** the repository includes unit, integration and QEMU scenarios for boot, process lifecycle, signals, terminal I/O, storage persistence and Guardian write protection. On the current host, x86-64 and x86-32 user/process scenarios run in QEMU; AArch64 runtime coverage requires `qemu-system-aarch64`. The full `test-all.sh` suite is reserved for major milestone validation.
 
@@ -99,6 +100,7 @@ On a real PC:
 | `platforms/armv7/` | ARM 32-bit (frozen: boot only) |
 | `guardian/` | IRON Guardian |
 | `user/` | User-mode test programs |
+| `apps/iron-browser/` | IRON Browser: separate Rust workspace (`no_std` engine, Linux CLI, IRON OS executable) |
 | `scripts/` | Build, tests and USB installer |
 | `docs/` | [How it is built](docs/SISTEMA.md), [milestone plan](docs/PLAN.md) and [brand identity](docs/MARCA.md) (Spanish) |
 

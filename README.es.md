@@ -55,9 +55,10 @@ Está pensado primero para **servidores y desarrollo**, después para Raspberry 
 | Multitarea | Planificador preemptivo; esperas por eventos sin gastar CPU. |
 | Procesos | Espacios de direcciones por proceso, ELF estáticos, `fork`/`vfork`/`execve`/`wait4`, grupos/sesiones, señales básicas, handlers, Ctrl-C al grupo en primer plano, tuberías y `poll`/`ppoll`. Hilos POSIX con memoria compartida y ELF dinámico siguen incompletos. |
 | Consola | Puerto serie, VGA y teclado por interrupciones; editor UTF-8, `termios` raw/canónico, lecturas no bloqueantes y señales básicas. PTY y job control completo pendientes. |
-| Archivos | VFS/initramfs, utilidades propias, almacenamiento VirtIO, caché write-back y sincronización ext2. CSPRNG y montaje en vivo completo pendientes. |
+| Archivos | VFS/initramfs, utilidades propias, VirtIO, caché write-back y sync ext2 con borrados, renombrados, truncado y symlinks persistentes. Montaje en vivo, CSPRNG y drivers avanzados pendientes. |
 | Texto y cripto | UTF-8/UTF-16 completos; SHA-256, HMAC y PBKDF2 propios con vectores oficiales. |
-| Base H9 | Futex privado WAIT/WAKE, `eventfd2`, `mmap` privado de archivos, arranque inicial `PT_INTERP` probado en QEMU y `CLOCK_MONOTONIC`; todavía no ejecuta glibc ni Node.js. |
+| Base H9 | Futex privado WAIT/WAKE, `eventfd2`, `epoll` level/edge/one-shot, `mmap` privado de archivos, arranque inicial `PT_INTERP` y `CLOCK_MONOTONIC`; pruebas QEMU x86-64/i386. Aún no ejecuta glibc ni Node.js. |
+| IRON Browser (B1) | Motor propio en Rust en `apps/iron-browser/`: parser HTML, DOM, cascada CSS, layout block/inline, display list, rasterizador por software y salida PNG/PPM, con barra monocroma y el logo de IRON. El mismo pipeline funciona como CLI en Linux y como `/bin/iron-browser`, proceso de usuario en IRON OS (en QEMU x86-64/x86-32 la salida es idéntica a la de Linux; AArch64 sólo compila). Escribiendo `iron-browser` en IRON OS se abre un navegador interactivo en modo texto (enlaces, historial, archivos, formularios). En Linux ya abre webs reales y busca con TLS 1.3 y HTTP propios; en IRON OS falta la red del kernel (H10). Aún sin ventana gráfica ni JavaScript. |
 
 **Pruebas:** el repositorio incluye pruebas unitarias, de integración y escenarios QEMU para arranque, procesos, señales, terminal, persistencia y protección de Guardian. Este host ejecuta escenarios de usuario/procesos x86-64 y x86-32; la cobertura de runtime AArch64 requiere `qemu-system-aarch64`. La suite global se reserva para validar hitos grandes.
 
@@ -96,6 +97,7 @@ En un PC real: `sudo ./scripts/install-usb.sh /dev/sdX` (**borra ese disco**) y 
 | `platforms/armv7/` | ARM de 32 bits (congelado: sólo arranca) |
 | `guardian/` | IRON Guardian |
 | `user/` | Programas de prueba de usuario |
+| `apps/iron-browser/` | IRON Browser: workspace Rust separado (motor `no_std`, CLI de Linux y ejecutable de IRON OS) |
 | `scripts/` | Construcción, pruebas y grabación en USB |
 | `docs/` | [Cómo está hecho](docs/SISTEMA.md), [plan por hitos](docs/PLAN.md) e [identidad de marca](docs/MARCA.md) |
 

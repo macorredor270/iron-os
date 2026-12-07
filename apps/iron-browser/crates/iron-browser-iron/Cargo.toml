@@ -1,0 +1,16 @@
+[package]
+name = "iron-browser-iron"
+version.workspace = true
+edition.workspace = true
+
+# IRON OS user-space executable. Built only for kernel targets by
+# `scripts/user_build.rs` and packed as `/bin/iron-browser`.
+[[bin]]
+name = "iron-browser-iron"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+iron-browser-core = { path = "../iron-browser-core" }
+iron-rt = { path = "../../../../crates/iron-rt" }

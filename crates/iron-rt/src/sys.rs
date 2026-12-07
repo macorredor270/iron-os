@@ -48,6 +48,11 @@ pub const MAP_ANONYMOUS: usize = 0x20;
 pub const SIGCHLD: usize = 17;
 pub const SIGUSR1: usize = 10;
 pub const SIGTERM: usize = 15;
+pub const SIGCONT: usize = 18;
+pub const SIGSTOP: usize = 19;
+pub const SIGTSTP: usize = 20;
+pub const SIGTTIN: usize = 21;
+pub const SIGTTOU: usize = 22;
 pub const SA_RESTORER: usize = 0x0400_0000;
 pub const SA_RESTART: usize = 0x1000_0000;
 pub const SA_NODEFER: usize = 0x4000_0000;
@@ -55,6 +60,8 @@ pub const SA_RESETHAND: usize = 0x8000_0000;
 pub const CLONE_VM: usize = 0x0000_0100;
 pub const CLONE_VFORK: usize = 0x0000_4000;
 pub const WNOHANG: usize = 1;
+pub const WUNTRACED: usize = 2;
+pub const WCONTINUED: usize = 8;
 
 #[cfg(target_arch = "aarch64")]
 pub const O_DIRECTORY: usize = 0x4000;
@@ -133,6 +140,7 @@ mod nr {
     pub const EPOLL_PWAIT: usize = 281;
     pub const EPOLL_CTL: usize = 233;
     pub const EPOLL_CREATE1: usize = 291;
+    pub const CLOCK_GETRES: usize = 229;
     pub const TGKILL: usize = 234;
     pub const UNAME: usize = 63;
     pub const FCNTL: usize = 72;
@@ -187,6 +195,7 @@ mod nr {
     pub const EPOLL_PWAIT: usize = 319;
     pub const EPOLL_CTL: usize = 255;
     pub const EPOLL_CREATE1: usize = 329;
+    pub const CLOCK_GETRES: usize = 266;
     pub const TGKILL: usize = 270;
     pub const CLONE: usize = 120;
     pub const VFORK: usize = 190;
@@ -250,6 +259,7 @@ mod nr {
     pub const EPOLL_PWAIT: usize = 22;
     pub const EPOLL_CTL: usize = 21;
     pub const EPOLL_CREATE1: usize = 20;
+    pub const CLOCK_GETRES: usize = 114;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
     pub const CLONE: usize = 220;
@@ -772,11 +782,39 @@ pub struct PollFd {
     pub revents: i16,
 }
 
+#[cfg(target_pointer_width = "32")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timespec {
+    pub sec: i32,
+    pub nsec: i32,
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct Timespec64 {
     sec: i64,
     nsec: i64,
+}
+
+pub fn clock_getres(clock_id: usize) -> Result<Timespec, i64> {
+    let mut resolution = Timespec::default();
+    check(unsafe {
+        syscall2(
+            nr::CLOCK_GETRES,
+            clock_id,
+            (&raw mut resolution) as usize,
+        )
+    })?;
+    Ok(resolution)
 }
 
 pub fn pipe2(flags: usize) -> Result<(usize, usize), i64> {
@@ -1031,6 +1069,40 @@ pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i64> {
 
 pub fn ioctl(fd: usize, request: usize, arg: usize) -> Result<usize, i64> {
     check(unsafe { syscall3(nr::IOCTL, fd, request, arg) })
+}
+
+/// Linux asm-generic/x86 termios layout used by TCGETS/TCSETS.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Termios {
+    pub iflag: u32,
+    pub oflag: u32,
+    pub cflag: u32,
+    pub lflag: u32,
+    pub line: u8,
+    pub cc: [u8; 19],
+}
+
+pub const TCGETS: usize = 0x5401;
+pub const TCSETS: usize = 0x5402;
+pub const TCSETSW: usize = 0x5403;
+pub const TCSETSF: usize = 0x5404;
+
+pub fn tcgetattr(fd: usize) -> Result<Termios, i64> {
+    let mut settings = Termios {
+        iflag: 0,
+        oflag: 0,
+        cflag: 0,
+        lflag: 0,
+        line: 0,
+        cc: [0; 19],
+    };
+    ioctl(fd, TCGETS, (&raw mut settings) as usize)?;
+    Ok(settings)
+}
+
+pub fn tcsetattr(fd: usize, settings: &Termios) -> Result<(), i64> {
+    ioctl(fd, TCSETS, (&raw const *settings) as usize).map(|_| ())
 }
 
 pub const TIOCGPGRP: usize = 0x540f;

@@ -489,6 +489,14 @@ pub fn uptime_ns() -> u64 {
     (elapsed as u128 * 1_000_000 / per_ms as u128) as u64
 }
 
+pub fn uptime_resolution_ns() -> u64 {
+    let per_ms = TSC_PER_MS.load(Ordering::Relaxed);
+    if per_ms == 0 {
+        return 1_000_000;
+    }
+    (1_000_000u64 + per_ms - 1) / per_ms
+}
+
 pub fn uptime_ms() -> u64 {
     TICKS.load(Ordering::Relaxed) * 1000 / HZ
 }
