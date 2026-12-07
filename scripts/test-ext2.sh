@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# H8.2: ext2 lookup/read/write/flush and persistence across QEMU reboot.
+# H8.5: ext2 allocation/reclamation, VFS mutations, symlinks and reboot persistence.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -60,5 +60,5 @@ e2fsck -fn "$DISK" > "$ROOT/build/ext2-e2fsck.log" 2>&1 || {
     cat "$ROOT/build/ext2-e2fsck.log" >&2
     exit 1
 }
-echo "PASS: ext2 lookup, inode/block allocation, 100 KiB write-back cache eviction, and reboot persistence"
+echo "PASS: ext2 allocation/reclamation, 100 KiB to 1 KiB truncate, delete, rename, fast/long symlinks, reboot persistence and clean e2fsck"
 

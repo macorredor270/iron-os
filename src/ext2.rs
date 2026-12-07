@@ -17,6 +17,7 @@ const EXT2_FEATURE_COMPAT_SUPPORTED: u32 = 0;
 const EXT2_S_IFMT: u16 = 0xf000;
 const EXT2_S_IFDIR: u16 = 0x4000;
 const EXT2_S_IFREG: u16 = 0x8000;
+const EXT2_S_IFLNK: u16 = 0xa000;
 const DIRECT_BLOCKS: usize = 12;
 const INODE_BLOCKS_OFFSET: usize = 40;
 const DIRECTORY_HEADER_SIZE: usize = 8;
@@ -563,6 +564,322 @@ impl Ext2 {
         Ok(())
     }
 
+    fn free_block(&self, block: u32) -> Result<(), &'static str> {
+        if block < self.first_data_block || block >= self.blocks_count {
+            return Err("ext2 free block number is invalid");
+        }
+        let relative = block - self.first_data_block;
+        let group = relative / self.blocks_per_group;
+        let bit = (relative % self.blocks_per_group) as usize;
+        let mut descriptor = self.read_group_descriptor(group)?;
+        let bitmap_block = u32_at(&descriptor, 0)?;
+        let mut bitmap = self.read_block(bitmap_block)?;
+        let byte = bitmap
+            .get_mut(bit >> 3)
+            .ok_or("ext2 block bitmap is too small")?;
+        let mask = 1u8 << (bit & 7);
+        if *byte & mask == 0 {
+            return Err("ext2 block is already free");
+        }
+        *byte &= !mask;
+        self.write_block(bitmap_block, &bitmap)?;
+        let free = u16_at(&descriptor, 12)?
+            .checked_add(1)
+            .ok_or("ext2 group free-block counter overflow")?;
+        put_u16(&mut descriptor, 12, free)?;
+        self.write_group_descriptor(group, &descriptor)?;
+        self.adjust_super_counter(12, 1)
+    }
+
+    fn free_inode(&self, number: u32, directory: bool) -> Result<(), &'static str> {
+        if number < self.first_inode || number == 0 || number > self.inodes_count {
+            return Err("ext2 free inode number is invalid or reserved");
+        }
+        let zero_based = number - 1;
+        let group = zero_based / self.inodes_per_group;
+        let bit = (zero_based % self.inodes_per_group) as usize;
+        let mut descriptor = self.read_group_descriptor(group)?;
+        let bitmap_block = u32_at(&descriptor, 4)?;
+        let mut bitmap = self.read_block(bitmap_block)?;
+        let byte = bitmap
+            .get_mut(bit >> 3)
+            .ok_or("ext2 inode bitmap is too small")?;
+        let mask = 1u8 << (bit & 7);
+        if *byte & mask == 0 {
+            return Err("ext2 inode is already free");
+        }
+        *byte &= !mask;
+        self.write_block(bitmap_block, &bitmap)?;
+        let free = u16_at(&descriptor, 14)?
+            .checked_add(1)
+            .ok_or("ext2 group free-inode counter overflow")?;
+        put_u16(&mut descriptor, 14, free)?;
+        if directory {
+            let used = u16_at(&descriptor, 16)?
+                .checked_sub(1)
+                .ok_or("ext2 used-directory counter underflow")?;
+            put_u16(&mut descriptor, 16, used)?;
+        }
+        self.write_group_descriptor(group, &descriptor)?;
+        self.adjust_super_counter(16, 1)
+    }
+
+    fn free_indirect_tree(&self, block: u32, depth: usize) -> Result<(), &'static str> {
+        if block == 0 {
+            return Ok(());
+        }
+        if depth == 0 || depth > 3 {
+            return Err("ext2 indirect tree depth is invalid");
+        }
+        let table = self.read_block(block)?;
+        let entries = self.block_size / 4;
+        for index in 0..entries {
+            let child = u32_at(&table, index * 4)?;
+            if child == 0 {
+                continue;
+            }
+            if depth == 1 {
+                self.free_block(child)?;
+            } else {
+                self.free_indirect_tree(child, depth - 1)?;
+            }
+        }
+        self.free_block(block)
+    }
+
+    fn free_inode_blocks(&self, inode: &mut Inode) -> Result<(), &'static str> {
+        // Fast symlinks store their target inline in i_block (60 bytes), not
+        // as block pointers. Their i_blocks field is zero.
+        let fast_symlink = inode.mode & EXT2_S_IFMT == EXT2_S_IFLNK && u32_at(&inode.raw, 28)? == 0;
+        if fast_symlink {
+            inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].fill(0);
+            inode.blocks = [0; 15];
+        } else {
+            for slot in 0..DIRECT_BLOCKS {
+                let block = inode.blocks[slot];
+                if block != 0 {
+                    self.free_block(block)?;
+                    inode.blocks[slot] = 0;
+                    put_u32(&mut inode.raw, INODE_BLOCKS_OFFSET + slot * 4, 0)?;
+                }
+            }
+            for (slot, depth) in [(12usize, 1usize), (13, 2), (14, 3)] {
+                let block = inode.blocks[slot];
+                if block != 0 {
+                    self.free_indirect_tree(block, depth)?;
+                    inode.blocks[slot] = 0;
+                    put_u32(&mut inode.raw, INODE_BLOCKS_OFFSET + slot * 4, 0)?;
+                }
+            }
+        }
+        put_u32(&mut inode.raw, 28, 0)?;
+        inode.size = 0;
+        put_u32(&mut inode.raw, 4, 0)?;
+        if inode.raw.len() >= 112 && inode.mode & EXT2_S_IFMT == EXT2_S_IFREG {
+            put_u32(&mut inode.raw, 108, 0)?;
+        }
+        Ok(())
+    }
+
+    fn lookup_parent<'a>(&self, path: &'a str) -> Result<(Inode, &'a str), &'static str> {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() || trimmed.len() > 1024 {
+            return Err("ext2 path is invalid");
+        }
+        let (parent_path, name) = match trimmed.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", trimmed),
+        };
+        if name.is_empty() || name == "." || name == ".." || name.len() > 255 {
+            return Err("ext2 final path component is invalid");
+        }
+        let parent = if parent_path.is_empty() {
+            self.read_inode(2)?
+        } else {
+            self.lookup(parent_path)?
+        };
+        if parent.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
+            return Err("ext2 parent is not a directory");
+        }
+        Ok((parent, name))
+    }
+
+    fn remove_directory_entry(
+        &self,
+        directory: &Inode,
+        name: &str,
+        expected: u32,
+    ) -> Result<(), &'static str> {
+        let block_count = directory.size.div_ceil(self.block_size as u64) as usize;
+        for logical in 0..block_count {
+            let block_number = self.block_for_inode(directory, logical)?;
+            let mut block = self.read_block(block_number)?;
+            let mut offset = 0usize;
+            let mut previous: Option<(usize, usize)> = None;
+            while offset < self.block_size {
+                let record_length = u16_at(&block, offset + 4)? as usize;
+                if record_length < DIRECTORY_HEADER_SIZE
+                    || record_length & 3 != 0
+                    || offset + record_length > self.block_size
+                {
+                    return Err("ext2 directory entry has invalid record length");
+                }
+                let inode_number = u32_at(&block, offset)?;
+                let name_length = if self.has_file_type {
+                    block[offset + 6] as usize
+                } else {
+                    u16_at(&block, offset + 6)? as usize
+                };
+                if name_length > record_length - DIRECTORY_HEADER_SIZE {
+                    return Err("ext2 directory entry name exceeds record");
+                }
+                let entry_name = &block
+                    [offset + DIRECTORY_HEADER_SIZE..offset + DIRECTORY_HEADER_SIZE + name_length];
+                if inode_number == expected && entry_name == name.as_bytes() {
+                    if let Some((previous_offset, previous_length)) = previous {
+                        let combined = previous_length
+                            .checked_add(record_length)
+                            .filter(|length| *length <= self.block_size)
+                            .ok_or("ext2 merged directory record is too large")?;
+                        put_u16(&mut block, previous_offset + 4, combined as u16)?;
+                    } else {
+                        put_u32(&mut block, offset, 0)?;
+                    }
+                    self.write_block(block_number, &block)?;
+                    return Ok(());
+                }
+                previous = Some((offset, record_length));
+                offset += record_length;
+            }
+        }
+        Err("ext2 directory entry to remove was not found")
+    }
+
+    /// Removes a regular file, symlink or empty directory and reclaims its
+    /// data, indirect blocks, inode bitmap entry and group/superblock counters.
+    pub fn remove_path(&self, path: &str) -> Result<(), &'static str> {
+        let (mut parent, name) = self.lookup_parent(path)?;
+        let number = self.find_in_directory(&parent, name)?;
+        if number == 2 {
+            return Err("ext2 root directory cannot be removed");
+        }
+        let mut inode = self.read_inode(number)?;
+        let kind = inode.mode & EXT2_S_IFMT;
+        let directory = kind == EXT2_S_IFDIR;
+        if !directory && kind != EXT2_S_IFREG && kind != EXT2_S_IFLNK {
+            return Err("ext2 cannot remove this inode type");
+        }
+        if directory && !self.directory_entries(&inode)?.is_empty() {
+            return Err("ext2 directory is not empty");
+        }
+
+        self.remove_directory_entry(&parent, name, number)?;
+        if directory {
+            let parent_links = u16_at(&parent.raw, 26)?
+                .checked_sub(1)
+                .ok_or("ext2 parent link count underflow")?;
+            put_u16(&mut parent.raw, 26, parent_links)?;
+            self.free_inode_blocks(&mut inode)?;
+            inode.raw.fill(0);
+            inode.mode = 0;
+            inode.size = 0;
+            inode.blocks = [0; 15];
+            self.write_inode(&parent)?;
+            self.write_inode(&inode)?;
+            self.free_inode(number, true)?;
+        } else {
+            let links = u16_at(&inode.raw, 26)?
+                .checked_sub(1)
+                .ok_or("ext2 inode link count underflow")?;
+            put_u16(&mut inode.raw, 26, links)?;
+            if links == 0 {
+                self.free_inode_blocks(&mut inode)?;
+                inode.raw.fill(0);
+                inode.mode = 0;
+                inode.size = 0;
+                inode.blocks = [0; 15];
+                self.write_inode(&inode)?;
+                self.free_inode(number, false)?;
+            } else {
+                self.write_inode(&inode)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_symlink_target(&self, inode: &Inode) -> Result<String, &'static str> {
+        if inode.mode & EXT2_S_IFMT != EXT2_S_IFLNK {
+            return Err("ext2 inode is not a symbolic link");
+        }
+        let size = usize::try_from(inode.size).map_err(|_| "ext2 symlink target is too long")?;
+        if size == 0 || size > 1024 {
+            return Err("ext2 symlink target length is invalid");
+        }
+        let sectors = u32_at(&inode.raw, 28)?;
+        let bytes = if sectors == 0 && size <= 60 {
+            inode
+                .raw
+                .get(40..40 + size)
+                .ok_or("ext2 fast symlink is truncated")?
+                .to_vec()
+        } else {
+            self.read_inode_bytes(inode)?
+        };
+        core::str::from_utf8(&bytes).map_err(|_| "ext2 symlink target is not UTF-8")?;
+        String::from_utf8(bytes).map_err(|_| "ext2 symlink target is not UTF-8")
+    }
+
+    pub fn create_symlink(&self, path: &str, target: &str) -> Result<u32, &'static str> {
+        if target.is_empty() || target.len() > 1024 {
+            return Err("ext2 symlink target length is invalid");
+        }
+        let (mut parent, name) = self.lookup_parent(path)?;
+        if self.find_in_directory(&parent, name).is_ok() {
+            return Err("ext2 symlink path already exists");
+        }
+        let number = self.allocate_inode(false)?;
+        let mut raw = vec![0u8; self.inode_size];
+        put_u16(&mut raw, 0, EXT2_S_IFLNK | 0o777)?;
+        put_u16(&mut raw, 26, 1)?;
+        put_u32(&mut raw, 4, target.len() as u32)?;
+        let mut inode = Inode {
+            number,
+            mode: EXT2_S_IFLNK | 0o777,
+            size: target.len() as u64,
+            blocks: [0; 15],
+            raw,
+        };
+        if target.len() <= 60 {
+            inode.raw[40..40 + target.len()].copy_from_slice(target.as_bytes());
+        } else {
+            self.write_inode_data(&mut inode, target.as_bytes())?;
+        }
+        self.write_inode(&inode)?;
+        self.append_directory_entry(&mut parent, number, name, 7)?;
+        self.write_inode(&parent)?;
+        Ok(number)
+    }
+
+    fn replace_symlink(&self, path: &str, target: &str) -> Result<(), &'static str> {
+        if target.is_empty() || target.len() > 1024 {
+            return Err("ext2 symlink target length is invalid");
+        }
+        let mut inode = self.lookup(path)?;
+        if inode.mode & EXT2_S_IFMT != EXT2_S_IFLNK {
+            return Err("ext2 path is not a symbolic link");
+        }
+        self.free_inode_blocks(&mut inode)?;
+        inode.size = target.len() as u64;
+        put_u32(&mut inode.raw, 4, target.len() as u32)?;
+        if target.len() <= 60 {
+            inode.raw[40..100].fill(0);
+            inode.raw[40..40 + target.len()].copy_from_slice(target.as_bytes());
+        } else {
+            self.write_inode_data(&mut inode, target.as_bytes())?;
+        }
+        self.write_inode(&inode)
+    }
+
     pub fn create_directory(&self, path: &str, permissions: u16) -> Result<u32, &'static str> {
         let trimmed = path.trim_matches('/');
         if trimmed.is_empty() || trimmed.len() > 1024 {
@@ -857,10 +1174,7 @@ impl Ext2 {
         Ok(inode)
     }
 
-    fn read_inode_file(&self, inode: &Inode) -> Result<Vec<u8>, &'static str> {
-        if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
-            return Err("ext2 path is not a regular file");
-        }
+    fn read_inode_bytes(&self, inode: &Inode) -> Result<Vec<u8>, &'static str> {
         let size = usize::try_from(inode.size).map_err(|_| "ext2 file too large")?;
         let mut result = vec![0u8; size];
         let mut copied = 0usize;
@@ -873,6 +1187,13 @@ impl Ext2 {
             copied += count;
         }
         Ok(result)
+    }
+
+    fn read_inode_file(&self, inode: &Inode) -> Result<Vec<u8>, &'static str> {
+        if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
+            return Err("ext2 path is not a regular file");
+        }
+        self.read_inode_bytes(inode)
     }
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, &'static str> {
@@ -917,7 +1238,14 @@ impl Ext2 {
                     .map_err(|_| "could not import file into VFS")?;
                     imported += 1;
                 }
-                _ => {} // Symlinks/special files are not followed or materialized yet.
+                EXT2_S_IFLNK => {
+                    let target = self.read_symlink_target(&child)?;
+                    iron_core::vfs::with(|tree| tree.symlink(iron_core::vfs::ROOT, &target, &path))
+                        .ok_or("VFS is not initialized")?
+                        .map_err(|_| "could not import symbolic link into VFS")?;
+                    imported += 1;
+                }
+                _ => {}
             }
         }
         visited.pop();
@@ -936,11 +1264,44 @@ impl Ext2 {
 
     /// Persists regular files and directories below `/mnt` into ext2. New
     /// directories/files are allocated; existing files are overwritten. Name
-    /// deletion and symlink propagation remain unsupported.
+    /// creation, replacement, symlinks, renames and deletion are persisted; this is not a live mount.
+    fn collect_ext2_paths(
+        &self,
+        directory_number: u32,
+        prefix: &str,
+        depth: usize,
+        visited: &mut Vec<u32>,
+        paths: &mut Vec<String>,
+    ) -> Result<(), &'static str> {
+        if depth > 32 || visited.contains(&directory_number) {
+            return Err("ext2 directory tree is too deep or contains a cycle");
+        }
+        visited.push(directory_number);
+        let directory = self.read_inode(directory_number)?;
+        for (number, name) in self.directory_entries(&directory)? {
+            if name.is_empty() || name.contains('/') {
+                return Err("ext2 directory contains an invalid name");
+            }
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                alloc::format!("{prefix}/{name}")
+            };
+            let child = self.read_inode(number)?;
+            paths.push(path.clone());
+            if child.mode & EXT2_S_IFMT == EXT2_S_IFDIR {
+                self.collect_ext2_paths(number, &path, depth + 1, visited, paths)?;
+            }
+        }
+        visited.pop();
+        Ok(())
+    }
+
     pub fn sync_vfs_files(&self) -> Result<usize, &'static str> {
         enum Item {
             Directory(String, u16),
             File(String, u16, Vec<u8>),
+            Symlink(String, String),
         }
         let items = iron_core::vfs::with(|tree| {
             let root = tree.lookup(iron_core::vfs::ROOT, "/mnt", true).ok()?;
@@ -972,6 +1333,12 @@ impl Ext2 {
                             bytes.truncate(count);
                             items.push(Item::File(path, permissions, bytes));
                         }
+                        iron_core::vfs::S_IFLNK => {
+                            items.push(Item::Symlink(
+                                path,
+                                tree.readlink(entry.ino).ok()?.to_string(),
+                            ));
+                        }
                         _ => {}
                     }
                 }
@@ -982,12 +1349,37 @@ impl Ext2 {
         .ok_or("/mnt tree is invalid or too deep")?;
 
         let mut synced = 0usize;
+
+        // Remove names deleted from the VFS, children before parents.
+        let mut existing_paths = Vec::new();
+        self.collect_ext2_paths(2, "", 0, &mut Vec::new(), &mut existing_paths)?;
+        existing_paths.sort_by(|left, right| {
+            let left_depth = left.bytes().filter(|byte| *byte == b'/').count();
+            let right_depth = right.bytes().filter(|byte| *byte == b'/').count();
+            right_depth.cmp(&left_depth).then_with(|| right.cmp(left))
+        });
+        for path in existing_paths {
+            let vfs_path = alloc::format!("/mnt/{path}");
+            let present = iron_core::vfs::with(|tree| {
+                tree.lookup(iron_core::vfs::ROOT, &vfs_path, false).is_ok()
+            })
+            .ok_or("VFS is not initialized")?;
+            if !present {
+                self.remove_path(&alloc::format!("/{path}"))?;
+                synced += 1;
+            }
+        }
+
+        // Parent directories must exist before files or symlinks are created.
         for item in &items {
             if let Item::Directory(path, permissions) = item {
                 let full = alloc::format!("/{path}");
                 match self.lookup(&full) {
                     Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFDIR => {}
-                    Ok(_) => return Err("ext2 sync path exists as a non-directory"),
+                    Ok(_) => {
+                        self.remove_path(&full)?;
+                        self.create_directory(&full, *permissions)?;
+                    }
                     Err(_) => {
                         self.create_directory(&full, *permissions)?;
                     }
@@ -995,16 +1387,37 @@ impl Ext2 {
                 synced += 1;
             }
         }
-        for item in items {
+        for item in &items {
             if let Item::File(path, permissions, bytes) = item {
                 let full = alloc::format!("/{path}");
                 match self.lookup(&full) {
                     Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFREG => {
-                        self.write_existing_file(&full, &bytes)?;
+                        self.write_existing_file(&full, bytes)?;
                     }
-                    Ok(_) => return Err("ext2 sync path exists as a non-file"),
+                    Ok(_) => {
+                        self.remove_path(&full)?;
+                        self.create_file(&full, *permissions, bytes)?;
+                    }
                     Err(_) => {
-                        self.create_file(&full, permissions, &bytes)?;
+                        self.create_file(&full, *permissions, bytes)?;
+                    }
+                }
+                synced += 1;
+            }
+        }
+        for item in &items {
+            if let Item::Symlink(path, target) = item {
+                let full = alloc::format!("/{path}");
+                match self.lookup(&full) {
+                    Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFLNK => {
+                        self.replace_symlink(&full, target)?;
+                    }
+                    Ok(_) => {
+                        self.remove_path(&full)?;
+                        self.create_symlink(&full, target)?;
+                    }
+                    Err(_) => {
+                        self.create_symlink(&full, target)?;
                     }
                 }
                 synced += 1;
@@ -1022,6 +1435,7 @@ impl Ext2 {
         if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
             return Err("ext2 path is not a regular file");
         }
+        self.free_inode_blocks(&mut inode)?;
         self.write_inode_data(&mut inode, data)?;
         self.write_inode(&inode)
     }
@@ -1039,6 +1453,7 @@ pub fn persistence_test() -> Result<bool, &'static str> {
     const VFS_UPDATED: &[u8] = b"IRON-EXT2-VFS-SYNC-v1\n";
     const NODE_UPDATED: &[u8] = b"IRON-NODE-STAGED-v0.2\n";
     const CREATED: &[u8] = b"IRON-EXT2-CREATE-AND-ALLOCATE-v1\n";
+    const LONG_LINK_TARGET: &str = "/a/long/symbolic/target/that/exceeds/the/ext2/fast-link/inline/storage/limit/for/testing";
     let fs = Ext2::mount()?;
     let contents = fs.read_file("/hello.txt")?;
     let large = fs.read_file("/large.bin")?;
@@ -1057,27 +1472,57 @@ pub fn persistence_test() -> Result<bool, &'static str> {
     if contents == VFS_UPDATED {
         let imported = fs.import_to_vfs()?;
         if imported < 5 {
-            return Err("ext2 VFS import omitted fixture files or nested directories");
+            return Err("ext2 VFS import omitted fixture files, symlinks or nested directories");
         }
+        let links_ok = iron_core::vfs::with(|tree| {
+            let fast = tree.lookup(iron_core::vfs::ROOT, "/mnt/node-link", false).ok()?;
+            let long = tree.lookup(iron_core::vfs::ROOT, "/mnt/long-link", false).ok()?;
+            Some(
+                tree.readlink(fast).ok()? == "app/renamed-node"
+                    && tree.readlink(long).ok()? == LONG_LINK_TARGET,
+            )
+        })
+        .flatten()
+        .unwrap_or(false);
+        if !links_ok {
+            return Err("ext2 symbolic links were not imported with their targets");
+        }
+        let absent = iron_core::vfs::with(|tree| {
+            tree.lookup(iron_core::vfs::ROOT, "/mnt/created.txt", false).is_err()
+                && tree.lookup(iron_core::vfs::ROOT, "/mnt/app/bin", false).is_err()
+                && tree.lookup(iron_core::vfs::ROOT, "/mnt/app/bin/node", false).is_err()
+        })
+        .unwrap_or(false);
+        if !absent {
+            return Err("ext2 deleted or renamed names reappeared after reboot");
+        }
+
         let synced = fs.sync_vfs_files()?;
-        if synced < 7 {
-            return Err("ext2 VFS sync omitted fixture files or nested directories");
+        if synced < 6 {
+            return Err("ext2 VFS sync omitted files or symbolic links");
         }
         let created = fs.read_file("/created.bin")?;
-        if created.len() != 100 * 1024
+        if created.len() != 1024
             || created
                 .iter()
                 .enumerate()
                 .any(|(index, byte)| *byte != ((index * 19 + 7) & 0xff) as u8)
         {
-            return Err("ext2 allocated file contents are invalid after reboot");
+            return Err("ext2 truncated file contents are invalid after reboot");
         }
-        let created_note = fs.read_file("/created.txt")?;
-        if created_note != CREATED {
-            return Err("ext2 newly created file did not persist");
+        if fs.read_file("/created.txt").is_ok()
+            || fs.lookup("/app/bin").is_ok()
+            || fs.lookup("/app/bin/node").is_ok()
+        {
+            return Err("ext2 stale names remained after VFS deletion or rename");
         }
-        if fs.read_file("/app/bin/node")? != NODE_UPDATED {
-            return Err("ext2 nested file sync did not persist");
+        if fs.read_file("/app/renamed-node")? != NODE_UPDATED {
+            return Err("ext2 renamed nested file did not persist");
+        }
+        if fs.read_symlink_target(&fs.lookup("/node-link")?)? != "app/renamed-node"
+            || fs.read_symlink_target(&fs.lookup("/long-link")?)? != LONG_LINK_TARGET
+        {
+            return Err("ext2 fast or block-backed symlink target is invalid");
         }
         return Ok(true);
     }
@@ -1102,9 +1547,38 @@ pub fn persistence_test() -> Result<bool, &'static str> {
     iron_core::vfs::with(|tree| tree.write_file("/mnt/hello.txt", VFS_UPDATED, 0o644))
         .ok_or("VFS is not initialized")?
         .map_err(|_| "could not modify imported VFS file")?;
-    iron_core::vfs::with(|tree| tree.write_file("/mnt/app/bin/node", NODE_UPDATED, 0o755))
-        .ok_or("VFS is not initialized")?
-        .map_err(|_| "could not modify imported nested file")?;
+    iron_core::vfs::with(|tree| -> Result<(), &'static str> {
+        tree.write_file("/mnt/app/bin/node", NODE_UPDATED, 0o755)
+            .map_err(|_| "could not modify imported nested file")?;
+        let large = tree.lookup(iron_core::vfs::ROOT, "/mnt/created.bin", true)
+            .map_err(|_| "could not find large file for truncate test")?;
+        tree.truncate(large, 1024)
+            .map_err(|_| "could not truncate imported large file")?;
+        tree.unlink(iron_core::vfs::ROOT, "/mnt/created.txt")
+            .map_err(|_| "could not delete imported file")?;
+        tree.rename(
+            iron_core::vfs::ROOT,
+            "/mnt/app/bin/node",
+            "/mnt/app/renamed-node",
+        )
+        .map_err(|_| "could not rename imported nested file")?;
+        tree.rmdir(iron_core::vfs::ROOT, "/mnt/app/bin")
+            .map_err(|_| "could not remove empty imported directory")?;
+        tree.symlink(
+            iron_core::vfs::ROOT,
+            "app/renamed-node",
+            "/mnt/node-link",
+        )
+        .map_err(|_| "could not create fast symlink")?;
+        tree.symlink(
+            iron_core::vfs::ROOT,
+            LONG_LINK_TARGET,
+            "/mnt/long-link",
+        )
+        .map_err(|_| "could not create block-backed symlink")?;
+        Ok(())
+    })
+    .ok_or("VFS is not initialized")??;
     let synced = fs.sync_vfs_files()?;
     if synced < 7 {
         return Err("ext2 VFS sync omitted fixture files or nested directories");
@@ -1113,12 +1587,17 @@ pub fn persistence_test() -> Result<bool, &'static str> {
     if writebacks == 0 {
         return Err("ext2 write did not pass through the dirty block cache");
     }
+    let expected_shrunk = &created_data[..1024];
     if fs.read_file("/hello.txt")? != VFS_UPDATED
-        || fs.read_file("/created.txt")? != CREATED
-        || fs.read_file("/created.bin")? != created_data
-        || fs.read_file("/app/bin/node")? != NODE_UPDATED
+        || fs.read_file("/created.bin")? != expected_shrunk
+        || fs.read_file("/created.txt").is_ok()
+        || fs.lookup("/app/bin").is_ok()
+        || fs.lookup("/app/bin/node").is_ok()
+        || fs.read_file("/app/renamed-node")? != NODE_UPDATED
+        || fs.read_symlink_target(&fs.lookup("/node-link")?)? != "app/renamed-node"
+        || fs.read_symlink_target(&fs.lookup("/long-link")?)? != LONG_LINK_TARGET
     {
-        return Err("ext2 read-after-write verification failed");
+        return Err("ext2 read-after-write/delete/rename/symlink verification failed");
     }
     Ok(false)
 }
