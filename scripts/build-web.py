@@ -55,12 +55,12 @@ def hours(cell):
 
 
 def substeps(text, code):
-    """(done, total) of the '- ✅ **H6.1' style items of a milestone section."""
+    """(done, partial, total) for explicitly numbered milestone tasks."""
     match = re.search(rf"^### {re.escape(code)} .*?\n(.*?)(?=^### |^## |\Z)", text, re.M | re.S)
     if not match:
-        return 0, 0
-    items = re.findall(rf"^- (✅|⏳) \*\*{re.escape(code)}\.\d", match.group(1), re.M)
-    return items.count("✅"), len(items)
+        return 0, 0, 0
+    items = re.findall(rf"^- (✅|🔄|⏳) \*\*{re.escape(code)}\.\d", match.group(1), re.M)
+    return items.count("✅"), items.count("🔄"), len(items)
 
 
 def roadmap(text):
@@ -74,7 +74,7 @@ def roadmap(text):
         code = name.split(" — ")[0].strip()
         low, high = hours(hour_cell)
         done = state.startswith("✅")
-        parts_done, parts = substeps(text, code)
+        parts_done, parts_partial, parts = substeps(text, code)
         steps.append({
             "number": int(number),
             "code": code,
@@ -84,7 +84,7 @@ def roadmap(text):
             "hoursText": hour_cell,
             "state": state,
             "done": done,
-            "parts": [parts_done, parts],
+            "parts": [parts_done, parts_partial, parts],
             "highlight": "**" in line.split("|")[2],
         })
     if not steps:

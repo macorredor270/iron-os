@@ -175,11 +175,11 @@ function renderRoad() {
     segment.setAttribute("aria-label", `${step.name}: ${step.state}`);
     segment.addEventListener("click", () => openStepInPlan(step.code));
 
-    const [partsDone, parts] = step.parts;
+    const [partsDone, partsPartial, parts] = step.parts;
     if (!step.done && parts > 0) {
       const fill = document.createElement("div");
       fill.className = "fill";
-      fill.style.width = `${(partsDone / parts) * 100}%`;
+      fill.style.width = `${((partsDone + partsPartial * 0.5) / parts) * 100}%`;
       segment.append(fill);
     }
     bar.append(segment);
@@ -198,16 +198,20 @@ function renderRoad() {
   const flags = $("flags");
   flags.textContent = "";
   const nextObjective = data.objectives.find((o) => !o.done);
-  let previous = -100;
-  let low = false;
+  // Three label lanes: a flag takes the first lane whose last label ends
+  // before its own label starts (labels are 112 px wide, centred on `at`).
+  const barWidth = bar.getBoundingClientRect().width || 1000;
+  const minGap = (112 / barWidth) * 100 + 0.5;
+  const laneLast = [-Infinity, -Infinity, -Infinity];
   for (const objective of [...data.objectives].sort((a, b) => positions[a.step] - positions[b.step])) {
     const at = Math.min(Math.max(positions[objective.step], 2), 98);
-    low = at - previous < 11 ? !low : false;
-    previous = at;
+    let lane = laneLast.findIndex((last) => at - last >= minGap);
+    if (lane === -1) lane = laneLast.indexOf(Math.min(...laneLast));
+    laneLast[lane] = at;
     const flag = document.createElement("button");
     flag.type = "button";
     flag.className = "flag" + (objective.done ? " done" : "") + (objective === nextObjective ? " next" : "")
-      + (objective.title === "Claude Code" ? " star" : "") + (low ? " low" : "")
+      + (objective.title === "Claude Code" ? " star" : "") + (lane === 1 ? " low" : lane === 2 ? " high" : "")
       + (at > 92 ? " right" : at < 8 ? " left" : "");
     flag.style.left = `${at}%`;
     flag.innerHTML = `<span class="name">${objective.done ? "✓ " : "⚑ "}${escapeHtml(objective.title)}</span>`
@@ -235,8 +239,10 @@ function renderStepsList() {
     const item = document.createElement("li");
     item.className = "step" + (step.done ? " done" : step === current ? " current" : "") + (step.highlight ? " goal" : "");
     item.tabIndex = 0;
-    const [partsDone, parts] = step.parts;
-    const progress = parts ? ` · ${partsDone}/${parts} partes` : "";
+    const [partsDone, partsPartial, parts] = step.parts;
+    const progress = parts
+      ? ` · ${partsDone}/${parts} completas` + (partsPartial ? ` + ${partsPartial} parciales` : "")
+      : "";
     const hoursSuffix = /\d$/.test(step.hoursText) ? " h" : "";
     item.innerHTML = `<h3>${step.number}. ${escapeHtml(step.name)}</h3>`
       + `<p>${escapeHtml(step.gives)}</p>`
