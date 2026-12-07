@@ -47,6 +47,7 @@ pub enum Sys {
     Getegid,
     Uname,
     SetTidAddress,
+    Futex,
     RtSigaction,
     RtSigprocmask,
     Sigaltstack,
@@ -320,6 +321,13 @@ pub enum Outcome {
 
 fn page_round(value: u64) -> Option<u64> {
     value.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
+}
+
+fn futex_channel(pid: u32, address: u64) -> usize {
+    // Mix the process ID into the virtual address: private futexes in separate
+    // address spaces must never wake one another.
+    let mixed = (address as u32) ^ pid.rotate_left(13).wrapping_mul(0x9e37_79b9);
+    mixed as usize
 }
 
 fn read_timespec_ms(
@@ -783,6 +791,59 @@ pub fn dispatch(
                 Err(error) => error,
             }
         }
+        Sys::Futex => {
+            const FUTEX_WAIT: u64 = 0;
+            const FUTEX_WAKE: u64 = 1;
+            const FUTEX_PRIVATE_FLAG: u64 = 128;
+            const FUTEX_CMD_MASK: u64 = 0x7f;
+            let (address, operation, value, timeout_address) = (args[0], args[1], args[2], args[3]);
+            if address == 0 || address & 3 != 0 {
+                -EINVAL
+            } else if operation & !(FUTEX_CMD_MASK | FUTEX_PRIVATE_FLAG) != 0
+                || operation & FUTEX_PRIVATE_FLAG == 0
+            {
+                // Shared futexes require shared address-space mappings, which
+                // are not implemented yet. Do not silently scope them private.
+                -ENOSYS
+            } else {
+                let channel = futex_channel(process.pid, address);
+                match operation & FUTEX_CMD_MASK {
+                    FUTEX_WAKE => crate::sched::wake_limit(channel, args[2] as usize) as i64,
+                    FUTEX_WAIT => {
+                        let mut raw = [0u8; 4];
+                        if !user.copy_from_user(address, &mut raw) {
+                            -EFAULT
+                        } else if u32::from_le_bytes(raw) != value as u32 {
+                            -EAGAIN
+                        } else {
+                            let timeout = match read_timespec_ms(user, timeout_address, false) {
+                                Ok(value) => value,
+                                Err(error) => return Outcome::Return(error),
+                            };
+                            let timeout = timeout.map(|ms| ms as u64);
+                            let mut faulted = false;
+                            let awakened =
+                                crate::sched::wait_until_timeout(channel, timeout, || {
+                                    let mut current = [0u8; 4];
+                                    if !user.copy_from_user(address, &mut current) {
+                                        faulted = true;
+                                        return true;
+                                    }
+                                    u32::from_le_bytes(current) != value as u32
+                                });
+                            if faulted {
+                                -EFAULT
+                            } else if awakened {
+                                0
+                            } else {
+                                -ETIMEDOUT
+                            }
+                        }
+                    }
+                    _ => -ENOSYS,
+                }
+            }
+        }
         Sys::Getpid | Sys::Gettid => process.pid as i64,
         Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
         Sys::Uname => uname(user, args[0]),
@@ -1144,6 +1205,51 @@ mod tests {
             Outcome::Return(value) => value,
             Outcome::Exit(_) => panic!("unexpected exit"),
         }
+    }
+
+    #[test]
+    fn private_futex_validates_words_and_wake_is_safe_without_waiters() {
+        let mut user = Fake::new(8);
+        let mut process = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+        user.poke(0x40_0000, &7u32.to_le_bytes());
+        const PRIVATE: u64 = 128;
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Futex,
+                [0x40_0000, PRIVATE, 8, 0, 0, 0]
+            ),
+            -EAGAIN
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Futex,
+                [0x40_0000, PRIVATE | 1, 1, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Futex,
+                [0x40_0001, PRIVATE | 1, 1, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Futex,
+                [0x40_0000, 0, 7, 0, 0, 0]
+            ),
+            -ENOSYS
+        );
     }
 
     #[test]

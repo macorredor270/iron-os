@@ -358,7 +358,7 @@ pub fn wait_until(channel: usize, ready: impl Fn() -> bool) {
 pub fn wait_until_timeout(
     channel: usize,
     timeout_ms: Option<u64>,
-    ready: impl Fn() -> bool,
+    mut ready: impl FnMut() -> bool,
 ) -> bool {
     if timeout_ms == Some(0) {
         return ready();
@@ -435,20 +435,37 @@ pub fn wake_thread(id: ThreadId) {
 /// Makes every thread blocked on `channel` ready. Safe from interrupt
 /// handlers.
 pub fn wake(channel: usize) {
-    if !is_initialized() {
-        return;
+    let _ = wake_count(channel);
+}
+
+/// Wakes up to `limit` threads waiting on `channel` and returns the number
+/// made ready. A zero limit is a no-op, matching FUTEX_WAKE semantics.
+pub fn wake_limit(channel: usize, limit: usize) -> usize {
+    if !is_initialized() || limit == 0 {
+        return 0;
     }
     with_scheduler(|scheduler| {
+        let mut count = 0;
         for thread in scheduler.threads.iter_mut() {
+            if count == limit {
+                break;
+            }
             if let State::Blocked {
                 channel: waiting, ..
             } = thread.state
                 && waiting == channel
             {
                 thread.state = State::Ready;
+                count += 1;
             }
         }
-    });
+        count
+    })
+}
+
+/// Wakes every thread waiting on `channel` and returns the number made ready.
+pub fn wake_count(channel: usize) -> usize {
+    wake_limit(channel, usize::MAX)
 }
 
 /// Ends the current thread. Called when an entry function returns.

@@ -15,6 +15,8 @@ All notable changes to IRON OS. Dates are UTC.
 - **G2 Guardian write protection.** The VirtIO block driver detects Guardian-formatted disks by validating both metadata tables and rejects sector writes and byte ranges intersecting the protected LBA 2048–34815 zone before issuing I/O. This covers direct sector writes, unaligned read-modify-write and cache write-back. `scripts/test-guardian-protection.py` boots the Guardian kernel with a cloned disk attached as VirtIO, attempts an in-zone write and a cross-boundary byte write, and verifies the protected 16 MiB SHA-256 is unchanged.
 - **H8 ext2/VFS integration completed for the current VirtIO path.** Recursive directory import to `/mnt`, explicit recursive sync to ext2, nested directory/file creation, allocation and indirect blocks. QEMU persistence tests cover 100 KiB data, cache eviction, nested `/app/bin/node` update, reboot and `e2fsck -fn`; `scripts/test-storage.sh` separately verifies VirtIO block persistence.
 
+- **H9 foundation: private futex ABI.** Added x86-64/i386/AArch64 syscall mappings for `futex`, `FUTEX_WAIT_PRIVATE` value checks and relative timeouts, `FUTEX_WAKE_PRIVATE` with Linux-style wake limits, scheduler wait/wake support, and an `iron-check` QEMU smoke test. Shared futexes and actual pthread operation remain blocked on shared-VM thread cloning, robust lists, and TID-clear wakeups.
+
 ## [Unreleased]
 
 ### Added

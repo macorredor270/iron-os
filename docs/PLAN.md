@@ -253,6 +253,7 @@ H8.1: driver PCI VirtIO-blk legacy operativo (256 descriptores DMA), lectura/esc
 **Prueba:** escribir, reiniciar y leer los mismos datos.
 
 ### H9 — Runtime completo para Node.js ⏳
+- 🔄 **Primer bloque H9 — futex privado:** `FUTEX_WAIT_PRIVATE` y `FUTEX_WAKE_PRIVATE` con comprobación del valor, timeout relativo, despertar limitado por `val`, validación de alineación/memoria y claves separadas por PID. Mapeado en x86-64, i386 y AArch64; prueba de ABI en `iron-check` y QEMU x86-64/i386. No hay todavía `CLONE_VM`/`CLONE_THREAD`, futex compartido, requeue, `WAIT_BITSET`, robust lists ni wake por salida de hilo; por tanto esto no permite aún ejecutar pthreads de Node.
 - Threads POSIX: `clone` con TLS, `futex`, `set_robust_list`.
 - `mmap`/`mprotect` con páginas ejecutables (JIT de V8), `madvise`.
 - `epoll`, `eventfd`, `timerfd`, `signalfd`, `getrandom` y relojes de alta resolución.

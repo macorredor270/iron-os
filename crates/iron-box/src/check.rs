@@ -492,7 +492,22 @@ fn check_signals() {
         .unwrap_or_else(|_| fail("signal marker write failed"));
 }
 
+fn check_private_futex_abi() {
+    const FUTEX_WAIT_PRIVATE: usize = 128;
+    const FUTEX_WAKE_PRIVATE: usize = 129;
+    let word = 7u32;
+    if sys::futex(&word, FUTEX_WAIT_PRIVATE, 8) != Err(EAGAIN) {
+        fail("FUTEX_WAIT_PRIVATE did not return EAGAIN for a mismatched word");
+    }
+    if sys::futex(&word, FUTEX_WAKE_PRIVATE, 1) != Ok(0) {
+        fail("FUTEX_WAKE_PRIVATE without waiters returned an invalid count");
+    }
+    let _ = sys::write_all(1, b"FUTEX-PRIVATE-ABI-OK\n");
+}
+
 fn main() -> i32 {
+    let _ = sys::write_all(1, b"[check] private futex ABI\n");
+    check_private_futex_abi();
     let _ = sys::write_all(1, b"[check] signals\n");
     check_signals();
     let _ = sys::write_all(1, b"[check] termios raw\n");

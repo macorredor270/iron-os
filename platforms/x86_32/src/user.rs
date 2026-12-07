@@ -172,6 +172,7 @@ fn map_number(number: u32) -> Sys {
         219 => Sys::Madvise,
         224 => Sys::Gettid,
         238 => Sys::Tkill,
+        240 => Sys::Futex,
         243 => Sys::Arch(243),
         244 => Sys::Arch(244),
         252 => Sys::ExitGroup,
