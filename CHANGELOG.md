@@ -19,6 +19,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 - **H9 eventfd2.** Added counter and semaphore eventfd descriptors, 64-bit read/write semantics, nonblocking `EAGAIN`, close-on-exec, scheduler wakeups and `poll` readiness. Syscall mappings and runtime wrapper cover x86-64, i386 and AArch64. `iron-check` exercises counter accumulation, semaphore decrements and empty nonblocking reads in QEMU x86-64/i386.
 
+- **H9 private file-backed mmap.** `MAP_PRIVATE` can now map regular VFS files into private anonymous pages, copies data in bounded chunks at the requested page-aligned offset, zero-fills the remainder and applies the final W^X protection after population. Shared mappings remain explicitly unsupported. Unit coverage verifies contents and zero-filled tail.
+
 ## [Unreleased]
 
 ### Added

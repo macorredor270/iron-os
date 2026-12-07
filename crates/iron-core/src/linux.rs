@@ -427,44 +427,59 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
     const MAP_PRIVATE: u64 = 0x02;
     const MAP_FIXED: u64 = 0x10;
     const MAP_ANONYMOUS: u64 = 0x20;
-    const MAP_STACK: u64 = 0x2_0000; // accepted as a no-op hint
-    let [address, length, protection, flags, _fd, offset] = args;
+    const MAP_STACK: u64 = 0x2_0000;
+    // Linux compatibility flags that do not alter this private VFS-backed map.
+    const MAP_NORESERVE: u64 = 0x4000;
+    const MAP_POPULATE: u64 = 0x8000;
+    const MAP_NONBLOCK: u64 = 0x1_0000;
+    const MAP_DENYWRITE: u64 = 0x800;
+    const MAP_EXECUTABLE: u64 = 0x1000;
+    let [address, requested_length, protection, flags, fd, raw_offset] = args;
     let offset = if page_offset {
-        offset.saturating_mul(PAGE)
+        raw_offset.checked_mul(PAGE).unwrap_or(u64::MAX)
     } else {
-        offset
+        raw_offset
     };
     if protection & !PROT_MASK != 0 {
         return -EINVAL;
     }
     if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
-        return -EPERM; // enforce W^X for user mappings
+        return -EPERM;
     }
     if protection == 0 || protection & PROT_READ == 0 {
-        // Cannot express PROT_NONE or write/execute-only without granting read.
         return -ENOSYS;
     }
     if flags & MAP_SHARED != 0 && flags & MAP_PRIVATE != 0 {
         return -EINVAL;
     }
     if flags & MAP_SHARED != 0 {
-        return -ENOSYS; // shared backing needs shared page ownership
+        return -ENOSYS;
     }
     if flags & MAP_PRIVATE == 0 {
         return -EINVAL;
     }
-    if flags & !(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_STACK) != 0 {
+    let known_flags = MAP_PRIVATE
+        | MAP_FIXED
+        | MAP_ANONYMOUS
+        | MAP_STACK
+        | MAP_NORESERVE
+        | MAP_POPULATE
+        | MAP_NONBLOCK
+        | MAP_DENYWRITE
+        | MAP_EXECUTABLE;
+    if flags & !known_flags != 0 {
         return -ENOSYS;
     }
-    if flags & MAP_ANONYMOUS == 0 {
-        return -ENOSYS; // file mappings arrive with persistent VFS/storage
+    let anonymous = flags & MAP_ANONYMOUS != 0;
+    if anonymous && offset != 0 {
+        return -EINVAL;
     }
-    let Some(length) = page_round(length).filter(|&l| l != 0) else {
+    if !anonymous && (offset % PAGE != 0 || (fd as i64) < 0) {
+        return -EINVAL;
+    }
+    let Some(length) = page_round(requested_length).filter(|&l| l != 0) else {
         return -EINVAL;
     };
-    if offset != 0 {
-        return -EINVAL; // anonymous mappings do not have a file offset
-    }
     let (low, high) = user.user_range();
     let old_mmap_top = process.mmap_top;
     let target = if flags & MAP_FIXED != 0 {
@@ -490,19 +505,56 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
         process.mmap_top = start;
         start
     };
-    if user.map_anonymous(
+
+    // Populate privately writable pages first so file bytes can be copied;
+    // then apply the requested W^X protection to the complete mapping.
+    if !user.map_anonymous(target, length, true, false) {
+        if flags & MAP_FIXED == 0 {
+            process.mmap_top = old_mmap_top;
+        }
+        return -ENOMEM;
+    }
+    if !anonymous {
+        let mut copied = 0u64;
+        while copied < requested_length {
+            let chunk = (requested_length - copied).min(64 * 1024);
+            let count = files::read(
+                process,
+                user,
+                fd,
+                target + copied,
+                chunk,
+                Some(offset + copied),
+            );
+            if count < 0 {
+                user.unmap(target, length);
+                if flags & MAP_FIXED == 0 {
+                    process.mmap_top = old_mmap_top;
+                }
+                return count;
+            }
+            if count == 0 {
+                break;
+            }
+            copied += count as u64;
+            if (count as u64) < chunk {
+                break;
+            }
+        }
+    }
+    if !user.protect(
         target,
         length,
         protection & PROT_WRITE != 0,
         protection & PROT_EXEC != 0,
     ) {
-        target as i64
-    } else {
+        user.unmap(target, length);
         if flags & MAP_FIXED == 0 {
             process.mmap_top = old_mmap_top;
         }
-        -ENOMEM
+        return -ENOMEM;
     }
+    target as i64
 }
 
 fn brk(process: &mut Process, user: &mut dyn UserSpace, requested: u64) -> i64 {
@@ -1316,6 +1368,33 @@ mod tests {
     }
 
     #[test]
+    fn private_file_mmap_copies_vfs_data_and_zero_fills_the_tail() {
+        let (mut user, mut p) = file_setup(8);
+        let contents = b"ELF-DYNAMIC-SEGMENT";
+        crate::vfs::with(|fs| fs.write_file("/libmap.so", contents, 0o755))
+            .unwrap()
+            .unwrap();
+        let path = put_path(&mut user, 0x40_0000, "/libmap.so");
+        let fd = call(&mut p, &mut user, Sys::Openat, [CWD, path, 0, 0, 0, 0]);
+        assert_eq!(fd, 3);
+        let address = call(
+            &mut p,
+            &mut user,
+            Sys::Mmap,
+            [0, 4096, 1, 0x02, fd as u64, 0],
+        );
+        assert!(address > 0);
+        let mut mapped = [0xffu8; 64];
+        assert!(user.copy_from_user(address as u64, &mut mapped));
+        assert_eq!(&mapped[..contents.len()], contents);
+        assert!(mapped[contents.len()..].iter().all(|byte| *byte == 0));
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Close, [fd as u64, 0, 0, 0, 0, 0]),
+            0
+        );
+    }
+
+    #[test]
     fn private_futex_validates_words_and_wake_is_safe_without_waiters() {
         let mut user = Fake::new(8);
         let mut process = process();
@@ -1674,7 +1753,7 @@ mod tests {
         assert!(!user.copy_to_user(first as u64, b"x"));
         assert_eq!(
             call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x2, 3, 0]),
-            -ENOSYS
+            -EBADF
         );
         assert_eq!(
             call(&mut p, &mut user, Sys::Mmap, [0, 0, 3, 0x22, 0, 0]),

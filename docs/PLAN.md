@@ -253,7 +253,7 @@ H8.1: driver PCI VirtIO-blk legacy operativo (256 descriptores DMA), lectura/esc
 **Prueba:** escribir, reiniciar y leer los mismos datos.
 
 ### H9 — Runtime completo para Node.js ⏳
-- 🔄 **Primer bloque H9 — futex privado y eventfd:** `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE` con comprobación del valor, timeout relativo y límite de despertares; `eventfd2` con contador de 64 bits, modo semáforo, `EFD_NONBLOCK`, `EFD_CLOEXEC` y readiness para `poll`. Mapeados en x86-64, i386 y AArch64; `iron-check` valida ambos en QEMU x86-64/i386. No hay todavía `CLONE_VM`/`CLONE_THREAD`, futex compartido, requeue, `WAIT_BITSET`, robust lists ni wake por salida de hilo; por tanto esto no permite aún ejecutar pthreads de Node.
+- 🔄 **Primer bloque H9 — futex privado y eventfd:** `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE` con comprobación del valor, timeout relativo y límite de despertares; `eventfd2` con contador de 64 bits, modo semáforo, `EFD_NONBLOCK`, `EFD_CLOEXEC` y readiness para `poll`; `mmap(MAP_PRIVATE)` sobre archivos VFS con lectura paginada, offset, cero al final de fichero y protección W^X. Mapeados en x86-64, i386 y AArch64; `iron-check` valida ambos en QEMU x86-64/i386. No hay todavía `CLONE_VM`/`CLONE_THREAD`, futex compartido, requeue, `WAIT_BITSET`, robust lists ni wake por salida de hilo; `MAP_SHARED` y `PT_INTERP` siguen sin soporte, por tanto esto no permite aún ejecutar pthreads ni el Node dinámico.
 - Threads POSIX: `clone` con TLS, `futex`, `set_robust_list`.
 - `mmap`/`mprotect` con páginas ejecutables (JIT de V8), `madvise`.
 - `epoll`, `eventfd`, `timerfd`, `signalfd`, `getrandom` y relojes de alta resolución.
