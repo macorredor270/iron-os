@@ -60,5 +60,5 @@ e2fsck -fn "$DISK" > "$ROOT/build/ext2-e2fsck.log" 2>&1 || {
     cat "$ROOT/build/ext2-e2fsck.log" >&2
     exit 1
 }
-echo "PASS: ext2 allocation/reclamation, 100 KiB to 1 KiB truncate, delete, rename, fast/long symlinks, reboot persistence and clean e2fsck"
+echo "PASS: ext2 allocation/reclamation, 512 KiB double-indirect to 1 KiB truncate, delete, rename, fast/long symlinks, reboot persistence and clean e2fsck"
 

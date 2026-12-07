@@ -1534,11 +1534,15 @@ pub fn persistence_test() -> Result<bool, &'static str> {
     fs.create_directory("/app", 0o755)?;
     fs.create_directory("/app/bin", 0o755)?;
     fs.create_file("/app/bin/node", 0o755, b"IRON-NODE-STAGED-v0.1\n")?;
-    let mut created_data = vec![0u8; 100 * 1024];
+    let mut created_data = vec![0u8; 512 * 1024];
     for (index, byte) in created_data.iter_mut().enumerate() {
         *byte = ((index * 19 + 7) & 0xff) as u8;
     }
     fs.create_file("/created.bin", 0o644, &created_data)?;
+    let large_inode = fs.lookup("/created.bin")?;
+    if large_inode.blocks[13] == 0 {
+        return Err("ext2 stress file did not allocate a double-indirect tree");
+    }
     fs.flush()?;
     let imported = fs.import_to_vfs()?;
     if imported < 5 {
@@ -1586,6 +1590,12 @@ pub fn persistence_test() -> Result<bool, &'static str> {
     let (_, _, writebacks, _) = crate::block_cache::stats();
     if writebacks == 0 {
         return Err("ext2 write did not pass through the dirty block cache");
+    }
+    let truncated_inode = fs.lookup("/created.bin")?;
+    if truncated_inode.blocks[12..].iter().any(|block| *block != 0)
+        || u32_at(&truncated_inode.raw, 28)? != 2
+    {
+        return Err("ext2 truncate did not reclaim indirect blocks and update i_blocks");
     }
     let expected_shrunk = &created_data[..1024];
     if fs.read_file("/hello.txt")? != VFS_UPDATED
