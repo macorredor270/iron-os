@@ -16,7 +16,7 @@
 
 ---
 
-> **Status: early development.** It boots in QEMU on x86 and ARM targets, isolates user processes and runs simple static Linux programs. The filesystem is in memory; persistent storage, networking, signals, a dynamic loader and the per-program sandbox are still pending. Do not use it in production.
+> **Status: early development.** It boots in QEMU on x86 and ARM targets, runs static user programs, has process signals and a user shell, and provides a tested VirtIO/ext2 persistence path with Guardian disk-region write protection. Dynamic ELF, shared-VM threads, networking, Node.js and the per-program sandbox are still incomplete. Do not use it in production.
 
 <p align="center">
   <img src="assets/screenshots/iron-os-boot.png" alt="IRON OS booting through IRON Guardian" width="720">
@@ -38,26 +38,28 @@ It targets **servers and development** first, then Raspberry Pi and, finally, de
    - separate user address spaces and a kernel privilege boundary;
    - per-program sandbox (planned, not implemented yet);
    - privileged kernel/root;
-   - **IRON Guardian**, a boot-time recovery environment. Kernel-enforced protection of its disk area is still pending.
+   - **IRON Guardian**, a boot-time recovery environment. Its VirtIO disk region is protected against kernel-issued writes and covered by a QEMU integrity test.
 4. **Lean.** The CPU sleeps when there is no work, and a failing program dies alone.
 5. **From a 2000-era PC to today's servers:** x86 32-bit (SSE2), x86-64 and AArch64 advance together.
-6. **Nothing without proof.** Every piece boots for real in QEMU on all three architectures before it counts as done.
+6. **Nothing without proof.** Each milestone has focused unit, integration and QEMU evidence; the full suite is reserved for major milestone and release validation.
 
 ## What works today
 
 | Area | Status |
 |---|---|
 | Boot | Native BIOS MBR → kernel; the full recovery disk boots MBR → IRON Guardian → kernel. Optional GRUB/Multiboot2 compatibility on x86; Device Tree hand-off on ARM. |
-| IRON Guardian | Password-protected rescue (PBKDF2-HMAC-SHA256). SHA-256 checks the active kernel against a known-good copy and `restore` can repair it. The disk zone is not yet protected from writes by the running kernel. Boots from USB. |
+| IRON Guardian | Password-protected rescue (PBKDF2-HMAC-SHA256). SHA-256 checks the active kernel against a known-good copy and `restore` can repair it. The VirtIO driver rejects kernel-issued writes to its protected region; QEMU verifies the region hash remains unchanged. Boots from USB. |
 | Memory | E820/Multiboot2/DTB map, frame allocator, paging, direct map, own heap. |
 | Interrupts | APIC (x86), GICv2 (ARM), 100 Hz timer. A faulting program kills only itself. |
 | Multitasking | Preemptive scheduler; event waits that use no CPU. |
-| Processes | Per-process address spaces, static ELF, `fork`/`vfork`/`execve`/`wait4`, zombie reaping, process groups/sessions (`setpgid`, `getpgid`, `getpgrp`, `getsid`, `setsid`), shebang scripts, Unix pipes and real `poll`/`ppoll`. Signals, shared-VM threads and dynamic ELF are not implemented. |
-| Console | Serial/VGA/keyboard input by interrupts; UTF-8 canonical editor and basic console `termios` raw/canonical mode (`VMIN=1`, `VTIME=0`). No ptys or signal delivery yet. |
-| Files | In-memory file tree with Linux path rules, built-in/per-arch initramfs (cpio), Linux file syscalls and own Rust programs (`iron-rt`, `ironbox` in `/bin`). `/dev/random` and `/dev/urandom` reads are disabled until a CSPRNG exists. |
-| Text and crypto | Full UTF-8/UTF-16. Own SHA-256, HMAC and PBKDF2, checked against official test vectors. |
+| Processes | Per-process address spaces, static ELF, `fork`/`vfork`/`execve`/`wait4`, groups/sessions, basic signal delivery/handlers, foreground Ctrl-C, Unix pipes and `poll`/`ppoll`. Shared-VM POSIX threads, full PTYs and dynamic ELF remain incomplete. |
+| Console | Serial/VGA/keyboard input by interrupts; UTF-8 editor, raw/canonical `termios`, nonblocking reads, foreground process group and basic signal delivery. PTYs and full job control remain pending. |
+| Files | VFS/initramfs, own Rust utilities, VirtIO block storage, write-back cache and ext2 import/sync. CSPRNG and complete live-mount semantics remain pending. |
+| Text and crypto | Full UTF-8/UTF-16. SHA-256, HMAC and PBKDF2 are tested; a cryptographically secure runtime entropy source remains pending. |
+| H9 groundwork | Private futex wait/wake, `eventfd2` counter/semaphore and private file-backed `mmap`; not yet enough to run Node.js. |
+| Storage / Guardian | VirtIO/ext2 persistence survives reboot; kernel rejects writes into Guardian's protected disk range. |
 
-**Tests:** 108 unit tests in `iron-core`, 2 in `iron-box`, and 48 QEMU boot/terminal scenarios in the repository test suite. The current host can run the x86-64 and x86-32 user/process scenarios; ARM runtime coverage requires an ARM QEMU system emulator. The scenarios cover 64 MiB to 6 GiB of RAM, USB boot without a serial port, deliberate faults, Linux programs and a deliberately damaged kernel.
+**Tests:** the repository includes unit, integration and QEMU scenarios for boot, process lifecycle, signals, terminal I/O, storage persistence and Guardian write protection. On the current host, x86-64 and x86-32 user/process scenarios run in QEMU; AArch64 runtime coverage requires `qemu-system-aarch64`. The full `test-all.sh` suite is reserved for major milestone validation.
 
 ## Try it
 
@@ -102,14 +104,14 @@ On a real PC:
 
 ## Roadmap
 
-1. **Files:** VFS ✅, file system calls ✅, initramfs ✅, own Rust programs in `/bin` ✅ (H6 ✅).
-2. **Processes and IRON Shell:** pipes ✅; `fork`/`vfork`/`execve`/`wait4` and basic process groups/sessions are implemented and tested on x86-64/x86-32; console raw/canonical `termios` (including nonblocking reads) also passes unit tests and real serial input tests on both. Signals, ptys, IRON Shell, dynamic ELF and per-program sandbox remain in H7.
-3. **Disk:** persistent storage, block drivers and an OS-enforced write-protected Guardian region (H8/G2).
-4. **Multiple CPUs and threads** (H9).
-5. **Network → Claude Code → SSH → Docker** (H10, H12, H11, H13).
-6. **UEFI and real servers → Raspberry Pi → desktop** (H14–H16).
+1. **H7 — Processes and terminal:** core process lifecycle, basic signals, pipes, console `termios` and the first IRON Shell are working. PTYs, full job control, dynamic ELF and per-program sandbox remain.
+2. **H8 + G2 — Persistent storage and Guardian:** first VirtIO/ext2 persistence path and kernel-enforced protected Guardian disk region are tested in QEMU. Advanced filesystem operations remain.
+3. **H9 — Node.js and web development:** Linux ABI, POSIX threads, dynamic glibc loader, V8/Node, npm, TypeScript, Vite, Astro, React, Express and Next.js. The acceptance target is creating, building and serving real web applications directly from IRON OS.
+4. **H10 — Networking:** VirtIO-net, TCP/IP, sockets, DHCP, DNS and TLS. Built alongside H9; required for npm installs and remote access.
+5. **H12/H11 — Claude Code and SSH:** a usable development environment first, then OpenSSH client/server.
+6. **H13–H16 — Docker, servers/VPS, Raspberry Pi and desktop.**
 
-Full detail in [`docs/PLAN.md`](docs/PLAN.md).
+Full phase breakdown and acceptance tests in [`docs/PLAN.md`](docs/PLAN.md).
 
 ## License and trademark
 

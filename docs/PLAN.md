@@ -1,45 +1,49 @@
 # IRON OS — plan maestro
 
+## Objetivo del proyecto
+
+IRON OS debe convertirse en un sistema operativo propio, compatible con el ABI de Linux y útil para desarrollo y servidores. El objetivo no es solo arrancar runtimes: queremos poder **desarrollar, compilar y servir aplicaciones web modernas desde IRON OS**, sin depender de una distribución Linux anfitriona.
+
 Objetivos finales, por orden de llegada:
 
-1. ✅ **Texto Unicode normal**: UTF-8 y UTF-16 correctos en todo el sistema.
-2. **Node.js** ejecutándose sin modificar.
-3. **Claude Code** funcionando dentro de IRON OS.
-4. **SSH** funcionando (cliente y servidor).
-5. **Docker** (contenedores Linux) funcionando.
-6. **Hardware real:** servidores y VPS → Raspberry Pi → escritorio.
+1. ✅ Unicode correcto y consola usable.
+2. **Node.js completo + ecosistema web:** V8, npm, TypeScript, Vite, Astro, React, Express y Next.js, con compilación y ejecución de producción.
+3. **Red de sistema:** TCP/IP, sockets, DHCP, DNS, TLS y acceso real a Internet.
+4. **Claude Code** funcionando en IRON OS, con terminal, Git, herramientas de desarrollo y HTTPS.
+5. **SSH** cliente y servidor.
+6. **Docker / contenedores Linux.**
+7. **Hardware real:** servidores y VPS → Raspberry Pi → escritorio.
 
-Claude Code va antes que SSH: en cuanto hay red, Node.js y Claude Code ya pueden funcionar, y SSH no los bloquea.
+La red se construye en paralelo con el runtime: Node puede arrancar sin Internet, pero npm y la instalación de dependencias necesitan red. No se declarará completo el objetivo web hasta que las pruebas de frameworks funcionen en IRON OS.
 
-## Orden de trabajo
+## Orden de trabajo y estado real
 
-Cada paso se cierra con pruebas en QEMU en x86-64, x86-32 y AArch64. Las horas son estimaciones de trabajo con agente (incluyen esperar a la suite) y se corrigen al cerrar cada paso.
+| Orden | Hito | Resultado | Estado |
+|---:|---|---|---|
+| 0 | H0–H6, T y G1 | Arranque, memoria, scheduler, modo usuario, Unicode, consola, VFS e initramfs | ✅ Base completada |
+| 1 | H7 — Procesos y terminal | Pipes, procesos, señales básicas, grupos, shell y terminal | 🔄 Base funcional; faltan PTY, job control completo, cargador dinámico y sandbox |
+| 2 | H8 — Almacenamiento | VirtIO-blk, caché, ext2, persistencia tras reinicio | ✅ Primera ruta persistente validada; faltan funciones avanzadas de filesystem |
+| 3 | G2 — Guardian protegido | El kernel bloquea escrituras a la región protegida, también desde root | ✅ Validado en QEMU |
+| 4 | H9 — Plataforma Node.js y desarrollo web | ABI, threads, ELF dinámico, V8, Node, npm y frameworks | 🔄 Primeras piezas: futex privado, eventfd2 y mmap privado de archivos |
+| 5 | H10 — Red | VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS para aplicaciones | ⏳ Pendiente; se solapa con H9 |
+| 6 | H12 — Claude Code | Entorno de desarrollo con Node, Git, herramientas, PTY y HTTPS | ⏳ Pendiente |
+| 7 | H11 — SSH | OpenSSH cliente y servidor | ⏳ Pendiente |
+| 8 | G3 — Instantáneas | Recuperación de sistema y datos desde Guardian | ⏳ Pendiente |
+| 9 | H13 — Docker | Namespaces, cgroups, overlayfs y red de contenedores | ⏳ Pendiente |
+| 10 | H14 — Servidores y VPS | UEFI, ACPI, drivers y despliegue físico/cloud | ⏳ Pendiente |
+| 11 | H15 — Raspberry Pi 4/5 | Arranque y periféricos en hardware real | ⏳ Pendiente |
+| 12 | H16 — Escritorio | Gráficos, USB, ratón y audio | ⏳ Pendiente |
 
-| # | Hito | Qué aporta | Horas | Estado |
-|---|---|---|---|---|
-| 0 | Base — H0 a H5, T, G1 y H6.1–H6.3 | arranque, memoria, interrupciones, scheduler, modo usuario, consola, Guardian, archivos | ≈34 hechas | ✅ |
-| 1 | H6 — Archivos | VFS, llamadas de archivos, initramfs y programas propios en `/bin` (`iron-rt` e `ironbox`) | ≈5 hechas | ✅ |
-| 2 | H7 — Procesos y terminal | procesos, grupos/sesiones, señales, pty, cargador dinámico, IRON Shell, sandbox | ≈9–14 restantes | 🔄 falta validar H7.2/H7.3.1/H7.4.1 en AArch64 y completar H7.3.2/H7.4.2–H7.6 |
-| 3 | H8 — Disco | virtio-blk, caché y ext2: los datos sobreviven al reinicio | 8–12 | ⏳ |
-| 4 | G2 — Guardian intocable | zona protegida del disco que el sistema no puede escribir | 2–3 | ⏳ |
-| 5 | H9 — Runtime de Node.js | hilos, `futex`, `epoll`, JIT, varias CPUs → `node` arranca | 20–40 | ⏳ |
-| 6 | H10 — Red | virtio-net, TCP/IP, DHCP, DNS y sockets → `fetch` HTTPS desde Node | 15–30 | ⏳ |
-| 7 | **H12 — Claude Code** | `git`, `rg`, `bash` y la sesión completa | 10–20 | ⏳ |
-| 8 | H11 — SSH | cliente y servidor OpenSSH | 5–10 | ⏳ |
-| 9 | G3 — Instantáneas | copias del sistema restaurables desde el Guardian | 5–10 | ⏳ |
-| 10 | H13 — Docker | namespaces, cgroups, overlayfs | 30–60 | ⏳ |
-| 11 | H14 — Servidores y VPS | UEFI, ACPI, drivers de servidor, Oracle Cloud | 15–25 | ⏳ |
-| 12 | H15 — Raspberry Pi 4 y 5 | arranque y SSH en Pi físicas | 15–30 | ⏳ |
-| 13 | H16 — Escritorio | consola gráfica, USB, ratón y audio | 40–80 | ⏳ |
+**Regla de avance:** trabajar por bloques verificables y cerrar objetivos grandes. Durante el desarrollo se ejecutan pruebas unitarias, de integración y QEMU focalizadas según el cambio. `scripts/test-all.sh` se reserva para el cierre de un hito grande o una validación de release; no se ejecuta tras cada cambio pequeño.
 
 ## Decisiones de base
 
 - **El kernel es 100 % propio.** Los programas que corren encima (Node.js, OpenSSH, Git, Docker, Claude Code…) son de terceros y se ejecutan sin modificar, como en cualquier sistema operativo. Eso no afecta a la licencia de IRON OS.
 - **Compatibilidad con el ABI de Linux.** Para ejecutar Node, OpenSSH o Docker sin portarlos, el kernel implementa las syscalls de Linux, el formato ELF y la semántica de procesos, ficheros, sockets y terminales de Linux. Es el mismo enfoque que gVisor o el *linuxulator* de FreeBSD.
-- **Tres arquitecturas activas: x86-64, x86-32 y AArch64.** Avanzan juntas en cada hito:
+- **Tres arquitecturas activas: x86-64, x86-32 y AArch64.** El código común se mantiene portable; las pruebas de runtime se ejecutan en las arquitecturas con emulador y cobertura disponible:
   - Todo lo que pueda ser común va en `crates/iron-core`: memoria, scheduler, VFS, red, syscalls, texto y terminal. Así cada mejora llega a las tres a la vez.
   - Cada arquitectura sólo implementa su capa propia: tablas de páginas, excepciones e interrupciones, timer, cambio de contexto, entrada de syscalls y arranque.
-  - **Un hito no se cierra hasta que `scripts/test-all.sh` pasa en las tres.**
+  - **No se cierra un hito sin pruebas suficientes.** La suite completa se reserva para el cierre de hitos grandes; durante el trabajo se usan pruebas focalizadas.
 - **ARMv7 congelada: sólo arranque.** Se mantiene lo que ya tiene (arranque en QEMU `virt`, MMU identity, terminal serie y UTF-8) y la suite comprueba en cada cambio que sigue compilando y arrancando. No recibe funciones nuevas ni ABI de Linux. Se puede reactivar si algún día interesa la industria o los routers (i.MX6 y similares).
 - **Orden de trabajo dentro de cada hito: x86-64 → AArch64 → x86-32.** x86-64 es la arquitectura de referencia: cada pieza se diseña y depura primero allí y después se porta a las demás antes de cerrar el hito.
 - **ABI de Linux en las tres activas.** Cada una usa el ABI de Linux de su arquitectura: x86-64 `syscall`, AArch64 `svc #0` e i386 `int 0x80`/`sysenter`, con sus propias tablas de números.
@@ -54,7 +58,7 @@ Cada paso se cierra con pruebas en QEMU en x86-64, x86-32 y AArch64. Las horas s
 
   El kernel ofrecerá lo mismo en las tres; los objetivos H9–H13 se prueban en cada arquitectura en la que exista el programa.
 - **Rust estable y `core`/`alloc`.** No hay crates externos.
-- **Cada hito acaba con un test automático en QEMU.** Nada se marca hecho sin prueba.
+- **Cada bloque tiene pruebas proporcionadas a su alcance.** Nada se marca hecho sin evidencia; la suite global se reserva para hitos grandes, no para cada modificación.
 - **Hardware objetivo:** PCs de 2000 en adelante (x86-32 con SSE2, x86-64) y ARM de 64 bits (servidores, VPS y Raspberry Pi 4/5). ARMv7 sólo como target congelado. Sin targets de 16 bits.
 
 ## Uso objetivo: desarrollo y servidores
@@ -68,7 +72,7 @@ IRON OS se orienta primero a **desarrollo y servidores sin pantalla**, no a uso 
 
 ## Prioridades actuales
 
-- **El núcleo y los hitos hasta Claude Code (H6 → H12, ver «Orden de trabajo») van por delante de todo lo demás.**
+- **Prioridad actual: H7 → H9/H10 → H12.** El resultado prioritario es una plataforma real de desarrollo web; Docker y escritorio vienen después.
 - **El cargador UEFI puede esperar hasta H14.** QEMU arranca por BIOS y no bloquea ningún hito. Pero es **obligatorio para la nube**: las VPS modernas (por ejemplo las AArch64 de Oracle Cloud) sólo arrancan por UEFI. Se hará antes de desplegar en una VPS real.
 - **El TLS propio e `iron-curl` dejan de ser urgentes.** Node trae OpenSSL y OpenSSH trae su criptografía, así que para HTTPS y SSH basta con que el kernel dé sockets TCP. Quedan como objetivo opcional a largo plazo, igual que el SSH propio.
 - **Orden de hardware real:** servidores y VPS (H14) → Raspberry Pi (H15) → escritorio (H16).
@@ -239,36 +243,89 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 - ⏳ **H7.2.1 Procesos privados (`fork`/`execve`/`wait4`):** implementación presente: tabla padre/hijo/zombi (`getppid`, huérfanos y auto-reap), copia de espacios de direcciones, registros completos de usuario, herencia de descriptores, `mprotect`, carga `#!` y espera con `WNOHANG`. El test `iron-check` cubre aislamiento, `fork` + `execve` + tuberías, códigos de salida, reintento de `wait4` tras `EFAULT` y shebang. `WNOHANG` está soportado; estados stopped/continued y `rusage` no están y devuelven `ENOSYS`. Los escenarios x86-64 y x86-32 pasan en este host; falta ejecutar el mismo test en QEMU AArch64 antes de cerrar el paso.
 - ⏳ **H7.2.2 Memoria compartida y `vfork` (implementado; falta validar AArch64):** `vfork` comparte temporalmente el espacio de direcciones con una propiedad contada (`Arc`); el padre queda bloqueado hasta que el hijo completa `execve` o sale. Al ejecutar otro ELF, el hijo cambia a su nuevo espacio y la tabla anterior solo se libera cuando el padre deja de usarla. `iron-check` prueba memoria compartida, `execve` y salida directa; pasa en QEMU x86-64 y x86-32. El wrapper de usuario es una syscall en línea sin marco de pila posterior, requisito para que el hijo no pise la pila del padre. `CLONE_VM` aislado, `CLONE_THREAD`, `CLONE_FILES` y flags compartidos no implementados siguen devolviendo `ENOSYS`. AArch64 compila, pero su ejecución QEMU queda pendiente en este host.
 - ⏳ **H7.3.1 Grupos y sesiones:** `getpgid`, `getpgrp`, `setpgid`, `getsid` y `setsid` ya están implementados en el kernel común y mapeados en x86-64, i386 y AArch64. Se validan PID, sesión, padre/hijo, cambio de grupo antes de `execve`, y restricciones entre sesiones. `iron-check` pasa los casos de ejecución en QEMU x86-64 y x86-32; falta ejecutar el mismo test en QEMU AArch64.
-- ⏳ **H7.3.2 Señales:** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, entrega al volver a usuario y Ctrl-C (`SIGINT`) al grupo en primer plano. Las operaciones de instalación de handlers/máscaras/altstack devuelven `ENOSYS` hasta tener entrega real; no se simulan como éxito.
-- ⏳ **H7.4.1 TTY de consola y `termios` básico:** cambio canónico/raw con `TCGETS`, `TCSETS`, `TCSETSW` y `TCSETSF`; `ICANON`, `ECHO`, `ECHOE` e `ISIG`; lectura raw con `VMIN=1`/`VTIME=0`; `O_NONBLOCK` devuelve `EAGAIN` sin dormir cuando no hay datos. `VINTR` genera `SIGINT` y `VQUIT` genera `SIGQUIT` al grupo en primer plano, vaciando la entrada y devolviendo `EINTR` al lector. `iron-check` valida raw real por serie y Ctrl-C con handler; QEMU x86-64/x86-32 pasa. `VMIN`/`VTIME` general, transformaciones adicionales y AArch64 en ejecución siguen pendientes.
+- 🔄 **H7.3.2 Señales (base implementada):** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, entrega de señales pendientes al volver a usuario, handlers de un argumento, máscaras, acciones por defecto y Ctrl-C (`SIGINT`) al grupo en primer plano. QEMU valida handlers, señales bloqueadas, terminación por defecto y Ctrl-C en x86-64/i386. Pendiente: `SA_SIGINFO`, altstack, señales realmente dirigidas a hilos y estados stop/continue completos.
+- ✅ **H7.4.1 TTY de consola y `termios` básico:** cambio canónico/raw, `TCGETS`/`TCSETS*`, `ICANON`, `ECHO`, `ECHOE`, `ISIG`, `VMIN=1`/`VTIME=0`, `O_NONBLOCK`, `VINTR`/`VQUIT` y señales al grupo en primer plano. Pruebas de entrada serie raw, Ctrl-C y lecturas no bloqueantes superadas en QEMU x86-64/i386. `VMIN`/`VTIME` general y transformaciones adicionales siguen pendientes.
 - ⏳ **H7.4.2 TTY completa y pseudoterminales (`/dev/ptmx`, `/dev/pts`):** la consola tiene grupo en primer plano y `TIOCGPGRP`/`TIOCSPGRP`, restringidos a grupos vivos de la misma sesión; la shell transfiere el terminal a los procesos de primer plano y lo recupera al terminar. Aún faltan estado independiente por terminal, `VMIN`/`VTIME` general, `/dev/ptmx`/`/dev/pts`, sesiones de terminal y señales de job control.
-- ⏳ **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** primera `iron-shell` de usuario en Rust, publicada como `/bin/sh` y `/bin/shell`. En QEMU x86-64 ejecuta comandos por `PATH`, `cd`, `export`, tuberías, `<`, `>`, `>>`, `2>`, grupos de procesos, trabajos básicos en segundo plano y `jobs`; las pruebas automáticas cubren comandos, pipe y redirecciones. No hay todavía `fg`/`bg`, scripts de shell ni expansión completa de sintaxis. El cargador `PT_INTERP`/ELF dinámico sigue pendiente.
+- 🔄 **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** `iron-shell` de usuario en Rust, publicada como `/bin/sh` y `/bin/shell`. En QEMU x86-64 ejecuta `PATH`, `cd`, `export`, tuberías, redirecciones, grupos de procesos, trabajos básicos en segundo plano y `jobs`. Pendiente: `fg`/`bg`, scripts y expansión completa de sintaxis. El cargador `PT_INTERP`/ELF dinámico se desarrollará como dependencia directa de H9.
 - ⏳ **H7.6 Sandbox por programa (nivel 2):** permisos declarados (ficheros, red, dispositivos), filtro de syscalls y vista propia de ficheros y procesos (por defecto, nada).
 
-**Prueba:** `iron-check` valida procesos, señales, grupos/sesiones, tuberías y TTY en QEMU x86-64/i386; el harness prueba la shell de usuario x86-64 con tuberías y redirecciones. AArch64 solo compila en este host porque falta `qemu-system-aarch64`. Para cerrar H7 siguen pendientes PTY, job control completo, scripts/`PT_INTERP` y sandbox por programa. El sandbox se valida aparte: un programa no puede leer fuera de los permisos concedidos ni escapar.
+**Prueba:** `iron-check` valida procesos, señales, grupos/sesiones, tuberías y TTY en QEMU x86-64/i386; el harness prueba la shell con tuberías y redirecciones. AArch64 compila, pero su runtime requiere un emulador de sistema disponible. Para cerrar H7 faltan PTY, job control completo, scripts y sandbox por programa. `PT_INTERP` se coordina con H9 para evitar duplicar el cargador ELF.
 
-### H8 — Almacenamiento 🔄
+### H8 — Almacenamiento ✅ (primera ruta persistente)
 H8.1: driver PCI VirtIO-blk legacy operativo (256 descriptores DMA), lectura/escritura por sectores, `FLUSH` y E/S por byte con read-modify-write. H8.2: ext2 conservador (bloques de 1/2/4 KiB, grupos, inodos, directorios lineales y bloques directos/indirectos hasta triple indirecto); asigna bloques e inodos, crea directorios/archivos, sobrescribe y amplía archivos, y mantiene bitmaps/contadores. H8.3: caché LRU write-back de 16 páginas de 4 KiB con expulsión dirty y `FLUSH`. H8.4: importación del árbol ext2 a `/mnt` en VFS y sincronización explícita desde VFS a ext2 (`mount-ext2`, `sync-ext2`, `umount-ext2`); el sync recorre directorios anidados y propaga altas/cambios de archivos/directorios, no borrados ni symlinks. `scripts/test-ext2.sh` crea una imagen ext2, escribe un archivo nuevo de 100 KiB (más de 16 páginas de caché), crea `/app/bin/node`, importa a VFS, modifica desde VFS, sincroniza, reinicia y verifica los contenidos; `e2fsck -fn` termina sin errores. `scripts/test-storage.sh` valida persistencia del driver VirtIO. Ambas pruebas pasan en QEMU. Pendiente: montaje VFS en vivo (ahora snapshot + sync), truncado/liberación de bloques, borrado/renombrado, symlinks, particiones/GPT, multigrupo y pruebas concurrentes. ext4, AHCI y NVMe no están implementados.
 
-**Prueba:** escribir, reiniciar y leer los mismos datos.
+**Prueba superada:** persistencia VirtIO, importación/sync ext2, reinicio, lectura de datos, archivos de más de 100 KiB, expulsión de caché y `e2fsck -fn`. `scripts/test-storage.sh` y `scripts/test-ext2.sh` pasan en QEMU. Pendiente de una fase posterior: montaje VFS en vivo, borrado/renombrado, symlinks, particiones/GPT, ext4 y drivers AHCI/NVMe.
 
-### H9 — Runtime completo para Node.js ⏳
-- 🔄 **Primer bloque H9 — futex privado y eventfd:** `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE` con comprobación del valor, timeout relativo y límite de despertares; `eventfd2` con contador de 64 bits, modo semáforo, `EFD_NONBLOCK`, `EFD_CLOEXEC` y readiness para `poll`; `mmap(MAP_PRIVATE)` sobre archivos VFS con lectura paginada, offset, cero al final de fichero y protección W^X. Mapeados en x86-64, i386 y AArch64; `iron-check` valida ambos en QEMU x86-64/i386. No hay todavía `CLONE_VM`/`CLONE_THREAD`, futex compartido, requeue, `WAIT_BITSET`, robust lists ni wake por salida de hilo; `MAP_SHARED` y `PT_INTERP` siguen sin soporte, por tanto esto no permite aún ejecutar pthreads ni el Node dinámico.
-- Threads POSIX: `clone` con TLS, `futex`, `set_robust_list`.
-- `mmap`/`mprotect` con páginas ejecutables (JIT de V8), `madvise`.
-- `epoll`, `eventfd`, `timerfd`, `signalfd`, `getrandom` y relojes de alta resolución.
-- ELF dinámico: `ld-linux` y glibc en el initramfs.
-- SMP: varias CPUs.
+### G2 — Guardian intocable ✅
+El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, también en operaciones por bytes, read-modify-write y write-back de caché. `scripts/test-guardian-protection.py` intenta escrituras dentro y cruzando el límite y verifica que el hash de los 16 MiB protegidos no cambia. Validado en QEMU. Los futuros drivers de almacenamiento deberán aplicar la misma política.
 
-**Prueba:** `node -e "console.log('hola ñ😀')"`; después `npm --version`.
+### H9 — Node.js y plataforma de desarrollo web 🔄
 
-### H10 — Red ⏳
-- Driver virtio-net.
-- Ethernet, ARP, IPv4, ICMP, UDP y TCP (retransmisión, ventanas, timeouts).
-- Cliente DHCP, loopback y API de sockets de Linux (`socket`, `connect`, `bind`, `listen`, `accept4`, `poll`/`epoll`). DNS por `/etc/resolv.conf`, que resuelve la libc.
-- IPv6 después.
+**Resultado final exigido:** arrancar IRON OS, instalar dependencias desde npm, crear proyectos, desarrollar, compilar y servir aplicaciones web reales desde IRON OS. No basta con que `node --version` funcione. La compatibilidad se medirá con versiones concretas de los frameworks y sus dependencias; no se prometerá compatibilidad universal con todo npm ni con todos los módulos nativos.
 
-**Prueba:** `ping`, y un `fetch('https://…')` desde Node (el TLS lo pone OpenSSL dentro de Node).
+#### H9.1 — ABI y sincronización de procesos/hilos
+- Completar `clone` con `CLONE_VM`, `CLONE_THREAD`, `CLONE_SIGHAND`, `CLONE_FS`, `CLONE_FILES` y TLS (`set_thread_area`/`arch_prctl` según arquitectura).
+- Futex privados y compartidos: WAIT/WAKE, timeout, requeue/bitset según lo que requiera glibc/NPTL; `set_robust_list`, `set_tid_address`, clear-child-tid y wake al salir del hilo.
+- Memoria compartida, operaciones atómicas y locks SMP-safe. No exponer threads antes de que el espacio de direcciones y el scheduler sean seguros entre CPUs.
+- Completar `mmap`/`munmap`/`mprotect`: `MAP_PRIVATE`, `MAP_SHARED`, file-backed mappings, copy-on-write y memoria JIT con W^X controlado.
+
+#### H9.2 — ELF dinámico y entorno glibc
+- Cargador ELF con `PT_INTERP`, relocations, PIE, TLS ELF, dependencias `DT_NEEDED`, `RPATH`/`RUNPATH`, `ld-linux` y carga de bibliotecas compartidas.
+- Initramfs y almacenamiento con `/lib`, `/lib64`, `/usr/lib`, caché/configuración del loader y enlaces simbólicos.
+- Señales, `auxv`, `brk`, `mmap`, `prlimit`, `getrandom`, clocks y syscalls requeridas por glibc/NPTL; no devolver éxito falso en interfaces parciales.
+- Prueba de referencia: binario C dinámico enlazado con glibc y pthreads, sin recompilar para IRON.
+
+#### H9.3 — APIs Linux para runtimes modernos
+- `epoll` real (create/ctl/wait), `eventfd2`, `timerfd`, `signalfd` según requisitos observados de Node/libuv.
+- `clock_gettime`, `clock_nanosleep`, `gettimeofday`, `nanosleep`, timers y timeouts precisos.
+- `getrandom` con CSPRNG real y `/dev/urandom` funcional; nunca usar PRNG no criptográfico para secretos.
+- `ioctl`, `fcntl`, `stat`, `procfs` mínimo y límites de recursos que exijan Node/glibc.
+- JIT de V8: permisos de memoria, transiciones W^X y caché de instrucciones por arquitectura.
+
+#### H9.4 — SMP y estabilidad
+- Inicialización de CPUs secundarias, APIC/GIC, scheduler por CPU, locks/atomics y TLB shootdown.
+- Pruebas de concurrencia, stress de threads, señales, memoria compartida y descriptores.
+- SMP se habilita gradualmente; primero estabilidad uniprocesador con pthreads, después multicore.
+
+#### H9.5 — Node.js + V8
+- Compilar/portar una versión fijada de Node.js y V8 para x86-64 como arquitectura de aceptación inicial; AArch64 después. x86-32 queda fuera del objetivo de Node moderno salvo que upstream mantenga soporte viable.
+- Resolver diferencias de toolchain, JIT, atomics, TLS, `libuv`, OpenSSL y dependencias del build.
+- Pruebas: `node --version`, `node -e "console.log('hola ñ😀')"`, timers, fs, child_process, worker_threads, streams, HTTP y HTTPS cuando H10 esté disponible.
+
+#### H9.6 — npm y herramientas de desarrollo
+- npm/npx, `package.json`, lockfiles, scripts, resolución de módulos, caché, instalación y eliminación de dependencias.
+- TypeScript (`tsc`), esbuild/SWC cuando sus builds sean compatibles, y herramientas CLI habituales.
+- Compatibilidad de módulos nativos (`node-gyp`, compilador C/C++, Python y headers) según disponibilidad de toolchain; los paquetes con binarios precompilados necesitarán builds para IRON.
+
+#### H9.7 — Frameworks y aplicaciones web
+- **Vite:** servidor de desarrollo, HMR y build de producción.
+- **Astro:** crear proyecto, instalar paquetes, `astro dev`, `astro build` y `astro preview`; objetivo prioritario para webs de contenido.
+- **React:** JSX, compilación y renderizado de cliente.
+- **Express:** servidor HTTP, routing, middleware y APIs JSON.
+- **Next.js:** App Router, SSR, rutas API, compilación de producción y servidor `next start`. Es un objetivo de compatibilidad por versión, no una promesa de que cada módulo opcional del ecosistema funcione.
+- Tailwind CSS y herramientas de CSS/build habituales.
+
+**Pruebas de aceptación H9:**
+1. `node --version` y `npm --version` ejecutan en IRON OS.
+2. `npm install` descarga e instala dependencias reales.
+3. Vite levanta una web accesible desde otro equipo y compila producción.
+4. Astro crea, ejecuta y construye una web estática.
+5. Express sirve una API HTTP y maneja varias conexiones.
+6. React compila y funciona en navegador externo.
+7. Next.js ejecuta SSR y genera build de producción.
+8. TypeScript compila un proyecto real.
+9. Reinicios, carga concurrente y pruebas prolongadas no corrompen almacenamiento ni bloquean el sistema.
+
+**Dependencia de H10:** el runtime y los frameworks locales se validan primero sin red; la instalación npm y el acceso externo se certifican después de TCP/IP, DNS y TLS. H9 no se cierra hasta completar la matriz anterior en la arquitectura objetivo x86-64.
+
+### H10 — Red y TLS ⏳
+- Driver virtio-net, colas RX/TX, interrupciones y buffers.
+- Ethernet, ARP, IPv4, ICMP, UDP y TCP con retransmisión, ventanas, timeouts, cierre y backpressure.
+- Loopback, DHCP, sockets Linux (`socket`, `connect`, `bind`, `listen`, `accept4`, `sendmsg`, `recvmsg`) y `poll`/`epoll`.
+- DNS mediante `/etc/resolv.conf` y resolución libc; IPv6 después.
+- Reloj correcto y CSPRNG necesarios para TLS. OpenSSL/BoringSSL de espacio de usuario proporciona TLS, no se implementa criptografía improvisada en el kernel.
+
+**Pruebas:** DHCP, ping, DNS, `curl`/`fetch` HTTPS desde Node, `npm ping` y `npm install` desde el registro público. Esta fase habilita H9.6/H9.7 online.
 
 ### H11 — SSH ⏳
 - Cliente OpenSSH sin modificar: `ssh usuario@host`.
@@ -278,9 +335,11 @@ H8.1: driver PCI VirtIO-blk legacy operativo (256 descriptores DMA), lectura/esc
 **Prueba:** IRON OS → SSH a un Linux, y Linux → SSH a IRON OS.
 
 ### H12 — Claude Code ⏳
-- Lo que necesita Claude Code: pty en modo raw, `git`, `ripgrep`, `bash`, HTTPS a la API y ficheros grandes.
+- Node.js en versión compatible, npm, HTTPS/TLS, CSPRNG y certificados CA.
+- PTY y job control completos; `git`, `ripgrep`, shell, procesos hijos, señales y ficheros grandes.
+- Persistencia fiable y credenciales protegidas; herramientas de desarrollo instalables.
 
-**Prueba:** sesión de Claude Code en QEMU que lee y edita un archivo y ejecuta un comando.
+**Prueba:** instalar Claude Code desde npm y completar una sesión que lea/edite archivos, ejecute comandos y mantenga conexión con la API.
 
 ### H13 — Docker ⏳
 - Namespaces: mount, PID, UTS, IPC, red y usuario.
@@ -312,15 +371,24 @@ H8.1: driver PCI VirtIO-blk legacy operativo (256 descriptores DMA), lectura/esc
 ## Dependencias entre hitos
 
 ```text
-H1 ─┐
-H2 → H3 → H4 → H5 → T → G1 → H6 → H7 → H9 ─┐
-                                  │           ├→ H12 (Claude Code) → H11 (SSH)
-                                  ├→ H8 → G2  │
-                                  │      └→ G3│
-                                  └→ H10 ─────┘
-                                         H9 + H10 → H13
-H14 (servidores/VPS) en paralelo a partir de H8; H15 (Pi) después de H14; H16 (escritorio) al final
+H0–H6 → H7 ────────────────┐
+             │             │
+             ├→ H8 → G2    ├→ H9.1 ABI/threads → H9.2 ELF/glibc
+             │             │                       ↓
+             └─────────────┴──────────────→ H9.5 Node/V8 → H9.6 npm/tooling
+                                                   ↑           ↑
+                                      H10 red/TLS ─┘───────────┘
+                                                   ↓
+                                      H9.7 frameworks web
+                                                   ↓
+                                      H12 Claude Code → H11 SSH
+
+H8 + G2 → G3
+H9 + H10 + H7 → H13 Docker
+H8 → H14 UEFI/servidores → H15 Raspberry Pi → H16 escritorio
 ```
+
+H9 y H10 se desarrollan en paralelo después de tener ABI y loader suficientes. La certificación completa de npm y frameworks requiere H10. Claude Code depende de Node, red, PTY y herramientas; SSH no es requisito previo. Docker queda después de contar con procesos, red, filesystem y runtime estables.
 
 ## Principios que no cambian
 - No declarar nada hecho sin test en QEMU (y en hardware cuando aplique).

@@ -21,6 +21,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 - **H9 private file-backed mmap.** `MAP_PRIVATE` can now map regular VFS files into private anonymous pages, copies data in bounded chunks at the requested page-aligned offset, zero-fills the remainder and applies the final W^X protection after population. Shared mappings remain explicitly unsupported. Unit coverage verifies contents and zero-filled tail.
 
+- **Roadmap reset: Node.js and web-development platform.** Reworked the master plan and both READMEs to make the real H9 acceptance goal explicit: Node/V8, npm, TypeScript, Vite, Astro, React, Express and Next.js, including production builds and serving web apps. Split H9 into ABI/threads, dynamic ELF/glibc, runtime APIs, SMP, Node, package tooling and frameworks; made H10 networking/TLS a parallel dependency for online package installation. Marked the already-tested H8 persistence path and G2 Guardian write protection accurately, corrected H7 signal/TTY status, and documented the policy of reserving `test-all.sh` for major milestones.
+
 ## [Unreleased]
 
 ### Added
