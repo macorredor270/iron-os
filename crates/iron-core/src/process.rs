@@ -924,6 +924,67 @@ struct LoadedImage {
     entry: u64,
     stack_pointer: u64,
     brk: u64,
+    mmap_top: u64,
+}
+
+fn map_elf_image(root: u64, image: &[u8], executable: &elf::Executable) -> bool {
+    for segment in executable.segments() {
+        let Some(start) = usize::try_from(segment.file_offset).ok() else {
+            return false;
+        };
+        let Some(length) = usize::try_from(segment.file_size).ok() else {
+            return false;
+        };
+        let Some(end) = start.checked_add(length) else {
+            return false;
+        };
+        let Some(file) = image.get(start..end) else {
+            return false;
+        };
+        if !map_zeroed_in(
+            root,
+            segment.virtual_address,
+            segment.memory_size,
+            segment.writable(),
+            segment.executable(),
+        ) || !fill_in(root, segment.virtual_address, file)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn elf_images_overlap(left: &elf::Executable, right: &elf::Executable) -> bool {
+    left.segments().iter().any(|a| {
+        let a_start = a.virtual_address / PAGE * PAGE;
+        let a_end = a
+            .virtual_address
+            .saturating_add(a.memory_size)
+            .div_ceil(PAGE)
+            .saturating_mul(PAGE);
+        right.segments().iter().any(|b| {
+            let b_start = b.virtual_address / PAGE * PAGE;
+            let b_end = b
+                .virtual_address
+                .saturating_add(b.memory_size)
+                .div_ceil(PAGE)
+                .saturating_mul(PAGE);
+            a_start < b_end && b_start < a_end
+        })
+    })
+}
+
+fn elf_image_overlaps_range(image: &elf::Executable, range_start: u64, range_end: u64) -> bool {
+    image.segments().iter().any(|segment| {
+        let start = segment.virtual_address / PAGE * PAGE;
+        let end = segment
+            .virtual_address
+            .saturating_add(segment.memory_size)
+            .div_ceil(PAGE)
+            .saturating_mul(PAGE);
+        start < range_end && range_start < end
+    })
 }
 
 fn load_elf_into_space(
@@ -932,7 +993,10 @@ fn load_elf_into_space(
     args: &[&str],
     envs: &[&str],
     seed: &mut u64,
+    cwd: Ino,
 ) -> Result<LoadedImage, i64> {
+    const INTERPRETER_RESERVATION: u64 = 256 * 1024 * 1024;
+
     let arch = platform();
     let executable = elf::parse(
         image,
@@ -942,19 +1006,48 @@ fn load_elf_into_space(
         abi.user_end,
     )
     .map_err(|_| ENOEXEC)?;
+    let stack_start = abi.stack_top.checked_sub(abi.stack_size).ok_or(ENOEXEC)?;
+    if elf_image_overlaps_range(&executable, stack_start, abi.stack_top) {
+        return Err(ENOEXEC);
+    }
+
+    // Linux starts a PT_INTERP executable at the interpreter entry point.
+    // Keep the main executable's AT_ENTRY/PHDR metadata in the initial stack
+    // so the dynamic linker can relocate it and transfer control afterwards.
+    let interpreter = if let Some(path) = executable.interpreter() {
+        let (_, interpreter_image) = load_executable(path, cwd)?;
+        let interpreter_base = abi
+            .mmap_top
+            .checked_sub(INTERPRETER_RESERVATION)
+            .ok_or(ENOEXEC)?;
+        let parsed = elf::parse(
+            &interpreter_image,
+            abi.elf_machine,
+            abi.elf_64,
+            interpreter_base,
+            abi.user_end,
+        )
+        .map_err(|_| ENOEXEC)?;
+        if parsed.interpreter().is_some()
+            || parsed.image_end() > abi.mmap_top
+            || elf_images_overlap(&executable, &parsed)
+            || elf_image_overlaps_range(&parsed, stack_start, abi.stack_top)
+        {
+            return Err(ENOEXEC);
+        }
+        let mmap_top = interpreter_base
+            .checked_sub(INTERPRETER_RESERVATION)
+            .filter(|top| *top > abi.user_start)
+            .ok_or(ENOEXEC)?;
+        Some((interpreter_image, parsed, mmap_top))
+    } else {
+        None
+    };
+
     let root = arch.create_address_space().ok_or(ENOMEM)?;
-    let mut loaded = true;
-    for segment in executable.segments() {
-        let file = &image[segment.file_offset as usize..][..segment.file_size as usize];
-        loaded = loaded
-            && map_zeroed_in(
-                root,
-                segment.virtual_address,
-                segment.memory_size,
-                segment.writable(),
-                segment.executable(),
-            )
-            && fill_in(root, segment.virtual_address, file);
+    let mut loaded = map_elf_image(root, image, &executable);
+    if let Some((ref interpreter_image, ref parsed, _)) = interpreter {
+        loaded = loaded && map_elf_image(root, &interpreter_image, parsed);
     }
     loaded = loaded
         && map_zeroed_in(
@@ -964,9 +1057,17 @@ fn load_elf_into_space(
             true,
             false,
         );
+
     let mut random = [0u8; 16];
     random[..8].copy_from_slice(&next_random(seed).to_le_bytes());
     random[8..].copy_from_slice(&next_random(seed).to_le_bytes());
+    let interpreter_base = interpreter.as_ref().map_or(0, |(_, parsed, _)| parsed.bias);
+    let initial_entry = interpreter
+        .as_ref()
+        .map_or(executable.entry, |(_, parsed, _)| parsed.entry);
+    let mmap_top = interpreter
+        .as_ref()
+        .map_or(abi.mmap_top, |(_, _, mmap_top)| *mmap_top);
     let stack = exec::build(
         abi.stack_top,
         abi.word,
@@ -977,7 +1078,7 @@ fn load_elf_into_space(
             (exec::AT_PHENT, executable.program_header_size as u64),
             (exec::AT_PHNUM, executable.program_header_count as u64),
             (exec::AT_PAGESZ, PAGE),
-            (exec::AT_BASE, 0),
+            (exec::AT_BASE, interpreter_base),
             (exec::AT_FLAGS, 0),
             (exec::AT_ENTRY, executable.entry),
             (exec::AT_UID, 0),
@@ -998,9 +1099,10 @@ fn load_elf_into_space(
     }
     Ok(LoadedImage {
         root,
-        entry: executable.entry,
+        entry: initial_entry,
         stack_pointer: stack.stack_pointer,
         brk: executable.image_end().next_multiple_of(PAGE),
+        mmap_top,
     })
 }
 
@@ -1236,8 +1338,14 @@ fn sys_execve(context: &mut Context, regs: &mut UserRegs, args: [u64; 6]) -> Sys
     let abi = arch.abi();
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = envs.iter().map(String::as_str).collect();
-    let loaded = match load_elf_into_space(&abi, &image, &arg_refs, &env_refs, &mut context.random)
-    {
+    let loaded = match load_elf_into_space(
+        &abi,
+        &image,
+        &arg_refs,
+        &env_refs,
+        &mut context.random,
+        context.process.cwd,
+    ) {
         Ok(l) => l,
         Err(e) => return fail_exec(e),
     };
@@ -1262,7 +1370,7 @@ fn sys_execve(context: &mut Context, regs: &mut UserRegs, args: [u64; 6]) -> Sys
     context.signal_frames.clear();
     context.process.brk_start = loaded.brk;
     context.process.brk_end = loaded.brk;
-    context.process.mmap_top = abi.mmap_top;
+    context.process.mmap_top = loaded.mmap_top;
     context.process.executable = resolved.clone();
     PROC_TABLE.lock().mark_exec(context.process.pid);
     sched::wake(vfork_channel());
@@ -1720,6 +1828,7 @@ fn start(argument: usize) {
         &arg_refs,
         &["PATH=/bin", "LANG=C.UTF-8", "TERM=vt100", "HOME=/"],
         &mut seed,
+        launch.cwd,
     ) {
         Ok(loaded) => loaded,
         Err(ENOEXEC) => {
@@ -1730,7 +1839,7 @@ fn start(argument: usize) {
     let mut process = Process {
         brk_start: loaded.brk,
         brk_end: loaded.brk,
-        mmap_top: abi.mmap_top,
+        mmap_top: loaded.mmap_top,
         ..Process::new(launch.pid, &launch.executable)
     };
     process.cwd = launch.cwd;
@@ -1966,6 +2075,21 @@ pub fn command(command: &str, arguments: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_interpreter_and_main_image_ranges_must_not_overlap() {
+        let main_image = crate::elf::tests::tiny(crate::elf::EM_X86_64, true, 2);
+        let loader_image = crate::elf::tests::tiny(crate::elf::EM_X86_64, true, 3);
+        let main = elf::parse(&main_image, elf::EM_X86_64, true, 0, 1 << 47).unwrap();
+        let loader_same = elf::parse(&loader_image, elf::EM_X86_64, true, 0, 1 << 47).unwrap();
+        let loader_separate =
+            elf::parse(&loader_image, elf::EM_X86_64, true, 0x20_0000, 1 << 47).unwrap();
+
+        assert!(elf_images_overlap(&main, &loader_same));
+        assert!(!elf_images_overlap(&main, &loader_separate));
+        assert!(elf_image_overlaps_range(&main, 0x40_0000, 0x40_3000));
+        assert!(!elf_image_overlaps_range(&main, 0x50_0000, 0x51_0000));
+    }
 
     #[test]
     fn splits_words_and_quotes() {

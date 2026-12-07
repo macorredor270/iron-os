@@ -56,7 +56,7 @@ It targets **servers and development** first, then Raspberry Pi and, finally, de
 | Console | Serial/VGA/keyboard input by interrupts; UTF-8 editor, raw/canonical `termios`, nonblocking reads, foreground process group and basic signal delivery. PTYs and full job control remain pending. |
 | Files | VFS/initramfs, own Rust utilities, VirtIO block storage, write-back cache and ext2 import/sync. CSPRNG and complete live-mount semantics remain pending. |
 | Text and crypto | Full UTF-8/UTF-16. SHA-256, HMAC and PBKDF2 are tested; a cryptographically secure runtime entropy source remains pending. |
-| H9 groundwork | Private futex wait/wake, `eventfd2` counter/semaphore and private file-backed `mmap`; not yet enough to run Node.js. |
+| H9 groundwork | Private futex wait/wake, `eventfd2` counter/semaphore, private file-backed `mmap`, initial `PT_INTERP` handoff tested in QEMU and `CLOCK_MONOTONIC`; still insufficient for glibc/Node.js. |
 | Storage / Guardian | VirtIO/ext2 persistence survives reboot; kernel rejects writes into Guardian's protected disk range. |
 
 **Tests:** the repository includes unit, integration and QEMU scenarios for boot, process lifecycle, signals, terminal I/O, storage persistence and Guardian write protection. On the current host, x86-64 and x86-32 user/process scenarios run in QEMU; AArch64 runtime coverage requires `qemu-system-aarch64`. The full `test-all.sh` suite is reserved for major milestone validation.

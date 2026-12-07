@@ -17,6 +17,7 @@ pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
 pub const PAGE_SIZE: u64 = 4096;
 const MAX_SEGMENTS: usize = 16;
+const MAX_INTERPRETER_PATH: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ElfError {
@@ -27,8 +28,8 @@ pub enum ElfError {
     Truncated,
     BadProgramHeaders,
     BadSegment,
-    /// Needs a dynamic loader (PT_INTERP); not supported yet.
-    Dynamic,
+    /// PT_INTERP is malformed, duplicated or too long.
+    BadInterpreter,
     TooManySegments,
 }
 
@@ -65,11 +66,22 @@ pub struct Executable {
     pub bias: u64,
     segments: [Segment; MAX_SEGMENTS],
     segment_count: usize,
+    interpreter: [u8; MAX_INTERPRETER_PATH],
+    interpreter_len: usize,
 }
 
 impl Executable {
     pub fn segments(&self) -> &[Segment] {
         &self.segments[..self.segment_count]
+    }
+
+    /// Absolute ELF interpreter path from PT_INTERP, if this is a dynamic ELF.
+    pub fn interpreter(&self) -> Option<&str> {
+        if self.interpreter_len == 0 {
+            None
+        } else {
+            core::str::from_utf8(&self.interpreter[..self.interpreter_len]).ok()
+        }
     }
 
     /// Highest end address of the loaded image (start of the `brk` heap).
@@ -157,6 +169,8 @@ pub fn parse(
         bias,
         segments: [Segment::default(); MAX_SEGMENTS],
         segment_count: 0,
+        interpreter: [0; MAX_INTERPRETER_PATH],
+        interpreter_len: 0,
     };
     let mut phdr_from_header = None;
     for index in 0..phnum as usize {
@@ -180,7 +194,25 @@ pub fn parse(
             }
         };
         match kind {
-            PT_INTERP => return Err(ElfError::Dynamic),
+            PT_INTERP => {
+                let start =
+                    usize::try_from(segment.file_offset).map_err(|_| ElfError::BadInterpreter)?;
+                let length =
+                    usize::try_from(segment.file_size).map_err(|_| ElfError::BadInterpreter)?;
+                let end = start.checked_add(length).ok_or(ElfError::BadInterpreter)?;
+                let raw = data.get(start..end).ok_or(ElfError::BadInterpreter)?;
+                if executable.interpreter_len != 0
+                    || !(2..=MAX_INTERPRETER_PATH).contains(&length)
+                    || raw.last() != Some(&0)
+                    || raw[..length - 1].contains(&0)
+                    || raw.first() != Some(&b'/')
+                    || core::str::from_utf8(&raw[..length - 1]).is_err()
+                {
+                    return Err(ElfError::BadInterpreter);
+                }
+                executable.interpreter[..length - 1].copy_from_slice(&raw[..length - 1]);
+                executable.interpreter_len = length - 1;
+            }
             PT_PHDR => phdr_from_header = Some(segment.virtual_address),
             PT_LOAD => {
                 if segment.memory_size == 0 {
@@ -353,11 +385,36 @@ pub(crate) mod tests {
             parse(&bad, EM_X86_64, true, 0, 1 << 47).err(),
             Some(ElfError::BadSegment)
         );
-        // Dynamic executables need an interpreter.
-        let mut dynamic = good.clone();
-        dynamic[64..68].copy_from_slice(&PT_INTERP.to_le_bytes());
-        dynamic[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-        assert!(parse(&dynamic, EM_X86_64, true, 0, 1 << 47).is_err());
+        // A well-formed PT_INTERP records the absolute dynamic-loader path.
+        let mut dynamic = tiny(EM_X86_64, true, ET_EXEC);
+        dynamic[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let path = b"/lib64/ld-iron.so.1\0";
+        let path_offset = 0x1000usize;
+        dynamic.resize(path_offset + path.len(), 0);
+        dynamic[path_offset..path_offset + path.len()].copy_from_slice(path);
+        dynamic[64 + 32..64 + 40]
+            .copy_from_slice(&((path_offset + path.len()) as u64).to_le_bytes());
+        let ph = 64 + 56;
+        dynamic[ph..ph + 4].copy_from_slice(&PT_INTERP.to_le_bytes());
+        dynamic[ph + 8..ph + 16].copy_from_slice(&(path_offset as u64).to_le_bytes());
+        dynamic[ph + 32..ph + 40].copy_from_slice(&(path.len() as u64).to_le_bytes());
+        dynamic[ph + 40..ph + 48].copy_from_slice(&(path.len() as u64).to_le_bytes());
+        let parsed = parse(&dynamic, EM_X86_64, true, 0, 1 << 47).unwrap();
+        assert_eq!(parsed.interpreter(), Some("/lib64/ld-iron.so.1"));
+
+        // PT_INTERP must be bounded, absolute, UTF-8 and NUL-terminated.
+        let mut malformed = dynamic.clone();
+        malformed[path_offset + path.len() - 1] = b'x';
+        assert_eq!(
+            parse(&malformed, EM_X86_64, true, 0, 1 << 47).err(),
+            Some(ElfError::BadInterpreter)
+        );
+        let mut relative = dynamic.clone();
+        relative[path_offset] = b'l';
+        assert_eq!(
+            parse(&relative, EM_X86_64, true, 0, 1 << 47).err(),
+            Some(ElfError::BadInterpreter)
+        );
         // Every truncation and every single-byte corruption is handled.
         for cut in 0..good.len() {
             let _ = parse(&good[..cut], EM_X86_64, true, 0, 1 << 47);

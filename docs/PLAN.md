@@ -274,7 +274,7 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 - 🔄 **H7.3.2 Señales (base implementada):** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, entrega de señales pendientes al volver a usuario, handlers de un argumento, máscaras, acciones por defecto y Ctrl-C (`SIGINT`) al grupo en primer plano. QEMU valida handlers, señales bloqueadas, terminación por defecto y Ctrl-C en x86-64/i386. Pendiente: `SA_SIGINFO`, altstack, señales realmente dirigidas a hilos y estados stop/continue completos.
 - ✅ **H7.4.1 TTY de consola y `termios` básico:** cambio canónico/raw, `TCGETS`/`TCSETS*`, `ICANON`, `ECHO`, `ECHOE`, `ISIG`, `VMIN=1`/`VTIME=0`, `O_NONBLOCK`, `VINTR`/`VQUIT` y señales al grupo en primer plano. Pruebas de entrada serie raw, Ctrl-C y lecturas no bloqueantes superadas en QEMU x86-64/i386. `VMIN`/`VTIME` general y transformaciones adicionales siguen pendientes.
 - ⏳ **H7.4.2 TTY completa y pseudoterminales (`/dev/ptmx`, `/dev/pts`):** la consola tiene grupo en primer plano y `TIOCGPGRP`/`TIOCSPGRP`, restringidos a grupos vivos de la misma sesión; la shell transfiere el terminal a los procesos de primer plano y lo recupera al terminar. Aún faltan estado independiente por terminal, `VMIN`/`VTIME` general, `/dev/ptmx`/`/dev/pts`, sesiones de terminal y señales de job control.
-- 🔄 **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** `iron-shell` de usuario en Rust, publicada como `/bin/sh` y `/bin/shell`. En QEMU x86-64 ejecuta `PATH`, `cd`, `export`, tuberías, redirecciones, grupos de procesos, trabajos básicos en segundo plano y `jobs`. Pendiente: `fg`/`bg`, scripts y expansión completa de sintaxis. El cargador `PT_INTERP`/ELF dinámico se desarrollará como dependencia directa de H9.
+- 🔄 **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** `iron-shell` de usuario en Rust, publicada como `/bin/sh` y `/bin/shell`. En QEMU x86-64 ejecuta `PATH`, `cd`, `export`, tuberías, redirecciones, grupos de procesos, trabajos básicos en segundo plano y `jobs`. Pendiente: `fg`/`bg`, scripts y expansión completa de sintaxis. La primera transferencia `PT_INTERP` ya está implementada y probada dentro de H9.2; el cargador dinámico completo sigue allí.
 - ⏳ **H7.6 Sandbox por programa (nivel 2):** permisos declarados (ficheros, red, dispositivos), filtro de syscalls y vista propia de ficheros y procesos (por defecto, nada).
 
 **Prueba:** `iron-check` valida procesos, señales, grupos/sesiones, tuberías y TTY en QEMU x86-64/i386; el harness prueba la shell con tuberías y redirecciones. AArch64 compila, pero su runtime requiere un emulador de sistema disponible. Para cerrar H7 faltan PTY, job control completo, scripts y sandbox por programa. `PT_INTERP` se coordina con H9 para evitar duplicar el cargador ELF.
@@ -298,14 +298,16 @@ El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, tamb
 - Completar `mmap`/`munmap`/`mprotect`: `MAP_PRIVATE`, `MAP_SHARED`, file-backed mappings, copy-on-write y memoria JIT con W^X controlado.
 
 #### H9.2 — ELF dinámico y entorno glibc
-- Cargador ELF con `PT_INTERP`, relocations, PIE, TLS ELF, dependencias `DT_NEEDED`, `RPATH`/`RUNPATH`, `ld-linux` y carga de bibliotecas compartidas.
+- ✅ **H9.2.1 — Primera transferencia `PT_INTERP` (x86-64):** el parser valida el intérprete ELF (ruta absoluta, terminación NUL, longitud y unicidad); el cargador mapea el ejecutable principal y un intérprete `ET_DYN` en el mismo espacio de usuario, entrega `AT_BASE`, `AT_ENTRY` y los datos `AT_PHDR` del ejecutable, y comienza por la entrada del intérprete. `scripts/test-dynamic-elf.sh` verifica en QEMU una PIE con un intérprete mínimo propio y confirma que éste transfiere el control al programa. Esto prueba el contrato inicial de arranque, no la compatibilidad con glibc.
+- ⏳ **Pendiente:** relocations, TLS ELF, `PT_DYNAMIC`, dependencias `DT_NEEDED`, `RPATH`/`RUNPATH`, carga de bibliotecas compartidas y compatibilidad completa con `ld-linux`/glibc. El intérprete de prueba no implementa esas funciones.
 - Initramfs y almacenamiento con `/lib`, `/lib64`, `/usr/lib`, caché/configuración del loader y enlaces simbólicos.
 - Señales, `auxv`, `brk`, `mmap`, `prlimit`, `getrandom`, clocks y syscalls requeridas por glibc/NPTL; no devolver éxito falso en interfaces parciales.
-- Prueba de referencia: binario C dinámico enlazado con glibc y pthreads, sin recompilar para IRON.
+- Prueba de referencia pendiente: binario C dinámico enlazado con glibc y pthreads, sin recompilar para IRON.
 
 #### H9.3 — APIs Linux para runtimes modernos
 - `epoll` real (create/ctl/wait), `eventfd2`, `timerfd`, `signalfd` según requisitos observados de Node/libuv.
-- `clock_gettime`, `clock_nanosleep`, `gettimeofday`, `nanosleep`, timers y timeouts precisos.
+- ✅ **`clock_gettime(CLOCK_MONOTONIC)` y `clock_gettime64` i386:** devuelven el contador monotónico desde el arranque en formato `timespec` de 32 o 64 bits. Los demás `clock_id` devuelven `EINVAL`; IRON aún no tiene reloj de pared (`CLOCK_REALTIME`).
+- ⏳ `clock_getres`, `clock_nanosleep`, `gettimeofday`, `nanosleep`, timers y reloj de pared; no simular tiempo Unix usando uptime.
 - `getrandom` con CSPRNG real y `/dev/urandom` funcional; nunca usar PRNG no criptográfico para secretos.
 - `ioctl`, `fcntl`, `stat`, `procfs` mínimo y límites de recursos que exijan Node/glibc.
 - JIT de V8: permisos de memoria, transiciones W^X y caché de instrucciones por arquitectura.

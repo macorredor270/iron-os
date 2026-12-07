@@ -57,6 +57,7 @@ Está pensado primero para **servidores y desarrollo**, después para Raspberry 
 | Consola | Puerto serie, VGA y teclado por interrupciones; editor UTF-8, `termios` raw/canónico, lecturas no bloqueantes y señales básicas. PTY y job control completo pendientes. |
 | Archivos | VFS/initramfs, utilidades propias, almacenamiento VirtIO, caché write-back y sincronización ext2. CSPRNG y montaje en vivo completo pendientes. |
 | Texto y cripto | UTF-8/UTF-16 completos; SHA-256, HMAC y PBKDF2 propios con vectores oficiales. |
+| Base H9 | Futex privado WAIT/WAKE, `eventfd2`, `mmap` privado de archivos, arranque inicial `PT_INTERP` probado en QEMU y `CLOCK_MONOTONIC`; todavía no ejecuta glibc ni Node.js. |
 
 **Pruebas:** el repositorio incluye pruebas unitarias, de integración y escenarios QEMU para arranque, procesos, señales, terminal, persistencia y protección de Guardian. Este host ejecuta escenarios de usuario/procesos x86-64 y x86-32; la cobertura de runtime AArch64 requiere `qemu-system-aarch64`. La suite global se reserva para validar hitos grandes.
 

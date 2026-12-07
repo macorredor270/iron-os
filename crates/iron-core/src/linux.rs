@@ -1059,20 +1059,27 @@ pub fn dispatch(
             }
         }
         Sys::ClockGettime | Sys::ClockGettime64 => {
-            let now = user.uptime_ns();
-            let (seconds, nanoseconds) = (now / 1_000_000_000, now % 1_000_000_000);
-            let mut bytes = Vec::new();
-            if user.word() == 8 || sys == Sys::ClockGettime64 {
-                bytes.extend_from_slice(&seconds.to_le_bytes());
-                bytes.extend_from_slice(&nanoseconds.to_le_bytes());
+            // IRON currently has a monotonic boot clock, not a wall clock.
+            // Returning uptime for CLOCK_REALTIME would silently violate the ABI.
+            const CLOCK_MONOTONIC: u64 = 1;
+            if args[0] != CLOCK_MONOTONIC {
+                -EINVAL
             } else {
-                bytes.extend_from_slice(&(seconds as u32).to_le_bytes());
-                bytes.extend_from_slice(&(nanoseconds as u32).to_le_bytes());
-            }
-            if user.copy_to_user(args[1], &bytes) {
-                0
-            } else {
-                -EFAULT
+                let now = user.uptime_ns();
+                let (seconds, nanoseconds) = (now / 1_000_000_000, now % 1_000_000_000);
+                let mut bytes = Vec::new();
+                if user.word() == 8 || sys == Sys::ClockGettime64 {
+                    bytes.extend_from_slice(&seconds.to_le_bytes());
+                    bytes.extend_from_slice(&nanoseconds.to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&(seconds as u32).to_le_bytes());
+                    bytes.extend_from_slice(&(nanoseconds as u32).to_le_bytes());
+                }
+                if user.copy_to_user(args[1], &bytes) {
+                    0
+                } else {
+                    -EFAULT
+                }
             }
         }
         Sys::Getrandom => {
@@ -1876,6 +1883,31 @@ mod tests {
     }
 
     #[test]
+    fn clock_gettime_uses_monotonic_and_keeps_i386_time64_layout() {
+        for (sys, expected_size) in [(Sys::ClockGettime, 8usize), (Sys::ClockGettime64, 16usize)] {
+            let mut user = Fake::new(4);
+            let mut p = process();
+            user.map_anonymous(0x40_0000, 4096, true, false);
+            assert_eq!(call(&mut p, &mut user, sys, [1, 0x40_0100, 0, 0, 0, 0]), 0);
+            let mut time = [0u8; 16];
+            user.copy_from_user(0x40_0100, &mut time[..expected_size]);
+            if expected_size == 8 {
+                assert_eq!(i32::from_le_bytes(time[..4].try_into().unwrap()), 1);
+                assert_eq!(
+                    i32::from_le_bytes(time[4..8].try_into().unwrap()),
+                    500_000_000
+                );
+            } else {
+                assert_eq!(i64::from_le_bytes(time[..8].try_into().unwrap()), 1);
+                assert_eq!(
+                    i64::from_le_bytes(time[8..16].try_into().unwrap()),
+                    500_000_000
+                );
+            }
+        }
+    }
+
+    #[test]
     fn identity_time_and_exit() {
         let mut user = Fake::new(8);
         let mut p = process();
@@ -1903,6 +1935,25 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(time[8..].try_into().unwrap()),
             500_000_000
+        );
+        // CLOCK_REALTIME (0) is not implemented: never report uptime as epoch time.
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::ClockGettime,
+                [0, 0x40_0100, 0, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::ClockGettime,
+                [2, 0x40_0100, 0, 0, 0, 0]
+            ),
+            -EINVAL
         );
         assert_eq!(call(&mut p, &mut user, Sys::Unknown(999), [0; 6]), -ENOSYS);
         // fstat on stdout describes a character device; other fds are bad.
