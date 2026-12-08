@@ -1,0 +1,197 @@
+//! Positioned boxes (`absolute`/`fixed`) and floats.
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Positioned boxes
+// ---------------------------------------------------------------------------
+
+/// Lays out the out-of-flow boxes queued since `mark` against `lb` (its
+/// padding box), or against the viewport for the root. Fixed boxes wait
+/// for the root.
+pub(super) fn place_out_of_flow(
+    ctx: &Ctx<'_>,
+    lb: &mut LayoutBox,
+    mark: usize,
+    depth: usize,
+    root: bool,
+) {
+    let taken = {
+        let mut p = ctx.pending.borrow_mut();
+        let at = mark.min(p.len());
+        p.split_off(at)
+    };
+    let mut keep = Vec::new();
+    let mut todo: Vec<Pending> = Vec::new();
+    for p in taken {
+        let fixed = ctx
+            .styles
+            .get(p.node)
+            .is_some_and(|s| s.position == Position::Fixed);
+        if fixed && !root {
+            keep.push(p);
+        } else {
+            // A box measured several times: its last static position wins.
+            todo.retain(|q| q.node != p.node);
+            todo.push(p);
+        }
+    }
+    ctx.pending.borrow_mut().extend(keep);
+    if depth >= MAX_BLOCK_DEPTH {
+        return;
+    }
+    let cb = if root {
+        Rect {
+            x: 0,
+            y: 0,
+            w: ctx.viewport.0,
+            h: ctx.viewport.1,
+        }
+    } else {
+        lb.padding_box()
+    };
+    for p in todo {
+        if let Some(b) = layout_positioned(ctx, p, cb, depth + 1) {
+            lb.children.push(b);
+        }
+    }
+}
+
+pub(super) fn layout_positioned(
+    ctx: &Ctx<'_>,
+    p: Pending,
+    cb: Rect,
+    depth: usize,
+) -> Option<LayoutBox> {
+    let node = p.node;
+    let s = *ctx.styles.get(node)?;
+    let o = s.offsets;
+    let (l, r) = (o[3].resolve(cb.w), o[1].resolve(cb.w));
+    let (t, b) = (o[0].resolve(cb.h), o[2].resolve(cb.h));
+    let m = resolve4(s.margin, cb.w).map(|v| v.unwrap_or(0));
+    let mut st = ComputedStyle {
+        display: Display::Block,
+        float: None,
+        margin: m.map(Length::Px),
+        ..s
+    };
+    let (eh, ev) = edges_of(&s, cb.w);
+    // A loaded image is its own content.
+    let image: Vec<Inline> = match (ctx.doc.element(node), (ctx.images)(node)) {
+        (Some(e), Some(natural)) if e.tag == "img" => alloc::vec![Inline::Image {
+            node,
+            natural,
+            style: ComputedStyle {
+                position: Position::Static,
+                ..s
+            },
+            paint: InlinePaint::NONE,
+        }],
+        _ => Vec::new(),
+    };
+    let content = if image.is_empty() {
+        BlockContent::Element(node)
+    } else {
+        BlockContent::Inline(&image)
+    };
+    if s.width.resolve(cb.w).is_none() {
+        let w = match (l, r) {
+            (Some(l), Some(r)) => cb.w - l - r - m[1] - m[3] - eh,
+            _ => {
+                let (_, max) = content_widths(ctx, Some(node), st, content, depth);
+                let avail = cb.w - l.unwrap_or(0) - r.unwrap_or(0) - m[1] - m[3];
+                max.min(avail.max(0)) - eh
+            }
+        };
+        st.width = Length::Px(w.max(0));
+    }
+    if s.height == Length::Auto
+        && let (Some(t), Some(b)) = (t, b)
+    {
+        st.height = Length::Px((cb.h - t - b - m[0] - m[2] - ev).max(0));
+    }
+    let mut bx = layout_block(ctx, Some(node), st, content, 0, 0, cb.w, depth);
+    let mb = bx.margin_box();
+    let (sx, sy) = p.at.unwrap_or((cb.x, cb.y));
+    let x = match (l, r) {
+        (Some(l), _) => cb.x + l,
+        (None, Some(r)) => cb.x + cb.w - r - mb.w,
+        _ => sx,
+    };
+    let y = match (t, b) {
+        (Some(t), _) => cb.y + t,
+        (None, Some(b)) => cb.y + cb.h - b - mb.h,
+        _ => sy,
+    };
+    translate(&mut bx, x - mb.x, y - mb.y);
+    Some(bx)
+}
+
+// ---------------------------------------------------------------------------
+// Floats
+// ---------------------------------------------------------------------------
+
+/// Lays out a run of floats from `top`: left ones from the left edge, right
+/// ones from the right edge, wrapping to a new row when full. Text does not
+/// flow around them: what follows starts below. Returns the boxes and the
+/// bottom of the last row.
+pub(super) fn layout_floats(
+    ctx: &Ctx<'_>,
+    group: &[Child],
+    cx: i32,
+    top: i32,
+    width: i32,
+) -> (Vec<LayoutBox>, i32) {
+    let mut out = Vec::new();
+    let (mut left, mut right, mut row_y, mut row_h) = (0, width, top, 0);
+    for child in group {
+        let Child::Block(id, d) = child else { continue };
+        let Some(s) = ctx.styles.get(*id).copied() else {
+            continue;
+        };
+        let m = resolve4(s.margin, width).map(|v| v.unwrap_or(0));
+        let mut st = ComputedStyle {
+            display: if s.display == Display::Inline {
+                Display::Block
+            } else {
+                s.display
+            },
+            margin: m.map(Length::Px),
+            ..s
+        };
+        if s.width.resolve(width).is_none() && s.display != Display::Table {
+            let (eh, _) = edges_of(&s, width);
+            let (_, max) = content_widths(ctx, Some(*id), st, BlockContent::Element(*id), *d);
+            st.width = Length::Px((max.min(width - m[1] - m[3]) - eh).max(0));
+        }
+        let mut b = layout_block(
+            ctx,
+            Some(*id),
+            st,
+            BlockContent::Element(*id),
+            0,
+            0,
+            width,
+            *d,
+        );
+        let mb = b.margin_box();
+        if left + mb.w > right && (left > 0 || right < width) {
+            row_y += row_h;
+            row_h = 0;
+            left = 0;
+            right = width;
+        }
+        let x = if s.float == Some(TextAlign::Right) {
+            right -= mb.w;
+            right
+        } else {
+            left += mb.w;
+            left - mb.w
+        };
+        translate(&mut b, cx + x - mb.x, row_y - mb.y);
+        relative(&mut b, width);
+        row_h = row_h.max(mb.h);
+        out.push(b);
+    }
+    (out, row_y + row_h)
+}

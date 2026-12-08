@@ -1,0 +1,456 @@
+//! Unit tests of the layout engine.
+
+use super::*;
+use iron_css::{USER_AGENT_CSS, cascade, collect_author_css, parse_stylesheet};
+
+fn run(html: &str, width: i32) -> Layout {
+    let doc = iron_html_like(html);
+    let ua = parse_stylesheet(USER_AGENT_CSS);
+    let author = parse_stylesheet(&collect_author_css(&doc));
+    let styles = cascade(&doc, &ua, &[author]);
+    layout(&doc, &styles, width, 100)
+}
+
+/// Tiny builder so the layout tests do not depend on the HTML crate:
+/// `tag[.class]{children}` is overkill; we construct trees directly.
+fn iron_html_like(html: &str) -> Document {
+    // Accepts a restricted syntax: `<tag style="...">text</tag>` sequences
+    // nested properly, enough for unit tests.
+    let mut doc = Document::new();
+    let mut stack = alloc::vec![Document::ROOT];
+    let mut rest = html;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("</") {
+            let end = r.find('>').unwrap();
+            stack.pop();
+            rest = &r[end + 1..];
+        } else if let Some(r) = rest.strip_prefix('<') {
+            let end = r.find('>').unwrap();
+            let inner = &r[..end];
+            let (tag, attrs) = inner.split_once(' ').unwrap_or((inner, ""));
+            // Attributes: `name="value"` pairs separated by spaces.
+            let mut attributes = Vec::new();
+            let mut a = attrs.trim();
+            while let Some((name, r)) = a.split_once("=\"") {
+                let (value, r) = r.split_once('"').unwrap();
+                attributes.push(iron_dom::Attribute {
+                    name: name.trim().into(),
+                    value: value.into(),
+                });
+                a = r.trim();
+            }
+            let id = doc.append_element(*stack.last().unwrap(), tag, attributes);
+            if tag != "br" {
+                stack.push(id);
+            }
+            rest = &r[end + 1..];
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            doc.append_text(*stack.last().unwrap(), &rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    doc
+}
+
+fn table_of(l: &Layout) -> &LayoutBox {
+    &body(l).children[0]
+}
+
+fn run_images(html: &str, width: i32) -> Layout {
+    let doc = iron_html_like(html);
+    let ua = parse_stylesheet(USER_AGENT_CSS);
+    let author = parse_stylesheet(&collect_author_css(&doc));
+    let styles = cascade(&doc, &ua, &[author]);
+    // Every <img> is a loaded 100x50 picture.
+    layout_with_images(&doc, &styles, width, 100, &|_| Some((100, 50)))
+}
+
+fn images_of(b: &LayoutBox, out: &mut Vec<Rect>) {
+    for line in &b.lines {
+        out.extend(
+            line.fragments
+                .iter()
+                .filter(|f| f.image.is_some())
+                .map(|f| f.rect),
+        );
+    }
+    for c in &b.children {
+        images_of(c, out);
+    }
+}
+
+#[test]
+fn images_are_sized_and_sit_on_the_baseline() {
+    let l = run_images(
+        "<html><body><p>ab<img></img>cd<img width=\"40\"></img></p></body></html>",
+        800,
+    );
+    let mut rects = Vec::new();
+    images_of(l.root.as_ref().unwrap(), &mut rects);
+    assert_eq!(rects.len(), 2);
+    // Natural size, then 40 wide keeping the 2:1 ratio.
+    assert_eq!((rects[0].w, rects[0].h), (100, 50));
+    assert_eq!((rects[1].w, rects[1].h), (40, 20));
+    // Bottoms on the same baseline; the line is as tall as the image
+    // plus the text descent.
+    assert_eq!(rects[0].y + 50, rects[1].y + 20);
+    // Too wide for the line: shrinks to fit.
+    let l = run_images(
+        "<html><body><p><img width=\"2000\"></img></p></body></html>",
+        600,
+    );
+    let mut rects = Vec::new();
+    images_of(l.root.as_ref().unwrap(), &mut rects);
+    assert_eq!(rects[0].w, 600 - 16);
+    assert_eq!(rects[0].h, (600 - 16) / 2);
+}
+
+#[test]
+fn table_shrinks_to_its_columns() {
+    let l = run(
+        "<html><body><table><tr><td>aa</td><td>bbbb</td></tr></table></body></html>",
+        800,
+    );
+    let t = table_of(&l);
+    // Columns 2+24 and 2+48 (padding 1px), border-spacing 2px.
+    assert_eq!(t.content.w, 26 + 50 + 3 * 2);
+    assert_eq!(t.content.h, 2 + 22 + 2);
+    let row = &t.children[0];
+    assert_eq!(row.children.len(), 2);
+    assert_eq!(
+        row.children[0].border_box(),
+        Rect {
+            x: 10,
+            y: 10,
+            w: 26,
+            h: 22
+        }
+    );
+    assert_eq!(row.children[1].border_box().x, 10 + 26 + 2);
+    assert_eq!(row.children[1].lines[0].fragments[0].text, "bbbb");
+}
+
+#[test]
+fn narrow_table_wraps_and_centres_cells_vertically() {
+    let l = run(
+        "<html><body><table><tr><td>aa bb</td><td>cccc</td></tr></table></body></html>",
+        116,
+    );
+    let t = table_of(&l);
+    let row = &t.children[0];
+    // min 26/50, max 62/50: the 18px left over go to the first column.
+    assert_eq!(row.children[0].border_box().w, 44);
+    assert_eq!(row.children[1].border_box().w, 50);
+    assert_eq!(row.children[0].lines.len(), 2);
+    assert_eq!(row.content.h, 42);
+    // The one-line cell is stretched and its text moved to the middle.
+    let c = &row.children[1];
+    assert_eq!(c.border_box().h, 42);
+    assert_eq!(c.lines[0].rect.y, row.content.y + 1 + 10);
+}
+
+#[test]
+fn colspan_widens_the_spanned_columns() {
+    let l = run(
+        "<html><body><table><tr><td colspan=\"2\">wide wide wide</td></tr>\
+         <tr><td>a</td><td>b</td></tr></table></body></html>",
+        800,
+    );
+    let t = table_of(&l);
+    assert_eq!(t.children[0].children[0].border_box().w, 170);
+    assert_eq!(t.children[1].children[0].border_box().w, 84);
+    assert_eq!(t.children[1].children[1].border_box().x, 10 + 84 + 2);
+    assert_eq!(t.content.w, 84 + 84 + 3 * 2);
+}
+
+#[test]
+fn explicit_width_table_in_centred_parent_is_centred() {
+    let l = run(
+        "<html><body><center><table style=\"width: 50%\"><tr><td>x</td></tr></table></center></body></html>",
+        216,
+    );
+    let t = &body(&l).children[0].children[0];
+    assert_eq!(t.content.w, 100);
+    assert_eq!(t.content.x, 8 + 50);
+}
+
+#[test]
+fn positioned_boxes_are_left_out_and_hidden_overflow_is_dropped() {
+    let l = run(
+        "<html><body><div style=\"position: absolute\">menu</div>\
+         <p style=\"margin: 0\">a<span style=\"position: fixed\">X</span>b</p>\
+         <div style=\"height: 20px; overflow: hidden\"><p style=\"margin: 0\">uno</p>\
+         <p style=\"margin: 0\">dos</p></div></body></html>",
+        400,
+    );
+    let b = body(&l);
+    assert_eq!(b.children.len(), 2);
+    assert_eq!(b.children[0].lines[0].fragments[0].text, "ab");
+    let clipped = &b.children[1];
+    assert_eq!(clipped.content.h, 20);
+    assert_eq!(clipped.children.len(), 1);
+}
+
+fn bb(b: &LayoutBox) -> (i32, i32, i32, i32) {
+    let r = b.border_box();
+    (r.x, r.y, r.w, r.h)
+}
+
+#[test]
+fn flex_row_grows_and_keeps_fixed_items() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: flex\">\
+         <div style=\"width: 100px\">a</div><div style=\"flex: 1\">b</div>\
+         <span style=\"flex: 2\">c</span></div></body></html>",
+        400,
+    );
+    let row = &body(&l).children[0];
+    assert_eq!(row.children.len(), 3);
+    assert_eq!(bb(&row.children[0]).0..bb(&row.children[0]).2, 0..100);
+    // 300 px free: 100 to the `flex: 1`, 200 to the `flex: 2`.
+    assert_eq!((bb(&row.children[1]).0, bb(&row.children[1]).2), (100, 100));
+    assert_eq!((bb(&row.children[2]).0, bb(&row.children[2]).2), (200, 200));
+    // Stretched to the line: all three as tall as one text line.
+    assert!(row.children.iter().all(|c| c.border_box().h == LINE * 2));
+}
+
+#[test]
+fn flex_justify_align_and_auto_margins() {
+    let l = run(
+        "<html><body style=\"margin: 0\">\
+         <div style=\"display: flex; justify-content: space-between; align-items: center; height: 100px\">\
+         <div style=\"width: 50px; height: 20px\"></div><div style=\"width: 50px; height: 40px\"></div>\
+         <div style=\"width: 50px; height: 20px\"></div></div>\
+         <div style=\"display: flex\"><div style=\"width: 30px\">x</div>\
+         <div style=\"width: 30px; margin-left: auto\">y</div></div></body></html>",
+        300,
+    );
+    let b = body(&l);
+    let row = &b.children[0];
+    let xs: Vec<i32> = row.children.iter().map(|c| c.border_box().x).collect();
+    assert_eq!(xs, [0, 125, 250]);
+    assert_eq!(bb(&row.children[0]).1, 40);
+    assert_eq!(bb(&row.children[1]).1, 30);
+    let nav = &b.children[1];
+    assert_eq!(bb(&nav.children[1]).0, 270);
+}
+
+#[test]
+fn flex_wrap_and_column_with_gap() {
+    let l = run(
+        "<html><body style=\"margin: 0\">\
+         <div style=\"display: flex; flex-wrap: wrap; gap: 10px\">\
+         <div style=\"width: 120px; height: 10px\"></div><div style=\"width: 120px; height: 10px\"></div>\
+         <div style=\"width: 120px; height: 10px\"></div></div>\
+         <div style=\"display: flex; flex-direction: column; gap: 4px; align-items: flex-start\">\
+         <div>uno</div><div>dos</div></div></body></html>",
+        300,
+    );
+    let b = body(&l);
+    let wrap = &b.children[0];
+    let pos: Vec<(i32, i32)> = wrap.children.iter().map(|c| (bb(c).0, bb(c).1)).collect();
+    assert_eq!(pos, [(0, 0), (130, 0), (0, 20)]);
+    assert_eq!(wrap.content.h, 30);
+    let col = &b.children[1];
+    assert_eq!(bb(&col.children[0]).2, text_width("uno", 2));
+    assert_eq!(
+        bb(&col.children[1]).1 - bb(&col.children[0]).1,
+        LINE * 2 + 4
+    );
+}
+
+#[test]
+fn absolute_relative_and_fixed_positioning() {
+    let l = run(
+        "<html><body style=\"margin: 0\">\
+         <div style=\"position: relative; margin-left: 10px; width: 200px; height: 100px\">\
+         <p style=\"margin: 0\">texto</p>\
+         <div style=\"position: absolute; top: 5px; right: 10px; width: 40px; height: 20px\"></div>\
+         <div style=\"position: absolute; left: 0; right: 0; bottom: 0; height: 10px\"></div></div>\
+         <div style=\"position: relative; top: 7px; left: 3px\">r</div>\
+         <div style=\"position: fixed; bottom: 0; left: 0; width: 50px; height: 10px\"></div>\
+         </body></html>",
+        300,
+    );
+    let b = body(&l);
+    let cb = &b.children[0];
+    // In-flow text plus the two absolute boxes, laid out in the padding box.
+    assert_eq!(cb.children.len(), 3);
+    assert_eq!(bb(&cb.children[1]), (160, 5, 40, 20));
+    assert_eq!(bb(&cb.children[2]), (10, 90, 200, 10));
+    assert_eq!(bb(&b.children[1]).0..bb(&b.children[1]).1, 3..107);
+    // Fixed: against the 300x100 viewport, attached to the root.
+    let root = l.root.as_ref().unwrap();
+    assert_eq!(bb(root.children.last().unwrap()), (0, 90, 50, 10));
+}
+
+#[test]
+fn floats_sit_side_by_side_and_shrink_to_fit() {
+    let l = run(
+        "<html><body style=\"margin: 0\">\
+         <div style=\"float: left; width: 100px; height: 30px\"></div>\
+         <div style=\"float: right\">menu</div>\
+         <div style=\"float: left; width: 100px; height: 10px\"></div>\
+         <p style=\"margin: 0\">abajo</p></body></html>",
+        300,
+    );
+    let b = body(&l);
+    assert_eq!(bb(&b.children[0]), (0, 0, 100, 30));
+    let menu = bb(&b.children[1]);
+    assert_eq!(
+        (menu.0, menu.2),
+        (300 - text_width("menu", 2), text_width("menu", 2))
+    );
+    assert_eq!((bb(&b.children[2]).0, bb(&b.children[2]).1), (100, 0));
+    assert_eq!(bb(&b.children[3]).1, 30);
+}
+
+fn body(l: &Layout) -> &LayoutBox {
+    &l.root.as_ref().unwrap().children[0]
+}
+
+#[test]
+fn font_metrics() {
+    assert_eq!(font_scale(16), 2);
+    assert_eq!(font_scale(32), 4);
+    assert_eq!(font_scale(11), 1);
+    assert_eq!(font_scale(1), 1);
+    assert_eq!(text_width("abc", 2), 36);
+}
+
+#[test]
+fn block_box_model_and_auto_margins() {
+    let l = run(
+        "<html><body><div style=\"width: 100px; margin: 10px auto; padding: 5px; border: 2px solid red\">x</div></body></html>",
+        400,
+    );
+    let b = body(&l);
+    assert_eq!(
+        b.content,
+        Rect {
+            x: 8,
+            y: 8,
+            w: 384,
+            h: 54
+        }
+    );
+    let div = &b.children[0];
+    assert_eq!(div.content.w, 100);
+    // (384 - 100 - 14) / 2 = 135 on each side.
+    assert_eq!(div.margin.left, 135);
+    assert_eq!(
+        div.border_box(),
+        Rect {
+            x: 143,
+            y: 18,
+            w: 114,
+            h: 34
+        }
+    );
+    assert_eq!(
+        div.lines[0].fragments[0].rect,
+        Rect {
+            x: 150,
+            y: 25,
+            w: 12,
+            h: 20
+        }
+    );
+}
+
+#[test]
+fn sibling_margins_collapse() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><p>a</p><p>b</p></body></html>",
+        200,
+    );
+    let b = body(&l);
+    assert_eq!(b.children[0].border_box().y, 16);
+    // 16 + 20 (line) + max(16, 16) = 52.
+    assert_eq!(b.children[1].border_box().y, 52);
+    assert_eq!(b.content.h, 88);
+}
+
+#[test]
+fn inline_text_wraps_and_merges_styles() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div>aa bb <b>cc</b> dd   ee</div></body></html>",
+        100,
+    );
+    let div = &body(&l).children[0];
+    let lines: Vec<Vec<&str>> = div
+        .lines
+        .iter()
+        .map(|line| line.fragments.iter().map(|f| f.text.as_str()).collect())
+        .collect();
+    // 100px = 8 characters at scale 2: "aa bb cc" fits exactly (96px).
+    assert_eq!(lines, [alloc::vec!["aa bb", "cc"], alloc::vec!["dd ee"]]);
+    assert!(div.lines[0].fragments[1].style.bold);
+    assert_eq!(div.lines[0].fragments[1].rect.x, 72);
+    assert_eq!(div.lines[1].rect.y, 20);
+}
+
+#[test]
+fn mixed_content_gets_anonymous_blocks_and_breaks() {
+    let l = run(
+        "<html><body style=\"margin: 0\">top<div>mid</div>a<br>b<span style=\"display: none\">x</span></body></html>",
+        300,
+    );
+    let b = body(&l);
+    assert_eq!(b.children.len(), 3);
+    assert!(b.children[0].node.is_none());
+    assert_eq!(b.children[2].lines.len(), 2);
+    assert_eq!(b.children[2].lines[1].fragments[0].text, "b");
+}
+
+#[test]
+fn text_align_and_baselines() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"text-align: center\">ab<span style=\"font-size: 32px\">C</span></div><div style=\"text-align: right\">r</div></body></html>",
+        200,
+    );
+    let b = body(&l);
+    let line = &b.children[0].lines[0];
+    assert_eq!(line.rect.h, 40);
+    let (small, big) = (&line.fragments[0], &line.fragments[1]);
+    assert_eq!(small.rect.y + BASELINE * 2, big.rect.y + BASELINE * 4);
+    // used width 24 + 24 = 48 → shift (200 - 48) / 2 = 76.
+    assert_eq!(small.rect.x, 76);
+    assert_eq!(b.children[1].lines[0].fragments[0].rect.x, 188);
+}
+
+#[test]
+fn pre_preserves_spaces_and_newlines() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><pre>a  b\nc</pre></body></html>",
+        50,
+    );
+    let pre = &body(&l).children[0];
+    assert_eq!(pre.lines.len(), 2);
+    assert_eq!(pre.lines[0].fragments[0].text, "a  b");
+}
+
+#[test]
+fn list_markers() {
+    let l = run(
+        "<html><body><ol><li>a</li><li>b</li></ol><ul><li>c</li></ul></body></html>",
+        300,
+    );
+    let b = body(&l);
+    match &b.children[0].children[1].marker {
+        Some(Marker::Text(f)) => assert_eq!(f.text, "2."),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        b.children[1].children[0].marker,
+        Some(Marker::Square { .. })
+    ));
+}
+
+#[test]
+fn display_none_root_and_dump() {
+    let l = run("<html style=\"display: none\"></html>", 10);
+    assert!(l.root.is_none());
+    assert_eq!(l.dump(), "layout viewport=10x100 document-height=100\n");
+}

@@ -1,0 +1,428 @@
+//! Flexbox layout.
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Flexbox
+// ---------------------------------------------------------------------------
+
+pub(super) struct FlexItem<'a> {
+    node: Option<NodeId>,
+    style: ComputedStyle,
+    content: BlockContent<'a>,
+    /// Used margins (top, right, bottom, left) and which were `auto`.
+    margin: [i32; 4],
+    auto: [bool; 4],
+    /// Padding + border: horizontal, vertical.
+    edges: (i32, i32),
+    /// Flex base size, minimum and final main size (content box).
+    base: i32,
+    min: i32,
+    size: i32,
+}
+
+impl FlexItem<'_> {
+    fn main_edges(&self, column: bool) -> i32 {
+        if column {
+            self.edges.1 + self.margin[0] + self.margin[2]
+        } else {
+            self.edges.0 + self.margin[1] + self.margin[3]
+        }
+    }
+}
+
+/// Lays out the children of `node` as flex items inside `lb`; returns the
+/// content height.
+pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth: usize) -> i32 {
+    let (doc, styles) = (ctx.doc, ctx.styles);
+    let style = lb.style;
+    let flex = style.flex;
+    let column = flex.column;
+    let (cx, cy, width) = (lb.content.x, lb.content.y, lb.content.w);
+    let sizing = ctx.measuring.get() > 0;
+    let anon = ComputedStyle {
+        display: Display::Block,
+        ..ComputedStyle::inherit_from(&style)
+    };
+    let paint = InlinePaint {
+        background: Color::TRANSPARENT,
+        link: link_of(doc, node),
+    };
+
+    // Items: element children, and runs of text in anonymous items.
+    enum Source {
+        Element(NodeId, ComputedStyle),
+        Inline(Option<NodeId>, ComputedStyle, Vec<Inline>),
+    }
+    let mut sources: Vec<Source> = Vec::new();
+    let mut text: Vec<Inline> = Vec::new();
+    let flush = |text: &mut Vec<Inline>, sources: &mut Vec<Source>| {
+        if !text.is_empty() && !is_collapsible_whitespace(text) {
+            sources.push(Source::Inline(None, anon, core::mem::take(text)));
+        }
+        text.clear();
+    };
+    for &child in doc.children(node) {
+        match &doc.node(child).kind {
+            NodeKind::Text(_) => collect_inline(ctx, child, &style, paint, &mut text),
+            NodeKind::Element(e) => {
+                let Some(s) = styles.get(child).copied() else {
+                    continue;
+                };
+                if s.display == Display::None {
+                    continue;
+                }
+                flush(&mut text, &mut sources);
+                if s.out_of_flow() {
+                    push_pending(ctx, child, Some((cx, cy)));
+                    continue;
+                }
+                let s = ComputedStyle {
+                    display: match s.display {
+                        Display::Table | Display::ListItem => s.display,
+                        _ => Display::Block,
+                    },
+                    float: None,
+                    ..s
+                };
+                if e.tag == "img" || e.tag == "br" {
+                    let mut items = Vec::new();
+                    collect_inline(ctx, child, &style, paint, &mut items);
+                    if e.tag == "img" && !items.is_empty() {
+                        sources.push(Source::Inline(Some(child), s, items));
+                    }
+                    continue;
+                }
+                sources.push(Source::Element(child, s));
+            }
+            _ => {}
+        }
+    }
+    flush(&mut text, &mut sources);
+
+    let main_avail = if column {
+        match style.height {
+            Length::Px(h) => Some(h),
+            _ => None,
+        }
+    } else {
+        Some(width)
+    };
+    let gap_main = flex.gap[if column { 0 } else { 1 }]
+        .resolve(width)
+        .unwrap_or(0)
+        .max(0);
+    let gap_cross = flex.gap[if column { 1 } else { 0 }]
+        .resolve(width)
+        .unwrap_or(0)
+        .max(0);
+
+    let mut items: Vec<FlexItem<'_>> = Vec::with_capacity(sources.len());
+    for src in &sources {
+        let (node, s, content) = match src {
+            Source::Element(n, s) => (Some(*n), *s, BlockContent::Element(*n)),
+            Source::Inline(n, s, items) => (*n, *s, BlockContent::Inline(items)),
+        };
+        let mr = resolve4(s.margin, width);
+        let auto = mr.map(|m| m.is_none());
+        let margin = mr.map(|m| m.unwrap_or(0));
+        let edges = edges_of(&s, width);
+        let mut it = FlexItem {
+            node,
+            style: s,
+            content,
+            margin,
+            auto,
+            edges,
+            base: 0,
+            min: 0,
+            size: 0,
+        };
+        if column {
+            let cross = column_cross(ctx, &it, &style, width, depth);
+            let natural = || {
+                let st = ComputedStyle {
+                    width: Length::Px(cross),
+                    margin: [Length::Px(0); 4],
+                    ..s
+                };
+                measuring(ctx, || {
+                    layout_block(ctx, node, st, content, 0, 0, width, depth + 1)
+                        .content
+                        .h
+                })
+            };
+            let basis = match (s.basis, main_avail) {
+                (Length::Px(px), _) => Some(px),
+                (Length::Percent(_), Some(h)) => s.basis.resolve(h),
+                _ => None,
+            };
+            it.base = match (basis, s.height) {
+                (Some(b), _) => b,
+                (None, Length::Px(h)) => h,
+                _ => natural(),
+            };
+            it.min = if s.height == Length::Auto && basis.is_none() {
+                it.base
+            } else {
+                0
+            };
+        } else {
+            let measured = || content_widths(ctx, node, s, content, depth + 1);
+            it.base = match s.basis.resolve(width).or_else(|| s.width.resolve(width)) {
+                Some(b) => b,
+                None => measured().1 - edges.0,
+            };
+            // `min-width: auto`: never below the content's minimum (or the
+            // specified width, if smaller); the hypothetical size starts there.
+            it.min = if s.clips {
+                0
+            } else {
+                let content = measured().0 - edges.0;
+                s.width.resolve(width).map_or(content, |w| content.min(w))
+            };
+        }
+        it.base = it.base.max(0);
+        it.min = it.min.max(0);
+        // Hypothetical main size: the base, but never below the minimum.
+        it.size = it.base.max(it.min);
+        items.push(it);
+    }
+
+    // Lines.
+    let mut lines: Vec<core::ops::Range<usize>> = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (i, it) in items.iter().enumerate() {
+        let outer = it.size + it.main_edges(column);
+        if flex.wrap && i > start && main_avail.is_some_and(|avail| used + gap_main + outer > avail)
+        {
+            lines.push(start..i);
+            start = i;
+            used = 0;
+        }
+        used += outer + if i > start { gap_main } else { 0 };
+    }
+    if start < items.len() {
+        lines.push(start..items.len());
+    }
+
+    let mut boxes: Vec<(usize, LayoutBox)> = Vec::with_capacity(items.len());
+    let mut cross_pos = 0;
+    let mut main_total = 0;
+    let single = lines.len() == 1 && !flex.wrap;
+    for (li, line) in lines.iter().enumerate() {
+        let n = line.len() as i32;
+        let gaps = gap_main * (n - 1).max(0);
+        let outer: i32 = items[line.clone()]
+            .iter()
+            .map(|it| it.base + it.main_edges(column))
+            .sum();
+        // Grow or shrink.
+        if let Some(avail) = main_avail
+            && !sizing
+        {
+            let free = avail - outer - gaps;
+            let its = &mut items[line.clone()];
+            if free > 0 {
+                let total: i64 = its.iter().map(|it| i64::from(it.style.grow)).sum();
+                if total > 0 {
+                    // Less than 1 in total: only that fraction of the space.
+                    let share = i64::from(free) * total.min(1000) / 1000;
+                    for it in its.iter_mut() {
+                        let grown = it.base + (share * i64::from(it.style.grow) / total) as i32;
+                        it.size = grown.max(it.min);
+                    }
+                }
+            } else if free < 0 {
+                let total: i64 = its
+                    .iter()
+                    .map(|it| i64::from(it.style.shrink) * i64::from(it.base))
+                    .sum();
+                if total > 0 {
+                    for it in its.iter_mut() {
+                        let part =
+                            i64::from(-free) * i64::from(it.style.shrink) * i64::from(it.base)
+                                / total;
+                        it.size = (it.base - part as i32).max(it.min);
+                    }
+                }
+            }
+        }
+        let its = &mut items[line.clone()];
+        let used: i32 = its
+            .iter()
+            .map(|it| it.size + it.main_edges(column))
+            .sum::<i32>()
+            + gaps;
+        let mut free = main_avail.map_or(0, |a| a - used);
+        if sizing {
+            free = free.min(0);
+        }
+        // Auto margins take the free space first.
+        let (a, b) = if column { (0, 2) } else { (3, 1) };
+        let autos = its
+            .iter()
+            .map(|it| i32::from(it.auto[a]) + i32::from(it.auto[b]))
+            .sum::<i32>();
+        if free > 0 && autos > 0 {
+            let each = free / autos;
+            for it in its.iter_mut() {
+                for side in [a, b] {
+                    if it.auto[side] {
+                        it.margin[side] = each;
+                    }
+                }
+            }
+            free = 0;
+        }
+        let (mut pos, between) = match (flex.justify, free > 0) {
+            (_, false) => match flex.justify {
+                Justify::End => (free, 0),
+                Justify::Center => (free / 2, 0),
+                _ => (0, 0),
+            },
+            (Justify::Start, true) => (0, 0),
+            (Justify::End, true) => (free, 0),
+            (Justify::Center, true) => (free / 2, 0),
+            (Justify::SpaceBetween, true) => (0, if n > 1 { free / (n - 1) } else { 0 }),
+            (Justify::SpaceAround, true) => (free / n / 2, free / n),
+            (Justify::SpaceEvenly, true) => (free / (n + 1), free / (n + 1)),
+        };
+        // Lay the items out along the main axis.
+        let mut line_boxes: Vec<(usize, LayoutBox)> = Vec::new();
+        for (k, it) in its.iter().enumerate() {
+            let idx = line.start + k;
+            let st = ComputedStyle {
+                margin: it.margin.map(Length::Px),
+                ..it.style
+            };
+            let st = if column {
+                ComputedStyle {
+                    width: Length::Px(column_cross(ctx, it, &style, width, depth)),
+                    height: if it.size != it.base || it.style.basis != Length::Auto {
+                        Length::Px(it.size)
+                    } else {
+                        it.style.height
+                    },
+                    ..st
+                }
+            } else {
+                ComputedStyle {
+                    width: Length::Px(it.size),
+                    ..st
+                }
+            };
+            let outer = it.size + it.main_edges(column);
+            let main_at = if flex.reverse {
+                main_avail.unwrap_or(used) - pos - outer
+            } else {
+                pos
+            };
+            let (x, y) = if column {
+                (cx, cy + main_at)
+            } else {
+                (cx + main_at, cy + cross_pos)
+            };
+            let b = layout_block(ctx, it.node, st, it.content, x, y, width, depth + 1);
+            line_boxes.push((idx, b));
+            pos += outer + gap_main + between;
+        }
+        main_total = main_total.max(pos - gap_main - between);
+        // Cross axis: line size, stretch and alignment.
+        let mut line_cross = if column {
+            width
+        } else {
+            line_boxes
+                .iter()
+                .map(|(_, b)| b.margin_box().h)
+                .max()
+                .unwrap_or(0)
+        };
+        if !column
+            && single
+            && let Length::Px(h) = style.height
+        {
+            line_cross = h;
+        }
+        for (idx, b) in &mut line_boxes {
+            let it = &items[*idx];
+            let align = it.style.align_self.unwrap_or(flex.align);
+            let (cs, ce) = if column { (3, 1) } else { (0, 2) };
+            let size = if column {
+                b.margin_box().w
+            } else {
+                b.margin_box().h
+            };
+            let mut free = line_cross - size;
+            if !column
+                && align == Align::Stretch
+                && it.style.height == Length::Auto
+                && !it.auto[cs]
+                && !it.auto[ce]
+                && free != 0
+            {
+                let target = (line_cross - it.margin[0] - it.margin[2] - it.edges.1).max(0);
+                let st = ComputedStyle {
+                    height: Length::Px(target),
+                    ..b.style
+                };
+                let bb = b.margin_box();
+                *b = layout_block(ctx, it.node, st, it.content, bb.x, bb.y, width, depth + 1);
+                free = 0;
+            }
+            let off = match (it.auto[cs], it.auto[ce]) {
+                (true, true) => free / 2,
+                (true, false) => free,
+                (false, true) => 0,
+                _ => match align {
+                    Align::End => free,
+                    Align::Center => free / 2,
+                    _ => 0,
+                },
+            };
+            if off != 0 {
+                if column {
+                    translate(b, off, 0);
+                } else {
+                    translate(b, 0, off);
+                }
+            }
+        }
+        if !column {
+            cross_pos += line_cross + if li + 1 < lines.len() { gap_cross } else { 0 };
+        }
+        boxes.extend(line_boxes);
+    }
+    boxes.sort_by_key(|(i, _)| *i);
+    for (_, mut b) in boxes {
+        relative(&mut b, width);
+        lb.children.push(b);
+    }
+    if column {
+        main_avail.unwrap_or(main_total.max(0))
+    } else {
+        cross_pos
+    }
+}
+
+/// Width of an item in a column flex container.
+pub(super) fn column_cross(
+    ctx: &Ctx<'_>,
+    it: &FlexItem<'_>,
+    container: &ComputedStyle,
+    width: i32,
+    depth: usize,
+) -> i32 {
+    let s = &it.style;
+    let room = width - it.margin[1] - it.margin[3] - it.edges.0;
+    if let Some(w) = s.width.resolve(width) {
+        return w;
+    }
+    let align = s.align_self.unwrap_or(container.flex.align);
+    if align == Align::Stretch && !it.auto[1] && !it.auto[3] {
+        return room.max(0);
+    }
+    let (_, max) = content_widths(ctx, it.node, *s, it.content, depth + 1);
+    (max - it.edges.0).min(room).max(0)
+}
