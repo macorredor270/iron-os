@@ -76,6 +76,8 @@ pub enum Op {
     TdzCheck(u32),
     /// Suspend the running generator, yielding the value on top.
     Yield,
+    /// `await`: unwrap a promise (its value, or its rejection as a throw).
+    Await,
     /// Enter the iteration environment described by the constant table.
     LoopEnter(u32),
     /// Start the next iteration in a fresh environment seeded from this one.

@@ -33,8 +33,8 @@ Hacia los programas ofrece una **interfaz compatible con Linux**: implementa una
 **Sistema**
 - Cargador BIOS propio → kernel; en x86 también arranca con GRUB/Multiboot2, en ARM con Device Tree.
 - Gestión de memoria con paginación, planificador expropiativo y un espacio de direcciones por proceso. Un programa que falla solo se mata a sí mismo.
-- Procesos: `fork`, `vfork`, `execve`, `wait4`, grupos de procesos, sesiones, señales, tuberías, `poll`/`epoll`, `eventfd`, `timerfd` y futex privados.
-- Terminal: edición de línea UTF-8, `termios`, control de trabajos (`Ctrl-Z`, `bg`, `fg`, `Ctrl-C`) y pseudoterminales (`/dev/ptmx`).
+- Procesos: `fork`, `vfork`, `execve`, `wait4` (con uso de CPU, memoria y page faults), grupos de procesos, sesiones, señales con `siginfo`/`ucontext` y stacks alternativos, tuberías, `poll`/`epoll`, `eventfd`, `timerfd` y futex privados.
+- Terminal: edición de línea UTF-8 con las opciones extendidas de `termios` (transformaciones de entrada/salida, control de eco, `VLNEXT` e `IXON`), control de trabajos (`Ctrl-Z`, `bg`, `fg`, `Ctrl-C`) y pseudoterminales (`/dev/ptmx`). La shell ejecuta scripts con `if`/`elif`/`else`, `while`/`until`, `for`, `case`, `break` y `continue`.
 - Archivos: sistema de archivos virtual, initramfs, discos VirtIO y ext2 que sobrevive a reinicios.
 - Red: driver VirtIO y pila IPv4 propios (TCP cliente, UDP, DHCP, DNS), con generador aleatorio ChaCha20 y reloj de tiempo real.
 - Ejecuta programas glibc estáticos sin modificar (probado en x86-32).
@@ -110,7 +110,7 @@ iron-os/
 
 ## Hoja de ruta
 
-1. **H7 — Procesos y terminal:** señales avanzadas, flags de hilos de `clone` y shell POSIX.
+1. **H8 — Almacenamiento y H9 — Node.js:** terminar ext2 y particiones, y después hilos, glibc dinámico, V8/Node, npm y frameworks.
 2. **H9 — Node.js y desarrollo web:** hilos, programas glibc dinámicos, V8/Node, npm y frameworks.
 3. **H10 — Red:** sockets de servidor, loopback e IPv6.
 4. **H11/H12 — SSH y Claude Code.**

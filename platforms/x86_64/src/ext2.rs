@@ -1,18 +1,29 @@
 //! Minimal ext2 reader and in-place file writer over the VirtIO block device.
 //!
-//! This ext2 stage supports the classic 32-bit block map, linear directory
-//! entries, direct through triple-indirect allocation and a conservative feature subset. It refuses
+//! The driver mounts ext2 volumes and ext4 volumes that use extent trees,
+//! linear directory entries and a conservative feature subset. It refuses
 //! unsupported on-disk features rather than interpreting ext4 metadata as ext2.
 
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const SUPERBLOCK_OFFSET: u64 = 1024;
 const SUPERBLOCK_SIZE: usize = 1024;
 const EXT2_MAGIC: u16 = 0xef53;
 const EXT2_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
+const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
+const EXT4_FEATURE_INCOMPAT_FLEX_BG: u32 = 0x0200;
+const EXT2_FEATURE_INCOMPAT_SUPPORTED: u32 =
+    EXT2_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_EXTENTS | EXT4_FEATURE_INCOMPAT_FLEX_BG;
 const EXT2_FEATURE_RO_COMPAT_SUPPORTED: u32 = 0x0003; // sparse_super | large_file
+const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXTENT_MAGIC: u16 = 0xf30a;
+const EXTENT_HEADER_BYTES: usize = 12;
+const EXTENT_ENTRY_BYTES: usize = 12;
+const EXTENT_MAX_LENGTH: u32 = 32768;
 const EXT2_FEATURE_COMPAT_SUPPORTED: u32 = 0;
 const EXT2_S_IFMT: u16 = 0xf000;
 const EXT2_S_IFDIR: u16 = 0x4000;
@@ -24,24 +35,76 @@ const DIRECTORY_HEADER_SIZE: usize = 8;
 
 static MOUNTED_EXT2: iron_core::sync::SpinLock<Option<Ext2>> = iron_core::sync::SpinLock::new(None);
 
+/// Snapshot of `/mnt` taken by the live mount. Every
+/// [`LIVE_SYNC_INTERVAL_MS`] the sync thread compares the tree with it and
+/// rewrites only the paths that differ, so ordinary VFS writes reach the disk
+/// without an explicit `sync-ext2`.
+static LIVE_SHADOW: iron_core::sync::SpinLock<Option<BTreeMap<String, LiveSignature>>> =
+    iron_core::sync::SpinLock::new(None);
+
+/// Bumped on every mount and unmount; a thread left over from an older mount
+/// notices the change and returns.
+static LIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// How often the mounted file system is compared with the VFS.
+const LIVE_SYNC_INTERVAL_MS: u64 = 200;
+
+/// Hidden file that holds the redo journal of the live mount. It is created on
+/// the first mount, never imported into `/mnt` and never rewritten by the
+/// normal writer, so its block list stays stable.
+const JOURNAL_NAME: &str = ".iron-journal";
+const JOURNAL_BLOCKS: usize = 64;
+const JOURNAL_MAGIC: &[u8; 8] = b"IRONJRN1";
+const JOURNAL_EMPTY: u8 = 0;
+const JOURNAL_COMMITTED: u8 = 1;
+const JOURNAL_WRITE: u8 = 1;
+const JOURNAL_REMOVE: u8 = 2;
+
 pub fn mount_vfs() -> Result<usize, &'static str> {
     let filesystem = Ext2::mount()?;
+    // Replays a committed record left by a crash and creates the journal the
+    // first time the volume is mounted live. A failure here only disables the
+    // journal; the mount keeps working.
+    let _ = filesystem.prepare_journal();
     let imported = filesystem.import_to_vfs()?;
+    *LIVE_SHADOW.lock() = Some(snapshot_mnt()?);
     *MOUNTED_EXT2.lock() = Some(filesystem);
+    let generation = LIVE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    iron_core::sched::spawn("ext2-sync", live_sync_thread, generation as usize);
     Ok(imported)
 }
 
+/// Full explicit pass: rewrites the whole `/mnt` namespace and refreshes the
+/// live snapshot. The background thread already does this incrementally.
+/// Byte offset of the mounted volume inside the device (0 for whole-disk).
+pub fn mounted_base() -> Option<u64> {
+    MOUNTED_EXT2
+        .lock()
+        .as_ref()
+        .map(|filesystem| filesystem.base)
+}
+
 pub fn sync_mounted_vfs() -> Result<usize, &'static str> {
-    let guard = MOUNTED_EXT2.lock();
-    let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
-    filesystem.sync_vfs_files()
+    let synced = {
+        let guard = MOUNTED_EXT2.lock();
+        guard
+            .as_ref()
+            .ok_or("ext2 is not mounted")?
+            .sync_vfs_files()?
+    };
+    *LIVE_SHADOW.lock() = Some(snapshot_mnt()?);
+    Ok(synced)
 }
 
 pub fn unmount_vfs() -> Result<(), &'static str> {
-    let mut guard = MOUNTED_EXT2.lock();
-    let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
-    filesystem.flush()?;
-    *guard = None;
+    LIVE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut guard = MOUNTED_EXT2.lock();
+        let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
+        filesystem.flush()?;
+        *guard = None;
+    }
+    *LIVE_SHADOW.lock() = None;
     Ok(())
 }
 
@@ -95,12 +158,132 @@ pub struct Ext2 {
     first_inode: u32,
     groups_count: u32,
     has_file_type: bool,
+    has_extents: bool,
+    /// Byte offset of the volume inside the device (0 for a whole-disk image).
+    base: u64,
+}
+
+/// Reads a little-endian 64-bit field.
+fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, &'static str> {
+    let raw = bytes
+        .get(offset..offset + 8)
+        .ok_or("ext2 field outside buffer")?;
+    let mut value = [0u8; 8];
+    value.copy_from_slice(raw);
+    Ok(u64::from_le_bytes(value))
+}
+
+/// Linux filesystem data GUID, little-endian as stored on disk.
+const GPT_LINUX_FILESYSTEM: [u8; 16] = [
+    0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+];
+
+/// Locates the ext2 volume: the whole device first, then the first usable
+/// partition of a GPT or MBR table. Only the byte offset is returned; the
+/// caller validates the superblock that lives there.
+fn locate_filesystem(device_bytes: u64) -> Result<u64, &'static str> {
+    let mut probe = [0u8; SUPERBLOCK_SIZE];
+    crate::block_cache::read(SUPERBLOCK_OFFSET, &mut probe)?;
+    if u16_at(&probe, 56)? == EXT2_MAGIC {
+        return Ok(0);
+    }
+
+    let mut sector = [0u8; 512];
+    crate::block_cache::read(0, &mut sector)?;
+    if sector[510] != 0x55 || sector[511] != 0xaa {
+        return Err("no ext2 superblock and no partition table");
+    }
+    // 0xEE is the protective entry that marks a GPT layout.
+    if sector[446 + 4] == 0xee {
+        return gpt_first_partition(device_bytes);
+    }
+    for index in 0..4usize {
+        let entry = &sector[446 + index * 16..446 + index * 16 + 16];
+        let kind = entry[4];
+        if kind == 0 || kind == 0x05 || kind == 0x0f || kind == 0x85 {
+            continue;
+        }
+        let start = u32_at(entry, 8)? as u64;
+        let base = start
+            .checked_mul(512)
+            .ok_or("MBR partition offset overflow")?;
+        if base == 0 || base + SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE as u64 > device_bytes {
+            continue;
+        }
+        let mut probe = [0u8; SUPERBLOCK_SIZE];
+        crate::block_cache::read(base + SUPERBLOCK_OFFSET, &mut probe)?;
+        if u16_at(&probe, 56)? == EXT2_MAGIC {
+            return Ok(base);
+        }
+    }
+    Err("partition table has no ext2 filesystem")
+}
+
+/// Reads the GPT header at LBA 1 and returns the first Linux partition (or the
+/// first non-empty one when no entry carries the Linux GUID).
+fn gpt_first_partition(device_bytes: u64) -> Result<u64, &'static str> {
+    let mut header = [0u8; 512];
+    crate::block_cache::read(512, &mut header)?;
+    if &header[..8] != b"EFI PART" {
+        return Err("GPT header signature mismatch");
+    }
+    let entries_lba = u64_at(&header, 72)?;
+    let count = u32_at(&header, 80)?;
+    let entry_size = u32_at(&header, 84)?;
+    if count == 0 || !(128..=512).contains(&entry_size) {
+        return Err("GPT entry geometry is invalid");
+    }
+    let entries = (count as u64)
+        .checked_mul(entry_size as u64)
+        .ok_or("GPT entry table overflow")?
+        .min(128 * entry_size as u64) as usize;
+    let table = entries_lba
+        .checked_mul(512)
+        .ok_or("GPT table offset overflow")?;
+    if table + entries as u64 > device_bytes {
+        return Err("GPT entry table is outside the device");
+    }
+    let mut buffer = vec![0u8; entries];
+    crate::block_cache::read(table, &mut buffer)?;
+    let mut fallback = None;
+    for index in 0..(buffer.len() / entry_size as usize) {
+        let entry = &buffer[index * entry_size as usize..(index + 1) * entry_size as usize];
+        if entry[..16].iter().all(|byte| *byte == 0) {
+            continue;
+        }
+        let first = u64_at(entry, 32)?;
+        if first == 0 {
+            continue;
+        }
+        let base = first
+            .checked_mul(512)
+            .ok_or("GPT partition offset overflow")?;
+        if base + SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE as u64 > device_bytes {
+            continue;
+        }
+        if entry[..16] == GPT_LINUX_FILESYSTEM {
+            return Ok(base);
+        }
+        fallback.get_or_insert(base);
+    }
+    fallback.ok_or("GPT has no usable partition")
 }
 
 impl Ext2 {
     pub fn mount() -> Result<Self, &'static str> {
+        let (device_bytes, _, _) = crate::block::info()
+            .ok_or("no block device")?
+            .0
+            .checked_mul(512)
+            .map(|bytes| (bytes, false, false))
+            .ok_or("block device capacity overflow")?;
+        let base = locate_filesystem(device_bytes)?;
+        Ext2::mount_at(base)
+    }
+
+    fn mount_at(base: u64) -> Result<Self, &'static str> {
         let mut superblock = [0u8; SUPERBLOCK_SIZE];
-        crate::block_cache::read(SUPERBLOCK_OFFSET, &mut superblock)?;
+        crate::block_cache::read(base + SUPERBLOCK_OFFSET, &mut superblock)?;
         if u16_at(&superblock, 56)? != EXT2_MAGIC {
             return Err("ext2 superblock magic mismatch");
         }
@@ -133,7 +316,7 @@ impl Ext2 {
             return Err("ext2 inode size is invalid");
         }
         if feature_compat & !EXT2_FEATURE_COMPAT_SUPPORTED != 0
-            || feature_incompat & !EXT2_FEATURE_INCOMPAT_FILETYPE != 0
+            || feature_incompat & !EXT2_FEATURE_INCOMPAT_SUPPORTED != 0
             || feature_ro_compat & !EXT2_FEATURE_RO_COMPAT_SUPPORTED != 0
         {
             return Err("ext2 image enables unsupported filesystem features");
@@ -149,8 +332,8 @@ impl Ext2 {
         let volume_bytes = (blocks_count as u64)
             .checked_mul(block_size as u64)
             .ok_or("ext2 volume size overflow")?;
-        let (device_sectors, _, _) = crate::virtio_blk::info().ok_or("no VirtIO block device")?;
-        if volume_bytes > device_sectors.saturating_mul(512) {
+        let (device_sectors, _, _) = crate::block::info().ok_or("no block device")?;
+        if base.saturating_add(volume_bytes) > device_sectors.saturating_mul(512) {
             return Err("ext2 volume exceeds block device capacity");
         }
         Ok(Self {
@@ -168,6 +351,8 @@ impl Ext2 {
             },
             groups_count,
             has_file_type: feature_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE != 0,
+            has_extents: feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS != 0,
+            base,
         })
     }
 
@@ -175,8 +360,13 @@ impl Ext2 {
         if block == 0 || block >= self.blocks_count {
             return Err("ext2 block number is invalid");
         }
-        let offset = (block as u64)
-            .checked_mul(self.block_size as u64)
+        let offset = self
+            .base
+            .checked_add(
+                (block as u64)
+                    .checked_mul(self.block_size as u64)
+                    .ok_or("ext2 block offset overflow")?,
+            )
             .ok_or("ext2 block offset overflow")?;
         let mut data = vec![0u8; self.block_size];
         crate::block_cache::read(offset, &mut data)?;
@@ -187,8 +377,13 @@ impl Ext2 {
         if block == 0 || block >= self.blocks_count || data.len() != self.block_size {
             return Err("ext2 block write is invalid");
         }
-        let offset = (block as u64)
-            .checked_mul(self.block_size as u64)
+        let offset = self
+            .base
+            .checked_add(
+                (block as u64)
+                    .checked_mul(self.block_size as u64)
+                    .ok_or("ext2 block offset overflow")?,
+            )
             .ok_or("ext2 block offset overflow")?;
         crate::block_cache::write(offset, data)
     }
@@ -208,7 +403,7 @@ impl Ext2 {
         } else {
             self.block_size as u64
         };
-        let descriptor_offset = descriptor_table + (group as u64) * 32;
+        let descriptor_offset = self.base + descriptor_table + (group as u64) * 32;
         let mut descriptor = [0u8; 32];
         crate::block_cache::read(descriptor_offset, &mut descriptor)?;
         let inode_table = u32_at(&descriptor, 8)?;
@@ -217,7 +412,8 @@ impl Ext2 {
         }
         let inode_offset = (inode_table as u64)
             .checked_mul(self.block_size as u64)
-            .and_then(|base| base.checked_add(index as u64 * self.inode_size as u64))
+            .and_then(|start| start.checked_add(index as u64 * self.inode_size as u64))
+            .and_then(|start| self.base.checked_add(start))
             .ok_or("ext2 inode offset overflow")?;
         let mut raw = vec![0u8; self.inode_size];
         crate::block_cache::read(inode_offset, &mut raw)?;
@@ -249,6 +445,7 @@ impl Ext2 {
         (table as u64)
             .checked_mul(self.block_size as u64)
             .and_then(|offset| offset.checked_add(group as u64 * 32))
+            .and_then(|offset| self.base.checked_add(offset))
             .ok_or("ext2 group descriptor offset overflow")
     }
 
@@ -268,7 +465,7 @@ impl Ext2 {
 
     fn adjust_super_counter(&self, offset: usize, delta: i32) -> Result<(), &'static str> {
         let mut raw = [0u8; 4];
-        let position = SUPERBLOCK_OFFSET + offset as u64;
+        let position = self.base + SUPERBLOCK_OFFSET + offset as u64;
         crate::block_cache::read(position, &mut raw)?;
         let current = u32::from_le_bytes(raw);
         let updated = if delta < 0 {
@@ -373,7 +570,8 @@ impl Ext2 {
         }
         (inode_table as u64)
             .checked_mul(self.block_size as u64)
-            .and_then(|base| base.checked_add(index as u64 * self.inode_size as u64))
+            .and_then(|start| start.checked_add(index as u64 * self.inode_size as u64))
+            .and_then(|start| self.base.checked_add(start))
             .ok_or("ext2 inode offset overflow")
     }
 
@@ -393,7 +591,324 @@ impl Ext2 {
         put_u32(&mut inode.raw, 28, sectors)
     }
 
+    /// True when the inode stores its block map as an ext4 extent tree.
+    fn inode_uses_extents(&self, inode: &Inode) -> bool {
+        u32_at(&inode.raw, 32)
+            .map(|flags| flags & EXT4_EXTENTS_FL != 0)
+            .unwrap_or(false)
+    }
+
+    /// Gives a new inode an empty extent tree when the volume is ext4.
+    fn init_inode_blocks(&self, raw: &mut [u8]) -> Result<(), &'static str> {
+        if !self.has_extents {
+            return Ok(());
+        }
+        put_u32(raw, 32, EXT4_EXTENTS_FL)?;
+        put_u16(raw, INODE_BLOCKS_OFFSET, EXTENT_MAGIC)?;
+        put_u16(raw, INODE_BLOCKS_OFFSET + 2, 0)?;
+        put_u16(raw, INODE_BLOCKS_OFFSET + 4, 4)?;
+        put_u16(raw, INODE_BLOCKS_OFFSET + 6, 0)?;
+        put_u32(raw, INODE_BLOCKS_OFFSET + 8, 0)?;
+        for byte in raw[INODE_BLOCKS_OFFSET + 12..INODE_BLOCKS_OFFSET + 60].iter_mut() {
+            *byte = 0;
+        }
+        Ok(())
+    }
+
+    /// Reads an extent header as (entries, maximum, depth).
+    fn extent_header(&self, bytes: &[u8], offset: usize) -> Result<(u16, u16, u16), &'static str> {
+        if u16_at(bytes, offset)? != EXTENT_MAGIC {
+            return Err("ext4 extent header magic mismatch");
+        }
+        Ok((
+            u16_at(bytes, offset + 2)?,
+            u16_at(bytes, offset + 4)?,
+            u16_at(bytes, offset + 6)?,
+        ))
+    }
+
+    /// Reads a leaf extent as (first logical block, length, first block).
+    fn extent_entry(&self, bytes: &[u8], offset: usize) -> Result<(u32, u32, u32), &'static str> {
+        let logical = u32_at(bytes, offset)?;
+        let raw_length = u16_at(bytes, offset + 4)?;
+        if u16_at(bytes, offset + 6)? != 0 {
+            return Err("ext4 extent above 4 GiB is not supported");
+        }
+        let physical = u32_at(bytes, offset + 8)?;
+        let length = if raw_length == 0 {
+            EXTENT_MAX_LENGTH
+        } else if raw_length > EXTENT_MAX_LENGTH as u16 {
+            (raw_length - EXTENT_MAX_LENGTH as u16) as u32
+        } else {
+            raw_length as u32
+        };
+        Ok((logical, length, physical))
+    }
+
+    fn extent_leaf_lookup(
+        &self,
+        bytes: &[u8],
+        entries: u16,
+        logical: u32,
+    ) -> Result<Option<u32>, &'static str> {
+        for index in 0..entries as usize {
+            let at = EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES;
+            let (start, length, physical) = self.extent_entry(bytes, at)?;
+            if logical < start {
+                return Ok(None);
+            }
+            if logical >= start.saturating_add(length) {
+                continue;
+            }
+            if physical == 0 || physical.saturating_add(length) > self.blocks_count {
+                return Err("ext4 extent points outside the volume");
+            }
+            return Ok(Some(physical + (logical - start)));
+        }
+        Ok(None)
+    }
+
+    /// Maps one logical block of an extent-tree inode to its physical block.
+    fn extent_block(&self, inode: &Inode, logical: u32) -> Result<Option<u32>, &'static str> {
+        let mut node = inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].to_vec();
+        let (mut entries, _, mut depth) = self.extent_header(&node, 0)?;
+        while depth > 0 {
+            let mut child = None;
+            for index in 0..entries as usize {
+                let at = EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES;
+                if u32_at(&node, at)? > logical {
+                    break;
+                }
+                if u16_at(&node, at + 8)? != 0 {
+                    return Err("ext4 extent index above 4 GiB is not supported");
+                }
+                child = Some(u32_at(&node, at + 4)?);
+            }
+            let Some(block) = child else {
+                return Ok(None);
+            };
+            if block == 0 || block >= self.blocks_count {
+                return Err("ext4 extent index points outside the volume");
+            }
+            node = self.read_block(block)?;
+            let (next_entries, _, next_depth) = self.extent_header(&node, 0)?;
+            if next_depth + 1 != depth {
+                return Err("ext4 extent tree depth is inconsistent");
+            }
+            entries = next_entries;
+            depth = next_depth;
+        }
+        self.extent_leaf_lookup(&node, entries, logical)
+    }
+
+    /// Returns the leaf that would hold `logical` (inode root when the depth is 0).
+    fn extent_leaf_image(
+        &self,
+        inode: &Inode,
+        logical: u32,
+    ) -> Result<(Vec<u8>, Option<u32>), &'static str> {
+        let node = inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].to_vec();
+        let (entries, _, depth) = self.extent_header(&node, 0)?;
+        if depth == 0 {
+            return Ok((node, None));
+        }
+        if depth > 1 {
+            return Err("ext4 extent tree is too deep to grow");
+        }
+        if entries == 0 {
+            return Err("ext4 extent index has no entries");
+        }
+        let mut chosen = 0usize;
+        for index in 0..entries as usize {
+            if u32_at(&node, EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES)? <= logical {
+                chosen = index;
+            }
+        }
+        let at = EXTENT_HEADER_BYTES + chosen * EXTENT_ENTRY_BYTES;
+        let block = u32_at(&node, at + 4)?;
+        if block == 0 || block >= self.blocks_count {
+            return Err("ext4 extent index points outside the volume");
+        }
+        let leaf = self.read_block(block)?;
+        let (_, _, leaf_depth) = self.extent_header(&leaf, 0)?;
+        if leaf_depth != 0 {
+            return Err("ext4 extent leaf has an unexpected depth");
+        }
+        Ok((leaf, Some(block)))
+    }
+
+    fn write_extent_leaf(
+        &self,
+        inode: &mut Inode,
+        leaf: Option<u32>,
+        bytes: &[u8],
+    ) -> Result<(), &'static str> {
+        match leaf {
+            Some(block) => self.write_block(block, bytes),
+            None => {
+                inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].copy_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    /// Adds one extent in logical order, growing the root into a leaf when full.
+    fn insert_extent(
+        &self,
+        inode: &mut Inode,
+        logical: u32,
+        length: u32,
+        physical: u32,
+    ) -> Result<(), &'static str> {
+        if length == 0 || length > EXTENT_MAX_LENGTH {
+            return Err("ext4 extent length is invalid");
+        }
+        let (mut leaf, mut leaf_block) = self.extent_leaf_image(inode, logical)?;
+        let (entries, maximum, _) = self.extent_header(&leaf, 0)?;
+        if entries >= maximum {
+            if leaf_block.is_some() {
+                return Err("ext4 extent leaf is full");
+            }
+            let block = self.allocate_block()?;
+            let mut grown = vec![0u8; self.block_size];
+            put_u16(&mut grown, 0, EXTENT_MAGIC)?;
+            put_u16(&mut grown, 2, entries)?;
+            put_u16(
+                &mut grown,
+                4,
+                ((self.block_size - EXTENT_HEADER_BYTES) / EXTENT_ENTRY_BYTES) as u16,
+            )?;
+            put_u16(&mut grown, 6, 0)?;
+            let used = EXTENT_HEADER_BYTES + entries as usize * EXTENT_ENTRY_BYTES;
+            grown[EXTENT_HEADER_BYTES..used].copy_from_slice(&leaf[EXTENT_HEADER_BYTES..used]);
+            self.write_block(block, &grown)?;
+            let first = u32_at(&grown, EXTENT_HEADER_BYTES)?;
+            let mut root = vec![0u8; 60];
+            put_u16(&mut root, 0, EXTENT_MAGIC)?;
+            put_u16(&mut root, 2, 1)?;
+            put_u16(&mut root, 4, 4)?;
+            put_u16(&mut root, 6, 1)?;
+            put_u32(&mut root, EXTENT_HEADER_BYTES, first)?;
+            put_u32(&mut root, EXTENT_HEADER_BYTES + 4, block)?;
+            inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].copy_from_slice(&root);
+            self.add_inode_sectors(inode, 1)?;
+            leaf = grown;
+            leaf_block = Some(block);
+        }
+        let count = u16_at(&leaf, 2)? as usize;
+        let mut position = count;
+        for index in 0..count {
+            if u32_at(&leaf, EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES)? > logical {
+                position = index;
+                break;
+            }
+        }
+        let start = EXTENT_HEADER_BYTES + position * EXTENT_ENTRY_BYTES;
+        let end = EXTENT_HEADER_BYTES + count * EXTENT_ENTRY_BYTES;
+        leaf.copy_within(start..end, start + EXTENT_ENTRY_BYTES);
+        put_u32(&mut leaf, start, logical)?;
+        put_u16(&mut leaf, start + 4, length as u16)?;
+        put_u16(&mut leaf, start + 6, 0)?;
+        put_u32(&mut leaf, start + 8, physical)?;
+        put_u16(&mut leaf, 2, count as u16 + 1)?;
+        self.write_extent_leaf(inode, leaf_block, &leaf)
+    }
+
+    /// Extends the extent that ends at `previous` when it is physically contiguous.
+    fn extend_extent(
+        &self,
+        inode: &mut Inode,
+        previous: u32,
+        physical: u32,
+    ) -> Result<bool, &'static str> {
+        let (mut leaf, leaf_block) = self.extent_leaf_image(inode, previous)?;
+        let (entries, _, _) = self.extent_header(&leaf, 0)?;
+        for index in 0..entries as usize {
+            let at = EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES;
+            let (start, length, first) = self.extent_entry(&leaf, at)?;
+            if previous < start || previous >= start.saturating_add(length) {
+                continue;
+            }
+            if start + length != previous + 1
+                || length >= EXTENT_MAX_LENGTH
+                || first + length != physical
+            {
+                return Ok(false);
+            }
+            put_u16(&mut leaf, at + 4, (length + 1) as u16)?;
+            self.write_extent_leaf(inode, leaf_block, &leaf)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn allocate_extent_block(&self, inode: &mut Inode, logical: u32) -> Result<u32, &'static str> {
+        if let Some(block) = self.extent_block(inode, logical)? {
+            return Ok(block);
+        }
+        let physical = self.allocate_block()?;
+        if logical > 0 && self.extend_extent(inode, logical - 1, physical)? {
+            self.add_inode_sectors(inode, 1)?;
+            return Ok(physical);
+        }
+        self.insert_extent(inode, logical, 1, physical)?;
+        self.add_inode_sectors(inode, 1)?;
+        Ok(physical)
+    }
+
+    fn free_extent_tree(&self, inode: &mut Inode) -> Result<(), &'static str> {
+        let root = inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].to_vec();
+        let (entries, _, depth) = self.extent_header(&root, 0)?;
+        if depth == 0 {
+            for index in 0..entries as usize {
+                let (_, length, physical) =
+                    self.extent_entry(&root, EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES)?;
+                for block in 0..length {
+                    self.free_block(physical + block)?;
+                }
+            }
+        } else {
+            self.free_extent_node(&root, depth)?;
+        }
+        let mut empty = vec![0u8; 60];
+        put_u16(&mut empty, 0, EXTENT_MAGIC)?;
+        put_u16(&mut empty, 4, 4)?;
+        inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].copy_from_slice(&empty);
+        inode.blocks = [0; 15];
+        Ok(())
+    }
+
+    fn free_extent_node(&self, node: &[u8], depth: u16) -> Result<(), &'static str> {
+        let (entries, _, _) = self.extent_header(node, 0)?;
+        for index in 0..entries as usize {
+            let at = EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES;
+            let block = u32_at(node, at + 4)?;
+            if block == 0 || block >= self.blocks_count {
+                return Err("ext4 extent index points outside the volume");
+            }
+            if depth == 1 {
+                let leaf = self.read_block(block)?;
+                let (leaf_entries, _, _) = self.extent_header(&leaf, 0)?;
+                for entry in 0..leaf_entries as usize {
+                    let (_, length, physical) =
+                        self.extent_entry(&leaf, EXTENT_HEADER_BYTES + entry * EXTENT_ENTRY_BYTES)?;
+                    for logical in 0..length {
+                        self.free_block(physical + logical)?;
+                    }
+                }
+            } else {
+                let child = self.read_block(block)?;
+                self.free_extent_node(&child, depth - 1)?;
+            }
+            self.free_block(block)?;
+        }
+        Ok(())
+    }
+
     fn allocate_data_block(&self, inode: &mut Inode, logical: usize) -> Result<u32, &'static str> {
+        if self.inode_uses_extents(inode) {
+            return self.allocate_extent_block(inode, logical as u32);
+        }
         if logical < DIRECT_BLOCKS {
             if inode.blocks[logical] != 0 {
                 return Ok(inode.blocks[logical]);
@@ -654,6 +1169,8 @@ impl Ext2 {
         if fast_symlink {
             inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].fill(0);
             inode.blocks = [0; 15];
+        } else if self.inode_uses_extents(inode) {
+            self.free_extent_tree(inode)?;
         } else {
             for slot in 0..DIRECT_BLOCKS {
                 let block = inode.blocks[slot];
@@ -852,6 +1369,7 @@ impl Ext2 {
         if target.len() <= 60 {
             inode.raw[40..40 + target.len()].copy_from_slice(target.as_bytes());
         } else {
+            self.init_inode_blocks(&mut inode.raw)?;
             self.write_inode_data(&mut inode, target.as_bytes())?;
         }
         self.write_inode(&inode)?;
@@ -907,6 +1425,7 @@ impl Ext2 {
         let mode = EXT2_S_IFDIR | (permissions & 0o777);
         let mut raw = vec![0u8; self.inode_size];
         put_u16(&mut raw, 0, mode)?;
+        self.init_inode_blocks(&mut raw)?;
         put_u16(&mut raw, 26, 2)?;
         put_u32(&mut raw, 4, self.block_size as u32)?;
         let mut inode = Inode {
@@ -980,6 +1499,7 @@ impl Ext2 {
         let number = self.allocate_inode(false)?;
         let mut raw = vec![0u8; self.inode_size];
         put_u16(&mut raw, 0, EXT2_S_IFREG | (permissions & 0o777))?;
+        self.init_inode_blocks(&mut raw)?;
         put_u16(&mut raw, 24, 0)?;
         put_u16(&mut raw, 26, 1)?;
         let mut inode = Inode {
@@ -1001,6 +1521,10 @@ impl Ext2 {
         inode: &Inode,
         logical: usize,
     ) -> Result<Option<u32>, &'static str> {
+        if self.inode_uses_extents(inode) {
+            let block = self.extent_block(inode, logical as u32)?;
+            return Ok(block);
+        }
         if logical < DIRECT_BLOCKS {
             let block = inode.blocks[logical];
             if block == 0 {
@@ -1218,6 +1742,9 @@ impl Ext2 {
             if name.contains('/') || name.is_empty() {
                 return Err("ext2 directory contains an invalid name");
             }
+            if name == JOURNAL_NAME {
+                continue;
+            }
             let child = self.read_inode(child_number)?;
             let path = alloc::format!("{}/{}", destination.trim_end_matches('/'), name);
             match child.mode & EXT2_S_IFMT {
@@ -1252,9 +1779,9 @@ impl Ext2 {
         Ok(imported)
     }
 
-    /// Copies the ext2 namespace to `/mnt` in the in-memory VFS. This is a
-    /// deliberate snapshot import, not a live mount: callers must explicitly
-    /// call `sync_vfs_files` to persist regular-file changes back to ext2.
+    /// Copies the ext2 namespace to `/mnt` in the in-memory VFS. From that
+    /// moment the mount is live: the sync thread persists every later change,
+    /// and `sync_vfs_files` stays available as a full explicit pass.
     pub fn import_to_vfs(&self) -> Result<usize, &'static str> {
         iron_core::vfs::with(|tree| tree.mkdir_all("/mnt", 0o755))
             .ok_or("VFS is not initialized")?
@@ -1282,6 +1809,9 @@ impl Ext2 {
             if name.is_empty() || name.contains('/') {
                 return Err("ext2 directory contains an invalid name");
             }
+            if name == JOURNAL_NAME {
+                continue;
+            }
             let path = if prefix.is_empty() {
                 name
             } else {
@@ -1297,134 +1827,32 @@ impl Ext2 {
         Ok(())
     }
 
+    /// Persists the whole `/mnt` namespace into ext2, deleting names that no
+    /// longer exist. The live mount calls the same per-path writer, so this is
+    /// only the explicit `sync-ext2` escape hatch.
     pub fn sync_vfs_files(&self) -> Result<usize, &'static str> {
-        enum Item {
-            Directory(String, u16),
-            File(String, u16, Vec<u8>),
-            Symlink(String, String),
-        }
-        let items = iron_core::vfs::with(|tree| {
-            let root = tree.lookup(iron_core::vfs::ROOT, "/mnt", true).ok()?;
-            let mut queue = vec![(root, String::new(), 0usize)];
-            let mut items = Vec::new();
-            while let Some((directory, prefix, depth)) = queue.pop() {
-                if depth > 32 {
-                    return None;
-                }
-                for entry in tree.entries(directory).ok()? {
-                    if entry.name == "." || entry.name == ".." {
-                        continue;
-                    }
-                    let stat = tree.stat(entry.ino).ok()?;
-                    let path = if prefix.is_empty() {
-                        entry.name.clone()
-                    } else {
-                        alloc::format!("{prefix}/{}", entry.name)
-                    };
-                    let permissions = (stat.mode & 0o7777) as u16;
-                    match stat.mode & iron_core::vfs::S_IFMT {
-                        iron_core::vfs::S_IFDIR => {
-                            items.push(Item::Directory(path.clone(), permissions));
-                            queue.push((entry.ino, path, depth + 1));
-                        }
-                        iron_core::vfs::S_IFREG => {
-                            let mut bytes = vec![0u8; stat.size as usize];
-                            let count = tree.read(entry.ino, 0, &mut bytes).ok()?;
-                            bytes.truncate(count);
-                            items.push(Item::File(path, permissions, bytes));
-                        }
-                        iron_core::vfs::S_IFLNK => {
-                            items.push(Item::Symlink(
-                                path,
-                                tree.readlink(entry.ino).ok()?.to_string(),
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some(items)
-        })
-        .ok_or("VFS is not initialized")?
-        .ok_or("/mnt tree is invalid or too deep")?;
-
-        let mut synced = 0usize;
-
-        // Remove names deleted from the VFS, children before parents.
+        let current = snapshot_mnt()?;
         let mut existing_paths = Vec::new();
         self.collect_ext2_paths(2, "", 0, &mut Vec::new(), &mut existing_paths)?;
-        existing_paths.sort_by(|left, right| {
-            let left_depth = left.bytes().filter(|byte| *byte == b'/').count();
-            let right_depth = right.bytes().filter(|byte| *byte == b'/').count();
-            right_depth.cmp(&left_depth).then_with(|| right.cmp(left))
-        });
-        for path in existing_paths {
-            let vfs_path = alloc::format!("/mnt/{path}");
-            let present = iron_core::vfs::with(|tree| {
-                tree.lookup(iron_core::vfs::ROOT, &vfs_path, false).is_ok()
-            })
-            .ok_or("VFS is not initialized")?;
-            if !present {
-                self.remove_path(&alloc::format!("/{path}"))?;
-                synced += 1;
-            }
-        }
-
-        // Parent directories must exist before files or symlinks are created.
-        for item in &items {
-            if let Item::Directory(path, permissions) = item {
-                let full = alloc::format!("/{path}");
-                match self.lookup(&full) {
-                    Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFDIR => {}
-                    Ok(_) => {
-                        self.remove_path(&full)?;
-                        self.create_directory(&full, *permissions)?;
-                    }
-                    Err(_) => {
-                        self.create_directory(&full, *permissions)?;
-                    }
-                }
-                synced += 1;
-            }
-        }
-        for item in &items {
-            if let Item::File(path, permissions, bytes) = item {
-                let full = alloc::format!("/{path}");
-                match self.lookup(&full) {
-                    Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFREG => {
-                        self.write_existing_file(&full, bytes)?;
-                    }
-                    Ok(_) => {
-                        self.remove_path(&full)?;
-                        self.create_file(&full, *permissions, bytes)?;
-                    }
-                    Err(_) => {
-                        self.create_file(&full, *permissions, bytes)?;
-                    }
-                }
-                synced += 1;
-            }
-        }
-        for item in &items {
-            if let Item::Symlink(path, target) = item {
-                let full = alloc::format!("/{path}");
-                match self.lookup(&full) {
-                    Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFLNK => {
-                        self.replace_symlink(&full, target)?;
-                    }
-                    Ok(_) => {
-                        self.remove_path(&full)?;
-                        self.create_symlink(&full, target)?;
-                    }
-                    Err(_) => {
-                        self.create_symlink(&full, target)?;
-                    }
-                }
-                synced += 1;
-            }
-        }
-        self.flush()?;
-        Ok(synced)
+        let mut changes = Vec::new();
+        let mut stale: Vec<&String> = existing_paths
+            .iter()
+            .filter(|path| !current.contains_key(*path))
+            .collect();
+        stale.sort_by_key(|path| core::cmp::Reverse(path_depth(path.as_str())));
+        changes.extend(
+            stale
+                .into_iter()
+                .map(|path| LiveChange::Remove(path.clone())),
+        );
+        let mut paths: Vec<&String> = current.keys().filter(|path| !path.is_empty()).collect();
+        paths.sort_by_key(|path| path_depth(path.as_str()));
+        changes.extend(
+            paths
+                .into_iter()
+                .map(|path| LiveChange::Write(path.clone())),
+        );
+        self.apply_live_changes(&changes)
     }
 
     /// Writes a regular file, allocating any missing direct/indirect data and
@@ -1443,6 +1871,261 @@ impl Ext2 {
     pub fn flush(&self) -> Result<(), &'static str> {
         crate::block_cache::flush()
     }
+}
+
+/// One difference between `/mnt` and the last snapshot.
+enum LiveChange {
+    /// Name that no longer exists in the VFS (applied deepest first).
+    Remove(String),
+    /// Path that must be created or rewritten (applied shallowest first).
+    Write(String),
+}
+
+/// Enough state to detect every mutation the VFS can make under `/mnt`:
+/// directory timestamps, file size plus modification time, symlink targets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LiveSignature {
+    Directory(u64),
+    File(u64, u64),
+    Symlink(String),
+}
+
+/// A VFS node read out of `/mnt` so the writer can reconcile it with ext2.
+enum PersistedNode {
+    Directory(u16),
+    File(u16, Vec<u8>),
+    Symlink(String),
+}
+
+fn path_depth(path: &str) -> usize {
+    path.bytes().filter(|byte| *byte == b'/').count()
+}
+
+/// Reads the `/mnt` subtree into `path -> signature`. Paths are relative to the
+/// mount point and the empty path is `/mnt` itself.
+fn snapshot_mnt() -> Result<BTreeMap<String, LiveSignature>, &'static str> {
+    iron_core::vfs::with(
+        |tree| -> Result<BTreeMap<String, LiveSignature>, &'static str> {
+            let root = tree
+                .lookup(iron_core::vfs::ROOT, "/mnt", true)
+                .map_err(|_| "/mnt is not present in the VFS")?;
+            let root_stat = tree.stat(root).map_err(|_| "could not stat /mnt")?;
+            let mut snapshot = BTreeMap::new();
+            snapshot.insert(String::new(), LiveSignature::Directory(root_stat.modified));
+            let mut queue = vec![(root, String::new(), 0usize)];
+            while let Some((directory, prefix, level)) = queue.pop() {
+                if level > 32 {
+                    return Err("/mnt tree is too deep");
+                }
+                for entry in tree.entries(directory).map_err(|_| "could not list /mnt")? {
+                    if entry.name == "." || entry.name == ".." || entry.name == JOURNAL_NAME {
+                        continue;
+                    }
+                    let path = if prefix.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        alloc::format!("{prefix}/{}", entry.name)
+                    };
+                    let stat = tree
+                        .stat(entry.ino)
+                        .map_err(|_| "could not stat a VFS node")?;
+                    match stat.mode & iron_core::vfs::S_IFMT {
+                        iron_core::vfs::S_IFDIR => {
+                            snapshot.insert(path.clone(), LiveSignature::Directory(stat.modified));
+                            queue.push((entry.ino, path, level + 1));
+                        }
+                        iron_core::vfs::S_IFREG => {
+                            snapshot.insert(path, LiveSignature::File(stat.size, stat.modified));
+                        }
+                        iron_core::vfs::S_IFLNK => {
+                            let target = tree
+                                .readlink(entry.ino)
+                                .map_err(|_| "could not read a VFS symlink")?;
+                            snapshot.insert(path, LiveSignature::Symlink(target.to_string()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(snapshot)
+        },
+    )
+    .ok_or("VFS is not initialized")?
+}
+
+/// Differences that turn `previous` into `current`: removals deepest first so
+/// directories empty before they go, writes shallowest first so parents exist.
+fn plan_changes(
+    current: &BTreeMap<String, LiveSignature>,
+    previous: Option<&BTreeMap<String, LiveSignature>>,
+) -> Vec<LiveChange> {
+    let empty = BTreeMap::new();
+    let previous = previous.unwrap_or(&empty);
+    let mut removed: Vec<&String> = previous
+        .keys()
+        .filter(|path| !path.is_empty() && !current.contains_key(*path))
+        .collect();
+    removed.sort_by_key(|path| core::cmp::Reverse(path_depth(path.as_str())));
+    let mut written: Vec<&String> = Vec::new();
+    for (path, signature) in current {
+        if !path.is_empty() && previous.get(path) != Some(signature) {
+            written.push(path);
+        }
+    }
+    written.sort_by_key(|path| path_depth(path.as_str()));
+    let mut changes: Vec<LiveChange> = removed
+        .into_iter()
+        .map(|path| LiveChange::Remove(path.clone()))
+        .collect();
+    changes.extend(
+        written
+            .into_iter()
+            .map(|path| LiveChange::Write(path.clone())),
+    );
+    changes
+}
+
+/// Background writer of the live mount. It runs until the mount that spawned it
+/// is replaced or unmounted, and leaves a warning on the serial line if a pass
+/// fails so the next one can retry the same changes.
+fn live_sync_thread(generation: usize) {
+    loop {
+        iron_core::sched::sleep_ms(LIVE_SYNC_INTERVAL_MS);
+        if LIVE_GENERATION.load(Ordering::Relaxed) != generation as u64 {
+            return;
+        }
+        if let Err(message) = poll_live_sync() {
+            crate::serial::write_str("[WARN] ext2 live sync: ");
+            crate::serial::write_str(message);
+            crate::serial::write_str("\n");
+        }
+    }
+}
+
+impl Ext2 {
+    /// Makes one path below `/mnt` (relative to the mount point) match the VFS:
+    /// creates it, overwrites it, replaces it when its type changed or removes
+    /// it when it disappeared. The caller orders the calls.
+    pub fn persist_path(&self, relative: &str) -> Result<(), &'static str> {
+        if relative.is_empty() {
+            return Ok(());
+        }
+        let vfs_path = alloc::format!("/mnt/{relative}");
+        let node = iron_core::vfs::with(|tree| -> Result<Option<PersistedNode>, &'static str> {
+            let inode = match tree.lookup(iron_core::vfs::ROOT, &vfs_path, false) {
+                Ok(inode) => inode,
+                Err(_) => return Ok(None),
+            };
+            let stat = tree.stat(inode).map_err(|_| "could not stat a VFS node")?;
+            let permissions = (stat.mode & 0o7777) as u16;
+            Ok(match stat.mode & iron_core::vfs::S_IFMT {
+                iron_core::vfs::S_IFDIR => Some(PersistedNode::Directory(permissions)),
+                iron_core::vfs::S_IFREG => {
+                    let mut bytes = vec![0u8; stat.size as usize];
+                    let count = tree
+                        .read(inode, 0, &mut bytes)
+                        .map_err(|_| "could not read a VFS file")?;
+                    bytes.truncate(count);
+                    Some(PersistedNode::File(permissions, bytes))
+                }
+                iron_core::vfs::S_IFLNK => Some(PersistedNode::Symlink(
+                    tree.readlink(inode)
+                        .map_err(|_| "could not read a VFS symlink")?
+                        .to_string(),
+                )),
+                _ => None,
+            })
+        })
+        .ok_or("VFS is not initialized")??;
+        let full = alloc::format!("/{relative}");
+        match node {
+            None => {
+                if self.lookup(&full).is_ok() {
+                    self.remove_path(&full)?;
+                }
+            }
+            Some(PersistedNode::Directory(permissions)) => match self.lookup(&full) {
+                Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFDIR => {}
+                Ok(_) => {
+                    self.remove_path(&full)?;
+                    self.create_directory(&full, permissions)?;
+                }
+                Err(_) => {
+                    self.create_directory(&full, permissions)?;
+                }
+            },
+            Some(PersistedNode::File(permissions, bytes)) => {
+                if relative != JOURNAL_NAME && self.journal_file(relative, permissions, &bytes)? {
+                    return Ok(());
+                }
+                match self.lookup(&full) {
+                    Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFREG => {
+                        self.write_existing_file(&full, &bytes)?;
+                    }
+                    Ok(_) => {
+                        self.remove_path(&full)?;
+                        self.create_file(&full, permissions, &bytes)?;
+                    }
+                    Err(_) => {
+                        self.create_file(&full, permissions, &bytes)?;
+                    }
+                }
+            }
+            Some(PersistedNode::Symlink(target)) => match self.lookup(&full) {
+                Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFLNK => {
+                    self.replace_symlink(&full, &target)?;
+                }
+                Ok(_) => {
+                    self.remove_path(&full)?;
+                    self.create_symlink(&full, &target)?;
+                }
+                Err(_) => {
+                    self.create_symlink(&full, &target)?;
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn apply_live_changes(&self, changes: &[LiveChange]) -> Result<usize, &'static str> {
+        for change in changes {
+            match change {
+                LiveChange::Remove(path) => {
+                    let full = alloc::format!("/{path}");
+                    if self.lookup(&full).is_ok() {
+                        self.remove_path(&full)?;
+                    }
+                }
+                LiveChange::Write(path) => self.persist_path(path)?,
+            }
+        }
+        self.flush()?;
+        Ok(changes.len())
+    }
+}
+
+/// One live-sync pass: compares `/mnt` with the previous snapshot and writes
+/// only what changed. The snapshot is kept when the pass succeeds, so a failure
+/// is retried instead of silently dropped.
+pub fn poll_live_sync() -> Result<usize, &'static str> {
+    if MOUNTED_EXT2.lock().is_none() {
+        return Ok(0);
+    }
+    let current = snapshot_mnt()?;
+    let changes = {
+        let previous = LIVE_SHADOW.lock();
+        plan_changes(&current, previous.as_ref())
+    };
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    let applied = {
+        let guard = MOUNTED_EXT2.lock();
+        let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
+        filesystem.apply_live_changes(&changes)?
+    };
+    *LIVE_SHADOW.lock() = Some(current);
+    Ok(applied)
 }
 
 /// Explicit destructive test command. The first run transforms a seeded
@@ -1611,6 +2294,658 @@ pub fn persistence_test() -> Result<bool, &'static str> {
         || fs.read_symlink_target(&fs.lookup("/long-link")?)? != LONG_LINK_TARGET
     {
         return Err("ext2 read-after-write/delete/rename/symlink verification failed");
+    }
+    Ok(false)
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in bytes {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Stable block list of the journal file.
+struct Journal {
+    blocks: Vec<u32>,
+}
+
+impl Ext2 {
+    /// Returns the journal blocks, or `None` when the file does not exist or is
+    /// not contiguous enough to be used.
+    fn journal(&self) -> Result<Option<Journal>, &'static str> {
+        let inode = match self.lookup(&alloc::format!("/{JOURNAL_NAME}")) {
+            Ok(inode) => inode,
+            Err(_) => return Ok(None),
+        };
+        if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
+            return Ok(None);
+        }
+        let mut blocks = Vec::new();
+        for logical in 0..JOURNAL_BLOCKS {
+            match self.existing_data_block(&inode, logical)? {
+                Some(block) => blocks.push(block),
+                None => break,
+            }
+        }
+        if blocks.len() < 2 {
+            return Ok(None);
+        }
+        Ok(Some(Journal { blocks }))
+    }
+
+    fn journal_payload_capacity(&self, journal: &Journal) -> usize {
+        (journal.blocks.len() - 1) * self.block_size
+    }
+
+    fn read_journal_header(
+        &self,
+        journal: &Journal,
+    ) -> Result<Option<JournalHeader>, &'static str> {
+        let block = self.read_block(journal.blocks[0])?;
+        if &block[..8] != JOURNAL_MAGIC {
+            return Ok(None);
+        }
+        Ok(Some(JournalHeader {
+            kind: block[8],
+            state: block[9],
+            path_len: u16_at(&block, 10)?,
+            data_len: u32_at(&block, 12)?,
+            crc: u32_at(&block, 16)?,
+            permissions: u16_at(&block, 20)?,
+        }))
+    }
+
+    fn write_journal_header(
+        &self,
+        journal: &Journal,
+        header: &JournalHeader,
+    ) -> Result<(), &'static str> {
+        let mut block = vec![0u8; self.block_size];
+        block[..8].copy_from_slice(JOURNAL_MAGIC);
+        block[8] = header.kind;
+        block[9] = header.state;
+        put_u16(&mut block, 10, header.path_len)?;
+        put_u32(&mut block, 12, header.data_len)?;
+        put_u32(&mut block, 16, header.crc)?;
+        put_u16(&mut block, 20, header.permissions)?;
+        self.write_block(journal.blocks[0], &block)
+    }
+
+    fn write_journal_payload(&self, journal: &Journal, payload: &[u8]) -> Result<(), &'static str> {
+        if payload.len() > self.journal_payload_capacity(journal) {
+            return Err("journal payload exceeds its area");
+        }
+        for (index, block) in journal.blocks[1..].iter().enumerate() {
+            let start = index * self.block_size;
+            if start >= payload.len() {
+                break;
+            }
+            let end = (start + self.block_size).min(payload.len());
+            let mut buffer = vec![0u8; self.block_size];
+            buffer[..end - start].copy_from_slice(&payload[start..end]);
+            self.write_block(*block, &buffer)?;
+        }
+        Ok(())
+    }
+
+    fn read_journal_payload(
+        &self,
+        journal: &Journal,
+        header: &JournalHeader,
+    ) -> Result<Vec<u8>, &'static str> {
+        let total = header.path_len as usize + header.data_len as usize;
+        if total > self.journal_payload_capacity(journal) {
+            return Err("journal record exceeds its area");
+        }
+        let mut payload = vec![0u8; total];
+        let mut copied = 0usize;
+        for block in &journal.blocks[1..] {
+            if copied >= total {
+                break;
+            }
+            let data = self.read_block(*block)?;
+            let count = (total - copied).min(self.block_size);
+            payload[copied..copied + count].copy_from_slice(&data[..count]);
+            copied += count;
+        }
+        Ok(payload)
+    }
+
+    /// Applies one journal record to the file system. It is idempotent so a
+    /// record can be replayed after a crash even if it had been applied.
+    fn apply_record(&self, header: &JournalHeader, payload: &[u8]) -> Result<(), &'static str> {
+        let path_len = header.path_len as usize;
+        if path_len > payload.len() || path_len == 0 {
+            return Err("journal record is truncated");
+        }
+        let path =
+            core::str::from_utf8(&payload[..path_len]).map_err(|_| "journal path is not UTF-8")?;
+        if path.contains("..")
+            || path.starts_with('/')
+            || path.split('/').any(|part| part.is_empty())
+        {
+            return Err("journal path is invalid");
+        }
+        let full = alloc::format!("/{path}");
+        match header.kind {
+            JOURNAL_WRITE => self.apply_file(&full, header.permissions, &payload[path_len..]),
+            JOURNAL_REMOVE => {
+                if self.lookup(&full).is_ok() {
+                    self.remove_path(&full)?;
+                }
+                Ok(())
+            }
+            _ => Err("journal record kind is invalid"),
+        }
+    }
+
+    fn ensure_parent(&self, full: &str) -> Result<(), &'static str> {
+        let trimmed = full.trim_matches('/');
+        let mut built = String::new();
+        let mut parts = trimmed.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            built.push('/');
+            built.push_str(part);
+            if self.lookup(&built).is_err() {
+                self.create_directory(&built, 0o755)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_file(&self, full: &str, permissions: u16, data: &[u8]) -> Result<(), &'static str> {
+        match self.lookup(full) {
+            Ok(inode) if inode.mode & EXT2_S_IFMT == EXT2_S_IFREG => {
+                self.write_existing_file(full, data)
+            }
+            Ok(_) => {
+                self.remove_path(full)?;
+                self.ensure_parent(full)?;
+                self.create_file(full, permissions, data)?;
+                Ok(())
+            }
+            Err(_) => {
+                self.ensure_parent(full)?;
+                self.create_file(full, permissions, data)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes one file through the journal: payload, committed header, flush,
+    /// apply, checkpoint. A crash before the commit leaves the previous version
+    /// untouched; a crash after it is replayed on the next mount.
+    fn journal_record(
+        &self,
+        kind: u8,
+        path: &str,
+        permissions: u16,
+        data: &[u8],
+    ) -> Result<(), &'static str> {
+        let journal = self.journal()?.ok_or("the journal is not available")?;
+        let mut payload = Vec::with_capacity(path.len() + data.len());
+        payload.extend_from_slice(path.as_bytes());
+        payload.extend_from_slice(data);
+        if payload.len() > self.journal_payload_capacity(&journal) {
+            return Err("record exceeds the journal capacity");
+        }
+        self.write_journal_payload(&journal, &payload)?;
+        let header = JournalHeader {
+            kind,
+            state: JOURNAL_COMMITTED,
+            path_len: path.len() as u16,
+            data_len: data.len() as u32,
+            crc: crc32(&payload),
+            permissions,
+        };
+        self.write_journal_header(&journal, &header)?;
+        self.flush()?;
+        self.apply_record(&header, &payload)?;
+        self.write_journal_header(
+            &journal,
+            &JournalHeader {
+                state: JOURNAL_EMPTY,
+                ..header
+            },
+        )?;
+        self.flush()
+    }
+
+    /// Journalled file update; `false` when the file does not fit and the caller
+    /// must fall back to a direct write.
+    fn journal_file(
+        &self,
+        relative: &str,
+        permissions: u16,
+        data: &[u8],
+    ) -> Result<bool, &'static str> {
+        let Some(journal) = self.journal()? else {
+            return Ok(false);
+        };
+        if relative.len() + data.len() > self.journal_payload_capacity(&journal) {
+            return Ok(false);
+        }
+        self.journal_record(JOURNAL_WRITE, relative, permissions, data)?;
+        Ok(true)
+    }
+
+    /// Mount-time recovery: creates the journal on a volume that has none and
+    /// replays the committed record left by a crash. Failures only disable the
+    /// journal for this mount.
+    pub fn prepare_journal(&self) -> Result<(), &'static str> {
+        let journal = match self.journal()? {
+            Some(journal) => journal,
+            None => {
+                let zeros = vec![0u8; JOURNAL_BLOCKS * self.block_size];
+                self.create_file(&alloc::format!("/{JOURNAL_NAME}"), 0o600, &zeros)?;
+                self.flush()?;
+                self.journal()?.ok_or("the journal could not be created")?
+            }
+        };
+        if let Some(header) = self.read_journal_header(&journal)? {
+            if header.state == JOURNAL_COMMITTED {
+                let payload = self.read_journal_payload(&journal, &header)?;
+                if crc32(&payload) != header.crc {
+                    return Err("journal record checksum mismatch");
+                }
+                self.apply_record(&header, &payload)?;
+                self.flush()?;
+            }
+        }
+        self.write_journal_header(
+            &journal,
+            &JournalHeader {
+                kind: 0,
+                state: JOURNAL_EMPTY,
+                path_len: 0,
+                data_len: 0,
+                crc: 0,
+                permissions: 0,
+            },
+        )?;
+        self.flush()
+    }
+}
+
+/// Header of the single redo slot. All fields fit in the first 512-byte sector.
+#[derive(Clone, Copy)]
+struct JournalHeader {
+    kind: u8,
+    state: u8,
+    path_len: u16,
+    data_len: u32,
+    crc: u32,
+    permissions: u16,
+}
+
+/// Writers used by the concurrency test: they only mutate `/mnt` through the
+/// VFS, exactly like user processes, while the live thread persists.
+static STRESS_DONE: AtomicU64 = AtomicU64::new(0);
+const STRESS_THREADS: usize = 3;
+const STRESS_FILES: usize = 8;
+const STRESS_SIZE: usize = 16 * 1024;
+
+fn stress_writer(index: usize) {
+    for file in 0..STRESS_FILES {
+        let path = alloc::format!("/mnt/w{index}/f{file}.bin");
+        let mut data = vec![0u8; STRESS_SIZE];
+        for (offset, byte) in data.iter_mut().enumerate() {
+            *byte = ((index * 31 + file * 17 + offset) & 0xff) as u8;
+        }
+        let _ = iron_core::vfs::with(|tree| tree.write_file(&path, &data, 0o644));
+    }
+    STRESS_DONE.fetch_add(1, Ordering::Relaxed);
+}
+
+fn stress_pattern(index: usize, file: usize, offset: usize) -> u8 {
+    ((index * 31 + file * 17 + offset) & 0xff) as u8
+}
+
+/// Concurrency test: several kernel threads write different files under `/mnt`
+/// at the same time while the live thread persists, and every byte is checked
+/// afterwards against the pattern that thread wrote.
+pub fn stress_test() -> Result<usize, &'static str> {
+    if MOUNTED_EXT2.lock().is_some() {
+        unmount_vfs()?;
+    }
+    mount_vfs()?;
+    STRESS_DONE.store(0, Ordering::Relaxed);
+    for index in 0..STRESS_THREADS {
+        iron_core::sched::spawn("ext2-writer", stress_writer, index);
+    }
+    for _ in 0..100 {
+        if STRESS_DONE.load(Ordering::Relaxed) == STRESS_THREADS as u64 {
+            break;
+        }
+        iron_core::sched::sleep_ms(100);
+    }
+    if STRESS_DONE.load(Ordering::Relaxed) != STRESS_THREADS as u64 {
+        return Err("concurrent writers did not finish");
+    }
+    let expected_files = STRESS_THREADS * STRESS_FILES;
+    for _ in 0..100 {
+        let persisted = {
+            let guard = MOUNTED_EXT2.lock();
+            guard.as_ref().is_some_and(|filesystem| {
+                (0..STRESS_THREADS).all(|index| {
+                    (0..STRESS_FILES).all(|file| {
+                        let path = alloc::format!("/w{index}/f{file}.bin");
+                        filesystem
+                            .read_file(&path)
+                            .map(|bytes| bytes.len() == STRESS_SIZE)
+                            .unwrap_or(false)
+                    })
+                })
+            })
+        };
+        if persisted {
+            break;
+        }
+        iron_core::sched::sleep_ms(100);
+    }
+    {
+        let guard = MOUNTED_EXT2.lock();
+        let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
+        for index in 0..STRESS_THREADS {
+            for file in 0..STRESS_FILES {
+                let path = alloc::format!("/w{index}/f{file}.bin");
+                let stored = filesystem.read_file(&path)?;
+                if stored.len() != STRESS_SIZE
+                    || stored
+                        .iter()
+                        .enumerate()
+                        .any(|(offset, byte)| *byte != stress_pattern(index, file, offset))
+                {
+                    return Err("a concurrent file was not persisted intact");
+                }
+            }
+        }
+    }
+    unmount_vfs()?;
+    Ok(expected_files)
+}
+
+/// Multi-group test: a volume with many small block groups must allocate
+/// across groups, build indirect trees and keep its counters correct.
+pub fn multi_group_test() -> Result<(u32, usize), &'static str> {
+    if MOUNTED_EXT2.lock().is_some() {
+        unmount_vfs()?;
+    }
+    mount_vfs()?;
+    let groups = {
+        let guard = MOUNTED_EXT2.lock();
+        guard.as_ref().ok_or("ext2 is not mounted")?.groups_count
+    };
+    if groups < 2 {
+        return Err("the image has a single block group");
+    }
+    const SIZE: usize = 2 * 1024 * 1024 + 300 * 1024;
+    let mut data = vec![0u8; SIZE];
+    for (offset, byte) in data.iter_mut().enumerate() {
+        *byte = ((offset * 13 + 5) & 0xff) as u8;
+    }
+    iron_core::vfs::with(|tree| tree.write_file("/mnt/big.bin", &data, 0o644))
+        .ok_or("VFS is not initialized")?
+        .map_err(|_| "could not write the multi-group file")?;
+    iron_core::vfs::with(|tree| tree.write_file("/mnt/small.txt", b"IRON-MULTIGROUP\n", 0o644))
+        .ok_or("VFS is not initialized")?
+        .map_err(|_| "could not write the multi-group marker")?;
+    let mut persisted = false;
+    for _ in 0..120 {
+        iron_core::sched::sleep_ms(100);
+        persisted = {
+            let guard = MOUNTED_EXT2.lock();
+            guard
+                .as_ref()
+                .and_then(|filesystem| filesystem.read_file("/big.bin").ok())
+                .is_some_and(|bytes| bytes.len() == SIZE)
+        };
+        if persisted {
+            break;
+        }
+    }
+    if !persisted {
+        return Err("the live mount did not persist the multi-group file");
+    }
+    {
+        let guard = MOUNTED_EXT2.lock();
+        let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
+        let stored = filesystem.read_file("/big.bin")?;
+        if stored != data {
+            return Err("multi-group file contents are wrong");
+        }
+        let inode = filesystem.lookup("/big.bin")?;
+        if inode.blocks[12] == 0 || inode.blocks[13] == 0 {
+            return Err("the multi-group file has no indirect tree");
+        }
+        if filesystem.read_file("/small.txt")? != b"IRON-MULTIGROUP\n" {
+            return Err("the multi-group marker is wrong");
+        }
+    }
+    unmount_vfs()?;
+    Ok((groups, SIZE))
+}
+
+/// Crash test writer: rewrites `/mnt/crash.bin` with numbered generations until
+/// the harness kills the machine. Every generation is a complete, verifiable
+/// file, so after a crash the volume must hold one of them intact.
+pub fn crash_write_test() -> Result<u32, &'static str> {
+    const SIZE: usize = 48 * 1024;
+    if MOUNTED_EXT2.lock().is_some() {
+        unmount_vfs()?;
+    }
+    mount_vfs()?;
+    let mut generation = 0u32;
+    while generation < 1_000_000 {
+        generation = generation.wrapping_add(1);
+        let header = alloc::format!("IRON-CRASH-{generation:08}\n");
+        let mut data = vec![0u8; SIZE];
+        data[..header.len()].copy_from_slice(header.as_bytes());
+        data[header.len()..].fill((generation & 0xff) as u8);
+        iron_core::vfs::with(|tree| tree.write_file("/mnt/crash.bin", &data, 0o644))
+            .ok_or("VFS is not initialized")?
+            .map_err(|_| "could not write the crash file")?;
+        iron_core::sched::sleep_ms(20);
+    }
+    Ok(generation)
+}
+
+/// Verifies that the file left by a crashed writer is a complete generation.
+pub fn crash_check_test() -> Result<u32, &'static str> {
+    const SIZE: usize = 48 * 1024;
+    if MOUNTED_EXT2.lock().is_some() {
+        unmount_vfs()?;
+    }
+    mount_vfs()?;
+    let bytes = iron_core::vfs::with(|tree| -> Option<Vec<u8>> {
+        let inode = tree
+            .lookup(iron_core::vfs::ROOT, "/mnt/crash.bin", false)
+            .ok()?;
+        let stat = tree.stat(inode).ok()?;
+        let mut data = vec![0u8; stat.size as usize];
+        let count = tree.read(inode, 0, &mut data).ok()?;
+        data.truncate(count);
+        Some(data)
+    })
+    .flatten()
+    .ok_or("/mnt/crash.bin did not survive the crash")?;
+    if bytes.len() != SIZE {
+        return Err("the recovered crash file has the wrong length");
+    }
+    let decoded = core::str::from_utf8(&bytes[..20]).map_err(|_| "the crash header is not text")?;
+    let digits = decoded
+        .strip_prefix("IRON-CRASH-")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .ok_or("the crash header is malformed")?;
+    let generation: u32 = digits
+        .parse()
+        .map_err(|_| "the generation is not a number")?;
+    let expected = alloc::format!("IRON-CRASH-{generation:08}\n");
+    if bytes[..expected.len()] != *expected.as_bytes() {
+        return Err("the crash header does not match its generation");
+    }
+    let seed = (generation & 0xff) as u8;
+    if bytes[expected.len()..].iter().any(|byte| *byte != seed) {
+        return Err("the recovered crash file is torn");
+    }
+    unmount_vfs()?;
+    Ok(generation)
+}
+
+/// Explicit test command for partition tables: mounts the volume (whole disk,
+/// MBR or GPT), checks the seeded file, writes one more through the live mount
+/// and returns the byte offset the file system was found at.
+pub fn partition_test() -> Result<u64, &'static str> {
+    if MOUNTED_EXT2.lock().is_some() {
+        unmount_vfs()?;
+    }
+    mount_vfs()?;
+    let base = mounted_base().ok_or("ext2 is not mounted")?;
+    let contents = iron_core::vfs::with(|tree| -> Option<Vec<u8>> {
+        let inode = tree
+            .lookup(iron_core::vfs::ROOT, "/mnt/hello.txt", false)
+            .ok()?;
+        let stat = tree.stat(inode).ok()?;
+        let mut bytes = vec![0u8; stat.size as usize];
+        let count = tree.read(inode, 0, &mut bytes).ok()?;
+        bytes.truncate(count);
+        Some(bytes)
+    })
+    .flatten()
+    .ok_or("/mnt/hello.txt is missing after mount")?;
+    if !contents.starts_with(b"IRON-EXT2-PART") {
+        return Err("partitioned ext2 fixture content is unexpected");
+    }
+    let written = alloc::format!("IRON-PART-{base}\n");
+    iron_core::vfs::with(|tree| tree.write_file("/mnt/part.txt", written.as_bytes(), 0o644))
+        .ok_or("VFS is not initialized")?
+        .map_err(|_| "could not write through the live mount")?;
+    for _ in 0..40 {
+        iron_core::sched::sleep_ms(100);
+        let done = {
+            let guard = MOUNTED_EXT2.lock();
+            guard
+                .as_ref()
+                .and_then(|filesystem| filesystem.read_file("/part.txt").ok())
+                .as_deref()
+                == Some(written.as_bytes())
+        };
+        if done {
+            break;
+        }
+    }
+    let persisted = {
+        let guard = MOUNTED_EXT2.lock();
+        guard
+            .as_ref()
+            .and_then(|filesystem| filesystem.read_file("/part.txt").ok())
+            .as_deref()
+            == Some(written.as_bytes())
+    };
+    if !persisted {
+        return Err("the live mount did not persist the partition test file");
+    }
+    unmount_vfs()?;
+    Ok(base)
+}
+
+/// Explicit test command for the live mount. It mutates `/mnt` through the VFS
+/// and relies on the background thread only: no `sync-ext2`. The following boot
+/// verifies that the result reached the disk.
+pub fn live_sync_test() -> Result<bool, &'static str> {
+    const LIVE: &[u8] = b"IRON-EXT2-LIVE-0001\n";
+    const NESTED: &[u8] = b"IRON-EXT2-LIVE-NESTED\n";
+    /// Twenty blocks, so a fragmented volume needs several extents (or
+    /// indirect blocks) for one file.
+    const BIG_LEN: usize = 20 * 1024;
+    let big: Vec<u8> = (0..BIG_LEN)
+        .map(|index| index.wrapping_mul(31).wrapping_add(7) as u8)
+        .collect();
+    if MOUNTED_EXT2.lock().is_none() {
+        mount_vfs()?;
+    }
+    let present = {
+        let guard = MOUNTED_EXT2.lock();
+        guard
+            .as_ref()
+            .ok_or("ext2 is not mounted")?
+            .read_file("/live-renamed.txt")
+    };
+    if let Ok(bytes) = present {
+        if bytes != LIVE {
+            return Err("ext2 live file content is unexpected");
+        }
+        let guard = MOUNTED_EXT2.lock();
+        let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
+        if filesystem.read_file("/live.txt").is_ok() {
+            return Err("ext2 kept the renamed source name");
+        }
+        if filesystem.read_file("/deep/dir/nested.txt")? != NESTED {
+            return Err("ext2 live nested file content is unexpected");
+        }
+        if filesystem.read_file("/deep/dir/big.bin")? != big {
+            return Err("ext2 live large file content is unexpected");
+        }
+        if filesystem.read_symlink_target(&filesystem.lookup("/live-link")?)? != "live-renamed.txt"
+        {
+            return Err("ext2 live symlink target is unexpected");
+        }
+        return Ok(true);
+    }
+
+    iron_core::vfs::with(|tree| -> Result<(), &'static str> {
+        tree.write_file("/mnt/live.txt", LIVE, 0o644)
+            .map_err(|_| "could not create the live file")?;
+        tree.write_file("/mnt/deep/dir/nested.txt", NESTED, 0o644)
+            .map_err(|_| "could not create the nested live file")?;
+        tree.write_file("/mnt/deep/dir/big.bin", &big, 0o644)
+            .map_err(|_| "could not create the large live file")?;
+        tree.rename(
+            iron_core::vfs::ROOT,
+            "/mnt/live.txt",
+            "/mnt/live-renamed.txt",
+        )
+        .map_err(|_| "could not rename the live file")?;
+        tree.symlink(iron_core::vfs::ROOT, "live-renamed.txt", "/mnt/live-link")
+            .map_err(|_| "could not create the live symlink")?;
+        Ok(())
+    })
+    .ok_or("VFS is not initialized")??;
+
+    // Bounded wait for the writer instead of a manual sync.
+    for _ in 0..40 {
+        iron_core::sched::sleep_ms(100);
+        let done = {
+            let guard = MOUNTED_EXT2.lock();
+            guard
+                .as_ref()
+                .and_then(|filesystem| filesystem.read_file("/live-renamed.txt").ok())
+                .as_deref()
+                == Some(LIVE)
+        };
+        if done {
+            break;
+        }
+    }
+
+    let guard = MOUNTED_EXT2.lock();
+    let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
+    if filesystem.read_file("/live-renamed.txt")? != LIVE
+        || filesystem.read_file("/live.txt").is_ok()
+        || filesystem.read_file("/deep/dir/nested.txt")? != NESTED
+        || filesystem.read_file("/deep/dir/big.bin")? != big
+        || filesystem.read_symlink_target(&filesystem.lookup("/live-link")?)? != "live-renamed.txt"
+    {
+        return Err("the live mount did not persist the VFS changes");
     }
     Ok(false)
 }

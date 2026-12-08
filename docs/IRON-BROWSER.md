@@ -32,6 +32,8 @@ No se desarrollará un port para Windows o macOS salvo decisión posterior expl�
 
 ## 3. Lo que existe hoy en IRON OS y lo que no se debe asumir
 
+> Este apartado es la auditoría de la fase B0. El estado vigente está en la sección 9.
+
 La documentación y el código actuales muestran:
 
 - El kernel dispone de carga/ejecución de procesos ELF y una ABI de syscalls compatible con un subconjunto de Linux.
@@ -39,7 +41,7 @@ La documentación y el código actuales muestran:
 - Los build scripts compilan programas de usuario estáticos y los incluyen en `/bin` del initramfs mediante `tools/user_build.rs`.
 - El kernel implementa operaciones de usuario como lectura, escritura, apertura/cierre de archivos, `brk` y `mmap`; cada syscall que use el navegador debe verificarse contra `kernel/src/linux.rs`, `userland/iron-rt/src/sys.rs` y pruebas reales.
 - x86-64, x86-32 e AArch64 son arquitecturas activas para procesos de usuario según la documentación de portabilidad. ARMv7 está congelado para bring-up; no ampliar su soporte sin una instrucción expresa.
-- La pila de red del sistema sigue pendiente. No asumir TCP, sockets, DNS ni TLS funcionales.
+- La pila de red del sistema ya existe (H10): TCP cliente, DHCP y DNS propios. No hay todavía sockets de servidor, loopback ni IPv6.
 - No asumir que exista una API de framebuffer, ventana, ratón, fuentes o compositor disponible para procesos de usuario. Inspeccionar código y pruebas antes de declararla existente.
 - El kernel no tiene filesystem persistente completo. Verificar qué rutas del initramfs/VFS se pueden leer o escribir desde procesos.
 

@@ -1,11 +1,12 @@
 "use client";
-// The roadmap bar: one segment per step of docs/PLAN.md, sized by estimated
-// hours (or equal, one per step), with objective flags, the "you are here"
-// marker, the Claude Code goal line, an hour axis and a detail card.
+// The roadmap: one track for the operating system (steps of docs/PLAN.md sized
+// by estimated hours) and a second track for the browser's phases B1–B8.
+// Objective markers are a compact numbered row above the bar; markers that
+// would collide are dropped (the cards below list every objective anyway).
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { Target, MapPin, Clock3 } from "lucide-react";
+import { Clock3 } from "lucide-react";
 import { StateChip, cleanState } from "./StateChip";
 
 const middle = (s) => (s.hours[0] + s.hours[1]) / 2;
@@ -14,53 +15,59 @@ const fraction = (s) => {
   const [d, p, n] = s.parts;
   return n ? (d + p * 0.5) / n : 0;
 };
-const ascii = (f, w = 20) => "█".repeat(Math.round(f * w)) + "░".repeat(w - Math.round(f * w));
 const fmt = (n) => Math.round(n).toLocaleString("es-ES", { useGrouping: "always" });
+const phaseClass = (state) => (state === "✅" ? "done" : state === "🔄" ? "wip" : "todo");
 
-export default function ProgressTrack({ steps, objectives, links, goalKey = "H12" }) {
+export default function ProgressTrack({ steps, objectives, links, browser = [], goalKey = "H12" }) {
   const reduce = useReducedMotion();
   const [mode, setMode] = useState("hours");
   const [hover, setHover] = useState(null);
 
+  // The browser is a project of its own: its 170–960 h would squash the 13
+  // steps of the system, so it gets its own track.
+  const system = useMemo(() => steps.filter((s) => s.key !== "Extra"), [steps]);
+  const phases = browser || [];
+
   const layout = useMemo(() => {
     const weight = (s) => (mode === "hours" ? middle(s) : 1);
-    const total = steps.reduce((a, s) => a + weight(s), 0);
+    const total = system.reduce((a, s) => a + weight(s), 0);
     let at = 0;
-    const segs = steps.map((s) => {
+    const segs = system.map((s) => {
       const w = (weight(s) / total) * 100;
       const seg = { step: s, left: at, width: w, f: fraction(s) };
       at += w;
       return seg;
     });
     return { segs, byKey: Object.fromEntries(segs.map((g) => [g.step.key, g])) };
-  }, [steps, mode]);
+  }, [system, mode]);
 
-  const hoursTotal = steps.reduce((a, s) => a + middle(s), 0);
-  const hoursDone = steps.reduce((a, s) => a + middle(s) * fraction(s), 0);
-  const current = steps.find((s) => !s.done);
+  const hoursTotal = system.reduce((a, s) => a + middle(s), 0);
+  const hoursDone = system.reduce((a, s) => a + middle(s) * fraction(s), 0);
+  const current = system.find((s) => !s.done);
   const cur = current && layout.byKey[current.key];
   const goal = layout.byKey[goalKey];
   const goalEnd = goal ? goal.left + goal.width : null;
   const nextObjective = objectives.find((o) => !o.done);
 
-  // Objective markers, numbered like the cards below; close ones stack up.
+  // One marker per objective that has room; the rest stay in the cards below.
   const flags = useMemo(() => {
-    const placed = [];
+    const out = [];
+    let last = -100;
     objectives.forEach((o, i) => {
       const g = layout.byKey[o.step];
-      const at = g ? g.left + g.width : 100;
-      let lane = 0;
-      while (placed.some((p) => p.lane === lane && Math.abs(p.at - at) < 2.6)) lane += 1;
-      placed.push({ o, n: i + 1, at, lane });
+      if (!g) return;
+      const at = g.left + g.width;
+      if (at - last < 7) return;
+      last = at;
+      out.push({ o, n: i + 1, at });
     });
-    return placed;
+    return out;
   }, [objectives, layout]);
-  const lanes = Math.max(1, ...flags.map((f) => f.lane + 1));
 
-  // Hour axis: ticks every 250 h, placed through the segments.
+  // Hour axis: a tick every 50 h, skipping ones that would be clipped.
   const ticks = useMemo(() => {
     const out = [];
-    for (let h = 0; h <= hoursTotal; h += 250) {
+    for (let h = 0; h <= hoursTotal; h += 50) {
       let acc = 0;
       let pos = 100;
       for (const g of layout.segs) {
@@ -68,21 +75,23 @@ export default function ProgressTrack({ steps, objectives, links, goalKey = "H12
         if (acc + m >= h) { pos = g.left + ((h - acc) / m) * g.width; break; }
         acc += m;
       }
+      if (pos > 95) continue;
       out.push({ h, pos });
     }
     return out;
   }, [layout, hoursTotal]);
 
   const shown = hover ?? current;
-  const showG = shown && layout.byKey[shown.key];
+  const shownF = (shown && layout.byKey[shown.key]?.f) ?? 0;
+  const browserDone = phases.filter((p) => p.state === "✅").length;
 
   return (
     <div className="pt">
       <div className="pt-head">
         <div className="pt-sum">
           <Clock3 size={14} aria-hidden="true" />
-          <span><b>{fmt(hoursDone)}</b> de ~{fmt(hoursTotal)} horas estimadas</span>
-          <span className="pt-pct">{((hoursDone / hoursTotal) * 100).toFixed(1).replace(".", ",")} %</span>
+          <span><b>{fmt(hoursDone)}</b> de ~{fmt(hoursTotal)} horas estimadas del sistema</span>
+          <span className="pt-pct">{((hoursDone / hoursTotal) * 100).toFixed(1).replace(".", ",")} %</span>
         </div>
         <div className="tabs pt-mode" role="group" aria-label="Escala de la barra">
           <button type="button" className={`btn${mode === "hours" ? " on" : ""}`} aria-pressed={mode === "hours"} onClick={() => setMode("hours")}>Por horas</button>
@@ -94,16 +103,16 @@ export default function ProgressTrack({ steps, objectives, links, goalKey = "H12
       <div className="pt-scroll">
         <div className="pt-canvas">
           {/* Objective markers */}
-          <div className="pt-flags" style={{ height: `${12 + lanes * 22}px` }}>
-            {flags.map(({ o, n, at, lane }) => (
+          <div className="pt-flags">
+            {flags.map(({ o, n, at }) => (
               <button type="button" key={o.title} title={`${n}. ${o.title}${o.done ? " (cumplido)" : ""} — paso ${o.step}`}
                 className={`pt-flag${o.done ? " done" : ""}${o === nextObjective ? " next" : ""}`}
-                style={{ left: `${at}%`, bottom: `${lane * 22}px` }}
-                onMouseEnter={() => setHover(steps.find((s) => s.key === o.step) ?? null)} onMouseLeave={() => setHover(null)}
-                onFocus={() => setHover(steps.find((s) => s.key === o.step) ?? null)} onBlur={() => setHover(null)}
+                style={{ left: `${Math.min(at, 98.6)}%` }}
+                onMouseEnter={() => setHover(system.find((s) => s.key === o.step) ?? null)} onMouseLeave={() => setHover(null)}
+                onFocus={() => setHover(system.find((s) => s.key === o.step) ?? null)} onBlur={() => setHover(null)}
                 aria-label={`Objetivo ${n}: ${o.title}`}>
                 <span className="pt-flag-n">{o.done ? "✓" : n}</span>
-                <span className="pt-flag-pole" style={{ height: `${8 + lane * 22}px` }} />
+                <span className="pt-flag-pole" aria-hidden="true" />
               </button>
             ))}
           </div>
@@ -121,41 +130,52 @@ export default function ProgressTrack({ steps, objectives, links, goalKey = "H12
                     onFocus={() => setHover(s)} onBlur={() => setHover(null)}
                     aria-label={`${s.name}: ${s.done ? "hecho" : `${Math.round(g.f * 100)} %`}, ${s.hoursText} horas`}>
                     {!s.done && g.f > 0 && <span className="pt-fill" style={{ width: `${g.f * 100}%` }} />}
-                    {g.width > 3.4 && <span className="pt-lab">{s.key}</span>}
+                    {g.width > 3.6 && <span className="pt-lab">{s.key}</span>}
                   </Link>
                 </div>
               );
             })}
 
             {/* Claude Code goal line */}
-            {goalEnd != null && (
-              <div className={`pt-goal${goalEnd > 92 ? " r" : ""}`} aria-hidden="true" style={{ left: `${goalEnd}%` }}>
-                <span><Target size={11} strokeWidth={2.5} /> meta: Claude Code</span>
-              </div>
-            )}
+            {goalEnd != null && <div className="pt-goal" aria-hidden="true" style={{ left: `${goalEnd}%` }} />}
             {/* You are here */}
-            {cur && (
-              <div className={`pt-here${cur.left + cur.width * cur.f < 6 ? " l" : cur.left + cur.width * cur.f > 94 ? " r" : ""}`} aria-hidden="true" style={{ left: `${cur.left + cur.width * Math.max(cur.f, 0.02)}%` }}>
-                <span className="pt-here-tip" />
-                <span className="pt-here-label"><MapPin size={11} strokeWidth={2.5} /> estás aquí</span>
-              </div>
-            )}
+            {cur && <div className="pt-here" aria-hidden="true" style={{ left: `${cur.left + cur.width * Math.max(cur.f, 0.015)}%` }}><span className="pt-here-tip" /></div>}
           </div>
 
           {/* Hour axis */}
           <div className="pt-axis" aria-hidden="true">
             {mode === "hours"
-              ? ticks.map((t) => <span key={t.h} className="pt-tick" style={{ left: `${t.pos}%` }}>{t.h} h</span>)
+              ? ticks.map((t, i) => <span key={t.h} className={`pt-tick${i === 0 ? " first" : ""}`} style={{ left: `${t.pos}%` }}>{t.h} h</span>)
               : layout.segs.map((g) => <span key={g.step.number} className="pt-tick" style={{ left: `${g.left + g.width / 2}%` }}>{g.step.number}</span>)}
           </div>
         </div>
       </div>
 
+      {/* The browser: its own track, by phases B1–B8 */}
+      {phases.length > 0 && (
+        <div className="pt-extra">
+          <div className="pt-extra-head">
+            <span>
+              <Link href={links.Extra}>Extra · IRON Browser</Link>
+              <span className="hint">motor propio, fases B1–B8</span>
+            </span>
+            <span className="pt-extra-count">{browserDone}/{phases.length} fases · 170–960 h</span>
+          </div>
+          <div className="pt-phases">
+            {phases.map((p) => (
+              <Link key={p.code} href={links.Extra} className={`pt-phase ${phaseClass(p.state)}`} title={`${p.code} — ${p.title}${p.state === "✅" ? " (hecha)" : p.state === "🔄" ? " (en curso)" : " (pendiente)"}`}>
+                {p.code}
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Detail card: the hovered or focused step, else the current one */}
       <div className="pt-card-wrap" aria-live="polite">
         <AnimatePresence mode="wait" initial={false}>
           {shown && (
-            <motion.div key={shown.number} className={`pt-card${shown.done ? " done" : ""}`}
+            <motion.div key={shown.number} className="pt-card"
               initial={reduce ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={{ duration: 0.16 }}>
               <div className="pt-card-title">
                 <span>{hover ? "Paso" : "Paso actual"} {String(shown.number).padStart(2, "0")}</span>
@@ -164,9 +184,10 @@ export default function ProgressTrack({ steps, objectives, links, goalKey = "H12
               <div className="pt-card-body">
                 <strong>{shown.name}</strong>
                 <p>{shown.gives}</p>
-                <p className="pt-card-ascii">
-                  <span>[{ascii(showG?.f ?? 0)}]</span> {Math.round((showG?.f ?? 0) * 100)} %
-                  {shown.parts[2] > 0 && <span className="g"> · {shown.parts[0]}/{shown.parts[2]} subpasos{shown.parts[1] ? ` + ${shown.parts[1]} en curso` : ""}</span>}
+                <div className="pt-card-meter" aria-hidden="true"><i style={{ width: `${Math.round(shownF * 100)}%` }} /></div>
+                <p className="pt-card-meta">
+                  {Math.round(shownF * 100)} %
+                  {shown.parts[2] > 0 && <> · {shown.parts[0]}/{shown.parts[2]} subpasos{shown.parts[1] ? ` + ${shown.parts[1]} en curso` : ""}</>}
                 </p>
                 <p className="pt-card-state"><StateChip state={shown.state} /> {cleanState(shown.state)}</p>
               </div>
@@ -176,10 +197,14 @@ export default function ProgressTrack({ steps, objectives, links, goalKey = "H12
       </div>
 
       <div className="track-legend">
-        <span><i className="k done" />hecho</span><span><i className="k part" />en curso</span><span><i className="k todo" />pendiente</span>
+        <span><i className="k done" />hecho</span>
+        <span><i className="k part" />en curso</span>
+        <span><i className="k todo" />pendiente</span>
         <span><i className="k goalk" />meta: Claude Code</span>
+        <span><i className="k herek" />estás aquí</span>
         <span className="hint">Pulsa un tramo para leerlo en el plan.</span>
       </div>
+      <p className="pt-note">Las horas de H10 y H16 son las que quedan en el plan; el resto son estimaciones totales.</p>
     </div>
   );
 }

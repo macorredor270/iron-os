@@ -102,6 +102,10 @@ impl Compiler {
             is_function: true,
             is_env: false,
         });
+        // Slot 0 is `this`, as in a function: at the top level of a classic
+        // script it is the page's `window` (set by the host through
+        // `Engine::set_global_this`).
+        compiler.declare("this");
         compiler.statements(&program.body)?;
         if let Some(slot) = compiler.program_result {
             compiler.chunk.push(Op::GetLocal(slot));
@@ -137,6 +141,105 @@ impl Compiler {
             self.let_slots.push(slot);
         }
         slot
+    }
+
+    /// `var` is function-scoped: declare every declaration in nested blocks
+    /// before compiling statements, so a closure compiled earlier still sees
+    /// the slot. Nested functions and classes are separate scopes.
+    fn hoist_vars(&mut self, body: &[Stmt]) {
+        for statement in body {
+            self.hoist_vars_stmt(statement);
+        }
+    }
+
+    fn hoist_vars_stmt(&mut self, statement: &Stmt) {
+        match statement {
+            Stmt::Var(declaration) if declaration.kind == VarKind::Var => {
+                for declarator in &declaration.decls {
+                    self.declare_var_pattern(&declarator.pattern);
+                }
+            }
+            Stmt::Block(body) => self.hoist_vars(body),
+            Stmt::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.hoist_vars_stmt(consequent);
+                if let Some(alternate) = alternate {
+                    self.hoist_vars_stmt(alternate);
+                }
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(ForInit::Var(declaration)) = init
+                    && declaration.kind == VarKind::Var
+                {
+                    for declarator in &declaration.decls {
+                        self.declare_var_pattern(&declarator.pattern);
+                    }
+                }
+                self.hoist_vars_stmt(body);
+            }
+            Stmt::ForInOf { left, body, .. } => {
+                if let ForInit::Var(declaration) = left
+                    && declaration.kind == VarKind::Var
+                {
+                    for declarator in &declaration.decls {
+                        self.declare_var_pattern(&declarator.pattern);
+                    }
+                }
+                self.hoist_vars_stmt(body);
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Labeled { body, .. }
+            | Stmt::With { body, .. } => self.hoist_vars_stmt(body),
+            Stmt::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                self.hoist_vars(block);
+                if let Some(handler) = handler {
+                    self.hoist_vars(&handler.body);
+                }
+                if let Some(finalizer) = finalizer {
+                    self.hoist_vars(finalizer);
+                }
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    self.hoist_vars(&case.body);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn declare_var_pattern(&mut self, pattern: &Pattern) {
+        match pattern {
+            Pattern::Ident(name) => {
+                self.declare_var(name);
+            }
+            Pattern::Array(elements) => {
+                for element in elements.iter().flatten() {
+                    self.declare_var_pattern(element);
+                }
+            }
+            Pattern::Object(props) => {
+                for prop in props {
+                    match prop {
+                        ObjectPatternProp::Key { value, .. } => self.declare_var_pattern(value),
+                        ObjectPatternProp::Rest(name)
+                        | ObjectPatternProp::Shorthand { name, .. } => {
+                            self.declare_var(name);
+                        }
+                    }
+                }
+            }
+            Pattern::Rest(inner) => self.declare_var_pattern(inner),
+            Pattern::Default { target, .. } => self.declare_var_pattern(target),
+        }
     }
 
     fn declare_pattern_lets(&mut self, pattern: &Pattern) {
@@ -200,21 +303,33 @@ impl Compiler {
         self.scopes.pop();
     }
 
-    fn innermost_names(&mut self) -> &mut Vec<(String, u16)> {
-        &mut self.scopes.last_mut().expect("compiler has a scope").names
-    }
-
     /// Declare `name` in the current block, giving it a new slot.
     fn declare(&mut self, name: &str) -> u16 {
+        let index = self.scopes.len().saturating_sub(1);
+        self.declare_in(index, name)
+    }
+
+    fn declare_in(&mut self, index: usize, name: &str) -> u16 {
         // `var` hoisting and the parameter list can name the same variable;
         // it is one slot.
-        if let Some((_, slot)) = self.innermost_names().iter().find(|(own, _)| own == name) {
+        if let Some((_, slot)) = self.scopes[index].names.iter().find(|(own, _)| own == name) {
             return *slot;
         }
         let slot = self.slot_count;
         self.slot_count += 1;
-        self.innermost_names().push((String::from(name), slot));
+        self.scopes[index].names.push((String::from(name), slot));
         slot
+    }
+
+    /// `var` belongs to the nearest function (or the program), never to a
+    /// block such as a `for` head or a nested `{}`.
+    fn declare_var(&mut self, name: &str) -> u16 {
+        let index = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.is_function)
+            .unwrap_or(0);
+        self.declare_in(index, name)
     }
 
     /// A slot the compiler uses to keep a value across evaluation.
@@ -265,10 +380,14 @@ impl Compiler {
                 for declarator in &declaration.decls {
                     if declaration.kind == VarKind::Var {
                         // Script-level `var`s are globals, not frame slots.
-                        if self.scopes.len() > 1
-                            && let Pattern::Ident(name) = &declarator.pattern
-                        {
-                            self.declare(name);
+                        let inside_function = self
+                            .scopes
+                            .iter()
+                            .rposition(|scope| scope.is_function)
+                            .unwrap_or(0)
+                            > 0;
+                        if inside_function && let Pattern::Ident(name) = &declarator.pattern {
+                            self.declare_var(name);
                         }
                     } else if self.scopes.len() == 1 {
                         if let Pattern::Ident(name) = &declarator.pattern {
@@ -830,11 +949,16 @@ impl Compiler {
     /// Store the value on top of the stack into `name`, leaving it there. At
     /// script level the binding is a global, so it outlives the script.
     fn store_binding(&mut self, name: &str) {
-        if self.scopes.len() == 1 {
+        let function_scope = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.is_function)
+            .unwrap_or(0);
+        if function_scope == 0 {
             let index = self.chunk.string(name);
             self.chunk.push(Op::DefineGlobal(index));
         } else {
-            let slot = self.declare(name);
+            let slot = self.declare_var(name);
             self.chunk.push(Op::SetLocal(slot));
         }
     }
@@ -1555,7 +1679,10 @@ impl Compiler {
                 self.chunk.push(Op::Call(1));
             }
             Expr::Spread(inner) => self.expression(inner)?,
-            Expr::Await(inner) => self.expression(inner)?,
+            Expr::Await(inner) => {
+                self.expression(inner)?;
+                self.chunk.push(Op::Await);
+            }
             Expr::YieldStar(inner) => {
                 self.expression(inner)?;
                 self.chunk.push(Op::YieldStar);
@@ -1822,6 +1949,15 @@ impl Compiler {
             return Ok(());
         }
 
+        // `&&=`, `||=` and `??=` only evaluate the right side when the left
+        // one does not decide the result.
+        if matches!(
+            op,
+            AssignOp::LogicalAnd | AssignOp::LogicalOr | AssignOp::Nullish
+        ) {
+            return self.logical_assignment(op, target, value);
+        }
+
         let binary = match op {
             AssignOp::Add => Op::Add,
             AssignOp::Sub => Op::Sub,
@@ -1836,13 +1972,8 @@ impl Compiler {
             AssignOp::BitOr => Op::BitOr,
             AssignOp::BitXor => Op::BitXor,
             AssignOp::Assign => Op::Add,
-            AssignOp::LogicalAnd | AssignOp::LogicalOr | AssignOp::Nullish => {
-                return Err(JsError::new(
-                    "logical assignment is not supported yet",
-                    0,
-                    0,
-                ));
-            }
+            // Handled above, before this table.
+            AssignOp::LogicalAnd | AssignOp::LogicalOr | AssignOp::Nullish => Op::Add,
         };
 
         match target {
@@ -1883,6 +2014,66 @@ impl Compiler {
         }
     }
 
+    /// `a &&= b`, `a ||= b`, `a ??= b`: read the target once and only evaluate
+    /// the right side when the current value does not already decide it.
+    fn logical_assignment(
+        &mut self,
+        op: AssignOp,
+        target: &Expr,
+        value: &Expr,
+    ) -> Result<(), JsError> {
+        // The instruction peeks: it jumps when the value on top decides that
+        // the right side must run.
+        let test = match op {
+            AssignOp::LogicalAnd => Op::JumpIfTrue(0),
+            AssignOp::LogicalOr => Op::JumpIfFalse(0),
+            _ => Op::JumpIfNullish(0),
+        };
+        match target {
+            Expr::Ident(name) => {
+                let resolved = self.resolve(name);
+                self.load_resolved(&resolved, name);
+                self.chunk.push(Op::Dup);
+                let assign = self.chunk.emit_jump(test);
+                self.chunk.push(Op::Pop);
+                let end = self.chunk.emit_jump(Op::Jump(0));
+                self.chunk.patch_jump(assign);
+                self.chunk.push(Op::Pop);
+                self.expression(value)?;
+                self.store_resolved(&resolved, name);
+                self.chunk.patch_jump(end);
+            }
+            Expr::Member {
+                object, property, ..
+            } => {
+                let object_slot = self.temporary();
+                let key_slot = self.temporary();
+                self.expression(object)?;
+                self.chunk.push(Op::SetLocal(object_slot));
+                self.chunk.push(Op::Pop);
+                self.push_key(property)?;
+                self.chunk.push(Op::SetLocal(key_slot));
+                self.chunk.push(Op::Pop);
+                self.chunk.push(Op::GetLocal(object_slot));
+                self.chunk.push(Op::GetLocal(key_slot));
+                self.chunk.push(Op::GetProp);
+                self.chunk.push(Op::Dup);
+                let assign = self.chunk.emit_jump(test);
+                self.chunk.push(Op::Pop);
+                let end = self.chunk.emit_jump(Op::Jump(0));
+                self.chunk.patch_jump(assign);
+                self.chunk.push(Op::Pop);
+                self.chunk.push(Op::GetLocal(object_slot));
+                self.chunk.push(Op::GetLocal(key_slot));
+                self.expression(value)?;
+                self.chunk.push(self.set_prop_op());
+                self.chunk.patch_jump(end);
+            }
+            _ => return Err(JsError::new("invalid assignment target", 0, 0)),
+        }
+        Ok(())
+    }
+
     // --------------------------------------------------------------- functions
 
     fn compile_function(&mut self, function: &Function) -> Result<FunctionProto, JsError> {
@@ -1902,19 +2093,30 @@ impl Compiler {
             self.declare("this");
             self.declare("arguments");
         }
+        // Every parameter owns exactly one slot, in order, because the caller
+        // places the arguments at `base + index`. A destructuring parameter
+        // keeps the argument in its slot and unpacks it in the prologue below.
+        let mut patterns: Vec<(u16, Pattern)> = Vec::new();
         for parameter in &function.params {
             match parameter {
                 Pattern::Ident(name) => {
                     self.declare(name);
                 }
-                _ => {
-                    let temp = self.temporary();
-                    let _ = temp;
+                pattern => {
+                    let slot = self.temporary();
+                    patterns.push((slot, pattern.clone()));
                 }
             }
         }
         if let Some(name) = &function.name {
             self.declare(name);
+        }
+        // Parameters own their slots first; hoisted `var`s come after them.
+        if let FunctionBody::Block(body) = &function.body {
+            self.hoist_vars(body);
+        }
+        for (slot, pattern) in &patterns {
+            self.destructure(pattern, *slot)?;
         }
 
         match &function.body {

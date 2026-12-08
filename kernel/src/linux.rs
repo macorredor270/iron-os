@@ -48,6 +48,7 @@ pub enum Sys {
     Uname,
     SetTidAddress,
     Futex,
+    SchedYield,
     Eventfd2,
     EpollCreate1,
     EpollCtl,
@@ -277,12 +278,33 @@ pub struct SignalAction {
     pub mask: u64,
 }
 
+/// Alternate signal stack set by `sigaltstack`. `sp` is the lowest address
+/// and `size` the length; handlers run at `sp + size` (the stack grows down).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AltStack {
+    pub sp: u64,
+    pub size: u64,
+}
+
+/// `siginfo_t` fields this kernel can report. `code` is `SI_USER`, `SI_TKILL`
+/// or `SI_KERNEL`; signals queued from user space carry the sender's pid.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SignalInfo {
+    pub signal: u32,
+    pub code: i32,
+    pub pid: u32,
+    pub uid: u32,
+}
+
 /// Signal state inherited by `fork`; pending signals live in the process table
 /// so another process can queue one without borrowing the target context.
 #[derive(Clone, Debug)]
 pub struct SignalState {
     pub actions: [SignalAction; 64],
     pub blocked: u64,
+    /// Alternate stack, and how many handlers are currently running on it.
+    pub alt_stack: Option<AltStack>,
+    pub alt_stack_depth: u32,
 }
 
 impl Default for SignalState {
@@ -290,6 +312,8 @@ impl Default for SignalState {
         Self {
             actions: [SignalAction::default(); 64],
             blocked: 0,
+            alt_stack: None,
+            alt_stack_depth: 0,
         }
     }
 }
@@ -320,6 +344,9 @@ impl SignalState {
 #[derive(Debug, Default)]
 pub struct Process {
     pub pid: u32,
+    /// Thread group ID (`getpid`). Equal to `pid` for a single-threaded
+    /// process; every thread of a group shares it.
+    pub tgid: u32,
     pub brk_start: u64,
     pub brk_end: u64,
     /// Next address handed out by `mmap(NULL, ...)`, growing down.
@@ -342,6 +369,12 @@ pub struct Process {
     /// `set_tid_address`/`CLONE_CHILD_CLEARTID`: user address that receives 0
     /// and a futex wake when this process exits (0 = none).
     pub clear_child_tid: u64,
+    /// `rusage` accounting: faults charged so far and resident/peak page
+    /// counts (4 KiB pages, reported as KiB in `ru_maxrss`).
+    pub minflt: u64,
+    pub majflt: u64,
+    pub resident_pages: u64,
+    pub peak_pages: u64,
 }
 
 impl Process {
@@ -349,6 +382,7 @@ impl Process {
     pub fn new(pid: u32, executable: &str) -> Self {
         Process {
             pid,
+            tgid: pid,
             files: Files::standard(),
             cwd: crate::vfs::ROOT,
             umask: 0o022,
@@ -367,10 +401,11 @@ fn page_round(value: u64) -> Option<u64> {
     value.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
 }
 
-pub(crate) fn futex_channel(pid: u32, address: u64) -> usize {
-    // Mix the process ID into the virtual address: private futexes in separate
-    // address spaces must never wake one another.
-    let mixed = (address as u32) ^ pid.rotate_left(13).wrapping_mul(0x9e37_79b9);
+pub(crate) fn futex_channel(tgid: u32, address: u64) -> usize {
+    // Mix the thread-group ID into the virtual address: threads of one process
+    // share private futexes, while separate address spaces never wake one
+    // another.
+    let mixed = (address as u32) ^ tgid.rotate_left(13).wrapping_mul(0x9e37_79b9);
     mixed as usize
 }
 
@@ -1103,6 +1138,10 @@ pub fn dispatch(
                 )
             }
         }
+        Sys::SchedYield => {
+            crate::sched::yield_now();
+            0
+        }
         Sys::Futex => {
             const FUTEX_WAIT: u64 = 0;
             const FUTEX_WAKE: u64 = 1;
@@ -1118,7 +1157,7 @@ pub fn dispatch(
                 // are not implemented yet. Do not silently scope them private.
                 -ENOSYS
             } else {
-                let channel = futex_channel(process.pid, address);
+                let channel = futex_channel(process.tgid, address);
                 match operation & FUTEX_CMD_MASK {
                     FUTEX_WAKE => crate::sched::wake_limit(channel, args[2] as usize) as i64,
                     FUTEX_WAIT => {
@@ -1156,7 +1195,8 @@ pub fn dispatch(
                 }
             }
         }
-        Sys::Getpid | Sys::Gettid => process.pid as i64,
+        Sys::Getpid => process.tgid as i64,
+        Sys::Gettid => process.pid as i64,
         Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
         Sys::Uname => uname(user, args[0]),
         Sys::SetTidAddress => {
@@ -1210,11 +1250,6 @@ pub fn dispatch(
                     };
                     if action.flags & !KNOWN_FLAGS != 0 {
                         return Outcome::Return(-EINVAL);
-                    }
-                    // SA_SIGINFO needs the full siginfo/ucontext ABI, and
-                    // SA_ONSTACK needs an alternate stack implementation.
-                    if action.flags & (SA_SIGINFO | SA_ONSTACK) != 0 {
-                        return Outcome::Return(-ENOSYS);
                     }
                     if action.handler > 1
                         && (action.flags & SA_RESTORER == 0 || action.restorer == 0)
@@ -1288,15 +1323,65 @@ pub fn dispatch(
             }
         }
         Sys::Sigaltstack => {
-            if args[0] != 0 {
-                -ENOSYS
-            } else if args[1] != 0
-                && !user.copy_to_user(args[1], &alloc::vec![0u8; 3 * user.word()])
-            {
-                -EFAULT
-            } else {
-                0 // no alternate signal stack is active
+            const SS_ONSTACK: u32 = 1;
+            const SS_DISABLE: u32 = 2;
+            const MINSIGSTKSZ: u64 = 2048;
+            let word = user.word();
+            let size = 3 * word;
+            let read_word = |raw: &[u8], offset: usize| -> u64 {
+                if word == 8 {
+                    u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap())
+                } else {
+                    u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) as u64
+                }
+            };
+            let previous = process.signals.alt_stack;
+            if args[1] != 0 {
+                let mut raw = alloc::vec![0u8; size];
+                let mut flags = if previous.is_some() { 0u32 } else { SS_DISABLE };
+                if process.signals.alt_stack_depth > 0 {
+                    flags |= SS_ONSTACK;
+                }
+                let sp = previous.map_or(0, |alt| alt.sp);
+                if word == 8 {
+                    raw[0..8].copy_from_slice(&sp.to_le_bytes());
+                } else {
+                    raw[0..4].copy_from_slice(&(sp as u32).to_le_bytes());
+                }
+                raw[word..word + 4].copy_from_slice(&flags.to_le_bytes());
+                let length = previous.map_or(0, |alt| alt.size);
+                if word == 8 {
+                    raw[2 * word..2 * word + 8].copy_from_slice(&length.to_le_bytes());
+                } else {
+                    raw[2 * word..2 * word + 4].copy_from_slice(&(length as u32).to_le_bytes());
+                }
+                if !user.copy_to_user(args[1], &raw) {
+                    return Outcome::Return(-EFAULT);
+                }
             }
+            if args[0] != 0 {
+                if process.signals.alt_stack_depth > 0 {
+                    return Outcome::Return(-EPERM);
+                }
+                let mut raw = alloc::vec![0u8; size];
+                if !user.copy_from_user(args[0], &mut raw) {
+                    return Outcome::Return(-EFAULT);
+                }
+                let sp = read_word(&raw, 0);
+                let flags = u32::from_le_bytes(raw[word..word + 4].try_into().unwrap());
+                let length = read_word(&raw, 2 * word);
+                if flags & !SS_DISABLE != 0 {
+                    return Outcome::Return(-EINVAL);
+                }
+                if flags & SS_DISABLE != 0 {
+                    process.signals.alt_stack = None;
+                } else if sp == 0 || length < MINSIGSTKSZ {
+                    return Outcome::Return(-ENOMEM);
+                } else {
+                    process.signals.alt_stack = Some(AltStack { sp, size: length });
+                }
+            }
+            0
         }
         Sys::ClockGetres | Sys::ClockGetres64 => {
             const CLOCK_MONOTONIC: u64 = 1;

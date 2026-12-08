@@ -19,7 +19,10 @@ pub trait Platform {
     fn now(&self) -> Option<i64>;
 }
 
-pub const USER_AGENT: &str = "IRON-Browser/0.1 (IRON OS; motor propio; sin JavaScript)";
+/// Chrome-compatible on purpose: sites such as Google only send their real
+/// page (and not the no-JavaScript fallback) to browsers they recognise.
+/// IRON still identifies itself at the end for servers that care.
+pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 IRON-Browser/0.1";
 /// Largest body accepted.
 pub const MAX_BODY: usize = 4 << 20;
 /// Largest body after decompression (gzip / deflate).

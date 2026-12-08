@@ -5,7 +5,7 @@
 use crate::interrupts::{self, Frame};
 use crate::mm;
 use core::arch::global_asm;
-use iron_core::linux::{StatLayout, Sys};
+use iron_core::linux::{self, StatLayout, Sys};
 use iron_core::process::{self, Abi, Platform, UserRegs};
 
 pub static ARCH_INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.cpio"));
@@ -136,6 +136,7 @@ fn map_number(number: u64) -> Sys {
         214 => Sys::Brk,
         215 => Sys::Munmap,
         220 => Sys::Clone,
+        124 => Sys::SchedYield,
         221 => Sys::Execve,
         222 => Sys::Mmap,
         226 => Sys::Mprotect,
@@ -298,14 +299,66 @@ impl Platform for Aarch64Platform {
     fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
         regs.words[REG_SP_EL0] = stack;
     }
+    fn stack_pointer(&self, regs: &UserRegs) -> u64 {
+        regs.words[REG_SP_EL0]
+    }
     fn signal_frame(
         &self,
         regs: &UserRegs,
         _signal: u64,
         _restorer: u64,
-    ) -> Option<(u64, alloc::vec::Vec<u8>)> {
-        let stack = regs.words[REG_SP_EL0].checked_sub(16)? & !15;
-        Some((stack, alloc::vec::Vec::new()))
+        info: Option<process::SignalInfo>,
+        alt_stack: Option<linux::AltStack>,
+    ) -> Option<process::SignalFrame> {
+        let top = alt_stack.map_or(regs.words[REG_SP_EL0], |stack| {
+            stack.sp.saturating_add(stack.size)
+        });
+        let Some(info) = info else {
+            let stack = top.checked_sub(16)? & !15;
+            return Some(process::SignalFrame {
+                stack,
+                bytes: alloc::vec::Vec::new(),
+                info: 0,
+                context: 0,
+                siginfo: false,
+            });
+        };
+        // SP stays below the frame: the handler may push without touching it.
+        let info_address = top.checked_sub(128)? & !15;
+        let context_address = info_address.checked_sub(4608)?;
+        let stack = context_address.checked_sub(16)?;
+        let mut bytes = alloc::vec![0u8; (info_address + 128 - stack) as usize];
+        let mut put = |offset: usize, value: u64| {
+            bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        // ucontext_t at stack + 16.
+        let uc = (context_address - stack) as usize;
+        if let Some(alt) = alt_stack {
+            put(uc + 16, alt.sp);
+            put(uc + 32, alt.size);
+        } else {
+            put(uc + 24, 2); // SS_DISABLE
+        }
+        // uc_mcontext: fault_address, regs[31], sp, pc, pstate.
+        let mcontext = uc + 176;
+        for index in 0..31 {
+            put(mcontext + 8 + index * 8, regs.words[index]);
+        }
+        put(mcontext + 8 + 31 * 8, regs.words[REG_SP_EL0]);
+        put(mcontext + 8 + 32 * 8, regs.words[REG_ELR]);
+        put(mcontext + 8 + 33 * 8, regs.words[REG_SPSR]);
+        let si = (info_address - stack) as usize;
+        put(si, info.signal as u64);
+        put(si + 8, info.code as u32 as u64);
+        put(si + 16, info.pid as u64);
+        put(si + 20, info.uid as u64);
+        Some(process::SignalFrame {
+            stack,
+            bytes,
+            info: info_address,
+            context: context_address,
+            siginfo: true,
+        })
     }
     fn setup_signal_handler(
         &self,
@@ -313,12 +366,16 @@ impl Platform for Aarch64Platform {
         signal: u64,
         handler: u64,
         restorer: u64,
-        stack: u64,
+        frame: &process::SignalFrame,
     ) {
         regs.words[0] = signal;
+        if frame.siginfo {
+            regs.words[1] = frame.info;
+            regs.words[2] = frame.context;
+        }
         regs.words[30] = restorer;
         regs.words[REG_ELR] = handler;
-        regs.words[REG_SP_EL0] = stack;
+        regs.words[REG_SP_EL0] = frame.stack;
     }
     fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys, args: [u64; 6]) -> bool {
         let number = match sys {

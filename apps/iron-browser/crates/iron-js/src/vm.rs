@@ -9,10 +9,12 @@
 //! Two limits keep hostile scripts in check: a step budget and a call-depth
 //! limit. Neither can be disabled from JavaScript.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::any::Any;
 
 use crate::JsError;
 use crate::bytecode::{Chunk, Constant, Op};
@@ -85,6 +87,9 @@ impl From<JsError> for Unwind {
 pub struct Engine {
     pub(crate) heap: Heap,
     globals: Vec<(String, Value)>,
+    /// `this` at the top level of a script: the page's `window` when the host
+    /// provides one, `undefined` otherwise.
+    global_this: Value,
     natives: Vec<(String, NativeFn)>,
     limits: Limits,
     /// Values the host holds across collections.
@@ -118,6 +123,20 @@ pub struct Engine {
     pub(crate) next_symbol: u32,
     /// `Symbol.for` registry, by description.
     pub(crate) symbol_registry: Vec<(String, ObjId)>,
+    /// Host state natives reach through `host`/`host_mut` (the browser keeps
+    /// its DOM here while page scripts run).
+    host: Option<Box<dyn Any>>,
+    /// Last property read, so "undefined is not a function" can name it.
+    last_prop: Option<String>,
+    /// Last global read, for "cannot read `x` of undefined" reports.
+    last_global: Option<String>,
+    /// Reads that produced `undefined`, newest last (diagnostics: a page that
+    /// swallows its error hides which API was missing).
+    missing: Vec<String>,
+    /// Message of the last exception a `catch` swallowed, for host reports:
+    /// a page that fails inside its own `try` ends up reporting a secondary
+    /// error from the handler instead.
+    last_caught: Option<String>,
 }
 
 impl Engine {
@@ -125,6 +144,7 @@ impl Engine {
         let mut engine = Engine {
             heap: Heap::new(),
             globals: Vec::new(),
+            global_this: Value::Undefined,
             natives: Vec::new(),
             limits,
             pinned: Vec::new(),
@@ -136,6 +156,9 @@ impl Engine {
             clock: None,
             steps: 0,
             depth: 0,
+            // The interpreter recurses in Rust, one frame per JavaScript call,
+            // so this limit is bounded by the host stack as well. A page that
+            // needs more can run the engine on a thread with a bigger stack.
             max_depth: 60,
             generators: Vec::new(),
             generator_state: None,
@@ -144,6 +167,11 @@ impl Engine {
             pending_send: None,
             next_symbol: 1,
             symbol_registry: Vec::new(),
+            host: None,
+            last_prop: None,
+            last_global: None,
+            missing: Vec::new(),
+            last_caught: None,
         };
         crate::stdlib::install_stdlib(&mut engine);
         engine
@@ -152,6 +180,53 @@ impl Engine {
     /// Store a global from a native or the host.
     pub fn set_global_value(&mut self, name: &str, value: Value) {
         self.set_global(name, value);
+    }
+
+    /// What `this` is at the top level of the next scripts (the page's
+    /// `window`, as in a browser).
+    pub fn set_global_this(&mut self, value: Value) {
+        self.global_this = value;
+    }
+
+    /// The last exception a page handler swallowed, if any.
+    pub fn take_last_caught(&mut self) -> Option<String> {
+        self.last_caught.take()
+    }
+
+    /// Reads that produced `undefined` since the last [`Engine::eval`].
+    pub fn take_missing(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.missing)
+    }
+
+    fn push_missing(&mut self, text: String) {
+        if self.missing.len() >= 8 {
+            self.missing.remove(0);
+        }
+        self.missing.push(text);
+    }
+
+    /// Makes `object` the global object: every existing global becomes a
+    /// property of it, later globals are mirrored too, and `window.foo = 1`
+    /// is visible as a bare `foo` (read through [`Engine::global`]).
+    pub fn link_global_object(&mut self, object: &Value) {
+        let Value::Object(object) = object else {
+            return;
+        };
+        let object = *object;
+        let globals = self.globals.clone();
+        for (name, value) in globals {
+            self.heap.set_property(object, &name, value);
+        }
+        self.heap
+            .set_property(object, "window", Value::Object(object));
+        self.heap
+            .set_property(object, "globalThis", Value::Object(object));
+        self.heap
+            .set_property(object, "self", Value::Object(object));
+        self.set_global("window", Value::Object(object));
+        self.set_global("globalThis", Value::Object(object));
+        self.set_global("self", Value::Object(object));
+        self.global_this = Value::Object(object);
     }
 
     /// Read a global, `undefined` when it does not exist.
@@ -263,7 +338,16 @@ impl Engine {
         let program = crate::parser::parse(source)?;
         let chunk = crate::compiler::Compiler::compile_program(&program)?;
         self.steps = 0;
+        self.missing.clear();
         let env = ScopeEnv::with_tdz(chunk.n_locals as usize, None, &chunk.let_slots);
+        {
+            let mut values = env.values.borrow_mut();
+            if values.is_empty() {
+                values.push(self.global_this.clone());
+            } else {
+                values[0] = self.global_this.clone();
+            }
+        }
         match self.execute(&Rc::new(chunk), env) {
             Ok(value) => {
                 self.run_microtasks()?;
@@ -298,6 +382,7 @@ impl Engine {
             .iter()
             .map(|(_, value)| value.clone())
             .collect();
+        roots.push(self.global_this.clone());
         roots.extend(self.pinned.iter().cloned());
         for timer in &self.timers {
             roots.push(timer.callback.clone());
@@ -452,6 +537,114 @@ impl Engine {
         Value::Object(id)
     }
 
+    // ------------------------------------------------------- host bindings
+
+    /// A fresh plain object, for host objects such as `document`.
+    pub fn create_object(&mut self) -> Value {
+        Value::Object(self.heap.alloc_plain())
+    }
+
+    /// Give the engine a host value natives can reach with [`Engine::host_mut`].
+    /// The browser stores its DOM here while a page's scripts run.
+    pub fn set_host<T: Any>(&mut self, host: T) {
+        self.host = Some(Box::new(host));
+    }
+
+    /// The host value, if it has the requested type.
+    pub fn host<T: Any>(&self) -> Option<&T> {
+        self.host.as_ref().and_then(|host| host.downcast_ref::<T>())
+    }
+
+    /// Mutable host value, for natives that change it.
+    pub fn host_mut<T: Any>(&mut self) -> Option<&mut T> {
+        self.host.as_mut().and_then(|host| host.downcast_mut::<T>())
+    }
+
+    /// Take the host value back out, leaving the engine without one.
+    pub fn take_host<T: Any>(&mut self) -> Option<T> {
+        self.host
+            .take()
+            .and_then(|host| host.downcast::<T>().ok())
+            .map(|host| *host)
+    }
+
+    /// Add a native getter for a host object property (`el.textContent`).
+    pub fn define_getter(&mut self, object: &Value, name: &str, function: NativeFn) {
+        if let Value::Object(id) = object {
+            let accessor = self.heap.alloc(Object::Native {
+                name: String::from(name),
+                function,
+                props: Vec::new(),
+            });
+            self.heap
+                .define_accessor(*id, name, Value::Object(accessor), true);
+        }
+    }
+
+    /// Add a native setter for a host object property.
+    pub fn define_setter(&mut self, object: &Value, name: &str, function: NativeFn) {
+        if let Value::Object(id) = object {
+            let accessor = self.heap.alloc(Object::Native {
+                name: String::from(name),
+                function,
+                props: Vec::new(),
+            });
+            self.heap
+                .define_accessor(*id, name, Value::Object(accessor), false);
+        }
+    }
+
+    /// Add a native method to a host object, e.g. `document.getElementById`.
+    pub fn define_method(&mut self, object: &Value, name: &str, function: NativeFn) {
+        if let Value::Object(id) = object {
+            let method = self.heap.alloc(Object::Native {
+                name: String::from(name),
+                function,
+                props: Vec::new(),
+            });
+            self.heap.set_property(*id, name, Value::Object(method));
+            self.heap.set_attributes(*id, name, Attr::hidden());
+        }
+    }
+
+    /// Set a property on a host object.
+    pub fn set_property_value(&mut self, object: &Value, name: &str, value: Value) {
+        if let Value::Object(id) = object {
+            self.heap.set_property(*id, name, value);
+        }
+    }
+
+    /// Attach an opaque host handle (a DOM node id, for example) to an object.
+    /// It is hidden from `for…in` and `Object.keys`.
+    pub fn set_host_handle(&mut self, object: &Value, handle: u64) {
+        if let Value::Object(id) = object {
+            self.heap
+                .set_property(*id, "$iron", Value::Number(handle as f64));
+            // Read-only and hidden: page code must not be able to forge a
+            // host handle and make a native index the wrong object.
+            self.heap.set_attributes(
+                *id,
+                "$iron",
+                Attr {
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            );
+        }
+    }
+
+    /// The handle stored by [`Engine::set_host_handle`], if any.
+    pub fn host_handle(&self, object: &Value) -> Option<u64> {
+        match object {
+            Value::Object(id) => match self.heap.get_property(*id, "$iron") {
+                Value::Number(handle) => Some(handle as u64),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------ running
 
     fn execute(&mut self, chunk: &Rc<Chunk>, env: Rc<ScopeEnv>) -> Result<Value, Unwind> {
@@ -597,7 +790,11 @@ impl Engine {
                     }
                     Op::GetGlobal(index) => {
                         let name = constant_string(chunk, index)?;
+                        self.last_global = Some(name.clone());
                         let value = self.global(&name);
+                        if value == Value::Undefined {
+                            self.push_missing(alloc::format!("global `{name}`"));
+                        }
                         stack.push(value);
                     }
                     Op::SetGlobal(index) | Op::DefineGlobal(index) => {
@@ -640,7 +837,12 @@ impl Engine {
                         let key = pop!();
                         let object = pop!();
                         let key = key.to_property_key(&self.heap);
+                        self.last_prop = Some(key.clone());
                         let value = self.get_property(&object, &key)?;
+                        if value == Value::Undefined {
+                            let base = object.to_js_string(&self.heap);
+                            self.push_missing(alloc::format!("{base}.{key}"));
+                        }
                         stack.push(value);
                     }
                     Op::SetProp => {
@@ -1098,6 +1300,10 @@ impl Engine {
                         self.yielded = Some(value);
                         return Ok(Some(Value::Undefined));
                     }
+                    Op::Await => {
+                        let value = pop!();
+                        stack.push(self.await_value(value)?);
+                    }
                     Op::YieldStar => {
                         let source = pop!();
                         let items = self.iterate(&source)?;
@@ -1181,7 +1387,23 @@ impl Engine {
                 Ok(Some(value)) => return Ok(value),
                 Ok(None) => {}
                 Err(unwind) => match unwind {
+                    // A JavaScript `throw` and an engine failure are both
+                    // catchable: the second one becomes a real `Error` object
+                    // so `try { … } catch (error) { error.message }` works.
                     Unwind::Throw(value) if !handlers.is_empty() => {
+                        self.last_caught = Some(value.to_js_string(&self.heap));
+                        let handler = handlers.pop().expect("handler");
+                        stack.truncate(handler.stack_len);
+                        if handler.is_finally {
+                            self.pending_completion = Some(Completion::Throw(value));
+                        } else {
+                            stack.push(value);
+                        }
+                        ip = handler.target;
+                    }
+                    Unwind::Error(error) if !handlers.is_empty() && !is_fatal_limit(&error) => {
+                        self.last_caught = Some(error.message.clone());
+                        let value = self.error_object_for(&error);
                         let handler = handlers.pop().expect("handler");
                         stack.truncate(handler.stack_len);
                         if handler.is_finally {
@@ -1198,6 +1420,92 @@ impl Engine {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// Build an `Error` object for the host, choosing the constructor name
+    /// from the message when it is obvious.
+    fn error_object_for(&mut self, error: &JsError) -> Value {
+        // A callback that threw a real error object arrives here as
+        // `"TypeError: …"`: keep its constructor and its clean message.
+        for name in [
+            "TypeError",
+            "RangeError",
+            "ReferenceError",
+            "SyntaxError",
+            "Error",
+        ] {
+            let prefix = alloc::format!("{name}: ");
+            if let Some(message) = error.message.strip_prefix(&prefix) {
+                let message = String::from(message);
+                return self.error_object(name, &message);
+            }
+        }
+        let name = if error.message.contains("call stack") {
+            "RangeError"
+        } else if error.message.contains("is not a function")
+            || error.message.starts_with("cannot ")
+            || error.message.contains("not a promise")
+        {
+            "TypeError"
+        } else {
+            "Error"
+        };
+        let message = error.message.clone();
+        self.error_object(name, &message)
+    }
+
+    fn error_object(&mut self, name: &str, message: &str) -> Value {
+        let id = self.heap.alloc(Object::Error {
+            name: String::from(name),
+            message: String::from(message),
+        });
+        Value::Object(id)
+    }
+
+    /// A promise settled as fulfilled (`1.0`) or rejected (`2.0`).
+    fn promise_object(&mut self, state: f64, value: Value) -> Value {
+        let id = self.heap.alloc_plain();
+        if let Value::Object(promise) = self.global("Promise")
+            && let Value::Object(prototype) = self.heap.get_property(promise, "prototype")
+        {
+            self.heap.set_prototype(id, prototype);
+        }
+        self.heap.set_property(id, "$state", Value::Number(state));
+        self.heap.set_property(id, "$value", value);
+        Value::Object(id)
+    }
+
+    /// `await value`: unwrap a promise, throwing its rejection. When the
+    /// promise is still waiting, its callbacks are run first; a promise that
+    /// only the host could settle is returned as it is (the engine cannot
+    /// suspend a whole frame yet).
+    fn await_value(&mut self, value: Value) -> Result<Value, Unwind> {
+        let id = match &value {
+            Value::Object(id)
+                if matches!(self.heap.get_property(*id, "$state"), Value::Number(_)) =>
+            {
+                *id
+            }
+            _ => return Ok(value),
+        };
+        let mut rounds = 0usize;
+        loop {
+            let state = match self.heap.get_property(id, "$state") {
+                Value::Number(state) => state,
+                _ => return Ok(value),
+            };
+            match state {
+                1.0 => return Ok(self.heap.get_property(id, "$value")),
+                2.0 => return Err(Unwind::Throw(self.heap.get_property(id, "$value"))),
+                _ => {
+                    if self.microtasks.is_empty() || rounds >= 1000 {
+                        return Ok(value);
+                    }
+                    rounds += 1;
+                    self.run_microtasks().map_err(Unwind::Error)?;
+                }
+            }
+        }
+    }
 
     fn unwind_error(&self, unwind: Unwind) -> JsError {
         match unwind {
@@ -1443,6 +1751,26 @@ impl Engine {
         if let Some((_, value)) = self.globals.iter().find(|(existing, _)| existing == name) {
             return value.clone();
         }
+        // `window` is the global object in a browser: `window.foo = 1` and a
+        // bare `foo` are the same binding. The host aliases them by putting
+        // its `window` object here; read through it when the flat table has
+        // no entry.
+        let window = self
+            .globals
+            .iter()
+            .find(|(existing, _)| existing == "window")
+            .and_then(|(_, value)| match value {
+                Value::Object(id) => Some(*id),
+                _ => None,
+            });
+        if let Some(window) = window
+            && name != "window"
+        {
+            let value = self.heap.get_property(window, name);
+            if value != Value::Undefined {
+                return value;
+            }
+        }
         if let Some((_, function)) = self.natives.iter().find(|(existing, _)| existing == name) {
             let function = *function;
             let id = self.heap.alloc(Object::Native {
@@ -1461,19 +1789,64 @@ impl Engine {
             .iter_mut()
             .find(|(existing, _)| existing == name)
         {
-            *slot = value;
+            *slot = value.clone();
         } else {
-            self.globals.push((String::from(name), value));
+            self.globals.push((String::from(name), value.clone()));
         }
+        // Keep `window` in step with the flat table so `window.name` answers
+        // even for globals defined after the object was linked.
+        if let Some(window) = self.window_id()
+            && name != "window"
+        {
+            self.heap.set_property(window, name, value);
+        }
+    }
+
+    /// ` (property `x` of global `Y`)` for call errors, when it is known.
+    fn call_detail(&self) -> alloc::string::String {
+        match (&self.last_prop, &self.last_global) {
+            (Some(property), Some(global)) => {
+                alloc::format!(" (property `{property}` of global `{global}`)")
+            }
+            (Some(property), None) => alloc::format!(" (property `{property}`)"),
+            _ => alloc::string::String::new(),
+        }
+    }
+
+    /// The `Object.prototype` object the host installed, if any.
+    fn object_prototype(&self) -> Option<ObjId> {
+        let Value::Object(object) = self.global_value("Object") else {
+            return None;
+        };
+        match self.heap.get_property(object, "prototype") {
+            Value::Object(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn window_id(&self) -> Option<ObjId> {
+        self.globals
+            .iter()
+            .find(|(name, _)| name == "window")
+            .and_then(|(_, value)| match value {
+                Value::Object(id) => Some(*id),
+                _ => None,
+            })
     }
 
     fn get_property(&mut self, object: &Value, key: &str) -> Result<Value, Unwind> {
         match object {
-            Value::Undefined | Value::Null => Err(type_error(&alloc::format!(
-                "cannot read `{}` of {}",
-                key,
-                object.to_js_string(&self.heap)
-            ))),
+            Value::Undefined | Value::Null => {
+                let origin = match &self.last_global {
+                    Some(name) => alloc::format!(" (global `{name}`)"),
+                    None => String::new(),
+                };
+                Err(type_error(&alloc::format!(
+                    "cannot read `{}` of {}{origin}",
+                    key,
+                    object.to_js_string(&self.heap)
+                )))
+            }
             Value::Str(text) => {
                 if key == "length" {
                     return Ok(Value::Number(text.chars().count() as f64));
@@ -1505,7 +1878,35 @@ impl Engine {
                         _ => None,
                     };
                 }
-                Ok(self.heap.get_property(*id, key))
+                let mut value = self.heap.get_property(*id, key);
+                // Every object answers `Object.prototype`'s methods
+                // (`hasOwnProperty`, `toString`, `valueOf`). Pages call them
+                // on functions and on objects built without a prototype.
+                if value == Value::Undefined
+                    && let Some(prototype) = self.object_prototype()
+                {
+                    value = self.heap.get_property(prototype, key);
+                }
+                // `Function.prototype.call/apply/bind`, shared by natives and
+                // closures. Pages (and Google's loader) rely on them.
+                if value == Value::Undefined
+                    && let Some(function) = function_method(key)
+                {
+                    let callable = matches!(
+                        self.heap.get(*id),
+                        Some(crate::value::Object::Function { .. })
+                            | Some(crate::value::Object::Native { .. })
+                    );
+                    if callable {
+                        let method = self.heap.alloc(crate::value::Object::Native {
+                            name: String::from(key),
+                            function,
+                            props: Vec::new(),
+                        });
+                        return Ok(Value::Object(method));
+                    }
+                }
+                Ok(value)
             }
             _ => Ok(Value::Undefined),
         }
@@ -1755,12 +2156,22 @@ impl Engine {
         this: Value,
         args: Vec<Value>,
     ) -> Result<Value, Unwind> {
+        self.call_value_inner(callee, this, args)
+    }
+
+    fn call_value_inner(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: Vec<Value>,
+    ) -> Result<Value, Unwind> {
         let id = match callee {
             Value::Object(id) => id,
             _ => {
                 return Err(type_error(&alloc::format!(
-                    "{} is not a function",
-                    callee.to_js_string(&self.heap)
+                    "{} is not a function{}",
+                    callee.to_js_string(&self.heap),
+                    self.call_detail()
                 )));
             }
         };
@@ -1781,6 +2192,13 @@ impl Engine {
             }
             Some(Object::Function { proto, env, .. }) => {
                 let proto = proto.clone();
+                // A plain call in sloppy mode receives the global object as
+                // `this`; page libraries rely on it (`this.gbar_`).
+                let this = if this.is_nullish() && !proto.is_arrow {
+                    self.global_this.clone()
+                } else {
+                    this
+                };
                 let parent = env.clone();
                 let frame_env = ScopeEnv::with_tdz(
                     proto.chunk.n_locals as usize,
@@ -1830,11 +2248,29 @@ impl Engine {
                     }));
                     return Ok(self.make_generator(index));
                 }
-                self.execute(&chunk, frame_env)
+                let outcome = self.execute(&chunk, frame_env);
+                if !proto.is_async {
+                    return outcome;
+                }
+                // An async function never unwinds: a throw rejects its promise.
+                match outcome {
+                    Ok(Value::Object(value))
+                        if matches!(self.heap.get_property(value, "$state"), Value::Number(_)) =>
+                    {
+                        Ok(Value::Object(value))
+                    }
+                    Ok(value) => Ok(self.promise_object(1.0, value)),
+                    Err(Unwind::Throw(value)) => Ok(self.promise_object(2.0, value)),
+                    Err(Unwind::Error(error)) => {
+                        let value = self.error_object_for(&error);
+                        Ok(self.promise_object(2.0, value))
+                    }
+                }
             }
             _ => Err(type_error(&alloc::format!(
-                "{} is not a function",
-                callee.to_js_string(&self.heap)
+                "{} is not a function{}",
+                callee.to_js_string(&self.heap),
+                self.call_detail()
             ))),
         }
     }
@@ -1981,6 +2417,64 @@ enum CompareKind {
     Ge,
 }
 
+fn function_method(key: &str) -> Option<NativeFn> {
+    match key {
+        "call" => Some(function_call),
+        "apply" => Some(function_apply),
+        "bind" => Some(function_bind),
+        _ => None,
+    }
+}
+
+fn function_call(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
+    let rest = args.get(1..).unwrap_or(&[]).to_vec();
+    engine.call_function(this, this_arg, rest)
+}
+
+fn function_apply(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
+    let rest = match args.get(1) {
+        Some(Value::Object(id)) => engine.heap().array_elements(*id).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    engine.call_function(this, this_arg, rest)
+}
+
+fn function_bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let bound = engine.heap_mut().alloc(crate::value::Object::Native {
+        name: String::from("bound"),
+        function: bound_function,
+        props: Vec::new(),
+    });
+    engine.heap_mut().set_property(bound, "$target", this);
+    engine.heap_mut().set_property(
+        bound,
+        "$this",
+        args.first().cloned().unwrap_or(Value::Undefined),
+    );
+    let rest = args.get(1..).unwrap_or(&[]).to_vec();
+    let list = engine.heap_mut().alloc_array(rest);
+    engine
+        .heap_mut()
+        .set_property(bound, "$args", Value::Object(list));
+    Ok(Value::Object(bound))
+}
+
+fn bound_function(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let Value::Object(id) = this else {
+        return Ok(Value::Undefined);
+    };
+    let target = engine.heap().get_property(id, "$target");
+    let this_arg = engine.heap().get_property(id, "$this");
+    let mut combined = match engine.heap().get_property(id, "$args") {
+        Value::Object(args_id) => engine.heap().array_elements(args_id).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    combined.extend(args.iter().cloned());
+    engine.call_function(target, this_arg, combined)
+}
+
 fn generator_index(engine: &Engine, this: &Value) -> Result<usize, JsError> {
     match this {
         Value::Object(id) => match engine.heap().get_property(*id, "$gen") {
@@ -2013,6 +2507,14 @@ fn generator_next(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Va
     };
     engine.pending_send = Some(args.first().cloned().unwrap_or(Value::Undefined));
     engine.resume_generator(index)
+}
+
+/// Limits that must stop the script even from inside a `try/catch`: letting a
+/// handler swallow them would turn a hostile loop into a hang.
+fn is_fatal_limit(error: &JsError) -> bool {
+    error.message.contains("step limit")
+        || error.message.contains("memory limit")
+        || error.message.contains("microtask loop")
 }
 
 fn type_error(message: &str) -> Unwind {

@@ -138,6 +138,31 @@ impl Document {
         id
     }
 
+    /// Allocates a node that is not attached to the tree yet, for
+    /// `createElement`/`createTextNode`. [`Document::insert`] attaches it, so
+    /// detached nodes are never reached by layout or painting.
+    pub fn create_detached(&mut self, kind: NodeKind) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        self.nodes.push(Node {
+            kind,
+            parent: None,
+            children: Vec::new(),
+        });
+        id
+    }
+
+    /// Moves `child` under `parent`, detaching it from its previous parent
+    /// first (what `appendChild` does).
+    pub fn insert(&mut self, parent: NodeId, child: NodeId) {
+        if let Some(previous) = self.nodes[child.0].parent {
+            self.nodes[previous.0]
+                .children
+                .retain(|&node| node != child);
+        }
+        self.nodes[child.0].parent = Some(parent);
+        self.nodes[parent.0].children.push(child);
+    }
+
     pub fn append_element(
         &mut self,
         parent: NodeId,

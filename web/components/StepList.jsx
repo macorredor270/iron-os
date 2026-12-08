@@ -5,7 +5,6 @@ import { useState } from "react";
 import { StateChip, cleanState } from "./StateChip";
 
 const FILTERS = [["all", "Todos"], ["todo", "Pendientes"], ["done", "Hechos"]];
-const bar = (f, w = 16) => "[" + "█".repeat(Math.round(f * w)) + "░".repeat(w - Math.round(f * w)) + "]";
 
 export default function StepList({ steps, links, current }) {
   const [filter, setFilter] = useState("all");
@@ -27,7 +26,7 @@ export default function StepList({ steps, links, current }) {
               <Link href={links[s.key]}>
                 <span className="num">{String(s.number).padStart(2, "0")}</span>
                 <span className="name">{s.name}</span>
-                <span className="ascii" aria-hidden="true">{bar(f)}</span>
+                <span className="mini" aria-hidden="true"><i style={{ width: `${Math.round(f * 100)}%` }} /></span>
                 <span className="gives">{s.gives} <span className="g">· {s.hoursText}{unit}{n ? ` · ${d}/${n} completas${part ? ` + ${part} en curso` : ""}` : ""}</span></span>
                 <span className="state"><StateChip state={s.state} /> {cleanState(s.state)}</span>
               </Link>

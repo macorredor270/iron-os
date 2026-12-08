@@ -7,10 +7,14 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iron_core::MemoryInfo;
 
+mod ahci;
+mod block;
 mod block_cache;
 mod ext2;
 mod interrupts;
 mod mm;
+mod nvme;
+mod pci;
 mod serial;
 mod threads;
 mod user;
@@ -76,11 +80,13 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         }
     }
 
-    match virtio_blk::init() {
+    match block::init() {
         Ok(true) => {
             block_cache::init();
-            if let Some((sectors, read_only, flush)) = virtio_blk::info() {
-                serial::write_str("[OK] VirtIO block device: ");
+            if let Some((sectors, read_only, flush)) = block::info() {
+                serial::write_str("[OK] Block device (");
+                serial::write_str(block::name());
+                serial::write_str("): ");
                 serial::write_dec(sectors);
                 serial::write_str(" sectors, 512-byte logical sectors, ");
                 serial::write_str(if read_only { "read-only" } else { "read/write" });
@@ -90,9 +96,9 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
                 serial::write_str("\n");
             }
         }
-        Ok(false) => serial::write_str("[INFO] No legacy VirtIO block device found\n"),
+        Ok(false) => serial::write_str("[INFO] No VirtIO, AHCI or NVMe block device found\n"),
         Err(message) => {
-            serial::write_str("[FAIL] VirtIO block initialization: ");
+            serial::write_str("[FAIL] Block device initialization: ");
             serial::write_str(message);
             serial::write_str("\n");
         }
@@ -362,8 +368,97 @@ impl iron_core::Console for X86Console {
                 }
                 true
             }
+            "ext2-crash-write" => {
+                match ext2::crash_write_test() {
+                    Ok(generation) => {
+                        serial::write_str("[OK] EXT2-CRASH-WROTE gen=");
+                        serial::write_dec(generation as u64);
+                        serial::write_str("\n");
+                    }
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext2 crash writer: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
+            "ext2-crash-check" => {
+                match ext2::crash_check_test() {
+                    Ok(generation) => {
+                        serial::write_str("[OK] EXT2-CRASH-OK gen=");
+                        serial::write_dec(generation as u64);
+                        serial::write_str("\n");
+                    }
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext2 crash recovery: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
+            "ext2-stress-test" => {
+                match ext2::stress_test() {
+                    Ok(files) => {
+                        serial::write_str("[OK] EXT2-STRESS-OK files=");
+                        serial::write_dec(files as u64);
+                        serial::write_str("\n");
+                    }
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext2 stress test: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
+            "ext2-multigroup-test" => {
+                match ext2::multi_group_test() {
+                    Ok((groups, size)) => {
+                        serial::write_str("[OK] EXT2-MULTIGROUP-OK groups=");
+                        serial::write_dec(groups as u64);
+                        serial::write_str(" size=");
+                        serial::write_dec(size as u64);
+                        serial::write_str("\n");
+                    }
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext2 multi-group test: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
+            "ext2-part-test" => {
+                match ext2::partition_test() {
+                    Ok(base) => {
+                        serial::write_str("[OK] EXT2-PART-OK base=");
+                        serial::write_dec(base);
+                        serial::write_str("\n");
+                    }
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext2 partition test: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
+            "ext2-live-test" => {
+                match ext2::live_sync_test() {
+                    Ok(true) => serial::write_str("[OK] EXT2-LIVE-PERSIST-OK\n"),
+                    Ok(false) => serial::write_str("[OK] EXT2-LIVE-WRITE-OK (reboot to verify)\n"),
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext2 live mount test: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
             "guardian-protect-test" => {
-                match virtio_blk::guardian_protection_test() {
+                match block::guardian_protection_test() {
                     Ok(true) => serial::write_str("[OK] GUARDIAN-ZONE-READONLY\n"),
                     Ok(false) => {
                         serial::write_str("[FAIL] Guardian zone protection was bypassed\n")

@@ -4,7 +4,7 @@
 
 IRON OS es un **sistema operativo escrito desde cero en Rust**. No es una distribución de Linux ni un Linux modificado: el kernel (IRON Core), los cargadores y el entorno de recuperación (IRON Guardian) están en este repositorio.
 
-IRON OS implementa partes del ABI de Linux. Ya ejecuta ELF estáticos de usuario, llamadas de archivos y procesos como `fork`, `vfork`, `execve` y `wait4`; también gestiona grupos y sesiones con `setpgid`, `getpgid`, `getpgrp`, `getsid` y `setsid`. Esto no significa que ejecute cualquier binario Linux: faltan señales completas, memoria compartida entre hilos, ELF dinámico, almacenamiento persistente y red.
+IRON OS implementa partes del ABI de Linux. Ya ejecuta ELF estáticos de usuario, llamadas de archivos y procesos como `fork`, `vfork`, `execve` y `wait4`; también gestiona grupos y sesiones con `setpgid`, `getpgid`, `getpgrp`, `getsid` y `setsid`. Esto no significa que ejecute cualquier binario Linux: faltan señales avanzadas, hilos POSIX, ELF dinámico completo, el montaje vivo del sistema de archivos y sockets de servidor.
 
 El objetivo prioritario son servidores y entornos de desarrollo. Después llegarán Raspberry Pi y escritorio, cuando exista soporte real de firmware y dispositivos para cada modelo.
 
@@ -51,7 +51,7 @@ BIOS Legacy
   → IRON Core x86-64 o x86-32
 ```
 
-Guardian también permite `restore`. Los hashes detectan cambios respecto a la tabla almacenada, pero no son firmas: el disco completo y sus tablas no tienen todavía una raíz de confianza autenticada. La zona de Guardian aún no está protegida frente a escrituras del propio kernel; eso depende de H8/G2.
+Guardian también permite `restore`. Los hashes detectan cambios respecto a la tabla almacenada, pero no son firmas: el disco completo y sus tablas no tienen todavía una raíz de confianza autenticada. Desde G2, el despachador de bloques rechaza las escrituras del kernel en la zona de Guardian, también desde root, para los tres drivers (VirtIO, AHCI y NVMe).
 
 ### ARM
 
@@ -82,11 +82,11 @@ Cada arquitectura aporta las piezas específicas de su hardware: tablas de pági
 ## 5. Las piezas de IRON Core
 
 - **Memoria y procesos.** Cada proceso tiene su propio espacio de direcciones. El ELF loader prepara la pila inicial, `argv`, `envp` y `auxv`. `fork` copia las páginas de usuario; `execve` reemplaza la imagen; `wait4` recoge procesos terminados. Los punteros de usuario se validan en los límites de syscall.
-- **Límites de proceso.** Los procesos pueden heredar descriptores y directorio actual. Se conservan estados zombie hasta `wait4`, que devuelve `rusage` con CPU de usuario y sistema. `vfork` comparte temporalmente la memoria y bloquea al padre hasta `execve` o salida. Hay futex privado, `eventfd2`, `epoll`, grupos/sesiones y job control (`Ctrl-Z`, `bg`/`fg`, `Ctrl-C`); `CLONE_VM` por sí solo, `CLONE_THREAD`, `CLONE_CHILD_CLEARTID`, futex compartido y robust-futex registration siguen pendientes.
+- **Límites de proceso.** Los procesos pueden heredar descriptores y directorio actual. Se conservan estados zombie hasta `wait4`, que devuelve `rusage` con CPU de usuario y sistema. `vfork` comparte temporalmente la memoria y bloquea al padre hasta `execve` o salida. Hay futex privado, `eventfd2`, `epoll`, grupos/sesiones y job control (`Ctrl-Z`, `bg`/`fg`, `Ctrl-C`); `CLONE_CHILD_CLEARTID` ya funciona; `CLONE_VM` por sí solo, `CLONE_THREAD`, futex compartido y robust-futex registration siguen pendientes.
 - **Page protections.** `mmap` acepta mapas anónimos privados y mapas privados de archivos regulares del VFS (`MAP_PRIVATE`), copiando el contenido a páginas privadas. `PROT_READ` se combina opcionalmente con `PROT_WRITE` o `PROT_EXEC`, nunca ambos (W^X). `MAP_SHARED`, `PROT_NONE` y permisos solo-escritura/solo-ejecución devuelven `ENOSYS`. `munmap` valida overflow, alineación y longitud no nula; `mprotect` aplica solo permisos representables y `madvise` solo consejos no mutantes. La protección NX depende de la arquitectura; x86-32 no tiene NX en su modo de paginación.
 - **Interrupciones y tiempo.** APIC en x86 y GICv2/timer genérico en AArch64; tick de 100 Hz. La planificación actual utiliza una CPU. En ARM, los núcleos secundarios se aparcan.
 - **Planificador.** Round-robin preventivo, quantum de 10 ms, `sleep_ms`, `yield_now` y esperas por eventos que no consumen CPU.
-- **VFS y descriptores.** Árbol en memoria con reglas de rutas Linux, initramfs CPIO, descriptores por proceso, enlaces y dispositivos básicos. Sobre VirtIO-blk hay caché write-back y ext2 con importación/sync explícito (altas, borrados, renombrados, truncados y symlinks persistentes tras reiniciar); no es todavía un montaje vivo.
+- **VFS y descriptores.** Árbol en memoria con reglas de rutas Linux, initramfs CPIO, descriptores por proceso, enlaces y dispositivos básicos. Sobre el disco (VirtIO-blk, AHCI o NVMe, elegido por `block.rs`) hay caché write-back y un montaje vivo de ext2/ext4: al montar se importa `/mnt` y un hilo persiste cada 200 ms solo las rutas que cambiaron (altas, borrados, renombrados, truncados y symlinks), con `FLUSH` por pasada y un journal de redo de una ranura (`.iron-journal`) que se reproduce al montar tras un corte; `sync-ext2` fuerza una pasada completa. Las extensiones ext4 soportadas son `extent` (árbol de extents, con crecimiento de hoja) y `flex_bg`; `64bit`, `metadata_csum`, `has_journal` y `dir_index` se rechazan al montar. El volumen puede estar en el disco entero o en una partición MBR/GPT.
 - **Pipes y TTY.** `pipe`/`pipe2`, lectura y escritura bloqueantes/no bloqueantes, EOF/EPIPE y `poll`/`ppoll` con espera. La consola y los PTY Unix98 (`/dev/ptmx`, `/dev/pts/N`) tienen `termios` canónico/raw, `ECHO`/`ECHOE`, `ISIG`, las cuatro combinaciones `VMIN`/`VTIME`, terminal de control y grupos foreground. El job control (`Ctrl-Z`, `bg`/`fg`, `Ctrl-C`) está probado en las tres arquitecturas; faltan opciones menores de la disciplina de línea.
 - **Texto y criptografía.** UTF-8/UTF-16, SHA-256, HMAC y PBKDF2 con vectores conocidos. ChaCha20 sembrado desde virtio-rng respalda `getrandom` seguro, `/dev/random` y `/dev/urandom`; sin semilla devuelven `ENOSYS` en lugar de bytes predecibles. `GRND_INSECURE` usa el xorshift por proceso, apto solo para usos no criptográficos.
 - **IRON Guardian.** Mantiene copias conocidas de kernels en una zona del disco, compara SHA-256, y ofrece recuperación con contraseña PBKDF2-HMAC-SHA256. La contraseña y los hashes no convierten el disco en un arranque autenticado: faltan firmas, Secure Boot y protección de la zona frente al sistema en ejecución.
@@ -103,7 +103,7 @@ Cada arquitectura aporta las piezas específicas de su hardware: tablas de pági
 - Una sola CPU activa; SMP pendiente.
 - Sólo arranque BIOS/Legacy en x86; UEFI previsto en H14.
 - En x86-32 se usan como máximo 1792 MiB de RAM.
-- VFS en RAM e initramfs, con persistencia VirtIO/ext2 por importación y sync explícitos; faltan el montaje vivo y más drivers de disco.
+- VFS en RAM e initramfs, con ext2/ext4 montados en vivo sobre VirtIO, AHCI o NVMe, escritura incremental, journal de redo, particiones MBR/GPT, volúmenes multigrupo y extents de ext4; faltan `64bit`, `metadata_csum`, journal de ext4 y `dir_index`.
 - Red cliente (VirtIO-net, IPv4, TCP, DHCP, DNS, sockets con `poll`/`epoll`); faltan servidor TCP (`bind`/`listen`/`accept`), loopback, IPv6, SSH y servicios de red.
 - Señales avanzadas (`SA_SIGINFO`, altstack, señales por hilo) y cargador ELF dinámico completo (relocations, TLS, `DT_NEEDED`) pendientes; la transferencia inicial `PT_INTERP` sí existe. PTY, shell propia, job control y sandbox por programa ya funcionan.
 - Sin usuarios/grupos reales: las syscalls de UID/GID devuelven 0.

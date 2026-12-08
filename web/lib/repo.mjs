@@ -24,9 +24,10 @@ const OBJECTIVE_STEP = {
 };
 
 const plain = (cell) => cell.replace(/\*\*|`/g, "").trim();
+const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function section(text, heading) {
-  const start = text.search(new RegExp(`^## ${heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n`, "m"));
+  const start = text.search(new RegExp(`^## ${escape(heading)}\\n`, "m"));
   if (start === -1) fail(`docs/PLAN.md has no '## ${heading}' section`);
   const rest = text.slice(start).split("\n").slice(1).join("\n");
   const end = rest.search(/^## /m);
@@ -41,14 +42,30 @@ function hours(cell) {
 
 /** [done, partial, total] numbered sub-items of a "### CODE …" section. */
 function substeps(text, code) {
-  const esc = code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const start = text.search(new RegExp(`^### ${esc} `, "m"));
+  const start = text.search(new RegExp(`^#{2,4} ${escape(code)}[ —]`, "m"));
   if (start === -1) return [0, 0, 0];
   const rest = text.slice(start).split("\n").slice(1).join("\n");
-  const end = rest.search(/^##+ /m);
+  // The section ends at the next level-2 or level-3 heading. Level-4 headings
+  // (#### H9.1) belong to the same step, and their numbered items count too.
+  const end = rest.search(/^#{2,3} /m);
   const body = end === -1 ? rest : rest.slice(0, end);
-  const items = [...body.matchAll(new RegExp(`^- (✅|🔄|⏳) \\*\\*${esc}\\.\\d`, "gm"))].map((m) => m[1]);
+  const items = [...body.matchAll(new RegExp(`^\\s*- (✅|🔄|⏳) \\*\\*${escape(code)}\\.\\d`, "gm"))].map((m) => m[1]);
   return [items.filter((s) => s === "✅").length, items.filter((s) => s === "🔄").length, items.length];
+}
+
+/** The browser phases B1–B8 listed under "### Fases del navegador". */
+function browserPhases(text) {
+  const start = text.search(/^#{2,4} Fases del navegador\s*$/m);
+  if (start === -1) return [];
+  const rest = text.slice(start).split("\n").slice(1).join("\n");
+  const end = rest.search(/^#{2,3} /m);
+  const body = end === -1 ? rest : rest.slice(0, end);
+  const phases = [];
+  for (const line of body.split("\n")) {
+    const m = line.match(/^\s*- (✅|🔄|⏳) \*\*(B\d+) — (.+?):\*\*/);
+    if (m) phases.push({ state: m[1], code: m[2], title: m[3] });
+  }
+  return phases;
 }
 
 export function readPlan(root) {
@@ -92,7 +109,7 @@ export function readPlan(root) {
   if (!objectives.length) fail("no final objectives found at the top of docs/PLAN.md");
   const keys = new Set(steps.map((s) => s.key));
   for (const o of objectives) if (!keys.has(o.step)) fail(`objective step ${o.step} is not in the work order table`);
-  return { steps, objectives };
+  return { steps, objectives, browser: browserPhases(text) };
 }
 
 const FEATURED = new Set(["README.es.md", "README.md", "docs/PLAN.md", "docs/SISTEMA.md", "CHANGELOG.md"]);

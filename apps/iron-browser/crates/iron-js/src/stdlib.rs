@@ -469,6 +469,47 @@ fn string_concat(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
     Ok(Value::str(&text))
 }
 
+fn object_prototype_methods() -> &'static [(&'static str, NativeFn)] {
+    &[
+        ("hasOwnProperty", object_has_own_property),
+        ("isPrototypeOf", object_never),
+        ("propertyIsEnumerable", object_always),
+        ("toString", object_to_string),
+        ("toLocaleString", object_to_string),
+        ("valueOf", object_value_of),
+    ]
+}
+
+fn object_has_own_property(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let key = text_argument(engine, args, 0);
+    let Value::Object(id) = this else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(
+        engine.heap().own_keys(id).iter().any(|own| own == &key),
+    ))
+}
+
+fn object_never(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Bool(false))
+}
+
+fn object_always(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Bool(true))
+}
+
+fn object_to_string(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::str("[object Object]"))
+}
+
+fn object_value_of(_engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(this)
+}
+
 pub fn array_methods() -> &'static [(&'static str, NativeFn)] {
     &[
         ("push", array_push),
@@ -525,6 +566,8 @@ pub fn string_methods() -> &'static [(&'static str, NativeFn)] {
         ("at", string_at),
         ("match", string_match),
         ("search", string_search),
+        ("isWellFormed", string_is_well_formed),
+        ("toWellFormed", string_to_well_formed),
     ]
 }
 
@@ -1404,6 +1447,30 @@ fn is_finite(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value,
 fn set_method(engine: &mut Engine, id: ObjId, name: &str, function: NativeFn) {
     let method = native_object(engine, name, function);
     engine.heap_mut().set_property(id, name, method);
+}
+
+/// Gives a constructor a `prototype` object with the collection methods.
+/// Pages feature-test `Map.prototype.entries` and `Set.prototype.entries`.
+fn install_collection_prototype(
+    engine: &mut Engine,
+    constructor: &Value,
+    methods: &[(&str, NativeFn)],
+) {
+    let Value::Object(constructor) = constructor else {
+        return;
+    };
+    let constructor = *constructor;
+    let prototype = engine.heap_mut().alloc_plain();
+    for (name, function) in methods {
+        let method = native_object(engine, name, *function);
+        engine.heap_mut().set_property(prototype, name, method);
+    }
+    engine
+        .heap_mut()
+        .set_property(prototype, "constructor", Value::Object(constructor));
+    engine
+        .heap_mut()
+        .set_property(constructor, "prototype", Value::Object(prototype));
 }
 
 fn map_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -2461,7 +2528,7 @@ fn number_is_safe_integer(
 
 fn array_from(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let source = argument(args, 0);
-    let values = match &source {
+    let mut values = match &source {
         Value::Object(id) => match engine.heap().get(*id) {
             Some(Object::Array(_)) => engine.heap().array_elements(*id).unwrap_or_default(),
             _ => {
@@ -2477,6 +2544,18 @@ fn array_from(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value
         Value::Str(text) => text.chars().map(|c| Value::str(&c.to_string())).collect(),
         _ => Vec::new(),
     };
+    // `Array.from(iterable, fn)` maps every element through `fn`.
+    if let Some(mapper) = args.get(1).cloned()
+        && matches!(mapper, Value::Object(_))
+    {
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = engine.call_function(
+                mapper.clone(),
+                Value::Undefined,
+                alloc::vec![value.clone(), Value::Number(index as f64)],
+            )?;
+        }
+    }
     Ok(make_array(engine, values))
 }
 
@@ -3253,6 +3332,98 @@ fn promise_static_reject(
     Ok(Value::Object(id))
 }
 
+// ------------------------------------------------------- URI encoding
+
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-encode a string the way `encodeURI`/`encodeURIComponent` do.
+fn encode_uri_text(text: &str, component: bool) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        let unreserved = ch.is_ascii_alphanumeric()
+            || matches!(ch, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')');
+        let reserved = !component
+            && matches!(
+                ch,
+                ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '#'
+            );
+        if unreserved || reserved {
+            out.push(ch);
+        } else {
+            let mut buffer = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buffer).as_bytes() {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn decode_uri_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+            {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_uri(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::str(&encode_uri_text(
+        &text_argument(engine, args, 0),
+        false,
+    )))
+}
+
+fn encode_uri_component(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::str(&encode_uri_text(
+        &text_argument(engine, args, 0),
+        true,
+    )))
+}
+
+fn decode_uri(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::str(&decode_uri_text(&text_argument(
+        engine, args, 0,
+    ))))
+}
+
+fn decode_uri_component(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::str(&decode_uri_text(&text_argument(
+        engine, args, 0,
+    ))))
+}
+
 // ------------------------------------------------------------------ Object
 
 fn object_keys(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -3327,6 +3498,23 @@ fn object_define_property(
             ));
         }
     };
+    // An accessor descriptor installs `get`/`set` instead of a data property.
+    let getter = engine.heap().get_property(descriptor, "get");
+    let setter = engine.heap().get_property(descriptor, "set");
+    let callable = |value: &Value| matches!(value, Value::Object(_));
+    if callable(&getter) || callable(&setter) {
+        if callable(&getter) {
+            engine
+                .heap_mut()
+                .define_accessor(target, &key, getter, true);
+        }
+        if callable(&setter) {
+            engine
+                .heap_mut()
+                .define_accessor(target, &key, setter, false);
+        }
+        return Ok(Value::Object(target));
+    }
     let value = engine.heap().get_property(descriptor, "value");
     engine.heap_mut().set_property(target, &key, value);
     let flag = |name: &str, engine: &Engine| engine.heap().get_property(descriptor, name).truthy();
@@ -3346,6 +3534,390 @@ fn object_freeze(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Va
         }
     }
     Ok(argument(args, 0))
+}
+
+fn object_set_prototype_of(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let (Value::Object(target), Value::Object(proto)) = (argument(args, 0), argument(args, 1)) {
+        engine.heap_mut().set_prototype(target, proto);
+    }
+    Ok(argument(args, 0))
+}
+
+fn object_define_properties(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Value::Object(target) = argument(args, 0) else {
+        return Err(JsError::new(
+            "Object.defineProperties needs an object",
+            0,
+            0,
+        ));
+    };
+    let Value::Object(descriptors) = argument(args, 1) else {
+        return Ok(Value::Object(target));
+    };
+    for key in engine.heap().own_keys(descriptors) {
+        let Value::Object(descriptor) = engine.heap().get_property(descriptors, &key) else {
+            continue;
+        };
+        let value = engine.heap().get_property(descriptor, "value");
+        engine.heap_mut().set_property(target, &key, value);
+    }
+    Ok(Value::Object(target))
+}
+
+fn string_is_well_formed(
+    _engine: &mut Engine,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::Bool(true))
+}
+
+fn string_to_well_formed(
+    engine: &mut Engine,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let text = string_this(engine, &this)?;
+    Ok(Value::str(&text))
+}
+
+fn object_is_extensible(
+    _engine: &mut Engine,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::Bool(true))
+}
+
+fn object_is_sealed(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Bool(false))
+}
+
+fn object_get_own_property_descriptor(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(Value::Object(id)) = args.first() else {
+        return Ok(Value::Undefined);
+    };
+    let key = text_argument(engine, args, 1);
+    if engine.heap().get_property(*id, &key) == Value::Undefined
+        && !engine.heap().own_keys(*id).iter().any(|own| own == &key)
+    {
+        return Ok(Value::Undefined);
+    }
+    let descriptor = engine.create_object();
+    let value = engine.heap().get_property(*id, &key);
+    engine.set_property_value(&descriptor, "value", value);
+    engine.set_property_value(&descriptor, "writable", Value::Bool(true));
+    engine.set_property_value(&descriptor, "enumerable", Value::Bool(true));
+    engine.set_property_value(&descriptor, "configurable", Value::Bool(true));
+    Ok(descriptor)
+}
+
+// ------------------------------------------------------------- text and base64
+
+fn text_encoder_constructor(
+    engine: &mut Engine,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let encoder = engine.create_object();
+    engine.set_property_value(&encoder, "encoding", Value::str("utf-8"));
+    engine.define_method(&encoder, "encode", text_encode);
+    Ok(encoder)
+}
+
+fn text_decoder_constructor(
+    engine: &mut Engine,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let decoder = engine.create_object();
+    engine.set_property_value(&decoder, "encoding", Value::str("utf-8"));
+    engine.define_method(&decoder, "decode", text_decode);
+    Ok(decoder)
+}
+
+fn text_encode(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let text = text_argument(engine, args, 0);
+    let mut bytes = Vec::new();
+    for character in text.chars() {
+        let mut buffer = [0u8; 4];
+        bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+    }
+    let length = bytes.len() as f64;
+    let values: Vec<Value> = bytes
+        .into_iter()
+        .map(|byte| Value::Number(f64::from(byte)))
+        .collect();
+    let encoded = engine.heap_mut().alloc_array(values);
+    engine
+        .heap_mut()
+        .set_property(encoded, "byteLength", Value::Number(length));
+    Ok(Value::Object(encoded))
+}
+
+fn text_decode(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let bytes = match args.first() {
+        Some(Value::Object(id)) => engine.heap().array_elements(*id).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let bytes: Vec<u8> = bytes
+        .into_iter()
+        .map(|value| value.to_number(engine.heap()).unwrap_or(0.0) as u8)
+        .collect();
+    Ok(Value::str(String::from_utf8_lossy(&bytes).as_ref()))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        out.push(ALPHABET[(a >> 2) as usize] as char);
+        out.push(ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(((b & 15) << 2) | (c >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(c & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn btoa(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let text = text_argument(engine, args, 0);
+    let bytes: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
+    Ok(Value::str(&base64_encode(&bytes)))
+}
+
+fn atob(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let text = text_argument(engine, args, 0);
+    let mut bytes = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for character in text.bytes() {
+        let value = match character {
+            b'A'..=b'Z' => character - b'A',
+            b'a'..=b'z' => character - b'a' + 26,
+            b'0'..=b'9' => character - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Ok(Value::str(String::from_utf8_lossy(&bytes).as_ref()))
+}
+
+fn big_int(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let number = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(number))
+}
+
+// --------------------------------------------------------------- typed arrays
+
+#[derive(Clone, Copy)]
+enum TypedElement {
+    Uint8,
+    Uint8Clamped,
+    Int8,
+    Uint16,
+    Int16,
+    Uint32,
+    Int32,
+    Float32,
+    Float64,
+}
+
+impl TypedElement {
+    fn bytes(self) -> f64 {
+        match self {
+            TypedElement::Uint8 | TypedElement::Uint8Clamped | TypedElement::Int8 => 1.0,
+            TypedElement::Uint16 | TypedElement::Int16 => 2.0,
+            TypedElement::Uint32 | TypedElement::Int32 | TypedElement::Float32 => 4.0,
+            TypedElement::Float64 => 8.0,
+        }
+    }
+
+    fn normalize(self, value: f64) -> f64 {
+        match self {
+            TypedElement::Uint8 => value as i64 as u8 as f64,
+            TypedElement::Uint8Clamped => value.clamp(0.0, 255.0) as u8 as f64,
+            TypedElement::Int8 => value as i64 as u8 as i8 as f64,
+            TypedElement::Uint16 => value as i64 as u16 as f64,
+            TypedElement::Int16 => value as i64 as u16 as i16 as f64,
+            TypedElement::Uint32 => value as i64 as u32 as f64,
+            TypedElement::Int32 => value as i64 as u32 as i32 as f64,
+            TypedElement::Float32 | TypedElement::Float64 => value,
+        }
+    }
+}
+
+/// A typed array is represented as an ordinary array of numbers with the
+/// `byteLength` an indexed view reports; `set` copies through `Array` methods.
+fn typed_array(
+    engine: &mut Engine,
+    args: &[Value],
+    element: TypedElement,
+) -> Result<Value, JsError> {
+    let values = match argument(args, 0) {
+        Value::Number(length) => {
+            let length = if length > 0.0 { length as usize } else { 0 };
+            let length = length.min(1_000_000);
+            let mut values = Vec::with_capacity(length);
+            values.resize(length, Value::Number(0.0));
+            values
+        }
+        Value::Object(id) => {
+            let source = engine.heap().array_elements(id).unwrap_or_default();
+            let mut values = Vec::with_capacity(source.len());
+            for value in source {
+                let number = value.to_number(engine.heap()).unwrap_or(0.0);
+                values.push(Value::Number(element.normalize(number)));
+            }
+            values
+        }
+        _ => Vec::new(),
+    };
+    let length = values.len() as f64;
+    let array = engine.heap_mut().alloc_array(values);
+    engine
+        .heap_mut()
+        .set_property(array, "byteLength", Value::Number(length * element.bytes()));
+    engine
+        .heap_mut()
+        .set_property(array, "byteOffset", Value::Number(0.0));
+    let buffer = engine.heap_mut().alloc_array(Vec::new());
+    engine
+        .heap_mut()
+        .set_property(array, "buffer", Value::Object(buffer));
+    Ok(Value::Object(array))
+}
+
+fn uint8_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Uint8)
+}
+
+fn int8_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Int8)
+}
+
+fn uint8_clamped_array(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Uint8Clamped)
+}
+
+fn uint16_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Uint16)
+}
+
+fn int16_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Int16)
+}
+
+fn uint32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Uint32)
+}
+
+fn int32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Int32)
+}
+
+fn float32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Float32)
+}
+
+fn float64_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    typed_array(engine, args, TypedElement::Float64)
+}
+
+fn array_buffer_constructor(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let length = argument(args, 0).to_number(engine.heap()).unwrap_or(0.0);
+    let length = if length > 0.0 { length as usize } else { 0 };
+    let length = length.min(1_000_000);
+    let mut bytes = Vec::with_capacity(length);
+    bytes.resize(length, Value::Number(0.0));
+    let buffer = engine.heap_mut().alloc_array(bytes);
+    engine
+        .heap_mut()
+        .set_property(buffer, "byteLength", Value::Number(length as f64));
+    Ok(Value::Object(buffer))
+}
+
+fn data_view_constructor(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let buffer = argument(args, 0);
+    let view = engine.create_object();
+    engine.set_property_value(&view, "buffer", buffer);
+    engine.set_property_value(&view, "byteOffset", Value::Number(0.0));
+    engine.set_property_value(&view, "byteLength", Value::Number(0.0));
+    for name in [
+        "getUint8",
+        "getInt8",
+        "getUint16",
+        "getInt16",
+        "getUint32",
+        "getInt32",
+        "getFloat32",
+        "getFloat64",
+    ] {
+        engine.define_method(&view, name, byte_view_get);
+    }
+    for name in [
+        "setUint8",
+        "setInt8",
+        "setUint16",
+        "setInt16",
+        "setUint32",
+        "setInt32",
+        "setFloat32",
+        "setFloat64",
+    ] {
+        engine.define_method(&view, name, byte_view_set);
+    }
+    Ok(view)
+}
+
+fn byte_view_get(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Number(0.0))
+}
+
+fn byte_view_set(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Undefined)
 }
 
 // ------------------------------------------------------------------ Array/String static
@@ -3487,7 +4059,19 @@ pub fn install_stdlib(engine: &mut Engine) {
             ("assign", object_assign),
             ("defineProperty", object_define_property),
             ("freeze", object_freeze),
+            ("seal", object_freeze),
+            ("preventExtensions", object_freeze),
+            ("isExtensible", object_is_extensible),
+            ("isSealed", object_is_sealed),
+            ("isFrozen", object_is_sealed),
+            ("getOwnPropertyNames", object_keys),
+            (
+                "getOwnPropertyDescriptor",
+                object_get_own_property_descriptor,
+            ),
             ("getPrototypeOf", object_get_prototype_of),
+            ("setPrototypeOf", object_set_prototype_of),
+            ("defineProperties", object_define_properties),
             ("hasOwn", object_has_own),
             ("entries", object_entries),
         ],
@@ -3572,9 +4156,80 @@ pub fn install_stdlib(engine: &mut Engine) {
     }
     engine.set_global_value("Symbol", symbol_function);
     let map_object = native_object(engine, "Map", map_constructor);
+    install_collection_prototype(
+        engine,
+        &map_object,
+        &[
+            ("set", map_set as NativeFn),
+            ("get", map_get),
+            ("has", map_has),
+            ("delete", map_delete),
+            ("clear", map_clear),
+            ("keys", map_keys),
+            ("values", map_values),
+            ("entries", map_entries_method),
+            ("forEach", map_for_each),
+        ],
+    );
     engine.set_global_value("Map", map_object);
     let set_object = native_object(engine, "Set", set_constructor);
+    install_collection_prototype(
+        engine,
+        &set_object,
+        &[
+            ("add", set_add as NativeFn),
+            ("has", set_has),
+            ("delete", set_delete),
+            ("values", set_values),
+            ("keys", set_values),
+            ("entries", set_entries),
+            ("forEach", set_for_each),
+        ],
+    );
     engine.set_global_value("Set", set_object);
+    for (name, function, bytes) in [
+        ("Uint8Array", uint8_array as NativeFn, 1.0),
+        ("Int8Array", int8_array, 1.0),
+        ("Uint8ClampedArray", uint8_clamped_array, 1.0),
+        ("Uint16Array", uint16_array, 2.0),
+        ("Int16Array", int16_array, 2.0),
+        ("Uint32Array", uint32_array, 4.0),
+        ("Int32Array", int32_array, 4.0),
+        ("Float32Array", float32_array, 4.0),
+        ("Float64Array", float64_array, 8.0),
+    ] {
+        let constructor = native_object(engine, name, function);
+        if let Value::Object(id) = &constructor {
+            let id = *id;
+            let prototype = engine.heap_mut().alloc_plain();
+            engine
+                .heap_mut()
+                .set_property(prototype, "BYTES_PER_ELEMENT", Value::Number(bytes));
+            engine
+                .heap_mut()
+                .set_property(id, "prototype", Value::Object(prototype));
+            engine
+                .heap_mut()
+                .set_property(id, "BYTES_PER_ELEMENT", Value::Number(bytes));
+        }
+        engine.set_global_value(name, constructor);
+    }
+    let array_buffer = native_object(engine, "ArrayBuffer", array_buffer_constructor);
+    engine.set_global_value("ArrayBuffer", array_buffer);
+    let data_view = native_object(engine, "DataView", data_view_constructor);
+    engine.set_global_value("DataView", data_view);
+    let text_encoder = native_object(engine, "TextEncoder", text_encoder_constructor);
+    engine.set_global_value("TextEncoder", text_encoder);
+    let text_decoder = native_object(engine, "TextDecoder", text_decoder_constructor);
+    engine.set_global_value("TextDecoder", text_decoder);
+    for (name, function) in [
+        ("btoa", btoa as NativeFn),
+        ("atob", atob),
+        ("BigInt", big_int),
+    ] {
+        let object = native_object(engine, name, function);
+        engine.set_global_value(name, object);
+    }
     let boolean_constructor_object = native_object(engine, "Boolean", boolean_constructor);
     engine.set_global_value("Boolean", boolean_constructor_object);
     let regexp_object = native_object(engine, "RegExp", regexp_constructor);
@@ -3584,6 +4239,37 @@ pub fn install_stdlib(engine: &mut Engine) {
         install(engine, id, &[("now", date_now), ("parse", date_parse)]);
     }
     engine.set_global_value("Date", date_object);
+
+    // Every constructor exposes a `prototype` object: pages feature-test
+    // `Array.prototype.fill`, `String.prototype.trim`, `Map.prototype.entries`.
+    for name in [
+        "Object", "Array", "String", "Number", "Boolean", "RegExp", "Date",
+    ] {
+        let constructor = engine.global_value(name);
+        if let Value::Object(id) = constructor {
+            let prototype = engine.heap_mut().alloc_plain();
+            engine
+                .heap_mut()
+                .set_property(prototype, "constructor", Value::Object(id));
+            engine
+                .heap_mut()
+                .set_property(id, "prototype", Value::Object(prototype));
+        }
+    }
+    for (name, methods) in [
+        ("Object", object_prototype_methods()),
+        ("Array", array_methods()),
+        ("String", string_methods()),
+        ("RegExp", regex_methods()),
+    ] {
+        let Value::Object(constructor) = engine.global_value(name) else {
+            continue;
+        };
+        let Value::Object(prototype) = engine.heap().get_property(constructor, "prototype") else {
+            continue;
+        };
+        install(engine, prototype, methods);
+    }
 
     // Promise, with its prototype and statics.
     let promise_prototype = engine.heap_mut().alloc_plain();
@@ -3641,6 +4327,10 @@ pub fn install_stdlib(engine: &mut Engine) {
         ("parseFloat", parse_float as NativeFn),
         ("isNaN", is_nan as NativeFn),
         ("isFinite", is_finite as NativeFn),
+        ("encodeURI", encode_uri as NativeFn),
+        ("encodeURIComponent", encode_uri_component as NativeFn),
+        ("decodeURI", decode_uri as NativeFn),
+        ("decodeURIComponent", decode_uri_component as NativeFn),
     ] {
         let value = native_object(engine, name, function);
         engine.set_global_value(name, value);

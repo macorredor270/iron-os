@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 pub mod browser;
 pub mod forms;
 pub mod gui;
+pub mod scripts;
 pub mod text;
 
 pub use iron_css as css;
@@ -144,7 +145,9 @@ pub fn render(source: &[u8], options: &Options) -> Result<Page, EngineError> {
         });
     }
     let text = String::from_utf8_lossy(source);
-    let dom = iron_html::parse(&text).map_err(EngineError::Html)?;
+    let mut dom = iron_html::parse(&text).map_err(EngineError::Html)?;
+    // Page scripts run before the cascade, so what they build is laid out.
+    crate::scripts::run_inline(&mut dom, &options.address);
     let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
     let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
     let styles = iron_css::cascade(&dom, &ua, &[author]);

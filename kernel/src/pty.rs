@@ -305,10 +305,9 @@ impl Pty {
                         continue;
                     }
                     let mut echoed = Vec::new();
-                    state.discipline.feed_with_modes(
+                    state.discipline.feed_line(
                         byte,
-                        settings.echo(),
-                        settings.lflag & tty::ECHOE != 0,
+                        tty::LineModes::from_termios(&settings),
                         &mut |part| echoed.extend_from_slice(part),
                     );
                     let available = QUEUE_LIMIT - state.output.len();
@@ -333,13 +332,11 @@ impl Pty {
                         }
                         continue;
                     }
-                    state
-                        .input
-                        .push_back(if byte == b'\r' && settings.iflag & 0x100 != 0 {
-                            b'\n'
-                        } else {
-                            byte
-                        });
+                    let Some(byte) = crate::tty::translate_input(byte, settings.iflag) else {
+                        written += 1;
+                        break;
+                    };
+                    state.input.push_back(byte);
                     if settings.echo() && state.output.len() < QUEUE_LIMIT {
                         if byte == b'\n' && settings.oflag & 0x5 == 0x5 {
                             state.output.push_back(b'\r');

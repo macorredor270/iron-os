@@ -10,8 +10,8 @@ export default function manifest() {
     description: "Un sistema operativo propio, escrito desde cero en Rust.",
     start_url: `${base}/`,
     display: "standalone",
-    background_color: "#000000",
-    theme_color: "#000000",
+    background_color: "#0e1012",
+    theme_color: "#0a0c0e",
     icons: [
       { src: `${base}/icon.png`, sizes: "512x512", type: "image/png" },
       { src: `${base}/apple-icon.png`, sizes: "180x180", type: "image/png" },

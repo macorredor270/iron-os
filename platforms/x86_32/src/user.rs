@@ -157,6 +157,7 @@ fn map_number(number: u32) -> Sys {
         91 => Sys::Munmap,
         114 => Sys::Wait4,
         120 => Sys::Clone,
+        158 => Sys::SchedYield,
         122 => Sys::Uname,
         125 => Sys::Mprotect,
         132 => Sys::Getpgid,
@@ -406,10 +407,8 @@ impl Platform for X86_32Platform {
         mm::free_frame(physical);
     }
     fn console_write(&self, bytes: &[u8]) {
+        // Output post-processing happens in the TTY layer, not here.
         for &byte in bytes {
-            if byte == b'\n' {
-                crate::put(b'\r');
-            }
             crate::put(byte);
         }
     }
@@ -435,17 +434,95 @@ impl Platform for X86_32Platform {
     fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
         regs.words[REG_ESP] = stack as u32 as u64;
     }
+    fn stack_pointer(&self, regs: &UserRegs) -> u64 {
+        regs.words[REG_ESP] as u32 as u64
+    }
     fn signal_frame(
         &self,
         regs: &UserRegs,
         signal: u64,
         restorer: u64,
-    ) -> Option<(u64, alloc::vec::Vec<u8>)> {
-        let base = (regs.words[REG_ESP] as u32 as u64).checked_sub(24)?;
-        let stack = (base & !15) + 12;
-        let mut frame = (restorer as u32).to_le_bytes().to_vec();
-        frame.extend_from_slice(&(signal as u32).to_le_bytes());
-        Some((stack, frame))
+        info: Option<process::SignalInfo>,
+        alt_stack: Option<linux::AltStack>,
+    ) -> Option<process::SignalFrame> {
+        let top = alt_stack.map_or(regs.words[REG_ESP] as u32 as u64, |stack| {
+            stack.sp.saturating_add(stack.size)
+        });
+        let Some(info) = info else {
+            let base = top.checked_sub(24)?;
+            let stack = (base & !15) + 12;
+            let mut frame = (restorer as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&(signal as u32).to_le_bytes());
+            return Some(process::SignalFrame {
+                stack,
+                bytes: frame,
+                info: 0,
+                context: 0,
+                siginfo: false,
+            });
+        };
+        // Handler ESP points at the restorer; the three SA_SIGINFO arguments
+        // follow it, and ucontext_t/siginfo_t live above them.
+        let args = top.checked_sub(320)? & !15;
+        let stack = args.checked_sub(4)?;
+        let context_address = args.checked_add(16)?;
+        let info_address = context_address.checked_add(128)?;
+        let length = (info_address + 128 - stack) as usize;
+        let mut bytes = alloc::vec![0u8; length];
+        let mut put = |offset: usize, value: u64| {
+            bytes[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        };
+        put(0, restorer);
+        put(4, signal);
+        put(8, info_address);
+        put(12, context_address);
+        // ucontext_t at context_address - stack.
+        let uc = (context_address - stack) as usize;
+        if let Some(alt) = alt_stack {
+            put(uc + 8, alt.sp);
+            put(uc + 16, alt.size);
+        } else {
+            put(uc + 12, 2); // SS_DISABLE
+        }
+        let gregs = [
+            regs.words[REG_GS],
+            regs.words[REG_FS],
+            regs.words[REG_ES],
+            regs.words[REG_DS],
+            regs.words[REG_EDI],
+            regs.words[REG_ESI],
+            regs.words[REG_EBP],
+            regs.words[REG_ESP],
+            regs.words[REG_EBX],
+            regs.words[REG_EDX],
+            regs.words[REG_ECX],
+            regs.words[REG_EAX],
+            0, // trapno
+            0, // err
+            regs.words[REG_EIP],
+            0x1b, // user CS
+            regs.words[REG_EFLAGS],
+            regs.words[REG_ESP],
+            0x23, // user SS
+            0,    // fpstate
+            0,    // oldmask
+            0,    // cr2
+        ];
+        for (index, value) in gregs.iter().enumerate() {
+            put(uc + 20 + index * 4, *value);
+        }
+        let si = (info_address - stack) as usize;
+        put(si, info.signal as u64);
+        put(si + 8, info.code as u32 as u64);
+        put(si + 12, info.pid as u64);
+        put(si + 16, info.uid as u64);
+        Some(process::SignalFrame {
+            stack,
+            bytes,
+            info: info_address,
+            context: context_address,
+            siginfo: true,
+        })
     }
     fn setup_signal_handler(
         &self,
@@ -453,10 +530,10 @@ impl Platform for X86_32Platform {
         _signal: u64,
         handler: u64,
         _restorer: u64,
-        stack: u64,
+        frame: &process::SignalFrame,
     ) {
         regs.words[REG_EIP] = handler as u32 as u64;
-        regs.words[REG_ESP] = stack as u32 as u64;
+        regs.words[REG_ESP] = frame.stack as u32 as u64;
     }
     fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys, _args: [u64; 6]) -> bool {
         let number = match sys {

@@ -16,6 +16,7 @@ use table::*;
 
 use crate::elf;
 use crate::errno::*;
+pub use crate::linux::SignalInfo;
 use crate::linux::{self, Outcome, Process, StatLayout, Sys, UserSpace};
 use crate::sched::{self, ThreadId};
 use crate::sync::SpinLock;
@@ -117,17 +118,28 @@ pub trait Platform: Sync {
     fn set_child_stack(&self, regs: &mut UserRegs, stack: u64);
     /// Applies `CLONE_SETTLS` (`tls_arg`) to `regs` and returns the resolved TLS base.
     fn apply_clone_tls(&self, root: u64, regs: &mut UserRegs, tls_arg: u64) -> Option<u64>;
-    /// Builds the ABI-specific return frame and returns its new stack pointer.
-    /// AArch64 uses LR as the restorer and therefore returns an empty stack frame.
-    fn signal_frame(&self, regs: &UserRegs, signal: u64, restorer: u64) -> Option<(u64, Vec<u8>)>;
-    /// Rewrites the saved user registers to enter a one-argument signal handler.
+    /// Current user stack pointer, so SA_ONSTACK can tell whether the handler
+    /// is already running on the alternate stack.
+    fn stack_pointer(&self, regs: &UserRegs) -> u64;
+    /// Builds the ABI-specific signal frame. With `info` the handler is an
+    /// SA_SIGINFO one and receives `siginfo_t` and `ucontext_t` pointers; with
+    /// `alt_stack` the frame goes on that alternate stack.
+    fn signal_frame(
+        &self,
+        regs: &UserRegs,
+        signal: u64,
+        restorer: u64,
+        info: Option<SignalInfo>,
+        alt_stack: Option<linux::AltStack>,
+    ) -> Option<SignalFrame>;
+    /// Rewrites the saved user registers to enter the signal handler.
     fn setup_signal_handler(
         &self,
         regs: &mut UserRegs,
         signal: u64,
         handler: u64,
         restorer: u64,
-        stack: u64,
+        frame: &SignalFrame,
     );
     /// Rewinds a restartable syscall and restores its ABI syscall-number register.
     fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys, args: [u64; 6]) -> bool;
@@ -213,6 +225,19 @@ impl Drop for SharedAddressSpace {
 struct SavedSignalFrame {
     regs: UserRegs,
     blocked_mask: u64,
+    /// True when the handler was entered on the alternate signal stack.
+    alt_stack: bool,
+}
+
+/// Frame built for a signal handler. `bytes` are copied at `stack`; `info`
+/// and `context` are the `siginfo_t`/`ucontext_t` addresses (0 without
+/// SA_SIGINFO). `siginfo` says which calling convention to set up.
+pub struct SignalFrame {
+    pub stack: u64,
+    pub bytes: Vec<u8>,
+    pub info: u64,
+    pub context: u64,
+    pub siginfo: bool,
 }
 
 pub struct Context {
@@ -321,7 +346,22 @@ fn fill_in(root: u64, address: u64, data: &[u8]) -> bool {
 
 impl Context {
     fn map_zeroed(&mut self, address: u64, length: u64, writable: bool, executable: bool) -> bool {
-        map_zeroed_in(self.root, address, length, writable, executable)
+        let mut page = address & !(PAGE - 1);
+        let end = address.saturating_add(length);
+        let mut fresh = 0u64;
+        while page < end {
+            if platform().user_translate(self.root, page, false).is_none() {
+                fresh += 1;
+            }
+            page += PAGE;
+        }
+        if !map_zeroed_in(self.root, address, length, writable, executable) {
+            return false;
+        }
+        self.process.minflt = self.process.minflt.saturating_add(fresh);
+        self.process.resident_pages = self.process.resident_pages.saturating_add(fresh);
+        self.process.peak_pages = self.process.peak_pages.max(self.process.resident_pages);
+        true
     }
 
     fn transfer(
@@ -365,10 +405,15 @@ impl UserSpace for Context {
     fn unmap(&mut self, address: u64, length: u64) {
         let arch = platform();
         let mut page = address & !(PAGE - 1);
+        let mut removed = 0u64;
         while page < address.saturating_add(length) {
+            if arch.user_translate(self.root, page, false).is_some() {
+                removed += 1;
+            }
             arch.unmap_user(self.root, page);
             page += PAGE;
         }
+        self.process.resident_pages = self.process.resident_pages.saturating_sub(removed);
     }
 
     fn protect(&mut self, address: u64, length: u64, writable: bool, executable: bool) -> bool {
@@ -459,8 +504,17 @@ impl UserSpace for Context {
     }
 }
 
-fn log(text: &str) {
-    platform().console_write(text.as_bytes());
+pub(super) fn log(text: &str) {
+    // Kernel diagnostics bypass the TTY's OPOST, so add the carriage return
+    // that a terminal needs before every newline.
+    let mut line = Vec::with_capacity(text.len() + 8);
+    for &byte in text.as_bytes() {
+        if byte == b'\n' {
+            line.push(b'\r');
+        }
+        line.push(byte);
+    }
+    platform().console_write(&line);
 }
 
 fn log_number(value: u64, hex: bool) {
@@ -518,6 +572,7 @@ fn start_fork(argument: usize) {
 fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64 {
     const SIGCHLD: u64 = 17;
     const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FS: u64 = 0x0000_0200;
     const CLONE_FILES: u64 = 0x0000_0400;
     const CLONE_SIGHAND: u64 = 0x0000_0800;
     const CLONE_VFORK: u64 = 0x0000_4000;
@@ -526,17 +581,35 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    const CLONE_SYSVSEM: u64 = 0x0004_0000;
     // glibc's fork() passes CHILD_SETTID | CHILD_CLEARTID | SIGCHLD.
     const SUPPORTED: u64 =
         SIGCHLD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    /// The flag set a POSIX thread shares with its group. `CLONE_FS` and
+    /// `CLONE_FILES` are accepted, but the working directory and descriptor
+    /// table stay per-thread copies until descriptor tables are refcounted.
+    const THREAD_FLAGS: u64 =
+        CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
     const VFORK_FLAGS: u64 = CLONE_VM | CLONE_VFORK;
 
     let [flags, stack, ptid, ctid, tls, _] = args;
-    let is_vfork = flags & VFORK_FLAGS == VFORK_FLAGS;
+    let is_thread = flags & CLONE_THREAD != 0;
+    let is_vfork = !is_thread && flags & VFORK_FLAGS == VFORK_FLAGS;
     if is_vfork {
         // Linux vfork: share memory and block the parent until execve or exit.
         // Descriptor tables remain private; other clone flags are not accepted.
         if flags & !(VFORK_FLAGS | SIGCHLD) != 0 || (flags & 0xff != 0 && flags & 0xff != SIGCHLD) {
+            return -ENOSYS;
+        }
+    } else if is_thread {
+        // A thread must share the address space and signal handlers with its
+        // group, exactly as Linux enforces.
+        if flags & (CLONE_VM | CLONE_SIGHAND) != (CLONE_VM | CLONE_SIGHAND) {
+            return -EINVAL;
+        }
+        if flags & !(THREAD_FLAGS | SUPPORTED) != 0
+            || (flags & 0xff != 0 && flags & 0xff != SIGCHLD)
+        {
             return -ENOSYS;
         }
     } else if flags & !SUPPORTED != 0
@@ -547,7 +620,8 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         return -ENOSYS;
     }
     let arch = platform();
-    let child_root = if is_vfork {
+    let shares_space = is_vfork || is_thread;
+    let child_root = if shares_space {
         context.root
     } else {
         let Some(root) = arch.clone_address_space(context.root) else {
@@ -559,7 +633,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     arch.set_syscall_return(&mut child_regs, 0);
     if stack != 0 {
         if arch.user_translate(child_root, stack - 1, true).is_none() {
-            if !is_vfork {
+            if !shares_space {
                 arch.destroy_address_space(child_root);
             }
             return -EFAULT;
@@ -568,7 +642,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     }
     let child_tls = if flags & CLONE_SETTLS != 0 {
         let Some(base) = arch.apply_clone_tls(child_root, &mut child_regs, tls) else {
-            if !is_vfork {
+            if !shares_space {
                 arch.destroy_address_space(child_root);
             }
             return -EINVAL;
@@ -581,7 +655,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     let child_pid = NEXT_PID.fetch_add(1, Ordering::Relaxed) as u32;
     let tid_bytes = (child_pid as i32).to_le_bytes();
     if flags & CLONE_PARENT_SETTID != 0 && !context.copy_to_user(ptid, &tid_bytes) {
-        if !is_vfork {
+        if !shares_space {
             arch.destroy_address_space(child_root);
         }
         return -EFAULT;
@@ -589,7 +663,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0
         && (ctid == 0 || arch.user_translate(child_root, ctid, true).is_none())
     {
-        if !is_vfork {
+        if !shares_space {
             arch.destroy_address_space(child_root);
         }
         return -EFAULT;
@@ -605,9 +679,12 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     }
 
     let parent_pid = context.process.pid;
-    let (_, pgid, sid) = PROC_TABLE.lock().ids(parent_pid);
+    let parent_tgid = context.process.tgid;
+    let (ppid, pgid, sid) = PROC_TABLE.lock().ids(parent_pid);
+    let child_tgid = if is_thread { parent_tgid } else { child_pid };
     let child_process = Process {
         pid: child_pid,
+        tgid: child_tgid,
         brk_start: context.process.brk_start,
         brk_end: context.process.brk_end,
         mmap_top: context.process.mmap_top,
@@ -617,16 +694,39 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         umask: context.process.umask,
         executable: context.process.executable.clone(),
         controlling_tty: context.process.controlling_tty,
-        signals: context.process.signals.clone(),
+        signals: {
+            let mut signals = context.process.signals.clone();
+            // A fork child never starts inside a handler on the alternate stack.
+            signals.alt_stack_depth = 0;
+            signals
+        },
         sandbox: context.process.sandbox.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
             ctid
         } else {
             0
         },
+        // A forked copy faults every page back in; a vfork child shares the
+        // parent's space and starts with no resident pages of its own.
+        minflt: if shares_space {
+            0
+        } else {
+            context.process.resident_pages
+        },
+        majflt: 0,
+        resident_pages: if shares_space {
+            0
+        } else {
+            context.process.resident_pages
+        },
+        peak_pages: if shares_space {
+            0
+        } else {
+            context.process.resident_pages
+        },
     };
     let child_name = context.name.clone();
-    let child_address_space = if is_vfork {
+    let child_address_space = if shares_space {
         context.address_space.clone()
     } else {
         Arc::new(SharedAddressSpace { root: child_root })
@@ -646,9 +746,15 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         regs: child_regs,
     }));
     sched::without_interrupts(|| {
-        PROC_TABLE
-            .lock()
-            .register(child_pid, parent_pid, pgid, sid, 0, false, !is_vfork);
+        if is_thread {
+            PROC_TABLE
+                .lock()
+                .register_thread(child_pid, child_tgid, ppid, pgid, sid, 0);
+        } else {
+            PROC_TABLE
+                .lock()
+                .register(child_pid, parent_pid, pgid, sid, 0, false, !is_vfork);
+        }
         let tid = sched::spawn(&child_name, start_fork, launch as usize);
         PROC_TABLE.lock().set_thread_id(child_pid, tid);
     });
@@ -694,6 +800,9 @@ fn encode_rusage(usage: RUsage, word: usize, hz: u64) -> alloc::vec::Vec<u8> {
     };
     write_timeval(&mut bytes, 0, usage.user_ticks);
     write_timeval(&mut bytes, 2, usage.system_ticks);
+    write_long(&mut bytes, 4, usage.max_rss_kb);
+    write_long(&mut bytes, 8, usage.minflt);
+    write_long(&mut bytes, 9, usage.majflt);
     bytes
 }
 
@@ -793,28 +902,37 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
     };
     match sys {
         Sys::Kill => {
-            let value = queue_signal(context, args[0] as i32, args[1] as u32);
+            let value = queue_signal(context, args[0] as i32, args[1] as u32, 0);
             return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Tkill => {
-            let value = queue_thread_signal(context, args[0] as u32, args[1] as u32);
+            let value = queue_thread_signal(context, None, args[0] as u32, args[1] as u32, -6);
             return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Tgkill => {
-            let tgid = args[0] as u32;
-            let tid = args[1] as u32;
-            let value = if tgid != tid {
-                -ESRCH
-            } else {
-                queue_thread_signal(context, tid, args[2] as u32)
-            };
+            let value = queue_thread_signal(
+                context,
+                Some(args[0] as u32),
+                args[1] as u32,
+                args[2] as u32,
+                -6,
+            );
             return complete_syscall(context, regs, sys, args, value);
+        }
+        Sys::ExitGroup => {
+            // `exit_group` terminates every thread of the group, unlike
+            // `exit`, which only ends the calling thread.
+            let code = args[0] as i32 & 0xff;
+            finish_group(code, (code & 0xff) << 8)
         }
         Sys::RtSigreturn => {
             let Some(frame) = context.signal_frames.pop() else {
                 return complete_syscall(context, regs, sys, args, -EINVAL);
             };
             context.process.signals.blocked = frame.blocked_mask;
+            if frame.alt_stack && context.process.signals.alt_stack_depth > 0 {
+                context.process.signals.alt_stack_depth -= 1;
+            }
             *regs = frame.regs;
             let _ = deliver_pending(context, regs, 0, sys, [0; 6]);
             return SyscallResult {
@@ -931,16 +1049,24 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
 fn finish(code: i32, wait_status: i32) -> ! {
     let ptr = CURRENT.load(Ordering::Acquire);
     let mut pid = 0u32;
+    let mut tgid = 0u32;
+    let mut accounting = (0u64, 0u64, 0u64);
     if !ptr.is_null() {
         // SAFETY: `CURRENT` belongs exclusively to this running thread.
         let context = unsafe { &mut *ptr };
         pid = context.process.pid;
+        tgid = context.process.tgid;
         // set_tid_address/CLONE_CHILD_CLEARTID: store 0 and wake one waiter,
         // as pthread_join and glibc expect. Failure is ignored, as in Linux.
         let address = context.process.clear_child_tid;
         if address != 0 && context.copy_to_user(address, &0u32.to_le_bytes()) {
-            sched::wake_limit(crate::linux::futex_channel(pid, address), 1);
+            sched::wake_limit(crate::linux::futex_channel(tgid, address), 1);
         }
+        accounting = (
+            context.process.peak_pages.saturating_mul(4),
+            context.process.minflt,
+            context.process.majflt,
+        );
     }
     sched::set_address_space(0);
     if !ptr.is_null() {
@@ -953,12 +1079,59 @@ fn finish(code: i32, wait_status: i32) -> ! {
         let usage = RUsage {
             user_ticks,
             system_ticks,
+            max_rss_kb: accounting.0,
+            minflt: accounting.1,
+            majflt: accounting.2,
         };
-        PROC_TABLE.lock().mark_exit(pid, code, wait_status, usage);
+        if pid == tgid {
+            PROC_TABLE.lock().mark_exit(pid, code, wait_status, usage);
+        } else {
+            // A non-leader thread leaves the group; the leader's zombie entry
+            // stays waitable until every thread has gone.
+            PROC_TABLE.lock().exit_thread(pid);
+        }
     }
     sched::wake(vfork_channel());
     sched::wake(wait_channel());
     sched::exit_current()
+}
+
+/// Ends every thread of the current thread group (Linux `exit_group`, a
+/// fatal signal or a user-mode fault).
+pub(super) fn finish_group(code: i32, wait_status: i32) -> ! {
+    let ptr = CURRENT.load(Ordering::Acquire);
+    let mut pid = 0u32;
+    let mut tgid = 0u32;
+    if !ptr.is_null() {
+        // SAFETY: `CURRENT` belongs exclusively to this running thread.
+        let context = unsafe { &*ptr };
+        pid = context.process.pid;
+        tgid = context.process.tgid;
+    }
+    if pid != 0 {
+        let targets = PROC_TABLE.lock().terminate_group(tgid, tgid);
+        for tid in targets {
+            if tid != 0 {
+                sched::wake_thread(tid);
+            }
+        }
+        if pid != tgid {
+            // The group leader may be blocked; record its exit now so a parent
+            // waiting in `wait4` is released as soon as the threads are gone.
+            let (user_ticks, system_ticks) = sched::thread_usage(sched::current_id());
+            PROC_TABLE.lock().mark_exit(
+                tgid,
+                code,
+                wait_status,
+                RUsage {
+                    user_ticks,
+                    system_ticks,
+                    ..RUsage::default()
+                },
+            );
+        }
+    }
+    finish(code, wait_status)
 }
 
 /// Kills the current process after a fault in user mode.
@@ -975,7 +1148,7 @@ pub fn kill_current(reason: &str, pc: u64, address: Option<u64>, code: i32) -> !
     }
     log("\n");
     let signal = if code >= 128 { (code - 128) & 0x7f } else { 11 };
-    finish(code, signal)
+    finish_group(code, signal)
 }
 
 struct Launch {
@@ -1023,6 +1196,10 @@ fn start(argument: usize) {
         brk_start: loaded.brk,
         brk_end: loaded.brk,
         mmap_top: loaded.mmap_top,
+        // Loading the image is the process' first set of major faults.
+        majflt: loaded.mapped_pages,
+        resident_pages: loaded.mapped_pages,
+        peak_pages: loaded.mapped_pages,
         ..Process::new(launch.pid, &launch.executable)
     };
     process.cwd = launch.cwd;

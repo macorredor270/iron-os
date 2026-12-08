@@ -433,6 +433,73 @@ _Al cerrar cada nivel, resume aquí lo que funciona, lo que falta y cuántos tes
 
 ---
 
+### Integración con el navegador (2026-12-08)
+
+- **130 tests en verde** (los 119 anteriores más 11 de `tests/compat.rs`) y
+  `cargo build -p iron-js --target x86_64-unknown-none` limpio.
+- Cierra los bloqueos que [IRON] apuntó en la sección 5:
+  - `await` real (`Op::Await`): desenvuelve una promesa cumplida, lanza su
+    rechazo y, si sigue pendiente, vacía la cola de microtareas antes de
+    rendirse. Una `async function` devuelve una promesa y un `throw` dentro de
+    ella la rechaza en vez de desenrollar hasta el host.
+  - Los fallos del motor son capturables: un `try/catch` recibe un `Error` real
+    (con `name` y `message`) en lugar de un aborto. Incluye un `throw` dentro de
+    un callback (`map`, `then`…), el límite de pila (`RangeError`) y los errores
+    de los nativos. El tipo se conserva si lo lanzado ya era un
+    `TypeError`/`RangeError`/etc.
+  - `Object.defineProperty` instala `get`/`set` de verdad.
+  - `encodeURI`, `encodeURIComponent`, `decodeURI` y `decodeURIComponent`.
+  - `??=`, `||=` y `&&=` con cortocircuito (el lado derecho no se evalúa).
+  - Parámetros con destructuring: `([k, v]) => …`, `function ({x, y = 4})`.
+  - `Array.from(iterable, fn)` aplica `fn`.
+- **Fallo de GC corregido:** los `get`/`set` de un objeto no se marcaban, así
+  que una recolección liberaba el accessor y su ranura acababa llamando a otro
+  objeto. Era la causa de «[object Object] is not a function» al leer una
+  propiedad definida con `Object.defineProperty` en un script anterior.
+- **API para el host** (paso 2 de la sección 4): `Engine::create_object`,
+  `define_method`, `set_property_value`, `set_host_handle` y `host_handle`.
+  `define_method` añade el nativo como propiedad oculta; `set_host_handle`
+  guarda un `u64` opaco (el nodo del DOM) también oculto a
+  `Object.keys`/`for…in`. `Engine::call_function` ya servía para los eventos.
+- Límites que siguen: el intérprete recursa en Rust, así que la pila de
+  llamadas sigue en 60 niveles (el error ya es capturable); `await` de una
+  promesa que solo el host puede resolver devuelve la promesa en vez de
+  suspender el marco; siguen fuera `Uint8Array`, `WeakMap`, `Proxy`, `BigInt`,
+  `eval`/`new Function` y `#privados`.
+
+### Scripts de página y DOM (2026-12-08, sin compilar)
+
+- Módulo nuevo `crates/iron-browser-core/src/scripts.rs`: recoge los
+  `<script>` en línea en orden de documento, los ejecuta con `iron-js` y
+  devuelve `ScriptReport { ran, external, errors, logs }`. `render` (PNG y
+  `--dump-layout`) y `Browser::show` (texto y ventana gráfica) lo llaman
+  después de parsear y antes de la cascada; el fallo de un script se muestra
+  en la barra de estado, no tumba la página.
+- Superficie DOM para JavaScript: `document.getElementById`,
+  `querySelector(All)` (`#id`, `.class` y etiqueta), `getElementsByTagName`,
+  `createElement`, `createTextNode` y `addEventListener`; en elementos
+  `textContent`, `className`, `id`, `tagName`, `setAttribute`/`getAttribute`,
+  `appendChild`, `removeChild` y `classList.add/remove/toggle/contains`.
+  `appendChild` de un nodo creado antes de insertarlo aplica sus atributos y
+  su texto (los guarda el propio objeto JS).
+- `DOMContentLoaded` y `load` se reparten tras el último script; `console.log`
+  vuelve en el informe. `window`, `globalThis`, `document.body`/`head`/
+  `documentElement`, `location.href` y `navigator.userAgent` existen.
+- Límites: solo scripts en línea (`<script src>` se cuenta y se omite; falta
+  resolver la URL y usar `Loader`), `type=module` no se ejecuta (sin
+  `import`/`export`), no hay `style`, `innerHTML`, eventos reales (solo los dos
+  anteriores), `fetch`/XHR ni observadores del DOM. Con esto Google todavía no
+  arranca: su bootstrap es externo y usa módulos; es el siguiente escalón.
+- `Engine` gana el contexto de host (`set_host`/`host`/`host_mut`/`take_host`)
+  y `define_getter`/`define_setter` para colgar propiedades nativas; el DOM se
+  presta al motor con `core::mem::take` mientras corren los scripts y se
+  recupera al terminar.
+- **No compilado ni probado** (petición del usuario): solo se comprobó que
+  `rustfmt` parsea los archivos. Los tests nuevos de `scripts.rs` y de
+  `iron-js/tests/compat.rs` quedan pendientes de ejecutar.
+
+---
+
 ## 2.1. Estado actual [LAYOUT]
 
 - Preparación completada: propiedad de `iron-css`, `iron-layout` e `iron-paint` confirmada y alcance inicial auditado el 2026-12-07.
@@ -607,6 +674,21 @@ _Representación de valores, GC, formato del bytecode y todo lo que el agente IR
   `$prim`; `get_property` y `to_primitive` la consultan, y así `new
   Number(1)+1` da 2 sin duplicar toda la biblioteca de cadenas y números.
 
+### Integración con el navegador (2026-12-08)
+
+- `await` no suspende el marco: el intérprete es síncrono. Se desenvuelve la
+  promesa y, si está pendiente, se ejecuta la cola de microtareas hasta que se
+  settle o se agota; si nada puede resolverla, se devuelve la promesa tal cual.
+  Cuando el navegador tenga un bucle de eventos real, el siguiente paso es
+  suspender marcos, no lanzar hilos.
+- Los errores del motor viajan como `Unwind::Error` y, al llegar a un
+  `try/catch`, se convierten en un objeto `Error` (nombre deducido del prefijo
+  `Tipo: ` o del mensaje). Así el host sigue viendo `Err(js_error)` cuando no
+  hay manejador.
+- `set_host_handle` guarda el `u64` en la propiedad oculta `$iron`, con
+  `Attr::hidden()`: el DOM no necesita un mapa aparte y el GC lo marca como
+  cualquier propiedad.
+
 ## 3.1. Decisiones de diseño [LAYOUT]
 
 - `ComputedStyle` será la fuente única de valores CSS calculados; evitar flags booleanos ambiguos cuando un enum representa mejor los estados.
@@ -734,3 +816,17 @@ clases (constructor, `extends`, `super()`, `super.x`, getters, estáticos),
 - 2026-12-08 [IRON]: **Cambios en `iron-js` por petición del usuario** (auditoría del repositorio). `Math` completo (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `hypot`, `cbrt`, `log2`, `log10`, `log1p`, `expm1`, `sinh`, `cosh`, `tanh`, `fround`, `random` y las constantes `SQRT2`, `SQRT1_2`, `LN2`, `LN10`, `LOG2E`, `LOG10E`); `math::sqrt` ahora está correctamente redondeada (antes fallaba en el último bit y no convergía con valores enormes); `math::pow2` con exponentes negativos ya no entra en un bucle infinito. Pruebas nuevas en `tests/math.rs`. También pasó `cargo clippy --fix` (solo estilo) y `while let`/`sort_by_key` en `parser.rs`/`regex.rs`. Pendiente para [JS], encontrado en la auditoría: la pila de llamadas admite solo 60 niveles y su error no se puede capturar con `try/catch`; `await` devuelve la `Promise` en vez de su valor; los errores internos no son objetos `TypeError`/`RangeError`; `Object.defineProperty` ignora `get`; `([k, v]) => …` en parámetros da `NaN`; `Array.from(obj, fn)` ignora `fn`; faltan `#privado`, `??=`, `WeakMap`, `Proxy`, `Uint8Array`, `BigInt`, `eval`, `new Function` y `encodeURIComponent`. Sugerencia: partir `stdlib.rs` (3.600 líneas) y `vm.rs` (2.000) por temas.
 - 2026-12-08 [IRON]: **Reorganización del repositorio (decisión del usuario). Rutas nuevas:** `crates/iron-core` → `kernel/`; `crates/iron-rt` → `userland/iron-rt/`; `crates/iron-box` → `userland/iron-box/`; `user/` → `userland/asm-tests/`; `rootfs/` → `userland/rootfs/`; el kernel x86-64 (`src/`, `boot/`, `grub/`, `linker.ld`, `build.rs`, `Cargo.toml`, `.cargo/`) → `platforms/x86_64/`; `scripts/` → `tools/`; este archivo → `docs/COORDINACION.md`; `CONTRIBUTING`, `SECURITY`, `CODE_OF_CONDUCT` y `TRADEMARK` → `docs/`. La raíz ya no tiene `.cargo/config.toml`, así que `apps/iron-browser/.cargo/` ya no hace falta y se quitó. El kernel x86-64 se compila con `./tools/build.sh` (que entra en `platforms/x86_64`) y su ELF queda en `platforms/x86_64/target/`. `apps/iron-browser/` no se ha movido. `tools/test-all.sh` pasa entero con la estructura nueva.
 - 2026-12-08 [IRON]: **Navegador gráfico con aspecto real.** Crate nuevo `apps/iron-browser/crates/iron-font` (IRON Sans, tipografía proporcional propia y rasterizador suavizado, `no_std`). `iron-layout` tiene `Face::{Mono, Sans}` y `layout_with(…, face)`: el modo texto y los tests siguen con `Mono` (salida idéntica); la vista gráfica usa `Sans`. Nuevo en CSS: `display: inline-block`/`inline-flex` (solo con `Sans`; en la rejilla monoespaciada siguen en línea) y `border-radius`. `forms::present_widgets` dibuja los controles como widgets (`<iron-field>`, `<iron-button>`, `<iron-check>`, `<iron-radio>` dentro del enlace `iron-form:F:C`, con las clases de la página). Pendiente de CSS: `line-height`, `var()`, `@media`, pseudo-clases, selectores de atributo, grid y sombras.
+- 2026-12-08 [JS]: **Cerrados los bloqueos de la sección 4 y los hallazgos de la auditoría de [IRON].** `await`/`async` reales; errores del motor capturables con `try/catch` (incluido el `RangeError` de pila y los `throw` dentro de callbacks); `Object.defineProperty` con `get`/`set`; `encodeURIComponent`/`decodeURI(Component)`; `??=`/`||=`/`&&=`; parámetros con destructuring; `Array.from(iterable, fn)`. **Bug de GC corregido:** los accessors no se marcaban y una recolección rompía cualquier `get`/`set` definido antes del último `eval`. Añadida API de host en `Engine`: `create_object`, `define_method`, `set_property_value`, `set_host_handle`, `host_handle`. 130 tests en verde y build `x86_64-unknown-none` limpio. Para [IRON]: ya se puede integrar `<script>` (paso 1 de la sección 4) y el paso 2 con `document` sin tocar `iron-js`; siguen pendientes `Uint8Array`, `WeakMap`, `Proxy`, `BigInt`, `eval`/`new Function` y `#privados`. Sin commit ni push.
+- 2026-12-08 [JS]: **Enlace hecho (solo manifiesto):** `iron-browser-core` declara ya `iron-js = { path = "../iron-js" }` en su `Cargo.toml`. No he tocado código de `iron-browser-core` ni he compilado; la dependencia queda lista para que [IRON] la use al recoger los `<script>`. El `Cargo.lock` se actualizará en el siguiente build.
+- 2026-12-08 [JS]: **Scripts de página integrados (sin compilar, por petición del usuario).** Módulo nuevo `iron-browser-core/src/scripts.rs`, llamado desde `render` y desde `Browser::show`; DOM mínimo, `DOMContentLoaded`/`load` y `console.log` en el informe. `iron-js` gana contexto de host y `define_getter`/`define_setter`. Solo añadí 2 líneas a `lib.rs` y 5 a `browser.rs` sobre tu código commiteado, sin revertir nada; el resto es el archivo nuevo. `rustfmt` parsea todos los archivos, pero **no he compilado ni ejecutado los tests**. Siguiente paso: `<script src>` con `Loader` y módulos.
+- 2026-12-08 [Freebuff/Buffy]: **H8.6 (montaje VFS en vivo), primera etapa.** `platforms/x86_64/src/ext2.rs`: `mount-ext2` ya no es solo una importación; al montar se toma una instantánea de `/mnt` y el hilo `ext2-sync` (cada 200 ms) la compara con la VFS y persiste solo las rutas cambiadas mediante `Ext2::persist_path` (alta, reemplazo, cambio de tipo, borrado de más profundo a más superficial y symlinks), con `FLUSH` por pasada. `sync_vfs_files` reutiliza el mismo escritor como pasada completa. Nuevo comando `ext2-live-test` y script `tools/test-ext2-live.sh` (crea, renombra, anida y enlaza sin `sync-ext2`, reinicia y pasa `e2fsck -fn`); `tools/test-ext2.sh` sigue pasando. Límites: el hilo sondea la VFS cada 200 ms (no hay notificaciones de mutación) y ext2 no tiene journal, así que un corte puede perder hasta una pasada y dejar metadatos a medias; faltan pruebas de concurrencia y estrés. Sin commit ni push.
+- 2026-12-08 [Freebuff/Buffy]: **H8.6 cerrado y H8.7 a medias, todo en `platforms/x86_64/src/ext2.rs`, `platforms/x86_64/src/main.rs` y `tools/`.** H8.6: journal de redo de una ranura (`.iron-journal`, 64 bloques, oculto de `/mnt`) con payload → cabecera con CRC → aplicación → checkpoint, replay al montar y límites escritos en PLAN (61 KiB con bloques de 1 KiB, borrados no registrados). Añadidos `tools/test-ext2-crash.sh` (SIGKILL a mitad de escritura), `tools/test-ext2-stress.sh` (3 hilos, 24 archivos), `tools/test-ext2-part.sh` (MBR y GPT), `tools/test-ext2-multigroup.sh` (32 grupos, 2,5 MiB) y comandos `ext2-crash-write`, `ext2-crash-check`, `ext2-stress-test`, `ext2-multigroup-test`, `ext2-part-test`. Los siete scripts de ext2 pasan en QEMU. **Ojo:** `Ext2::mount` ahora busca el superbloque en el disco entero o en una partición, y todo el I/O de inodos/descriptores lleva el desplazamiento (el test de particiones destapó que `inode_disk_offset` no lo aplicaba). **H8.7 sigue abierto:** ext4 (extents/64-bit/checksums) y los drivers AHCI y NVMe no están escritos; no los he empezado para no dejar código sin validar. Sin commit ni push.
+- 2026-12-08 [JS]: **Carga de páginas terminada y Google 2026 validado de verdad.** `scripts.rs` ejecuta `<script>` en línea y externos (`<script src>`) en orden de documento con el `Loader` del navegador: resuelve rutas relativas contra la URL de la página (red o `file://`), reutiliza la caché/TLS de `iron-net`, limita a 48 scripts y 2 MiB de fuente y sigue aunque uno falle. `Browser` expone `script_report` y el CLI gana `--dump-scripts` (ran/external/errors/logs). Los errores que una página se traga en su propio `try` se muestran como `caught: …`, que fue lo que permitió diagnosticar Google.
+- 2026-12-08 [JS]: **Motor (todo en `iron-js`).** `this` de nivel superior es `window`; `window.foo = 1` y `foo` son el mismo binding (lectura a través del objeto global); `Function.prototype.call/apply/bind`; `prototype` en todos los constructores; `Map`/`Set.prototype.entries`; `Uint8Array`/`Int8Array`/`Uint8ClampedArray`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array`/`Float32Array`/`Float64Array` + `ArrayBuffer`/`DataView`; `Object.seal/preventExtensions/isExtensible/isSealed/isFrozen/getOwnPropertyNames/getOwnPropertyDescriptor` y `Object.prototype.hasOwnProperty/toString/valueOf`; `location` completo, `document.readyState/cookie/defaultView`, `performance.now`, `matchMedia`, `requestAnimationFrame`, `getComputedStyle` (stub). Timers del host ejecutados tras `load` (4 rondas). **Corregidos dos bugs reales:** `in` se prohibía dentro de cuerpos de función y paréntesis anidados en el inicializador de un `for` (`no_in` se filtraba), y un `var` dentro de un bloque o del encabezado de un `for` quedaba en el ámbito del bloque y desaparecía al salir (ahora va al ámbito de función, como en JS).
+- 2026-12-08 [JS]: **Validación.** `cargo test -p iron-js`: 11 suites en verde (54 unitarios + 13 de `compat`, incluidos los nuevos de `in`/`for` + 17, 2, 4, 5, 3, 9, 9, 16 de los demás). `cargo test -p iron-browser-core`: 27/27 (incluye `<script src>` relativo con un `Loader` de archivos). `cargo build -p iron-browser-linux --release`: limpio, sin warnings. `--self-test`: OK. **Google real:** `iron-browser --screenshot https://www.google.com /tmp/google-2026.png` → HTTP 200 por TLS 1.3, 431 ms, PNG de 2,2 MB con la portada de 2026 completa (logo, buscador, botones, Gmail/Imágenes/Iniciar sesión, pie y «© 2026»); `--text` muestra el mismo contenido. Los scripts de Google: 6 de 10 en línea se ejecutan; la barra de cuenta (`gbar_`) sigue fallando en APIs heredadas de Google (`_DumpException` enmascara el error original, que apunta a `Object.prototype`) y no afecta a la portada visible. Límites que quedan: `<script type=module>` no soportado, sin `fetch`/XHR y sin eventos reales más allá de `DOMContentLoaded`/`load`. Tocado de forma aditiva: `iron-dom` (`create_detached`/`insert`), 2 líneas de `lib.rs` y 6 de `browser.rs`; el resto es el módulo nuevo y `main.rs` del CLI. Sin commit ni push.
+- 2026-12-08 [JS]: **La barra de cuenta de Google ya funciona: 10/10 scripts en línea sin errores.** El fallo de `gbar_` no era una API suelta sino cuatro cosas: (1) `this` en llamadas simples en modo no estricto debe ser el objeto global (Google hace `this.gbar_`); (2) los objetos y funciones deben responder a los métodos de `Object.prototype` (`hasOwnProperty`, `toString`, `valueOf`), aunque no tengan prototipo enlazado; (3) faltaban `TextEncoder`/`TextDecoder`, `btoa`/`atob`, `BigInt`, `Object.setPrototypeOf`/`defineProperties`, `String.prototype.isWellFormed`/`toWellFormed` y `sendBeacon`; (4) **bug de hoisting**: un `var` dentro de un bloque se declaraba al compilar ese bloque, así que una función compilada antes lo resolvía como global; ahora se hoistea recursivamente todo el cuerpo de la función (sin entrar en funciones anidadas) y **después** de los parámetros. Ese último punto también rompía `(function(_){ var window=this; … })(this.gbar_)` al robarle el slot al parámetro. Google real: `ran=10 external=0`; solo queda un callback diferido (`google.lx` a través de un `m` local que el motor aún resuelve como global), sin efecto visible. Pruebas: 133 en `iron-js` (14 de `compat`, con regresión de hoisting) y 27 en `iron-browser-core`; build release limpio; `--self-test` OK. Capturas en `screenshots/`: `google-2026.png` (portada) y `google-consent-2026.png` (consentimiento de cookies al pedir una búsqueda). Sin commit ni push.
+- 2026-12-08 [JS]: **La página "moderna" de Google ya se ve: la culpa era de `<noscript>`.** Google manda a Chrome un HTML de 289 KB con el doodle, el menú (Sobre Google, Tienda), «Modo IA» y los chips; dentro lleva `<noscript><meta http-equiv=refresh content="0;url=/?…&gbv=1…">`. Un navegador con JavaScript ignora `<noscript>`, pero IRON parseaba ese `meta refresh` y se autoenviaba a la versión básica (`gbv=1`), la de 90 KB. Ahora `run_inline`/`run_page` eliminan los `<noscript>` antes de ejecutar (con test de regresión) y el `USER_AGENT` es compatible con Chrome (con el token `IRON-Browser/0.1` al final), porque Google solo sirve la página real a navegadores que reconoce. Resultado: portada 2026 completa (doodle, menú, Modo IA, España, pie) en 1,4 s. Diferencias que quedan, todas de otras capas: (a) el tema oscuro de Chrome usa `@media (prefers-color-scheme: dark)` y `iron-css` aún no procesa media queries, así que siempre sale el tema claro; (b) el banner inferior de «Tres décadas de acción climática» se pinta como una mancha negra gigante porque layout/paint no respetan el tamaño/`object-fit` de esa imagen; (c) de los 12 scripts de la página completa solo 5 ejecutan (`encodeURIComponent(...).substr`, `document.removeAttribute`, orden de `google`), así que menú/mic/lens/cuenta no son interactivos. Validación: 28/28 `iron-browser-core`, 133 `iron-js`, 21/21 `iron-net`, build release limpio. Captura nueva en `screenshots/google-2026.png`. Sin commit ni push.
+- 2026-12-08 [JS]: **Diagnóstico de tipografía (sin cambios de código todavía).** Google pide una única `@font-face`: `'Google Sans'` desde `//fonts.gstatic.com/s/googlesans/v29/4UaGrENHsxJlGDuGo1OIlL3Owp4.woff2` (39 KB; al descomprimir, TTF de 95 KB, 340 glifos, UPM 1000). IRON no la usa porque `iron-css` no parsea `font-family` (solo `font-size`/`font-weight`) y no existe `@font-face`, ni decodificador WOFF2, ni rasterizador TrueType: `iron-layout`/`iron-paint` dibujan siempre `iron-font` (IRON Sans). Comparación real con Chrome 158 headless a 1366×768 (capturada por CDP, consentimiento aceptado): «Preguntar a Google» a 16 px mide 124,4 px en Google Sans, 139,6 px en Arial y 148 px en IRON Sans. Además Chrome recibió la portada clásica y IRON la variante con «Modo IA»/chips (experimento distinto), el buscador de IRON ocupa todo el ancho y el banner inferior sigue roto, así que un diff píxel a píxel no es solo tipografía. Comparación guardada en `screenshots/fonts-chrome-vs-iron.png`. Para aplicar la fuente de cada página hace falta un subsistema de fuentes propio: cascada de `font-family`, `@font-face`, WOFF2 (Brotli) y rasterizador TrueType; Google Sans es propietaria y no se puede incrustar, habría que cargarla de la página en tiempo de ejecución. Sin commit ni push.
+
+- 2026-12-08 [Freebuff/Buffy]: **H8 cerrado (8/8): drivers AHCI y NVMe y ext4.** Archivos nuevos en `platforms/x86_64/src/`: `pci.rs` (espacio de configuración, `find_class`, `enable`, `memory_bar`), `block.rs` (despachador VirtIO→AHCI→NVMe, capacidad/nombre y la política de Guardian en un solo sitio), `ahci.rs` y `nvme.rs`. `block_cache.rs` y `ext2.rs` ya no llaman a `virtio_blk` (usan `crate::block::*`), y `main.rs` arranca con `block::init()` e imprime `[OK] Block device (VirtIO|AHCI|NVMe): …` — **ojo, ese texto sustituye a `[OK] VirtIO block device:`**, por si algún script lo buscaba. `ext2.rs` acepta además `extent`/`flex_bg`: `extent_block`, `insert_extent` (con crecimiento de raíz a hoja), `extend_extent`, `free_extent_tree`, `init_inode_blocks`. `virtio_blk::guardian_protection_test` se movió a `block::guardian_protection_test` (la protección interna del driver sigue). Scripts nuevos: `tools/test-ext2-ahci.sh`, `tools/test-ext2-nvme.sh`, `tools/test-ext4.sh`; `tools/test-guardian-protection.py` gana `IRON_GUARDIAN_DEVICE` y `guardian/build.sh` hay que repetirlo para que `build/iron-disk.img` lleve el kernel nuevo. Pasan: los siete de ext2, los dos de AHCI/NVMe, el de ext4 y el de Guardian en los tres backends. **Dos bugs reales que destaparon las pruebas:** la clase PCI está en el offset 0x08 (yo leía 0x0c, el tipo de cabecera, y no se encontraba ningún dispositivo) y el doorbell de envío de NVMe debe llevar el tail *después* de escribir el comando (con el tail anterior el controlador no veía nada); además la fase de finalización cambia solo al dar la vuelta a la cola. Límites documentados: ext4 sin `64bit`/`metadata_csum`/`has_journal`/`dir_index`; los extent leaves de E/S no se dividen (un archivo cuyo leaf de 85 entradas se llene devuelve error) y las escrituras siguen siendo sector a sector con frame de rebote. Sin commit ni push.
+

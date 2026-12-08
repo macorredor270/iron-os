@@ -316,17 +316,33 @@ impl Parser {
     }
 
     /// Block contents, without the braces.
+    /// Parses with `in` allowed. `no_in` only forbids the operator at the top
+    /// level of a `for` initialiser; function bodies, call arguments and
+    /// parenthesised expressions are separate contexts.
+    fn allowing_in<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, JsError>,
+    ) -> Result<T, JsError> {
+        let saved = self.no_in;
+        self.no_in = false;
+        let result = parse(self);
+        self.no_in = saved;
+        result
+    }
+
     fn parse_block(&mut self) -> Result<Vec<Stmt>, JsError> {
-        self.expect_punct(Punct::LBrace)?;
-        let mut body = Vec::new();
-        while !self.at_punct(Punct::RBrace) {
-            if self.peek().is_eof() {
-                return Err(self.error("unterminated block"));
+        self.allowing_in(|parser| {
+            parser.expect_punct(Punct::LBrace)?;
+            let mut body = Vec::new();
+            while !parser.at_punct(Punct::RBrace) {
+                if parser.peek().is_eof() {
+                    return Err(parser.error("unterminated block"));
+                }
+                body.push(parser.parse_statement()?);
             }
-            body.push(self.parse_statement()?);
-        }
-        self.expect_punct(Punct::RBrace)?;
-        Ok(body)
+            parser.expect_punct(Punct::RBrace)?;
+            Ok(body)
+        })
     }
 
     fn parse_var_statement(&mut self, kind: VarKind) -> Result<Stmt, JsError> {
@@ -1194,20 +1210,22 @@ impl Parser {
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<Argument>, JsError> {
-        self.expect_punct(Punct::LParen)?;
-        let mut args = Vec::new();
-        while !self.at_punct(Punct::RParen) {
-            if self.eat_punct(Punct::Ellipsis) {
-                args.push(Argument::Spread(self.parse_assignment()?));
-            } else {
-                args.push(Argument::Expr(self.parse_assignment()?));
+        self.allowing_in(|parser| {
+            parser.expect_punct(Punct::LParen)?;
+            let mut args = Vec::new();
+            while !parser.at_punct(Punct::RParen) {
+                if parser.eat_punct(Punct::Ellipsis) {
+                    args.push(Argument::Spread(parser.parse_assignment()?));
+                } else {
+                    args.push(Argument::Expr(parser.parse_assignment()?));
+                }
+                if !parser.eat_punct(Punct::Comma) {
+                    break;
+                }
             }
-            if !self.eat_punct(Punct::Comma) {
-                break;
-            }
-        }
-        self.expect_punct(Punct::RParen)?;
-        Ok(args)
+            parser.expect_punct(Punct::RParen)?;
+            Ok(args)
+        })
     }
 
     fn parse_primary(&mut self) -> Result<Expr, JsError> {
@@ -1277,12 +1295,16 @@ impl Parser {
             }
             TokenKind::Punct(Punct::LParen) => {
                 self.bump();
-                let expr = self.parse_expression()?;
+                let expr = self.allowing_in(|parser| parser.parse_expression())?;
                 self.expect_punct(Punct::RParen)?;
                 Ok(expr)
             }
-            TokenKind::Punct(Punct::LBracket) => self.parse_array_literal(),
-            TokenKind::Punct(Punct::LBrace) => self.parse_object_literal(),
+            TokenKind::Punct(Punct::LBracket) => {
+                self.allowing_in(|parser| parser.parse_array_literal())
+            }
+            TokenKind::Punct(Punct::LBrace) => {
+                self.allowing_in(|parser| parser.parse_object_literal())
+            }
             _ => Err(self.error("unexpected token")),
         }
     }

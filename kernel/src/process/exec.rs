@@ -79,6 +79,9 @@ pub(super) struct LoadedImage {
     pub(super) stack_pointer: u64,
     pub(super) brk: u64,
     pub(super) mmap_top: u64,
+    /// User pages mapped by the load: reported as major faults and as the
+    /// initial resident set.
+    pub(super) mapped_pages: u64,
 }
 
 pub(super) fn map_elf_image(root: u64, image: &[u8], executable: &elf::Executable) -> bool {
@@ -203,8 +206,24 @@ pub(super) fn load_elf_into_space(
     };
 
     let root = arch.create_address_space().ok_or(ENOMEM)?;
+    let pages_for = |address: u64, length: u64| -> u64 {
+        let start = address / PAGE;
+        let end = address.saturating_add(length).div_ceil(PAGE);
+        end.saturating_sub(start)
+    };
+    let mut mapped_pages = executable
+        .segments()
+        .iter()
+        .map(|segment| pages_for(segment.virtual_address, segment.memory_size))
+        .sum::<u64>()
+        + abi.stack_size / PAGE;
     let mut loaded = map_elf_image(root, image, &executable);
     if let Some((ref interpreter_image, ref parsed, _)) = interpreter {
+        mapped_pages += parsed
+            .segments()
+            .iter()
+            .map(|segment| pages_for(segment.virtual_address, segment.memory_size))
+            .sum::<u64>();
         loaded = loaded && map_elf_image(root, interpreter_image, parsed);
     }
     loaded = loaded
@@ -264,6 +283,7 @@ pub(super) fn load_elf_into_space(
         stack_pointer: stack.stack_pointer,
         brk: executable.image_end().next_multiple_of(PAGE),
         mmap_top,
+        mapped_pages,
     })
 }
 
@@ -382,8 +402,14 @@ pub(super) fn sys_execve(
     // last vfork participant; otherwise the parent still owns the old space.
     drop(old_space);
 
+    context.process.majflt = context.process.majflt.saturating_add(loaded.mapped_pages);
+    context.process.resident_pages = loaded.mapped_pages;
+    context.process.peak_pages = context.process.peak_pages.max(loaded.mapped_pages);
     context.process.files.close_on_exec();
     context.process.signals.reset_caught_on_exec();
+    // POSIX: execve() disables the alternate signal stack.
+    context.process.signals.alt_stack = None;
+    context.process.signals.alt_stack_depth = 0;
     context.process.clear_child_tid = 0;
     context.signal_frames.clear();
     context.process.brk_start = loaded.brk;

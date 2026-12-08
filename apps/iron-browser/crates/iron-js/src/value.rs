@@ -398,6 +398,14 @@ impl Heap {
                                 work.push(*child);
                             }
                         }
+                        // Accessors are values too: a getter left unmarked
+                        // would be freed and its slot reused, so reading the
+                        // property later would call whatever object took it.
+                        for (_, value) in plain.getters.iter().chain(plain.setters.iter()) {
+                            if let Value::Object(child) = value {
+                                work.push(*child);
+                            }
+                        }
                         if let Some(proto) = plain.prototype {
                             work.push(proto);
                         }

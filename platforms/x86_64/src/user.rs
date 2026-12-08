@@ -253,6 +253,7 @@ fn map_number(number: u64) -> Sys {
         10 => Sys::Mprotect,
         11 => Sys::Munmap,
         12 => Sys::Brk,
+        24 => Sys::SchedYield,
         13 => Sys::RtSigaction,
         14 => Sys::RtSigprocmask,
         15 => Sys::RtSigreturn,
@@ -474,10 +475,8 @@ impl Platform for X86_64Platform {
         mm::free_frame(physical);
     }
     fn console_write(&self, bytes: &[u8]) {
+        // Output post-processing happens in the TTY layer, not here.
         for &byte in bytes {
-            if byte == b'\n' {
-                serial::write_byte(b'\r');
-            }
             serial::write_byte(byte);
         }
     }
@@ -501,15 +500,92 @@ impl Platform for X86_64Platform {
     fn set_child_stack(&self, regs: &mut UserRegs, stack: u64) {
         regs.words[REG_RSP] = stack;
     }
+    fn stack_pointer(&self, regs: &UserRegs) -> u64 {
+        regs.words[REG_RSP]
+    }
     fn signal_frame(
         &self,
         regs: &UserRegs,
         _signal: u64,
         restorer: u64,
-    ) -> Option<(u64, alloc::vec::Vec<u8>)> {
-        let base = regs.words[REG_RSP].checked_sub(128 + 16)?;
-        let stack = (base & !15) + 8;
-        Some((stack, restorer.to_le_bytes().to_vec()))
+        info: Option<process::SignalInfo>,
+        alt_stack: Option<linux::AltStack>,
+    ) -> Option<process::SignalFrame> {
+        let top = alt_stack.map_or(regs.words[REG_RSP], |stack| {
+            stack.sp.saturating_add(stack.size)
+        });
+        let Some(info) = info else {
+            let base = top.checked_sub(128 + 16)?;
+            let stack = (base & !15) + 8;
+            return Some(process::SignalFrame {
+                stack,
+                bytes: restorer.to_le_bytes().to_vec(),
+                info: 0,
+                context: 0,
+                siginfo: false,
+            });
+        };
+        // Layout below the red zone: restorer, ucontext_t (448 bytes) and
+        // siginfo_t (128 bytes). RSP stays 16-byte aligned as at a call site.
+        let ceiling = top.checked_sub(128)? & !15;
+        let info_address = ceiling.checked_sub(128)?;
+        let context_address = info_address.checked_sub(448)?;
+        let stack = context_address.checked_sub(8)?;
+        let length = (info_address + 128 - stack) as usize;
+        let mut bytes = alloc::vec![0u8; length];
+        bytes[0..8].copy_from_slice(&restorer.to_le_bytes());
+        let uc = &mut bytes[8..8 + 448];
+        let mut put = |offset: usize, value: u64| {
+            uc[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        // uc_flags, uc_link, uc_stack { ss_sp, ss_flags, ss_size }.
+        if let Some(alt) = alt_stack {
+            put(16, alt.sp);
+            put(32, alt.size);
+        } else {
+            put(24, 2); // SS_DISABLE
+        }
+        // uc_mcontext.gregs in Linux's sigcontext order.
+        let gregs = [
+            regs.words[REG_R8],
+            regs.words[REG_R9],
+            regs.words[REG_R10],
+            regs.words[REG_R11],
+            regs.words[REG_R12],
+            regs.words[REG_R13],
+            regs.words[REG_R14],
+            regs.words[REG_R15],
+            regs.words[REG_RDI],
+            regs.words[REG_RSI],
+            regs.words[REG_RBP],
+            regs.words[REG_RBX],
+            regs.words[REG_RDX],
+            regs.words[REG_RAX],
+            regs.words[REG_RCX],
+            regs.words[REG_RSP],
+            regs.words[REG_RIP],
+            regs.words[REG_RFLAGS],
+            0x33, // user CS/SS selector
+            0,    // err
+            0,    // trapno
+            0,    // oldmask
+            0,    // cr2
+        ];
+        for (index, value) in gregs.iter().enumerate() {
+            put(40 + index * 8, *value);
+        }
+        let si = 8 + 448;
+        bytes[si..si + 4].copy_from_slice(&info.signal.to_le_bytes());
+        bytes[si + 8..si + 12].copy_from_slice(&info.code.to_le_bytes());
+        bytes[si + 16..si + 20].copy_from_slice(&(info.pid as i32).to_le_bytes());
+        bytes[si + 20..si + 24].copy_from_slice(&info.uid.to_le_bytes());
+        Some(process::SignalFrame {
+            stack,
+            bytes,
+            info: info_address,
+            context: context_address,
+            siginfo: true,
+        })
     }
     fn setup_signal_handler(
         &self,
@@ -517,11 +593,15 @@ impl Platform for X86_64Platform {
         signal: u64,
         handler: u64,
         _restorer: u64,
-        stack: u64,
+        frame: &process::SignalFrame,
     ) {
         regs.words[REG_RDI] = signal;
+        if frame.siginfo {
+            regs.words[REG_RSI] = frame.info;
+            regs.words[REG_RDX] = frame.context;
+        }
         regs.words[REG_RIP] = handler;
-        regs.words[REG_RSP] = stack;
+        regs.words[REG_RSP] = frame.stack;
     }
     fn restart_syscall(&self, regs: &mut UserRegs, sys: Sys, _args: [u64; 6]) -> bool {
         let number = match sys {

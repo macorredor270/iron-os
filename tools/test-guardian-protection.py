@@ -14,13 +14,22 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DISK = os.path.join(ROOT, "build", "iron-disk.img")
 SECTOR, ZONE_LBA, ZONE_SECTORS = 512, 2048, 32768
 PASSWORD = "clave-ñ-segura"
+DEVICE = os.environ.get("IRON_GUARDIAN_DEVICE", "virtio")
+DEVICES = {
+    "virtio": (["-device", "virtio-blk-pci,disable-modern=on,drive=guardian-data,queue-size=256"],
+               "Block device (VirtIO):"),
+    "ahci": (["-device", "ich9-ahci,id=ahci", "-device", "ide-hd,drive=guardian-data,bus=ahci.0"],
+             "Block device (AHCI):"),
+    "nvme": (["-device", "nvme,serial=iron,drive=guardian-data"],
+             "Block device (NVMe):"),
+}
 class Machine:
     def __init__(self, boot_disk, virtio_disk):
+        adapter, self.banner = DEVICES[DEVICE]
         command = ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", "256M",
                    "-drive", f"file={boot_disk},format=raw,if=ide",
                    "-drive", f"id=guardian-data,if=none,file={virtio_disk},format=raw",
-                   "-device", "virtio-blk-pci,disable-modern=on,drive=guardian-data,queue-size=256",
-                   "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot"]
+                   "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot"] + adapter
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.output, self.lock = b"", threading.Lock()
         threading.Thread(target=self._read, daemon=True).start()
@@ -60,7 +69,7 @@ def main():
             machine.expect("Repeat it: "); machine.send(PASSWORD + "\r")
             machine.expect("password saved in the protected zone"); machine.expect("guardian ❯ ")
             machine.send("boot\r"); machine.expect("[READY] IRON OS kernel initialized")
-            machine.expect("VirtIO block device:"); machine.send("guardian-protect-test\r")
+            machine.expect(machine.banner); machine.send("guardian-protect-test\r")
             machine.expect("GUARDIAN-ZONE-READONLY", timeout=20)
         finally: machine.close()
         if before != digest_zone(virtio_disk): raise AssertionError("protected Guardian zone changed on disk")

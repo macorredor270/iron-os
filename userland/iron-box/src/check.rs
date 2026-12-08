@@ -12,9 +12,108 @@ use iron_rt::sys::{
 };
 
 static SIGNAL_SEEN: AtomicUsize = AtomicUsize::new(0);
+static SIGINFO_SIGNAL: AtomicUsize = AtomicUsize::new(0);
+static SIGINFO_CODE: AtomicUsize = AtomicUsize::new(0);
+static SIGINFO_PID: AtomicUsize = AtomicUsize::new(0);
+static SIGINFO_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+static SIGINFO_ON_ALT: AtomicUsize = AtomicUsize::new(0);
+static SIGINFO_ONSTACK_FLAG: AtomicUsize = AtomicUsize::new(0);
+
+const ALT_STACK_SIZE: usize = 16 * 1024;
+#[repr(align(16))]
+struct AlignedAltStack([u8; ALT_STACK_SIZE]);
+// Must stay writable: the kernel copies the signal frame into it.
+static mut ALT_STACK: AlignedAltStack = AlignedAltStack([0; ALT_STACK_SIZE]);
 
 extern "C" fn check_signal_handler(signal: usize) {
     SIGNAL_SEEN.store(signal, Ordering::SeqCst);
+}
+
+/// Three-argument handler: reads `siginfo_t` and checks the alternate stack.
+extern "C" fn check_siginfo_handler(signal: usize, info: *const i32, context: *const u8) {
+    SIGINFO_SIGNAL.store(signal, Ordering::SeqCst);
+    if !info.is_null() {
+        // `si_code` is the third int; `si_pid` starts the union at byte 16
+        // (64-bit) or 12 (32-bit).
+        let pid_index = if core::mem::size_of::<usize>() == 8 {
+            4
+        } else {
+            3
+        };
+        // SAFETY: the kernel writes a 128-byte siginfo_t at this address.
+        unsafe {
+            SIGINFO_CODE.store(*info.add(2) as usize, Ordering::SeqCst);
+            SIGINFO_PID.store(*info.add(pid_index) as usize, Ordering::SeqCst);
+        }
+    }
+    SIGINFO_CONTEXT.store(context as usize, Ordering::SeqCst);
+    let local = 0u8;
+    let address = &local as *const u8 as usize;
+    // SAFETY: only the address is read; the kernel owns the memory contents.
+    let base = unsafe { core::ptr::addr_of!(ALT_STACK.0) as *const u8 } as usize;
+    let on_alt = address >= base && address < base + ALT_STACK_SIZE;
+    SIGINFO_ON_ALT.store(on_alt as usize, Ordering::SeqCst);
+    let mut current = sys::AltStack::default();
+    if sys::sigaltstack(None, Some(&mut current)).is_ok() && current.flags & sys::SS_ONSTACK != 0 {
+        SIGINFO_ONSTACK_FLAG.store(1, Ordering::SeqCst);
+    }
+}
+
+fn check_siginfo_altstack() {
+    let stack = sys::AltStack {
+        // SAFETY: only the address is read; the kernel owns the memory contents.
+        sp: unsafe { core::ptr::addr_of!(ALT_STACK.0) as *const u8 } as usize,
+        flags: 0,
+        size: ALT_STACK_SIZE,
+    };
+    sys::sigaltstack(Some(&stack), None).unwrap_or_else(|_| fail("sigaltstack install failed"));
+    let mut query = sys::AltStack::default();
+    sys::sigaltstack(None, Some(&mut query)).unwrap_or_else(|_| fail("sigaltstack query failed"));
+    if query.sp != stack.sp || query.size != stack.size || query.flags != 0 {
+        fail("sigaltstack did not report the installed stack");
+    }
+    SIGINFO_SIGNAL.store(0, Ordering::SeqCst);
+    SIGINFO_CODE.store(usize::MAX, Ordering::SeqCst);
+    SIGINFO_PID.store(0, Ordering::SeqCst);
+    SIGINFO_CONTEXT.store(0, Ordering::SeqCst);
+    SIGINFO_ON_ALT.store(0, Ordering::SeqCst);
+    SIGINFO_ONSTACK_FLAG.store(0, Ordering::SeqCst);
+    sys::sigaction_mask(
+        sys::SIGUSR1,
+        check_siginfo_handler as *const () as usize,
+        sys::SA_SIGINFO | sys::SA_ONSTACK | sys::SA_RESTART,
+        0,
+    )
+    .unwrap_or_else(|_| fail("SA_SIGINFO rt_sigaction failed"));
+    sys::kill(sys::getpid() as isize, sys::SIGUSR1)
+        .unwrap_or_else(|_| fail("SA_SIGINFO kill failed"));
+    if SIGINFO_SIGNAL.load(Ordering::SeqCst) != sys::SIGUSR1 {
+        fail("SA_SIGINFO handler did not run");
+    }
+    if SIGINFO_CODE.load(Ordering::SeqCst) != 0 {
+        fail("SA_SIGINFO si_code is not SI_USER");
+    }
+    if SIGINFO_PID.load(Ordering::SeqCst) != sys::getpid() {
+        fail("SA_SIGINFO si_pid is not the sender");
+    }
+    if SIGINFO_CONTEXT.load(Ordering::SeqCst) == 0 {
+        fail("SA_SIGINFO ucontext is null");
+    }
+    if SIGINFO_ON_ALT.load(Ordering::SeqCst) != 1 {
+        fail("SA_ONSTACK handler did not run on the alternate stack");
+    }
+    if SIGINFO_ONSTACK_FLAG.load(Ordering::SeqCst) != 1 {
+        fail("sigaltstack did not report SS_ONSTACK inside the handler");
+    }
+    let disable = sys::AltStack {
+        sp: 0,
+        flags: sys::SS_DISABLE,
+        size: 0,
+    };
+    sys::sigaltstack(Some(&disable), None).unwrap_or_else(|_| fail("sigaltstack disable failed"));
+    sys::sigaction(sys::SIGUSR1, 0, 0).unwrap_or_else(|_| fail("SIGUSR1 reset failed"));
+    sys::write_all(1, b"SIGNAL-SIGINFO-ALTSTACK-OK\n")
+        .unwrap_or_else(|_| fail("signal marker write failed"));
 }
 
 static mut VFORK_MARKER: u64 = 0;
@@ -130,6 +229,22 @@ fn check_termios_raw() {
     if count != 1 || byte[0] != b'R' {
         fail("raw console read returned the wrong byte");
     }
+    // Extended line-discipline options must be accepted and round-trip.
+    settings.iflag |= 0x0040 | 0x0080 | 0x0400; // INLCR | IGNCR | IXON
+    settings.oflag |= 0x0008; // OCRNL
+    settings.lflag |= 0x0020 | 0x0040 | 0x0200 | 0x8000; // ECHOK|ECHONL|ECHOCTL|IEXTEN
+    sys::ioctl(0, TCSETS, (&raw const settings) as usize)
+        .unwrap_or_else(|_| fail("TCSETS extended options failed"));
+    let mut readback = settings;
+    sys::ioctl(0, TCGETS, (&raw mut readback) as usize)
+        .unwrap_or_else(|_| fail("TCGETS extended options failed"));
+    if readback.iflag != settings.iflag
+        || readback.oflag != settings.oflag
+        || readback.lflag != settings.lflag
+    {
+        fail("extended termios flags did not round-trip");
+    }
+    let _ = sys::write_all(1, b"TTY-OPTIONS-OK\n");
     sys::ioctl(0, TCSETS, (&raw const canonical) as usize)
         .unwrap_or_else(|_| fail("TCSETS canonical restore failed"));
     let _ = sys::write_all(1, b"TTY-RAW-OK\n");
@@ -933,7 +1048,11 @@ fn check_wait4_rusage() {
     {
         fail("wait4 did not report child user CPU time");
     }
+    if usage.maxrss <= 0 || usage.minflt <= 0 {
+        fail("wait4 did not report child memory usage");
+    }
     let _ = sys::write_all(1, b"WAIT4-RUSAGE-CPU-OK\n");
+    let _ = sys::write_all(1, b"WAIT4-RUSAGE-MEMORY-OK\n");
 }
 
 fn check_private_futex_abi() {
@@ -947,6 +1066,93 @@ fn check_private_futex_abi() {
         fail("FUTEX_WAKE_PRIVATE without waiters returned an invalid count");
     }
     let _ = sys::write_all(1, b"FUTEX-PRIVATE-ABI-OK\n");
+}
+
+static mut THREAD_COUNTER: usize = 0;
+static mut THREAD_TID: i32 = 0;
+static mut THREAD_DONE: i32 = 1;
+static mut THREAD_CHILD_TID: usize = 0;
+static mut THREAD_CHILD_TGID: usize = 0;
+
+extern "C" fn thread_entry() -> ! {
+    // SAFETY: only this thread and the joining parent touch these slots, and
+    // the parent reads them only after THREAD_DONE is cleared on exit.
+    unsafe {
+        THREAD_COUNTER += 1;
+        THREAD_CHILD_TID = sys::gettid();
+        THREAD_CHILD_TGID = sys::getpid();
+    }
+    sys::exit(0)
+}
+
+/// H9.1.3: a real POSIX thread through `clone(CLONE_VM|CLONE_THREAD|...)`,
+/// sharing memory with its parent, with distinct TIDs in one thread group.
+fn check_threads() {
+    const SIGCHLD: usize = 17;
+    const CLONE_VM: usize = 0x0000_0100;
+    const CLONE_FS: usize = 0x0000_0200;
+    const CLONE_FILES: usize = 0x0000_0400;
+    const CLONE_SIGHAND: usize = 0x0000_0800;
+    const CLONE_THREAD: usize = 0x0001_0000;
+    const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+    const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+    const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+    const STACK_SIZE: usize = 64 * 1024;
+    let stack = sys::mmap_anon(STACK_SIZE, PROT_READ | PROT_WRITE)
+        .unwrap_or_else(|_| fail("thread stack mmap failed"));
+    let stack_top = stack + STACK_SIZE - 16;
+    let flags = SIGCHLD
+        | CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_SETTID
+        | CLONE_CHILD_CLEARTID;
+    let tid = sys::clone_thread(
+        flags,
+        stack_top,
+        core::ptr::addr_of_mut!(THREAD_TID),
+        core::ptr::addr_of_mut!(THREAD_DONE),
+    );
+    if tid == 0 {
+        thread_entry();
+    }
+    if tid < 0 {
+        fail("clone(CLONE_THREAD) failed");
+    }
+    let tid = tid as usize;
+    let mut spins = 0usize;
+    // SAFETY: the child clears THREAD_DONE through CLONE_CHILD_CLEARTID.
+    while unsafe { THREAD_DONE } != 0 {
+        sys::sched_yield();
+        spins += 1;
+        if spins > 4_000_000 {
+            fail("thread did not exit");
+        }
+    }
+    let (counter, parent_tid, child_tid, child_tgid) = unsafe {
+        (
+            THREAD_COUNTER,
+            THREAD_TID as usize,
+            THREAD_CHILD_TID,
+            THREAD_CHILD_TGID,
+        )
+    };
+    if counter != 1 {
+        fail("thread did not run in the shared address space");
+    }
+    if parent_tid != tid || child_tid != tid {
+        fail("CLONE_PARENT_SETTID/CLONE_CHILD_SETTID did not report the new TID");
+    }
+    if tid == sys::getpid() || tid == sys::gettid() {
+        fail("the thread reused its parent's TID");
+    }
+    if child_tgid != sys::getpid() {
+        fail("the thread reported a different thread-group ID");
+    }
+    let _ = sys::write_all(1, b"THREAD-CLONE-OK\n");
 }
 
 fn main() -> i32 {
@@ -967,6 +1173,8 @@ fn main() -> i32 {
     check_job_control();
     let _ = sys::write_all(1, b"[check] signals\n");
     check_signals();
+    let _ = sys::write_all(1, b"[check] siginfo and altstack\n");
+    check_siginfo_altstack();
     let _ = sys::write_all(1, b"[check] termios raw\n");
     check_termios_raw();
     let _ = sys::write_all(1, b"[check] tty signals\n");
@@ -981,6 +1189,8 @@ fn main() -> i32 {
     check_mprotect();
     let _ = sys::write_all(1, b"[check] fork\n");
     check_fork_exec_wait();
+    let _ = sys::write_all(1, b"[check] posix threads\n");
+    check_threads();
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }

@@ -23,6 +23,10 @@ pub(super) enum ProcState {
 pub(super) struct RUsage {
     pub(super) user_ticks: u64,
     pub(super) system_ticks: u64,
+    /// Peak resident set in KiB, and page faults charged while running.
+    pub(super) max_rss_kb: u64,
+    pub(super) minflt: u64,
+    pub(super) majflt: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +64,9 @@ impl WaitEvent {
 
 pub(super) struct ProcEntry {
     pid: u32,
+    /// Thread group ID; `pid == tgid` marks the group leader, which is the
+    /// only waitable entry and the target of `kill(pid)`.
+    tgid: u32,
     ppid: u32,
     pgid: u32,
     sid: u32,
@@ -71,6 +78,8 @@ pub(super) struct ProcEntry {
     /// A vfork parent may resume only after the child execs or exits.
     vfork_done: bool,
     pending_signals: u64,
+    /// `siginfo` for each pending signal bit (sender and code).
+    pending_info: [linux::SignalInfo; 64],
     continued: bool,
 }
 
@@ -97,6 +106,7 @@ impl ProcTable {
     ) {
         self.entries.push(ProcEntry {
             pid,
+            tgid: pid,
             ppid,
             pgid,
             sid,
@@ -106,8 +116,100 @@ impl ProcTable {
             execed,
             vfork_done,
             pending_signals: 0,
+            pending_info: [linux::SignalInfo::default(); 64],
             continued: false,
         });
+    }
+
+    /// Registers a non-leader thread of an existing group. Threads share the
+    /// group's parent, process group and session, are never waitable and do
+    /// not appear as children.
+    pub(super) fn register_thread(
+        &mut self,
+        pid: u32,
+        tgid: u32,
+        ppid: u32,
+        pgid: u32,
+        sid: u32,
+        thread_id: ThreadId,
+    ) {
+        self.entries.push(ProcEntry {
+            pid,
+            tgid,
+            ppid,
+            pgid,
+            sid,
+            thread_id,
+            state: ProcState::Running,
+            auto_reap: false,
+            execed: true,
+            vfork_done: true,
+            pending_signals: 0,
+            pending_info: [linux::SignalInfo::default(); 64],
+            continued: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn tgid_of(&self, pid: u32) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .map(|entry| entry.tgid)
+    }
+
+    /// Removes a thread that called `exit`. Returns true when it was the group
+    /// leader (whose zombie entry must be kept for `wait4`).
+    pub(super) fn exit_thread(&mut self, pid: u32) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| entry.pid == pid) else {
+            return false;
+        };
+        let entry = self.entries.remove(index);
+        entry.pid == entry.tgid
+    }
+
+    /// Queues SIGKILL to every live thread of `tgid`, as `exit_group` and a
+    /// fatal signal do. Returns their scheduler thread IDs to wake.
+    pub(super) fn terminate_group(&mut self, tgid: u32, sender_pid: u32) -> Vec<ThreadId> {
+        let info = linux::SignalInfo {
+            signal: 9,
+            code: -6, // SI_TKILL
+            pid: sender_pid,
+            uid: 0,
+        };
+        let mut tids = Vec::new();
+        for entry in &mut self.entries {
+            if entry.tgid != tgid || !matches!(entry.state, ProcState::Running) {
+                continue;
+            }
+            entry.pending_signals |= 1u64 << (9 - 1);
+            entry.pending_info[8] = info;
+            tids.push(entry.thread_id);
+        }
+        tids
+    }
+
+    /// Queues a signal at one specific thread (`tkill`/`tgkill`).
+    pub(super) fn signal_thread(
+        &mut self,
+        tid: u32,
+        tgid: Option<u32>,
+        signal: u32,
+        info: linux::SignalInfo,
+    ) -> Result<ThreadId, i64> {
+        if !(1..=64).contains(&signal) {
+            return Err(EINVAL);
+        }
+        let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.pid == tid
+                && matches!(entry.state, ProcState::Running)
+                && tgid.is_none_or(|group| entry.tgid == group)
+        }) else {
+            return Err(ESRCH);
+        };
+        entry.pending_signals |= 1u64 << (signal - 1);
+        entry.pending_info[signal as usize - 1] = info;
+        Ok(entry.thread_id)
     }
 
     pub(super) fn set_thread_id(&mut self, pid: u32, thread_id: ThreadId) {
@@ -244,6 +346,7 @@ impl ProcTable {
         caller_pid: u32,
         target: i32,
         signal: u32,
+        info: linux::SignalInfo,
     ) -> Result<Vec<ThreadId>, i64> {
         if signal > 64 {
             return Err(EINVAL);
@@ -268,11 +371,14 @@ impl ProcTable {
             .find(|entry| entry.pid == caller_pid && matches!(entry.state, ProcState::Running))
             .map(|entry| entry.pgid)
             .ok_or(ESRCH)?;
+        // Process-directed signals go to the group leader; its threads share
+        // pending signals when they deliver them. Threads are not separate
+        // `kill` targets.
         let matches_target = |entry: &ProcEntry| match target {
-            p if p > 0 => entry.pid == p as u32,
-            0 => entry.pgid == caller_pgid,
-            -1 => entry.pid != caller_pid && entry.pid != 1,
-            p => entry.pgid == (-(p as i64)) as u32,
+            p if p > 0 => entry.pid == entry.tgid && entry.tgid == p as u32,
+            0 => entry.pid == entry.tgid && entry.pgid == caller_pgid,
+            -1 => entry.pid == entry.tgid && entry.pid != caller_pid && entry.pid != 1,
+            p => entry.pid == entry.tgid && entry.pgid == (-(p as i64)) as u32,
         };
         let mut tids = Vec::new();
         for entry in &mut self.entries {
@@ -289,6 +395,7 @@ impl ProcTable {
                         !((1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21));
                 }
                 entry.pending_signals |= 1u64 << 17;
+                entry.pending_info[16] = linux::SignalInfo { signal: 17, ..info };
                 tids.push(entry.thread_id);
             } else if matches!(entry.state, ProcState::Running)
                 || (signal == 9 && matches!(entry.state, ProcState::Stopped { .. }))
@@ -298,6 +405,7 @@ impl ProcTable {
                         entry.state = ProcState::Running;
                     }
                     entry.pending_signals |= 1u64 << (signal - 1);
+                    entry.pending_info[signal as usize - 1] = linux::SignalInfo { signal, ..info };
                     // A pending stop signal supersedes a not-yet-delivered CONT.
                     if matches!(signal, 19..=22) {
                         entry.pending_signals &= !(1u64 << 17);
@@ -334,13 +442,21 @@ impl ProcTable {
         }
     }
 
-    pub(super) fn signal_group(&mut self, pgid: u32, signal: u32) -> Result<Vec<ThreadId>, i64> {
+    pub(super) fn signal_group(
+        &mut self,
+        pgid: u32,
+        signal: u32,
+        info: linux::SignalInfo,
+    ) -> Result<Vec<ThreadId>, i64> {
         if !(1..=64).contains(&signal) {
             return Err(EINVAL);
         }
         let mut tids = Vec::new();
         for entry in &mut self.entries {
-            if entry.pgid != pgid || matches!(entry.state, ProcState::Zombie { .. }) {
+            if entry.pgid != pgid
+                || entry.pid != entry.tgid
+                || matches!(entry.state, ProcState::Zombie { .. })
+            {
                 continue;
             }
             if signal == 18 {
@@ -351,6 +467,7 @@ impl ProcTable {
                         !((1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21));
                 }
                 entry.pending_signals |= 1u64 << 17;
+                entry.pending_info[16] = linux::SignalInfo { signal: 17, ..info };
                 tids.push(entry.thread_id);
             } else if matches!(entry.state, ProcState::Running)
                 || (signal == 9 && matches!(entry.state, ProcState::Stopped { .. }))
@@ -359,6 +476,7 @@ impl ProcTable {
                     entry.state = ProcState::Running;
                 }
                 entry.pending_signals |= 1u64 << (signal - 1);
+                entry.pending_info[signal as usize - 1] = linux::SignalInfo { signal, ..info };
                 if matches!(signal, 19..=22) {
                     entry.pending_signals &= !(1u64 << 17);
                 }
@@ -372,18 +490,28 @@ impl ProcTable {
         }
     }
 
-    pub(super) fn take_unblocked_signals(&mut self, pid: u32, blocked: u64) -> u64 {
+    pub(super) fn take_unblocked_signals(
+        &mut self,
+        pid: u32,
+        blocked: u64,
+    ) -> Vec<(u32, linux::SignalInfo)> {
         let Some(entry) = self
             .entries
             .iter_mut()
             .find(|entry| entry.pid == pid && matches!(entry.state, ProcState::Running))
         else {
-            return 0;
+            return Vec::new();
         };
         const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
         let ready = entry.pending_signals & (!blocked | UNBLOCKABLE);
         entry.pending_signals &= !ready;
-        ready
+        let mut pending = Vec::new();
+        for signal in 1..=64u32 {
+            if ready & (1u64 << (signal - 1)) != 0 {
+                pending.push((signal, entry.pending_info[signal as usize - 1]));
+            }
+        }
+        pending
     }
 
     pub(super) fn has_unblocked_signals(&self, pid: u32, blocked: u64, ignored: u64) -> bool {
@@ -533,7 +661,9 @@ impl ProcTable {
     }
 
     fn matches(entry: &ProcEntry, ppid: u32, pgid: u32, target: i32) -> bool {
-        if entry.ppid != ppid {
+        // Only a group leader is a child: `wait4` never reports sibling
+        // threads.
+        if entry.ppid != ppid || entry.pid != entry.tgid {
             return false;
         }
         match target {

@@ -33,8 +33,8 @@ Programs see a **Linux-compatible interface**: IRON OS implements a growing part
 **System**
 - Own BIOS bootloader → kernel; GRUB/Multiboot2 also works on x86, Device Tree on ARM.
 - Memory management with paging, a preemptive scheduler and per-process address spaces. A crashing program only kills itself.
-- Processes: `fork`, `vfork`, `execve`, `wait4`, process groups, sessions, signals, pipes, `poll`/`epoll`, `eventfd`, `timerfd` and private futexes.
-- Terminal: UTF-8 line editing, `termios`, job control (`Ctrl-Z`, `bg`, `fg`, `Ctrl-C`) and pseudo-terminals (`/dev/ptmx`).
+- Processes: `fork`, `vfork`, `execve`, `wait4` (with CPU, memory and page-fault usage), process groups, sessions, signals with `siginfo`/`ucontext` and alternate stacks, pipes, `poll`/`epoll`, `eventfd`, `timerfd` and private futexes.
+- Terminal: UTF-8 line editing with the extended `termios` options (input/output transforms, echo control, `VLNEXT` and `IXON`), job control (`Ctrl-Z`, `bg`, `fg`, `Ctrl-C`) and pseudo-terminals (`/dev/ptmx`). The shell runs scripts with `if`/`elif`/`else`, `while`/`until`, `for`, `case`, `break` and `continue`.
 - Files: virtual file system, initramfs, VirtIO disks and ext2 that survives reboots.
 - Networking: own VirtIO driver and IPv4 stack (TCP client, UDP, DHCP, DNS) with a ChaCha20 random generator and a real-time clock.
 - Unmodified static glibc programs run (x86-32 tested).
@@ -110,7 +110,7 @@ iron-os/
 
 ## Roadmap
 
-1. **H7 — Processes and terminal:** advanced signals, thread flags of `clone` and a POSIX shell.
+1. **H8 — Storage and H9 — Node.js:** finish ext2 and partitions, then threads, dynamic glibc, V8/Node, npm and frameworks.
 2. **H9 — Node.js and web development:** threads, dynamic glibc programs, V8/Node, npm and frameworks.
 3. **H10 — Networking:** server sockets, loopback and IPv6.
 4. **H11/H12 — SSH and Claude Code.**

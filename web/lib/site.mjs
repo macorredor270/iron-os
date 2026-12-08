@@ -37,24 +37,35 @@ export async function stepLinks() {
       || outline.find((h) => h.id === "orden-de-trabajo");
     links[key] = docRoute("docs/PLAN.md") + (heading ? `#${heading.id}` : "");
   }
+  // The browser segment points at its own phases section.
+  const phasesHeading = outline.find((h) => h.text === "Extra — IRON Browser (proyecto independiente)");
+  if (links.Extra && phasesHeading) links.Extra = `${docRoute("docs/PLAN.md")}#${phasesHeading.id}`;
   return links;
 }
 
-/** Same numbers as the old progress page. */
+/** Progress of the system's plan; the browser is measured by its own phases. */
 export function progress(plan) {
   const middle = (s) => (s.hours[0] + s.hours[1]) / 2;
-  const { steps } = plan;
+  const steps = plan.steps.filter((s) => s.key !== "Extra");
   const total = steps.reduce((a, s) => a + middle(s), 0);
   const toGoal = steps.slice(0, steps.findIndex((s) => s.key === "H12") + 1);
   const doneHours = (list) => list.filter((s) => s.done).reduce((a, s) => a + middle(s), 0);
   const left = toGoal.filter((s) => !s.done);
+  const phases = plan.browser || [];
+  const done = phases.filter((p) => p.state === "✅").length;
+  const partial = phases.filter((p) => p.state === "🔄").length;
   return {
     cc: doneHours(toGoal) / toGoal.reduce((a, s) => a + middle(s), 0),
     all: doneHours(steps) / total,
     left: [left.reduce((a, s) => a + s.hours[0], 0), left.reduce((a, s) => a + s.hours[1], 0)],
     closed: steps.filter((s) => s.done).length,
+    total: steps.length,
     current: steps.find((s) => !s.done),
-    widths: steps.map((s) => (middle(s) / total) * 100),
+    browser: {
+      done,
+      total: phases.length,
+      fraction: phases.length ? (done + partial * 0.5) / phases.length : 0,
+    },
   };
 }
 

@@ -668,6 +668,8 @@ pub struct Browser {
     images: Vec<(NodeId, Rc<Image>)>,
     /// Recently fetched images (URL, image or `None` if it failed).
     image_cache: Vec<(String, Option<Rc<Image>>)>,
+    /// What the page's scripts did during the last load (diagnostics).
+    pub script_report: crate::scripts::ScriptReport,
 }
 
 impl Browser {
@@ -710,6 +712,7 @@ impl Browser {
             load_images: images,
             images: Vec::new(),
             image_cache: Vec::new(),
+            script_report: crate::scripts::ScriptReport::default(),
         };
         b.open(classify_input(start), loader, false);
         b
@@ -794,6 +797,9 @@ impl Browser {
             Ok(dom) => dom,
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
+        // Scripts run once, after parsing and before subresources.
+        let script_report = crate::scripts::run_page(&mut dom, &url, loader);
+        self.script_report = script_report.clone();
         if hops < 3
             && let Some(target) = meta_refresh(&dom)
         {
@@ -813,6 +819,9 @@ impl Browser {
         self.dom = dom;
         self.html = html;
         self.security = security;
+        if let Some(note) = script_report.note() {
+            self.message = note;
+        }
         self.render();
         self.scroll = 0;
         self.focus = None;

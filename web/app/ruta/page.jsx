@@ -15,8 +15,8 @@ export default async function Road() {
   return (
     <Window id="ruta" title="Hoja de ruta — docs/PLAN.md" icon={<Map size={16} strokeWidth={2.25} aria-hidden="true" />} heading="h1" close="/">
       <div className="body">
-        <ProgressMeters p={p} total={plan.steps.length} />
-        <Track plan={plan} p={p} links={links} />
+        <ProgressMeters p={p} />
+        <Track plan={plan} links={links} />
         <h2 className="sub">Objetivos finales</h2>
         <Goals plan={plan} links={links} />
         <h2 className="sub">Orden de trabajo</h2>

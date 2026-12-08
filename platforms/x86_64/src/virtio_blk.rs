@@ -608,29 +608,3 @@ pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
     }
     Ok(())
 }
-
-/// Verifies that both sector and unaligned byte writes into the Guardian zone
-/// are rejected before any bytes reach the device. Run only on a disposable
-/// Guardian image attached as the VirtIO block disk.
-pub fn guardian_protection_test() -> Result<bool, &'static str> {
-    if !DEVICE
-        .lock()
-        .as_ref()
-        .is_some_and(|device| device.guardian_protected)
-    {
-        return Err("VirtIO disk does not contain valid Guardian metadata");
-    }
-    let mut before = [0u8; SECTOR_SIZE];
-    read_sector(GUARDIAN_ZONE_LBA, &mut before)?;
-    let mut attempted = before;
-    attempted[0] ^= 0xff;
-    let sector_denied = write_sector(GUARDIAN_ZONE_LBA, &attempted).is_err();
-    let byte_denied =
-        write_bytes(GUARDIAN_ZONE_LBA * SECTOR_SIZE as u64 - 1, &[0xa5, 0x5a]).is_err();
-    let mut after = [0u8; SECTOR_SIZE];
-    read_sector(GUARDIAN_ZONE_LBA, &mut after)?;
-    if !sector_denied || !byte_denied || before != after {
-        return Err("Guardian zone write protection verification failed");
-    }
-    Ok(true)
-}

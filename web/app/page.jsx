@@ -17,46 +17,62 @@ export const SHOTS = [
   { file: "google-iron-sans", caption: "Google con fuente propia suavizada y controles reales", alt: "Portada de Google en IRON Browser con IRON Sans, caja de búsqueda y botones", height: 720 },
 ];
 
+const statusClass = (s) => (s.done ? "ok" : /^🔄/.test(s.state) || s.parts[0] + s.parts[1] > 0 ? "wip" : "no");
+const shortName = (name) => name.replace(/^[^—]+—\s*/, "");
+
 export default async function Home() {
   const { plan, code, docs } = site();
   const links = await stepLinks();
   const p = progress(plan);
-  const status = plan.steps.slice(0, 9).map((s) => {
-    const cls = s.done ? "ok" : /^🔄/.test(s.state) || s.parts[0] + s.parts[1] > 0 ? "wip" : "no";
-    return <span key={s.key} className={cls} title={s.name}>{cls === "ok" ? "✓" : cls === "wip" ? "◐" : "○"} {s.key}</span>;
-  });
   return (
     <>
-      <Window id="inicio" title="Terminal — IRON Shell" icon={<Terminal size={16} strokeWidth={2.25} aria-hidden="true" />} heading="h1" className="boot">
-        <div className="screen">
-          <div className="fetch">
-            <img className="fetch-logo" src={`${basePath}/iron-logo.webp`} alt="Logo de IRON: la I es un rayo" width={360} height={120} />
-            <dl className="fetch-info">
-              <div className="fetch-head"><span className="w">IRON OS 0.1.0</span> <span className="g">·</span> IRON Core <span className="g">·</span> x86-64 · x86-32 · AArch64</div>
-              <div className="rule" aria-hidden="true" />
-              <div><dt>Qué es</dt><dd>Un sistema operativo propio, escrito desde cero en Rust</dd></div>
-              <div><dt>Código</dt><dd>{num(code.lines)} líneas propias en {code.files} ficheros</dd></div>
-              <div><dt>Pruebas</dt><dd>{num(code.tests)} pruebas unitarias, más arranques en QEMU</dd></div>
-              <div><dt>Progreso</dt><dd>{pct(p.cc)} hacia Claude Code · {pct(p.all)} del plan</dd></div>
-              <div><dt>Ahora</dt><dd>{p.current ? <Link href={links[p.current.key]}>{p.current.name}</Link> : "plan completo"}</dd></div>
-              <div><dt>Estado</dt><dd className="status">{status}</dd></div>
-            </dl>
+      <Window id="inicio" title="IRON OS · 0.1.0" icon={<Terminal size={16} strokeWidth={1.75} aria-hidden="true" />} heading="h2" className="boot">
+        <div className="hero">
+          <p className="hero-eyebrow">Sistema operativo · Rust · x86-64 · x86-32 · AArch64</p>
+          <h1 className="hero-title">Un sistema operativo escrito desde cero en Rust.</h1>
+          <p className="hero-lede">
+            Cargador de arranque, kernel, entorno de rescate, shell y navegador propios: nada de Linux debajo.
+            Hacia los programas hay una interfaz compatible con Linux, para que el software que ya existe se
+            ejecute sin cambios. Hoy arranca en QEMU en tres arquitecturas, abre webs HTTPS reales y tiene escritorio.
+          </p>
+          <dl className="hero-stats">
+            <div>
+              <dt>Código propio</dt>
+              <dd>{num(code.lines)}<small>líneas en {num(code.files)} ficheros</small></dd>
+            </div>
+            <div>
+              <dt>Pruebas</dt>
+              <dd>{num(code.tests)}<small>unitarias, más QEMU en las tres arquitecturas</small></dd>
+            </div>
+            <div>
+              <dt>Hacia Claude Code</dt>
+              <dd>{pct(p.cc)}<small>del trabajo hasta el hito H12</small></dd>
+            </div>
+            <div>
+              <dt>Ahora</dt>
+              <dd>{p.current ? <Link href={links[p.current.key]}>{p.current.key}</Link> : "Plan completo"}<small>{p.current ? shortName(p.current.name) : ""}</small></dd>
+            </div>
+          </dl>
+          <div className="hero-status" aria-label="Estado de los pasos">
+            {plan.steps.map((s) => (
+              <span key={s.key} className={statusClass(s)} title={`${s.name} — ${s.done ? "hecho" : statusClass(s) === "wip" ? "en curso" : "pendiente"}`}>{s.key}</span>
+            ))}
           </div>
-          <Typed text="cat docs/PLAN.md | head" />
+          <Typed text="cat docs/PLAN.md" />
         </div>
       </Window>
 
-      <Window id="ruta" title="Hoja de ruta — docs/PLAN.md" icon={<Map size={16} strokeWidth={2.25} aria-hidden="true" />}>
+      <Window id="ruta" title="Hoja de ruta — docs/PLAN.md" icon={<Map size={16} strokeWidth={1.75} aria-hidden="true" />}>
         <div className="body">
-          <ProgressMeters p={p} total={plan.steps.length} />
-          <Track plan={plan} p={p} links={links} />
+          <ProgressMeters p={p} />
+          <Track plan={plan} links={links} />
           <h3 className="sub">Objetivos finales</h3>
           <Goals plan={plan} links={links} />
-          <p className="more"><Link className="btn" href="/ruta/">Ver los {plan.steps.length} pasos →</Link></p>
+          <p className="more"><Link className="btn" href="/ruta/">Ver la hoja de ruta completa →</Link></p>
         </div>
       </Window>
 
-      <Window id="codigo" title="Código — escrito desde cero" icon={<Code2 size={16} strokeWidth={2.25} aria-hidden="true" />}>
+      <Window id="codigo" title="Código — escrito desde cero" icon={<Code2 size={16} strokeWidth={1.75} aria-hidden="true" />}>
         <div className="body">
           <p className="lead">Todo el sistema es código propio: solo Rust <code>core</code> y <code>alloc</code>, sin bibliotecas de terceros. Líneas no vacías, contadas al generar la web.</p>
           <CodeRows code={code} parts={false} />
@@ -64,11 +80,11 @@ export default async function Home() {
         </div>
       </Window>
 
-      <Window id="capturas" title="Capturas — IRON OS en QEMU" icon={<ImageIcon size={16} strokeWidth={2.25} aria-hidden="true" />}>
+      <Window id="capturas" title="Capturas — IRON OS en QEMU" icon={<ImageIcon size={16} strokeWidth={1.75} aria-hidden="true" />}>
         <div className="body"><Shots shots={SHOTS} /></div>
       </Window>
 
-      <Window id="documentos" title="Documentos esenciales" icon={<FolderOpen size={16} strokeWidth={2.25} aria-hidden="true" />}>
+      <Window id="documentos" title="Documentos esenciales" icon={<FolderOpen size={16} strokeWidth={1.75} aria-hidden="true" />}>
         <div className="body">
           <ul className="files">
             {docs.filter((d) => d.featured).map((d) => (

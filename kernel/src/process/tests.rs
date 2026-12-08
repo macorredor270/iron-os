@@ -108,7 +108,9 @@ fn process_table_reports_stopped_and_continued_wait_events_once() {
     );
     assert_eq!(table.find_wait_event(10, 10, -1, 2), Ok(None));
 
-    let tids = table.signal_targets(10, 11, 18).unwrap();
+    let tids = table
+        .signal_targets(10, 11, 18, linux::SignalInfo::default())
+        .unwrap();
     assert_eq!(tids, alloc::vec![2]);
     assert!(!table.is_stopped(11));
     assert_eq!(
@@ -127,6 +129,9 @@ fn rusage_serializes_timeval_for_32_and_64_bit_abis() {
     let usage = RUsage {
         user_ticks: 125,
         system_ticks: 25,
+        max_rss_kb: 8,
+        minflt: 3,
+        majflt: 1,
     };
     let bytes64 = encode_rusage(usage, 8, 100);
     assert_eq!(bytes64.len(), 144);
@@ -140,6 +145,9 @@ fn rusage_serializes_timeval_for_32_and_64_bit_abis() {
         u64::from_le_bytes(bytes64[24..32].try_into().unwrap()),
         250_000
     );
+    assert_eq!(u64::from_le_bytes(bytes64[32..40].try_into().unwrap()), 8);
+    assert_eq!(u64::from_le_bytes(bytes64[64..72].try_into().unwrap()), 3);
+    assert_eq!(u64::from_le_bytes(bytes64[72..80].try_into().unwrap()), 1);
     let bytes32 = encode_rusage(usage, 4, 100);
     assert_eq!(bytes32.len(), 72);
     assert_eq!(u32::from_le_bytes(bytes32[0..4].try_into().unwrap()), 1);
@@ -152,6 +160,9 @@ fn rusage_serializes_timeval_for_32_and_64_bit_abis() {
         u32::from_le_bytes(bytes32[12..16].try_into().unwrap()),
         250_000
     );
+    assert_eq!(u32::from_le_bytes(bytes32[16..20].try_into().unwrap()), 8);
+    assert_eq!(u32::from_le_bytes(bytes32[32..36].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(bytes32[36..40].try_into().unwrap()), 1);
 }
 
 #[test]
@@ -252,20 +263,28 @@ fn process_table_queues_process_group_signals_and_respects_masks() {
     table.register(11, 10, 10, 10, 2, false, true);
     table.register(12, 10, 20, 10, 3, false, true);
 
-    let tids = table.signal_targets(10, 0, 10).unwrap();
+    let info = linux::SignalInfo::default();
+    let tids = table.signal_targets(10, 0, 10, info).unwrap();
     assert_eq!(tids, alloc::vec![1, 2]);
     assert!(table.has_unblocked_signals(10, 0, 0));
     assert!(!table.has_unblocked_signals(11, 1 << 9, 0));
     assert!(table.has_unblocked_signals(11, 0, 0));
-    assert_eq!(table.take_unblocked_signals(11, 1 << 9), 0);
-    assert_eq!(table.take_unblocked_signals(11, 0), 1 << 9);
+    assert!(table.take_unblocked_signals(11, 1 << 9).is_empty());
+    let pending = table.take_unblocked_signals(11, 0);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, 10);
     assert!(!table.has_unblocked_signals(11, 0, 0));
-    assert_eq!(table.take_unblocked_signals(10, 0), 1 << 9);
+    assert_eq!(table.take_unblocked_signals(10, 0).len(), 1);
 
-    assert_eq!(table.signal_targets(10, -20, 12).unwrap(), alloc::vec![3]);
-    assert_eq!(table.take_unblocked_signals(12, 0), 1 << 11);
-    assert_eq!(table.signal_targets(10, 99, 12), Err(ESRCH));
-    assert_eq!(table.signal_targets(10, 11, 65), Err(EINVAL));
+    assert_eq!(
+        table.signal_targets(10, -20, 12, info).unwrap(),
+        alloc::vec![3]
+    );
+    let pending = table.take_unblocked_signals(12, 0);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, 12);
+    assert_eq!(table.signal_targets(10, 99, 12, info), Err(ESRCH));
+    assert_eq!(table.signal_targets(10, 11, 65, info), Err(EINVAL));
 }
 
 #[test]
@@ -285,6 +304,7 @@ fn process_table_waits_and_reparents_orphans() {
         RUsage {
             user_ticks: 25,
             system_ticks: 3,
+            ..RUsage::default()
         },
     );
     assert_eq!(t.find_waitable(10, 10, 12), Ok(None));
@@ -297,7 +317,8 @@ fn process_table_waits_and_reparents_orphans() {
             tid: 2,
             rusage: RUsage {
                 user_ticks: 25,
-                system_ticks: 3
+                system_ticks: 3,
+                ..RUsage::default()
             },
         }))
     );
@@ -312,4 +333,37 @@ fn process_table_waits_and_reparents_orphans() {
     assert_eq!(t.take_run_exit(10), Some((0, 1)));
     t.mark_exit(12, 3, 3 << 8, RUsage::default());
     assert!(t.entries.is_empty());
+}
+
+#[test]
+fn thread_group_entries_share_the_leader_and_are_not_waitable() {
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    table.register_thread(11, 10, 0, 10, 10, 2);
+    assert_eq!(table.tgid_of(11), Some(10));
+    // A sibling thread is not a child of anyone, so it never reports a wait
+    // event and the leader is still running.
+    assert_eq!(table.find_waitable(0, 10, -1), Ok(None));
+
+    let info = linux::SignalInfo {
+        signal: 12,
+        code: -6,
+        pid: 1,
+        uid: 0,
+    };
+    // kill(10) targets the group leader once, not every thread.
+    assert_eq!(
+        table.signal_targets(10, 10, 12, info).unwrap(),
+        alloc::vec![1]
+    );
+    // tgkill reaches one thread and validates the group it belongs to.
+    assert_eq!(table.signal_thread(11, Some(10), 12, info).unwrap(), 2);
+    assert_eq!(table.signal_thread(11, Some(99), 12, info), Err(ESRCH));
+
+    // exit() on a thread removes its entry; the leader keeps its own.
+    assert!(!table.exit_thread(11));
+    assert_eq!(table.tgid_of(11), None);
+    assert_eq!(table.find_waitable(0, 10, -1), Ok(None));
+    table.mark_exit(10, 0, 0, RUsage::default());
+    assert_eq!(table.take_run_exit(10), Some((0, 1)));
 }

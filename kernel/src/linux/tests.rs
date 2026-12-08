@@ -888,6 +888,7 @@ fn signal_state_distinguishes_ignored_default_and_caught_actions() {
 fn signal_actions_and_masks_round_trip_for_64_and_32_bit_abis() {
     const SA_RESTORER: u64 = 0x0400_0000;
     const SA_SIGINFO: u64 = 0x0000_0004;
+    const SA_ONSTACK: u64 = 0x0800_0000;
     const SIGKILL_BIT: u64 = 1 << (9 - 1);
     const SIGSTOP_BIT: u64 = 1 << (19 - 1);
 
@@ -944,12 +945,12 @@ fn signal_actions_and_masks_round_trip_for_64_and_32_bit_abis() {
         assert_eq!(process.signals.actions[9].restorer, 0x40_0300);
         assert_eq!(process.signals.actions[9].mask, 1 << 11);
 
-        // SA_SIGINFO and alternate-stack delivery are not partially faked.
-        let mut unsupported = action.clone();
+        // SA_SIGINFO and SA_ONSTACK are accepted now that delivery supports them.
+        let mut advanced = action.clone();
         let flag_offset = word;
-        unsupported[flag_offset..flag_offset + word]
-            .copy_from_slice(&encode_word(SA_RESTORER | SA_SIGINFO));
-        user.poke(0x40_0000, &unsupported);
+        advanced[flag_offset..flag_offset + word]
+            .copy_from_slice(&encode_word(SA_RESTORER | SA_SIGINFO | SA_ONSTACK));
+        user.poke(0x40_0000, &advanced);
         assert_eq!(
             call(
                 &mut process,
@@ -957,9 +958,10 @@ fn signal_actions_and_masks_round_trip_for_64_and_32_bit_abis() {
                 Sys::RtSigaction,
                 [10, 0x40_0000, 0, 8, 0, 0]
             ),
-            -ENOSYS
+            0
         );
         assert_eq!(process.signals.actions[9].handler, 0x40_0200);
+        assert_ne!(process.signals.actions[9].flags & SA_SIGINFO, 0);
 
         // Block SIGUSR1 while ensuring SIGKILL and SIGSTOP stay unblockable.
         let requested = (1u64 << 9) | SIGKILL_BIT | SIGSTOP_BIT;
@@ -1050,7 +1052,7 @@ fn write_and_writev_reach_the_console_and_validate_memory() {
             call(&mut p, &mut user, Sys::Writev, [1, 0x40_0100, 2, 0, 0, 0]),
             8
         );
-        assert_eq!(user.console, "hola ñ\nhola ñ\n".as_bytes());
+        assert_eq!(user.console, "hola ñ\r\nhola ñ\r\n".as_bytes());
     }
 }
 

@@ -19,6 +19,7 @@ options:
                      (default when stdin is not a terminal)
   --dump-dom         print the DOM tree
   --dump-display     print the display list
+  --dump-scripts     print what the page scripts did (ran, errors, logs)
   --png <out.png>    write the rendering as PNG
   --ppm <out.ppm>    write the rendering as PPM (P6)
   --width <px>       viewport width (default 800)
@@ -35,6 +36,7 @@ mod x11;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let dump_scripts = args.iter().any(|a| a == "--dump-scripts");
     if let Some(i) = args.iter().position(|a| a == "--fetch") {
         let Some(url) = args.get(i + 1).and_then(|u| iron_net::url::Url::parse(u)) else {
             return fail("--fetch needs an http:// or https:// URL");
@@ -121,6 +123,16 @@ fn main() -> ExitCode {
             gui.status(),
             start.elapsed().as_millis()
         );
+        if dump_scripts {
+            let report = &gui.browser.script_report;
+            eprintln!(
+                "scripts: ran={} external={} errors={:?}",
+                report.ran, report.external, report.errors
+            );
+            for log in &report.logs {
+                eprintln!("log: {log}");
+            }
+        }
         return ExitCode::SUCCESS;
     }
     if let Some(i) = args.iter().position(|a| a == "--window") {
@@ -162,6 +174,7 @@ fn main() -> ExitCode {
                 let _: () = dump_display = true;
                 Ok(())
             }
+            "--dump-scripts" => Ok(()),
             "--no-chrome" => {
                 let _: () = chrome = false;
                 Ok(())
@@ -196,6 +209,16 @@ fn main() -> ExitCode {
         let browser = Browser::new(80, 25, &target, &mut LinuxLoader::new(None));
         if !browser.message.is_empty() {
             eprintln!("{}", browser.message);
+        }
+        if dump_scripts {
+            let report = &browser.script_report;
+            eprintln!(
+                "scripts: ran={} external={} errors={:?}",
+                report.ran, report.external, report.errors
+            );
+            for log in &report.logs {
+                eprintln!("log: {log}");
+            }
         }
         print!("{}", browser.page.plain());
         return ExitCode::SUCCESS;

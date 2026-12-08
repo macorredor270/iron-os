@@ -13,19 +13,17 @@ export function Meters({ items }) {
   );
 }
 
-export function ProgressMeters({ p, total }) {
+export function ProgressMeters({ p }) {
   return <Meters items={[
     [pct(p.cc), "hacia Claude Code"],
     [`${num(p.left[0])}–${num(p.left[1])}`, "horas que faltan hasta Claude Code"],
-    [pct(p.all), "del plan completo"],
-    [`${p.closed} / ${total}`, "pasos cerrados"],
+    [pct(p.all), "del plan del sistema (sin el navegador)"],
+    [`${p.closed} / ${p.total}`, "pasos del sistema cerrados"],
   ]} />;
 }
 
 export function Track({ plan, links }) {
-  const steps = plan.steps.map(({ number, key, name, gives, hours, hoursText, state, done, parts, highlight }) =>
-    ({ number, key, name, gives, hours, hoursText, state, done, parts, highlight }));
-  return <ProgressTrack steps={steps} objectives={plan.objectives} links={links} />;
+  return <ProgressTrack steps={plan.steps} objectives={plan.objectives} links={links} browser={plan.browser} />;
 }
 
 export function Goals({ plan, links }) {

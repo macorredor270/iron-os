@@ -33,6 +33,10 @@ const schema = {
   },
 };
 
+// Absolute targets (a scheme such as https:, mailto: or data:, or a
+// protocol-relative //host): leave them exactly as written.
+const EXTERNAL = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+
 function resolve(base, href) {
   const [raw, hash] = href.split("#");
   const parts = base.includes("/") ? base.split("/").slice(0, -1) : [];
@@ -51,14 +55,16 @@ function sitePaths({ path, docs, basePath, outline }) {
     visit(tree, "element", (node) => {
       const p = node.properties || {};
       if (node.tagName === "a" && typeof p.href === "string") {
-        if (/^(https?:|mailto:)/.test(p.href)) {
+        if (EXTERNAL.test(p.href)) {
           p.rel = ["noopener"];
-        } else if (!p.href.startsWith("#")) {
+        } else if (!p.href.startsWith("#") && !p.href.startsWith("/")) {
           const t = resolve(path, p.href);
           p.href = docs.has(t.path) ? basePath + docRoute(t.path) + t.hash : BLOB + t.path + t.hash;
         }
       }
-      if (node.tagName === "img" && typeof p.src === "string" && !/^https?:/.test(p.src)) {
+      // Only repository-relative images are rewritten: data: URLs, absolute
+      // paths and //host must reach the browser untouched.
+      if (node.tagName === "img" && typeof p.src === "string" && !EXTERNAL.test(p.src) && !p.src.startsWith("/")) {
         const t = resolve(path, p.src);
         p.src = t.path === "assets/logo/iron-logo.png" ? `${basePath}/iron-logo.webp` : RAW + t.path;
         p.loading = "lazy";

@@ -641,7 +641,10 @@ fn write_file(
     }
     match file.device {
         Some(Device::Console) => {
-            user.console_write(data);
+            // OPOST/ONLCR/OCRNL/ONOCR/ONLRET are applied here; the driver
+            // writes the resulting bytes verbatim.
+            let post = crate::tty::post_process(data, crate::tty::get_termios().oflag);
+            user.console_write(&post);
             Ok(data.len())
         }
         Some(Device::Framebuffer) => {

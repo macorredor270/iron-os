@@ -59,9 +59,51 @@ run_case() {
         sleep 6
         printf 'echo JOB-CONTROL-SHELL-RESUMED\r'
         sleep 3
+        printf 'export IRON_WORD=word\r'
+        sleep 1
+        printf 'echo "SHELL-EXPAND-$IRON_WORD"\r'
+        sleep 1
+        printf 'false; echo "SHELL-STATUS-$?"\r'
+        sleep 1
+        printf 'true && echo SHELL-AND-OK || echo SHELL-AND-BAD\r'
+        sleep 1
+        printf 'false || echo SHELL-OR-OK\r'
+        sleep 1
+        printf 'if true; then echo FLOW-IF-OK; fi\r'
+        sleep 1
+        printf 'if false; then echo FLOW-BAD; else echo FLOW-ELSE-OK; fi\r'
+        sleep 1
+        printf 'if false; then echo FLOW-BAD; elif true; then echo FLOW-ELIF-OK; fi\r'
+        sleep 1
+        printf 'for i in a b c; do echo FLOW-FOR-$i; done\r'
+        sleep 1
+        printf 'for i in a b c; do case $i in b) continue;; esac; echo FLOW-LOOP-$i; done\r'
+        sleep 1
+        printf 'for i in a b c; do echo FLOW-BREAK-$i; break; done\r'
+        sleep 1
+        printf 'case abc in a*) echo FLOW-CASE-OK;; *) echo FLOW-BAD;; esac\r'
+        sleep 1
+        printf 'while false; do echo FLOW-BAD; done; echo FLOW-WHILE-OK\r'
+        sleep 1
+        printf 'until true; do echo FLOW-BAD; done; echo FLOW-UNTIL-OK\r'
+        sleep 1
+        printf 'if true; then\r'
+        sleep 1
+        printf 'echo FLOW-MULTILINE-OK\r'
+        sleep 1
+        printf 'fi\r'
+        sleep 1
+        printf 'echo "if true; then" > /tmp/flow.sh\r'
+        sleep 1
+        printf 'echo "echo FLOW-SCRIPT-MULTILINE-OK" >> /tmp/flow.sh\r'
+        sleep 1
+        printf 'echo "fi" >> /tmp/flow.sh\r'
+        sleep 1
+        printf 'sh /tmp/flow.sh\r'
+        sleep 2
         printf 'exit\r'
         sleep 2
-    ) | timeout 65s "$@" -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
+    ) | timeout 95s "$@" -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
     local status=$?
     set -e
     sed -i 's/\x1b\[[0-9;]*m//g' "$log"
@@ -78,8 +120,28 @@ run_case() {
         "TTY-VTIME-READ-TIMEOUT-OK" \
         "TTY-VTIME-INTERBYTE-OK" \
         "TTY-ISIG-FOREGROUND-OK" \
+        "TTY-OPTIONS-OK" \
+        "THREAD-CLONE-OK" \
         "iron-check h7 ok" \
-        "JOB-CONTROL-SHELL-RESUMED"; do
+        "JOB-CONTROL-SHELL-RESUMED" \
+        "SHELL-EXPAND-word" \
+        "SHELL-STATUS-1" \
+        "SHELL-AND-OK" \
+        "SHELL-OR-OK" \
+        "FLOW-IF-OK" \
+        "FLOW-ELSE-OK" \
+        "FLOW-ELIF-OK" \
+        "FLOW-FOR-a" \
+        "FLOW-FOR-b" \
+        "FLOW-FOR-c" \
+        "FLOW-LOOP-a" \
+        "FLOW-LOOP-c" \
+        "FLOW-BREAK-a" \
+        "FLOW-CASE-OK" \
+        "FLOW-WHILE-OK" \
+        "FLOW-UNTIL-OK" \
+        "FLOW-MULTILINE-OK" \
+        "FLOW-SCRIPT-MULTILINE-OK"; do
         grep -aqF -- "$marker" "$log" || {
             echo "FAIL: $arch missing '$marker' (qemu=$status); log: $log" >&2
             tail -160 "$log" >&2
@@ -87,7 +149,7 @@ run_case() {
         }
     done
 
-    if grep -aqE 'iron-shell: (fg|bg):|VINTR did not deliver|initial process group/session mismatch' "$log"; then
+    if grep -aqE 'FLOW-LOOP-b|iron-shell: (fg|bg):|VINTR did not deliver|initial process group/session mismatch' "$log"; then
         echo "FAIL: $arch shell job-control diagnostic found; log: $log" >&2
         tail -160 "$log" >&2
         exit 1

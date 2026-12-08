@@ -60,6 +60,19 @@ pub const SA_RESTORER: usize = 0x0400_0000;
 pub const SA_RESTART: usize = 0x1000_0000;
 pub const SA_NODEFER: usize = 0x4000_0000;
 pub const SA_RESETHAND: usize = 0x8000_0000;
+pub const SA_SIGINFO: usize = 0x0000_0004;
+pub const SA_ONSTACK: usize = 0x0800_0000;
+pub const SS_ONSTACK: i32 = 1;
+pub const SS_DISABLE: i32 = 2;
+
+/// Linux `stack_t` passed to `sigaltstack` (native word layout).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AltStack {
+    pub sp: usize,
+    pub flags: i32,
+    pub size: usize,
+}
 pub const CLONE_VM: usize = 0x0000_0100;
 pub const CLONE_VFORK: usize = 0x0000_4000;
 pub const WNOHANG: usize = 1;
@@ -135,12 +148,16 @@ mod nr {
     pub const IOCTL: usize = 16;
     pub const DUP: usize = 32;
     pub const GETPID: usize = 39;
+    pub const GETTID: usize = 186;
+    pub const EXIT: usize = 60;
+    pub const SCHED_YIELD: usize = 24;
     pub const CLONE: usize = 56;
     pub const VFORK: usize = 58;
     pub const EXECVE: usize = 59;
     pub const WAIT4: usize = 61;
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
+    pub const SIGALTSTACK: usize = 131;
     pub const KILL: usize = 62;
     pub const TKILL: usize = 200;
     pub const FUTEX: usize = 202;
@@ -191,6 +208,9 @@ mod nr {
     pub const EXECVE: usize = 11;
     pub const LSEEK: usize = 19;
     pub const GETPID: usize = 20;
+    pub const GETTID: usize = 224;
+    pub const EXIT: usize = 1;
+    pub const SCHED_YIELD: usize = 158;
     pub const DUP: usize = 41;
     pub const BRK: usize = 45;
     pub const IOCTL: usize = 54;
@@ -204,6 +224,7 @@ mod nr {
     pub const KILL: usize = 37;
     pub const RT_SIGACTION: usize = 174;
     pub const RT_SIGPROCMASK: usize = 175;
+    pub const SIGALTSTACK: usize = 186;
     pub const TKILL: usize = 238;
     pub const FUTEX: usize = 240;
     pub const EVENTFD2: usize = 328;
@@ -271,6 +292,9 @@ mod nr {
     pub const EXIT_GROUP: usize = 94;
     pub const UNAME: usize = 160;
     pub const GETPID: usize = 172;
+    pub const GETTID: usize = 178;
+    pub const EXIT: usize = 93;
+    pub const SCHED_YIELD: usize = 124;
     pub const GETPPID: usize = 173;
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
@@ -300,6 +324,7 @@ mod nr {
     pub const TGKILL: usize = 131;
     pub const RT_SIGACTION: usize = 134;
     pub const RT_SIGPROCMASK: usize = 135;
+    pub const SIGALTSTACK: usize = 132;
 }
 
 /// # Safety
@@ -496,11 +521,17 @@ pub fn signal_restorer() -> usize {
 
 /// Installs a one-argument signal handler using the runtime's signal restorer.
 pub fn sigaction(signal: usize, handler: usize, flags: usize) -> Result<(), i64> {
+    sigaction_mask(signal, handler, flags, 0)
+}
+
+/// Installs a handler with an explicit signal mask. Handlers installed with
+/// [`SA_SIGINFO`] take `(signal, *const siginfo_t, *const ucontext_t)`.
+pub fn sigaction_mask(signal: usize, handler: usize, flags: usize, mask: u64) -> Result<(), i64> {
     let action = SigAction {
         handler,
         flags: flags | SA_RESTORER,
         restorer: signal_restorer(),
-        mask: 0,
+        mask,
     };
     // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
     // live buffers sized as the syscall expects.
@@ -514,6 +545,16 @@ pub fn sigaction(signal: usize, handler: usize, flags: usize) -> Result<(), i64>
         )
     })
     .map(|_| ())
+}
+
+/// Sets or queries the alternate signal stack (`sigaltstack`). An
+/// [`AltStack`] with `SS_DISABLE` disables it again.
+pub fn sigaltstack(stack: Option<&AltStack>, old: Option<&mut AltStack>) -> Result<(), i64> {
+    let new_ptr = stack.map_or(0, |value| value as *const AltStack as usize);
+    let old_ptr = old.map_or(0, |value| value as *mut AltStack as usize);
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
+    check(unsafe { syscall2(nr::SIGALTSTACK, new_ptr, old_ptr) }).map(|_| ())
 }
 
 pub fn sigprocmask(how: usize, set: Option<&u64>, old_set: Option<&mut u64>) -> Result<(), i64> {
@@ -1125,6 +1166,116 @@ pub fn getpid() -> usize {
     // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
     // integers.
     unsafe { syscall1(nr::GETPID, 0) as usize }
+}
+
+pub fn gettid() -> usize {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
+    unsafe { syscall1(nr::GETTID, 0) as usize }
+}
+
+pub fn sched_yield() {
+    // SAFETY: sched_yield takes no arguments and cannot fail in this kernel.
+    unsafe {
+        syscall1(nr::SCHED_YIELD, 0);
+    }
+}
+
+/// Ends only the calling thread (Linux `exit`), unlike `exit_group`.
+pub fn exit(code: i32) -> ! {
+    // SAFETY: exit takes one integer argument and never returns.
+    unsafe {
+        syscall1(nr::EXIT, code as usize);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// `clone` for a POSIX thread: shares the address space and starts on `stack`.
+/// Returns 0 in the child; the child must not return from its own frame
+/// without ending the thread.
+pub fn clone_thread(
+    flags: usize,
+    stack: usize,
+    parent_tid: *mut i32,
+    child_tid: *mut i32,
+) -> isize {
+    let ret: isize;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: leaf inline asm with the kernel's clone register ABI. The parent
+    // and the child return through different stacks.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr::CLONE => ret,
+            in("rdi") flags,
+            in("rsi") stack,
+            in("rdx") parent_tid as usize,
+            in("r10") child_tid as usize,
+            in("r8") 0usize,
+            in("r9") 0usize,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    #[cfg(target_arch = "x86")]
+    // SAFETY: as above, with the i386 `int 0x80` register ABI. `ebx`, `esi`
+    // and `ebp` are callee-saved and reserved by LLVM, so they are saved and
+    // filled here from a small argument block.
+    unsafe {
+        #[repr(C)]
+        struct CloneArgs {
+            flags: usize,
+            stack: usize,
+            parent_tid: usize,
+            child_tid: usize,
+        }
+        let args = CloneArgs {
+            flags,
+            stack,
+            parent_tid: parent_tid as usize,
+            child_tid: child_tid as usize,
+        };
+        core::arch::asm!(
+            "push ebx",
+            "push esi",
+            "push ebp",
+            "mov ebx, [eax]",
+            "mov ecx, [eax + 4]",
+            "mov edx, [eax + 8]",
+            "mov edi, [eax + 12]",
+            "xor esi, esi",
+            "xor ebp, ebp",
+            "mov eax, {number}",
+            "int 0x80",
+            "pop ebp",
+            "pop esi",
+            "pop ebx",
+            inout("eax") &args as *const CloneArgs => ret,
+            number = const nr::CLONE,
+            lateout("ecx") _,
+            lateout("edx") _,
+            lateout("edi") _,
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as above, with the AArch64 `svc` register ABI.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") nr::CLONE,
+            inout("x0") flags => ret,
+            in("x1") stack,
+            in("x2") parent_tid as usize,
+            in("x3") 0usize,
+            in("x4") child_tid as usize,
+            in("x5") 0usize,
+            options(nostack),
+        );
+    }
+    ret
 }
 
 pub fn getppid() -> usize {

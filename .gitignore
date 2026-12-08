@@ -7,8 +7,12 @@
 # Nested architecture build directories
 **/target/
 
-# Nested platform lockfiles
-platforms/*/Cargo.lock
+# Nested platform lockfiles that are not committed. The x86-64 image keeps
+# its lockfile tracked on purpose; a global platforms/*/Cargo.lock pattern
+# would silently ignore a tracked file (`git ls-files -ci` flags it).
+platforms/aarch64/Cargo.lock
+platforms/armv7/Cargo.lock
+platforms/x86_32/Cargo.lock
 guardian/Cargo.lock
 
 # Local build caches and generated Python bytecode

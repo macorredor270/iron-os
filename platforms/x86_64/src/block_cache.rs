@@ -1,4 +1,4 @@
-//! Small write-back cache over the synchronous VirtIO block interface.
+//! Small write-back cache over the block device backend (VirtIO or AHCI).
 //! Cache pages are 4 KiB regardless of the filesystem's ext2 block size.
 
 use alloc::vec;
@@ -77,11 +77,11 @@ impl State {
                     .unwrap_or(0)
             });
         if self.entries[index].valid && self.entries[index].dirty {
-            crate::virtio_blk::write_bytes(self.entries[index].page, &self.entries[index].bytes)?;
+            crate::block::write_bytes(self.entries[index].page, &self.entries[index].bytes)?;
             self.entries[index].dirty = false;
             self.writebacks = self.writebacks.saturating_add(1);
         }
-        crate::virtio_blk::read_bytes(page, &mut self.entries[index].bytes)?;
+        crate::block::read_bytes(page, &mut self.entries[index].bytes)?;
         self.entries[index].page = page;
         self.entries[index].valid = true;
         self.entries[index].dirty = false;
@@ -151,12 +151,12 @@ pub fn flush() -> Result<(), &'static str> {
     let state = guard.as_mut().ok_or("block cache is not initialized")?;
     for entry in &mut state.entries {
         if entry.valid && entry.dirty {
-            crate::virtio_blk::write_bytes(entry.page, &entry.bytes)?;
+            crate::block::write_bytes(entry.page, &entry.bytes)?;
             entry.dirty = false;
             state.writebacks = state.writebacks.saturating_add(1);
         }
     }
-    crate::virtio_blk::flush()
+    crate::block::flush()
 }
 
 pub fn stats() -> (u64, u64, u64, usize) {

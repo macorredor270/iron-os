@@ -16,7 +16,9 @@ pub fn set_terminal_foreground_group(caller_pid: u32, pgid: u32) -> Result<(), i
 /// process group. The scheduler wakeups happen after dropping the process lock.
 pub fn signal_terminal_foreground_group(signal: u32) -> Result<(), i64> {
     let pgid = crate::tty::foreground_group();
-    let targets = PROC_TABLE.lock().signal_group(pgid, signal)?;
+    let targets = PROC_TABLE
+        .lock()
+        .signal_group(pgid, signal, kernel_signal_info(signal))?;
     for tid in targets {
         if tid != 0 {
             sched::wake_thread(tid);
@@ -29,9 +31,22 @@ pub fn signal_terminal_foreground_group(signal: u32) -> Result<(), i64> {
     Ok(())
 }
 
+/// `siginfo` for signals the kernel generates itself (terminal keys, PTY
+/// job control): `SI_KERNEL` with no sender.
+fn kernel_signal_info(signal: u32) -> linux::SignalInfo {
+    linux::SignalInfo {
+        signal,
+        code: 0x80,
+        pid: 0,
+        uid: 0,
+    }
+}
+
 /// Sends a terminal-generated signal to a specific process group.
 pub fn signal_process_group(pgid: u32, signal: u32) -> Result<(), i64> {
-    let targets = PROC_TABLE.lock().signal_group(pgid, signal)?;
+    let targets = PROC_TABLE
+        .lock()
+        .signal_group(pgid, signal, kernel_signal_info(signal))?;
     for tid in targets {
         if tid != 0 {
             sched::wake_thread(tid);
@@ -64,7 +79,9 @@ pub fn set_pty_foreground_group(
     // the foreground group (job-control shells ignore it to do just that);
     // otherwise its group is stopped with SIGTTOU.
     if caller_group != pty.foreground_group() && blocked & bit == 0 && ignored & bit == 0 {
-        let targets = PROC_TABLE.lock().signal_group(caller_group, 22)?; // SIGTTOU
+        let targets = PROC_TABLE
+            .lock()
+            .signal_group(caller_group, 22, kernel_signal_info(22))?; // SIGTTOU
         for tid in targets {
             if tid != 0 {
                 sched::wake_thread(tid);
@@ -93,7 +110,9 @@ pub fn check_pty_read_foreground(
     if blocked & bit != 0 || ignored & bit != 0 {
         return Err(EIO);
     }
-    let targets = PROC_TABLE.lock().signal_group(pgid, 21)?;
+    let targets = PROC_TABLE
+        .lock()
+        .signal_group(pgid, 21, kernel_signal_info(21))?;
     for tid in targets {
         if tid != 0 {
             sched::wake_thread(tid);
@@ -120,7 +139,9 @@ pub fn check_pty_write_foreground(
     if blocked & bit != 0 || ignored & bit != 0 {
         return Ok(());
     }
-    let targets = PROC_TABLE.lock().signal_group(pgid, 22)?;
+    let targets = PROC_TABLE
+        .lock()
+        .signal_group(pgid, 22, kernel_signal_info(22))?;
     for tid in targets {
         if tid != 0 {
             sched::wake_thread(tid);
@@ -204,7 +225,9 @@ pub fn check_tty_read_foreground(
     if blocked_signals & bit != 0 || ignored_signals & bit != 0 {
         return Err(EIO);
     }
-    let targets = PROC_TABLE.lock().signal_group(pgid, SIGTTIN)?;
+    let targets = PROC_TABLE
+        .lock()
+        .signal_group(pgid, SIGTTIN, kernel_signal_info(SIGTTIN))?;
     for tid in targets {
         if tid != 0 {
             sched::wake_thread(tid);
@@ -213,13 +236,19 @@ pub fn check_tty_read_foreground(
     Err(EINTR)
 }
 
-pub(super) fn queue_signal(context: &Context, target: i32, signal: u32) -> i64 {
+pub(super) fn queue_signal(context: &Context, target: i32, signal: u32, code: i32) -> i64 {
     if signal > 64 {
         return -EINVAL;
     }
+    let info = linux::SignalInfo {
+        signal,
+        code,
+        pid: context.process.pid,
+        uid: 0,
+    };
     let targets = match PROC_TABLE
         .lock()
-        .signal_targets(context.process.pid, target, signal)
+        .signal_targets(context.process.pid, target, signal, info)
     {
         Ok(targets) => targets,
         Err(error) => return -error,
@@ -238,11 +267,31 @@ pub(super) fn queue_signal(context: &Context, target: i32, signal: u32) -> i64 {
     0
 }
 
-pub(super) fn queue_thread_signal(context: &Context, pid: u32, signal: u32) -> i64 {
-    if pid == 0 {
+/// Queues a signal at one thread (`tkill`) or at `tid` inside `tgid`
+/// (`tgkill`). Fatal signals are handled per group, so killing one thread
+/// still ends the process, as Linux does.
+pub(super) fn queue_thread_signal(
+    context: &Context,
+    tgid: Option<u32>,
+    tid: u32,
+    signal: u32,
+    code: i32,
+) -> i64 {
+    if tid == 0 {
         return -EINVAL;
     }
-    queue_signal(context, pid as i32, signal)
+    let info = linux::SignalInfo {
+        signal,
+        code,
+        pid: context.process.tgid,
+        uid: 0,
+    };
+    let target = match PROC_TABLE.lock().signal_thread(tid, tgid, signal, info) {
+        Ok(thread_id) => thread_id,
+        Err(error) => return -error,
+    };
+    sched::wake_thread(target);
+    0
 }
 
 /// Delivers one pending signal before returning to user mode. Caught handlers
@@ -257,15 +306,14 @@ pub(super) fn deliver_pending(
 ) -> bool {
     const SA_NODEFER: u64 = 0x4000_0000;
     const SA_RESETHAND: u64 = 0x8000_0000;
+    const SA_SIGINFO: u64 = 0x0000_0004;
+    const SA_ONSTACK: u64 = 0x0800_0000;
     const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
     let blocked = context.process.signals.blocked;
     let pending = PROC_TABLE
         .lock()
         .take_unblocked_signals(context.process.pid, blocked);
-    for signal in 1..=64u32 {
-        if pending & (1u64 << (signal - 1)) == 0 {
-            continue;
-        }
+    for (signal, info) in pending {
         let action = context.process.signals.actions[signal as usize - 1];
         if action.handler == 1 {
             continue; // SIG_IGN
@@ -303,7 +351,7 @@ pub(super) fn deliver_pending(
                 }
                 continue;
             }
-            finish(128 + signal as i32, signal as i32);
+            finish_group(128 + signal as i32, signal as i32);
         }
 
         let arch = platform();
@@ -325,16 +373,33 @@ pub(super) fn deliver_pending(
             // a fabricated fault.
             let _ = arch.restart_syscall(regs, sys, args);
         }
-        let Some((stack, frame)) = arch.signal_frame(regs, signal as u64, action.restorer) else {
+        let siginfo = (action.flags & SA_SIGINFO != 0).then_some(info);
+        // SA_ONSTACK switches stacks only when the handler is not already
+        // running on the alternate stack (nested signals keep using it).
+        let alt_stack =
+            if action.flags & SA_ONSTACK != 0 && context.process.signals.alt_stack_depth == 0 {
+                context.process.signals.alt_stack
+            } else {
+                None
+            };
+        let Some(frame) =
+            arch.signal_frame(regs, signal as u64, action.restorer, siginfo, alt_stack)
+        else {
+            crate::process::log("[sig] frame build failed\n");
             finish(128 + 11, 11);
         };
-        if !frame.is_empty() && !context.copy_to_user(stack, &frame) {
+        if !frame.bytes.is_empty() && !context.copy_to_user(frame.stack, &frame.bytes) {
+            crate::process::log("[sig] frame copy failed\n");
             finish(128 + 11, 11);
         }
         context.signal_frames.push(SavedSignalFrame {
             regs: *regs,
             blocked_mask: context.process.signals.blocked,
+            alt_stack: alt_stack.is_some(),
         });
+        if alt_stack.is_some() {
+            context.process.signals.alt_stack_depth += 1;
+        }
         context.process.signals.blocked |= action.mask;
         if action.flags & SA_NODEFER == 0 {
             context.process.signals.blocked |= 1u64 << (signal - 1);
@@ -343,7 +408,7 @@ pub(super) fn deliver_pending(
         if action.flags & SA_RESETHAND != 0 {
             context.process.signals.actions[signal as usize - 1] = linux::SignalAction::default();
         }
-        arch.setup_signal_handler(regs, signal as u64, action.handler, action.restorer, stack);
+        arch.setup_signal_handler(regs, signal as u64, action.handler, action.restorer, &frame);
         return true; // Linux delivers one handler per return-to-user boundary.
     }
     false
