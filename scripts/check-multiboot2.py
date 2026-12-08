@@ -8,13 +8,14 @@ The header tags must be 8-byte aligned and end with an end tag.
 """
 import struct
 import sys
+from pathlib import Path
 
 MAGIC = 0xE85250D6
 SEARCH_LIMIT = 32768
 
 
 def check(path, architecture):
-    data = open(path, "rb").read(SEARCH_LIMIT)
+    data = Path(path).read_bytes()[:SEARCH_LIMIT]
     for offset in range(0, len(data) - 16 + 1, 8):
         magic, arch, length, checksum = struct.unpack_from("<IIII", data, offset)
         if magic != MAGIC:

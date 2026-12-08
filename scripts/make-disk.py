@@ -7,6 +7,7 @@ protected kernels), LBA 34816 system area (table, active kernels).
 import argparse
 import hashlib
 import struct
+from pathlib import Path
 
 SECTOR = 512
 ZONE_LBA = 2048
@@ -40,14 +41,14 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
-    mbr = open(args.mbr, "rb").read()
-    guardian = open(args.guardian, "rb").read()
+    mbr = Path(args.mbr).read_bytes()
+    guardian = Path(args.guardian).read_bytes()
     assert len(mbr) == SECTOR and mbr[510:] == b"\x55\xaa", "bad MBR"
     guardian_sectors = -(-len(guardian) // SECTOR)
     assert guardian_sectors <= MBR_LIMIT, "Guardian too large for the MBR loader"
     assert 1 + guardian_sectors <= ZONE_LBA, "Guardian overlaps the protected zone"
 
-    kernels = [(name, open(path, "rb").read()) for name, path in args.kernel]
+    kernels = [(name, Path(path).read_bytes()) for name, path in args.kernel]
     image = bytearray(args.size_mib << 20)
     image[0:SECTOR] = mbr
     image[SECTOR:SECTOR + len(guardian)] = guardian

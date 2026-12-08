@@ -26,7 +26,7 @@ def labels(image):
     white = lambda x, y: pixels[x, y] > 128
     # Leftmost white pixel belongs to the bolt.
     start = next((x, y) for x in range(width) for y in range(height) if white(x, y))
-    bolt = set([start])
+    bolt = {start}
     queue = deque([start])
     while queue:
         x, y = queue.popleft()

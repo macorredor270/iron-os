@@ -22,7 +22,9 @@ if [[ "$(lsblk -dn -o TYPE "$TARGET")" != "disk" ]]; then
     echo "Refusing: target must be a whole disk, not a partition." >&2
     exit 1
 fi
-if lsblk -nrpo MOUNTPOINT "$TARGET" | grep -q '[^[:space:]]'; then
+# Here-string, not a pipe: with pipefail, `grep -q` exiting early could make
+# lsblk fail with SIGPIPE and turn "mounted" into "not mounted".
+if grep -q '[^[:space:]]' <<<"$(lsblk -nrpo MOUNTPOINT "$TARGET")"; then
     echo "Refusing: target or one of its partitions is mounted." >&2
     exit 1
 fi

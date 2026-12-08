@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Regenerates the test inputs of iron-image (test-only tooling: Python's
 zlib, gzip and struct write the files; none of this is used by IRON)."""
-import gzip, struct, zlib, pathlib
+import gzip
+import pathlib
+import struct
+import zlib
 
 here = pathlib.Path(__file__).resolve().parent
 
@@ -52,13 +55,13 @@ def pattern(x, y):
     return [x * 255 // 9, y * 255 // 6, (x + y) % 2 * 255]
 
 W, H = 10, 7
-rows = [bytes(sum((pattern(x, y) for x in range(W)), [])) for y in range(H)]
+rows = [bytes(v for x in range(W) for v in pattern(x, y)) for y in range(H)]
 write("rgb.png", png(W, H, 8, 2, filter_rows(rows, 3, lambda y: y % 5)))
 
 ADAM7 = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
 raw = b""
 for (x0, y0, dx, dy) in ADAM7:
-    sub = [bytes(sum((pattern(x, y) for x in range(x0, W, dx)), [])) for y in range(y0, H, dy)]
+    sub = [bytes(v for x in range(x0, W, dx) for v in pattern(x, y)) for y in range(y0, H, dy)]
     sub = [r for r in sub if r]
     if sub:
         raw += filter_rows(sub, 3, lambda y: (y + 1) % 5)
@@ -134,14 +137,17 @@ stripes = [(x // 3 + y) % 5 for y in range(30) for x in range(40)]
 pal = bytes([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9])
 write("stripes.gif", gif(40, 30, pal, stripes, transparent=4))
 
-grey = bytes(sum(([y * 28] * 3 for y in range(9)), []))
+grey = bytes(v for y in range(9) for v in [y * 28] * 3)
 rows = [[y] * 5 for y in range(9)]
 order = [y for s, step in [(0, 8), (4, 8), (2, 4), (1, 2)] for y in range(s, 9, step)]
-write("interlaced.gif", gif(5, 9, grey, sum((rows[y] for y in order), []), interlace=True))
+write("interlaced.gif", gif(5, 9, grey, [v for y in order for v in rows[y]], interlace=True))
 
 
 # --- JPEG (written and decoded by ImageMagick, test tooling only) ---
-import subprocess, shutil, tempfile
+import shutil
+import subprocess
+import tempfile
+
 
 def photo(w, h):
     """A smooth colour photo-like pattern with an edge, as binary PPM."""

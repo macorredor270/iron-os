@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the shared terminal through QEMU's local Unix serial sockets."""
 import os
-import shutil
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -49,7 +49,7 @@ def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=N
                         if not chunk:
                             raise RuntimeError("serial connection closed")
                         data.extend(chunk)
-                    except socket.timeout:
+                    except TimeoutError:
                         continue
                 return plain()
 

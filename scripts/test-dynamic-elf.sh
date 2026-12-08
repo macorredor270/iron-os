@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Focused H9 test: PT_INTERP ELF loader handoff without third-party runtimes.
 set -euo pipefail
+# readelf output is matched as text: force untranslated messages.
+export LC_ALL=C
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -24,9 +26,9 @@ ld.lld -shared -nostdlib -e _start -z noexecstack -z max-page-size=0x1000 \
 ld.lld -pie -nostdlib --dynamic-linker=/bin/test-ld -e _start \
     -z noexecstack -z max-page-size=0x1000 -o "$OUT/test-dynamic" "$OUT/main.o"
 
-readelf -l "$OUT/test-dynamic" | grep -q 'Requesting program interpreter: /bin/test-ld'
-readelf -h "$OUT/test-dynamic" | grep -q 'DYN (Position-Independent Executable file)'
-readelf -h "$OUT/test-ld" | grep -q 'DYN (Shared object file)'
+grep -q 'Requesting program interpreter: /bin/test-ld' <<<"$(readelf -l "$OUT/test-dynamic")"
+grep -q 'DYN (Position-Independent Executable file)' <<<"$(readelf -h "$OUT/test-dynamic")"
+grep -q 'DYN (Shared object file)' <<<"$(readelf -h "$OUT/test-ld")"
 
 cp "$ROOT/target/x86_64-unknown-none/release/iron" "$OUT/iso/boot/iron.elf"
 cp "$OUT/test-ld" "$OUT/iso/boot/test-ld"

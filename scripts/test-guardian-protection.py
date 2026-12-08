@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """G2: prove the kernel refuses writes into the Guardian's protected zone."""
-import hashlib, os, re, shutil, subprocess, sys, tempfile, threading, time
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DISK = os.path.join(ROOT, "build", "iron-disk.img")
 SECTOR, ZONE_LBA, ZONE_SECTORS = 512, 2048, 32768

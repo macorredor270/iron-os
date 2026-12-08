@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DISK = os.path.join(ROOT, "build", "iron-disk.img")
@@ -49,7 +50,7 @@ class Pc:
         try:
             while self.monitor.recv(65536):
                 pass
-        except socket.timeout:
+        except TimeoutError:
             pass
 
     def screen(self):
@@ -61,7 +62,7 @@ class Pc:
             if os.path.exists(dump) and os.path.getsize(dump) == 4000:
                 break
             time.sleep(0.05)
-        cells = open(dump, "rb").read()
+        cells = Path(dump).read_bytes()
         return bytes(cells[0::2]), cells[1]
 
     def expect(self, marker, timeout=40):
