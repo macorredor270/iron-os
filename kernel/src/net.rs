@@ -569,14 +569,33 @@ impl Stack {
         };
         let (lip, lp, rp, remote, ack) =
             (t.local_ip, t.local_port, t.remote_port, t.remote, t.rcv_nxt);
+        let mut options = Vec::new();
+        if flags & 0x02 != 0 {
+            // MSS and SACK permitted; two NOPs keep the option area aligned.
+            options.extend_from_slice(&[2, 4]);
+            options.extend_from_slice(&(MSS as u16).to_be_bytes());
+            options.extend_from_slice(&[4, 2, 1, 1]);
+        } else if flags == 0x10 && t.sack_permitted {
+            let blocks = t.sack_blocks();
+            if !blocks.is_empty() {
+                options.push(5);
+                options.push((2 + 8 * blocks.len()) as u8);
+                for (left, right) in blocks {
+                    options.extend_from_slice(&left.to_be_bytes());
+                    options.extend_from_slice(&right.to_be_bytes());
+                }
+                while options.len() % 4 != 0 {
+                    options.push(1);
+                }
+            }
+        }
         let buffered = t.received.len()
             + t.out_of_order
                 .iter()
                 .map(|(_, data)| data.len())
                 .sum::<usize>();
         let window = RECV_WINDOW.saturating_sub(buffered).min(65535) as u16;
-        let syn = flags & 0x02 != 0;
-        let hlen = if syn { 24 } else { 20 };
+        let hlen = 20 + options.len();
         let mut s = Vec::with_capacity(hlen + data.len());
         s.extend_from_slice(&lp.to_be_bytes());
         s.extend_from_slice(&rp.to_be_bytes());
@@ -586,10 +605,7 @@ impl Stack {
         s.push(flags);
         s.extend_from_slice(&window.to_be_bytes());
         s.extend_from_slice(&[0, 0, 0, 0]);
-        if syn {
-            s.extend_from_slice(&[2, 4]);
-            s.extend_from_slice(&(MSS as u16).to_be_bytes());
-        }
+        s.extend_from_slice(&options);
         s.extend_from_slice(data);
         let c = fold(sum16(pseudo_sum(lip, remote, 6, s.len()), &s));
         s[16..18].copy_from_slice(&c.to_be_bytes());
