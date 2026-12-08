@@ -1,0 +1,2010 @@
+//! Unit tests of the Linux system-call layer (`super`).
+
+use super::*;
+extern crate std;
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+/// Fake user space: a sparse page map plus a captured console.
+#[derive(Default)]
+struct Fake {
+    pages: BTreeMap<u64, [u8; 4096]>,
+    console: Vec<u8>,
+    word: usize,
+}
+
+impl Fake {
+    fn new(word: usize) -> Self {
+        Self {
+            word,
+            ..Default::default()
+        }
+    }
+    fn poke(&mut self, address: u64, data: &[u8]) {
+        assert!(self.copy_to_user(address, data));
+    }
+}
+
+impl UserSpace for Fake {
+    fn copy_from_user(&mut self, address: u64, buffer: &mut [u8]) -> bool {
+        for (index, byte) in buffer.iter_mut().enumerate() {
+            let at = address + index as u64;
+            match self.pages.get(&(at & !4095)) {
+                Some(page) => *byte = page[(at & 4095) as usize],
+                None => return false,
+            }
+        }
+        true
+    }
+    fn copy_to_user(&mut self, address: u64, data: &[u8]) -> bool {
+        for (index, byte) in data.iter().enumerate() {
+            let at = address + index as u64;
+            match self.pages.get_mut(&(at & !4095)) {
+                Some(page) => page[(at & 4095) as usize] = *byte,
+                None => return false,
+            }
+        }
+        true
+    }
+    fn map_anonymous(&mut self, address: u64, length: u64, _: bool, _: bool) -> bool {
+        for page in (address..address + length).step_by(4096) {
+            if self.pages.insert(page, [0; 4096]).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+    fn unmap(&mut self, address: u64, length: u64) {
+        for page in (address..address + length).step_by(4096) {
+            self.pages.remove(&page);
+        }
+    }
+    fn protect(&mut self, address: u64, length: u64, _: bool, _: bool) -> bool {
+        for page in (address..address + length).step_by(4096) {
+            if !self.pages.contains_key(&page) {
+                return false;
+            }
+        }
+        true
+    }
+    fn user_mapped(&self, address: u64) -> bool {
+        self.pages.contains_key(&(address & !4095))
+    }
+    fn console_write(&mut self, bytes: &[u8]) {
+        self.console.extend_from_slice(bytes);
+    }
+    fn console_read(&mut self, _: &Process, _: &mut [u8], _: bool) -> Result<usize, i64> {
+        Ok(0)
+    }
+    fn uptime_ns(&self) -> u64 {
+        1_500_000_000
+    }
+    fn random(&mut self) -> u64 {
+        0x0123_4567_89ab_cdef
+    }
+    fn machine(&self) -> &'static str {
+        "x86_64"
+    }
+    fn word(&self) -> usize {
+        self.word
+    }
+    fn user_range(&self) -> (u64, u64) {
+        (0x1000, 0x7fff_ffff_f000)
+    }
+    fn stat_layout(&self) -> StatLayout {
+        if self.word == 8 {
+            StatLayout::X86_64
+        } else {
+            StatLayout::I386Stat64
+        }
+    }
+}
+
+fn process() -> Process {
+    Process {
+        brk_start: 0x60_0000,
+        brk_end: 0x60_0000,
+        mmap_top: 0x7f00_0000_0000,
+        ..Process::new(7, "/bin/test")
+    }
+}
+
+fn call(p: &mut Process, user: &mut Fake, sys: Sys, args: [u64; 6]) -> i64 {
+    match dispatch(p, user, sys, args) {
+        Outcome::Return(value) => value,
+        Outcome::Exit(_) => panic!("unexpected exit"),
+    }
+}
+
+fn timespec_poke(user: &mut Fake, address: u64, seconds: i64, nanoseconds: i64) {
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&seconds.to_le_bytes());
+    raw[8..16].copy_from_slice(&nanoseconds.to_le_bytes());
+    user.poke(address, &raw);
+}
+
+fn itimerspec_poke(user: &mut Fake, address: u64, interval: (i64, i64), value: (i64, i64)) {
+    timespec_poke(user, address, interval.0, interval.1);
+    timespec_poke(user, address + 16, value.0, value.1);
+}
+
+fn itimerspec_read(user: &mut Fake, address: u64) -> ((i64, i64), (i64, i64)) {
+    let mut raw = [0u8; 32];
+    assert!(user.copy_from_user(address, &mut raw));
+    let read = |offset: usize| {
+        (
+            i64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap()),
+            i64::from_le_bytes(raw[offset + 8..offset + 16].try_into().unwrap()),
+        )
+    };
+    (read(0), read(16))
+}
+
+#[test]
+fn nanosleep_rejects_bad_requests_without_sleeping() {
+    let mut user = Fake::new(8);
+    let mut process = process();
+    assert!(user.map_anonymous(0x1000, 4096, true, false));
+    timespec_poke(&mut user, 0x1000, 0, 1_000_000_000);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Nanosleep,
+            [0x1000, 0, 0, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(&mut process, &mut user, Sys::Nanosleep, [0, 0, 0, 0, 0, 0]),
+        -EFAULT
+    );
+
+    timespec_poke(&mut user, 0x1000, 0, 10);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::ClockNanosleep,
+            [8, 0, 0x1000, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::ClockNanosleep,
+            [1, 2, 0x1000, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+}
+
+#[test]
+fn clock_nanosleep_accepts_deadlines_already_in_the_past() {
+    let mut user = Fake::new(8);
+    let mut process = process();
+    assert!(user.map_anonymous(0x1000, 4096, true, false));
+    // Uptime is 1.5 s: an absolute deadline of 1 s needs no sleep.
+    timespec_poke(&mut user, 0x1000, 1, 0);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::ClockNanosleep,
+            [1, 1, 0x1000, 0, 0, 0]
+        ),
+        0
+    );
+}
+
+/// i386 `timerfd_settime64`/`timerfd_gettime64`: each `timespec` is 16
+/// bytes even though the ABI word is 4, so `it_value` starts at offset 16.
+#[test]
+fn timerfd_time64_on_a_32_bit_abi_uses_16_byte_timespecs() {
+    let mut user = Fake::new(4);
+    let mut process = process();
+    assert!(user.map_anonymous(0x1000, 4096, true, false));
+    assert!(user.map_anonymous(0x2000, 4096, true, false));
+    let fd = call(
+        &mut process,
+        &mut user,
+        Sys::TimerfdCreate,
+        [1, 0, 0, 0, 0, 0],
+    );
+    assert!(fd >= 0);
+    let fd = fd as u64;
+
+    itimerspec_poke(&mut user, 0x1000, (0, 10_000_000), (0, 20_000_000));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdSettime64,
+            [fd, 0, 0x1000, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdGettime64,
+            [fd, 0x2000, 0, 0, 0, 0]
+        ),
+        0
+    );
+    let (interval, remaining) = itimerspec_read(&mut user, 0x2000);
+    assert_eq!(interval, (0, 10_000_000));
+    assert_eq!(remaining, (0, 20_000_000));
+}
+
+#[test]
+fn timerfd_reports_interval_and_remaining_time() {
+    let mut user = Fake::new(8);
+    let mut process = process();
+    assert!(user.map_anonymous(0x1000, 4096, true, false));
+    let fd = call(
+        &mut process,
+        &mut user,
+        Sys::TimerfdCreate,
+        [1, 0, 0, 0, 0, 0],
+    );
+    assert!(fd >= 0);
+    let fd = fd as u64;
+
+    itimerspec_poke(&mut user, 0x1000, (0, 10_000_000), (0, 20_000_000));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdSettime,
+            [fd, 0, 0x1000, 0, 0, 0]
+        ),
+        0
+    );
+    assert!(user.map_anonymous(0x2000, 4096, true, false));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdGettime,
+            [fd, 0x2000, 0, 0, 0, 0]
+        ),
+        0
+    );
+    let (interval, remaining) = itimerspec_read(&mut user, 0x2000);
+    assert_eq!(interval, (0, 10_000_000));
+    assert_eq!(remaining, (0, 20_000_000));
+
+    // Disarm.
+    itimerspec_poke(&mut user, 0x1000, (0, 10_000_000), (0, 0));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdSettime,
+            [fd, 0, 0x1000, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdGettime,
+            [fd, 0x2000, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(itimerspec_read(&mut user, 0x2000).1, (0, 0));
+}
+
+#[test]
+fn timerfd_read_reports_due_expirations() {
+    let mut user = Fake::new(8);
+    let mut process = process();
+    assert!(user.map_anonymous(0x1000, 4096, true, false));
+    // TFD_NONBLOCK so the disarmed read reports EAGAIN instead of sleeping.
+    let fd = call(
+        &mut process,
+        &mut user,
+        Sys::TimerfdCreate,
+        [1, 2048, 0, 0, 0, 0],
+    );
+    assert!(fd >= 0);
+    let fd = fd as u64;
+
+    // Absolute MONOTONIC deadline of 1 s, already behind the 1.5 s uptime.
+    itimerspec_poke(&mut user, 0x1000, (0, 0), (1, 0));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdSettime,
+            [fd, 1, 0x1000, 0, 0, 0]
+        ),
+        0
+    );
+    assert!(user.map_anonymous(0x2000, 4096, true, false));
+    assert_eq!(
+        call(&mut process, &mut user, Sys::Read, [fd, 0x2000, 8, 0, 0, 0]),
+        8
+    );
+    let mut count = [0u8; 8];
+    assert!(user.copy_from_user(0x2000, &mut count));
+    assert_eq!(u64::from_le_bytes(count), 1);
+    // The one-shot timer is disarmed after firing.
+    assert_eq!(
+        call(&mut process, &mut user, Sys::Read, [fd, 0x2000, 8, 0, 0, 0]),
+        -EAGAIN
+    );
+}
+
+#[test]
+fn eventfd_supports_counter_and_semaphore_modes() {
+    let mut user = Fake::new(8);
+    let mut process = process();
+    user.map_anonymous(0x40_0000, 4096, true, false);
+    let counter = call(
+        &mut process,
+        &mut user,
+        Sys::Eventfd2,
+        [5, 0x800, 0, 0, 0, 0],
+    );
+    assert!(counter >= 3);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [counter as u64, 0x40_0000, 8, 0, 0, 0]
+        ),
+        8
+    );
+    let mut bytes = [0u8; 8];
+    assert!(user.copy_from_user(0x40_0000, &mut bytes));
+    assert_eq!(u64::from_le_bytes(bytes), 5);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [counter as u64, 0x40_0000, 8, 0, 0, 0]
+        ),
+        -EAGAIN
+    );
+    user.poke(0x40_0000, &9u64.to_le_bytes());
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Write,
+            [counter as u64, 0x40_0000, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [counter as u64, 0x40_0000, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert!(user.copy_from_user(0x40_0000, &mut bytes));
+    assert_eq!(u64::from_le_bytes(bytes), 9);
+
+    let semaphore = call(
+        &mut process,
+        &mut user,
+        Sys::Eventfd2,
+        [2, 0x801, 0, 0, 0, 0],
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [semaphore as u64, 0x40_0000, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert!(user.copy_from_user(0x40_0000, &mut bytes));
+    assert_eq!(u64::from_le_bytes(bytes), 1);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [semaphore as u64, 0x40_0000, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [semaphore as u64, 0x40_0000, 8, 0, 0, 0]
+        ),
+        -EAGAIN
+    );
+}
+
+#[test]
+fn clock_getres_reports_native_and_time64_timespec_layouts() {
+    for (word, sys, expected_size) in [
+        (8usize, Sys::ClockGetres, 16usize),
+        (4usize, Sys::ClockGetres, 8usize),
+        (4usize, Sys::ClockGetres64, 16usize),
+    ] {
+        let mut user = Fake::new(word);
+        let mut process = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+        assert_eq!(
+            call(&mut process, &mut user, sys, [1, 0x40_0100, 0, 0, 0, 0]),
+            0
+        );
+        let mut raw = [0u8; 16];
+        assert!(user.copy_from_user(0x40_0100, &mut raw[..expected_size]));
+        if expected_size == 8 {
+            assert_eq!(i32::from_le_bytes(raw[..4].try_into().unwrap()), 0);
+            assert_eq!(i32::from_le_bytes(raw[4..8].try_into().unwrap()), 1);
+        } else {
+            assert_eq!(i64::from_le_bytes(raw[..8].try_into().unwrap()), 0);
+            assert_eq!(i64::from_le_bytes(raw[8..16].try_into().unwrap()), 1);
+        }
+        assert_eq!(
+            call(&mut process, &mut user, sys, [2, 0x40_0100, 0, 0, 0, 0]),
+            -EINVAL
+        );
+        assert_eq!(call(&mut process, &mut user, sys, [1, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut process, &mut user, sys, [1, 0x50_0000, 0, 0, 0, 0]),
+            -EFAULT
+        );
+    }
+}
+
+#[test]
+fn epoll_level_triggered_repeats_until_descriptor_is_drained() {
+    const EPOLLIN: u32 = 0x001;
+    let mut user = Fake::new(8);
+    let mut process = process();
+    user.map_anonymous(0x40_0000, 4096, true, false);
+    let epfd = call(&mut process, &mut user, Sys::EpollCreate1, [0; 6]);
+    let eventfd = call(&mut process, &mut user, Sys::Eventfd2, [0; 6]);
+    let mut event = [0u8; 12];
+    event[..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+    event[4..].copy_from_slice(&0x55aa_u64.to_le_bytes());
+    user.poke(0x40_0100, &event);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollCtl,
+            [epfd as u64, 1, eventfd as u64, 0x40_0100, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 1, 0, 0, 0]
+        ),
+        0
+    );
+    user.poke(0x40_0300, &5u64.to_le_bytes());
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Write,
+            [eventfd as u64, 0x40_0300, 8, 0, 0, 0]
+        ),
+        8
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::EpollWait,
+                [epfd as u64, 0x40_0200, 1, 0, 0, 0]
+            ),
+            1
+        );
+        let mut returned = [0u8; 12];
+        assert!(user.copy_from_user(0x40_0200, &mut returned));
+        assert_eq!(
+            u32::from_le_bytes(returned[..4].try_into().unwrap()),
+            EPOLLIN
+        );
+        assert_eq!(
+            u64::from_le_bytes(returned[4..].try_into().unwrap()),
+            0x55aa
+        );
+    }
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [eventfd as u64, 0x40_0300, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 1, 0, 0, 0]
+        ),
+        0
+    );
+}
+
+#[test]
+fn epoll_ctl_wait_edge_triggered_and_oneshot() {
+    const EPOLLIN: u32 = 0x001;
+    const EPOLLET: u32 = 1 << 31;
+    const EPOLLONESHOT: u32 = 1 << 30;
+    const ADD: u64 = 1;
+    const DEL: u64 = 2;
+    const MOD: u64 = 3;
+
+    let mut user = Fake::new(8);
+    let mut process = process();
+    user.map_anonymous(0x40_0000, 4096, true, false);
+    let epfd = call(&mut process, &mut user, Sys::EpollCreate1, [0; 6]);
+    let eventfd = call(&mut process, &mut user, Sys::Eventfd2, [0; 6]);
+    assert!(epfd >= 3);
+    assert!(eventfd >= 3);
+
+    let make_event = |events: u32, data: u64| {
+        let mut raw = [0u8; 12];
+        raw[..4].copy_from_slice(&events.to_le_bytes());
+        raw[4..].copy_from_slice(&data.to_le_bytes());
+        raw
+    };
+    let edge_data = 0x1122_3344_5566_7788;
+    user.poke(0x40_0100, &make_event(EPOLLIN | EPOLLET, edge_data));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollCtl,
+            [epfd as u64, ADD, eventfd as u64, 0x40_0100, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+        ),
+        0
+    );
+
+    user.poke(0x40_0300, &7u64.to_le_bytes());
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Write,
+            [eventfd as u64, 0x40_0300, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+        ),
+        1
+    );
+    let mut returned = [0u8; 12];
+    user.copy_from_user(0x40_0200, &mut returned);
+    assert_eq!(
+        u32::from_le_bytes(returned[..4].try_into().unwrap()),
+        EPOLLIN
+    );
+    assert_eq!(
+        u64::from_le_bytes(returned[4..].try_into().unwrap()),
+        edge_data
+    );
+    // Edge-triggered readiness is delivered once until a new wake epoch.
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+        ),
+        0
+    );
+
+    // MOD rearms one-shot even while the target remains ready.
+    user.poke(0x40_0100, &make_event(EPOLLIN | EPOLLONESHOT, 0xaabb_ccdd));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollCtl,
+            [epfd as u64, MOD, eventfd as u64, 0x40_0100, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollCtl,
+            [epfd as u64, MOD, eventfd as u64, 0x40_0100, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollCtl,
+            [epfd as u64, DEL, eventfd as u64, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollWait,
+            [epfd as u64, 0x40_0200, 4, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [epfd as u64, 0x40_0400, 8, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::EpollCtl,
+            [eventfd as u64, ADD, eventfd as u64, 0x40_0100, 0, 0]
+        ),
+        -EINVAL
+    );
+}
+
+#[test]
+fn private_file_mmap_copies_vfs_data_and_zero_fills_the_tail() {
+    let (mut user, mut p) = file_setup(8);
+    let contents = b"ELF-DYNAMIC-SEGMENT";
+    crate::vfs::with(|fs| fs.write_file("/libmap.so", contents, 0o755))
+        .unwrap()
+        .unwrap();
+    let path = put_path(&mut user, 0x40_0000, "/libmap.so");
+    let fd = call(&mut p, &mut user, Sys::Openat, [CWD, path, 0, 0, 0, 0]);
+    assert_eq!(fd, 3);
+    let address = call(
+        &mut p,
+        &mut user,
+        Sys::Mmap,
+        [0, 4096, 1, 0x02, fd as u64, 0],
+    );
+    assert!(address > 0);
+    let mut mapped = [0xffu8; 64];
+    assert!(user.copy_from_user(address as u64, &mut mapped));
+    assert_eq!(&mapped[..contents.len()], contents);
+    assert!(mapped[contents.len()..].iter().all(|byte| *byte == 0));
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Close, [fd as u64, 0, 0, 0, 0, 0]),
+        0
+    );
+}
+
+#[test]
+fn private_futex_validates_words_and_wake_is_safe_without_waiters() {
+    let mut user = Fake::new(8);
+    let mut process = process();
+    user.map_anonymous(0x40_0000, 4096, true, false);
+    user.poke(0x40_0000, &7u32.to_le_bytes());
+    const PRIVATE: u64 = 128;
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0000, PRIVATE, 8, 0, 0, 0]
+        ),
+        -EAGAIN
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0000, PRIVATE | 1, 1, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0001, PRIVATE | 1, 1, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0000, 0, 7, 0, 0, 0]
+        ),
+        -ENOSYS
+    );
+}
+
+#[test]
+fn termios_get_set_supports_canonical_and_minimal_raw_modes() {
+    let mut user = Fake::new(8);
+    let mut process = process();
+    user.map_anonymous(0x40_0000, 4096, true, false);
+
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [0, 0x5401, 0x40_0000, 0, 0, 0]
+        ),
+        0
+    );
+    let mut raw = [0u8; 36];
+    assert!(user.copy_from_user(0x40_0000, &mut raw));
+    let lflag = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+    assert_eq!(lflag & crate::tty::ICANON, crate::tty::ICANON);
+    assert_eq!(lflag & crate::tty::ECHO, crate::tty::ECHO);
+
+    // Toggle only supported local flags: noncanonical read, no echo.
+    raw[12..16].copy_from_slice(&0u32.to_le_bytes());
+    assert!(user.copy_to_user(0x40_0000, &raw));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [0, 0x5402, 0x40_0000, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(crate::tty::get_termios().lflag, 0);
+
+    // ISIG is supported for the controlling foreground process group.
+    raw[12..16].copy_from_slice(&crate::tty::ISIG.to_le_bytes());
+    assert!(user.copy_to_user(0x40_0000, &raw));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [0, 0x5402, 0x40_0000, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(crate::tty::get_termios().lflag, crate::tty::ISIG);
+    raw[12..16].copy_from_slice(&0u32.to_le_bytes());
+    raw[22] = 1; // VTIME
+    assert!(user.copy_to_user(0x40_0000, &raw));
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [0, 0x5402, 0x40_0000, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [0, 0x5401, 0x90_0000, 0, 0, 0]
+        ),
+        -EFAULT
+    );
+
+    // Reset the global console state for other tests.
+    let defaults = crate::tty::Termios::default_console();
+    crate::tty::set_termios(defaults).unwrap();
+}
+
+#[test]
+fn signal_state_distinguishes_ignored_default_and_caught_actions() {
+    let mut state = SignalState::default();
+    let default_ignored = (1 << (17 - 1)) | (1 << (18 - 1)) | (1 << (23 - 1));
+    assert_eq!(state.ignored_mask() & default_ignored, default_ignored);
+    state.actions[9].handler = 1; // SIGUSR1 explicitly ignored.
+    state.actions[11].handler = 0x1234; // SIGUSR2 caught.
+    state.actions[12].handler = 2; // SIGPIPE caught.
+    let ignored = state.ignored_mask();
+    assert_ne!(ignored & (1 << 9), 0);
+    assert_eq!(ignored & (1 << 11), 0);
+    assert_eq!(ignored & (1 << 12), 0);
+    state.reset_caught_on_exec();
+    assert_eq!(state.actions[9].handler, 1);
+    assert_eq!(state.actions[11].handler, 0);
+    assert_eq!(state.actions[12].handler, 0);
+}
+
+#[test]
+fn signal_actions_and_masks_round_trip_for_64_and_32_bit_abis() {
+    const SA_RESTORER: u64 = 0x0400_0000;
+    const SA_SIGINFO: u64 = 0x0000_0004;
+    const SIGKILL_BIT: u64 = 1 << (9 - 1);
+    const SIGSTOP_BIT: u64 = 1 << (19 - 1);
+
+    for word in [8usize, 4] {
+        let mut user = Fake::new(word);
+        let mut process = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+
+        let encode_word = |value: u64| {
+            if word == 8 {
+                value.to_le_bytes().to_vec()
+            } else {
+                (value as u32).to_le_bytes().to_vec()
+            }
+        };
+        let mut action = Vec::new();
+        action.extend_from_slice(&encode_word(1)); // SIG_IGN
+        action.extend_from_slice(&encode_word(0));
+        action.extend_from_slice(&encode_word(0));
+        action.extend_from_slice(&0u64.to_le_bytes());
+        user.poke(0x40_0000, &action);
+
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::RtSigaction,
+                [13, 0x40_0000, 0x40_0100, 8, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.signals.actions[12].handler, 1);
+        let mut previous_handler = [0u8; 8];
+        assert!(user.copy_from_user(0x40_0100, &mut previous_handler));
+        assert_eq!(u64::from_le_bytes(previous_handler), 0);
+
+        // Install a one-argument user handler with an explicit restorer.
+        let mut action = Vec::new();
+        action.extend_from_slice(&encode_word(0x40_0200));
+        action.extend_from_slice(&encode_word(SA_RESTORER));
+        action.extend_from_slice(&encode_word(0x40_0300));
+        action.extend_from_slice(&(1u64 << 11).to_le_bytes());
+        user.poke(0x40_0000, &action);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::RtSigaction,
+                [10, 0x40_0000, 0, 8, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.signals.actions[9].handler, 0x40_0200);
+        assert_eq!(process.signals.actions[9].restorer, 0x40_0300);
+        assert_eq!(process.signals.actions[9].mask, 1 << 11);
+
+        // SA_SIGINFO and alternate-stack delivery are not partially faked.
+        let mut unsupported = action.clone();
+        let flag_offset = word;
+        unsupported[flag_offset..flag_offset + word]
+            .copy_from_slice(&encode_word(SA_RESTORER | SA_SIGINFO));
+        user.poke(0x40_0000, &unsupported);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::RtSigaction,
+                [10, 0x40_0000, 0, 8, 0, 0]
+            ),
+            -ENOSYS
+        );
+        assert_eq!(process.signals.actions[9].handler, 0x40_0200);
+
+        // Block SIGUSR1 while ensuring SIGKILL and SIGSTOP stay unblockable.
+        let requested = (1u64 << 9) | SIGKILL_BIT | SIGSTOP_BIT;
+        user.poke(0x40_0080, &requested.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::RtSigprocmask,
+                [0, 0x40_0080, 0x40_0090, 8, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(process.signals.blocked, 1 << 9);
+        let mut old_mask = [0u8; 8];
+        assert!(user.copy_from_user(0x40_0090, &mut old_mask));
+        assert_eq!(u64::from_le_bytes(old_mask), 0);
+
+        // Querying returns the new mask; invalid size/how are rejected.
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::RtSigprocmask,
+                [2, 0, 0x40_0090, 8, 0, 0]
+            ),
+            0
+        );
+        assert!(user.copy_from_user(0x40_0090, &mut old_mask));
+        assert_eq!(u64::from_le_bytes(old_mask), 1 << 9);
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::RtSigprocmask,
+                [3, 0x40_0080, 0, 8, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::RtSigprocmask,
+                [0, 0, 0, 4, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::RtSigaction,
+                [9, 0x40_0000, 0, 8, 0, 0]
+            ),
+            -EINVAL
+        );
+    }
+}
+
+#[test]
+fn write_and_writev_reach_the_console_and_validate_memory() {
+    for word in [8usize, 4] {
+        let mut user = Fake::new(word);
+        let mut p = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+        user.poke(0x40_0000, "hola ñ\n".as_bytes());
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Write, [1, 0x40_0000, 8, 0, 0, 0]),
+            8
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Write, [5, 0x40_0000, 8, 0, 0, 0]),
+            -EBADF
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Write, [1, 0x90_0000, 8, 0, 0, 0]),
+            -EFAULT
+        );
+        // iovec[2] = {base, len} pairs of `word` bytes each.
+        let mut iov = Vec::new();
+        for (base, length) in [(0x40_0000u64, 4u64), (0x40_0004, 4)] {
+            iov.extend_from_slice(&base.to_le_bytes()[..word]);
+            iov.extend_from_slice(&length.to_le_bytes()[..word]);
+        }
+        user.poke(0x40_0100, &iov);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Writev, [1, 0x40_0100, 2, 0, 0, 0]),
+            8
+        );
+        assert_eq!(user.console, "hola ñ\nhola ñ\n".as_bytes());
+    }
+}
+
+#[test]
+fn brk_and_mmap_manage_memory() {
+    let mut user = Fake::new(8);
+    let mut p = process();
+    assert_eq!(call(&mut p, &mut user, Sys::Brk, [0; 6]), 0x60_0000);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Brk, [0x60_2001, 0, 0, 0, 0, 0]),
+        0x60_2001
+    );
+    assert!(user.copy_to_user(0x60_2000, b"x"));
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Brk, [0x60_1000, 0, 0, 0, 0, 0]),
+        0x60_1000
+    );
+    assert!(!user.copy_to_user(0x60_2000, b"x"));
+
+    let anonymous = [0, 10_000, 3, 0x22, u64::MAX, 0];
+    let first = call(&mut p, &mut user, Sys::Mmap, anonymous);
+    assert_eq!(first, 0x7f00_0000_0000 - 3 * 4096);
+    let second = call(&mut p, &mut user, Sys::Mmap, anonymous);
+    assert_eq!(second, first - 3 * 4096);
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Mprotect,
+            [first as u64, 4096, 1, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Mprotect,
+            [first as u64 + 1, 4096, 1, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Munmap,
+            [first as u64, 10_000, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert!(!user.copy_to_user(first as u64, b"x"));
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x2, 3, 0]),
+        -EBADF
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Mmap, [0, 0, 3, 0x22, 0, 0]),
+        -EINVAL
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x21, 0, 0]),
+        -ENOSYS // MAP_SHARED is not a private mapping
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Mmap, [0, 4096, 0, 0x22, 0, 0]),
+        -ENOSYS // PROT_NONE cannot be represented
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x22, 0, PAGE]),
+        -EINVAL // anonymous offset must be zero
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Mmap, [0, 4096, 7, 0x22, 0, 0]),
+        -EPERM // W^X
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Mprotect,
+            [second as u64, 4096, 0, 0, 0, 0]
+        ),
+        -ENOSYS
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Mprotect,
+            [second as u64, 4096, 8, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Mprotect,
+            [second as u64, 4096, 2, 0, 0, 0]
+        ),
+        -ENOSYS
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Mprotect,
+            [second as u64, 4096, 7, 0, 0, 0]
+        ),
+        -EPERM
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Madvise,
+            [second as u64, 4096, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Madvise,
+            [second as u64, 4096, 4, 0, 0, 0]
+        ),
+        -ENOSYS
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Madvise, [0x1000, 4096, 0, 0, 0, 0]),
+        -ENOMEM
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Madvise,
+            [second as u64 + 1, 4096, 0, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Madvise, [0, 4096, 0, 0, 0, 0]),
+        -ENOMEM
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Munmap,
+            [first as u64, 0, 0, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Munmap,
+            [!(PAGE - 1), 4096, 0, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Madvise,
+            [second as u64, 4096, 4, 0, 0, 0],
+        ),
+        -ENOSYS
+    );
+}
+
+#[test]
+fn clock_gettime_uses_monotonic_and_keeps_i386_time64_layout() {
+    for (sys, expected_size) in [(Sys::ClockGettime, 8usize), (Sys::ClockGettime64, 16usize)] {
+        let mut user = Fake::new(4);
+        let mut p = process();
+        user.map_anonymous(0x40_0000, 4096, true, false);
+        assert_eq!(call(&mut p, &mut user, sys, [1, 0x40_0100, 0, 0, 0, 0]), 0);
+        let mut time = [0u8; 16];
+        user.copy_from_user(0x40_0100, &mut time[..expected_size]);
+        if expected_size == 8 {
+            assert_eq!(i32::from_le_bytes(time[..4].try_into().unwrap()), 1);
+            assert_eq!(
+                i32::from_le_bytes(time[4..8].try_into().unwrap()),
+                500_000_000
+            );
+        } else {
+            assert_eq!(i64::from_le_bytes(time[..8].try_into().unwrap()), 1);
+            assert_eq!(
+                i64::from_le_bytes(time[8..16].try_into().unwrap()),
+                500_000_000
+            );
+        }
+    }
+}
+
+#[test]
+fn identity_time_and_exit() {
+    let mut user = Fake::new(8);
+    let mut p = process();
+    user.map_anonymous(0x40_0000, 4096, true, false);
+    assert_eq!(call(&mut p, &mut user, Sys::Getpid, [0; 6]), 7);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Uname, [0x40_0000, 0, 0, 0, 0, 0]),
+        0
+    );
+    let mut field = [0u8; 5];
+    user.copy_from_user(0x40_0000, &mut field);
+    assert_eq!(&field, b"Linux");
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::ClockGettime,
+            [1, 0x40_0100, 0, 0, 0, 0]
+        ),
+        0
+    );
+    let mut time = [0u8; 16];
+    user.copy_from_user(0x40_0100, &mut time);
+    assert_eq!(u64::from_le_bytes(time[..8].try_into().unwrap()), 1);
+    assert_eq!(
+        u64::from_le_bytes(time[8..].try_into().unwrap()),
+        500_000_000
+    );
+    // CLOCK_REALTIME (0) is not implemented: never report uptime as epoch time.
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::ClockGettime,
+            [0, 0x40_0100, 0, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::ClockGettime,
+            [2, 0x40_0100, 0, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(call(&mut p, &mut user, Sys::Unknown(999), [0; 6]), -ENOSYS);
+    // fstat on stdout describes a character device; other fds are bad.
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Fstat, [1, 0x40_0200, 0, 0, 0, 0]),
+        0
+    );
+    let mut mode = [0u8; 4];
+    user.copy_from_user(0x40_0200 + 24, &mut mode);
+    assert_eq!(u32::from_le_bytes(mode) & 0o170_000, 0o020_000);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Fstat, [9, 0x40_0200, 0, 0, 0, 0]),
+        -EBADF
+    );
+    // prlimit64(0, RLIMIT_STACK, NULL, &old)
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Prlimit64,
+            [0, 3, 0, 0x40_0300, 0, 0]
+        ),
+        0
+    );
+    let mut limit = [0u8; 8];
+    user.copy_from_user(0x40_0300, &mut limit);
+    assert_eq!(u64::from_le_bytes(limit), 8 << 20);
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Prlimit64,
+            [0, 7, 0, 0x40_0300, 0, 0]
+        ),
+        -ENOSYS
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Prlimit64,
+            [0, 99, 0, 0x40_0300, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Prlimit64,
+            [8, 3, 0, 0x40_0300, 0, 0]
+        ),
+        -ENOSYS
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Prlimit64, [0, 3, 1, 0, 0, 0]),
+        -ENOSYS
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::SetTidAddress,
+            [0x40_0400, 0, 0, 0, 0, 0]
+        ),
+        7
+    );
+    assert_eq!(p.clear_child_tid, 0x40_0400);
+    assert_eq!(call(&mut p, &mut user, Sys::SetTidAddress, [0; 6]), 7);
+    assert_eq!(p.clear_child_tid, 0);
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Getrandom,
+            [0x40_0200, 16, 0, 0, 0, 0]
+        ),
+        -ENOSYS
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Getrandom,
+            [0x40_0200, 16, 8, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Getrandom,
+            [0x40_0200, 16, 4, 0, 0, 0]
+        ),
+        16
+    );
+    assert!(matches!(
+        dispatch(&mut p, &mut user, Sys::ExitGroup, [300, 0, 0, 0, 0, 0]),
+        Outcome::Exit(44)
+    ));
+    assert_eq!(p.exit_code, Some(44));
+}
+
+fn put_path(user: &mut Fake, address: u64, path: &str) -> u64 {
+    let mut bytes = path.as_bytes().to_vec();
+    bytes.push(0);
+    user.poke(address, &bytes);
+    address
+}
+
+fn file_setup(word: usize) -> (Fake, Process) {
+    crate::vfs::init(|| 0);
+    let mut user = Fake::new(word);
+    user.map_anonymous(0x40_0000, 0x4000, true, false);
+    (user, process())
+}
+
+#[test]
+fn unix98_pty_open_unlock_termios_and_bidirectional_io() {
+    crate::vfs::init(|| 0);
+    let mut user = Fake::new(8);
+    let mut process = process();
+    user.map_anonymous(0x40_0000, 4096, true, false);
+    user.poke(0x40_0000, b"/dev/ptmx\0");
+    let master = call(
+        &mut process,
+        &mut user,
+        Sys::Openat,
+        [u64::MAX - 99, 0x40_0000, 2 | 0x800, 0, 0, 0],
+    );
+    assert!(master >= 3);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [master as u64, 0x8004_5430, 0x40_0100, 0, 0, 0]
+        ),
+        0
+    );
+    let mut number = [0u8; 4];
+    assert!(user.copy_from_user(0x40_0100, &mut number));
+    let number = u32::from_le_bytes(number);
+    user.poke(0x40_0104, &0i32.to_le_bytes());
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [master as u64, 0x4004_5431, 0x40_0104, 0, 0, 0]
+        ),
+        0
+    );
+
+    let slave_path = alloc::format!("/dev/pts/{number}");
+    user.poke(0x40_0200, slave_path.as_bytes());
+    user.poke(0x40_0200 + slave_path.len() as u64, &[0]);
+    let slave = call(
+        &mut process,
+        &mut user,
+        Sys::Openat,
+        [u64::MAX - 99, 0x40_0200, 2 | 0x800, 0, 0, 0],
+    );
+    assert!(slave >= 3 && slave != master);
+
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [slave as u64, 0x5401, 0x40_0300, 0, 0, 0]
+        ),
+        0
+    );
+    let mut termios = [0u8; 36];
+    assert!(user.copy_from_user(0x40_0300, &mut termios));
+    termios[12..16].copy_from_slice(&crate::tty::ICANON.to_le_bytes());
+    user.poke(0x40_0300, &termios);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [slave as u64, 0x5402, 0x40_0300, 0, 0, 0]
+        ),
+        0
+    );
+
+    user.poke(0x40_0400, b"hello\n");
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Write,
+            [master as u64, 0x40_0400, 6, 0, 0, 0]
+        ),
+        6
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [slave as u64, 0x40_0500, 32, 0, 0, 0]
+        ),
+        6
+    );
+    let mut received = [0u8; 6];
+    assert!(user.copy_from_user(0x40_0500, &mut received));
+    assert_eq!(&received, b"hello\n");
+
+    user.poke(0x40_0600, b"world\r\n");
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Write,
+            [slave as u64, 0x40_0600, 7, 0, 0, 0]
+        ),
+        7
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Read,
+            [master as u64, 0x40_0700, 32, 0, 0, 0]
+        ),
+        7
+    );
+    let mut received = [0u8; 7];
+    assert!(user.copy_from_user(0x40_0700, &mut received));
+    assert_eq!(&received, b"world\r\n");
+
+    user.poke(0x40_0800, &[30, 0, 100, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [slave as u64, 0x5414, 0x40_0800, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Ioctl,
+            [master as u64, 0x5413, 0x40_0900, 0, 0, 0]
+        ),
+        0
+    );
+    let mut winsize = [0u8; 8];
+    assert!(user.copy_from_user(0x40_0900, &mut winsize));
+    assert_eq!(&winsize[..4], &[30, 0, 100, 0]);
+
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Close,
+            [master as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Close,
+            [slave as u64, 0, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        crate::vfs::with(|fs| fs.lookup(crate::vfs::ROOT, &slave_path, true)),
+        Some(Err(ENOENT))
+    );
+}
+
+#[test]
+fn files_open_write_read_seek_and_stat() {
+    for word in [8usize, 4] {
+        let (mut user, mut p) = file_setup(word);
+        let dir = alloc::format!("/tmp/files-{word}");
+        let path = put_path(&mut user, 0x40_0000, &dir);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Mkdir, [path, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Chdir, [path, 0, 0, 0, 0, 0]),
+            0
+        );
+        let name = put_path(&mut user, 0x40_0100, "nota.txt");
+        // O_WRONLY|O_CREAT|O_TRUNC, relative to the working directory.
+        let fd = call(
+            &mut p,
+            &mut user,
+            Sys::Openat,
+            [CWD, name, 0x241, 0o644, 0, 0],
+        );
+        assert_eq!(fd, 3);
+        user.poke(0x40_0200, "hola ñ".as_bytes());
+        let fd = fd as u64;
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Write, [fd, 0x40_0200, 7, 0, 0, 0]),
+            7
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Read, [fd, 0x40_0300, 7, 0, 0, 0]),
+            -EBADF
+        );
+        assert_eq!(call(&mut p, &mut user, Sys::Close, [fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Close, [fd, 0, 0, 0, 0, 0]),
+            -EBADF
+        );
+
+        let fd = call(&mut p, &mut user, Sys::Open, [name, 2, 0, 0, 0, 0]) as u64;
+        assert_eq!(call(&mut p, &mut user, Sys::Lseek, [fd, 5, 0, 0, 0, 0]), 5);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Read, [fd, 0x40_0300, 64, 0, 0, 0]),
+            2
+        );
+        let mut got = [0u8; 2];
+        user.copy_from_user(0x40_0300, &mut got);
+        assert_eq!(&got, "ñ".as_bytes());
+        // pread does not move the offset; the next read hits end of file.
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Pread64, [fd, 0x40_0300, 4, 0, 0, 0]),
+            4
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Read, [fd, 0x40_0300, 64, 0, 0, 0]),
+            0
+        );
+        // dup shares the offset.
+        let copy = call(&mut p, &mut user, Sys::Dup, [fd, 0, 0, 0, 0, 0]) as u64;
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Lseek, [copy, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(call(&mut p, &mut user, Sys::Lseek, [fd, 0, 1, 0, 0, 0]), 0);
+
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Fstat, [fd, 0x40_1000, 0, 0, 0, 0]),
+            0
+        );
+        let layout = user.stat_layout();
+        let (mode_at, size_at) = match layout {
+            StatLayout::X86_64 => (24, 48),
+            _ => (16, 44),
+        };
+        let mut mode = [0u8; 4];
+        let mut size = [0u8; 8];
+        user.copy_from_user(0x40_1000 + mode_at, &mut mode);
+        user.copy_from_user(0x40_1000 + size_at, &mut size);
+        assert_eq!(u32::from_le_bytes(mode), 0o100_644);
+        assert_eq!(u64::from_le_bytes(size), 7);
+
+        let missing = put_path(&mut user, 0x40_0400, "no-existe");
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Stat,
+                [missing, 0x40_1000, 0, 0, 0, 0]
+            ),
+            -ENOENT
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Getcwd, [0x40_0500, 256, 0, 0, 0, 0]),
+            dir.len() as i64 + 1
+        );
+        let mut cwd = alloc::vec![0u8; dir.len()];
+        user.copy_from_user(0x40_0500, &mut cwd);
+        assert_eq!(cwd, dir.as_bytes());
+    }
+}
+
+#[test]
+fn files_directories_links_and_devices() {
+    let (mut user, mut p) = file_setup(8);
+    let dir = put_path(&mut user, 0x40_0000, "/tmp/arbol");
+    let a = put_path(&mut user, 0x40_0100, "/tmp/arbol/a");
+    let b = put_path(&mut user, 0x40_0200, "/tmp/arbol/b");
+    let link = put_path(&mut user, 0x40_0300, "/tmp/arbol/l");
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Mkdir, [dir, 0o755, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Mkdir, [dir, 0o755, 0, 0, 0, 0]),
+        -EEXIST
+    );
+    let fd = call(&mut p, &mut user, Sys::Creat, [a, 0o600, 0, 0, 0, 0]);
+    assert!(fd >= 3);
+    assert_eq!(call(&mut p, &mut user, Sys::Rename, [a, b, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Symlink, [b, link, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Readlink,
+            [link, 0x40_0400, 64, 0, 0, 0]
+        ),
+        12
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Rmdir, [dir, 0, 0, 0, 0, 0]),
+        -ENOTEMPTY
+    );
+
+    // getdents64 lists ., .., b and l.
+    let fd = call(
+        &mut p,
+        &mut user,
+        Sys::Openat,
+        [CWD, dir, 0x1_0000, 0, 0, 0],
+    ) as u64;
+    let length = call(
+        &mut p,
+        &mut user,
+        Sys::Getdents64,
+        [fd, 0x40_1000, 4096, 0, 0, 0],
+    );
+    assert!(length > 0);
+    let mut raw = alloc::vec![0u8; length as usize];
+    user.copy_from_user(0x40_1000, &mut raw);
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at < raw.len() {
+        let record = u16::from_le_bytes([raw[at + 16], raw[at + 17]]) as usize;
+        let name = &raw[at + 19..at + record];
+        let end = name.iter().position(|&byte| byte == 0).unwrap();
+        names.push(std::string::String::from_utf8(name[..end].to_vec()).unwrap());
+        at += record;
+    }
+    assert_eq!(names, [".", "..", "b", "l"]);
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Getdents64,
+            [fd, 0x40_1000, 4096, 0, 0, 0]
+        ),
+        0
+    );
+
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Unlink, [link, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Unlinkat, [CWD, b, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Unlinkat, [CWD, dir, 0x200, 0, 0, 0]),
+        0
+    );
+
+    // /dev/zero reads zeros, /dev/null swallows writes.
+    let zero = put_path(&mut user, 0x40_0500, "/dev/zero");
+    let fd = call(&mut p, &mut user, Sys::Open, [zero, 0, 0, 0, 0, 0]) as u64;
+    user.poke(0x40_2000, &[7u8; 16]);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Read, [fd, 0x40_2000, 16, 0, 0, 0]),
+        16
+    );
+    let mut bytes = [1u8; 16];
+    user.copy_from_user(0x40_2000, &mut bytes);
+    assert_eq!(bytes, [0u8; 16]);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Lseek, [fd, 0, 0, 0, 0, 0]),
+        -ESPIPE
+    );
+    // Random device nodes exist, but reads are unavailable until a CSPRNG exists.
+    let random = put_path(&mut user, 0x40_0580, "/dev/urandom");
+    let random_fd = call(&mut p, &mut user, Sys::Open, [random, 0, 0, 0, 0, 0]);
+    assert!(random_fd >= 0);
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Read,
+            [random_fd as u64, 0x40_2000, 16, 0, 0, 0]
+        ),
+        -ENOSYS
+    );
+    // dup2 onto stdout redirects it.
+    let null = put_path(&mut user, 0x40_0600, "/dev/null");
+    let fd = call(&mut p, &mut user, Sys::Open, [null, 1, 0, 0, 0, 0]) as u64;
+    assert_eq!(call(&mut p, &mut user, Sys::Dup2, [fd, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Write, [1, 0x40_2000, 16, 0, 0, 0]),
+        16
+    );
+    assert!(user.console.is_empty());
+    // The console is a terminal; files are not.
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Ioctl,
+            [2, 0x5401, 0x40_3000, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Ioctl,
+            [fd, 0x5401, 0x40_3000, 0, 0, 0]
+        ),
+        -ENOTTY
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Ioctl,
+            [99, 0x5401, 0x40_3000, 0, 0, 0]
+        ),
+        -EBADF
+    );
+}
+
+#[test]
+fn pipes_poll_ioctl_stat_and_cleanup() {
+    for word in [8usize, 4] {
+        let (mut user, mut p) = file_setup(word);
+        // Invalid flags and EFAULT do not leak descriptors (first pipe still gets fd 3).
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Pipe2,
+                [0x40_0000, 0x1234, 0, 0, 0, 0]
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Pipe2, [0x90_0000, 0, 0, 0, 0, 0]),
+            -EFAULT
+        );
+
+        // O_NONBLOCK (0x800) | O_CLOEXEC (0x80000).
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Pipe2,
+                [0x40_0000, 0x80800, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let mut raw_fds = [0u8; 8];
+        user.copy_from_user(0x40_0000, &mut raw_fds);
+        let rfd = i32::from_le_bytes(raw_fds[..4].try_into().unwrap()) as u64;
+        let wfd = i32::from_le_bytes(raw_fds[4..8].try_into().unwrap()) as u64;
+        assert_eq!((rfd, wfd), (3, 4));
+        assert_eq!(call(&mut p, &mut user, Sys::Fcntl, [rfd, 1, 0, 0, 0, 0]), 1);
+
+        // Empty non-blocking read returns -EAGAIN; lseek/pread return -ESPIPE.
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Read, [rfd, 0x40_0100, 8, 0, 0, 0]),
+            -EAGAIN
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Lseek, [rfd, 0, 0, 0, 0, 0]),
+            -ESPIPE
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Pread64,
+                [rfd, 0x40_0100, 8, 0, 0, 0]
+            ),
+            -ESPIPE
+        );
+
+        // fstat reports S_IFIFO (0o010_600).
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Fstat, [rfd, 0x40_1000, 0, 0, 0, 0]),
+            0
+        );
+        let mode_at = if word == 8 { 24 } else { 16 };
+        let mut mode = [0u8; 4];
+        user.copy_from_user(0x40_1000 + mode_at, &mut mode);
+        assert_eq!(u32::from_le_bytes(mode), 0o010_600);
+
+        // Write 5 bytes, check FIONREAD = 5, then poll both ends + console + invalid fd.
+        user.poke(0x40_0200, b"tubo!");
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Write, [wfd, 0x40_0200, 5, 0, 0, 0]),
+            5
+        );
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Ioctl,
+                [rfd, 0x541b, 0x40_0300, 0, 0, 0]
+            ),
+            0
+        );
+        let mut avail = [0u8; 4];
+        user.copy_from_user(0x40_0300, &mut avail);
+        assert_eq!(i32::from_le_bytes(avail), 5);
+
+        // pollfd[4]: rfd(POLLIN), wfd(POLLOUT), -1(POLLIN), 99(POLLIN).
+        let mut pfds = [0u8; 32];
+        for (i, (fd, ev)) in [
+            (rfd as i32, 1u16),
+            (wfd as i32, 4u16),
+            (-1i32, 1u16),
+            (99i32, 1u16),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pfds[i * 8..i * 8 + 4].copy_from_slice(&fd.to_le_bytes());
+            pfds[i * 8 + 4..i * 8 + 6].copy_from_slice(&ev.to_le_bytes());
+        }
+        user.poke(0x40_2000, &pfds);
+        let ppoll_sys = if word == 4 {
+            Sys::PpollTime64
+        } else {
+            Sys::Ppoll
+        };
+        user.poke(0x40_2100, &[0u8; 16]); // zero timespec
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                ppoll_sys,
+                [0x40_2000, 4, 0x40_2100, 0, 0, 0]
+            ),
+            3
+        );
+        user.copy_from_user(0x40_2000, &mut pfds);
+        assert_eq!(u16::from_le_bytes([pfds[6], pfds[7]]), 0x0001); // POLLIN
+        assert_eq!(u16::from_le_bytes([pfds[14], pfds[15]]), 0x0004); // POLLOUT
+        assert_eq!(u16::from_le_bytes([pfds[22], pfds[23]]), 0x0000); // ignored
+        assert_eq!(u16::from_le_bytes([pfds[30], pfds[31]]), 0x0020); // POLLNVAL
+
+        // dup keeps write end open after closing wfd; closing last write causes EOF + POLLHUP.
+        let wdup = call(&mut p, &mut user, Sys::Dup, [wfd, 0, 0, 0, 0, 0]) as u64;
+        assert_eq!(call(&mut p, &mut user, Sys::Close, [wfd, 0, 0, 0, 0, 0]), 0);
+        let mut out = [0u8; 8];
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Read, [rfd, 0x40_0400, 5, 0, 0, 0]),
+            5
+        );
+        user.copy_from_user(0x40_0400, &mut out[..5]);
+        assert_eq!(&out[..5], b"tubo!");
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Read, [rfd, 0x40_0400, 5, 0, 0, 0]),
+            -EAGAIN
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Close, [wdup, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Read, [rfd, 0x40_0400, 5, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Poll, [0x40_2000, 1, 0, 0, 0, 0]),
+            1
+        );
+        user.copy_from_user(0x40_2000, &mut pfds[..8]);
+        assert_eq!(u16::from_le_bytes([pfds[6], pfds[7]]), 0x0010); // POLLHUP
+
+        // Closing read end causes POLLERR and -EPIPE on a second pipe.
+        assert_eq!(call(&mut p, &mut user, Sys::Close, [rfd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Pipe, [0x40_0000, 0, 0, 0, 0, 0]),
+            0
+        );
+        user.copy_from_user(0x40_0000, &mut raw_fds);
+        let r2 = i32::from_le_bytes(raw_fds[..4].try_into().unwrap()) as u64;
+        let w2 = i32::from_le_bytes(raw_fds[4..8].try_into().unwrap()) as u64;
+        assert_eq!(call(&mut p, &mut user, Sys::Close, [r2, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Write, [w2, 0x40_0200, 1, 0, 0, 0]),
+            -EPIPE
+        );
+        pfds[..4].copy_from_slice(&(w2 as i32).to_le_bytes());
+        pfds[4..6].copy_from_slice(&4u16.to_le_bytes());
+        user.poke(0x40_2000, &pfds[..8]);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Poll, [0x40_2000, 1, 0, 0, 0, 0]),
+            1
+        );
+        user.copy_from_user(0x40_2000, &mut pfds[..8]);
+        assert_eq!(u16::from_le_bytes([pfds[6], pfds[7]]), 0x0008); // POLLERR
+    }
+}
