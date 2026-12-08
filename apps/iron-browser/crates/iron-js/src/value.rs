@@ -758,7 +758,14 @@ impl Heap {
                     props.push((String::from(key), value, Attr::data()));
                 }
             }
-            Some(Object::Error { .. }) => {}
+            // `Error#name` and `Error#message` are ordinary writable own
+            // properties in JavaScript, and pages rely on that (a host can
+            // report a `NotSupportedError` by renaming an `Error`).
+            Some(Object::Error { name, message }) => match (key, value) {
+                ("name", Value::Str(text)) => *name = String::from(&*text),
+                ("message", Value::Str(text)) => *message = String::from(&*text),
+                _ => {}
+            },
             None => {}
         }
     }

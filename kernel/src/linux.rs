@@ -7,7 +7,9 @@
 
 extern crate alloc;
 
+use crate::sync::SpinLock;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use crate::errno::*;
@@ -147,9 +149,15 @@ pub enum Sys {
     Arch(u64),
     // Sockets (H10).
     Socket,
+    Bind,
+    Listen,
+    Accept,
+    Accept4,
     Connect,
     Sendto,
     Recvfrom,
+    Sendmsg,
+    Recvmsg,
     Shutdown,
     Getsockname,
     Getpeername,
@@ -172,7 +180,14 @@ pub trait UserSpace {
         executable: bool,
     ) -> bool;
     fn unmap(&mut self, address: u64, length: u64);
-    fn protect(&mut self, address: u64, length: u64, writable: bool, executable: bool) -> bool;
+    fn protect(
+        &mut self,
+        address: u64,
+        length: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) -> bool;
     /// Whether a page currently has a user mapping, independent of write permission.
     fn user_mapped(&self, address: u64) -> bool;
     fn console_write(&mut self, bytes: &[u8]);
@@ -197,6 +212,15 @@ pub trait UserSpace {
     fn user_range(&self) -> (u64, u64);
     /// Layout of `struct stat` for this ABI.
     fn stat_layout(&self) -> StatLayout;
+    /// Physical address behind a user address, used as the key of shared
+    /// futexes. `None` when the mapping is not readable.
+    fn physical_address(&self, _address: u64) -> Option<u64> {
+        None
+    }
+    /// True when this thread has a pending signal it is not blocking.
+    fn signal_pending(&self) -> bool {
+        false
+    }
 }
 
 /// `struct stat` differs between ABIs.
@@ -353,7 +377,7 @@ pub struct Process {
     pub mmap_top: u64,
     pub exit_code: Option<i32>,
     /// Open descriptors.
-    pub files: Files,
+    pub files: Arc<SpinLock<Files>>,
     /// Working directory (0 means the root).
     pub cwd: crate::vfs::Ino,
     pub umask: u32,
@@ -383,7 +407,7 @@ impl Process {
         Process {
             pid,
             tgid: pid,
-            files: Files::standard(),
+            files: Arc::new(SpinLock::new(Files::standard())),
             cwd: crate::vfs::ROOT,
             umask: 0o022,
             executable: String::from(executable),
@@ -399,6 +423,68 @@ pub enum Outcome {
 
 fn page_round(value: u64) -> Option<u64> {
     value.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
+}
+
+/// Channel of a shared futex: the physical page holds the word, so threads of
+/// different address spaces (or processes sharing a file mapping) meet there.
+pub(crate) fn futex_shared_channel(physical: u64) -> usize {
+    let page = physical & !(PAGE - 1);
+    let mixed = (page as u32) ^ ((page >> 32) as u32);
+    (mixed as usize) ^ 0x5bf0_3635
+}
+
+/// Reads a `timespec` as an absolute instant in nanoseconds, or `None` when
+/// the pointer is null (no timeout).
+fn read_timespec_ns(user: &mut dyn UserSpace, address: u64) -> Result<Option<i64>, i64> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let (seconds, nanoseconds) = if user.word() == 8 {
+        let mut raw = [0u8; 16];
+        if !user.copy_from_user(address, &mut raw) {
+            return Err(-EFAULT);
+        }
+        (
+            i64::from_le_bytes(raw[..8].try_into().unwrap()),
+            i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        )
+    } else {
+        let mut raw = [0u8; 8];
+        if !user.copy_from_user(address, &mut raw) {
+            return Err(-EFAULT);
+        }
+        (
+            i32::from_le_bytes(raw[..4].try_into().unwrap()) as i64,
+            i32::from_le_bytes(raw[4..8].try_into().unwrap()) as i64,
+        )
+    };
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanoseconds) {
+        return Err(-EINVAL);
+    }
+    Ok(Some(seconds.saturating_mul(1_000_000_000) + nanoseconds))
+}
+
+/// Converts an absolute futex deadline into the relative milliseconds the
+/// scheduler wants, measuring against the clock the caller selected.
+fn futex_deadline_ms(
+    user: &mut dyn UserSpace,
+    address: u64,
+    realtime: bool,
+) -> Result<Option<i64>, i64> {
+    let Some(deadline) = read_timespec_ns(user, address)? else {
+        return Ok(None);
+    };
+    let uptime = user.uptime_ns();
+    let now = if realtime {
+        match crate::rtc::now_ns(uptime) {
+            Some(now) => now as i64,
+            None => return Err(-EINVAL),
+        }
+    } else {
+        uptime as i64
+    };
+    let remaining = deadline.saturating_sub(now).max(0);
+    Ok(Some((remaining + 999_999) / 1_000_000))
 }
 
 pub(crate) fn futex_channel(tgid: u32, address: u64) -> usize {
@@ -488,10 +574,24 @@ fn madvise(user: &mut dyn UserSpace, address: u64, length: u64, advice: u64) -> 
         page += PAGE;
     }
     match advice {
-        // These are advisory hints only; ignoring them is valid.
-        0..=3 => 0, // MADV_NORMAL, RANDOM, SEQUENTIAL, WILLNEED
-        // Known residency/content-changing advice is not implemented.
-        4..=24 => -ENOSYS,
+        // Advice is a hint: accepting it without acting is valid, and glibc's
+        // thread stacks depend on MADV_NOHUGEPAGE / MADV_DONTNEED not failing.
+        0..=100 => 0,
+        // MADV_GUARD_INSTALL (PROT_NONE) and MADV_GUARD_REMOVE (accessible).
+        102 => {
+            if user.protect(address, length, false, false, false) {
+                0
+            } else {
+                -ENOMEM
+            }
+        }
+        103 => {
+            if user.protect(address, length, true, true, false) {
+                0
+            } else {
+                -ENOMEM
+            }
+        }
         _ => -EINVAL,
     }
 }
@@ -524,16 +624,22 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
     if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
         return -EPERM;
     }
-    if protection == 0 || protection & PROT_READ == 0 {
+    // PROT_NONE (0) is allowed for guard pages; a non-zero mask must
+    // still include PROT_READ unless it is pure PROT_NONE.
+    if protection != 0 && protection & PROT_READ == 0 {
         return -ENOSYS;
     }
+    let anonymous = flags & MAP_ANONYMOUS != 0;
     if flags & MAP_SHARED != 0 && flags & MAP_PRIVATE != 0 {
         return -EINVAL;
     }
-    if flags & MAP_SHARED != 0 {
+    // MAP_SHARED is accepted; anonymous shared mappings behave like
+    // private ones until shared frames are implemented (H9.1.x).
+    // File-backed MAP_SHARED is not implemented and stays rejected.
+    if flags & MAP_SHARED != 0 && !anonymous {
         return -ENOSYS;
     }
-    if flags & MAP_PRIVATE == 0 {
+    if flags & MAP_PRIVATE == 0 && flags & MAP_SHARED == 0 {
         return -EINVAL;
     }
     let known_flags = MAP_PRIVATE
@@ -548,7 +654,6 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
     if flags & !known_flags != 0 {
         return -ENOSYS;
     }
-    let anonymous = flags & MAP_ANONYMOUS != 0;
     if anonymous && offset != 0 {
         return -EINVAL;
     }
@@ -623,6 +728,7 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
     if !user.protect(
         target,
         length,
+        protection & PROT_READ != 0,
         protection & PROT_WRITE != 0,
         protection & PROT_EXEC != 0,
     ) {
@@ -783,11 +889,17 @@ pub fn dispatch(
         Sys::Pipe => files::pipe(process, user, args[0], 0),
         Sys::Pipe2 => files::pipe(process, user, args[0], args[1]),
         Sys::Socket => files::socket(process, args[0], args[1], args[2]),
+        Sys::Bind => files::bind(process, user, args[0], args[1], args[2]),
+        Sys::Listen => files::listen(process, args[0], args[1]),
+        Sys::Accept => files::accept(process, user, args[0], args[1], args[2], 0),
+        Sys::Accept4 => files::accept(process, user, args[0], args[1], args[2], args[3]),
         Sys::Connect => files::connect(process, user, args[0], args[1], args[2]),
         Sys::Sendto => files::sendto(process, user, args[0], args[1], args[2], args[4], args[5]),
         Sys::Recvfrom => {
             files::recvfrom(process, user, args[0], args[1], args[2], args[4], args[5])
         }
+        Sys::Sendmsg => files::sendmsg(process, user, args[0], args[1], args[2]),
+        Sys::Recvmsg => files::recvmsg(process, user, args[0], args[1], args[2]),
         Sys::Shutdown => files::shutdown(process, args[0], args[1]),
         Sys::Getsockname => files::socket_name(process, user, args[0], args[1], args[2], false),
         Sys::Getpeername => files::socket_name(process, user, args[0], args[1], args[2], true),
@@ -809,8 +921,8 @@ pub fn dispatch(
                 -EINVAL
             } else if args[2] & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
                 -EPERM // enforce W^X for user mappings
-            } else if args[2] == 0 || args[2] & PROT_READ == 0 {
-                -ENOSYS // cannot enforce PROT_NONE or write/execute-only
+            } else if args[2] & PROT_READ == 0 && args[2] != 0 {
+                -ENOSYS // write/execute-only without read not representable yet
             } else {
                 match page_round(args[1]) {
                     Some(length)
@@ -820,6 +932,7 @@ pub fn dispatch(
                         if user.protect(
                             args[0],
                             length,
+                            args[2] & PROT_READ != 0,
                             args[2] & PROT_WRITE != 0,
                             args[2] & PROT_EXEC != 0,
                         ) {
@@ -1145,54 +1258,155 @@ pub fn dispatch(
         Sys::Futex => {
             const FUTEX_WAIT: u64 = 0;
             const FUTEX_WAKE: u64 = 1;
+            const FUTEX_REQUEUE: u64 = 3;
+            const FUTEX_CMP_REQUEUE: u64 = 4;
+            const FUTEX_WAIT_BITSET: u64 = 9;
+            const FUTEX_WAKE_BITSET: u64 = 10;
             const FUTEX_PRIVATE_FLAG: u64 = 128;
+            const FUTEX_CLOCK_REALTIME: u64 = 256;
             const FUTEX_CMD_MASK: u64 = 0x7f;
-            let (address, operation, value, timeout_address) = (args[0], args[1], args[2], args[3]);
-            if address == 0 || address & 3 != 0 {
-                -EINVAL
-            } else if operation & !(FUTEX_CMD_MASK | FUTEX_PRIVATE_FLAG) != 0
-                || operation & FUTEX_PRIVATE_FLAG == 0
-            {
-                // Shared futexes require shared address-space mappings, which
-                // are not implemented yet. Do not silently scope them private.
-                -ENOSYS
+            let (address, operation) = (args[0], args[1]);
+            let command = operation & FUTEX_CMD_MASK;
+            let flags = operation & !FUTEX_CMD_MASK;
+            let private = flags & FUTEX_PRIVATE_FLAG != 0;
+            let realtime = flags & FUTEX_CLOCK_REALTIME != 0;
+            // A shared futex is keyed by the physical page, so waiters in
+            // different address spaces that map the same file meet; a private
+            // one is keyed by (tgid, address), which threads share.
+            let channel = if private {
+                Some(futex_channel(process.tgid, address))
             } else {
-                let channel = futex_channel(process.tgid, address);
-                match operation & FUTEX_CMD_MASK {
+                user.physical_address(address).map(futex_shared_channel)
+            };
+            let read_word = |user: &mut dyn UserSpace| -> Result<u32, i64> {
+                let mut raw = [0u8; 4];
+                if user.copy_from_user(address, &mut raw) {
+                    Ok(u32::from_le_bytes(raw))
+                } else {
+                    Err(-EFAULT)
+                }
+            };
+            if address == 0
+                || address & 3 != 0
+                || flags & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME) != 0
+                || (realtime && !matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET))
+            {
+                -EINVAL
+            } else if let Some(channel) = channel {
+                match command {
                     FUTEX_WAKE => crate::sched::wake_limit(channel, args[2] as usize) as i64,
-                    FUTEX_WAIT => {
-                        let mut raw = [0u8; 4];
-                        if !user.copy_from_user(address, &mut raw) {
-                            -EFAULT
-                        } else if u32::from_le_bytes(raw) != value as u32 {
-                            -EAGAIN
+                    FUTEX_WAKE_BITSET => {
+                        if args[5] == 0 {
+                            -EINVAL
                         } else {
-                            let timeout = match read_timespec_ms(user, timeout_address, false) {
-                                Ok(value) => value,
-                                Err(error) => return Outcome::Return(error),
-                            };
-                            let timeout = timeout.map(|ms| ms as u64);
-                            let mut faulted = false;
-                            let awakened =
-                                crate::sched::wait_until_timeout(channel, timeout, || {
-                                    let mut current = [0u8; 4];
-                                    if !user.copy_from_user(address, &mut current) {
-                                        faulted = true;
-                                        return true;
-                                    }
-                                    u32::from_le_bytes(current) != value as u32
-                                });
-                            if faulted {
-                                -EFAULT
-                            } else if awakened {
-                                0
-                            } else {
-                                -ETIMEDOUT
+                            crate::sched::wake_limit_bits(channel, args[2] as usize, args[5]) as i64
+                        }
+                    }
+                    FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+                        // `FUTEX_WAIT` accepts every bit; `*_BITSET` carries
+                        // its matching set in the sixth argument.
+                        let bits = if command == FUTEX_WAIT {
+                            u64::MAX
+                        } else {
+                            args[5]
+                        };
+                        if bits == 0 {
+                            return Outcome::Return(-EINVAL);
+                        }
+                        match read_word(user) {
+                            Err(error) => error,
+                            Ok(current) if current != args[2] as u32 => -EAGAIN,
+                            Ok(_) => {
+                                // `FUTEX_WAIT` takes a relative timeout;
+                                // `FUTEX_WAIT_BITSET` an absolute deadline
+                                // (monotonic unless CLOCK_REALTIME was asked).
+                                let timeout = if command == FUTEX_WAIT {
+                                    read_timespec_ms(user, args[3], false)
+                                } else {
+                                    futex_deadline_ms(user, args[3], realtime)
+                                };
+                                let timeout = match timeout {
+                                    Ok(value) => value,
+                                    Err(error) => return Outcome::Return(error),
+                                };
+                                let mut faulted = false;
+                                let mut interrupted = false;
+                                let woken = crate::sched::wait_until_timeout_bits(
+                                    channel,
+                                    bits,
+                                    timeout.map(|ms| ms as u64),
+                                    || {
+                                        let mut raw = [0u8; 4];
+                                        if !user.copy_from_user(address, &mut raw) {
+                                            faulted = true;
+                                            return true;
+                                        }
+                                        // The word changing is a normal wake; a
+                                        // pending signal ends the wait with
+                                        // EINTR unless the word changed too.
+                                        if u32::from_le_bytes(raw) != args[2] as u32 {
+                                            return true;
+                                        }
+                                        interrupted = user.signal_pending();
+                                        interrupted
+                                    },
+                                );
+                                if faulted {
+                                    -EFAULT
+                                } else if interrupted {
+                                    -EINTR
+                                } else if woken {
+                                    0
+                                } else {
+                                    -ETIMEDOUT
+                                }
                             }
                         }
                     }
+                    FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+                        let target = args[4];
+                        let target_channel = if private {
+                            Some(futex_channel(process.tgid, target))
+                        } else {
+                            user.physical_address(target).map(futex_shared_channel)
+                        };
+                        // Both forms fault in `uaddr2`: a private key does not
+                        // need the page, but Linux still rejects an unmapped
+                        // target, so nobody is moved to a word that cannot be
+                        // read later.
+                        let mut probe = [0u8; 4];
+                        let target_readable = target != 0
+                            && target & 3 == 0
+                            && user.copy_from_user(target, &mut probe);
+                        if target == 0 || target & 3 != 0 {
+                            -EINVAL
+                        } else if !target_readable {
+                            -EFAULT
+                        } else if command == FUTEX_CMP_REQUEUE
+                            && !matches!(read_word(user), Ok(current) if current == args[5] as u32)
+                        {
+                            match read_word(user) {
+                                Err(error) => error,
+                                Ok(_) => -EAGAIN,
+                            }
+                        } else if let Some(target_channel) = target_channel {
+                            let (woken, _) = crate::sched::requeue(
+                                channel,
+                                target_channel,
+                                args[2] as usize,
+                                args[3] as usize,
+                            );
+                            woken as i64
+                        } else {
+                            -EFAULT
+                        }
+                    }
+                    // Priority-inheritance and robust-list operations are not
+                    // implemented; glibc only uses them for PI/robust mutexes.
                     _ => -ENOSYS,
                 }
+            } else {
+                -EFAULT
             }
         }
         Sys::Getpid => process.tgid as i64,

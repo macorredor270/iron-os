@@ -82,7 +82,7 @@ pub(super) fn copy_stat(user: &mut dyn UserSpace, address: u64, ino: Ino) -> Res
 
 pub fn fstat(process: &mut Process, user: &mut dyn UserSpace, fd: u64, address: u64) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         stat_open(user, address, &file)
     })())
 }
@@ -144,7 +144,7 @@ pub fn fstatat(
             if dirfd as i32 == AT_FDCWD {
                 return copy_stat(user, address, cwd(process));
             }
-            let file = process.files.get(dirfd)?;
+            let file = process.files.lock().get(dirfd)?;
             return stat_open(user, address, &file);
         }
         let start = base(process, dirfd, &path)?;
@@ -163,7 +163,7 @@ pub fn getdents64(
     length: u64,
 ) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         if !file.directory {
             return Err(ENOTDIR);
         }
@@ -353,7 +353,7 @@ pub fn chdir(process: &mut Process, user: &mut dyn UserSpace, path: u64) -> i64 
 
 pub fn fchdir(process: &mut Process, fd: u64) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         if !file.directory {
             return Err(ENOTDIR);
         }
@@ -364,7 +364,7 @@ pub fn fchdir(process: &mut Process, fd: u64) -> i64 {
 
 pub fn ftruncate(process: &mut Process, fd: u64, length: u64) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         if !file.writable() {
             return Err(EINVAL);
         }
@@ -416,7 +416,7 @@ pub fn fchmodat(
 
 pub fn fchmod(process: &mut Process, fd: u64, mode: u64) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         if file.pipe.is_some() || file.ino == 0 {
             return Ok(0);
         }
@@ -434,7 +434,7 @@ pub fn utimensat(
     result((|| {
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
         let ino = if path == 0 {
-            let file = process.files.get(dirfd)?;
+            let file = process.files.lock().get(dirfd)?;
             if file.pipe.is_some() || file.ino == 0 {
                 return Ok(0);
             }

@@ -19,6 +19,8 @@ cargo test --manifest-path "$ROOT/userland/iron-box/Cargo.toml" --target x86_64-
 "$ROOT/tools/test-memory.sh"
 "$ROOT/tools/test-interrupts.sh"
 "$ROOT/tools/test-user.sh"
+# H9: real host glibc — POSIX threads and the dynamic loader (ld-linux).
+"$ROOT/tools/test-h9-glibc.sh"
 # IRON Browser B1: unit tests, Linux render and the same engine as an IRON OS
 # user process (x86_64, x86_32; AArch64 runs when its QEMU is installed).
 "$ROOT/tools/test-iron-browser.sh" x86_64 x86_32 aarch64

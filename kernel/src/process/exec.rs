@@ -405,7 +405,7 @@ pub(super) fn sys_execve(
     context.process.majflt = context.process.majflt.saturating_add(loaded.mapped_pages);
     context.process.resident_pages = loaded.mapped_pages;
     context.process.peak_pages = context.process.peak_pages.max(loaded.mapped_pages);
-    context.process.files.close_on_exec();
+    context.process.files.lock().close_on_exec();
     context.process.signals.reset_caught_on_exec();
     // POSIX: execve() disables the alternate signal stack.
     context.process.signals.alt_stack = None;

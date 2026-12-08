@@ -116,7 +116,9 @@ static REQUEST: DmaCell<RequestHeader> = DmaCell(UnsafeCell::new(RequestHeader {
     reserved: 0,
     sector: 0,
 }));
-static DATA: DmaCell<[u8; SECTOR_SIZE]> = DmaCell(UnsafeCell::new([0; SECTOR_SIZE]));
+/// Shared DMA buffer: one 4 KiB page, so an aligned request can move eight
+/// sectors with one descriptor instead of one request per sector.
+static DATA: DmaCell<[u8; 4096]> = DmaCell(UnsafeCell::new([0; 4096]));
 static STATUS: DmaCell<u8> = DmaCell(UnsafeCell::new(0xff));
 
 #[derive(Clone, Copy)]
@@ -348,10 +350,6 @@ fn valid_guardian_table(sector: &[u8; SECTOR_SIZE], magic: &[u8; 8]) -> bool {
         && u32::from_le_bytes(sector[12..16].try_into().unwrap()) <= 7
 }
 
-fn protected_sector(device: &Device, sector: u64) -> bool {
-    device.guardian_protected && (GUARDIAN_ZONE_LBA..GUARDIAN_SYSTEM_LBA).contains(&sector)
-}
-
 fn protected_byte_range(device: &Device, offset: u64, length: usize) -> bool {
     if !device.guardian_protected || length == 0 {
         return false;
@@ -368,15 +366,24 @@ fn request(
     device: &mut Device,
     kind: u32,
     sector: u64,
-    data: Option<&mut [u8; SECTOR_SIZE]>,
+    data: Option<&mut [u8]>,
 ) -> Result<(), &'static str> {
-    if kind != VIRTIO_BLK_T_FLUSH && sector >= device.sectors {
+    let length = data.as_ref().map_or(0usize, |bytes| bytes.len());
+    if length % SECTOR_SIZE != 0 || length > 4096 {
+        return Err("virtio-blk request length is not whole sectors");
+    }
+    if kind == VIRTIO_BLK_T_FLUSH {
+        if length != 0 {
+            return Err("virtio-blk flush has no data");
+        }
+    } else if sector.saturating_add((length / SECTOR_SIZE) as u64) > device.sectors {
         return Err("virtio-blk sector out of range");
     }
     if kind == VIRTIO_BLK_T_OUT && device.read_only {
         return Err("virtio-blk device is read-only");
     }
-    if kind == VIRTIO_BLK_T_OUT && protected_sector(device, sector) {
+    if kind == VIRTIO_BLK_T_OUT && protected_byte_range(device, sector * SECTOR_SIZE as u64, length)
+    {
         return Err("Guardian protected zone: disk write denied");
     }
     if kind == VIRTIO_BLK_T_FLUSH && !device.flush {
@@ -408,7 +415,7 @@ fn request(
         let buffer = unsafe { &mut *DATA.0.get() };
         if kind == VIRTIO_BLK_T_OUT {
             let input = data.as_ref().ok_or("virtio-blk write has no data")?;
-            buffer.copy_from_slice(&input[..]);
+            buffer[..input.len()].copy_from_slice(input);
         }
         let data_address =
             dma_address(buffer.as_ptr()).ok_or("virtio-blk data buffer not mapped")?;
@@ -418,7 +425,7 @@ fn request(
             } else {
                 0
             };
-        set_descriptor(1, data_address, SECTOR_SIZE as u32, data_flags, 2);
+        set_descriptor(1, data_address, length as u32, data_flags, 2);
         set_descriptor(2, status_address, 1, DESC_WRITE, 0);
     }
     compiler_fence(Ordering::Release);
@@ -482,8 +489,8 @@ fn request(
                 // held (`device`), so there is no aliasing; the device writes STATUS/DATA via
                 // DMA, hence volatile.
                 let buffer = unsafe { &*DATA.0.get() };
-                data.ok_or("virtio-blk read has no destination")?
-                    .copy_from_slice(buffer);
+                let destination = data.ok_or("virtio-blk read has no destination")?;
+                destination.copy_from_slice(&buffer[..destination.len()]);
             }
             // Reading ISR acknowledges a pending legacy interrupt even though
             // this first driver uses polling rather than IRQ delivery.
@@ -501,14 +508,14 @@ fn request(
 pub fn read_sector(sector: u64, output: &mut [u8; SECTOR_SIZE]) -> Result<(), &'static str> {
     let mut guard = DEVICE.lock();
     let device = guard.as_mut().ok_or("virtio-blk device not initialized")?;
-    request(device, VIRTIO_BLK_T_IN, sector, Some(output))
+    request(device, VIRTIO_BLK_T_IN, sector, Some(&mut output[..]))
 }
 
 pub fn write_sector(sector: u64, input: &[u8; SECTOR_SIZE]) -> Result<(), &'static str> {
     let mut guard = DEVICE.lock();
     let device = guard.as_mut().ok_or("virtio-blk device not initialized")?;
     let mut copy = *input;
-    request(device, VIRTIO_BLK_T_OUT, sector, Some(&mut copy))
+    request(device, VIRTIO_BLK_T_OUT, sector, Some(&mut copy[..]))
 }
 
 pub fn flush() -> Result<(), &'static str> {
@@ -560,8 +567,22 @@ pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<(), &'static str> {
         let position = offset + copied as u64;
         let sector = position / SECTOR_SIZE as u64;
         let within = (position % SECTOR_SIZE as u64) as usize;
+        // An aligned run goes out as one request of up to eight sectors.
+        if within == 0 {
+            let chunk = ((output.len() - copied) / SECTOR_SIZE * SECTOR_SIZE).min(4096);
+            if chunk >= SECTOR_SIZE {
+                request(
+                    device,
+                    VIRTIO_BLK_T_IN,
+                    sector,
+                    Some(&mut output[copied..copied + chunk]),
+                )?;
+                copied += chunk;
+                continue;
+            }
+        }
         let count = (SECTOR_SIZE - within).min(output.len() - copied);
-        request(device, VIRTIO_BLK_T_IN, sector, Some(&mut sector_data))?;
+        request(device, VIRTIO_BLK_T_IN, sector, Some(&mut sector_data[..]))?;
         output[copied..copied + count].copy_from_slice(&sector_data[within..within + count]);
         copied += count;
     }
@@ -591,19 +612,35 @@ pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
     }
     let mut written = 0usize;
     let mut sector_data = [0u8; SECTOR_SIZE];
+    let mut chunk_buffer = [0u8; 4096];
     while written < input.len() {
         let position = offset + written as u64;
         let sector = position / SECTOR_SIZE as u64;
         let within = (position % SECTOR_SIZE as u64) as usize;
-        let count = (SECTOR_SIZE - within).min(input.len() - written);
-        if within != 0 || count != SECTOR_SIZE {
-            request(device, VIRTIO_BLK_T_IN, sector, Some(&mut sector_data))?;
-        } else {
-            sector_data.fill(0);
+        if within == 0 {
+            let chunk = ((input.len() - written) / SECTOR_SIZE * SECTOR_SIZE).min(4096);
+            if chunk >= SECTOR_SIZE {
+                chunk_buffer[..chunk].copy_from_slice(&input[written..written + chunk]);
+                request(
+                    device,
+                    VIRTIO_BLK_T_OUT,
+                    sector,
+                    Some(&mut chunk_buffer[..chunk]),
+                )?;
+                written += chunk;
+                continue;
+            }
         }
+        let count = (SECTOR_SIZE - within).min(input.len() - written);
+        request(device, VIRTIO_BLK_T_IN, sector, Some(&mut sector_data[..]))?;
         sector_data[within..within + count].copy_from_slice(&input[written..written + count]);
         let mut write_buffer = sector_data;
-        request(device, VIRTIO_BLK_T_OUT, sector, Some(&mut write_buffer))?;
+        request(
+            device,
+            VIRTIO_BLK_T_OUT,
+            sector,
+            Some(&mut write_buffer[..]),
+        )?;
         written += count;
     }
     Ok(())

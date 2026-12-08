@@ -280,7 +280,7 @@ fn base(process: &Process, dirfd: u64, path: &str) -> Result<Ino, i64> {
     if path.starts_with('/') || dirfd as i32 == AT_FDCWD {
         return Ok(cwd(process));
     }
-    let file = process.files.get(dirfd)?;
+    let file = process.files.lock().get(dirfd)?;
     if !file.directory {
         return Err(ENOTDIR);
     }
@@ -367,7 +367,7 @@ pub fn openat(
             offset: SpinLock::new(0),
             flags: SpinLock::new(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
         });
-        process.files.insert(file, flags & O_CLOEXEC != 0, 0)
+        process.files.lock().insert(file, flags & O_CLOEXEC != 0, 0)
     })())
 }
 
@@ -411,11 +411,11 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_WRONLY | nonblock),
         });
-        let rfd = process.files.insert(read_file, cloexec, 0)?;
-        let wfd = match process.files.insert(write_file, cloexec, 0) {
+        let rfd = process.files.lock().insert(read_file, cloexec, 0)?;
+        let wfd = match process.files.lock().insert(write_file, cloexec, 0) {
             Ok(wfd) => wfd,
             Err(error) => {
-                let _ = process.files.close(rfd as u64);
+                let _ = process.files.lock().close(rfd as u64);
                 return Err(error);
             }
         };
@@ -423,8 +423,8 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
         pair[..4].copy_from_slice(&(rfd as i32).to_le_bytes());
         pair[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
         if !user.copy_to_user(fds_addr, &pair) {
-            let _ = process.files.close(wfd as u64);
-            let _ = process.files.close(rfd as u64);
+            let _ = process.files.lock().close(wfd as u64);
+            let _ = process.files.lock().close(rfd as u64);
             return Err(EFAULT);
         }
         Ok(0)
@@ -432,7 +432,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
 }
 
 pub fn close(process: &mut Process, fd: u64) -> i64 {
-    result(process.files.close(fd).map(|_| 0))
+    result(process.files.lock().close(fd).map(|_| 0))
 }
 
 /// Reads up to `length` bytes from `file` at its offset (or `at`).
@@ -693,7 +693,7 @@ pub fn read(
     at: Option<u64>,
 ) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         if at.is_some()
             && (file.device.is_some()
                 || file.pipe.is_some()
@@ -720,7 +720,7 @@ pub fn write(
     at: Option<u64>,
 ) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         if at.is_some()
             && (file.device.is_some_and(|d| d != Device::Framebuffer) || file.pipe.is_some())
         {
@@ -787,7 +787,7 @@ pub fn vectored(
 
 pub fn lseek(process: &mut Process, fd: u64, offset: i64, whence: u64) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         if file.device.is_some() || file.pipe.is_some() {
             return Err(ESPIPE);
         }
@@ -810,15 +810,15 @@ pub fn lseek(process: &mut Process, fd: u64, offset: i64, whence: u64) -> i64 {
 
 pub fn dup(process: &mut Process, fd: u64) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
-        process.files.insert(file, false, 0)
+        let file = process.files.lock().get(fd)?;
+        process.files.lock().insert(file, false, 0)
     })())
 }
 
 /// `dup2` (flags = None) and `dup3` (flags may hold O_CLOEXEC).
 pub fn dup3(process: &mut Process, old: u64, new: u64, flags: Option<u64>) -> i64 {
     result((|| {
-        let file = process.files.get(old)?;
+        let file = process.files.lock().get(old)?;
         let new_fd = new as i32;
         if new_fd < 0 || new_fd as usize >= MAX_FILES {
             return Err(EBADF);
@@ -831,7 +831,7 @@ pub fn dup3(process: &mut Process, old: u64, new: u64, flags: Option<u64>) -> i6
             };
         }
         let close_on_exec = flags.is_some_and(|flags| flags as u32 & O_CLOEXEC != 0);
-        process.files.put(new_fd as usize, file, close_on_exec);
+        process.files.lock().put(new_fd as usize, file, close_on_exec);
         Ok(new_fd as i64)
     })())
 }
@@ -845,19 +845,19 @@ pub fn fcntl(process: &mut Process, fd: u64, command: u64, argument: u64) -> i64
     const F_DUPFD_CLOEXEC: u64 = 1030;
     const FD_CLOEXEC: u64 = 1;
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         let index = fd as usize;
         match command {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 process
-                    .files
+                    .files.lock()
                     .insert(file, command == F_DUPFD_CLOEXEC, argument as usize)
             }
-            F_GETFD => Ok(process.files.slots[index]
+            F_GETFD => Ok(process.files.lock().slots[index]
                 .as_ref()
                 .is_some_and(|slot| slot.close_on_exec) as i64),
             F_SETFD => {
-                if let Some(slot) = process.files.slots[index].as_mut() {
+                if let Some(slot) = process.files.lock().slots[index].as_mut() {
                     slot.close_on_exec = argument & FD_CLOEXEC != 0;
                 }
                 Ok(0)
@@ -876,7 +876,7 @@ pub fn fcntl(process: &mut Process, fd: u64, command: u64, argument: u64) -> i64
 /// `ioctl(fd, FIONREAD, &int)`: queued bytes on a pipe or unread file bytes.
 pub fn ioctl_fionread(process: &Process, user: &mut dyn UserSpace, fd: u64, out_addr: u64) -> i64 {
     result((|| {
-        let file = process.files.get(fd)?;
+        let file = process.files.lock().get(fd)?;
         let available: i32 = if let Some(pty) = &file.pty {
             if file.pty_master {
                 pty.available_master()
@@ -1000,7 +1000,7 @@ pub fn poll_fds(
         let file = if fd < 0 {
             None
         } else {
-            Some(process.files.get(fd as u64).ok())
+            Some(process.files.lock().get(fd as u64).ok())
         };
         specs.push((fd, events, file));
     }
@@ -1063,18 +1063,18 @@ pub fn poll_fds(
 
 /// Console descriptor check for terminal ioctls.
 pub fn is_console(process: &Process, fd: u64) -> bool {
-    process.files.is_console(fd)
+    process.files.lock().is_console(fd)
 }
 
 /// Returns the PTY attached to a descriptor and whether it is the master.
 pub fn pty_for_fd(process: &Process, fd: u64) -> Option<(Arc<crate::pty::Pty>, bool)> {
-    let file = process.files.get(fd).ok()?;
+    let file = process.files.lock().get(fd).ok()?;
     Some((file.pty.as_ref()?.clone(), file.pty_master))
 }
 
 /// Exists for `poll`: true if `fd` is open.
 pub fn is_open(process: &Process, fd: u64) -> bool {
-    process.files.get(fd).is_ok()
+    process.files.lock().get(fd).is_ok()
 }
 
 // --- Framebuffer (B7) ------------------------------------------------------------
@@ -1092,7 +1092,7 @@ impl Drop for FbHandle {
 /// True when `fd` is `/dev/fb0`.
 pub fn is_framebuffer(process: &Process, fd: u64) -> bool {
     process
-        .files
+        .files.lock()
         .get(fd)
         .is_ok_and(|file| file.device == Some(Device::Framebuffer))
 }

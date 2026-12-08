@@ -311,6 +311,30 @@ pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<(), &'static str> {
     while copied < output.len() {
         let sector = position / SECTOR_SIZE;
         let within = (position % SECTOR_SIZE) as usize;
+        // One PRP entry covers the whole 4 KiB bounce frame: eight sectors in
+        // a single command when the range is aligned.
+        if within == 0 {
+            let chunk =
+                ((output.len() - copied) / SECTOR_SIZE as usize * SECTOR_SIZE as usize).min(4096);
+            if chunk >= SECTOR_SIZE as usize {
+                let mut command = [0u32; 16];
+                command[0] = IO_READ as u32 | (controller.next_cid as u32) << 16;
+                controller.next_cid = controller.next_cid.wrapping_add(1);
+                command[1] = 1;
+                command[6] = controller.bounce as u32;
+                command[7] = (controller.bounce >> 32) as u32;
+                command[10] = sector as u32;
+                command[11] = (sector >> 32) as u32;
+                command[12] = (chunk as u32 / SECTOR_SIZE as u32) - 1;
+                io_command(controller, &command)?;
+                // SAFETY: the controller filled the bounce frame.
+                let data = unsafe { core::slice::from_raw_parts(controller.bounce_ptr(), chunk) };
+                output[copied..copied + chunk].copy_from_slice(data);
+                copied += chunk;
+                position += chunk as u64;
+                continue;
+            }
+        }
         let count = (SECTOR_SIZE as usize - within).min(output.len() - copied);
         let mut command = [0u32; 16];
         command[0] = IO_READ as u32 | (controller.next_cid as u32) << 16;
@@ -344,25 +368,45 @@ pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
     while copied < input.len() {
         let sector = position / SECTOR_SIZE;
         let within = (position % SECTOR_SIZE) as usize;
+        if within == 0 {
+            let chunk =
+                ((input.len() - copied) / SECTOR_SIZE as usize * SECTOR_SIZE as usize).min(4096);
+            if chunk >= SECTOR_SIZE as usize {
+                // SAFETY: the bounce frame is owned by this driver.
+                let bounce =
+                    unsafe { core::slice::from_raw_parts_mut(controller.bounce_ptr(), chunk) };
+                bounce.copy_from_slice(&input[copied..copied + chunk]);
+                fence(Ordering::SeqCst);
+                let mut command = [0u32; 16];
+                command[0] = IO_WRITE as u32 | (controller.next_cid as u32) << 16;
+                controller.next_cid = controller.next_cid.wrapping_add(1);
+                command[1] = 1;
+                command[6] = controller.bounce as u32;
+                command[7] = (controller.bounce >> 32) as u32;
+                command[10] = sector as u32;
+                command[11] = (sector >> 32) as u32;
+                command[12] = (chunk as u32 / SECTOR_SIZE as u32) - 1;
+                io_command(controller, &command)?;
+                copied += chunk;
+                position += chunk as u64;
+                continue;
+            }
+        }
         let count = (SECTOR_SIZE as usize - within).min(input.len() - copied);
         // SAFETY: the bounce frame is owned by this driver.
         let bounce = unsafe {
             core::slice::from_raw_parts_mut(controller.bounce_ptr(), SECTOR_SIZE as usize)
         };
-        if within == 0 && count == SECTOR_SIZE as usize {
-            bounce.copy_from_slice(&input[copied..copied + count]);
-        } else {
-            let mut command = [0u32; 16];
-            command[0] = IO_READ as u32 | (controller.next_cid as u32) << 16;
-            controller.next_cid = controller.next_cid.wrapping_add(1);
-            command[1] = 1;
-            command[6] = controller.bounce as u32;
-            command[7] = (controller.bounce >> 32) as u32;
-            command[10] = sector as u32;
-            command[11] = (sector >> 32) as u32;
-            io_command(controller, &command)?;
-            bounce[within..within + count].copy_from_slice(&input[copied..copied + count]);
-        }
+        let mut command = [0u32; 16];
+        command[0] = IO_READ as u32 | (controller.next_cid as u32) << 16;
+        controller.next_cid = controller.next_cid.wrapping_add(1);
+        command[1] = 1;
+        command[6] = controller.bounce as u32;
+        command[7] = (controller.bounce >> 32) as u32;
+        command[10] = sector as u32;
+        command[11] = (sector >> 32) as u32;
+        io_command(controller, &command)?;
+        bounce[within..within + count].copy_from_slice(&input[copied..copied + count]);
         fence(Ordering::SeqCst);
         let mut command = [0u32; 16];
         command[0] = IO_WRITE as u32 | (controller.next_cid as u32) << 16;

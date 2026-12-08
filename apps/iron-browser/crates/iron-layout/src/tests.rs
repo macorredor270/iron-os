@@ -311,6 +311,34 @@ fn body(l: &Layout) -> &LayoutBox {
 }
 
 #[test]
+fn grid_columns_share_free_space_and_rows_stack() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 310px; \
+         grid-template-columns: 1fr 2fr; gap: 10px\">\
+         <div style=\"height: 10px\"></div><div style=\"height: 20px\"></div>\
+         <div style=\"height: 30px\"></div></div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.content.w, 310);
+    assert_eq!(grid.children.len(), 3);
+    // 310 - 10 gap = 300: 100 for the `1fr`, 200 for the `2fr`.
+    assert_eq!(grid.children[0].border_box().w, 100);
+    assert_eq!(grid.children[1].border_box().w, 200);
+    assert_eq!(grid.children[2].border_box().w, 100);
+    // First row is 20 tall, then the 10 px row gap.
+    assert_eq!(
+        grid.children[1].border_box().y,
+        grid.children[0].border_box().y
+    );
+    assert_eq!(
+        grid.children[2].border_box().y,
+        grid.children[0].border_box().y + 30
+    );
+    assert_eq!(grid.content.h, 60);
+}
+
+#[test]
 fn font_metrics() {
     assert_eq!(font_scale(16), 2);
     assert_eq!(font_scale(32), 4);
@@ -484,6 +512,20 @@ fn sans_face_is_proportional_and_uses_the_real_size() {
         m.children[0].lines[0].fragments[0].rect.w,
         m.children[1].lines[0].fragments[0].rect.w
     );
+}
+
+#[test]
+fn css_line_height_tallens_the_line_box() {
+    let l = run_sans(
+        "<html><body><p style=\"font-size: 16px\">hola</p>\
+         <p style=\"font-size: 16px; line-height: 40px\">hola</p></body></html>",
+        400,
+    );
+    let b = body(&l);
+    let natural = b.children[0].lines[0].rect.h;
+    let tall = b.children[1].lines[0].rect.h;
+    assert_eq!(tall, 40);
+    assert_eq!(natural, 19);
 }
 
 #[test]

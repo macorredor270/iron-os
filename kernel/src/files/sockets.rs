@@ -24,7 +24,7 @@ pub(super) const SOCK_NONBLOCK: u64 = 0o4000;
 pub(super) const SOCK_CLOEXEC: u64 = 0o2000000;
 
 pub(super) fn socket_of(process: &Process, fd: u64) -> Result<(usize, Arc<OpenFile>), i64> {
-    let file = process.files.get(fd)?;
+    let file = process.files.lock().get(fd)?;
     let id = file.socket.as_ref().ok_or(ENOTSOCK)?.id;
     Ok((id, file))
 }
@@ -77,6 +77,28 @@ pub(super) fn write_sockaddr(
     Ok(())
 }
 
+fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool) -> i64 {
+    let file = Arc::new(OpenFile {
+        ino: 0,
+        device: None,
+        pipe: None,
+        pty: None,
+        pty_master: false,
+        socket: Some(Arc::new(SocketHandle { id })),
+        fb: None,
+        eventfd: None,
+        timerfd: None,
+        epoll: None,
+        directory: false,
+        offset: SpinLock::new(0),
+        flags: SpinLock::new(O_RDWR | if nonblocking { O_NONBLOCK } else { 0 }),
+    });
+    match process.files.lock().insert(file, cloexec, 0) {
+        Ok(fd) => fd,
+        Err(error) => error,
+    }
+}
+
 /// `socket(AF_INET, SOCK_STREAM | SOCK_DGRAM [| flags], 0)`.
 pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i64 {
     result((|| {
@@ -92,27 +114,66 @@ pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i
             return Err(ENETDOWN);
         }
         let id = crate::net::socket(net_kind)?;
-        let nonblock = if kind & SOCK_NONBLOCK != 0 {
-            O_NONBLOCK
-        } else {
-            0
-        };
-        let file = Arc::new(OpenFile {
-            ino: 0,
-            device: None,
-            pipe: None,
-            pty: None,
-            pty_master: false,
-            socket: Some(Arc::new(SocketHandle { id })),
-            fb: None,
-            eventfd: None,
-            timerfd: None,
-            epoll: None,
-            directory: false,
-            offset: SpinLock::new(0),
-            flags: SpinLock::new(O_RDWR | nonblock),
-        });
-        process.files.insert(file, kind & SOCK_CLOEXEC != 0, 0)
+        Ok(add_socket(
+            process,
+            id,
+            kind & SOCK_NONBLOCK != 0,
+            kind & SOCK_CLOEXEC != 0,
+        ))
+    })())
+}
+
+pub fn bind(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    address: u64,
+    length: u64,
+) -> i64 {
+    result((|| {
+        let (id, _) = socket_of(process, fd)?;
+        let (ip, port) = read_sockaddr(user, address, length)?;
+        crate::net::bind(id, ip, port).map(|()| 0)
+    })())
+}
+
+pub fn listen(process: &mut Process, fd: u64, backlog: u64) -> i64 {
+    result((|| {
+        let (id, _) = socket_of(process, fd)?;
+        crate::net::listen(id, backlog as usize).map(|()| 0)
+    })())
+}
+
+/// `accept`/`accept4`: takes one completed connection from a listener and
+/// installs it as a new descriptor.
+pub fn accept(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    address: u64,
+    length_address: u64,
+    flags: u64,
+) -> i64 {
+    result((|| {
+        let (id, file) = socket_of(process, fd)?;
+        if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let nonblocking = file.nonblocking() || flags & SOCK_NONBLOCK != 0;
+        let child = crate::net::accept(id, nonblocking)?;
+        if address != 0
+            && let Some((ip, port)) = crate::net::endpoints(child).and_then(|(_, peer)| peer)
+            && write_sockaddr(user, address, length_address, ip, port).is_err()
+        {
+            crate::net::close(child);
+            return Err(EFAULT);
+        }
+        Ok(add_socket(
+            process,
+            child,
+            nonblocking,
+            flags & SOCK_CLOEXEC != 0,
+        ))
     })())
 }
 
@@ -172,6 +233,223 @@ pub fn recvfrom(
         }
         if let Some((ip, port)) = from {
             write_sockaddr(user, address, length_address, ip, port)?;
+        }
+        Ok(n as i64)
+    })())
+}
+
+const MSG_OOB: u64 = 1;
+const MSG_PEEK: u64 = 2;
+const MSG_DONTWAIT: u64 = 0x40;
+const IOV_MAX: usize = 1024;
+
+// `struct msghdr` and `struct iovec` are the kernel ABI of each architecture.
+#[cfg(target_pointer_width = "64")]
+const MSGHDR_SIZE: usize = 56;
+#[cfg(target_pointer_width = "64")]
+const MSG_NAME: usize = 0;
+#[cfg(target_pointer_width = "64")]
+const MSG_NAMELEN: usize = 8;
+#[cfg(target_pointer_width = "64")]
+const MSG_IOV: usize = 16;
+#[cfg(target_pointer_width = "64")]
+const MSG_IOVLEN: usize = 24;
+#[cfg(target_pointer_width = "64")]
+const MSG_CONTROL: usize = 32;
+#[cfg(target_pointer_width = "64")]
+const MSG_CONTROLLEN: usize = 40;
+#[cfg(target_pointer_width = "64")]
+const MSG_FLAGS: usize = 48;
+#[cfg(target_pointer_width = "64")]
+const IOV_SIZE: usize = 16;
+
+#[cfg(target_pointer_width = "32")]
+const MSGHDR_SIZE: usize = 28;
+#[cfg(target_pointer_width = "32")]
+const MSG_NAME: usize = 0;
+#[cfg(target_pointer_width = "32")]
+const MSG_NAMELEN: usize = 4;
+#[cfg(target_pointer_width = "32")]
+const MSG_IOV: usize = 8;
+#[cfg(target_pointer_width = "32")]
+const MSG_IOVLEN: usize = 12;
+#[cfg(target_pointer_width = "32")]
+const MSG_CONTROL: usize = 16;
+#[cfg(target_pointer_width = "32")]
+const MSG_CONTROLLEN: usize = 20;
+#[cfg(target_pointer_width = "32")]
+const MSG_FLAGS: usize = 24;
+#[cfg(target_pointer_width = "32")]
+const IOV_SIZE: usize = 8;
+
+struct MsgHdr {
+    header: u64,
+    name: u64,
+    namelen: u32,
+    iov: u64,
+    iovlen: usize,
+    control: u64,
+    controllen: usize,
+}
+
+fn pointer_field(raw: &[u8], offset: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    {
+        u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap())
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) as u64
+    }
+}
+
+fn length_field(raw: &[u8], offset: usize) -> usize {
+    pointer_field(raw, offset) as usize
+}
+
+fn read_msghdr(user: &mut dyn UserSpace, address: u64) -> Result<MsgHdr, i64> {
+    if address == 0 {
+        return Err(EFAULT);
+    }
+    let mut raw = [0u8; 56];
+    if !user.copy_from_user(address, &mut raw[..MSGHDR_SIZE]) {
+        return Err(EFAULT);
+    }
+    Ok(MsgHdr {
+        header: address,
+        name: pointer_field(&raw, MSG_NAME),
+        namelen: u32::from_le_bytes(raw[MSG_NAMELEN..MSG_NAMELEN + 4].try_into().unwrap()),
+        iov: pointer_field(&raw, MSG_IOV),
+        iovlen: length_field(&raw, MSG_IOVLEN),
+        control: pointer_field(&raw, MSG_CONTROL),
+        controllen: length_field(&raw, MSG_CONTROLLEN),
+    })
+}
+
+fn iov_len(user: &mut dyn UserSpace, iov: u64, count: usize) -> Result<usize, i64> {
+    if count > IOV_MAX {
+        return Err(EINVAL);
+    }
+    let mut total = 0usize;
+    for index in 0..count {
+        let mut raw = [0u8; 16];
+        if !user.copy_from_user(iov + (index * IOV_SIZE) as u64, &mut raw[..IOV_SIZE]) {
+            return Err(EFAULT);
+        }
+        let len = length_field(&raw, IOV_SIZE / 2);
+        total = total.checked_add(len).ok_or(EMSGSIZE)?;
+        if total > MAX_TRANSFER {
+            return Err(EMSGSIZE);
+        }
+    }
+    Ok(total)
+}
+
+fn gather_iov(user: &mut dyn UserSpace, iov: u64, count: usize) -> Result<Vec<u8>, i64> {
+    let total = iov_len(user, iov, count)?;
+    let mut data = vec![0u8; total];
+    let mut offset = 0;
+    for index in 0..count {
+        let mut raw = [0u8; 16];
+        if !user.copy_from_user(iov + (index * IOV_SIZE) as u64, &mut raw[..IOV_SIZE]) {
+            return Err(EFAULT);
+        }
+        let base = pointer_field(&raw, 0);
+        let len = length_field(&raw, IOV_SIZE / 2);
+        if len != 0 && !user.copy_from_user(base, &mut data[offset..offset + len]) {
+            return Err(EFAULT);
+        }
+        offset += len;
+    }
+    Ok(data)
+}
+
+fn scatter_iov(user: &mut dyn UserSpace, iov: u64, count: usize, data: &[u8]) -> Result<(), i64> {
+    let mut offset = 0;
+    for index in 0..count {
+        if offset == data.len() {
+            break;
+        }
+        let mut raw = [0u8; 16];
+        if !user.copy_from_user(iov + (index * IOV_SIZE) as u64, &mut raw[..IOV_SIZE]) {
+            return Err(EFAULT);
+        }
+        let base = pointer_field(&raw, 0);
+        let len = length_field(&raw, IOV_SIZE / 2);
+        let take = len.min(data.len() - offset);
+        if take != 0 && !user.copy_to_user(base, &data[offset..offset + take]) {
+            return Err(EFAULT);
+        }
+        offset += take;
+    }
+    Ok(())
+}
+
+/// `sendmsg`: gathers the iovecs and sends them as one datagram or stream
+/// write. Ancillary data is not supported yet and is ignored.
+pub fn sendmsg(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    header: u64,
+    flags: u64,
+) -> i64 {
+    result((|| {
+        let (id, file) = socket_of(process, fd)?;
+        if flags & MSG_OOB != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let msg = read_msghdr(user, header)?;
+        let data = gather_iov(user, msg.iov, msg.iovlen)?;
+        let to = if msg.name != 0 {
+            Some(read_sockaddr(user, msg.name, msg.namelen as u64)?)
+        } else {
+            None
+        };
+        let nonblocking = file.nonblocking() || flags & MSG_DONTWAIT != 0;
+        crate::net::send(id, &data, to, nonblocking).map(|n| n as i64)
+    })())
+}
+
+/// `recvmsg`: receives into the iovecs and, when requested, writes the peer
+/// address and clears `msg_flags`/`msg_controllen`.
+pub fn recvmsg(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    header: u64,
+    flags: u64,
+) -> i64 {
+    result((|| {
+        let (id, file) = socket_of(process, fd)?;
+        if flags & (MSG_OOB | MSG_PEEK) != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let msg = read_msghdr(user, header)?;
+        let total = iov_len(user, msg.iov, msg.iovlen)?;
+        if total == 0 {
+            return Ok(0);
+        }
+        let mut data = vec![0u8; total];
+        let nonblocking = file.nonblocking() || flags & MSG_DONTWAIT != 0;
+        let (n, from) = crate::net::recv(id, &mut data, nonblocking)?;
+        scatter_iov(user, msg.iov, msg.iovlen, &data[..n])?;
+        if msg.name != 0 {
+            if let Some((ip, port)) = from {
+                write_sockaddr(user, msg.name, msg.header + MSG_NAMELEN as u64, ip, port)?;
+            }
+        }
+        if msg.control != 0 && msg.controllen != 0 {
+            let zero = 0usize.to_le_bytes();
+            if !user.copy_to_user(
+                msg.header + MSG_CONTROLLEN as u64,
+                &zero[..core::mem::size_of::<usize>()],
+            ) {
+                return Err(EFAULT);
+            }
+        }
+        if !user.copy_to_user(msg.header + MSG_FLAGS as u64, &0i32.to_le_bytes()) {
+            return Err(EFAULT);
         }
         Ok(n as i64)
     })())

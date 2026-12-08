@@ -33,6 +33,15 @@ impl ElementData {
             .map(|a| a.value.as_str())
     }
 
+    pub fn remove_attr(&mut self, name: &str) -> bool {
+        if let Some(pos) = self.attributes.iter().position(|a| a.name == name) {
+            self.attributes.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn id(&self) -> Option<&str> {
         self.attr("id").filter(|v| !v.is_empty())
     }

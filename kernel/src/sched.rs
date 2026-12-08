@@ -50,10 +50,12 @@ pub enum State {
         until: u64,
     },
     /// Waiting for [`wake`] on `channel` (any stable address works as one),
-    /// optionally until a tick `deadline`.
+    /// optionally until a tick `deadline`. `bits` is the futex bitset the
+    /// waiter accepts; `u64::MAX` means "any wake".
     Blocked {
         channel: usize,
         deadline: Option<u64>,
+        bits: u64,
     },
     Dead,
 }
@@ -403,6 +405,18 @@ pub fn wait_until(channel: usize, ready: impl Fn() -> bool) {
 pub fn wait_until_timeout(
     channel: usize,
     timeout_ms: Option<u64>,
+    ready: impl FnMut() -> bool,
+) -> bool {
+    wait_until_timeout_bits(channel, u64::MAX, timeout_ms, ready)
+}
+
+/// Like [`wait_until_timeout`], accepting only futex wakes that intersect
+/// `bits`. `FUTEX_WAIT_BITSET` waiters that a plain `FUTEX_WAKE` targets are
+/// woken too, because a plain wake matches every bit.
+pub fn wait_until_timeout_bits(
+    channel: usize,
+    bits: u64,
+    timeout_ms: Option<u64>,
     mut ready: impl FnMut() -> bool,
 ) -> bool {
     if timeout_ms == Some(0) {
@@ -423,7 +437,11 @@ pub fn wait_until_timeout(
                 return Some(false);
             }
             let current = scheduler.current;
-            scheduler.threads[current].state = State::Blocked { channel, deadline };
+            scheduler.threads[current].state = State::Blocked {
+                channel,
+                deadline,
+                bits,
+            };
             None
         });
         if let Some(result) = done {
@@ -452,6 +470,7 @@ pub fn wait_until_interruptible(
             scheduler.threads[current].state = State::Blocked {
                 channel,
                 deadline: None,
+                bits: u64::MAX,
             };
             None
         });
@@ -486,7 +505,13 @@ pub fn wake(channel: usize) {
 /// Wakes up to `limit` threads waiting on `channel` and returns the number
 /// made ready. A zero limit is a no-op, matching FUTEX_WAKE semantics.
 pub fn wake_limit(channel: usize, limit: usize) -> usize {
-    if !is_initialized() || limit == 0 {
+    wake_limit_bits(channel, limit, u64::MAX)
+}
+
+/// Wakes up to `limit` threads waiting on `channel` whose futex bitset
+/// intersects `mask`, and returns the number made ready.
+pub fn wake_limit_bits(channel: usize, limit: usize, mask: u64) -> usize {
+    if !is_initialized() || limit == 0 || mask == 0 {
         return 0;
     }
     with_scheduler(|scheduler| {
@@ -496,15 +521,57 @@ pub fn wake_limit(channel: usize, limit: usize) -> usize {
                 break;
             }
             if let State::Blocked {
-                channel: waiting, ..
+                channel: waiting,
+                bits,
+                ..
             } = thread.state
                 && waiting == channel
+                && bits & mask != 0
             {
                 thread.state = State::Ready;
                 count += 1;
             }
         }
         count
+    })
+}
+
+/// `FUTEX_REQUEUE`: makes up to `wake` waiters of `from` ready and moves up to
+/// `move_count` more to `to` without waking them. Returns `(woken, moved)`.
+pub fn requeue(from: usize, to: usize, wake: usize, move_count: usize) -> (usize, usize) {
+    if !is_initialized() || from == to {
+        return (0, 0);
+    }
+    with_scheduler(|scheduler| {
+        let mut woken = 0;
+        let mut moved = 0;
+        for thread in scheduler.threads.iter_mut() {
+            let State::Blocked {
+                channel,
+                deadline,
+                bits,
+            } = thread.state
+            else {
+                continue;
+            };
+            if channel != from {
+                continue;
+            }
+            if woken < wake {
+                thread.state = State::Ready;
+                woken += 1;
+            } else if moved < move_count {
+                thread.state = State::Blocked {
+                    channel: to,
+                    deadline,
+                    bits,
+                };
+                moved += 1;
+            } else {
+                break;
+            }
+        }
+        (woken, moved)
     })
 }
 

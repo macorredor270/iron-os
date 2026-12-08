@@ -379,6 +379,16 @@ fn user_entry(root: u64, virtual_address: u64) -> Option<*mut u64> {
     )
 }
 
+/// Whether a user page has a mapping, even when its protection cleared PRESENT
+/// (glibc reserves thread stacks with `mmap(PROT_NONE)` and mprotects them later).
+pub fn user_mapped(root: u64, virtual_address: u64) -> bool {
+    user_entry(root, virtual_address).is_some_and(|entry| {
+        // SAFETY: valid leaf PTE of `root`.
+        let value = unsafe { entry.read_volatile() };
+        value & USER != 0 && value & ADDRESS_MASK != 0
+    })
+}
+
 /// Physical address behind a user address, checking user (and write) rights.
 pub fn user_translate(root: u64, virtual_address: u64, write: bool) -> Option<u64> {
     let entry = user_entry(root, virtual_address)?;
@@ -459,7 +469,13 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
 }
 
 /// Updates user-page protection flags if `virtual_address` is mapped.
-pub fn protect_user(root: u64, virtual_address: u64, writable: bool, executable: bool) {
+pub fn protect_user(
+    root: u64,
+    virtual_address: u64,
+    readable: bool,
+    writable: bool,
+    executable: bool,
+) {
     let Some(entry) = user_entry(root, virtual_address) else {
         return;
     };
@@ -467,10 +483,13 @@ pub fn protect_user(root: u64, virtual_address: u64, writable: bool, executable:
     // SAFETY: valid leaf PTE of `root`.
     unsafe {
         let value = entry.read_volatile();
-        if value & PRESENT == 0 || value & USER == 0 {
+        if value & USER == 0 {
             return;
         }
-        let mut flags = PRESENT | USER;
+        let mut flags = USER;
+        if readable {
+            flags |= PRESENT;
+        }
         if writable {
             flags |= WRITABLE;
         }

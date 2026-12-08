@@ -36,12 +36,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 pub use iron_css::{
-    Align, Color, ComputedStyle, Display, Justify, Length, Position, StyleMap, TextAlign,
-    VerticalAlign, WhiteSpace,
+    Align, Color, ComputedStyle, Display, GridTrack, Justify, Length, ObjectFit, Position,
+    StyleMap, TextAlign, VerticalAlign, WhiteSpace,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 
 mod flex;
+mod grid;
 mod inline;
 mod positioned;
 mod table;
@@ -133,26 +134,40 @@ pub struct TextStyle {
     pub face: Face,
     pub bold: bool,
     pub underline: bool,
+    /// `object-fit` of the image fragment this style belongs to.
+    pub object_fit: ObjectFit,
     pub background: Color,
+    /// CSS `line-height` in pixels; `0` means the font's natural metrics.
+    pub line_height: i32,
     /// The `<a href>` element this text belongs to, if any.
     pub link: Option<NodeId>,
 }
 
 impl TextStyle {
-    /// From the top of the line slot to the baseline.
-    pub fn ascent(&self) -> i32 {
+    /// Natural ascent and descent of the font, without CSS leading.
+    fn metrics(&self) -> (i32, i32) {
         match self.face {
-            Face::Mono => BASELINE * self.scale,
-            Face::Sans => iron_font::line_metrics(self.px).ascent,
+            Face::Mono => (BASELINE * self.scale, (LINE - BASELINE) * self.scale),
+            Face::Sans => {
+                let m = iron_font::line_metrics(self.px);
+                (m.ascent, m.descent)
+            }
         }
     }
 
-    /// From the baseline to the bottom of the line slot.
+    /// From the top of the line slot to the baseline, including half of the
+    /// leading when `line-height` is larger than the font metrics.
+    pub fn ascent(&self) -> i32 {
+        let (ascent, descent) = self.metrics();
+        ascent + (self.line_height - ascent - descent).max(0) / 2
+    }
+
+    /// From the baseline to the bottom of the line slot (the other half of
+    /// the leading).
     pub fn descent(&self) -> i32 {
-        match self.face {
-            Face::Mono => (LINE - BASELINE) * self.scale,
-            Face::Sans => iron_font::line_metrics(self.px).descent,
-        }
+        let (ascent, descent) = self.metrics();
+        let extra = (self.line_height - ascent - descent).max(0);
+        descent + (extra - extra / 2)
     }
 
     pub fn line_height(&self) -> i32 {
@@ -671,8 +686,16 @@ fn layout_block(
         };
         return lb;
     }
+    let grid_root = match content {
+        BlockContent::Element(el) if style.grid_container && depth < MAX_BLOCK_DEPTH => Some(el),
+        _ => None,
+    };
     let flex_root = match content {
-        BlockContent::Element(el) if style.flex_container && depth < MAX_BLOCK_DEPTH => Some(el),
+        BlockContent::Element(el)
+            if style.flex_container && !style.grid_container && depth < MAX_BLOCK_DEPTH =>
+        {
+            Some(el)
+        }
         _ => None,
     };
     let children = match (flex_root, content) {
@@ -689,7 +712,9 @@ fn layout_block(
         (_, [Child::InlineRun(items)]) => Some(items),
         _ => None,
     };
-    let auto_height = if let Some(el) = flex_root {
+    let auto_height = if let Some(el) = grid_root {
+        grid::layout_grid(ctx, el, &mut lb, depth)
+    } else if let Some(el) = flex_root {
         layout_flex(ctx, el, &mut lb, depth)
     } else if let Some(items) = inline_items {
         let (mut lines, h, mut boxes) = layout_inline(ctx, items, &style, width, depth);
@@ -835,7 +860,9 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
         face: ctx.face,
         bold: lb.style.bold,
         underline: false,
+        object_fit: ObjectFit::Fill,
         background: Color::TRANSPARENT,
+        line_height: 0,
         link: None,
     };
     let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));

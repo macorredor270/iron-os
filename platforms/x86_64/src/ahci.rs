@@ -302,6 +302,25 @@ pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<(), &'static str> {
     while copied < output.len() {
         let sector = position / 512;
         let within = (position % 512) as usize;
+        // Aligned runs move up to eight sectors with one PRDT entry.
+        if within == 0 {
+            let chunk = ((output.len() - copied) / 512 * 512).min(4096);
+            if chunk >= 512 {
+                issue(
+                    controller,
+                    ATA_READ_DMA_EXT,
+                    sector,
+                    (chunk / 512) as u16,
+                    Some((controller.bounce, chunk as u32)),
+                )?;
+                // SAFETY: the HBA filled the bounce frame with `chunk` bytes.
+                let data = unsafe { core::slice::from_raw_parts(controller.bounce_ptr(), chunk) };
+                output[copied..copied + chunk].copy_from_slice(data);
+                copied += chunk;
+                position += chunk as u64;
+                continue;
+            }
+        }
         let count = (512 - within).min(output.len() - copied);
         issue(
             controller,
@@ -331,21 +350,37 @@ pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
     while copied < input.len() {
         let sector = position / 512;
         let within = (position % 512) as usize;
+        if within == 0 {
+            let chunk = ((input.len() - copied) / 512 * 512).min(4096);
+            if chunk >= 512 {
+                // SAFETY: the bounce frame is owned by this driver.
+                let bounce =
+                    unsafe { core::slice::from_raw_parts_mut(controller.bounce_ptr(), chunk) };
+                bounce.copy_from_slice(&input[copied..copied + chunk]);
+                fence(Ordering::SeqCst);
+                issue(
+                    controller,
+                    ATA_WRITE_DMA_EXT,
+                    sector,
+                    (chunk / 512) as u16,
+                    Some((controller.bounce, chunk as u32)),
+                )?;
+                copied += chunk;
+                position += chunk as u64;
+                continue;
+            }
+        }
         let count = (512 - within).min(input.len() - copied);
         // SAFETY: the bounce frame is owned by this driver.
         let bounce = unsafe { core::slice::from_raw_parts_mut(controller.bounce_ptr(), 512) };
-        if within == 0 && count == 512 {
-            bounce.copy_from_slice(&input[copied..copied + 512]);
-        } else {
-            issue(
-                controller,
-                ATA_READ_DMA_EXT,
-                sector,
-                1,
-                Some((controller.bounce, 512)),
-            )?;
-            bounce[within..within + count].copy_from_slice(&input[copied..copied + count]);
-        }
+        issue(
+            controller,
+            ATA_READ_DMA_EXT,
+            sector,
+            1,
+            Some((controller.bounce, 512)),
+        )?;
+        bounce[within..within + count].copy_from_slice(&input[copied..copied + count]);
         fence(Ordering::SeqCst);
         issue(
             controller,

@@ -348,8 +348,14 @@ fn map_number(number: u64) -> Sys {
         292 => Sys::Dup3,
         41 => Sys::Socket,
         42 => Sys::Connect,
+        43 => Sys::Accept,
+        49 => Sys::Bind,
+        50 => Sys::Listen,
+        288 => Sys::Accept4,
         44 => Sys::Sendto,
         45 => Sys::Recvfrom,
+        46 => Sys::Sendmsg,
+        47 => Sys::Recvmsg,
         48 => Sys::Shutdown,
         51 => Sys::Getsockname,
         52 => Sys::Getpeername,
@@ -456,14 +462,24 @@ impl Platform for X86_64Platform {
     ) -> bool {
         mm::map_user(root, address, frame, writable, executable)
     }
-    fn protect_user(&self, root: u64, address: u64, writable: bool, executable: bool) {
-        mm::protect_user(root, address, writable, executable)
+    fn protect_user(
+        &self,
+        root: u64,
+        address: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) {
+        mm::protect_user(root, address, readable, writable, executable)
     }
     fn unmap_user(&self, root: u64, address: u64) {
         mm::unmap_user(root, address)
     }
     fn user_translate(&self, root: u64, address: u64, write: bool) -> Option<u64> {
         mm::user_translate(root, address, write)
+    }
+    fn user_mapped(&self, root: u64, address: u64) -> bool {
+        mm::user_mapped(root, address)
     }
     fn phys_to_virt(&self, physical: u64) -> *mut u8 {
         mm::phys_to_virt(physical)

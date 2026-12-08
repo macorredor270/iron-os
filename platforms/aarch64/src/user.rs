@@ -162,11 +162,17 @@ fn map_number(number: u64) -> Sys {
         53 => Sys::Fchmodat,
         56 => Sys::Openat,
         198 => Sys::Socket,
+        200 => Sys::Bind,
+        201 => Sys::Listen,
+        202 => Sys::Accept,
         203 => Sys::Connect,
+        242 => Sys::Accept4,
         204 => Sys::Getsockname,
         205 => Sys::Getpeername,
         206 => Sys::Sendto,
         207 => Sys::Recvfrom,
+        211 => Sys::Sendmsg,
+        212 => Sys::Recvmsg,
         208 => Sys::Setsockopt,
         209 => Sys::Getsockopt,
         210 => Sys::Shutdown,
@@ -259,14 +265,24 @@ impl Platform for Aarch64Platform {
     ) -> bool {
         mm::map_user(root, address, frame, writable, executable)
     }
-    fn protect_user(&self, root: u64, address: u64, writable: bool, executable: bool) {
-        mm::protect_user(root, address, writable, executable)
+    fn protect_user(
+        &self,
+        root: u64,
+        address: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) {
+        mm::protect_user(root, address, readable, writable, executable)
     }
     fn unmap_user(&self, root: u64, address: u64) {
         mm::unmap_user(root, address)
     }
     fn user_translate(&self, root: u64, address: u64, write: bool) -> Option<u64> {
         mm::user_translate(root, address, write)
+    }
+    fn user_mapped(&self, root: u64, address: u64) -> bool {
+        mm::user_mapped(root, address)
     }
     fn phys_to_virt(&self, physical: u64) -> *mut u8 {
         mm::phys_to_virt(physical)

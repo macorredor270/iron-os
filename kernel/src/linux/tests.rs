@@ -59,7 +59,7 @@ impl UserSpace for Fake {
             self.pages.remove(&page);
         }
     }
-    fn protect(&mut self, address: u64, length: u64, _: bool, _: bool) -> bool {
+    fn protect(&mut self, address: u64, length: u64, _: bool, _: bool, _: bool) -> bool {
         for page in (address..address + length).step_by(4096) {
             if !self.pages.contains_key(&page) {
                 return false;
@@ -97,6 +97,12 @@ impl UserSpace for Fake {
         } else {
             StatLayout::I386Stat64
         }
+    }
+    fn physical_address(&self, address: u64) -> Option<u64> {
+        // The fake maps identity, so a mapped page has a physical address.
+        self.pages
+            .contains_key(&(address & !4095))
+            .then_some(address)
     }
 }
 
@@ -747,27 +753,37 @@ fn private_file_mmap_copies_vfs_data_and_zero_fills_the_tail() {
 }
 
 #[test]
-fn private_futex_validates_words_and_wake_is_safe_without_waiters() {
+fn futex_validates_words_bitsets_and_shared_keys() {
     let mut user = Fake::new(8);
     let mut process = process();
     user.map_anonymous(0x40_0000, 4096, true, false);
     user.poke(0x40_0000, &7u32.to_le_bytes());
     const PRIVATE: u64 = 128;
+    const WAIT: u64 = 0;
+    const WAKE: u64 = 1;
+    const CMP_REQUEUE: u64 = 4;
+    const WAIT_BITSET: u64 = 9;
+    const WAKE_BITSET: u64 = 10;
+    // A value mismatch returns EAGAIN for private (tgid-keyed) and shared
+    // (physically keyed) futexes alike, so no thread ever sleeps needlessly.
+    for operation in [PRIVATE | WAIT, WAIT] {
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::Futex,
+                [0x40_0000, operation, 8, 0, 0, 0]
+            ),
+            -EAGAIN
+        );
+    }
+    // Wakes without waiters are no-ops, including the bitset form.
     assert_eq!(
         call(
             &mut process,
             &mut user,
             Sys::Futex,
-            [0x40_0000, PRIVATE, 8, 0, 0, 0]
-        ),
-        -EAGAIN
-    );
-    assert_eq!(
-        call(
-            &mut process,
-            &mut user,
-            Sys::Futex,
-            [0x40_0000, PRIVATE | 1, 1, 0, 0, 0]
+            [0x40_0000, PRIVATE | WAKE, 1, 0, 0, 0]
         ),
         0
     );
@@ -776,7 +792,17 @@ fn private_futex_validates_words_and_wake_is_safe_without_waiters() {
             &mut process,
             &mut user,
             Sys::Futex,
-            [0x40_0001, PRIVATE | 1, 1, 0, 0, 0]
+            [0x40_0000, PRIVATE | WAKE_BITSET, 1, 0, 0, 1]
+        ),
+        0
+    );
+    // Unaligned addresses and empty bitsets are invalid.
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0001, PRIVATE | WAKE, 1, 0, 0, 0]
         ),
         -EINVAL
     );
@@ -785,9 +811,47 @@ fn private_futex_validates_words_and_wake_is_safe_without_waiters() {
             &mut process,
             &mut user,
             Sys::Futex,
-            [0x40_0000, 0, 7, 0, 0, 0]
+            [0x40_0000, WAIT_BITSET, 7, 0, 0, 0]
         ),
-        -ENOSYS
+        -EINVAL
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0000, PRIVATE | WAKE_BITSET, 1, 0, 0, 0]
+        ),
+        -EINVAL
+    );
+    // Requeue needs a mapped second address, and the compare variant checks
+    // the word before moving anybody.
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0000, PRIVATE | CMP_REQUEUE, 0, 0, 0x50_0000, 7]
+        ),
+        -EFAULT
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0000, PRIVATE | CMP_REQUEUE, 0, 0, 0x40_0000, 9]
+        ),
+        -EAGAIN
+    );
+    assert_eq!(
+        call(
+            &mut process,
+            &mut user,
+            Sys::Futex,
+            [0x40_0000, PRIVATE | CMP_REQUEUE, 0, 0, 0x40_0000, 7]
+        ),
+        0
     );
 }
 
@@ -1117,9 +1181,8 @@ fn brk_and_mmap_manage_memory() {
         call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x21, 0, 0]),
         -ENOSYS // MAP_SHARED is not a private mapping
     );
-    assert_eq!(
-        call(&mut p, &mut user, Sys::Mmap, [0, 4096, 0, 0x22, 0, 0]),
-        -ENOSYS // PROT_NONE cannot be represented
+    assert!(
+        call(&mut p, &mut user, Sys::Mmap, [0, 4096, 0, 0x22, 0, 0]) >= 0 // PROT_NONE guard page
     );
     assert_eq!(
         call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x22, 0, PAGE]),
@@ -1136,7 +1199,7 @@ fn brk_and_mmap_manage_memory() {
             Sys::Mprotect,
             [second as u64, 4096, 0, 0, 0, 0]
         ),
-        -ENOSYS
+        0
     );
     assert_eq!(
         call(
@@ -1174,6 +1237,8 @@ fn brk_and_mmap_manage_memory() {
         ),
         0
     );
+    // MADV_DONTNEED is a hint; not acting on it is valid, and glibc's thread
+    // stacks depend on this call succeeding.
     assert_eq!(
         call(
             &mut p,
@@ -1181,7 +1246,27 @@ fn brk_and_mmap_manage_memory() {
             Sys::Madvise,
             [second as u64, 4096, 4, 0, 0, 0]
         ),
-        -ENOSYS
+        0
+    );
+    // MADV_GUARD_INSTALL makes the range inaccessible, MADV_GUARD_REMOVE
+    // restores it (glibc uses both for thread-stack guards).
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Madvise,
+            [second as u64, 4096, 102, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Madvise,
+            [second as u64, 4096, 103, 0, 0, 0]
+        ),
+        0
     );
     assert_eq!(
         call(&mut p, &mut user, Sys::Madvise, [0x1000, 4096, 0, 0, 0, 0]),
@@ -1223,9 +1308,9 @@ fn brk_and_mmap_manage_memory() {
             &mut p,
             &mut user,
             Sys::Madvise,
-            [second as u64, 4096, 4, 0, 0, 0],
+            [second as u64, 4096, 104, 0, 0, 0],
         ),
-        -ENOSYS
+        -EINVAL
     );
 }
 

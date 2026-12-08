@@ -349,6 +349,28 @@ fn string_substring(engine: &mut Engine, this: Value, args: &[Value]) -> Result<
     Ok(Value::str(&substring))
 }
 
+fn string_substr(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let text = string_this(engine, &this)?;
+    let chars: Vec<char> = text.chars().collect();
+    let length = chars.len();
+    let start =
+        (number_argument(engine, args, 0, 0.0)? as i64).clamp(-(length as i64), length as i64);
+    let len = number_argument(engine, args, 1, length as f64)? as i64;
+    let start = if start < 0 {
+        length as i64 + start
+    } else {
+        start
+    };
+    let len = if len < 0 { 0 } else { len };
+    let end = (start + len).min(length as i64);
+    // Cuando start == end, devolver cadena vacía
+    if start >= end {
+        return Ok(Value::str(""));
+    }
+    let substring: String = chars[start as usize..end as usize].iter().collect();
+    Ok(Value::str(&substring))
+}
+
 fn string_to_upper(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let _ = engine;
     Ok(Value::str(&string_this(engine, &this)?.to_uppercase()))
@@ -547,6 +569,7 @@ pub fn string_methods() -> &'static [(&'static str, NativeFn)] {
         ("indexOf", string_index_of),
         ("slice", string_slice),
         ("substring", string_substring),
+        ("substr", string_substr),
         ("toUpperCase", string_to_upper),
         ("toLowerCase", string_to_lower),
         ("trim", string_trim),

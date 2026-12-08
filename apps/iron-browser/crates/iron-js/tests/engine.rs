@@ -38,6 +38,44 @@ fn boolean(source: &str) -> bool {
     }
 }
 
+fn value_text(value: Value) -> String {
+    match value {
+        Value::Str(value) => value.to_string(),
+        other => panic!("{other:?} is not a string"),
+    }
+}
+
+#[test]
+fn then_adopts_a_returned_promise() {
+    let mut engine = new_engine();
+    engine
+        .eval("var out = 'pending'; Promise.resolve(1).then(function () { return Promise.resolve('ok'); }).then(function (value) { out = value; });")
+        .unwrap();
+    engine.run_microtasks().unwrap();
+    assert_eq!(value_text(engine.eval("out").unwrap()), "ok");
+}
+
+#[test]
+fn then_waits_for_a_pending_adopted_promise() {
+    let mut engine = new_engine();
+    engine
+        .eval("var out = 'pending'; var resolveInner; Promise.resolve(1).then(function () { return new Promise(function (resolve) { resolveInner = resolve; }); }).then(function (value) { out = value; });")
+        .unwrap();
+    engine.run_microtasks().unwrap();
+    assert_eq!(value_text(engine.eval("out").unwrap()), "pending");
+    engine.eval("resolveInner('late')").unwrap();
+    engine.run_microtasks().unwrap();
+    assert_eq!(value_text(engine.eval("out").unwrap()), "late");
+}
+
+#[test]
+fn error_name_and_message_are_writable() {
+    assert_eq!(
+        text("var e = new Error('boom'); e.name = 'NotSupportedError'; e.name + ':' + e.message"),
+        "NotSupportedError:boom"
+    );
+}
+
 fn fails(source: &str) {
     let mut engine = new_engine();
     assert!(engine.eval(source).is_err(), "`{source}` should fail");

@@ -134,7 +134,7 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK)),
         });
-        process.files.insert(file, flags & O_CLOEXEC != 0, 0)
+        process.files.lock().insert(file, flags & O_CLOEXEC != 0, 0)
     })())
 }
 
@@ -202,7 +202,7 @@ pub(super) fn write_timespec_ns(
 }
 
 pub(super) fn timer_of(process: &Process, fd: u64) -> Result<Arc<TimerFd>, i64> {
-    process.files.get(fd)?.timerfd.clone().ok_or(EINVAL)
+    process.files.lock().get(fd)?.timerfd.clone().ok_or(EINVAL)
 }
 
 /// `timerfd_settime`: the new itimerspec is (interval, value), in that order.
@@ -308,7 +308,7 @@ pub fn timerfd_create(process: &mut Process, clock: u64, flags: u64) -> i64 {
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK as u64) as u32),
         });
-        process.files.insert(file, flags & O_CLOEXEC as u64 != 0, 0)
+        process.files.lock().insert(file, flags & O_CLOEXEC as u64 != 0, 0)
     })())
 }
 
@@ -335,7 +335,7 @@ pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
         });
-        process.files.insert(file, flags & O_CLOEXEC as u64 != 0, 0)
+        process.files.lock().insert(file, flags & O_CLOEXEC as u64 != 0, 0)
     })())
 }
 
@@ -359,12 +359,12 @@ pub fn epoll_ctl(
         if epfd > i32::MAX as u64 || fd > i32::MAX as u64 {
             return Err(EBADF);
         }
-        let epoll_file = process.files.get(epfd)?;
+        let epoll_file = process.files.lock().get(epfd)?;
         let epoll = epoll_file.epoll.as_ref().ok_or(EINVAL)?.clone();
         if epfd == fd {
             return Err(EINVAL);
         }
-        let target = process.files.get(fd)?;
+        let target = process.files.lock().get(fd)?;
         // Nested epoll graphs are deliberately not supported in this first
         // implementation; rejecting them prevents cycles in readiness walks.
         if target.epoll.is_some() {
@@ -517,7 +517,7 @@ pub fn epoll_wait(
     if events_address.checked_add(output_length).is_none() {
         return -EFAULT;
     }
-    let epoll_file = match process.files.get(epfd) {
+    let epoll_file = match process.files.lock().get(epfd) {
         Ok(file) => file,
         Err(error) => return -error,
     };

@@ -25,11 +25,18 @@ const RX_BUFFERS: usize = 64;
 const MTU: usize = 1500;
 const MSS: usize = 1460;
 const RECV_WINDOW: usize = 65535;
+/// Maximum number of segments kept beyond `rcv_nxt`.
+const OOO_LIMIT: usize = 64;
 const FEATURE_MAC: u32 = 1 << 5;
 
 pub type Ip = [u8; 4];
 type Mac = [u8; 6];
 const BROADCAST: Mac = [0xff; 6];
+const LOOPBACK: Ip = [127, 0, 0, 1];
+
+fn is_loopback(ip: Ip) -> bool {
+    ip[0] == 127
+}
 
 struct Device {
     t: Transport,
@@ -171,6 +178,9 @@ fn be32(d: &[u8], i: usize) -> u32 {
 enum TcpState {
     Closed,
     SynSent,
+    /// A listener accepted the SYN and sent SYN-ACK; the handshake is not
+    /// complete until the peer's ACK arrives.
+    SynReceived,
     Established,
     FinWait1,
     FinWait2,
@@ -181,6 +191,9 @@ enum TcpState {
 
 struct Tcp {
     state: TcpState,
+    /// Address the connection is bound to (the interface address or the
+    /// loopback address).
+    local_ip: Ip,
     local_port: u16,
     remote: Ip,
     remote_port: u16,
@@ -194,6 +207,8 @@ struct Tcp {
     pending: VecDeque<u8>,
     rcv_nxt: u32,
     received: VecDeque<u8>,
+    /// Segments received ahead of `rcv_nxt`, kept until the gap closes.
+    out_of_order: Vec<(u32, Vec<u8>)>,
     fin_received: bool,
     fin_queued: bool,
     fin_sent: bool,
@@ -205,19 +220,117 @@ struct Tcp {
     /// Set when the application closed the socket; the slot is reaped
     /// once the connection ends (or after a grace period).
     orphan_since: Option<u64>,
+    /// Listening socket that created this connection, until `accept` takes
+    /// ownership of it.
+    listener: Option<usize>,
+}
+
+impl Tcp {
+    /// Bytes accepted from the peer but not yet read by the application,
+    /// including segments still waiting for a gap to close.
+    fn buffered(&self) -> usize {
+        self.received.len()
+            + self
+                .out_of_order
+                .iter()
+                .map(|(_, data)| data.len())
+                .sum::<usize>()
+    }
+
+    fn deliver(&mut self, data: &[u8]) {
+        let room = RECV_WINDOW.saturating_sub(self.received.len());
+        let take = data.len().min(room);
+        self.received.extend(&data[..take]);
+        self.rcv_nxt = self.rcv_nxt.wrapping_add(take as u32);
+    }
+
+    /// Accepts a payload starting at `seq`. Data ahead of `rcv_nxt` is kept in
+    /// the out-of-order buffer and released as soon as the missing bytes
+    /// arrive; duplicates and bytes already delivered are dropped.
+    fn receive_data(&mut self, seq: u32, data: &[u8]) -> bool {
+        if data.is_empty()
+            || !matches!(
+                self.state,
+                TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+            )
+        {
+            return false;
+        }
+        let delta = seq.wrapping_sub(self.rcv_nxt) as i32;
+        if delta <= 0 {
+            let skip = (-delta) as usize;
+            if skip < data.len() {
+                self.deliver(&data[skip..]);
+            }
+        } else if (delta as usize) < RECV_WINDOW
+            && self.out_of_order.len() < OOO_LIMIT
+            && self.buffered() + data.len() <= RECV_WINDOW
+            && !self.overlaps_out_of_order(seq, data.len())
+        {
+            self.out_of_order.push((seq, data.to_vec()));
+        }
+        self.drain_out_of_order();
+        true
+    }
+
+    fn overlaps_out_of_order(&self, seq: u32, len: usize) -> bool {
+        self.out_of_order.iter().any(|(start, data)| {
+            (seq.wrapping_sub(*start) as i32) < data.len() as i32
+                && (start.wrapping_sub(seq) as i32) < len as i32
+        })
+    }
+
+    fn drain_out_of_order(&mut self) {
+        loop {
+            let mut progressed = false;
+            let mut index = 0;
+            while index < self.out_of_order.len() {
+                let delta = {
+                    let (seq, _) = &self.out_of_order[index];
+                    seq.wrapping_sub(self.rcv_nxt) as i32
+                };
+                if delta > 0 {
+                    index += 1;
+                    continue;
+                }
+                let (_, data) = self.out_of_order.remove(index);
+                let skip = (-delta) as usize;
+                if skip < data.len() {
+                    self.deliver(&data[skip..]);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
 }
 
 struct Udp {
+    local_ip: Ip,
     local_port: u16,
     peer: Option<(Ip, u16)>,
     queue: VecDeque<(Ip, u16, Vec<u8>)>,
 }
 
+/// A TCP socket in listen state: completed handshakes wait here for `accept`.
+struct TcpListener {
+    local_ip: Ip,
+    local_port: u16,
+    backlog: usize,
+    pending: VecDeque<usize>,
+}
+
 enum Socket {
     Tcp(Tcp),
+    Listener(TcpListener),
     Udp(Udp),
-    /// A TCP socket before `connect`.
-    TcpFresh,
+    /// A TCP socket before `connect` or `listen`, with an optional local bind.
+    TcpFresh {
+        local_ip: Ip,
+        local_port: u16,
+    },
     Free,
 }
 
@@ -301,17 +414,32 @@ impl Stack {
     }
 
     fn ip_send(&mut self, dst: Ip, proto: u8, payload: &[u8]) {
+        self.ip_send_from(self.ip, dst, proto, payload);
+    }
+
+    fn ip_send_from(&mut self, src: Ip, dst: Ip, proto: u8, payload: &[u8]) {
         self.ip_id = self.ip_id.wrapping_add(1);
         let total = 20 + payload.len();
         let mut h = vec![0x45, 0];
         h.extend_from_slice(&(total as u16).to_be_bytes());
         h.extend_from_slice(&self.ip_id.to_be_bytes());
         h.extend_from_slice(&[0x40, 0, 64, proto, 0, 0]);
-        h.extend_from_slice(&self.ip);
+        h.extend_from_slice(&src);
         h.extend_from_slice(&dst);
         let c = fold(sum16(0, &h));
         h[10..12].copy_from_slice(&c.to_be_bytes());
         h.extend_from_slice(payload);
+        if is_loopback(dst) {
+            // Loopback is delivered through the same input path as device
+            // frames, so ARP, ports, listeners and socket queues behave alike.
+            let mut frame = Vec::with_capacity(14 + h.len());
+            frame.extend_from_slice(&self.dev.mac);
+            frame.extend_from_slice(&self.dev.mac);
+            frame.extend_from_slice(&0x0800u16.to_be_bytes());
+            frame.extend_from_slice(&h);
+            self.input(&frame);
+            return;
+        }
         if dst == [255; 4] {
             return self.ether(BROADCAST, 0x0800, &h);
         }
@@ -328,7 +456,7 @@ impl Stack {
         }
     }
 
-    fn udp_send(&mut self, src_port: u16, dst: Ip, dst_port: u16, data: &[u8]) {
+    fn udp_send(&mut self, src: Ip, src_port: u16, dst: Ip, dst_port: u16, data: &[u8]) {
         let len = 8 + data.len();
         let mut u = Vec::with_capacity(len);
         u.extend_from_slice(&src_port.to_be_bytes());
@@ -336,20 +464,26 @@ impl Stack {
         u.extend_from_slice(&(len as u16).to_be_bytes());
         u.extend_from_slice(&[0, 0]);
         u.extend_from_slice(data);
-        let mut c = fold(sum16(pseudo_sum(self.ip, dst, 17, len), &u));
+        let mut c = fold(sum16(pseudo_sum(src, dst, 17, len), &u));
         if c == 0 {
             c = 0xffff;
         }
         u[6..8].copy_from_slice(&c.to_be_bytes());
-        self.ip_send(dst, 17, &u);
+        self.ip_send_from(src, dst, 17, &u);
     }
 
     fn tcp_segment(&mut self, idx: usize, flags: u8, seq: u32, data: &[u8]) {
         let Socket::Tcp(t) = &self.sockets[idx] else {
             return;
         };
-        let (lp, rp, remote, ack) = (t.local_port, t.remote_port, t.remote, t.rcv_nxt);
-        let window = (RECV_WINDOW.saturating_sub(t.received.len())).min(65535) as u16;
+        let (lip, lp, rp, remote, ack) =
+            (t.local_ip, t.local_port, t.remote_port, t.remote, t.rcv_nxt);
+                        let buffered = t.received.len()
+                    + t.out_of_order
+                        .iter()
+                        .map(|(_, data)| data.len())
+                        .sum::<usize>();
+                let window = RECV_WINDOW.saturating_sub(buffered).min(65535) as u16;
         let syn = flags & 0x02 != 0;
         let hlen = if syn { 24 } else { 20 };
         let mut s = Vec::with_capacity(hlen + data.len());
@@ -366,9 +500,9 @@ impl Stack {
             s.extend_from_slice(&(MSS as u16).to_be_bytes());
         }
         s.extend_from_slice(data);
-        let c = fold(sum16(pseudo_sum(self.ip, remote, 6, s.len()), &s));
+        let c = fold(sum16(pseudo_sum(lip, remote, 6, s.len()), &s));
         s[16..18].copy_from_slice(&c.to_be_bytes());
-        self.ip_send(remote, 6, &s);
+        self.ip_send_from(lip, remote, 6, &s);
     }
 
     fn alloc_port(&mut self) -> u16 {
@@ -381,13 +515,38 @@ impl Stack {
             let p = self.next_port;
             let used = self.sockets.iter().any(|s| match s {
                 Socket::Tcp(t) => t.local_port == p,
+                Socket::Listener(l) => l.local_port == p,
                 Socket::Udp(u) => u.local_port == p,
-                _ => false,
+                Socket::TcpFresh { local_port, .. } => *local_port == p,
+                Socket::Free => false,
             });
             if !used {
                 return p;
             }
         }
+    }
+
+    /// Whether another socket already owns this local address/port for the
+    /// same protocol. A wildcard address conflicts with every address.
+    fn local_conflict(&self, id: usize, ip: Ip, port: u16, tcp: bool) -> bool {
+        self.sockets.iter().enumerate().any(|(i, slot)| {
+            if i == id {
+                return false;
+            }
+            let (local_ip, local_port, slot_tcp) = match slot {
+                Socket::Tcp(t) => (t.local_ip, t.local_port, true),
+                Socket::Listener(l) => (l.local_ip, l.local_port, true),
+                Socket::TcpFresh {
+                    local_ip,
+                    local_port,
+                } => (*local_ip, *local_port, true),
+                Socket::Udp(u) => (u.local_ip, u.local_port, false),
+                Socket::Free => return false,
+            };
+            slot_tcp == tcp
+                && local_port == port
+                && (local_ip == [0; 4] || ip == [0; 4] || local_ip == ip)
+        })
     }
 
     // --- Input -------------------------------------------------------------
@@ -438,15 +597,15 @@ impl Stack {
                     return; // fragment: not supported
                 }
                 let dst: Ip = p[16..20].try_into().unwrap();
-                if dst != self.ip && dst != [255; 4] && self.configured {
+                if dst != self.ip && dst != [255; 4] && !is_loopback(dst) && self.configured {
                     return;
                 }
                 let src: Ip = p[12..16].try_into().unwrap();
                 let body = &p[ihl..total];
                 match p[9] {
                     1 => self.icmp_input(src, body),
-                    6 => self.tcp_input(src, body),
-                    17 => self.udp_input(src, body),
+                    6 => self.tcp_input(dst, src, body),
+                    17 => self.udp_input(dst, src, body),
                     _ => {}
                 }
             }
@@ -466,7 +625,7 @@ impl Stack {
         }
     }
 
-    fn udp_input(&mut self, src: Ip, b: &[u8]) {
+    fn udp_input(&mut self, dst: Ip, src: Ip, b: &[u8]) {
         if b.len() < 8 {
             return;
         }
@@ -481,6 +640,7 @@ impl Stack {
         for s in self.sockets.iter_mut() {
             if let Socket::Udp(u) = s
                 && u.local_port == dport
+                && (u.local_ip == [0; 4] || u.local_ip == dst)
                 && u.peer.is_none_or(|(ip, port)| ip == src && port == sport)
             {
                 if u.queue.len() < 64 {
@@ -491,7 +651,19 @@ impl Stack {
         }
     }
 
-    fn tcp_input(&mut self, src: Ip, b: &[u8]) {
+    fn tcp_reset(&mut self, local: Ip, remote: Ip, local_port: u16, remote_port: u16, ack: u32) {
+        let mut s = vec![0u8; 20];
+        s[0..2].copy_from_slice(&local_port.to_be_bytes());
+        s[2..4].copy_from_slice(&remote_port.to_be_bytes());
+        s[8..12].copy_from_slice(&ack.to_be_bytes());
+        s[12] = 5 << 4;
+        s[13] = 0x14; // RST | ACK
+        let c = fold(sum16(pseudo_sum(local, remote, 6, 20), &s));
+        s[16..18].copy_from_slice(&c.to_be_bytes());
+        self.ip_send_from(local, remote, 6, &s);
+    }
+
+    fn tcp_input(&mut self, dst: Ip, src: Ip, b: &[u8]) {
         if b.len() < 20 {
             return;
         }
@@ -504,13 +676,85 @@ impl Stack {
             return;
         }
         let data = &b[off..];
-        let Some(idx) = self.sockets.iter().position(|s| {
-            matches!(s, Socket::Tcp(t) if t.local_port == dport && t.remote_port == sport && t.remote == src && t.state != TcpState::Closed)
-        }) else {
-            return;
-        };
         let now = (self.now)();
+        let existing = self.sockets.iter().position(|s| {
+            matches!(s, Socket::Tcp(t)
+                if t.local_port == dport
+                    && t.remote_port == sport
+                    && t.remote == src
+                    && t.state != TcpState::Closed
+                    && (t.local_ip == dst || t.local_ip == [0; 4]))
+        });
+        if existing.is_none() {
+            let listener = self.sockets.iter().position(|s| {
+                matches!(s, Socket::Listener(l)
+                    if l.local_port == dport && (l.local_ip == dst || l.local_ip == [0; 4]))
+            });
+            if let Some(li) = listener {
+                if flags & 0x12 != 0x02 {
+                    return;
+                }
+                let (backlog, bound_ip) = match &self.sockets[li] {
+                    Socket::Listener(l) => (l.backlog, l.local_ip),
+                    _ => return,
+                };
+                let in_use = self
+                    .sockets
+                    .iter()
+                    .filter(|s| matches!(s, Socket::Tcp(t) if t.listener == Some(li)))
+                    .count();
+                if in_use >= backlog {
+                    self.tcp_reset(dst, src, dport, sport, seq.wrapping_add(1));
+                    return;
+                }
+                let iss = (now as u32).wrapping_mul(2_654_435_761)
+                    ^ ((dport as u32) << 16)
+                    ^ sport as u32;
+                let child = match self.sockets.iter().position(|s| matches!(s, Socket::Free)) {
+                    Some(i) => i,
+                    None => {
+                        self.sockets.push(Socket::Free);
+                        self.sockets.len() - 1
+                    }
+                };
+                self.sockets[child] = Socket::Tcp(Tcp {
+                    state: TcpState::SynReceived,
+                    local_ip: if bound_ip == [0; 4] { dst } else { bound_ip },
+                    local_port: dport,
+                    remote: src,
+                    remote_port: sport,
+                    snd_una: iss.wrapping_add(1),
+                    snd_nxt: iss.wrapping_add(1),
+                    snd_wnd: wnd,
+                    unacked: VecDeque::new(),
+                    pending: VecDeque::new(),
+                    rcv_nxt: seq.wrapping_add(1),
+                    received: VecDeque::new(),
+                    out_of_order: Vec::new(),
+                    fin_received: false,
+                    fin_queued: false,
+                    fin_sent: false,
+                    error: 0,
+                    rto_ms: 1000,
+                    retransmit_at: now + 1000,
+                    retries: 0,
+                    syn_acked: false,
+                    orphan_since: None,
+                    listener: Some(li),
+                });
+                self.tcp_segment(child, 0x12, iss, &[]);
+                return;
+            }
+            let ack_no = seq
+                .wrapping_add(data.len() as u32)
+                .wrapping_add(u32::from(flags & 0x02 != 0))
+                .wrapping_add(u32::from(flags & 0x01 != 0));
+            self.tcp_reset(dst, src, dport, sport, ack_no);
+            return;
+        }
+        let idx = existing.unwrap();
         let mut reply_ack = false;
+        let mut newly_established = false;
         {
             let Socket::Tcp(t) = &mut self.sockets[idx] else {
                 return;
@@ -525,7 +769,18 @@ impl Stack {
                 t.state = TcpState::Closed;
                 return;
             }
-            if t.state == TcpState::SynSent {
+            if t.state == TcpState::SynReceived {
+                if flags & 0x10 != 0 && ack == t.snd_nxt {
+                    t.snd_una = ack;
+                    t.snd_wnd = wnd;
+                    t.state = TcpState::Established;
+                    t.retries = 0;
+                    t.retransmit_at = now + t.rto_ms;
+                    newly_established = true;
+                } else {
+                    return;
+                }
+            } else if t.state == TcpState::SynSent {
                 if flags & 0x12 == 0x12 && ack == t.snd_nxt {
                     t.rcv_nxt = seq.wrapping_add(1);
                     t.snd_una = ack;
@@ -560,19 +815,10 @@ impl Stack {
                     }
                     t.snd_wnd = wnd;
                 }
-                // Data in order only.
+                // In-order data is delivered; future segments wait in the
+                // out-of-order buffer until the missing gap arrives.
                 if !data.is_empty() {
-                    if seq == t.rcv_nxt
-                        && matches!(
-                            t.state,
-                            TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
-                        )
-                    {
-                        let room = RECV_WINDOW.saturating_sub(t.received.len());
-                        let take = data.len().min(room);
-                        t.received.extend(&data[..take]);
-                        t.rcv_nxt = t.rcv_nxt.wrapping_add(take as u32);
-                    }
+                    t.receive_data(seq, data);
                     reply_ack = true;
                 }
                 if flags & 0x01 != 0
@@ -588,6 +834,17 @@ impl Stack {
                     };
                     reply_ack = true;
                 }
+            }
+        }
+        if newly_established {
+            let listener = match &self.sockets[idx] {
+                Socket::Tcp(t) => t.listener,
+                _ => None,
+            };
+            if let Some(li) = listener
+                && let Some(Socket::Listener(l)) = self.sockets.get_mut(li)
+            {
+                l.pending.push_back(idx);
             }
         }
         if reply_ack {
@@ -659,7 +916,7 @@ impl Stack {
             let Socket::Tcp(t) = &mut self.sockets[idx] else {
                 continue;
             };
-            let outstanding = t.state == TcpState::SynSent
+            let outstanding = matches!(t.state, TcpState::SynSent | TcpState::SynReceived)
                 || !t.unacked.is_empty()
                 || (t.fin_sent && t.snd_una != t.snd_nxt);
             if !outstanding || now < t.retransmit_at || t.state == TcpState::Closed {
@@ -674,8 +931,13 @@ impl Stack {
             t.rto_ms = (t.rto_ms * 2).min(16_000);
             t.retransmit_at = now + t.rto_ms;
             let una = t.snd_una;
-            if t.state == TcpState::SynSent {
-                self.tcp_segment(idx, 0x02, una.wrapping_sub(1), &[]);
+            if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
+                let flags = if t.state == TcpState::SynSent {
+                    0x02
+                } else {
+                    0x12
+                };
+                self.tcp_segment(idx, flags, una.wrapping_sub(1), &[]);
             } else if !t.unacked.is_empty() {
                 let n = t.unacked.len().min(MSS);
                 let chunk: Vec<u8> = t.unacked.iter().take(n).copied().collect();
@@ -705,7 +967,7 @@ impl Stack {
             p.extend_from_slice(&server);
         }
         p.extend_from_slice(&[55, 3, 1, 3, 6, 255]);
-        self.udp_send(68, [255; 4], 67, &p);
+        self.udp_send(self.ip, 68, [255; 4], 67, &p);
     }
 
     fn dhcp_input(&mut self, d: &[u8]) {
@@ -967,10 +1229,14 @@ fn wait(timeout_ms: u64, mut ready: impl FnMut(&mut Stack) -> bool) -> Result<bo
 pub fn socket(kind: Kind) -> Result<usize, i64> {
     with_stack(|s| {
         let sock = match kind {
-            Kind::Stream => Socket::TcpFresh,
+            Kind::Stream => Socket::TcpFresh {
+                local_ip: [0; 4],
+                local_port: 0,
+            },
             Kind::Datagram => {
                 let port = s.alloc_port();
                 Socket::Udp(Udp {
+                    local_ip: [0; 4],
                     local_port: port,
                     peer: None,
                     queue: VecDeque::new(),
@@ -990,6 +1256,107 @@ pub fn socket(kind: Kind) -> Result<usize, i64> {
     })
 }
 
+/// Binds a socket to a local address and port. A zero port asks the stack for
+/// an ephemeral one; the chosen port is visible through `getsockname`.
+pub fn bind(id: usize, ip: Ip, port: u16) -> Result<(), i64> {
+    with_stack(|s| {
+        if ip != [0; 4] && !is_loopback(ip) && (!s.configured || ip != s.ip) {
+            return Err(EADDRNOTAVAIL);
+        }
+        let tcp = match s.sockets.get(id) {
+            Some(Socket::TcpFresh { .. }) => true,
+            Some(Socket::Udp(_)) => false,
+            Some(Socket::Listener(_)) | Some(Socket::Tcp(_)) => return Err(EINVAL),
+            _ => return Err(EBADF),
+        };
+        let port = if port == 0 { s.alloc_port() } else { port };
+        if s.local_conflict(id, ip, port, tcp) {
+            return Err(EADDRINUSE);
+        }
+        match s.sockets.get_mut(id) {
+            Some(Socket::TcpFresh {
+                local_ip,
+                local_port,
+            }) => {
+                *local_ip = ip;
+                *local_port = port;
+                Ok(())
+            }
+            Some(Socket::Udp(u)) => {
+                u.local_ip = ip;
+                u.local_port = port;
+                Ok(())
+            }
+            _ => Err(EINVAL),
+        }
+    })?
+}
+
+/// Puts a bound TCP socket in listen state. Re-listening only updates the
+/// backlog.
+pub fn listen(id: usize, backlog: usize) -> Result<(), i64> {
+    with_stack(|s| {
+        let backlog = backlog.clamp(1, 128);
+        if let Some(Socket::Listener(l)) = s.sockets.get_mut(id) {
+            l.backlog = backlog;
+            return Ok(());
+        }
+        let (ip, port) = match s.sockets.get(id) {
+            Some(Socket::TcpFresh {
+                local_ip,
+                local_port,
+            }) => (*local_ip, *local_port),
+            _ => return Err(EINVAL),
+        };
+        let port = if port == 0 { s.alloc_port() } else { port };
+        if s.local_conflict(id, ip, port, true) {
+            return Err(EADDRINUSE);
+        }
+        s.sockets[id] = Socket::Listener(TcpListener {
+            local_ip: ip,
+            local_port: port,
+            backlog,
+            pending: VecDeque::new(),
+        });
+        Ok(())
+    })?
+}
+
+/// Waits for a completed handshake on a listening socket and transfers the
+/// connection to the caller (the listener no longer owns it).
+pub fn accept(id: usize, nonblocking: bool) -> Result<usize, i64> {
+    loop {
+        let child = with_stack(|s| match s.sockets.get_mut(id) {
+            Some(Socket::Listener(l)) => Ok(l.pending.pop_front()),
+            Some(_) => Err(EINVAL),
+            None => Err(EBADF),
+        })??;
+        if let Some(child) = child {
+            let valid = with_stack(|s| {
+                if let Some(Socket::Tcp(t)) = s.sockets.get_mut(child) {
+                    t.listener = None;
+                    true
+                } else {
+                    false
+                }
+            })?;
+            if valid {
+                return Ok(child);
+            }
+            continue;
+        }
+        if nonblocking {
+            return Err(EAGAIN);
+        }
+        if !wait(120_000, |s| match s.sockets.get(id) {
+            Some(Socket::Listener(l)) => !l.pending.is_empty(),
+            _ => true,
+        })? {
+            return Err(ETIMEDOUT);
+        }
+    }
+}
+
 /// Waits for DHCP (at most a few seconds) before the first connection.
 fn wait_configured() -> Result<(), i64> {
     if wait(8000, |s| s.configured)? {
@@ -1000,25 +1367,47 @@ fn wait_configured() -> Result<(), i64> {
 }
 
 pub fn connect(id: usize, ip: Ip, port: u16, nonblocking: bool) -> Result<(), i64> {
-    wait_configured()?;
     let udp = with_stack(|s| match &mut s.sockets.get_mut(id) {
         Some(Socket::Udp(u)) => {
             u.peer = Some((ip, port));
             Ok(true)
         }
-        Some(Socket::TcpFresh) => Ok(false),
-        Some(Socket::Tcp(_)) => Err(EISCONN),
+        Some(Socket::TcpFresh { .. }) => Ok(false),
+        Some(Socket::Tcp(_)) | Some(Socket::Listener(_)) => Err(EISCONN),
         _ => Err(EBADF),
     })??;
+    if !is_loopback(ip) {
+        wait_configured()?;
+    }
     if udp {
         return Ok(());
     }
     with_stack(|s| {
-        let local_port = s.alloc_port();
+        let (bound_ip, bound_port) = match s.sockets.get(id) {
+            Some(Socket::TcpFresh {
+                local_ip,
+                local_port,
+            }) => (*local_ip, *local_port),
+            _ => return Err(EBADF),
+        };
+        let local_port = if bound_port != 0 {
+            bound_port
+        } else {
+            s.alloc_port()
+        };
+        let local_ip = if is_loopback(ip) {
+            LOOPBACK
+        } else if bound_ip != [0; 4] {
+            bound_ip
+        } else {
+            s.ip
+        };
         let now = (s.now)();
-        let iss = (now as u32).wrapping_mul(2_654_435_761) ^ ((local_port as u32) << 16);
+        let iss =
+            (now as u32).wrapping_mul(2_654_435_761) ^ ((local_port as u32) << 16) ^ port as u32;
         s.sockets[id] = Socket::Tcp(Tcp {
             state: TcpState::SynSent,
+            local_ip,
             local_port,
             remote: ip,
             remote_port: port,
@@ -1029,6 +1418,7 @@ pub fn connect(id: usize, ip: Ip, port: u16, nonblocking: bool) -> Result<(), i6
             pending: VecDeque::new(),
             rcv_nxt: 0,
             received: VecDeque::new(),
+            out_of_order: Vec::new(),
             fin_received: false,
             fin_queued: false,
             fin_sent: false,
@@ -1038,9 +1428,11 @@ pub fn connect(id: usize, ip: Ip, port: u16, nonblocking: bool) -> Result<(), i6
             retries: 0,
             syn_acked: false,
             orphan_since: None,
+            listener: None,
         });
         s.tcp_segment(id, 0x02, iss, &[]);
-    })?;
+        Ok(())
+    })??;
     if nonblocking {
         return Err(EINPROGRESS);
     }
@@ -1063,19 +1455,35 @@ pub fn send(
     to: Option<(Ip, u16)>,
     nonblocking: bool,
 ) -> Result<usize, i64> {
-    let is_udp = with_stack(|s| matches!(s.sockets.get(id), Some(Socket::Udp(_))))?;
+    let (is_udp, udp_dst) = with_stack(|s| match s.sockets.get(id) {
+        Some(Socket::Udp(u)) => Ok((true, to.or(u.peer))),
+        Some(Socket::Tcp(_)) | Some(Socket::TcpFresh { .. }) | Some(Socket::Listener(_)) => {
+            Ok((false, None))
+        }
+        _ => Err(EBADF),
+    })??;
     if is_udp {
-        wait_configured()?;
+        let (ip, _dport) = udp_dst.ok_or(EDESTADDRREQ)?;
+        if !is_loopback(ip) {
+            wait_configured()?;
+        }
         return with_stack(|s| {
             let Some(Socket::Udp(u)) = s.sockets.get(id) else {
                 return Err(EBADF);
             };
-            let (port, peer) = (u.local_port, u.peer);
+            let (port, peer, local_ip) = (u.local_port, u.peer, u.local_ip);
             let (ip, dport) = to.or(peer).ok_or(EDESTADDRREQ)?;
             if data.len() > MTU - 28 {
                 return Err(EMSGSIZE);
             }
-            s.udp_send(port, ip, dport, data);
+            let src = if is_loopback(ip) {
+                LOOPBACK
+            } else if local_ip != [0; 4] {
+                local_ip
+            } else {
+                s.ip
+            };
+            s.udp_send(src, port, ip, dport, data);
             Ok(data.len())
         })?;
     }
@@ -1092,7 +1500,8 @@ pub fn send(
             Some(Socket::Tcp(t)) => {
                 Ok((256 * 1024usize).saturating_sub(t.pending.len() + t.unacked.len()))
             }
-            Some(Socket::TcpFresh) => Err(ENOTCONN),
+            Some(Socket::TcpFresh { .. }) => Err(ENOTCONN),
+            Some(Socket::Listener(_)) => Err(EPIPE),
             _ => Err(EBADF),
         })??;
         if room == 0 {
@@ -1155,7 +1564,8 @@ pub fn recv(
                     }
                     None => Ok(None),
                 },
-                Some(Socket::TcpFresh) => Err(ENOTCONN),
+                Some(Socket::TcpFresh { .. }) => Err(ENOTCONN),
+                Some(Socket::Listener(_)) => Err(EINVAL),
                 _ => Err(EBADF),
             }
         })??;
@@ -1197,6 +1607,7 @@ pub fn readiness(id: usize) -> (bool, bool, bool) {
                 && t.pending.len() + t.unacked.len() < 256 * 1024;
             (readable, writable || closed, closed)
         }
+        Some(Socket::Listener(l)) => (!l.pending.is_empty(), false, false),
         Some(Socket::Udp(u)) => (!u.queue.is_empty(), true, false),
         _ => (false, false, true),
     })
@@ -1215,9 +1626,29 @@ pub fn take_error(id: usize) -> i64 {
 /// Local and remote endpoints.
 pub fn endpoints(id: usize) -> Option<((Ip, u16), Option<(Ip, u16)>)> {
     with_stack(|s| match s.sockets.get(id) {
-        Some(Socket::Tcp(t)) => Some(((s.ip, t.local_port), Some((t.remote, t.remote_port)))),
-        Some(Socket::Udp(u)) => Some(((s.ip, u.local_port), u.peer)),
-        Some(Socket::TcpFresh) => Some(((s.ip, 0), None)),
+        Some(Socket::Tcp(t)) => Some(((t.local_ip, t.local_port), Some((t.remote, t.remote_port)))),
+        Some(Socket::Listener(l)) => Some(((l.local_ip, l.local_port), None)),
+        Some(Socket::Udp(u)) => Some((
+            (
+                if u.local_ip == [0; 4] {
+                    s.ip
+                } else {
+                    u.local_ip
+                },
+                u.local_port,
+            ),
+            u.peer,
+        )),
+        Some(Socket::TcpFresh {
+            local_ip,
+            local_port,
+        }) => Some((
+            (
+                if *local_ip == [0; 4] { s.ip } else { *local_ip },
+                *local_port,
+            ),
+            None,
+        )),
         _ => None,
     })
     .ok()
@@ -1238,6 +1669,26 @@ pub fn shutdown_write(id: usize) {
 pub fn close(id: usize) {
     let _ = with_stack(|s| {
         let now = (s.now)();
+        if matches!(s.sockets.get(id), Some(Socket::Listener(_))) {
+            let children: Vec<usize> = s
+                .sockets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| match slot {
+                    Socket::Tcp(t) if t.listener == Some(id) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            for child in children {
+                if let Some(Socket::Tcp(t)) = s.sockets.get_mut(child) {
+                    t.state = TcpState::Closed;
+                    t.listener = None;
+                    t.orphan_since = Some(now);
+                }
+            }
+            s.sockets[id] = Socket::Free;
+            return;
+        }
         if let Some(Socket::Tcp(t)) = s.sockets.get_mut(id) {
             t.orphan_since = Some(now);
             if matches!(t.state, TcpState::Established | TcpState::CloseWait) {
@@ -1331,5 +1782,111 @@ pub fn start_mmio(slots: &[usize], hal: DmaHal, now_ms: fn() -> u64, log: fn(&st
     match net {
         Some(base) => start_net(Transport::Mmio { base }, hal, now_ms, log),
         None => log("[INFO] No VirtIO-MMIO network device found\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection() -> Tcp {
+        Tcp {
+            state: TcpState::Established,
+            local_ip: LOOPBACK,
+            local_port: 40000,
+            remote: [10, 0, 2, 2],
+            remote_port: 45678,
+            snd_una: 0,
+            snd_nxt: 0,
+            snd_wnd: 65535,
+            unacked: VecDeque::new(),
+            pending: VecDeque::new(),
+            rcv_nxt: 100,
+            received: VecDeque::new(),
+            out_of_order: Vec::new(),
+            fin_received: false,
+            fin_queued: false,
+            fin_sent: false,
+            error: 0,
+            rto_ms: 1000,
+            retransmit_at: 0,
+            retries: 0,
+            syn_acked: true,
+            orphan_since: None,
+            listener: None,
+        }
+    }
+
+    fn received(t: &Tcp) -> Vec<u8> {
+        t.received.iter().copied().collect()
+    }
+
+    #[test]
+    fn in_order_data_is_delivered_immediately() {
+        let mut t = connection();
+        assert!(t.receive_data(100, b"hello"));
+        assert_eq!(received(&t), b"hello");
+        assert_eq!(t.rcv_nxt, 105);
+    }
+
+    #[test]
+    fn future_segment_waits_until_the_gap_closes() {
+        let mut t = connection();
+        assert!(t.receive_data(105, b"world"));
+        assert!(t.received.is_empty());
+        assert_eq!(t.rcv_nxt, 100);
+        assert_eq!(t.out_of_order.len(), 1);
+
+        assert!(t.receive_data(100, b"hello"));
+        assert_eq!(received(&t), b"helloworld");
+        assert_eq!(t.rcv_nxt, 110);
+        assert!(t.out_of_order.is_empty());
+    }
+
+    #[test]
+    fn out_of_order_segments_are_released_together() {
+        let mut t = connection();
+        t.receive_data(110, b"!!");
+        t.receive_data(105, b"world");
+        assert!(t.received.is_empty());
+        t.receive_data(100, b"hello");
+        assert_eq!(received(&t), b"helloworld!!");
+        assert_eq!(t.rcv_nxt, 112);
+    }
+
+    #[test]
+    fn duplicate_and_already_delivered_bytes_are_ignored() {
+        let mut t = connection();
+        t.receive_data(100, b"hello");
+        t.receive_data(100, b"hello");
+        t.receive_data(98, b"xxhello");
+        assert_eq!(received(&t), b"hello");
+        assert_eq!(t.rcv_nxt, 105);
+    }
+
+    #[test]
+    fn overlapping_future_segment_is_dropped() {
+        let mut t = connection();
+        t.receive_data(105, b"world");
+        t.receive_data(103, b"lowor");
+        t.receive_data(100, b"hello");
+        assert_eq!(received(&t), b"helloworld");
+        assert_eq!(t.rcv_nxt, 110);
+    }
+
+    #[test]
+    fn segment_outside_the_receive_window_is_not_buffered() {
+        let mut t = connection();
+        t.receive_data(100 + RECV_WINDOW as u32 + 1, b"late");
+        assert!(t.out_of_order.is_empty());
+        assert_eq!(t.rcv_nxt, 100);
+    }
+
+    #[test]
+    fn closed_socket_does_not_accept_data() {
+        let mut t = connection();
+        t.state = TcpState::Closed;
+        assert!(!t.receive_data(100, b"hello"));
+        assert!(t.received.is_empty());
     }
 }

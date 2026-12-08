@@ -136,6 +136,70 @@ pub fn parse_number(text: &str) -> Option<(i32, &str)> {
     Some((if negative { -value } else { value }, &text[i..]))
 }
 
+fn parse_grid_track(token: &str, em: i32) -> Option<GridTrack> {
+    let token = token.trim().trim_end_matches(',');
+    if token.eq_ignore_ascii_case("auto") {
+        return Some(GridTrack::AUTO);
+    }
+    if let Some(number) = token.strip_suffix("fr") {
+        let (n, unit) = parse_number(number)?;
+        if !unit.is_empty() {
+            return None;
+        }
+        return (n > 0).then_some(GridTrack {
+            length: Length::Auto,
+            fr: n.max(1),
+        });
+    }
+    match parse_length(token, em, false) {
+        Some(l @ (Length::Px(_) | Length::Percent(_))) => Some(GridTrack { length: l, fr: 0 }),
+        _ => None,
+    }
+}
+
+/// `grid-template-columns`, including a single `repeat(n, …)`.
+fn parse_grid_tracks(value: &str, em: i32) -> Vec<GridTrack> {
+    let mut tracks = Vec::new();
+    let lower = value.to_ascii_lowercase();
+    let mut repeat: Option<(usize, &str)> = None;
+    if let Some(start) = lower.find("repeat(") {
+        let open = start + "repeat(".len();
+        if let Some(close) = lower[open..].find(')')
+            && let Some((times, list)) = value[open..open + close].split_once(',')
+            && let Some((n, unit)) = parse_number(times.trim())
+            && unit.is_empty()
+        {
+            repeat = Some((((n / 1000).max(0) as usize).min(6), list));
+        }
+    }
+    let (times, list) = repeat.unwrap_or((1, value));
+    for _ in 0..times {
+        for token in list.split_whitespace() {
+            if let Some(track) = parse_grid_track(token, em) {
+                tracks.push(track);
+                if tracks.len() == 6 {
+                    return tracks;
+                }
+            }
+        }
+    }
+    tracks
+}
+
+/// Colour of a `box-shadow` value, including `rgb()`/`rgba()` with spaces.
+fn shadow_color(value: &str) -> Option<Color> {
+    let lower = value.to_ascii_lowercase();
+    for prefix in ["rgba(", "rgb("] {
+        if let Some(start) = lower.find(prefix)
+            && let Some(end) = lower[start..].find(')')
+            && let Some(color) = parse_color(&value[start..start + end + 1])
+        {
+            return Some(color);
+        }
+    }
+    value.split_whitespace().find_map(parse_color)
+}
+
 pub fn parse_color(text: &str) -> Option<Color> {
     let text = text.trim();
     if let Some(hex) = text.strip_prefix('#') {
@@ -254,6 +318,8 @@ pub struct Compound {
     pub tag: Option<String>,
     pub id: Option<String>,
     pub classes: Vec<String>,
+    /// The `:root` pseudo-class (the document's `<html>` element).
+    pub root: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +343,7 @@ impl Selector {
         let mut s = (0, 0, 0);
         for (_, c) in &self.parts {
             s.0 += u32::from(c.id.is_some());
-            s.1 += c.classes.len() as u32;
+            s.1 += c.classes.len() as u32 + u32::from(c.root);
             s.2 += u32::from(c.tag.is_some());
         }
         s
@@ -321,6 +387,7 @@ fn compound_matches(c: &Compound, e: &ElementData) -> bool {
     c.tag.as_ref().is_none_or(|t| *t == e.tag)
         && c.id.as_ref().is_none_or(|id| e.id() == Some(id.as_str()))
         && c.classes.iter().all(|class| e.has_class(class))
+        && (!c.root || e.tag == "html")
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -353,6 +420,7 @@ fn parse_compound(text: &str) -> Option<Compound> {
         match kind {
             '.' => c.classes.push(name),
             '#' if c.id.is_none() => c.id = Some(name),
+            ':' if name.eq_ignore_ascii_case("root") => c.root = true,
             _ => return None,
         }
         rest = &body[end..];
@@ -407,11 +475,163 @@ pub struct Declaration {
 pub struct Rule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
+    /// `@media` conditions: a rule applies when any query matches (empty
+    /// means unconditional).
+    pub media: Vec<MediaQuery>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
+}
+
+/// One `@media` query: its features, joined by `and` (all must hold).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaQuery {
+    pub negated: bool,
+    pub parts: Vec<MediaPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaPart {
+    Screen,
+    Print,
+    MinWidth(i32),
+    MaxWidth(i32),
+    MinHeight(i32),
+    MaxHeight(i32),
+    LightScheme,
+    DarkScheme,
+    ReducedMotion,
+    NoReducedMotion,
+    ForcedColors,
+    NoForcedColors,
+    /// A feature this engine does not evaluate (never matches).
+    Unknown,
+}
+
+impl MediaQuery {
+    /// `width`/`height` are the viewport in CSS pixels.
+    pub fn matches(&self, width: i32, height: i32) -> bool {
+        let all = self.parts.iter().all(|part| part.matches(width, height));
+        if self.negated { !all } else { all }
+    }
+}
+
+impl MediaPart {
+    fn matches(&self, width: i32, height: i32) -> bool {
+        match self {
+            MediaPart::Screen => true,
+            MediaPart::Print => false,
+            MediaPart::MinWidth(w) => width >= *w,
+            MediaPart::MaxWidth(w) => width <= *w,
+            MediaPart::MinHeight(h) => height >= *h,
+            MediaPart::MaxHeight(h) => height <= *h,
+            // Light theme, animations enabled, no forced colours: IRON's
+            // environment as it is today.
+            MediaPart::LightScheme | MediaPart::NoReducedMotion | MediaPart::NoForcedColors => true,
+            MediaPart::DarkScheme | MediaPart::ReducedMotion | MediaPart::ForcedColors => false,
+            MediaPart::Unknown => false,
+        }
+    }
+}
+
+fn media_length(text: &str) -> Option<i32> {
+    match parse_length(text.trim(), 16, false)? {
+        Length::Px(px) => Some(px),
+        Length::Percent(_) | Length::Auto => None,
+    }
+}
+
+fn parse_media_part(text: &str) -> MediaPart {
+    let lower = text.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "screen" | "all" => MediaPart::Screen,
+        "print" => MediaPart::Print,
+        _ => {
+            let Some(inner) = lower.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+                return MediaPart::Unknown;
+            };
+            let Some((name, value)) = inner.split_once(':') else {
+                return MediaPart::Unknown;
+            };
+            let (name, value) = (name.trim(), value.trim());
+            match name {
+                "min-width" => media_length(value).map_or(MediaPart::Unknown, MediaPart::MinWidth),
+                "max-width" => media_length(value).map_or(MediaPart::Unknown, MediaPart::MaxWidth),
+                "min-height" => {
+                    media_length(value).map_or(MediaPart::Unknown, MediaPart::MinHeight)
+                }
+                "max-height" => {
+                    media_length(value).map_or(MediaPart::Unknown, MediaPart::MaxHeight)
+                }
+                "prefers-color-scheme" => match value {
+                    "light" => MediaPart::LightScheme,
+                    "dark" => MediaPart::DarkScheme,
+                    _ => MediaPart::Unknown,
+                },
+                "prefers-reduced-motion" => match value {
+                    "reduce" => MediaPart::ReducedMotion,
+                    "no-preference" => MediaPart::NoReducedMotion,
+                    _ => MediaPart::Unknown,
+                },
+                "forced-colors" => match value {
+                    "active" => MediaPart::ForcedColors,
+                    "none" => MediaPart::NoForcedColors,
+                    _ => MediaPart::Unknown,
+                },
+                _ => MediaPart::Unknown,
+            }
+        }
+    }
+}
+
+/// `screen and (min-width: 756px), print` → one query per comma.
+fn parse_media_list(text: &str) -> Vec<MediaQuery> {
+    let lower = text.to_ascii_lowercase();
+    lower
+        .split(',')
+        .map(|query| {
+            let mut query = query.trim();
+            let mut negated = false;
+            if let Some(rest) = query.strip_prefix("not ") {
+                negated = true;
+                query = rest.trim();
+            }
+            if let Some(rest) = query.strip_prefix("only ") {
+                query = rest.trim();
+            }
+            let parts = if query.is_empty() {
+                Vec::new()
+            } else {
+                query.split(" and ").map(parse_media_part).collect()
+            };
+            MediaQuery { negated, parts }
+        })
+        .collect()
+}
+
+/// Nested `@media` blocks intersect: every outer query is combined with every
+/// inner one (the parts of a query are already ANDed).
+fn merge_media(outer: &[MediaQuery], inner: &[MediaQuery]) -> Vec<MediaQuery> {
+    if outer.is_empty() {
+        return inner.to_vec();
+    }
+    if inner.is_empty() {
+        return outer.to_vec();
+    }
+    let mut out = Vec::new();
+    for a in outer {
+        for b in inner {
+            let mut parts = a.parts.clone();
+            parts.extend(b.parts.iter().cloned());
+            out.push(MediaQuery {
+                negated: a.negated || b.negated,
+                parts,
+            });
+        }
+    }
+    out
 }
 
 fn strip_comments(text: &str) -> String {
@@ -454,7 +674,13 @@ pub fn parse_declarations(text: &str) -> Vec<Declaration> {
         let Some((name, value)) = item.split_once(':') else {
             continue;
         };
-        let name = name.trim().to_ascii_lowercase();
+        // Custom properties are case-sensitive (`--Mhs7de` ≠ `--mhs7de`).
+        let raw_name = name.trim();
+        let name = if raw_name.starts_with("--") {
+            String::from(raw_name)
+        } else {
+            raw_name.to_ascii_lowercase()
+        };
         let mut value = value.trim();
         let mut important = false;
         if let Some(i) = value.rfind('!')
@@ -483,6 +709,12 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
     }
     let text = strip_comments(&text[..cut]);
     let mut rules = Vec::new();
+    parse_rules_into(&text, Vec::new(), &mut rules);
+    Stylesheet { rules }
+}
+
+/// Parses rules, descending into `@media` blocks. Other at-rules are skipped.
+fn parse_rules_into(text: &str, media: Vec<MediaQuery>, rules: &mut Vec<Rule>) {
     let mut pos = 0;
     while pos < text.len() && rules.len() < MAX_RULES {
         let rest = &text[pos..];
@@ -494,6 +726,21 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
         let brace = trimmed.find('{');
         if trimmed.starts_with('@') {
             let semi = trimmed.find(';');
+            let is_media = trimmed
+                .get(..6)
+                .is_some_and(|q| q.eq_ignore_ascii_case("@media"));
+            if is_media
+                && let Some(b) = brace
+                && semi.is_none_or(|s| b < s)
+            {
+                let end = block_end(trimmed, b);
+                let prelude = &trimmed[6..b];
+                let body = &trimmed[b + 1..end.saturating_sub(1).max(b + 1)];
+                pos += end;
+                let nested = merge_media(&media, &parse_media_list(prelude));
+                parse_rules_into(body, nested, rules);
+                continue;
+            }
             pos += match (brace, semi) {
                 (Some(b), Some(s)) if s < b => s + 1,
                 (Some(b), _) => block_end(trimmed, b),
@@ -512,10 +759,10 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
             rules.push(Rule {
                 selectors,
                 declarations: parse_declarations(body),
+                media: media.clone(),
             });
         }
     }
-    Stylesheet { rules }
 }
 
 /// Built-in user-agent stylesheet (written for IRON Browser).
@@ -563,6 +810,47 @@ iron-caret { color: #1a73e8 }
 // ---------------------------------------------------------------------------
 // Computed style and cascade
 // ---------------------------------------------------------------------------
+
+/// One `grid-template-columns` track: a fixed length or a flex factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridTrack {
+    pub length: Length,
+    /// `1fr` → 1000; zero for `auto` and fixed tracks.
+    pub fr: i32,
+}
+
+impl GridTrack {
+    pub const AUTO: GridTrack = GridTrack {
+        length: Length::Auto,
+        fr: 0,
+    };
+}
+
+/// `box-shadow`: one outer shadow, all lengths in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxShadow {
+    pub dx: i32,
+    pub dy: i32,
+    pub blur: i32,
+    pub spread: i32,
+    pub color: Color,
+}
+
+/// `object-fit`: how a replaced element fills its content box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectFit {
+    /// Stretch to the box (the initial value).
+    #[default]
+    Fill,
+    /// Keep the aspect ratio and fit inside the box.
+    Contain,
+    /// Keep the aspect ratio and cover the box (the overflow is cropped).
+    Cover,
+    /// Natural size, centred (cropped when it does not fit).
+    None,
+    /// `contain`, but never scaled above the natural size.
+    ScaleDown,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
@@ -686,6 +974,8 @@ pub struct ComputedStyle {
     pub color: Color,
     pub background: Color,
     pub font_size: i32,
+    /// `line-height` in pixels, or `auto` for `normal` (font metrics).
+    pub line_height: Length,
     pub bold: bool,
     pub underline: bool,
     pub text_align: TextAlign,
@@ -696,6 +986,15 @@ pub struct ComputedStyle {
     pub border: [BorderSide; 4],
     pub width: Length,
     pub height: Length,
+    /// `object-fit` for replaced elements (`<img>`).
+    pub object_fit: ObjectFit,
+    /// `box-shadow` (one outer shadow; `None` when there is none).
+    pub shadow: Option<BoxShadow>,
+    /// `display: grid`: children are placed in the columns below.
+    pub grid_container: bool,
+    /// `grid-template-columns` (up to six tracks).
+    pub grid_columns: [GridTrack; 6],
+    pub grid_column_count: u8,
     pub vertical_align: VerticalAlign,
     /// `border-spacing` in px (inherited; one value for both axes).
     pub border_spacing: i32,
@@ -730,6 +1029,7 @@ impl ComputedStyle {
         color: Color::BLACK,
         background: Color::TRANSPARENT,
         font_size: 16,
+        line_height: Length::Auto,
         bold: false,
         underline: false,
         text_align: TextAlign::Left,
@@ -739,6 +1039,11 @@ impl ComputedStyle {
         border: [BORDER_NONE; 4],
         width: Length::Auto,
         height: Length::Auto,
+        object_fit: ObjectFit::Fill,
+        shadow: None,
+        grid_container: false,
+        grid_columns: [GridTrack::AUTO; 6],
+        grid_column_count: 0,
         vertical_align: VerticalAlign::Baseline,
         border_spacing: 0,
         position: Position::Static,
@@ -766,6 +1071,7 @@ impl ComputedStyle {
         Self {
             color: parent.color,
             font_size: parent.font_size,
+            line_height: parent.line_height,
             bold: parent.bold,
             underline: parent.underline,
             text_align: parent.text_align,
@@ -864,7 +1170,24 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 _ => return,
             };
             style.flex_container = lower == "flex" || lower == "inline-flex";
+            style.grid_container = lower == "grid" || lower == "inline-grid";
             style.display = display;
+        }
+        "grid-template-columns" => {
+            let tracks = parse_grid_tracks(value, em);
+            if !tracks.is_empty() {
+                let count = tracks.len().min(6);
+                style.grid_columns = [GridTrack::AUTO; 6];
+                style.grid_columns[..count].copy_from_slice(&tracks[..count]);
+                style.grid_column_count = count as u8;
+            }
+        }
+        "grid-template-rows"
+        | "grid-template-areas"
+        | "grid-auto-flow"
+        | "grid-column"
+        | "grid-row" => {
+            // Accepted but not laid out yet: the columns and source order win.
         }
         "color" => {
             if let Some(c) = parse_color(value) {
@@ -904,6 +1227,67 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             };
             if let Some(px) = px {
                 style.font_size = px.clamp(1, 512);
+            }
+        }
+        "line-height" => match lower.as_str() {
+            "normal" => style.line_height = Length::Auto,
+            _ => match parse_length(value, em, false) {
+                Some(Length::Px(px)) => style.line_height = Length::Px(px.max(0)),
+                Some(Length::Percent(p)) => {
+                    style.line_height =
+                        Length::Px((i64::from(style.font_size) * i64::from(p) / 100_000) as i32);
+                }
+                Some(Length::Auto) | None => {
+                    // A bare number multiplies the element's font size.
+                    if let Some((n, "")) = parse_number(&lower) {
+                        style.line_height =
+                            Length::Px((i64::from(style.font_size) * i64::from(n) / 1000) as i32);
+                    }
+                }
+            },
+        },
+        "box-shadow" => {
+            if lower == "none" {
+                style.shadow = None;
+                return;
+            }
+            // One shadow: offsets/blur/spread in px plus a colour, which may
+            // be an `rgb()`/`rgba()` function with spaces inside.
+            if words.iter().any(|w| w.eq_ignore_ascii_case("inset")) {
+                return;
+            }
+            let color = shadow_color(value);
+            let mut lengths = Vec::new();
+            for word in &words {
+                let signed = word
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '-' || c.is_ascii_digit());
+                if word.contains('(') || !signed {
+                    continue;
+                }
+                if let Some(Length::Px(px)) = parse_length(word, em, false) {
+                    lengths.push(px);
+                }
+            }
+            if lengths.len() >= 2 {
+                style.shadow = Some(BoxShadow {
+                    dx: lengths[0],
+                    dy: lengths[1],
+                    blur: lengths.get(2).copied().unwrap_or(0).max(0),
+                    spread: lengths.get(3).copied().unwrap_or(0),
+                    color: color.unwrap_or(Color::BLACK),
+                });
+            }
+        }
+        "object-fit" => {
+            style.object_fit = match lower.as_str() {
+                "fill" => ObjectFit::Fill,
+                "contain" => ObjectFit::Contain,
+                "cover" => ObjectFit::Cover,
+                "none" => ObjectFit::None,
+                "scale-down" => ObjectFit::ScaleDown,
+                _ => return,
             }
         }
         "font-weight" => match lower.as_str() {
@@ -1226,10 +1610,14 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "display" => {
             style.display = source.display;
             style.flex_container = source.flex_container;
+            style.grid_container = source.grid_container;
+            style.grid_columns = source.grid_columns;
+            style.grid_column_count = source.grid_column_count;
         }
         "color" => style.color = source.color,
         "background" | "background-color" => style.background = source.background,
         "font-size" => style.font_size = source.font_size,
+        "line-height" => style.line_height = source.line_height,
         "font-weight" => style.bold = source.bold,
         "text-align" => style.text_align = source.text_align,
         "text-decoration" => style.underline = source.underline,
@@ -1416,9 +1804,99 @@ pub fn collect_author_css(doc: &Document) -> String {
     css
 }
 
+/// Last definition of `--name` in cascade order wins.
+fn custom_value<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    vars.iter()
+        .rev()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Replaces every `var(--name[, fallback])` in `value`, including nested
+/// ones and variables that expand to other variables.
+///
+/// Returns `None` when a variable is undefined and has no fallback: the
+/// declaration is then invalid at computed-value time, as CSS requires.
+fn substitute_vars(value: &str, vars: &[(String, String)], depth: u8) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    let Some(start) = value.find("var(") else {
+        return Some(String::from(value));
+    };
+    let bytes = value.as_bytes();
+    let mut i = start + 4;
+    let mut level = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => level += 1,
+            b')' => {
+                level -= 1;
+                if level == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let inside = &value[start + 4..i];
+    let (name, fallback) = match inside.split_once(',') {
+        Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
+        None => (inside.trim(), None),
+    };
+    if !name.starts_with("--") || name.len() < 3 {
+        return None;
+    }
+    let replacement = match custom_value(vars, name) {
+        Some(defined) => substitute_vars(defined, vars, depth + 1)?,
+        None => substitute_vars(fallback?, vars, depth + 1)?,
+    };
+    let mut out = String::with_capacity(value.len() + replacement.len());
+    out.push_str(&value[..start]);
+    out.push_str(&replacement);
+    out.push_str(&value[i + 1..]);
+    substitute_vars(&out, vars, depth + 1)
+}
+
+/// Applies one declaration, substituting CSS custom properties first.
+fn apply_declaration(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    vars: &[(String, String)],
+    declaration: &Declaration,
+) {
+    if declaration.value.contains("var(") {
+        if let Some(value) = substitute_vars(&declaration.value, vars, 0) {
+            apply(style, parent, &declaration.name, &value);
+        }
+    } else {
+        apply(style, parent, &declaration.name, &declaration.value);
+    }
+}
+
 /// Runs the cascade over `doc` with the user-agent sheet and `author` sheets.
+///
+/// `@media` queries are evaluated for a 1024×768 viewport; callers that know
+/// their real viewport should use [`cascade_with`].
 pub fn cascade(doc: &Document, user_agent: &Stylesheet, author: &[Stylesheet]) -> StyleMap {
+    cascade_with(doc, user_agent, author, 1024, 768)
+}
+
+/// [`cascade`] with `width`×`height` as the viewport for `@media` queries.
+pub fn cascade_with(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    width: i32,
+    height: i32,
+) -> StyleMap {
     let mut styles: Vec<Option<ComputedStyle>> = alloc::vec![None; doc.len()];
+    // Inherited custom properties per node, in cascade order (later wins).
+    let mut custom: Vec<Vec<(String, String)>> = alloc::vec![Vec::new(); doc.len()];
     for node in doc.descendants(Document::ROOT) {
         let Some(element) = doc.element(node) else {
             continue;
@@ -1434,6 +1912,11 @@ pub fn cascade(doc: &Document, user_agent: &Stylesheet, author: &[Stylesheet]) -
             .chain(author.iter().map(|s| (Level::Author, s)));
         for (level, sheet) in sheets {
             for rule in &sheet.rules {
+                if !rule.media.is_empty()
+                    && !rule.media.iter().any(|query| query.matches(width, height))
+                {
+                    continue;
+                }
                 order += 1;
                 let best = rule
                     .selectors
@@ -1472,13 +1955,36 @@ pub fn cascade(doc: &Document, user_agent: &Stylesheet, author: &[Stylesheet]) -
             matched.push(((lvl, (0, 0, 0), order), d));
         }
         matched.sort_by_key(|(key, _)| *key);
+        let mut vars = doc
+            .parent(node)
+            .and_then(|p| custom.get(p.0))
+            .cloned()
+            .unwrap_or_default();
+        for (_, d) in matched.iter().filter(|(_, d)| d.name.starts_with("--")) {
+            let value = if d.value.contains("var(") {
+                match substitute_vars(&d.value, &vars, 0) {
+                    Some(value) => value,
+                    None => continue,
+                }
+            } else {
+                d.value.clone()
+            };
+            vars.retain(|(name, _)| *name != d.name);
+            vars.push((d.name.clone(), value));
+        }
         let mut style = ComputedStyle::inherit_from(&parent);
         // font-size first: em lengths in other properties depend on it.
-        for (_, d) in matched.iter().filter(|(_, d)| d.name == "font-size") {
-            apply(&mut style, &parent, &d.name, &d.value);
+        for (_, d) in matched
+            .iter()
+            .filter(|(_, d)| !d.name.starts_with("--") && d.name == "font-size")
+        {
+            apply_declaration(&mut style, &parent, &vars, d);
         }
-        for (_, d) in matched.iter().filter(|(_, d)| d.name != "font-size") {
-            apply(&mut style, &parent, &d.name, &d.value);
+        for (_, d) in matched
+            .iter()
+            .filter(|(_, d)| !d.name.starts_with("--") && d.name != "font-size")
+        {
+            apply_declaration(&mut style, &parent, &vars, d);
         }
         for side in &mut style.border {
             if side.color.is_none() {
@@ -1486,6 +1992,7 @@ pub fn cascade(doc: &Document, user_agent: &Stylesheet, author: &[Stylesheet]) -
             }
         }
         styles[node.0] = Some(style);
+        custom[node.0] = vars;
     }
     StyleMap { styles }
 }
@@ -1573,17 +2080,27 @@ mod tests {
              h1, .t { color: blue; margin: 0 auto !important }\n\
              a:hover { color: red }\n p{color:green;;bogus}",
         );
-        assert_eq!(sheet.rules.len(), 2);
-        assert_eq!(sheet.rules[0].selectors.len(), 2);
+        // @import is skipped; @media is kept with its condition.
+        assert_eq!(sheet.rules.len(), 3);
+        assert_eq!(sheet.rules[0].selectors.len(), 1);
         assert_eq!(
-            sheet.rules[0].declarations[1],
+            sheet.rules[0].media,
+            alloc::vec![MediaQuery {
+                negated: false,
+                parts: alloc::vec![MediaPart::Screen]
+            }]
+        );
+        assert_eq!(sheet.rules[1].selectors.len(), 2);
+        assert!(sheet.rules[1].media.is_empty());
+        assert_eq!(
+            sheet.rules[1].declarations[1],
             Declaration {
                 name: "margin".into(),
                 value: "0 auto".into(),
                 important: true
             }
         );
-        assert_eq!(sheet.rules[1].declarations.len(), 1);
+        assert_eq!(sheet.rules[2].declarations.len(), 1);
     }
 
     #[test]
@@ -1662,5 +2179,157 @@ mod tests {
         assert_eq!(sb.radius, Length::Percent(50_000));
         // Not inherited.
         assert_eq!(map.get(body).unwrap().radius, Length::Px(0));
+    }
+
+    #[test]
+    fn root_custom_properties_expand_through_var() {
+        let mut d = Document::new();
+        let html = d.append_element(Document::ROOT, "html", Vec::new());
+        let body = d.append_element(html, "body", Vec::new());
+        let div = d.append_element(body, "div", Vec::new());
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet(
+            ":root { --base: 20px; --accent: rgb(1, 2, 3); --alias: var(--base) }\n\
+             body { font-size: var(--base); color: var(--accent) }\n\
+             div { font-size: var(--alias); color: var(--missing, #0a0b0c) }\n\
+             p { color: var(--undefined); font-size: 9px }",
+        );
+        let map = cascade(&d, &ua, &[author]);
+        let b = map.get(body).unwrap();
+        assert_eq!(b.font_size, 20);
+        assert_eq!(b.color, Color::rgb(1, 2, 3));
+        let s = map.get(div).unwrap();
+        assert_eq!(s.font_size, 20);
+        assert_eq!(s.color, Color::rgb(0x0a, 0x0b, 0x0c));
+    }
+
+    #[test]
+    fn grid_template_columns_parses_tracks_and_repeat() {
+        let (d, ids) = doc(&[("html", "", ""), ("body", "", ""), ("div", "", "")]);
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet(
+            "div { display: grid; grid-template-columns: 100px 1fr 2fr; gap: 10px }",
+        );
+        let map = cascade(&d, &ua, &[author]);
+        let style = map.get(ids[2]).unwrap();
+        assert!(style.grid_container);
+        assert_eq!(style.grid_column_count, 3);
+        assert_eq!(
+            style.grid_columns[0],
+            GridTrack {
+                length: Length::Px(100),
+                fr: 0
+            }
+        );
+        assert_eq!(style.grid_columns[1].fr, 1000);
+        assert_eq!(style.grid_columns[2].fr, 2000);
+        let author =
+            parse_stylesheet("div { display: grid; grid-template-columns: repeat(3, 1fr) }");
+        let map = cascade(&d, &ua, &[author]);
+        let style = map.get(ids[2]).unwrap();
+        assert!(style.grid_container);
+        assert_eq!(style.grid_column_count, 3);
+        assert_eq!(style.grid_columns[2].fr, 1000);
+    }
+
+    #[test]
+    fn box_shadow_parses_offsets_blur_spread_and_color() {
+        let (d, ids) = doc(&[("html", "", ""), ("body", "", ""), ("div", "", "")]);
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet("div { box-shadow: 4px 6px 2px 1px rgba(1, 2, 3, 0.5) }");
+        let map = cascade(&d, &ua, &[author]);
+        let shadow = map.get(ids[2]).unwrap().shadow.unwrap();
+        assert_eq!(
+            (shadow.dx, shadow.dy, shadow.blur, shadow.spread),
+            (4, 6, 2, 1)
+        );
+        assert_eq!(
+            shadow.color,
+            parse_color("rgba(1, 2, 3, 0.5)").unwrap(),
+            "the colour function may contain spaces"
+        );
+        let author = parse_stylesheet("div { box-shadow: none }");
+        let map = cascade(&d, &ua, &[author]);
+        assert!(map.get(ids[2]).unwrap().shadow.is_none());
+    }
+
+    #[test]
+    fn object_fit_parses_and_is_not_inherited() {
+        let (d, ids) = doc(&[("html", "", ""), ("body", "", ""), ("img", "", "")]);
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet("body { object-fit: contain } img { object-fit: cover }");
+        let map = cascade(&d, &ua, &[author]);
+        assert_eq!(map.get(ids[2]).unwrap().object_fit, ObjectFit::Cover);
+        assert_eq!(map.get(ids[1]).unwrap().object_fit, ObjectFit::Contain);
+        let (d, ids) = doc(&[("html", "", ""), ("body", "", ""), ("div", "", "")]);
+        let author = parse_stylesheet("body { object-fit: scale-down }");
+        let map = cascade(&d, &ua, &[author]);
+        assert_eq!(map.get(ids[2]).unwrap().object_fit, ObjectFit::Fill);
+    }
+
+    #[test]
+    fn media_queries_match_the_viewport() {
+        let mut d = Document::new();
+        let html = d.append_element(Document::ROOT, "html", Vec::new());
+        let body = d.append_element(html, "body", Vec::new());
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet(
+            "body { color: #000000 }\n\
+             @media (max-width: 600px) { body { color: #ff0000 } }\n\
+             @media (min-width: 700px) and (prefers-color-scheme: light) \
+             { body { font-size: 30px } }\n\
+             @media print { body { font-size: 5px } }\n\
+             @media (forced-colors: active) { body { font-size: 6px } }\n\
+             @media (prefers-color-scheme: dark) { body { color: #00ff00 } }",
+        );
+        let narrow = cascade_with(&d, &ua, &[author.clone()], 500, 400);
+        let b = narrow.get(body).unwrap();
+        assert_eq!(b.color, Color::rgb(255, 0, 0));
+        assert_eq!(b.font_size, 16);
+        let wide = cascade_with(&d, &ua, &[author], 800, 600);
+        let b = wide.get(body).unwrap();
+        assert_eq!(b.color, Color::rgb(0, 0, 0));
+        assert_eq!(b.font_size, 30);
+    }
+
+    #[test]
+    fn line_height_accepts_numbers_lengths_and_percentages() {
+        let mut d = Document::new();
+        let html = d.append_element(Document::ROOT, "html", Vec::new());
+        let body = d.append_element(html, "body", Vec::new());
+        let div = d.append_element(body, "div", Vec::new());
+        let span = d.append_element(body, "span", Vec::new());
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet(
+            "body { font-size: 20px; line-height: 1.5 }\n\
+             div { line-height: 24px }\n\
+             span { line-height: 150% }\n\
+             p { line-height: normal }",
+        );
+        let map = cascade(&d, &ua, &[author]);
+        assert_eq!(map.get(body).unwrap().line_height, Length::Px(30));
+        assert_eq!(map.get(div).unwrap().line_height, Length::Px(24));
+        assert_eq!(map.get(span).unwrap().line_height, Length::Px(30));
+    }
+
+    #[test]
+    fn undefined_var_without_fallback_is_invalid_at_computed_value_time() {
+        let mut d = Document::new();
+        let html = d.append_element(Document::ROOT, "html", Vec::new());
+        let body = d.append_element(html, "body", Vec::new());
+        let div = d.append_element(body, "div", Vec::new());
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet(
+            "body { color: #123456; font-size: 13px }\n\
+             html { color: #654321 }\n\
+             div { color: var(--nope); font-size: var(--nope) }",
+        );
+        let map = cascade(&d, &ua, &[author]);
+        assert_eq!(map.get(body).unwrap().font_size, 13);
+        assert_eq!(map.get(body).unwrap().color, Color::rgb(0x12, 0x34, 0x56));
+        // The declarations are dropped, so the inherited values apply.
+        let s = map.get(div).unwrap();
+        assert_eq!(s.font_size, 13);
+        assert_eq!(s.color, Color::rgb(0x12, 0x34, 0x56));
     }
 }

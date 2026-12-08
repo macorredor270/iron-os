@@ -492,6 +492,15 @@ pub fn unmap_user(directory: u64, virtual_address: u64) {
     }
 }
 
+/// Whether a user page has a mapping, even when its protection cleared PRESENT.
+pub fn user_mapped(directory: u64, virtual_address: u64) -> bool {
+    user_entry(directory, virtual_address).is_some_and(|entry| {
+        // SAFETY: valid leaf entry.
+        let value = unsafe { entry.read_volatile() };
+        value & USER != 0 && value & ADDRESS_MASK != 0
+    })
+}
+
 /// Physical address behind a user address, checking user (and write) rights.
 pub fn user_translate(directory: u64, virtual_address: u64, write: bool) -> Option<u64> {
     let entry = user_entry(directory, virtual_address)?;
@@ -549,17 +558,26 @@ pub fn clone_address_space(directory: u64) -> Option<u64> {
 }
 
 /// Updates user-page write protection if `virtual_address` is mapped.
-pub fn protect_user(directory: u64, virtual_address: u64, writable: bool, _executable: bool) {
+pub fn protect_user(
+    directory: u64,
+    virtual_address: u64,
+    readable: bool,
+    writable: bool,
+    _executable: bool,
+) {
     let Some(entry) = user_entry(directory, virtual_address) else {
         return;
     };
     // SAFETY: valid user leaf entry.
     unsafe {
         let value = entry.read_volatile();
-        if value & PRESENT == 0 || value & USER == 0 {
+        if value & USER == 0 {
             return;
         }
-        let mut flags = PRESENT | USER;
+        let mut flags = USER;
+        if readable {
+            flags |= PRESENT;
+        }
         if writable {
             flags |= WRITABLE;
         }

@@ -446,7 +446,7 @@ impl Engine {
             match self.call_function(task.callback, receiver, alloc::vec![task.value]) {
                 Ok(value) => {
                     if let Some(child) = task.child {
-                        self.settle_promise(child, 1.0, value);
+                        self.settle_with_value(child, value);
                     }
                 }
                 Err(error) => match task.child {
@@ -476,6 +476,50 @@ impl Engine {
             state,
             catching,
         });
+    }
+
+    /// Fulfil `child` with `value`, adopting it when it is a promise.
+    ///
+    /// A `then` callback that returns a promise must chain: the child settles
+    /// with the returned promise's outcome, not with the promise object.
+    fn settle_with_value(&mut self, child: ObjId, value: Value) {
+        if let Value::Object(source) = &value
+            && *source != child
+            && let Value::Number(state) = self.heap.get_property(*source, "$state")
+        {
+            let settled = self.heap.get_property(*source, "$value");
+            if state == 1.0 {
+                return self.settle_promise(child, 1.0, settled);
+            }
+            if state == 2.0 {
+                return self.settle_promise(child, 2.0, settled);
+            }
+            // Still pending: forward its outcome to `child`. A nullish
+            // callback only passes the state and value along.
+            let pair = self.heap_mut().alloc_array(vec![
+                Value::Undefined,
+                Value::Object(child),
+                Value::Bool(false),
+            ]);
+            let list = match self.heap().get_property(*source, "$cb") {
+                Value::Object(list) if matches!(self.heap().get(list), Some(Object::Array(_))) => {
+                    list
+                }
+                _ => {
+                    let list = self.heap_mut().alloc_array(Vec::new());
+                    self.heap_mut()
+                        .set_property(*source, "$cb", Value::Object(list));
+                    list
+                }
+            };
+            let mut entries = self.heap().array_elements(list).unwrap_or_default();
+            entries.push(Value::Object(pair));
+            if let Some(slot) = self.heap_mut().array_mut(list) {
+                *slot = entries;
+            }
+            return;
+        }
+        self.settle_promise(child, 1.0, value);
     }
 
     /// Record that `id` is fulfilled (`1.0`) or rejected (`2.0`).

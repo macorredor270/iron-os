@@ -1,7 +1,7 @@
 //! Block device backend: VirtIO when the machine provides one, otherwise the
 //! first AHCI SATA disk. The cache and ext2 talk to this module only.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 const NONE: u8 = 0;
 const VIRTIO: u8 = 1;
@@ -18,6 +18,42 @@ const GUARDIAN_SYSTEM_LBA: u64 = GUARDIAN_ZONE_LBA + GUARDIAN_ZONE_SECTORS;
 const SECTOR_SIZE: u64 = 512;
 
 static GUARDIAN: AtomicBool = AtomicBool::new(false);
+
+// Contadores del despachador: la unidad de las métricas de almacenamiento.
+static READ_OPS: AtomicU64 = AtomicU64::new(0);
+static WRITE_OPS: AtomicU64 = AtomicU64::new(0);
+static BYTES_READ: AtomicU64 = AtomicU64::new(0);
+static BYTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+static ERRORS: AtomicU64 = AtomicU64::new(0);
+static RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// (read ops, write ops, bytes read, bytes written, flushes, errors, retries).
+pub fn stats() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        READ_OPS.load(Ordering::Relaxed),
+        WRITE_OPS.load(Ordering::Relaxed),
+        BYTES_READ.load(Ordering::Relaxed),
+        BYTES_WRITTEN.load(Ordering::Relaxed),
+        FLUSHES.load(Ordering::Relaxed),
+        ERRORS.load(Ordering::Relaxed),
+        RETRIES.load(Ordering::Relaxed),
+    )
+}
+
+fn capacity_bytes() -> Option<u64> {
+    info()?.0.checked_mul(SECTOR_SIZE)
+}
+
+fn in_range(offset: u64, length: usize) -> bool {
+    let Some(capacity) = capacity_bytes() else {
+        return false;
+    };
+    match offset.checked_add(length as u64) {
+        Some(end) => end <= capacity,
+        None => false,
+    }
+}
 
 pub fn init() -> Result<bool, &'static str> {
     if crate::virtio_blk::init()? {
@@ -114,31 +150,102 @@ pub fn info() -> Option<(u64, bool, bool)> {
 }
 
 pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<(), &'static str> {
-    match BACKEND.load(Ordering::Acquire) {
-        VIRTIO => crate::virtio_blk::read_bytes(offset, output),
-        AHCI => crate::ahci::read_bytes(offset, output),
-        NVME => crate::nvme::read_bytes(offset, output),
-        _ => Err("no block device"),
+    if !in_range(offset, output.len()) {
+        ERRORS.fetch_add(1, Ordering::Relaxed);
+        return Err("block read is outside the device");
+    }
+    let mut attempt = 0u32;
+    loop {
+        let result = match BACKEND.load(Ordering::Acquire) {
+            VIRTIO => crate::virtio_blk::read_bytes(offset, output),
+            AHCI => crate::ahci::read_bytes(offset, output),
+            NVME => crate::nvme::read_bytes(offset, output),
+            _ => Err("no block device"),
+        };
+        match result {
+            Ok(()) => {
+                READ_OPS.fetch_add(1, Ordering::Relaxed);
+                BYTES_READ.fetch_add(output.len() as u64, Ordering::Relaxed);
+                return Ok(());
+            }
+            Err(message) if attempt == 0 => {
+                RETRIES.fetch_add(1, Ordering::Relaxed);
+                attempt = 1;
+                let _ = message;
+            }
+            Err(message) => {
+                ERRORS.fetch_add(1, Ordering::Relaxed);
+                return Err(message);
+            }
+        }
     }
 }
 
 pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
     if guarded_range(offset, input.len()) {
+        ERRORS.fetch_add(1, Ordering::Relaxed);
         return Err("write into the Guardian protected zone was refused");
     }
-    match BACKEND.load(Ordering::Acquire) {
-        VIRTIO => crate::virtio_blk::write_bytes(offset, input),
-        AHCI => crate::ahci::write_bytes(offset, input),
-        NVME => crate::nvme::write_bytes(offset, input),
-        _ => Err("no block device"),
+    if !in_range(offset, input.len()) {
+        ERRORS.fetch_add(1, Ordering::Relaxed);
+        return Err("block write is outside the device");
+    }
+    let mut attempt = 0u32;
+    loop {
+        let result = match BACKEND.load(Ordering::Acquire) {
+            VIRTIO => crate::virtio_blk::write_bytes(offset, input),
+            AHCI => crate::ahci::write_bytes(offset, input),
+            NVME => crate::nvme::write_bytes(offset, input),
+            _ => Err("no block device"),
+        };
+        match result {
+            Ok(()) => {
+                WRITE_OPS.fetch_add(1, Ordering::Relaxed);
+                BYTES_WRITTEN.fetch_add(input.len() as u64, Ordering::Relaxed);
+                return Ok(());
+            }
+            Err(message) if attempt == 0 => {
+                RETRIES.fetch_add(1, Ordering::Relaxed);
+                attempt = 1;
+                let _ = message;
+            }
+            Err(message) => {
+                ERRORS.fetch_add(1, Ordering::Relaxed);
+                return Err(message);
+            }
+        }
     }
 }
 
 pub fn flush() -> Result<(), &'static str> {
-    match BACKEND.load(Ordering::Acquire) {
+    let result = match BACKEND.load(Ordering::Acquire) {
         VIRTIO => crate::virtio_blk::flush(),
         AHCI => crate::ahci::flush(),
         NVME => crate::nvme::flush(),
         _ => Err("no block device"),
+    };
+    match result {
+        Ok(()) => {
+            FLUSHES.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(message) => {
+            ERRORS.fetch_add(1, Ordering::Relaxed);
+            Err(message)
+        }
     }
+}
+
+/// Error-recovery probe: an out-of-range read must fail cleanly (counted as an
+/// error) and a valid sector must still be readable afterwards, so a bad range
+/// never wedges the device or panics the kernel.
+pub fn error_test() -> Result<bool, &'static str> {
+    let before = ERRORS.load(Ordering::Relaxed);
+    let sectors = info().ok_or("no block device")?.0;
+    let mut byte = [0u8; 1];
+    let rejected = read_bytes(sectors.saturating_mul(SECTOR_SIZE), &mut byte).is_err();
+    let counted = ERRORS.load(Ordering::Relaxed) == before + 1;
+    let mut probe = [0u8; SECTOR_SIZE as usize];
+    let usable = read_bytes(0, &mut probe).is_ok();
+    Ok(rejected && counted && usable)
 }

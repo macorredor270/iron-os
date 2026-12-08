@@ -97,11 +97,21 @@ pub trait Platform: Sync {
         executable: bool,
     ) -> bool;
     /// Updates page protection flags on an already mapped user page.
-    fn protect_user(&self, root: u64, address: u64, writable: bool, executable: bool);
+    fn protect_user(
+        &self,
+        root: u64,
+        address: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    );
     /// Unmaps a page and frees its frame.
     fn unmap_user(&self, root: u64, address: u64);
     /// Physical address behind a user address, checking user (and write) access.
     fn user_translate(&self, root: u64, address: u64, write: bool) -> Option<u64>;
+    /// Whether a user page has a mapping, regardless of its protection bits
+    /// (a PROT_NONE page is mapped but not present).
+    fn user_mapped(&self, root: u64, address: u64) -> bool;
     fn phys_to_virt(&self, physical: u64) -> *mut u8;
     fn allocate_frame(&self) -> Option<u64>;
     fn free_frame(&self, physical: u64);
@@ -416,7 +426,14 @@ impl UserSpace for Context {
         self.process.resident_pages = self.process.resident_pages.saturating_sub(removed);
     }
 
-    fn protect(&mut self, address: u64, length: u64, writable: bool, executable: bool) -> bool {
+    fn protect(
+        &mut self,
+        address: u64,
+        length: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) -> bool {
         let arch = platform();
         let start = address & !(PAGE - 1);
         let Some(end) = address.checked_add(length) else {
@@ -424,23 +441,21 @@ impl UserSpace for Context {
         };
         let mut page = start;
         while page < end {
-            if arch.user_translate(self.root, page, false).is_none() {
+            if !self.user_mapped(page) {
                 return false;
             }
             page += PAGE;
         }
         let mut page = start;
         while page < end {
-            arch.protect_user(self.root, page, writable, executable);
+            arch.protect_user(self.root, page, readable, writable, executable);
             page += PAGE;
         }
         true
     }
 
     fn user_mapped(&self, address: u64) -> bool {
-        platform()
-            .user_translate(self.root, address, false)
-            .is_some()
+        platform().user_mapped(self.root, address)
     }
 
     fn console_write(&mut self, bytes: &[u8]) {
@@ -501,6 +516,22 @@ impl UserSpace for Context {
 
     fn stat_layout(&self) -> StatLayout {
         platform().abi().stat
+    }
+
+    fn physical_address(&self, address: u64) -> Option<u64> {
+        platform().user_translate(self.root, address, false)
+    }
+
+    fn signal_pending(&self) -> bool {
+        // Outside `linux::dispatch` there is no snapshot to consult; the
+        // syscall path records `(pid, blocked, ignored)` before moving the
+        // process state out of the context.
+        let Some((pid, blocked, ignored)) = self.signal_view else {
+            return false;
+        };
+        PROC_TABLE
+            .lock()
+            .has_unblocked_signals(pid, blocked, ignored)
     }
 }
 
@@ -689,7 +720,11 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         brk_end: context.process.brk_end,
         mmap_top: context.process.mmap_top,
         exit_code: None,
-        files: context.process.files.clone(),
+        files: if flags & CLONE_FILES != 0 {
+            context.process.files.clone()
+        } else {
+            Arc::new(SpinLock::new(context.process.files.lock().clone()))
+        },
         cwd: context.process.cwd,
         umask: context.process.umask,
         executable: context.process.executable.clone(),
@@ -1060,7 +1095,14 @@ fn finish(code: i32, wait_status: i32) -> ! {
         // as pthread_join and glibc expect. Failure is ignored, as in Linux.
         let address = context.process.clear_child_tid;
         if address != 0 && context.copy_to_user(address, &0u32.to_le_bytes()) {
+            // Linux wakes the futex with the shared flag, so a joiner that only
+            // reads the word does not block; wake both keys, because a shared
+            // futex on an anonymous private page has no physical key and glibc
+            // also waits privately in other paths.
             sched::wake_limit(crate::linux::futex_channel(tgid, address), 1);
+            if let Some(physical) = context.physical_address(address) {
+                sched::wake_limit(crate::linux::futex_shared_channel(physical), 1);
+            }
         }
         accounting = (
             context.process.peak_pages.saturating_mul(4),

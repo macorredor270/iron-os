@@ -125,10 +125,11 @@ glibc_test() {
         echo "SKIP: $arch static glibc program (static glibc for $arch not available)"
         return 0
     fi
-    # Some rolling distributions ship static glibc archives compiled with AVX.
-    # IRON has no AVX/XSAVE context switching yet, and the x86-32 reference CPU
-    # (Atom N270) has no AVX either. Do not execute such a host libc in QEMU.
-    if command -v objdump >/dev/null \
+    # x86-32 (Atom N270 reference CPU) has no AVX; skip AVX-using glibc there.
+    # x86-64 now enables AVX (CR4.OSXSAVE + XCR0) so an AVX-using host glibc
+    # can run single-threaded (YMM_H save/restore across switches is still a
+    # later block).
+    if [ "$arch" != "x86_64" ] && command -v objdump >/dev/null \
         && objdump -d "$dir/hello-glibc" 2>/dev/null \
             | grep -E '^[[:space:]]*[[:xdigit:]]+:[[:space:]]+([[:xdigit:]]{2}[[:space:]]+)+v[a-z0-9]+[[:space:]]' >/dev/null; then
         echo "SKIP: $arch static glibc (host libc contains AVX instructions; IRON target has no AVX/XSAVE state support)"

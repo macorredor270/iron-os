@@ -315,6 +315,38 @@ impl iron_core::Console for X86Console {
                 serial::write_str("\n");
                 true
             }
+            "disk-stats" => {
+                let (reads, writes, read_bytes, write_bytes, flushes, errors, retries) =
+                    block::stats();
+                serial::write_str("[INFO] disk reads=");
+                serial::write_dec(reads);
+                serial::write_str(" writes=");
+                serial::write_dec(writes);
+                serial::write_str(" bytes-read=");
+                serial::write_dec(read_bytes);
+                serial::write_str(" bytes-written=");
+                serial::write_dec(write_bytes);
+                serial::write_str(" flushes=");
+                serial::write_dec(flushes);
+                serial::write_str(" errors=");
+                serial::write_dec(errors);
+                serial::write_str(" retries=");
+                serial::write_dec(retries);
+                serial::write_str("\n");
+                true
+            }
+            "disk-error-test" => {
+                match block::error_test() {
+                    Ok(true) => serial::write_str("[OK] DISK-ERROR-RECOVERY-OK\n"),
+                    Ok(false) => serial::write_str("[FAIL] disk error recovery was incomplete\n"),
+                    Err(message) => {
+                        serial::write_str("[FAIL] disk error recovery: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
             "mount-ext2" => {
                 match ext2::mount_vfs() {
                     Ok(files) => {
@@ -451,6 +483,52 @@ impl iron_core::Console for X86Console {
                     Ok(false) => serial::write_str("[OK] EXT2-LIVE-WRITE-OK (reboot to verify)\n"),
                     Err(message) => {
                         serial::write_str("[FAIL] ext2 live mount test: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
+            "ext4-sparse-check" => {
+                match ext2::sparse_read_test() {
+                    Ok((holes, unwritten)) => {
+                        serial::write_str("[OK] EXT4-SPARSE-OK holes=");
+                        serial::write_dec(holes);
+                        serial::write_str(" unwritten=");
+                        serial::write_dec(unwritten);
+                        serial::write_str("\n");
+                    }
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext4 sparse read: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
+            "ext4-big-test" => {
+                match ext2::big_extent_test() {
+                    Ok(true) => serial::write_str("[OK] EXT4-BIG-PERSIST-OK\n"),
+                    Ok(false) => serial::write_str("[OK] EXT4-BIG-WRITE-OK (reboot to verify)\n"),
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext4 fragmented write: ");
+                        serial::write_str(message);
+                        serial::write_str("\n");
+                    }
+                }
+                true
+            }
+            "ext4-index-test" => {
+                match ext2::index_directory_test() {
+                    Ok((indexed, entries)) => {
+                        serial::write_str("[OK] EXT4-INDEX-OK indexed=");
+                        serial::write_str(if indexed { "1" } else { "0" });
+                        serial::write_str(" entries=");
+                        serial::write_dec(entries as u64);
+                        serial::write_str("\n");
+                    }
+                    Err(message) => {
+                        serial::write_str("[FAIL] ext4 indexed directory: ");
                         serial::write_str(message);
                         serial::write_str("\n");
                     }

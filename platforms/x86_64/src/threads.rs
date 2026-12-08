@@ -41,8 +41,36 @@ iron_thread_start:             // r12 = entry, r13 = argument
 "#
 );
 
+global_asm!(
+    r#"
+    .section .text
+    .global iron_switch_xsave
+iron_switch_xsave:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4112
+    xsave64 [rsp]
+    mov [rdi], rsp
+    mov rsp, rsi
+    xrstor64 [rsp]
+    add rsp, 4112
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+"#
+);
+
 unsafe extern "C" {
     fn iron_switch(save: *mut usize, load: usize);
+    fn iron_switch_xsave(save: *mut usize, load: usize);
     fn iron_thread_start();
 }
 
@@ -54,6 +82,35 @@ extern "C" fn iron_thread_exit() -> ! {
 unsafe fn switch(save: *mut usize, load: usize) {
     // SAFETY: forwarded scheduler contract.
     unsafe { iron_switch(save, load) };
+}
+
+unsafe fn switch_xsave(save: *mut usize, load: usize) {
+    // SAFETY: forwarded scheduler contract.
+    unsafe { iron_switch_xsave(save, load) };
+}
+
+fn prepare_xsave(top: usize, entry: fn(usize), argument: usize) -> usize {
+    let top = top & !0x3f;
+    let frame = [
+        0,                                       // r15
+        0,                                       // r14
+        argument,                                // r13
+        entry as usize,                          // r12
+        0,                                       // rbx
+        0,                                       // rbp
+        iron_thread_start as *const () as usize, // return address of iron_switch
+    ];
+    let registers = top - size_of_val(&frame);
+    let start = registers - 4112;
+    // SAFETY: the stack memory belongs to the new thread and is unused.
+    unsafe {
+        core::ptr::copy_nonoverlapping(frame.as_ptr(), registers as *mut usize, frame.len());
+        core::ptr::write_bytes(start as *mut u8, 0, 4112);
+        (start as *mut u16).write(0x037f);
+        ((start + 24) as *mut u32).write(0x1f80);
+        ((start + 512) as *mut u64).write(0x7);
+    }
+    start
 }
 
 /// Size of the FXSAVE area plus padding kept below the saved registers.
@@ -86,12 +143,17 @@ fn prepare(top: usize, entry: fn(usize), argument: usize) -> usize {
     start
 }
 
-/// Lets user programs use SSE: CR0.EM off, CR0.MP on, CR4.OSFXSR and
-/// CR4.OSXMMEXCPT on. AVX stays disabled (no OSXSAVE), so programs only see
-/// the state FXSAVE covers.
+/// Lets user programs use SSE and, when the CPU supports it, AVX: CR0.EM off,
+/// CR0.MP on, CR4.OSFXSR/OSXMMEXCPT on and, if AVX is available, CR4.OSXSAVE
+/// plus XCR0 = x87 | SSE | AVX. FXSAVE still covers the context switch, so
+/// multi-threaded AVX state is not preserved yet (single-threaded glibc can
+/// run; full XSAVE is a later block).
 pub fn enable_sse() {
     // SAFETY: control-register setup during boot.
     unsafe {
+        let cpuid1 = core::arch::x86_64::__cpuid(1);
+        let has_avx = (cpuid1.ecx & (1 << 28)) != 0;
+        let has_osxsave = (cpuid1.ecx & (1 << 27)) != 0;
         asm!(
             "mov {tmp}, cr0",
             "and {tmp}, ~(1 << 2)",
@@ -100,10 +162,28 @@ pub fn enable_sse() {
             "mov {tmp}, cr4",
             "or {tmp}, (1 << 9) | (1 << 10)",
             "mov cr4, {tmp}",
-            "fninit",
             tmp = out(reg) _,
             options(nostack)
         );
+        if has_avx && has_osxsave {
+            // Enable OSXSAVE so XSETBV works.
+            asm!(
+                "mov {tmp}, cr4",
+                "or {tmp}, 1 << 18",
+                "mov cr4, {tmp}",
+                tmp = out(reg) _,
+                options(nostack)
+            );
+            // XCR0 = x87 (bit 0) | SSE (bit 1) | AVX (bit 2).
+            asm!(
+                "xsetbv",
+                in("eax") 0x7u32,
+                in("edx") 0u32,
+                in("ecx") 0u32,
+                options(nostack)
+            );
+        }
+        asm!("fninit", options(nostack));
     }
 }
 
@@ -128,10 +208,20 @@ fn wait_for_interrupt() {
 
 pub fn init(hz: u64) {
     enable_sse();
+    let cpuid1 = core::arch::x86_64::__cpuid(1);
+    let has_avx = (cpuid1.ecx & (1 << 28)) != 0 && (cpuid1.ecx & (1 << 27)) != 0;
+    let (sw, prep): (
+        unsafe fn(*mut usize, usize),
+        fn(usize, fn(usize), usize) -> usize,
+    ) = if has_avx {
+        (switch_xsave, prepare_xsave)
+    } else {
+        (switch, prepare)
+    };
     sched::init(
         ArchOps {
-            switch,
-            prepare,
+            switch: sw,
+            prepare: prep,
             disable_interrupts,
             restore_interrupts,
             wait_for_interrupt,

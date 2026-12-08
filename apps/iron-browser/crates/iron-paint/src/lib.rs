@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
 use iron_layout::{
-    ADVANCE, ASCENT_PAD, Color, Face, Layout, LayoutBox, Marker, Rect, TextFragment,
+    ADVANCE, ASCENT_PAD, Color, Face, Layout, LayoutBox, Marker, ObjectFit, Rect, TextFragment,
 };
 
 /// Largest canvas accepted by the rasterizer, in pixels.
@@ -59,10 +59,18 @@ pub enum DisplayItem {
         y: i32,
         color: Color,
     },
-    /// A decoded image scaled into `rect`.
+    /// A decoded image scaled into `rect` according to `fit`.
     Image {
         rect: Rect,
         image: Rc<Image>,
+        fit: ObjectFit,
+    },
+    /// A `box-shadow`, blurred when `blur` is greater than zero.
+    Shadow {
+        rect: Rect,
+        radius: i32,
+        blur: i32,
+        color: Color,
     },
 }
 
@@ -78,6 +86,7 @@ impl DisplayItem {
         match self {
             DisplayItem::Rect { rect, .. }
             | DisplayItem::Image { rect, .. }
+            | DisplayItem::Shadow { rect, .. }
             | DisplayItem::RoundRect { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
@@ -103,6 +112,7 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'
             list.push(DisplayItem::Image {
                 rect: f.rect,
                 image,
+                fit: f.style.object_fit,
             });
         }
         return;
@@ -172,6 +182,22 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         .resolve(bb.w.min(bb.h))
         .unwrap_or(0)
         .min(bb.w.min(bb.h) / 2);
+    if let Some(shadow) = b.style.shadow {
+        let color = fade(shadow.color, alpha);
+        if color.a > 0 && bb.w > 0 && bb.h > 0 {
+            list.push(DisplayItem::Shadow {
+                rect: Rect {
+                    x: bb.x + shadow.dx - shadow.spread,
+                    y: bb.y + shadow.dy - shadow.spread,
+                    w: bb.w + shadow.spread * 2,
+                    h: bb.h + shadow.spread * 2,
+                },
+                radius: (radius + shadow.spread).max(0),
+                blur: shadow.blur,
+                color,
+            });
+        }
+    }
     if radius > 0 && bb.w > 0 && bb.h > 0 {
         // One ring width and colour for all sides (the widest side's).
         let e = b.border;
@@ -336,9 +362,18 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                     logo::HEIGHT
                 ));
             }
-            DisplayItem::Image { rect, image } => out.push_str(&format!(
-                "image x={} y={} w={} h={} from {}x{}\n",
+            DisplayItem::Image { rect, image, fit } => out.push_str(&format!(
+                "image x={} y={} w={} h={} from {}x{} {fit:?}\n",
                 rect.x, rect.y, rect.w, rect.h, image.width, image.height
+            )),
+            DisplayItem::Shadow {
+                rect,
+                radius,
+                blur,
+                color,
+            } => out.push_str(&format!(
+                "shadow x={} y={} w={} h={} radius={radius} blur={blur} {color}\n",
+                rect.x, rect.y, rect.w, rect.h
             )),
         }
     }
@@ -359,6 +394,57 @@ impl core::fmt::Display for PaintError {
         match self {
             Self::CanvasTooLarge { width, height } => {
                 write!(f, "canvas {width}x{height} exceeds {MAX_PIXELS} pixels")
+            }
+        }
+    }
+}
+
+/// Destination rectangle and optional crop for `object-fit` inside `rect`.
+fn fitted_image(rect: Rect, image: &Image, fit: ObjectFit) -> (Rect, Option<Rect>) {
+    if rect.w <= 0 || rect.h <= 0 || image.width == 0 || image.height == 0 {
+        return (rect, None);
+    }
+    let (iw, ih) = (image.width as i64, image.height as i64);
+    let (bw, bh) = (rect.w as i64, rect.h as i64);
+    let center = |w: i64, h: i64| Rect {
+        x: rect.x + (bw - w) as i32 / 2,
+        y: rect.y + (bh - h) as i32 / 2,
+        w: w as i32,
+        h: h as i32,
+    };
+    let scale_by_width = || (bw, ih * bw / iw);
+    let scale_by_height = || (iw * bh / ih, bh);
+    // The box is wider than the image (aspect ratio) when this holds.
+    let wide_box = bw * ih > bh * iw;
+    match fit {
+        ObjectFit::Fill => (rect, None),
+        ObjectFit::Contain => {
+            let (w, h) = if wide_box {
+                scale_by_height()
+            } else {
+                scale_by_width()
+            };
+            (center(w, h), None)
+        }
+        ObjectFit::Cover => {
+            let (w, h) = if wide_box {
+                scale_by_width()
+            } else {
+                scale_by_height()
+            };
+            (center(w, h), Some(rect))
+        }
+        ObjectFit::None => (center(iw, ih), Some(rect)),
+        ObjectFit::ScaleDown => {
+            let (w, h) = if wide_box {
+                scale_by_height()
+            } else {
+                scale_by_width()
+            };
+            if w >= iw {
+                (center(iw, ih), Some(rect))
+            } else {
+                (center(w, h), None)
             }
         }
     }
@@ -592,12 +678,54 @@ impl Canvas {
     /// Draws `image` scaled to `rect` (bilinear), blending its alpha over
     /// what is below; clipped to the canvas.
     pub fn draw_image(&mut self, rect: Rect, image: &Image) {
+        self.draw_image_clipped(rect, image, None);
+    }
+
+    /// Draws a `box-shadow`: a rounded rect, blurred by stacking softer and
+    /// wider rounded rects behind the solid core.
+    pub fn draw_shadow(&mut self, rect: Rect, radius: i32, blur: i32, color: Color) {
+        if color.a == 0 || rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        if blur <= 0 {
+            self.fill_round_rect(rect, radius.max(0), color, 0, color);
+            return;
+        }
+        let steps = blur.clamp(1, 12);
+        for step in (0..steps).rev() {
+            let grow = step * blur / steps;
+            let layer = Rect {
+                x: rect.x - grow,
+                y: rect.y - grow,
+                w: rect.w + grow * 2,
+                h: rect.h + grow * 2,
+            };
+            let alpha = (u32::from(color.a) * (steps as u32 - step as u32) / (steps as u32 * 2))
+                .min(255) as u8;
+            let layer_color = Color { a: alpha, ..color };
+            self.fill_round_rect(layer, radius.max(0) + grow, layer_color, 0, layer_color);
+        }
+    }
+
+    /// Draws `image` inside `box_rect` honouring `object-fit`.
+    pub fn draw_image_fitted(&mut self, box_rect: Rect, image: &Image, fit: ObjectFit) {
+        let (dest, clip) = fitted_image(box_rect, image, fit);
+        self.draw_image_clipped(dest, image, clip);
+    }
+
+    fn draw_image_clipped(&mut self, rect: Rect, image: &Image, clip: Option<Rect>) {
         if rect.w <= 0 || rect.h <= 0 || image.width == 0 || image.height == 0 {
             return;
         }
         let (cw, ch) = (self.width as i32, self.height as i32);
-        let (x0, x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
-        let (y0, y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
+        let (mut x0, mut x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
+        let (mut y0, mut y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
+        if let Some(clip) = clip {
+            x0 = x0.max(clip.x);
+            x1 = x1.min(clip.x + clip.w);
+            y0 = y0.max(clip.y);
+            y1 = y1.min(clip.y + clip.h);
+        }
         let (iw, ih) = (image.width as i64, image.height as i64);
         for y in y0..y1 {
             // Source position in 1/256 pixels (pixel centres aligned).
@@ -662,7 +790,15 @@ impl Canvas {
                     border_color,
                 } => self.fill_round_rect(*rect, *radius, *fill, *border, *border_color),
                 DisplayItem::Logo { x, y, color } => self.draw_logo(*x, *y, *color),
-                DisplayItem::Image { rect, image } => self.draw_image(*rect, image),
+                DisplayItem::Image { rect, image, fit } => {
+                    self.draw_image_fitted(*rect, image, *fit)
+                }
+                DisplayItem::Shadow {
+                    rect,
+                    radius,
+                    blur,
+                    color,
+                } => self.draw_shadow(*rect, *radius, *blur, *color),
             }
         }
     }
@@ -819,6 +955,71 @@ mod tests {
             .count();
         let black = c.pixels.chunks(3).filter(|p| p[0] == 0).count();
         assert!(black > 10 && greys > 10, "{black} black, {greys} grey");
+    }
+
+    #[test]
+    fn object_fit_letterboxes_and_crops() {
+        let mut image = Image::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                image.set(x, y, [255, 0, 0, 255]);
+            }
+        }
+        let image = Rc::new(image);
+        let px = |c: &Canvas, x: usize, y: usize| {
+            let i = (y * c.width + x) * 3;
+            [c.pixels[i], c.pixels[i + 1], c.pixels[i + 2]]
+        };
+        // 4x2 into a 4x4 box: fits width, centred with bands above and below.
+        let mut c = Canvas::new(4, 4, Color::WHITE).unwrap();
+        c.draw_image_fitted(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            &image,
+            ObjectFit::Contain,
+        );
+        assert_eq!(px(&c, 0, 0), [255, 255, 255]);
+        assert_eq!(px(&c, 0, 1), [255, 0, 0]);
+        // 4x2 into a 2x4 box with cover: scales up and crops the sides.
+        let mut c = Canvas::new(2, 4, Color::WHITE).unwrap();
+        c.draw_image_fitted(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 4,
+            },
+            &image,
+            ObjectFit::Cover,
+        );
+        assert_eq!(px(&c, 0, 0), [255, 0, 0]);
+        assert_eq!(px(&c, 1, 3), [255, 0, 0]);
+    }
+
+    #[test]
+    fn box_shadows_are_painted_where_the_box_is_not() {
+        let mut c = Canvas::new(20, 20, Color::WHITE).unwrap();
+        c.draw_shadow(
+            Rect {
+                x: 2,
+                y: 2,
+                w: 6,
+                h: 6,
+            },
+            2,
+            0,
+            RED,
+        );
+        let px = |c: &Canvas, x: usize, y: usize| {
+            let i = (y * c.width + x) * 3;
+            [c.pixels[i], c.pixels[i + 1], c.pixels[i + 2]]
+        };
+        assert_eq!(px(&c, 4, 4), [255, 0, 0]);
+        assert_eq!(px(&c, 0, 0), [255, 255, 255]);
     }
 
     #[test]

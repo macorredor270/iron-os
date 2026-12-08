@@ -247,13 +247,18 @@ fn map_number(number: u32) -> Sys {
         320 => Sys::Utimensat,
         330 => Sys::Dup3,
         359 => Sys::Socket,
+        361 => Sys::Bind,
         362 => Sys::Connect,
+        363 => Sys::Listen,
+        364 => Sys::Accept4,
         365 => Sys::Getsockopt,
         366 => Sys::Setsockopt,
         367 => Sys::Getsockname,
         368 => Sys::Getpeername,
         369 => Sys::Sendto,
+        370 => Sys::Sendmsg,
         371 => Sys::Recvfrom,
+        372 => Sys::Recvmsg,
         373 => Sys::Shutdown,
         331 => Sys::Pipe2,
         353 => Sys::Renameat2,
@@ -388,11 +393,21 @@ impl Platform for X86_32Platform {
     ) -> bool {
         mm::map_user(root, address, frame, writable, executable)
     }
-    fn protect_user(&self, root: u64, address: u64, writable: bool, executable: bool) {
-        mm::protect_user(root, address, writable, executable)
+    fn protect_user(
+        &self,
+        root: u64,
+        address: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) {
+        mm::protect_user(root, address, readable, writable, executable)
     }
     fn unmap_user(&self, root: u64, address: u64) {
         mm::unmap_user(root, address)
+    }
+    fn user_mapped(&self, root: u64, address: u64) -> bool {
+        mm::user_mapped(root, address)
     }
     fn user_translate(&self, root: u64, address: u64, write: bool) -> Option<u64> {
         mm::user_translate(root, address, write)

@@ -150,7 +150,7 @@ pub fn render(source: &[u8], options: &Options) -> Result<Page, EngineError> {
     crate::scripts::run_inline(&mut dom, &options.address);
     let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
     let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
-    let styles = iron_css::cascade(&dom, &ua, &[author]);
+    let styles = iron_css::cascade_with(&dom, &ua, &[author], w, h);
     let layout = iron_layout::layout(&dom, &styles, w, h);
     let mut display_list = Vec::new();
     let top = if options.chrome { CHROME_HEIGHT } else { 0 };
@@ -175,7 +175,9 @@ pub fn render(source: &[u8], options: &Options) -> Result<Page, EngineError> {
 /// Counts of display-list items: (rects, texts, logos).
 pub fn display_counts(list: &[DisplayItem]) -> (usize, usize, usize) {
     list.iter().fold((0, 0, 0), |(r, t, l), item| match item {
-        DisplayItem::Rect { .. } | DisplayItem::RoundRect { .. } => (r + 1, t, l),
+        DisplayItem::Rect { .. } | DisplayItem::RoundRect { .. } | DisplayItem::Shadow { .. } => {
+            (r + 1, t, l)
+        }
         DisplayItem::Text { .. } => (r, t + 1, l),
         DisplayItem::Logo { .. } => (r, t, l + 1),
         DisplayItem::Image { .. } => (r, t, l),

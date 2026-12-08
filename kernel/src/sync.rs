@@ -27,6 +27,19 @@ pub struct SpinLock<T> {
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 unsafe impl<T: Send> Send for SpinLock<T> {}
 
+impl<T: Default> Default for SpinLock<T> {
+    fn default() -> Self {
+        SpinLock::new(T::default())
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for SpinLock<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Best effort: lock and debug the inner value.
+        f.debug_tuple("SpinLock").field(&*self.lock()).finish()
+    }
+}
+
 impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {

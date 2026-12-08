@@ -1,8 +1,9 @@
-//! Minimal ext2 reader and in-place file writer over the VirtIO block device.
+//! Minimal ext2/ext4 reader and in-place file writer over the block device.
 //!
-//! The driver mounts ext2 volumes and ext4 volumes that use extent trees,
-//! linear directory entries and a conservative feature subset. It refuses
-//! unsupported on-disk features rather than interpreting ext4 metadata as ext2.
+//! The driver mounts ext2 and ext4 volumes (extent trees, 64-bit group
+//! descriptors, metadata checksums, directory hash indexes) and refuses the
+//! features it cannot write correctly instead of guessing. Every structure it
+//! modifies is sealed again with its checksum, so `e2fsck` stays clean.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -15,16 +16,46 @@ const SUPERBLOCK_SIZE: usize = 1024;
 const EXT2_MAGIC: u16 = 0xef53;
 const EXT2_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
+const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
 const EXT4_FEATURE_INCOMPAT_FLEX_BG: u32 = 0x0200;
-const EXT2_FEATURE_INCOMPAT_SUPPORTED: u32 =
-    EXT2_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_EXTENTS | EXT4_FEATURE_INCOMPAT_FLEX_BG;
-const EXT2_FEATURE_RO_COMPAT_SUPPORTED: u32 = 0x0003; // sparse_super | large_file
+const EXT4_FEATURE_INCOMPAT_CSUM_SEED: u32 = 0x2000;
+const EXT4_FEATURE_INCOMPAT_RECOVER: u32 = 0x0004;
+const EXT4_FEATURE_INCOMPAT_JOURNAL_DEV: u32 = 0x0008;
+const EXT2_FEATURE_COMPAT_HAS_JOURNAL: u32 = 0x0004;
+const EXT2_FEATURE_COMPAT_DIR_INDEX: u32 = 0x0020;
+const EXT2_FEATURE_COMPAT_ORPHAN_FILE: u32 = 0x1000;
+const EXT2_FEATURE_INCOMPAT_SUPPORTED: u32 = EXT2_FEATURE_INCOMPAT_FILETYPE
+    | EXT4_FEATURE_INCOMPAT_EXTENTS
+    | EXT4_FEATURE_INCOMPAT_64BIT
+    | EXT4_FEATURE_INCOMPAT_FLEX_BG
+    | EXT4_FEATURE_INCOMPAT_CSUM_SEED
+    | EXT4_FEATURE_INCOMPAT_RECOVER;
+// sparse_super | large_file | huge_file | gdt_csum | dir_nlink | extra_isize | metadata_csum
+const EXT2_FEATURE_RO_COMPAT_SUPPORTED: u32 =
+    0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0400;
+const EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
+const EXT2_FEATURE_RO_COMPAT_GDT_CSUM: u32 = 0x0010;
+const EXT4_FEATURE_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXT4_INDEX_FL: u32 = 0x0000_1000;
+const EXT4_DIR_ENTRY_TAIL: usize = 12;
+const EXTENT_TAIL_BYTES: usize = 4;
+const EXT4_JOURNAL_MAGIC: u32 = 0xc03b_3998;
+const EXT4_JOURNAL_SUPERBLOCK_V2: u32 = 4;
+const EXT4_JOURNAL_DESCRIPTOR: u32 = 1;
+const EXT4_JOURNAL_COMMIT: u32 = 2;
+const EXT4_JOURNAL_REVOKE: u32 = 5;
+const EXT4_JOURNAL_FLAG_LAST_TAG: u32 = 8;
 const EXTENT_MAGIC: u16 = 0xf30a;
 const EXTENT_HEADER_BYTES: usize = 12;
 const EXTENT_ENTRY_BYTES: usize = 12;
 const EXTENT_MAX_LENGTH: u32 = 32768;
-const EXT2_FEATURE_COMPAT_SUPPORTED: u32 = 0;
+// ext_attr | has_journal | resize_inode | dir_index | orphan_file
+const EXT2_FEATURE_COMPAT_SUPPORTED: u32 = 0x0008
+    | EXT2_FEATURE_COMPAT_HAS_JOURNAL
+    | 0x0010
+    | EXT2_FEATURE_COMPAT_DIR_INDEX
+    | EXT2_FEATURE_COMPAT_ORPHAN_FILE;
 const EXT2_S_IFMT: u16 = 0xf000;
 const EXT2_S_IFDIR: u16 = 0x4000;
 const EXT2_S_IFREG: u16 = 0x8000;
@@ -159,6 +190,15 @@ pub struct Ext2 {
     groups_count: u32,
     has_file_type: bool,
     has_extents: bool,
+    has_64bit: bool,
+    desc_size: usize,
+    has_metadata_csum: bool,
+    has_gdt_csum: bool,
+    has_sparse_super: bool,
+    csum_seed: u32,
+    uuid: [u8; 16],
+    has_journal: bool,
+    journal_inode: u32,
     /// Byte offset of the volume inside the device (0 for a whole-disk image).
     base: u64,
 }
@@ -269,7 +309,649 @@ fn gpt_first_partition(device_bytes: u64) -> Result<u64, &'static str> {
     fallback.ok_or("GPT has no usable partition")
 }
 
+fn be16_at(bytes: &[u8], offset: usize) -> Result<u16, &'static str> {
+    let raw = bytes
+        .get(offset..offset + 2)
+        .ok_or("field outside buffer")?;
+    Ok(u16::from_be_bytes([raw[0], raw[1]]))
+}
+
+fn be32_at(bytes: &[u8], offset: usize) -> Result<u32, &'static str> {
+    let raw = bytes
+        .get(offset..offset + 4)
+        .ok_or("field outside buffer")?;
+    Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+fn put_be32(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), &'static str> {
+    let target = bytes
+        .get_mut(offset..offset + 4)
+        .ok_or("field outside buffer")?;
+    target.copy_from_slice(&value.to_be_bytes());
+    Ok(())
+}
+
+/// Castagnoli CRC-32 as ext4 uses it: the raw reflected register, without a
+/// final inversion. `crc32c(0xffff_ffff, bytes)` is what the superblock stores.
+fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
+    for byte in data {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+        }
+    }
+    crc
+}
+
+/// CRC-16/IBM used by the older `uninit_bg` group descriptor checksum.
+fn crc16(mut crc: u16, data: &[u8]) -> u16 {
+    for byte in data {
+        crc ^= *byte as u16;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xa001 & mask);
+        }
+    }
+    crc
+}
+
 impl Ext2 {
+    fn generation(&self, inode: &Inode) -> u32 {
+        u32_at(&inode.raw, 100).unwrap_or(0)
+    }
+
+    fn descriptor_u32(
+        &self,
+        descriptor: &[u8; 64],
+        low: usize,
+        high: usize,
+    ) -> Result<u32, &'static str> {
+        if self.desc_size >= high + 4 {
+            let upper = u32_at(descriptor, high)?;
+            if upper != 0 {
+                return Err("ext4 block number above 2^32 is not supported");
+            }
+        }
+        u32_at(descriptor, low)
+    }
+
+    fn descriptor_u16(
+        &self,
+        descriptor: &[u8; 64],
+        low: usize,
+        high: usize,
+    ) -> Result<u32, &'static str> {
+        let mut value = u16_at(descriptor, low)? as u32;
+        if self.desc_size >= high + 2 {
+            value |= (u16_at(descriptor, high)? as u32) << 16;
+        }
+        Ok(value)
+    }
+
+    fn group_block_bitmap(&self, descriptor: &[u8; 64]) -> Result<u32, &'static str> {
+        self.descriptor_u32(descriptor, 0, 0x20)
+    }
+
+    fn group_inode_bitmap(&self, descriptor: &[u8; 64]) -> Result<u32, &'static str> {
+        self.descriptor_u32(descriptor, 4, 0x24)
+    }
+
+    fn group_inode_table(&self, descriptor: &[u8; 64]) -> Result<u32, &'static str> {
+        self.descriptor_u32(descriptor, 8, 0x28)
+    }
+
+    fn group_free_blocks(&self, descriptor: &[u8; 64]) -> Result<u32, &'static str> {
+        self.descriptor_u16(descriptor, 12, 0x2c)
+    }
+
+    fn group_free_inodes(&self, descriptor: &[u8; 64]) -> Result<u32, &'static str> {
+        self.descriptor_u16(descriptor, 14, 0x2e)
+    }
+
+    fn group_used_dirs(&self, descriptor: &[u8; 64]) -> Result<u32, &'static str> {
+        self.descriptor_u16(descriptor, 16, 0x30)
+    }
+
+    fn set_group_free_blocks(
+        &self,
+        descriptor: &mut [u8; 64],
+        free: u32,
+    ) -> Result<(), &'static str> {
+        put_u16(descriptor, 12, free as u16)?;
+        if self.desc_size >= 0x2e {
+            put_u16(descriptor, 0x2c, (free >> 16) as u16)?;
+        }
+        Ok(())
+    }
+
+    fn set_group_free_inodes(
+        &self,
+        descriptor: &mut [u8; 64],
+        free: u32,
+    ) -> Result<(), &'static str> {
+        put_u16(descriptor, 14, free as u16)?;
+        if self.desc_size >= 0x30 {
+            put_u16(descriptor, 0x2e, (free >> 16) as u16)?;
+        }
+        Ok(())
+    }
+
+    fn set_group_used_dirs(
+        &self,
+        descriptor: &mut [u8; 64],
+        used: u32,
+    ) -> Result<(), &'static str> {
+        put_u16(descriptor, 16, used as u16)?;
+        if self.desc_size >= 0x32 {
+            put_u16(descriptor, 0x30, (used >> 16) as u16)?;
+        }
+        Ok(())
+    }
+
+    fn group_checksum(&self, group: u32, descriptor: &[u8; 64]) -> u16 {
+        let mut copy = *descriptor;
+        let _ = put_u16(&mut copy, 0x1e, 0);
+        if self.has_metadata_csum {
+            let mut crc = self.csum_seed;
+            crc = crc32c(crc, &group.to_le_bytes());
+            crc = crc32c(crc, &copy[..self.desc_size]);
+            crc as u16
+        } else {
+            let mut crc = crc16(0xffff, &self.uuid);
+            crc = crc16(crc, &group.to_le_bytes());
+            crc16(crc, &copy[..self.desc_size])
+        }
+    }
+
+    fn block_bitmap_checksum(&self, bitmap: &[u8]) -> u32 {
+        let length = ((self.blocks_per_group as usize) + 7) / 8;
+        crc32c(self.csum_seed, &bitmap[..length.min(bitmap.len())])
+    }
+
+    fn inode_bitmap_checksum(&self, bitmap: &[u8]) -> u32 {
+        let length = ((self.inodes_per_group as usize) + 7) / 8;
+        crc32c(self.csum_seed, &bitmap[..length.min(bitmap.len())])
+    }
+
+    fn store_block_bitmap(
+        &self,
+        descriptor: &mut [u8; 64],
+        block: u32,
+        bitmap: &[u8],
+    ) -> Result<(), &'static str> {
+        self.write_block(block, bitmap)?;
+        if self.has_metadata_csum {
+            let crc = self.block_bitmap_checksum(bitmap);
+            put_u16(descriptor, 0x18, crc as u16)?;
+            if self.desc_size >= 0x3a {
+                put_u16(descriptor, 0x38, (crc >> 16) as u16)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn store_inode_bitmap(
+        &self,
+        descriptor: &mut [u8; 64],
+        block: u32,
+        bitmap: &[u8],
+    ) -> Result<(), &'static str> {
+        self.write_block(block, bitmap)?;
+        if self.has_metadata_csum {
+            let crc = self.inode_bitmap_checksum(bitmap);
+            put_u16(descriptor, 0x1a, crc as u16)?;
+            if self.desc_size >= 0x3c {
+                put_u16(descriptor, 0x3a, (crc >> 16) as u16)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn inode_checksum(&self, number: u32, raw: &[u8]) -> u32 {
+        let mut copy = raw.to_vec();
+        if copy.len() >= 126 {
+            copy[124..126].fill(0);
+        }
+        if copy.len() >= 132 {
+            copy[130..132].fill(0);
+        }
+        let generation = u32_at(raw, 100).unwrap_or(0);
+        let mut crc = self.csum_seed;
+        crc = crc32c(crc, &number.to_le_bytes());
+        crc = crc32c(crc, &generation.to_le_bytes());
+        crc32c(crc, &copy)
+    }
+
+    fn seal_inode(&self, number: u32, raw: &mut [u8]) {
+        if !self.has_metadata_csum {
+            return;
+        }
+        let crc = self.inode_checksum(number, raw);
+        let _ = put_u16(raw, 124, crc as u16);
+        let extra = u16_at(raw, 128).unwrap_or(0) as usize;
+        if raw.len() >= 132 && extra >= 4 {
+            let _ = put_u16(raw, 130, (crc >> 16) as u16);
+        }
+    }
+
+    fn verify_inode(&self, number: u32, raw: &[u8]) -> Result<(), &'static str> {
+        if !self.has_metadata_csum {
+            return Ok(());
+        }
+        let expected = self.inode_checksum(number, raw);
+        let stored = u16_at(raw, 124)? as u32;
+        if stored != expected & 0xffff {
+            return Err("ext4 inode checksum mismatch");
+        }
+        let extra = u16_at(raw, 128).unwrap_or(0) as usize;
+        if raw.len() >= 132 && extra >= 4 {
+            let high = u16_at(raw, 130)? as u32;
+            if high != expected >> 16 {
+                return Err("ext4 inode checksum mismatch");
+            }
+        }
+        Ok(())
+    }
+
+    fn update_superblock_checksum(&self) -> Result<(), &'static str> {
+        if !self.has_metadata_csum {
+            return Ok(());
+        }
+        let mut superblock = [0u8; SUPERBLOCK_SIZE];
+        crate::block_cache::read(self.base + SUPERBLOCK_OFFSET, &mut superblock)?;
+        let crc = crc32c(0xffff_ffff, &superblock[..SUPERBLOCK_SIZE - 4]);
+        put_u32(&mut superblock, SUPERBLOCK_SIZE - 4, crc)?;
+        crate::block_cache::write(self.base + SUPERBLOCK_OFFSET, &superblock)
+    }
+
+    fn set_superblock_free_blocks(&self, free: u64) -> Result<(), &'static str> {
+        let position = self.base + SUPERBLOCK_OFFSET;
+        let mut raw = [0u8; 8];
+        crate::block_cache::read(position + 12, &mut raw[..4])?;
+        raw[..4].copy_from_slice(&(free as u32).to_le_bytes());
+        crate::block_cache::write(position + 12, &raw[..4])?;
+        if self.has_64bit {
+            crate::block_cache::write(position + 0x158, &((free >> 32) as u32).to_le_bytes())?;
+        }
+        self.update_superblock_checksum()
+    }
+
+    fn set_superblock_free_inodes(&self, free: u32) -> Result<(), &'static str> {
+        let position = self.base + SUPERBLOCK_OFFSET + 16;
+        crate::block_cache::write(position, &free.to_le_bytes())?;
+        self.update_superblock_checksum()
+    }
+
+    /// Crease the tail of an extent tree block with its metadata checksum.
+    fn seal_extent_block(&self, inode: &Inode, block: &mut [u8]) -> Result<(), &'static str> {
+        if !self.has_metadata_csum {
+            return Ok(());
+        }
+        let tail = self.block_size - EXTENT_TAIL_BYTES;
+        put_u32(block, tail, 0)?;
+        let mut crc = self.csum_seed;
+        crc = crc32c(crc, &inode.number.to_le_bytes());
+        crc = crc32c(crc, &self.generation(inode).to_le_bytes());
+        crc = crc32c(crc, block);
+        put_u32(block, tail, crc)
+    }
+
+    fn directory_tail(&self) -> usize {
+        if self.has_metadata_csum {
+            EXT4_DIR_ENTRY_TAIL
+        } else {
+            0
+        }
+    }
+
+    /// Writes the `ext4_dir_entry_tail` and its checksum at the end of a
+    /// directory block. The last real entry must already end at the tail.
+    fn seal_directory_block(
+        &self,
+        directory: &Inode,
+        block: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let tail = self.directory_tail();
+        if tail == 0 {
+            return Ok(());
+        }
+        let at = self.block_size - tail;
+        let mut offset = 0usize;
+        while offset < at {
+            let record_length = u16_at(block, offset + 4)? as usize;
+            if record_length < DIRECTORY_HEADER_SIZE || offset + record_length > at {
+                return Err("ext2 directory block is malformed before its tail");
+            }
+            offset += record_length;
+        }
+        if offset != at {
+            return Err("ext2 directory block does not end at its tail");
+        }
+        block[at..].fill(0);
+        put_u16(block, at + 4, EXT4_DIR_ENTRY_TAIL as u16)?;
+        block[at + 7] = 0xde;
+        // ext4 hashes the directory entries only: the tail is appended after
+        // the checksum, not included in it.
+        let mut crc = self.csum_seed;
+        crc = crc32c(crc, &directory.number.to_le_bytes());
+        crc = crc32c(crc, &self.generation(directory).to_le_bytes());
+        crc = crc32c(crc, &block[..at]);
+        put_u32(block, at + 8, crc)
+    }
+
+    /// Called before the first mutation of a hash-indexed directory: turns the
+    /// htree root back into a plain leaf and clears `EXT4_INDEX_FL`, so the
+    /// linear reader/writer stays authoritative. The other leaf blocks remain
+    /// valid directory blocks and are still reachable through `i_block`.
+    fn linearize_directory(&self, directory: &mut Inode) -> Result<(), &'static str> {
+        let flags = u32_at(&directory.raw, 32)?;
+        if flags & EXT4_INDEX_FL == 0 {
+            return Ok(());
+        }
+        let first = self.block_for_inode(directory, 0)?;
+        let existing = self.read_block(first)?;
+        let parent = u32_at(&existing, 12)?;
+        let limit = self.block_size - self.directory_tail();
+        let mut block = vec![0u8; self.block_size];
+        put_u32(&mut block, 0, directory.number)?;
+        put_u16(&mut block, 4, 12)?;
+        if self.has_file_type {
+            block[6] = 1;
+            block[7] = 2;
+        } else {
+            put_u16(&mut block, 6, 1)?;
+        }
+        block[8] = b'.';
+        put_u32(&mut block, 12, parent)?;
+        put_u16(&mut block, 16, (limit - 12) as u16)?;
+        if self.has_file_type {
+            block[18] = 2;
+            block[19] = 2;
+        } else {
+            put_u16(&mut block, 18, 2)?;
+        }
+        block[20..22].copy_from_slice(b"..");
+        self.seal_directory_block(directory, &mut block)?;
+        self.write_block(first, &block)?;
+        put_u32(&mut directory.raw, 32, flags & !EXT4_INDEX_FL)?;
+        self.write_inode(directory)
+    }
+
+    /// Initialises the block and inode bitmaps of groups marked `uninit` by
+    /// `mke2fs` (the `uninit_bg` feature): a never-used group has no bitmap on
+    /// disk, so writing one and clearing the flag is what `e2fsck` expects.
+    fn initialize_groups(&self) -> Result<(), &'static str> {
+        let gdt_blocks = ((self.groups_count as u64) * self.desc_size as u64)
+            .div_ceil(self.block_size as u64) as u32;
+        let reserved_gdt = {
+            let mut raw = [0u8; 2];
+            crate::block_cache::read(self.base + SUPERBLOCK_OFFSET + 0xce, &mut raw)?;
+            u16::from_le_bytes(raw) as u32
+        };
+        let mut free_blocks = 0u64;
+        let mut free_inodes = 0u32;
+        for group in 0..self.groups_count {
+            let mut descriptor = self.read_group_descriptor(group)?;
+            let mut changed = false;
+            let first = self.first_data_block + group * self.blocks_per_group;
+            let count = self
+                .blocks_per_group
+                .min(self.blocks_count.saturating_sub(first));
+            let inode_first = group * self.inodes_per_group;
+            let inode_count = self
+                .inodes_per_group
+                .min(self.inodes_count.saturating_sub(inode_first));
+            let flags = u16_at(&descriptor, 0x12)?;
+            if flags & 0x2 != 0 {
+                let bitmap_block = self.group_block_bitmap(&descriptor)?;
+                let mut bitmap = vec![0u8; self.block_size];
+                let mark = |bitmap: &mut [u8], block: u32| {
+                    if block >= first && block < first.saturating_add(count) {
+                        let bit = (block - first) as usize;
+                        if bit / 8 < bitmap.len() {
+                            bitmap[bit / 8] |= 1u8 << (bit & 7);
+                        }
+                    }
+                };
+                // Metadata of every group may live in this group under flex_bg.
+                for other in 0..self.groups_count {
+                    let other_descriptor = self.read_group_descriptor(other)?;
+                    mark(&mut bitmap, self.group_block_bitmap(&other_descriptor)?);
+                    mark(&mut bitmap, self.group_inode_bitmap(&other_descriptor)?);
+                    let table = self.group_inode_table(&other_descriptor)?;
+                    let table_blocks = ((self.inodes_per_group as usize) * self.inode_size)
+                        .div_ceil(self.block_size) as u32;
+                    for index in 0..table_blocks {
+                        mark(&mut bitmap, table.saturating_add(index));
+                    }
+                }
+                // Backup superblock, group descriptor table and reserved GDT blocks.
+                for other in 0..self.groups_count {
+                    if !self.has_superblock(other) || other == 0 {
+                        continue;
+                    }
+                    let start = self.first_data_block + other * self.blocks_per_group;
+                    for index in 0..(1 + gdt_blocks + reserved_gdt) {
+                        mark(&mut bitmap, start.saturating_add(index));
+                    }
+                }
+                let mut used = 0u32;
+                for bit in 0..count as usize {
+                    if bitmap[bit / 8] & (1u8 << (bit & 7)) != 0 {
+                        used += 1;
+                    }
+                }
+                self.store_block_bitmap(&mut descriptor, bitmap_block, &bitmap)?;
+                self.set_group_free_blocks(&mut descriptor, count - used)?;
+                put_u16(&mut descriptor, 0x12, flags & !0x2)?;
+                changed = true;
+            }
+            let flags = u16_at(&descriptor, 0x12)?;
+            if flags & 0x1 != 0 {
+                let bitmap_block = self.group_inode_bitmap(&descriptor)?;
+                let mut bitmap = vec![0u8; self.block_size];
+                // Bits past the group's last inode are padding and must be set.
+                for bit in inode_count as usize..self.block_size * 8 {
+                    bitmap[bit / 8] |= 1u8 << (bit & 7);
+                }
+                self.store_inode_bitmap(&mut descriptor, bitmap_block, &bitmap)?;
+                self.set_group_free_inodes(&mut descriptor, inode_count)?;
+                self.set_group_used_dirs(&mut descriptor, 0)?;
+                put_u16(&mut descriptor, 0x1c, inode_count as u16)?;
+                if self.desc_size >= 0x34 {
+                    put_u16(&mut descriptor, 0x32, (inode_count >> 16) as u16)?;
+                }
+                put_u16(&mut descriptor, 0x12, flags & !0x1)?;
+                changed = true;
+            }
+            free_blocks += self.group_free_blocks(&descriptor)? as u64;
+            free_inodes += self.group_free_inodes(&descriptor)?;
+            if changed {
+                self.write_group_descriptor(group, &descriptor)?;
+            }
+        }
+        // The totals are derived from the descriptors so a partially
+        // initialised volume cannot leave the superblock disagreeing.
+        self.set_superblock_free_blocks(free_blocks)?;
+        self.set_superblock_free_inodes(free_inodes)?;
+        Ok(())
+    }
+
+    /// Maps one logical block of the ext4 journal inode.
+    fn journal_data_block(&self, inode: &Inode, logical: u32) -> Result<Option<u32>, &'static str> {
+        if self.inode_uses_extents(inode) {
+            Ok(self.extent_map(inode, logical)?.map(|(block, _)| block))
+        } else {
+            self.existing_data_block(inode, logical as usize)
+        }
+    }
+
+    fn read_journal_block(&self, inode: &Inode, logical: u32) -> Result<Vec<u8>, &'static str> {
+        let block = self
+            .journal_data_block(inode, logical)?
+            .ok_or("ext4 journal block is missing")?;
+        self.read_block(block)
+    }
+
+    /// Replays a committed jbd2 transaction left by a crash. Only journals
+    /// without checksum/64-bit journal features are replayed; a clean journal
+    /// (the normal case after an unmount) needs no interpretation at all.
+    fn replay_journal(&self) -> Result<(), &'static str> {
+        if !self.has_journal {
+            return Ok(());
+        }
+        if self.journal_inode == 0 || self.journal_inode > self.inodes_count {
+            return Err("ext4 journal inode number is invalid");
+        }
+        let inode = self.read_inode(self.journal_inode)?;
+        if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
+            return Err("ext4 journal inode is not a regular file");
+        }
+        let superblock = self.read_journal_block(&inode, 0)?;
+        if be32_at(&superblock, 0)? != EXT4_JOURNAL_MAGIC
+            || be32_at(&superblock, 4)? != EXT4_JOURNAL_SUPERBLOCK_V2
+        {
+            return Err("ext4 journal superblock magic mismatch");
+        }
+        let journal_block_size = be32_at(&superblock, 12)? as usize;
+        let maxlen = be32_at(&superblock, 16)? as u32;
+        let first = be32_at(&superblock, 20)? as u32;
+        let mut sequence = be32_at(&superblock, 24)?;
+        let start = be32_at(&superblock, 28)? as u32;
+        let incompat = be32_at(&superblock, 40)?;
+        if journal_block_size != self.block_size || maxlen < 2 || first < 1 || first >= maxlen {
+            return Err("ext4 journal geometry is invalid");
+        }
+        if start == 0 {
+            return self.clear_recover_flag();
+        }
+        if incompat != 0 {
+            return Err("ext4 journal uses features this driver cannot replay");
+        }
+        let wrap = |logical: u32| -> u32 {
+            if logical >= maxlen {
+                first + (logical - maxlen) % (maxlen - first)
+            } else {
+                logical
+            }
+        };
+        let mut cursor = start;
+        let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut revoked: Vec<u32> = Vec::new();
+        for _ in 0..(maxlen as usize * 2) {
+            let header = self.read_journal_block(&inode, cursor)?;
+            if be32_at(&header, 0)? != EXT4_JOURNAL_MAGIC {
+                break;
+            }
+            let kind = be32_at(&header, 4)?;
+            let block_sequence = be32_at(&header, 8)?;
+            if block_sequence != sequence {
+                break;
+            }
+            match kind {
+                EXT4_JOURNAL_DESCRIPTOR => {
+                    let mut offset = 12usize;
+                    let mut tags = Vec::new();
+                    loop {
+                        if offset + 8 > self.block_size {
+                            return Err("ext4 journal descriptor tags are truncated");
+                        }
+                        let destination = be32_at(&header, offset)?;
+                        let flags = be16_at(&header, offset + 6)? as u32;
+                        if destination == 0 || destination >= self.blocks_count {
+                            return Err("ext4 journal descriptor points outside the volume");
+                        }
+                        tags.push(destination);
+                        offset += 8;
+                        if flags & EXT4_JOURNAL_FLAG_LAST_TAG != 0 {
+                            break;
+                        }
+                    }
+                    let mut data_cursor = wrap(cursor + 1);
+                    pending.clear();
+                    for destination in tags {
+                        let data = self.read_journal_block(&inode, data_cursor)?;
+                        pending.push((destination, data));
+                        data_cursor = wrap(data_cursor + 1);
+                    }
+                    cursor = data_cursor;
+                }
+                EXT4_JOURNAL_COMMIT => {
+                    for (destination, data) in &pending {
+                        if revoked.contains(destination) {
+                            continue;
+                        }
+                        let offset = self
+                            .base
+                            .checked_add(*destination as u64 * self.block_size as u64)
+                            .ok_or("ext4 journal destination offset overflow")?;
+                        crate::block_cache::write(offset, data)?;
+                    }
+                    crate::block_cache::flush()?;
+                    pending.clear();
+                    revoked.clear();
+                    sequence += 1;
+                    cursor = wrap(cursor + 1);
+                }
+                EXT4_JOURNAL_REVOKE => {
+                    let mut offset = 12usize;
+                    while offset + 4 <= self.block_size {
+                        let destination = be32_at(&header, offset)?;
+                        if destination == 0 {
+                            break;
+                        }
+                        revoked.push(destination);
+                        offset += 4;
+                    }
+                    cursor = wrap(cursor + 1);
+                }
+                _ => break,
+            }
+        }
+        // Mark the journal clean: no transaction starts at the next mount.
+        let journal_block = self
+            .journal_data_block(&inode, 0)?
+            .ok_or("ext4 journal superblock is missing")?;
+        let mut clean = self.read_block(journal_block)?;
+        put_be32(&mut clean, 24, sequence)?;
+        put_be32(&mut clean, 28, 0)?;
+        self.write_block(journal_block, &clean)?;
+        self.flush()?;
+        self.clear_recover_flag()
+    }
+
+    fn clear_recover_flag(&self) -> Result<(), &'static str> {
+        let position = self.base + SUPERBLOCK_OFFSET + 96;
+        let mut raw = [0u8; 4];
+        crate::block_cache::read(position, &mut raw)?;
+        let flags = u32::from_le_bytes(raw);
+        if flags & EXT4_FEATURE_INCOMPAT_RECOVER != 0 {
+            crate::block_cache::write(
+                position,
+                &(flags & !EXT4_FEATURE_INCOMPAT_RECOVER).to_le_bytes(),
+            )?;
+            self.update_superblock_checksum()?;
+        }
+        Ok(())
+    }
+
+    fn has_superblock(&self, group: u32) -> bool {
+        if !self.has_sparse_super {
+            return true;
+        }
+        fn power_of(mut value: u32, base: u32) -> bool {
+            if value < 1 {
+                return false;
+            }
+            while value % base == 0 {
+                value /= base;
+            }
+            value == 1
+        }
+        group == 0 || group == 1 || power_of(group, 3) || power_of(group, 5) || power_of(group, 7)
+    }
+
     pub fn mount() -> Result<Self, &'static str> {
         let (device_bytes, _, _) = crate::block::info()
             .ok_or("no block device")?
@@ -308,6 +990,49 @@ impl Ext2 {
         let feature_compat = u32_at(&superblock, 92)?;
         let feature_incompat = u32_at(&superblock, 96)?;
         let feature_ro_compat = u32_at(&superblock, 100)?;
+        let has_metadata_csum = feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM != 0;
+        if has_metadata_csum {
+            if superblock[0x175] != 1 {
+                return Err("ext4 checksum type is not crc32c");
+            }
+            let stored = u32_at(&superblock, SUPERBLOCK_SIZE - 4)?;
+            if stored != crc32c(0xffff_ffff, &superblock[..SUPERBLOCK_SIZE - 4]) {
+                return Err("ext4 superblock checksum mismatch");
+            }
+        }
+        let has_64bit = feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT != 0;
+        let desc_size = if has_64bit {
+            u16_at(&superblock, 254)? as usize
+        } else {
+            32
+        };
+        if !(32..=64).contains(&desc_size) || desc_size & 3 != 0 {
+            return Err("ext4 group descriptor size is invalid");
+        }
+        let blocks_high = if has_64bit {
+            u32_at(&superblock, 0x150)?
+        } else {
+            0
+        };
+        if blocks_high != 0 {
+            return Err("ext4 volumes above 2^32 blocks are not supported");
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(
+            superblock
+                .get(104..120)
+                .ok_or("ext4 superblock UUID is truncated")?,
+        );
+        let has_journal = feature_compat & EXT2_FEATURE_COMPAT_HAS_JOURNAL != 0;
+        if has_journal && feature_incompat & EXT4_FEATURE_INCOMPAT_JOURNAL_DEV != 0 {
+            return Err("ext4 external journal devices are not supported");
+        }
+        let journal_inode = u32_at(&superblock, 0xe0)?;
+        let csum_seed = if feature_incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED != 0 {
+            u32_at(&superblock, 0x270)?
+        } else {
+            crc32c(0xffff_ffff, &uuid)
+        };
 
         if blocks_count == 0 || inodes_count < 2 || blocks_per_group == 0 || inodes_per_group == 0 {
             return Err("ext2 superblock contains zero geometry");
@@ -336,7 +1061,7 @@ impl Ext2 {
         if base.saturating_add(volume_bytes) > device_sectors.saturating_mul(512) {
             return Err("ext2 volume exceeds block device capacity");
         }
-        Ok(Self {
+        let filesystem = Self {
             block_size,
             inode_size,
             blocks_count,
@@ -352,8 +1077,23 @@ impl Ext2 {
             groups_count,
             has_file_type: feature_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE != 0,
             has_extents: feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS != 0,
+            has_64bit,
+            desc_size,
+            has_metadata_csum,
+            has_gdt_csum: feature_ro_compat & EXT2_FEATURE_RO_COMPAT_GDT_CSUM != 0,
+            has_sparse_super: feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER != 0,
+            csum_seed,
+            uuid,
+            has_journal,
+            journal_inode,
             base,
-        })
+        };
+        // A dirty external transaction log has to be replayed before the
+        // metadata is trusted; uninitialised groups must exist as real
+        // bitmaps before the allocator looks at them.
+        filesystem.replay_journal()?;
+        filesystem.initialize_groups()?;
+        Ok(filesystem)
     }
 
     fn read_block(&self, block: u32) -> Result<Vec<u8>, &'static str> {
@@ -398,15 +1138,8 @@ impl Ext2 {
         if group >= self.groups_count {
             return Err("ext2 inode group is invalid");
         }
-        let descriptor_table = if self.block_size == 1024 {
-            2 * self.block_size as u64
-        } else {
-            self.block_size as u64
-        };
-        let descriptor_offset = self.base + descriptor_table + (group as u64) * 32;
-        let mut descriptor = [0u8; 32];
-        crate::block_cache::read(descriptor_offset, &mut descriptor)?;
-        let inode_table = u32_at(&descriptor, 8)?;
+        let descriptor = self.read_group_descriptor(group)?;
+        let inode_table = self.group_inode_table(&descriptor)?;
         if inode_table == 0 || inode_table >= self.blocks_count {
             return Err("ext2 inode table block is invalid");
         }
@@ -417,6 +1150,7 @@ impl Ext2 {
             .ok_or("ext2 inode offset overflow")?;
         let mut raw = vec![0u8; self.inode_size];
         crate::block_cache::read(inode_offset, &mut raw)?;
+        self.verify_inode(number, &raw)?;
         let mode = u16_at(&raw, 0)?;
         let size_low = u32_at(&raw, 4)? as u64;
         let size_high = if mode & EXT2_S_IFMT == EXT2_S_IFREG && raw.len() >= 112 {
@@ -444,49 +1178,92 @@ impl Ext2 {
         let table = if self.block_size == 1024 { 2 } else { 1 };
         (table as u64)
             .checked_mul(self.block_size as u64)
-            .and_then(|offset| offset.checked_add(group as u64 * 32))
+            .and_then(|offset| offset.checked_add(group as u64 * self.desc_size as u64))
             .and_then(|offset| self.base.checked_add(offset))
             .ok_or("ext2 group descriptor offset overflow")
     }
 
-    fn read_group_descriptor(&self, group: u32) -> Result<[u8; 32], &'static str> {
-        let mut descriptor = [0u8; 32];
-        crate::block_cache::read(self.group_descriptor_offset(group)?, &mut descriptor)?;
+    fn read_group_descriptor(&self, group: u32) -> Result<[u8; 64], &'static str> {
+        let mut descriptor = [0u8; 64];
+        crate::block_cache::read(
+            self.group_descriptor_offset(group)?,
+            &mut descriptor[..self.desc_size],
+        )?;
+        if self.has_metadata_csum || self.has_gdt_csum {
+            let stored = u16_at(&descriptor, 0x1e)?;
+            if stored != self.group_checksum(group, &descriptor) {
+                return Err("ext4 group descriptor checksum mismatch");
+            }
+        }
         Ok(descriptor)
     }
 
     fn write_group_descriptor(
         &self,
         group: u32,
-        descriptor: &[u8; 32],
+        descriptor: &[u8; 64],
     ) -> Result<(), &'static str> {
-        crate::block_cache::write(self.group_descriptor_offset(group)?, descriptor)
+        let mut sealed = *descriptor;
+        if self.has_metadata_csum || self.has_gdt_csum {
+            let checksum = self.group_checksum(group, &sealed);
+            put_u16(&mut sealed, 0x1e, checksum)?;
+        }
+        crate::block_cache::write(
+            self.group_descriptor_offset(group)?,
+            &sealed[..self.desc_size],
+        )
     }
 
     fn adjust_super_counter(&self, offset: usize, delta: i32) -> Result<(), &'static str> {
         let mut raw = [0u8; 4];
         let position = self.base + SUPERBLOCK_OFFSET + offset as u64;
-        crate::block_cache::read(position, &mut raw)?;
-        let current = u32::from_le_bytes(raw);
-        let updated = if delta < 0 {
-            current
-                .checked_sub(delta.unsigned_abs())
-                .ok_or("ext2 superblock counter underflow")?
+        if offset == 12 && self.has_64bit {
+            crate::block_cache::read(position, &mut raw)?;
+            let low = u32::from_le_bytes(raw) as u64;
+            let mut high_raw = [0u8; 4];
+            crate::block_cache::read(position + 0x158 - 12, &mut high_raw)?;
+            let current = low | ((u32::from_le_bytes(high_raw) as u64) << 32);
+            let updated = if delta < 0 {
+                current
+                    .checked_sub(delta.unsigned_abs() as u64)
+                    .ok_or("ext2 superblock counter underflow")?
+            } else {
+                current
+                    .checked_add(delta as u64)
+                    .ok_or("ext2 superblock counter overflow")?
+            };
+            crate::block_cache::write(position, &(updated as u32).to_le_bytes())?;
+            crate::block_cache::write(
+                position + 0x158 - 12,
+                &((updated >> 32) as u32).to_le_bytes(),
+            )?;
         } else {
-            current
-                .checked_add(delta as u32)
-                .ok_or("ext2 superblock counter overflow")?
-        };
-        crate::block_cache::write(position, &updated.to_le_bytes())
+            crate::block_cache::read(position, &mut raw)?;
+            let current = u32::from_le_bytes(raw);
+            let updated = if delta < 0 {
+                current
+                    .checked_sub(delta.unsigned_abs())
+                    .ok_or("ext2 superblock counter underflow")?
+            } else {
+                current
+                    .checked_add(delta as u32)
+                    .ok_or("ext2 superblock counter overflow")?
+            };
+            crate::block_cache::write(position, &updated.to_le_bytes())?;
+        }
+        self.update_superblock_checksum()
     }
 
     fn allocate_block(&self) -> Result<u32, &'static str> {
         for group in 0..self.groups_count {
             let mut descriptor = self.read_group_descriptor(group)?;
-            if u16_at(&descriptor, 12)? == 0 {
+            if u16_at(&descriptor, 0x12)? & 0x2 != 0 {
+                return Err("ext4 block group bitmap is still uninitialised");
+            }
+            if self.group_free_blocks(&descriptor)? == 0 {
                 continue;
             }
-            let bitmap_block = u32_at(&descriptor, 0)?;
+            let bitmap_block = self.group_block_bitmap(&descriptor)?;
             let mut bitmap = self.read_block(bitmap_block)?;
             let first = self.first_data_block + group * self.blocks_per_group;
             let count = self
@@ -502,12 +1279,12 @@ impl Ext2 {
                     continue;
                 }
                 bitmap[bit >> 3] |= mask;
-                self.write_block(bitmap_block, &bitmap)?;
-                let free = u16_at(&descriptor, 12)?;
+                self.store_block_bitmap(&mut descriptor, bitmap_block, &bitmap)?;
+                let free = self.group_free_blocks(&descriptor)?;
                 if free == 0 {
                     return Err("ext2 group free-block counter underflow");
                 }
-                put_u16(&mut descriptor, 12, free - 1)?;
+                self.set_group_free_blocks(&mut descriptor, free - 1)?;
                 self.write_group_descriptor(group, &descriptor)?;
                 self.adjust_super_counter(12, -1)?;
                 return Ok(block);
@@ -519,10 +1296,13 @@ impl Ext2 {
     fn allocate_inode(&self, directory: bool) -> Result<u32, &'static str> {
         for group in 0..self.groups_count {
             let mut descriptor = self.read_group_descriptor(group)?;
-            if u16_at(&descriptor, 14)? == 0 {
+            if u16_at(&descriptor, 0x12)? & 0x1 != 0 {
+                return Err("ext4 inode group bitmap is still uninitialised");
+            }
+            if self.group_free_inodes(&descriptor)? == 0 {
                 continue;
             }
-            let bitmap_block = u32_at(&descriptor, 4)?;
+            let bitmap_block = self.group_inode_bitmap(&descriptor)?;
             let mut bitmap = self.read_block(bitmap_block)?;
             let first = group * self.inodes_per_group + 1;
             let count = self
@@ -538,15 +1318,31 @@ impl Ext2 {
                     continue;
                 }
                 bitmap[bit >> 3] |= mask;
-                self.write_block(bitmap_block, &bitmap)?;
-                let free = u16_at(&descriptor, 14)?;
+                self.store_inode_bitmap(&mut descriptor, bitmap_block, &bitmap)?;
+                let free = self.group_free_inodes(&descriptor)?;
                 if free == 0 {
                     return Err("ext2 group free-inode counter underflow");
                 }
-                put_u16(&mut descriptor, 14, free - 1)?;
+                self.set_group_free_inodes(&mut descriptor, free - 1)?;
                 if directory {
-                    let used = u16_at(&descriptor, 16)?;
-                    put_u16(&mut descriptor, 16, used.saturating_add(1))?;
+                    let used = self.group_used_dirs(&descriptor)?;
+                    self.set_group_used_dirs(&mut descriptor, used.saturating_add(1))?;
+                }
+                // The unused tail starts after the highest allocated inode.
+                let unused = u16_at(&descriptor, 0x1c)? as u32
+                    | if self.desc_size >= 0x34 {
+                        (u16_at(&descriptor, 0x32)? as u32) << 16
+                    } else {
+                        0
+                    };
+                let inode_first = group * self.inodes_per_group;
+                let limit = self
+                    .inodes_per_group
+                    .min(self.inodes_count.saturating_sub(inode_first));
+                let watermark = unused.min(limit.saturating_sub(bit as u32 + 1));
+                put_u16(&mut descriptor, 0x1c, watermark as u16)?;
+                if self.desc_size >= 0x34 {
+                    put_u16(&mut descriptor, 0x32, (watermark >> 16) as u16)?;
                 }
                 self.write_group_descriptor(group, &descriptor)?;
                 self.adjust_super_counter(16, -1)?;
@@ -564,7 +1360,7 @@ impl Ext2 {
         let group = zero_based / self.inodes_per_group;
         let index = zero_based % self.inodes_per_group;
         let descriptor = self.read_group_descriptor(group)?;
-        let inode_table = u32_at(&descriptor, 8)?;
+        let inode_table = self.group_inode_table(&descriptor)?;
         if inode_table == 0 || inode_table >= self.blocks_count {
             return Err("ext2 inode table block is invalid");
         }
@@ -579,16 +1375,26 @@ impl Ext2 {
         if inode.raw.len() != self.inode_size {
             return Err("ext2 inode image has an invalid size");
         }
-        crate::block_cache::write(self.inode_disk_offset(inode.number)?, &inode.raw)
+        let mut raw = inode.raw.clone();
+        self.seal_inode(inode.number, &mut raw);
+        crate::block_cache::write(self.inode_disk_offset(inode.number)?, &raw)
     }
 
     fn add_inode_sectors(&self, inode: &mut Inode, blocks: u32) -> Result<(), &'static str> {
-        let current = u32_at(&inode.raw, 28)?;
-        let sectors = blocks
-            .checked_mul((self.block_size / 512) as u32)
-            .and_then(|amount| current.checked_add(amount))
+        let low = u32_at(&inode.raw, 28)? as u64;
+        let high = if inode.raw.len() >= 118 {
+            u16_at(&inode.raw, 116)? as u64
+        } else {
+            0
+        };
+        let sectors = (low | (high << 32))
+            .checked_add(blocks as u64 * (self.block_size / 512) as u64)
             .ok_or("ext2 inode block count overflow")?;
-        put_u32(&mut inode.raw, 28, sectors)
+        put_u32(&mut inode.raw, 28, sectors as u32)?;
+        if inode.raw.len() >= 118 {
+            put_u16(&mut inode.raw, 116, (sectors >> 32) as u16)?;
+        }
+        Ok(())
     }
 
     /// True when the inode stores its block map as an ext4 extent tree.
@@ -596,6 +1402,17 @@ impl Ext2 {
         u32_at(&inode.raw, 32)
             .map(|flags| flags & EXT4_EXTENTS_FL != 0)
             .unwrap_or(false)
+    }
+
+    /// Gives a new inode its extra fields (and the room for the checksum
+    /// high half) when ext4 maintains them.
+    fn init_inode_extra(&self, raw: &mut [u8]) -> Result<(), &'static str> {
+        if self.has_metadata_csum && raw.len() > 128 {
+            let extra = (raw.len() - 128).min(32) as u16;
+            put_u16(raw, 128, extra)?;
+            put_u16(raw, 130, 0)?;
+        }
+        Ok(())
     }
 
     /// Gives a new inode an empty extent tree when the volume is ext4.
@@ -627,22 +1444,37 @@ impl Ext2 {
         ))
     }
 
-    /// Reads a leaf extent as (first logical block, length, first block).
-    fn extent_entry(&self, bytes: &[u8], offset: usize) -> Result<(u32, u32, u32), &'static str> {
+    /// Reads a leaf extent as (first logical block, length, first block, unwritten).
+    fn extent_entry(
+        &self,
+        bytes: &[u8],
+        offset: usize,
+    ) -> Result<(u32, u32, u32, bool), &'static str> {
         let logical = u32_at(bytes, offset)?;
         let raw_length = u16_at(bytes, offset + 4)?;
         if u16_at(bytes, offset + 6)? != 0 {
-            return Err("ext4 extent above 4 GiB is not supported");
+            return Err("ext4 extent above 2^32 blocks is not supported");
         }
         let physical = u32_at(bytes, offset + 8)?;
+        let unwritten = raw_length > EXTENT_MAX_LENGTH as u16;
         let length = if raw_length == 0 {
             EXTENT_MAX_LENGTH
-        } else if raw_length > EXTENT_MAX_LENGTH as u16 {
+        } else if unwritten {
             (raw_length - EXTENT_MAX_LENGTH as u16) as u32
         } else {
             raw_length as u32
         };
-        Ok((logical, length, physical))
+        Ok((logical, length, physical, unwritten))
+    }
+
+    /// How many entries fit in one extent node.
+    fn extent_max_entries(&self) -> u16 {
+        let tail = if self.has_metadata_csum {
+            EXTENT_TAIL_BYTES
+        } else {
+            0
+        };
+        ((self.block_size - EXTENT_HEADER_BYTES - tail) / EXTENT_ENTRY_BYTES) as u16
     }
 
     fn extent_leaf_lookup(
@@ -650,10 +1482,10 @@ impl Ext2 {
         bytes: &[u8],
         entries: u16,
         logical: u32,
-    ) -> Result<Option<u32>, &'static str> {
+    ) -> Result<Option<(u32, bool)>, &'static str> {
         for index in 0..entries as usize {
             let at = EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES;
-            let (start, length, physical) = self.extent_entry(bytes, at)?;
+            let (start, length, physical, unwritten) = self.extent_entry(bytes, at)?;
             if logical < start {
                 return Ok(None);
             }
@@ -663,13 +1495,13 @@ impl Ext2 {
             if physical == 0 || physical.saturating_add(length) > self.blocks_count {
                 return Err("ext4 extent points outside the volume");
             }
-            return Ok(Some(physical + (logical - start)));
+            return Ok(Some((physical + (logical - start), unwritten)));
         }
         Ok(None)
     }
 
-    /// Maps one logical block of an extent-tree inode to its physical block.
-    fn extent_block(&self, inode: &Inode, logical: u32) -> Result<Option<u32>, &'static str> {
+    /// Maps one logical block of an extent-tree inode to (block, unwritten).
+    fn extent_map(&self, inode: &Inode, logical: u32) -> Result<Option<(u32, bool)>, &'static str> {
         let mut node = inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].to_vec();
         let (mut entries, _, mut depth) = self.extent_header(&node, 0)?;
         while depth > 0 {
@@ -701,50 +1533,58 @@ impl Ext2 {
         self.extent_leaf_lookup(&node, entries, logical)
     }
 
-    /// Returns the leaf that would hold `logical` (inode root when the depth is 0).
-    fn extent_leaf_image(
+    fn extent_block(&self, inode: &Inode, logical: u32) -> Result<Option<u32>, &'static str> {
+        Ok(self.extent_map(inode, logical)?.map(|(block, _)| block))
+    }
+
+    /// Nodes from the inode root down to the leaf that covers `logical`.
+    fn extent_path(
         &self,
         inode: &Inode,
         logical: u32,
-    ) -> Result<(Vec<u8>, Option<u32>), &'static str> {
-        let node = inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].to_vec();
-        let (entries, _, depth) = self.extent_header(&node, 0)?;
-        if depth == 0 {
-            return Ok((node, None));
-        }
-        if depth > 1 {
-            return Err("ext4 extent tree is too deep to grow");
-        }
-        if entries == 0 {
-            return Err("ext4 extent index has no entries");
-        }
-        let mut chosen = 0usize;
-        for index in 0..entries as usize {
-            if u32_at(&node, EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES)? <= logical {
-                chosen = index;
+    ) -> Result<Vec<(Vec<u8>, Option<u32>, u16)>, &'static str> {
+        let mut path = Vec::new();
+        let root = inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].to_vec();
+        let (mut entries, _, mut depth) = self.extent_header(&root, 0)?;
+        path.push((root.clone(), None, depth));
+        let mut node = root;
+        while depth > 0 {
+            let mut chosen: Option<usize> = None;
+            for index in 0..entries as usize {
+                if u32_at(&node, EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES)? <= logical {
+                    chosen = Some(index);
+                }
             }
+            let index = chosen.unwrap_or(0);
+            let at = EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES;
+            let block = u32_at(&node, at + 4)?;
+            if block == 0 || block >= self.blocks_count {
+                return Err("ext4 extent index points outside the volume");
+            }
+            node = self.read_block(block)?;
+            let (next_entries, _, next_depth) = self.extent_header(&node, 0)?;
+            if next_depth + 1 != depth {
+                return Err("ext4 extent tree depth is inconsistent");
+            }
+            entries = next_entries;
+            depth = next_depth;
+            path.push((node.clone(), Some(block), depth));
         }
-        let at = EXTENT_HEADER_BYTES + chosen * EXTENT_ENTRY_BYTES;
-        let block = u32_at(&node, at + 4)?;
-        if block == 0 || block >= self.blocks_count {
-            return Err("ext4 extent index points outside the volume");
-        }
-        let leaf = self.read_block(block)?;
-        let (_, _, leaf_depth) = self.extent_header(&leaf, 0)?;
-        if leaf_depth != 0 {
-            return Err("ext4 extent leaf has an unexpected depth");
-        }
-        Ok((leaf, Some(block)))
+        Ok(path)
     }
 
-    fn write_extent_leaf(
+    fn store_extent_node(
         &self,
         inode: &mut Inode,
-        leaf: Option<u32>,
+        block: Option<u32>,
         bytes: &[u8],
     ) -> Result<(), &'static str> {
-        match leaf {
-            Some(block) => self.write_block(block, bytes),
+        match block {
+            Some(block) => {
+                let mut sealed = bytes.to_vec();
+                self.seal_extent_block(inode, &mut sealed)?;
+                self.write_block(block, &sealed)
+            }
             None => {
                 inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].copy_from_slice(bytes);
                 Ok(())
@@ -752,7 +1592,69 @@ impl Ext2 {
         }
     }
 
-    /// Adds one extent in logical order, growing the root into a leaf when full.
+    /// Inserts one index entry, adding a level above a full root when needed.
+    fn insert_index_entry(
+        &self,
+        inode: &mut Inode,
+        parents: &[(Vec<u8>, Option<u32>, u16)],
+        key: u32,
+        block: u32,
+    ) -> Result<(), &'static str> {
+        let Some((node, node_block, depth)) = parents.last() else {
+            return Err("ext4 extent tree has no parent for a split");
+        };
+        let (entries, maximum, _) = self.extent_header(node, 0)?;
+        if entries < maximum {
+            let mut updated = node.clone();
+            let count = entries as usize;
+            let mut position = count;
+            for index in 0..count {
+                if u32_at(&updated, EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES)? > key {
+                    position = index;
+                    break;
+                }
+            }
+            let start = EXTENT_HEADER_BYTES + position * EXTENT_ENTRY_BYTES;
+            let end = EXTENT_HEADER_BYTES + count * EXTENT_ENTRY_BYTES;
+            updated.copy_within(start..end, start + EXTENT_ENTRY_BYTES);
+            put_u32(&mut updated, start, key)?;
+            put_u32(&mut updated, start + 4, block)?;
+            put_u16(&mut updated, start + 8, 0)?;
+            put_u16(&mut updated, start + 10, 0)?;
+            put_u16(&mut updated, 2, count as u16 + 1)?;
+            return self.store_extent_node(inode, *node_block, &updated);
+        }
+        if node_block.is_some() || *depth < 1 {
+            return Err("ext4 extent index node is full");
+        }
+        // The root is full: park its entries in a new block and put a new root above them.
+        let parked = self.allocate_block()?;
+        let mut moved = vec![0u8; self.block_size];
+        put_u16(&mut moved, 0, EXTENT_MAGIC)?;
+        put_u16(&mut moved, 2, entries)?;
+        put_u16(&mut moved, 4, self.extent_max_entries())?;
+        put_u16(&mut moved, 6, *depth)?;
+        let used = EXTENT_HEADER_BYTES + entries as usize * EXTENT_ENTRY_BYTES;
+        moved[EXTENT_HEADER_BYTES..used].copy_from_slice(&node[EXTENT_HEADER_BYTES..used]);
+        self.seal_extent_block(inode, &mut moved)?;
+        self.write_block(parked, &moved)?;
+        self.add_inode_sectors(inode, 1)?;
+        let first = u32_at(&moved, EXTENT_HEADER_BYTES)?;
+        let mut root = vec![0u8; 60];
+        put_u16(&mut root, 0, EXTENT_MAGIC)?;
+        put_u16(&mut root, 2, 1)?;
+        put_u16(&mut root, 4, 4)?;
+        put_u16(&mut root, 6, *depth + 1)?;
+        put_u32(&mut root, EXTENT_HEADER_BYTES, first)?;
+        put_u32(&mut root, EXTENT_HEADER_BYTES + 4, parked)?;
+        put_u16(&mut root, EXTENT_HEADER_BYTES + 8, 0)?;
+        put_u16(&mut root, EXTENT_HEADER_BYTES + 10, 0)?;
+        inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].copy_from_slice(&root);
+        let nested = vec![(root, None, *depth + 1), (moved, Some(parked), *depth)];
+        self.insert_index_entry(inode, &nested, key, block)
+    }
+
+    /// Adds one extent in logical order, splitting full leaves as needed.
     fn insert_extent(
         &self,
         inode: &mut Inode,
@@ -763,25 +1665,23 @@ impl Ext2 {
         if length == 0 || length > EXTENT_MAX_LENGTH {
             return Err("ext4 extent length is invalid");
         }
-        let (mut leaf, mut leaf_block) = self.extent_leaf_image(inode, logical)?;
-        let (entries, maximum, _) = self.extent_header(&leaf, 0)?;
-        if entries >= maximum {
-            if leaf_block.is_some() {
-                return Err("ext4 extent leaf is full");
-            }
+        let mut path = self.extent_path(inode, logical)?;
+        let (leaf_entries, leaf_maximum, _) = self.extent_header(&path[path.len() - 1].0, 0)?;
+        if leaf_entries >= leaf_maximum && path.len() == 1 {
+            // The inode root holds four extents: move them into a leaf block and
+            // leave a depth-1 index in the inode.
+            let leaf = path[0].0.clone();
             let block = self.allocate_block()?;
             let mut grown = vec![0u8; self.block_size];
             put_u16(&mut grown, 0, EXTENT_MAGIC)?;
-            put_u16(&mut grown, 2, entries)?;
-            put_u16(
-                &mut grown,
-                4,
-                ((self.block_size - EXTENT_HEADER_BYTES) / EXTENT_ENTRY_BYTES) as u16,
-            )?;
+            put_u16(&mut grown, 2, leaf_entries)?;
+            put_u16(&mut grown, 4, self.extent_max_entries())?;
             put_u16(&mut grown, 6, 0)?;
-            let used = EXTENT_HEADER_BYTES + entries as usize * EXTENT_ENTRY_BYTES;
+            let used = EXTENT_HEADER_BYTES + leaf_entries as usize * EXTENT_ENTRY_BYTES;
             grown[EXTENT_HEADER_BYTES..used].copy_from_slice(&leaf[EXTENT_HEADER_BYTES..used]);
+            self.seal_extent_block(inode, &mut grown)?;
             self.write_block(block, &grown)?;
+            self.add_inode_sectors(inode, 1)?;
             let first = u32_at(&grown, EXTENT_HEADER_BYTES)?;
             let mut root = vec![0u8; 60];
             put_u16(&mut root, 0, EXTENT_MAGIC)?;
@@ -790,11 +1690,47 @@ impl Ext2 {
             put_u16(&mut root, 6, 1)?;
             put_u32(&mut root, EXTENT_HEADER_BYTES, first)?;
             put_u32(&mut root, EXTENT_HEADER_BYTES + 4, block)?;
+            put_u16(&mut root, EXTENT_HEADER_BYTES + 8, 0)?;
+            put_u16(&mut root, EXTENT_HEADER_BYTES + 10, 0)?;
             inode.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].copy_from_slice(&root);
-            self.add_inode_sectors(inode, 1)?;
-            leaf = grown;
-            leaf_block = Some(block);
+            path = self.extent_path(inode, logical)?;
         }
+        let (leaf_entries, leaf_maximum, _) = self.extent_header(&path[path.len() - 1].0, 0)?;
+        if leaf_entries >= leaf_maximum {
+            let (leaf, _, _) = &path[path.len() - 1];
+            let count = leaf_entries as usize;
+            let keep = count / 2;
+            let mut new_leaf = vec![0u8; self.block_size];
+            put_u16(&mut new_leaf, 0, EXTENT_MAGIC)?;
+            put_u16(&mut new_leaf, 2, (count - keep) as u16)?;
+            put_u16(&mut new_leaf, 4, self.extent_max_entries())?;
+            put_u16(&mut new_leaf, 6, 0)?;
+            let from = EXTENT_HEADER_BYTES + keep * EXTENT_ENTRY_BYTES;
+            let to = EXTENT_HEADER_BYTES + count * EXTENT_ENTRY_BYTES;
+            let moved = (count - keep) * EXTENT_ENTRY_BYTES;
+            new_leaf[EXTENT_HEADER_BYTES..EXTENT_HEADER_BYTES + moved]
+                .copy_from_slice(&leaf[from..to]);
+            let first = u32_at(&new_leaf, EXTENT_HEADER_BYTES)?;
+            let mut shrunk = leaf.clone();
+            put_u16(&mut shrunk, 2, keep as u16)?;
+            let clear_from = EXTENT_HEADER_BYTES + keep * EXTENT_ENTRY_BYTES;
+            let clear_to = EXTENT_HEADER_BYTES + leaf_maximum as usize * EXTENT_ENTRY_BYTES;
+            for byte in shrunk[clear_from..clear_to].iter_mut() {
+                *byte = 0;
+            }
+            // The parent has to accept the new leaf before either leaf is rewritten.
+            let split_block = self.allocate_block()?;
+            let parents = &path[..path.len() - 1];
+            self.insert_index_entry(inode, parents, first, split_block)?;
+            self.seal_extent_block(inode, &mut new_leaf)?;
+            self.write_block(split_block, &new_leaf)?;
+            let leaf_block = path[path.len() - 1].1;
+            self.store_extent_node(inode, leaf_block, &shrunk)?;
+            self.add_inode_sectors(inode, 1)?;
+            path = self.extent_path(inode, logical)?;
+        }
+        let leaf_block = path[path.len() - 1].1;
+        let mut leaf = path[path.len() - 1].0.clone();
         let count = u16_at(&leaf, 2)? as usize;
         let mut position = count;
         for index in 0..count {
@@ -811,7 +1747,7 @@ impl Ext2 {
         put_u16(&mut leaf, start + 6, 0)?;
         put_u32(&mut leaf, start + 8, physical)?;
         put_u16(&mut leaf, 2, count as u16 + 1)?;
-        self.write_extent_leaf(inode, leaf_block, &leaf)
+        self.store_extent_node(inode, leaf_block, &leaf)
     }
 
     /// Extends the extent that ends at `previous` when it is physically contiguous.
@@ -821,29 +1757,56 @@ impl Ext2 {
         previous: u32,
         physical: u32,
     ) -> Result<bool, &'static str> {
-        let (mut leaf, leaf_block) = self.extent_leaf_image(inode, previous)?;
-        let (entries, _, _) = self.extent_header(&leaf, 0)?;
+        let path = self.extent_path(inode, previous)?;
+        let (leaf, leaf_block, _) = &path[path.len() - 1];
+        let (entries, _, _) = self.extent_header(leaf, 0)?;
+        let mut updated = leaf.clone();
         for index in 0..entries as usize {
             let at = EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES;
-            let (start, length, first) = self.extent_entry(&leaf, at)?;
+            let (start, length, first, unwritten) = self.extent_entry(&updated, at)?;
             if previous < start || previous >= start.saturating_add(length) {
                 continue;
             }
-            if start + length != previous + 1
+            if unwritten
+                || start + length != previous + 1
                 || length >= EXTENT_MAX_LENGTH
                 || first + length != physical
             {
                 return Ok(false);
             }
-            put_u16(&mut leaf, at + 4, (length + 1) as u16)?;
-            self.write_extent_leaf(inode, leaf_block, &leaf)?;
+            put_u16(&mut updated, at + 4, (length + 1) as u16)?;
+            self.store_extent_node(inode, *leaf_block, &updated)?;
             return Ok(true);
         }
         Ok(false)
     }
 
+    /// Turns an unwritten extent that covers `logical` into a written one.
+    fn mark_extent_written(&self, inode: &mut Inode, logical: u32) -> Result<(), &'static str> {
+        let path = self.extent_path(inode, logical)?;
+        let (leaf, leaf_block, _) = &path[path.len() - 1];
+        let (entries, _, _) = self.extent_header(leaf, 0)?;
+        let mut updated = leaf.clone();
+        for index in 0..entries as usize {
+            let at = EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES;
+            let (start, length, _, unwritten) = self.extent_entry(&updated, at)?;
+            if logical < start || logical >= start.saturating_add(length) {
+                continue;
+            }
+            if !unwritten {
+                return Ok(());
+            }
+            put_u16(&mut updated, at + 4, length as u16)?;
+            return self.store_extent_node(inode, *leaf_block, &updated);
+        }
+        Err("ext4 extent for the block was not found")
+    }
+
     fn allocate_extent_block(&self, inode: &mut Inode, logical: u32) -> Result<u32, &'static str> {
-        if let Some(block) = self.extent_block(inode, logical)? {
+        if let Some((block, unwritten)) = self.extent_map(inode, logical)? {
+            if unwritten {
+                self.mark_extent_written(inode, logical)?;
+            }
             return Ok(block);
         }
         let physical = self.allocate_block()?;
@@ -861,7 +1824,7 @@ impl Ext2 {
         let (entries, _, depth) = self.extent_header(&root, 0)?;
         if depth == 0 {
             for index in 0..entries as usize {
-                let (_, length, physical) =
+                let (_, length, physical, _) =
                     self.extent_entry(&root, EXTENT_HEADER_BYTES + index * EXTENT_ENTRY_BYTES)?;
                 for block in 0..length {
                     self.free_block(physical + block)?;
@@ -890,7 +1853,7 @@ impl Ext2 {
                 let leaf = self.read_block(block)?;
                 let (leaf_entries, _, _) = self.extent_header(&leaf, 0)?;
                 for entry in 0..leaf_entries as usize {
-                    let (_, length, physical) =
+                    let (_, length, physical, _) =
                         self.extent_entry(&leaf, EXTENT_HEADER_BYTES + entry * EXTENT_ENTRY_BYTES)?;
                     for logical in 0..length {
                         self.free_block(physical + logical)?;
@@ -903,6 +1866,24 @@ impl Ext2 {
             self.free_block(block)?;
         }
         Ok(())
+    }
+
+    /// Reads one block of file data; holes and unwritten extents read as zeros.
+    fn read_file_block(
+        &self,
+        inode: &Inode,
+        logical: usize,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        if self.inode_uses_extents(inode) {
+            return match self.extent_map(inode, logical as u32)? {
+                Some((block, false)) => Ok(Some(self.read_block(block)?)),
+                _ => Ok(None),
+            };
+        }
+        match self.existing_data_block(inode, logical)? {
+            Some(block) => Ok(Some(self.read_block(block)?)),
+            None => Ok(None),
+        }
     }
 
     fn allocate_data_block(&self, inode: &mut Inode, logical: usize) -> Result<u32, &'static str> {
@@ -1023,19 +2004,23 @@ impl Ext2 {
             return Err("ext2 directory entry name is invalid");
         }
         let required = (DIRECTORY_HEADER_SIZE + name.len() + 3) & !3;
+        self.linearize_directory(directory)?;
+        let limit = self.block_size - self.directory_tail();
         let block_count = directory.size.div_ceil(self.block_size as u64) as usize;
         for logical in 0..block_count {
             let block_number = self.block_for_inode(directory, logical)?;
             let mut block = self.read_block(block_number)?;
             let mut offset = 0usize;
-            while offset < self.block_size {
+            while offset < limit {
                 let record_length = u16_at(&block, offset + 4)? as usize;
                 let name_length = if self.has_file_type {
                     block[offset + 6] as usize
                 } else {
                     u16_at(&block, offset + 6)? as usize
                 };
-                if record_length < DIRECTORY_HEADER_SIZE || offset + record_length > self.block_size
+                if record_length < DIRECTORY_HEADER_SIZE
+                    || offset + record_length > limit
+                    || name_length > record_length - DIRECTORY_HEADER_SIZE
                 {
                     return Err("ext2 directory entry has invalid record length");
                 }
@@ -1054,6 +2039,7 @@ impl Ext2 {
                     }
                     block[at + DIRECTORY_HEADER_SIZE..at + DIRECTORY_HEADER_SIZE + name.len()]
                         .copy_from_slice(name.as_bytes());
+                    self.seal_directory_block(directory, &mut block)?;
                     self.write_block(block_number, &block)?;
                     return Ok(());
                 }
@@ -1062,9 +2048,10 @@ impl Ext2 {
         }
 
         let block_number = self.allocate_data_block(directory, block_count)?;
+        let limit = self.block_size - self.directory_tail();
         let mut block = vec![0u8; self.block_size];
         put_u32(&mut block, 0, number)?;
-        put_u16(&mut block, 4, self.block_size as u16)?;
+        put_u16(&mut block, 4, limit as u16)?;
         if self.has_file_type {
             block[6] = name.len() as u8;
             block[7] = file_type;
@@ -1073,6 +2060,7 @@ impl Ext2 {
         }
         block[DIRECTORY_HEADER_SIZE..DIRECTORY_HEADER_SIZE + name.len()]
             .copy_from_slice(name.as_bytes());
+        self.seal_directory_block(directory, &mut block)?;
         self.write_block(block_number, &block)?;
         directory.size = directory.size.saturating_add(self.block_size as u64);
         put_u32(&mut directory.raw, 4, directory.size as u32)?;
@@ -1087,7 +2075,7 @@ impl Ext2 {
         let group = relative / self.blocks_per_group;
         let bit = (relative % self.blocks_per_group) as usize;
         let mut descriptor = self.read_group_descriptor(group)?;
-        let bitmap_block = u32_at(&descriptor, 0)?;
+        let bitmap_block = self.group_block_bitmap(&descriptor)?;
         let mut bitmap = self.read_block(bitmap_block)?;
         let byte = bitmap
             .get_mut(bit >> 3)
@@ -1097,11 +2085,12 @@ impl Ext2 {
             return Err("ext2 block is already free");
         }
         *byte &= !mask;
-        self.write_block(bitmap_block, &bitmap)?;
-        let free = u16_at(&descriptor, 12)?
+        self.store_block_bitmap(&mut descriptor, bitmap_block, &bitmap)?;
+        let free = self
+            .group_free_blocks(&descriptor)?
             .checked_add(1)
             .ok_or("ext2 group free-block counter overflow")?;
-        put_u16(&mut descriptor, 12, free)?;
+        self.set_group_free_blocks(&mut descriptor, free)?;
         self.write_group_descriptor(group, &descriptor)?;
         self.adjust_super_counter(12, 1)
     }
@@ -1114,7 +2103,7 @@ impl Ext2 {
         let group = zero_based / self.inodes_per_group;
         let bit = (zero_based % self.inodes_per_group) as usize;
         let mut descriptor = self.read_group_descriptor(group)?;
-        let bitmap_block = u32_at(&descriptor, 4)?;
+        let bitmap_block = self.group_inode_bitmap(&descriptor)?;
         let mut bitmap = self.read_block(bitmap_block)?;
         let byte = bitmap
             .get_mut(bit >> 3)
@@ -1124,16 +2113,18 @@ impl Ext2 {
             return Err("ext2 inode is already free");
         }
         *byte &= !mask;
-        self.write_block(bitmap_block, &bitmap)?;
-        let free = u16_at(&descriptor, 14)?
+        self.store_inode_bitmap(&mut descriptor, bitmap_block, &bitmap)?;
+        let free = self
+            .group_free_inodes(&descriptor)?
             .checked_add(1)
             .ok_or("ext2 group free-inode counter overflow")?;
-        put_u16(&mut descriptor, 14, free)?;
+        self.set_group_free_inodes(&mut descriptor, free)?;
         if directory {
-            let used = u16_at(&descriptor, 16)?
+            let used = self
+                .group_used_dirs(&descriptor)?
                 .checked_sub(1)
                 .ok_or("ext2 used-directory counter underflow")?;
-            put_u16(&mut descriptor, 16, used)?;
+            self.set_group_used_dirs(&mut descriptor, used)?;
         }
         self.write_group_descriptor(group, &descriptor)?;
         self.adjust_super_counter(16, 1)
@@ -1227,17 +2218,18 @@ impl Ext2 {
         name: &str,
         expected: u32,
     ) -> Result<(), &'static str> {
+        let limit = self.block_size - self.directory_tail();
         let block_count = directory.size.div_ceil(self.block_size as u64) as usize;
         for logical in 0..block_count {
             let block_number = self.block_for_inode(directory, logical)?;
             let mut block = self.read_block(block_number)?;
             let mut offset = 0usize;
             let mut previous: Option<(usize, usize)> = None;
-            while offset < self.block_size {
+            while offset < limit {
                 let record_length = u16_at(&block, offset + 4)? as usize;
                 if record_length < DIRECTORY_HEADER_SIZE
                     || record_length & 3 != 0
-                    || offset + record_length > self.block_size
+                    || offset + record_length > limit
                 {
                     return Err("ext2 directory entry has invalid record length");
                 }
@@ -1262,6 +2254,7 @@ impl Ext2 {
                     } else {
                         put_u32(&mut block, offset, 0)?;
                     }
+                    self.seal_directory_block(directory, &mut block)?;
                     self.write_block(block_number, &block)?;
                     return Ok(());
                 }
@@ -1276,6 +2269,7 @@ impl Ext2 {
     /// data, indirect blocks, inode bitmap entry and group/superblock counters.
     pub fn remove_path(&self, path: &str) -> Result<(), &'static str> {
         let (mut parent, name) = self.lookup_parent(path)?;
+        self.linearize_directory(&mut parent)?;
         let number = self.find_in_directory(&parent, name)?;
         if number == 2 {
             return Err("ext2 root directory cannot be removed");
@@ -1366,6 +2360,7 @@ impl Ext2 {
             blocks: [0; 15],
             raw,
         };
+        self.init_inode_extra(&mut inode.raw)?;
         if target.len() <= 60 {
             inode.raw[40..40 + target.len()].copy_from_slice(target.as_bytes());
         } else {
@@ -1435,7 +2430,9 @@ impl Ext2 {
             blocks: [0; 15],
             raw,
         };
+        self.init_inode_extra(&mut inode.raw)?;
         let data_block = self.allocate_data_block(&mut inode, 0)?;
+        let limit = self.block_size - self.directory_tail();
         let mut block = vec![0u8; self.block_size];
         // '.' points to this inode; '..' points to the parent directory.
         put_u32(&mut block, 0, number)?;
@@ -1448,7 +2445,7 @@ impl Ext2 {
         }
         block[8] = b'.';
         put_u32(&mut block, 12, parent.number)?;
-        put_u16(&mut block, 16, (self.block_size - 12) as u16)?;
+        put_u16(&mut block, 16, (limit - 12) as u16)?;
         if self.has_file_type {
             block[18] = 2;
             block[19] = 2;
@@ -1456,6 +2453,7 @@ impl Ext2 {
             put_u16(&mut block, 18, 2)?;
         }
         block[20..22].copy_from_slice(b"..");
+        self.seal_directory_block(&inode, &mut block)?;
         self.write_block(data_block, &block)?;
         self.write_inode(&inode)?;
 
@@ -1509,6 +2507,7 @@ impl Ext2 {
             blocks: [0; 15],
             raw,
         };
+        self.init_inode_extra(&mut inode.raw)?;
         self.write_inode_data(&mut inode, data)?;
         self.write_inode(&inode)?;
         self.append_directory_entry(&mut parent, number, name, 1)?;
@@ -1706,8 +2705,9 @@ impl Ext2 {
             let logical = copied / self.block_size;
             let within = copied % self.block_size;
             let count = (self.block_size - within).min(size - copied);
-            let block = self.read_block(self.block_for_inode(inode, logical)?)?;
-            result[copied..copied + count].copy_from_slice(&block[within..within + count]);
+            if let Some(block) = self.read_file_block(inode, logical)? {
+                result[copied..copied + count].copy_from_slice(&block[within..within + count]);
+            }
             copied += count;
         }
         Ok(result)
@@ -2861,6 +3861,142 @@ pub fn partition_test() -> Result<u64, &'static str> {
 /// Explicit test command for the live mount. It mutates `/mnt` through the VFS
 /// and relies on the background thread only: no `sync-ext2`. The following boot
 /// verifies that the result reached the disk.
+/// Path and size of the file the fragmented-extent test keeps in `/deep/dir`.
+const BIG_EXTENT_PATH: &str = "/deep/dir/split.bin";
+const BIG_EXTENT_BLOCKS: usize = 120;
+
+fn big_extent_pattern() -> Vec<u8> {
+    (0..BIG_EXTENT_BLOCKS * 1024)
+        .map(|index| index.wrapping_mul(37).wrapping_add(11) as u8)
+        .collect()
+}
+
+/// Writes a 120 KiB file into a fragmented volume (more extents than one leaf
+/// holds) and waits for the live mount to persist it. `Ok(true)` means the file
+/// was already on disk with the right content, i.e. a previous boot wrote it.
+pub fn big_extent_test() -> Result<bool, &'static str> {
+    let pattern = big_extent_pattern();
+    if MOUNTED_EXT2.lock().is_none() {
+        mount_vfs()?;
+    }
+    {
+        let guard = MOUNTED_EXT2.lock();
+        let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
+        if filesystem
+            .read_file(BIG_EXTENT_PATH)
+            .map(|bytes| bytes == pattern)
+            .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+    }
+    iron_core::vfs::with(|tree| {
+        tree.write_file("/mnt/deep/dir/split.bin", &pattern, 0o644)
+            .map_err(|_| "could not create the fragmented file")
+    })
+    .ok_or("VFS is not initialized")??;
+    for _ in 0..80 {
+        iron_core::sched::sleep_ms(100);
+        let done = {
+            let guard = MOUNTED_EXT2.lock();
+            guard
+                .as_ref()
+                .and_then(|filesystem| filesystem.read_file(BIG_EXTENT_PATH).ok())
+                .map(|bytes| bytes == pattern)
+                .unwrap_or(false)
+        };
+        if done {
+            return Ok(false);
+        }
+    }
+    Err("the live mount did not persist the fragmented file")
+}
+
+/// Reads a file whose tail is a hole and one made of unwritten extents: both
+/// have to come back as zeros instead of failing or leaking old data.
+pub fn sparse_read_test() -> Result<(u64, u64), &'static str> {
+    if MOUNTED_EXT2.lock().is_none() {
+        mount_vfs()?;
+    }
+    let guard = MOUNTED_EXT2.lock();
+    let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
+    let holes = filesystem.read_file("/holes.bin")?;
+    if holes.len() != 16 * 1024 {
+        return Err("the sparse file size is unexpected");
+    }
+    if !holes.starts_with(b"IRON-SPARSE-SEED\n") {
+        return Err("the sparse file head is unexpected");
+    }
+    if holes[1024..].iter().any(|byte| *byte != 0) {
+        return Err("the sparse tail of the file is not zero");
+    }
+    let unwritten = filesystem.read_file("/unwritten.bin")?;
+    if unwritten.len() != 8 * 1024 {
+        return Err("the unwritten file size is unexpected");
+    }
+    if unwritten.iter().any(|byte| *byte != 0) {
+        return Err("an unwritten extent returned stored data instead of zeros");
+    }
+    Ok((holes.len() as u64, unwritten.len() as u64))
+}
+
+/// Writes one file into a big (hash-indexed by mke2fs/e2fsck) directory and
+/// reports whether the on-disk directory is still indexed and how many names
+/// it holds. The first mutation linearises the htree so the linear writer stays
+/// authoritative, and `e2fsck` must accept the result.
+pub fn index_directory_test() -> Result<(bool, usize), &'static str> {
+    const CONTENT: &[u8] = b"IRON-EXT4-INDEX-WRITE\n";
+    if MOUNTED_EXT2.lock().is_none() {
+        mount_vfs()?;
+    }
+    {
+        let guard = MOUNTED_EXT2.lock();
+        let filesystem = guard.as_ref().ok_or("ext4 is not mounted")?;
+        if filesystem
+            .read_file("/many/iron-indexed.txt")
+            .map(|bytes| bytes == CONTENT)
+            .unwrap_or(false)
+        {
+            let inode = filesystem.lookup("/many")?;
+            let flags = u32_at(&inode.raw, 32)?;
+            return Ok((
+                flags & EXT4_INDEX_FL != 0,
+                filesystem.directory_entries(&inode)?.len(),
+            ));
+        }
+    }
+    iron_core::vfs::with(|tree| {
+        tree.write_file("/mnt/many/iron-indexed.txt", CONTENT, 0o644)
+            .map_err(|_| "could not write into the indexed directory")
+    })
+    .ok_or("VFS is not initialized")??;
+    for _ in 0..80 {
+        iron_core::sched::sleep_ms(100);
+        let done = {
+            let guard = MOUNTED_EXT2.lock();
+            guard
+                .as_ref()
+                .and_then(|filesystem| filesystem.read_file("/many/iron-indexed.txt").ok())
+                .map(|bytes| bytes == CONTENT)
+                .unwrap_or(false)
+        };
+        if done {
+            break;
+        }
+    }
+    let guard = MOUNTED_EXT2.lock();
+    let filesystem = guard.as_ref().ok_or("ext4 is not mounted")?;
+    if filesystem.read_file("/many/iron-indexed.txt")? != CONTENT {
+        return Err("the indexed directory did not persist the new file");
+    }
+    let inode = filesystem.lookup("/many")?;
+    let flags = u32_at(&inode.raw, 32)?;
+    Ok((
+        flags & EXT4_INDEX_FL != 0,
+        filesystem.directory_entries(&inode)?.len(),
+    ))
+}
+
 pub fn live_sync_test() -> Result<bool, &'static str> {
     const LIVE: &[u8] = b"IRON-EXT2-LIVE-0001\n";
     const NESTED: &[u8] = b"IRON-EXT2-LIVE-NESTED\n";

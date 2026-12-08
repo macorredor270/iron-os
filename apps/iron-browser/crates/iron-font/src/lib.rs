@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod glyphs;
 pub mod math;
+pub mod truetype;
 
 use alloc::vec::Vec;
 

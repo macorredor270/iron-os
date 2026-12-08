@@ -138,7 +138,7 @@ impl Gui {
         let dom = self.browser.presented_graphical();
         let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
         let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
-        let styles = iron_css::cascade(&dom, &ua, &[author]);
+        let styles = iron_css::cascade_with(&dom, &ua, &[author], self.width, self.view_height());
         let browser = &self.browser;
         let sizes = |id| browser.image(id).map(|i| (i.width as i32, i.height as i32));
         let layout = iron_layout::layout_with(
@@ -492,7 +492,9 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
 
 fn item_span(item: &DisplayItem) -> (i32, i32) {
     match item {
-        DisplayItem::Rect { rect, .. } | DisplayItem::RoundRect { rect, .. } => (rect.y, rect.h),
+        DisplayItem::Rect { rect, .. }
+        | DisplayItem::RoundRect { rect, .. }
+        | DisplayItem::Shadow { rect, .. } => (rect.y, rect.h),
         DisplayItem::Text { y, scale, px, .. } => (
             *y,
             if *px > 0 {

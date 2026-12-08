@@ -35,15 +35,15 @@ Programs see a **Linux-compatible interface**: IRON OS implements a growing part
 - Memory management with paging, a preemptive scheduler and per-process address spaces. A crashing program only kills itself.
 - Processes: `fork`, `vfork`, `execve`, `wait4` (with CPU, memory and page-fault usage), process groups, sessions, signals with `siginfo`/`ucontext` and alternate stacks, pipes, `poll`/`epoll`, `eventfd`, `timerfd` and private futexes.
 - Terminal: UTF-8 line editing with the extended `termios` options (input/output transforms, echo control, `VLNEXT` and `IXON`), job control (`Ctrl-Z`, `bg`, `fg`, `Ctrl-C`) and pseudo-terminals (`/dev/ptmx`). The shell runs scripts with `if`/`elif`/`else`, `while`/`until`, `for`, `case`, `break` and `continue`.
-- Files: virtual file system, initramfs, VirtIO disks and ext2 that survives reboots.
-- Networking: own VirtIO driver and IPv4 stack (TCP client, UDP, DHCP, DNS) with a ChaCha20 random generator and a real-time clock.
+- Files: virtual file system, initramfs, and live ext2/ext4 mounts over VirtIO, AHCI or NVMe that survive reboots (64-bit descriptors, metadata checksums, indexed directories and jbd2 replay on ext4).
+- Networking: own VirtIO driver and IPv4 stack with TCP client and server (`bind`/`listen`/`accept4`), UDP, loopback, DHCP, DNS, `sendmsg`/`recvmsg`, a ChaCha20 random generator and a real-time clock.
 - Unmodified static glibc programs run (x86-32 tested).
 
 **IRON Guardian** — a password-protected rescue environment that starts before the system. It checks the kernel with SHA-256, keeps a protected copy and can restore it. The kernel itself refuses to write into Guardian's disk area.
 
 **Graphics** — a framebuffer (`/dev/fb0`), mouse (`/dev/input/mice`) and an own desktop, `iron-desktop`, with windows, terminals running `/bin/sh` and the browser.
 
-**IRON Browser** — an own browser engine: HTML, CSS (external stylesheets, block and inline layout, tables, flexbox, floats, positioning, `inline-block` and rounded corners), its own antialiased proportional typeface (IRON Sans), real form widgets, PNG, JPEG, GIF, SVG and WebP images, TLS 1.3, HTTP and DNS. It opens real HTTPS sites inside IRON OS and on Linux. Its own JavaScript engine, `iron-js`, exists but pages do not run `<script>` yet.
+**IRON Browser** — an own browser engine: HTML, CSS (external stylesheets, block and inline layout, tables, flexbox, floats, positioning, `inline-block` and rounded corners), its own antialiased proportional typeface (IRON Sans), real form widgets, PNG, JPEG, GIF, SVG and WebP images, TLS 1.3, HTTP and DNS. It opens real HTTPS sites inside IRON OS and on Linux. Its own JavaScript engine, `iron-js`, runs page scripts: DOM events, timers, promises, `fetch`/`XMLHttpRequest` (GET and POST) and ES modules with linked imports.
 
 All of this is checked by unit tests and by QEMU scenarios on the three architectures (`tools/test-all.sh`).
 
@@ -110,7 +110,7 @@ iron-os/
 
 ## Roadmap
 
-1. **H8 — Storage and H9 — Node.js:** finish ext2 and partitions, then threads, dynamic glibc, V8/Node, npm and frameworks.
+1. **H9 — Node.js:** threads, dynamic glibc, V8/Node, npm and frameworks. Storage (H8) is complete: ext2/ext4 on VirtIO, AHCI and NVMe, with partitions, live mounts and crash recovery.
 2. **H9 — Node.js and web development:** threads, dynamic glibc programs, V8/Node, npm and frameworks.
 3. **H10 — Networking:** server sockets, loopback and IPv6.
 4. **H11/H12 — SSH and Claude Code.**

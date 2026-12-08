@@ -621,6 +621,15 @@ pub fn unmap_user(root: u64, address: u64) {
     }
 }
 
+/// Whether a user page has a mapping, even when its protection cleared VALID.
+pub fn user_mapped(root: u64, address: u64) -> bool {
+    user_leaf(root, address).is_some_and(|entry| {
+        // SAFETY: valid level-3 user entry.
+        let value = unsafe { entry.read_volatile() };
+        value & ADDRESS_MASK != 0 && value & AP_EL0 != 0
+    })
+}
+
 pub fn user_translate(root: u64, address: u64, write: bool) -> Option<u64> {
     let entry = user_leaf(root, address)?;
     // SAFETY: valid leaf entry.
@@ -702,14 +711,19 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
 }
 
 /// Updates EL0 page protection flags if `address` is mapped.
-pub fn protect_user(root: u64, address: u64, writable: bool, executable: bool) {
+pub fn protect_user(root: u64, address: u64, readable: bool, writable: bool, executable: bool) {
     let Some(entry) = user_leaf(root, address) else {
         return;
     };
     // SAFETY: valid level-3 user entry.
     unsafe {
         let value = entry.read_volatile();
-        if value & VALID == 0 || value & AP_EL0 == 0 {
+        if value & AP_EL0 == 0 {
+            return;
+        }
+        if !readable {
+            // Clear VALID so the page faults on any access (PROT_NONE).
+            entry.write_volatile(value & !(VALID | TABLE));
             return;
         }
         let mut attributes =

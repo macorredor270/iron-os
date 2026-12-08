@@ -153,9 +153,15 @@ impl Sandbox {
         }
         match sys {
             Sys::Socket
+            | Sys::Bind
+            | Sys::Listen
+            | Sys::Accept
+            | Sys::Accept4
             | Sys::Connect
             | Sys::Sendto
             | Sys::Recvfrom
+            | Sys::Sendmsg
+            | Sys::Recvmsg
             | Sys::Shutdown
             | Sys::Getsockname
             | Sys::Getpeername
