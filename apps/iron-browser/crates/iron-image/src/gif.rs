@@ -93,19 +93,19 @@ fn lzw(data: &[u8], min_size: u8, count: usize) -> Result<Vec<u8>, ImageError> {
         } else {
             return Err(ImageError::Corrupt);
         };
-        if let Some(p) = prev {
-            if prefix.len() < 4096 {
-                let k = if entry == usize::MAX {
-                    first(p, &prefix, &suffix)
-                } else {
-                    first(entry, &prefix, &suffix)
-                };
-                prefix.push(p as u16);
-                suffix.push(k);
-                length.push(length[p] + 1);
-                if prefix.len() == 1 << size && size < 12 {
-                    size += 1;
-                }
+        if let Some(p) = prev
+            && prefix.len() < 4096
+        {
+            let k = if entry == usize::MAX {
+                first(p, &prefix, &suffix)
+            } else {
+                first(entry, &prefix, &suffix)
+            };
+            prefix.push(p as u16);
+            suffix.push(k);
+            length.push(length[p] + 1);
+            if prefix.len() == 1 << size && size < 12 {
+                size += 1;
             }
         }
         let code = if entry == usize::MAX {

@@ -496,7 +496,7 @@ pub fn init() -> Result<(), &'static str> {
 /// Kernel stack used when the CPU enters ring 0 from user mode.
 pub fn set_kernel_stack(top: u64) {
     // SAFETY: single CPU; only the scheduler calls this, interrupts off.
-    unsafe { (*(&raw mut TSS)).rsp[0] = top };
+    unsafe { TSS.rsp[0] = top };
 }
 
 /// High-resolution time since the timer was calibrated.
@@ -514,7 +514,7 @@ pub fn uptime_resolution_ns() -> u64 {
     if per_ms == 0 {
         return 1_000_000;
     }
-    (1_000_000u64 + per_ms - 1) / per_ms
+    1_000_000u64.div_ceil(per_ms)
 }
 
 pub fn uptime_ms() -> u64 {

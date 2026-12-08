@@ -188,10 +188,10 @@ impl Certificate {
                         let mut names = Reader::new(value).sequence()?;
                         while !names.is_empty() {
                             let (tag, v, _) = names.any()?;
-                            if tag == 0x82 {
-                                if let Ok(s) = core::str::from_utf8(v) {
-                                    dns_names.push(s.to_ascii_lowercase());
-                                }
+                            if tag == 0x82
+                                && let Ok(s) = core::str::from_utf8(v)
+                            {
+                                dns_names.push(s.to_ascii_lowercase());
                             }
                         }
                     }
@@ -288,10 +288,10 @@ impl RootStore {
             let Some(end) = body.find("-----END CERTIFICATE-----") else {
                 break;
             };
-            if let Some(der) = base64_decode(&body[..end]) {
-                if let Ok(cert) = Certificate::parse(&der) {
-                    roots.push(cert);
-                }
+            if let Some(der) = base64_decode(&body[..end])
+                && let Ok(cert) = Certificate::parse(&der)
+            {
+                roots.push(cert);
             }
             rest = &body[end..];
         }

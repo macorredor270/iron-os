@@ -537,10 +537,10 @@ pub fn regex_methods() -> &'static [(&'static str, NativeFn)] {
 }
 
 fn regex_slot(engine: &Engine, value: &Value) -> Option<(u32, Rc<crate::regex::Regex>)> {
-    if let Value::Object(id) = value {
-        if let Some(Object::RegExp { regex, .. }) = engine.heap().get(*id) {
-            return Some((*id, regex.clone()));
-        }
+    if let Value::Object(id) = value
+        && let Some(Object::RegExp { regex, .. }) = engine.heap().get(*id)
+    {
+        return Some((*id, regex.clone()));
     }
     None
 }
@@ -644,10 +644,10 @@ fn regexp_constructor(engine: &mut Engine, _this: Value, args: &[Value]) -> Resu
     let pattern = argument(args, 0);
     let flags = argument(args, 1);
     let mut from_regex = None;
-    if let Value::Object(id) = &pattern {
-        if let Some(Object::RegExp { regex, .. }) = engine.heap().get(*id) {
-            from_regex = Some((String::from(regex.source()), String::from(regex.flags())));
-        }
+    if let Value::Object(id) = &pattern
+        && let Some(Object::RegExp { regex, .. }) = engine.heap().get(*id)
+    {
+        from_regex = Some((String::from(regex.source()), String::from(regex.flags())));
     }
     if let Some((source, inherited)) = from_regex {
         let flags = if flags == Value::Undefined {
@@ -1519,14 +1519,13 @@ fn symbol_for(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value
 }
 
 fn symbol_key_for(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    if let Some(Value::Object(id)) = args.first() {
-        if let Some((description, _)) = engine
+    if let Some(Value::Object(id)) = args.first()
+        && let Some((description, _)) = engine
             .symbol_registry
             .iter()
             .find(|(_, registered)| registered == id)
-        {
-            return Ok(Value::str(description));
-        }
+    {
+        return Ok(Value::str(description));
     }
     Ok(Value::Undefined)
 }
@@ -1674,12 +1673,11 @@ fn map_delete(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value,
 }
 
 fn map_clear(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    if let Value::Object(id) = this {
-        if let Value::Object(entries) = engine.heap().get_property(id, "$entries") {
-            if let Some(slot) = engine.heap_mut().array_mut(entries) {
-                slot.clear();
-            }
-        }
+    if let Value::Object(id) = this
+        && let Value::Object(entries) = engine.heap().get_property(id, "$entries")
+        && let Some(slot) = engine.heap_mut().array_mut(entries)
+    {
+        slot.clear();
     }
     Ok(Value::Undefined)
 }
@@ -2556,7 +2554,7 @@ fn wrapper_to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Resul
 fn object_method(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     if let Value::Object(id) = &this {
         // `hasOwnProperty` is the only extra method the object cache exposes.
-        if args.first().is_some() {
+        if !args.is_empty() {
             let key = argument(args, 0).to_js_string(engine.heap());
             return Ok(Value::Bool(match engine.heap().get(*id) {
                 Some(Object::Plain(plain)) => plain.props.iter().any(|(name, ..)| name == &key),
@@ -2601,11 +2599,11 @@ fn boolean_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Resu
 }
 
 fn array_constructor(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    if args.len() == 1 {
-        if let Value::Number(length) = args[0] {
-            let length = length.max(0.0) as usize;
-            return Ok(make_array(engine, alloc::vec![Value::Undefined; length]));
-        }
+    if args.len() == 1
+        && let Value::Number(length) = args[0]
+    {
+        let length = length.max(0.0) as usize;
+        return Ok(make_array(engine, alloc::vec![Value::Undefined; length]));
     }
     Ok(make_array(engine, args.to_vec()))
 }
@@ -3005,12 +3003,11 @@ fn all_collect(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value
 }
 
 fn all_reject(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    if let Value::Object(id) = this {
-        if let Value::Object(all) = engine.heap().get_property(id, "$all") {
-            if let Value::Object(promise) = engine.heap().get_property(all, "$promise") {
-                engine.settle_promise(promise, 2.0, argument(args, 0));
-            }
-        }
+    if let Value::Object(id) = this
+        && let Value::Object(all) = engine.heap().get_property(id, "$all")
+        && let Value::Object(promise) = engine.heap().get_property(all, "$promise")
+    {
+        engine.settle_promise(promise, 2.0, argument(args, 0));
     }
     Ok(Value::Undefined)
 }
@@ -3065,10 +3062,10 @@ fn promise_prototype_id(engine: &Engine) -> Option<ObjId> {
 
 fn make_promise(engine: &mut Engine) -> Result<ObjId, JsError> {
     let id = engine.heap_mut().alloc_plain();
-    if let Some(prototype) = promise_prototype_id(engine) {
-        if let Some(Object::Plain(plain)) = engine.heap_mut().get_mut(id) {
-            plain.prototype = Some(prototype);
-        }
+    if let Some(prototype) = promise_prototype_id(engine)
+        && let Some(Object::Plain(plain)) = engine.heap_mut().get_mut(id)
+    {
+        plain.prototype = Some(prototype);
     }
     engine
         .heap_mut()
@@ -3140,10 +3137,10 @@ fn promise_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Resu
         Value::Object(id) => id,
         _ => make_promise(engine)?,
     };
-    if let Some(prototype) = promise_prototype_id(engine) {
-        if let Some(Object::Plain(plain)) = engine.heap_mut().get_mut(id) {
-            plain.prototype = Some(prototype);
-        }
+    if let Some(prototype) = promise_prototype_id(engine)
+        && let Some(Object::Plain(plain)) = engine.heap_mut().get_mut(id)
+    {
+        plain.prototype = Some(prototype);
     }
     engine
         .heap_mut()

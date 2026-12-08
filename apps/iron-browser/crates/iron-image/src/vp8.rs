@@ -898,7 +898,7 @@ pub fn decode(data: &[u8], alpha: Option<&[u8]>) -> Result<Image, ImageError> {
     });
 
     // Macroblocks.
-    let (mbw, mbh) = ((w + 15) / 16, (h + 15) / 16);
+    let (mbw, mbh) = (w.div_ceil(16), h.div_ceil(16));
     let (ys, us) = (mbw * 16, mbw * 8);
     let mut yp = alloc::vec![0u8; ys * mbh * 16];
     let mut up = alloc::vec![0u8; us * mbh * 8];
@@ -1096,14 +1096,14 @@ pub fn decode(data: &[u8], alpha: Option<&[u8]>) -> Result<Image, ImageError> {
     }
 
     // YUV to RGBA.
-    let uh = (h + 1) / 2;
+    let uh = h.div_ceil(2);
     let mut img = Image::new(w, h);
     let (mut urow, mut vrow) = (alloc::vec![0i32; w], alloc::vec![0i32; w]);
     for y in 0..h {
         let (near, far) = if y == 0 {
             (0, 0)
         } else if y & 1 == 1 {
-            ((y - 1) / 2, ((y + 1) / 2).min(uh - 1))
+            ((y - 1) / 2, y.div_ceil(2).min(uh - 1))
         } else {
             (y / 2, y / 2 - 1)
         };
@@ -1117,7 +1117,7 @@ pub fn decode(data: &[u8], alpha: Option<&[u8]>) -> Result<Image, ImageError> {
         }
     }
     if let Some(a) = alpha.and_then(|a| crate::webp::decode_alpha(a, w, h).ok()) {
-        for (px, a) in img.rgba.chunks_exact_mut(4).zip(a) {
+        for (px, a) in img.rgba.as_chunks_mut::<4>().0.iter_mut().zip(a) {
             px[3] = a;
         }
     }

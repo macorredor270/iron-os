@@ -7,8 +7,9 @@
 //!   byte reads when the supported `termios` settings request it.
 //! - [`read_raw_byte`] / [`wait_for_input`]: raw bytes for the kernel's own
 //!   terminal.
-//! This is one global console TTY. Pseudoterminals and timed `VMIN`/`VTIME`
-//! reads are not implemented.
+//!
+//! This is the global console TTY; pseudoterminals live in `pty`. Noncanonical
+//! `VMIN`/`VTIME` reads, timeouts included, are implemented by [`read`].
 
 extern crate alloc;
 

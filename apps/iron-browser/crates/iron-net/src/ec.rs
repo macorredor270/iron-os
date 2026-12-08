@@ -242,7 +242,7 @@ pub fn verify(curve: Curve, public: &[u8], hash: &[u8], r: &[u8], s: &[u8]) -> b
     if hash.len() * 8 > nbits {
         let shift = hash.len() * 8 - nbits;
         e = bigint::from_be(&hash[..nbits.div_ceil(8)], k);
-        if shift % 8 != 0 {
+        if !shift.is_multiple_of(8) {
             let extra = 8 - shift % 8;
             let mut carry = 0u32;
             for limb in e.iter_mut().rev() {

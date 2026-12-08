@@ -223,7 +223,7 @@ pub fn init() {
 pub fn activate(kernel_stack_top: usize, space: usize) {
     let top = kernel_stack_top as u64 & !0xf;
     // SAFETY: single CPU, interrupts are off in the scheduler.
-    unsafe { *(&raw mut iron_kernel_rsp) = top };
+    unsafe { iron_kernel_rsp = top };
     interrupts::set_kernel_stack(top);
     let root = match process::set_current(space) {
         Some(context) => {

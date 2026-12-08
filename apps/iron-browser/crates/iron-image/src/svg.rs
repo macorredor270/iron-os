@@ -755,7 +755,7 @@ fn color(s: &str, current: [u8; 3]) -> Option<[u8; 3]> {
     let inner = s.strip_prefix("rgb(").or_else(|| s.strip_prefix("rgba("))?;
     let parts: Vec<&str> = inner
         .trim_end_matches(')')
-        .split(|c| c == ',' || c == ' ')
+        .split([',', ' '])
         .filter(|p| !p.is_empty())
         .collect();
     if parts.len() < 3 {
@@ -1122,21 +1122,21 @@ impl Renderer<'_> {
                 st.even_odd,
             );
         }
-        if let Paint::Color(c) = st.stroke {
-            if st.stroke_width > 0.0 {
-                let polys: Vec<Vec<(f64, f64)>> = stroke_polys(&subs, st.stroke_width)
-                    .into_iter()
-                    .map(|p| p.into_iter().map(|(x, y)| m.apply(x, y)).collect())
-                    .collect();
-                // Overlapping quads: non-zero so they do not cancel out.
-                fill(
-                    &mut self.img,
-                    &polys,
-                    c,
-                    st.stroke_opacity * st.opacity,
-                    false,
-                );
-            }
+        if let Paint::Color(c) = st.stroke
+            && st.stroke_width > 0.0
+        {
+            let polys: Vec<Vec<(f64, f64)>> = stroke_polys(&subs, st.stroke_width)
+                .into_iter()
+                .map(|p| p.into_iter().map(|(x, y)| m.apply(x, y)).collect())
+                .collect();
+            // Overlapping quads: non-zero so they do not cancel out.
+            fill(
+                &mut self.img,
+                &polys,
+                c,
+                st.stroke_opacity * st.opacity,
+                false,
+            );
         }
     }
 
@@ -1201,7 +1201,8 @@ impl Renderer<'_> {
                 }
                 "polyline" | "polygon" => {
                     let n = e.attr("points").map(numbers).unwrap_or_default();
-                    let pts: Vec<(f64, f64)> = n.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                    let pts: Vec<(f64, f64)> =
+                        n.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
                     self.draw(alloc::vec![(pts, e.name == "polygon")], m, &st);
                 }
                 // defs, symbol, gradients, style, title, text, …: not drawn.

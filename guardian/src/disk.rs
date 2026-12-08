@@ -98,7 +98,7 @@ fn transfer(function: u32, lba: u64, count: usize) -> Result<(), &'static str> {
 
 /// Reads `buffer.len() / 512` sectors starting at `lba`.
 pub fn read(mut lba: u64, buffer: &mut [u8]) -> Result<(), &'static str> {
-    if buffer.len() % SECTOR != 0 {
+    if !buffer.len().is_multiple_of(SECTOR) {
         return Err("unaligned read");
     }
     for chunk in buffer.chunks_mut(SECTOR * BUFFER_SECTORS) {
@@ -113,7 +113,7 @@ pub fn read(mut lba: u64, buffer: &mut [u8]) -> Result<(), &'static str> {
 
 /// Writes whole sectors starting at `lba`.
 pub fn write(mut lba: u64, data: &[u8]) -> Result<(), &'static str> {
-    if data.len() % SECTOR != 0 {
+    if !data.len().is_multiple_of(SECTOR) {
         return Err("unaligned write");
     }
     for chunk in data.chunks(SECTOR * BUFFER_SECTORS) {

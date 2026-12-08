@@ -74,6 +74,8 @@ pub fn read_byte() -> Option<u8> {
     let byte = x86::read_byte()?;
     // SAFETY: single-threaded; input timing feeds the entropy pool.
     unsafe {
+        // `&mut *(&raw mut X)` is required: Rust 2024 rejects `&mut X` on a `static mut`.
+        #[allow(clippy::deref_addrof)]
         let pool = &mut *(&raw mut POOL);
         pool.update(&rdtsc().to_le_bytes());
         pool.update(&[byte]);
@@ -86,6 +88,8 @@ pub fn read_byte() -> Option<u8> {
 pub fn random_bytes() -> [u8; 32] {
     // SAFETY: single-threaded.
     unsafe {
+        // `&mut *(&raw mut X)` is required: Rust 2024 rejects `&mut X` on a `static mut`.
+        #[allow(clippy::deref_addrof)]
         let pool = &mut *(&raw mut POOL);
         pool.update(&rdtsc().to_le_bytes());
         let output = pool.clone().finalize();

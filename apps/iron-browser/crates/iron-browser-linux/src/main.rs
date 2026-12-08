@@ -150,10 +150,22 @@ fn main() -> ExitCode {
         explicit |= arg.starts_with("--") && arg != "--no-chrome";
         let result = match arg.as_str() {
             "--dump-layout" => Ok(()),
-            "--text" => Ok(text = true),
-            "--dump-dom" => Ok(dump_dom = true),
-            "--dump-display" => Ok(dump_display = true),
-            "--no-chrome" => Ok(chrome = false),
+            "--text" => {
+                let _: () = text = true;
+                Ok(())
+            }
+            "--dump-dom" => {
+                let _: () = dump_dom = true;
+                Ok(())
+            }
+            "--dump-display" => {
+                let _: () = dump_display = true;
+                Ok(())
+            }
+            "--no-chrome" => {
+                let _: () = chrome = false;
+                Ok(())
+            }
             "--png" => value("--png").map(|v| png = Some(v)),
             "--ppm" => value("--ppm").map(|v| ppm = Some(v)),
             "--width" => number(value("--width")).map(|v| width = v),
@@ -163,7 +175,10 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             a if a.starts_with('-') => Err(format!("unknown option {a}\n{USAGE}")),
-            a => Ok(input = Some(a.to_string())),
+            a => {
+                let _: () = input = Some(a.to_string());
+                Ok(())
+            }
         };
         if let Err(e) = result {
             return fail(&e);

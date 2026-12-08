@@ -11,3 +11,11 @@ panic = "abort"
 [features]
 # Heap-backed helpers (memory self-test). Enabled by architectures with a heap.
 alloc = []
+
+# Clippy style lints this crate deliberately does not follow, and why.
+[lints.clippy]
+needless_range_loop = "allow" # indexed loops follow the notation of the RFCs and algorithms implemented
+if_same_then_else = "allow" # separate branches return the same errno for different documented reasons
+too_many_arguments = "allow" # functions mirror syscalls or layout steps with many parameters
+type_complexity = "allow" # internal state tuples; an alias would not make them clearer
+result_unit_err = "allow" # internal API: the error carries no data

@@ -95,6 +95,7 @@ struct Thread {
 
 struct Scheduler {
     /// Boxed so `stack_pointer` addresses stay stable while the vector grows.
+    #[allow(clippy::vec_box)] // the boxes are what keep the addresses stable
     threads: Vec<Box<Thread>>,
     current: usize,
     next_id: ThreadId,
@@ -122,7 +123,7 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 fn ops() -> ArchOps {
     assert!(is_initialized(), "scheduler not initialized");
     // SAFETY: published before INITIALIZED and never written again.
-    unsafe { (*(&raw const OPS)).expect("scheduler not initialized") }
+    unsafe { OPS.expect("scheduler not initialized") }
 }
 
 /// Runs `body` with interrupts disabled and the scheduler locked.
@@ -149,7 +150,7 @@ fn idle_thread(_: usize) {
 pub fn init(arch: ArchOps, hz: u64) {
     assert!(!is_initialized(), "scheduler initialized twice");
     // SAFETY: single-threaded boot; nobody reads OPS before INITIALIZED.
-    unsafe { *(&raw mut OPS) = Some(arch) };
+    unsafe { OPS = Some(arch) };
     let main = Box::new(Thread {
         id: 0,
         name: String::from("main"),
@@ -163,8 +164,7 @@ pub fn init(arch: ArchOps, hz: u64) {
         kernel_stack_top: 0,
         address_space: 0,
     });
-    let mut threads = Vec::new();
-    threads.push(main);
+    let threads = alloc::vec![main];
     *SCHEDULER.lock() = Some(Scheduler {
         threads,
         current: 0,
@@ -469,10 +469,10 @@ pub fn wake_thread(id: ThreadId) {
         return;
     }
     with_scheduler(|scheduler| {
-        if let Some(thread) = scheduler.threads.iter_mut().find(|thread| thread.id == id) {
-            if matches!(thread.state, State::Blocked { .. }) {
-                thread.state = State::Ready;
-            }
+        if let Some(thread) = scheduler.threads.iter_mut().find(|thread| thread.id == id)
+            && matches!(thread.state, State::Blocked { .. })
+        {
+            thread.state = State::Ready;
         }
     });
 }
@@ -669,6 +669,7 @@ mod tests {
         })
     }
 
+    #[allow(clippy::vec_box)] // same layout as `Scheduler::threads`
     fn scheduler(threads: Vec<Box<Thread>>) -> Scheduler {
         Scheduler {
             threads,

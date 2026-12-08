@@ -56,7 +56,7 @@ impl PublicKey {
     /// s^e mod n as a big-endian block of the modulus length.
     fn public_op(&self, sig: &[u8]) -> Option<Vec<u8>> {
         let k = self.n.len();
-        if sig.len() != k || k < 128 || k > 1024 {
+        if sig.len() != k || !(128..=1024).contains(&k) {
             return None;
         }
         let nlimbs = bigint::from_be(&self.n, 0);

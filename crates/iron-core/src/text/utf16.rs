@@ -171,7 +171,7 @@ pub fn units_from_bytes(
     if count > output.len() {
         return Err(ConvertError::OutputTooSmall { written: 0 });
     }
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+    for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let pair = [pair[0], pair[1]];
         output[index] = match order {
             ByteOrder::Little => u16::from_le_bytes(pair),

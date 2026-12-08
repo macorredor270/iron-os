@@ -325,12 +325,12 @@ pub fn render_text(source: &[u8], cols: usize) -> Result<TextPage, EngineError> 
 pub fn render_dom(dom: &Document, cols: usize) -> TextPage {
     let cols = cols.clamp(20, 400);
     let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
-    let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
-    let mut styles = iron_css::cascade(&dom, &ua, &[author]);
+    let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
+    let mut styles = iron_css::cascade(dom, &ua, &[author]);
     for style in styles.iter_mut() {
         style.font_size = TEXT_FONT;
     }
-    let layout = iron_layout::layout(&dom, &styles, cols as i32 * CELL_W, CELL_H);
+    let layout = iron_layout::layout(dom, &styles, cols as i32 * CELL_W, CELL_H);
     let mut b = Builder {
         dom,
         grid: Grid {

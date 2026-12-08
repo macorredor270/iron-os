@@ -69,10 +69,10 @@ pub fn acquire() -> bool {
 pub fn release() {
     let mut st = FB.lock();
     st.users = st.users.saturating_sub(1);
-    if st.users == 0 {
-        if let Some(adapter) = st.adapter {
-            (adapter.set_graphics)(false);
-        }
+    if st.users == 0
+        && let Some(adapter) = st.adapter
+    {
+        (adapter.set_graphics)(false);
     }
 }
 
@@ -640,7 +640,7 @@ pub mod ramfb {
                 *b = r8(base);
             }
             let select = u16::from_be_bytes([entry[4], entry[5]]);
-            let end = entry[8..].iter().position(|&c| c == 0).map_or(56, |p| p);
+            let end = entry[8..].iter().position(|&c| c == 0).unwrap_or(56);
             if &entry[8..8 + end] == name.as_bytes() {
                 return Some(select);
             }

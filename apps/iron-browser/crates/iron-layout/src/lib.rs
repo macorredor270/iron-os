@@ -310,16 +310,16 @@ fn collect_inline(
                 out.push(Inline::Break(*style));
                 return;
             }
-            if e.tag == "img" {
-                if let Some(natural) = (ctx.images)(node) {
-                    out.push(Inline::Image {
-                        node,
-                        natural,
-                        style: *style,
-                        paint,
-                    });
-                    return;
-                }
+            if e.tag == "img"
+                && let Some(natural) = (ctx.images)(node)
+            {
+                out.push(Inline::Image {
+                    node,
+                    natural,
+                    style: *style,
+                    paint,
+                });
+                return;
             }
             let paint = InlinePaint {
                 background: if style.background.is_transparent() {
@@ -821,15 +821,15 @@ fn layout_block(
         lines: Vec::new(),
         marker: None,
     };
-    if let (Display::Table, BlockContent::Element(table)) = (style.display, &content) {
-        if depth < MAX_BLOCK_DEPTH {
-            let h = layout_table(ctx, *table, &mut lb, cb, depth);
-            lb.content.h = match style.height {
-                Length::Px(px) => px.max(h),
-                _ => h,
-            };
-            return lb;
-        }
+    if let (Display::Table, BlockContent::Element(table)) = (style.display, &content)
+        && depth < MAX_BLOCK_DEPTH
+    {
+        let h = layout_table(ctx, *table, &mut lb, cb, depth);
+        lb.content.h = match style.height {
+            Length::Px(px) => px.max(h),
+            _ => h,
+        };
+        return lb;
     }
     let flex_root = match content {
         BlockContent::Element(el) if style.flex_container && depth < MAX_BLOCK_DEPTH => Some(el),

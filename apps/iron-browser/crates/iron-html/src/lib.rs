@@ -488,14 +488,22 @@ impl Builder {
         self_closing: bool,
     ) -> Result<(), ParseError> {
         match name.as_str() {
-            "html" => return Ok(self.merge_attributes(self.html, attributes)),
+            "html" => {
+                return {
+                    self.merge_attributes(self.html, attributes);
+                    Ok(())
+                };
+            }
             "head" => {
                 self.head();
                 return Ok(());
             }
             "body" => {
                 let b = self.body();
-                return Ok(self.merge_attributes(b, attributes));
+                return {
+                    self.merge_attributes(b, attributes);
+                    Ok(())
+                };
             }
             _ => {}
         }

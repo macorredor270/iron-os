@@ -614,12 +614,11 @@ impl Parser {
             }
             let key = self.parse_property_key()?;
             let function = self.parse_method_function(false, is_generator)?;
-            if !is_static {
-                if let PropKey::Ident(ref n) = key {
-                    if n == "constructor" {
-                        kind = MethodKind::Constructor;
-                    }
-                }
+            if !is_static
+                && let PropKey::Ident(ref n) = key
+                && n == "constructor"
+            {
+                kind = MethodKind::Constructor;
             }
             members.push(ClassMember {
                 is_static,
@@ -782,23 +781,22 @@ impl Parser {
                 }))));
             }
             // `async x => …`
-            if name == "async" && !self.at(1).nl_before {
-                if let TokenKind::Ident(param) = self.at(1).kind.clone() {
-                    if matches!(&self.at(2).kind, TokenKind::Punct(Punct::Arrow))
-                        && !self.at(2).nl_before
-                    {
-                        self.pos += 3;
-                        let body = self.parse_arrow_body()?;
-                        return Ok(Some(Expr::Function(Box::new(Function {
-                            name: None,
-                            params: vec![Pattern::Ident(param)],
-                            body,
-                            is_arrow: true,
-                            is_async: true,
-                            is_generator: false,
-                        }))));
-                    }
-                }
+            if name == "async"
+                && !self.at(1).nl_before
+                && let TokenKind::Ident(param) = self.at(1).kind.clone()
+                && matches!(&self.at(2).kind, TokenKind::Punct(Punct::Arrow))
+                && !self.at(2).nl_before
+            {
+                self.pos += 3;
+                let body = self.parse_arrow_body()?;
+                return Ok(Some(Expr::Function(Box::new(Function {
+                    name: None,
+                    params: vec![Pattern::Ident(param)],
+                    body,
+                    is_arrow: true,
+                    is_async: true,
+                    is_generator: false,
+                }))));
             }
         }
 
@@ -813,19 +811,20 @@ impl Parser {
         }
         if self.at_punct(Punct::LParen) {
             let params_start = self.pos;
-            if let Ok(params) = self.parse_params() {
-                if self.at_punct(Punct::Arrow) && !self.peek().nl_before {
-                    self.bump();
-                    let body = self.parse_arrow_body()?;
-                    return Ok(Some(Expr::Function(Box::new(Function {
-                        name: None,
-                        params,
-                        body,
-                        is_arrow: true,
-                        is_async,
-                        is_generator: false,
-                    }))));
-                }
+            if let Ok(params) = self.parse_params()
+                && self.at_punct(Punct::Arrow)
+                && !self.peek().nl_before
+            {
+                self.bump();
+                let body = self.parse_arrow_body()?;
+                return Ok(Some(Expr::Function(Box::new(Function {
+                    name: None,
+                    params,
+                    body,
+                    is_arrow: true,
+                    is_async,
+                    is_generator: false,
+                }))));
             }
             self.pos = params_start;
         }
@@ -1044,11 +1043,7 @@ impl Parser {
 
     fn parse_binary(&mut self, min_precedence: u8) -> Result<Expr, JsError> {
         let mut left = self.parse_unary()?;
-        loop {
-            let (precedence, right_associative, op) = match self.binary_op() {
-                Some(info) => info,
-                None => break,
-            };
+        while let Some((precedence, right_associative, op)) = self.binary_op() {
             if precedence < min_precedence {
                 break;
             }

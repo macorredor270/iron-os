@@ -461,7 +461,7 @@ pub fn init() -> Result<(), &'static str> {
 /// Kernel stack used when the CPU enters ring 0 from user mode.
 pub fn set_kernel_stack(top: u32) {
     // SAFETY: single CPU; ESP0 is read by the CPU only on privilege changes.
-    unsafe { (*(&raw mut MAIN)).0[1] = top };
+    unsafe { MAIN.0[1] = top };
 }
 
 /// Installs the TLS segment base of the running process (GDT entry 7).
@@ -470,7 +470,7 @@ pub fn set_tls_base(base: u32) {
     let descriptor =
         0x00cf_f200_0000_ffffu64 | ((base & 0xff_ffff) << 16) | (((base >> 24) & 0xff) << 56);
     // SAFETY: single CPU; the descriptor is reloaded when GS is.
-    unsafe { (*(&raw mut GDT))[TLS_ENTRY as usize] = descriptor };
+    unsafe { GDT[TLS_ENTRY as usize] = descriptor };
 }
 
 /// Nanoseconds since the timer started (TSC-based between ticks).
@@ -488,7 +488,7 @@ pub fn uptime_resolution_ns() -> u64 {
     if per_ms == 0 {
         return 1_000_000;
     }
-    (1_000_000u64 + per_ms - 1) / per_ms
+    1_000_000u64.div_ceil(per_ms)
 }
 
 pub fn uptime_ms() -> u64 {

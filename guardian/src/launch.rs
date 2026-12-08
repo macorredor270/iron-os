@@ -166,7 +166,7 @@ fn parse(image: &[u8]) -> Option<(u32, [Option<Load>; 8])> {
         loads[used] = Some(load);
         used += 1;
     }
-    if used == 0 || entry < LOAD_MIN || entry >= GUARDIAN_BASE {
+    if used == 0 || !(LOAD_MIN..GUARDIAN_BASE).contains(&entry) {
         return None;
     }
     Some((entry as u32, loads))

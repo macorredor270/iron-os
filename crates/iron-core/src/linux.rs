@@ -213,7 +213,7 @@ pub enum StatLayout {
 pub(crate) fn console_stat(layout: StatLayout) -> Vec<u8> {
     const S_IFCHR: u32 = 0o020_000;
     let mode = S_IFCHR | 0o620;
-    let rdev: u64 = (136 << 8) | 0; // /dev/pts/0
+    let rdev: u64 = 136 << 8; // /dev/pts/0
     let mut out = Vec::new();
     let mut put = |bytes: &[u8]| out.extend_from_slice(bytes);
     match layout {
@@ -432,7 +432,7 @@ fn uname(user: &mut dyn UserSpace, address: u64) -> i64 {
 }
 
 fn madvise(user: &mut dyn UserSpace, address: u64, length: u64, advice: u64) -> i64 {
-    if address % PAGE != 0 {
+    if !address.is_multiple_of(PAGE) {
         return -EINVAL;
     }
     let Some(length) = page_round(length).filter(|&value| value != 0) else {
@@ -479,7 +479,7 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
     const MAP_EXECUTABLE: u64 = 0x1000;
     let [address, requested_length, protection, flags, fd, raw_offset] = args;
     let offset = if page_offset {
-        raw_offset.checked_mul(PAGE).unwrap_or(u64::MAX)
+        raw_offset.saturating_mul(PAGE)
     } else {
         raw_offset
     };
@@ -731,7 +731,7 @@ pub fn dispatch(
         Sys::Mmap2 => mmap(process, user, args, true),
         Sys::Munmap => {
             let (low, high) = user.user_range();
-            if args[0] % PAGE != 0 || args[1] == 0 {
+            if !args[0].is_multiple_of(PAGE) || args[1] == 0 {
                 -EINVAL
             } else if let Some(length) = page_round(args[1]) {
                 match args[0].checked_add(length) {
@@ -770,7 +770,7 @@ pub fn dispatch(
                 -EINVAL
             } else if args[1] == 0 {
                 -EINVAL
-            } else if args[0] % PAGE != 0 {
+            } else if !args[0].is_multiple_of(PAGE) {
                 -EINVAL
             } else if args[2] & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
                 -EPERM // enforce W^X for user mappings
@@ -2366,7 +2366,7 @@ mod tests {
         assert_eq!(crate::tty::get_termios().lflag, 0);
 
         // ISIG is supported for the controlling foreground process group.
-        raw[12..16].copy_from_slice(&(crate::tty::ISIG as u32).to_le_bytes());
+        raw[12..16].copy_from_slice(&crate::tty::ISIG.to_le_bytes());
         assert!(user.copy_to_user(0x40_0000, &raw));
         assert_eq!(
             call(
@@ -2751,7 +2751,7 @@ mod tests {
                 &mut p,
                 &mut user,
                 Sys::Munmap,
-                [u64::MAX & !(PAGE - 1), 4096, 0, 0, 0, 0]
+                [!(PAGE - 1), 4096, 0, 0, 0, 0]
             ),
             -EINVAL
         );

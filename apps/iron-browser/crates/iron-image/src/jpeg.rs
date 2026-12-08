@@ -200,7 +200,7 @@ fn be16(data: &[u8], i: usize) -> Result<usize, ImageError> {
 }
 
 impl Decoder {
-    fn block<'f>(frame: &'f mut Frame, c: usize, row: usize, col: usize) -> &'f mut [i16] {
+    fn block(frame: &mut Frame, c: usize, row: usize, col: usize) -> &mut [i16] {
         let comp = &mut frame.comps[c];
         let i = (row * comp.bw + col) * 64;
         &mut comp.coefs[i..i + 64]

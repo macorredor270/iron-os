@@ -134,11 +134,11 @@ impl Device {
 // --- Checksums and byte helpers ----------------------------------------------
 
 fn sum16(mut acc: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        acc += u16::from_be_bytes([c[0], c[1]]) as u32;
+    let (pairs, rest) = data.as_chunks::<2>();
+    for pair in pairs {
+        acc += u16::from_be_bytes(*pair) as u32;
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = rest {
         acc += (*last as u32) << 8;
     }
     acc
@@ -479,15 +479,14 @@ impl Stack {
             return self.dhcp_input(data);
         }
         for s in self.sockets.iter_mut() {
-            if let Socket::Udp(u) = s {
-                if u.local_port == dport
-                    && u.peer.is_none_or(|(ip, port)| ip == src && port == sport)
-                {
-                    if u.queue.len() < 64 {
-                        u.queue.push_back((src, sport, data.to_vec()));
-                    }
-                    return;
+            if let Socket::Udp(u) = s
+                && u.local_port == dport
+                && u.peer.is_none_or(|(ip, port)| ip == src && port == sport)
+            {
+                if u.queue.len() < 64 {
+                    u.queue.push_back((src, sport, data.to_vec()));
                 }
+                return;
             }
         }
     }
@@ -647,12 +646,12 @@ impl Stack {
             .retain(|(_, _, t)| now.saturating_sub(*t) < 3000);
         self.dhcp_timer(now);
         for slot in self.sockets.iter_mut() {
-            if let Socket::Tcp(t) = slot {
-                if let Some(since) = t.orphan_since {
-                    let done = matches!(t.state, TcpState::Closed | TcpState::TimeWait);
-                    if done || now.saturating_sub(since) > 30_000 {
-                        *slot = Socket::Free;
-                    }
+            if let Socket::Tcp(t) = slot
+                && let Some(since) = t.orphan_since
+            {
+                let done = matches!(t.state, TcpState::Closed | TcpState::TimeWait);
+                if done || now.saturating_sub(since) > 30_000 {
+                    *slot = Socket::Free;
                 }
             }
         }
@@ -1163,14 +1162,13 @@ pub fn recv(
         if let Some(r) = r {
             // A window update after the application drained data.
             with_stack(|s| {
-                if let Some(Socket::Tcp(t)) = s.sockets.get(id) {
-                    if t.state == TcpState::Established
-                        && r.0 > 0
-                        && t.received.len() < RECV_WINDOW / 2
-                    {
-                        let seq = t.snd_nxt;
-                        s.tcp_segment(id, 0x10, seq, &[]);
-                    }
+                if let Some(Socket::Tcp(t)) = s.sockets.get(id)
+                    && t.state == TcpState::Established
+                    && r.0 > 0
+                    && t.received.len() < RECV_WINDOW / 2
+                {
+                    let seq = t.snd_nxt;
+                    s.tcp_segment(id, 0x10, seq, &[]);
                 }
             })?;
             return Ok(r);

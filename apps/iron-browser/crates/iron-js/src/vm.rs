@@ -588,10 +588,10 @@ impl Engine {
                     },
                     Op::SetOuter(hops, slot) => {
                         let value = pop!();
-                        if let Some(target) = outer_env(&env, hops) {
-                            if let Some(slot) = target.values.borrow_mut().get_mut(slot as usize) {
-                                *slot = value.clone();
-                            }
+                        if let Some(target) = outer_env(&env, hops)
+                            && let Some(slot) = target.values.borrow_mut().get_mut(slot as usize)
+                        {
+                            *slot = value.clone();
                         }
                         stack.push(value);
                     }
@@ -817,10 +817,11 @@ impl Engine {
                         handlers.truncate(keep);
                     }
                     Op::FinallyBegin => {
-                        if let Some(handler) = handlers.last() {
-                            if handler.is_finally && handler.target + 1 == ip {
-                                handlers.pop();
-                            }
+                        if let Some(handler) = handlers.last()
+                            && handler.is_finally
+                            && handler.target + 1 == ip
+                        {
+                            handlers.pop();
                         }
                     }
                     Op::FinallyComplete => match self.pending_completion.take() {
@@ -1000,16 +1001,16 @@ impl Engine {
                             other => other.to_js_string(&self.heap),
                         };
                         let object = pop!();
-                        if let Value::Object(id) = object {
-                            if !self.heap.is_writable(id, &key) {
-                                let error = self.heap.alloc(crate::value::Object::Error {
-                                    name: String::from("TypeError"),
-                                    message: alloc::format!(
-                                        "cannot assign to read-only property `{key}`"
-                                    ),
-                                });
-                                return Err(Unwind::Throw(Value::Object(error)));
-                            }
+                        if let Value::Object(id) = object
+                            && !self.heap.is_writable(id, &key)
+                        {
+                            let error = self.heap.alloc(crate::value::Object::Error {
+                                name: String::from("TypeError"),
+                                message: alloc::format!(
+                                    "cannot assign to read-only property `{key}`"
+                                ),
+                            });
+                            return Err(Unwind::Throw(Value::Object(error)));
                         }
                         self.set_property(&object, &key, value)?;
                     }
@@ -1201,7 +1202,7 @@ impl Engine {
     fn unwind_error(&self, unwind: Unwind) -> JsError {
         match unwind {
             Unwind::Error(error) => error,
-            Unwind::Throw(value) => JsError::new(&value.to_js_string(&self.heap), 0, 0),
+            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
         }
     }
 
@@ -1268,10 +1269,10 @@ impl Engine {
         match outcome {
             Ok(value) => {
                 if let Some(yielded) = self.yielded.take() {
-                    if let Some(paused) = self.generator_state.take() {
-                        if let Some(slot) = self.generators.get_mut(index) {
-                            *slot = Some(paused);
-                        }
+                    if let Some(paused) = self.generator_state.take()
+                        && let Some(slot) = self.generators.get_mut(index)
+                    {
+                        *slot = Some(paused);
                     }
                     Ok(self.iterator_result(yielded, false))
                 } else {
@@ -1310,10 +1311,10 @@ impl Engine {
         match outcome {
             Ok(result) => {
                 if let Some(yielded) = self.yielded.take() {
-                    if let Some(paused) = self.generator_state.take() {
-                        if let Some(slot) = self.generators.get_mut(index) {
-                            *slot = Some(paused);
-                        }
+                    if let Some(paused) = self.generator_state.take()
+                        && let Some(slot) = self.generators.get_mut(index)
+                    {
+                        *slot = Some(paused);
                     }
                     Ok(self.iterator_result(yielded, false))
                 } else {
@@ -1332,13 +1333,13 @@ impl Engine {
     pub fn generator_throw(&mut self, index: usize, value: Value) -> Result<Value, JsError> {
         let state = match self.generators.get_mut(index).and_then(|slot| slot.take()) {
             Some(state) => state,
-            None => return Err(JsError::new(&value.to_js_string(&self.heap), 0, 0)),
+            None => return Err(JsError::new(value.to_js_string(&self.heap), 0, 0)),
         };
         self.yielded = None;
         self.generator_state = None;
         let mut state = state;
         let Some(handler) = state.handlers.pop() else {
-            return Err(JsError::new(&value.to_js_string(&self.heap), 0, 0));
+            return Err(JsError::new(value.to_js_string(&self.heap), 0, 0));
         };
         state.stack.truncate(handler.stack_len);
         if handler.is_finally {
@@ -1357,10 +1358,10 @@ impl Engine {
         match outcome {
             Ok(result) => {
                 if let Some(yielded) = self.yielded.take() {
-                    if let Some(paused) = self.generator_state.take() {
-                        if let Some(slot) = self.generators.get_mut(index) {
-                            *slot = Some(paused);
-                        }
+                    if let Some(paused) = self.generator_state.take()
+                        && let Some(slot) = self.generators.get_mut(index)
+                    {
+                        *slot = Some(paused);
                     }
                     Ok(self.iterator_result(yielded, false))
                 } else {

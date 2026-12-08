@@ -62,7 +62,9 @@ impl Aes {
         let nk = key.len() / 4;
         let rounds = nk + 6;
         let mut w: Vec<[u8; 4]> = key
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| [c[0], c[1], c[2], c[3]])
             .collect();
         let mut rcon = 1u8;
@@ -88,7 +90,9 @@ impl Aes {
             ]);
         }
         let round_keys = w
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| {
                 let mut k = [0u8; 16];
                 for (j, word) in c.iter().enumerate() {

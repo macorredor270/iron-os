@@ -135,13 +135,17 @@ impl TimerFd {
             return None;
         }
         let interval = *self.interval_ns.lock();
-        let ticks = if interval == 0 {
-            *expire = None;
-            1
-        } else {
-            let ticks = (now - at) / interval + 1;
-            *expire = Some(at.saturating_add(ticks.saturating_mul(interval)));
-            ticks
+        let ticks = match (now - at).checked_div(interval) {
+            // One-shot timer: a single expiration, then disarmed.
+            None => {
+                *expire = None;
+                1
+            }
+            Some(periods) => {
+                let ticks = periods + 1;
+                *expire = Some(at.saturating_add(ticks.saturating_mul(interval)));
+                ticks
+            }
         };
         Some(ticks)
     }

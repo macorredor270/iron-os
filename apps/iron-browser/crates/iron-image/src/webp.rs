@@ -779,7 +779,7 @@ fn decode_vp8l(data: &[u8]) -> Result<Image, ImageError> {
     }
     let argb = decode_argb(&data[1..], w, h, true)?;
     let mut img = Image::new(w, h);
-    for (px, p) in img.rgba.chunks_exact_mut(4).zip(argb) {
+    for (px, p) in img.rgba.as_chunks_mut::<4>().0.iter_mut().zip(argb) {
         px.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]);
     }
     Ok(img)

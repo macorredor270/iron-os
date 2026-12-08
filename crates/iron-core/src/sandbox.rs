@@ -257,13 +257,12 @@ fn consider(best: &mut Option<(usize, Sandbox)>, path: &str, sandbox: Sandbox, p
     let prefix = path.trim_end_matches('/');
     let prefix = if prefix.is_empty() { "/" } else { prefix };
     let nested = path_prefix(prefix);
-    if program == prefix || program.starts_with(nested.as_str()) {
-        if best
+    if (program == prefix || program.starts_with(nested.as_str()))
+        && best
             .as_ref()
-            .map_or(true, |(length, _)| prefix.len() > *length)
-        {
-            *best = Some((prefix.len(), sandbox));
-        }
+            .is_none_or(|(length, _)| prefix.len() > *length)
+    {
+        *best = Some((prefix.len(), sandbox));
     }
 }
 

@@ -2,3 +2,7 @@
 name = "iron-rt"
 version = "0.1.0"
 edition = "2024"
+
+# Clippy style lints this crate deliberately does not follow, and why.
+[lints.clippy]
+type_complexity = "allow" # internal state tuples; an alias would not make them clearer

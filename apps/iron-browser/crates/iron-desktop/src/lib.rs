@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod terminal;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -70,7 +71,8 @@ pub enum Action {
 }
 
 enum Content {
-    Browser(Gui),
+    /// Boxed: the browser state is about 1 KiB, a terminal much less.
+    Browser(Box<Gui>),
     Terminal(Terminal),
 }
 
@@ -337,7 +339,7 @@ impl Desktop {
         };
         let c = w.content_rect();
         let gui = Gui::new(c.w, c.h, address, loader);
-        self.add("Navegador", rect, Content::Browser(gui))
+        self.add("Navegador", rect, Content::Browser(Box::new(gui)))
     }
 
     /// Opens a terminal window and asks the host for its shell.
@@ -361,33 +363,33 @@ impl Desktop {
 
     /// Output of the program of terminal window `id`.
     pub fn terminal_output(&mut self, id: u32, bytes: &[u8]) {
-        if let Some(w) = self.window_mut(id) {
-            if let Content::Terminal(t) = &mut w.content {
-                t.feed(bytes);
-                w.dirty = true;
-                self.base_dirty = true;
-            }
+        if let Some(w) = self.window_mut(id)
+            && let Content::Terminal(t) = &mut w.content
+        {
+            t.feed(bytes);
+            w.dirty = true;
+            self.base_dirty = true;
         }
     }
 
     /// The program of terminal window `id` ended (or could not start).
     pub fn terminal_exited(&mut self, id: u32, message: &str) {
-        if let Some(w) = self.window_mut(id) {
-            if let Content::Terminal(t) = &mut w.content {
-                t.feed(format!("\r\n[{message}]\r\n").as_bytes());
-                t.exited = true;
-                w.dirty = true;
-                self.base_dirty = true;
-            }
+        if let Some(w) = self.window_mut(id)
+            && let Content::Terminal(t) = &mut w.content
+        {
+            t.feed(format!("\r\n[{message}]\r\n").as_bytes());
+            t.exited = true;
+            w.dirty = true;
+            self.base_dirty = true;
         }
     }
 
     fn close(&mut self, index: usize) {
         let w = self.windows.remove(index);
-        if let Content::Terminal(t) = &w.content {
-            if !t.exited {
-                self.actions.push(Action::Hangup(w.id));
-            }
+        if let Content::Terminal(t) = &w.content
+            && !t.exited
+        {
+            self.actions.push(Action::Hangup(w.id));
         }
         self.drag = None;
         self.base_dirty = true;
@@ -586,7 +588,7 @@ impl Desktop {
         let id = self.windows[i].id;
         let w = &mut self.windows[i];
         match &mut w.content {
-            Content::Browser(_) => return self.browser_event(i, Event::Key(key), loader),
+            Content::Browser(_) => self.browser_event(i, Event::Key(key), loader),
             Content::Terminal(t) => {
                 match key {
                     Key::Char(c) if !t.exited => t.type_char(c),

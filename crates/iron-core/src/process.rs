@@ -1267,7 +1267,7 @@ fn load_elf_into_space(
     let root = arch.create_address_space().ok_or(ENOMEM)?;
     let mut loaded = map_elf_image(root, image, &executable);
     if let Some((ref interpreter_image, ref parsed, _)) = interpreter {
-        loaded = loaded && map_elf_image(root, &interpreter_image, parsed);
+        loaded = loaded && map_elf_image(root, interpreter_image, parsed);
     }
     loaded = loaded
         && map_zeroed_in(
@@ -1335,7 +1335,7 @@ fn parse_shebang(image: &[u8]) -> Option<(&str, Option<&str>)> {
     if trimmed.is_empty() {
         return None;
     }
-    match trimmed.find(|c: char| c == ' ' || c == '\t') {
+    match trimmed.find([' ', '\t']) {
         Some(split) => {
             let interp = &trimmed[..split];
             let arg = trimmed[split..].trim_matches(|c: char| c == ' ' || c == '\t');
@@ -1465,13 +1465,13 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         }
         return -EFAULT;
     }
-    if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 {
-        if ctid == 0 || arch.user_translate(child_root, ctid, true).is_none() {
-            if !is_vfork {
-                arch.destroy_address_space(child_root);
-            }
-            return -EFAULT;
+    if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0
+        && (ctid == 0 || arch.user_translate(child_root, ctid, true).is_none())
+    {
+        if !is_vfork {
+            arch.destroy_address_space(child_root);
         }
+        return -EFAULT;
     }
     if flags & CLONE_CHILD_SETTID != 0
         && !transfer_in(child_root, ctid, 4, true, |target, offset, size| {
@@ -2377,7 +2377,7 @@ fn load_executable(path: &str, cwd: Ino) -> Result<(String, Vec<u8>), i64> {
         let ino = fs.lookup(cwd, path, true)?;
         let stat = fs.stat(ino)?;
         match &fs.inode(ino)?.node {
-            Node::Directory(_) => return Err(EISDIR),
+            Node::Directory(_) => Err(EISDIR),
             Node::File(data) => {
                 if stat.mode & 0o111 == 0 {
                     return Err(EACCES);

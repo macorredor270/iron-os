@@ -110,10 +110,10 @@ pub fn unpack(fs: &mut FileSystem, archive: &[u8]) -> Result<Summary, i64> {
                 if let Some(index) = path.rfind('/').filter(|&index| index > 0) {
                     fs.mkdir_all(&path[..index], 0o755)?;
                 }
-                if let Ok(old) = fs.lookup(ROOT, &path, false) {
-                    if !fs.is_directory(old) {
-                        fs.unlink(ROOT, &path)?;
-                    }
+                if let Ok(old) = fs.lookup(ROOT, &path, false)
+                    && !fs.is_directory(old)
+                {
+                    fs.unlink(ROOT, &path)?;
                 }
                 fs.symlink(ROOT, target, &path)?;
                 summary.links += 1;

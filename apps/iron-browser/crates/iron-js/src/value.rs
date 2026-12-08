@@ -122,6 +122,12 @@ impl PlainObject {
     }
 }
 
+impl Default for PlainObject {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A heap object.
 #[derive(Debug)]
 pub enum Object {
@@ -596,10 +602,8 @@ impl Heap {
                                     return method;
                                 }
                             }
-                            Value::Bool(_) => {
-                                if key == "valueOf" || key == "toString" {
-                                    return self.wrapper_method(key).unwrap_or(Value::Undefined);
-                                }
+                            Value::Bool(_) if (key == "valueOf" || key == "toString") => {
+                                return self.wrapper_method(key).unwrap_or(Value::Undefined);
                             }
                             _ => {}
                         }
@@ -693,10 +697,10 @@ impl Heap {
             Some(Object::Symbol { .. }) => {}
             Some(Object::Date { .. }) => {}
             Some(Object::RegExp { last_index, .. }) => {
-                if key == "lastIndex" {
-                    if let Value::Number(number) = value {
-                        *last_index = if number < 0.0 { 0 } else { number as usize };
-                    }
+                if key == "lastIndex"
+                    && let Value::Number(number) = value
+                {
+                    *last_index = if number < 0.0 { 0 } else { number as usize };
                 }
             }
             Some(Object::Plain(plain)) => {
@@ -795,10 +799,10 @@ impl Heap {
                 plain.props.len() != before
             }
             Some(Object::Array(elements)) => {
-                if let Some(index) = array_index(key) {
-                    if index < elements.len() {
-                        elements[index] = Value::Undefined;
-                    }
+                if let Some(index) = array_index(key)
+                    && index < elements.len()
+                {
+                    elements[index] = Value::Undefined;
                 }
                 true
             }

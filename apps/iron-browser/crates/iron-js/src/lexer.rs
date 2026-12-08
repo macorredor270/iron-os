@@ -643,10 +643,10 @@ impl<'a> Lexer<'a> {
             if self.peek() == Some('n') {
                 return Err(self.error("BigInt literals are not supported"));
             }
-            if let Some(c) = self.peek() {
-                if is_ident_start(c) {
-                    return Err(self.error("identifier starts immediately after numeric literal"));
-                }
+            if let Some(c) = self.peek()
+                && is_ident_start(c)
+            {
+                return Err(self.error("identifier starts immediately after numeric literal"));
             }
             return Ok(value);
         }
@@ -787,10 +787,10 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some('n') {
             return Err(self.error("BigInt literals are not supported"));
         }
-        if let Some(c) = self.peek() {
-            if is_ident_start(c) {
-                return Err(self.error("identifier starts immediately after numeric literal"));
-            }
+        if let Some(c) = self.peek()
+            && is_ident_start(c)
+        {
+            return Err(self.error("identifier starts immediately after numeric literal"));
         }
 
         Ok(mul_pow10(value, exponent - frac_digits))

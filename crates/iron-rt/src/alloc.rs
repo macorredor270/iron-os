@@ -131,6 +131,12 @@ impl BrkAllocator {
     }
 }
 
+impl Default for BrkAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct GlobalBrk(UnsafeCell<BrkAllocator>);
 
 // SAFETY: internal `BrkAllocator` access is serialized by its atomic spinlock.
@@ -139,6 +145,12 @@ unsafe impl Sync for GlobalBrk {}
 impl GlobalBrk {
     pub const fn new() -> Self {
         Self(UnsafeCell::new(BrkAllocator::new()))
+    }
+}
+
+impl Default for GlobalBrk {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -111,6 +111,8 @@ pub fn free_frame(physical: u64) -> bool {
 
 pub fn init(boot: BootInfo) -> Result<(), &'static str> {
     // SAFETY: single-threaded early boot; BUILDER is only used here.
+    // `&mut *(&raw mut X)` is required: Rust 2024 rejects `&mut X` on a `static mut`.
+    #[allow(clippy::deref_addrof)]
     let builder = unsafe { &mut *(&raw mut BUILDER) };
     // SAFETY: paging is still off, so physical addresses are directly usable.
     match boot {

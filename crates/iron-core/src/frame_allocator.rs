@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn handles_high_addresses_without_overflow() {
-        let top = u64::MAX & !(FRAME_SIZE - 1);
+        let top = !(FRAME_SIZE - 1);
         let mut bitmap = [0u8; 1];
         let mut managed = [0u8; 1];
         // The window would end past u64::MAX.

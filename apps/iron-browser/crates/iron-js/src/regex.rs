@@ -205,17 +205,17 @@ impl Regex {
         match node {
             Node::Empty => out.push((pos, caps.to_vec())),
             Node::Char(expected) => {
-                if let Some(actual) = chars.get(pos) {
-                    if self.char_equals(*actual, *expected) {
-                        out.push((pos + 1, caps.to_vec()));
-                    }
+                if let Some(actual) = chars.get(pos)
+                    && self.char_equals(*actual, *expected)
+                {
+                    out.push((pos + 1, caps.to_vec()));
                 }
             }
             Node::Any => {
-                if let Some(actual) = chars.get(pos) {
-                    if self.dot_all || *actual != '\n' {
-                        out.push((pos + 1, caps.to_vec()));
-                    }
+                if let Some(actual) = chars.get(pos)
+                    && (self.dot_all || *actual != '\n')
+                {
+                    out.push((pos + 1, caps.to_vec()));
                 }
             }
             Node::Class { negated, items } => {
@@ -256,10 +256,10 @@ impl Regex {
                 let mut inner_ends = Vec::new();
                 self.ends(inner, chars, pos, caps, budget, &mut inner_ends);
                 for (end, mut groups) in inner_ends {
-                    if let Some(index) = index {
-                        if let Some(slot) = groups.get_mut(*index) {
-                            *slot = Some((pos, end));
-                        }
+                    if let Some(index) = index
+                        && let Some(slot) = groups.get_mut(*index)
+                    {
+                        *slot = Some((pos, end));
                     }
                     out.push((end, groups));
                 }
@@ -330,9 +330,9 @@ impl Regex {
                     }
                 }
                 if *greedy {
-                    results.sort_by(|a, b| b.0.cmp(&a.0));
+                    results.sort_by_key(|a| core::cmp::Reverse(a.0));
                 } else {
-                    results.sort_by(|a, b| a.0.cmp(&b.0));
+                    results.sort_by_key(|a| a.0);
                 }
                 out.extend(results);
             }
@@ -344,7 +344,7 @@ impl Regex {
             return true;
         }
         if self.case_insensitive {
-            return actual.to_ascii_lowercase() == expected.to_ascii_lowercase();
+            return actual.eq_ignore_ascii_case(&expected);
         }
         false
     }

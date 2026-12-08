@@ -193,7 +193,7 @@ pub struct LoopEnv {
 }
 
 /// Compiled function or script.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Chunk {
     pub code: Vec<Op>,
     pub constants: Vec<Constant>,
@@ -205,20 +205,6 @@ pub struct Chunk {
     pub name: Option<String>,
     /// Slots that hold `let`/`const` bindings, which start in the TDZ.
     pub let_slots: Vec<u16>,
-}
-
-impl Default for Chunk {
-    fn default() -> Chunk {
-        Chunk {
-            code: Vec::new(),
-            constants: Vec::new(),
-            loop_envs: Vec::new(),
-            n_locals: 0,
-            n_params: 0,
-            name: None,
-            let_slots: Vec::new(),
-        }
-    }
 }
 
 impl Chunk {
@@ -245,10 +231,10 @@ impl Chunk {
     /// Add a numeric constant, reusing an existing one.
     pub fn number(&mut self, value: f64) -> u32 {
         for (index, constant) in self.constants.iter().enumerate() {
-            if let Constant::Number(existing) = constant {
-                if *existing == value {
-                    return index as u32;
-                }
+            if let Constant::Number(existing) = constant
+                && *existing == value
+            {
+                return index as u32;
             }
         }
         self.constants.push(Constant::Number(value));
@@ -258,10 +244,10 @@ impl Chunk {
     /// Add a string constant, reusing an existing one.
     pub fn string(&mut self, value: &str) -> u32 {
         for (index, constant) in self.constants.iter().enumerate() {
-            if let Constant::Str(existing) = constant {
-                if existing == value {
-                    return index as u32;
-                }
+            if let Constant::Str(existing) = constant
+                && existing == value
+            {
+                return index as u32;
             }
         }
         self.constants.push(Constant::Str(String::from(value)));

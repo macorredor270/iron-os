@@ -130,6 +130,8 @@ pub fn init(dtb_register: u64) -> Result<(), &'static str> {
     puts(" bytes\n");
 
     // SAFETY: single-threaded early boot; BUILDER is only used here.
+    // `&mut *(&raw mut X)` is required: Rust 2024 rejects `&mut X` on a `static mut`.
+    #[allow(clippy::deref_addrof)]
     let builder = unsafe { &mut *(&raw mut BUILDER) };
     let mut overflow = false;
     let mut add = |base: u64, length: u64, kind: MemoryKind| {

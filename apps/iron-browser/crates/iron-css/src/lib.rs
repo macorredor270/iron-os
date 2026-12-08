@@ -1018,13 +1018,13 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             }
         }
         "flex-grow" | "flex-shrink" => {
-            if let Some((n, "")) = parse_number(&lower) {
-                if n >= 0 {
-                    if name == "flex-grow" {
-                        style.grow = n
-                    } else {
-                        style.shrink = n
-                    }
+            if let Some((n, "")) = parse_number(&lower)
+                && n >= 0
+            {
+                if name == "flex-grow" {
+                    style.grow = n
+                } else {
+                    style.shrink = n
                 }
             }
         }
@@ -1307,20 +1307,20 @@ fn presentational_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
     if let Some(c) = e.attr("bgcolor") {
         push("background-color", String::from(c));
     }
-    if matches!(tag, "body" | "font") {
-        if let Some(c) = e.attr(if tag == "body" { "text" } else { "color" }) {
-            push("color", String::from(c));
-        }
+    if matches!(tag, "body" | "font")
+        && let Some(c) = e.attr(if tag == "body" { "text" } else { "color" })
+    {
+        push("color", String::from(c));
     }
-    if matches!(tag, "table" | "td" | "th" | "col" | "hr" | "img" | "iframe") {
-        if let Some(w) = e.attr("width").and_then(html_length) {
-            push("width", w);
-        }
+    if matches!(tag, "table" | "td" | "th" | "col" | "hr" | "img" | "iframe")
+        && let Some(w) = e.attr("width").and_then(html_length)
+    {
+        push("width", w);
     }
-    if matches!(tag, "td" | "th" | "tr" | "img") {
-        if let Some(h) = e.attr("height").and_then(html_length) {
-            push("height", h);
-        }
+    if matches!(tag, "td" | "th" | "tr" | "img")
+        && let Some(h) = e.attr("height").and_then(html_length)
+    {
+        push("height", h);
     }
     match (tag, e.attr("align").map(str::to_ascii_lowercase).as_deref()) {
         ("table", Some("center")) => {
@@ -1334,10 +1334,10 @@ fn presentational_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
         }
         _ => {}
     }
-    if matches!(tag, "td" | "th" | "tr") {
-        if let Some(v) = e.attr("valign") {
-            push("vertical-align", v.to_ascii_lowercase());
-        }
+    if matches!(tag, "td" | "th" | "tr")
+        && let Some(v) = e.attr("valign")
+    {
+        push("vertical-align", v.to_ascii_lowercase());
     }
     if tag == "table" {
         if doc.quirks {
@@ -1355,18 +1355,18 @@ fn presentational_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
             push("border", format!("{b} solid #808080"));
         }
     }
-    if matches!(tag, "td" | "th") {
-        if let Some(table) = table_of(doc, node) {
-            if let Some(p) = table.attr("cellpadding").and_then(html_length) {
-                push("padding", p);
-            }
-            if table
-                .attr("border")
-                .and_then(html_length)
-                .is_some_and(|b| b != "0px")
-            {
-                push("border", String::from("1px solid #808080"));
-            }
+    if matches!(tag, "td" | "th")
+        && let Some(table) = table_of(doc, node)
+    {
+        if let Some(p) = table.attr("cellpadding").and_then(html_length) {
+            push("padding", p);
+        }
+        if table
+            .attr("border")
+            .and_then(html_length)
+            .is_some_and(|b| b != "0px")
+        {
+            push("border", String::from("1px solid #808080"));
         }
     }
     out

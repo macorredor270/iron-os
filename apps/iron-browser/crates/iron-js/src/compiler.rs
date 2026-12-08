@@ -128,10 +128,10 @@ impl Compiler {
     /// Declare a `let`/`const` binding: its slot starts uninitialised.
     fn declare_let(&mut self, name: &str) -> u16 {
         let slot = self.declare(name);
-        if let Some(scope) = self.scopes.last_mut() {
-            if !scope.lets.iter().any(|existing| existing == name) {
-                scope.lets.push(String::from(name));
-            }
+        if let Some(scope) = self.scopes.last_mut()
+            && !scope.lets.iter().any(|existing| existing == name)
+        {
+            scope.lets.push(String::from(name));
         }
         if !self.let_slots.contains(&slot) {
             self.let_slots.push(slot);
@@ -265,10 +265,10 @@ impl Compiler {
                 for declarator in &declaration.decls {
                     if declaration.kind == VarKind::Var {
                         // Script-level `var`s are globals, not frame slots.
-                        if self.scopes.len() > 1 {
-                            if let Pattern::Ident(name) = &declarator.pattern {
-                                self.declare(name);
-                            }
+                        if self.scopes.len() > 1
+                            && let Pattern::Ident(name) = &declarator.pattern
+                        {
+                            self.declare(name);
                         }
                     } else if self.scopes.len() == 1 {
                         if let Pattern::Ident(name) = &declarator.pattern {
@@ -338,9 +338,8 @@ impl Compiler {
             }
             Stmt::Class(class) => {
                 self.expression(&Expr::Class(class.clone()))?;
-                match &class.name {
-                    Some(name) => self.store_binding(name),
-                    None => {}
+                if let Some(name) = &class.name {
+                    self.store_binding(name)
                 }
                 self.chunk.push(Op::Pop);
                 Ok(())
@@ -1168,10 +1167,10 @@ impl Compiler {
         let body_exit = self.chunk.emit_jump(Op::Jump(0));
 
         let catch_start = self.chunk.len();
-        if let Some(position) = catch_position {
-            if let Op::PushHandler(operand) = &mut self.chunk.code[position] {
-                *operand = catch_start as u32;
-            }
+        if let Some(position) = catch_position
+            && let Op::PushHandler(operand) = &mut self.chunk.code[position]
+        {
+            *operand = catch_start as u32;
         }
         if let Some(handler) = handler {
             self.push_block();
@@ -1953,6 +1952,12 @@ impl Compiler {
             is_generator: function.is_generator,
             is_async: function.is_async,
         })
+    }
+}
+
+impl Default for Compiler {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

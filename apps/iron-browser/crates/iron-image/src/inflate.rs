@@ -310,10 +310,10 @@ pub fn inflate_zlib(data: &[u8], limit: usize) -> Result<Vec<u8>, InflateError> 
         return Err(InflateError::Corrupt);
     }
     let (out, used) = inflate_raw(&data[2..], limit)?;
-    if let Some(sum) = data.get(2 + used..2 + used + 4) {
-        if u32::from_be_bytes([sum[0], sum[1], sum[2], sum[3]]) != adler32(&out) {
-            return Err(InflateError::Checksum);
-        }
+    if let Some(sum) = data.get(2 + used..2 + used + 4)
+        && u32::from_be_bytes([sum[0], sum[1], sum[2], sum[3]]) != adler32(&out)
+    {
+        return Err(InflateError::Checksum);
     }
     Ok(out)
 }

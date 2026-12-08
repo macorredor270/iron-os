@@ -5,3 +5,7 @@ edition.workspace = true
 description = "IRON Browser JavaScript engine, written from scratch (no_std + alloc)"
 
 [dependencies]
+
+# Clippy style lints this crate deliberately does not follow, and why.
+[lints.clippy]
+type_complexity = "allow" # internal state tuples; an alias would not make them clearer

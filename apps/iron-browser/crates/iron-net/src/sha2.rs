@@ -122,7 +122,7 @@ pub struct Sha256 {
 impl Sha256 {
     fn compress(state: &mut [u32; 8], block: &[u8]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {
@@ -198,7 +198,7 @@ impl Hash for Sha256 {
             self.update(&[0]);
         }
         self.update(&bits.to_be_bytes());
-        for (chunk, v) in out[..32].chunks_exact_mut(4).zip(self.state) {
+        for (chunk, v) in out[..32].as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
             chunk.copy_from_slice(&v.to_be_bytes());
         }
     }
@@ -225,7 +225,7 @@ impl Sha512Core {
 
     fn compress(state: &mut [u64; 8], block: &[u8]) {
         let mut w = [0u64; 80];
-        for (i, chunk) in block.chunks_exact(8).enumerate() {
+        for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
             let mut b = [0u8; 8];
             b.copy_from_slice(chunk);
             w[i] = u64::from_be_bytes(b);
@@ -287,7 +287,7 @@ impl Sha512Core {
         }
         self.update(&bits.to_be_bytes());
         let mut out = [0u8; 64];
-        for (chunk, v) in out.chunks_exact_mut(8).zip(self.state) {
+        for (chunk, v) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.state) {
             chunk.copy_from_slice(&v.to_be_bytes());
         }
         out

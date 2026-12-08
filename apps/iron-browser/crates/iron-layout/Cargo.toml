@@ -6,3 +6,7 @@ edition.workspace = true
 [dependencies]
 iron-dom = { path = "../iron-dom" }
 iron-css = { path = "../iron-css" }
+
+# Clippy style lints this crate deliberately does not follow, and why.
+[lints.clippy]
+too_many_arguments = "allow" # functions mirror syscalls or layout steps with many parameters

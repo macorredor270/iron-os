@@ -369,7 +369,12 @@ impl Display {
         self.send(req)?;
         let r = self.reply()?;
         self.keysyms_per = r[1] as usize;
-        self.keymap = r[32..].chunks_exact(4).map(|c| u32le(c, 0)).collect();
+        self.keymap = r[32..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32le(c, 0))
+            .collect();
         Ok(())
     }
 

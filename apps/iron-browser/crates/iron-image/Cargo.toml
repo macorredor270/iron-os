@@ -4,3 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+
+# Clippy style lints this crate deliberately does not follow, and why.
+[lints.clippy]
+needless_range_loop = "allow" # indexed loops follow the notation of the RFCs and algorithms implemented

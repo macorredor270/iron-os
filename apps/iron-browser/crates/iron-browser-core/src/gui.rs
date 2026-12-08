@@ -537,7 +537,7 @@ pub fn to_xrgb(canvas: &Canvas, out: &mut [u32], stride: usize) {
         let Some(dst) = out.get_mut(y * stride..y * stride + canvas.width) else {
             break;
         };
-        for (d, px) in dst.iter_mut().zip(row.chunks_exact(3)) {
+        for (d, px) in dst.iter_mut().zip(row.as_chunks::<3>().0) {
             *d = (px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32;
         }
     }

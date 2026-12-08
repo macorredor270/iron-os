@@ -220,10 +220,10 @@ pub fn classify_input(input: &str) -> Target {
             None => Target::Unsupported(String::from(input)),
         };
     }
-    if looks_like_domain(input) {
-        if let Some(u) = Url::parse(&format!("https://{input}")) {
-            return Target::Network(u.to_string());
-        }
+    if looks_like_domain(input)
+        && let Some(u) = Url::parse(&format!("https://{input}"))
+    {
+        return Target::Network(u.to_string());
     }
     if input.starts_with('/') || input.starts_with("./") || input.starts_with("../") {
         return Target::File(normalize(input));
@@ -732,11 +732,11 @@ impl Browser {
         forms::present(&mut dom, &self.forms, &|id| self.image(id).is_some());
         // Loaded inline <svg> elements are laid out as images.
         for (id, _) in &self.images {
-            if let NodeKind::Element(e) = &mut dom.node_mut(*id).kind {
-                if e.tag == "svg" {
-                    e.tag = String::from("img");
-                    dom.node_mut(*id).children.clear();
-                }
+            if let NodeKind::Element(e) = &mut dom.node_mut(*id).kind
+                && e.tag == "svg"
+            {
+                e.tag = String::from("img");
+                dom.node_mut(*id).children.clear();
             }
         }
         dom
@@ -772,12 +772,12 @@ impl Browser {
             Ok(dom) => dom,
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
-        if hops < 3 {
-            if let Some(target) = meta_refresh(&dom) {
-                let next = resolve_href(&url, &target);
-                if matches!(next, Target::Network(_) | Target::File(_)) {
-                    return self.navigate(next, None, loader, hops + 1);
-                }
+        if hops < 3
+            && let Some(target) = meta_refresh(&dom)
+        {
+            let next = resolve_href(&url, &target);
+            if matches!(next, Target::Network(_) | Target::File(_)) {
+                return self.navigate(next, None, loader, hops + 1);
             }
         }
         self.load_stylesheets(&mut dom, &url, loader);
@@ -1026,12 +1026,12 @@ impl Browser {
             }
             Target::File(path) => {
                 let url = format!("file://{path}");
-                if path.ends_with('/') {
-                    if let Some(entries) = loader.list(&path) {
-                        let html = folder_page(&path, entries);
-                        self.show(url, html, String::from("carpeta local"), loader, hops);
-                        return;
-                    }
+                if path.ends_with('/')
+                    && let Some(entries) = loader.list(&path)
+                {
+                    let html = folder_page(&path, entries);
+                    self.show(url, html, String::from("carpeta local"), loader, hops);
+                    return;
                 }
                 let html = match loader.load(&path) {
                     Ok(data) => {
