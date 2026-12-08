@@ -1,0 +1,315 @@
+//! Unit tests for the process table and process helpers.
+
+use super::*;
+
+#[test]
+fn dynamic_interpreter_and_main_image_ranges_must_not_overlap() {
+    let main_image = crate::elf::tests::tiny(crate::elf::EM_X86_64, true, 2);
+    let loader_image = crate::elf::tests::tiny(crate::elf::EM_X86_64, true, 3);
+    let main = elf::parse(&main_image, elf::EM_X86_64, true, 0, 1 << 47).unwrap();
+    let loader_same = elf::parse(&loader_image, elf::EM_X86_64, true, 0, 1 << 47).unwrap();
+    let loader_separate =
+        elf::parse(&loader_image, elf::EM_X86_64, true, 0x20_0000, 1 << 47).unwrap();
+
+    assert!(elf_images_overlap(&main, &loader_same));
+    assert!(!elf_images_overlap(&main, &loader_separate));
+    assert!(elf_image_overlaps_range(&main, 0x40_0000, 0x40_3000));
+    assert!(!elf_image_overlaps_range(&main, 0x50_0000, 0x51_0000));
+}
+
+#[test]
+fn splits_words_and_quotes() {
+    assert_eq!(split_words(""), Vec::<String>::new());
+    assert_eq!(split_words("  -l   /etc "), ["-l", "/etc"]);
+    assert_eq!(
+        split_words(r#"echo "hola mundo" 'ñ €'"#),
+        ["echo", "hola mundo", "ñ €"]
+    );
+}
+
+#[test]
+fn loads_executables_from_vfs() {
+    vfs::init(|| 0);
+    vfs::with(|fs| {
+        fs.write_file("/bin/real", b"\x7fELF", 0o755).unwrap();
+        fs.write_file("/bin/plain", b"txt", 0o644).unwrap();
+        fs.symlink(ROOT, "real", "/bin/alias").unwrap();
+    });
+    assert_eq!(load_executable("/bin/alias", ROOT).unwrap().0, "/bin/alias");
+    assert_eq!(load_executable("/bin/plain", ROOT).err(), Some(EACCES));
+    assert_eq!(load_executable("/bin", ROOT).err(), Some(EISDIR));
+    assert_eq!(load_executable("/bin/nope", ROOT).err(), Some(ENOENT));
+}
+
+#[test]
+fn parses_shebangs_and_resolves_scripts() {
+    assert_eq!(
+        parse_shebang(b"#!/bin/sh\necho hi"),
+        Some(("/bin/sh", None))
+    );
+    assert_eq!(
+        parse_shebang(b"#! /bin/ironbox echo \r\n"),
+        Some(("/bin/ironbox", Some("echo")))
+    );
+    assert_eq!(parse_shebang(b"#!   \n"), None);
+    assert_eq!(parse_shebang(b"\x7fELF"), None);
+
+    vfs::init(|| 0);
+    vfs::with(|fs| {
+        fs.write_file("/bin/interp", b"\x7fELF", 0o755).unwrap();
+        fs.write_file("/tmp/run.sh", b"#!/bin/interp -x\n", 0o755)
+            .unwrap();
+    });
+    let (path, argv, bin) = resolve_program(
+        ROOT,
+        "/tmp/run.sh",
+        &[String::from("s"), String::from("a1")],
+    )
+    .unwrap();
+    assert_eq!(path, "/bin/interp");
+    assert_eq!(argv, ["/bin/interp", "-x", "/tmp/run.sh", "a1"]);
+    assert_eq!(bin, b"\x7fELF");
+}
+
+#[test]
+fn wait_options_accept_exit_stop_continue_and_nohang_events() {
+    assert_eq!(validate_wait_options(0), Ok(()));
+    assert_eq!(validate_wait_options(1), Ok(()));
+    assert_eq!(validate_wait_options(2), Ok(()));
+    assert_eq!(validate_wait_options(8), Ok(()));
+    assert_eq!(validate_wait_options(1 | 2 | 8), Ok(()));
+    assert_eq!(validate_wait_options(0x4000_0000), Err(ENOSYS));
+    assert_eq!(validate_wait_options(4), Err(EINVAL));
+}
+
+#[test]
+fn process_table_reports_stopped_and_continued_wait_events_once() {
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    table.register(11, 10, 10, 10, 2, false, true);
+
+    assert!(table.stop(11, 20));
+    assert_eq!(
+        table.find_wait_event(10, 10, -1, 2),
+        Ok(Some(WaitEvent::Stopped {
+            pid: 11,
+            signal: 20
+        }))
+    );
+    assert_eq!(
+        table.consume_wait_event(
+            10,
+            WaitEvent::Stopped {
+                pid: 11,
+                signal: 20
+            }
+        ),
+        Some(0)
+    );
+    assert_eq!(table.find_wait_event(10, 10, -1, 2), Ok(None));
+
+    let tids = table.signal_targets(10, 11, 18).unwrap();
+    assert_eq!(tids, alloc::vec![2]);
+    assert!(!table.is_stopped(11));
+    assert_eq!(
+        table.find_wait_event(10, 10, -1, 8),
+        Ok(Some(WaitEvent::Continued { pid: 11 }))
+    );
+    assert_eq!(
+        table.consume_wait_event(10, WaitEvent::Continued { pid: 11 }),
+        Some(0)
+    );
+    assert_eq!(table.find_wait_event(10, 10, -1, 8), Ok(None));
+}
+
+#[test]
+fn rusage_serializes_timeval_for_32_and_64_bit_abis() {
+    let usage = RUsage {
+        user_ticks: 125,
+        system_ticks: 25,
+    };
+    let bytes64 = encode_rusage(usage, 8, 100);
+    assert_eq!(bytes64.len(), 144);
+    assert_eq!(u64::from_le_bytes(bytes64[0..8].try_into().unwrap()), 1);
+    assert_eq!(
+        u64::from_le_bytes(bytes64[8..16].try_into().unwrap()),
+        250_000
+    );
+    assert_eq!(u64::from_le_bytes(bytes64[16..24].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(bytes64[24..32].try_into().unwrap()),
+        250_000
+    );
+    let bytes32 = encode_rusage(usage, 4, 100);
+    assert_eq!(bytes32.len(), 72);
+    assert_eq!(u32::from_le_bytes(bytes32[0..4].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(bytes32[4..8].try_into().unwrap()),
+        250_000
+    );
+    assert_eq!(u32::from_le_bytes(bytes32[8..12].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(bytes32[12..16].try_into().unwrap()),
+        250_000
+    );
+}
+
+#[test]
+fn wait_event_status_matches_linux_stop_continue_encoding() {
+    assert_eq!(
+        WaitEvent::Stopped { pid: 9, signal: 20 }.status(),
+        (20 << 8) | 0x7f
+    );
+    assert_eq!(WaitEvent::Continued { pid: 9 }.status(), 0xffff);
+    assert_eq!(
+        WaitEvent::Exited {
+            pid: 9,
+            status: 7 << 8,
+            tid: 4,
+            rusage: RUsage::default(),
+        }
+        .status(),
+        7 << 8
+    );
+}
+
+#[test]
+fn process_groups_and_sessions_enforce_parent_and_session_rules() {
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    table.register(11, 10, 10, 10, 2, false, true);
+    table.register(12, 10, 10, 10, 3, false, true);
+
+    assert_eq!(table.getpgid(10, 0), Ok(10));
+    assert_eq!(table.getsid(10, 0), Ok(10));
+    assert_eq!(table.getpgid(10, 999), Err(ESRCH));
+    assert_eq!(table.getpgid(10, -1), Err(EINVAL));
+    assert_eq!(table.getsid(10, -1), Err(EINVAL));
+
+    // The parent can move an un-execed child to a new group or an
+    // existing group in the same session.
+    assert_eq!(table.setpgid(10, 11, 11), Ok(()));
+    assert_eq!(table.getpgid(10, 11), Ok(11));
+    assert_eq!(table.setpgid(10, 12, 11), Ok(()));
+    assert_eq!(table.getpgid(10, 12), Ok(11));
+
+    // Once the child has execed, its parent can no longer move it.
+    table.mark_exec(11);
+    assert_eq!(table.setpgid(10, 11, 0), Err(EACCES));
+
+    // A session leader cannot change its process group.
+    assert_eq!(table.setpgid(10, 10, 11), Err(EPERM));
+
+    // A process that is not a group leader can start a new session.
+    assert_eq!(table.setsid(12), Ok(12));
+    assert_eq!(table.setsid(12), Err(EPERM));
+    assert_eq!(table.setpgid(10, 12, 11), Err(EPERM));
+    assert_eq!(table.getpgid(10, 12), Err(EPERM));
+    assert_eq!(table.getsid(10, 12), Err(EPERM));
+    assert_eq!(table.setsid(10), Err(EPERM));
+}
+
+#[test]
+fn vfork_parent_is_released_only_after_exec_or_exit() {
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    table.register(11, 10, 10, 10, 2, false, false);
+    assert!(!table.vfork_done(11));
+    table.mark_exec(11);
+    assert!(table.vfork_done(11));
+
+    table.register(12, 10, 10, 10, 3, false, false);
+    assert!(!table.vfork_done(12));
+    table.mark_exit(12, 0, 0, RUsage::default());
+    assert!(table.vfork_done(12));
+
+    // Unknown/removed children no longer keep a parent asleep.
+    assert!(table.vfork_done(999));
+}
+
+#[test]
+fn foreground_terminal_group_must_be_live_and_in_callers_session() {
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    table.register(11, 10, 11, 10, 2, false, true);
+    table.register(20, 0, 20, 20, 3, true, true);
+    assert_eq!(table.foreground_group_allowed(10, 11), Ok(()));
+    assert_eq!(table.foreground_group_allowed(10, 20), Err(EPERM));
+    assert_eq!(table.foreground_group_allowed(10, 99), Err(EPERM));
+    assert_eq!(table.foreground_group_allowed(10, 0), Err(EINVAL));
+    table.entries[1].state = ProcState::Zombie {
+        exit_code: 0,
+        wait_status: 0,
+        rusage: RUsage::default(),
+    };
+    assert_eq!(table.foreground_group_allowed(10, 11), Err(EPERM));
+}
+
+#[test]
+fn process_table_queues_process_group_signals_and_respects_masks() {
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    table.register(11, 10, 10, 10, 2, false, true);
+    table.register(12, 10, 20, 10, 3, false, true);
+
+    let tids = table.signal_targets(10, 0, 10).unwrap();
+    assert_eq!(tids, alloc::vec![1, 2]);
+    assert!(table.has_unblocked_signals(10, 0, 0));
+    assert!(!table.has_unblocked_signals(11, 1 << 9, 0));
+    assert!(table.has_unblocked_signals(11, 0, 0));
+    assert_eq!(table.take_unblocked_signals(11, 1 << 9), 0);
+    assert_eq!(table.take_unblocked_signals(11, 0), 1 << 9);
+    assert!(!table.has_unblocked_signals(11, 0, 0));
+    assert_eq!(table.take_unblocked_signals(10, 0), 1 << 9);
+
+    assert_eq!(table.signal_targets(10, -20, 12).unwrap(), alloc::vec![3]);
+    assert_eq!(table.take_unblocked_signals(12, 0), 1 << 11);
+    assert_eq!(table.signal_targets(10, 99, 12), Err(ESRCH));
+    assert_eq!(table.signal_targets(10, 11, 65), Err(EINVAL));
+}
+
+#[test]
+fn process_table_waits_and_reparents_orphans() {
+    let mut t = ProcTable::new();
+    t.register(10, 0, 10, 10, 1, true, true);
+    t.register(11, 10, 10, 10, 2, false, true);
+    t.register(12, 10, 20, 10, 3, false, true);
+    assert_eq!(t.ids(11), (10, 10, 10));
+    assert_eq!(t.find_waitable(10, 10, -1), Ok(None));
+    assert_eq!(t.find_waitable(11, 10, -1), Err(ECHILD));
+
+    t.mark_exit(
+        11,
+        7,
+        7 << 8,
+        RUsage {
+            user_ticks: 25,
+            system_ticks: 3,
+        },
+    );
+    assert_eq!(t.find_waitable(10, 10, 12), Ok(None));
+    assert_eq!(t.find_waitable(10, 10, 11), Ok(Some((11, 7 << 8, 2))));
+    assert_eq!(
+        t.find_wait_event(10, 10, 11, 0),
+        Ok(Some(WaitEvent::Exited {
+            pid: 11,
+            status: 7 << 8,
+            tid: 2,
+            rusage: RUsage {
+                user_ticks: 25,
+                system_ticks: 3
+            },
+        }))
+    );
+    // Looking at the zombie does not consume it; only a successful wait reaps it.
+    assert_eq!(t.find_waitable(10, 10, 11), Ok(Some((11, 7 << 8, 2))));
+    assert_eq!(t.reap(10, 11), Some(2));
+    assert_eq!(t.find_waitable(10, 10, 11), Err(ECHILD));
+    // Only child 12 remains, in pgid 20.
+    assert_eq!(t.find_waitable(10, 10, -20), Ok(None));
+    // If parent 10 exits while child 12 is still running, 12 becomes auto-reap orphan.
+    t.mark_exit(10, 0, 0, RUsage::default());
+    assert_eq!(t.take_run_exit(10), Some((0, 1)));
+    t.mark_exit(12, 3, 3 << 8, RUsage::default());
+    assert!(t.entries.is_empty());
+}

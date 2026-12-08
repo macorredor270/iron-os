@@ -1,0 +1,339 @@
+//! Foreground process groups, controlling terminals and signal delivery.
+
+use super::*;
+
+/// Changes the console's foreground process group. The requested group must
+/// exist in the caller's session, matching the important `tcsetpgrp` rule.
+pub fn set_terminal_foreground_group(caller_pid: u32, pgid: u32) -> Result<(), i64> {
+    PROC_TABLE
+        .lock()
+        .foreground_group_allowed(caller_pid, pgid)?;
+    crate::tty::set_foreground_group(pgid);
+    Ok(())
+}
+
+/// Sends a terminal-generated signal to every live process in its foreground
+/// process group. The scheduler wakeups happen after dropping the process lock.
+pub fn signal_terminal_foreground_group(signal: u32) -> Result<(), i64> {
+    let pgid = crate::tty::foreground_group();
+    let targets = PROC_TABLE.lock().signal_group(pgid, signal)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    if signal == 18 {
+        sched::wake(wait_channel());
+        sched::wake(process_state_channel());
+    }
+    Ok(())
+}
+
+/// Sends a terminal-generated signal to a specific process group.
+pub fn signal_process_group(pgid: u32, signal: u32) -> Result<(), i64> {
+    let targets = PROC_TABLE.lock().signal_group(pgid, signal)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    if signal == 18 {
+        sched::wake(wait_channel());
+        sched::wake(process_state_channel());
+    }
+    Ok(())
+}
+
+/// Sets the foreground group of a PTY slave, enforcing the caller's session.
+pub fn set_pty_foreground_group(
+    caller_pid: u32,
+    pty: &crate::pty::Pty,
+    pgid: u32,
+    blocked: u64,
+    ignored: u64,
+) -> Result<(), i64> {
+    let (_, caller_group, sid) = PROC_TABLE.lock().ids(caller_pid);
+    if pty.session_id() == 0 {
+        return Err(ENOTTY);
+    }
+    if pty.session_id() != sid {
+        return Err(EPERM);
+    }
+    if caller_group != pty.foreground_group() {
+        let bit = 1u64 << (22 - 1);
+        if blocked & bit != 0 || ignored & bit != 0 {
+            return Err(EIO);
+        }
+        let targets = PROC_TABLE.lock().signal_group(caller_group, 22)?; // SIGTTOU
+        for tid in targets {
+            if tid != 0 {
+                sched::wake_thread(tid);
+            }
+        }
+        return Err(EINTR);
+    }
+    PROC_TABLE
+        .lock()
+        .foreground_group_allowed(caller_pid, pgid)?;
+    pty.set_foreground_group(pgid)
+}
+
+/// Enforces SIGTTIN for reads from a background PTY process group.
+pub fn check_pty_read_foreground(
+    pid: u32,
+    foreground: u32,
+    blocked: u64,
+    ignored: u64,
+) -> Result<(), i64> {
+    let (_, pgid, _) = PROC_TABLE.lock().ids(pid);
+    if foreground == 0 || pgid == foreground {
+        return Ok(());
+    }
+    let bit = 1u64 << (21 - 1);
+    if blocked & bit != 0 || ignored & bit != 0 {
+        return Err(EIO);
+    }
+    let targets = PROC_TABLE.lock().signal_group(pgid, 21)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    Err(EINTR)
+}
+
+/// Enforces TOSTOP/SIGTTOU for writes from a background PTY process group.
+pub fn check_pty_write_foreground(
+    pid: u32,
+    foreground: u32,
+    blocked: u64,
+    ignored: u64,
+    tostop: bool,
+) -> Result<(), i64> {
+    let (_, pgid, _) = PROC_TABLE.lock().ids(pid);
+    if !tostop || foreground == 0 || pgid == foreground {
+        return Ok(());
+    }
+    let bit = 1u64 << (22 - 1);
+    if blocked & bit != 0 || ignored & bit != 0 {
+        return Err(EIO);
+    }
+    let targets = PROC_TABLE.lock().signal_group(pgid, 22)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    Err(EINTR)
+}
+
+/// Acquires a PTY slave as the caller's controlling terminal (`TIOCSCTTY`).
+pub fn attach_controlling_tty(
+    process: &mut linux::Process,
+    pty: &crate::pty::Pty,
+) -> Result<(), i64> {
+    let (_, _, sid) = PROC_TABLE.lock().ids(process.pid);
+    if sid != process.pid {
+        return Err(EPERM);
+    }
+    if process.controlling_tty.is_some() {
+        return Err(EPERM);
+    }
+    let owner = pty.session_id();
+    if owner != 0 && owner != sid {
+        return Err(EPERM);
+    }
+    pty.set_session_id(sid);
+    let (_, pgid, _) = PROC_TABLE.lock().ids(process.pid);
+    pty.set_foreground_group(pgid)?;
+    process.controlling_tty = Some(pty.id());
+    Ok(())
+}
+
+/// True when a generated signal is neither blocked nor ignored by this task.
+/// TTY reads use this to distinguish EINTR from an ignored/blocked VINTR byte.
+/// True when a blocking user syscall must return to the syscall boundary so
+/// `deliver_pending` can process a queued unblocked signal.
+pub fn current_has_unblocked_signal() -> bool {
+    let Some(context) = current() else {
+        return false;
+    };
+    PROC_TABLE.lock().has_unblocked_signals(
+        context.process.pid,
+        context.process.signals.blocked,
+        context.process.signals.ignored_mask(),
+    )
+}
+
+pub fn current_signal_interrupts(signal: u32) -> bool {
+    if !(1..=64).contains(&signal) {
+        return false;
+    }
+    let Some(context) = current() else {
+        return false;
+    };
+    let bit = 1u64 << (signal - 1);
+    context.process.signals.blocked & bit == 0 && context.process.signals.ignored_mask() & bit == 0
+}
+
+/// Enforces the terminal job-control rule for a blocking read from the
+/// controlling console. A background process group receives SIGTTIN; if that
+/// signal is blocked or ignored, Linux reports EIO instead.
+pub fn check_tty_read_foreground(
+    pid: u32,
+    blocked_signals: u64,
+    ignored_signals: u64,
+) -> Result<(), i64> {
+    const SIGTTIN: u32 = 21;
+    let (_, pgid, _) = PROC_TABLE.lock().ids(pid);
+    if pgid == crate::tty::foreground_group() {
+        return Ok(());
+    }
+    let bit = 1u64 << (SIGTTIN - 1);
+    if blocked_signals & bit != 0 || ignored_signals & bit != 0 {
+        return Err(EIO);
+    }
+    let targets = PROC_TABLE.lock().signal_group(pgid, SIGTTIN)?;
+    for tid in targets {
+        if tid != 0 {
+            sched::wake_thread(tid);
+        }
+    }
+    Err(EINTR)
+}
+
+pub(super) fn queue_signal(context: &Context, target: i32, signal: u32) -> i64 {
+    if signal > 64 {
+        return -EINVAL;
+    }
+    let targets = match PROC_TABLE
+        .lock()
+        .signal_targets(context.process.pid, target, signal)
+    {
+        Ok(targets) => targets,
+        Err(error) => return -error,
+    };
+    if signal != 0 {
+        for tid in targets {
+            if tid != 0 {
+                sched::wake_thread(tid);
+            }
+        }
+        if signal == 18 {
+            sched::wake(wait_channel());
+            sched::wake(process_state_channel());
+        }
+    }
+    0
+}
+
+pub(super) fn queue_thread_signal(context: &Context, pid: u32, signal: u32) -> i64 {
+    if pid == 0 {
+        return -EINVAL;
+    }
+    queue_signal(context, pid as i32, signal)
+}
+
+/// Delivers one pending signal before returning to user mode. Caught handlers
+/// use a kernel-owned register frame plus an ABI return trampoline; SA_SIGINFO
+/// and alternate stacks remain unsupported.
+pub(super) fn deliver_pending(
+    context: &mut Context,
+    regs: &mut UserRegs,
+    syscall_result: i64,
+    sys: Sys,
+    args: [u64; 6],
+) -> bool {
+    const SA_NODEFER: u64 = 0x4000_0000;
+    const SA_RESETHAND: u64 = 0x8000_0000;
+    const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+    let blocked = context.process.signals.blocked;
+    let pending = PROC_TABLE
+        .lock()
+        .take_unblocked_signals(context.process.pid, blocked);
+    for signal in 1..=64u32 {
+        if pending & (1u64 << (signal - 1)) == 0 {
+            continue;
+        }
+        let action = context.process.signals.actions[signal as usize - 1];
+        if action.handler == 1 {
+            continue; // SIG_IGN
+        }
+        if action.handler == 0 {
+            // Linux's default-ignored signals.
+            if matches!(signal, 17 | 18 | 23 | 28 | 29) {
+                continue;
+            }
+            if matches!(signal, 19..=22) {
+                // A background TTY read is stopped by SIGTTIN. Once the shell
+                // foregrounds the job and sends SIGCONT, restart that read so
+                // it can consume input instead of surfacing a spurious EINTR.
+                // A stop signal interrupts a blocking syscall. If the ABI can
+                // restart it, the saved register frame must be applied after
+                // SIGCONT; otherwise the wrapper would overwrite the rewound
+                // PC/syscall number with EINTR and the child would exit early.
+                let restart =
+                    syscall_result == -EINTR && platform().restart_syscall(regs, sys, args);
+                let pid = context.process.pid;
+                if PROC_TABLE.lock().stop(pid, signal) {
+                    // Notify wait4(WUNTRACED), then sleep until SIGCONT or
+                    // SIGKILL changes the process state and wakes this task.
+                    sched::wake(wait_channel());
+                    sched::wait_until(process_state_channel(), || {
+                        !PROC_TABLE.lock().is_stopped(pid)
+                    });
+                }
+                if restart {
+                    // `SyscallResult.exec` tells the architecture entry stub
+                    // to apply this modified register frame rather than write
+                    // the original EINTR result back into the syscall-number
+                    // register. The rewound instruction then retries read().
+                    return true;
+                }
+                continue;
+            }
+            finish(128 + signal as i32, signal as i32);
+        }
+
+        let arch = platform();
+        if arch
+            .user_translate(context.root, action.handler, false)
+            .is_none()
+            || arch
+                .user_translate(context.root, action.restorer, false)
+                .is_none()
+        {
+            finish(128 + 11, 11); // SIGSEGV: invalid handler or restorer address.
+        }
+        // SA_RESTART is meaningful only for syscalls which report EINTR.
+        // Rewind the actual syscall instruction and restore its number before
+        // saving the interrupted register set for rt_sigreturn.
+        if syscall_result == -EINTR && action.flags & 0x1000_0000 != 0 {
+            // Architectures may opt into restart for an individual syscall.
+            // Otherwise retain EINTR; never turn an unsupported restart into
+            // a fabricated fault.
+            let _ = arch.restart_syscall(regs, sys, args);
+        }
+        let Some((stack, frame)) = arch.signal_frame(regs, signal as u64, action.restorer) else {
+            finish(128 + 11, 11);
+        };
+        if !frame.is_empty() && !context.copy_to_user(stack, &frame) {
+            finish(128 + 11, 11);
+        }
+        context.signal_frames.push(SavedSignalFrame {
+            regs: *regs,
+            blocked_mask: context.process.signals.blocked,
+        });
+        context.process.signals.blocked |= action.mask;
+        if action.flags & SA_NODEFER == 0 {
+            context.process.signals.blocked |= 1u64 << (signal - 1);
+        }
+        context.process.signals.blocked &= !UNBLOCKABLE;
+        if action.flags & SA_RESETHAND != 0 {
+            context.process.signals.actions[signal as usize - 1] = linux::SignalAction::default();
+        }
+        arch.setup_signal_handler(regs, signal as u64, action.handler, action.restorer, stack);
+        return true; // Linux delivers one handler per return-to-user boundary.
+    }
+    false
+}
