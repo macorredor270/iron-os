@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # H10.6: a real static glibc program creates a TCP listener on 127.0.0.1,
 # connects to it, exchanges data through bind/listen/accept4 and then binds a
-# UDP socket on loopback. No host or Internet access is needed.
+# UDP socket on loopback. On AArch64, where the host has no cross glibc, the
+# same server path is exercised over IPv6 loopback by a static assembly
+# program (userland/asm-tests/aarch64/net-server.S). No Internet access.
 #
-#   ./tools/test-net-server.sh [x86_64|x86_32 ...]
+#   ./tools/test-net-server.sh [x86_64|x86_32|aarch64 ...]
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -15,19 +17,45 @@ if (( ${#ARCHES[@]} == 0 )); then
 fi
 for arch in "${ARCHES[@]}"; do
     case "$arch" in
-        x86_64|x86_32) ;;
-        *) echo "usage: $0 [x86_64|x86_32 ...]" >&2; exit 2 ;;
+        x86_64|x86_32|aarch64) ;;
+        *) echo "usage: $0 [x86_64|x86_32|aarch64 ...]" >&2; exit 2 ;;
     esac
 done
-for tool in gcc grub-mkrescue; do
-    command -v "$tool" >/dev/null || {
-        echo "SKIP: net server test ($tool not installed)"
-        exit 0
-    }
-done
+if printf '%s\n' "${ARCHES[@]}" | grep -qv aarch64; then
+    for tool in gcc grub-mkrescue; do
+        command -v "$tool" >/dev/null || {
+            echo "SKIP: net server test ($tool not installed)"
+            exit 0
+        }
+    done
+fi
 
 FAIL=0
 for arch in "${ARCHES[@]}"; do
+    if [[ "$arch" == aarch64 ]]; then
+        command -v qemu-system-aarch64 >/dev/null || {
+            echo "SKIP [aarch64]: qemu-system-aarch64 not installed"
+            continue
+        }
+        ./platforms/aarch64/build.sh >/dev/null
+        log="build/net-server-aarch64.log"
+        set +e
+        (sleep 11; printf 'run net-server\r'; sleep 12) | timeout 35s \
+            qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 256M \
+            -kernel build/aarch64/iron-aarch64.elf \
+            -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
+            -device virtio-rng-device -display none -monitor none -serial stdio \
+            -no-reboot >"$log" 2>&1
+        set -e
+        if ! grep -aqF 'AARCH64-NET-SERVER-OK tcp6=[::1]:45690 udp6=[::1]:45691' "$log"; then
+            echo "FAIL [aarch64]: IPv6 loopback server or UDP bind did not complete" >&2
+            grep -aE 'AARCH64-NET|FAIL|VirtIO network|Network interrupts' "$log" >&2 || tail -n 40 "$log" >&2
+            FAIL=1
+            continue
+        fi
+        echo "PASS [aarch64]: assembly bind/listen/accept on [::1]:45690 exchanged ping/pong and a bound UDP socket received on [::1]:45691"
+        continue
+    fi
     qemu="qemu-system-x86_64"
     cflags=(-O2 -static)
     cpio_arch=x86_64

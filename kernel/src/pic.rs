@@ -6,9 +6,85 @@
 //! pointer width differ; [`calibrate`] receives its accessors.
 
 use crate::port::{inb, outb};
+use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 
 /// Vector of the first master PIC line after remapping (`PIC_BASE + irq`).
 pub const PIC_BASE: u8 = 0xe0;
+
+/// Extra legacy IRQ lines routed to drivers (bit per line, 0-7 master and
+/// 8-15 slave). Reprogramming the console/mouse masks keeps them unmasked.
+static EXTRA_IRQS: AtomicU16 = AtomicU16::new(0);
+/// Legacy IRQ line of the network device (`0xff` = none).
+static NETWORK_IRQ: AtomicU8 = AtomicU8::new(0xff);
+
+/// Writes both masks, keeping the lines registered in `EXTRA_IRQS` unmasked
+/// (and the cascade when one of them is on the slave PIC).
+fn program_mask(mut master: u8, mut slave: u8) {
+    let extra = EXTRA_IRQS.load(Ordering::Relaxed);
+    if extra & 0xff00 != 0 {
+        master &= !(1 << 2);
+        slave &= !(((extra >> 8) & 0xff) as u8);
+    }
+    master &= !((extra & 0xff) as u8);
+    // SAFETY: 8259 mask registers.
+    unsafe {
+        outb(0x21, master);
+        outb(0xa1, slave);
+    }
+}
+
+/// Routes legacy IRQ `irq` to the network device.
+pub fn unmask_line(irq: u8) -> bool {
+    if irq >= 16 || irq == 0 || irq == 2 {
+        return false;
+    }
+    let bit = 1u16 << irq;
+    EXTRA_IRQS.fetch_or(bit, Ordering::Relaxed);
+    // Publish the line before unmasking: the device may already have an
+    // interrupt pending, and the first delivery must find a handler that can
+    // acknowledge it instead of storming an unhandled level line.
+    NETWORK_IRQ.store(irq, Ordering::Release);
+    // SAFETY: read-modify-write of the 8259 mask registers, preserving the
+    // lines other drivers already unmasked.
+    unsafe {
+        let mut master = inb(0x21);
+        let mut slave = inb(0xa1);
+        if irq >= 8 {
+            master &= !(1 << 2);
+            slave &= !(1 << (irq - 8));
+        } else {
+            master &= !(1 << irq);
+        }
+        outb(0x21, master);
+        outb(0xa1, slave);
+    }
+    true
+}
+
+/// Whether `irq` is the network device line.
+pub fn is_network_irq(irq: u8) -> bool {
+    NETWORK_IRQ.load(Ordering::Acquire) == irq
+}
+
+/// Masks one legacy line (the cascade line 2 is never masked here).
+pub fn mask_line(irq: u8) {
+    // SAFETY: 8259 mask registers.
+    unsafe {
+        if irq >= 8 && irq < 16 {
+            outb(0xa1, inb(0xa1) | (1 << (irq - 8)));
+        } else if irq < 8 && irq != 2 {
+            outb(0x21, inb(0x21) | (1 << irq));
+        }
+    }
+}
+
+/// Unmasks the network line again once the stack drained the device.
+pub fn rearm_network() {
+    let irq = NETWORK_IRQ.load(Ordering::Acquire);
+    if irq < 16 {
+        let _ = unmask_line(irq);
+    }
+}
 
 /// Names of the 32 x86 exceptions, indexed by vector.
 pub const EXCEPTION_NAMES: [&str; 32] = [
@@ -81,25 +157,21 @@ pub fn mask_legacy_pics() {
 /// devices themselves were told to raise interrupts.
 pub fn unmask_console() {
     crate::pc::x86::enable_input_interrupts();
-    // SAFETY: master PIC mask register; the slave stays masked.
-    unsafe { outb(0x21, !((1 << 1) | (1 << 4))) };
+    program_mask(!((1 << 1) | (1 << 4)), 0xff);
 }
 
 /// B7: PS/2 mouse on IRQ 12 (slave PIC line 4, through the IRQ 2 cascade).
 /// The 8042 is set up with the keyboard IRQ masked so that its answers are
 /// not taken by the keyboard handler.
 pub fn enable_mouse() -> bool {
-    // SAFETY: PIC mask register.
-    unsafe { outb(0x21, 0xff) };
+    // Everything masked while the controller is probed.
+    program_mask(0xff, 0xff);
     let ok = crate::fb::x86::ps2_mouse_init();
-    // SAFETY: unmask IRQ 1, 2 (cascade) and 4; on the slave, IRQ 12.
-    unsafe {
-        if ok {
-            outb(0x21, !((1 << 1) | (1 << 2) | (1 << 4)));
-            outb(0xa1, !(1 << 4));
-        } else {
-            outb(0x21, !((1 << 1) | (1 << 4)));
-        }
+    // Unmask IRQ 1, 4 and, when present, IRQ 12 on the slave.
+    if ok {
+        program_mask(!((1 << 1) | (1 << 4)), !(1 << 4));
+    } else {
+        program_mask(!((1 << 1) | (1 << 4)), 0xff);
     }
     ok
 }
@@ -123,6 +195,13 @@ pub fn legacy_irq(irq: u8) {
             }
             return;
         }
+    }
+    if is_network_irq(irq) {
+        // Level-triggered PCI INTx: acknowledge the device and mask the line
+        // until the network thread has drained it, so a shared or still
+        // asserted line cannot storm.
+        crate::net::irq();
+        mask_line(irq);
     }
     match irq {
         1 => x86::keyboard_interrupt(tty::input),

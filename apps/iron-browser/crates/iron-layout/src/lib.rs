@@ -814,10 +814,8 @@ fn layout_block(
         _ => auto_height.max(0),
     };
     if style.clips && auto_height > lb.content.h {
-        // Hidden overflow: drop what starts below the padding box.
-        let bottom = lb.content.y + lb.content.h + lb.padding.bottom;
-        lb.lines.retain(|l| l.rect.y < bottom);
-        lb.children.retain(|c| c.border_box().y < bottom);
+        // Hidden overflow: the content keeps its layout (links, scroll) and
+        // the painter clips it to the padding box.
     }
     if style.display == Display::ListItem {
         lb.marker = Some(marker(ctx, &lb));

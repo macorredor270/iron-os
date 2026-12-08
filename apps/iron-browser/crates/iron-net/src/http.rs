@@ -94,6 +94,7 @@ struct Cookie {
     name: String,
     value: String,
     secure: bool,
+    http_only: bool,
 }
 
 #[derive(Default)]
@@ -102,7 +103,7 @@ pub struct CookieJar {
 }
 
 impl CookieJar {
-    fn store(&mut self, url: &Url, header: &str) {
+    pub fn store(&mut self, url: &Url, header: &str) {
         let mut parts = header.split(';');
         let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else {
             return;
@@ -114,6 +115,7 @@ impl CookieJar {
             name: name.trim().to_string(),
             value: value.trim().to_string(),
             secure: false,
+            http_only: false,
         };
         let mut expired = false;
         for attr in parts {
@@ -131,6 +133,7 @@ impl CookieJar {
                 }
                 "path" if v.starts_with('/') => cookie.path = v.trim().to_string(),
                 "secure" => cookie.secure = true,
+                "httponly" => cookie.http_only = true,
                 "max-age" => expired |= v.trim().starts_with('-') || v.trim() == "0",
                 _ => {}
             }
@@ -143,12 +146,24 @@ impl CookieJar {
         }
     }
 
-    fn header_for(&self, url: &Url) -> Option<String> {
+    pub fn header_for(&self, url: &Url) -> Option<String> {
+        self.header_filtered(url, false)
+    }
+
+    /// Cookie header for `document.cookie`: `HttpOnly` cookies are hidden.
+    pub fn header_for_js(&self, url: &Url) -> Option<String> {
+        self.header_filtered(url, true)
+    }
+
+    fn header_filtered(&self, url: &Url, js: bool) -> Option<String> {
         let path = url.path.split('?').next().unwrap_or("/");
         let list: Vec<String> = self
             .cookies
             .iter()
             .filter(|c| {
+                if js && c.http_only {
+                    return false;
+                }
                 let domain_ok = if c.host_only {
                     url.host == c.domain
                 } else {
@@ -198,6 +213,8 @@ pub struct Client<P: Platform> {
 
 /// A request body for POST forms.
 pub struct Body<'a> {
+    /// HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`…).
+    pub method: &'a str,
     pub content_type: &'a str,
     pub data: &'a [u8],
     /// Extra request headers from `fetch`/XHR. `Host`, `Content-Length`,
@@ -219,6 +236,7 @@ impl<P: Platform> Client<P> {
         let mut url = url.clone();
         let mut post = body.map(|b| {
             (
+                b.method.to_string(),
                 b.content_type.to_string(),
                 b.data.to_vec(),
                 b.headers.to_vec(),
@@ -228,7 +246,7 @@ impl<P: Platform> Client<P> {
             let resp = self.request(
                 &url,
                 post.as_ref()
-                    .map(|(t, d, h)| (t.as_str(), d.as_slice(), h.as_slice())),
+                    .map(|(m, t, d, h)| (m.as_str(), t.as_str(), d.as_slice(), h.as_slice())),
             )?;
             let location = resp.header("location").map(String::from);
             match (resp.status, location) {
@@ -250,7 +268,7 @@ impl<P: Platform> Client<P> {
     fn request(
         &mut self,
         url: &Url,
-        body: Option<(&str, &[u8], &[(String, String)])>,
+        body: Option<(&str, &str, &[u8], &[(String, String)])>,
     ) -> Result<Response, String> {
         let conn = self.platform.connect(&url.host, url.port)?;
         let (mut stream, security) = if url.is_https() {
@@ -267,7 +285,7 @@ impl<P: Platform> Client<P> {
         } else {
             (Stream::Plain(conn), String::from("sin cifrar (HTTP)"))
         };
-        let method = if body.is_some() { "POST" } else { "GET" };
+        let method = body.map(|(m, ..)| m).unwrap_or("GET");
         let mut req = format!(
             "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,image/webp,image/svg+xml,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: es-ES,es;q=0.9,en;q=0.6\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
             url.path,
@@ -276,7 +294,7 @@ impl<P: Platform> Client<P> {
         if let Some(c) = self.cookies.header_for(url) {
             req.push_str(&format!("Cookie: {c}\r\n"));
         }
-        if let Some((ct, data, headers)) = body {
+        if let Some((_, ct, data, headers)) = body {
             for (name, value) in headers {
                 let lower = name.to_ascii_lowercase();
                 if matches!(
@@ -296,7 +314,7 @@ impl<P: Platform> Client<P> {
         }
         req.push_str("\r\n");
         let mut bytes = req.into_bytes();
-        if let Some((_, data, _)) = body {
+        if let Some((_, _, data, _)) = body {
             bytes.extend_from_slice(data);
         }
         stream.write_all(&bytes)?;
@@ -441,6 +459,18 @@ fn read_chunked<C: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_only_cookies_are_hidden_from_javascript() {
+        let url = Url::parse("http://iron.test/a/b").unwrap();
+        let mut jar = CookieJar::default();
+        jar.store(&url, "sid=1; HttpOnly; Path=/");
+        jar.store(&url, "theme=dark; Path=/");
+        let all = jar.header_for(&url).unwrap();
+        assert!(all.contains("sid=1"));
+        assert!(all.contains("theme=dark"));
+        assert_eq!(jar.header_for_js(&url).unwrap(), "theme=dark");
+    }
 
     #[test]
     fn compressed_bodies() {

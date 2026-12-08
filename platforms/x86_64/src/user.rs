@@ -281,11 +281,17 @@ fn map_number(number: u64) -> Sys {
         112 => Sys::Setsid,
         121 => Sys::Getpgid,
         124 => Sys::Getsid,
+        125 => Sys::Capget,
         131 => Sys::Sigaltstack,
+        157 => Sys::Prctl,
         158 => Sys::Arch(158),
         186 => Sys::Gettid,
         200 => Sys::Tkill,
         202 => Sys::Futex,
+        203 => Sys::SchedSetaffinity,
+        204 => Sys::SchedGetaffinity,
+        143 => Sys::SchedGetparam,
+        145 => Sys::SchedGetscheduler,
         290 => Sys::Eventfd2,
         218 => Sys::SetTidAddress,
         228 => Sys::ClockGettime,
@@ -480,6 +486,28 @@ impl Platform for X86_64Platform {
     }
     fn user_mapped(&self, root: u64, address: u64) -> bool {
         mm::user_mapped(root, address)
+    }
+    fn reserve_user(
+        &self,
+        root: u64,
+        address: u64,
+        length: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) -> bool {
+        let mut page = address & !4095;
+        let end = address.saturating_add(length);
+        while page < end {
+            if !mm::reserve_user(root, page, readable, writable, executable) {
+                return false;
+            }
+            page += 4096;
+        }
+        true
+    }
+    fn user_fault(&self, root: u64, address: u64, write: bool, execute: bool) -> bool {
+        mm::fault_user(root, address, write, execute)
     }
     fn phys_to_virt(&self, physical: u64) -> *mut u8 {
         mm::phys_to_virt(physical)

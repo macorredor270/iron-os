@@ -50,8 +50,22 @@ pub(super) fn place_out_of_flow(
     } else {
         lb.padding_box()
     };
+    let mut placed: Vec<LayoutBox> = Vec::new();
     for p in todo {
         if let Some(b) = layout_positioned(ctx, p, cb, depth + 1) {
+            placed.push(b);
+        }
+    }
+    // `z-index`: negative boxes paint behind the flow, the rest above it,
+    // ascending and stable for equal values. Relative boxes keep their flow
+    // position, so their `z-index` is not reordered yet.
+    placed.sort_by_key(|b| b.style.z_index.unwrap_or(0));
+    let mut behind = 0;
+    for b in placed {
+        if b.style.z_index.is_some_and(|z| z < 0) {
+            lb.children.insert(behind, b);
+            behind += 1;
+        } else {
             lb.children.push(b);
         }
     }

@@ -54,6 +54,9 @@ impl UserSpace for Fake {
         }
         true
     }
+    fn reserve_anonymous(&mut self, address: u64, length: u64, _: bool, _: bool, _: bool) -> bool {
+        self.map_anonymous(address, length, true, false)
+    }
     fn unmap(&mut self, address: u64, length: u64) {
         for page in (address..address + length).step_by(4096) {
             self.pages.remove(&page);
@@ -1188,10 +1191,8 @@ fn brk_and_mmap_manage_memory() {
         call(&mut p, &mut user, Sys::Mmap, [0, 4096, 3, 0x22, 0, PAGE]),
         -EINVAL // anonymous offset must be zero
     );
-    assert_eq!(
-        call(&mut p, &mut user, Sys::Mmap, [0, 4096, 7, 0x22, 0, 0]),
-        -EPERM // W^X
-    );
+    // RWX is allowed: V8's JIT needs it (Linux allows it too).
+    assert!(call(&mut p, &mut user, Sys::Mmap, [0, 4096, 7, 0x22, 0, 0]) >= 0);
     assert_eq!(
         call(
             &mut p,
@@ -1226,7 +1227,7 @@ fn brk_and_mmap_manage_memory() {
             Sys::Mprotect,
             [second as u64, 4096, 7, 0, 0, 0]
         ),
-        -EPERM
+        0 // RWX is allowed for JIT runtimes
     );
     assert_eq!(
         call(

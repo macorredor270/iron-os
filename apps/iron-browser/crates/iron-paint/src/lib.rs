@@ -44,6 +44,13 @@ pub enum DisplayItem {
         /// below `y`.
         px: i32,
     },
+    /// Starts clipping every following item to `rect` until the matching
+    /// `ClipEnd` (`overflow: hidden`).
+    Clip {
+        rect: Rect,
+    },
+    /// Ends the innermost `Clip`.
+    ClipEnd,
     /// A box with rounded corners (`border-radius`), antialiased: `fill`
     /// inside, a ring of `border` pixels in `border_color` along the edge.
     RoundRect {
@@ -95,6 +102,11 @@ impl DisplayItem {
                 *x += dx;
                 *y += dy;
             }
+            DisplayItem::Clip { rect } => {
+                rect.x += dx;
+                rect.y += dy;
+            }
+            DisplayItem::ClipEnd => {}
         }
     }
 }
@@ -161,8 +173,17 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
     if b.style.visible {
         paint_own(list, b, images, alpha);
     }
+    let clip = b.style.clips;
+    if clip {
+        list.push(DisplayItem::Clip {
+            rect: b.padding_box(),
+        });
+    }
     for child in &b.children {
         paint_box(list, child, images, alpha);
+    }
+    if clip {
+        list.push(DisplayItem::ClipEnd);
     }
 }
 
@@ -265,6 +286,12 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
 }
 
 fn paint_content(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
+    let clip = b.style.clips;
+    if clip {
+        list.push(DisplayItem::Clip {
+            rect: b.padding_box(),
+        });
+    }
     match &b.marker {
         Some(Marker::Square { rect, color }) => push_rect(list, *rect, *color),
         Some(Marker::Text(f)) => push_fragment(list, f, images),
@@ -274,6 +301,9 @@ fn paint_content(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>)
         for f in &line.fragments {
             push_fragment(list, f, images);
         }
+    }
+    if clip {
+        list.push(DisplayItem::ClipEnd);
     }
 }
 
@@ -323,6 +353,11 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
     let mut out = String::new();
     for item in list {
         match item {
+            DisplayItem::Clip { rect } => out.push_str(&format!(
+                "clip x={} y={} w={} h={}\n",
+                rect.x, rect.y, rect.w, rect.h
+            )),
+            DisplayItem::ClipEnd => out.push_str("clip-end\n"),
             DisplayItem::Rect { rect, color } => out.push_str(&format!(
                 "rect x={} y={} w={} h={} {}\n",
                 rect.x, rect.y, rect.w, rect.h, color
@@ -458,6 +493,11 @@ pub struct Canvas {
     pub pixels: Vec<u8>,
     /// Rasterized IRON Sans glyphs by (character, pixels, bold).
     glyphs: BTreeMap<(char, i32, bool), Option<Rc<iron_font::Coverage>>>,
+    /// Current clip rectangle (`overflow: hidden`), intersected with the canvas.
+    clip: Option<Rect>,
+    /// Open clips, so `Clip`/`ClipEnd` work even when each item is painted
+    /// with its own `paint` call (the graphical interfaces do that).
+    clips: Vec<Rect>,
 }
 
 /// Canvases are equal when their pixels are (the glyph cache does not count).
@@ -488,6 +528,8 @@ impl Canvas {
             height: h,
             pixels,
             glyphs: BTreeMap::new(),
+            clip: None,
+            clips: Vec::new(),
         })
     }
 
@@ -502,12 +544,21 @@ impl Canvas {
             return;
         }
         let a = u32::from(color.a);
-        let x0 = rect.x.max(0) as usize;
-        let y0 = rect.y.max(0) as usize;
-        let x1 = (i64::from(rect.x) + i64::from(rect.w)).clamp(0, self.width as i64) as usize;
-        let y1 = (i64::from(rect.y) + i64::from(rect.h)).clamp(0, self.height as i64) as usize;
-        for y in y0..y1 {
-            for x in x0..x1 {
+        let mut x0 = rect.x.max(0);
+        let mut y0 = rect.y.max(0);
+        let mut x1 = (i64::from(rect.x) + i64::from(rect.w)).clamp(0, self.width as i64) as i32;
+        let mut y1 = (i64::from(rect.y) + i64::from(rect.h)).clamp(0, self.height as i64) as i32;
+        if let Some(clip) = self.clip {
+            x0 = x0.max(clip.x);
+            y0 = y0.max(clip.y);
+            x1 = x1.min(clip.x + clip.w);
+            y1 = y1.min(clip.y + clip.h);
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        for y in (y0 as usize)..(y1 as usize) {
+            for x in (x0 as usize)..(x1 as usize) {
                 let i = (y * self.width + x) * 3;
                 if a == 255 {
                     self.pixels[i] = color.r;
@@ -591,6 +642,11 @@ impl Canvas {
                 if x < 0 || x >= cw {
                     continue;
                 }
+                if let Some(clip) = self.clip
+                    && (x < clip.x || y < clip.y || x >= clip.x + clip.w || y >= clip.y + clip.h)
+                {
+                    continue;
+                }
                 let a = u32::from(mask.at(mx, my)) * opacity / 255;
                 if a == 0 {
                     continue;
@@ -615,8 +671,14 @@ impl Canvas {
         border_color: Color,
     ) {
         let (cw, ch) = (self.width as i32, self.height as i32);
-        let (x0, x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
-        let (y0, y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
+        let (mut x0, mut x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
+        let (mut y0, mut y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
+        if let Some(clip) = self.clip {
+            x0 = x0.max(clip.x);
+            x1 = x1.min(clip.x + clip.w);
+            y0 = y0.max(clip.y);
+            y1 = y1.min(clip.y + clip.h);
+        }
         let r = radius.clamp(0, rect.w.min(rect.h) / 2) as f32;
         let (hw, hh) = (rect.w as f32 / 2.0, rect.h as f32 / 2.0);
         let (cx, cy) = (rect.x as f32 + hw, rect.y as f32 + hh);
@@ -726,6 +788,12 @@ impl Canvas {
             y0 = y0.max(clip.y);
             y1 = y1.min(clip.y + clip.h);
         }
+        if let Some(clip) = self.clip {
+            x0 = x0.max(clip.x);
+            x1 = x1.min(clip.x + clip.w);
+            y0 = y0.max(clip.y);
+            y1 = y1.min(clip.y + clip.h);
+        }
         let (iw, ih) = (image.width as i64, image.height as i64);
         for y in y0..y1 {
             // Source position in 1/256 pixels (pixel centres aligned).
@@ -766,6 +834,18 @@ impl Canvas {
     pub fn paint(&mut self, list: &[DisplayItem]) {
         for item in list {
             match item {
+                DisplayItem::Clip { rect } => {
+                    let clipped = match self.clip {
+                        Some(current) => intersect(current, *rect),
+                        None => *rect,
+                    };
+                    self.clips.push(clipped);
+                    self.clip = Some(clipped);
+                }
+                DisplayItem::ClipEnd => {
+                    self.clips.pop();
+                    self.clip = self.clips.last().copied();
+                }
                 DisplayItem::Rect { rect, color } => self.fill_rect(*rect, *color),
                 DisplayItem::Text {
                     x,
@@ -839,6 +919,20 @@ impl Canvas {
         png_chunk(&mut png, b"IDAT", &zlib);
         png_chunk(&mut png, b"IEND", &[]);
         png
+    }
+}
+
+/// Overlap of two rectangles (`w`/`h` are clamped to zero).
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.w).min(b.x + b.w);
+    let bottom = (a.y + a.h).min(b.y + b.h);
+    Rect {
+        x,
+        y,
+        w: (right - x).max(0),
+        h: (bottom - y).max(0),
     }
 }
 
@@ -1140,5 +1234,85 @@ mod tests {
     fn ppm_header() {
         let c = Canvas::new(2, 1, Color::rgb(1, 2, 3)).unwrap();
         assert_eq!(c.to_ppm(), b"P6\n2 1\n255\n\x01\x02\x03\x01\x02\x03");
+    }
+
+    #[test]
+    fn clips_hide_pixels_outside_the_region() {
+        let mut c = Canvas::new(20, 20, Color::WHITE).unwrap();
+        c.paint(&[
+            DisplayItem::Clip {
+                rect: Rect {
+                    x: 5,
+                    y: 5,
+                    w: 5,
+                    h: 5,
+                },
+            },
+            DisplayItem::Rect {
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 20,
+                    h: 20,
+                },
+                color: Color::BLACK,
+            },
+            DisplayItem::ClipEnd,
+        ]);
+        assert_eq!(c.pixel(0, 0), [255, 255, 255]);
+        assert_eq!(c.pixel(4, 4), [255, 255, 255]);
+        assert_eq!(c.pixel(6, 6), [0, 0, 0]);
+        assert_eq!(c.pixel(10, 10), [255, 255, 255]);
+    }
+
+    #[test]
+    fn a_clip_survives_separate_paint_calls() {
+        let mut c = Canvas::new(20, 20, Color::WHITE).unwrap();
+        c.paint(&[DisplayItem::Clip {
+            rect: Rect {
+                x: 5,
+                y: 5,
+                w: 5,
+                h: 5,
+            },
+        }]);
+        c.paint(&[DisplayItem::Rect {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 20,
+                h: 20,
+            },
+            color: Color::BLACK,
+        }]);
+        c.paint(&[DisplayItem::ClipEnd]);
+        assert_eq!(c.pixel(0, 0), [255, 255, 255]);
+        assert_eq!(c.pixel(6, 6), [0, 0, 0]);
+    }
+
+    #[test]
+    fn nested_clips_intersect() {
+        let mut c = Canvas::new(20, 20, Color::WHITE).unwrap();
+        let clip = |x, y, w, h| DisplayItem::Clip {
+            rect: Rect { x, y, w, h },
+        };
+        c.paint(&[
+            clip(0, 0, 10, 10),
+            clip(5, 5, 10, 10),
+            DisplayItem::Rect {
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 20,
+                    h: 20,
+                },
+                color: Color::BLACK,
+            },
+            DisplayItem::ClipEnd,
+            DisplayItem::ClipEnd,
+        ]);
+        assert_eq!(c.pixel(2, 2), [255, 255, 255]);
+        assert_eq!(c.pixel(7, 7), [0, 0, 0]);
+        assert_eq!(c.pixel(12, 12), [255, 255, 255]);
     }
 }

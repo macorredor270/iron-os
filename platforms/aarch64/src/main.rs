@@ -598,6 +598,18 @@ fn start_network() {
     } else {
         iron_core::sched::spawn("input", iron_core::fb::virtio_input::thread_main, 0);
     }
+    // The slots are mapped virtual addresses; the Device Tree speaks the
+    // physical window, so translate the offset back before looking the node up.
+    let net_irq = slots
+        .iter()
+        .copied()
+        .find(|&slot| iron_core::virtio::Transport::mmio_device_id(slot) == Some(1))
+        .and_then(|slot| {
+            let physical = VIRTIO_MMIO + slot as u64 - base;
+            mm::device_tree()
+                .and_then(|tree| tree.interrupts_at(b"virtio,mmio", physical).ok())
+                .flatten()
+        });
     iron_core::net::start_mmio(
         &slots,
         iron_core::virtio::DmaHal {
@@ -607,4 +619,19 @@ fn start_network() {
         interrupts::uptime_ms,
         puts,
     );
+    // Route the interrupt only once the driver owns the device: the SPI may
+    // already be pending, and the handler must be able to acknowledge it.
+    match net_irq.map(interrupts::enable_network_irq) {
+        Some(Ok(())) => {
+            iron_core::net::set_irq_rearm(interrupts::rearm_network);
+            iron_core::net::mark_irq_enabled();
+            puts("[OK] Network interrupts enabled (GIC SPI)\n");
+        }
+        Some(Err(message)) => {
+            puts("[INFO] Network interrupts unavailable: ");
+            puts(message);
+            puts("\n");
+        }
+        None => puts("[INFO] Network device without an interrupt: polling\n"),
+    }
 }

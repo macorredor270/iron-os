@@ -32,6 +32,10 @@ const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+/// Software-only leaf bits (the CPU ignores them): the page is reserved and
+/// materialises on first touch, and it is readable.
+const SW_MAPPED: u64 = 1 << 9;
+const SW_READ: u64 = 1 << 10;
 
 #[global_allocator]
 pub static HEAP: KernelHeap = KernelHeap::new();
@@ -336,6 +340,52 @@ pub fn map_user(
     true
 }
 
+/// Reserves a demand-zero user page: the leaf exists with its permissions but
+/// without a frame or PRESENT bit, so a fault materialises it later.
+pub fn reserve_user(
+    root: u64,
+    virtual_address: u64,
+    readable: bool,
+    writable: bool,
+    executable: bool,
+) -> bool {
+    if !(USER_START..USER_END).contains(&virtual_address) {
+        return false;
+    }
+    let walk = || -> Result<u64, &'static str> {
+        let pdpt = next_table_with(root, index(virtual_address, 3), USER)?;
+        let pd = next_table_with(pdpt, index(virtual_address, 2), USER)?;
+        next_table_with(pd, index(virtual_address, 1), USER)
+    };
+    let Ok(pt) = walk() else {
+        return false;
+    };
+    let entry = phys_to_virt(pt)
+        .cast::<u64>()
+        .wrapping_add(index(virtual_address, 0));
+    let mut flags = USER | SW_MAPPED;
+    if readable {
+        flags |= SW_READ;
+    }
+    if writable {
+        flags |= WRITABLE;
+    }
+    if !executable {
+        flags |= NX.load(Ordering::Relaxed);
+    }
+    // SAFETY: valid page table entry.
+    unsafe {
+        if entry.read_volatile() & (PRESENT | ADDRESS_MASK | SW_MAPPED) != 0 {
+            return false;
+        }
+        entry.write_volatile(flags);
+    }
+    if read_cr3() == root {
+        invalidate(virtual_address);
+    }
+    true
+}
+
 /// Unmaps a user page and returns its frame to the allocator.
 pub fn unmap_user(root: u64, virtual_address: u64) {
     let Some(entry) = user_entry(root, virtual_address) else {
@@ -344,11 +394,15 @@ pub fn unmap_user(root: u64, virtual_address: u64) {
     // SAFETY: valid leaf entry of a user address space.
     unsafe {
         let value = entry.read_volatile();
-        if value & PRESENT == 0 {
+        if value & PRESENT != 0 {
+            entry.write_volatile(0);
+            free_frame(value & ADDRESS_MASK);
+        } else if value & (USER | SW_MAPPED | ADDRESS_MASK) != 0 {
+            // A reservation or a PROT_NONE page: drop it without a frame.
+            entry.write_volatile(0);
+        } else {
             return;
         }
-        entry.write_volatile(0);
-        free_frame(value & ADDRESS_MASK);
     }
     if read_cr3() == root {
         invalidate(virtual_address);
@@ -385,7 +439,8 @@ pub fn user_mapped(root: u64, virtual_address: u64) -> bool {
     user_entry(root, virtual_address).is_some_and(|entry| {
         // SAFETY: valid leaf PTE of `root`.
         let value = unsafe { entry.read_volatile() };
-        value & USER != 0 && value & ADDRESS_MASK != 0
+        value & USER != 0
+            && (value & PRESENT != 0 || value & ADDRESS_MASK != 0 || value & SW_MAPPED != 0)
     })
 }
 
@@ -432,7 +487,7 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                     // SAFETY: walking valid page tables reached through present entries and
                     // mapped via phys_to_virt; indices are < the table size.
                     let pte = unsafe { pt.add(i0).read() };
-                    if pte & PRESENT == 0 || pte & USER == 0 {
+                    if pte & USER == 0 {
                         continue;
                     }
                     let va = ((i3 as u64) << 39)
@@ -440,6 +495,20 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                         | ((i1 as u64) << 21)
                         | ((i0 as u64) << 12);
                     if !(USER_START..USER_END).contains(&va) {
+                        continue;
+                    }
+                    if pte & PRESENT == 0 {
+                        // Reservations (and PROT_NONE pages) are recreated
+                        // without a frame; their contents are unreachable.
+                        if pte & (SW_MAPPED | ADDRESS_MASK) != 0 {
+                            reserve_user(
+                                dst,
+                                va,
+                                pte & SW_READ != 0,
+                                pte & WRITABLE != 0,
+                                pte & nx == 0,
+                            );
+                        }
                         continue;
                     }
                     let Some(frame) = allocate_frame() else {
@@ -468,7 +537,9 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
     Some(dst)
 }
 
-/// Updates user-page protection flags if `virtual_address` is mapped.
+/// Updates user-page protection flags if `virtual_address` is mapped. Reserved
+/// pages keep their frame out of memory: the new rights are recorded and the
+/// page materialises on first touch.
 pub fn protect_user(
     root: u64,
     virtual_address: u64,
@@ -486,9 +557,9 @@ pub fn protect_user(
         if value & USER == 0 {
             return;
         }
-        let mut flags = USER;
+        let mut flags = USER | SW_MAPPED;
         if readable {
-            flags |= PRESENT;
+            flags |= SW_READ;
         }
         if writable {
             flags |= WRITABLE;
@@ -496,11 +567,60 @@ pub fn protect_user(
         if !executable {
             flags |= nx;
         }
+        if readable && value & PRESENT != 0 {
+            flags |= PRESENT;
+        }
         entry.write_volatile((value & ADDRESS_MASK) | flags);
     }
     if read_cr3() == root {
         invalidate(virtual_address);
     }
+}
+
+/// Materialises a reserved or PROT_NONE page after a user fault. Returns false
+/// when the access is a real protection violation and the process must die.
+pub fn fault_user(root: u64, address: u64, write: bool, execute: bool) -> bool {
+    let Some(entry) = user_entry(root, address) else {
+        return false;
+    };
+    let nx = NX.load(Ordering::Relaxed);
+    // SAFETY: valid leaf PTE of `root`.
+    let value = unsafe { entry.read_volatile() };
+    if value & USER == 0 || value & PRESENT != 0 {
+        return false;
+    }
+    if value & (SW_MAPPED | ADDRESS_MASK) == 0 {
+        return false;
+    }
+    if execute {
+        if nx != 0 && value & nx != 0 {
+            return false;
+        }
+    } else if write {
+        if value & WRITABLE == 0 {
+            return false;
+        }
+    } else if value & SW_READ == 0 {
+        return false;
+    }
+    let frame = if value & ADDRESS_MASK != 0 {
+        value & ADDRESS_MASK
+    } else {
+        let Some(frame) = allocate_frame() else {
+            return false;
+        };
+        // SAFETY: fresh frame reached through the direct map.
+        unsafe { ptr::write_bytes(phys_to_virt(frame), 0, FRAME_SIZE as usize) };
+        frame
+    };
+    // SAFETY: valid leaf PTE.
+    unsafe {
+        entry.write_volatile((value & !ADDRESS_MASK & !PRESENT) | frame | PRESENT);
+    }
+    if read_cr3() == root {
+        invalidate(address);
+    }
+    true
 }
 
 fn print_map(regions: &[iron_core::memory::MemoryRegion]) {

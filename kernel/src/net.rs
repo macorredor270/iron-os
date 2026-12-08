@@ -1,14 +1,16 @@
-//! H10 — IPv4 networking for user processes, written for IRON OS.
+//! H10 — Networking for user processes, written for IRON OS.
 //!
-//! One legacy virtio-net interface (polling), Ethernet, ARP, IPv4 (no
-//! fragmentation), ICMP echo replies, UDP, a TCP client (active open,
-//! retransmission, in-order receive, FIN/RST) and DHCP with a static
-//! QEMU user-network fallback. The DNS server from DHCP is written to
-//! `/etc/resolv.conf`; name resolution is done in user space, as on Linux.
+//! One legacy virtio-net interface (interrupt-driven with a polling
+//! fallback), Ethernet, ARP, IPv4 (no fragmentation), IPv6 with NDP/SLAAC
+//! (link-local from the MAC, router-advertised /64 prefix, neighbour cache,
+//! duplicate address detection; loopback `::1` and no extension headers), ICMP echo
+//! replies, UDP, a TCP client and server (retransmission, SACK, in-order and
+//! out-of-order receive, FIN/RST) and DHCP with a static QEMU user-network
+//! fallback. The DNS server from DHCP is written to `/etc/resolv.conf`; name
+//! resolution is done in user space, as on Linux.
 //!
-//! Not implemented yet: listening sockets (bind/listen/accept for TCP),
-//! IPv6, IP fragments, TCP window scaling/SACK/out-of-order queueing,
-//! interrupts (a kernel thread and the syscalls poll the device).
+//! Not implemented yet: IPv6 fragments, DNS AAAA records (resolved in user
+//! space) and TCP window scaling.
 
 extern crate alloc;
 
@@ -18,6 +20,7 @@ use crate::virtio::{self, DmaHal, Queue, Transport};
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const NET_HDR: usize = 10; // legacy virtio_net_hdr without MRG_RXBUF
 const BUF: usize = 2048;
@@ -27,6 +30,312 @@ const MSS: usize = 1460;
 const RECV_WINDOW: usize = 65535;
 /// Maximum number of segments kept beyond `rcv_nxt`.
 const OOO_LIMIT: usize = 64;
+
+/// IPv6 address (16 octets). Only `::1` is routed locally for now.
+pub type Ipv6 = [u8; 16];
+pub const LOOPBACK6: Ipv6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub const ANY6: Ipv6 = [0; 16];
+
+/// Socket endpoint address, IPv4 or IPv6.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Addr {
+    V4(Ip),
+    V6(Ipv6),
+}
+
+impl Addr {
+    /// The unspecified address of `family` (`0.0.0.0` or `::`).
+    pub fn unspecified(family: u16) -> Addr {
+        if family == 10 {
+            Addr::V6(ANY6)
+        } else {
+            Addr::V4([0; 4])
+        }
+    }
+
+    pub fn is_loopback(self) -> bool {
+        match self {
+            Addr::V4(ip) => is_loopback(ip),
+            Addr::V6(ip) => ip == LOOPBACK6,
+        }
+    }
+
+    pub fn is_unspecified(self) -> bool {
+        match self {
+            Addr::V4(ip) => ip == [0; 4],
+            Addr::V6(ip) => ip == ANY6,
+        }
+    }
+
+    pub fn family(self) -> u16 {
+        match self {
+            Addr::V4(_) => 2,
+            Addr::V6(_) => 10,
+        }
+    }
+}
+
+/// All-nodes and all-routers IPv6 multicast groups (link-local scope).
+const ALL_NODES6: Ipv6 = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const ALL_ROUTERS6: Ipv6 = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+fn is_link_local6(addr: Ipv6) -> bool {
+    addr[0] == 0xfe && addr[1] & 0xc0 == 0x80
+}
+
+fn is_multicast6(addr: Ipv6) -> bool {
+    addr[0] == 0xff
+}
+
+/// Link-local address for `mac`: fe80::/64 plus the 64-bit EUI-64 interface
+/// identifier (RFC 4291), with the universal/local bit flipped.
+fn eui64(mac: Mac) -> Ipv6 {
+    [
+        0xfe,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        mac[0] ^ 0x02,
+        mac[1],
+        mac[2],
+        0xff,
+        0xfe,
+        mac[3],
+        mac[4],
+        mac[5],
+    ]
+}
+
+/// Solicited-node multicast address that a neighbour solicitation targets.
+fn solicited_node(addr: Ipv6) -> Ipv6 {
+    [
+        0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff, addr[13], addr[14], addr[15],
+    ]
+}
+
+/// Ethernet mapping of an IPv6 multicast group (33:33 + last 32 bits).
+fn multicast_mac(addr: Ipv6) -> Mac {
+    [0x33, 0x33, addr[12], addr[13], addr[14], addr[15]]
+}
+
+fn prefix_matches(addr: Ipv6, prefix: Ipv6, len: u8) -> bool {
+    let bytes = (len as usize) / 8;
+    if bytes > 16 || addr[..bytes] != prefix[..bytes] {
+        return false;
+    }
+    let bits = (len as usize) % 8;
+    if bits == 0 {
+        return true;
+    }
+    let mask = 0xffu8 << (8 - bits);
+    addr[bytes] & mask == prefix[bytes] & mask
+}
+
+/// First autonomous, on-link /64 prefix option of a Router Advertisement.
+fn ra_prefix(body: &[u8]) -> Option<(Ipv6, u8)> {
+    let mut i = 16;
+    while i + 2 <= body.len() {
+        let kind = body[i];
+        let len = body[i + 1] as usize * 8;
+        if len == 0 || i + len > body.len() {
+            return None;
+        }
+        if kind == 3 && len >= 32 {
+            let prefix_len = body[i + 2];
+            let flags = body[i + 3];
+            let valid = u32::from_be_bytes(body[i + 4..i + 8].try_into().unwrap());
+            // Autonomous + on-link, a /64 (interface ID is EUI-64) and still valid.
+            if prefix_len == 64 && flags & 0xc0 == 0xc0 && valid != 0 {
+                let mut prefix = [0u8; 16];
+                prefix.copy_from_slice(&body[i + 16..i + 32]);
+                return Some((prefix, prefix_len));
+            }
+        }
+        i += len;
+    }
+    None
+}
+
+/// First option of the given type in a neighbour solicitation/advertisement.
+fn ndp_option(body: &[u8], start: usize, wanted: u8) -> Option<&[u8]> {
+    let mut i = start;
+    while i + 2 <= body.len() {
+        let kind = body[i];
+        let len = body[i + 1] as usize * 8;
+        if len == 0 || i + len > body.len() {
+            return None;
+        }
+        if kind == wanted {
+            return Some(&body[i..i + len]);
+        }
+        i += len;
+    }
+    None
+}
+
+fn icmp6_checksum(src: Ipv6, dst: Ipv6, body: &mut [u8]) {
+    body[2] = 0;
+    body[3] = 0;
+    let c = fold(sum16(pseudo_sum6(src, dst, 58, body.len()), body));
+    body[2..4].copy_from_slice(&c.to_be_bytes());
+}
+
+fn icmp6_valid(src: Ipv6, dst: Ipv6, body: &[u8]) -> bool {
+    // `fold` returns the one's complement of the sum, which is zero once the
+    // checksum field is accounted for.
+    fold(sum16(pseudo_sum6(src, dst, 58, body.len()), body)) == 0
+}
+
+fn fmt_ip6(ip: Ipv6) -> alloc::string::String {
+    let mut text = alloc::string::String::new();
+    for i in 0..8 {
+        if i > 0 {
+            text.push(':');
+        }
+        text.push_str(&alloc::format!("{:x}", be16(&ip, i * 2)));
+    }
+    text
+}
+
+/// NDP/SLAAC state of the interface.
+struct V6 {
+    /// fe80::/64 address derived from the MAC; always present.
+    link_local: Ipv6,
+    /// Global address formed from the advertised prefix, once duplicate
+    /// detection finished.
+    global: Option<Ipv6>,
+    global_ready: bool,
+    /// Advertised on-link prefix and its length.
+    prefix: Option<(Ipv6, u8)>,
+    /// Link-local address of the router that advertised the prefix.
+    router: Option<Ipv6>,
+    neighbors: Vec<(Ipv6, Mac)>,
+    /// Frames waiting for a neighbour advertisement: (next hop, frame, since).
+    pending: Vec<(Ipv6, Vec<u8>, u64)>,
+    rs_next: u64,
+    rs_tries: u8,
+    dad_until: u64,
+}
+
+impl V6 {
+    fn new(mac: Mac) -> V6 {
+        V6 {
+            link_local: eui64(mac),
+            global: None,
+            global_ready: false,
+            prefix: None,
+            router: None,
+            neighbors: Vec::new(),
+            pending: Vec::new(),
+            rs_next: 0,
+            rs_tries: 0,
+            dad_until: 0,
+        }
+    }
+
+    /// Source address to use towards `dst`, if the interface has one.
+    fn source_for(&self, dst: Ipv6) -> Option<Ipv6> {
+        if is_link_local6(dst) || is_multicast6(dst) {
+            Some(self.link_local)
+        } else if self.global_ready {
+            self.global
+        } else {
+            None
+        }
+    }
+
+    fn on_link(&self, dst: Ipv6) -> bool {
+        is_link_local6(dst)
+            || self
+                .prefix
+                .is_some_and(|(prefix, len)| prefix_matches(dst, prefix, len))
+    }
+
+    fn next_hop(&self, dst: Ipv6) -> Option<Ipv6> {
+        if self.on_link(dst) {
+            Some(dst)
+        } else {
+            self.router
+        }
+    }
+
+    fn neighbor(&self, addr: Ipv6) -> Option<Mac> {
+        self.neighbors
+            .iter()
+            .find(|(a, _)| *a == addr)
+            .map(|(_, mac)| *mac)
+    }
+
+    fn learn(&mut self, addr: Ipv6, mac: Mac) {
+        self.neighbors.retain(|(a, _)| *a != addr);
+        if self.neighbors.len() >= 16 {
+            self.neighbors.remove(0);
+        }
+        self.neighbors.push((addr, mac));
+    }
+
+    /// Whether a received IPv6 packet is addressed to this interface.
+    fn accepts(&self, dst: Ipv6) -> bool {
+        if dst == LOOPBACK6 {
+            return true;
+        }
+        if is_multicast6(dst) {
+            return dst == ALL_NODES6
+                || dst == ALL_ROUTERS6
+                || dst == solicited_node(self.link_local)
+                || self.global.is_some_and(|g| dst == solicited_node(g));
+        }
+        dst == self.link_local || (self.global_ready && self.global == Some(dst))
+    }
+}
+
+/// 40-byte IPv6 header (no extension headers).
+fn ipv6_header(src: Ipv6, dst: Ipv6, next: u8, payload_len: u16) -> Vec<u8> {
+    let mut header = vec![0x60, 0, 0, 0];
+    header.extend_from_slice(&payload_len.to_be_bytes());
+    header.push(next);
+    header.push(64);
+    header.extend_from_slice(&src);
+    header.extend_from_slice(&dst);
+    header
+}
+
+/// IPv6 pseudo-header for TCP/UDP checksums (RFC 8200 §8.1).
+fn pseudo_sum6(src: Ipv6, dst: Ipv6, next: u8, length: usize) -> u32 {
+    let mut pseudo = Vec::with_capacity(40);
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&(length as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, next]);
+    sum16(0, &pseudo)
+}
+
+/// TCP options this stack emits: MSS + SACK permitted on SYN segments, and up
+/// to two SACK blocks on pure ACKs. The result is always 4-byte aligned.
+fn tcp_options(flags: u8, blocks: &[(u32, u32)]) -> Vec<u8> {
+    let mut options = Vec::new();
+    if flags & 0x02 != 0 {
+        options.extend_from_slice(&[2, 4]);
+        options.extend_from_slice(&(MSS as u16).to_be_bytes());
+        options.extend_from_slice(&[4, 2, 1, 1]);
+    } else if flags == 0x10 && !blocks.is_empty() {
+        options.push(5);
+        options.push((2 + 8 * blocks.len()) as u8);
+        for (left, right) in blocks {
+            options.extend_from_slice(&left.to_be_bytes());
+            options.extend_from_slice(&right.to_be_bytes());
+        }
+        while options.len() % 4 != 0 {
+            options.push(1);
+        }
+    }
+    debug_assert_eq!(options.len() % 4, 0);
+    options
+}
 const FEATURE_MAC: u32 = 1 << 5;
 
 pub type Ip = [u8; 4];
@@ -164,6 +473,15 @@ fn pseudo_sum(src: Ip, dst: Ip, proto: u8, len: usize) -> u32 {
     acc + proto as u32 + len as u32
 }
 
+/// Pseudo-header sum for the address family of the packet.
+fn pseudo_sum_addr(src: Addr, dst: Addr, proto: u8, len: usize) -> u32 {
+    match (src, dst) {
+        (Addr::V4(src), Addr::V4(dst)) => pseudo_sum(src, dst, proto, len),
+        (Addr::V6(src), Addr::V6(dst)) => pseudo_sum6(src, dst, proto, len),
+        _ => 0,
+    }
+}
+
 fn be16(d: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([d[i], d[i + 1]])
 }
@@ -193,9 +511,9 @@ struct Tcp {
     state: TcpState,
     /// Address the connection is bound to (the interface address or the
     /// loopback address).
-    local_ip: Ip,
+    local_ip: Addr,
     local_port: u16,
-    remote: Ip,
+    remote: Addr,
     remote_port: u16,
     /// First unacknowledged sequence number and next to send.
     snd_una: u32,
@@ -319,8 +637,7 @@ impl Tcp {
         for (offset, byte) in self.unacked.iter().enumerate() {
             let seq = self.snd_una.wrapping_add(offset as u32);
             let sacked = self.sacked.iter().any(|(left, right)| {
-                (seq.wrapping_sub(*left) as i32) >= 0
-                    && (right.wrapping_sub(seq) as i32) > 0
+                (seq.wrapping_sub(*left) as i32) >= 0 && (right.wrapping_sub(seq) as i32) > 0
             });
             if sacked {
                 if start.is_some() {
@@ -399,15 +716,18 @@ impl Tcp {
 }
 
 struct Udp {
-    local_ip: Ip,
+    /// Address family of the socket (2 = IPv4, 10 = IPv6).
+    family: u16,
+    local_ip: Addr,
     local_port: u16,
-    peer: Option<(Ip, u16)>,
-    queue: VecDeque<(Ip, u16, Vec<u8>)>,
+    peer: Option<(Addr, u16)>,
+    queue: VecDeque<(Addr, u16, Vec<u8>)>,
 }
 
 /// A TCP socket in listen state: completed handshakes wait here for `accept`.
 struct TcpListener {
-    local_ip: Ip,
+    family: u16,
+    local_ip: Addr,
     local_port: u16,
     backlog: usize,
     pending: VecDeque<usize>,
@@ -419,7 +739,8 @@ enum Socket {
     Udp(Udp),
     /// A TCP socket before `connect` or `listen`, with an optional local bind.
     TcpFresh {
-        local_ip: Ip,
+        family: u16,
+        local_ip: Addr,
         local_port: u16,
     },
     Free,
@@ -464,12 +785,67 @@ struct Stack {
     next_port: u16,
     ip_id: u16,
     dhcp: Dhcp,
+    v6: V6,
     now: fn() -> u64,
     configured: bool,
 }
 
 static NET: SpinLock<Option<Stack>> = SpinLock::new(None);
 static RESOLV_WRITTEN: SpinLock<bool> = SpinLock::new(false);
+
+/// Bumped by every network interrupt so the kernel thread can wait for it.
+static WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Scheduler channel the network thread blocks on.
+const NET_CHANNEL: usize = 0x4e45_5401;
+/// Transport for the IRQ handler: bit 0 set means a virtio-mmio base.
+static IRQ_DEVICE: AtomicUsize = AtomicUsize::new(0);
+static IRQ_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Set by the interrupt handler; the platform re-arms the line after `poll`.
+static IRQ_PENDING: AtomicBool = AtomicBool::new(false);
+static IRQ_REARM: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+fn irq_transport() -> Option<Transport> {
+    let value = IRQ_DEVICE.load(Ordering::Acquire);
+    if value == 0 {
+        return None;
+    }
+    if value & 1 != 0 {
+        Some(Transport::Mmio { base: value & !1 })
+    } else {
+        Some(Transport::Pci { io: value as u16 })
+    }
+}
+
+/// Interrupt service for the network device: reads the device status (which
+/// acknowledges it) and wakes the kernel network thread. Runs in interrupt
+/// context, so it takes no locks and allocates nothing.
+///
+/// Every platform calls this from its own interrupt controller (GIC SPI on
+/// AArch64, a legacy PIC line on x86); `poll` also runs on a timer as a
+/// safety net in case one interrupt is lost.
+#[allow(dead_code)]
+pub fn irq() {
+    if let Some(transport) = irq_transport() {
+        // Reading the status register acknowledges the device.
+        let _ = transport.isr_status();
+    }
+    IRQ_PENDING.store(true, Ordering::Release);
+    WAKE_SEQ.fetch_add(1, Ordering::Release);
+    if crate::sched::is_initialized() {
+        crate::sched::wake(NET_CHANNEL);
+    }
+}
+
+/// Installs the platform function that re-enables the device interrupt line
+/// after the stack drained it (masked in the handler to avoid a level storm).
+pub fn set_irq_rearm(f: fn()) {
+    *IRQ_REARM.lock() = Some(f);
+}
+
+/// Called by the platform once the device interrupt line is routed to the CPU.
+pub fn mark_irq_enabled() {
+    IRQ_ENABLED.store(true, Ordering::Release);
+}
 
 impl Stack {
     fn ether(&mut self, dst: Mac, kind: u16, payload: &[u8]) {
@@ -505,49 +881,88 @@ impl Stack {
     }
 
     fn ip_send(&mut self, dst: Ip, proto: u8, payload: &[u8]) {
-        self.ip_send_from(self.ip, dst, proto, payload);
+        self.ip_send_from(Addr::V4(self.ip), Addr::V4(dst), proto, payload);
     }
 
-    fn ip_send_from(&mut self, src: Ip, dst: Ip, proto: u8, payload: &[u8]) {
-        self.ip_id = self.ip_id.wrapping_add(1);
-        let total = 20 + payload.len();
-        let mut h = vec![0x45, 0];
-        h.extend_from_slice(&(total as u16).to_be_bytes());
-        h.extend_from_slice(&self.ip_id.to_be_bytes());
-        h.extend_from_slice(&[0x40, 0, 64, proto, 0, 0]);
-        h.extend_from_slice(&src);
-        h.extend_from_slice(&dst);
-        let c = fold(sum16(0, &h));
-        h[10..12].copy_from_slice(&c.to_be_bytes());
-        h.extend_from_slice(payload);
-        if is_loopback(dst) {
-            // Loopback is delivered through the same input path as device
-            // frames, so ARP, ports, listeners and socket queues behave alike.
-            let mut frame = Vec::with_capacity(14 + h.len());
-            frame.extend_from_slice(&self.dev.mac);
-            frame.extend_from_slice(&self.dev.mac);
-            frame.extend_from_slice(&0x0800u16.to_be_bytes());
-            frame.extend_from_slice(&h);
-            self.input(&frame);
-            return;
-        }
-        if dst == [255; 4] {
-            return self.ether(BROADCAST, 0x0800, &h);
-        }
-        let hop = self.next_hop(dst);
-        match self.arp.iter().find(|(ip, _)| *ip == hop) {
-            Some(&(_, mac)) => self.ether(mac, 0x0800, &h),
-            None => {
-                let now = (self.now)();
-                if self.arp_wait.len() < 32 {
-                    self.arp_wait.push((hop, h, now));
+    /// Sends one IP packet. Loopback destinations (`127.0.0.0/8` and `::1`)
+    /// are re-injected into the same input path as device frames, so ARP,
+    /// ports, listeners and socket queues behave alike.
+    fn ip_send_from(&mut self, src: Addr, dst: Addr, proto: u8, payload: &[u8]) {
+        match (src, dst) {
+            (Addr::V4(src), Addr::V4(dst)) => {
+                self.ip_id = self.ip_id.wrapping_add(1);
+                let total = 20 + payload.len();
+                let mut h = vec![0x45, 0];
+                h.extend_from_slice(&(total as u16).to_be_bytes());
+                h.extend_from_slice(&self.ip_id.to_be_bytes());
+                h.extend_from_slice(&[0x40, 0, 64, proto, 0, 0]);
+                h.extend_from_slice(&src);
+                h.extend_from_slice(&dst);
+                let c = fold(sum16(0, &h));
+                h[10..12].copy_from_slice(&c.to_be_bytes());
+                h.extend_from_slice(payload);
+                if is_loopback(dst) {
+                    let mut frame = Vec::with_capacity(14 + h.len());
+                    frame.extend_from_slice(&self.dev.mac);
+                    frame.extend_from_slice(&self.dev.mac);
+                    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+                    frame.extend_from_slice(&h);
+                    self.input(&frame);
+                    return;
                 }
-                self.arp_send(1, [0; 6], hop);
+                if dst == [255; 4] {
+                    return self.ether(BROADCAST, 0x0800, &h);
+                }
+                let hop = self.next_hop(dst);
+                match self.arp.iter().find(|(ip, _)| *ip == hop) {
+                    Some(&(_, mac)) => self.ether(mac, 0x0800, &h),
+                    None => {
+                        let now = (self.now)();
+                        if self.arp_wait.len() < 32 {
+                            self.arp_wait.push((hop, h, now));
+                        }
+                        self.arp_send(1, [0; 6], hop);
+                    }
+                }
             }
+            (Addr::V6(src), Addr::V6(dst)) => {
+                if dst == LOOPBACK6 {
+                    let src = if src == ANY6 { LOOPBACK6 } else { src };
+                    let mut packet = ipv6_header(src, dst, proto, payload.len() as u16);
+                    packet.extend_from_slice(payload);
+                    let mut frame = Vec::with_capacity(14 + packet.len());
+                    frame.extend_from_slice(&self.dev.mac);
+                    frame.extend_from_slice(&self.dev.mac);
+                    frame.extend_from_slice(&0x86ddu16.to_be_bytes());
+                    frame.extend_from_slice(&packet);
+                    self.input(&frame);
+                    return;
+                }
+                // Global and link-local destinations go through NDP: the
+                // socket's source is kept when it is a concrete address.
+                let src = if src == ANY6 {
+                    match self.v6.source_for(dst) {
+                        Some(source) => source,
+                        None => return,
+                    }
+                } else {
+                    src
+                };
+                self.v6_frame(src, dst, proto, payload, 64);
+            }
+            _ => {}
         }
     }
 
-    fn udp_send(&mut self, src: Ip, src_port: u16, dst: Ip, dst_port: u16, data: &[u8]) {
+    fn udp_send(&mut self, src: Addr, src_port: u16, dst: Addr, dst_port: u16, data: &[u8]) {
+        // A wildcard IPv6 socket has no source yet: choose it before the
+        // checksum, because the pseudo-header includes the address.
+        let src = match (src, dst) {
+            (Addr::V6(any), Addr::V6(d)) if any == ANY6 => {
+                Addr::V6(self.v6.source_for(d).unwrap_or(ANY6))
+            }
+            _ => src,
+        };
         let len = 8 + data.len();
         let mut u = Vec::with_capacity(len);
         u.extend_from_slice(&src_port.to_be_bytes());
@@ -555,7 +970,7 @@ impl Stack {
         u.extend_from_slice(&(len as u16).to_be_bytes());
         u.extend_from_slice(&[0, 0]);
         u.extend_from_slice(data);
-        let mut c = fold(sum16(pseudo_sum(src, dst, 17, len), &u));
+        let mut c = fold(sum16(pseudo_sum_addr(src, dst, 17, len), &u));
         if c == 0 {
             c = 0xffff;
         }
@@ -569,26 +984,12 @@ impl Stack {
         };
         let (lip, lp, rp, remote, ack) =
             (t.local_ip, t.local_port, t.remote_port, t.remote, t.rcv_nxt);
-        let mut options = Vec::new();
-        if flags & 0x02 != 0 {
-            // MSS and SACK permitted; two NOPs keep the option area aligned.
-            options.extend_from_slice(&[2, 4]);
-            options.extend_from_slice(&(MSS as u16).to_be_bytes());
-            options.extend_from_slice(&[4, 2, 1, 1]);
-        } else if flags == 0x10 && t.sack_permitted {
-            let blocks = t.sack_blocks();
-            if !blocks.is_empty() {
-                options.push(5);
-                options.push((2 + 8 * blocks.len()) as u8);
-                for (left, right) in blocks {
-                    options.extend_from_slice(&left.to_be_bytes());
-                    options.extend_from_slice(&right.to_be_bytes());
-                }
-                while options.len() % 4 != 0 {
-                    options.push(1);
-                }
-            }
-        }
+        let blocks = if t.sack_permitted {
+            t.sack_blocks()
+        } else {
+            Vec::new()
+        };
+        let options = tcp_options(flags, &blocks);
         let buffered = t.received.len()
             + t.out_of_order
                 .iter()
@@ -607,7 +1008,7 @@ impl Stack {
         s.extend_from_slice(&[0, 0, 0, 0]);
         s.extend_from_slice(&options);
         s.extend_from_slice(data);
-        let c = fold(sum16(pseudo_sum(lip, remote, 6, s.len()), &s));
+        let c = fold(sum16(pseudo_sum_addr(lip, remote, 6, s.len()), &s));
         s[16..18].copy_from_slice(&c.to_be_bytes());
         self.ip_send_from(lip, remote, 6, &s);
     }
@@ -633,9 +1034,20 @@ impl Stack {
         }
     }
 
+    /// Endpoint reported by `getsockname`/`accept`: a wildcard IPv4 bind shows
+    /// the interface address, a wildcard IPv6 bind stays `::`.
+    fn present(&self, ip: Addr, port: u16) -> (Addr, u16) {
+        if ip.is_unspecified() && ip.family() == 2 {
+            (Addr::V4(self.ip), port)
+        } else {
+            (ip, port)
+        }
+    }
+
     /// Whether another socket already owns this local address/port for the
-    /// same protocol. A wildcard address conflicts with every address.
-    fn local_conflict(&self, id: usize, ip: Ip, port: u16, tcp: bool) -> bool {
+    /// same protocol and family. A wildcard address conflicts with every
+    /// address of its family; IPv4 and IPv6 ports are independent.
+    fn local_conflict(&self, id: usize, ip: Addr, port: u16, tcp: bool) -> bool {
         self.sockets.iter().enumerate().any(|(i, slot)| {
             if i == id {
                 return false;
@@ -646,13 +1058,15 @@ impl Stack {
                 Socket::TcpFresh {
                     local_ip,
                     local_port,
+                    ..
                 } => (*local_ip, *local_port, true),
                 Socket::Udp(u) => (u.local_ip, u.local_port, false),
                 Socket::Free => return false,
             };
             slot_tcp == tcp
                 && local_port == port
-                && (local_ip == [0; 4] || ip == [0; 4] || local_ip == ip)
+                && local_ip.family() == ip.family()
+                && (local_ip.is_unspecified() || ip.is_unspecified() || local_ip == ip)
         })
     }
 
@@ -711,9 +1125,217 @@ impl Stack {
                 let body = &p[ihl..total];
                 match p[9] {
                     1 => self.icmp_input(src, body),
-                    6 => self.tcp_input(dst, src, body),
-                    17 => self.udp_input(dst, src, body),
+                    6 => self.tcp_input(Addr::V4(dst), Addr::V4(src), body),
+                    17 => self.udp_input(Addr::V4(dst), Addr::V4(src), body),
                     _ => {}
+                }
+            }
+            0x86dd if p.len() >= 40 => {
+                if p[0] >> 4 != 6 {
+                    return;
+                }
+                let total = 40 + be16(p, 4) as usize;
+                if total > p.len() {
+                    return;
+                }
+                if p[6] == 44 {
+                    return; // fragment extension header: not supported
+                }
+                let dst: Ipv6 = p[24..40].try_into().unwrap();
+                if !self.v6.accepts(dst) {
+                    return;
+                }
+                let src: Ipv6 = p[8..24].try_into().unwrap();
+                if src != ANY6 && (is_link_local6(src) || self.v6.on_link(src)) {
+                    self.v6.learn(src, f[6..12].try_into().unwrap());
+                }
+                let body = &p[40..total];
+                match p[6] {
+                    58 => {
+                        let kind = body.first().copied().unwrap_or(0);
+                        // Neighbour discovery must arrive with hop limit 255.
+                        if matches!(kind, 133 | 134 | 135 | 136) && p[7] != 255 {
+                            return;
+                        }
+                        self.icmp6_input(dst, src, body)
+                    }
+                    6 | 17 if !is_multicast6(dst) => {
+                        if p[6] == 6 {
+                            self.tcp_input(Addr::V6(dst), Addr::V6(src), body)
+                        } else {
+                            self.udp_input(Addr::V6(dst), Addr::V6(src), body)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Sends an ICMPv6 message from `src` to `dst` (hop limit 255, as NDP
+    /// requires) with the checksum filled in.
+    fn icmp6_send(&mut self, src: Ipv6, dst: Ipv6, mut body: Vec<u8>) {
+        icmp6_checksum(src, dst, &mut body);
+        self.v6_frame(src, dst, 58, &body, 255);
+    }
+
+    /// Builds and sends one IPv6 packet, resolving the next hop through NDP
+    /// when its link-layer address is not cached.
+    fn v6_frame(&mut self, src: Ipv6, dst: Ipv6, proto: u8, payload: &[u8], hop_limit: u8) {
+        let mut packet = ipv6_header(src, dst, proto, payload.len() as u16);
+        packet[7] = hop_limit;
+        packet.extend_from_slice(payload);
+        if is_multicast6(dst) {
+            return self.ether(multicast_mac(dst), 0x86dd, &packet);
+        }
+        let Some(hop) = self.v6.next_hop(dst) else {
+            return;
+        };
+        match self.v6.neighbor(hop) {
+            Some(mac) => self.ether(mac, 0x86dd, &packet),
+            None => {
+                let now = (self.now)();
+                if self.v6.pending.len() < 16 {
+                    self.v6.pending.push((hop, packet, now));
+                }
+                self.ndp_solicit(hop);
+            }
+        }
+    }
+
+    /// Neighbour solicitation for `target` (also used as the duplicate
+    /// address detection probe, where `target` is our tentative address).
+    fn ndp_solicit(&mut self, target: Ipv6) {
+        let src = self.v6.source_for(target).unwrap_or(self.v6.link_local);
+        let mut b = vec![135, 0, 0, 0, 0, 0, 0, 0];
+        b.extend_from_slice(&target);
+        b.push(1); // source link-layer address
+        b.push(1);
+        b.extend_from_slice(&self.dev.mac);
+        self.icmp6_send(src, solicited_node(target), b);
+    }
+
+    fn ndp_advertise(&mut self, target: Ipv6, to: Ipv6) {
+        let mut b = vec![136, 0, 0, 0, 0x60, 0, 0, 0]; // solicited + override
+        b.extend_from_slice(&target);
+        b.push(2); // target link-layer address
+        b.push(1);
+        b.extend_from_slice(&self.dev.mac);
+        self.icmp6_send(target, to, b);
+    }
+
+    /// Router solicitations, duplicate address detection and stale NDP queues.
+    fn v6_timers(&mut self) {
+        let now = (self.now)();
+        if let Some(global) = self.v6.global
+            && !self.v6.global_ready
+            && now >= self.v6.dad_until
+        {
+            self.v6.global_ready = true;
+            if let Some(f) = *LOGGER.lock() {
+                f(&alloc::format!("[OK] Network: IPv6 {}\n", fmt_ip6(global)));
+            }
+        }
+        if self.v6.router.is_none() && self.v6.rs_tries < 3 && now >= self.v6.rs_next {
+            let mut b = vec![133, 0, 0, 0, 0, 0, 0, 0];
+            b.push(1);
+            b.push(1);
+            b.extend_from_slice(&self.dev.mac);
+            let src = self.v6.link_local;
+            self.icmp6_send(src, ALL_ROUTERS6, b);
+            self.v6.rs_tries += 1;
+            self.v6.rs_next = now + 1000 * (1 << self.v6.rs_tries);
+        }
+        self.v6
+            .pending
+            .retain(|(_, _, since)| now.saturating_sub(*since) < 3000);
+    }
+
+    /// ICMPv6: echo, router advertisements (SLAAC) and neighbour discovery.
+    fn icmp6_input(&mut self, dst: Ipv6, src: Ipv6, b: &[u8]) {
+        if b.len() < 8 || !icmp6_valid(src, dst, b) {
+            return;
+        }
+        match b[0] {
+            128 => {
+                if is_multicast6(dst) || src == ANY6 {
+                    return;
+                }
+                let mut r = b.to_vec();
+                r[0] = 129;
+                self.icmp6_send(dst, src, r);
+            }
+            134 => {
+                // Router advertisement: only from a link-local router.
+                if !is_link_local6(src) {
+                    return;
+                }
+                let Some((prefix, len)) = ra_prefix(b) else {
+                    return;
+                };
+                self.v6.router = Some(src);
+                if let Some(option) = ndp_option(b, 16, 1).filter(|o| o.len() >= 8) {
+                    self.v6.learn(src, option[2..8].try_into().unwrap());
+                }
+                self.v6.prefix = Some((prefix, len));
+                let iid = self.v6.link_local;
+                let mut global = [0u8; 16];
+                global[..8].copy_from_slice(&prefix[..8]);
+                global[8..].copy_from_slice(&iid[8..]);
+                if self.v6.global != Some(global) {
+                    self.v6.global = Some(global);
+                    self.v6.global_ready = false;
+                    self.v6.dad_until = (self.now)() + 1000;
+                    // Duplicate address detection: probe from `::` before use.
+                    let mut probe = vec![135, 0, 0, 0, 0, 0, 0, 0];
+                    probe.extend_from_slice(&global);
+                    self.icmp6_send(ANY6, solicited_node(global), probe);
+                }
+            }
+            135 => {
+                if b.len() < 24 {
+                    return;
+                }
+                let target: Ipv6 = b[8..24].try_into().unwrap();
+                let ours = target == self.v6.link_local
+                    || (self.v6.global_ready && self.v6.global == Some(target));
+                if !ours {
+                    return;
+                }
+                let to = if src == ANY6 { ALL_NODES6 } else { src };
+                self.ndp_advertise(target, to);
+            }
+            136 => {
+                if b.len() < 24 {
+                    return;
+                }
+                let target: Ipv6 = b[8..24].try_into().unwrap();
+                if self.v6.global == Some(target) && !self.v6.global_ready {
+                    // Someone else owns the tentative address: drop it.
+                    self.v6.global = None;
+                    self.v6.prefix = None;
+                    return;
+                }
+                let Some(option) = ndp_option(b, 24, 2).filter(|o| o.len() >= 8) else {
+                    return;
+                };
+                let mac: Mac = option[2..8].try_into().unwrap();
+                self.v6.learn(target, mac);
+                let waiting: Vec<Vec<u8>> = {
+                    let mut out = Vec::new();
+                    self.v6.pending.retain(|(hop, frame, _)| {
+                        if *hop == target {
+                            out.push(frame.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    out
+                };
+                for frame in waiting {
+                    self.ether(mac, 0x86dd, &frame);
                 }
             }
             _ => {}
@@ -732,7 +1354,7 @@ impl Stack {
         }
     }
 
-    fn udp_input(&mut self, dst: Ip, src: Ip, b: &[u8]) {
+    fn udp_input(&mut self, dst: Addr, src: Addr, b: &[u8]) {
         if b.len() < 8 {
             return;
         }
@@ -741,13 +1363,14 @@ impl Stack {
             return;
         }
         let data = &b[8..len];
-        if dport == 68 && sport == 67 {
+        if matches!(dst, Addr::V4(_)) && dport == 68 && sport == 67 {
             return self.dhcp_input(data);
         }
         for s in self.sockets.iter_mut() {
             if let Socket::Udp(u) = s
                 && u.local_port == dport
-                && (u.local_ip == [0; 4] || u.local_ip == dst)
+                && u.family == dst.family()
+                && (u.local_ip.is_unspecified() || u.local_ip == dst)
                 && u.peer.is_none_or(|(ip, port)| ip == src && port == sport)
             {
                 if u.queue.len() < 64 {
@@ -758,19 +1381,62 @@ impl Stack {
         }
     }
 
-    fn tcp_reset(&mut self, local: Ip, remote: Ip, local_port: u16, remote_port: u16, ack: u32) {
+    fn tcp_reset(
+        &mut self,
+        local: Addr,
+        remote: Addr,
+        local_port: u16,
+        remote_port: u16,
+        ack: u32,
+    ) {
         let mut s = vec![0u8; 20];
         s[0..2].copy_from_slice(&local_port.to_be_bytes());
         s[2..4].copy_from_slice(&remote_port.to_be_bytes());
         s[8..12].copy_from_slice(&ack.to_be_bytes());
         s[12] = 5 << 4;
         s[13] = 0x14; // RST | ACK
-        let c = fold(sum16(pseudo_sum(local, remote, 6, 20), &s));
+        let c = fold(sum16(pseudo_sum_addr(local, remote, 6, 20), &s));
         s[16..18].copy_from_slice(&c.to_be_bytes());
         self.ip_send_from(local, remote, 6, &s);
     }
 
-    fn tcp_input(&mut self, dst: Ip, src: Ip, b: &[u8]) {
+    /// Parses the option area of a TCP header: returns whether the peer
+    /// advertised SACK and appends every SACK block it sent.
+    fn parse_tcp_options(mut options: &[u8], blocks: &mut Vec<(u32, u32)>) -> bool {
+        let mut permitted = false;
+        while let Some((&kind, rest)) = options.split_first() {
+            if kind == 0 {
+                break;
+            }
+            if kind == 1 {
+                options = rest;
+                continue;
+            }
+            let Some((&length, _)) = rest.split_first() else {
+                break;
+            };
+            let length = length as usize;
+            if length < 2 || length > options.len() {
+                break;
+            }
+            if kind == 4 && length == 2 {
+                permitted = true;
+            }
+            if kind == 5 && length >= 10 && (length - 2) % 8 == 0 {
+                for block in options[2..length].chunks_exact(8) {
+                    let left = u32::from_be_bytes(block[0..4].try_into().unwrap());
+                    let right = u32::from_be_bytes(block[4..8].try_into().unwrap());
+                    if left != right {
+                        blocks.push((left, right));
+                    }
+                }
+            }
+            options = &options[length..];
+        }
+        permitted
+    }
+
+    fn tcp_input(&mut self, dst: Addr, src: Addr, b: &[u8]) {
         if b.len() < 20 {
             return;
         }
@@ -783,6 +1449,8 @@ impl Stack {
             return;
         }
         let data = &b[off..];
+        let mut sack_blocks = Vec::new();
+        let peer_sack = Self::parse_tcp_options(&b[20..off], &mut sack_blocks);
         let now = (self.now)();
         let existing = self.sockets.iter().position(|s| {
             matches!(s, Socket::Tcp(t)
@@ -790,12 +1458,14 @@ impl Stack {
                     && t.remote_port == sport
                     && t.remote == src
                     && t.state != TcpState::Closed
-                    && (t.local_ip == dst || t.local_ip == [0; 4]))
+                    && (t.local_ip == dst || t.local_ip.is_unspecified()))
         });
         if existing.is_none() {
             let listener = self.sockets.iter().position(|s| {
                 matches!(s, Socket::Listener(l)
-                    if l.local_port == dport && (l.local_ip == dst || l.local_ip == [0; 4]))
+                    if l.local_port == dport
+                        && l.family == dst.family()
+                        && (l.local_ip == dst || l.local_ip.is_unspecified()))
             });
             if let Some(li) = listener {
                 if flags & 0x12 != 0x02 {
@@ -805,6 +1475,7 @@ impl Stack {
                     Socket::Listener(l) => (l.backlog, l.local_ip),
                     _ => return,
                 };
+                // A wildcard listener hands out the address the SYN reached.
                 let in_use = self
                     .sockets
                     .iter()
@@ -826,7 +1497,11 @@ impl Stack {
                 };
                 self.sockets[child] = Socket::Tcp(Tcp {
                     state: TcpState::SynReceived,
-                    local_ip: if bound_ip == [0; 4] { dst } else { bound_ip },
+                    local_ip: if bound_ip.is_unspecified() {
+                        dst
+                    } else {
+                        bound_ip
+                    },
                     local_port: dport,
                     remote: src,
                     remote_port: sport,
@@ -846,6 +1521,8 @@ impl Stack {
                     retransmit_at: now + 1000,
                     retries: 0,
                     dup_acks: 0,
+                    sack_permitted: peer_sack,
+                    sacked: Vec::new(),
                     syn_acked: false,
                     orphan_since: None,
                     listener: Some(li),
@@ -891,6 +1568,7 @@ impl Stack {
                 }
             } else if t.state == TcpState::SynSent {
                 if flags & 0x12 == 0x12 && ack == t.snd_nxt {
+                    t.sack_permitted = peer_sack;
                     t.rcv_nxt = seq.wrapping_add(1);
                     t.snd_una = ack;
                     t.snd_wnd = wnd;
@@ -903,6 +1581,12 @@ impl Stack {
                 }
             } else {
                 // ACK processing.
+                if peer_sack {
+                    t.sack_permitted = true;
+                }
+                if t.sack_permitted && !sack_blocks.is_empty() {
+                    t.update_sacked(&sack_blocks);
+                }
                 if flags & 0x10 != 0 {
                     let acked = ack.wrapping_sub(t.snd_una);
                     let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
@@ -921,6 +1605,8 @@ impl Stack {
                         t.snd_una = ack;
                         t.retries = 0;
                         t.dup_acks = 0;
+                        t.sacked
+                            .retain(|(_, right)| (right.wrapping_sub(ack) as i32) > 0);
                         t.retransmit_at = now + t.rto_ms;
                     } else if acked == 0
                         && in_flight > 0
@@ -958,17 +1644,7 @@ impl Stack {
         if fast_retransmit {
             let now = (self.now)();
             let resend = match &self.sockets[idx] {
-                Socket::Tcp(t) => {
-                    let n = t.unacked.len().min(MSS);
-                    if n == 0 {
-                        None
-                    } else {
-                        Some((
-                            t.snd_una,
-                            t.unacked.iter().take(n).copied().collect::<Vec<u8>>(),
-                        ))
-                    }
-                }
+                Socket::Tcp(t) => t.retransmit_segment(),
                 _ => None,
             };
             if let Some((seq, chunk)) = resend {
@@ -1044,6 +1720,7 @@ impl Stack {
         self.arp_wait
             .retain(|(_, _, t)| now.saturating_sub(*t) < 3000);
         self.dhcp_timer(now);
+        self.v6_timers();
         for slot in self.sockets.iter_mut() {
             if let Socket::Tcp(t) = slot
                 && let Some(since) = t.orphan_since
@@ -1080,12 +1757,14 @@ impl Stack {
                     0x12
                 };
                 self.tcp_segment(idx, flags, una.wrapping_sub(1), &[]);
-            } else if !t.unacked.is_empty() {
-                let n = t.unacked.len().min(MSS);
-                let chunk: Vec<u8> = t.unacked.iter().take(n).copied().collect();
-                self.tcp_segment(idx, 0x18, una, &chunk);
             } else {
-                self.tcp_segment(idx, 0x11, una, &[]);
+                let resend = t.retransmit_segment();
+                let fin_sent = t.fin_sent;
+                if let Some((seq, chunk)) = resend {
+                    self.tcp_segment(idx, 0x18, seq, &chunk);
+                } else if fin_sent {
+                    self.tcp_segment(idx, 0x11, una, &[]);
+                }
             }
         }
     }
@@ -1109,7 +1788,7 @@ impl Stack {
             p.extend_from_slice(&server);
         }
         p.extend_from_slice(&[55, 3, 1, 3, 6, 255]);
-        self.udp_send(self.ip, 68, [255; 4], 67, &p);
+        self.udp_send(Addr::V4(self.ip), 68, Addr::V4([255; 4]), 67, &p);
     }
 
     fn dhcp_input(&mut self, d: &[u8]) {
@@ -1225,6 +1904,10 @@ pub fn init(
     hal: DmaHal,
     now_ms: fn() -> u64,
 ) -> Result<[u8; 6], &'static str> {
+    let irq_device = match transport {
+        Transport::Mmio { base } => base | 1,
+        Transport::Pci { io } => io as usize,
+    };
     let dev = Device::new(transport, hal)?;
     let mac = dev.mac;
     let xid = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ (now_ms() as u32);
@@ -1244,11 +1927,13 @@ pub fn init(
             next: 0,
             tries: 0,
         },
+        v6: V6::new(mac),
         now: now_ms,
         configured: false,
     };
     stack.dhcp_timer(now_ms());
     *NET.lock() = Some(stack);
+    IRQ_DEVICE.store(irq_device, Ordering::Release);
     Ok(mac)
 }
 
@@ -1285,6 +1970,11 @@ pub fn poll() {
     if let Some((ip, gw, dns)) = configured_now {
         write_resolv_conf(dns);
         log_config(ip, gw, dns);
+    }
+    if IRQ_PENDING.swap(false, Ordering::AcqRel)
+        && let Some(rearm) = *IRQ_REARM.lock()
+    {
+        rearm();
     }
 }
 
@@ -1337,11 +2027,22 @@ pub fn address() -> Option<(Ip, Ip, Ip)> {
     s.configured.then_some((s.ip, s.gateway, s.dns))
 }
 
-/// Body of the kernel network thread.
+/// Body of the kernel network thread: processes the device, then sleeps until
+/// the next interrupt. The timeout is only a safety net (2 ms while polling).
 pub fn thread_main(_: usize) {
     loop {
         poll();
-        crate::sched::sleep_ms(2);
+        let seen = WAKE_SEQ.load(Ordering::Acquire);
+        // With interrupts routed the thread sleeps until the device raises
+        // one; the timeout is only a safety net in case an interrupt is lost.
+        let timeout = if IRQ_ENABLED.load(Ordering::Acquire) {
+            20
+        } else {
+            2
+        };
+        crate::sched::wait_until_timeout(NET_CHANNEL, Some(timeout), || {
+            WAKE_SEQ.load(Ordering::Acquire) != seen
+        });
     }
 }
 
@@ -1368,17 +2069,20 @@ fn wait(timeout_ms: u64, mut ready: impl FnMut(&mut Stack) -> bool) -> Result<bo
     }
 }
 
-pub fn socket(kind: Kind) -> Result<usize, i64> {
+/// Creates a socket of `family` (`2` = IPv4, `10` = IPv6).
+pub fn socket(kind: Kind, family: u16) -> Result<usize, i64> {
     with_stack(|s| {
         let sock = match kind {
             Kind::Stream => Socket::TcpFresh {
-                local_ip: [0; 4],
+                family,
+                local_ip: Addr::unspecified(family),
                 local_port: 0,
             },
             Kind::Datagram => {
                 let port = s.alloc_port();
                 Socket::Udp(Udp {
-                    local_ip: [0; 4],
+                    family,
+                    local_ip: Addr::unspecified(family),
                     local_port: port,
                     peer: None,
                     queue: VecDeque::new(),
@@ -1400,17 +2104,25 @@ pub fn socket(kind: Kind) -> Result<usize, i64> {
 
 /// Binds a socket to a local address and port. A zero port asks the stack for
 /// an ephemeral one; the chosen port is visible through `getsockname`.
-pub fn bind(id: usize, ip: Ip, port: u16) -> Result<(), i64> {
+pub fn bind(id: usize, ip: Addr, port: u16) -> Result<(), i64> {
     with_stack(|s| {
-        if ip != [0; 4] && !is_loopback(ip) && (!s.configured || ip != s.ip) {
-            return Err(EADDRNOTAVAIL);
-        }
-        let tcp = match s.sockets.get(id) {
-            Some(Socket::TcpFresh { .. }) => true,
-            Some(Socket::Udp(_)) => false,
+        let (tcp, family) = match s.sockets.get(id) {
+            Some(Socket::TcpFresh { family, .. }) => (true, *family),
+            Some(Socket::Udp(u)) => (false, u.family),
             Some(Socket::Listener(_)) | Some(Socket::Tcp(_)) => return Err(EINVAL),
             _ => return Err(EBADF),
         };
+        if ip.family() != family {
+            return Err(EINVAL);
+        }
+        let local = ip.is_unspecified()
+            || ip.is_loopback()
+            || matches!(ip, Addr::V4(v4) if s.configured && v4 == s.ip)
+            || matches!(ip, Addr::V6(v6) if v6 == s.v6.link_local
+                || (s.v6.global_ready && s.v6.global == Some(v6)));
+        if !local {
+            return Err(EADDRNOTAVAIL);
+        }
         let port = if port == 0 { s.alloc_port() } else { port };
         if s.local_conflict(id, ip, port, tcp) {
             return Err(EADDRINUSE);
@@ -1419,6 +2131,7 @@ pub fn bind(id: usize, ip: Ip, port: u16) -> Result<(), i64> {
             Some(Socket::TcpFresh {
                 local_ip,
                 local_port,
+                ..
             }) => {
                 *local_ip = ip;
                 *local_port = port;
@@ -1443,11 +2156,12 @@ pub fn listen(id: usize, backlog: usize) -> Result<(), i64> {
             l.backlog = backlog;
             return Ok(());
         }
-        let (ip, port) = match s.sockets.get(id) {
+        let (family, ip, port) = match s.sockets.get(id) {
             Some(Socket::TcpFresh {
+                family,
                 local_ip,
                 local_port,
-            }) => (*local_ip, *local_port),
+            }) => (*family, *local_ip, *local_port),
             _ => return Err(EINVAL),
         };
         let port = if port == 0 { s.alloc_port() } else { port };
@@ -1455,6 +2169,7 @@ pub fn listen(id: usize, backlog: usize) -> Result<(), i64> {
             return Err(EADDRINUSE);
         }
         s.sockets[id] = Socket::Listener(TcpListener {
+            family,
             local_ip: ip,
             local_port: port,
             backlog,
@@ -1508,28 +2223,44 @@ fn wait_configured() -> Result<(), i64> {
     }
 }
 
-pub fn connect(id: usize, ip: Ip, port: u16, nonblocking: bool) -> Result<(), i64> {
+pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), i64> {
     let udp = with_stack(|s| match &mut s.sockets.get_mut(id) {
         Some(Socket::Udp(u)) => {
+            if u.family != ip.family() {
+                return Err(EINVAL);
+            }
             u.peer = Some((ip, port));
             Ok(true)
         }
-        Some(Socket::TcpFresh { .. }) => Ok(false),
+        Some(Socket::TcpFresh { family, .. }) => {
+            if *family != ip.family() {
+                return Err(EINVAL);
+            }
+            Ok(false)
+        }
         Some(Socket::Tcp(_)) | Some(Socket::Listener(_)) => Err(EISCONN),
         _ => Err(EBADF),
     })??;
-    if !is_loopback(ip) {
-        wait_configured()?;
+    if !ip.is_loopback() {
+        if let Addr::V6(dst) = ip {
+            let source = with_stack(|s| s.v6.source_for(dst))?;
+            if source.is_none() {
+                return Err(ENETUNREACH);
+            }
+        } else {
+            wait_configured()?;
+        }
     }
     if udp {
         return Ok(());
     }
     with_stack(|s| {
-        let (bound_ip, bound_port) = match s.sockets.get(id) {
+        let (family, bound_ip, bound_port) = match s.sockets.get(id) {
             Some(Socket::TcpFresh {
+                family,
                 local_ip,
                 local_port,
-            }) => (*local_ip, *local_port),
+            }) => (*family, *local_ip, *local_port),
             _ => return Err(EBADF),
         };
         let local_port = if bound_port != 0 {
@@ -1537,12 +2268,21 @@ pub fn connect(id: usize, ip: Ip, port: u16, nonblocking: bool) -> Result<(), i6
         } else {
             s.alloc_port()
         };
-        let local_ip = if is_loopback(ip) {
-            LOOPBACK
-        } else if bound_ip != [0; 4] {
+        let local_ip = if ip.is_loopback() {
+            if family == 10 {
+                Addr::V6(LOOPBACK6)
+            } else {
+                Addr::V4(LOOPBACK)
+            }
+        } else if !bound_ip.is_unspecified() {
             bound_ip
+        } else if family == 10 {
+            let Addr::V6(dst) = ip else {
+                return Err(EINVAL);
+            };
+            Addr::V6(s.v6.source_for(dst).unwrap_or(ANY6))
         } else {
-            s.ip
+            Addr::V4(s.ip)
         };
         let now = (s.now)();
         let iss =
@@ -1569,6 +2309,8 @@ pub fn connect(id: usize, ip: Ip, port: u16, nonblocking: bool) -> Result<(), i6
             retransmit_at: now + 1000,
             retries: 0,
             dup_acks: 0,
+            sack_permitted: false,
+            sacked: Vec::new(),
             syn_acked: false,
             orphan_since: None,
             listener: None,
@@ -1595,7 +2337,7 @@ pub fn connect(id: usize, ip: Ip, port: u16, nonblocking: bool) -> Result<(), i6
 pub fn send(
     id: usize,
     data: &[u8],
-    to: Option<(Ip, u16)>,
+    to: Option<(Addr, u16)>,
     nonblocking: bool,
 ) -> Result<usize, i64> {
     let (is_udp, udp_dst) = with_stack(|s| match s.sockets.get(id) {
@@ -1607,24 +2349,39 @@ pub fn send(
     })??;
     if is_udp {
         let (ip, _dport) = udp_dst.ok_or(EDESTADDRREQ)?;
-        if !is_loopback(ip) {
+        if !ip.is_loopback() {
+            if ip.family() == 10 {
+                return Err(ENETUNREACH); // no global IPv6 yet
+            }
             wait_configured()?;
         }
         return with_stack(|s| {
             let Some(Socket::Udp(u)) = s.sockets.get(id) else {
                 return Err(EBADF);
             };
+            if u.family != ip.family() {
+                return Err(EINVAL);
+            }
             let (port, peer, local_ip) = (u.local_port, u.peer, u.local_ip);
             let (ip, dport) = to.or(peer).ok_or(EDESTADDRREQ)?;
-            if data.len() > MTU - 28 {
+            let limit = if ip.family() == 10 {
+                MTU - 48
+            } else {
+                MTU - 28
+            };
+            if data.len() > limit {
                 return Err(EMSGSIZE);
             }
-            let src = if is_loopback(ip) {
-                LOOPBACK
-            } else if local_ip != [0; 4] {
+            let src = if ip.is_loopback() {
+                if ip.family() == 10 {
+                    Addr::V6(LOOPBACK6)
+                } else {
+                    Addr::V4(LOOPBACK)
+                }
+            } else if !local_ip.is_unspecified() {
                 local_ip
             } else {
-                s.ip
+                Addr::V4(s.ip)
             };
             s.udp_send(src, port, ip, dport, data);
             Ok(data.len())
@@ -1676,9 +2433,9 @@ pub fn recv(
     id: usize,
     buf: &mut [u8],
     nonblocking: bool,
-) -> Result<(usize, Option<(Ip, u16)>), i64> {
+) -> Result<(usize, Option<(Addr, u16)>), i64> {
     loop {
-        let r = with_stack(|s| -> Result<Option<(usize, Option<(Ip, u16)>)>, i64> {
+        let r = with_stack(|s| -> Result<Option<(usize, Option<(Addr, u16)>)>, i64> {
             match s.sockets.get_mut(id) {
                 Some(Socket::Tcp(t)) => {
                     if !t.received.is_empty() {
@@ -1784,31 +2541,29 @@ pub fn is_listening(id: usize) -> bool {
     with_stack(|s| matches!(s.sockets.get(id), Some(Socket::Listener(_)))).unwrap_or(false)
 }
 
-pub fn endpoints(id: usize) -> Option<((Ip, u16), Option<(Ip, u16)>)> {
+pub fn endpoints(id: usize) -> Option<((Addr, u16), Option<(Addr, u16)>)> {
     with_stack(|s| match s.sockets.get(id) {
         Some(Socket::Tcp(t)) => Some(((t.local_ip, t.local_port), Some((t.remote, t.remote_port)))),
         Some(Socket::Listener(l)) => Some(((l.local_ip, l.local_port), None)),
-        Some(Socket::Udp(u)) => Some((
-            (
-                if u.local_ip == [0; 4] {
-                    s.ip
-                } else {
-                    u.local_ip
-                },
-                u.local_port,
-            ),
-            u.peer,
-        )),
+        Some(Socket::Udp(u)) => Some((s.present(u.local_ip, u.local_port), u.peer)),
         Some(Socket::TcpFresh {
             local_ip,
             local_port,
-        }) => Some((
-            (
-                if *local_ip == [0; 4] { s.ip } else { *local_ip },
-                *local_port,
-            ),
-            None,
-        )),
+            ..
+        }) => Some((s.present(*local_ip, *local_port), None)),
+        _ => None,
+    })
+    .ok()
+    .flatten()
+}
+
+/// Address family of a socket (`2` = IPv4, `10` = IPv6) for `SO_DOMAIN`.
+pub fn family(id: usize) -> Option<u16> {
+    with_stack(|s| match s.sockets.get(id) {
+        Some(Socket::Tcp(t)) => Some(t.local_ip.family()),
+        Some(Socket::Listener(l)) => Some(l.family),
+        Some(Socket::Udp(u)) => Some(u.family),
+        Some(Socket::TcpFresh { family, .. }) => Some(*family),
         _ => None,
     })
     .ok()
@@ -1918,8 +2673,17 @@ pub fn start_pci(hal: DmaHal, now_ms: fn() -> u64, log: fn(&str)) {
         Some(io) => seed_from(Transport::Pci { io }, hal, log),
         None => log("[INFO] No legacy VirtIO entropy device: getrandom stays unavailable\n"),
     }
-    match virtio::pci::find_legacy(0x1000) {
-        Some(io) => start_net(Transport::Pci { io }, hal, now_ms, log),
+    match virtio::pci::find_legacy_irq(0x1000) {
+        Some((io, line)) => {
+            start_net(Transport::Pci { io }, hal, now_ms, log);
+            if crate::pic::unmask_line(line) {
+                set_irq_rearm(crate::pic::rearm_network);
+                mark_irq_enabled();
+                log("[OK] Network interrupts enabled (legacy PCI IRQ)\n");
+            } else {
+                log("[INFO] Network device without a usable IRQ line: polling\n");
+            }
+        }
         None => log("[INFO] No legacy VirtIO network device found\n"),
     }
 }
@@ -1952,9 +2716,9 @@ mod tests {
     fn connection() -> Tcp {
         Tcp {
             state: TcpState::Established,
-            local_ip: LOOPBACK,
+            local_ip: Addr::V4(LOOPBACK),
             local_port: 40000,
-            remote: [10, 0, 2, 2],
+            remote: Addr::V4([10, 0, 2, 2]),
             remote_port: 45678,
             snd_una: 0,
             snd_nxt: 0,
@@ -1972,6 +2736,8 @@ mod tests {
             retransmit_at: 0,
             retries: 0,
             dup_acks: 0,
+            sack_permitted: false,
+            sacked: Vec::new(),
             syn_acked: true,
             orphan_since: None,
             listener: None,
@@ -2044,6 +2810,89 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_header_has_rfc_fields() {
+        let header = ipv6_header(LOOPBACK6, [0x20; 16], 6, 20);
+        assert_eq!(header.len(), 40);
+        assert_eq!(header[0] >> 4, 6);
+        assert_eq!(u16::from_be_bytes([header[4], header[5]]), 20);
+        assert_eq!(header[6], 6);
+        assert_eq!(header[7], 64);
+        assert_eq!(&header[8..24], &LOOPBACK6);
+        assert_eq!(&header[24..40], &[0x20; 16]);
+    }
+
+    #[test]
+    fn ipv6_pseudo_header_matches_explicit_bytes() {
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&LOOPBACK6);
+        expected.extend_from_slice(&LOOPBACK6);
+        expected.extend_from_slice(&8u32.to_be_bytes());
+        expected.extend_from_slice(&[0, 0, 0, 17]);
+        assert_eq!(
+            pseudo_sum6(LOOPBACK6, LOOPBACK6, 17, 8),
+            sum16(0, &expected)
+        );
+        assert!(!Addr::V6(LOOPBACK6).is_unspecified());
+        assert!(Addr::V6(ANY6).is_unspecified());
+        assert!(Addr::V6(LOOPBACK6).is_loopback());
+        assert_eq!(Addr::V6(LOOPBACK6).family(), 10);
+    }
+
+    #[test]
+    fn syn_options_advertise_mss_and_sack() {
+        assert_eq!(tcp_options(0x02, &[]), vec![2, 4, 0x05, 0xb4, 4, 2, 1, 1]);
+    }
+
+    #[test]
+    fn sack_options_are_aligned_and_parse_back() {
+        let one = tcp_options(0x10, &[(100, 110)]);
+        assert_eq!(one.len(), 12);
+        let two = tcp_options(0x10, &[(100, 110), (200, 240)]);
+        assert_eq!(two.len(), 20);
+        let mut blocks = Vec::new();
+        Stack::parse_tcp_options(&two, &mut blocks);
+        assert_eq!(blocks, vec![(100, 110), (200, 240)]);
+    }
+
+    #[test]
+    fn sack_blocks_merge_contiguous_ranges() {
+        let mut t = connection();
+        t.out_of_order.push((105, b"world".to_vec()));
+        t.out_of_order.push((110, b"!!".to_vec()));
+        t.out_of_order.push((120, b"z".to_vec()));
+        assert_eq!(t.sack_blocks(), vec![(120, 121), (105, 112)]);
+    }
+
+    #[test]
+    fn parse_sack_permitted_and_blocks() {
+        let mut blocks = Vec::new();
+        assert!(Stack::parse_tcp_options(
+            &[2, 4, 0x05, 0xb4, 4, 2, 1, 1],
+            &mut blocks
+        ));
+        assert!(blocks.is_empty());
+        let mut options = vec![5, 10];
+        options.extend_from_slice(&100u32.to_be_bytes());
+        options.extend_from_slice(&110u32.to_be_bytes());
+        options.extend_from_slice(&[1, 1]);
+        assert!(!Stack::parse_tcp_options(&options, &mut blocks));
+        assert_eq!(blocks, vec![(100, 110)]);
+    }
+
+    #[test]
+    fn retransmit_skips_bytes_already_sacked() {
+        let mut t = connection();
+        t.snd_una = 100;
+        t.snd_nxt = 108;
+        t.unacked.extend(b"abcdefgh");
+        t.sacked = vec![(103, 105)];
+        assert_eq!(t.retransmit_segment(), Some((100, b"abc".to_vec())));
+
+        t.sacked = vec![(100, 103)];
+        assert_eq!(t.retransmit_segment(), Some((103, b"defgh".to_vec())));
+    }
+
+    #[test]
     fn three_duplicate_acks_request_a_fast_retransmit() {
         let mut t = connection();
         t.snd_una = 10;
@@ -2062,5 +2911,87 @@ mod tests {
         t.state = TcpState::Closed;
         assert!(!t.receive_data(100, b"hello"));
         assert!(t.received.is_empty());
+    }
+
+    #[test]
+    fn ipv6_link_local_comes_from_the_mac() {
+        assert_eq!(
+            eui64([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            [
+                0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0x00, 0xff, 0xfe, 0x12, 0x34, 0x56
+            ]
+        );
+    }
+
+    #[test]
+    fn ipv6_solicited_node_and_multicast_ethernet() {
+        let addr: Ipv6 = [
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0x00, 0xff, 0xfe, 0x12, 0x34, 0x56,
+        ];
+        let solicited = solicited_node(addr);
+        assert_eq!(
+            &solicited[..13],
+            &[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff]
+        );
+        assert_eq!(&solicited[13..], &[0x12, 0x34, 0x56]);
+        assert_eq!(
+            multicast_mac(solicited),
+            [0x33, 0x33, 0xff, 0x12, 0x34, 0x56]
+        );
+    }
+
+    #[test]
+    fn ipv6_prefix_matching_honours_partial_bytes() {
+        let prefix: Ipv6 = [
+            0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut inside = prefix;
+        inside[15] = 1;
+        assert!(prefix_matches(inside, prefix, 64));
+        let mut outside = prefix;
+        outside[7] ^= 0x80;
+        assert!(!prefix_matches(outside, prefix, 64));
+        assert!(prefix_matches(outside, prefix, 56));
+        assert!(prefix_matches(prefix, prefix, 0));
+    }
+
+    #[test]
+    fn ipv6_router_advertisement_prefix_option_is_parsed() {
+        let prefix: Ipv6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut ra = vec![134, 0, 0, 0];
+        ra.extend_from_slice(&[64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0]); // body
+        ra.extend_from_slice(&[3, 4, 64, 0xc0]); // prefix information, /64, L+A
+        ra.extend_from_slice(&[0, 0, 0x0e, 0x10]); // valid, 3600 s
+        ra.extend_from_slice(&[0, 0, 0x0e, 0x10]); // preferred, 3600 s
+        ra.extend_from_slice(&[0; 4]); // reserved
+        ra.extend_from_slice(&prefix);
+        assert_eq!(ra_prefix(&ra), Some((prefix, 64)));
+
+        // A deprecated prefix (zero valid lifetime) must be ignored.
+        let mut expired = ra.clone();
+        expired[20..24].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(ra_prefix(&expired), None);
+    }
+
+    #[test]
+    fn ipv6_icmp_checksum_round_trips() {
+        let src: Ipv6 = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst: Ipv6 = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let mut body = vec![128, 0, 0, 0, 0, 1, 0, 0x2a, b'h', b'i'];
+        icmp6_checksum(src, dst, &mut body);
+        assert!(icmp6_valid(src, dst, &body));
+        body[9] ^= 1;
+        assert!(!icmp6_valid(src, dst, &body));
+    }
+
+    #[test]
+    fn ipv6_neighbour_cache_learns_and_forgets() {
+        let mut v6 = V6::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let peer = solicited_node(v6.link_local);
+        assert_eq!(v6.neighbor(peer), None);
+        v6.learn(peer, [2, 0, 0, 0, 0, 1]);
+        v6.learn(peer, [2, 0, 0, 0, 0, 2]);
+        assert_eq!(v6.neighbor(peer), Some([2, 0, 0, 0, 0, 2]));
+        assert_eq!(v6.neighbors.len(), 1);
     }
 }

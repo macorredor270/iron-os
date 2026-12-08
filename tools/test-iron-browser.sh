@@ -27,7 +27,10 @@ plain() { sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tr -d '\r'; }
     exit 1
 }
 echo "PASS: browser unit tests ($(grep -o '[0-9]* passed' "$OUT/unit-tests.log" | awk '{s += $1} END {print s}') tests)"
-(cd "$APP" && cargo build --locked --release -q -p iron-browser-linux)
+# Build for the host triple explicitly: cargo's default `target/release` and
+# the triple path below are different directories, and a stale binary there
+# would silently compare an old engine against IRON OS.
+(cd "$APP" && cargo build --locked --release -q -p iron-browser-linux --target x86_64-unknown-linux-gnu)
 LINUX_BIN="$APP/target/x86_64-unknown-linux-gnu/release/iron-browser"
 "$LINUX_BIN" --self-test >"$OUT/self-test-linux.txt"
 "$LINUX_BIN" "$APP/fixtures/basic.html" --width 640 --height 480 --png "$OUT/basic.png" >/dev/null

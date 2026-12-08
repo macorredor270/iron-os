@@ -308,7 +308,10 @@ pub fn timerfd_create(process: &mut Process, clock: u64, flags: u64) -> i64 {
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK as u64) as u32),
         });
-        process.files.lock().insert(file, flags & O_CLOEXEC as u64 != 0, 0)
+        process
+            .files
+            .lock()
+            .insert(file, flags & O_CLOEXEC as u64 != 0, 0)
     })())
 }
 
@@ -335,7 +338,10 @@ pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
         });
-        process.files.lock().insert(file, flags & O_CLOEXEC as u64 != 0, 0)
+        process
+            .files
+            .lock()
+            .insert(file, flags & O_CLOEXEC as u64 != 0, 0)
     })())
 }
 

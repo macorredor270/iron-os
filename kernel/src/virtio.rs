@@ -219,6 +219,20 @@ impl Transport {
     pub fn is_pci(&self) -> bool {
         matches!(self, Transport::Pci { .. })
     }
+
+    /// Reads the device interrupt status. Reading it acknowledges the
+    /// interrupt, so the transport line drops.
+    pub fn isr_status(&self) -> u8 {
+        match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Transport::Pci { io } => unsafe { port::inb(io + 0x13) },
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            Transport::Pci { .. } => 0,
+            Transport::Mmio { base } => mmio_r32(base, 0x060) as u8,
+        }
+    }
 }
 
 /// A split virtqueue in legacy layout (descriptors, available ring, then
@@ -371,9 +385,22 @@ pub mod pci {
         }
     }
 
+    /// Finds a legacy VirtIO device and returns its I/O base and interrupt
+    /// line (PCI configuration byte `0x3c`, which QEMU fills with the GSI).
+    pub fn find_legacy_irq(device: u16) -> Option<(u16, u8)> {
+        let (io, bus, slot, func) = scan(device)?;
+        let line = (read32(bus, slot, func, 0x3c) & 0xff) as u8;
+        Some((io, line))
+    }
+
     /// Finds a legacy VirtIO device (vendor 0x1af4) with PCI `device` id,
     /// enables I/O decoding and bus mastering and returns its I/O base.
     pub fn find_legacy(device: u16) -> Option<u16> {
+        scan(device).map(|(io, ..)| io)
+    }
+
+    /// Scan result: I/O base and the PCI address of the function.
+    fn scan(device: u16) -> Option<(u16, u8, u8, u8)> {
         for bus in 0..=255u8 {
             for slot in 0..32u8 {
                 for func in 0..8u8 {
@@ -391,7 +418,7 @@ pub mod pci {
                         }
                         let cmd = read32(bus, slot, func, 0x04);
                         write32(bus, slot, func, 0x04, cmd | 0x5);
-                        return Some((bar0 & 0xfffc) as u16);
+                        return Some(((bar0 & 0xfffc) as u16, bus, slot, func));
                     }
                     if func == 0 && read32(bus, slot, 0, 0x0c) & (1 << 23) == 0 {
                         break;

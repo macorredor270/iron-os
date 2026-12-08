@@ -21,6 +21,8 @@ static GICD: AtomicU64 = AtomicU64::new(0);
 static GICC: AtomicU64 = AtomicU64::new(0);
 /// GIC interrupt ID of the console UART (0: polled).
 static UART_IRQ: AtomicU64 = AtomicU64::new(0);
+/// GIC interrupt ID of the network device (0: polling only).
+static NETWORK_IRQ: AtomicU64 = AtomicU64::new(0);
 
 /// Saved state, lowest address first (matches the assembly below).
 #[repr(C)]
@@ -345,6 +347,59 @@ pub fn enable_console_interrupts() -> Result<u32, &'static str> {
     Ok(id)
 }
 
+/// Routes the virtio-mmio network interrupt (GIC SPI from the Device Tree).
+pub fn enable_network_irq(id: u32) -> Result<(), &'static str> {
+    if id < 32 || id >= 1020 {
+        return Err("network interrupt is not an SPI");
+    }
+    let gicd = GICD.load(Ordering::Relaxed);
+    if gicd == 0 {
+        return Err("GIC not initialized");
+    }
+    // Publish the ID before enabling: the device may already have an
+    // interrupt pending, and the first delivery must find a handler that can
+    // acknowledge it instead of storming an unhandled level line.
+    NETWORK_IRQ.store(id as u64, Ordering::Release);
+    // SAFETY: GICv2 distributor byte registers for this ID: priority and
+    // target CPU 0; then the set-enable bit.
+    unsafe {
+        ((gicd + 0x400 + id as u64) as *mut u8).write_volatile(0xa0);
+        ((gicd + 0x800 + id as u64) as *mut u8).write_volatile(1);
+    }
+    mmio_write(gicd + 0x100 + 4 * (id as u64 / 32), 1 << (id % 32));
+    Ok(())
+}
+
+/// Enables or disables one SPI in the GIC distributor.
+fn set_spi_enabled(id: u32, enabled: bool) {
+    let gicd = GICD.load(Ordering::Relaxed);
+    if gicd == 0 || !(32..1020).contains(&id) {
+        return;
+    }
+    let word = 4 * (id as u64 / 32);
+    let bit = 1u32 << (id % 32);
+    // GICD_ISENABLER (0x100) enables and GICD_ICENABLER (0x180) disables:
+    // writing a zero to the enable register does not clear the bit.
+    if enabled {
+        mmio_write(gicd + 0x100 + word, bit);
+    } else {
+        mmio_write(gicd + 0x180 + word, bit);
+    }
+}
+
+/// Masks the network SPI until the stack drains the device.
+pub fn mask_network_irq() {
+    set_spi_enabled(NETWORK_IRQ.load(Ordering::Relaxed) as u32, false);
+}
+
+/// Rearms the network SPI after `poll` drained the device.
+pub fn rearm_network() {
+    let id = NETWORK_IRQ.load(Ordering::Relaxed) as u32;
+    if id != 0 {
+        set_spi_enabled(id, true);
+    }
+}
+
 pub fn idle() {
     // SAFETY: IRQs are unmasked; the next tick resumes execution.
     unsafe { asm!("wfi", options(nomem, nostack)) };
@@ -361,6 +416,11 @@ fn irq(from_user: bool) {
     mmio_write(gicc + 0x10, acknowledge); // EOI before a possible switch
     if id as u64 == UART_IRQ.load(Ordering::Relaxed) && id != 0 {
         crate::uart_interrupt();
+    } else if id as u64 == NETWORK_IRQ.load(Ordering::Relaxed) && id != 0 {
+        // Level-triggered SPI: acknowledge the device and mask the line until
+        // the network thread has drained it.
+        iron_core::net::irq();
+        mask_network_irq();
     } else if id == VIRTUAL_TIMER_PPI {
         TICKS.fetch_add(1, Ordering::Relaxed);
         arm_timer();

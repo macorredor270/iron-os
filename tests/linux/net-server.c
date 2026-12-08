@@ -11,6 +11,8 @@
 
 #define TCP_PORT 45678
 #define UDP_PORT 45679
+#define TCP6_PORT 45680
+#define UDP6_PORT 45681
 
 static int fail(const char *what) {
     fprintf(stderr, "NET-SERVER-FAIL %s errno=%d\n", what, errno);
@@ -158,11 +160,89 @@ int main(void) {
         msg_from.sin_addr.s_addr != htonl(0x7f000001) || ntohs(msg_from.sin_port) == 0)
         return fail("recvmsg-udp-address");
 
+    /* H10.6: IPv6 loopback (::1) through AF_INET6 sockets. */
+    int listener6 = socket(AF_INET6, SOCK_STREAM, 0);
+    if (listener6 < 0) return fail("socket6-listener");
+    struct sockaddr_in6 addr6;
+    memset(&addr6, 0, sizeof addr6);
+    addr6.sin6_family = AF_INET6;
+    addr6.sin6_port = htons(TCP6_PORT);
+    if (inet_pton(AF_INET6, "::1", &addr6.sin6_addr) != 1) return fail("inet-pton6");
+    if (bind(listener6, (struct sockaddr *)&addr6, sizeof addr6) < 0) return fail("bind6");
+    if (listen(listener6, 4) < 0) return fail("listen6");
+
+    option_len = sizeof option;
+    if (getsockopt(listener6, SOL_SOCKET, SO_DOMAIN, &option, &option_len) < 0 ||
+        option != AF_INET6)
+        return fail("getsockopt-domain6");
+
+    struct sockaddr_in6 bound6;
+    socklen_t bound6_len = sizeof bound6;
+    if (getsockname(listener6, (struct sockaddr *)&bound6, &bound6_len) < 0)
+        return fail("getsockname6");
+    if (bound6.sin6_family != AF_INET6 || ntohs(bound6.sin6_port) != TCP6_PORT ||
+        bound6_len != sizeof(struct sockaddr_in6))
+        return fail("getsockname6-value");
+
+    int client6 = socket(AF_INET6, SOCK_STREAM, 0);
+    if (client6 < 0) return fail("socket6-client");
+    if (connect(client6, (struct sockaddr *)&addr6, sizeof addr6) < 0) return fail("connect6");
+
+    struct sockaddr_in6 peer6;
+    socklen_t peer6_len = sizeof peer6;
+    int server6 = accept(listener6, (struct sockaddr *)&peer6, &peer6_len);
+    if (server6 < 0) return fail("accept6");
+    if (peer6_len != sizeof(struct sockaddr_in6) || peer6.sin6_family != AF_INET6 ||
+        memcmp(&peer6.sin6_addr, &addr6.sin6_addr, sizeof addr6.sin6_addr) != 0 ||
+        ntohs(peer6.sin6_port) == 0)
+        return fail("accept6-address");
+
+    if (send(client6, "v6", 2, 0) != 2) return fail("send6");
+    n = recv(server6, buffer, sizeof buffer, 0);
+    if (n != 2 || memcmp(buffer, "v6", 2) != 0) return fail("recv6");
+    if (send(server6, "ok", 2, 0) != 2) return fail("send6-server");
+    n = recv(client6, buffer, sizeof buffer, 0);
+    if (n != 2 || memcmp(buffer, "ok", 2) != 0) return fail("recv6-client");
+
+    int udp_server6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (udp_server6 < 0) return fail("socket6-udp");
+    struct sockaddr_in6 udp6 = addr6;
+    udp6.sin6_port = htons(UDP6_PORT);
+    if (bind(udp_server6, (struct sockaddr *)&udp6, sizeof udp6) < 0)
+        return fail("bind6-udp");
+
+    int udp_client6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (udp_client6 < 0) return fail("socket6-udp-client");
+    if (sendto(udp_client6, "v6d", 3, 0, (struct sockaddr *)&udp6, sizeof udp6) != 3)
+        return fail("sendto6-udp");
+
+    struct sockaddr_in6 from6;
+    socklen_t from6_len = sizeof from6;
+    n = recvfrom(udp_server6, buffer, sizeof buffer, 0, (struct sockaddr *)&from6, &from6_len);
+    if (n != 3 || memcmp(buffer, "v6d", 3) != 0) return fail("recvfrom6-udp");
+    if (from6.sin6_family != AF_INET6 ||
+        memcmp(&from6.sin6_addr, &addr6.sin6_addr, sizeof addr6.sin6_addr) != 0)
+        return fail("recvfrom6-address");
+
+    /* A socket of one family must reject the other family's address. */
+    int mixed = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    if (connect(mixed, (struct sockaddr *)&addr6, sizeof addr6) >= 0 ||
+        (errno != EINVAL && errno != EAFNOSUPPORT))
+        return fail("connect-family-mismatch");
+    close(mixed);
+
     close(server);
     close(client);
     close(listener);
     close(udp_server);
     close(udp_client);
-    printf("NET-SERVER-OK tcp=127.0.0.1:%d udp=127.0.0.1:%d\n", TCP_PORT, UDP_PORT);
+    close(server6);
+    close(client6);
+    close(listener6);
+    close(udp_server6);
+    close(udp_client6);
+    printf("NET-SERVER-OK tcp=127.0.0.1:%d udp=127.0.0.1:%d tcp6=[::1]:%d udp6=[::1]:%d\n",
+           TCP_PORT, UDP_PORT, TCP6_PORT, UDP6_PORT);
     return 0;
 }

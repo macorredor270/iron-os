@@ -186,6 +186,181 @@ fn parse_grid_tracks(value: &str, em: i32) -> Vec<GridTrack> {
     tracks
 }
 
+/// One side of `grid-column`/`grid-row`: a line, a span or `auto`.
+enum GridLine {
+    Auto,
+    Number(u8),
+    Span(u8),
+}
+
+fn grid_line(text: &str) -> Option<GridLine> {
+    let mut words = text.split_ascii_whitespace();
+    let mut first = words.next()?;
+    let mut span = false;
+    if first.eq_ignore_ascii_case("span") {
+        span = true;
+        first = words.next()?;
+    }
+    if words.next().is_some() {
+        return None;
+    }
+    if first.eq_ignore_ascii_case("auto") && !span {
+        return Some(GridLine::Auto);
+    }
+    let (value, rest) = parse_number(first)?;
+    if !rest.trim().is_empty() || value < 1000 {
+        return None;
+    }
+    let line = u8::try_from((value / 1000).min(6)).ok()?;
+    Some(if span {
+        GridLine::Span(line.max(1))
+    } else {
+        GridLine::Number(line)
+    })
+}
+
+/// One placement pair: `start`, `span N`, `start / end` or `start / span N`.
+fn grid_pair(first: &str, second: Option<&str>) -> Option<(u8, u8)> {
+    if first.is_empty() {
+        return None;
+    }
+    let mut start = 0u8;
+    let mut span = 1u8;
+    match grid_line(first)? {
+        GridLine::Number(line) => start = line,
+        GridLine::Span(lines) => span = lines,
+        GridLine::Auto => {}
+    }
+    if let Some(second) = second {
+        match grid_line(second)? {
+            GridLine::Span(lines) => span = lines,
+            GridLine::Number(end) if start > 0 => span = end.saturating_sub(start).clamp(1, 6),
+            _ => {}
+        }
+    }
+    Some((start, span.max(1)))
+}
+
+/// `grid-column` / `grid-row`: `auto`, `N`, `span N`, `N / span M`, `N / M`.
+fn parse_grid_placement(value: &str) -> Option<(u8, u8)> {
+    match value.split_once('/') {
+        Some((a, b)) => grid_pair(a.trim(), Some(b.trim())),
+        None => grid_pair(value.trim(), None),
+    }
+}
+
+/// FNV-1a hash of an area identifier; 0 for anything that is not one.
+fn area_hash(name: &str) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    let mut len = 0usize;
+    for byte in name.bytes() {
+        if !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
+            return 0;
+        }
+        len += 1;
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if len == 0 || hash == 0 { 0 } else { hash }
+}
+
+/// `grid-area: <name>` (a single identifier).
+fn area_name(value: &str) -> Option<u32> {
+    let value = value.trim();
+    if value.is_empty() || value.contains('/') || value.split_ascii_whitespace().count() != 1 {
+        return None;
+    }
+    let hash = area_hash(value);
+    if hash == 0 { None } else { Some(hash) }
+}
+
+struct GridAreas {
+    names: [u32; 8],
+    count: u8,
+    cells: [[u8; 6]; 6],
+    rows: u8,
+    cols: u8,
+}
+
+/// `grid-template-areas`: quoted rows of area names; `.` is an empty cell.
+fn parse_grid_areas(value: &str) -> Option<GridAreas> {
+    let mut names = [0u32; 8];
+    let mut count = 0u8;
+    let mut cells = [[0u8; 6]; 6];
+    let (mut rows, mut cols) = (0usize, 0usize);
+    let bytes = value.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let quote = bytes[index];
+        if quote != b'"' && quote != b'\'' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index] != quote {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let row = &value[start..index];
+        index += 1;
+        if rows >= 6 {
+            continue;
+        }
+        let mut column = 0usize;
+        for token in row.split_ascii_whitespace() {
+            if column >= 6 {
+                break;
+            }
+            if token != "." {
+                let hash = area_hash(token);
+                if hash != 0 {
+                    let mut slot = names[..usize::from(count)]
+                        .iter()
+                        .position(|&name| name == hash);
+                    if slot.is_none() && count < 8 {
+                        names[usize::from(count)] = hash;
+                        slot = Some(usize::from(count));
+                        count += 1;
+                    }
+                    if let Some(slot) = slot {
+                        cells[rows][column] = slot as u8 + 1;
+                    }
+                }
+            }
+            column += 1;
+        }
+        rows += 1;
+        cols = cols.max(column);
+    }
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some(GridAreas {
+        names,
+        count,
+        cells,
+        rows: rows as u8,
+        cols: cols as u8,
+    })
+}
+
+/// `grid-area`: `row-start / column-start / row-end / column-end`.
+fn parse_grid_area(value: &str) -> Option<((u8, u8), (u8, u8))> {
+    let parts: Vec<&str> = value.split('/').map(str::trim).collect();
+    if parts.is_empty() || parts.len() > 4 || parts[0].is_empty() {
+        return None;
+    }
+    let row = grid_pair(parts[0], parts.get(2).copied())?;
+    let column = match parts.get(1) {
+        Some(column) if !column.is_empty() => grid_pair(column, parts.get(3).copied())?,
+        _ => (0, 1),
+    };
+    Some((row, column))
+}
+
 /// Colour of a `box-shadow` value, including `rgb()`/`rgba()` with spaces.
 fn shadow_color(value: &str) -> Option<Color> {
     let lower = value.to_ascii_lowercase();
@@ -995,12 +1170,34 @@ pub struct ComputedStyle {
     /// `grid-template-columns` (up to six tracks).
     pub grid_columns: [GridTrack; 6],
     pub grid_column_count: u8,
+    /// `grid-template-rows` (up to six tracks).
+    pub grid_rows: [GridTrack; 6],
+    pub grid_row_count: u8,
+    /// `grid-column`/`grid-row`: 1-based start line (0: auto) and span.
+    pub grid_column_start: u8,
+    pub grid_column_span: u8,
+    pub grid_row_start: u8,
+    pub grid_row_span: u8,
+    /// `grid-auto-flow: column` (items fill columns before rows).
+    pub grid_flow_column: bool,
+    /// `grid-template-areas`: up to eight area names (32-bit FNV hashes,
+    /// 0 means no name) and a 6×6 map of cells (index + 1 into the names,
+    /// 0 means empty).
+    pub grid_area_names: [u32; 8],
+    pub grid_area_name_count: u8,
+    pub grid_area_cells: [[u8; 6]; 6],
+    pub grid_area_rows: u8,
+    pub grid_area_cols: u8,
+    /// `grid-area: <name>`: hash of the requested area (0: none).
+    pub grid_area_name: u32,
     pub vertical_align: VerticalAlign,
     /// `border-spacing` in px (inherited; one value for both axes).
     pub border_spacing: i32,
     pub position: Position,
     /// `top`, `right`, `bottom`, `left` (for positioned boxes).
     pub offsets: [Length; 4],
+    /// `z-index`: paint order for positioned boxes (`None`: auto).
+    pub z_index: Option<i32>,
     /// `display: flex`: the box lays its children out as flex items.
     pub flex_container: bool,
     pub flex: Flex,
@@ -1044,10 +1241,24 @@ impl ComputedStyle {
         grid_container: false,
         grid_columns: [GridTrack::AUTO; 6],
         grid_column_count: 0,
+        grid_rows: [GridTrack::AUTO; 6],
+        grid_row_count: 0,
+        grid_column_start: 0,
+        grid_column_span: 1,
+        grid_row_start: 0,
+        grid_row_span: 1,
+        grid_flow_column: false,
+        grid_area_names: [0; 8],
+        grid_area_name_count: 0,
+        grid_area_cells: [[0; 6]; 6],
+        grid_area_rows: 0,
+        grid_area_cols: 0,
+        grid_area_name: 0,
         vertical_align: VerticalAlign::Baseline,
         border_spacing: 0,
         position: Position::Static,
         offsets: [Length::Auto; 4],
+        z_index: None,
         flex_container: false,
         flex: Flex::INITIAL,
         grow: 0,
@@ -1182,12 +1393,51 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 style.grid_column_count = count as u8;
             }
         }
-        "grid-template-rows"
-        | "grid-template-areas"
-        | "grid-auto-flow"
-        | "grid-column"
-        | "grid-row" => {
-            // Accepted but not laid out yet: the columns and source order win.
+        "grid-template-rows" => {
+            let tracks = parse_grid_tracks(value, em);
+            if !tracks.is_empty() {
+                let count = tracks.len().min(6);
+                style.grid_rows = [GridTrack::AUTO; 6];
+                style.grid_rows[..count].copy_from_slice(&tracks[..count]);
+                style.grid_row_count = count as u8;
+            }
+        }
+        "grid-column" => {
+            if let Some((start, span)) = parse_grid_placement(value) {
+                style.grid_column_start = start;
+                style.grid_column_span = span;
+            }
+        }
+        "grid-row" => {
+            if let Some((start, span)) = parse_grid_placement(value) {
+                style.grid_row_start = start;
+                style.grid_row_span = span;
+            }
+        }
+        "grid-auto-flow" => {
+            style.grid_flow_column = words.iter().any(|word| word.eq_ignore_ascii_case("column"));
+        }
+        "grid-area" => {
+            if let Some(hash) = area_name(value) {
+                style.grid_area_name = hash;
+            } else if let Some((row, column)) = parse_grid_area(value) {
+                style.grid_row_start = row.0;
+                style.grid_row_span = row.1;
+                style.grid_column_start = column.0;
+                style.grid_column_span = column.1;
+            }
+        }
+        "grid-template-areas" => {
+            if let Some(areas) = parse_grid_areas(value) {
+                style.grid_area_names = areas.names;
+                style.grid_area_name_count = areas.count;
+                style.grid_area_cells = areas.cells;
+                style.grid_area_rows = areas.rows;
+                style.grid_area_cols = areas.cols;
+                // The named rows and columns are part of the explicit grid.
+                style.grid_row_count = style.grid_row_count.max(areas.rows);
+                style.grid_column_count = style.grid_column_count.max(areas.cols);
+            }
         }
         "color" => {
             if let Some(c) = parse_color(value) {
@@ -1329,6 +1579,15 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 "absolute" => Position::Absolute,
                 "fixed" => Position::Fixed,
                 _ => return,
+            }
+        }
+        "z-index" => {
+            if lower == "auto" {
+                style.z_index = None;
+            } else if let Some((n, "")) = parse_number(&lower)
+                && n % 1000 == 0
+            {
+                style.z_index = Some((n / 1000).clamp(-10_000, 10_000));
             }
         }
         "top" | "right" | "bottom" | "left" => {
@@ -1613,6 +1872,12 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
             style.grid_container = source.grid_container;
             style.grid_columns = source.grid_columns;
             style.grid_column_count = source.grid_column_count;
+            style.grid_rows = source.grid_rows;
+            style.grid_row_count = source.grid_row_count;
+            style.grid_column_start = source.grid_column_start;
+            style.grid_column_span = source.grid_column_span;
+            style.grid_row_start = source.grid_row_start;
+            style.grid_row_span = source.grid_row_span;
         }
         "color" => style.color = source.color,
         "background" | "background-color" => style.background = source.background,
@@ -1629,6 +1894,22 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "right" => style.offsets[1] = source.offsets[1],
         "bottom" => style.offsets[2] = source.offsets[2],
         "left" => style.offsets[3] = source.offsets[3],
+        "z-index" => style.z_index = source.z_index,
+        "grid-auto-flow" => style.grid_flow_column = source.grid_flow_column,
+        "grid-area" => {
+            style.grid_row_start = source.grid_row_start;
+            style.grid_row_span = source.grid_row_span;
+            style.grid_column_start = source.grid_column_start;
+            style.grid_column_span = source.grid_column_span;
+            style.grid_area_name = source.grid_area_name;
+        }
+        "grid-template-areas" => {
+            style.grid_area_names = source.grid_area_names;
+            style.grid_area_name_count = source.grid_area_name_count;
+            style.grid_area_cells = source.grid_area_cells;
+            style.grid_area_rows = source.grid_area_rows;
+            style.grid_area_cols = source.grid_area_cols;
+        }
         "float" => style.float = source.float,
         "visibility" => style.visible = source.visible,
         "opacity" => style.opacity = source.opacity,
@@ -2282,7 +2563,7 @@ mod tests {
              @media (forced-colors: active) { body { font-size: 6px } }\n\
              @media (prefers-color-scheme: dark) { body { color: #00ff00 } }",
         );
-        let narrow = cascade_with(&d, &ua, &[author.clone()], 500, 400);
+        let narrow = cascade_with(&d, &ua, core::slice::from_ref(&author), 500, 400);
         let b = narrow.get(body).unwrap();
         assert_eq!(b.color, Color::rgb(255, 0, 0));
         assert_eq!(b.font_size, 16);
@@ -2331,5 +2612,91 @@ mod tests {
         let s = map.get(div).unwrap();
         assert_eq!(s.font_size, 13);
         assert_eq!(s.color, Color::rgb(0x12, 0x34, 0x56));
+    }
+
+    #[test]
+    fn grid_placement_parses_lines_spans_and_auto() {
+        assert_eq!(parse_grid_placement("2"), Some((2, 1)));
+        assert_eq!(parse_grid_placement("1 / 3"), Some((1, 2)));
+        assert_eq!(parse_grid_placement("span 2"), Some((0, 2)));
+        assert_eq!(parse_grid_placement("2 / span 2"), Some((2, 2)));
+        assert_eq!(parse_grid_placement("auto"), Some((0, 1)));
+        assert_eq!(parse_grid_placement("auto / auto"), Some((0, 1)));
+        assert_eq!(parse_grid_placement(" 3 "), Some((3, 1)));
+        assert_eq!(parse_grid_placement(""), None);
+        assert_eq!(parse_grid_placement("foo"), None);
+        assert_eq!(parse_grid_placement("1 / bar"), None);
+    }
+
+    #[test]
+    fn grid_rows_and_placement_reach_the_computed_style() {
+        let mut style = ComputedStyle::INITIAL;
+        let parent = ComputedStyle::INITIAL;
+        apply(&mut style, &parent, "display", "grid");
+        apply(&mut style, &parent, "grid-template-rows", "40px 1fr");
+        apply(&mut style, &parent, "grid-column", "2 / span 2");
+        apply(&mut style, &parent, "grid-row", "3");
+        assert!(style.grid_container);
+        assert_eq!(style.grid_row_count, 2);
+        assert_eq!(style.grid_rows[0].length, Length::Px(40));
+        assert_eq!(style.grid_rows[1].fr, 1000);
+        assert_eq!((style.grid_column_start, style.grid_column_span), (2, 2));
+        assert_eq!((style.grid_row_start, style.grid_row_span), (3, 1));
+    }
+
+    #[test]
+    fn grid_area_and_auto_flow_are_parsed() {
+        let mut style = ComputedStyle::INITIAL;
+        let parent = ComputedStyle::INITIAL;
+        apply(&mut style, &parent, "grid-area", "1 / 2 / 3 / 4");
+        assert_eq!((style.grid_row_start, style.grid_row_span), (1, 2));
+        assert_eq!((style.grid_column_start, style.grid_column_span), (2, 2));
+        apply(&mut style, &parent, "grid-auto-flow", "column");
+        assert!(style.grid_flow_column);
+        apply(&mut style, &parent, "grid-auto-flow", "row dense");
+        assert!(!style.grid_flow_column);
+    }
+
+    #[test]
+    fn grid_template_areas_map_names_to_cells() {
+        let mut style = ComputedStyle::INITIAL;
+        let parent = ComputedStyle::INITIAL;
+        apply(
+            &mut style,
+            &parent,
+            "grid-template-areas",
+            "'head head' 'side main'",
+        );
+        assert_eq!((style.grid_area_rows, style.grid_area_cols), (2, 2));
+        assert_eq!(style.grid_area_name_count, 3);
+        assert_eq!((style.grid_row_count, style.grid_column_count), (2, 2));
+        apply(&mut style, &parent, "grid-area", "main");
+        assert_eq!(style.grid_area_name, area_hash("main"));
+        assert_ne!(area_hash("head"), area_hash("side"));
+    }
+
+    #[test]
+    fn overflow_hidden_marks_the_box_as_clipping() {
+        let mut style = ComputedStyle::INITIAL;
+        let parent = ComputedStyle::INITIAL;
+        apply(&mut style, &parent, "overflow", "hidden");
+        assert!(style.clips);
+        apply(&mut style, &parent, "overflow-y", "visible");
+        assert!(!style.clips);
+    }
+
+    #[test]
+    fn z_index_parses_auto_and_integers() {
+        let mut style = ComputedStyle::INITIAL;
+        let parent = ComputedStyle::INITIAL;
+        apply(&mut style, &parent, "z-index", "3");
+        assert_eq!(style.z_index, Some(3));
+        apply(&mut style, &parent, "z-index", "-2");
+        assert_eq!(style.z_index, Some(-2));
+        apply(&mut style, &parent, "z-index", "auto");
+        assert_eq!(style.z_index, None);
+        apply(&mut style, &parent, "z-index", "7");
+        apply(&mut style, &parent, "z-index", "1.5");
+        assert_eq!(style.z_index, Some(7), "a fractional value is ignored");
     }
 }

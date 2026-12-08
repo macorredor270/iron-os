@@ -55,9 +55,12 @@ gcc -O2 -o "$OUT/hello-dyn" "$ROOT/tests/linux/hello-dyn.c" \
 # default search path, with no rpath in the program.
 gcc -O2 -o "$OUT/hello-dyn-lib" "$ROOT/tests/linux/hello-dyn.c" \
     -Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2
+# Lazy anonymous reservations: V8 reserves its code range and pointer table
+# without committing physical pages.
+gcc -O2 -static -o "$OUT/lazy-mmap" "$ROOT/tests/linux/lazy-mmap.c"
 
 cp "$ROOT/platforms/x86_64/target/x86_64-unknown-none/release/iron" "$OUT/iso/boot/iron.elf"
-cp "$OUT/glibc-threads-static" "$OUT/glibc-threads-dyn" "$OUT/hello-dyn" "$OUT/hello-dyn-lib" "$OUT/iso/boot/"
+cp "$OUT/glibc-threads-static" "$OUT/glibc-threads-dyn" "$OUT/hello-dyn" "$OUT/hello-dyn-lib" "$OUT/lazy-mmap" "$OUT/iso/boot/"
 cp "$ld_so" "$OUT/iso/boot/ld-linux-x86-64.so.2"
 cp "$libc" "$OUT/iso/boot/libc.so.6"
 cat > "$OUT/iso/boot/grub/grub.cfg" <<'CFG'
@@ -69,6 +72,7 @@ menuentry "IRON OS H9 glibc test" {
     module2 /boot/glibc-threads-dyn glibc-threads-dyn
     module2 /boot/hello-dyn hello-dyn
     module2 /boot/hello-dyn-lib hello-dyn-lib
+    module2 /boot/lazy-mmap lazy-mmap
     module2 /boot/ld-linux-x86-64.so.2 ld-linux-x86-64.so.2
     module2 /boot/libc.so.6 libc.so.6
     boot
@@ -79,6 +83,7 @@ grub-mkrescue -o "$OUT/test.iso" "$OUT/iso" >/dev/null 2>&1
 log="$ROOT/build/h9-glibc.log"
 set +e
 (sleep 9; printf 'run glibc-threads-static\r'; sleep 10; printf 'run glibc-threads-dyn\r'; sleep 10; \
+    printf 'run lazy-mmap\r'; sleep 6; \
     printf 'mkdir -p /lib64 /lib /lib/x86_64-linux-gnu /usr/lib\r'; sleep 1; \
     printf 'ln -s /bin/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2\r'; sleep 1; \
     printf 'ln -s /bin/libc.so.6 /lib/libc.so.6\r'; sleep 1; \
@@ -112,3 +117,9 @@ expect "x86_64 dynamically linked program through ld-linux (relocation, malloc, 
 # found through the loader's default search path (/lib, /usr/lib, multiarch).
 expect "x86_64 /lib64 interpreter and libc found by the default loader search" "$log" \
     "DINAMICO: argv[0]=hello-dyn-lib argc=1 malloc dinámico ok"
+# 512 MiB reserved PROT_NONE, 128 MiB of demand-zero pages touched: the
+# reservation must not consume physical memory up front.
+expect "x86_64 demand-zero anonymous reservations (lazy mmap, mprotect, faults)" "$log" \
+    "LAZY: reserva=512MiB commit=49 suma=" \
+    "LAZY-FIN" \
+    "[exit code 0]"

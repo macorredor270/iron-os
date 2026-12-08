@@ -831,7 +831,10 @@ pub fn dup3(process: &mut Process, old: u64, new: u64, flags: Option<u64>) -> i6
             };
         }
         let close_on_exec = flags.is_some_and(|flags| flags as u32 & O_CLOEXEC != 0);
-        process.files.lock().put(new_fd as usize, file, close_on_exec);
+        process
+            .files
+            .lock()
+            .put(new_fd as usize, file, close_on_exec);
         Ok(new_fd as i64)
     })())
 }
@@ -850,7 +853,8 @@ pub fn fcntl(process: &mut Process, fd: u64, command: u64, argument: u64) -> i64
         match command {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 process
-                    .files.lock()
+                    .files
+                    .lock()
                     .insert(file, command == F_DUPFD_CLOEXEC, argument as usize)
             }
             F_GETFD => Ok(process.files.lock().slots[index]
@@ -1092,7 +1096,8 @@ impl Drop for FbHandle {
 /// True when `fd` is `/dev/fb0`.
 pub fn is_framebuffer(process: &Process, fd: u64) -> bool {
     process
-        .files.lock()
+        .files
+        .lock()
         .get(fd)
         .is_ok_and(|file| file.device == Some(Device::Framebuffer))
 }

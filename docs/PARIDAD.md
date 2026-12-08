@@ -6,9 +6,13 @@ Esto es lo que falta para que una web moderna funcione **entera**, no solo para 
 
 ## 1. Red de navegador real (lo primero)
 
-- [ ] **Cookies completas**: `iron-net` ya tiene jar, dominio, path, expiración y `Secure`, y envía `Cookie`/recoge `Set-Cookie` entre peticiones del mismo cliente; falta `document.cookie` para JavaScript y persistencia entre sesiones.
+- [x] **`document.cookie`** conectado al jar real: lectura del `Cookie` de la página y escritura que pasa por `Loader::set_cookie` (una asignación por sentencia, como el estándar).
+- [x] **`HttpOnly`**: el jar lo parsea y `document.cookie` no muestra esas cookies; las peticiones sí las envían.
+- [ ] **Cookies completas**: faltan `SameSite` (se ignora en peticiones cross-site), visibilidad por path/dominio en JS y persistencia entre sesiones.
 - [x] **Cabeceras de petición propias** en `fetch` y XHR (se envían al servidor; `Host`, `Content-Length`, `Content-Type`, `Cookie` y `Connection` los fija el cliente).
-- [ ] **CORS**: hoy IRON no bloquea peticiones cross-origin, así que tampoco hay preflight `OPTIONS` ni credenciales; falta aplicar la política y exponer cabeceras de respuesta.
+- [x] **CORS simple**: una petición cross-origin se rechaza si la respuesta no trae `Access-Control-Allow-Origin: *` o el origen exacto de la página; mismo origen y páginas locales pasan siempre.
+- [x] **Cabeceras de respuesta en `fetch`/XHR**: `Response.headers.get/has` y `getAllResponseHeaders` ven las cabeceras reales.
+- [ ] **CORS completo**: preflight `OPTIONS` para cabeceras no simples, `Allow-Credentials`, filtrado por `Expose-Headers` y `Origin` en la petición.
 - [ ] **Fetch/XHR asíncronos de verdad**: hoy la petición se resuelve por rondas síncronas; las webs grandes encadenan decenas y necesitan streaming, `AbortController`, `Headers`, `URLSearchParams` y `FormData`.
 - [ ] **HTTP/2 y compresión** (gzip/Brotli), redirects completos, caché HTTP y `ETag`. Sin HTTP/2 muchos sitios modernos negocian peor o van lentos.
 - [ ] **WebSocket y SSE** para apps en vivo.
@@ -63,6 +67,6 @@ Para no confundir lo pendiente con lo hecho:
 - HTML, CSS externo, layout de bloque/en línea, tablas, flexbox, floats, posicionamiento, `inline-block`, esquinas redondeadas, `object-fit`, `box-shadow`, grid básico y `@media` por viewport.
 - Tipografía proporcional propia (IRON Sans), PNG, JPEG, GIF, SVG y WebP.
 - TLS 1.3, HTTP y DNS.
-- Motor JavaScript `iron-js`: DOM, eventos, timers, promesas, `Error`, `fetch`/XHR GET y POST, EME Clear Key.
+- Motor JavaScript `iron-js`: DOM, eventos, timers, promesas, `Error`, `fetch`/XHR con GET, POST, PUT, PATCH y DELETE (cuerpo, `content-type` y cabeceras propias), cabeceras de respuesta, CORS simple, cookies con `HttpOnly`, y EME Clear Key.
 - Módulos ES: side-effect, con enlaces, namespace, default, combinado, multilínea, `export` de variables/funciones/async/class/default/listas, destructuring, re-exports, `export *`, `import()` literal y top-level `await` en la entrada.
 - Límites conocidos: sin top-level await en dependientes, sin `import()` con ruta no literal, sin CORS/cookies/cabeceras propias en la red.

@@ -290,10 +290,15 @@ const PRELUDE_JS: &str = r##"
     }
     return out;
   };
-  $iron_fetch_resolve = function (index, status, body, url, contentType) {
+  $iron_fetch_resolve = function (index, status, body, url, contentType, responseHeaders) {
     var request = fetchQueue[index];
     if (!request) return;
     var headers = {};
+    if (responseHeaders) {
+      for (var i = 0; i < responseHeaders.length; i += 1) {
+        headers[String(responseHeaders[i][0]).toLowerCase()] = String(responseHeaders[i][1]);
+      }
+    }
     if (contentType) headers["content-type"] = String(contentType);
     if (request.xhr) {
       var xhr = request.xhr;
@@ -356,6 +361,13 @@ const PRELUDE_JS: &str = r##"
     if (!this._headers) this._headers = {};
     this._headers[String(name).toLowerCase()] = String(value);
   };
+  IronXHR.prototype.getAllResponseHeaders = function () {
+    var out = "";
+    for (var name in (this._responseHeaders || {})) {
+      out += name + ": " + this._responseHeaders[name] + "\r\n";
+    }
+    return out;
+  };
   IronXHR.prototype.getResponseHeader = function (name) {
     var value = this._responseHeaders[String(name).toLowerCase()];
     return value === undefined ? null : value;
@@ -363,7 +375,7 @@ const PRELUDE_JS: &str = r##"
   IronXHR.prototype.send = function (body) {
     var xhr = this;
     var method = String(xhr._method).toUpperCase();
-    if (method !== "GET" && method !== "POST") {
+    if (["GET", "POST", "PUT", "PATCH", "DELETE"].indexOf(method) < 0) {
       setTimeout(function () {
         xhr.status = 0;
         xhr.readyState = 4;
@@ -532,6 +544,57 @@ pub fn run_page(dom: &mut Document, page_url: &str, loader: &mut dyn Loader) -> 
 /// Answers the fetch requests scripts queued, round after round (a `.then`
 /// callback may fetch again). Runs before the page's timers, like a browser
 /// event loop, so promise chains settle in order.
+/// `scheme://host[:port]` of an http(s) URL; `None` for file/local pages.
+fn origin_of(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let scheme = url[..scheme_end].to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let rest = &url[scheme_end + 3..];
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    Some(format!(
+        "{scheme}://{}",
+        rest[..host_end].to_ascii_lowercase()
+    ))
+}
+
+fn cors_allows(page_url: &str, target: &str, headers: &[(String, String)]) -> bool {
+    let (Some(page), Some(destination)) = (origin_of(page_url), origin_of(target)) else {
+        return true;
+    };
+    if page == destination {
+        return true;
+    }
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+        .map(|(_, value)| {
+            let value = value.trim();
+            value == "*" || value == page
+        })
+        .unwrap_or(false)
+}
+
+fn sync_cookies(
+    engine: &mut Engine,
+    page_url: &str,
+    loader: &mut Option<&mut dyn Loader>,
+    last: &mut String,
+) {
+    let Ok(Value::Str(value)) = engine.eval("document.cookie") else {
+        return;
+    };
+    let value = value.to_string();
+    if value == *last {
+        return;
+    }
+    if let Some(loader) = loader.as_mut() {
+        loader.set_cookie(page_url, &value);
+    }
+    *last = value;
+}
+
 fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
     for _ in 0..4 {
         let Ok(Value::Object(list)) = engine.eval("$iron_fetch_take()") else {
@@ -583,7 +646,10 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
             }
             let script = match resolve_source(page_url, &url) {
                 Some(Resolved::Network(target)) => {
-                    let post = (method == "POST").then(|| crate::browser::Post {
+                    let supported =
+                        matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE");
+                    let post = (supported && method != "GET").then(|| crate::browser::Post {
+                        method: method.clone(),
                         content_type: if content_type.is_empty() {
                             String::from("application/x-www-form-urlencoded")
                         } else {
@@ -592,27 +658,32 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                         body: body.clone().unwrap_or_default().into_bytes(),
                         headers: headers.clone(),
                     });
-                    let fetched = match method.as_str() {
-                        "GET" | "POST" => loader
+                    let fetched = if supported {
+                        loader
                             .as_mut()
-                            .and_then(|loader| loader.fetch(&target, post.as_ref()).ok()),
-                        _ => None,
+                            .and_then(|loader| loader.fetch(&target, post.as_ref()).ok())
+                    } else {
+                        None
                     };
                     match fetched {
+                        Some(fetched) if !cors_allows(page_url, &target, &fetched.headers) => {
+                            format!("$iron_fetch_reject({index}, \"bloqueado por CORS\")")
+                        }
                         Some(fetched) => {
                             let body = String::from_utf8_lossy(
                                 &fetched.body[..fetched.body.len().min(MAX_FETCH_BODY)],
                             )
                             .into_owned();
                             format!(
-                                "$iron_fetch_resolve({index}, {}, {}, {}, {})",
+                                "$iron_fetch_resolve({index}, {}, {}, {}, {}, {})",
                                 fetched.status,
                                 js_string(&body),
                                 js_string(&fetched.url),
-                                js_string(&fetched.content_type)
+                                js_string(&fetched.content_type),
+                                js_headers(&fetched.headers)
                             )
                         }
-                        None if method != "GET" && method != "POST" => format!(
+                        None if !supported => format!(
                             "$iron_fetch_reject({index}, {})",
                             js_string("método no soportado")
                         ),
@@ -632,7 +703,7 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                                 String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FETCH_BODY)])
                                     .into_owned();
                             format!(
-                                "$iron_fetch_resolve({index}, 200, {}, {}, \"\")",
+                                "$iron_fetch_resolve({index}, 200, {}, {}, \"\", [])",
                                 js_string(&body),
                                 js_string(&format!("file://{path}"))
                             )
@@ -651,6 +722,23 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
 }
 
 /// A JavaScript string literal (UTF-8 text, control characters escaped).
+/// Response headers as a JavaScript literal: `[["name", "value"], …]`.
+fn js_headers(headers: &[(String, String)]) -> String {
+    let mut out = String::from("[");
+    for (i, (name, value)) in headers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        out.push_str(&js_string(&name.to_ascii_lowercase()));
+        out.push(',');
+        out.push_str(&js_string(value));
+        out.push(']');
+    }
+    out.push(']');
+    out
+}
+
 fn js_string(text: &str) -> String {
     let mut out = String::from("\"");
     for character in text.chars() {
@@ -1263,6 +1351,17 @@ fn execute(
     engine.set_host(core::mem::take(dom));
     // Host APIs (EME feature detection…) before the page gets a chance to run.
     let _ = engine.eval(PRELUDE_JS);
+    let initial_cookies = loader
+        .as_mut()
+        .map(|loader| loader.cookies(page_url))
+        .unwrap_or_default();
+    if !initial_cookies.is_empty() {
+        let _ = engine.eval(&format!(
+            "document.cookie = {};",
+            js_string(&initial_cookies)
+        ));
+    }
+    let mut last_cookies = initial_cookies;
 
     let mut total = 0usize;
     for (index, source) in sources.into_iter().enumerate() {
@@ -1303,6 +1402,7 @@ fn execute(
                 Ok(()) => report.ran += 1,
                 Err(error) => report.errors.push(format!("{}: {error}", index + 1)),
             }
+            sync_cookies(&mut engine, page_url, &mut loader, &mut last_cookies);
             pump_fetches(&mut engine, page_url, &mut loader);
             continue;
         }
@@ -1320,12 +1420,14 @@ fn execute(
                 report.errors.push(message);
             }
         }
+        sync_cookies(&mut engine, page_url, &mut loader, &mut last_cookies);
         pump_fetches(&mut engine, page_url, &mut loader);
     }
     report
         .errors
         .extend(dispatch(&mut engine, "DOMContentLoaded"));
     report.errors.extend(dispatch(&mut engine, "load"));
+    sync_cookies(&mut engine, page_url, &mut loader, &mut last_cookies);
     pump_fetches(&mut engine, page_url, &mut loader);
     // Time does not pass for the host: every pending timer is due. Run a few
     // rounds so a callback that schedules another one still gets a turn.
@@ -1487,6 +1589,44 @@ mod tests {
             dom.text_content(element_with_id(&dom, "message")),
             "license-request"
         );
+    }
+
+    #[test]
+    fn cross_origin_fetch_without_cors_is_rejected() {
+        struct Cors;
+        impl Loader for Cors {
+            fn load(&mut self, _path: &str) -> Result<Vec<u8>, String> {
+                Err(String::from("no files"))
+            }
+            fn fetch(
+                &mut self,
+                url: &str,
+                _post: Option<&crate::browser::Post>,
+            ) -> Result<crate::browser::Fetched, String> {
+                Ok(crate::browser::Fetched {
+                    url: String::from(url),
+                    status: 200,
+                    content_type: String::from("text/plain"),
+                    body: Vec::from(&b"datos"[..]),
+                    security: String::from("sin cifrar"),
+                    headers: Vec::new(),
+                })
+            }
+        }
+        let source = "<body><p id='a'>hola</p><script>\
+            fetch('http://other.test/data').then(function (r) { return r.text(); })\
+            .then(function (t) { document.getElementById('a').textContent = t; })\
+            .catch(function (error) { document.getElementById('a').textContent = 'error:' + (error && error.message); });\
+        </script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_page(&mut dom, "http://iron.test/page.html", &mut Cors);
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(a), "error:bloqueado por CORS");
     }
 
     #[test]
@@ -2204,7 +2344,8 @@ mod external_tests {
             if url == "http://iron.test/data.json" {
                 let body = match post {
                     Some(post) => format!(
-                        "posted:{}:{}:{}",
+                        "{}:{}:{}:{}",
+                        post.method,
                         post.content_type,
                         String::from_utf8_lossy(&post.body),
                         post.headers
@@ -2221,6 +2362,13 @@ mod external_tests {
                     content_type: String::from("application/json"),
                     body: body.into_bytes(),
                     security: String::from("sin cifrar"),
+                    headers: Vec::from([
+                        (String::from("x-test"), String::from("yes")),
+                        (
+                            String::from("content-type"),
+                            String::from("application/json"),
+                        ),
+                    ]),
                 })
             } else {
                 Err(String::from("404"))
@@ -2231,8 +2379,9 @@ mod external_tests {
     #[test]
     fn fetch_resolves_json_relative_to_the_page() {
         let source = "<body><p id='a'>hola</p><script>\
-            fetch('data.json').then(function (response) { return response.json(); })\
-            .then(function (data) { document.getElementById('a').textContent = data.name; })\
+            var saved;\
+            fetch('data.json').then(function (response) { saved = response; return response.json(); })\
+            .then(function (data) { document.getElementById('a').textContent = data.name + ':' + saved.headers.get('X-Test'); })\
             .catch(function (error) { document.getElementById('a').textContent = 'error:' + (error && error.message); });\
         </script></body>";
         let mut dom = iron_html::parse(source).unwrap();
@@ -2243,7 +2392,7 @@ mod external_tests {
             .into_iter()
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
-        assert_eq!(dom.text_content(a), "iron");
+        assert_eq!(dom.text_content(a), "iron:yes");
     }
 
     #[test]
@@ -2263,7 +2412,29 @@ mod external_tests {
             .into_iter()
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
-        assert_eq!(dom.text_content(a), "posted:text/plain:x=1:x-test=yes");
+        assert_eq!(dom.text_content(a), "POST:text/plain:x=1:x-test=yes");
+    }
+
+    #[test]
+    fn fetch_sends_put_and_patch_methods() {
+        let source = "<body><p id='a'>hola</p><script>\
+            fetch('data.json', { method: 'PUT', body: 'y=2' })\
+            .then(function (response) { return response.text(); })\
+            .then(function (text) { document.getElementById('a').textContent = text; })\
+            .catch(function (error) { document.getElementById('a').textContent = 'error:' + error; });\
+        </script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_page(&mut dom, "http://iron.test/page.html", &mut Net);
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(
+            dom.text_content(a),
+            "PUT:application/x-www-form-urlencoded:y=2:"
+        );
     }
 
     #[test]
@@ -2285,6 +2456,40 @@ mod external_tests {
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
         assert_eq!(dom.text_content(a), "200:{\"name\":\"iron\"}");
+    }
+
+    #[test]
+    fn document_cookie_reads_the_jar_and_stores_writes() {
+        struct Cookies {
+            stored: Vec<String>,
+        }
+        impl Loader for Cookies {
+            fn load(&mut self, _path: &str) -> Result<Vec<u8>, String> {
+                Err(String::from("no files"))
+            }
+            fn cookies(&mut self, _url: &str) -> String {
+                String::from("a=1")
+            }
+            fn set_cookie(&mut self, _url: &str, cookie: &str) {
+                self.stored.push(String::from(cookie));
+            }
+        }
+        let source = "<body><p id='a'>hola</p><script>\
+            document.getElementById('a').textContent = document.cookie;\
+            document.cookie = 'b=2';\
+        </script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let mut loader = Cookies { stored: Vec::new() };
+        let report = run_page(&mut dom, "http://iron.test/page.html", &mut loader);
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(a), "a=1");
+        assert_eq!(loader.stored.len(), 1);
+        assert_eq!(loader.stored[0], "b=2");
     }
 
     #[test]

@@ -17,6 +17,7 @@ impl Drop for SocketHandle {
 }
 
 pub(super) const AF_INET: u16 = 2;
+pub(super) const AF_INET6: u16 = 10;
 pub(super) const SOCK_STREAM: u64 = 1;
 pub(super) const SOCK_DGRAM: u64 = 2;
 pub(super) const SOCK_TYPE_MASK: u64 = 0xf;
@@ -29,32 +30,43 @@ pub(super) fn socket_of(process: &Process, fd: u64) -> Result<(usize, Arc<OpenFi
     Ok((id, file))
 }
 
+/// Reads a `sockaddr_in` or `sockaddr_in6` from user memory.
 pub(super) fn read_sockaddr(
     user: &mut dyn UserSpace,
     address: u64,
     length: u64,
-) -> Result<(crate::net::Ip, u16), i64> {
+) -> Result<(crate::net::Addr, u16), i64> {
     if length < 8 {
         return Err(EINVAL);
     }
-    let mut raw = [0u8; 8];
-    if !user.copy_from_user(address, &mut raw) {
+    let mut raw = [0u8; 28];
+    let room = (length as usize).min(raw.len());
+    if !user.copy_from_user(address, &mut raw[..room]) {
         return Err(EFAULT);
     }
-    if u16::from_le_bytes([raw[0], raw[1]]) != AF_INET {
-        return Err(EAFNOSUPPORT);
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    match u16::from_le_bytes([raw[0], raw[1]]) {
+        AF_INET => Ok((crate::net::Addr::V4([raw[4], raw[5], raw[6], raw[7]]), port)),
+        AF_INET6 => {
+            // sin6_flowinfo and sin6_scope_id are not needed for `::1`.
+            if length < 24 {
+                return Err(EINVAL);
+            }
+            let mut ip: crate::net::Ipv6 = [0; 16];
+            ip.copy_from_slice(&raw[8..24]);
+            Ok((crate::net::Addr::V6(ip), port))
+        }
+        _ => Err(EAFNOSUPPORT),
     }
-    Ok((
-        [raw[4], raw[5], raw[6], raw[7]],
-        u16::from_be_bytes([raw[2], raw[3]]),
-    ))
 }
 
+/// Writes `sockaddr_in` or `sockaddr_in6` into user memory (the caller passes
+/// the buffer size in and gets the real length back).
 pub(super) fn write_sockaddr(
     user: &mut dyn UserSpace,
     address: u64,
     length_address: u64,
-    ip: crate::net::Ip,
+    addr: crate::net::Addr,
     port: u16,
 ) -> Result<(), i64> {
     if address == 0 {
@@ -65,12 +77,24 @@ pub(super) fn write_sockaddr(
         return Err(EFAULT);
     }
     let room = u32::from_le_bytes(len) as usize;
-    let mut raw = [0u8; 16];
-    raw[0..2].copy_from_slice(&AF_INET.to_le_bytes());
-    raw[2..4].copy_from_slice(&port.to_be_bytes());
-    raw[4..8].copy_from_slice(&ip);
-    if !user.copy_to_user(address, &raw[..room.min(16)])
-        || !user.copy_to_user(length_address, &16u32.to_le_bytes())
+    let mut raw = [0u8; 28];
+    let size = match addr {
+        crate::net::Addr::V4(ip) => {
+            raw[0..2].copy_from_slice(&AF_INET.to_le_bytes());
+            raw[2..4].copy_from_slice(&port.to_be_bytes());
+            raw[4..8].copy_from_slice(&ip);
+            16usize
+        }
+        crate::net::Addr::V6(ip) => {
+            raw[0..2].copy_from_slice(&AF_INET6.to_le_bytes());
+            raw[2..4].copy_from_slice(&port.to_be_bytes());
+            // sin6_flowinfo and sin6_scope_id stay zero.
+            raw[8..24].copy_from_slice(&ip);
+            28usize
+        }
+    };
+    if !user.copy_to_user(address, &raw[..room.min(size)])
+        || !user.copy_to_user(length_address, &(size as u32).to_le_bytes())
     {
         return Err(EFAULT);
     }
@@ -99,12 +123,14 @@ fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool
     }
 }
 
-/// `socket(AF_INET, SOCK_STREAM | SOCK_DGRAM [| flags], 0)`.
+/// `socket(AF_INET | AF_INET6, SOCK_STREAM | SOCK_DGRAM [| flags], 0)`.
 pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i64 {
     result((|| {
-        if domain != AF_INET as u64 {
-            return Err(EAFNOSUPPORT);
-        }
+        let family = match domain {
+            d if d == AF_INET as u64 => AF_INET,
+            d if d == AF_INET6 as u64 => AF_INET6,
+            _ => return Err(EAFNOSUPPORT),
+        };
         let net_kind = match kind & SOCK_TYPE_MASK {
             SOCK_STREAM if protocol == 0 || protocol == 6 => crate::net::Kind::Stream,
             SOCK_DGRAM if protocol == 0 || protocol == 17 => crate::net::Kind::Datagram,
@@ -113,7 +139,7 @@ pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i
         if !crate::net::is_present() {
             return Err(ENETDOWN);
         }
-        let id = crate::net::socket(net_kind)?;
+        let id = crate::net::socket(net_kind, family)?;
         Ok(add_socket(
             process,
             id,
@@ -514,7 +540,7 @@ pub fn getsockopt(
                 crate::net::Kind::Stream => 6,
                 crate::net::Kind::Datagram => 17,
             }, // SO_PROTOCOL
-            (SOL_SOCKET, 39) => 2,                                // SO_DOMAIN (AF_INET)
+            (SOL_SOCKET, 39) => crate::net::family(id).unwrap_or(AF_INET) as i32, // SO_DOMAIN
             _ => return Err(ENOPROTOOPT),
         };
         if !user.copy_to_user(value, &v.to_le_bytes())

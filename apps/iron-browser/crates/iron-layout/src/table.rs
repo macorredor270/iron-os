@@ -8,8 +8,15 @@ use super::*;
 
 pub(super) struct TableRow {
     node: NodeId,
-    /// Cells and their `colspan`.
-    cells: Vec<(NodeId, usize)>,
+    /// Cells with their `colspan` and `rowspan`.
+    cells: Vec<TableCell>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TableCell {
+    node: NodeId,
+    colspan: usize,
+    rowspan: usize,
 }
 
 pub(super) fn display_of(ctx: &Ctx<'_>, node: NodeId) -> Option<Display> {
@@ -44,18 +51,23 @@ pub(super) fn table_rows(ctx: &Ctx<'_>, table: NodeId) -> (Vec<NodeId>, Vec<Tabl
             }
         }
     }
-    fn cells_of(ctx: &Ctx<'_>, row: NodeId, level: usize, out: &mut Vec<(NodeId, usize)>) {
+    fn cells_of(ctx: &Ctx<'_>, row: NodeId, level: usize, out: &mut Vec<TableCell>) {
         for &child in ctx.doc.children(row) {
             match display_of(ctx, child) {
                 Some(Display::TableCell) => {
-                    let span = ctx
-                        .doc
-                        .element(child)
-                        .and_then(|e| e.attr("colspan"))
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .unwrap_or(1)
-                        .clamp(1, 64);
-                    out.push((child, span));
+                    let element = ctx.doc.element(child);
+                    let attr = |name: &str| {
+                        element
+                            .and_then(|e| e.attr(name))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 64)
+                    };
+                    out.push(TableCell {
+                        node: child,
+                        colspan: attr("colspan"),
+                        rowspan: attr("rowspan"),
+                    });
                 }
                 Some(Display::None) | Some(Display::Table) | None => {}
                 Some(_) if level < 2 => cells_of(ctx, child, level + 1, out),
@@ -210,31 +222,61 @@ pub(super) fn layout_table(
     let style = lb.style;
     let sp = style.border_spacing;
     let (captions, rows) = table_rows(ctx, table);
-    let ncols = rows
+    // Columns are not known until every cell is placed (a `rowspan` from an
+    // earlier row can push later cells to the right), so the sweep uses the
+    // maximum width and the real count comes from the placed cells.
+    const MAX_COLS: usize = 256;
+    let mut placed: Vec<Vec<(usize, TableCell)>> = Vec::new();
+    let mut taken = alloc::vec![alloc::vec![false; MAX_COLS]; rows.len()];
+    for (r, row) in rows.iter().enumerate() {
+        let mut col = 0;
+        let mut cells = Vec::new();
+        for cell in &row.cells {
+            while col < MAX_COLS && taken[r][col] {
+                col += 1;
+            }
+            if col >= MAX_COLS {
+                break;
+            }
+            let colspan = cell.colspan.min(MAX_COLS - col);
+            let rowspan = cell.rowspan.min(rows.len() - r);
+            for line in taken.iter_mut().skip(r).take(rowspan) {
+                for slot in &mut line[col..col + colspan] {
+                    *slot = true;
+                }
+            }
+            cells.push((
+                col,
+                TableCell {
+                    colspan,
+                    rowspan,
+                    ..*cell
+                },
+            ));
+            col += colspan;
+        }
+        placed.push(cells);
+    }
+    let ncols = placed
         .iter()
-        .map(|r| r.cells.iter().map(|c| c.1).sum::<usize>())
+        .flat_map(|cells| cells.iter())
+        .map(|(col, cell)| col + cell.colspan)
         .max()
         .unwrap_or(0)
-        .min(256);
+        .min(MAX_COLS);
     // Column minimum and maximum widths.
     let mut min = alloc::vec![0i32; ncols];
     let mut max = alloc::vec![0i32; ncols];
     let mut spanning = Vec::new();
-    for row in &rows {
-        let mut col = 0;
-        for &(cell, span) in &row.cells {
-            if col >= ncols {
-                break;
-            }
-            let span = span.min(ncols - col);
-            let (lo, hi) = cell_widths(ctx, cell, depth + 2);
-            if span == 1 {
+    for cells in &placed {
+        for &(col, cell) in cells {
+            let (lo, hi) = cell_widths(ctx, cell.node, depth + 2);
+            if cell.colspan == 1 {
                 min[col] = min[col].max(lo);
                 max[col] = max[col].max(hi);
             } else {
-                spanning.push((col, span, lo, hi));
+                spanning.push((col, cell.colspan, lo, hi));
             }
-            col += span;
         }
     }
     // Spanning cells widen their columns evenly when they need more room.
@@ -345,51 +387,86 @@ pub(super) fn layout_table(
         lb.children.push(b);
     }
     y += sp;
-    for row in &rows {
-        let row_style = ctx
-            .styles
-            .get(row.node)
-            .copied()
-            .unwrap_or(ComputedStyle::INITIAL);
-        let mut cells = Vec::new();
-        let mut x = cx + sp;
-        let mut col = 0;
-        let mut height = match row_style.height {
+    let row_styles: Vec<ComputedStyle> = rows
+        .iter()
+        .map(|row| {
+            ctx.styles
+                .get(row.node)
+                .copied()
+                .unwrap_or(ComputedStyle::INITIAL)
+        })
+        .collect();
+    // Measure every cell at its column width; the boxes move to their row
+    // once the row heights are known.
+    let x_of = |col: usize| cx + sp + cols[..col].iter().sum::<i32>() + sp * col as i32;
+    let width_of = |col: usize, span: usize| {
+        cols[col..col + span].iter().sum::<i32>() + sp * (span as i32 - 1)
+    };
+    let mut measured: Vec<Vec<(TableCell, LayoutBox)>> = Vec::new();
+    let mut heights = Vec::with_capacity(rows.len());
+    for r in 0..rows.len() {
+        heights.push(match row_styles[r].height {
             Length::Px(px) => px,
             _ => 0,
-        };
-        for &(cell, span) in &row.cells {
-            if col >= ncols {
-                break;
-            }
-            let span = span.min(ncols - col);
-            let w = cols[col..col + span].iter().sum::<i32>() + sp * (span as i32 - 1);
-            let s = cell_style(ctx, cell);
+        });
+        let mut cells = Vec::new();
+        for &(col, cell) in &placed[r] {
             let b = layout_block(
                 ctx,
-                Some(cell),
-                s,
-                BlockContent::Element(cell),
-                x,
-                y,
-                w,
+                Some(cell.node),
+                cell_style(ctx, cell.node),
+                BlockContent::Element(cell.node),
+                x_of(col),
+                0,
+                width_of(col, cell.colspan),
                 depth + 2,
             );
-            height = height.max(b.border_box().h);
-            cells.push(b);
-            x += w + sp;
-            col += span;
+            cells.push((cell, b));
         }
-        // Cells stretch to the row; their content moves by vertical-align.
-        for b in &mut cells {
-            let extra = height - b.border_box().h;
+        measured.push(cells);
+    }
+    // Cells that occupy one row set its height; a `rowspan` shares its own
+    // height between the rows it covers.
+    for (r, cells) in measured.iter().enumerate() {
+        for (cell, b) in cells {
+            if cell.rowspan == 1 {
+                heights[r] = heights[r].max(b.border_box().h);
+            }
+        }
+    }
+    for (r, cells) in measured.iter().enumerate() {
+        for (cell, b) in cells {
+            let end = (r + cell.rowspan).min(rows.len());
+            if end <= r + 1 {
+                continue;
+            }
+            let have: i32 = heights[r..end].iter().sum::<i32>() + sp * (end - r - 1) as i32;
+            let extra = b.border_box().h - have;
+            if extra <= 0 {
+                continue;
+            }
+            let spanned = (end - r) as i32;
+            for (i, height) in heights[r..end].iter_mut().enumerate() {
+                *height += extra / spanned + i32::from((i as i32) < extra % spanned);
+            }
+        }
+    }
+    let mut row_y = y;
+    for (r, row) in rows.iter().enumerate() {
+        let mut cells = Vec::new();
+        for (cell, mut b) in measured[r].drain(..) {
+            translate(&mut b, 0, row_y);
+            let end = (r + cell.rowspan).min(rows.len());
+            let target = heights[r..end].iter().sum::<i32>() + sp * (end - r - 1) as i32;
+            let extra = (target - b.border_box().h).max(0);
             let dy = match b.style.vertical_align {
                 VerticalAlign::Middle => extra / 2,
                 VerticalAlign::Bottom => extra,
                 VerticalAlign::Top | VerticalAlign::Baseline => 0,
             };
-            translate_inside(b, 0, dy);
+            translate_inside(&mut b, 0, dy);
             b.content.h += extra;
+            cells.push(b);
         }
         lb.children.push(LayoutBox {
             node: Some(row.node),
@@ -399,13 +476,13 @@ pub(super) fn layout_table(
                 margin: [Length::Px(0); 4],
                 padding: [Length::Px(0); 4],
                 border: ComputedStyle::INITIAL.border,
-                ..row_style
+                ..row_styles[r]
             },
             content: Rect {
                 x: cx,
-                y,
+                y: row_y,
                 w: table_w,
-                h: height,
+                h: heights[r],
             },
             padding: Edges::default(),
             border: Edges::default(),
@@ -414,7 +491,7 @@ pub(super) fn layout_table(
             lines: Vec::new(),
             marker: None,
         });
-        y = (y + height + sp).min(MAX_HEIGHT);
+        row_y = (row_y + heights[r] + sp).min(MAX_HEIGHT);
     }
-    y - cy
+    row_y - cy
 }

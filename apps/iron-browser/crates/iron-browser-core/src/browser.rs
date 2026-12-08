@@ -29,11 +29,14 @@ pub struct Fetched {
     pub body: Vec<u8>,
     /// Connection security summary ("TLS 1.3 · …" or "sin cifrar").
     pub security: String,
+    /// Response headers (lowercased names).
+    pub headers: Vec<(String, String)>,
 }
 
 /// A form submitted with POST.
 #[derive(Debug, Clone)]
 pub struct Post {
+    pub method: String,
     pub content_type: String,
     pub body: Vec<u8>,
     /// Extra request headers (`fetch`/XHR), lowercased names.
@@ -48,6 +51,12 @@ pub trait Loader {
     fn fetch(&mut self, _url: &str, _post: Option<&Post>) -> Result<Fetched, String> {
         Err(String::from(NO_NETWORK))
     }
+    /// Cookies visible to JavaScript for `url` (the `Cookie` header value).
+    fn cookies(&mut self, _url: &str) -> String {
+        String::new()
+    }
+    /// Stores one `document.cookie = …` assignment for `url`.
+    fn set_cookie(&mut self, _url: &str, _cookie: &str) {}
     /// Shows a progress message while a slow operation runs.
     fn progress(&mut self, _message: &str) {}
     /// Lists a local folder (`None`: not a folder, or not supported).
@@ -1202,6 +1211,7 @@ impl Browser {
         };
         if form.post {
             let post = Post {
+                method: String::from("POST"),
                 content_type: String::from("application/x-www-form-urlencoded"),
                 body: data.into_bytes(),
                 headers: Vec::new(),
@@ -1590,6 +1600,7 @@ mod tests {
                     content_type: String::from(ct),
                     body: body.to_vec(),
                     security: String::new(),
+                    headers: Vec::new(),
                 })
             }
         }
@@ -1837,6 +1848,7 @@ mod tests {
                 content_type: String::from("text/html"),
                 body: body.as_bytes().to_vec(),
                 security: String::from("TLS 1.3 · prueba"),
+                headers: Vec::new(),
             })
         }
     }

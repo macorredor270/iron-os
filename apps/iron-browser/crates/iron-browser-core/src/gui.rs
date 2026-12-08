@@ -304,7 +304,10 @@ impl Gui {
         let bottom = h - STATUS_HEIGHT;
         for item in &self.items {
             let (iy, ih) = item_span(item);
-            if iy + ih + top < CHROME_HEIGHT || iy + top > bottom {
+            // Clip markers are painted even when their rectangle is out of
+            // view: the items below them still need the clip.
+            let marker = matches!(item, DisplayItem::Clip { .. } | DisplayItem::ClipEnd);
+            if !marker && (iy + ih + top < CHROME_HEIGHT || iy + top > bottom) {
                 continue;
             }
             let mut item = item.clone();
@@ -505,6 +508,8 @@ fn item_span(item: &DisplayItem) -> (i32, i32) {
         ),
         DisplayItem::Logo { y, .. } => (*y, iron_paint::logo::HEIGHT as i32),
         DisplayItem::Image { rect, .. } => (rect.y, rect.h),
+        DisplayItem::Clip { rect } => (rect.y, rect.h),
+        DisplayItem::ClipEnd => (0, 0),
     }
 }
 

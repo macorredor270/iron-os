@@ -181,6 +181,7 @@ pub fn display_counts(list: &[DisplayItem]) -> (usize, usize, usize) {
         DisplayItem::Text { .. } => (r, t + 1, l),
         DisplayItem::Logo { .. } => (r, t, l + 1),
         DisplayItem::Image { .. } => (r, t, l),
+        DisplayItem::Clip { .. } | DisplayItem::ClipEnd => (r, t, l),
     })
 }
 

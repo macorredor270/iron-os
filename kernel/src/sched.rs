@@ -354,6 +354,16 @@ pub fn thread_usage(id: ThreadId) -> (u64, u64) {
     })
 }
 
+/// CPU time consumed by the running thread, in nanoseconds, or `None` before
+/// the scheduler exists (early boot and unit tests).
+pub fn try_current_thread_cpu_ns() -> Option<u64> {
+    if !is_initialized() {
+        return None;
+    }
+    let (user_ticks, system_ticks) = thread_usage(current_id());
+    Some((user_ticks + system_ticks).saturating_mul(1_000_000_000) / ticks_per_second())
+}
+
 /// Scheduler tick frequency used to convert CPU accounting to timeval.
 pub fn ticks_per_second() -> u64 {
     with_scheduler(|scheduler| scheduler.hz.max(1))

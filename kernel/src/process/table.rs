@@ -650,7 +650,10 @@ impl ProcTable {
             self.entries[pos].vfork_done = true;
             if self.entries[pos].auto_reap {
                 self.entries.swap_remove(pos);
-            } else {
+            } else if !matches!(self.entries[pos].state, ProcState::Zombie { .. }) {
+                // The first exit wins: companion threads killed by
+                // `exit_group` must not overwrite the leader's status with
+                // their SIGKILL (128 + 9).
                 self.entries[pos].state = ProcState::Zombie {
                     exit_code,
                     wait_status,

@@ -331,6 +331,7 @@ impl Loader for LinuxLoader {
             ));
         }
         let body = post.map(|p| iron_net::http::Body {
+            method: &p.method,
             content_type: &p.content_type,
             data: &p.body,
             headers: &p.headers,
@@ -351,7 +352,24 @@ impl Loader for LinuxLoader {
             content_type,
             body: text,
             security: r.security,
+            headers: r.headers.clone(),
         })
+    }
+
+    fn cookies(&mut self, url: &str) -> String {
+        let Some(parsed) = iron_net::url::Url::parse(url) else {
+            return String::new();
+        };
+        let client = self.client.get_or_insert_with(net::client);
+        client.cookies.header_for_js(&parsed).unwrap_or_default()
+    }
+
+    fn set_cookie(&mut self, url: &str, cookie: &str) {
+        let Some(parsed) = iron_net::url::Url::parse(url) else {
+            return;
+        };
+        let client = self.client.get_or_insert_with(net::client);
+        client.cookies.store(&parsed, cookie);
     }
 
     fn progress(&mut self, message: &str) {

@@ -112,6 +112,31 @@ pub trait Platform: Sync {
     /// Whether a user page has a mapping, regardless of its protection bits
     /// (a PROT_NONE page is mapped but not present).
     fn user_mapped(&self, root: u64, address: u64) -> bool;
+    /// Reserves an anonymous range. The default maps zeroed pages eagerly;
+    /// x86-64 leaves them not present and materialises them on fault.
+    fn reserve_user(
+        &self,
+        root: u64,
+        address: u64,
+        length: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) -> bool {
+        if !map_zeroed_in(root, address, length, true, false) {
+            return false;
+        }
+        let mut page = address & !(PAGE - 1);
+        while page < address.saturating_add(length) {
+            self.protect_user(root, page, readable, writable, executable);
+            page += PAGE;
+        }
+        true
+    }
+    /// Materialises a demand-zero page after a user fault.
+    fn user_fault(&self, _root: u64, _address: u64, _write: bool, _execute: bool) -> bool {
+        false
+    }
     fn phys_to_virt(&self, physical: u64) -> *mut u8;
     fn allocate_frame(&self) -> Option<u64>;
     fn free_frame(&self, physical: u64);
@@ -299,6 +324,24 @@ pub fn current() -> Option<&'static mut Context> {
     unsafe { CURRENT.load(Ordering::Acquire).as_mut() }
 }
 
+/// Materialises a demand-zero page for the running process. Returns false when
+/// the fault is a real protection violation, so the caller kills the process.
+pub fn handle_user_fault(address: u64, write: bool, execute: bool) -> bool {
+    let Some(context) = current() else {
+        return false;
+    };
+    if !platform().user_fault(context.root, address, write, execute) {
+        return false;
+    }
+    context.process.minflt = context.process.minflt.saturating_add(1);
+    context.process.resident_pages = context.process.resident_pages.saturating_add(1);
+    context.process.peak_pages = context
+        .process
+        .peak_pages
+        .max(context.process.resident_pages);
+    true
+}
+
 fn map_zeroed_in(root: u64, address: u64, length: u64, writable: bool, executable: bool) -> bool {
     let arch = platform();
     let mut page = address & !(PAGE - 1);
@@ -410,6 +453,17 @@ impl UserSpace for Context {
         executable: bool,
     ) -> bool {
         self.map_zeroed(address, length, writable, executable)
+    }
+
+    fn reserve_anonymous(
+        &mut self,
+        address: u64,
+        length: u64,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) -> bool {
+        platform().reserve_user(self.root, address, length, readable, writable, executable)
     }
 
     fn unmap(&mut self, address: u64, length: u64) {
@@ -600,6 +654,7 @@ fn start_fork(argument: usize) {
 }
 
 /// `fork` / `vfork` / `clone` (canonical arg order: `[flags, stack, ptid, ctid, tls]`).
+/// Temporary: prints a decimal number on the console.
 fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64 {
     const SIGCHLD: u64 = 17;
     const CLONE_VM: u64 = 0x0000_0100;

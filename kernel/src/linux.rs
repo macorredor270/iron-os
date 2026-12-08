@@ -69,6 +69,12 @@ pub enum Sys {
     Getrandom,
     SetRobustList,
     Rseq,
+    Prctl,
+    Capget,
+    SchedSetaffinity,
+    SchedGetaffinity,
+    SchedGetparam,
+    SchedGetscheduler,
     Readlinkat,
     Prlimit64,
     Fstat,
@@ -176,6 +182,16 @@ pub trait UserSpace {
         &mut self,
         address: u64,
         length: u64,
+        writable: bool,
+        executable: bool,
+    ) -> bool;
+    /// Reserves anonymous pages. Architectures with demand paging leave them
+    /// without frames until first touch; the default maps them eagerly.
+    fn reserve_anonymous(
+        &mut self,
+        address: u64,
+        length: u64,
+        readable: bool,
         writable: bool,
         executable: bool,
     ) -> bool;
@@ -596,7 +612,17 @@ fn madvise(user: &mut dyn UserSpace, address: u64, length: u64, advice: u64) -> 
     }
 }
 
+/// Temporary debug helper: prints a decimal number to the console.
 fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_offset: bool) -> i64 {
+    mmap_inner(process, user, args, page_offset)
+}
+
+fn mmap_inner(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    args: [u64; 6],
+    page_offset: bool,
+) -> i64 {
     const PROT_READ: u64 = 1;
     const PROT_WRITE: u64 = 2;
     const PROT_EXEC: u64 = 4;
@@ -621,9 +647,8 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
     if protection & !PROT_MASK != 0 {
         return -EINVAL;
     }
-    if protection & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
-        return -EPERM;
-    }
+    // RWX is allowed: V8's JIT asks for it when it cannot use W^X transitions
+    // (Linux allows it too).
     // PROT_NONE (0) is allowed for guard pages; a non-zero mask must
     // still include PROT_READ unless it is pure PROT_NONE.
     if protection != 0 && protection & PROT_READ == 0 {
@@ -665,30 +690,78 @@ fn mmap(process: &mut Process, user: &mut dyn UserSpace, args: [u64; 6], page_of
     };
     let (low, high) = user.user_range();
     let old_mmap_top = process.mmap_top;
-    let target = if flags & MAP_FIXED != 0 {
-        if address % PAGE != 0
-            || address < low
-            || address.checked_add(length).is_none_or(|e| e > high)
-        {
-            return -EINVAL;
+    // A thread's `mmap_top` is not shared with its siblings even though the
+    // address space is: choose a range that is really free and retry lower if
+    // another thread took it first.
+    let mut attempt = 0;
+    let target = loop {
+        let target = if flags & MAP_FIXED != 0 {
+            if address % PAGE != 0
+                || address < low
+                || address.checked_add(length).is_none_or(|e| e > high)
+            {
+                return -EINVAL;
+            }
+            user.unmap(address, length);
+            address
+        } else {
+            let Some(heap_guard_end) = process.brk_end.checked_add(PAGE) else {
+                return -ENOMEM;
+            };
+            let Some(mut start) = process.mmap_top.checked_sub(length) else {
+                return -ENOMEM;
+            };
+            loop {
+                if start < heap_guard_end {
+                    return -ENOMEM;
+                }
+                let end = start.saturating_add(length);
+                let mut page = start;
+                let mut conflict = None;
+                while page < end {
+                    if user.user_mapped(page) {
+                        conflict = Some(page);
+                        break;
+                    }
+                    page += PAGE;
+                }
+                match conflict {
+                    None => break,
+                    Some(page) => {
+                        let Some(next) = page.checked_sub(length) else {
+                            return -ENOMEM;
+                        };
+                        start = next & !(PAGE - 1);
+                    }
+                }
+            }
+            process.mmap_top = start;
+            start
+        };
+        if !anonymous {
+            break target;
         }
-        user.unmap(address, length);
-        address
-    } else {
-        let Some(heap_guard_end) = process.brk_end.checked_add(PAGE) else {
+        // Reserve address space without physical frames: V8 and other runtimes
+        // reserve hundreds of MiB before committing a single page. Pages turn
+        // present on first touch (`process::handle_user_fault`).
+        if user.reserve_anonymous(
+            target,
+            length,
+            protection & PROT_READ != 0,
+            protection & PROT_WRITE != 0,
+            protection & PROT_EXEC != 0,
+        ) {
+            return target as i64;
+        }
+        if flags & MAP_FIXED != 0 || attempt == 3 {
+            if flags & MAP_FIXED == 0 {
+                process.mmap_top = old_mmap_top;
+            }
             return -ENOMEM;
-        };
-        let Some(start) = process
-            .mmap_top
-            .checked_sub(length)
-            .filter(|&s| s >= heap_guard_end)
-        else {
-            return -ENOMEM;
-        };
-        process.mmap_top = start;
-        start
+        }
+        attempt += 1;
+        process.mmap_top = target;
     };
-
     // Populate privately writable pages first so file bytes can be copied;
     // then apply the requested W^X protection to the complete mapping.
     if !user.map_anonymous(target, length, true, false) {
@@ -919,17 +992,10 @@ pub fn dispatch(
                 -EINVAL
             } else if !args[0].is_multiple_of(PAGE) {
                 -EINVAL
-            } else if args[2] & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
-                let line = alloc::format!(
-                    "[dbg] mprotect RWX rejected addr={:#x} len={}\n",
-                    args[0], args[1]
-                );
-                user.console_write(line.as_bytes());
-                -EPERM // enforce W^X for user mappings
             } else if args[2] & PROT_READ == 0 && args[2] != 0 {
                 -ENOSYS // write/execute-only without read not representable yet
             } else {
-                match page_round(args[1]) {
+                let result = match page_round(args[1]) {
                     Some(length)
                         if args[0] >= low
                             && args[0].checked_add(length).is_some_and(|e| e <= high) =>
@@ -947,7 +1013,8 @@ pub fn dispatch(
                         }
                     }
                     _ => -ENOMEM,
-                }
+                };
+                result
             }
         }
         Sys::Madvise => madvise(user, args[0], args[1], args[2]),
@@ -1634,10 +1701,26 @@ pub fn dispatch(
             // the kernel refuses rather than report uptime as epoch time.
             const CLOCK_REALTIME: u64 = 0;
             const CLOCK_MONOTONIC: u64 = 1;
+            // Coarse and alarm variants alias their base clock; the CPU-time
+            // clocks report the calling thread's accounted time.
+            const CLOCK_REALTIME_COARSE: u64 = 5;
+            const CLOCK_REALTIME_ALARM: u64 = 9;
+            const CLOCK_TAI: u64 = 11;
+            const CLOCK_MONOTONIC_RAW: u64 = 4;
+            const CLOCK_MONOTONIC_COARSE: u64 = 6;
+            const CLOCK_BOOTTIME: u64 = 7;
+            const CLOCK_BOOTTIME_ALARM: u64 = 8;
             let uptime = user.uptime_ns();
             let now = match args[0] {
-                CLOCK_MONOTONIC => Some(uptime),
-                CLOCK_REALTIME => crate::rtc::now_ns(uptime),
+                CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM | CLOCK_TAI => {
+                    crate::rtc::now_ns(uptime)
+                }
+                CLOCK_MONOTONIC
+                | CLOCK_MONOTONIC_RAW
+                | CLOCK_MONOTONIC_COARSE
+                | CLOCK_BOOTTIME
+                | CLOCK_BOOTTIME_ALARM => Some(uptime),
+                2 | 3 => crate::sched::try_current_thread_cpu_ns(),
                 _ => None,
             };
             if let Some(now) = now {
@@ -1783,6 +1866,110 @@ pub fn dispatch(
                     length as i64
                 } else {
                     -EFAULT
+                }
+            }
+        }
+        Sys::Prctl => {
+            const PR_SET_PDEATHSIG: u64 = 1;
+            const PR_GET_PDEATHSIG: u64 = 2;
+            const PR_GET_DUMPABLE: u64 = 3;
+            const PR_SET_DUMPABLE: u64 = 4;
+            const PR_SET_NAME: u64 = 15;
+            const PR_GET_NAME: u64 = 16;
+            const PR_SET_SECCOMP: u64 = 22;
+            const PR_SET_CHILD_SUBREAPER: u64 = 36;
+            const PR_SET_NO_NEW_PRIVS: u64 = 38;
+            const PR_SET_THP_DISABLE: u64 = 41;
+            const PR_SET_VMA: u64 = 0x5356_4d41;
+            match args[0] {
+                PR_SET_NAME => {
+                    // Thread names are cosmetic: accept and ignore them.
+                    let mut name = [0u8; 16];
+                    if user.copy_from_user(args[1], &mut name) {
+                        0
+                    } else {
+                        -EFAULT
+                    }
+                }
+                PR_GET_NAME => {
+                    if user.copy_to_user(args[1], &[0u8; 16]) {
+                        0
+                    } else {
+                        -EFAULT
+                    }
+                }
+                PR_GET_PDEATHSIG => {
+                    // No parent-death signal is modelled yet; report "none".
+                    if user.copy_to_user(args[1], &[0u8; 4]) {
+                        0
+                    } else {
+                        -EFAULT
+                    }
+                }
+                PR_SET_PDEATHSIG
+                | PR_SET_DUMPABLE
+                | PR_SET_CHILD_SUBREAPER
+                | PR_SET_NO_NEW_PRIVS
+                | PR_SET_THP_DISABLE
+                | PR_SET_VMA => 0,
+                PR_GET_DUMPABLE => 1,
+                PR_SET_SECCOMP => -EINVAL,
+                _ => -EINVAL,
+            }
+        }
+        Sys::SchedSetaffinity => {
+            let (pid, length, mask) = (args[0], args[1], args[2]);
+            let mut raw = [0u8; 8];
+            if length < 8 {
+                -EINVAL
+            } else if pid != 0 && pid != process.pid as u64 {
+                -EPERM
+            } else if !user.copy_from_user(mask, &mut raw) {
+                -EFAULT
+            } else if raw[0] & 1 == 0 {
+                -EINVAL
+            } else {
+                0
+            }
+        }
+        Sys::SchedGetaffinity => {
+            if args[1] < 8 {
+                -EINVAL
+            } else {
+                let mut raw = [0u8; 8];
+                raw[0] = 0x0f;
+                if user.copy_to_user(args[2], &raw) {
+                    8
+                } else {
+                    -EFAULT
+                }
+            }
+        }
+        Sys::SchedGetparam => {
+            if args[1] == 0 {
+                -EFAULT
+            } else if user.copy_to_user(args[1], &[0u8; 4]) {
+                0
+            } else {
+                -EFAULT
+            }
+        }
+        // Every thread runs SCHED_OTHER with priority 0.
+        Sys::SchedGetscheduler => 0,
+        Sys::Capget => {
+            // struct __user_cap_header_struct { u32 version; i32 pid; }
+            // Linux answers with the capability data of the requested thread.
+            let mut header = [0u8; 8];
+            if !user.copy_from_user(args[0], &mut header) {
+                -EFAULT
+            } else {
+                let version = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+                if version != 0x2008_0522 && version != 0x1998_0330 {
+                    -EINVAL
+                } else if args[1] != 0 && !user.copy_to_user(args[1], &[0u8; 24]) {
+                    -EFAULT
+                } else {
+                    0
                 }
             }
         }

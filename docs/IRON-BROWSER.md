@@ -289,7 +289,7 @@ Decisiones: el PNG se escribe con bloques deflate *stored* (sin compresión), co
 | Se ejecuta dentro de IRON OS/QEMU | ✅ x86-64, x86-32 y AArch64: `--self-test`, lectura de ficheros del VFS y navegación HTTPS real |
 | Tiene interfaz | ✅ ventana gráfica con ratón en IRON OS (`--window`) y cliente X11 propio en Linux, además del modo texto a pantalla completa |
 | Tiene red/HTTPS | ✅ TLS 1.3, HTTP/1.1 y DNS propios en Linux y en IRON OS (B5) |
-| Tiene JavaScript | ❌ las páginas no ejecutan `<script>` todavía; el motor propio `iron-js` existe como crate y está pendiente de integración (B4) |
+| Tiene JavaScript | 🔄 el motor propio `iron-js` está integrado: `<script>` en línea, externo y módulos, bindings DOM, event loop, temporizadores, `fetch`/XHR, cookies y CORS simple. Faltan la superficie DOM/Web APIs completa y el pipeline de medios (B4/B6 abiertos) |
 
 ### Modo texto interactivo (adelanto de B2 y B7 sobre la consola)
 
@@ -335,4 +335,4 @@ Desde la raíz del repositorio, `cargo` hereda `target = x86_64-unknown-none` de
 
 ### Siguiente tarea
 
-Integrar el motor `iron-js` en el navegador (B4: `<script>`, DOM bindings y event loop) y completar B3.3 (flexbox/grid, floats, `@media` y fuentes proporcionales). Para Google hará falta ese JavaScript integrado.
+Completar B3.2: `clear` y el flujo de texto alrededor de floats (hoy un grupo de floats se coloca en fila y el contenido siguiente empieza debajo). Después, la superficie DOM/Web APIs que Google necesita para menú, micrófono, Lens y cuenta, y el pipeline de medios (`<video>`/`<audio>`) que hoy no existe.

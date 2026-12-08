@@ -19,7 +19,7 @@ fn main() {
     // User-mode test programs: static Linux AArch64 ELF executables written
     // in assembly in this repository, packed into /bin in the initramfs.
     let mut extra_bins = Vec::new();
-    for program in ["hello", "crash", "lee"] {
+    for program in ["hello", "crash", "lee", "net-server"] {
         let source = format!("../../userland/asm-tests/aarch64/{program}.S");
         let object = out_dir.join(format!("{program}.o"));
         let executable = out_dir.join(program);

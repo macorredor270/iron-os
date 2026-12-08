@@ -81,7 +81,7 @@ IRON Browser is a browser engine written from scratch in Rust. It does not use C
 - Own antialiased proportional font, IRON Sans
 - Native form controls, SVG, PNG, JPEG, GIF and WebP rendering
 - Own HTTP/HTTPS stack, DNS, URL handling and TLS 1.3
-- Own JavaScript engine with ES modules, promises, DOM bindings and Web APIs in development
+- Own JavaScript engine: ES modules, promises, DOM bindings, timers, `fetch`/XHR, cookies and simple CORS
 
 ## Quick start
 
@@ -167,14 +167,14 @@ iron-os/
 |---|---|
 | Kernel, scheduler and process model | Active / implemented for the active architectures |
 | Storage and ext2/ext4 | Implemented over VirtIO, AHCI and NVMe |
-| Networking and server sockets | Implemented with remaining TCP/IPv6 work |
+| Networking and server sockets | IPv4 + IPv6 (NDP/SLAAC), interrupt-driven; AAAA pending |
 | Node.js and web tooling | Glibc and ABI work in progress; V8/Node not completed |
 | SSH and Claude Code | Planned |
 | Docker and containers | Planned |
 | Real server and VPS hardware | Planned |
 | Raspberry Pi 4/5 | Planned |
 | Desktop and USB/audio | Partial |
-| IRON Browser | HTML/CSS/networking implemented; JavaScript integration remains active |
+| IRON Browser | HTML/CSS/networking implemented; own JavaScript engine integrated, DOM/Web APIs and media in progress |
 
 The live milestone plan is [`docs/PLAN.md`](docs/PLAN.md). Verification policy and test scope are documented in [`docs/SISTEMA.md`](docs/SISTEMA.md).
 

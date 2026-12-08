@@ -321,6 +321,64 @@ impl<'a> Fdt<'a> {
         Ok(found)
     }
 
+    /// Interrupt ID of the top-level node compatible with `compatible` whose
+    /// `reg` starts at `address`. Only GIC SPI (type 0) and PPI (type 1)
+    /// entries of the `interrupts` property are understood.
+    pub fn interrupts_at(&self, compatible: &[u8], address: u64) -> Result<Option<u32>, FdtError> {
+        let cells = self.root_cells()?;
+        // Top-level nodes compatible with `compatible`, in tree order. The
+        // fixed array keeps this reader free of allocation; a device tree with
+        // more than 32 such nodes is not one we boot.
+        let mut candidates = [usize::MAX; 32];
+        let mut count = 0;
+        self.walk_nodes(|id, depth, _, _, property, value| {
+            if depth == 2
+                && property == b"compatible"
+                && count < candidates.len()
+                && value
+                    .split(|&byte| byte == 0)
+                    .any(|entry| entry == compatible)
+            {
+                candidates[count] = id;
+                count += 1;
+            }
+            Ok(())
+        })?;
+        for &node in candidates.iter().take(count) {
+            let mut base = None;
+            let mut irq = None;
+            self.walk_nodes(|id, _, _, _, property, value| {
+                if id != node {
+                    return Ok(());
+                }
+                if property == b"reg" && base.is_none() {
+                    Self::for_each_reg(cells, value, &mut |first, _| {
+                        if base.is_none() {
+                            base = Some(first);
+                        }
+                    })?;
+                } else if property == b"interrupts" && value.len() >= 12 {
+                    let cell = |index: usize| -> u32 {
+                        u32::from_be_bytes(value[index * 4..index * 4 + 4].try_into().unwrap())
+                    };
+                    irq = match cell(0) {
+                        0 => Some(32 + cell(1)), // SPI
+                        1 => Some(16 + cell(1)), // PPI
+                        _ => None,
+                    };
+                }
+                Ok(())
+            })?;
+            if base == Some(address)
+                && let Some(irq) = irq
+                && irq < 1020
+            {
+                return Ok(Some(irq));
+            }
+        }
+        Ok(None)
+    }
+
     /// `reg` ranges of `/reserved-memory` children. Assumes the children use
     /// the root cell sizes, which the specification requires for this node.
     pub fn for_each_reserved_memory(

@@ -176,7 +176,7 @@ fn explicit_width_table_in_centred_parent_is_centred() {
 }
 
 #[test]
-fn positioned_boxes_are_left_out_and_hidden_overflow_is_dropped() {
+fn positioned_boxes_are_placed_and_hidden_overflow_keeps_its_content() {
     let l = run(
         "<html><body><div style=\"position: absolute\">menu</div>\
          <p style=\"margin: 0\">a<span style=\"position: fixed\">X</span>b</p>\
@@ -189,7 +189,8 @@ fn positioned_boxes_are_left_out_and_hidden_overflow_is_dropped() {
     assert_eq!(b.children[0].lines[0].fragments[0].text, "ab");
     let clipped = &b.children[1];
     assert_eq!(clipped.content.h, 20);
-    assert_eq!(clipped.children.len(), 1);
+    // The overflowing box keeps its layout; painting clips it to the box.
+    assert_eq!(clipped.children.len(), 2);
 }
 
 fn bb(b: &LayoutBox) -> (i32, i32, i32, i32) {
@@ -558,4 +559,251 @@ fn inline_blocks_sit_in_the_line_with_their_margins() {
     let p = &body(&mono).children[0];
     assert!(p.children.is_empty());
     assert_eq!(p.lines[0].fragments[0].text, "uno");
+}
+
+#[test]
+fn grid_explicit_column_and_auto_placement_share_the_row() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 210px; \
+         grid-template-columns: 100px 100px; gap: 10px\">\
+         <div style=\"height: 10px; grid-column: 2\"></div>\
+         <div style=\"height: 10px\"></div></div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.children.len(), 2);
+    // The explicit item sits in the second track; the automatic one takes
+    // the free cell of the first row instead of overlapping it.
+    assert_eq!(grid.children[0].border_box().x, grid.content.x + 110);
+    assert_eq!(grid.children[1].border_box().x, grid.content.x);
+    assert_eq!(
+        grid.children[1].border_box().y,
+        grid.children[0].border_box().y
+    );
+    assert_eq!(grid.content.h, 10);
+}
+
+#[test]
+fn grid_column_span_covers_tracks_and_gap() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 210px; \
+         grid-template-columns: 100px 100px; gap: 10px\">\
+         <div style=\"height: 10px; grid-column: span 2\"></div>\
+         </div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.children.len(), 1);
+    assert_eq!(grid.children[0].border_box().w, 210);
+    assert_eq!(grid.content.h, 10);
+}
+
+#[test]
+fn grid_template_rows_sets_the_row_height() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 200px; \
+         grid-template-columns: 200px; grid-template-rows: 60px\">\
+         <div style=\"height: 10px\"></div><div style=\"height: 10px\"></div>\
+         </div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.children.len(), 2);
+    // The 60 px track keeps its height even though the item is 10 px tall,
+    // and the second row starts right below it.
+    assert_eq!(
+        grid.children[1].border_box().y,
+        grid.children[0].border_box().y + 60
+    );
+    assert_eq!(grid.content.h, 70);
+}
+
+#[test]
+fn grid_row_placement_skips_empty_rows() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 100px; \
+         grid-template-columns: 100px; grid-template-rows: 30px 30px\">\
+         <div style=\"height: 10px; grid-row: 2\"></div>\
+         </div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.children.len(), 1);
+    assert_eq!(
+        grid.children[0].border_box().y,
+        grid.content.y + 30,
+        "the explicit row leaves the first track empty"
+    );
+    assert_eq!(grid.content.h, 60);
+}
+
+#[test]
+fn grid_definite_cells_are_reserved_before_automatic_items() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 210px; \
+         grid-template-columns: 100px 100px; gap: 10px\">\
+         <div style=\"height: 10px\"></div>\
+         <div style=\"height: 10px; grid-column: 1; grid-row: 1\"></div>\
+         </div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.children.len(), 2);
+    assert_eq!(grid.children[1].border_box().x, grid.content.x);
+    assert_eq!(grid.children[0].border_box().x, grid.content.x + 110);
+}
+
+#[test]
+fn grid_auto_flow_column_fills_one_column_before_the_next() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 210px; \
+         grid-template-columns: 100px 100px; gap: 10px; grid-auto-flow: column\">\
+         <div style=\"height: 10px\"></div><div style=\"height: 10px\"></div>\
+         <div style=\"height: 10px\"></div></div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.children.len(), 3);
+    // No row tracks: one row per column, so the items run across the two
+    // columns and wrap into a second row.
+    assert_eq!(grid.children[0].border_box().x, grid.content.x);
+    assert_eq!(grid.children[1].border_box().x, grid.content.x + 110);
+    assert_eq!(
+        grid.children[1].border_box().y,
+        grid.children[0].border_box().y
+    );
+    assert_eq!(grid.children[2].border_box().x, grid.content.x);
+    assert_eq!(
+        grid.children[2].border_box().y,
+        grid.children[0].border_box().y + 20
+    );
+}
+
+#[test]
+fn grid_auto_flow_column_fills_rows_before_the_next_column() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 210px; \
+         grid-template-columns: 100px 100px; grid-template-rows: 30px 30px; \
+         gap: 10px; grid-auto-flow: column\">\
+         <div style=\"height: 10px\"></div><div style=\"height: 10px\"></div>\
+         <div style=\"height: 10px\"></div></div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert!(
+        grid.style.grid_flow_column,
+        "grid-auto-flow: column is parsed"
+    );
+    assert_eq!(grid.children.len(), 3);
+    assert_eq!(grid.children[0].border_box().x, grid.content.x);
+    assert_eq!(grid.children[1].border_box().x, grid.content.x);
+    assert_eq!(
+        grid.children[1].border_box().y,
+        grid.children[0].border_box().y + 40
+    );
+    assert_eq!(grid.children[2].border_box().x, grid.content.x + 110);
+    assert_eq!(
+        grid.children[2].border_box().y,
+        grid.children[0].border_box().y
+    );
+}
+
+#[test]
+fn named_areas_place_and_span_items() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 310px; \
+         grid-template-columns: 100px 200px; gap: 10px; \
+         grid-template-areas: 'head head' 'side main'\">\
+         <div style=\"height: 10px; grid-area: main\"></div>\
+         <div style=\"height: 10px; grid-area: head\"></div>\
+         <div style=\"height: 10px\"></div></div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.children.len(), 3);
+    // `main` is the second cell of the second row, `head` spans both
+    // columns, and the automatic item takes the free cell next to `main`.
+    assert_eq!(grid.children[0].border_box().x, grid.content.x + 110);
+    assert_eq!(grid.children[0].border_box().y, grid.content.y + 20);
+    assert_eq!(grid.children[1].border_box().x, grid.content.x);
+    assert_eq!(grid.children[1].border_box().w, 310);
+    assert_eq!(grid.children[1].border_box().y, grid.content.y);
+    assert_eq!(grid.children[2].border_box().x, grid.content.x);
+    assert_eq!(grid.children[2].border_box().y, grid.content.y + 20);
+    assert_eq!(grid.content.h, 30);
+}
+
+#[test]
+fn grid_area_shorthand_places_row_and_column() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"display: grid; width: 210px; \
+         grid-template-columns: 100px 100px; gap: 10px\">\
+         <div style=\"height: 10px; grid-area: 1 / 2 / 2 / 3\"></div>\
+         <div style=\"height: 10px\"></div></div></body></html>",
+        400,
+    );
+    let grid = &body(&l).children[0];
+    assert_eq!(grid.children.len(), 2);
+    assert_eq!(grid.children[0].border_box().x, grid.content.x + 110);
+    assert_eq!(grid.children[1].border_box().x, grid.content.x);
+    assert_eq!(
+        grid.children[1].border_box().y,
+        grid.children[0].border_box().y
+    );
+}
+
+#[test]
+fn z_index_orders_positioned_boxes_around_the_flow() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"position: relative; width: 100px; height: 100px\">\
+         <div style=\"height: 10px\"></div>\
+         <div style=\"position: absolute; z-index: 2; width: 5px; height: 5px\"></div>\
+         <div style=\"position: absolute; z-index: -1; width: 5px; height: 5px\"></div>\
+         <div style=\"position: absolute; z-index: 1; width: 5px; height: 5px\"></div>\
+         <div style=\"position: absolute; width: 5px; height: 5px\"></div>\
+         </div></body></html>",
+        400,
+    );
+    let parent = &body(&l).children[0];
+    let order: Vec<Option<i32>> = parent.children.iter().map(|c| c.style.z_index).collect();
+    // The negative box paints behind the flow; the automatic one and the
+    // positive values follow it in ascending order.
+    assert_eq!(order, [Some(-1), None, None, Some(1), Some(2)]);
+}
+
+#[test]
+fn rowspan_cells_cover_their_rows_and_share_the_height() {
+    let l = run(
+        "<html><body><table><tr><td rowspan=\"2\" style=\"height: 40px\">a</td></tr>\
+         <tr><td style=\"height: 10px\">b</td></tr></table></body></html>",
+        800,
+    );
+    let t = table_of(&l);
+    assert_eq!(t.children.len(), 2);
+    let span = &t.children[0].children[0];
+    let rows = t.children[0].content.h + t.children[1].content.h;
+    // The two rows plus their spacing are exactly as tall as the cell.
+    assert_eq!(span.border_box().h, rows + 2);
+    assert_eq!(
+        t.children[1].children[0].border_box().y,
+        t.children[1].content.y
+    );
+}
+
+#[test]
+fn rowspan_keeps_later_cells_in_their_columns() {
+    let l = run(
+        "<html><body><table><tr><td rowspan=\"2\">a</td><td>b</td></tr>\
+         <tr><td>c</td></tr></table></body></html>",
+        800,
+    );
+    let t = table_of(&l);
+    let first = &t.children[0];
+    let second = &t.children[1];
+    assert_eq!(second.children.len(), 1);
+    assert_eq!(
+        second.children[0].border_box().x,
+        first.children[1].border_box().x,
+        "the second row continues after the spanned cell"
+    );
 }
