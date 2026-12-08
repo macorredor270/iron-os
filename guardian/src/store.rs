@@ -121,11 +121,13 @@ pub fn restore_system() -> Result<usize, &'static str> {
     let mut system = read_table(SYSTEM_LBA, SYSTEM_MAGIC).unwrap_or_default();
     let mut restored = 0;
     for (slot, protected) in zone.iter().enumerate() {
-        let data = load(protected)?;
+        // One buffer per kernel: the Guardian heap is 4 MiB and kernels are
+        // over 1 MiB, so extra copies here ran it out of memory.
+        let mut data = load(protected)?;
         let lba = SYSTEM_LBA + FIRST_SLOT + slot as u64 * SLOT_SECTORS;
-        let mut padded = data.clone();
-        padded.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);
-        disk::write(lba, &padded)?;
+        data.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);
+        disk::write(lba, &data)?;
+        drop(data);
         let entry = Entry {
             lba,
             ..protected.clone()

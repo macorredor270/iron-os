@@ -339,6 +339,9 @@ pub struct Process {
     /// Declared H7.6 permissions; unrestricted unless a policy names this
     /// program.
     pub sandbox: crate::sandbox::Sandbox,
+    /// `set_tid_address`/`CLONE_CHILD_CLEARTID`: user address that receives 0
+    /// and a futex wake when this process exits (0 = none).
+    pub clear_child_tid: u64,
 }
 
 impl Process {
@@ -364,7 +367,7 @@ fn page_round(value: u64) -> Option<u64> {
     value.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
 }
 
-fn futex_channel(pid: u32, address: u64) -> usize {
+pub(crate) fn futex_channel(pid: u32, address: u64) -> usize {
     // Mix the process ID into the virtual address: private futexes in separate
     // address spaces must never wake one another.
     let mixed = (address as u32) ^ pid.rotate_left(13).wrapping_mul(0x9e37_79b9);
@@ -1157,14 +1160,10 @@ pub fn dispatch(
         Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
         Sys::Uname => uname(user, args[0]),
         Sys::SetTidAddress => {
-            // Clearing the TID and waking futex waiters is not implemented.
-            // A null registration is harmless; non-null requests must not
-            // appear to succeed until H9 provides the futex wake path.
-            if args[0] == 0 {
-                process.pid as i64
-            } else {
-                -ENOSYS
-            }
+            // The address is cleared and its futex woken when the process
+            // exits (`process::finish`).
+            process.clear_child_tid = args[0];
+            process.pid as i64
         }
         Sys::RtSigaction => {
             const SIGKILL: u64 = 9;
@@ -1737,6 +1736,47 @@ mod tests {
             ),
             0
         );
+    }
+
+    /// i386 `timerfd_settime64`/`timerfd_gettime64`: each `timespec` is 16
+    /// bytes even though the ABI word is 4, so `it_value` starts at offset 16.
+    #[test]
+    fn timerfd_time64_on_a_32_bit_abi_uses_16_byte_timespecs() {
+        let mut user = Fake::new(4);
+        let mut process = process();
+        assert!(user.map_anonymous(0x1000, 4096, true, false));
+        assert!(user.map_anonymous(0x2000, 4096, true, false));
+        let fd = call(
+            &mut process,
+            &mut user,
+            Sys::TimerfdCreate,
+            [1, 0, 0, 0, 0, 0],
+        );
+        assert!(fd >= 0);
+        let fd = fd as u64;
+
+        itimerspec_poke(&mut user, 0x1000, (0, 10_000_000), (0, 20_000_000));
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::TimerfdSettime64,
+                [fd, 0, 0x1000, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                &mut process,
+                &mut user,
+                Sys::TimerfdGettime64,
+                [fd, 0x2000, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let (interval, remaining) = itimerspec_read(&mut user, 0x2000);
+        assert_eq!(interval, (0, 10_000_000));
+        assert_eq!(remaining, (0, 20_000_000));
     }
 
     #[test]
@@ -2863,9 +2903,11 @@ mod tests {
                 Sys::SetTidAddress,
                 [0x40_0400, 0, 0, 0, 0, 0]
             ),
-            -ENOSYS
+            7
         );
+        assert_eq!(p.clear_child_tid, 0x40_0400);
         assert_eq!(call(&mut p, &mut user, Sys::SetTidAddress, [0; 6]), 7);
+        assert_eq!(p.clear_child_tid, 0);
         assert_eq!(
             call(
                 &mut p,

@@ -495,6 +495,12 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
     })())
 }
 
+/// Bytes of one `timespec` in user memory: 16 for 64-bit ABIs and for the
+/// i386 `*_time64` syscalls, 8 for the classic i386 layout.
+fn timespec_size(user: &dyn UserSpace, force_64: bool) -> u64 {
+    if user.word() == 8 || force_64 { 16 } else { 8 }
+}
+
 pub(crate) fn read_timespec_ns(
     user: &mut dyn UserSpace,
     address: u64,
@@ -568,7 +574,7 @@ pub fn timerfd_settime(
             return Err(EINVAL);
         }
         let timer = timer_of(process, fd)?;
-        let stride = 2 * user.word() as u64;
+        let stride = timespec_size(user, force_64);
         let interval = read_timespec_ns(user, new_address, force_64)?;
         let value = read_timespec_ns(user, new_address + stride, force_64)?;
         let now = timer_now_ns(timer.clock, user.uptime_ns()).ok_or(EINVAL)?;
@@ -614,7 +620,7 @@ pub fn timerfd_gettime(
             .expire_ns
             .lock()
             .map_or(0, |at| at.saturating_sub(now));
-        let stride = 2 * user.word() as u64;
+        let stride = timespec_size(user, force_64);
         if !write_timespec_ns(user, address, interval, force_64)
             || !write_timespec_ns(user, address + stride, remaining, force_64)
         {

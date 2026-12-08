@@ -14,7 +14,7 @@ run_case() {
     local arch="$1" log="$ROOT/build/epoll-$1.log"
     shift
     set +e
-    (sleep 8; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 1; printf '\003'; sleep 6) | timeout 25s "$@" \
+    (sleep 8; printf 'run iron-check\r'; sleep 4; printf 'abc'; sleep 1; printf 'u'; sleep 0.15; printf 'v'; sleep 0.15; printf 'w'; sleep 0.75; printf 'R'; sleep 1; printf '\003'; sleep 6) | timeout 35s "$@" \
         -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
     local status=$?
     set -e

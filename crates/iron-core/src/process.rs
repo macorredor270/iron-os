@@ -1403,9 +1403,11 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-    // CLONE_CHILD_CLEARTID needs a futex wake on exit; H9 has not added futexes.
-    const SUPPORTED: u64 = SIGCHLD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+    // glibc's fork() passes CHILD_SETTID | CHILD_CLEARTID | SIGCHLD.
+    const SUPPORTED: u64 =
+        SIGCHLD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
     const VFORK_FLAGS: u64 = CLONE_VM | CLONE_VFORK;
 
     let [flags, stack, ptid, ctid, tls, _] = args;
@@ -1463,7 +1465,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         }
         return -EFAULT;
     }
-    if flags & CLONE_CHILD_SETTID != 0 {
+    if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 {
         if ctid == 0 || arch.user_translate(child_root, ctid, true).is_none() {
             if !is_vfork {
                 arch.destroy_address_space(child_root);
@@ -1496,6 +1498,11 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         controlling_tty: context.process.controlling_tty,
         signals: context.process.signals.clone(),
         sandbox: context.process.sandbox.clone(),
+        clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 {
+            ctid
+        } else {
+            0
+        },
     };
     let child_name = context.name.clone();
     let child_address_space = if is_vfork {
@@ -1589,6 +1596,7 @@ fn sys_execve(context: &mut Context, regs: &mut UserRegs, args: [u64; 6]) -> Sys
 
     context.process.files.close_on_exec();
     context.process.signals.reset_caught_on_exec();
+    context.process.clear_child_tid = 0;
     context.signal_frames.clear();
     context.process.brk_start = loaded.brk;
     context.process.brk_end = loaded.brk;
@@ -2215,6 +2223,12 @@ fn finish(code: i32, wait_status: i32) -> ! {
         // SAFETY: `CURRENT` belongs exclusively to this running thread.
         let context = unsafe { &mut *ptr };
         pid = context.process.pid;
+        // set_tid_address/CLONE_CHILD_CLEARTID: store 0 and wake one waiter,
+        // as pthread_join and glibc expect. Failure is ignored, as in Linux.
+        let address = context.process.clear_child_tid;
+        if address != 0 && context.copy_to_user(address, &0u32.to_le_bytes()) {
+            sched::wake_limit(crate::linux::futex_channel(pid, address), 1);
+        }
     }
     sched::set_address_space(0);
     if !ptr.is_null() {

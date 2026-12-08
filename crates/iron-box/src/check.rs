@@ -869,6 +869,11 @@ fn check_wait4_rusage() {
         let start =
             sys::clock_gettime(1).unwrap_or_else(|_| fail("rusage clock_gettime start failed"));
         loop {
+            // CPU time is sampled on timer ticks: spend most of the time in
+            // user mode, not inside clock_gettime, or user time can read 0.
+            for _ in 0..50_000 {
+                core::hint::spin_loop();
+            }
             let now =
                 sys::clock_gettime(1).unwrap_or_else(|_| fail("rusage clock_gettime loop failed"));
             let elapsed = (now.sec as i64 - start.sec as i64) * 1_000_000_000

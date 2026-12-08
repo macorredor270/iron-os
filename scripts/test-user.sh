@@ -55,7 +55,7 @@ FILES_MARKERS=(
 # Built-in programs + /bin Rust tools (native loader).
 log="$ROOT/build/user-x86_64.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 25s \
+(sleep 8; printf 'run hello\rrun crash\rrun nonexistent\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 4; printf 'abc'; sleep 1; printf 'u'; sleep 0.15; printf 'v'; sleep 0.15; printf 'w'; sleep 0.75; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 35s \
     qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
@@ -80,7 +80,7 @@ expect "x86_64 user-space shell: commands, pipelines and redirections" "$log" \
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
 log="$ROOT/build/user-x86_32.log"
 set +e
-(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 25s \
+(sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 4; printf 'abc'; sleep 1; printf 'u'; sleep 0.15; printf 'v'; sleep 0.15; printf 'w'; sleep 0.75; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 35s \
     qemu-system-i386 -machine pc,accel=tcg -cpu n270 -m 256M \
     -drive "file=$ROOT/build/x86_32/iron-x86-32.img,format=raw,if=ide" -boot c \
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
@@ -92,10 +92,11 @@ expect "x86_32 user mode: /bin i386 Rust programs, int 0x80, TLS, fault isolatio
 
 # AArch64: real /bin Rust tools + assembly tests at EL1 entry and EL2.
 if command -v qemu-system-aarch64 >/dev/null; then
+    "$ROOT/platforms/aarch64/build.sh" >/dev/null
     for machine in virt virt,virtualization=on; do
         log="$ROOT/build/user-aarch64-${machine%%,*}.log"
         set +e
-        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 2; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 25s \
+        (sleep 8; printf 'run hello\rrun crash\rrun lee\r'; sleep 1; printf 'hola ñañá\177\177a!\r'; sleep 1; printf "$FILES_INPUT"; sleep 1; printf 'run iron-check\r'; sleep 4; printf 'abc'; sleep 1; printf 'u'; sleep 0.15; printf 'v'; sleep 0.15; printf 'w'; sleep 0.75; printf 'R'; sleep 1; printf '\003'; sleep 3) | timeout 35s \
             qemu-system-aarch64 -machine "$machine" -cpu cortex-a72 -m 256M \
             -kernel "$ROOT/build/aarch64/iron-aarch64.elf" \
             -display none -monitor none -serial stdio >"$log" 2>&1
