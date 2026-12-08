@@ -36,6 +36,8 @@ pub struct Fetched {
 pub struct Post {
     pub content_type: String,
     pub body: Vec<u8>,
+    /// Extra request headers (`fetch`/XHR), lowercased names.
+    pub headers: Vec<(String, String)>,
 }
 
 /// Reads documents for the browser.
@@ -1202,6 +1204,7 @@ impl Browser {
             let post = Post {
                 content_type: String::from("application/x-www-form-urlencoded"),
                 body: data.into_bytes(),
+                headers: Vec::new(),
             };
             self.history.push(Visited {
                 url: self.url.clone(),

@@ -1,124 +1,207 @@
 <p align="center">
-  <img src="assets/logo/iron-logo.png" alt="IRON" width="520">
+  <img src="assets/imagenes/iron-logo.png" alt="IRON OS" width="520">
 </p>
 
+<h1 align="center">IRON OS</h1>
+
 <p align="center">
-  <b>IRON OS</b> — an operating system written from scratch in Rust: own bootloader, kernel, rescue environment and browser.
+  <b>A from-scratch operating system written in Rust.</b><br>
+  Own bootloader · own kernel · own rescue environment · own browser
 </p>
 
 <p align="center">
   <a href="https://github.com/macorredor270/iron-os/actions/workflows/ci.yml"><img src="https://github.com/macorredor270/iron-os/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License GPL-3.0"></a>
-  <img src="https://img.shields.io/badge/arch-x86--64%20%7C%20x86--32%20%7C%20AArch64-informational" alt="Architectures">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/architectures-x86--64%20%7C%20x86--32%20%7C%20AArch64-informational" alt="Architectures">
+  <a href="https://macorredor270.github.io/iron-os/"><img src="https://img.shields.io/badge/status-progress%20website-c8a273" alt="Progress website"></a>
 </p>
 
-<p align="center"><b>English</b> · <a href="README.es.md">Español</a> · <a href="https://macorredor270.github.io/iron-os/">Progress website</a></p>
+<p align="center"><b>English</b> · <a href="README.es.md">Español</a> · <a href="https://macorredor270.github.io/iron-os/">Project progress</a></p>
 
 ---
 
-> **Early development.** IRON OS boots in QEMU on x86-64, x86-32 and AArch64, runs static Linux programs, has a shell, a graphical desktop and its own browser. It does not run Node.js, dynamic programs or servers yet. Do not use it in production.
+> **Development status:** IRON OS boots and runs in QEMU on x86-64, x86-32 and AArch64. It includes storage, networking, a graphical desktop and a browser that opens real HTTPS pages. Node.js, Docker and production hardware support remain in active development. Do not use it for sensitive or production workloads.
 
 <p align="center">
-  <img src="docs/screenshots/desktop/x86_64-desktop-and-terminal.png" alt="IRON OS desktop with a terminal and the browser" width="720">
+  <img src="docs/screenshots/desktop/x86_64-desktop-and-terminal.png" alt="IRON OS desktop with terminal and browser" width="720">
 </p>
 
-## What it is
+## Overview
 
-IRON OS is **not a Linux distribution**. Everything that runs as the system — the BIOS bootloader, the kernel (**IRON Core**), the rescue environment (**IRON Guardian**), the drivers, the shell and the browser — is written in this repository, using only Rust's `core` and `alloc`.
+IRON OS is not a Linux distribution. The bootloader, kernel, rescue system, user runtime, shell and browser are implemented inside this repository.
 
-Programs see a **Linux-compatible interface**: IRON OS implements a growing part of the Linux system calls and the ELF format, so programs built for Linux can run without changes. That is the path to the long-term goals: **SSH, Node.js, Claude Code and Docker** on servers, then Raspberry Pi and the desktop.
+Compatibility is provided through a Linux ABI. IRON OS implements a growing subset of Linux syscalls, ELF loading and process semantics so that existing Linux programs can run without source modification.
 
-## What works today
+The project is organized around explicit milestones and three active architectures:
 
-**System**
-- Own BIOS bootloader → kernel; GRUB/Multiboot2 also works on x86, Device Tree on ARM.
-- Memory management with paging, a preemptive scheduler and per-process address spaces. A crashing program only kills itself.
-- Processes: `fork`, `vfork`, `execve`, `wait4` (with CPU, memory and page-fault usage), process groups, sessions, signals with `siginfo`/`ucontext` and alternate stacks, pipes, `poll`/`epoll`, `eventfd`, `timerfd` and private futexes.
-- Terminal: UTF-8 line editing with the extended `termios` options (input/output transforms, echo control, `VLNEXT` and `IXON`), job control (`Ctrl-Z`, `bg`, `fg`, `Ctrl-C`) and pseudo-terminals (`/dev/ptmx`). The shell runs scripts with `if`/`elif`/`else`, `while`/`until`, `for`, `case`, `break` and `continue`.
-- Files: virtual file system, initramfs, and live ext2/ext4 mounts over VirtIO, AHCI or NVMe that survive reboots (64-bit descriptors, metadata checksums, indexed directories and jbd2 replay on ext4).
-- Networking: own VirtIO driver and IPv4 stack with TCP client and server (`bind`/`listen`/`accept4`), UDP, loopback, DHCP, DNS, `sendmsg`/`recvmsg`, a ChaCha20 random generator and a real-time clock.
-- Unmodified static glibc programs run (x86-32 tested).
+| Architecture | Role | Status |
+|---|---|---|
+| x86-64 | Primary development target | Active in QEMU and bootable from BIOS/GRUB |
+| x86-32 | Legacy desktop and compatible server target | Active in QEMU |
+| AArch64 | ARM servers and future Raspberry Pi support | Active in QEMU virt |
+| ARMv7 | Frozen compatibility target | Boot and terminal only |
 
-**IRON Guardian** — a password-protected rescue environment that starts before the system. It checks the kernel with SHA-256, keeps a protected copy and can restore it. The kernel itself refuses to write into Guardian's disk area.
+## What is implemented
 
-**Graphics** — a framebuffer (`/dev/fb0`), mouse (`/dev/input/mice`) and an own desktop, `iron-desktop`, with windows, terminals running `/bin/sh` and the browser.
+### System and kernel
 
-**IRON Browser** — an own browser engine: HTML, CSS (external stylesheets, block and inline layout, tables, flexbox, floats, positioning, `inline-block` and rounded corners), its own antialiased proportional typeface (IRON Sans), real form widgets, PNG, JPEG, GIF, SVG and WebP images, TLS 1.3, HTTP and DNS. It opens real HTTPS sites inside IRON OS and on Linux. Its own JavaScript engine, `iron-js`, runs page scripts: DOM events, timers, promises, `fetch`/`XMLHttpRequest` (GET and POST) and ES modules with linked imports.
+- BIOS bootloader and multiboot integration for x86
+- Paging, process address spaces and a preemptive scheduler
+- `fork`, `vfork`, `execve`, `wait4`, groups, sessions and signals
+- `siginfo`, alternate signal stacks and thread-directed signals
+- Pipes, pseudo-terminals, `poll`, `epoll`, `eventfd`, `timerfd` and futexes
+- UTF-8 terminal input/output and shell job control
+- Virtual filesystem, initramfs and live ext2/ext4 volumes
+- VirtIO, AHCI and NVMe block drivers
+- TCP, UDP, loopback, DHCP, DNS and a growing socket implementation
+- Static and dynamic glibc compatibility on supported targets
 
-All of this is checked by unit tests and by QEMU scenarios on the three architectures (`tools/test-all.sh`).
+### IRON Guardian
 
-## Try it
+IRON Guardian is a password-protected rescue environment that boots before the normal system.
 
-You need Rust (the version is pinned in `rust-toolchain.toml`), NASM, LLVM (`llvm-objcopy`, `ld.lld`), Python 3 and QEMU.
+- Verifies the kernel using SHA-256
+- Holds a protected kernel copy for recovery
+- Enforces disk-region protection inside the kernel
+- Supports recovery and restoration workflows
+
+### Graphics and desktop
+
+- `/dev/fb0` framebuffer and `/dev/input/mice` mouse devices
+- Native `iron-desktop` window system
+- Terminal windows running `/bin/sh`
+- Graphical IRON Browser and keyboard/mouse handling
+
+### IRON Browser
+
+IRON Browser is a browser engine written from scratch in Rust. It does not use Chromium, WebKit, Gecko, Servo or an external JavaScript engine.
+
+- HTML, DOM, CSS cascade and external stylesheets
+- Block, inline, table, grid, flex and positioned layout
+- Own antialiased proportional font, IRON Sans
+- Native form controls, SVG, PNG, JPEG, GIF and WebP rendering
+- Own HTTP/HTTPS stack, DNS, URL handling and TLS 1.3
+- Own JavaScript engine with ES modules, promises, DOM bindings and Web APIs in development
+
+## Quick start
+
+### Requirements
+
+Rust is pinned by `rust-toolchain.toml`. Additional host tools include:
+
+- NASM
+- LLVM tools: `llvm-objcopy` and `ld.lld`
+- Python 3
+- QEMU system emulation
+
+### Build and run
 
 ```sh
-# x86-64 with IRON's own bootloader
+# x86-64 kernel with IRON's bootloader
 ./tools/build.sh
 ./tools/run-qemu.sh
 
-# Full disk: MBR -> IRON Guardian -> 64- or 32-bit kernel, chosen by the CPU
-./guardian/build.sh
-qemu-system-x86_64 -m 512M -drive file=build/iron-disk.img,format=raw -serial stdio
-
-# AArch64
+# AArch64 kernel
 ./platforms/aarch64/build.sh
 qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 512M \
-    -kernel build/aarch64/iron-aarch64.elf -serial stdio -display none
+  -kernel build/aarch64/iron-aarch64.elf -serial stdio -display none
 
-# The browser on Linux
-cd apps/iron-browser && cargo run --release -p iron-browser-linux -- --window https://es.wikipedia.org
+# IRON Browser on Linux
+cd apps/iron-browser
+cargo run --release -p iron-browser-linux -- --window https://es.wikipedia.org
 
-# Every test (takes a while)
+# Repository test suite
 ./tools/test-all.sh
 ```
 
-Inside IRON OS, type `help`. `sh` opens IRON Shell, `iron-browser` opens the browser in text mode and `iron-browser --window` the graphical one. Booting QEMU with `-fw_cfg name=opt/iron/desktop,string=1` starts the desktop.
+Inside IRON OS:
 
-On a real PC: `sudo ./tools/install-usb.sh /dev/sdX` (**this erases that disk**), boot it in Legacy/CSM mode and press `G` during boot to enter IRON Guardian.
+- `help` lists available commands
+- `sh` starts IRON Shell
+- `iron-browser` opens the text browser
+- `iron-browser --window` opens the graphical browser
+- `-fw_cfg name=opt/iron/desktop,string=1` enables desktop boot in QEMU
 
-## Repository layout
+### Repository-derived progress website
+
+```sh
+cd web
+npm ci
+npm run dev
+```
+
+The static site reads `docs/PLAN.md`, `CHANGELOG.md`, `README.md`, `README.es.md` and the repository file inventory. Build it with:
+
+```sh
+node web/scripts/check.mjs
+cd web && npm run build
+```
+
+## Repository map
 
 ```text
 iron-os/
-├── kernel/          IRON Core: the kernel shared by every architecture
-├── platforms/       What each architecture needs to boot and run it
-│   ├── x86_64/      BIOS bootloader (boot/), x86-64 kernel, GRUB config
-│   ├── x86_32/      x86 32-bit (SSE2 PCs from the 2000s onwards)
-│   ├── aarch64/     ARM 64-bit (QEMU virt; Raspberry Pi later)
-│   └── armv7/       ARM 32-bit, frozen: boot only
-├── guardian/        IRON Guardian, the rescue environment
-├── userland/        Everything that runs in user space
-│   ├── iron-rt/     minimal Rust runtime for programs (no libc)
-│   ├── iron-box/    IRON Shell and the /bin utilities
-│   ├── asm-tests/   tiny assembly test programs per architecture
-│   └── rootfs/      files copied into the initramfs (/etc, /usr/share)
-├── apps/
-│   └── iron-browser/  IRON Browser: engine, JavaScript, desktop
-├── tests/           test inputs that are not Rust code
-├── tools/           build, QEMU tests and USB installer
-├── docs/            plan, design documents and project policies
-├── assets/          logo and images
-└── web/             progress website (built from these documents)
+├── kernel/               Kernel common to every architecture
+├── platforms/            Architecture-specific boot and runtime code
+│   ├── x86_64/
+│   ├── x86_32/
+│   ├── aarch64/
+│   └── armv7/
+├── guardian/             Rescue environment and disk protection
+├── userland/
+│   ├── iron-rt/          Minimal Rust user runtime
+│   ├── iron-box/         Shell and /bin utilities
+│   ├── asm-tests/
+│   └── rootfs/
+├── apps/iron-browser/    Browser engine, JS engine and platform backends
+├── tests/                Integration fixtures and Linux test programs
+├── tools/                Build, QEMU and hardware tooling
+├── docs/                 Plans, architecture notes and policies
+├── assets/               Logos, screenshots and project media
+└── web/                  Next.js progress and documentation website
 ```
+
+## Development status
+
+| Area | Status |
+|---|---|
+| Kernel, scheduler and process model | Active / implemented for the active architectures |
+| Storage and ext2/ext4 | Implemented over VirtIO, AHCI and NVMe |
+| Networking and server sockets | Implemented with remaining TCP/IPv6 work |
+| Node.js and web tooling | Glibc and ABI work in progress; V8/Node not completed |
+| SSH and Claude Code | Planned |
+| Docker and containers | Planned |
+| Real server and VPS hardware | Planned |
+| Raspberry Pi 4/5 | Planned |
+| Desktop and USB/audio | Partial |
+| IRON Browser | HTML/CSS/networking implemented; JavaScript integration remains active |
+
+The live milestone plan is [`docs/PLAN.md`](docs/PLAN.md). Verification policy and test scope are documented in [`docs/SISTEMA.md`](docs/SISTEMA.md).
 
 ## Documentation
 
-- [`docs/PLAN.md`](docs/PLAN.md) — milestones, status and acceptance tests (Spanish).
-- [`docs/SISTEMA.md`](docs/SISTEMA.md) — how the system is built (Spanish).
-- [`docs/IRON-BROWSER.md`](docs/IRON-BROWSER.md) — the browser's design and limits (Spanish).
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed.
+- [`docs/PLAN.md`](docs/PLAN.md) — milestones, remaining estimates and acceptance status
+- [`docs/SISTEMA.md`](docs/SISTEMA.md) — system architecture and implementation model
+- [`docs/IRON-BROWSER.md`](docs/IRON-BROWSER.md) — browser design and limits
+- [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) — contribution workflow
+- [`docs/SECURITY.md`](docs/SECURITY.md) — vulnerability reporting
+- [`CHANGELOG.md`](CHANGELOG.md) — release and development history
+- [Progress website](https://macorredor270.github.io/iron-os/) — generated from repository Markdown and source inventory
 
-## Roadmap
+## Design principles
 
-1. **H9 — Node.js:** threads, dynamic glibc, V8/Node, npm and frameworks. Storage (H8) is complete: ext2/ext4 on VirtIO, AHCI and NVMe, with partitions, live mounts and crash recovery.
-2. **H9 — Node.js and web development:** threads, dynamic glibc programs, V8/Node, npm and frameworks.
-3. **H10 — Networking:** server sockets, loopback and IPv6.
-4. **H11/H12 — SSH and Claude Code.**
-5. **H13–H16 — Docker, real servers, Raspberry Pi and desktop.**
-6. **IRON Browser:** run page JavaScript, then the modern web.
+- **Own code:** Rust `core`/`alloc` for the system and browser, with no copied or adapted engine code.
+- **ABI compatibility:** Linux is the compatibility surface, not the implementation underneath.
+- **Three architectures:** x86-64, x86-32 and AArch64 advance together.
+- **Evidence before status:** milestones are closed by tests and reproducible QEMU scenarios.
+- **Small, verifiable steps:** full cross-architecture suites are reserved for large milestones.
+
+## Contributing
+
+Read [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) and [`docs/COORDINACION.md`](docs/COORDINACION.md) before making changes. Do not add personal names or email addresses to source code or user-facing documentation.
 
 ## License and trademark
 
-- **Code:** [GPL-3.0](LICENSE). Modified versions you distribute must stay GPL-3.0, with their source and the original notices.
-- **Trademark:** "IRON", "IRON OS" and the logo are not covered by the code license; modified versions must use another name and logo. See [`docs/TRADEMARK.md`](docs/TRADEMARK.md).
-- **Contributing:** [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md), [`docs/CODE_OF_CONDUCT.md`](docs/CODE_OF_CONDUCT.md) and [`docs/SECURITY.md`](docs/SECURITY.md).
+- **Source code:** [GPL-3.0](LICENSE).
+- **IRON name and logo:** governed by [`docs/TRADEMARK.md`](docs/TRADEMARK.md). The trademark is not licensed by the GPL.
+- **Distribution:** provide source for distributed GPL-3.0 modifications and keep the applicable notices.

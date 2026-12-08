@@ -104,7 +104,7 @@ Cada arquitectura aporta las piezas específicas de su hardware: tablas de pági
 - Sólo arranque BIOS/Legacy en x86; UEFI previsto en H14.
 - En x86-32 se usan como máximo 1792 MiB de RAM.
 - VFS en RAM e initramfs, con ext2/ext4 montados en vivo sobre VirtIO, AHCI o NVMe, escritura incremental, journal de redo, particiones MBR/GPT, volúmenes multigrupo y extents de ext4; ext4 incluye `64bit`, `metadata_csum`, `dir_index`, `uninit_bg` y replay jbd2; quedan fuera el journal externo y `bigalloc`/`inline_data`/`encrypt`.
-- Red local (VirtIO-net, IPv4, UDP, TCP cliente y servidor, DHCP, DNS, `bind`/`listen`/`accept4`, `sendmsg`/`recvmsg`, `poll`/`epoll` y loopback 127.0.0.1); faltan interrupciones de red, TCP fuera de orden/SACK, IPv6, SSH y servicios de red.
+- Red local (VirtIO-net, IPv4, UDP, TCP cliente y servidor, DHCP, DNS, `bind`/`listen`/`accept4`, `sendmsg`/`recvmsg`, `poll`/`epoll` y loopback 127.0.0.1); faltan interrupciones de red, SACK, IPv6, SSH y servicios de red.
 - Señales avanzadas (`SA_SIGINFO`, altstack, señales por hilo) y cargador ELF dinámico completo (relocations, TLS, `DT_NEEDED`) pendientes; la transferencia inicial `PT_INTERP` sí existe. PTY, shell propia, job control y sandbox por programa ya funcionan.
 - Sin usuarios/grupos reales: las syscalls de UID/GID devuelven 0.
 - CSPRNG ChaCha20 solo cuando virtio-rng aporta semilla; sin cadena de arranque autenticada.

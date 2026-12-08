@@ -200,6 +200,9 @@ pub struct Client<P: Platform> {
 pub struct Body<'a> {
     pub content_type: &'a str,
     pub data: &'a [u8],
+    /// Extra request headers from `fetch`/XHR. `Host`, `Content-Length`,
+    /// `Content-Type`, `Cookie` and `Connection` are set by the client.
+    pub headers: &'a [(String, String)],
 }
 
 impl<P: Platform> Client<P> {
@@ -214,10 +217,19 @@ impl<P: Platform> Client<P> {
     /// GET (or POST with `body`) following redirects.
     pub fn fetch(&mut self, url: &Url, body: Option<Body>) -> Result<Response, String> {
         let mut url = url.clone();
-        let mut post = body.map(|b| (b.content_type.to_string(), b.data.to_vec()));
+        let mut post = body.map(|b| {
+            (
+                b.content_type.to_string(),
+                b.data.to_vec(),
+                b.headers.to_vec(),
+            )
+        });
         for _ in 0..=MAX_REDIRECTS {
-            let resp =
-                self.request(&url, post.as_ref().map(|(t, d)| (t.as_str(), d.as_slice())))?;
+            let resp = self.request(
+                &url,
+                post.as_ref()
+                    .map(|(t, d, h)| (t.as_str(), d.as_slice(), h.as_slice())),
+            )?;
             let location = resp.header("location").map(String::from);
             match (resp.status, location) {
                 (301 | 302 | 303 | 307 | 308, Some(loc)) => {
@@ -235,7 +247,11 @@ impl<P: Platform> Client<P> {
         Err(String::from("demasiadas redirecciones"))
     }
 
-    fn request(&mut self, url: &Url, body: Option<(&str, &[u8])>) -> Result<Response, String> {
+    fn request(
+        &mut self,
+        url: &Url,
+        body: Option<(&str, &[u8], &[(String, String)])>,
+    ) -> Result<Response, String> {
         let conn = self.platform.connect(&url.host, url.port)?;
         let (mut stream, security) = if url.is_https() {
             let mut random = [0u8; 96];
@@ -260,7 +276,19 @@ impl<P: Platform> Client<P> {
         if let Some(c) = self.cookies.header_for(url) {
             req.push_str(&format!("Cookie: {c}\r\n"));
         }
-        if let Some((ct, data)) = body {
+        if let Some((ct, data, headers)) = body {
+            for (name, value) in headers {
+                let lower = name.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "host" | "content-length" | "content-type" | "cookie" | "connection"
+                ) || name.contains(['\r', '\n'])
+                    || value.contains(['\r', '\n'])
+                {
+                    continue;
+                }
+                req.push_str(&format!("{name}: {value}\r\n"));
+            }
             req.push_str(&format!(
                 "Content-Type: {ct}\r\nContent-Length: {}\r\n",
                 data.len()
@@ -268,7 +296,7 @@ impl<P: Platform> Client<P> {
         }
         req.push_str("\r\n");
         let mut bytes = req.into_bytes();
-        if let Some((_, data)) = body {
+        if let Some((_, data, _)) = body {
             bytes.extend_from_slice(data);
         }
         stream.write_all(&bytes)?;

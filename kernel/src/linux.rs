@@ -920,6 +920,11 @@ pub fn dispatch(
             } else if !args[0].is_multiple_of(PAGE) {
                 -EINVAL
             } else if args[2] & (PROT_WRITE | PROT_EXEC) == (PROT_WRITE | PROT_EXEC) {
+                let line = alloc::format!(
+                    "[dbg] mprotect RWX rejected addr={:#x} len={}\n",
+                    args[0], args[1]
+                );
+                user.console_write(line.as_bytes());
                 -EPERM // enforce W^X for user mappings
             } else if args[2] & PROT_READ == 0 && args[2] != 0 {
                 -ENOSYS // write/execute-only without read not representable yet

@@ -483,7 +483,7 @@ pub fn socket_name(
     })())
 }
 
-/// `getsockopt`: only `SOL_SOCKET`/`SO_ERROR` and `SO_TYPE` have values.
+/// `getsockopt`: only `SOL_SOCKET` options have values.
 pub fn getsockopt(
     process: &mut Process,
     user: &mut dyn UserSpace,
@@ -496,12 +496,25 @@ pub fn getsockopt(
     result((|| {
         let (id, _) = socket_of(process, fd)?;
         const SOL_SOCKET: u64 = 1;
+        let kind = crate::net::kind(id).ok_or(EBADF)?;
         let v: i32 = match (level, name) {
             (SOL_SOCKET, 4) => crate::net::take_error(id) as i32, // SO_ERROR
-            (SOL_SOCKET, 3) => match crate::net::endpoints(id) {
-                Some(_) => 1,
-                None => 0,
-            }, // SO_TYPE (approximate: stream)
+            (SOL_SOCKET, 3) => match kind {
+                crate::net::Kind::Stream => 1,
+                crate::net::Kind::Datagram => 2,
+            }, // SO_TYPE
+            (SOL_SOCKET, 30) => {
+                if crate::net::is_listening(id) {
+                    1
+                } else {
+                    0
+                }
+            } // SO_ACCEPTCONN
+            (SOL_SOCKET, 38) => match kind {
+                crate::net::Kind::Stream => 6,
+                crate::net::Kind::Datagram => 17,
+            }, // SO_PROTOCOL
+            (SOL_SOCKET, 39) => 2,                                // SO_DOMAIN (AF_INET)
             _ => return Err(ENOPROTOOPT),
         };
         if !user.copy_to_user(value, &v.to_le_bytes())

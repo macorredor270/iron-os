@@ -84,18 +84,29 @@ export default function ProgressTrack({ steps, objectives, links, browser = [], 
   const shown = hover ?? current;
   const shownF = (shown && layout.byKey[shown.key]?.f) ?? 0;
   const browserDone = phases.filter((p) => p.state === "✅").length;
+  const systemDone = system.filter((s) => s.done).length;
+  const systemWip = system.filter((s) => !s.done && fraction(s) > 0).length;
+  const systemTodo = system.length - systemDone - systemWip;
+  const overallPct = hoursTotal ? (hoursDone / hoursTotal) * 100 : 0;
 
   return (
     <div className="pt">
       <div className="pt-head">
-        <div className="pt-sum">
-          <Clock3 size={14} aria-hidden="true" />
-          <span><b>{fmt(hoursDone)}</b> de ~{fmt(hoursTotal)} horas estimadas del sistema</span>
-          <span className="pt-pct">{((hoursDone / hoursTotal) * 100).toFixed(1).replace(".", ",")} %</span>
+        <div className="pt-summary" aria-label={`${overallPct.toFixed(1).replace(".", ",")} por ciento completado`}>
+          <span className="pt-summary-label">Avance del sistema</span>
+          <strong>{overallPct.toFixed(1).replace(".", ",")}<small>%</small></strong>
+          <span className="pt-summary-hours"><Clock3 size={13} aria-hidden="true" />{fmt(hoursDone)} / ~{fmt(hoursTotal)} h</span>
         </div>
-        <div className="tabs pt-mode" role="group" aria-label="Escala de la barra">
-          <button type="button" className={`btn${mode === "hours" ? " on" : ""}`} aria-pressed={mode === "hours"} onClick={() => setMode("hours")}>Por horas</button>
-          <button type="button" className={`btn${mode === "steps" ? " on" : ""}`} aria-pressed={mode === "steps"} onClick={() => setMode("steps")}>Por pasos</button>
+        <div className="pt-head-right">
+          <div className="pt-tally" aria-label="Estado de los hitos">
+            <span><i className="k done" />{systemDone} cerrados</span>
+            <span><i className="k part" />{systemWip} en curso</span>
+            <span><i className="k todo" />{systemTodo} pendientes</span>
+          </div>
+          <div className="tabs pt-mode" role="group" aria-label="Escala de la barra">
+            <button type="button" className={`btn${mode === "hours" ? " on" : ""}`} aria-pressed={mode === "hours"} onClick={() => setMode("hours")}>Por horas</button>
+            <button type="button" className={`btn${mode === "steps" ? " on" : ""}`} aria-pressed={mode === "steps"} onClick={() => setMode("steps")}>Por número de pasos</button>
+          </div>
         </div>
       </div>
 

@@ -1,4 +1,5 @@
 /* H10.6: bind/listen/accept4 and loopback, exercised through real glibc. */
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -29,6 +30,36 @@ int main(void) {
     if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) return fail("inet-pton");
     if (bind(listener, (struct sockaddr *)&addr, sizeof addr) < 0) return fail("bind");
     if (listen(listener, 4) < 0) return fail("listen");
+
+    int option = 0;
+    socklen_t option_len = sizeof option;
+    if (getsockopt(listener, SOL_SOCKET, SO_TYPE, &option, &option_len) < 0 ||
+        option != SOCK_STREAM)
+        return fail("getsockopt-type-tcp");
+    option_len = sizeof option;
+    if (getsockopt(listener, SOL_SOCKET, SO_ACCEPTCONN, &option, &option_len) < 0 || !option)
+        return fail("getsockopt-acceptconn");
+
+    errno = 0;
+    int empty = accept4(listener, NULL, NULL, SOCK_NONBLOCK);
+    if (empty >= 0 || errno != EAGAIN) return fail("accept4-empty");
+
+    int duplicate = socket(AF_INET, SOCK_STREAM, 0);
+    if (duplicate < 0) return fail("socket-duplicate");
+    errno = 0;
+    if (bind(duplicate, (struct sockaddr *)&addr, sizeof addr) >= 0 || errno != EADDRINUSE)
+        return fail("bind-duplicate");
+    close(duplicate);
+
+    int refused = socket(AF_INET, SOCK_STREAM, 0);
+    if (refused < 0) return fail("socket-refused");
+    struct sockaddr_in closed_addr = addr;
+    closed_addr.sin_port = htons(TCP_PORT + 1);
+    errno = 0;
+    if (connect(refused, (struct sockaddr *)&closed_addr, sizeof closed_addr) >= 0 ||
+        errno != ECONNREFUSED)
+        return fail("connect-refused");
+    close(refused);
 
     struct sockaddr_in bound;
     socklen_t bound_len = sizeof bound;
@@ -92,6 +123,10 @@ int main(void) {
     udp_addr.sin_port = htons(UDP_PORT);
     if (bind(udp_server, (struct sockaddr *)&udp_addr, sizeof udp_addr) < 0)
         return fail("bind-udp");
+    option_len = sizeof option;
+    if (getsockopt(udp_server, SOL_SOCKET, SO_TYPE, &option, &option_len) < 0 ||
+        option != SOCK_DGRAM)
+        return fail("getsockopt-type-udp");
 
     int udp_client = socket(AF_INET, SOCK_DGRAM, 0);
     if (udp_client < 0) return fail("socket-udp-client");

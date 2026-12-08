@@ -66,7 +66,11 @@ function sitePaths({ path, docs, basePath, outline }) {
       // paths and //host must reach the browser untouched.
       if (node.tagName === "img" && typeof p.src === "string" && !EXTERNAL.test(p.src) && !p.src.startsWith("/")) {
         const t = resolve(path, p.src);
-        p.src = t.path === "assets/logo/iron-logo.png" ? `${basePath}/iron-logo.webp` : RAW + t.path;
+        p.src = t.path === "assets/logo/iron-logo.png"
+          ? `${basePath}/iron-logo.webp`
+          : t.path === "assets/imagenes/iron-logo.png"
+            ? `${basePath}/imagenes/iron-logo.png`
+            : RAW + t.path;
         p.loading = "lazy";
       }
       if (node.tagName === "table") tables.push(node);

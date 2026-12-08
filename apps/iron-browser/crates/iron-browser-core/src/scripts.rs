@@ -275,12 +275,17 @@ const PRELUDE_JS: &str = r##"
       if (fetchSent[i]) continue;
       fetchSent[i] = true;
       var request = fetchQueue[i];
+      var pairs = [];
+      for (var name in (request.headers || {})) {
+        pairs.push([String(name), String(request.headers[name])]);
+      }
       out.push([
         i,
         request.url,
         request.method || "GET",
         request.body === undefined || request.body === null ? "" : String(request.body),
-        (request.headers && request.headers["content-type"]) || ""
+        (request.headers && request.headers["content-type"]) || "",
+        pairs
       ]);
     }
     return out;
@@ -560,6 +565,22 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                 Value::Str(value) => value.to_string(),
                 _ => String::new(),
             };
+            let mut headers = Vec::new();
+            if let Value::Object(pairs) = engine.heap().get_property(pair, "5") {
+                for entry in engine.heap().array_elements(pairs).unwrap_or_default() {
+                    let Value::Object(entry) = entry else {
+                        continue;
+                    };
+                    let name = engine.heap().get_property(entry, "0");
+                    let value = engine.heap().get_property(entry, "1");
+                    if let (Value::Str(name), Value::Str(value)) = (name, value) {
+                        let name = name.to_string();
+                        if name != "content-type" {
+                            headers.push((name, value.to_string()));
+                        }
+                    }
+                }
+            }
             let script = match resolve_source(page_url, &url) {
                 Some(Resolved::Network(target)) => {
                     let post = (method == "POST").then(|| crate::browser::Post {
@@ -569,6 +590,7 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                             content_type.clone()
                         },
                         body: body.clone().unwrap_or_default().into_bytes(),
+                        headers: headers.clone(),
                     });
                     let fetched = match method.as_str() {
                         "GET" | "POST" => loader
@@ -677,7 +699,7 @@ fn run_module(
     let mut defs = String::new();
     build_module(code, key, base, loader, seen, &mut defs, 0)?;
     let script = format!(
-        "var __iron_modules = {{}};\nvar __iron_cache = {{}};\nfunction __iron_require(key) {{\n  if (__iron_cache[key]) return __iron_cache[key];\n  var exports = {{}};\n  __iron_cache[key] = exports;\n  var factory = __iron_modules[key];\n  factory(exports, __iron_require);\n  return exports;\n}}\n{defs}__iron_require({});",
+        "var __iron_modules = {{}};\nvar __iron_cache = {{}};\nfunction __iron_require(key) {{\n  if (__iron_cache[key]) return __iron_cache[key];\n  var exports = {{}};\n  __iron_cache[key] = exports;\n  var factory = __iron_modules[key];\n  factory(exports, __iron_require);\n  return exports;\n}}\nfunction __iron_import(key) {{ return Promise.resolve(__iron_require(key)); }}\n{defs}__iron_require({});",
         js_string(key)
     );
     engine
@@ -746,6 +768,41 @@ fn build_module(
             body.push_str(&import_bindings(&bindings, &dep_key)?);
             continue;
         }
+        if trimmed.starts_with("export *") {
+            let spec = trimmed
+                .split_once(" from ")
+                .map(|(_, spec)| spec.trim())
+                .ok_or_else(|| format!("re-export no soportado: {trimmed}"))?;
+            let quote = spec.chars().next().ok_or("re-export sin ruta")?;
+            let end = spec[1..].find(quote).ok_or("re-export sin ruta")? + 1;
+            let spec = &spec[1..end];
+            let target = resolve_source(base, spec)
+                .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
+            let (dep_key, dep_base) = match &target {
+                Resolved::Network(url) => (url.clone(), url.clone()),
+                Resolved::File(path) => (path.clone(), format!("file://{path}")),
+            };
+            let dep_code = loader
+                .as_mut()
+                .and_then(|loader| fetch_script(&mut **loader, &target))
+                .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
+            build_module(
+                &dep_code,
+                &dep_key,
+                &dep_base,
+                loader,
+                seen,
+                defs,
+                depth + 1,
+            )?;
+            let source = js_string(&dep_key);
+            for name in exported_names(&dep_code) {
+                if name != "default" {
+                    body.push_str(&format!("__exports.{name} = __require({source}).{name};\n"));
+                }
+            }
+            continue;
+        }
         if trimmed.starts_with("export ") && trimmed.contains(" from ") {
             let rest = trimmed[7..].trim();
             let open = rest
@@ -803,13 +860,26 @@ fn build_module(
             body.push('\n');
             continue;
         }
+        if line.contains("import(") {
+            body.push_str(&dynamic_import_line(line, base, loader, seen, defs, depth)?);
+            body.push('\n');
+            continue;
+        }
         body.push_str(line);
         body.push('\n');
     }
-    defs.push_str(&format!(
-        "__iron_modules[{}] = function (__exports, __require) {{\n{body}}};\n",
-        js_string(key)
-    ));
+    let top_level_await = has_top_level_await(code);
+    if top_level_await && depth > 0 {
+        return Err(String::from(
+            "top-level await solo se admite en el módulo de entrada",
+        ));
+    }
+    let factory = if top_level_await {
+        format!("async (__exports, __require) => {{\n{body}}};\n")
+    } else {
+        format!("function __iron_module (__exports, __require) {{\n{body}}};\n")
+    };
+    defs.push_str(&format!("__iron_modules[{}] = {factory}", js_string(key)));
     Ok(())
 }
 
@@ -833,9 +903,11 @@ fn join_export_lines(code: &str) -> String {
             continue;
         }
         let trimmed = line.trim_start();
-        let declaration = ["export const ", "export let ", "export var "]
-            .iter()
-            .any(|prefix| trimmed.starts_with(prefix));
+        let declaration = trimmed.starts_with("import ")
+            || trimmed.starts_with("import{")
+            || ["export const ", "export let ", "export var "]
+                .iter()
+                .any(|prefix| trimmed.starts_with(prefix));
         let depth = balance(line);
         if declaration && depth > 0 {
             pending = Some((String::from(line), depth));
@@ -876,6 +948,134 @@ fn balance(line: &str) -> i32 {
     depth
 }
 
+/// Rewrites `import('./x.js')` into `__iron_import("key")` after registering
+/// the module in the graph, so the promise resolves from the registry.
+/// Only literal specifiers are supported.
+fn dynamic_import_line(
+    line: &str,
+    base: &str,
+    loader: &mut Option<&mut dyn Loader>,
+    seen: &mut Vec<String>,
+    defs: &mut String,
+    depth: usize,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(index) = rest.find("import(") {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + 7..];
+        let quote = after.chars().next().ok_or("import() sin ruta")?;
+        if quote != '\'' && quote != '"' {
+            return Err(String::from("solo import() con ruta literal"));
+        }
+        let end = after[1..].find(quote).ok_or("import() sin ruta")? + 1;
+        let spec = &after[1..end];
+        let target = resolve_source(base, spec)
+            .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
+        let (dep_key, dep_base) = match &target {
+            Resolved::Network(url) => (url.clone(), url.clone()),
+            Resolved::File(path) => (path.clone(), format!("file://{path}")),
+        };
+        let dep_code = loader
+            .as_mut()
+            .and_then(|loader| fetch_script(&mut **loader, &target))
+            .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
+        build_module(
+            &dep_code,
+            &dep_key,
+            &dep_base,
+            loader,
+            seen,
+            defs,
+            depth + 1,
+        )?;
+        out.push_str(&format!("__iron_import({})", js_string(&dep_key)));
+        let tail = &after[end + 1..];
+        let tail = tail.strip_prefix(quote).unwrap_or(tail);
+        rest = tail.strip_prefix(')').unwrap_or(tail);
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Export names declared by a module, used by `export *`. Only the forms the
+/// linker understands are returned; `default` is filtered by the caller.
+fn exported_names(code: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in join_export_lines(code).lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("export ") else {
+            continue;
+        };
+        // Re-exports are resolved where they appear, not copied from this source.
+        if trimmed.contains(" from ") {
+            continue;
+        }
+        if rest.starts_with("default") {
+            names.push(String::from("default"));
+        } else if let Some(rest) = rest.strip_prefix("async function ") {
+            names.push(name_before(rest, '('));
+        } else if let Some(rest) = rest.strip_prefix("function ") {
+            names.push(name_before(rest, '('));
+        } else if let Some(rest) = rest.strip_prefix("class ") {
+            names.push(name_before(rest, '{'));
+        } else if let Some(inner) = rest
+            .strip_prefix('{')
+            .and_then(|rest| rest.split_once('}'))
+            .map(|(inner, _)| inner)
+        {
+            for part in inner.split(',') {
+                let part = part.trim();
+                if let Some((name, _)) = part.split_once(" as ") {
+                    names.push(String::from(name.trim()));
+                } else if !part.is_empty() {
+                    names.push(String::from(part));
+                }
+            }
+        } else {
+            for keyword in ["const ", "let ", "var "] {
+                if let Some(value) = rest.strip_prefix(keyword) {
+                    if value.starts_with('{') {
+                        if let Some((inner, _)) = value[1..].split_once('}') {
+                            for part in inner.split(',') {
+                                let part = part.trim();
+                                let local = part
+                                    .split_once(':')
+                                    .map(|(_, local)| local.trim())
+                                    .unwrap_or(part);
+                                let local = local.split(" = ").next().unwrap_or(local).trim();
+                                names.push(String::from(local));
+                            }
+                        }
+                    } else {
+                        names.push(name_before(value, '='));
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+fn has_top_level_await(code: &str) -> bool {
+    code.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("await ")
+            || trimmed.starts_with("await(")
+            || trimmed.contains("= await ")
+            || trimmed.contains("= await(")
+    })
+}
+
+fn name_before(text: &str, stop: char) -> String {
+    String::from(
+        text.split(|c: char| c == stop || c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .trim(),
+    )
+}
+
 fn import_bindings(bindings: &str, key: &str) -> Result<String, String> {
     let key = js_string(key);
     if bindings.is_empty() {
@@ -884,11 +1084,48 @@ fn import_bindings(bindings: &str, key: &str) -> Result<String, String> {
     if let Some(namespace) = bindings.strip_prefix("* as ") {
         return Ok(format!("const {} = __require({key});\n", namespace.trim()));
     }
+    let mut out = String::new();
+    let mut bindings = bindings;
+    if let Some((default, rest)) = bindings.split_once(',') {
+        let default = default.trim();
+        if default.starts_with('{') || default.starts_with('*') {
+            return Err(format!("import con enlaces no soportado: {bindings}"));
+        }
+        out.push_str(&format!("const {default} = __require({key}).default;\n"));
+        bindings = rest.trim();
+        if bindings.is_empty() {
+            return Ok(out);
+        }
+        if let Some(inner) = bindings
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+        {
+            for part in inner.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                match part.split_once(" as ") {
+                    Some((name, alias)) => out.push_str(&format!(
+                        "const {} = __require({key}).{};\n",
+                        alias.trim(),
+                        name.trim()
+                    )),
+                    None => out.push_str(&format!("const {part} = __require({key}).{part};\n")),
+                }
+            }
+            return Ok(out);
+        }
+        if let Some(namespace) = bindings.strip_prefix("* as ") {
+            out.push_str(&format!("const {} = __require({key});\n", namespace.trim()));
+            return Ok(out);
+        }
+        return Err(format!("import con enlaces no soportado: {bindings}"));
+    }
     if let Some(inner) = bindings
         .strip_prefix('{')
         .and_then(|rest| rest.strip_suffix('}'))
     {
-        let mut out = String::new();
         for part in inner.split(',') {
             let part = part.trim();
             if part.is_empty() {
@@ -1250,6 +1487,21 @@ mod tests {
             dom.text_content(element_with_id(&dom, "message")),
             "license-request"
         );
+    }
+
+    #[test]
+    fn module_entry_supports_top_level_await() {
+        let source = "<body><p id='a'>hola</p><script type='module'>\
+            await Promise.resolve(); document.getElementById('a').textContent = 'tla';</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://tla");
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(a), "tla");
     }
 
     #[test]
@@ -1952,9 +2204,14 @@ mod external_tests {
             if url == "http://iron.test/data.json" {
                 let body = match post {
                     Some(post) => format!(
-                        "posted:{}:{}",
+                        "posted:{}:{}:{}",
                         post.content_type,
-                        String::from_utf8_lossy(&post.body)
+                        String::from_utf8_lossy(&post.body),
+                        post.headers
+                            .iter()
+                            .map(|(name, value)| format!("{name}={value}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
                     ),
                     None => String::from("{\"name\":\"iron\"}"),
                 };
@@ -1993,7 +2250,7 @@ mod external_tests {
     fn fetch_posts_a_body_with_its_content_type() {
         let source = "<body><p id='a'>hola</p><script>\
             fetch('data.json', { method: 'POST', body: 'x=1',\
-                headers: { 'Content-Type': 'text/plain' } })\
+                headers: { 'Content-Type': 'text/plain', 'X-Test': 'yes' } })\
             .then(function (response) { return response.text(); })\
             .then(function (text) { document.getElementById('a').textContent = text; })\
             .catch(function (error) { document.getElementById('a').textContent = 'error:' + error; });\
@@ -2006,7 +2263,7 @@ mod external_tests {
             .into_iter()
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
-        assert_eq!(dom.text_content(a), "posted:text/plain:x=1");
+        assert_eq!(dom.text_content(a), "posted:text/plain:x=1:x-test=yes");
     }
 
     #[test]
@@ -2065,22 +2322,24 @@ mod external_tests {
             fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
                 if path.ends_with("main.js") {
                     Ok(Vec::from(
-                        &b"import { value as v, Box, config, name, size, twice } from './dep.js';\ndocument.getElementById('a').textContent = v + new Box().answer() + config.name + name + size + twice(3);"[..],
+                        &b"import d, {\n  value as v,\n  Box,\n  config,\n  name,\n  size,\n  twice,\n  star\n} from './dep.js';\ndocument.getElementById('a').textContent = v + new Box().answer() + config.name + name + size + twice(3) + d + star;\nimport('./extra.js').then(function (m) { document.getElementById('b').textContent = m.doubled(5); });"[..],
                     ))
+                } else if path.ends_with("star.js") {
+                    Ok(Vec::from(&b"export const star = 'S';"[..]))
                 } else if path.ends_with("extra.js") {
                     Ok(Vec::from(
                         &b"export function doubled(x) { return x * 2; }"[..],
                     ))
                 } else if path.ends_with("dep.js") {
                     Ok(Vec::from(
-                        &b"export const value = 'linked';\nexport class Box { answer() { return 42; } }\nexport const config = {\n  name: 'iron'\n};\nexport const { name, size: n } = { name: 'iron', size: 3 };\nexport { doubled as twice } from './extra.js';"[..],
+                        &b"export const value = 'linked';\nexport default 'D';\nexport class Box { answer() { return 42; } }\nexport const config = {\n  name: 'iron'\n};\nexport const { name, size: n } = { name: 'iron', size: 3 };\nexport { doubled as twice } from './extra.js';\nexport * from './star.js';"[..],
                     ))
                 } else {
                     Err(String::from("no such file"))
                 }
             }
         }
-        let source = "<body><p id='a'>hola</p><script type='module' src='main.js'></script></body>";
+        let source = "<body><p id='a'>hola</p><p id='b'>x</p><script type='module' src='main.js'></script></body>";
         let mut dom = iron_html::parse(source).unwrap();
         let report = run_page(&mut dom, "file:///www/page.html", &mut Modules);
         assert_eq!(report.ran, 1, "{:?}", report.errors);
@@ -2089,7 +2348,13 @@ mod external_tests {
             .into_iter()
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
-        assert_eq!(dom.text_content(a), "linked42ironiron36");
+        assert_eq!(dom.text_content(a), "linked42ironiron36DS");
+        let b = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("b"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(b), "10");
     }
 
     #[test]

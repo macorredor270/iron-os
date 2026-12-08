@@ -216,6 +216,12 @@ struct Tcp {
     rto_ms: u64,
     retransmit_at: u64,
     retries: u32,
+    /// Consecutive duplicate ACKs; the third one triggers a fast retransmit.
+    dup_acks: u32,
+    /// The peer advertised SACK and we may send SACK blocks.
+    sack_permitted: bool,
+    /// Ranges the peer reports as received, absolute sequence numbers.
+    sacked: Vec<(u32, u32)>,
     syn_acked: bool,
     /// Set when the application closed the socket; the slot is reaped
     /// once the connection ends (or after a grace period).
@@ -271,6 +277,91 @@ impl Tcp {
         }
         self.drain_out_of_order();
         true
+    }
+
+    /// Counts an ACK that repeats `snd_una` while data is in flight.
+    fn note_duplicate_ack(&mut self) -> bool {
+        self.dup_acks += 1;
+        if self.dup_acks >= 3 {
+            self.dup_acks = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Merged ranges of the out-of-order buffer, newest first, for a SACK
+    /// option.
+    fn sack_blocks(&self) -> Vec<(u32, u32)> {
+        let mut ranges: Vec<(u32, u32)> = self
+            .out_of_order
+            .iter()
+            .map(|(seq, data)| (*seq, seq.wrapping_add(data.len() as u32)))
+            .collect();
+        ranges.sort_by_key(|(start, _)| *start);
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start.wrapping_sub(last.1) == 0
+            {
+                last.1 = end;
+                continue;
+            }
+            merged.push((start, end));
+        }
+        merged.into_iter().rev().take(2).collect()
+    }
+
+    /// First unacknowledged bytes not already covered by a SACK block.
+    fn retransmit_segment(&self) -> Option<(u32, Vec<u8>)> {
+        let mut data = Vec::new();
+        let mut start = None;
+        for (offset, byte) in self.unacked.iter().enumerate() {
+            let seq = self.snd_una.wrapping_add(offset as u32);
+            let sacked = self.sacked.iter().any(|(left, right)| {
+                (seq.wrapping_sub(*left) as i32) >= 0
+                    && (right.wrapping_sub(seq) as i32) > 0
+            });
+            if sacked {
+                if start.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if start.is_none() {
+                start = Some(seq);
+            }
+            data.push(*byte);
+            if data.len() == MSS {
+                break;
+            }
+        }
+        start.map(|seq| (seq, data))
+    }
+
+    fn update_sacked(&mut self, blocks: &[(u32, u32)]) {
+        for &(left, right) in blocks {
+            if (left.wrapping_sub(self.snd_una) as i32) >= 0
+                && (self.snd_nxt.wrapping_sub(right) as i32) >= 0
+                && left != right
+            {
+                self.sacked.push((left, right));
+            }
+        }
+        self.sacked.sort_by_key(|(left, _)| *left);
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (left, right) in self.sacked.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && (left.wrapping_sub(last.1) as i32) <= 0
+            {
+                if (right.wrapping_sub(last.1) as i32) > 0 {
+                    last.1 = right;
+                }
+                continue;
+            }
+            merged.push((left, right));
+        }
+        self.sacked = merged;
     }
 
     fn overlaps_out_of_order(&self, seq: u32, len: usize) -> bool {
@@ -478,12 +569,12 @@ impl Stack {
         };
         let (lip, lp, rp, remote, ack) =
             (t.local_ip, t.local_port, t.remote_port, t.remote, t.rcv_nxt);
-                        let buffered = t.received.len()
-                    + t.out_of_order
-                        .iter()
-                        .map(|(_, data)| data.len())
-                        .sum::<usize>();
-                let window = RECV_WINDOW.saturating_sub(buffered).min(65535) as u16;
+        let buffered = t.received.len()
+            + t.out_of_order
+                .iter()
+                .map(|(_, data)| data.len())
+                .sum::<usize>();
+        let window = RECV_WINDOW.saturating_sub(buffered).min(65535) as u16;
         let syn = flags & 0x02 != 0;
         let hlen = if syn { 24 } else { 20 };
         let mut s = Vec::with_capacity(hlen + data.len());
@@ -738,6 +829,7 @@ impl Stack {
                     rto_ms: 1000,
                     retransmit_at: now + 1000,
                     retries: 0,
+                    dup_acks: 0,
                     syn_acked: false,
                     orphan_since: None,
                     listener: Some(li),
@@ -755,6 +847,7 @@ impl Stack {
         let idx = existing.unwrap();
         let mut reply_ack = false;
         let mut newly_established = false;
+        let mut fast_retransmit = false;
         {
             let Socket::Tcp(t) = &mut self.sockets[idx] else {
                 return;
@@ -811,7 +904,17 @@ impl Stack {
                         t.unacked.drain(..n);
                         t.snd_una = ack;
                         t.retries = 0;
+                        t.dup_acks = 0;
                         t.retransmit_at = now + t.rto_ms;
+                    } else if acked == 0
+                        && in_flight > 0
+                        && data.is_empty()
+                        && flags == 0x10
+                        && t.note_duplicate_ack()
+                    {
+                        fast_retransmit = true;
+                    } else {
+                        t.dup_acks = 0;
                     }
                     t.snd_wnd = wnd;
                 }
@@ -834,6 +937,29 @@ impl Stack {
                     };
                     reply_ack = true;
                 }
+            }
+        }
+        if fast_retransmit {
+            let now = (self.now)();
+            let resend = match &self.sockets[idx] {
+                Socket::Tcp(t) => {
+                    let n = t.unacked.len().min(MSS);
+                    if n == 0 {
+                        None
+                    } else {
+                        Some((
+                            t.snd_una,
+                            t.unacked.iter().take(n).copied().collect::<Vec<u8>>(),
+                        ))
+                    }
+                }
+                _ => None,
+            };
+            if let Some((seq, chunk)) = resend {
+                if let Socket::Tcp(t) = &mut self.sockets[idx] {
+                    t.retransmit_at = now + t.rto_ms;
+                }
+                self.tcp_segment(idx, 0x18, seq, &chunk);
             }
         }
         if newly_established {
@@ -1426,6 +1552,7 @@ pub fn connect(id: usize, ip: Ip, port: u16, nonblocking: bool) -> Result<(), i6
             rto_ms: 1000,
             retransmit_at: now + 1000,
             retries: 0,
+            dup_acks: 0,
             syn_acked: false,
             orphan_since: None,
             listener: None,
@@ -1624,6 +1751,23 @@ pub fn take_error(id: usize) -> i64 {
 }
 
 /// Local and remote endpoints.
+/// Socket type and listening state for `getsockopt`.
+pub fn kind(id: usize) -> Option<Kind> {
+    with_stack(|s| match s.sockets.get(id) {
+        Some(Socket::Udp(_)) => Some(Kind::Datagram),
+        Some(Socket::Tcp(_)) | Some(Socket::Listener(_)) | Some(Socket::TcpFresh { .. }) => {
+            Some(Kind::Stream)
+        }
+        _ => None,
+    })
+    .ok()
+    .flatten()
+}
+
+pub fn is_listening(id: usize) -> bool {
+    with_stack(|s| matches!(s.sockets.get(id), Some(Socket::Listener(_)))).unwrap_or(false)
+}
+
 pub fn endpoints(id: usize) -> Option<((Ip, u16), Option<(Ip, u16)>)> {
     with_stack(|s| match s.sockets.get(id) {
         Some(Socket::Tcp(t)) => Some(((t.local_ip, t.local_port), Some((t.remote, t.remote_port)))),
@@ -1811,6 +1955,7 @@ mod tests {
             rto_ms: 1000,
             retransmit_at: 0,
             retries: 0,
+            dup_acks: 0,
             syn_acked: true,
             orphan_since: None,
             listener: None,
@@ -1880,6 +2025,19 @@ mod tests {
         t.receive_data(100 + RECV_WINDOW as u32 + 1, b"late");
         assert!(t.out_of_order.is_empty());
         assert_eq!(t.rcv_nxt, 100);
+    }
+
+    #[test]
+    fn three_duplicate_acks_request_a_fast_retransmit() {
+        let mut t = connection();
+        t.snd_una = 10;
+        t.snd_nxt = 13;
+        t.unacked.extend(b"abc");
+        assert!(!t.note_duplicate_ack());
+        assert!(!t.note_duplicate_ack());
+        assert!(t.note_duplicate_ack());
+        assert_eq!(t.dup_acks, 0);
+        assert!(!t.note_duplicate_ack());
     }
 
     #[test]

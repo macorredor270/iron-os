@@ -441,6 +441,31 @@ extern "C" fn iron_interrupt(frame: &mut Frame) {
 fn fatal(frame: &Frame, vector: u64) -> ! {
     if frame.cs & 3 == 3 {
         // A user program faulted: kill it, never the kernel.
+        {
+            let root: u64;
+            // SAFETY: reading CR3 has no side effects.
+            unsafe { asm!("mov {}, cr3", out(reg) root, options(nomem, nostack)) };
+            serial::write_str("[dbg] user fault vector ");
+            serial::write_dec(vector);
+            serial::write_str(" error ");
+            serial::write_hex64(frame.error);
+            serial::write_str(" rip ");
+            serial::write_hex64(frame.rip);
+            serial::write_str(" cs ");
+            serial::write_hex64(frame.cs);
+            serial::write_str(" ss ");
+            serial::write_hex64(frame.ss);
+            serial::write_str(" rsp ");
+            serial::write_hex64(frame.rsp);
+            if let Some(physical) = crate::mm::user_translate(root & !0xfff, frame.rip, false) {
+                let bytes = unsafe {
+                    core::ptr::read_unaligned(crate::mm::phys_to_virt(physical) as *const u64)
+                };
+                serial::write_str(" instr ");
+                serial::write_hex64(bytes);
+            }
+            serial::write_str("\n");
+        }
         let address: u64;
         // SAFETY: reading CR2.
         unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };

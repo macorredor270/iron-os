@@ -333,6 +333,7 @@ impl Loader for LinuxLoader {
         let body = post.map(|p| iron_net::http::Body {
             content_type: &p.content_type,
             data: &p.body,
+            headers: &p.headers,
         });
         let r = client.fetch(&parsed, body)?;
         let content_type = r.content_type();
