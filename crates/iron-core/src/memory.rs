@@ -98,13 +98,6 @@ impl<'a> MemoryMap<'a> {
             .filter(|region| region.is_usable())
             .fold(0u64, |total, region| total.saturating_add(region.length))
     }
-
-    pub fn usable_region_containing(&self, address: u64) -> Option<MemoryRegion> {
-        self.regions
-            .iter()
-            .copied()
-            .find(|region| region.is_usable() && region.contains(address))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -319,17 +312,5 @@ mod tests {
             MemoryRegion::new(0x5000, 0x3000, MemoryKind::Usable).unwrap(),
         ];
         assert_eq!(MemoryMap::new(&regions).usable_bytes(), 0x5000);
-    }
-
-    #[test]
-    fn finds_only_usable_containing_region() {
-        let regions = [
-            MemoryRegion::new(0x1000, 0x1000, MemoryKind::Reserved).unwrap(),
-            MemoryRegion::new(0x2000, 0x1000, MemoryKind::Usable).unwrap(),
-        ];
-        let map = MemoryMap::new(&regions);
-        assert!(map.usable_region_containing(0x1800).is_none());
-        assert_eq!(map.usable_region_containing(0x2fff).unwrap().base, 0x2000);
-        assert!(map.usable_region_containing(0x3000).is_none());
     }
 }

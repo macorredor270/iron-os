@@ -46,10 +46,6 @@ pub struct Form {
 }
 
 impl Control {
-    pub fn is_text(&self) -> bool {
-        matches!(self.kind, Kind::Text | Kind::Password | Kind::TextArea)
-    }
-
     /// The text drawn for the control.
     pub fn label(&self) -> String {
         match &self.kind {

@@ -82,10 +82,6 @@ impl<'a> FrameAllocator<'a> {
         })
     }
 
-    pub const fn total_frames(&self) -> usize {
-        self.frame_count
-    }
-
     pub const fn free_frames(&self) -> usize {
         self.free_frames
     }

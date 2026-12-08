@@ -226,14 +226,6 @@ impl PipeEnd {
         }
     }
 
-    pub fn is_read(&self) -> bool {
-        matches!(self, PipeEnd::Read(_))
-    }
-
-    pub fn is_write(&self) -> bool {
-        matches!(self, PipeEnd::Write(_))
-    }
-
     pub fn poll_events(&self, requested: u16) -> u16 {
         let raw = match self {
             PipeEnd::Read(pipe) => pipe.poll_read_events(),

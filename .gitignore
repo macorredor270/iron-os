@@ -11,3 +11,8 @@
 platforms/*/Cargo.lock
 guardian/Cargo.lock
 
+# Local build caches and generated Python bytecode
+/target-agent/
+__pycache__/
+*.py[cod]
+

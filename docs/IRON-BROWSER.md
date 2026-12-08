@@ -220,7 +220,6 @@ Depende de que IRON OS disponga de APIs reales para pantalla, entrada y gestión
 - La web (`web/`, Next.js) se construye sola en GitHub Pages a partir de los `.md`; comprobar con `node web/scripts/check.mjs`.
 - Mantener la documentación y el changelog al día.
 - No hacer push a GitHub ni cambiar remotos.
-- No tocar `/home/m1ke/IRON64-live`; es una copia espejo. Trabajar en el workspace abierto de servidor.
 
 ## 8. Regla de honestidad del proyecto
 

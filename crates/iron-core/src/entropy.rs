@@ -71,10 +71,6 @@ pub fn add_seed(seed: &[u8]) {
     st.seeded += seed.len();
 }
 
-pub fn is_seeded() -> bool {
-    RNG.lock().seeded >= 32
-}
-
 /// Fills `out` with secure random bytes; false (and nothing written) if the
 /// generator has not been seeded.
 pub fn fill(out: &mut [u8]) -> bool {

@@ -797,14 +797,6 @@ impl ProcTable {
         if any_child { Ok(None) } else { Err(ECHILD) }
     }
 
-    #[cfg(test)]
-    fn has_wait_result(&self, ppid: u32, pgid: u32, target: i32) -> bool {
-        match self.find_waitable(ppid, pgid, target) {
-            Ok(None) => false,
-            Ok(Some(_)) | Err(_) => true,
-        }
-    }
-
     /// Removes a zombie only after the parent has successfully received its
     /// wait status. Non-null `rusage` is rejected until accounting exists.
     fn reap(&mut self, ppid: u32, pid: u32) -> Option<ThreadId> {
@@ -2343,11 +2335,6 @@ fn spawn_process(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> (
         tid
     });
     (tid, pid)
-}
-
-/// Spawns a user process from an ELF image with explicit arguments and working directory.
-pub fn spawn_with_args(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> ThreadId {
-    spawn_process(executable, image, args, cwd).0
 }
 
 /// Runs a user ELF image with explicit arguments and working directory to completion.

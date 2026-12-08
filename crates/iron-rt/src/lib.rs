@@ -13,9 +13,8 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 static ARGC: AtomicUsize = AtomicUsize::new(0);
 static ARGV: AtomicPtr<*const u8> = AtomicPtr::new(core::ptr::null_mut());
-static ENVP: AtomicPtr<*const u8> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Initializes `argv`/`envp` from the initial Linux stack pointer and runs `main`.
+/// Initializes `argv` from the initial Linux stack pointer and runs `main`.
 ///
 /// # Safety
 /// Must be called only once from `_start` with `sp` pointing to the Linux
@@ -29,10 +28,8 @@ pub unsafe extern "C" fn iron_rt_start(sp: *const usize) -> ! {
     unsafe {
         let argc = *sp;
         let argv = sp.add(1) as *mut *const u8;
-        let envp = argv.add(argc + 1);
         ARGC.store(argc, Ordering::Release);
         ARGV.store(argv, Ordering::Release);
-        ENVP.store(envp, Ordering::Release);
         let code = __iron_rt_user_main();
         sys::exit_group(code)
     }
@@ -241,29 +238,6 @@ pub fn arg(index: usize) -> Option<&'static str> {
 /// Iterator over UTF-8 command-line arguments.
 pub fn args() -> impl Iterator<Item = &'static str> {
     (0..argc()).filter_map(arg)
-}
-
-/// Looks up an environment variable `key` from `envp`.
-pub fn getenv(key: &str) -> Option<&'static str> {
-    let mut cursor = ENVP.load(Ordering::Acquire);
-    if cursor.is_null() {
-        return None;
-    }
-    loop {
-        // SAFETY: `ENVP` is terminated by a NULL pointer.
-        let ptr = unsafe { *cursor };
-        if ptr.is_null() {
-            return None;
-        }
-        if let Ok(entry) = core::str::from_utf8(unsafe { cstr_bytes(ptr) })
-            && let Some((k, v)) = entry.split_once('=')
-            && k == key
-        {
-            return Some(v);
-        }
-        // SAFETY: advancing within the NULL-terminated `envp` table.
-        cursor = unsafe { cursor.add(1) };
-    }
 }
 
 pub struct FdWriter(pub usize);

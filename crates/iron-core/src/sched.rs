@@ -341,18 +341,6 @@ pub fn current_id() -> ThreadId {
     with_scheduler(|scheduler| scheduler.threads[scheduler.current].id)
 }
 
-/// CPU ticks charged to a thread since it was created. Dead threads remain
-/// present until their owning process is reaped, so wait4 can snapshot them.
-pub fn thread_ticks(id: ThreadId) -> u64 {
-    with_scheduler(|scheduler| {
-        scheduler
-            .threads
-            .iter()
-            .find(|thread| thread.id == id)
-            .map_or(0, |thread| thread.ticks)
-    })
-}
-
 /// (user CPU ticks, kernel CPU ticks) charged to a process thread.
 pub fn thread_usage(id: ThreadId) -> (u64, u64) {
     with_scheduler(|scheduler| {

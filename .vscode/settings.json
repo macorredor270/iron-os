@@ -1,0 +1,35 @@
+{
+  "files.exclude": {
+    "**/target": true,
+    "**/target-agent": true,
+    "**/build": true,
+    "**/node_modules": true,
+    "**/.next": true,
+    "**/out": true,
+    "**/__pycache__": true,
+    "**/*.pyc": true
+  },
+  "search.exclude": {
+    "**/target": true,
+    "**/target-agent": true,
+    "**/build": true,
+    "**/node_modules": true,
+    "**/.next": true,
+    "**/out": true,
+    "**/__pycache__": true
+  },
+  "files.watcherExclude": {
+    "**/target/**": true,
+    "**/target-agent/**": true,
+    "**/build/**": true,
+    "**/node_modules/**": true,
+    "**/.next/**": true,
+    "**/out/**": true
+  },
+  "explorer.fileNesting.enabled": true,
+  "explorer.fileNesting.patterns": {
+    "Cargo.toml": "Cargo.lock",
+    "package.json": "package-lock.json",
+    ".gitignore": ".gitattributes, .gitmodules"
+  }
+}

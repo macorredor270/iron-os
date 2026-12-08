@@ -6,38 +6,28 @@ para compilar.
 
 ## `desktop/`: escritorio gráfico de IRON OS (H16)
 
-Sacadas por `scripts/test-iron-desktop.sh --keep DIR`, en x86-64, x86-32 y
-AArch64 (`<arq>-<paso>.png`, 1024x768):
+`scripts/test-iron-desktop.sh --keep DIR` saca las capturas de cada paso
+(escritorio, terminal, `echo`, navegador, imágenes y salida) en x86-64, x86-32
+y AArch64; no se guardan en el repositorio. Aquí quedan:
 
-| Paso | Qué se ve |
-|------|-----------|
-| `desktop` | Escritorio recién arrancado (`-fw_cfg name=opt/iron/desktop,string=1`) |
-| `terminal` | Ventana de terminal abierta con el ratón, con `/bin/sh` |
-| `echo` | Tras escribir `echo hola`: la shell responde `hola` |
-| `browser` | Ventana del navegador abierta desde la barra |
-| `images` | Botón «Imágenes»: carpeta `/usr/share/imagenes` con miniaturas (JPEG, PNG, WebP, GIF y SVG) |
-| `after` | Tras "Salir": vuelta a la consola de texto |
+| Archivo | Qué se ve |
+|---------|-----------|
+| `x86_64-desktop.png` | Escritorio recién arrancado (lo usa `scripts/make-sample-images.sh`) |
+| `x86_64-browser.png` | Ventana del navegador abierta desde la barra (lo usa `scripts/make-sample-images.sh`) |
+| `x86_64-desktop-and-terminal.png` | Escritorio y terminal, lado a lado |
+| `x86_64-browser-window-zoom.png` | Ventana del navegador, ampliada |
+| `linux-desktop-preview.png` | El mismo escritorio dibujado en Linux (`iron-browser --desktop-screenshot`) |
 
-`linux-desktop-preview.png`: el mismo escritorio dibujado en Linux, con una
-terminal y el navegador (`iron-browser --desktop-screenshot`).
-
-Además: `x86_64-desktop-and-terminal.png` (escritorio y terminal, lado a lado)
-y `x86_64-browser-window-zoom.png` (ventana del navegador, ampliada).
-
-## `gui/`: navegador a pantalla completa en IRON OS (B7)
-
-Sacadas por `scripts/test-iron-gui.sh` (`<arq>-<paso>.png`): `start`
-(inicio), `hover` (puntero sobre un enlace), `clicked` (enlace abierto),
-`back` (tecla `b`, atrás) y `after` (tecla `q`, consola de texto).
+Las capturas del navegador a pantalla completa (B7) las saca
+`scripts/test-iron-gui.sh` al ejecutarse; tampoco se guardan.
 
 ## `browser/`: páginas reales en IRON Browser (Linux, `--screenshot`)
 
 | Archivo | Página |
 |---------|--------|
-| `hacker-news-tables.png` | Hacker News con tablas (B3.1); `-v1` es la versión anterior |
-| `wikipedia-css.png` | Wikipedia con hojas CSS externas (B5.6); `-v1` es la versión anterior |
+| `hacker-news-tables.png` | Hacker News con tablas (B3.1) |
+| `wikipedia-css.png` | Wikipedia con hojas CSS externas (B5.6) |
 | `wikipedia-hierro.png`, `duckduckgo-hierro.png`, `hacker-news.png`, `rust-lang.png` | Primeras pruebas contra webs reales |
-| `old-*.png` | Pruebas anteriores de esas mismas webs |
 | `comparison.png` | rust-lang.org y DuckDuckGo Lite lado a lado |
 | `basic-fixture.png` | Página de prueba básica del repositorio |
 | `images-google.png` | Portada de Google con su logo (imágenes, B5.7) |
@@ -47,8 +37,6 @@ Sacadas por `scripts/test-iron-gui.sh` (`<arq>-<paso>.png`): `start`
 | `image-folder.png` | Carpeta local como índice con miniaturas (`assets/imagenes/`) |
 | `image-document-svg.png` | Una dirección de imagen (`rayo.svg`) abierta directamente |
 | `home-svg-icon.png`, `home-svg-icon-zoom.png` | Página de inicio con la lupa SVG en línea (y ampliada) |
-| `home-before-svg-icon.png` | Inicio antes de arreglar el trazo SVG (la lupa no salía) |
-| `google-gzip-before-svg.png` | Google cargado con gzip, antes del SVG (logo como texto) |
 | `wikipedia-404-page.png` | Página 404 de Wikipedia, con sus iconos |
 | `basic-fixture-640.png` | Página de prueba básica a 640 px |
 | `images-wikipedia-png-jpeg.png` | Wikipedia con las primeras imágenes PNG/JPEG, antes del SVG |

@@ -1,6 +1,6 @@
 # Coordinación entre agentes (IRON OS / IRON Browser)
 
-Tres agentes trabajan a la vez en el mismo repositorio (`/home/m1ke/IRON64-agent-work`). Este archivo es el acuerdo común: **léelo entero antes de empezar y cada vez que retomes el trabajo.**
+Tres agentes trabajan a la vez en el mismo repositorio. Este archivo es el acuerdo común: **léelo entero antes de empezar y cada vez que retomes el trabajo.**
 
 | Etiqueta | Agente | Trabajo |
 |----------|--------|---------|

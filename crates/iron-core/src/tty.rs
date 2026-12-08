@@ -170,11 +170,6 @@ impl LineDiscipline {
         !self.ready.is_empty() || self.end_of_file
     }
 
-    /// Number of completed bytes waiting for a reader (`FIONREAD`).
-    pub fn pending_bytes(&self) -> usize {
-        self.ready.len()
-    }
-
     /// Takes up to `buffer.len()` bytes of completed input. `None` when a
     /// reader must wait; `Some(0)` is end of file.
     pub fn take(&mut self, buffer: &mut [u8]) -> Option<usize> {

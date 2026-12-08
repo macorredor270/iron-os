@@ -88,10 +88,6 @@ impl Pty {
         Ok(())
     }
 
-    pub fn is_unlocked(&self) -> bool {
-        !self.state.lock().locked
-    }
-
     pub fn open_slave(&self) -> Result<(), i64> {
         let mut state = self.state.lock();
         if state.locked {

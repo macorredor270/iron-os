@@ -11,7 +11,7 @@ IRON OS is a multi-architecture operating system project. The project name is re
 | AArch64 | AArch64 EL1, entered from EL2 where needed | QEMU `virt` `-kernel` with DTB | active kernel; shared user/process implementation and QEMU test cases |
 | ARMv7 32-bit | AArch32 | QEMU `virt` `-kernel` | frozen bring-up only: boot and serial terminal, no new features or Linux process ABI target |
 
-A test case being present in a script is not proof that it was executed on every development host. In particular, the M1KE-SERVER environment used for the current work does not have `qemu-system-aarch64` installed; AArch64 builds can be checked there, but ARM runtime cases must run in CI or on a machine with the ARM system emulator.
+A test case being present in a script is not proof that it was executed on every development host. In particular, the home development server used for the current work does not have `qemu-system-aarch64` installed; AArch64 builds can be checked there, but ARM runtime cases must run in CI or on a machine with the ARM system emulator.
 
 ## Shared system, separate machine-dependent layer
 
@@ -45,7 +45,7 @@ Architecture-specific components include:
 - AArch64 test cases exercise QEMU `virt` at EL1 and EL2 entry and include a four-vCPU machine configuration. The current kernel parks secondary CPUs: the four-vCPU case checks that startup remains safe, not that SMP scheduling works.
 - ARMv7 test cases exercise QEMU `virt` with Cortex-A15. ARMv7 is frozen and is not a Raspberry Pi support claim.
 
-The current CI/test scripts include ARM boot/terminal cases, but those cases were not executable on M1KE-SERVER during this development session because its ARM system emulator is not installed.
+The current CI/test scripts include ARM boot/terminal cases, but those cases were not executable on the home development server during this development session because its ARM system emulator is not installed.
 
 ## Raspberry Pi policy
 
