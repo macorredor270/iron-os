@@ -272,33 +272,9 @@ mod tests {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod x86 {
     use super::{Info, Ps2Decoder};
+    use crate::port::{inb, inw, outb, outw};
     use crate::sync::SpinLock;
     use core::sync::atomic::{AtomicU32, Ordering};
-
-    unsafe fn outb(port: u16, v: u8) {
-        unsafe {
-            core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nostack, preserves_flags))
-        }
-    }
-    unsafe fn inb(port: u16) -> u8 {
-        let v: u8;
-        unsafe {
-            core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nostack, preserves_flags))
-        };
-        v
-    }
-    unsafe fn outw(port: u16, v: u16) {
-        unsafe {
-            core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nostack, preserves_flags))
-        }
-    }
-    unsafe fn inw(port: u16) -> u16 {
-        let v: u16;
-        unsafe {
-            core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nostack, preserves_flags))
-        };
-        v
-    }
 
     /// True when QEMU's fw_cfg (I/O ports 0x510/0x511) carries the file
     /// `name`, e.g. a boot option given with `-fw_cfg name=opt/…,string=1`.

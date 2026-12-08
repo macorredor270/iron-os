@@ -788,6 +788,7 @@ mod tests {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod x86 {
     use super::{Keyboard, Layout, TextScreen};
+    pub use crate::port::{inb, outb};
     use crate::sync::SpinLock;
     use core::arch::asm;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -799,26 +800,6 @@ pub mod x86 {
     // SAFETY: 0xB8000 is the VGA text buffer on every PC booted in BIOS mode.
     static SCREEN: SpinLock<Option<TextScreen>> = SpinLock::new(None);
     static KEYBOARD: SpinLock<Keyboard> = SpinLock::new(Keyboard::new(Layout::Spanish));
-
-    /// # Safety
-    ///
-    /// `port` must be an I/O port the kernel may write; the write may have device side effects.
-    pub unsafe fn outb(port: u16, value: u8) {
-        unsafe {
-            asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
-        };
-    }
-
-    /// # Safety
-    ///
-    /// `port` must be an I/O port the kernel may read; the read may have device side effects.
-    pub unsafe fn inb(port: u16) -> u8 {
-        let value: u8;
-        unsafe {
-            asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
-        };
-        value
-    }
 
     /// Sets up COM1 if present and the screen at `vga` (the virtual address
     /// of physical 0xB8000), cleared with `attribute` (e.g. 0x07, 0x1F).

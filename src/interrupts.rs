@@ -11,11 +11,13 @@
 use crate::{mm, serial};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
+use iron_core::pic::{self, PIC_BASE};
+
+pub use iron_core::pic::enable_mouse;
 
 pub const HZ: u64 = 100;
 const TIMER_VECTOR: u8 = 0x20;
 const SPURIOUS_VECTOR: u8 = 0xff;
-const PIC_BASE: u8 = 0xe0;
 pub const KERNEL_CODE: u16 = 0x08;
 pub const KERNEL_DATA: u16 = 0x10;
 /// User selectors (RPL 3). Order fixed by SYSRET: data at STAR+8, code at STAR+16.
@@ -211,25 +213,6 @@ const fn ist_for(vector: u8) -> u8 {
     }
 }
 
-unsafe fn outb(port: u16, value: u8) {
-    unsafe {
-        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
-    };
-}
-
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
-    };
-    value
-}
-
-fn rdtsc() -> u64 {
-    // SAFETY: RDTSC is available on every x86-64 CPU.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
 fn rdmsr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: architectural MSR read.
@@ -320,114 +303,17 @@ fn load_idt() {
     }
 }
 
-fn mask_legacy_pics() {
-    // SAFETY: standard 8259 initialization sequence, then mask everything.
-    unsafe {
-        outb(0x20, 0x11);
-        outb(0xa0, 0x11);
-        outb(0x21, PIC_BASE);
-        outb(0xa1, PIC_BASE + 8);
-        outb(0x21, 4);
-        outb(0xa1, 2);
-        outb(0x21, 1);
-        outb(0xa1, 1);
-        outb(0x21, 0xff);
-        outb(0xa1, 0xff);
-    }
-}
-
 /// Console input through the legacy PIC (virtual-wire mode via LINT0, which
 /// works on every PC and in QEMU): IRQ 1 keyboard, IRQ 4 COM1.
 pub fn enable_console_interrupts() {
-    iron_core::pc::x86::enable_input_interrupts();
     lapic_write(0x350, 0x700); // LVT LINT0: ExtINT, unmasked
-    // SAFETY: unmask IRQ 1 and IRQ 4 on the master PIC; the slave stays masked.
-    unsafe { outb(0x21, !((1 << 1) | (1 << 4))) };
-}
-
-/// B7: PS/2 mouse on IRQ 12 (slave PIC line 4, through the IRQ 2 cascade).
-/// The 8042 is set up with the keyboard IRQ masked so that its answers are
-/// not taken by the keyboard handler.
-pub fn enable_mouse() -> bool {
-    // SAFETY: PIC mask registers.
-    unsafe { outb(0x21, 0xff) };
-    let ok = iron_core::fb::x86::ps2_mouse_init();
-    // SAFETY: unmask IRQ 1, 2 (cascade) and 4; on the slave, IRQ 12.
-    unsafe {
-        if ok {
-            outb(0x21, !((1 << 1) | (1 << 2) | (1 << 4)));
-            outb(0xa1, !(1 << 4));
-        } else {
-            outb(0x21, !((1 << 1) | (1 << 4)));
-        }
-    }
-    ok
-}
-
-fn legacy_irq(irq: u8) {
-    use iron_core::{pc::x86, tty};
-    if irq == 7 || irq == 15 {
-        // Spurious unless the in-service register says otherwise.
-        let port = if irq == 7 { 0x20 } else { 0xa0 };
-        // SAFETY: OCW3 read of the in-service register.
-        let in_service = unsafe {
-            outb(port, 0x0b);
-            inb(port)
-        };
-        if in_service & 0x80 == 0 {
-            if irq == 15 {
-                // SAFETY: the master saw a cascade interrupt: acknowledge it.
-                unsafe { outb(0x20, 0x20) };
-            }
-            return;
-        }
-    }
-    match irq {
-        1 => x86::keyboard_interrupt(tty::input),
-        4 => x86::serial_interrupt(tty::input),
-        12 => iron_core::fb::x86::ps2_mouse_interrupt(),
-        _ => {}
-    }
-    // SAFETY: end of interrupt for the PIC(s).
-    unsafe {
-        if irq >= 8 {
-            outb(0xa0, 0x20);
-        }
-        outb(0x20, 0x20);
-    }
-}
-
-/// Measures LAPIC timer ticks (divide 16) and TSC cycles over 10 ms of PIT
-/// channel 2.
-fn calibrate() -> (u32, u64) {
-    const PIT_HZ: u64 = 1_193_182;
-    let count = (PIT_HZ / 100) as u16;
-    // SAFETY: PIT channel 2 gated through port 0x61; speaker kept off.
-    unsafe {
-        outb(0x61, (inb(0x61) & 0xfd) | 0x01);
-        outb(0x43, 0xb0); // channel 2, lobyte/hibyte, mode 0
-        outb(0x42, count as u8);
-        outb(0x42, (count >> 8) as u8);
-        let gate = inb(0x61) & 0xfe;
-        outb(0x61, gate);
-        lapic_write(0x3e0, 0x3); // divide by 16
-        lapic_write(0x380, u32::MAX);
-        let tsc_start = rdtsc();
-        outb(0x61, gate | 1);
-        while inb(0x61) & 0x20 == 0 {
-            core::hint::spin_loop();
-        }
-        let tsc_end = rdtsc();
-        let lapic_ticks = u32::MAX - lapic_read(0x390);
-        lapic_write(0x380, 0);
-        (lapic_ticks, tsc_end - tsc_start)
-    }
+    iron_core::pic::unmask_console();
 }
 
 pub fn init() -> Result<(), &'static str> {
     load_gdt_and_tss();
     load_idt();
-    mask_legacy_pics();
+    pic::mask_legacy_pics();
     serial::write_str("[OK] GDT+TSS (IST for NMI, #DF, #MC) and IDT (exceptions 0-31) loaded\n");
 
     // Breakpoint must come back: proves the IDT, stubs and iretq path.
@@ -457,12 +343,12 @@ pub fn init() -> Result<(), &'static str> {
     lapic_write(0x80, 0); // task priority: accept everything
     lapic_write(0xf0, 0x100 | SPURIOUS_VECTOR as u32); // enable + spurious vector
 
-    let (ticks_10ms, tsc_10ms) = calibrate();
+    let (ticks_10ms, tsc_10ms) = pic::calibrate(lapic_write, lapic_read);
     if ticks_10ms == 0 {
         return Err("LAPIC timer calibration failed");
     }
     TSC_PER_MS.store(tsc_10ms / 10, Ordering::Relaxed);
-    TSC_BOOT.store(rdtsc(), Ordering::Relaxed);
+    TSC_BOOT.store(pic::rdtsc(), Ordering::Relaxed);
     lapic_write(0x3e0, 0x3);
     lapic_write(0x320, TIMER_VECTOR as u32 | (1 << 17)); // periodic
     lapic_write(0x380, (ticks_10ms as u64 * 100 / HZ) as u32);
@@ -481,11 +367,11 @@ pub fn init() -> Result<(), &'static str> {
 
     // The timer must actually tick.
     let start = TICKS.load(Ordering::Relaxed);
-    let tsc_start = rdtsc();
+    let tsc_start = pic::rdtsc();
     while TICKS.load(Ordering::Relaxed) < start + 5 {
         // SAFETY: interrupts are enabled; the timer wakes us.
         unsafe { asm!("hlt", options(nomem, nostack)) };
-        if rdtsc() - tsc_start > tsc_10ms.max(1) * 500 {
+        if pic::rdtsc() - tsc_start > tsc_10ms.max(1) * 500 {
             return Err("timer interrupts are not arriving");
         }
     }
@@ -505,7 +391,7 @@ pub fn uptime_ns() -> u64 {
     if per_ms == 0 {
         return 0;
     }
-    let elapsed = rdtsc().wrapping_sub(TSC_BOOT.load(Ordering::Relaxed));
+    let elapsed = pic::rdtsc().wrapping_sub(TSC_BOOT.load(Ordering::Relaxed));
     (elapsed as u128 * 1_000_000 / per_ms as u128) as u64
 }
 
@@ -525,41 +411,6 @@ pub fn idle() {
     // SAFETY: interrupts are enabled; the next tick or event resumes us.
     unsafe { asm!("sti; hlt", options(nomem, nostack)) };
 }
-
-const NAMES: [&str; 32] = [
-    "#DE divide error",
-    "#DB debug",
-    "NMI",
-    "#BP breakpoint",
-    "#OF overflow",
-    "#BR bound range",
-    "#UD invalid opcode",
-    "#NM device not available",
-    "#DF double fault",
-    "coprocessor segment overrun",
-    "#TS invalid TSS",
-    "#NP segment not present",
-    "#SS stack fault",
-    "#GP general protection",
-    "#PF page fault",
-    "reserved",
-    "#MF x87 error",
-    "#AC alignment check",
-    "#MC machine check",
-    "#XM SIMD error",
-    "#VE virtualization",
-    "#CP control protection",
-    "reserved",
-    "reserved",
-    "reserved",
-    "reserved",
-    "reserved",
-    "reserved",
-    "#HV hypervisor injection",
-    "#VC VMM communication",
-    "#SX security",
-    "reserved",
-];
 
 #[unsafe(no_mangle)]
 extern "C" fn iron_interrupt(frame: &mut Frame) {
@@ -581,7 +432,7 @@ extern "C" fn iron_interrupt(frame: &mut Frame) {
         }
         vector if vector == SPURIOUS_VECTOR as u64 => {}
         vector if (PIC_BASE as u64..PIC_BASE as u64 + 16).contains(&vector) => {
-            legacy_irq((vector - PIC_BASE as u64) as u8);
+            pic::legacy_irq((vector - PIC_BASE as u64) as u8);
         }
         vector => fatal(frame, vector),
     }
@@ -594,7 +445,7 @@ fn fatal(frame: &Frame, vector: u64) -> ! {
         // SAFETY: reading CR2.
         unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) };
         crate::user::kill_current(
-            NAMES
+            pic::EXCEPTION_NAMES
                 .get(vector as usize)
                 .copied()
                 .unwrap_or("unexpected interrupt"),
@@ -609,7 +460,7 @@ fn fatal(frame: &Frame, vector: u64) -> ! {
     }
     serial::write_str("\n[EXCEPTION] ");
     serial::write_str(
-        NAMES
+        pic::EXCEPTION_NAMES
             .get(vector as usize)
             .copied()
             .unwrap_or("unexpected interrupt"),

@@ -7,6 +7,7 @@
 use crate::mm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{Ordering, compiler_fence, fence};
+use iron_core::port::{inb, inl, inw, outb, outl, outw};
 use iron_core::sync::SpinLock;
 
 const PCI_CONFIG_ADDRESS: u16 = 0x0cf8;
@@ -131,60 +132,6 @@ struct Device {
 }
 
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
-
-unsafe fn outb(port: u16, value: u8) {
-    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-    // device register this kernel may access (ring 0).
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
-    };
-}
-
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-    // device register this kernel may access (ring 0).
-    unsafe {
-        core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
-    };
-    value
-}
-
-unsafe fn outw(port: u16, value: u16) {
-    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-    // device register this kernel may access (ring 0).
-    unsafe {
-        core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags))
-    };
-}
-
-unsafe fn inw(port: u16) -> u16 {
-    let value: u16;
-    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-    // device register this kernel may access (ring 0).
-    unsafe {
-        core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags))
-    };
-    value
-}
-
-unsafe fn outl(port: u16, value: u32) {
-    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-    // device register this kernel may access (ring 0).
-    unsafe {
-        core::arch::asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
-    };
-}
-
-unsafe fn inl(port: u16) -> u32 {
-    let value: u32;
-    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-    // device register this kernel may access (ring 0).
-    unsafe {
-        core::arch::asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags))
-    };
-    value
-}
 
 fn pci_address(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
     0x8000_0000

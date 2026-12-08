@@ -19,8 +19,12 @@ pub mod memtest;
 #[cfg(feature = "alloc")]
 pub mod net;
 pub mod pc;
+#[cfg(all(feature = "alloc", any(target_arch = "x86", target_arch = "x86_64")))]
+pub mod pic;
 #[cfg(feature = "alloc")]
 pub mod pipe;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub mod port;
 #[cfg(feature = "alloc")]
 pub mod process;
 #[cfg(feature = "alloc")]

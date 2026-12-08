@@ -32,56 +32,7 @@ pub enum Transport {
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-mod port {
-    pub unsafe fn outb(port: u16, v: u8) {
-        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-        // device register this kernel may access (ring 0).
-        unsafe {
-            core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nostack, preserves_flags))
-        }
-    }
-    pub unsafe fn outw(port: u16, v: u16) {
-        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-        // device register this kernel may access (ring 0).
-        unsafe {
-            core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nostack, preserves_flags))
-        }
-    }
-    pub unsafe fn outl(port: u16, v: u32) {
-        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-        // device register this kernel may access (ring 0).
-        unsafe {
-            core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nostack, preserves_flags))
-        }
-    }
-    pub unsafe fn inb(port: u16) -> u8 {
-        let v: u8;
-        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-        // device register this kernel may access (ring 0).
-        unsafe {
-            core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nostack, preserves_flags))
-        }
-        v
-    }
-    pub unsafe fn inw(port: u16) -> u16 {
-        let v: u16;
-        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-        // device register this kernel may access (ring 0).
-        unsafe {
-            core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nostack, preserves_flags))
-        }
-        v
-    }
-    pub unsafe fn inl(port: u16) -> u32 {
-        let v: u32;
-        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
-        // device register this kernel may access (ring 0).
-        unsafe {
-            core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nostack, preserves_flags))
-        }
-        v
-    }
-}
+use crate::port;
 
 // Legacy PCI register offsets.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
