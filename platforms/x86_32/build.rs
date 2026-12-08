@@ -1,4 +1,4 @@
-#[path = "../../scripts/user_build.rs"]
+#[path = "../../tools/user_build.rs"]
 mod user_build;
 
 use std::{env, path::PathBuf, process::Command};
@@ -12,8 +12,8 @@ fn run(command: &mut Command, what: &str) {
 
 fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
-    println!("cargo:rerun-if-changed=../../user/x86_32");
-    println!("cargo:rerun-if-changed=../../scripts/user_build.rs");
+    println!("cargo:rerun-if-changed=../../userland/asm-tests/x86_32");
+    println!("cargo:rerun-if-changed=../../tools/user_build.rs");
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest.join("../..").canonicalize().expect("repo root");
@@ -22,7 +22,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR missing"));
     let mut extra_bins = Vec::new();
     for program in ["hello", "crash", "lee"] {
-        let source = format!("../../user/x86_32/{program}.asm");
+        let source = format!("../../userland/asm-tests/x86_32/{program}.asm");
         let object = out_dir.join(format!("{program}.o"));
         let executable = out_dir.join(program);
         run(

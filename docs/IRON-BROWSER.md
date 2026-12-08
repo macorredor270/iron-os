@@ -35,9 +35,9 @@ No se desarrollará un port para Windows o macOS salvo decisión posterior expl�
 La documentación y el código actuales muestran:
 
 - El kernel dispone de carga/ejecución de procesos ELF y una ABI de syscalls compatible con un subconjunto de Linux.
-- Existe `crates/iron-rt`, un runtime Rust `#![no_std]` con punto de entrada, allocator y wrappers de syscalls para x86-64, i386 y AArch64.
-- Los build scripts compilan programas de usuario estáticos y los incluyen en `/bin` del initramfs mediante `scripts/user_build.rs`.
-- El kernel implementa operaciones de usuario como lectura, escritura, apertura/cierre de archivos, `brk` y `mmap`; cada syscall que use el navegador debe verificarse contra `crates/iron-core/src/linux.rs`, `crates/iron-rt/src/sys.rs` y pruebas reales.
+- Existe `userland/iron-rt`, un runtime Rust `#![no_std]` con punto de entrada, allocator y wrappers de syscalls para x86-64, i386 y AArch64.
+- Los build scripts compilan programas de usuario estáticos y los incluyen en `/bin` del initramfs mediante `tools/user_build.rs`.
+- El kernel implementa operaciones de usuario como lectura, escritura, apertura/cierre de archivos, `brk` y `mmap`; cada syscall que use el navegador debe verificarse contra `kernel/src/linux.rs`, `userland/iron-rt/src/sys.rs` y pruebas reales.
 - x86-64, x86-32 e AArch64 son arquitecturas activas para procesos de usuario según la documentación de portabilidad. ARMv7 está congelado para bring-up; no ampliar su soporte sin una instrucción expresa.
 - La pila de red del sistema sigue pendiente. No asumir TCP, sockets, DNS ni TLS funcionales.
 - No asumir que exista una API de framebuffer, ventana, ratón, fuentes o compositor disponible para procesos de usuario. Inspeccionar código y pruebas antes de declararla existente.
@@ -100,7 +100,7 @@ El ejecutable IRON OS debe ser un ELF estático de usuario, no un módulo del ke
 - Usar únicamente llamadas de sistema que estén implementadas y probadas por el kernel. No basta con que exista un wrapper en `iron-rt`.
 - No asumir que el kernel implementa el ABI completo de Linux.
 - Compilar con los triples, linker flags y convenciones reales ya usados por cada build script.
-- Integrar el binario en `/bin/iron-browser` del initramfs a través de la ruta existente `scripts/user_build.rs` y los build scripts de cada arquitectura. No incrustar el motor en `iron-core`.
+- Integrar el binario en `/bin/iron-browser` del initramfs a través de la ruta existente `tools/user_build.rs` y los build scripts de cada arquitectura. No incrustar el motor en `iron-core`.
 - B1 debe ofrecer un modo `--self-test` o `--dump-layout` que procese un fixture disponible dentro del initramfs y emita el resultado por stdout. Esto demuestra ejecución real como proceso en nuestro kernel aunque todavía no exista GUI.
 - Cuando se habilite una ruta de salida a archivo, verificar primero que el VFS permita la operación; la salida por stdout debe seguir disponible como fallback.
 
@@ -115,7 +115,7 @@ Arquitecturas:
 ### B0 — Auditoría de integración
 
 - Leer `CLAUDE.md`, `docs/PLAN.md`, `docs/architecture/BUILD-TARGETS.md`, `docs/architecture/PORTABILITY.md`.
-- Revisar `crates/iron-rt`, `crates/iron-core/src/linux.rs`, `crates/iron-core/src/exec.rs`, `crates/iron-core/src/process.rs`, `scripts/user_build.rs` y los build scripts por arquitectura.
+- Revisar `userland/iron-rt`, `kernel/src/linux.rs`, `kernel/src/exec.rs`, `kernel/src/process.rs`, `tools/user_build.rs` y los build scripts por arquitectura.
 - Verificar las syscalls disponibles y las operaciones reales de archivos/stdio.
 - Identificar cómo ejecutar un ELF de usuario desde el shell de IRON en QEMU.
 - Entregar una tabla de APIs confirmadas, APIs ausentes y bloqueos de plataforma.
@@ -216,7 +216,7 @@ Depende de que IRON OS disponga de APIs reales para pantalla, entrada y gestión
 - Ejecutar pruebas focalizadas del workspace en cada iteración.
 - Ejecutar una compilación del binario Linux y una del target IRON OS afectado en los hitos de integración.
 - Añadir smoke test QEMU específico del navegador cuando el binario se integre al initramfs.
-- No ejecutar `scripts/test-all.sh` en cada iteración; reservarlo para hitos grandes o releases.
+- No ejecutar `tools/test-all.sh` en cada iteración; reservarlo para hitos grandes o releases.
 - La web (`web/`, Next.js) se construye sola en GitHub Pages a partir de los `.md`; comprobar con `node web/scripts/check.mjs`.
 - Mantener la documentación y el changelog al día.
 - No hacer push a GitHub ni cambiar remotos.
@@ -239,7 +239,7 @@ Ninguna de estas condiciones implica automáticamente las demás. No declarar �
 
 ### B0 — Auditoría de integración (resultado)
 
-Syscalls que usa el ejecutable de IRON OS. Se ha comprobado cada una en el wrapper de `crates/iron-rt/src/sys.rs`, en el mapeo de números de cada arquitectura (`src/user.rs`, `platforms/x86_32/src/user.rs`, `platforms/aarch64/src/user.rs`), en `crates/iron-core/src/linux.rs::dispatch` y en sus tests.
+Syscalls que usa el ejecutable de IRON OS. Se ha comprobado cada una en el wrapper de `userland/iron-rt/src/sys.rs`, en el mapeo de números de cada arquitectura (`src/user.rs`, `platforms/x86_32/src/user.rs`, `platforms/aarch64/src/user.rs`), en `kernel/src/linux.rs::dispatch` y en sus tests.
 
 | Syscall | Wrapper `iron-rt` | Número x86-64 / i386 / AArch64 | Implementación en el kernel | Test que la cubre | Resultado |
 |---|---|---|---|---|---|
@@ -254,7 +254,7 @@ Syscalls que usa el ejecutable de IRON OS. Se ha comprobado cada una en el wrapp
 
 No se usan sockets, framebuffer, ventanas, `mmap` ni threads. `ioctl` y `getcwd` se añadieron con el modo texto interactivo. El VFS en memoria permite escribir en `/tmp`, pero B1 no escribe archivos en IRON OS: la salida garantizada es stdout.
 
-Empaquetado: `scripts/user_build.rs::pack_arch_initramfs` compila `apps/iron-browser/crates/iron-browser-iron` con el mismo target y los mismos `RUSTFLAGS` estáticos que `iron-box`, y lo añade al cpio como `/bin/iron-browser`. Cada kernel lo embebe con `include_bytes!`. Se ejecuta desde el terminal del kernel (`run iron-browser --self-test`) o desde `sh` (`iron-browser /tmp/b.html`).
+Empaquetado: `tools/user_build.rs::pack_arch_initramfs` compila `apps/iron-browser/crates/iron-browser-iron` con el mismo target y los mismos `RUSTFLAGS` estáticos que `iron-box`, y lo añade al cpio como `/bin/iron-browser`. Cada kernel lo embebe con `include_bytes!`. Se ejecuta desde el terminal del kernel (`run iron-browser --self-test`) o desde `sh` (`iron-browser /tmp/b.html`).
 
 ### B1 — Qué existe
 
@@ -296,7 +296,7 @@ Escribir `iron-browser` en IRON OS (desde `run iron-browser` en el terminal del 
 - `http://`, `https://`, nombres de dominio y búsquedas usan la red del sistema (sockets del kernel en IRON OS, TCP del host en Linux); si no hay red, muestran el error real.
 - `iron-browser --text <página>` imprime la página como la mostraría la pantalla, y `--dump-layout` da el informe de B1.
 - En Linux, el mismo navegador se abre en el terminal (modo raw mediante `stty`) al ejecutar `iron-browser` sin opciones.
-- `scripts/test-iron-browser.sh` arranca IRON OS en QEMU, abre `iron-browser`, pulsa `Tab` y `Enter` para entrar en `iron://demo`, sale con `q` y comprueba las pantallas en el log serie (x86-64 y x86-32).
+- `tools/test-iron-browser.sh` arranca IRON OS en QEMU, abre `iron-browser`, pulsa `Tab` y `Enter` para entrar en `iron://demo`, sale con `q` y comprueba las pantallas en el log serie (x86-64 y x86-32).
 
 ### Limitaciones de B1
 
@@ -313,7 +313,7 @@ cd apps/iron-browser
 cargo test
 cargo run --release -p iron-browser-linux -- fixtures/basic.html --png /tmp/basic.png
 cargo run --release -p iron-browser-linux -- --self-test
-cd ../.. && scripts/test-iron-browser.sh          # QEMU x86-64 + x86-32
+cd ../.. && tools/test-iron-browser.sh          # QEMU x86-64 + x86-32
 ```
 
 Desde la raíz del repositorio, `cargo` hereda `target = x86_64-unknown-none` de `.cargo/config.toml`; ejecútalo dentro de `apps/iron-browser/` o pasa `--target x86_64-unknown-linux-gnu`.

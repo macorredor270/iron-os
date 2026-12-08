@@ -7,7 +7,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 OUT="$ROOT/build/guardian"
 mkdir -p "$OUT"
 
-"$ROOT/scripts/build.sh" >/dev/null
+"$ROOT/tools/build.sh" >/dev/null
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
 (cd "$ROOT/guardian" && cargo build --release)
 
@@ -20,12 +20,12 @@ BYTES=$(stat -c %s "$OUT/guardian.bin")
 # real-mode stack lives below 0x7000.
 (( 0x10000 + BYTES <= 0x60000 )) || { echo "Guardian image too large ($BYTES bytes)" >&2; exit 1; }
 SECTORS=$(( (BYTES + 511) / 512 ))
-nasm -f bin -Wall -w-reloc-abs-word -D LOAD_LOW=1 -D KERNEL_SECTORS="$SECTORS" "$ROOT/boot/mbr.asm" -o "$OUT/mbr.bin"
+nasm -f bin -Wall -w-reloc-abs-word -D LOAD_LOW=1 -D KERNEL_SECTORS="$SECTORS" "$ROOT/platforms/x86_64/boot/mbr.asm" -o "$OUT/mbr.bin"
 
 # Kernels are stored stripped; the Guardian loads them by their ELF headers.
 llvm-objcopy --strip-all "$ROOT/build/iron.elf" "$OUT/kernel-x86_64.elf"
 llvm-objcopy --strip-all "$ROOT/build/x86_32/iron-x86-32.elf" "$OUT/kernel-x86_32.elf"
-python3 -I "$ROOT/scripts/make-disk.py" --mbr "$OUT/mbr.bin" --guardian "$OUT/guardian.bin" \
+python3 -I "$ROOT/tools/make-disk.py" --mbr "$OUT/mbr.bin" --guardian "$OUT/guardian.bin" \
     --kernel kernel-x86_64 "$OUT/kernel-x86_64.elf" \
     --kernel kernel-x86_32 "$OUT/kernel-x86_32.elf" \
     --out "$ROOT/build/iron-disk.img"

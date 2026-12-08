@@ -1,7 +1,7 @@
 # IRON Browser workspace: independent from the kernel's root Cargo package.
 # The engine crates are `#![no_std]` + `alloc`; only `iron-browser-linux`
 # uses `std`. `iron-browser-iron` is the IRON OS user-space ELF and is built
-# by `scripts/user_build.rs` for each kernel target, never for the host.
+# by `tools/user_build.rs` for each kernel target, never for the host.
 [workspace]
 resolver = "3"
 members = [

@@ -14,7 +14,7 @@ mod user;
 global_asm!(
     r#"
     /*
-     * Path A: IRON OS's own BIOS boot sector (boot/mbr.asm) loads this image
+     * Path A: IRON OS's own BIOS boot sector (platforms/x86_64/boot/mbr.asm) loads this image
      * at 0x100000 and enters _start in 32-bit protected mode with EAX=0x49524F4E
      * and EBX=0x1000 (E820 table).
      * Path B: any Multiboot2 loader enters _start in protected mode.

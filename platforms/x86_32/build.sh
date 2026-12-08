@@ -23,7 +23,7 @@ done
 cargo build --release
 ELF="$ROOT/target/i686-unknown-linux-gnu/release/iron-x86-32"
 OUT="$ROOT/../../build/x86_32"
-python3 -I "$ROOT/../../scripts/check-multiboot2.py" "$ELF"
+python3 -I "$ROOT/../../tools/check-multiboot2.py" "$ELF"
 mkdir -p "$OUT"
 cp "$ELF" "$OUT/iron-x86-32.elf"
 llvm-objcopy -O binary "$ELF" "$OUT/iron-x86-32.bin"
@@ -40,7 +40,7 @@ if (( SECTORS < 1 || 16#$IMAGE_END > 0x400000 )); then
     exit 1
 fi
 nasm -f bin -Wall -w-reloc-abs-word -w-reloc-abs-dword -w-reloc-rel-dword \
-    -D KERNEL_SECTORS="$SECTORS" "$ROOT/../../boot/mbr.asm" -o "$OUT/iron-x86-32-boot.bin"
+    -D KERNEL_SECTORS="$SECTORS" "$ROOT/../x86_64/boot/mbr.asm" -o "$OUT/iron-x86-32-boot.bin"
 rm -f "$OUT/iron-x86-32.img"
 truncate -s 16M "$OUT/iron-x86-32.img"
 dd if="$OUT/iron-x86-32-boot.bin" of="$OUT/iron-x86-32.img" conv=notrunc status=none

@@ -20,8 +20,8 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Format
         run: |
-          for manifest in Cargo.toml crates/iron-core/Cargo.toml crates/iron-rt/Cargo.toml \
-              crates/iron-box/Cargo.toml platforms/x86_32/Cargo.toml \
+          for manifest in platforms/x86_64/Cargo.toml kernel/Cargo.toml userland/iron-rt/Cargo.toml \
+              userland/iron-box/Cargo.toml platforms/x86_32/Cargo.toml \
               platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" --check
           done
@@ -29,8 +29,8 @@ jobs:
         run: node web/scripts/check.mjs
       - name: Unit tests (IRON Core & IRON Box)
         run: |
-          cargo test --manifest-path crates/iron-core/Cargo.toml --target x86_64-unknown-linux-gnu --features alloc
-          cargo test --manifest-path crates/iron-box/Cargo.toml --target x86_64-unknown-linux-gnu
+          cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu --features alloc
+          cargo test --manifest-path userland/iron-box/Cargo.toml --target x86_64-unknown-linux-gnu
 
   boot:
     name: Boot tests in QEMU (x86-64, x86-32, AArch64)
@@ -47,7 +47,7 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - name: Full test suite
-        run: ./scripts/test-all.sh
+        run: ./tools/test-all.sh
       - name: Logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

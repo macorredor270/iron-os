@@ -1,0 +1,25 @@
+[package]
+name = "iron"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[[bin]]
+name = "iron"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = false
+
+[dependencies]
+iron-core = { path = "../../kernel", features = ["alloc"] }

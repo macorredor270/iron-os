@@ -15,4 +15,4 @@ codegen-units = 1
 strip = false
 
 [dependencies]
-iron-core = { path = "../crates/iron-core", features = ["alloc"] }
+iron-core = { path = "../kernel", features = ["alloc"] }

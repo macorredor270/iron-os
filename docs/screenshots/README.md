@@ -6,20 +6,20 @@ para compilar.
 
 ## `desktop/`: escritorio gráfico de IRON OS (H16)
 
-`scripts/test-iron-desktop.sh --keep DIR` saca las capturas de cada paso
+`tools/test-iron-desktop.sh --keep DIR` saca las capturas de cada paso
 (escritorio, terminal, `echo`, navegador, imágenes y salida) en x86-64, x86-32
 y AArch64; no se guardan en el repositorio. Aquí quedan:
 
 | Archivo | Qué se ve |
 |---------|-----------|
-| `x86_64-desktop.png` | Escritorio recién arrancado (lo usa `scripts/make-sample-images.sh`) |
-| `x86_64-browser.png` | Ventana del navegador abierta desde la barra (lo usa `scripts/make-sample-images.sh`) |
+| `x86_64-desktop.png` | Escritorio recién arrancado (lo usa `tools/make-sample-images.sh`) |
+| `x86_64-browser.png` | Ventana del navegador abierta desde la barra (lo usa `tools/make-sample-images.sh`) |
 | `x86_64-desktop-and-terminal.png` | Escritorio y terminal, lado a lado |
 | `x86_64-browser-window-zoom.png` | Ventana del navegador, ampliada |
 | `linux-desktop-preview.png` | El mismo escritorio dibujado en Linux (`iron-browser --desktop-screenshot`) |
 
 Las capturas del navegador a pantalla completa (B7) las saca
-`scripts/test-iron-gui.sh` al ejecutarse; tampoco se guardan.
+`tools/test-iron-gui.sh` al ejecutarse; tampoco se guardan.
 
 ## `browser/`: páginas reales en IRON Browser (Linux, `--screenshot`)
 

@@ -2,14 +2,14 @@
 
 IRON OS currently has three boot paths. The native BIOS loader and the full-disk Guardian image are x86 paths; ARM bring-up uses the firmware/QEMU kernel hand-off.
 
-## Native x86 BIOS path (`scripts/build.sh`)
+## Native x86 BIOS path (`tools/build.sh`)
 
 1. Legacy BIOS loads the 512-byte IRON boot sector at physical address `0x7C00`.
 2. The MBR checks BIOS EDD/LBA support (`INT 13h`, `AH=41h`) and collects up to 128 E820 memory-map entries at physical `0x1000`.
 3. It enables A20, then reads the kernel payload starting at LBA 1 in chunks of at most 32 sectors into a low-memory bounce buffer at `0x20000`.
 4. For each chunk, the boot sector briefly enters 16-bit protected mode and copies the data to physical `0x100000`. It returns to real mode for the next BIOS disk read.
 5. The MBR enters 32-bit protected mode, passes the native magic `0x49524F4E` in EAX and the E820 pointer (`0x1000`) in EBX, then jumps to `0x100000`.
-6. `boot/entry.asm` (`_start32`) installs its own GDT, clears BSS, creates temporary page tables that identity-map the first 4 GiB with 2 MiB pages, enables PAE and long mode, and enters 64-bit mode.
+6. `platforms/x86_64/boot/entry.asm` (`_start32`) installs its own GDT, clears BSS, creates temporary page tables that identity-map the first 4 GiB with 2 MiB pages, enables PAE and long mode, and enters 64-bit mode.
 7. The 64-bit entry establishes the kernel stack and calls `kernel_main` with the saved boot magic and information pointer. The kernel then builds its own address-space layout and later drops the temporary identity mapping.
 
 The native `build/iron.img` is a simple raw BIOS image: one MBR sector followed by the flat kernel payload. It is not a partitioned general-purpose disk and the bootloader does not load a kernel through a filesystem.
@@ -22,7 +22,7 @@ This path inserts IRON Guardian between the MBR and the operating-system kernel.
 
 1. The MBR is assembled with `LOAD_LOW=1`: it reads the Guardian payload from LBA 1 to physical `0x10000` and jumps to `0x1000:0000` in real mode.
 2. Guardian initializes its own console and disk access, obtains the BIOS E820 map, and presents the boot/rescue choices. Pressing `G` enters the password-gated rescue terminal.
-3. The disk layout is defined jointly by `scripts/make-disk.py` and `guardian/src/store.rs`:
+3. The disk layout is defined jointly by `tools/make-disk.py` and `guardian/src/store.rs`:
    - LBA 0: MBR.
    - LBA 1 onward: Guardian image.
    - LBA 2048: Guardian zone, including the `IRONGRD1` table, password record and known-good kernel copies.

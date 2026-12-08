@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 # IRON OS user-space executable. Built only for kernel targets by
-# `scripts/user_build.rs` and packed as `/bin/iron-browser`.
+# `tools/user_build.rs` and packed as `/bin/iron-browser`.
 [[bin]]
 name = "iron-browser-iron"
 path = "src/main.rs"
@@ -15,4 +15,4 @@ bench = false
 iron-browser-core = { path = "../iron-browser-core" }
 iron-desktop = { path = "../iron-desktop" }
 iron-net = { path = "../iron-net" }
-iron-rt = { path = "../../../../crates/iron-rt" }
+iron-rt = { path = "../../../../userland/iron-rt" }

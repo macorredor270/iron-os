@@ -11,7 +11,7 @@
 | Recuperación | **IRON Guardian** |
 | Terminal | **IRON Shell** |
 
-- **IRON Core:** el kernel (`crates/iron-core` más la capa de cada arquitectura).
+- **IRON Core:** el kernel (`kernel` más la capa de cada arquitectura).
 - **IRON Shield:** todo lo que protege el sistema: aislamiento de procesos, sandbox por programa (nivel 2), permisos y la protección de la zona del Guardian.
 - **IRON Guardian:** el entorno de rescate que arranca antes que el sistema (`guardian/`).
 - **IRON Shell:** la terminal; en H7 pasa a ser un programa de usuario propio.

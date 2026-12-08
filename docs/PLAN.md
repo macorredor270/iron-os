@@ -36,14 +36,14 @@ La red se construye en paralelo con el runtime: Node puede arrancar sin Internet
 | 12 | H16 — Escritorio | Gráficos, USB, ratón y audio | 25–65 (restante) | 🔄 adelanto en QEMU: `/dev/fb0` y `/dev/input/mice` (Bochs/std-VGA + PS/2 en x86, ramfb + VirtIO en AArch64) y escritorio gráfico propio `iron-desktop` (ventanas, navegador y terminal con `/bin/sh`) ✅ en las tres arquitecturas; ⏳ faltan USB, audio y hardware físico |
 | 13 | Extra — IRON Browser | Motor HTML/DOM, CSS, layout, renderizado, JavaScript propio y networking | 170–960 (restante) | 🔄 B1 ✅ (Linux e IRON OS en QEMU x86-64, x86-32 y AArch64), modo texto interactivo; B5 ✅ TLS 1.3, HTTP/1.1, DNS, búsquedas reales y hojas CSS externas en Linux **y en IRON OS** (red propia del kernel, fechas de certificados comprobadas con el RTC); formularios sin JavaScript; B2/B7 🔄 navegador gráfico con ratón y teclado en IRON OS (`iron-browser --window`, las tres arquitecturas en QEMU) y ventana X11 propia en Linux (⏳ falta probarla con un servidor X real); B3 🔄 tablas ✅, posicionamiento ⏳; B5.7 ✅ imágenes PNG/JPEG/GIF/SVG/WebP y gzip; ⏳ faltan flexbox/grid y la integración del motor JavaScript propio (B4: Google exige JS) |
 
-**Regla de avance:** trabajar por bloques verificables y cerrar objetivos grandes. Durante el desarrollo se ejecutan pruebas unitarias, de integración y QEMU focalizadas según el cambio. `scripts/test-all.sh` se reserva para el cierre de un hito grande o una validación de release; no se ejecuta tras cada cambio pequeño.
+**Regla de avance:** trabajar por bloques verificables y cerrar objetivos grandes. Durante el desarrollo se ejecutan pruebas unitarias, de integración y QEMU focalizadas según el cambio. `tools/test-all.sh` se reserva para el cierre de un hito grande o una validación de release; no se ejecuta tras cada cambio pequeño.
 
 ## Decisiones de base
 
 - **El kernel es 100 % propio.** Los programas que corren encima (Node.js, OpenSSH, Git, Docker, Claude Code…) son de terceros y se ejecutan sin modificar, como en cualquier sistema operativo. Eso no afecta a la licencia de IRON OS.
 - **Compatibilidad con el ABI de Linux.** Para ejecutar Node, OpenSSH o Docker sin portarlos, el kernel implementa las syscalls de Linux, el formato ELF y la semántica de procesos, ficheros, sockets y terminales de Linux. Es el mismo enfoque que gVisor o el *linuxulator* de FreeBSD.
 - **Tres arquitecturas activas: x86-64, x86-32 y AArch64.** El código común se mantiene portable; las pruebas de runtime se ejecutan en las arquitecturas con emulador y cobertura disponible:
-  - Todo lo que pueda ser común va en `crates/iron-core`: memoria, scheduler, VFS, red, syscalls, texto y terminal. Así cada mejora llega a las tres a la vez.
+  - Todo lo que pueda ser común va en `kernel`: memoria, scheduler, VFS, red, syscalls, texto y terminal. Así cada mejora llega a las tres a la vez.
   - Cada arquitectura sólo implementa su capa propia: tablas de páginas, excepciones e interrupciones, timer, cambio de contexto, entrada de syscalls y arranque.
   - **No se cierra un hito sin pruebas suficientes.** La suite completa se reserva para el cierre de hitos grandes; durante el trabajo se usan pruebas focalizadas.
 - **ARMv7 congelada: sólo arranque.** Se mantiene lo que ya tiene (arranque en QEMU `virt`, MMU identity, terminal serie y UTF-8) y la suite comprueba en cada cambio que sigue compilando y arrancando. No recibe funciones nuevas ni ABI de Linux. Se puede reactivar si algún día interesa la industria o los routers (i.MX6 y similares).
@@ -71,7 +71,7 @@ Este extra **no bloquea ni retrasa H9 (Node.js), H10 (red), H12 (Claude Code) ni
 
 ### Fases del navegador
 
-- ✅ **B1 — HTML y renderizado inicial:** tokenizador/parser HTML, DOM, parser CSS básico, cascada, selectores, box model, layout block/inline, display list y rasterizador por software, con barra monocroma y logo de IRON. Hecho en `apps/iron-browser/`: el CLI de Linux genera PNG/PPM y `/bin/iron-browser` ejecuta el mismo pipeline como proceso de usuario en IRON OS. `scripts/test-iron-browser.sh` comprueba en QEMU x86-64/x86-32 que la salida coincide byte a byte con la de Linux; también en AArch64 desde que hay `qemu-system-aarch64`. Adelanto: `iron-browser` abre un navegador interactivo a pantalla completa en la consola de texto de IRON OS (enlaces, historial, páginas `iron://`, archivos del VFS); la red y las búsquedas muestran que aún no hay conexión.
+- ✅ **B1 — HTML y renderizado inicial:** tokenizador/parser HTML, DOM, parser CSS básico, cascada, selectores, box model, layout block/inline, display list y rasterizador por software, con barra monocroma y logo de IRON. Hecho en `apps/iron-browser/`: el CLI de Linux genera PNG/PPM y `/bin/iron-browser` ejecuta el mismo pipeline como proceso de usuario en IRON OS. `tools/test-iron-browser.sh` comprueba en QEMU x86-64/x86-32 que la salida coincide byte a byte con la de Linux; también en AArch64 desde que hay `qemu-system-aarch64`. Adelanto: `iron-browser` abre un navegador interactivo a pantalla completa en la consola de texto de IRON OS (enlaces, historial, páginas `iron://`, archivos del VFS); la red y las búsquedas muestran que aún no hay conexión.
 - 🔄 **B2 — Plataforma gráfica:** ventana, entrada de teclado/ratón, fuentes, imágenes y salida gráfica mediante una API de plataforma desacoplada.
   - ✅ **B2.1 Interfaz gráfica común** (`iron-browser-core::gui`): barra monocroma con el logo, botón atrás y campo de dirección, página pintada por `iron-paint`, barra de estado, puntero, enlaces y controles de formulario con clic, rueda y teclado. Probada con tests unitarios y en IRON OS.
   - 🔄 **B2.2 Ventana X11 en Linux** (`iron-browser --window`, también con `ssh -X`): cliente del protocolo X11 escrito desde cero (sin Xlib/XCB), cookie MIT-MAGIC-COOKIE-1, `PutImage`, teclado, ratón y cierre. Envía solo las filas que cambian, junta las ráfagas de eventos del ratón antes de dibujar y usa el formato de píxel del servidor (posición de los canales y orden de bytes; pantallas de 24 y 32 bits). Probada por el usuario con `ssh -X` antes de estos arreglos (iba lenta y el ratón no respondía); ⏳ falta volver a probarla.
@@ -86,7 +86,7 @@ Este extra **no bloquea ni retrasa H9 (Node.js), H10 (red), H12 (Claude Code) ni
   - ✅ **B5.2 TLS 1.3 propio:** handshake, programa de claves (RFC 8448), registros cifrados, X.509, cadena hasta raíces de confianza, nombre de host y fechas. Probado contra Wikipedia, Google, GitHub y DuckDuckGo.
   - ✅ **B5.3 HTTP/1.1 y URLs:** redirecciones, chunked, cookies, POST de formularios, `meta refresh`, ISO-8859-1→UTF-8.
   - ✅ **B5.4 Navegación real en Linux:** direcciones, enlaces relativos y búsquedas (DuckDuckGo Lite por defecto; `!g` Google, `!b` Bing, `!w` Wikipedia) en el navegador de texto.
-  - ✅ **B5.5 En IRON OS:** sockets del kernel (H10), DNS propio por UDP, `getrandom` y `CLOCK_REALTIME`. `scripts/test-iron-net.sh` abre `https://es.wikipedia.org` desde IRON OS en QEMU x86-64, x86-32 y AArch64.
+  - ✅ **B5.5 En IRON OS:** sockets del kernel (H10), DNS propio por UDP, `getrandom` y `CLOCK_REALTIME`. `tools/test-iron-net.sh` abre `https://es.wikipedia.org` desde IRON OS en QEMU x86-64, x86-32 y AArch64.
   - ✅ **B5.6 Hojas CSS externas:** `<link rel=stylesheet>` (pantalla, sin alternativas ni sólo impresión) se descarga y se aplica en el orden del documento; máximo 8 hojas y 1,5 MiB por página, con caché para atrás/recargar.
   - ✅ **B5.7 Imágenes** (crate propio `iron-image`): DEFLATE/zlib/gzip (también para HTTP: `Accept-Encoding: gzip, deflate`), PNG (todos los formatos, transparencia, entrelazado), GIF (LZW, primer fotograma) y JPEG baseline y progresivo, comprobados contra imágenes de prueba (JPEG casi idéntico a ImageMagick: diferencia media 0,04/255). `<img>` (`src`, `srcset`, `data:`) se carga en el navegador gráfico con límites (64 imágenes, 4 MiB por imagen, 16 MiB por página) y se coloca en línea con su tamaño CSS o de atributos, sin pasar del ancho de la línea; si no carga, se muestra su `alt`. SVG propio (formas, trazados con curvas y arcos, transformaciones, `<use>`, `<style>` sencillo, degradados con su primer color, relleno y trazo con antialiasing), también como `<svg>` en línea dentro del HTML. Probado en Linux con Wikipedia, rust-lang.org y la portada de Google (logos SVG); en IRON OS, `test-iron-gui.sh` comprueba en QEMU (x86-64, x86-32 y AArch64) que el icono SVG de la página de inicio se pinta. WebP propio: sin pérdida (VP8L, todas las transformaciones) y con pérdida (VP8 según el RFC 6386, con filtro de bucle y transparencia `ALPH`); el primer fotograma de las animaciones. Comprobado contra la decodificación de libwebp: idéntico sin pérdida, diferencia máxima 1 con pérdida.
 - 🔄 **B6 — Web APIs:** módulos, promesas, timers, eventos, formularios, Canvas 2D y almacenamiento.
@@ -94,18 +94,18 @@ Este extra **no bloquea ni retrasa H9 (Node.js), H10 (red), H12 (Claude Code) ni
   - ⏳ **B6.2 APIs que necesitan JavaScript** (depende de B4).
 - 🔄 **B7 — Integración IRON OS:** backend de archivos, memoria, procesos, red, gráficos y entrada sobre APIs reales de IRON OS. No se declara integrado hasta que existan y estén probadas las capacidades requeridas.
   - ✅ **B7.1 Archivos, consola y red:** VFS, consola raw, sockets, DNS, entropía y reloj del kernel.
-  - ✅ **B7.2 Gráficos y ratón:** `iron-browser --window` dibuja en `/dev/fb0` y lee `/dev/input/mice`. `scripts/test-iron-gui.sh` mueve el ratón de QEMU sobre un enlace, hace clic y comprueba las capturas en x86-64, x86-32 y AArch64; en x86 vuelve la consola de texto al salir.
-  - ✅ **B7.3 Teclado gráfico en AArch64:** driver VirtIO de entrada genérico (ratón y teclado); el teclado usa el mismo decodificador que el PS/2 del PC y alimenta la consola. `scripts/test-iron-gui.sh` pulsa `b` (atrás) y `q` con el teclado emulado en las tres arquitecturas.
+  - ✅ **B7.2 Gráficos y ratón:** `iron-browser --window` dibuja en `/dev/fb0` y lee `/dev/input/mice`. `tools/test-iron-gui.sh` mueve el ratón de QEMU sobre un enlace, hace clic y comprueba las capturas en x86-64, x86-32 y AArch64; en x86 vuelve la consola de texto al salir.
+  - ✅ **B7.3 Teclado gráfico en AArch64:** driver VirtIO de entrada genérico (ratón y teclado); el teclado usa el mismo decodificador que el PS/2 del PC y alimenta la consola. `tools/test-iron-gui.sh` pulsa `b` (atrás) y `q` con el teclado emulado en las tres arquitecturas.
   - ⏳ **B7.4 Pantalla y ratón en hardware real** (PC físico).
 - ⏳ **B8 — Seguridad y compatibilidad:** aislamiento de páginas, límites de recursos, pruebas de conformidad, estabilidad y compatibilidad progresiva.
 
 ### Reglas de integración
 
 - El motor será independiente del sistema operativo; Linux será la plataforma inicial de desarrollo y pruebas.
-- Mantener `apps/iron-browser/` fuera de `crates/iron-core`; exponer interfaces de plataforma explícitas y documentadas.
+- Mantener `apps/iron-browser/` fuera de `kernel`; exponer interfaces de plataforma explícitas y documentadas.
 - No asumir ventanas, GPU, sockets, TLS, threads ni APIs gráficas en IRON OS antes de que existan.
 - Dependencias externas sólo se aceptarán para utilidades no equivalentes a un motor web (por ejemplo, tooling de desarrollo); parser, DOM, CSS, VM y renderizador serán código propio.
-- Cada fase tendrá tests focalizados y fixtures reproducibles. `scripts/test-all.sh` seguirá reservado para hitos grandes del sistema operativo.
+- Cada fase tendrá tests focalizados y fixtures reproducibles. `tools/test-all.sh` seguirá reservado para hitos grandes del sistema operativo.
 - Claude Code puede implementar las fases del extra siguiendo estas reglas; los cambios se revisan y se integran mediante commits, sin tocar el kernel por iniciativa propia.
 
 ## Uso objetivo: desarrollo y servidores
@@ -162,7 +162,7 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 - La terminal acepta y edita UTF-8: el borrado elimina el carácter entero y no un byte suelto.
 - Después (con H16, escritorio): fuente bitmap propia para la consola gráfica.
 
-**Prueba (superada):** los 1.112.064 valores escalares codificados y decodificados contra `core` en UTF-8 y UTF-16, validación UTF-8 cotejada con `core` en todos los patrones de 1–3 bytes, y QEMU con `ñandú € 日本 😀`, borrado de caracteres anchos y un byte inválido en la terminal de las 4 arquitecturas (incluida ARMv7). Código: `crates/iron-core/src/text/` y `terminal.rs`. La consola gráfica con fuente propia queda para H16.
+**Prueba (superada):** los 1.112.064 valores escalares codificados y decodificados contra `core` en UTF-8 y UTF-16, validación UTF-8 cotejada con `core` en todos los patrones de 1–3 bytes, y QEMU con `ñandú € 日本 😀`, borrado de caracteres anchos y un byte inválido en la terminal de las 4 arquitecturas (incluida ARMv7). Código: `kernel/src/text/` y `terminal.rs`. La consola gráfica con fuente propia queda para H16.
 
 ### H2 — Memoria ✅
 - Mapa de memoria normalizado: solapamientos resueltos a favor de la clasificación más restrictiva. Fuentes:
@@ -178,7 +178,7 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 - Heap del kernel propio (lista libre con fusión), ampliable bajo demanda; habilita `alloc` (`Vec`, `String`, `BTreeMap`).
 - **Movido a H5:** kernel en la mitad alta, W^X del propio kernel y guard pages, porque dependen de separar el espacio de usuario.
 
-**Prueba (superada):** QEMU con 64 MiB, 128 MiB, 512 MiB y 6 GiB en las tres arquitecturas activas: frames únicos escritos y leídos por el mapa directo, doble liberación rechazada, `translate`, un `Vec` de 4–16 MiB que obliga a crecer al heap, `String` UTF-8 y `BTreeMap`, con todo devuelto al final. Comando `mem` en la terminal. `scripts/test-memory.sh`.
+**Prueba (superada):** QEMU con 64 MiB, 128 MiB, 512 MiB y 6 GiB en las tres arquitecturas activas: frames únicos escritos y leídos por el mapa directo, doble liberación rechazada, `translate`, un `Vec` de 4–16 MiB que obliga a crecer al heap, `String` UTF-8 y `BTreeMap`, con todo devuelto al final. Comando `mem` en la terminal. `tools/test-memory.sh`.
 
 ### H3 — Interrupciones y tiempo ✅ (base)
 - **x86-64:** GDT con TSS e IST (NMI, #DF y #MC en pilas propias), IDT con las 32 excepciones, Local APIC con timer periódico de 100 Hz calibrado con el PIT, TSC calibrado, PIC 8259 reubicado y enmascarado, `hlt` en reposo.
@@ -191,10 +191,10 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
   - GICv3: lo necesitan servidores ARM como Ampere y Graviton.
   - Reloj de pared (RTC).
 
-**Prueba (superada):** `scripts/test-interrupts.sh`. Timer, `uptime` y breakpoint que vuelve en las tres arquitecturas; page fault, opcode inválido, división por cero y double fault con pila rota diagnosticados en x86-64 y x86-32; data abort e instrucción indefinida en AArch64; AArch64 entrando en EL2.
+**Prueba (superada):** `tools/test-interrupts.sh`. Timer, `uptime` y breakpoint que vuelve en las tres arquitecturas; page fault, opcode inválido, división por cero y double fault con pila rota diagnosticados en x86-64 y x86-32; data abort e instrucción indefinida en AArch64; AArch64 entrando en EL2.
 
 ### H4 — Scheduler ✅ (una CPU)
-- Planificador round-robin preemptivo común (`crates/iron-core/src/sched.rs`): hilos del kernel con pila propia de 64 KiB, quantum de un tick (10 ms), `sleep_ms`, `yield_now`, `join`, salida al volver de la función, liberación diferida de pilas y un hilo `idle` que sólo corre cuando no hay nada más.
+- Planificador round-robin preemptivo común (`kernel/src/sched.rs`): hilos del kernel con pila propia de 64 KiB, quantum de un tick (10 ms), `sleep_ms`, `yield_now`, `join`, salida al volver de la función, liberación diferida de pilas y un hilo `idle` que sólo corre cuando no hay nada más.
 - Cambio de contexto por arquitectura:
   - x86-64: registros callee-saved; el kernel es soft-float.
   - x86-32: EBX/ESI/EDI/EBP, más `fxsave`/`fxrstor` en cada interrupción.
@@ -213,7 +213,7 @@ Bootloader BIOS propio para x86-64 y x86-32, compatibilidad Multiboot2, kernels 
 Prueba negativa: quitando `fxsave`, el test falla.
 
 ### H5 — Modo usuario, syscalls y ELF ✅
-- Capa común `crates/iron-core/src/process.rs`: carga de ELF estáticos (ELF64 y ELF32, también PIE), pila inicial al estilo Linux (argv, envp, auxv con AT_RANDOM/AT_PLATFORM/AT_EXECFN), copia validada desde y hacia usuario, salida, muerte por fallo y registro de programas (`run <programa>`).
+- Capa común `kernel/src/process.rs`: carga de ELF estáticos (ELF64 y ELF32, también PIE), pila inicial al estilo Linux (argv, envp, auxv con AT_RANDOM/AT_PLATFORM/AT_EXECFN), copia validada desde y hacia usuario, salida, muerte por fallo y registro de programas (`run <programa>`).
 - Syscalls de Linux comunes (`linux.rs`): `read`, `write`, `writev`, `close`, `brk`, `mmap`/`mmap2` (solo `MAP_PRIVATE|MAP_ANONYMOUS` con permisos representables), `munmap`, `mprotect`, `madvise` (consejos no mutantes), `uname`, `fstat`/`fstatat`, `clock_gettime`(64), `getrandom`, `exit_group`… `MAP_SHARED`, archivos, `PROT_NONE` y permisos solo-escritura/solo-ejecución aún no se soportan. Cada arquitectura traduce su numeración.
 - Por arquitectura:
   - x86-64: ring 3, `syscall`/`sysret`, TLS con `arch_prctl` (FS). El kernel sólo conserva los 4 MiB bajos (supervisor) y la mitad alta; usuario en `0x400000–0x7FFFFFFFF000`.
@@ -223,21 +223,21 @@ Prueba negativa: quitando `fxsave`, el test falla.
 - Los binarios de terceros (glibc, LGPL) sólo se usan en las pruebas como módulo Multiboot2; nunca forman parte de las imágenes de IRON OS.
 - **Pendiente:** kernel en la mitad alta en x86-64/AArch64 (hoy usa los 2 MiB bajos / un bloque de 1 GiB sólo de supervisor), W^X del propio kernel y guard pages; señales y sincronización de procesos (H7); cargador dinámico (H7+); RAM por encima de 1792 MiB en x86-32 (highmem o PAE).
 
-**Prueba (superada):** `scripts/test-user.sh`.
+**Prueba (superada):** `tools/test-user.sh`.
 - Programas propios en ensamblador en las tres arquitecturas activas (AArch64 entrando en EL1 y en EL2): `write`, `uname`, `brk`, TLS, `exit_group(42)`, y un proceso que lee la dirección 0 y muere con 139 sin tumbar el kernel ni perder memoria.
 - El mismo programa C con glibc estática **sin modificar** en x86-64 e i386: `printf` UTF-8, `malloc`, `uname`, TLS y código de salida 7.
 
 ### T — Terminal en un PC real ✅
 Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS en la pantalla con el teclado.
-- **Consola local** (`crates/iron-core/src/pc.rs`, común a los dos kernels x86 y al Guardián):
+- **Consola local** (`kernel/src/pc.rs`, común a los dos kernels x86 y al Guardián):
   - Pantalla VGA de texto: UTF-8 convertido a CP437 (ñ, á, ¿, ¡), caracteres anchos en dos celdas, ANSI básico y cursor por hardware.
   - Teclado PS/2 (y USB vía la emulación legacy de la BIOS) en distribución española, con AltGr y tildes muertas; `keymap es|us` en la terminal.
   - COM1 sólo si existe un UART: sin puerto serie no entra basura.
 - **El Guardián lee y escribe el disco por la BIOS** (int 13h desde modo protegido mediante un salto a modo real). Usa siempre el disco desde el que arrancó (USB, SATA, NVMe o IDE en modo legacy), así que nunca toca otro disco por error.
-- `sudo scripts/install-usb.sh /dev/sdX` graba `build/iron-disk.img`, el disco completo con Guardián y kernels.
+- `sudo tools/install-usb.sh /dev/sdX` graba `build/iron-disk.img`, el disco completo con Guardián y kernels.
 - **Requisito:** arranque Legacy/CSM en la BIOS del PC. UEFI llega en H14.
 
-**Prueba (superada):** `scripts/test-pc-console.py`. QEMU arranca desde un USB emulado (EHCI + usb-storage), sin disco ATA ni puerto serie, en x86-64 y en un Atom N270 de 32 bits. Se teclea por el teclado PS/2 y se lee la memoria de vídeo:
+**Prueba (superada):** `tools/test-pc-console.py`. QEMU arranca desde un USB emulado (EHCI + usb-storage), sin disco ATA ni puerto serie, en x86-64 y en un Atom N270 de 32 bits. Se teclea por el teclado PS/2 y se lee la memoria de vídeo:
 - colores del Guardián;
 - `echo hola ñ é!` con tilde muerta y Shift;
 - AltGr+2 = @;
@@ -251,19 +251,19 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
   - Zona protegida en disco con la copia buena de los kernels y el hash de la contraseña (PBKDF2-HMAC-SHA256).
   - Arranque verificado: si el kernel activo está dañado, arranca la copia protegida.
   - Terminal de rescate: `status`, `restore`, `boot`, `passwd`, `reboot`.
-  - **Prueba (superada):** `scripts/test-guardian.py`.
+  - **Prueba (superada):** `tools/test-guardian.py`.
     - Se crea la contraseña (sin eco, mínimo 6 caracteres) y arranca x86-64.
     - Con el kernel activo dañado en disco, arranca la copia protegida.
     - Una contraseña errónea se rechaza y `restore` repara el área del sistema.
     - El mismo disco en un Atom N270 arranca x86-32.
-- **G2. Zona intocable (VirtIO-blk).** El driver reconoce el formato Guardian validando las tablas `IRONGRD1` y `IRONSYS1`; desde ese momento rechaza escrituras por sector y rangos de bytes que intersecten LBA 2048–34815, también desde root y antes de emitir E/S. La protección cubre escrituras directas, read-modify-write y write-back de la caché. `scripts/test-guardian-protection.py` arranca el kernel desde Guardian con una copia del mismo disco como VirtIO, intenta escribir dentro y cruzando el límite, y comprueba por hash que los 16 MiB no cambian. Prueba QEMU superada. Los futuros drivers ATA/AHCI/NVMe/USB deberán aplicar la misma política.
+- **G2. Zona intocable (VirtIO-blk).** El driver reconoce el formato Guardian validando las tablas `IRONGRD1` y `IRONSYS1`; desde ese momento rechaza escrituras por sector y rangos de bytes que intersecten LBA 2048–34815, también desde root y antes de emitir E/S. La protección cubre escrituras directas, read-modify-write y write-back de la caché. `tools/test-guardian-protection.py` arranca el kernel desde Guardian con una copia del mismo disco como VirtIO, intenta escribir dentro y cruzando el límite, y comprueba por hash que los 16 MiB no cambian. Prueba QEMU superada. Los futuros drivers ATA/AHCI/NVMe/USB deberán aplicar la misma política.
 - **G3. Instantáneas.** Copias del sistema y de los datos que IRON OS no puede borrar; se restauran desde el Guardián. Prueba: se cifra o borra todo y se recupera.
 - **G4. Guardián en ARM y desde USB protegido.** Raspberry Pi y Oracle (AArch64); medio con protección física de escritura.
 - **Límite conocido:** un disco robado se puede leer; el cifrado llega más adelante.
 
 ### Base de H6/H7 — Consola por interrupciones ✅
 - El scheduler puede bloquear un hilo hasta un evento (`wait_until` / `wake`), sin despertares perdidos.
-- TTY común (`crates/iron-core/src/tty.rs`): los drivers meten la entrada desde su interrupción. La disciplina de línea edita (borrado UTF-8 por columnas, Ctrl-U, Ctrl-C, Ctrl-D) y hace el eco.
+- TTY común (`kernel/src/tty.rs`): los drivers meten la entrada desde su interrupción. La disciplina de línea edita (borrado UTF-8 por columnas, Ctrl-U, Ctrl-C, Ctrl-D) y hace el eco.
 - `read(0)` de los procesos bloquea hasta tener una línea.
 - Drivers por interrupción: teclado (IRQ 1) y COM1 (IRQ 4) por el PIC en x86-64 y x86-32; UART PL011 por el GIC en AArch64 (el número de interrupción sale del Device Tree).
 - **Prueba (superada):**
@@ -273,30 +273,30 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 ### H6 — VFS e initramfs ✅
 - ✅ **H6.1 VFS:** árbol en memoria (tmpfs) con las reglas de rutas de Linux (`.`, `..`, enlaces simbólicos, errores iguales).
 - ✅ **H6.2 Descriptores y llamadas:** tabla por proceso y `openat`, `read`/`write`, `lseek`, `getdents64`, `stat`, `mkdir`, `unlink`, `rename`, `chdir`, `dup`, `fcntl`… en x86-64, i386 y AArch64. `/dev/null`, `/dev/zero` y consola funcionan; `/dev/random`/`urandom` están creados pero sus lecturas devuelven `ENOSYS` hasta disponer de un CSPRNG.
-- ✅ **H6.3 Initramfs:** cpio newc propio (empaquetado en `build.rs` desde `rootfs/`, lector en `initramfs.rs`) dentro de cada kernel. Terminal con `ls [-a] [-l]`, `cat`, `cd` y `pwd`; el prompt muestra el directorio.
+- ✅ **H6.3 Initramfs:** cpio newc propio (empaquetado en `build.rs` desde `userland/rootfs/`, lector en `initramfs.rs`) dentro de cada kernel. Terminal con `ls [-a] [-l]`, `cat`, `cd` y `pwd`; el prompt muestra el directorio.
 - ✅ **H6.4 Programas propios en Rust** en `/bin`:
   0. **Cargador nativo sin el límite de 512 KiB:** el MBR copia el kernel por encima de 1 MiB (`0x100000`), tanto en x86-64 como en x86-32 (el modo Guardian conserva la carga baja con `-D LOAD_LOW=1`).
-  1. **`iron-rt` (`crates/iron-rt`):** runtime mínimo propio `#![no_std]` sin libc (`_start`, asignador sobre `brk`, syscalls en x86-64, x86-32 `int 0x80` y AArch64, salida limpia en pánico).
-  2. **Binario multiorden `ironbox` (`crates/iron-box`):** `ls`, `cat`, `echo`, `pwd`, `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`, `true`, `false` en un único binario; `/bin/<orden>` y `/bin/busybox` son enlaces a `/bin/ironbox`.
-  3. **Initramfs por arquitectura:** el común (`rootfs/`) concatenado con el `initramfs-arch.cpio` generado para cada arquitectura en `/bin`.
+  1. **`iron-rt` (`userland/iron-rt`):** runtime mínimo propio `#![no_std]` sin libc (`_start`, asignador sobre `brk`, syscalls en x86-64, x86-32 `int 0x80` y AArch64, salida limpia en pánico).
+  2. **Binario multiorden `ironbox` (`userland/iron-box`):** `ls`, `cat`, `echo`, `pwd`, `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`, `true`, `false` en un único binario; `/bin/<orden>` y `/bin/busybox` son enlaces a `/bin/ironbox`.
+  3. **Initramfs por arquitectura:** el común (`userland/rootfs/`) concatenado con el `initramfs-arch.cpio` generado para cada arquitectura en `/bin`.
   4. **Ejecutar desde archivos:** `run` y la terminal buscan en `/bin` (o la ruta indicada) pasando `argv` y respetando el directorio de trabajo.
   5. **Pruebas:** tests unitarios en PC (`iron-core` e `iron-box`) y pruebas reales en QEMU en x86-64, x86-32 y AArch64 creando, listando, moviendo y borrando archivos.
   - **Fuera de H6, a H7:** `/proc`, montajes, redirecciones y tuberías, porque necesitan `fork`/`exec` y la IRON Shell.
 
 
 ### H7 — Procesos completos y terminal 🔄
-- ✅ **H7.1 Tuberías y `poll` reales:** `crates/iron-core/src/pipe.rs`, `pipe`/`pipe2`, `ioctl(FIONREAD)`, cierre automático por referencia (EOF/`EPIPE`), lectura/escritura bloqueante y no bloqueante, y `poll`/`ppoll` con espera real sobre tuberías y consola TTY.
+- ✅ **H7.1 Tuberías y `poll` reales:** `kernel/src/pipe.rs`, `pipe`/`pipe2`, `ioctl(FIONREAD)`, cierre automático por referencia (EOF/`EPIPE`), lectura/escritura bloqueante y no bloqueante, y `poll`/`ppoll` con espera real sobre tuberías y consola TTY.
 - 🔄 **H7.2.1 Procesos privados (`fork`/`execve`/`wait4`):** tabla padre/hijo/zombi (`getppid`, huérfanos y auto-reap), copia de espacios de direcciones, registros de usuario, herencia de descriptores, `mprotect`, carga `#!`, `WNOHANG`, `WUNTRACED` y `WCONTINUED`. `iron-check` valida aislamiento, `fork`/`execve`/tuberías, códigos de salida, `EFAULT` recuperable en `wait4`, shebang y cambios de estado; probado en QEMU x86-64, i386 y AArch64. `wait4` devuelve `rusage` con tiempo de CPU de usuario y sistema del hijo; la contabilidad de memoria y page faults sigue sin implementarse.
 - 🔄 **H7.2.2 Memoria compartida y `vfork`:** `vfork` comparte temporalmente el espacio de direcciones (`Arc`); el padre espera a que el hijo haga `execve` o termine. `iron-check` comprueba memoria compartida, `execve` y salida directa; validado en QEMU x86-64, i386 y AArch64. El wrapper de usuario evita ejecutar código de la pila del padre antes de que este pueda reanudar. `CLONE_VM` aislado, `CLONE_THREAD`, `CLONE_FILES` y otros flags compartidos siguen sin implementarse (`ENOSYS`).
 - ✅ **H7.3.1 Grupos y sesiones:** `getpgid`, `getpgrp`, `setpgid`, `getsid` y `setsid` implementados y mapeados en x86-64, i386 y AArch64. `iron-check` valida PID, sesión, padre/hijo, cambios de grupo y restricciones entre sesiones en QEMU en las tres arquitecturas.
 - 🔄 **H7.3.2 Señales y job control:** `kill`, `tkill`/`tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, handlers, máscaras y acciones por defecto. Se validan `SIGTSTP` (`Ctrl-Z`), `SIGCONT` (`bg`/`fg`) y `SIGINT` (`Ctrl-C`) al grupo foreground, junto con la reanudación de syscalls, en QEMU x86-64, i386 y AArch64. Siguen pendientes `SA_SIGINFO`, altstack y señales dirigidas a hilos.
-- 🔄 **H7.4.1 TTY de consola y subconjunto de `termios`:** modo canónico/raw, `TCGETS`/`TCSETS*`, `ICANON`, `ECHO`, `ECHOE`, `ISIG`, `O_NONBLOCK`, `VINTR`/`VQUIT` y foreground process group. En modo no canónico están implementadas y probadas las cuatro combinaciones `VMIN/VTIME`: inmediata, timeout desde entrada, mínimo de bytes y timeout interbyte. `scripts/test-job-control.sh` mide el timeout con `CLOCK_MONOTONIC` y valida las cuatro en QEMU x86-64, i386 y AArch64. Quedan pendientes otras transformaciones y opciones de la disciplina de línea Linux.
+- 🔄 **H7.4.1 TTY de consola y subconjunto de `termios`:** modo canónico/raw, `TCGETS`/`TCSETS*`, `ICANON`, `ECHO`, `ECHOE`, `ISIG`, `O_NONBLOCK`, `VINTR`/`VQUIT` y foreground process group. En modo no canónico están implementadas y probadas las cuatro combinaciones `VMIN/VTIME`: inmediata, timeout desde entrada, mínimo de bytes y timeout interbyte. `tools/test-job-control.sh` mide el timeout con `CLOCK_MONOTONIC` y valida las cuatro en QEMU x86-64, i386 y AArch64. Quedan pendientes otras transformaciones y opciones de la disciplina de línea Linux.
 - ✅ **H7.4.2 — PTY Unix98:** `/dev/ptmx` y `/dev/pts/N`, `posix_openpt`/`grantpt`/`unlockpt`, terminal de control (`TIOCSCTTY`), grupo foreground, `termios` y tamaño de ventana independientes por PTY, lectura/escritura bidireccional y `poll`. `iron-check` cubre el ciclo completo en QEMU x86-64, i386 y AArch64. Quedan pendientes opciones menores de la disciplina de línea.
 - 🔄 **H7.5 IRON Shell y cargador dinámico (`PT_INTERP`):** `iron-shell` de usuario en Rust, publicada como `/bin/sh` y `/bin/shell`. En QEMU x86-64/i386/AArch64 se validan `PATH`, `cd`, `export`, tuberías, redirecciones, `jobs`, `bg`/`fg`, `sh fichero` y `source fichero`. Los scripts se limitan a 64 KiB, UTF-8 y comandos/líneas compatibles con el parser actual; no es una shell POSIX completa (faltan expansión, variables posicionales, control de flujo y semántica avanzada). La transferencia inicial `PT_INTERP` se coordina con H9.2; el cargador dinámico completo sigue allí.
 - ✅ **H7.6 Sandbox por programa (nivel 2):** política declarada por programa en `/etc/iron/sandbox.conf` (prefijos de lectura y escritura, `network`, `devices`, `spawn`, `exec`, `signals`). El despachador la aplica antes de tocar memoria de usuario o el árbol de ficheros: los caminos se normalizan (`..` colapsado) y todo lo no declarado devuelve `EPERM`. Un programa sin sección sigue sin restricciones. Ocho pruebas unitarias en `sandbox.rs`. ⏳ No incluye vista privada de ficheros/procesos ni lista blanca de syscalls individuales.
 
 
-**Prueba:** `scripts/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones, PTY y tuberías en las tres arquitecturas. H7 sigue abierto por las señales avanzadas (`SA_SIGINFO`, altstack, señales por hilo) y la compatibilidad POSIX completa de la shell; PTY Unix98, sandbox por programa y `rusage` están implementados. `PT_INTERP` se coordina con H9.
+**Prueba:** `tools/test-job-control.sh` construye y ejecuta QEMU en x86-64, i386 y AArch64; comprueba `Ctrl-Z/jobs/bg/fg/Ctrl-C`, reanudación del shell, `sh fichero`, `source fichero` y los cuatro modos `VMIN/VTIME` (incluido un timeout medido con `CLOCK_MONOTONIC`). `iron-check` también valida `fork`/`execve`, `vfork`, procesos, señales, grupos/sesiones, PTY y tuberías en las tres arquitecturas. H7 sigue abierto por las señales avanzadas (`SA_SIGINFO`, altstack, señales por hilo) y la compatibilidad POSIX completa de la shell; PTY Unix98, sandbox por programa y `rusage` están implementados. `PT_INTERP` se coordina con H9.
 
 ### H8 — Almacenamiento 🔄
 
@@ -308,10 +308,10 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 - ⏳ **H8.6 — Montaje VFS en vivo:** coherencia inmediata VFS/ext2, operaciones concurrentes, actualización incremental y recuperación ante cortes durante escrituras. Actualmente se usa importación snapshot + sync explícito.
 - ⏳ **H8.7 — Cobertura de almacenamiento ampliada:** particiones/GPT, multigrupo probado en imágenes mayores, pruebas concurrentes/estrés, ext4 y drivers AHCI/NVMe. No están implementados.
 
-**Pruebas:** `scripts/test-storage.sh` valida persistencia del driver VirtIO. `scripts/test-ext2.sh` valida asignación y liberación, caché, importación/sync de directorios y symlinks, borrados, renombrados, truncado, reinicio y `e2fsck -fn`. Ambos scripts pasan en QEMU x86-64.
+**Pruebas:** `tools/test-storage.sh` valida persistencia del driver VirtIO. `tools/test-ext2.sh` valida asignación y liberación, caché, importación/sync de directorios y symlinks, borrados, renombrados, truncado, reinicio y `e2fsck -fn`. Ambos scripts pasan en QEMU x86-64.
 
 ### G2 — Guardian intocable ✅
-El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, también en operaciones por bytes, read-modify-write y write-back de caché. `scripts/test-guardian-protection.py` intenta escrituras dentro y cruzando el límite y verifica que el hash de los 16 MiB protegidos no cambia. Validado en QEMU. Los futuros drivers de almacenamiento deberán aplicar la misma política.
+El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, también en operaciones por bytes, read-modify-write y write-back de caché. `tools/test-guardian-protection.py` intenta escrituras dentro y cruzando el límite y verifica que el hash de los 16 MiB protegidos no cambia. Validado en QEMU. Los futuros drivers de almacenamiento deberán aplicar la misma política.
 
 ### H9 — Node.js y plataforma de desarrollo web 🔄
 
@@ -323,7 +323,7 @@ El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, tamb
 - ⏳ **H9.1.3 — Threads POSIX:** `clone` con `CLONE_VM`, `CLONE_THREAD`, `CLONE_SIGHAND`, `CLONE_FS`, `CLONE_FILES`, TLS, robust lists y TLS por hilo; todavía no está implementado como runtime de hilos. Ya hecho: `set_tid_address` y `CLONE_CHILD_CLEARTID` (al salir se pone a 0 el TID y se despierta su futex), que usa el `fork()` de glibc.
 
 #### H9.2 — ELF dinámico y entorno glibc
-- ✅ **H9.2.1 — Primera transferencia `PT_INTERP` (x86-64):** el parser valida el intérprete ELF (ruta absoluta, terminación NUL, longitud y unicidad); el cargador mapea el ejecutable principal y un intérprete `ET_DYN` en el mismo espacio de usuario, entrega `AT_BASE`, `AT_ENTRY` y los datos `AT_PHDR` del ejecutable, y comienza por la entrada del intérprete. `scripts/test-dynamic-elf.sh` verifica en QEMU una PIE con un intérprete mínimo propio y confirma que éste transfiere el control al programa. Esto prueba el contrato inicial de arranque, no la compatibilidad con glibc.
+- ✅ **H9.2.1 — Primera transferencia `PT_INTERP` (x86-64):** el parser valida el intérprete ELF (ruta absoluta, terminación NUL, longitud y unicidad); el cargador mapea el ejecutable principal y un intérprete `ET_DYN` en el mismo espacio de usuario, entrega `AT_BASE`, `AT_ENTRY` y los datos `AT_PHDR` del ejecutable, y comienza por la entrada del intérprete. `tools/test-dynamic-elf.sh` verifica en QEMU una PIE con un intérprete mínimo propio y confirma que éste transfiere el control al programa. Esto prueba el contrato inicial de arranque, no la compatibilidad con glibc.
 - ⏳ **H9.2.2 — ELF dinámico completo:** relocations, TLS ELF, `PT_DYNAMIC`, `DT_NEEDED`, `RPATH`/`RUNPATH`, carga de bibliotecas compartidas y compatibilidad real con `ld-linux`/glibc. El intérprete de prueba actual solo valida la transferencia inicial.
 - ⏳ **H9.2.3 — Entorno glibc:** árbol `/lib`, `/lib64`, `/usr/lib`, configuración del loader, enlaces simbólicos, syscalls y prueba de un binario C dinámico con pthreads sin recompilar para IRON.
 
@@ -362,11 +362,11 @@ El driver VirtIO bloquea escrituras a la región Guardian LBA 2048–34815, tamb
 **Dependencia de H10:** el runtime y los frameworks locales se validan primero sin red; la instalación npm y el acceso externo se certifican después de TCP/IP, DNS y TLS. H9 no se cierra hasta completar la matriz anterior en la arquitectura objetivo x86-64.
 
 ### H10 — Red y TLS 🔄
-- ✅ **H10.1 VirtIO común y virtio-net:** transporte legacy PCI (x86) y MMIO (AArch64), virtqueues con DMA y driver de red por sondeo desde un hilo del kernel (`crates/iron-core/src/virtio.rs`, `net.rs`).
+- ✅ **H10.1 VirtIO común y virtio-net:** transporte legacy PCI (x86) y MMIO (AArch64), virtqueues con DMA y driver de red por sondeo desde un hilo del kernel (`kernel/src/virtio.rs`, `net.rs`).
 - ✅ **H10.2 Pila IPv4 propia:** Ethernet, ARP, IPv4, ICMP echo, UDP y TCP cliente (retransmisión con RTO exponencial, ventana, FIN/RST, cierre en segundo plano), DHCP con respaldo estático de QEMU y `/etc/resolv.conf`.
 - ✅ **H10.3 Sockets cliente:** `socket`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `getsockopt(SO_ERROR)`, `read`/`write` y `poll`/`epoll` sobre sockets, en x86-64, i386 y AArch64.
 - ✅ **H10.4 Entropía y reloj:** CSPRNG ChaCha20 sembrado desde virtio-rng para `getrandom` y `/dev/urandom` (sin semilla siguen fallando); `CLOCK_REALTIME` desde el RTC CMOS (x86) o PL031 (AArch64).
-- ✅ **H10.5 Prueba real:** `scripts/test-iron-net.sh` arranca QEMU con red y abre una web HTTPS con el navegador de IRON OS en las tres arquitecturas.
+- ✅ **H10.5 Prueba real:** `tools/test-iron-net.sh` arranca QEMU con red y abre una web HTTPS con el navegador de IRON OS en las tres arquitecturas.
 - ⏳ **H10.6 Servidor y resto del ABI:** `bind`/`listen`/`accept4`, loopback, `sendmsg`/`recvmsg`, interrupciones de red, TCP fuera de orden, IPv6.
 - ⏳ **H10.7 Pruebas con Node/npm** (dependen de H9).
 
@@ -413,7 +413,7 @@ Plan original:
 ### H16 — Uso doméstico / escritorio ⏳
 - Consola gráfica con fuente propia (UTF-8 completo en pantalla), teclado PS/2 y USB (xHCI), ratón y audio. Más adelante, entorno gráfico.
 - 🔄 Adelanto (para el navegador): `/dev/fb0` (tarjeta Bochs/std-VGA de QEMU en x86 con vuelta a la consola de texto; ramfb en AArch64) y `/dev/input/mice` (ratón PS/2 por IRQ 12 en x86, ratón VirtIO en AArch64). Sin probar todavía en un PC físico.
-  - ✅ **H16.1 Escritorio gráfico propio** (`/bin/iron-desktop`, crate `iron-desktop`): pantalla monocroma con el logo, barra superior (Navegador, Terminal, ventanas abiertas, reloj y Salir), ventanas que se mueven, se enfocan y se cierran, IRON Browser como ventana y ventanas de terminal con `/bin/sh` conectada por tuberías. IRON OS arranca en él con la opción de QEMU `-fw_cfg name=opt/iron/desktop,string=1`; "Salir" vuelve a la consola de texto. `scripts/test-iron-desktop.sh` lo prueba con el ratón y el teclado de QEMU en x86-64, x86-32 y AArch64.
+  - ✅ **H16.1 Escritorio gráfico propio** (`/bin/iron-desktop`, crate `iron-desktop`): pantalla monocroma con el logo, barra superior (Navegador, Terminal, ventanas abiertas, reloj y Salir), ventanas que se mueven, se enfocan y se cierran, IRON Browser como ventana y ventanas de terminal con `/bin/sh` conectada por tuberías. IRON OS arranca en él con la opción de QEMU `-fw_cfg name=opt/iron/desktop,string=1`; "Salir" vuelve a la consola de texto. `tools/test-iron-desktop.sh` lo prueba con el ratón y el teclado de QEMU en x86-64, x86-32 y AArch64.
   - ⏳ **H16.2 Terminal completa** (pseudo-terminales para programas interactivos), USB, audio y hardware físico.
 
 

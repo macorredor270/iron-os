@@ -9,7 +9,7 @@ specification, the real status and the limitations.
 cargo test
 cargo run --release -p iron-browser-linux -- fixtures/basic.html --png /tmp/basic.png
 cargo run --release -p iron-browser-linux -- --self-test
-../../scripts/test-iron-browser.sh     # IRON OS in QEMU (x86-64, x86-32)
+../../tools/test-iron-browser.sh     # IRON OS in QEMU (x86-64, x86-32)
 ```
 
 Inside IRON OS: `run iron-browser` opens the interactive text-mode browser;

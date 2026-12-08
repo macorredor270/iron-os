@@ -1,4 +1,4 @@
-//! On-disk layout shared with `scripts/make-disk.py` (512-byte sectors):
+//! On-disk layout shared with `tools/make-disk.py` (512-byte sectors):
 //!
 //! ```text
 //! LBA 0            IRON OS MBR (loads the Guardian)

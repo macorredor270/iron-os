@@ -147,7 +147,7 @@ export function readDocuments(root) {
     const full = path.join(root, name);
     let info;
     try { info = lstatSync(full); } catch { continue; } // deleted but still tracked
-    if (info.isSymbolicLink()) continue; // AGENTS.md, GEMINI.md -> CLAUDE.md
+    if (info.isSymbolicLink()) continue; // CLAUDE.md, GEMINI.md -> AGENTS.md
     const body = readFileSync(full, "utf8");
     const prose = outsideCode(body);
     const heading = prose.find((l) => l.startsWith("# "));
@@ -171,12 +171,12 @@ export function readDocuments(root) {
 // Components of the "Código" page: [name, description, path prefixes].
 // The first matching prefix wins.
 const CODE_AREAS = [
-  ["IRON Core", "Kernel: memoria, procesos, VFS, red, TTY y pseudo-terminales", ["src/", "crates/iron-core/"]],
-  ["Arquitecturas", "x86-32, AArch64 y ARMv7: arranque, interrupciones y llamadas al sistema", ["platforms/", "boot/"]],
-  ["Espacio de usuario", "iron-rt, IRON Shell y las utilidades de iron-box", ["crates/", "user/"]],
+  ["IRON Core", "Kernel común: memoria, procesos, VFS, red, TTY y pseudo-terminales", ["kernel/"]],
+  ["Arquitecturas", "x86-64, x86-32, AArch64 y ARMv7: arranque, interrupciones y llamadas al sistema", ["platforms/"]],
+  ["Espacio de usuario", "iron-rt, IRON Shell y las utilidades de iron-box", ["userland/"]],
   ["IRON Guardian", "Entorno de rescate que arranca antes del sistema", ["guardian/"]],
   ["IRON Browser", "Navegador propio: HTML, CSS, layout, imágenes, TLS, escritorio y JavaScript", ["apps/iron-browser/"]],
-  ["Scripts y pruebas", "Construcción del sistema y pruebas en QEMU", ["scripts/", "tests/"]],
+  ["Herramientas y pruebas", "Construcción del sistema y pruebas en QEMU", ["tools/", "tests/"]],
 ];
 const LANGUAGES = { ".rs": "Rust", ".sh": "Shell", ".py": "Python", ".mjs": "JavaScript", ".S": "Ensamblador", ".s": "Ensamblador", ".ld": "Enlazador" };
 

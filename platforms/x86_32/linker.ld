@@ -3,7 +3,7 @@ OUTPUT_ARCH(i386)
 ENTRY(_start)
 
 /*
- * Linked at 0x100000 (1 MiB) so IRON OS's BIOS loader (boot/mbr.asm) copies
+ * Linked at 0x100000 (1 MiB) so IRON OS's BIOS loader (platforms/x86_64/boot/mbr.asm) copies
  * the image above the 1 MiB mark without the conventional-memory 512 KiB
  * limit. The whole image, including BSS and stack, stays in the 0..4 MiB
  * supervisor window (checked by build.sh).

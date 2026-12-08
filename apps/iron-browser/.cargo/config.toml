@@ -1,5 +1,0 @@
-# The repository root's .cargo/config.toml targets the bare-metal kernel.
-# Inside this workspace the default is the Linux host; IRON OS builds always
-# pass an explicit `--target` (see scripts/user_build.rs).
-[build]
-target = "x86_64-unknown-linux-gnu"

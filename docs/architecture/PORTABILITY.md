@@ -15,7 +15,7 @@ A test case being present in a script is not proof that it was executed on every
 
 ## Shared system, separate machine-dependent layer
 
-Implemented shared, architecture-neutral components in `crates/iron-core` include:
+Implemented shared, architecture-neutral components in `kernel` include:
 - byte-console contract and terminal command interpreter;
 - SHA-256, HMAC and PBKDF2 primitives;
 - bounded SSH packet framing (not a complete SSH stack, key exchange or transport);

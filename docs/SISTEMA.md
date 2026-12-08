@@ -37,7 +37,7 @@ BIOS Legacy
   → IRON Core
 ```
 
-Este camino se construye con `scripts/build.sh` y las variantes de arquitectura. No pasa por Guardian.
+Este camino se construye con `tools/build.sh` y las variantes de arquitectura. No pasa por Guardian.
 
 ### x86 con el disco completo de Guardian
 
@@ -63,18 +63,19 @@ GRUB/Multiboot2 es una ruta de compatibilidad y pruebas para x86; no es requisit
 
 | Carpeta | Qué hay |
 |---|---|
-| `crates/iron-core/` | Lógica común: memoria, scheduler, procesos, ABI de Linux, VFS, pipes, TTY, texto y criptografía |
-| `crates/iron-rt/` | Runtime mínimo `#![no_std]` para programas Rust de usuario |
-| `crates/iron-box/` | Utilidades multiorden `ironbox` instaladas en `/bin` |
-| `src/` + `boot/` | Kernel x86-64, cargador BIOS y capa de máquina |
+| `kernel/` | Lógica común: memoria, scheduler, procesos, ABI de Linux, VFS, pipes, TTY, texto y criptografía |
+| `userland/iron-rt/` | Runtime mínimo `#![no_std]` para programas Rust de usuario |
+| `userland/iron-box/` | IRON Shell y utilidades multiorden `ironbox` instaladas en `/bin` |
+| `platforms/x86_64/` | Kernel x86-64, cargador BIOS (`boot/`), configuración de GRUB y capa de máquina |
 | `platforms/x86_32/` | Kernel x86 de 32 bits |
 | `platforms/aarch64/` | Kernel ARM de 64 bits |
 | `platforms/armv7/` | ARM de 32 bits congelado: sólo bring-up |
 | `guardian/` | Entorno de rescate, comprobación y restauración de kernels |
-| `user/` | Programas de prueba que corren como procesos de usuario |
-| `rootfs/` | Archivos comunes del initramfs |
-| `scripts/` | Construcción, pruebas, creación de disco e instalación USB |
-| `docs/` | Plan, arquitectura, seguridad y marca |
+| `userland/asm-tests/` | Programas de prueba en ensamblador que corren como procesos de usuario |
+| `userland/rootfs/` | Archivos comunes del initramfs |
+| `tools/` | Construcción, pruebas, creación de disco e instalación USB |
+| `apps/iron-browser/` | IRON Browser: motor, JavaScript y escritorio |
+| `docs/` | Plan, arquitectura, seguridad, marca y normas para contribuir |
 
 Cada arquitectura aporta las piezas específicas de su hardware: tablas de páginas, excepciones, interrupciones, timer, cambio de contexto y entrada al kernel. El resto vive en `iron-core`.
 
