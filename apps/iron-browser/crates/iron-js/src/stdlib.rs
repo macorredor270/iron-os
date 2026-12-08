@@ -2014,6 +2014,149 @@ fn math_exp(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, 
     )))
 }
 
+fn math_sin(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::sin(x)))
+}
+
+fn math_cos(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::cos(x)))
+}
+
+fn math_tan(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::tan(x)))
+}
+
+fn math_asin(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::asin(x)))
+}
+
+fn math_acos(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::acos(x)))
+}
+
+fn math_atan(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::atan(x)))
+}
+
+fn math_cbrt(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::cbrt(x)))
+}
+
+fn math_log2(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::log_base(x, 2.0)))
+}
+
+fn math_log10(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::log_base(x, 10.0)))
+}
+
+fn math_log1p(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::ln(1.0 + x)))
+}
+
+fn math_expm1(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(math::exp(x) - 1.0))
+}
+
+fn math_sinh(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number((math::exp(x) - math::exp(-x)) / 2.0))
+}
+
+fn math_cosh(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number((math::exp(x) + math::exp(-x)) / 2.0))
+}
+
+fn math_tanh(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(if math::abs(x) > 20.0 {
+        if x > 0.0 { 1.0 } else { -1.0 }
+    } else {
+        let e = math::exp(2.0 * x);
+        (e - 1.0) / (e + 1.0)
+    }))
+}
+
+fn math_fround(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let x = argument(args, 0).to_number(engine.heap())?;
+    Ok(Value::Number(x as f32 as f64))
+}
+
+fn math_atan2(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let y = argument(args, 0).to_number(engine.heap())?;
+    let x = argument(args, 1).to_number(engine.heap())?;
+    Ok(Value::Number(math::atan2(y, x)))
+}
+
+/// `Math.hypot(...values)`: any infinity wins over NaN, as the spec says.
+fn math_hypot(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let mut values = Vec::with_capacity(args.len());
+    let mut nan = false;
+    let mut infinite = false;
+    let mut largest = 0.0f64;
+    for value in args {
+        let value = math::abs(value.to_number(engine.heap())?);
+        if value.is_infinite() {
+            infinite = true;
+        } else if value.is_nan() {
+            nan = true;
+        } else if value > largest {
+            largest = value;
+        }
+        values.push(value);
+    }
+    if infinite {
+        return Ok(Value::Number(f64::INFINITY));
+    }
+    if nan {
+        return Ok(Value::Number(f64::NAN));
+    }
+    if largest == 0.0 {
+        return Ok(Value::Number(0.0));
+    }
+    // Scale by the largest value (no overflow) and add with Kahan
+    // compensation, so hypot(3, 4, 12) is exactly 13.
+    let (mut sum, mut compensation) = (0.0f64, 0.0f64);
+    for value in values {
+        let scaled = value / largest;
+        let term = scaled * scaled - compensation;
+        let next = sum + term;
+        compensation = (next - sum) - term;
+        sum = next;
+    }
+    Ok(Value::Number(largest * math::sqrt(sum)))
+}
+
+/// xorshift64* state for `Math.random` (not cryptographic, as in every
+/// engine). Seeded lazily from the engine clock.
+static RANDOM_STATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn math_random(engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    use core::sync::atomic::Ordering;
+    let mut state = RANDOM_STATE.load(Ordering::Relaxed);
+    if state == 0 {
+        state = (engine.now_ms() ^ 0x9e37_79b9_7f4a_7c15) | 1;
+    }
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    RANDOM_STATE.store(state, Ordering::Relaxed);
+    let bits = state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11;
+    Ok(Value::Number(bits as f64 / (1u64 << 53) as f64))
+}
+
 pub fn math_functions() -> &'static [(&'static str, NativeFn)] {
     &[
         ("abs", math_abs),
@@ -2028,6 +2171,24 @@ pub fn math_functions() -> &'static [(&'static str, NativeFn)] {
         ("sign", math_sign),
         ("log", math_log),
         ("exp", math_exp),
+        ("sin", math_sin),
+        ("cos", math_cos),
+        ("tan", math_tan),
+        ("asin", math_asin),
+        ("acos", math_acos),
+        ("atan", math_atan),
+        ("cbrt", math_cbrt),
+        ("log2", math_log2),
+        ("log10", math_log10),
+        ("log1p", math_log1p),
+        ("expm1", math_expm1),
+        ("sinh", math_sinh),
+        ("cosh", math_cosh),
+        ("tanh", math_tanh),
+        ("fround", math_fround),
+        ("atan2", math_atan2),
+        ("hypot", math_hypot),
+        ("random", math_random),
     ]
 }
 
@@ -3284,6 +3445,32 @@ pub fn install_stdlib(engine: &mut Engine) {
     engine
         .heap_mut()
         .set_property(math_object, "E", Value::Number(core::f64::consts::E));
+    engine.heap_mut().set_property(
+        math_object,
+        "SQRT2",
+        Value::Number(core::f64::consts::SQRT_2),
+    );
+    engine.heap_mut().set_property(
+        math_object,
+        "SQRT1_2",
+        Value::Number(core::f64::consts::FRAC_1_SQRT_2),
+    );
+    engine
+        .heap_mut()
+        .set_property(math_object, "LN2", Value::Number(core::f64::consts::LN_2));
+    engine
+        .heap_mut()
+        .set_property(math_object, "LN10", Value::Number(core::f64::consts::LN_10));
+    engine.heap_mut().set_property(
+        math_object,
+        "LOG2E",
+        Value::Number(core::f64::consts::LOG2_E),
+    );
+    engine.heap_mut().set_property(
+        math_object,
+        "LOG10E",
+        Value::Number(core::f64::consts::LOG10_E),
+    );
     engine.set_global_value("Math", Value::Object(math_object));
 
     // console.log
