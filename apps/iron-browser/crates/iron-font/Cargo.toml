@@ -1,0 +1,7 @@
+[package]
+name = "iron-font"
+version.workspace = true
+edition.workspace = true
+description = "IRON Sans: IRON Browser's own proportional typeface and antialiased rasterizer (no_std + alloc)"
+
+[dependencies]

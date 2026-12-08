@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 iron-dom = { path = "../iron-dom" }
 iron-css = { path = "../iron-css" }
+iron-font = { path = "../iron-font" }
 
 # Clippy style lints this crate deliberately does not follow, and why.
 [lints.clippy]

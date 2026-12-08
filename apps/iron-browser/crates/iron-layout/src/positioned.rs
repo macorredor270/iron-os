@@ -151,7 +151,7 @@ pub(super) fn layout_floats(
         };
         let m = resolve4(s.margin, width).map(|v| v.unwrap_or(0));
         let mut st = ComputedStyle {
-            display: if s.display == Display::Inline {
+            display: if matches!(s.display, Display::Inline | Display::InlineBlock) {
                 Display::Block
             } else {
                 s.display

@@ -58,6 +58,7 @@ Separación recomendada:
 | `iron-dom` | Árbol DOM, nodos, atributos y eventos | `no_std` + `alloc` |
 | `iron-css` | Parser, selectores, cascada y estilos calculados | `no_std` + `alloc` |
 | `iron-layout` | Geometría, box model y flujo de elementos | `no_std` + `alloc` |
+| `iron-font` | IRON Sans: tipografía proporcional propia y rasterizador suavizado | `no_std` + `alloc` |
 | `iron-paint` | Display list, primitivas y rasterizador software | `no_std` + `alloc` |
 | `iron-js` | Lexer/parser ECMAScript, VM, memoria y runtime propios | `no_std` + `alloc` |
 | `iron-browser-linux` | Entrada/salida y ejecutable para Linux | `std` permitido sólo en esta capa |
@@ -266,7 +267,8 @@ Workspace: `apps/iron-browser/` (independiente del `Cargo.toml` raíz; `Cargo.lo
 | `iron-html` | Tokenizador y constructor de árbol (subconjunto documentado en el crate) | `no_std` + `alloc` |
 | `iron-css` | Parser, selectores, especificidad, cascada, herencia, estilos calculados | `no_std` + `alloc` |
 | `iron-layout` | Box model, flujo block/inline, líneas, marcadores de lista | `no_std` + `alloc` |
-| `iron-paint` | Display list, rasterizador, fuente bitmap 5×9 propia, logo de 1 bit, PPM, PNG | `no_std` + `alloc` |
+| `iron-font` | IRON Sans (trazos en un em de 1000 unidades) y su rasterizador suavizado; la usa el modo gráfico | `no_std` + `alloc` |
+| `iron-paint` | Display list, rasterizador (texto suavizado, esquinas redondeadas), fuente bitmap 5×9 del modo texto, logo de 1 bit, PPM, PNG | `no_std` + `alloc` |
 | `iron-browser-core` | Pipeline único, barra monocroma con logo, informe, self-test, presentación en modo texto (`text`) y navegador interactivo (`browser`) | `no_std` + `alloc` |
 | `iron-browser-linux` | CLI de Linux (`std` sólo para argumentos y archivos) | Linux |
 | `iron-browser-iron` | ELF estático de usuario con `iron-rt` | IRON OS |

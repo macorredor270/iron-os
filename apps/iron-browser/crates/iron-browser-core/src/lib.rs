@@ -127,6 +127,7 @@ pub fn chrome_items(width: i32, address: &str) -> Vec<DisplayItem> {
             color: CHROME_FG,
             scale,
             bold: false,
+            px: 0,
         });
     }
     items.push(rect(0, CHROME_HEIGHT - 1, width, 1, CHROME_FG));
@@ -171,7 +172,7 @@ pub fn render(source: &[u8], options: &Options) -> Result<Page, EngineError> {
 /// Counts of display-list items: (rects, texts, logos).
 pub fn display_counts(list: &[DisplayItem]) -> (usize, usize, usize) {
     list.iter().fold((0, 0, 0), |(r, t, l), item| match item {
-        DisplayItem::Rect { .. } => (r + 1, t, l),
+        DisplayItem::Rect { .. } | DisplayItem::RoundRect { .. } => (r + 1, t, l),
         DisplayItem::Text { .. } => (r, t + 1, l),
         DisplayItem::Logo { .. } => (r, t, l + 1),
         DisplayItem::Image { .. } => (r, t, l),

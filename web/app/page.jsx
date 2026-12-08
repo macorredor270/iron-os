@@ -14,7 +14,7 @@ export const SHOTS = [
   { file: "aarch64-browser", caption: "IRON Browser en una ventana (AArch64)", alt: "IRON Browser como ventana del escritorio en AArch64", height: 768 },
   { file: "images-wikipedia-png-jpeg", caption: "Wikipedia con imágenes PNG y JPEG", alt: "Wikipedia con imágenes en IRON Browser", height: 720 },
   { file: "hacker-news-tables", caption: "Hacker News: layout de tablas", alt: "Hacker News maquetado con tablas en IRON Browser", height: 720 },
-  { file: "images-google", caption: "Google: logo SVG con rasterizador propio", alt: "Portada de Google con su logo SVG en IRON Browser", height: 720 },
+  { file: "google-iron-sans", caption: "Google con fuente propia suavizada y controles reales", alt: "Portada de Google en IRON Browser con IRON Sans, caja de búsqueda y botones", height: 720 },
 ];
 
 export default async function Home() {

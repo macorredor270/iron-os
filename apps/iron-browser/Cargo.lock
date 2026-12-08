@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "iron-css",
  "iron-dom",
+ "iron-font",
  "iron-html",
  "iron-image",
  "iron-layout",
@@ -55,6 +56,10 @@ name = "iron-dom"
 version = "0.1.0"
 
 [[package]]
+name = "iron-font"
+version = "0.1.0"
+
+[[package]]
 name = "iron-html"
 version = "0.1.0"
 dependencies = [
@@ -75,6 +80,7 @@ version = "0.1.0"
 dependencies = [
  "iron-css",
  "iron-dom",
+ "iron-font",
 ]
 
 [[package]]
@@ -89,6 +95,7 @@ name = "iron-paint"
 version = "0.1.0"
 dependencies = [
  "iron-dom",
+ "iron-font",
  "iron-image",
  "iron-layout",
 ]

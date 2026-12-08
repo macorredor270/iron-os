@@ -79,6 +79,18 @@ pub fn text_width(text: &str, scale: i32) -> i32 {
     text.chars().count() as i32 * ADVANCE * scale
 }
 
+/// Typeface used to measure and draw text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Face {
+    /// The 5×7 bitmap font on a fixed grid, scaled by an integer (text
+    /// mode and the deterministic test layouts).
+    #[default]
+    Mono,
+    /// IRON Sans (`iron-font`): proportional and antialiased, at the real
+    /// CSS pixel size (graphical mode).
+    Sans,
+}
+
 // ---------------------------------------------------------------------------
 // Geometry and results
 // ---------------------------------------------------------------------------
@@ -114,12 +126,62 @@ impl Edges {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextStyle {
     pub color: Color,
+    /// Integer scale of the monospace face.
     pub scale: i32,
+    /// CSS font size in pixels (used by [`Face::Sans`]).
+    pub px: i32,
+    pub face: Face,
     pub bold: bool,
     pub underline: bool,
     pub background: Color,
     /// The `<a href>` element this text belongs to, if any.
     pub link: Option<NodeId>,
+}
+
+impl TextStyle {
+    /// From the top of the line slot to the baseline.
+    pub fn ascent(&self) -> i32 {
+        match self.face {
+            Face::Mono => BASELINE * self.scale,
+            Face::Sans => iron_font::line_metrics(self.px).ascent,
+        }
+    }
+
+    /// From the baseline to the bottom of the line slot.
+    pub fn descent(&self) -> i32 {
+        match self.face {
+            Face::Mono => (LINE - BASELINE) * self.scale,
+            Face::Sans => iron_font::line_metrics(self.px).descent,
+        }
+    }
+
+    pub fn line_height(&self) -> i32 {
+        self.ascent() + self.descent()
+    }
+
+    pub fn width(&self, text: &str) -> i32 {
+        match self.face {
+            Face::Mono => text_width(text, self.scale),
+            Face::Sans => iron_font::text_width(text, self.px, self.bold),
+        }
+    }
+
+    /// Width of one inter-word space.
+    pub fn space(&self) -> i32 {
+        match self.face {
+            Face::Mono => ADVANCE * self.scale,
+            Face::Sans => self.width(" ").max(1),
+        }
+    }
+
+    /// Thickness of underlines and list bullets' unit.
+    pub fn stroke(&self) -> i32 {
+        match self.face {
+            Face::Mono => self.scale,
+            Face::Sans => (self.px + 8) / 16,
+        }
+        .max(1)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +191,9 @@ pub struct TextFragment {
     pub style: TextStyle,
     /// The `<img>` element drawn in `rect` (then `text` is empty).
     pub image: Option<NodeId>,
+    /// Placeholder of an `inline-block` box (index among the boxes the
+    /// inline layout produced; the box itself is a child of the block).
+    pub inline_box: Option<usize>,
 }
 
 /// Natural size of a loaded image (`<img>` element), if any.
@@ -242,6 +307,11 @@ enum Inline {
         style: ComputedStyle,
         paint: InlinePaint,
     },
+    /// An `inline-block` element: laid out as a block, placed like a word.
+    Atomic {
+        node: NodeId,
+        style: ComputedStyle,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -271,7 +341,10 @@ fn label(doc: &Document, node: NodeId) -> String {
 }
 
 fn is_block(style: &ComputedStyle) -> bool {
-    !matches!(style.display, Display::Inline | Display::None) || style.float.is_some()
+    !matches!(
+        style.display,
+        Display::Inline | Display::InlineBlock | Display::None
+    ) || style.float.is_some()
 }
 
 /// The `<a href>` element `node` is inside of (or is), if any.
@@ -331,6 +404,14 @@ fn collect_inline(
                 });
                 return;
             }
+            // In the monospace grid (text mode) inline blocks stay inline.
+            if style.display == Display::InlineBlock && ctx.face == Face::Sans {
+                out.push(Inline::Atomic {
+                    node,
+                    style: *style,
+                });
+                return;
+            }
             let paint = InlinePaint {
                 background: if style.background.is_transparent() {
                     paint.background
@@ -356,7 +437,7 @@ fn is_collapsible_whitespace(items: &[Inline]) -> bool {
         Inline::Text { text, style, .. } => {
             style.white_space == WhiteSpace::Normal && text.chars().all(|c| c.is_ascii_whitespace())
         }
-        Inline::Break(_) | Inline::Image { .. } => false,
+        Inline::Break(_) | Inline::Image { .. } | Inline::Atomic { .. } => false,
     })
 }
 
@@ -426,6 +507,7 @@ struct Ctx<'a> {
     measuring: Cell<u32>,
     /// Min/max-content border-box widths by element.
     widths: RefCell<BTreeMap<usize, (i32, i32)>>,
+    face: Face,
 }
 
 /// An absolutely or fixed positioned element and its static position.
@@ -610,16 +692,20 @@ fn layout_block(
     let auto_height = if let Some(el) = flex_root {
         layout_flex(ctx, el, &mut lb, depth)
     } else if let Some(items) = inline_items {
-        let (mut lines, h) = layout_inline(items, &style, width);
+        let (mut lines, h, mut boxes) = layout_inline(ctx, items, &style, width, depth);
         for line in &mut lines {
             line.rect.x += cx;
             line.rect.y += cy;
             for f in &mut line.fragments {
                 f.rect.x += cx;
                 f.rect.y += line.rect.y;
+                if let Some(bx) = f.inline_box.and_then(|i| boxes.get_mut(i)) {
+                    translate(bx, f.rect.x, f.rect.y);
+                }
             }
         }
         lb.lines = lines;
+        lb.children.append(&mut boxes);
         h
     } else {
         let mut cursor = cy;
@@ -735,14 +821,24 @@ enum BlockContent<'a> {
 fn first_baseline(lb: &LayoutBox) -> Option<(i32, i32)> {
     if let Some(line) = lb.lines.first() {
         let f = line.fragments.first()?;
-        return Some((f.rect.y + BASELINE * f.style.scale, f.style.scale));
+        return Some((f.rect.y + f.style.ascent(), f.style.scale));
     }
     lb.children.iter().find_map(first_baseline)
 }
 
 fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
     let scale = font_scale(lb.style.font_size);
-    let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + BASELINE * scale, scale));
+    let style = TextStyle {
+        color: lb.style.color,
+        scale,
+        px: lb.style.font_size,
+        face: ctx.face,
+        bold: lb.style.bold,
+        underline: false,
+        background: Color::TRANSPARENT,
+        link: None,
+    };
+    let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));
     let ordinal = lb.node.and_then(|n| {
         let parent = ctx.doc.parent(n)?;
         if ctx.doc.element(parent)?.tag != "ol" {
@@ -760,36 +856,34 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
             .position(|&c| c == n)?;
         Some(index + 1)
     });
-    let style = TextStyle {
-        color: lb.style.color,
-        scale,
-        bold: lb.style.bold,
-        underline: false,
-        background: Color::TRANSPARENT,
-        link: None,
-    };
     match ordinal {
         Some(n) => {
             let text = format!("{n}.");
-            let w = text_width(&text, scale);
+            let w = style.width(&text);
             Marker::Text(TextFragment {
                 rect: Rect {
-                    x: lb.border_box().x - w - ADVANCE * scale,
-                    y: baseline - BASELINE * scale,
+                    x: lb.border_box().x - w - style.space(),
+                    y: baseline - style.ascent(),
                     w,
-                    h: LINE * scale,
+                    h: style.line_height(),
                 },
                 text,
                 style,
                 image: None,
+                inline_box: None,
             })
         }
         None => {
-            let size = 2 * scale;
+            let unit = match ctx.face {
+                Face::Mono => scale,
+                Face::Sans => (style.px + 4) / 8,
+            }
+            .max(1);
+            let size = 2 * unit;
             Marker::Square {
                 rect: Rect {
-                    x: lb.border_box().x - 3 * ADVANCE * scale / 2,
-                    y: baseline - 4 * scale,
+                    x: lb.border_box().x - 3 * style.space() / 2,
+                    y: baseline - 4 * unit,
                     w: size,
                     h: size,
                 },
@@ -813,6 +907,18 @@ pub fn layout_with_images(
     height: i32,
     images: ImageSizes<'_>,
 ) -> Layout {
+    layout_with(doc, styles, width, height, images, Face::Mono)
+}
+
+/// Like [`layout_with_images`], measuring text with `face`.
+pub fn layout_with(
+    doc: &Document,
+    styles: &StyleMap,
+    width: i32,
+    height: i32,
+    images: ImageSizes<'_>,
+    face: Face,
+) -> Layout {
     let width = width.max(1);
     let ctx = Ctx {
         doc,
@@ -822,6 +928,7 @@ pub fn layout_with_images(
         pending: RefCell::new(Vec::new()),
         measuring: Cell::new(0),
         widths: RefCell::new(BTreeMap::new()),
+        face,
     };
     let root = doc
         .children(Document::ROOT)

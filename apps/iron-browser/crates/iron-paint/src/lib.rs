@@ -11,6 +11,7 @@ extern crate alloc;
 pub mod font;
 pub mod logo;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -18,7 +19,7 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
 use iron_layout::{
-    ADVANCE, ASCENT_PAD, BASELINE, Color, Layout, LayoutBox, Marker, Rect, TextFragment,
+    ADVANCE, ASCENT_PAD, Color, Face, Layout, LayoutBox, Marker, Rect, TextFragment,
 };
 
 /// Largest canvas accepted by the rasterizer, in pixels.
@@ -38,6 +39,19 @@ pub enum DisplayItem {
         color: Color,
         scale: i32,
         bold: bool,
+        /// 0: the monospace bitmap font at `scale`; otherwise IRON Sans at
+        /// this many pixels, baseline `iron_font::line_metrics(px).ascent`
+        /// below `y`.
+        px: i32,
+    },
+    /// A box with rounded corners (`border-radius`), antialiased: `fill`
+    /// inside, a ring of `border` pixels in `border_color` along the edge.
+    RoundRect {
+        rect: Rect,
+        radius: i32,
+        fill: Color,
+        border: i32,
+        border_color: Color,
     },
     /// The 1-bit IRON logo with its top-left corner at (`x`, `y`).
     Logo {
@@ -62,7 +76,9 @@ fn no_images(_: NodeId) -> Option<Rc<Image>> {
 impl DisplayItem {
     pub fn translate(&mut self, dx: i32, dy: i32) {
         match self {
-            DisplayItem::Rect { rect, .. } | DisplayItem::Image { rect, .. } => {
+            DisplayItem::Rect { rect, .. }
+            | DisplayItem::Image { rect, .. }
+            | DisplayItem::RoundRect { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
             }
@@ -91,6 +107,10 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'
         }
         return;
     }
+    if f.inline_box.is_some() {
+        // The inline-block paints itself as a child box.
+        return;
+    }
     list.push(DisplayItem::Text {
         x: f.rect.x,
         y: f.rect.y,
@@ -98,14 +118,22 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'
         color: f.style.color,
         scale: f.style.scale,
         bold: f.style.bold,
+        px: match f.style.face {
+            Face::Mono => 0,
+            Face::Sans => f.style.px.max(1),
+        },
     });
     if f.style.underline {
-        let s = f.style.scale;
+        let s = f.style.stroke();
+        let gap = match f.style.face {
+            Face::Mono => 0,
+            Face::Sans => s,
+        };
         push_rect(
             list,
             Rect {
                 x: f.rect.x,
-                y: f.rect.y + BASELINE * s,
+                y: f.rect.y + f.style.ascent() + gap,
                 w: f.rect.w,
                 h: s,
             },
@@ -138,6 +166,32 @@ fn fade(c: Color, alpha: u8) -> Color {
 /// Background, borders, marker and text of one box.
 fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alpha: u8) {
     let bb = b.border_box();
+    let radius = b
+        .style
+        .radius
+        .resolve(bb.w.min(bb.h))
+        .unwrap_or(0)
+        .min(bb.w.min(bb.h) / 2);
+    if radius > 0 && bb.w > 0 && bb.h > 0 {
+        // One ring width and colour for all sides (the widest side's).
+        let e = b.border;
+        let widths = [e.top, e.right, e.bottom, e.left];
+        let side = (0..4).max_by_key(|&i| widths[i]).unwrap_or(0);
+        let border = widths[side];
+        let border_color = fade(b.style.border[side].color.unwrap_or(b.style.color), alpha);
+        let fill = fade(b.style.background, alpha);
+        if !fill.is_transparent() || (border > 0 && !border_color.is_transparent()) {
+            list.push(DisplayItem::RoundRect {
+                rect: bb,
+                radius,
+                fill,
+                border,
+                border_color,
+            });
+        }
+        paint_content(list, b, images);
+        return;
+    }
     push_rect(list, bb, fade(b.style.background, alpha));
     let e = b.border;
     let c = |i: usize| fade(b.style.border[i].color.unwrap_or(b.style.color), alpha);
@@ -181,6 +235,10 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         },
         c(3),
     );
+    paint_content(list, b, images);
+}
+
+fn paint_content(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
     match &b.marker {
         Some(Marker::Square { rect, color }) => push_rect(list, *rect, *color),
         Some(Marker::Text(f)) => push_fragment(list, f, images),
@@ -243,6 +301,16 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 "rect x={} y={} w={} h={} {}\n",
                 rect.x, rect.y, rect.w, rect.h, color
             )),
+            DisplayItem::RoundRect {
+                rect,
+                radius,
+                fill,
+                border,
+                border_color,
+            } => out.push_str(&format!(
+                "round x={} y={} w={} h={} r={radius} {fill} border={border} {border_color}\n",
+                rect.x, rect.y, rect.w, rect.h
+            )),
             DisplayItem::Text {
                 x,
                 y,
@@ -250,11 +318,14 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 color,
                 scale,
                 bold,
+                px,
             } => {
-                out.push_str(&format!(
-                    "text x={x} y={y} scale={scale} {color}{} ",
-                    if *bold { " bold" } else { "" }
-                ));
+                if *px > 0 {
+                    out.push_str(&format!("text x={x} y={y} px={px} {color}"));
+                } else {
+                    out.push_str(&format!("text x={x} y={y} scale={scale} {color}"));
+                }
+                out.push_str(if *bold { " bold " } else { " " });
                 iron_dom::push_quoted(&mut out, text);
                 out.push('\n');
             }
@@ -294,12 +365,23 @@ impl core::fmt::Display for PaintError {
 }
 
 /// An RGB framebuffer, 3 bytes per pixel, rows top to bottom.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Canvas {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
+    /// Rasterized IRON Sans glyphs by (character, pixels, bold).
+    glyphs: BTreeMap<(char, i32, bool), Option<Rc<iron_font::Coverage>>>,
 }
+
+/// Canvases are equal when their pixels are (the glyph cache does not count).
+impl PartialEq for Canvas {
+    fn eq(&self, other: &Self) -> bool {
+        (self.width, self.height) == (other.width, other.height) && self.pixels == other.pixels
+    }
+}
+
+impl Eq for Canvas {}
 
 impl Canvas {
     pub fn new(width: i32, height: i32, fill: Color) -> Result<Self, PaintError> {
@@ -319,6 +401,7 @@ impl Canvas {
             width: w,
             height: h,
             pixels,
+            glyphs: BTreeMap::new(),
         })
     }
 
@@ -381,6 +464,110 @@ impl Canvas {
                 }
             }
             pen += ADVANCE * scale;
+        }
+    }
+
+    /// Draws `text` in IRON Sans at `px` pixels, antialiased and blended
+    /// over what is below, with the line slot's top at `y`.
+    pub fn draw_sans(&mut self, x: i32, y: i32, text: &str, color: Color, px: i32, bold: bool) {
+        let baseline = y + iron_font::line_metrics(px).ascent;
+        let scale = px as f32 / iron_font::UNITS;
+        let mut pen = x as f32;
+        for c in text.chars() {
+            if pen >= self.width as f32 {
+                break;
+            }
+            let glyph = self
+                .glyphs
+                .entry((c, px, bold))
+                .or_insert_with(|| {
+                    let mut buf = [0u8; 4];
+                    iron_font::render(c.encode_utf8(&mut buf), px, bold).map(Rc::new)
+                })
+                .clone();
+            if let Some(g) = glyph {
+                self.blend_mask(pen as i32 + g.x, baseline + g.y, &g, color);
+            }
+            pen += iron_font::advance(c, bold) * scale;
+        }
+    }
+
+    fn blend_mask(&mut self, left: i32, top: i32, mask: &iron_font::Coverage, color: Color) {
+        let (cw, ch) = (self.width as i32, self.height as i32);
+        let opacity = u32::from(color.a);
+        for my in 0..mask.height {
+            let y = top + my as i32;
+            if y < 0 || y >= ch {
+                continue;
+            }
+            for mx in 0..mask.width {
+                let x = left + mx as i32;
+                if x < 0 || x >= cw {
+                    continue;
+                }
+                let a = u32::from(mask.at(mx, my)) * opacity / 255;
+                if a == 0 {
+                    continue;
+                }
+                let i = (y as usize * self.width + x as usize) * 3;
+                for (k, v) in [color.r, color.g, color.b].into_iter().enumerate() {
+                    let below = u32::from(self.pixels[i + k]);
+                    self.pixels[i + k] = ((u32::from(v) * a + below * (255 - a)) / 255) as u8;
+                }
+            }
+        }
+    }
+
+    /// Fills a rounded rectangle with antialiased corners: `fill` inside
+    /// and a `border`-pixel ring in `border_color`.
+    pub fn fill_round_rect(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        fill: Color,
+        border: i32,
+        border_color: Color,
+    ) {
+        let (cw, ch) = (self.width as i32, self.height as i32);
+        let (x0, x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
+        let (y0, y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
+        let r = radius.clamp(0, rect.w.min(rect.h) / 2) as f32;
+        let (hw, hh) = (rect.w as f32 / 2.0, rect.h as f32 / 2.0);
+        let (cx, cy) = (rect.x as f32 + hw, rect.y as f32 + hh);
+        let b = border.max(0) as f32;
+        // Signed distance to a rounded box of half size (w, h), radius r.
+        let distance = |px: f32, py: f32, w: f32, h: f32, r: f32| {
+            let qx = (px - cx).abs() - (w - r);
+            let qy = (py - cy).abs() - (h - r);
+            let outside =
+                iron_font::math::sqrt(qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0));
+            outside + qx.max(qy).min(0.0) - r
+        };
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let outer = (0.5 - distance(px, py, hw, hh, r)).clamp(0.0, 1.0);
+                if outer <= 0.0 {
+                    continue;
+                }
+                let inner = if b > 0.0 {
+                    (0.5 - distance(px, py, hw - b, hh - b, (r - b).max(0.0))).clamp(0.0, 1.0)
+                } else {
+                    outer
+                };
+                let i = (y as usize * self.width + x as usize) * 3;
+                for (layer, coverage) in [(border_color, outer - inner), (fill, inner)] {
+                    let a = (coverage * f32::from(layer.a) + 0.5) as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    for (k, v) in [layer.r, layer.g, layer.b].into_iter().enumerate() {
+                        let below = u32::from(self.pixels[i + k]);
+                        self.pixels[i + k] = ((u32::from(v) * a + below * (255 - a)) / 255) as u8;
+                    }
+                }
+            }
         }
     }
 
@@ -459,7 +646,21 @@ impl Canvas {
                     color,
                     scale,
                     bold,
-                } => self.draw_text(*x, *y, text, *color, *scale, *bold),
+                    px,
+                } => {
+                    if *px > 0 {
+                        self.draw_sans(*x, *y, text, *color, *px, *bold)
+                    } else {
+                        self.draw_text(*x, *y, text, *color, *scale, *bold)
+                    }
+                }
+                DisplayItem::RoundRect {
+                    rect,
+                    radius,
+                    fill,
+                    border,
+                    border_color,
+                } => self.fill_round_rect(*rect, *radius, *fill, *border, *border_color),
                 DisplayItem::Logo { x, y, color } => self.draw_logo(*x, *y, *color),
                 DisplayItem::Image { rect, image } => self.draw_image(*rect, image),
             }
@@ -580,6 +781,45 @@ mod tests {
     use super::*;
 
     const RED: Color = Color::rgb(255, 0, 0);
+
+    #[test]
+    fn rounded_rectangles_are_antialiased() {
+        let mut c = Canvas::new(40, 20, Color::WHITE).unwrap();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 40,
+            h: 20,
+        };
+        c.fill_round_rect(rect, 10, RED, 0, RED);
+        let px = |c: &Canvas, x: usize, y: usize| {
+            let i = (y * c.width + x) * 3;
+            [c.pixels[i], c.pixels[i + 1], c.pixels[i + 2]]
+        };
+        assert_eq!(px(&c, 20, 10), [255, 0, 0]);
+        assert_eq!(px(&c, 0, 0), [255, 255, 255], "corner stays outside");
+        // The curved edge blends: neither paper nor full ink.
+        let edge = (0..10).map(|x| px(&c, x, 2)[1]).find(|&g| g > 0 && g < 255);
+        assert!(edge.is_some());
+        // With a border the ring has its own colour.
+        let blue = Color::rgb(0, 0, 255);
+        c.fill_round_rect(rect, 6, Color::WHITE, 2, blue);
+        assert_eq!(px(&c, 20, 0), [0, 0, 255]);
+        assert_eq!(px(&c, 20, 10), [255, 255, 255]);
+    }
+
+    #[test]
+    fn sans_text_is_antialiased() {
+        let mut c = Canvas::new(80, 30, Color::WHITE).unwrap();
+        c.draw_sans(2, 2, "Hola", Color::BLACK, 16, false);
+        let greys = c
+            .pixels
+            .chunks(3)
+            .filter(|p| p[0] > 0 && p[0] < 255)
+            .count();
+        let black = c.pixels.chunks(3).filter(|p| p[0] == 0).count();
+        assert!(black > 10 && greys > 10, "{black} black, {greys} grey");
+    }
 
     #[test]
     fn checksums_match_reference_values() {

@@ -43,7 +43,7 @@ Programs see a **Linux-compatible interface**: IRON OS implements a growing part
 
 **Graphics** — a framebuffer (`/dev/fb0`), mouse (`/dev/input/mice`) and an own desktop, `iron-desktop`, with windows, terminals running `/bin/sh` and the browser.
 
-**IRON Browser** — an own browser engine: HTML, CSS (external stylesheets, block and inline layout, tables, flexbox, floats and positioning), PNG, JPEG, GIF, SVG and WebP images, TLS 1.3, HTTP and DNS. It opens real HTTPS sites inside IRON OS and on Linux. Its own JavaScript engine, `iron-js`, exists but pages do not run `<script>` yet.
+**IRON Browser** — an own browser engine: HTML, CSS (external stylesheets, block and inline layout, tables, flexbox, floats, positioning, `inline-block` and rounded corners), its own antialiased proportional typeface (IRON Sans), real form widgets, PNG, JPEG, GIF, SVG and WebP images, TLS 1.3, HTTP and DNS. It opens real HTTPS sites inside IRON OS and on Linux. Its own JavaScript engine, `iron-js`, exists but pages do not run `<script>` yet.
 
 All of this is checked by unit tests and by QEMU scenarios on the three architectures (`tools/test-all.sh`).
 

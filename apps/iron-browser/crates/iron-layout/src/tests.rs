@@ -454,3 +454,66 @@ fn display_none_root_and_dump() {
     assert!(l.root.is_none());
     assert_eq!(l.dump(), "layout viewport=10x100 document-height=100\n");
 }
+
+fn run_sans(html: &str, width: i32) -> Layout {
+    let doc = iron_html_like(html);
+    let ua = parse_stylesheet(USER_AGENT_CSS);
+    let author = parse_stylesheet(&collect_author_css(&doc));
+    let styles = cascade(&doc, &ua, &[author]);
+    layout_with(&doc, &styles, width, 100, &no_images, Face::Sans)
+}
+
+#[test]
+fn sans_face_is_proportional_and_uses_the_real_size() {
+    let l = run_sans(
+        "<html><body><p>iiii</p><p>mmmm</p><p style=\"font-size: 13px\">x</p><p>x</p></body></html>",
+        400,
+    );
+    let b = body(&l);
+    let first = |i: usize| &b.children[i].lines[0];
+    let (narrow, wide) = (first(0).fragments[0].rect.w, first(1).fragments[0].rect.w);
+    assert!(narrow * 2 < wide, "{narrow} vs {wide}");
+    assert_eq!(first(0).fragments[0].style.face, Face::Sans);
+    // 13px and 16px text no longer share the same integer scale.
+    assert!(first(2).rect.h < first(3).rect.h);
+    assert_eq!(first(3).rect.h, 19);
+    // The monospace layout is unchanged.
+    let mono = run("<html><body><p>iiii</p><p>mmmm</p></body></html>", 400);
+    let m = body(&mono);
+    assert_eq!(
+        m.children[0].lines[0].fragments[0].rect.w,
+        m.children[1].lines[0].fragments[0].rect.w
+    );
+}
+
+#[test]
+fn inline_blocks_sit_in_the_line_with_their_margins() {
+    let html = "<html><body><p><span style=\"display: inline-block; margin: 0 12px; \
+                padding: 4px; background: #eee\">uno</span><span style=\"display: \
+                inline-block; margin: 0 12px\">dos</span></p></body></html>";
+    let l = run_sans(html, 400);
+    let p = &body(&l).children[0];
+    // Two placeholders in one line, the boxes are children of the block.
+    assert_eq!(p.lines.len(), 1);
+    let f = &p.lines[0].fragments;
+    assert_eq!(f.len(), 2);
+    assert!(
+        f.iter()
+            .all(|f| f.inline_box.is_some() && f.text.is_empty())
+    );
+    assert_eq!(p.children.len(), 2);
+    let (first, second) = (&p.children[0], &p.children[1]);
+    assert_eq!(first.border_box().x, p.content.x + 12);
+    // Shrink-to-fit: as wide as the text plus padding.
+    let word = iron_font::text_width("uno", 16, false);
+    assert_eq!(first.border_box().w, word + 8);
+    // The second starts after the first's right margin, a space and its own left margin.
+    let space = iron_font::text_width(" ", 16, false);
+    assert!(second.border_box().x >= first.border_box().x + first.border_box().w + 24);
+    assert!(second.border_box().x <= first.border_box().x + first.border_box().w + 24 + space);
+    // The monospace grid keeps them as inline text.
+    let mono = run(html, 400);
+    let p = &body(&mono).children[0];
+    assert!(p.children.is_empty());
+    assert_eq!(p.lines[0].fragments[0].text, "uno");
+}

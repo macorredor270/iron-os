@@ -730,6 +730,29 @@ impl Browser {
     pub fn presented(&self) -> Document {
         let mut dom = self.dom.clone();
         forms::present(&mut dom, &self.forms, &|id| self.image(id).is_some());
+        self.svg_as_images(&mut dom);
+        dom
+    }
+
+    /// The current document for the graphical view: form controls drawn
+    /// as widgets (the one being edited shows its text and a caret).
+    pub fn presented_graphical(&self) -> Document {
+        let mut dom = self.dom.clone();
+        let editing = self
+            .editing
+            .as_ref()
+            .map(|e| (e.form, e.control, e.value.as_str()));
+        forms::present_widgets(
+            &mut dom,
+            &self.forms,
+            &|id| self.image(id).is_some(),
+            editing,
+        );
+        self.svg_as_images(&mut dom);
+        dom
+    }
+
+    fn svg_as_images(&self, dom: &mut Document) {
         // Loaded inline <svg> elements are laid out as images.
         for (id, _) in &self.images {
             if let NodeKind::Element(e) = &mut dom.node_mut(*id).kind
@@ -739,7 +762,6 @@ impl Browser {
                 dom.node_mut(*id).children.clear();
             }
         }
-        dom
     }
 
     /// Follows `href` (relative to the page) as a click would.

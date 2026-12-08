@@ -10,7 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_dom::NodeId;
-use iron_layout::{ADVANCE, Color, LINE, Layout, LayoutBox, Marker, Rect};
+use iron_layout::{Color, Face, Layout, LayoutBox, Marker, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
 use crate::CHROME_HEIGHT;
@@ -21,6 +21,9 @@ pub const STATUS_HEIGHT: i32 = 22;
 const BACK_W: i32 = 36;
 const LOGO_X: i32 = 12 + BACK_W;
 const WHEEL_STEP: i32 = 60;
+/// Text sizes of the address field and the status bar, in pixels.
+const ADDRESS_PX: i32 = 15;
+const STATUS_PX: i32 = 12;
 
 const BLACK: Color = Color::rgb(0, 0, 0);
 const WHITE: Color = Color::rgb(255, 255, 255);
@@ -60,7 +63,8 @@ pub struct Gui {
     scroll: i32,
     mouse: (i32, i32),
     /// Generation and URL the cached layout belongs to.
-    laid_out: Option<(u64, String)>,
+    /// Generation, URL and edited text the layout was made for.
+    laid_out: Option<(u64, String, Option<String>)>,
     layout: Option<Layout>,
     items: Vec<DisplayItem>,
     background: Color,
@@ -114,7 +118,8 @@ impl Gui {
 
     /// Lays the document out again when it, the URL or the width changed.
     fn relayout(&mut self) {
-        let key = (self.browser.generation, self.browser.url.clone());
+        let editing = self.browser.editing.as_ref().map(|e| e.value.clone());
+        let key = (self.browser.generation, self.browser.url.clone(), editing);
         if self.laid_out.as_ref() == Some(&key)
             && self
                 .layout
@@ -123,17 +128,27 @@ impl Gui {
         {
             return;
         }
-        if self.laid_out.as_ref().is_none_or(|(_, url)| *url != key.1) {
+        if self
+            .laid_out
+            .as_ref()
+            .is_none_or(|(_, url, _)| *url != key.1)
+        {
             self.scroll = 0;
         }
-        let dom = self.browser.presented();
+        let dom = self.browser.presented_graphical();
         let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
         let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
         let styles = iron_css::cascade(&dom, &ua, &[author]);
         let browser = &self.browser;
         let sizes = |id| browser.image(id).map(|i| (i.width as i32, i.height as i32));
-        let layout =
-            iron_layout::layout_with_images(&dom, &styles, self.width, self.view_height(), &sizes);
+        let layout = iron_layout::layout_with(
+            &dom,
+            &styles,
+            self.width,
+            self.view_height(),
+            &sizes,
+            Face::Sans,
+        );
         self.background = iron_paint::canvas_background(&layout);
         self.items = iron_paint::build_display_list_with_images(&layout, &|id| browser.image(id));
         self.links.clear();
@@ -345,12 +360,13 @@ impl Gui {
                 DARK
             },
         );
-        canvas.draw_text(
-            6 + (BACK_W - 4 - ADVANCE * 2) / 2,
-            8 + (CHROME_HEIGHT - 16 - LINE * 2) / 2,
+        let arrow = iron_font::text_width("<", 18, true);
+        canvas.draw_sans(
+            6 + (BACK_W - 4 - arrow) / 2,
+            8 + (CHROME_HEIGHT - 16 - line_height(18)) / 2,
             "<",
             WHITE,
-            2,
+            18,
             true,
         );
         canvas.draw_logo(
@@ -375,19 +391,21 @@ impl Gui {
                     DARK
                 },
             );
-            let room = ((field.w - 20) / (ADVANCE * 2)).max(0) as usize;
-            let shown: String = if address.chars().count() > room {
-                let skip = address.chars().count() - room;
-                address.chars().skip(skip).collect()
-            } else {
-                address
-            };
-            canvas.draw_text(
+            // Keep the end of a long address visible (where the caret is).
+            let mut shown = address.as_str();
+            while iron_font::text_width(shown, ADDRESS_PX, false) > field.w - 20 {
+                let mut chars = shown.chars();
+                if chars.next().is_none() {
+                    break;
+                }
+                shown = chars.as_str();
+            }
+            canvas.draw_sans(
                 field.x + 10,
-                field.y + (field.h - LINE * 2) / 2,
-                &shown,
+                field.y + (field.h - line_height(ADDRESS_PX)) / 2,
+                shown,
                 WHITE,
-                2,
+                ADDRESS_PX,
                 false,
             );
         }
@@ -421,9 +439,22 @@ impl Gui {
             WHITE,
         );
         let status = self.status();
-        let room = ((w - 16) / ADVANCE).max(0) as usize;
-        let shown: String = status.chars().take(room).collect();
-        canvas.draw_text(8, sy + (STATUS_HEIGHT - LINE) / 2, &shown, WHITE, 1, false);
+        let mut shown = String::new();
+        for c in status.chars() {
+            shown.push(c);
+            if iron_font::text_width(&shown, STATUS_PX, false) > w - 16 {
+                shown.pop();
+                break;
+            }
+        }
+        canvas.draw_sans(
+            8,
+            sy + (STATUS_HEIGHT - line_height(STATUS_PX)) / 2,
+            &shown,
+            WHITE,
+            STATUS_PX,
+            false,
+        );
         if self.max_scroll() > 0 {
             let view = self.view_height();
             let thumb = (view * view / self.doc_height().max(1)).max(16);
@@ -450,14 +481,26 @@ impl Gui {
     }
 }
 
+fn line_height(px: i32) -> i32 {
+    let m = iron_font::line_metrics(px);
+    m.ascent + m.descent
+}
+
 fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
 fn item_span(item: &DisplayItem) -> (i32, i32) {
     match item {
-        DisplayItem::Rect { rect, .. } => (rect.y, rect.h),
-        DisplayItem::Text { y, scale, .. } => (*y, LINE * scale),
+        DisplayItem::Rect { rect, .. } | DisplayItem::RoundRect { rect, .. } => (rect.y, rect.h),
+        DisplayItem::Text { y, scale, px, .. } => (
+            *y,
+            if *px > 0 {
+                line_height(*px)
+            } else {
+                iron_layout::LINE * scale
+            },
+        ),
         DisplayItem::Logo { y, .. } => (*y, iron_paint::logo::HEIGHT as i32),
         DisplayItem::Image { rect, .. } => (rect.y, rect.h),
     }

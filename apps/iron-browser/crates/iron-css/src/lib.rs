@@ -548,6 +548,16 @@ u, ins { text-decoration: underline }
 pre { white-space: pre }
 hr { border: 1px solid #808080; margin: 8px 0 }
 center { text-align: center }
+iron-field, iron-button, iron-check, iron-radio { display: inline-block;
+  font-size: 13px; font-weight: normal; text-decoration: none; color: #1f1f1f;
+  border: 1px solid #767676; background: #ffffff; white-space: pre }
+iron-field { padding: 2px 4px; border-radius: 3px; overflow: hidden; text-align: left }
+iron-button { padding: 2px 8px; border-radius: 4px; background: #efefef; text-align: center }
+iron-check, iron-radio { width: 13px; height: 13px; margin: 3px 4px; font-size: 11px;
+  border-radius: 3px; text-align: center; color: #1a73e8; font-weight: bold }
+iron-radio { border-radius: 50% }
+iron-placeholder { color: #757575 }
+iron-caret { color: #1a73e8 }
 ";
 
 // ---------------------------------------------------------------------------
@@ -558,6 +568,9 @@ center { text-align: center }
 pub enum Display {
     Block,
     Inline,
+    /// `inline-block` (and `inline-flex`/`inline-grid`): a block box placed
+    /// in the line like a word.
+    InlineBlock,
     ListItem,
     None,
     Table,
@@ -707,6 +720,8 @@ pub struct ComputedStyle {
     pub opacity: u8,
     /// `overflow: hidden | clip` (content past a fixed height is dropped).
     pub clips: bool,
+    /// `border-radius` (one radius for all corners; the first value).
+    pub radius: Length,
 }
 
 impl ComputedStyle {
@@ -738,6 +753,7 @@ impl ComputedStyle {
         visible: true,
         opacity: 255,
         clips: false,
+        radius: Length::Px(0),
     };
 
     /// `position: absolute | fixed`: taken out of the normal flow.
@@ -835,9 +851,8 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             let display = match lower.as_str() {
                 "flex" => Display::Block,
                 "block" | "grid" | "flow-root" | "table-caption" => Display::Block,
-                "inline" | "inline-block" | "inline-flex" | "inline-grid" | "contents" => {
-                    Display::Inline
-                }
+                "inline" | "contents" => Display::Inline,
+                "inline-block" | "inline-flex" | "inline-grid" => Display::InlineBlock,
                 "list-item" => Display::ListItem,
                 "none" => Display::None,
                 "table" | "inline-table" => Display::Table,
@@ -848,7 +863,7 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 "table-cell" => Display::TableCell,
                 _ => return,
             };
-            style.flex_container = lower == "flex";
+            style.flex_container = lower == "flex" || lower == "inline-flex";
             style.display = display;
         }
         "color" => {
@@ -1080,6 +1095,18 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 _ => return,
             }
         }
+        "border-radius" => {
+            let first = value
+                .split(['/', ' '])
+                .find(|w| !w.is_empty())
+                .unwrap_or("");
+            if let Some(l @ (Length::Px(_) | Length::Percent(_))) = parse_length(first, em, false) {
+                style.radius = match l {
+                    Length::Px(px) => Length::Px(px.max(0)),
+                    l => l,
+                };
+            }
+        }
         "width" | "height" => {
             if let Some(l) = parse_length(value, em, true) {
                 let l = match l {
@@ -1227,6 +1254,7 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "align-self" => style.align_self = source.align_self,
         "overflow" | "overflow-y" => style.clips = source.clips,
         "width" => style.width = source.width,
+        "border-radius" => style.radius = source.radius,
         "height" => style.height = source.height,
         "margin" => style.margin = source.margin,
         "padding" => style.padding = source.padding,
@@ -1610,5 +1638,29 @@ mod tests {
         assert!(sp.background.is_transparent());
         assert_eq!(sp.margin[3], Length::Px(0));
         assert!(map.get(Document::ROOT).is_none());
+    }
+
+    #[test]
+    fn inline_block_and_border_radius() {
+        let mut d = Document::new();
+        let html = d.append_element(Document::ROOT, "html", Vec::new());
+        let body = d.append_element(html, "body", Vec::new());
+        let a = d.append_element(body, "a", Vec::new());
+        let b = d.append_element(body, "b", Vec::new());
+        let ua = parse_stylesheet(USER_AGENT_CSS);
+        let author = parse_stylesheet(
+            "a { display: inline-block; border-radius: 8px 4px }\n\
+             b { display: inline-flex; border-radius: 50% / 10% }",
+        );
+        let map = cascade(&d, &ua, &[author]);
+        let sa = map.get(a).unwrap();
+        assert_eq!(sa.display, Display::InlineBlock);
+        assert_eq!(sa.radius, Length::Px(8));
+        let sb = map.get(b).unwrap();
+        assert_eq!(sb.display, Display::InlineBlock);
+        assert!(sb.flex_container);
+        assert_eq!(sb.radius, Length::Percent(50_000));
+        // Not inherited.
+        assert_eq!(map.get(body).unwrap().radius, Length::Px(0));
     }
 }

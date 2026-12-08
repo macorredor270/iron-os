@@ -9,5 +9,6 @@ iron-dom = { path = "../iron-dom" }
 iron-html = { path = "../iron-html" }
 iron-css = { path = "../iron-css" }
 iron-layout = { path = "../iron-layout" }
+iron-font = { path = "../iron-font" }
 iron-paint = { path = "../iron-paint" }
 iron-image = { path = "../iron-image" }

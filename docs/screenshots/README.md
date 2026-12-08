@@ -58,4 +58,6 @@ Capturas de la web en Next.js con Firefox (1280 px), tomadas sobre `npm run buil
 | `browser/layout-layout.png` | Página de prueba `fixtures/layout-moderno.html`: flexbox (fila, columna, wrap, `gap`, `justify-content`, `margin-left: auto`), `position` absolute/relative/fixed y floats |
 | `browser/layout-wiki.png` | Wikipedia «Hierro» con el layout nuevo (barra Idioma/Editar/Compartir por flexbox) |
 | `browser/layout-google.png` | Portada de Google con el layout nuevo |
+| `browser/google-iron-sans.png` | Portada de Google con IRON Sans, `inline-block`, `border-radius` y controles de formulario reales |
+| `browser/form-widgets.png` | Formulario de prueba: campos, placeholder, casillas, radio, desplegable, botones y cajas redondeadas |
 | `browser/layout-ddg.png` | Resultados de DuckDuckGo HTML («hierro») con el layout nuevo |
