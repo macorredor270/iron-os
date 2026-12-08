@@ -120,6 +120,8 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
         }
         BootInfo::Multiboot2(address) => {
             MULTIBOOT2_INFO.store(address as u64, Ordering::Relaxed);
+            // SAFETY: both structures lie in the identity-mapped first 4 GiB and were written
+            // by the loader that entered the kernel.
             unsafe {
                 boot_info::add_multiboot2(address as usize as *const u8, address as u64, builder)?
             };
@@ -401,18 +403,24 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
         }
         let pdpt = phys_to_virt(e3 & ADDRESS_MASK).cast::<u64>();
         for i2 in 0..512usize {
+            // SAFETY: walking valid page tables reached through present entries and mapped via
+            // phys_to_virt; indices are < the table size.
             let e2 = unsafe { pdpt.add(i2).read() };
             if e2 & PRESENT == 0 || e2 & HUGE != 0 || e2 & USER == 0 {
                 continue;
             }
             let pd = phys_to_virt(e2 & ADDRESS_MASK).cast::<u64>();
             for i1 in 0..512usize {
+                // SAFETY: walking valid page tables reached through present entries and mapped
+                // via phys_to_virt; indices are < the table size.
                 let e1 = unsafe { pd.add(i1).read() };
                 if e1 & PRESENT == 0 || e1 & HUGE != 0 || e1 & USER == 0 {
                     continue;
                 }
                 let pt = phys_to_virt(e1 & ADDRESS_MASK).cast::<u64>();
                 for i0 in 0..512usize {
+                    // SAFETY: walking valid page tables reached through present entries and
+                    // mapped via phys_to_virt; indices are < the table size.
                     let pte = unsafe { pt.add(i0).read() };
                     if pte & PRESENT == 0 || pte & USER == 0 {
                         continue;

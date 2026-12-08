@@ -302,6 +302,9 @@ mod nr {
     pub const RT_SIGPROCMASK: usize = 135;
 }
 
+/// # Safety
+///
+/// The syscall number must be valid for this target's Linux ABI, and any pointer argument must be valid for the access the kernel performs for the duration of the call.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub unsafe fn syscall6(
@@ -314,6 +317,8 @@ pub unsafe fn syscall6(
     a6: usize,
 ) -> isize {
     let ret: isize;
+    // SAFETY: inline asm issuing the Linux syscall instruction for this arch; registers and
+    // clobbers follow the kernel ABI.
     unsafe {
         core::arch::asm!(
             "syscall",
@@ -332,6 +337,9 @@ pub unsafe fn syscall6(
     ret
 }
 
+/// # Safety
+///
+/// The syscall number must be valid for this target's Linux ABI, and any pointer argument must be valid for the access the kernel performs for the duration of the call.
 #[cfg(target_arch = "x86")]
 #[inline(always)]
 pub unsafe fn syscall6(
@@ -345,6 +353,8 @@ pub unsafe fn syscall6(
 ) -> isize {
     let args = [number, a1, a2, a3, a4, a5, a6];
     let ret: isize;
+    // SAFETY: inline asm issuing the Linux syscall instruction for this arch; registers and
+    // clobbers follow the kernel ABI.
     unsafe {
         core::arch::asm!(
             "push ebx",
@@ -370,6 +380,9 @@ pub unsafe fn syscall6(
     ret
 }
 
+/// # Safety
+///
+/// The syscall number must be valid for this target's Linux ABI, and any pointer argument must be valid for the access the kernel performs for the duration of the call.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub unsafe fn syscall6(
@@ -382,6 +395,8 @@ pub unsafe fn syscall6(
     a6: usize,
 ) -> isize {
     let ret: isize;
+    // SAFETY: inline asm issuing the Linux syscall instruction for this arch; registers and
+    // clobbers follow the kernel ABI.
     unsafe {
         core::arch::asm!(
             "svc #0",
@@ -398,23 +413,39 @@ pub unsafe fn syscall6(
     ret
 }
 
+/// # Safety
+///
+/// The syscall number must be valid for this target's Linux ABI, and any pointer argument must be valid for the access the kernel performs for the duration of the call.
 #[inline(always)]
 pub unsafe fn syscall1(number: usize, a1: usize) -> isize {
+    // SAFETY: forwards the caller's obligations from this function's `# Safety` section.
     unsafe { syscall6(number, a1, 0, 0, 0, 0, 0) }
 }
 
+/// # Safety
+///
+/// The syscall number must be valid for this target's Linux ABI, and any pointer argument must be valid for the access the kernel performs for the duration of the call.
 #[inline(always)]
 pub unsafe fn syscall2(number: usize, a1: usize, a2: usize) -> isize {
+    // SAFETY: forwards the caller's obligations from this function's `# Safety` section.
     unsafe { syscall6(number, a1, a2, 0, 0, 0, 0) }
 }
 
+/// # Safety
+///
+/// The syscall number must be valid for this target's Linux ABI, and any pointer argument must be valid for the access the kernel performs for the duration of the call.
 #[inline(always)]
 pub unsafe fn syscall3(number: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    // SAFETY: forwards the caller's obligations from this function's `# Safety` section.
     unsafe { syscall6(number, a1, a2, a3, 0, 0, 0) }
 }
 
+/// # Safety
+///
+/// The syscall number must be valid for this target's Linux ABI, and any pointer argument must be valid for the access the kernel performs for the duration of the call.
 #[inline(always)]
 pub unsafe fn syscall4(number: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    // SAFETY: forwards the caller's obligations from this function's `# Safety` section.
     unsafe { syscall6(number, a1, a2, a3, a4, 0, 0) }
 }
 
@@ -471,6 +502,8 @@ pub fn sigaction(signal: usize, handler: usize, flags: usize) -> Result<(), i64>
         restorer: signal_restorer(),
         mask: 0,
     };
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe {
         syscall4(
             nr::RT_SIGACTION,
@@ -486,10 +519,14 @@ pub fn sigaction(signal: usize, handler: usize, flags: usize) -> Result<(), i64>
 pub fn sigprocmask(how: usize, set: Option<&u64>, old_set: Option<&mut u64>) -> Result<(), i64> {
     let set_ptr = set.map_or(0, |mask| mask as *const u64 as usize);
     let old_ptr = old_set.map_or(0, |mask| mask as *mut u64 as usize);
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall4(nr::RT_SIGPROCMASK, how, set_ptr, old_ptr, 8) }).map(|_| ())
 }
 
 pub fn kill(pid: isize, signal: usize) -> Result<(), i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall2(nr::KILL, pid as usize, signal) }).map(|_| ())
 }
 
@@ -501,11 +538,15 @@ pub fn tkill(tid: usize, signal: usize) -> Result<(), i64> {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+        // integers.
         check(unsafe { syscall2(nr::TKILL, tid, signal) }).map(|_| ())
     }
 }
 
 pub fn tgkill(tgid: usize, tid: usize, signal: usize) -> Result<(), i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall3(nr::TGKILL, tgid, tid, signal) }).map(|_| ())
 }
 
@@ -614,6 +655,7 @@ impl UtsName {
 }
 
 pub fn exit_group(code: i32) -> ! {
+    // SAFETY: exit_group takes one integer argument and never returns.
     unsafe {
         syscall1(nr::EXIT_GROUP, code as usize);
     }
@@ -623,15 +665,21 @@ pub fn exit_group(code: i32) -> ! {
 }
 
 pub fn brk(addr: usize) -> usize {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     let r = unsafe { syscall1(nr::BRK, addr) };
     if r < 0 { 0 } else { r as usize }
 }
 
 pub fn read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall3(nr::READ, fd, buf.as_mut_ptr() as usize, buf.len()) })
 }
 
 pub fn write(fd: usize, buf: &[u8]) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall3(nr::WRITE, fd, buf.as_ptr() as usize, buf.len()) })
 }
 
@@ -648,6 +696,8 @@ pub fn write_all(fd: usize, mut buf: &[u8]) -> Result<(), i64> {
 
 pub fn openat(dirfd: isize, path: &str, flags: usize, mode: u32) -> Result<usize, i64> {
     with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe {
             syscall4(
                 nr::OPENAT,
@@ -661,10 +711,14 @@ pub fn openat(dirfd: isize, path: &str, flags: usize, mode: u32) -> Result<usize
 }
 
 pub fn close(fd: usize) -> Result<(), i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall1(nr::CLOSE, fd) }).map(|_| ())
 }
 
 pub fn lseek(fd: usize, offset: isize, whence: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall3(nr::LSEEK, fd, offset as usize, whence) })
 }
 
@@ -674,6 +728,8 @@ pub fn fstat(fd: usize) -> Result<Stat, i64> {
     let nr_stat = nr::FSTAT64;
     #[cfg(not(target_arch = "x86"))]
     let nr_stat = nr::FSTAT;
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall2(nr_stat, fd, raw.as_mut_ptr() as usize) })?;
     Ok(decode_stat(&raw))
 }
@@ -686,6 +742,8 @@ pub fn fstatat(dirfd: isize, path: &str, follow: bool) -> Result<Stat, i64> {
     #[cfg(not(target_arch = "x86"))]
     let nr_statat = nr::FSTATAT;
     with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe {
             syscall4(
                 nr_statat,
@@ -700,11 +758,15 @@ pub fn fstatat(dirfd: isize, path: &str, follow: bool) -> Result<Stat, i64> {
 }
 
 pub fn getdents64(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall3(nr::GETDENTS64, fd, buf.as_mut_ptr() as usize, buf.len()) })
 }
 
 pub fn mkdirat(dirfd: isize, path: &str, mode: u32) -> Result<(), i64> {
     with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe { syscall3(nr::MKDIRAT, dirfd as usize, ptr as usize, mode as usize) })
     })
     .map(|_| ())
@@ -713,6 +775,8 @@ pub fn mkdirat(dirfd: isize, path: &str, mode: u32) -> Result<(), i64> {
 pub fn unlinkat(dirfd: isize, path: &str, remove_dir: bool) -> Result<(), i64> {
     let flags = if remove_dir { AT_REMOVEDIR } else { 0 };
     with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe { syscall3(nr::UNLINKAT, dirfd as usize, ptr as usize, flags) })
     })
     .map(|_| ())
@@ -721,6 +785,8 @@ pub fn unlinkat(dirfd: isize, path: &str, remove_dir: bool) -> Result<(), i64> {
 pub fn renameat(old_dirfd: isize, old: &str, new_dirfd: isize, new: &str) -> Result<(), i64> {
     with_cstr(old, |old_ptr| {
         with_cstr(new, |new_ptr| {
+            // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments
+            // refer to live buffers sized as the syscall expects.
             check(unsafe {
                 syscall4(
                     nr::RENAMEAT,
@@ -738,6 +804,8 @@ pub fn renameat(old_dirfd: isize, old: &str, new_dirfd: isize, new: &str) -> Res
 pub fn symlinkat(target: &str, new_dirfd: isize, linkpath: &str) -> Result<(), i64> {
     with_cstr(target, |target_ptr| {
         with_cstr(linkpath, |link_ptr| {
+            // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments
+            // refer to live buffers sized as the syscall expects.
             check(unsafe {
                 syscall3(
                     nr::SYMLINKAT,
@@ -753,6 +821,8 @@ pub fn symlinkat(target: &str, new_dirfd: isize, linkpath: &str) -> Result<(), i
 
 pub fn readlinkat(dirfd: isize, path: &str, buf: &mut [u8]) -> Result<usize, i64> {
     with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe {
             syscall4(
                 nr::READLINKAT,
@@ -767,6 +837,8 @@ pub fn readlinkat(dirfd: isize, path: &str, buf: &mut [u8]) -> Result<usize, i64
 
 pub fn fchmodat(dirfd: isize, path: &str, mode: u32) -> Result<(), i64> {
     with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe { syscall3(nr::FCHMODAT, dirfd as usize, ptr as usize, mode as usize) })
     })
     .map(|_| ())
@@ -774,17 +846,23 @@ pub fn fchmodat(dirfd: isize, path: &str, mode: u32) -> Result<(), i64> {
 
 pub fn utimensat(dirfd: isize, path: &str) -> Result<(), i64> {
     with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe { syscall4(nr::UTIMENSAT, dirfd as usize, ptr as usize, 0, 0) })
     })
     .map(|_| ())
 }
 
 pub fn getcwd(buf: &mut [u8]) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall2(nr::GETCWD, buf.as_mut_ptr() as usize, buf.len()) })
 }
 
 pub fn chdir(path: &str) -> Result<(), i64> {
     with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe { syscall1(nr::CHDIR, ptr as usize) })
     })
     .map(|_| ())
@@ -799,6 +877,8 @@ pub fn uname() -> Result<UtsName, i64> {
         machine: [0; 65],
         domainname: [0; 65],
     };
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall1(nr::UNAME, (&raw mut info) as usize) })?;
     Ok(info)
 }
@@ -852,18 +932,24 @@ struct Timespec64 {
 
 pub fn clock_gettime(clock_id: usize) -> Result<Timespec, i64> {
     let mut time = Timespec::default();
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall2(nr::CLOCK_GETTIME, clock_id, (&raw mut time) as usize) })?;
     Ok(time)
 }
 
 pub fn gettimeofday() -> Result<Timeval, i64> {
     let mut time = Timeval::default();
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall2(nr::GETTIMEOFDAY, (&raw mut time) as usize, 0) })?;
     Ok(time)
 }
 
 pub fn clock_getres(clock_id: usize) -> Result<Timespec, i64> {
     let mut resolution = Timespec::default();
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall2(nr::CLOCK_GETRES, clock_id, (&raw mut resolution) as usize) })?;
     Ok(resolution)
 }
@@ -881,6 +967,8 @@ pub fn nanosleep(seconds: i64, nanoseconds: i64) -> Result<(), i64> {
             sec: seconds,
             nsec: nanoseconds,
         };
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe { syscall2(nr::NANOSLEEP, (&raw const request) as usize, 0) })?;
         Ok(())
     }
@@ -896,6 +984,8 @@ pub fn clock_nanosleep(
         sec: seconds,
         nsec: nanoseconds,
     };
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe {
         syscall4(
             nr::CLOCK_NANOSLEEP,
@@ -909,6 +999,8 @@ pub fn clock_nanosleep(
 }
 
 pub fn timerfd_create(clock_id: usize, flags: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall2(nr::TIMERFD_CREATE, clock_id, flags) })
 }
 
@@ -928,6 +1020,8 @@ pub fn timerfd_settime(
             nsec: value.1,
         },
     ];
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall4(nr::TIMERFD_SETTIME, fd, flags, spec.as_ptr() as usize, 0) })?;
     Ok(())
 }
@@ -937,21 +1031,29 @@ pub fn timerfd_gettime(fd: usize) -> Result<((i64, i64), (i64, i64)), i64> {
         Timespec64 { sec: 0, nsec: 0 },
         Timespec64 { sec: 0, nsec: 0 },
     ];
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall2(nr::TIMERFD_GETTIME, fd, spec.as_mut_ptr() as usize) })?;
     Ok(((spec[0].sec, spec[0].nsec), (spec[1].sec, spec[1].nsec)))
 }
 
 pub fn pipe2(flags: usize) -> Result<(usize, usize), i64> {
     let mut fds = [0i32; 2];
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall2(nr::PIPE2, fds.as_mut_ptr() as usize, flags) })?;
     Ok((fds[0] as usize, fds[1] as usize))
 }
 
 pub fn dup(fd: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall1(nr::DUP, fd) })
 }
 
 pub fn dup3(oldfd: usize, newfd: usize, flags: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall3(nr::DUP3, oldfd, newfd, flags) })
 }
 
@@ -963,6 +1065,8 @@ pub fn dup2(oldfd: usize, newfd: usize) -> Result<usize, i64> {
 }
 
 pub fn fork() -> Result<isize, i64> {
+    // SAFETY: leaf inline asm issuing vfork/clone for this arch with the kernel register ABI;
+    // kept inline so no Rust frame is shared with the child.
     check(unsafe { syscall6(nr::CLONE, SIGCHLD, 0, 0, 0, 0, 0) }).map(|pid| pid as isize)
 }
 
@@ -974,6 +1078,8 @@ pub fn fork() -> Result<isize, i64> {
 #[inline(always)]
 pub fn vfork() -> isize {
     let ret: isize;
+    // SAFETY: leaf inline asm issuing vfork/clone for this arch with the kernel register ABI;
+    // kept inline so no Rust frame is shared with the child.
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!(
@@ -984,6 +1090,8 @@ pub fn vfork() -> isize {
             options(nostack),
         );
     }
+    // SAFETY: leaf inline asm issuing vfork/clone for this arch with the kernel register ABI;
+    // kept inline so no Rust frame is shared with the child.
     #[cfg(target_arch = "x86")]
     unsafe {
         core::arch::asm!(
@@ -994,6 +1102,8 @@ pub fn vfork() -> isize {
             options(nostack),
         );
     }
+    // SAFETY: leaf inline asm issuing vfork/clone for this arch with the kernel register ABI;
+    // kept inline so no Rust frame is shared with the child.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!(
@@ -1012,14 +1122,20 @@ pub fn vfork() -> isize {
 }
 
 pub fn getpid() -> usize {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     unsafe { syscall1(nr::GETPID, 0) as usize }
 }
 
 pub fn getppid() -> usize {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     unsafe { syscall1(nr::GETPPID, 0) as usize }
 }
 
 pub fn getpgid(pid: isize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall1(nr::GETPGID, pid as usize) })
 }
 
@@ -1029,6 +1145,8 @@ pub fn getpgrp() -> Result<usize, i64> {
 }
 
 pub fn setpgid(pid: isize, pgid: isize) -> Result<(), i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall2(nr::SETPGID, pid as usize, pgid as usize) }).map(|_| ())
 }
 
@@ -1037,6 +1155,8 @@ pub const EFD_NONBLOCK: usize = 0x800;
 pub const EFD_CLOEXEC: usize = 0x8_0000;
 
 pub fn eventfd(initial: u32, flags: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall2(nr::EVENTFD2, initial as usize, flags) })
 }
 
@@ -1063,6 +1183,8 @@ impl EpollEvent {
 }
 
 pub fn epoll_create1(flags: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall1(nr::EPOLL_CREATE1, flags) })
 }
 
@@ -1073,6 +1195,8 @@ pub fn epoll_ctl(
     event: Option<&EpollEvent>,
 ) -> Result<(), i64> {
     let pointer = event.map_or(0, |event| event as *const EpollEvent as usize);
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall4(nr::EPOLL_CTL, epfd, operation, fd, pointer) }).map(|_| ())
 }
 
@@ -1081,6 +1205,8 @@ pub fn epoll_wait(epfd: usize, events: &mut [EpollEvent], timeout_ms: i32) -> Re
     if events.is_empty() || events.len() > i32::MAX as usize {
         return Err(EINVAL);
     }
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe {
         syscall6(
             nr::EPOLL_PWAIT,
@@ -1096,14 +1222,20 @@ pub fn epoll_wait(epfd: usize, events: &mut [EpollEvent], timeout_ms: i32) -> Re
 
 /// Linux private futex WAIT/WAKE subset used by early threaded runtimes.
 pub fn futex(address: *const u32, operation: usize, value: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall6(nr::FUTEX, address as usize, operation, value, 0, 0, 0) })
 }
 
 pub fn getsid(pid: isize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall1(nr::GETSID, pid as usize) })
 }
 
 pub fn setsid() -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall1(nr::SETSID, 0) })
 }
 
@@ -1114,6 +1246,8 @@ pub fn waitpid_status_address(
     status_address: usize,
     options: usize,
 ) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall4(nr::WAIT4, pid as usize, status_address, options, 0) })
 }
 
@@ -1143,6 +1277,8 @@ pub struct RUsage {
 pub fn wait4(pid: isize, options: usize) -> Result<(usize, i32, RUsage), i64> {
     let mut status = 0i32;
     let mut usage = RUsage::default();
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     let reaped = check(unsafe {
         syscall4(
             nr::WAIT4,
@@ -1197,6 +1333,8 @@ pub fn execve(path: &str, argv: &[&str], envp: &[&str]) -> i64 {
         };
         envp_ptrs[i] = p;
     }
+    // SAFETY: raw execve; path and the argv/envp pointer arrays are NUL-terminated and stay
+    // alive for the call.
     let ret = unsafe {
         syscall3(
             nr::EXECVE,
@@ -1214,22 +1352,32 @@ pub fn mmap_anon(len: usize, prot: usize) -> Result<usize, i64> {
     let nr_mmap = nr::MMAP2;
     #[cfg(not(target_arch = "x86"))]
     let nr_mmap = nr::MMAP;
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall6(nr_mmap, 0, len, prot, flags, usize::MAX, 0) })
 }
 
 pub fn mprotect(addr: usize, len: usize, prot: usize) -> Result<(), i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall3(nr::MPROTECT, addr, len, prot) }).map(|_| ())
 }
 
 pub fn munmap(addr: usize, len: usize) -> Result<(), i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall2(nr::MUNMAP, addr, len) }).map(|_| ())
 }
 
 pub fn fcntl(fd: usize, cmd: usize, arg: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
     check(unsafe { syscall3(nr::FCNTL, fd, cmd, arg) })
 }
 
 pub fn ioctl(fd: usize, request: usize, arg: usize) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall3(nr::IOCTL, fd, request, arg) })
 }
 
@@ -1320,6 +1468,8 @@ pub const TIOCSPGRP: usize = 0x5410;
 
 pub fn tcgetpgrp(fd: usize) -> Result<usize, i64> {
     let mut pgid = 0i32;
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall3(nr::IOCTL, fd, TIOCGPGRP, (&raw mut pgid) as usize) })?;
     if pgid <= 0 {
         Err(EINVAL)
@@ -1333,11 +1483,15 @@ pub fn tcsetpgrp(fd: usize, pgid: usize) -> Result<(), i64> {
         return Err(EINVAL);
     }
     let pgid = pgid as i32;
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall3(nr::IOCTL, fd, TIOCSPGRP, (&raw const pgid) as usize) }).map(|_| ())
 }
 
 pub fn ioctl_fionread(fd: usize) -> Result<i32, i64> {
     let mut available: i32 = 0;
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe { syscall3(nr::IOCTL, fd, FIONREAD, (&raw mut available) as usize) })?;
     Ok(available)
 }
@@ -1348,6 +1502,8 @@ pub fn ppoll(fds: &mut [PollFd], timeout_ms: Option<u64>) -> Result<usize, i64> 
         nsec: ((ms % 1000) * 1_000_000) as i64,
     });
     let ts_ptr = ts.as_ref().map_or(0, |t| (t as *const Timespec64) as usize);
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     check(unsafe {
         syscall6(
             nr::PPOLL,
@@ -1363,6 +1519,8 @@ pub fn ppoll(fds: &mut [PollFd], timeout_ms: Option<u64>) -> Result<usize, i64> 
 
 pub fn is_tty(fd: usize) -> bool {
     let mut winsz = [0u16; 4];
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     unsafe { syscall3(nr::IOCTL, fd, TIOCGWINSZ, winsz.as_mut_ptr() as usize) >= 0 }
 }
 

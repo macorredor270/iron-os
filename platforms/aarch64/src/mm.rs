@@ -654,12 +654,16 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
         }
         let l2 = phys_to_virt(e1 & ADDRESS_MASK).cast::<u64>();
         for i2 in 0..512usize {
+            // SAFETY: walking valid page tables reached through present entries and mapped via
+            // phys_to_virt; indices are < the table size.
             let e2 = unsafe { l2.add(i2).read() };
             if e2 & VALID == 0 || e2 & TABLE == 0 {
                 continue;
             }
             let l3 = phys_to_virt(e2 & ADDRESS_MASK).cast::<u64>();
             for i3 in 0..512usize {
+                // SAFETY: walking valid page tables reached through present entries and mapped
+                // via phys_to_virt; indices are < the table size.
                 let pte = unsafe { l3.add(i3).read() };
                 if pte & VALID == 0 || pte & AP_EL0 == 0 {
                     continue;

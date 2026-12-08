@@ -78,6 +78,8 @@ impl Transport for Sock {
 /// True when the kernel has a seeded CSPRNG.
 pub fn random_available() -> bool {
     let mut b = [0u8; 1];
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     unsafe { sys::syscall3(nr::GETRANDOM, b.as_mut_ptr() as usize, 1, 0) == 1 }
 }
 
@@ -103,6 +105,8 @@ pub fn resolve(host: &str) -> Result<[u8; 4], String> {
     let server = read_text("/etc/resolv.conf")
         .and_then(|t| dns::nameserver(&t))
         .ok_or_else(|| String::from("no hay servidor DNS (/etc/resolv.conf)"))?;
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     let fd = check(unsafe { sys::syscall3(nr::SOCKET, 2, 2, 0) })?;
     let guard = Sock(fd);
     let mut id_bytes = [0u8; 2];
@@ -111,6 +115,8 @@ pub fn resolve(host: &str) -> Result<[u8; 4], String> {
     let q = dns::query(id, host).ok_or_else(|| format!("nombre no válido: {host}"))?;
     let addr = sockaddr(server, 53);
     for _ in 0..3 {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe {
             sys::syscall6(
                 nr::SENDTO,
@@ -131,6 +137,8 @@ pub fn resolve(host: &str) -> Result<[u8; 4], String> {
             continue;
         }
         let mut buf = [0u8; 1500];
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         let n = check(unsafe {
             sys::syscall6(
                 nr::RECVFROM,
@@ -157,6 +165,8 @@ pub fn resolve(host: &str) -> Result<[u8; 4], String> {
 fn random_fill(buf: &mut [u8]) -> bool {
     let mut done = 0;
     while done < buf.len() {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         let r = unsafe {
             sys::syscall3(
                 nr::GETRANDOM,
@@ -180,10 +190,14 @@ impl Platform for IronNet {
 
     fn connect(&mut self, host: &str, port: u16) -> Result<Sock, String> {
         let ip = resolve(host)?;
+        // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+        // integers.
         let fd = check(unsafe { sys::syscall3(nr::SOCKET, 2, 1, 0) })
             .map_err(|e| format!("socket: {e}"))?;
         let sock = Sock(fd);
         let addr = sockaddr(ip, port);
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         check(unsafe { sys::syscall3(nr::CONNECT, sock.0, addr.as_ptr() as usize, 16) }).map_err(
             |e| {
                 format!(
@@ -210,6 +224,8 @@ impl Platform for IronNet {
 /// boot); None when the kernel has no wall clock.
 pub fn wall_clock() -> Option<i64> {
     let mut ts = [0i64; 2]; // 64-bit timespec on every target used here
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
+    // live buffers sized as the syscall expects.
     let r = unsafe { sys::syscall2(nr::CLOCK_GETTIME, 0, ts.as_mut_ptr() as usize) };
     (r == 0 && ts[0] > 0).then_some(ts[0])
 }

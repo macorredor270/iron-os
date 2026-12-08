@@ -238,6 +238,7 @@ fn memory_self_test() -> bool {
 fn halt() -> ! {
     loop {
         // Interrupts remain disabled until a valid IDT and exception handlers exist.
+        // SAFETY: `cli; hlt` only stops the CPU; no memory or stack is touched.
         unsafe {
             core::arch::asm!("cli; hlt", options(nomem, nostack));
         }

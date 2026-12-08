@@ -800,12 +800,18 @@ pub mod x86 {
     static SCREEN: SpinLock<Option<TextScreen>> = SpinLock::new(None);
     static KEYBOARD: SpinLock<Keyboard> = SpinLock::new(Keyboard::new(Layout::Spanish));
 
+    /// # Safety
+    ///
+    /// `port` must be an I/O port the kernel may write; the write may have device side effects.
     pub unsafe fn outb(port: u16, value: u8) {
         unsafe {
             asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
         };
     }
 
+    /// # Safety
+    ///
+    /// `port` must be an I/O port the kernel may read; the read may have device side effects.
     pub unsafe fn inb(port: u16) -> u8 {
         let value: u8;
         unsafe {

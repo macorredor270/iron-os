@@ -275,6 +275,8 @@ fn check_mprotect() {
     }
     sys::mprotect(addr, 4096, PROT_READ | PROT_WRITE)
         .unwrap_or_else(|_| fail("mprotect RW failed"));
+    // SAFETY: `addr` is a live 4096-byte mapping from mmap with the protection set just above,
+    // aligned for u32.
     unsafe { core::ptr::write_volatile(addr as *mut u32, 0x8765_4321) };
     sys::munmap(addr, 4096).unwrap_or_else(|_| fail("munmap failed"));
 }
@@ -294,18 +296,24 @@ fn read_all(fd: usize) -> Vec<u8> {
 fn check_vfork() {
     // The child writes into the parent's address space, then execs. The
     // parent must not resume until the execve switch has completed.
+    // SAFETY: VFORK_MARKER is a static only touched by this single-threaded check; vfork shares
+    // the address space with the child, which is what is being verified.
     unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(VFORK_MARKER), 0) };
     let child = sys::vfork();
     if child < 0 {
         fail("vfork exec child failed");
     }
     if child == 0 {
+        // SAFETY: VFORK_MARKER is a static only touched by this single-threaded check; vfork
+        // shares the address space with the child, which is what is being verified.
         unsafe {
             core::ptr::write_volatile(core::ptr::addr_of_mut!(VFORK_MARKER), 0x5646_4f52_4b45_5845);
         }
         let error = sys::execve("/bin/echo", &["echo", "VFORK-EXEC-OK"], &[]);
         sys::exit_group(100 + (error as i32).unsigned_abs() as i32 % 100);
     }
+    // SAFETY: VFORK_MARKER is a static only touched by this single-threaded check; vfork shares
+    // the address space with the child, which is what is being verified.
     let marker = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VFORK_MARKER)) };
     if marker != 0x5646_4f52_4b45_5845 {
         fail("vfork child memory was not shared with parent");
@@ -317,17 +325,23 @@ fn check_vfork() {
     }
 
     // Exit without exec also releases the parent, preserving shared writes.
+    // SAFETY: VFORK_MARKER is a static only touched by this single-threaded check; vfork shares
+    // the address space with the child, which is what is being verified.
     unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(VFORK_MARKER), 0) };
     let child = sys::vfork();
     if child < 0 {
         fail("vfork exit child failed");
     }
     if child == 0 {
+        // SAFETY: VFORK_MARKER is a static only touched by this single-threaded check; vfork
+        // shares the address space with the child, which is what is being verified.
         unsafe {
             core::ptr::write_volatile(core::ptr::addr_of_mut!(VFORK_MARKER), 0x5646_4f52_4b45_4558);
         }
         sys::exit_group(0);
     }
+    // SAFETY: VFORK_MARKER is a static only touched by this single-threaded check; vfork shares
+    // the address space with the child, which is what is being verified.
     let marker = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VFORK_MARKER)) };
     if marker != 0x5646_4f52_4b45_4558 {
         fail("vfork exit did not preserve shared memory");

@@ -34,22 +34,30 @@ pub enum Transport {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod port {
     pub unsafe fn outb(port: u16, v: u8) {
+        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+        // device register this kernel may access (ring 0).
         unsafe {
             core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nostack, preserves_flags))
         }
     }
     pub unsafe fn outw(port: u16, v: u16) {
+        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+        // device register this kernel may access (ring 0).
         unsafe {
             core::arch::asm!("out dx, ax", in("dx") port, in("ax") v, options(nostack, preserves_flags))
         }
     }
     pub unsafe fn outl(port: u16, v: u32) {
+        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+        // device register this kernel may access (ring 0).
         unsafe {
             core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nostack, preserves_flags))
         }
     }
     pub unsafe fn inb(port: u16) -> u8 {
         let v: u8;
+        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+        // device register this kernel may access (ring 0).
         unsafe {
             core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nostack, preserves_flags))
         }
@@ -57,6 +65,8 @@ mod port {
     }
     pub unsafe fn inw(port: u16) -> u16 {
         let v: u16;
+        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+        // device register this kernel may access (ring 0).
         unsafe {
             core::arch::asm!("in ax, dx", in("dx") port, out("ax") v, options(nostack, preserves_flags))
         }
@@ -64,6 +74,8 @@ mod port {
     }
     pub unsafe fn inl(port: u16) -> u32 {
         let v: u32;
+        // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+        // device register this kernel may access (ring 0).
         unsafe {
             core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nostack, preserves_flags))
         }
@@ -122,6 +134,8 @@ impl Transport {
 
     pub fn host_features(&self) -> u32 {
         match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => unsafe { port::inl(io + PCI_HOST_FEATURES) },
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -132,6 +146,8 @@ impl Transport {
 
     pub fn set_guest_features(&self, f: u32) {
         match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => unsafe { port::outl(io + PCI_GUEST_FEATURES, f) },
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -142,6 +158,8 @@ impl Transport {
 
     pub fn status(&self) -> u8 {
         match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => unsafe { port::inb(io + PCI_STATUS) },
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -152,6 +170,8 @@ impl Transport {
 
     pub fn set_status(&self, s: u8) {
         match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => unsafe { port::outb(io + PCI_STATUS, s) },
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -163,6 +183,8 @@ impl Transport {
     /// Byte `i` of the device-specific configuration.
     pub fn config8(&self, i: usize) -> u8 {
         match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => unsafe { port::inb(io + PCI_CONFIG + i as u16) },
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -177,6 +199,8 @@ impl Transport {
     /// Writes byte `i` of the device-specific configuration.
     pub fn set_config8(&self, i: usize, value: u8) {
         match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => unsafe { port::outb(io + PCI_CONFIG + i as u16, value) },
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -191,6 +215,8 @@ impl Transport {
     /// Selects queue `q` and returns its maximum size (0 = absent).
     fn queue_max(&self, q: u16) -> u16 {
         match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => unsafe {
                 port::outw(io + PCI_QUEUE_SELECT, q);
@@ -211,6 +237,8 @@ impl Transport {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => {
                 let _ = size; // fixed by the device
+                // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe
+                // time, so this offset is a device register.
                 unsafe { port::outl(io + PCI_QUEUE_PFN, pfn) }
             }
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -227,6 +255,8 @@ impl Transport {
     pub fn notify(&self, q: u16) {
         fence(Ordering::SeqCst);
         match *self {
+            // SAFETY: `io` is the I/O BAR of a legacy virtio PCI device found at probe time, so
+            // this offset is a device register.
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Transport::Pci { io } => unsafe { port::outw(io + PCI_QUEUE_NOTIFY, q) },
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]

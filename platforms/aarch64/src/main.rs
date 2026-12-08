@@ -159,16 +159,22 @@ fn console_output(bytes: &[u8]) {
 #[inline(always)]
 unsafe fn mmio_write(register: usize, value: u32) {
     let address = PL011_BASE.load(Ordering::Relaxed) + register;
+    // SAFETY: the caller of this unsafe fn guarantees `address` is a mapped, 4-byte-aligned
+    // PL011 register.
     unsafe { write_volatile(address as *mut u32, value) };
 }
 
 #[inline(always)]
 unsafe fn mmio_read(register: usize) -> u32 {
     let address = PL011_BASE.load(Ordering::Relaxed) + register;
+    // SAFETY: the caller of this unsafe fn guarantees `address` is a mapped, 4-byte-aligned
+    // PL011 register.
     unsafe { read_volatile(address as *const u32) }
 }
 
 fn uart_init() {
+    // SAFETY: the PL011 UART registers are device memory at the board's fixed base, accessible
+    // by the kernel; offsets are valid PL011 registers.
     unsafe {
         mmio_write(UART_CR, 0);
         mmio_write(UART_IBRD, 13);
@@ -180,6 +186,8 @@ fn uart_init() {
 }
 
 fn put_byte(byte: u8) {
+    // SAFETY: the PL011 UART registers are device memory at the board's fixed base, accessible
+    // by the kernel; offsets are valid PL011 registers.
     unsafe {
         let mut spins = 100_000u32;
         while mmio_read(UART_FR) & (1 << 5) != 0 && spins != 0 {
@@ -354,6 +362,7 @@ impl iron_core::Console for Arm64Console {
 
 fn halt() -> ! {
     loop {
+        // SAFETY: wfe/wfi only idle the core; no memory or stack is touched.
         unsafe {
             core::arch::asm!("wfe", options(nomem, nostack));
         }

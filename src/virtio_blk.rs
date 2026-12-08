@@ -133,6 +133,8 @@ struct Device {
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
 
 unsafe fn outb(port: u16, value: u8) {
+    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+    // device register this kernel may access (ring 0).
     unsafe {
         core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
     };
@@ -140,6 +142,8 @@ unsafe fn outb(port: u16, value: u8) {
 
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
+    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+    // device register this kernel may access (ring 0).
     unsafe {
         core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
     };
@@ -147,6 +151,8 @@ unsafe fn inb(port: u16) -> u8 {
 }
 
 unsafe fn outw(port: u16, value: u16) {
+    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+    // device register this kernel may access (ring 0).
     unsafe {
         core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags))
     };
@@ -154,6 +160,8 @@ unsafe fn outw(port: u16, value: u16) {
 
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
+    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+    // device register this kernel may access (ring 0).
     unsafe {
         core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags))
     };
@@ -161,6 +169,8 @@ unsafe fn inw(port: u16) -> u16 {
 }
 
 unsafe fn outl(port: u16, value: u32) {
+    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+    // device register this kernel may access (ring 0).
     unsafe {
         core::arch::asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
     };
@@ -168,6 +178,8 @@ unsafe fn outl(port: u16, value: u32) {
 
 unsafe fn inl(port: u16) -> u32 {
     let value: u32;
+    // SAFETY: port I/O instruction; the caller of this unsafe fn guarantees the port is a
+    // device register this kernel may access (ring 0).
     unsafe {
         core::arch::asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags))
     };
@@ -183,6 +195,7 @@ fn pci_address(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
 }
 
 fn pci_read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
+    // SAFETY: 0xCF8/0xCFC are the standard PCI config ports, accessible from ring 0.
     unsafe {
         outl(PCI_CONFIG_ADDRESS, pci_address(bus, slot, function, offset));
         inl(PCI_CONFIG_DATA)
@@ -190,6 +203,8 @@ fn pci_read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
 }
 
 fn pci_write(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
+    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
+    // the legacy register layout.
     unsafe {
         outl(PCI_CONFIG_ADDRESS, pci_address(bus, slot, function, offset));
         outl(PCI_CONFIG_DATA, value);
@@ -241,8 +256,10 @@ fn configure_queue(io: u16, maximum: u16) -> Result<(u16, u64), &'static str> {
     }
     let queue_pointer = QUEUE.0.get().cast::<u8>();
     let queue_physical = dma_address(queue_pointer).ok_or("virtio-blk queue not mapped")?;
+    // SAFETY: the offset stays inside the page-aligned QUEUE static (QUEUE_MEMORY_SIZE bytes).
     let second_page = dma_address(unsafe { queue_pointer.add(QUEUE_PAGE_SIZE) })
         .ok_or("virtio-blk queue second page not mapped")?;
+    // SAFETY: the offset stays inside the page-aligned QUEUE static (QUEUE_MEMORY_SIZE bytes).
     let third_page = dma_address(unsafe { queue_pointer.add(2 * QUEUE_PAGE_SIZE) })
         .ok_or("virtio-blk queue third page not mapped")?;
     if !queue_physical.is_multiple_of(QUEUE_PAGE_SIZE as u64)
@@ -253,6 +270,8 @@ fn configure_queue(io: u16, maximum: u16) -> Result<(u16, u64), &'static str> {
     {
         return Err("virtio-blk queue is not contiguous DMA memory");
     }
+    // SAFETY: QUEUE is a static of QUEUE_MEMORY_SIZE bytes and the device is not started yet;
+    // `io` is the virtio I/O BAR found by find_legacy_device.
     unsafe {
         core::ptr::write_bytes(QUEUE.0.get().cast::<u8>(), 0, QUEUE_MEMORY_SIZE);
         outw(io + 0x0e, 0);
@@ -271,25 +290,41 @@ pub fn init() -> Result<bool, &'static str> {
         return Ok(false);
     };
 
+    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
+    // the legacy register layout.
     unsafe {
         outb(io + 0x12, 0); // reset
         outb(io + 0x12, 1); // ACKNOWLEDGE
         outb(io + 0x12, 3); // DRIVER
     }
+    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
+    // the legacy register layout.
     let host_features = unsafe { inl(io) };
     let negotiated = host_features & (VIRTIO_BLK_F_RO | VIRTIO_BLK_F_FLUSH);
+    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
+    // the legacy register layout.
     unsafe {
         outl(io + 0x04, negotiated);
         outw(io + 0x0e, 0);
     }
+    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
+    // the legacy register layout.
     let queue_max = unsafe { inw(io + 0x0c) };
     let (queue_size, _) = configure_queue(io, queue_max)?;
+    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
+    // the legacy register layout.
     unsafe { outb(io + 0x12, 7) }; // ACKNOWLEDGE | DRIVER | DRIVER_OK
+    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
+    // the legacy register layout.
     let status = unsafe { inb(io + 0x12) };
     if status & 4 == 0 || status & 0x80 != 0 {
+        // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets
+        // are the legacy register layout.
         unsafe { outb(io + 0x12, status | 0x80) };
         return Err("virtio-blk refused DRIVER_OK");
     }
+    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
+    // the legacy register layout.
     let capacity = unsafe { (inl(io + 0x14) as u64) | ((inl(io + 0x18) as u64) << 32) };
     if capacity == 0 {
         return Err("virtio-blk reports zero capacity");
@@ -342,7 +377,11 @@ pub fn info() -> Option<(u64, bool, bool)> {
 }
 
 fn set_descriptor(index: usize, address: u64, length: u32, flags: u16, next: u16) {
+    // SAFETY: QUEUE is a static; `index` is bounds-checked and the DEVICE lock serializes
+    // access.
     let pointer = unsafe { core::ptr::addr_of_mut!((*QUEUE.0.get()).descriptors[index]) };
+    // SAFETY: QUEUE is a static accessed under the DEVICE lock; the device shares it via DMA,
+    // hence volatile.
     unsafe {
         core::ptr::write_volatile(
             pointer,
@@ -397,10 +436,16 @@ fn request(
         return Err("virtio-blk flush is unsupported");
     }
 
+    // SAFETY: REQUEST/STATUS/DATA are statics only touched while the DEVICE lock is held
+    // (`device`), so there is no aliasing; the device writes STATUS/DATA via DMA, hence
+    // volatile.
     let header = unsafe { &mut *REQUEST.0.get() };
     header.kind = kind;
     header.reserved = 0;
     header.sector = sector;
+    // SAFETY: REQUEST/STATUS/DATA are statics only touched while the DEVICE lock is held
+    // (`device`), so there is no aliasing; the device writes STATUS/DATA via DMA, hence
+    // volatile.
     unsafe { core::ptr::write_volatile(STATUS.0.get(), 0xff) };
 
     let header_address = dma_address(header as *const RequestHeader as *const u8)
@@ -410,6 +455,9 @@ fn request(
     if kind == VIRTIO_BLK_T_FLUSH {
         set_descriptor(1, status_address, 1, DESC_WRITE, 0);
     } else {
+        // SAFETY: REQUEST/STATUS/DATA are statics only touched while the DEVICE lock is held
+        // (`device`), so there is no aliasing; the device writes STATUS/DATA via DMA, hence
+        // volatile.
         let buffer = unsafe { &mut *DATA.0.get() };
         if kind == VIRTIO_BLK_T_OUT {
             let input = data.as_ref().ok_or("virtio-blk write has no data")?;
@@ -430,8 +478,12 @@ fn request(
     fence(Ordering::Release);
 
     let queue_index = device.next_available as usize % device.queue_size as usize;
+    // SAFETY: QUEUE is a static accessed under the DEVICE lock; `queue_index < queue_size <=
+    // QUEUE_SIZE` and the device only reads these fields, so volatile writes are correct.
     let available_ring =
         unsafe { core::ptr::addr_of_mut!((*QUEUE.0.get()).available_ring[queue_index]) };
+    // SAFETY: QUEUE is a static accessed under the DEVICE lock; `queue_index < queue_size <=
+    // QUEUE_SIZE` and the device only reads these fields, so volatile writes are correct.
     unsafe {
         core::ptr::write_volatile(available_ring, 0);
         compiler_fence(Ordering::Release);
@@ -447,10 +499,15 @@ fn request(
 
     let mut completed = false;
     for _ in 0..IO_TIMEOUT {
+        // SAFETY: QUEUE is a static accessed under the DEVICE lock; used_index/used_ring are
+        // written by the device via DMA, hence volatile reads; `used_slot < queue_size`.
         let used_index =
             unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*QUEUE.0.get()).used_index)) };
         if used_index != device.next_used {
             let used_slot = device.next_used as usize % device.queue_size as usize;
+            // SAFETY: QUEUE is a static accessed under the DEVICE lock; used_index/used_ring
+            // are written by the device via DMA, hence volatile reads; `used_slot <
+            // queue_size`.
             let used = unsafe {
                 core::ptr::read_volatile(core::ptr::addr_of!((*QUEUE.0.get()).used_ring[used_slot]))
             };
@@ -467,16 +524,24 @@ fn request(
     if !completed {
         return Err("virtio-blk request timed out");
     }
+    // SAFETY: REQUEST/STATUS/DATA are statics only touched while the DEVICE lock is held
+    // (`device`), so there is no aliasing; the device writes STATUS/DATA via DMA, hence
+    // volatile.
     let status = unsafe { core::ptr::read_volatile(STATUS.0.get()) };
     match status {
         VIRTIO_BLK_S_OK => {
             if kind == VIRTIO_BLK_T_IN {
+                // SAFETY: REQUEST/STATUS/DATA are statics only touched while the DEVICE lock is
+                // held (`device`), so there is no aliasing; the device writes STATUS/DATA via
+                // DMA, hence volatile.
                 let buffer = unsafe { &*DATA.0.get() };
                 data.ok_or("virtio-blk read has no destination")?
                     .copy_from_slice(buffer);
             }
             // Reading ISR acknowledges a pending legacy interrupt even though
             // this first driver uses polling rather than IRQ delivery.
+            // SAFETY: `io_base` is the virtio I/O BAR; reading the ISR register acknowledges
+            // the legacy interrupt.
             let _ = unsafe { inb(device.io_base + 0x13) };
             Ok(())
         }

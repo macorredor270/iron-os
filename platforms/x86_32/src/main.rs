@@ -193,6 +193,7 @@ pub fn read_byte() -> Option<u8> {
 
 fn halt() -> ! {
     loop {
+        // SAFETY: `cli; hlt` only stops the CPU; no memory or stack is touched.
         unsafe {
             asm!("cli; hlt", options(nomem, nostack));
         }

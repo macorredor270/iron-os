@@ -123,6 +123,8 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
             puts(" entries\n");
         }
         BootInfo::Multiboot2(address) => {
+            // SAFETY: paging is still off, so the physical addresses the loader provided are
+            // directly readable; the boot structures were written by the loader.
             unsafe {
                 boot_info::add_multiboot2(address as usize as *const u8, address as u64, builder)?
             };
@@ -513,6 +515,8 @@ pub fn clone_address_space(directory: u64) -> Option<u64> {
         }
         let table = phys_to_virt((entry & ADDRESS_MASK) as u64).cast::<u32>();
         for index in 0..1024usize {
+            // SAFETY: walking valid page tables reached through present entries and mapped via
+            // phys_to_virt; indices are < the table size.
             let page = unsafe { table.add(index).read() };
             if page & PRESENT == 0 || page & USER == 0 {
                 continue;

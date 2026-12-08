@@ -87,6 +87,8 @@ macro_rules! entry {
             ) -> *mut c_void {
                 let d = dst.cast::<u8>();
                 for i in 0..count {
+                    // SAFETY: caller guarantees both pointers are valid for `count` bytes (C
+                    // mem* contract) and `index < count`.
                     unsafe { write_volatile(d.add(i), val as u8) };
                 }
                 dst
@@ -101,6 +103,8 @@ macro_rules! entry {
                 let d = dst.cast::<u8>();
                 let s = src.cast::<u8>();
                 for i in 0..count {
+                    // SAFETY: caller guarantees both pointers are valid for `count` bytes (C
+                    // mem* contract) and `index < count`.
                     unsafe { write_volatile(d.add(i), read_volatile(s.add(i))) };
                 }
                 dst
@@ -117,9 +121,12 @@ macro_rules! entry {
                 if (dst as usize) <= (src as usize)
                     || (dst as usize) >= (src as usize).saturating_add(count)
                 {
+                    // SAFETY: same contract as this function: valid pointers for `count` bytes.
                     unsafe { memcpy(dst, src, count) }
                 } else {
                     for i in (0..count).rev() {
+                        // SAFETY: caller guarantees both pointers are valid for `count` bytes
+                        // (C mem* contract) and `index < count`.
                         unsafe { write_volatile(d.add(i), read_volatile(s.add(i))) };
                     }
                     dst
@@ -135,7 +142,11 @@ macro_rules! entry {
                 let l = left.cast::<u8>();
                 let r = right.cast::<u8>();
                 for i in 0..count {
+                    // SAFETY: caller guarantees both pointers are valid for `count` bytes (C
+                    // mem* contract) and `index < count`.
                     let a = unsafe { read_volatile(l.add(i)) };
+                    // SAFETY: caller guarantees both pointers are valid for `count` bytes (C
+                    // mem* contract) and `index < count`.
                     let b = unsafe { read_volatile(r.add(i)) };
                     if a != b {
                         return a as i32 - b as i32;
@@ -150,12 +161,15 @@ macro_rules! entry {
                 right: *const c_void,
                 count: usize,
             ) -> i32 {
+                // SAFETY: same contract as this function: valid pointers for `count` bytes.
                 unsafe { memcmp(left, right, count) }
             }
 
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
                 let mut len = 0;
+                // SAFETY: caller guarantees a NUL-terminated string, so every byte up to the
+                // terminator is readable.
                 while unsafe { read_volatile(s.add(len)) } != 0 {
                     len += 1;
                 }

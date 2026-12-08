@@ -86,15 +86,21 @@ const UART_IMSC: usize = PL011_BASE + 0x38;
 
 #[inline(always)]
 unsafe fn mmio_write(address: usize, value: u32) {
+    // SAFETY: the caller of this unsafe fn guarantees `address` is a mapped, 4-byte-aligned
+    // PL011 register.
     unsafe { write_volatile(address as *mut u32, value) };
 }
 
 #[inline(always)]
 unsafe fn mmio_read(address: usize) -> u32 {
+    // SAFETY: the caller of this unsafe fn guarantees `address` is a mapped, 4-byte-aligned
+    // PL011 register.
     unsafe { read_volatile(address as *const u32) }
 }
 
 fn uart_init() {
+    // SAFETY: the PL011 UART registers are device memory at the board's fixed base, accessible
+    // by the kernel; offsets are valid PL011 registers.
     unsafe {
         mmio_write(UART_CR, 0);
         mmio_write(UART_IBRD, 13);
@@ -106,6 +112,8 @@ fn uart_init() {
 }
 
 fn put_byte(byte: u8) {
+    // SAFETY: the PL011 UART registers are device memory at the board's fixed base, accessible
+    // by the kernel; offsets are valid PL011 registers.
     unsafe {
         let mut spins = 100_000u32;
         while mmio_read(UART_FR) & (1 << 5) != 0 && spins != 0 {
@@ -125,6 +133,8 @@ impl iron_core::Console for Armv7Console {
         put_byte(byte);
     }
     fn read_byte(&mut self) -> Option<u8> {
+        // SAFETY: the PL011 UART registers are device memory at the board's fixed base,
+        // accessible by the kernel; offsets are valid PL011 registers.
         unsafe {
             if mmio_read(UART_FR) & (1 << 4) == 0 {
                 Some(mmio_read(UART_DR) as u8)
@@ -135,6 +145,7 @@ impl iron_core::Console for Armv7Console {
     }
     fn halt(&mut self) -> ! {
         loop {
+            // SAFETY: wfe/wfi only idle the core; no memory or stack is touched.
             unsafe {
                 core::arch::asm!("wfi", options(nomem, nostack));
             }
@@ -162,6 +173,7 @@ extern "C" fn iron_armv7_main() -> ! {
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     loop {
+        // SAFETY: wfe/wfi only idle the core; no memory or stack is touched.
         unsafe {
             core::arch::asm!("wfi", options(nomem, nostack));
         }

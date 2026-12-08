@@ -26,6 +26,8 @@ fn pwrite(fd: usize, data: &[u8], offset: u64) -> bool {
     while done < data.len() {
         let at = offset + done as u64;
         let rest = &data[done..];
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         #[cfg(target_arch = "x86")]
         let r = unsafe {
             sys::syscall6(
@@ -38,6 +40,8 @@ fn pwrite(fd: usize, data: &[u8], offset: u64) -> bool {
                 0,
             )
         };
+        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+        // to live buffers sized as the syscall expects.
         #[cfg(not(target_arch = "x86"))]
         let r = unsafe {
             sys::syscall4(
