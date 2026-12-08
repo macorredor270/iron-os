@@ -59,11 +59,11 @@ pub fn set_pty_foreground_group(
     if pty.session_id() != sid {
         return Err(EPERM);
     }
-    if caller_group != pty.foreground_group() {
-        let bit = 1u64 << (22 - 1);
-        if blocked & bit != 0 || ignored & bit != 0 {
-            return Err(EIO);
-        }
+    let bit = 1u64 << (22 - 1);
+    // Linux: a background caller that blocks or ignores SIGTTOU may change
+    // the foreground group (job-control shells ignore it to do just that);
+    // otherwise its group is stopped with SIGTTOU.
+    if caller_group != pty.foreground_group() && blocked & bit == 0 && ignored & bit == 0 {
         let targets = PROC_TABLE.lock().signal_group(caller_group, 22)?; // SIGTTOU
         for tid in targets {
             if tid != 0 {
@@ -115,8 +115,10 @@ pub fn check_pty_write_foreground(
         return Ok(());
     }
     let bit = 1u64 << (22 - 1);
+    // As in Linux, TOSTOP does not stop a writer that blocks or ignores
+    // SIGTTOU: the write simply goes through.
     if blocked & bit != 0 || ignored & bit != 0 {
-        return Err(EIO);
+        return Ok(());
     }
     let targets = PROC_TABLE.lock().signal_group(pgid, 22)?;
     for tid in targets {
@@ -155,25 +157,34 @@ pub fn attach_controlling_tty(
 /// True when a blocking user syscall must return to the syscall boundary so
 /// `deliver_pending` can process a queued unblocked signal.
 pub fn current_has_unblocked_signal() -> bool {
-    let Some(context) = current() else {
+    let Some((pid, blocked, ignored)) = current_signal_state() else {
         return false;
     };
-    PROC_TABLE.lock().has_unblocked_signals(
+    PROC_TABLE
+        .lock()
+        .has_unblocked_signals(pid, blocked, ignored)
+}
+
+/// `(pid, blocked, ignored)` of the running process, also while a generic
+/// syscall has moved `Context::process` out (see `Context::signal_view`).
+fn current_signal_state() -> Option<(u32, u64, u64)> {
+    let context = current()?;
+    Some(context.signal_view.unwrap_or((
         context.process.pid,
         context.process.signals.blocked,
         context.process.signals.ignored_mask(),
-    )
+    )))
 }
 
 pub fn current_signal_interrupts(signal: u32) -> bool {
     if !(1..=64).contains(&signal) {
         return false;
     }
-    let Some(context) = current() else {
+    let Some((_, blocked, ignored)) = current_signal_state() else {
         return false;
     };
     let bit = 1u64 << (signal - 1);
-    context.process.signals.blocked & bit == 0 && context.process.signals.ignored_mask() & bit == 0
+    blocked & bit == 0 && ignored & bit == 0
 }
 
 /// Enforces the terminal job-control rule for a blocking read from the

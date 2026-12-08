@@ -619,6 +619,29 @@ fn check_signals() {
         fail("default signal did not terminate child with correct wait status");
     }
 
+    // A signal must also interrupt a child blocked inside a generic syscall
+    // (an empty pipe read here). The kernel once looked up the signal state
+    // of an empty placeholder process during such calls, so this hung.
+    let (read_end, write_end) = sys::pipe2(0).unwrap_or_else(|_| fail("blocked-read pipe2 failed"));
+    let child = sys::fork().unwrap_or_else(|_| fail("blocked-read fork failed"));
+    if child == 0 {
+        let _ = sys::close(write_end);
+        let mut byte = [0u8; 1];
+        let _ = sys::read(read_end, &mut byte);
+        sys::exit_group(42);
+    }
+    let _ = sys::close(read_end);
+    sys::nanosleep(0, 50_000_000).unwrap_or_else(|_| fail("blocked-read nanosleep failed"));
+    sys::kill(child, sys::SIGTERM).unwrap_or_else(|_| fail("kill blocked child failed"));
+    let (reaped, status) =
+        sys::waitpid(child, 0).unwrap_or_else(|_| fail("blocked child waitpid failed"));
+    let _ = sys::close(write_end);
+    if reaped != child as usize || status != sys::SIGTERM as i32 {
+        fail("signal did not interrupt a blocked pipe read");
+    }
+    sys::write_all(1, b"SIGNAL-INTERRUPTS-BLOCKED-READ-OK\n")
+        .unwrap_or_else(|_| fail("signal marker write failed"));
+
     sys::write_all(1, b"SIGNAL-RTSIGRETURN-OK\n")
         .unwrap_or_else(|_| fail("signal marker write failed"));
 }

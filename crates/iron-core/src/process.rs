@@ -224,6 +224,11 @@ pub struct Context {
     process: Process,
     random: u64,
     signal_frames: Vec<SavedSignalFrame>,
+    /// `(pid, blocked, ignored)` while a generic syscall runs: `process` is
+    /// moved out of the context for `linux::dispatch`, and blocking calls
+    /// (pipes, PTYs) must still see the caller's signal state to return
+    /// `EINTR`. `None` outside `linux::dispatch`.
+    signal_view: Option<(u32, u64, u64)>,
 }
 
 static CURRENT: AtomicPtr<Context> = AtomicPtr::new(core::ptr::null_mut());
@@ -634,6 +639,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         process: child_process,
         random: (arch.uptime_ns() ^ 0x9e37_79b9_7f4a_7c15 ^ ((child_pid as u64) << 32)) | 1,
         signal_frames: Vec::new(),
+        signal_view: None,
     });
     let launch = Box::into_raw(Box::new(ForkLaunch {
         context: child_context,
@@ -905,9 +911,15 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
         log_number(number, false);
         log("\n");
     }
+    context.signal_view = Some((
+        context.process.pid,
+        context.process.signals.blocked,
+        context.process.signals.ignored_mask(),
+    ));
     let mut process = core::mem::take(&mut context.process);
     let outcome = linux::dispatch(&mut process, context, sys, args);
     context.process = process;
+    context.signal_view = None;
     match outcome {
         Outcome::Return(value) => complete_syscall(context, regs, sys, args, value),
         Outcome::Exit(code) => finish(code, (code & 0xff) << 8),
@@ -1022,6 +1034,7 @@ fn start(argument: usize) {
         process,
         random: seed,
         signal_frames: Vec::new(),
+        signal_view: None,
     });
     let regs = arch.fresh_regs(loaded.entry, loaded.stack_pointer);
     let kernel_stack_top = sched::set_address_space(Box::into_raw(context) as usize);

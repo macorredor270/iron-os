@@ -7,6 +7,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const MIN_ALIGN: usize = 16;
+/// Smallest free remainder worth keeping as its own block when splitting.
+const SPLIT_MIN: usize = 64;
 
 #[repr(C)]
 struct FreeNode {
@@ -52,26 +54,41 @@ impl BrkAllocator {
     /// Caller holds exclusive access via `acquire`.
     unsafe fn alloc_inner(&mut self, layout: Layout) -> *mut u8 {
         let align = layout.align().max(MIN_ALIGN);
+        // Header plus payload, as recorded in `BlockHeader::size` and in the
+        // free list. Every block starts and ends on a MIN_ALIGN boundary, so
+        // a free block of this size can hold the request without extra slack
+        // (the old `+ align` here meant a freed block never fitted a request
+        // of its own size again, and the heap grew without bound).
         let needed = layout
             .size()
             .saturating_add(size_of::<BlockHeader>())
-            .saturating_add(align)
             .next_multiple_of(MIN_ALIGN)
             .max(size_of::<FreeNode>());
 
         // First-fit from free list when alignment <= MIN_ALIGN.
         if align <= MIN_ALIGN {
             let mut prev: *mut *mut FreeNode = &raw mut self.free_head;
-            // SAFETY: free list nodes reside in previously mapped `brk` heap pages.
+            // SAFETY: free list nodes reside in previously mapped `brk` heap
+            // pages, are MIN_ALIGN-aligned and do not overlap.
             unsafe {
                 while !(*prev).is_null() {
                     let node = *prev;
-                    if (*node).size >= needed {
-                        *prev = (*node).next;
-                        let total = (*node).size;
-                        let hdr = node.cast::<BlockHeader>();
-                        (*hdr).size = total;
-                        return hdr.add(1).cast();
+                    let total = (*node).size;
+                    if total >= needed {
+                        // Split off the tail when it is big enough to be
+                        // useful, so a small request does not take a large
+                        // block whole.
+                        if total - needed >= SPLIT_MIN {
+                            let rest = node.cast::<u8>().add(needed).cast::<FreeNode>();
+                            (*rest).size = total - needed;
+                            (*rest).next = (*node).next;
+                            *prev = rest;
+                            (*node.cast::<BlockHeader>()).size = needed;
+                        } else {
+                            *prev = (*node).next;
+                            (*node.cast::<BlockHeader>()).size = total;
+                        }
+                        return node.cast::<BlockHeader>().add(1).cast();
                     }
                     prev = &raw mut (*node).next;
                 }
@@ -99,10 +116,11 @@ impl BrkAllocator {
         // SAFETY: `[total_end, actual)` and `[hdr, start)` lie inside the mapped heap.
         unsafe {
             if leftover >= size_of::<FreeNode>() {
-                let free = total_end as *mut FreeNode;
+                // Freed through the normal path so the list stays sorted and
+                // the tail merges with a free block that ends at `total_end`.
+                let free = total_end as *mut BlockHeader;
                 (*free).size = leftover;
-                (*free).next = self.free_head;
-                self.free_head = free;
+                self.dealloc_inner(free.add(1).cast(), Layout::new::<u8>());
             }
             let hdr = (start as *mut BlockHeader).sub(1);
             (*hdr).size = total_end - hdr as usize;
@@ -111,12 +129,14 @@ impl BrkAllocator {
     }
 
     /// # Safety
-    /// `ptr` must have been allocated by `alloc_inner` with `layout`.
+    /// `ptr` must have been allocated by `alloc_inner` with `layout`, and the
+    /// caller holds exclusive access via `acquire`.
     unsafe fn dealloc_inner(&mut self, ptr: *mut u8, layout: Layout) {
         if ptr.is_null() || layout.align() > MIN_ALIGN {
             return;
         }
-        // SAFETY: `BlockHeader` sits immediately before `ptr`.
+        // SAFETY: `BlockHeader` sits immediately before `ptr`; free nodes are
+        // inside the `brk` heap and the list is kept sorted by address.
         unsafe {
             let hdr = ptr.cast::<BlockHeader>().sub(1);
             let size = (*hdr).size;
@@ -125,8 +145,29 @@ impl BrkAllocator {
             }
             let node = hdr.cast::<FreeNode>();
             (*node).size = size;
-            (*node).next = self.free_head;
-            self.free_head = node;
+            // Insert in address order...
+            let mut prev: *mut FreeNode = ptr::null_mut();
+            let mut next = self.free_head;
+            while !next.is_null() && next < node {
+                prev = next;
+                next = (*next).next;
+            }
+            (*node).next = next;
+            if prev.is_null() {
+                self.free_head = node;
+            } else {
+                (*prev).next = node;
+            }
+            // ...and merge with the neighbours it touches, so freed blocks
+            // become large again instead of fragmenting the heap for good.
+            if !next.is_null() && node.cast::<u8>().add((*node).size) == next.cast::<u8>() {
+                (*node).size += (*next).size;
+                (*node).next = (*next).next;
+            }
+            if !prev.is_null() && prev.cast::<u8>().add((*prev).size) == node.cast::<u8>() {
+                (*prev).size += (*node).size;
+                (*prev).next = (*node).next;
+            }
         }
     }
 }

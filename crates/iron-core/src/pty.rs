@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use crate::errno::{EAGAIN, EIO};
+use crate::errno::{EAGAIN, EINTR, EIO};
 use crate::sched;
 use crate::sync::SpinLock;
 use crate::tty::{self, ISIG, LineDiscipline, Termios, VMIN, VSUSP, VTIME};
@@ -37,6 +37,14 @@ struct State {
     locked: bool,
     master_open: bool,
     slave_handles: u32,
+}
+
+/// True when the calling task has a signal to handle: blocking PTY calls
+/// then return (`EINTR`, or what they already transferred) so the signal is
+/// delivered, as on Linux. Without this, `cat` on a PTY ignored Ctrl-C until
+/// its next input line arrived.
+fn interrupted() -> bool {
+    crate::process::current_has_unblocked_signal()
 }
 
 /// Shared state for one master/slave pair. The registry stores weak
@@ -289,7 +297,11 @@ impl Pty {
                         sched::wait_until(self.channel(), || {
                             self.state.lock().output.len() < QUEUE_LIMIT
                                 || !self.state.lock().master_open
+                                || interrupted()
                         });
+                        if interrupted() {
+                            return if written > 0 { Ok(written) } else { Err(EINTR) };
+                        }
                         continue;
                     }
                     let mut echoed = Vec::new();
@@ -314,7 +326,11 @@ impl Pty {
                         sched::wait_until(self.channel(), || {
                             self.state.lock().input.len() < QUEUE_LIMIT
                                 || !self.state.lock().master_open
+                                || interrupted()
                         });
+                        if interrupted() {
+                            return if written > 0 { Ok(written) } else { Err(EINTR) };
+                        }
                         continue;
                     }
                     state
@@ -365,7 +381,10 @@ impl Pty {
             if nonblocking {
                 return Err(EAGAIN);
             }
-            sched::wait_until(self.channel(), || self.master_readable());
+            sched::wait_until(self.channel(), || self.master_readable() || interrupted());
+            if interrupted() && !self.master_readable() {
+                return Err(EINTR);
+            }
         }
     }
 
@@ -393,7 +412,10 @@ impl Pty {
                 if nonblocking {
                     return Err(EAGAIN);
                 }
-                sched::wait_until(self.channel(), || self.slave_readable());
+                sched::wait_until(self.channel(), || self.slave_readable() || interrupted());
+                if interrupted() && !self.slave_readable() {
+                    return Err(EINTR);
+                }
                 continue;
             }
             let settings = state.termios;
@@ -430,9 +452,18 @@ impl Pty {
             } else {
                 Some(timeout_ms)
             };
-            let resumed = sched::wait_until_timeout(self.channel(), wait, || self.slave_readable());
+            let resumed = sched::wait_until_timeout(self.channel(), wait, || {
+                self.slave_readable() || interrupted()
+            });
             if !resumed {
                 return Ok(data);
+            }
+            if interrupted() && !self.slave_readable() {
+                return if data.is_empty() {
+                    Err(EINTR)
+                } else {
+                    Ok(data)
+                };
             }
             // VMIN>0/VTIME>0 restarts its timer after each byte batch.
         }
@@ -461,8 +492,13 @@ impl Pty {
                 return Err(EAGAIN);
             }
             sched::wait_until(self.channel(), || {
-                self.state.lock().output.len() < QUEUE_LIMIT || !self.state.lock().master_open
+                self.state.lock().output.len() < QUEUE_LIMIT
+                    || !self.state.lock().master_open
+                    || interrupted()
             });
+            if interrupted() {
+                return Err(EINTR);
+            }
         }
     }
 }
