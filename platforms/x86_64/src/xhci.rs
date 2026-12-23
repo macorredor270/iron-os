@@ -302,6 +302,8 @@ impl Controller {
             return Err("controller does not halt");
         }
         write32(operational, 2);
+        // Some controllers hang if their registers are read right away.
+        delay(1);
         if !wait(|| read32(operational) & 2 == 0 && read32(status) & (1 << 11) == 0) {
             return Err("controller reset times out");
         }
@@ -471,6 +473,11 @@ impl Controller {
         length: u16,
     ) -> Option<u32> {
         let input = request_type & 0x80 != 0;
+        if input {
+            // A short answer must read as zeros, not as the previous one.
+            // SAFETY: the data page; no transfer is pending on EP0.
+            unsafe { write_bytes(mm::phys_to_virt(device.data), 0, PAGE) };
+        }
         let setup = u64::from(request_type)
             | (u64::from(request) << 8)
             | (u64::from(value) << 16)
@@ -667,8 +674,6 @@ impl Controller {
                 && self.configure_hub(device);
         }
         let total = total.min(PAGE as u16);
-        // SAFETY: clear before the longer read, so a short answer parses as zeros.
-        unsafe { write_bytes(bytes, 0, PAGE) };
         if total < 9 || !self.control(device, 0x80, 6, 0x0200, 0, total) {
             return false;
         }
@@ -1070,7 +1075,19 @@ impl Controller {
     /// True while there is input or a key is held.
     fn poll(&mut self) -> bool {
         let mut busy = self.devices.iter().any(|d| d.keyboard.held());
-        while let Some(event) = self.deferred.pop().or_else(|| self.next_event()) {
+        // Host System Error, Host Controller Error, or the device is gone.
+        let status = read32(self.operational + 4);
+        if status == !0 || status & ((1 << 2) | (1 << 12)) != 0 {
+            self.dead = true;
+            write32(self.operational, 0);
+            serial::write_str("[FAIL] xHCI: controller error; USB stopped\n");
+            return false;
+        }
+        // Bounded: each report queues the next one, so events may never end.
+        for _ in 0..TRBS {
+            let Some(event) = self.deferred.pop().or_else(|| self.next_event()) else {
+                break;
+            };
             if event.kind() == TRANSFER_EVENT {
                 busy = true;
                 self.report(event);
