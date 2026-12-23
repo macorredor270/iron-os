@@ -306,6 +306,13 @@ impl<P: Platform> Client<P> {
 
     /// GET (or POST with `body`) following redirects.
     pub fn fetch(&mut self, url: &Url, body: Option<Body>) -> Result<Response, String> {
+        let partition = self.partition.clone();
+        let result = self.follow(url, body);
+        self.partition = partition;
+        result
+    }
+
+    fn follow(&mut self, url: &Url, body: Option<Body>) -> Result<Response, String> {
         let mut url = url.clone();
         let mut post = body.map(|b| {
             (
@@ -329,6 +336,11 @@ impl<P: Platform> Client<P> {
                         .ok_or_else(|| format!("redirección no válida: {loc}"))?;
                     if !matches!(resp.status, 307 | 308) {
                         post = None;
+                    }
+                    // Another origin's answers must not land in this
+                    // partition: no cache or tickets for the rest of the chain.
+                    if next.origin() != url.origin() {
+                        self.partition = None;
                     }
                     url = next;
                 }
@@ -833,6 +845,51 @@ mod tests {
             self.0 = true;
             Ok(())
         }
+    }
+
+    /// Redirects `a.test` to a cacheable page on `b.test`.
+    struct Redirect(Vec<u8>);
+    struct Site;
+    impl Platform for Site {
+        type Conn = Redirect;
+        fn connect(&mut self, host: &str, _: u16) -> Result<Redirect, String> {
+            Ok(Redirect(if host == "a.test" {
+                b"HTTP/1.1 302 F\r\nLocation: http://b.test/\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\n\r\n"
+                    .to_vec()
+            }))
+        }
+        fn random(&mut self, _: &mut [u8]) {}
+        fn now(&self) -> Option<i64> {
+            Some(0)
+        }
+    }
+    impl Transport for Redirect {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+            let n = self.0.len();
+            buf[..n].copy_from_slice(&self.0);
+            self.0.clear();
+            Ok(n)
+        }
+        fn write_all(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn redirect_to_another_origin_is_not_cached() {
+        let mut client = Client::new(Site, RootStore::from_pem(""));
+        let url = Url::parse("http://a.test/").unwrap();
+        client.set_top_level(Some(&url));
+        client.fetch(&url, None).unwrap();
+        assert_eq!(client.partition.as_deref(), Some(url.origin().as_str()));
+        assert!(matches!(
+            client
+                .cache
+                .lookup(&url.origin(), "http://b.test/", &[], Some(1)),
+            Lookup::Miss
+        ));
     }
 
     #[test]
