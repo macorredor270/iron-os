@@ -2,20 +2,30 @@
 //! chunked bodies, cookies and charset conversion to UTF-8.
 
 use crate::cache::{self, HttpCache, Lookup};
-use crate::tls::{self, Config, Ticket, TlsError, TlsStream, Transport};
+use crate::tls::{self, Config, Ticket, TlsError, TlsStream, Transport, readable, run};
 use crate::url::Url;
 use crate::websocket::{self, WebSocket};
 use crate::x509::RootStore;
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::Cell;
+use core::future::{Future, poll_fn};
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
 
 /// What a platform provides: TCP connections, randomness and the time.
 pub trait Platform {
-    type Conn: Transport;
+    type Conn: Transport + 'static;
     /// Resolves `host` and opens a TCP connection.
     fn connect(&mut self, host: &str, port: u16) -> Result<Self::Conn, String>;
+    /// Like `connect`, but may return before the connection is up
+    /// (`Transport::connected`).
+    fn connect_start(&mut self, host: &str, port: u16) -> Result<Self::Conn, String> {
+        self.connect(host, port)
+    }
     fn random(&mut self, buf: &mut [u8]);
     /// Seconds since 1970, if the platform has a real-time clock.
     fn now(&self) -> Option<i64>;
@@ -217,6 +227,19 @@ impl<C: Transport> Stream<C> {
             Stream::Tls(t) => t.transport(),
         }
     }
+
+    async fn read_step(&mut self, buf: &mut [u8], step: bool) -> Result<usize, String> {
+        match self {
+            Stream::Plain(c) => {
+                readable(c, step).await?;
+                c.read(buf)
+            }
+            Stream::Tls(t) => {
+                t.step = step;
+                t.read_async(buf).await.map_err(|e| e.to_string())
+            }
+        }
+    }
 }
 
 impl<C: Transport> Transport for Stream<C> {
@@ -327,7 +350,7 @@ impl<C: Transport> PendingWebSocket<C> {
 
 pub struct Client<P: Platform> {
     pub platform: P,
-    pub roots: RootStore,
+    pub roots: Rc<RootStore>,
     pub cookies: CookieJar,
     pub cache: HttpCache,
     /// Origin of the top-level page making requests. Cache entries are only
@@ -340,6 +363,8 @@ pub struct Client<P: Platform> {
 }
 
 const MAX_IDLE: usize = 6;
+/// Longest one request of a `Pending` may take, so none waits for ever.
+const HOP_SECONDS: i64 = 120;
 const MAX_TICKETS: usize = 16;
 /// Servers and NATs drop quiet connections without saying so.
 const IDLE_SECONDS: i64 = 30;
@@ -355,6 +380,10 @@ struct Idle<C: Transport> {
 }
 
 struct Failed {
+    /// The connect itself failed.
+    unconnected: bool,
+    /// `Set-Cookie` values of a response whose body failed.
+    cookies: Vec<String>,
     /// Nothing came back: a reused connection may simply have been closed.
     unanswered: bool,
     error: String,
@@ -375,7 +404,7 @@ impl<P: Platform> Client<P> {
     pub fn new(platform: P, roots: RootStore) -> Self {
         Self {
             platform,
-            roots,
+            roots: Rc::new(roots),
             cookies: CookieJar::default(),
             cache: HttpCache::default(),
             partition: None,
@@ -391,48 +420,284 @@ impl<P: Platform> Client<P> {
 
     /// GET (or POST with `body`) following redirects.
     pub fn fetch(&mut self, url: &Url, body: Option<Body>) -> Result<Response, String> {
-        let partition = self.partition.clone();
-        let result = self.follow(url, body);
-        self.partition = partition;
-        result
-    }
-
-    fn follow(&mut self, url: &Url, body: Option<Body>) -> Result<Response, String> {
-        let mut url = url.clone();
-        let mut post = body.map(|b| {
-            (
-                b.method.to_string(),
-                b.content_type.to_string(),
-                b.data.to_vec(),
-                b.headers.to_vec(),
-            )
-        });
-        for _ in 0..=MAX_REDIRECTS {
-            let resp = self.request(
-                &url,
-                post.as_ref()
-                    .map(|(m, t, d, h)| (m.as_str(), t.as_str(), d.as_slice(), h.as_slice())),
-            )?;
-            let location = resp.header("location").map(String::from);
-            match (resp.status, location) {
-                (301 | 302 | 303 | 307 | 308, Some(loc)) => {
-                    let next = url
-                        .join(&loc)
-                        .ok_or_else(|| format!("redirección no válida: {loc}"))?;
-                    if !matches!(resp.status, 307 | 308) {
-                        post = None;
-                    }
-                    // Another origin's answers must not land in this
-                    // partition: no cache or tickets for the rest of the chain.
-                    if next.origin() != url.origin() {
-                        self.partition = None;
-                    }
-                    url = next;
-                }
-                _ => return Ok(resp),
+        let mut pending = self.start_with(url, body, false);
+        loop {
+            if let Some(result) = pending.poll(self) {
+                return result;
             }
         }
-        Err(String::from("demasiadas redirecciones"))
+    }
+
+    /// A GET that advances with `Pending::poll`; dropping it closes its
+    /// connection. Name resolution and sends still block.
+    pub fn start(&mut self, url: &Url) -> Pending<P::Conn> {
+        self.start_with(url, None, true)
+    }
+
+    fn start_with(&mut self, url: &Url, body: Option<Body>, step: bool) -> Pending<P::Conn> {
+        let mut p = Pending {
+            url: url.clone(),
+            post: body.map(|b| {
+                (
+                    b.method.to_string(),
+                    b.content_type.to_string(),
+                    b.data.to_vec(),
+                    b.headers.to_vec(),
+                )
+            }),
+            redirects: 0,
+            partition: self.partition.clone(),
+            cached: None,
+            now: None,
+            step,
+            hop: None,
+            done: None,
+        };
+        self.begin(&mut p);
+        p
+    }
+
+    /// Answers `p` from the cache or sends its current request.
+    fn begin(&mut self, p: &mut Pending<P::Conn>) {
+        p.cached = None;
+        let method = p.post.as_ref().map_or("GET", |b| b.0.as_str());
+        let mut headers = p.post.as_ref().map(|b| b.3.clone()).unwrap_or_default();
+        if let Some(partition) = &p.partition {
+            let url = &p.url;
+            let key = format!("{}://{}{}", url.scheme, url.authority(), url.path);
+            if method != "GET" || cache::bypass(&headers) {
+                if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+                    self.cache.remove(partition, &key);
+                }
+            } else {
+                if let Some(c) = self.cookies.header_for(url) {
+                    headers.push((String::from("Cookie"), c));
+                }
+                p.now = self.platform.now();
+                let conditional = match self.cache.lookup(partition, &key, &headers, p.now) {
+                    Lookup::Fresh(response) => return self.answer(p, response),
+                    Lookup::Stale(lines) => lines,
+                    Lookup::Miss => String::new(),
+                };
+                p.cached = Some((key, headers, conditional));
+            }
+        }
+        self.send(p, true, p.step);
+    }
+
+    /// A response for the current URL: follows it or finishes.
+    fn answer(&mut self, p: &mut Pending<P::Conn>, resp: Response) {
+        let location = resp.header("location").map(String::from);
+        match (resp.status, location) {
+            (301 | 302 | 303 | 307 | 308, Some(loc)) => {
+                let Some(next) = p.url.join(&loc) else {
+                    p.done = Some(Err(format!("redirección no válida: {loc}")));
+                    return;
+                };
+                if p.redirects >= MAX_REDIRECTS {
+                    p.done = Some(Err(String::from("demasiadas redirecciones")));
+                    return;
+                }
+                p.redirects += 1;
+                if !matches!(resp.status, 307 | 308) {
+                    p.post = None;
+                }
+                // Another origin's answers must not land in this
+                // partition: no cache or tickets for the rest of the chain.
+                if next.origin() != p.url.origin() {
+                    p.partition = None;
+                }
+                p.url = next;
+                self.begin(p);
+            }
+            _ => p.done = Some(Ok(resp)),
+        }
+    }
+
+    /// Starts one request, on an idle connection if `reuse` allows it.
+    fn send(&mut self, p: &mut Pending<P::Conn>, reuse: bool, step: bool) {
+        // Only requests that are safe to send twice go on a reused connection.
+        let now = self.platform.now();
+        self.idle
+            .retain(|c| now.zip(c.since).is_none_or(|(n, s)| n - s < IDLE_SECONDS));
+        let url = &p.url;
+        let safe = p
+            .post
+            .as_ref()
+            .is_none_or(|b| matches!(b.0.as_str(), "GET" | "HEAD"));
+        let idle = self
+            .idle
+            .iter()
+            .position(|c| c.https == url.is_https() && c.host == url.host && c.port == url.port)
+            .filter(|_| reuse && safe)
+            .map(|i| self.idle.remove(i));
+        let reused = idle.is_some();
+        let (link, fd) = match idle {
+            Some(conn) => {
+                let fd = conn.stream.connection().descriptor();
+                (Link::Idle(conn), fd)
+            }
+            None => {
+                let conn = if step {
+                    self.platform.connect_start(&url.host, url.port)
+                } else {
+                    self.platform.connect(&url.host, url.port)
+                };
+                let conn = match conn {
+                    Ok(c) => c,
+                    Err(e) => {
+                        p.done = Some(Err(e));
+                        return;
+                    }
+                };
+                let fd = conn.descriptor();
+                let tls = url.is_https().then(|| {
+                    let mut random = [0u8; 96];
+                    self.platform.random(&mut random);
+                    let ticket = self.take_ticket(p.partition.as_deref(), url);
+                    (self.roots.clone(), self.platform.now(), random, ticket)
+                });
+                let target = (url.host.clone(), url.port, url.is_https());
+                (Link::New(conn, target, tls), fd)
+            }
+        };
+        let method = p.post.as_ref().map_or("GET", |b| b.0.as_str());
+        let extra = p.cached.as_ref().map_or("", |c| c.2.as_str());
+        let bytes = self.request_bytes(url, method, p.post.as_ref(), extra);
+        let connecting = Rc::new(Cell::new(!reused && step));
+        let head = method == "HEAD";
+        p.hop = Some(Hop {
+            net: Box::pin(network(link, bytes, head, step, connecting.clone())),
+            fd,
+            connecting,
+            reused,
+            deadline: now.map(|n| n + HOP_SECONDS),
+        });
+    }
+
+    fn request_bytes(
+        &mut self,
+        url: &Url,
+        method: &str,
+        post: Option<&Post>,
+        extra: &str,
+    ) -> Vec<u8> {
+        let mut req = format!(
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,image/webp,image/svg+xml,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: es-ES,es;q=0.9,en;q=0.6\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n",
+            url.path,
+            url.authority()
+        );
+        req.push_str(extra);
+        if let Some(c) = self.cookies.header_for(url) {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if let Some((_, ct, data, headers)) = post {
+            for (name, value) in headers {
+                let lower = name.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "host" | "content-length" | "content-type" | "cookie" | "connection"
+                ) || name.contains(['\r', '\n'])
+                    || value.contains(['\r', '\n'])
+                {
+                    continue;
+                }
+                req.push_str(&format!("{name}: {value}\r\n"));
+            }
+            req.push_str(&format!(
+                "Content-Type: {ct}\r\nContent-Length: {}\r\n",
+                data.len()
+            ));
+        }
+        req.push_str("\r\n");
+        let mut bytes = req.into_bytes();
+        if let Some((_, _, data, _)) = post {
+            bytes.extend_from_slice(data);
+        }
+        bytes
+    }
+
+    /// Applies a finished request to the cookie jar, pool and cache.
+    fn complete(
+        &mut self,
+        p: &mut Pending<P::Conn>,
+        out: Result<Raw<P::Conn>, Failed>,
+        reused: bool,
+    ) {
+        let mut raw = match out {
+            Ok(raw) => raw,
+            Err(f) => {
+                for v in &f.cookies {
+                    self.cookies.store(&p.url, v);
+                }
+                if reused && f.unanswered {
+                    self.send(p, false, p.step);
+                } else if f.unconnected {
+                    // The blocking connect tries every address of the host.
+                    self.send(p, false, false);
+                } else {
+                    p.done = Some(Err(f.error));
+                }
+                return;
+            }
+        };
+        for (n, v) in &raw.headers {
+            if n.eq_ignore_ascii_case("set-cookie") {
+                self.cookies.store(&p.url, v);
+            }
+        }
+        self.keep_tickets(p.partition.as_deref(), raw.conn.port, &mut raw.conn.stream);
+        if raw.clean {
+            if self.idle.len() >= MAX_IDLE {
+                self.idle.remove(0);
+            }
+            raw.conn.since = self.platform.now();
+            let security = raw.conn.security.clone();
+            self.idle.push(raw.conn);
+            raw.security = security;
+        } else {
+            raw.security = raw.conn.security.clone();
+            if let Stream::Tls(t) = &mut raw.conn.stream {
+                t.close();
+            }
+        }
+        let encoding = raw
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.as_str());
+        let body = if raw.body.is_empty() {
+            raw.body
+        } else {
+            match decode_body(encoding, raw.body) {
+                Ok(b) => b,
+                Err(e) => {
+                    p.done = Some(Err(e));
+                    return;
+                }
+            }
+        };
+        let mut response = Response {
+            url: p.url.clone(),
+            status: raw.status,
+            reason: raw.reason,
+            headers: raw.headers,
+            body,
+            security: raw.security,
+        };
+        if let (Some(partition), Some((key, headers, conditional))) = (&p.partition, &p.cached) {
+            let revalidated = if response.status == 304 && !conditional.is_empty() {
+                self.cache
+                    .revalidated(partition, key, headers, &response, p.now)
+            } else {
+                None
+            };
+            match revalidated {
+                Some(cached) => response = cached,
+                None => self.cache.store(partition, key, headers, &response, p.now),
+            }
+        }
+        self.answer(p, response);
     }
 
     /// Opens a `ws://` or `wss://` WebSocket, waiting for the answer.
@@ -498,74 +763,9 @@ impl<P: Platform> Client<P> {
     }
 
     /// One exchange, answered or revalidated by the cache when possible.
-    fn request(
-        &mut self,
-        url: &Url,
-        body: Option<(&str, &str, &[u8], &[(String, String)])>,
-    ) -> Result<Response, String> {
-        let method = body.map(|(m, ..)| m).unwrap_or("GET");
-        let mut headers = body.map(|(.., h)| h.to_vec()).unwrap_or_default();
-        let Some(partition) = self.partition.clone() else {
-            return self.transfer(url, body, "");
-        };
-        let key = format!("{}://{}{}", url.scheme, url.authority(), url.path);
-        if method != "GET" || cache::bypass(&headers) {
-            if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
-                self.cache.remove(&partition, &key);
-            }
-            return self.transfer(url, body, "");
-        }
-        if let Some(c) = self.cookies.header_for(url) {
-            headers.push((String::from("Cookie"), c));
-        }
-        let now = self.platform.now();
-        let conditional = match self.cache.lookup(&partition, &key, &headers, now) {
-            Lookup::Fresh(response) => return Ok(response),
-            Lookup::Stale(lines) => lines,
-            Lookup::Miss => String::new(),
-        };
-        let response = self.transfer(url, body, &conditional)?;
-        if response.status == 304
-            && !conditional.is_empty()
-            && let Some(cached) = self
-                .cache
-                .revalidated(&partition, &key, &headers, &response, now)
-        {
-            return Ok(cached);
-        }
-        self.cache.store(&partition, &key, &headers, &response, now);
-        Ok(response)
-    }
-
-    fn transfer(
-        &mut self,
-        url: &Url,
-        body: Option<(&str, &str, &[u8], &[(String, String)])>,
-        extra: &str,
-    ) -> Result<Response, String> {
-        // Only requests that are safe to send twice go on a reused connection.
-        let now = self.platform.now();
-        self.idle
-            .retain(|c| now.zip(c.since).is_none_or(|(n, s)| n - s < IDLE_SECONDS));
-        if body.is_none_or(|(m, ..)| matches!(m, "GET" | "HEAD"))
-            && let Some(i) = self
-                .idle
-                .iter()
-                .position(|c| c.https == url.is_https() && c.host == url.host && c.port == url.port)
-        {
-            let conn = self.idle.remove(i);
-            match self.exchange(conn, url, body, extra) {
-                Err(f) if f.unanswered => {}
-                other => return other.map_err(|f| f.error),
-            }
-        }
-        let conn = self.open(url)?;
-        self.exchange(conn, url, body, extra).map_err(|f| f.error)
-    }
-
     /// A ticket for this host within the current partition, removed.
-    fn take_ticket(&mut self, url: &Url) -> Option<Ticket> {
-        let partition = self.partition.as_deref()?;
+    fn take_ticket(&mut self, partition: Option<&str>, url: &Url) -> Option<Ticket> {
+        let partition = partition?;
         let now = self.platform.now()?;
         let i = self.tickets.iter().rposition(|(p, port, t)| {
             p == partition && *port == url.port && t.usable(&url.host, now)
@@ -574,209 +774,296 @@ impl<P: Platform> Client<P> {
     }
 
     /// Keeps what `stream` received; nothing while the partition is unknown.
-    fn keep_tickets(&mut self, port: u16, stream: &mut Stream<P::Conn>) {
+    fn keep_tickets(&mut self, partition: Option<&str>, port: u16, stream: &mut Stream<P::Conn>) {
         let Stream::Tls(t) = stream else {
             return;
         };
         for ticket in t.take_tickets() {
-            let Some(partition) = &self.partition else {
+            let Some(partition) = partition else {
                 return;
             };
             if self.tickets.len() >= MAX_TICKETS {
                 self.tickets.remove(0);
             }
-            self.tickets.push((partition.clone(), port, ticket));
+            self.tickets.push((partition.to_string(), port, ticket));
         }
     }
 
     fn open(&mut self, url: &Url) -> Result<Idle<P::Conn>, String> {
         let conn = self.platform.connect(&url.host, url.port)?;
-        let (stream, security) = if url.is_https() {
+        let tls = url.is_https().then(|| {
             let mut random = [0u8; 96];
             self.platform.random(&mut random);
-            let ticket = self.take_ticket(url);
-            let config = Config {
-                roots: &self.roots,
-                now: self.platform.now(),
-            };
-            let tls = TlsStream::connect(conn, &url.host, &config, &random, ticket)
+            let partition = self.partition.clone();
+            let ticket = self.take_ticket(partition.as_deref(), url);
+            (self.roots.clone(), self.platform.now(), random, ticket)
+        });
+        run(secure(
+            conn,
+            (url.host.clone(), url.port, url.is_https()),
+            tls,
+            false,
+        ))
+    }
+}
+
+/// What a fresh HTTPS connection needs: roots, time, randomness, ticket.
+type Handshake = (Rc<RootStore>, Option<i64>, [u8; 96], Option<Ticket>);
+type Post = (String, String, Vec<u8>, Vec<(String, String)>);
+
+/// Wraps a connected socket, running the TLS handshake for HTTPS.
+async fn secure<C: Transport>(
+    conn: C,
+    (host, port, https): (String, u16, bool),
+    tls: Option<Handshake>,
+    step: bool,
+) -> Result<Idle<C>, String> {
+    let (stream, security) = match tls {
+        Some((roots, now, random, ticket)) => {
+            let config = Config { roots: &roots, now };
+            let tls = TlsStream::connect_async(conn, &host, &config, &random, ticket, step)
+                .await
                 .map_err(|e: TlsError| e.to_string())?;
             let desc = tls::describe(&tls.info);
             (Stream::Tls(Box::new(tls)), desc)
-        } else {
-            (Stream::Plain(conn), String::from("sin cifrar (HTTP)"))
-        };
-        Ok(Idle {
-            https: url.is_https(),
-            host: url.host.clone(),
-            port: url.port,
-            stream,
-            security,
-            since: None,
-        })
-    }
-
-    fn exchange(
-        &mut self,
-        mut conn: Idle<P::Conn>,
-        url: &Url,
-        body: Option<(&str, &str, &[u8], &[(String, String)])>,
-        extra: &str,
-    ) -> Result<Response, Failed> {
-        let stream = &mut conn.stream;
-        let method = body.map(|(m, ..)| m).unwrap_or("GET");
-        let mut req = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,image/webp,image/svg+xml,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: es-ES,es;q=0.9,en;q=0.6\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n",
-            url.path,
-            url.authority()
-        );
-        req.push_str(extra);
-        if let Some(c) = self.cookies.header_for(url) {
-            req.push_str(&format!("Cookie: {c}\r\n"));
         }
-        if let Some((_, ct, data, headers)) = body {
-            for (name, value) in headers {
-                let lower = name.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "host" | "content-length" | "content-type" | "cookie" | "connection"
-                ) || name.contains(['\r', '\n'])
-                    || value.contains(['\r', '\n'])
-                {
-                    continue;
-                }
-                req.push_str(&format!("{name}: {value}\r\n"));
+        None => (Stream::Plain(conn), String::from("sin cifrar (HTTP)")),
+    };
+    Ok(Idle {
+        https,
+        host,
+        port,
+        stream,
+        security,
+        since: None,
+    })
+}
+
+enum Link<C: Transport> {
+    Idle(Idle<C>),
+    New(C, (String, u16, bool), Option<Handshake>),
+}
+
+struct Raw<C: Transport> {
+    conn: Idle<C>,
+    status: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// The connection may be reused.
+    clean: bool,
+    security: String,
+}
+
+/// One request and its response. Touches no client state, so that several
+/// can be in flight.
+async fn network<C: Transport>(
+    link: Link<C>,
+    bytes: Vec<u8>,
+    head_only: bool,
+    step: bool,
+    connecting: Rc<Cell<bool>>,
+) -> Result<Raw<C>, Failed> {
+    let failed = |unanswered, error| Failed {
+        unanswered,
+        unconnected: false,
+        cookies: Vec::new(),
+        error,
+    };
+    let mut conn = match link {
+        Link::Idle(conn) => conn,
+        Link::New(mut socket, target, tls) => {
+            if step {
+                poll_fn(|_| match socket.connected() {
+                    Ok(true) => Poll::Ready(Ok(())),
+                    Ok(false) => Poll::Pending,
+                    Err(e) => Poll::Ready(Err(e)),
+                })
+                .await
+                .map_err(|e| Failed {
+                    unconnected: true,
+                    ..failed(false, e)
+                })?;
+                connecting.set(false);
             }
-            req.push_str(&format!(
-                "Content-Type: {ct}\r\nContent-Length: {}\r\n",
-                data.len()
+            secure(socket, target, tls, step)
+                .await
+                .map_err(|e| failed(false, e))?
+        }
+    };
+    let stream = &mut conn.stream;
+    stream.write_all(&bytes).map_err(|e| failed(true, e))?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16384];
+    let header_end = loop {
+        if let Some(i) = find(&raw, b"\r\n\r\n") {
+            break i;
+        }
+        let n = stream
+            .read_step(&mut buf, step)
+            .await
+            .map_err(|e| failed(raw.is_empty(), e))?;
+        if n == 0 {
+            return Err(failed(
+                raw.is_empty(),
+                String::from("respuesta HTTP incompleta"),
             ));
         }
-        req.push_str("\r\n");
-        let mut bytes = req.into_bytes();
-        if let Some((_, _, data, _)) = body {
-            bytes.extend_from_slice(data);
+        raw.extend_from_slice(&buf[..n]);
+        if raw.len() > 256 * 1024 {
+            return Err(failed(
+                false,
+                String::from("cabeceras HTTP demasiado grandes"),
+            ));
         }
-        stream.write_all(&bytes).map_err(|error| Failed {
-            unanswered: true,
-            error,
-        })?;
-
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 16384];
-        let header_end = loop {
-            if let Some(i) = find(&raw, b"\r\n\r\n") {
-                break i;
-            }
-            let fail = |raw: &[u8], error| Failed {
-                unanswered: raw.is_empty(),
-                error,
-            };
-            let n = stream.read(&mut buf).map_err(|e| fail(&raw, e))?;
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut sp = status_line.splitn(3, ' ');
+    let version = sp.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(failed(false, format!("respuesta no HTTP: {status_line}")));
+    }
+    let status: u16 = sp
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| failed(false, String::from("código HTTP inválido")))?;
+    let reason = sp.next().unwrap_or("").to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((n, v)) = line.split_once(':') {
+            headers.push((n.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    // Cookies count even if the body then fails.
+    let answered = |error| Failed {
+        cookies: headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.clone())
+            .collect(),
+        ..failed(false, error)
+    };
+    let mut rest = raw[header_end + 4..].to_vec();
+    let get = |name: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    let chunked =
+        get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let length: Option<usize> = get("content-length").and_then(|v| v.parse().ok());
+    let no_body = head_only || status == 204 || status == 304 || (100..200).contains(&status);
+    // Reusable only if the body's end is known and nothing follows it.
+    let mut clean = version == "HTTP/1.1"
+        && !get("connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+    let body = if no_body {
+        clean &= status >= 200 && rest.is_empty();
+        Vec::new()
+    } else if chunked {
+        let (body, ended) = read_chunked(stream, rest, step).await.map_err(&answered)?;
+        clean &= ended;
+        body
+    } else {
+        let want = length.unwrap_or(usize::MAX);
+        while rest.len() < want {
+            let n = stream.read_step(&mut buf, step).await.map_err(&answered)?;
             if n == 0 {
-                return Err(fail(&raw, String::from("respuesta HTTP incompleta")));
+                if length.is_some() {
+                    return Err(answered(String::from("respuesta HTTP incompleta")));
+                }
+                break;
             }
-            raw.extend_from_slice(&buf[..n]);
-            if raw.len() > 256 * 1024 {
-                return Err(fail(&raw, String::from("cabeceras HTTP demasiado grandes")));
-            }
-        };
-        let answered = |error| Failed {
-            unanswered: false,
-            error,
-        };
-        let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-        let mut lines = head.split("\r\n");
-        let status_line = lines.next().unwrap_or("");
-        let mut sp = status_line.splitn(3, ' ');
-        let version = sp.next().unwrap_or("");
-        if !version.starts_with("HTTP/1.") {
-            return Err(answered(format!("respuesta no HTTP: {status_line}")));
-        }
-        let status: u16 = sp
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| answered(String::from("código HTTP inválido")))?;
-        let reason = sp.next().unwrap_or("").to_string();
-        let mut headers = Vec::new();
-        for line in lines {
-            if let Some((n, v)) = line.split_once(':') {
-                headers.push((n.trim().to_string(), v.trim().to_string()));
+            rest.extend_from_slice(&buf[..n]);
+            if rest.len() > MAX_BODY {
+                return Err(answered(format!(
+                    "página demasiado grande (más de {} MiB)",
+                    MAX_BODY >> 20
+                )));
             }
         }
-        for (n, v) in &headers {
-            if n.eq_ignore_ascii_case("set-cookie") {
-                self.cookies.store(url, v);
+        clean &= length == Some(rest.len());
+        rest.truncate(want.min(rest.len()));
+        rest
+    };
+    Ok(Raw {
+        conn,
+        status,
+        reason,
+        headers,
+        body,
+        clean,
+        security: String::new(),
+    })
+}
+
+struct Hop<C: Transport> {
+    net: Pin<Box<dyn Future<Output = Result<Raw<C>, Failed>>>>,
+    fd: i32,
+    connecting: Rc<Cell<bool>>,
+    reused: bool,
+    deadline: Option<i64>,
+}
+
+/// A request in flight. Dropping it cancels it and closes its connection.
+pub struct Pending<C: Transport> {
+    url: Url,
+    post: Option<Post>,
+    redirects: usize,
+    partition: Option<String>,
+    /// Cache key, request headers and validators of a cacheable request.
+    cached: Option<(String, Vec<(String, String)>, String)>,
+    now: Option<i64>,
+    step: bool,
+    hop: Option<Hop<C>>,
+    done: Option<Result<Response, String>>,
+}
+
+impl<C: Transport + 'static> Pending<C> {
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// The descriptor to wait on; -1 means poll again at once.
+    pub fn fd(&self) -> i32 {
+        self.hop.as_ref().map_or(-1, |h| h.fd)
+    }
+
+    /// Wait for writability (a connect in progress), not readability.
+    pub fn wants_write(&self) -> bool {
+        self.hop.as_ref().is_some_and(|h| h.connecting.get())
+    }
+
+    /// Advances without blocking on reads; the result is returned once.
+    pub fn poll<P: Platform<Conn = C>>(
+        &mut self,
+        client: &mut Client<P>,
+    ) -> Option<Result<Response, String>> {
+        loop {
+            if let Some(result) = self.done.take() {
+                return Some(result);
             }
-        }
-        let mut rest = raw[header_end + 4..].to_vec();
-        let get = |name: &str| {
-            headers
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.clone())
-        };
-        let chunked =
-            get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        let length: Option<usize> = get("content-length").and_then(|v| v.parse().ok());
-        let no_body =
-            method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
-        // Reusable only if the body's end is known and nothing follows it.
-        let mut clean = version == "HTTP/1.1"
-            && !get("connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-        let body = if no_body {
-            clean &= status >= 200 && rest.is_empty();
-            Vec::new()
-        } else if chunked {
-            let (body, ended) = read_chunked(stream, rest).map_err(answered)?;
-            clean &= ended;
-            body
-        } else {
-            let want = length.unwrap_or(usize::MAX);
-            while rest.len() < want {
-                let n = stream.read(&mut buf).map_err(answered)?;
-                if n == 0 {
-                    if length.is_some() {
-                        return Err(answered(String::from("respuesta HTTP incompleta")));
+            let hop = self.hop.as_mut()?;
+            let mut cx = Context::from_waker(Waker::noop());
+            match hop.net.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => {
+                    let reused = hop.reused;
+                    self.hop = None;
+                    client.complete(self, out, reused);
+                }
+                Poll::Pending => {
+                    let late = client.platform.now().zip(hop.deadline);
+                    if late.is_some_and(|(now, end)| now >= end) {
+                        self.hop = None;
+                        return Some(Err(String::from("tiempo de espera agotado")));
                     }
-                    break;
-                }
-                rest.extend_from_slice(&buf[..n]);
-                if rest.len() > MAX_BODY {
-                    return Err(answered(format!(
-                        "página demasiado grande (más de {} MiB)",
-                        MAX_BODY >> 20
-                    )));
+                    return None;
                 }
             }
-            clean &= length == Some(rest.len());
-            rest.truncate(want.min(rest.len()));
-            rest
-        };
-        let security = conn.security.clone();
-        self.keep_tickets(conn.port, &mut conn.stream);
-        if clean {
-            if self.idle.len() >= MAX_IDLE {
-                self.idle.remove(0);
-            }
-            conn.since = self.platform.now();
-            self.idle.push(conn);
-        } else if let Stream::Tls(t) = &mut conn.stream {
-            t.close();
         }
-        let body = if body.is_empty() {
-            body
-        } else {
-            decode_body(get("content-encoding").as_deref(), body).map_err(answered)?
-        };
-        Ok(Response {
-            url: url.clone(),
-            status,
-            reason,
-            headers,
-            body,
-            security,
-        })
     }
 }
 
@@ -784,9 +1071,10 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn read_chunked<C: Transport>(
+async fn read_chunked<C: Transport>(
     stream: &mut Stream<C>,
     mut data: Vec<u8>,
+    step: bool,
 ) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     let mut buf = [0u8; 16384];
@@ -797,7 +1085,7 @@ fn read_chunked<C: Transport>(
             if let Some(i) = find(&data[pos..], b"\r\n") {
                 break pos + i;
             }
-            let n = stream.read(&mut buf)?;
+            let n = stream.read_step(&mut buf, step).await?;
             if n == 0 {
                 return Err(String::from("respuesta HTTP incompleta"));
             }
@@ -821,7 +1109,7 @@ fn read_chunked<C: Transport>(
         }
         let start = line_end + 2;
         while data.len() < start + size + 2 {
-            let n = stream.read(&mut buf)?;
+            let n = stream.read_step(&mut buf, step).await?;
             if n == 0 {
                 return Err(String::from("respuesta HTTP incompleta"));
             }
@@ -880,7 +1168,14 @@ mod tests {
     #[test]
     fn truncated_chunked_body_is_an_error() {
         for data in [&b"5\r\nho"[..], b"2\r\nho\r\n"] {
-            assert!(read_chunked(&mut Stream::Plain(Closed), data.to_vec()).is_err());
+            assert!(
+                run(read_chunked(
+                    &mut Stream::Plain(Closed),
+                    data.to_vec(),
+                    false
+                ))
+                .is_err()
+            );
         }
     }
 
@@ -1000,5 +1295,51 @@ mod tests {
         );
         jar.store(&u, "NID=gone; Max-Age=0");
         assert_eq!(jar.header_for(&u).unwrap(), "SOCS=abc");
+    }
+
+    /// A connection that never has data; counts how often one is closed.
+    struct Silent(Rc<Cell<u32>>);
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    impl Transport for Silent {
+        fn read(&mut self, _: &mut [u8]) -> Result<usize, String> {
+            Err(String::from("read would block"))
+        }
+        fn write_all(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn ready(&mut self) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+    struct Quiet(Rc<Cell<u32>>, Rc<Cell<i64>>);
+    impl Platform for Quiet {
+        type Conn = Silent;
+        fn connect(&mut self, _: &str, _: u16) -> Result<Silent, String> {
+            Ok(Silent(self.0.clone()))
+        }
+        fn random(&mut self, _: &mut [u8]) {}
+        fn now(&self) -> Option<i64> {
+            Some(self.1.get())
+        }
+    }
+
+    #[test]
+    fn pending_waits_then_times_out_or_is_cancelled() {
+        let (closed, clock) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let platform = Quiet(closed.clone(), clock.clone());
+        let mut client = Client::new(platform, RootStore::default());
+        let url = Url::parse("http://a.test/").unwrap();
+        let mut pending = client.start(&url);
+        assert!(pending.poll(&mut client).is_none());
+        clock.set(HOP_SECONDS);
+        assert!(pending.poll(&mut client).unwrap().is_err());
+        assert_eq!(closed.get(), 1);
+        let cancelled = client.start(&url);
+        drop(cancelled);
+        assert_eq!(closed.get(), 2);
     }
 }

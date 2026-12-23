@@ -19,6 +19,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::future::{Future, poll_fn};
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 
 /// A byte stream (a TCP connection), supplied by the platform.
 pub trait Transport {
@@ -29,6 +32,36 @@ pub trait Transport {
     /// yes, and then block.
     fn ready(&mut self) -> Result<bool, String> {
         Ok(true)
+    }
+    /// Whether a connection begun with `Platform::connect_start` is up.
+    fn connected(&mut self) -> Result<bool, String> {
+        Ok(true)
+    }
+    /// The descriptor to poll, or -1.
+    fn descriptor(&self) -> i32 {
+        -1
+    }
+}
+
+/// Waits for data: with `step` the future is pending until `io` has some,
+/// otherwise the read that follows blocks under the socket's own timeout.
+pub(crate) async fn readable<T: Transport>(io: &mut T, step: bool) -> Result<(), String> {
+    poll_fn(|_| match if step { io.ready() } else { Ok(true) } {
+        Ok(true) => Poll::Ready(Ok(())),
+        Ok(false) => Poll::Pending,
+        Err(e) => Poll::Ready(Err(e)),
+    })
+    .await
+}
+
+/// Runs a future whose reads block, so it never stays pending.
+pub(crate) fn run<F: Future>(f: F) -> F::Output {
+    let mut f = pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
     }
 }
 
@@ -303,6 +336,8 @@ impl Ticket {
 }
 
 pub struct TlsStream<T: Transport> {
+    /// Reads wait as futures instead of blocking.
+    pub(crate) step: bool,
     io: T,
     raw: Vec<u8>,
     read_prot: Option<Protection>,
@@ -514,6 +549,7 @@ impl<'a> Cursor<'a> {
 impl<T: Transport> TlsStream<T> {
     fn new(io: T) -> Self {
         Self {
+            step: false,
             io,
             raw: Vec::new(),
             read_prot: None,
@@ -580,11 +616,24 @@ impl<T: Transport> TlsStream<T> {
     pub fn connect(
         io: T,
         host: &str,
-        config: &Config,
+        config: &Config<'_>,
         random: &[u8; 96],
         ticket: Option<Ticket>,
     ) -> Result<Self, TlsError> {
+        run(Self::connect_async(io, host, config, random, ticket, false))
+    }
+
+    /// The handshake as resumable steps (see `readable`).
+    pub(crate) async fn connect_async(
+        io: T,
+        host: &str,
+        config: &Config<'_>,
+        random: &[u8; 96],
+        ticket: Option<Ticket>,
+        step: bool,
+    ) -> Result<Self, TlsError> {
         let mut s = Self::new(io);
+        s.step = step;
         s.host = String::from(host);
         s.now = config.now;
         let mut ticket = ticket.filter(|t| config.now.is_some_and(|n| t.usable(host, n)));
@@ -606,7 +655,7 @@ impl<T: Transport> TlsStream<T> {
         s.io.write_all(&rec).map_err(TlsError::Io)?;
 
         // ServerHello, possibly after one HelloRetryRequest.
-        let mut sh = s.next_handshake()?;
+        let mut sh = s.next_handshake().await?;
         let mut retry_suite = None;
         if sh[0] == HS_SERVER_HELLO && sh.get(6..38) == Some(&HRR_RANDOM[..]) {
             let (id, group, cookie) = parse_hrr(&sh)?;
@@ -651,7 +700,7 @@ impl<T: Transport> TlsStream<T> {
             rec.extend_from_slice(&second);
             s.io.write_all(&rec).map_err(TlsError::Io)?;
             transcript.extend_from_slice(&second);
-            sh = s.next_handshake()?;
+            sh = s.next_handshake().await?;
         }
         if sh[0] != HS_SERVER_HELLO {
             return Err(TlsError::Protocol("se esperaba ServerHello"));
@@ -742,7 +791,7 @@ impl<T: Transport> TlsStream<T> {
         // CertificateVerify, Finished.
         let mut certs: Vec<Certificate> = Vec::new();
         loop {
-            let msg = s.next_handshake()?;
+            let msg = s.next_handshake().await?;
             match msg[0] {
                 HS_ENCRYPTED_EXTENSIONS => {
                     let mut c = Cursor { d: &msg[4..] };
@@ -841,7 +890,7 @@ impl<T: Transport> TlsStream<T> {
     }
 
     /// Reads one record: (content type, plaintext).
-    fn read_record(&mut self) -> Result<(u8, Vec<u8>), TlsError> {
+    async fn read_record(&mut self) -> Result<(u8, Vec<u8>), TlsError> {
         loop {
             if self.raw.len() >= 5 {
                 let len = ((self.raw[3] as usize) << 8) | self.raw[4] as usize;
@@ -865,6 +914,9 @@ impl<T: Transport> TlsStream<T> {
                 }
             }
             let mut buf = [0u8; 8192];
+            readable(&mut self.io, self.step)
+                .await
+                .map_err(TlsError::Io)?;
             let n = self.io.read(&mut buf).map_err(TlsError::Io)?;
             if n == 0 {
                 return Err(TlsError::Io("el servidor cerró la conexión".to_string()));
@@ -874,7 +926,7 @@ impl<T: Transport> TlsStream<T> {
     }
 
     /// Next complete handshake message (type, u24 length, body).
-    fn next_handshake(&mut self) -> Result<Vec<u8>, TlsError> {
+    async fn next_handshake(&mut self) -> Result<Vec<u8>, TlsError> {
         loop {
             if self.hs_buf.len() >= 4 {
                 let len = ((self.hs_buf[1] as usize) << 16)
@@ -887,7 +939,7 @@ impl<T: Transport> TlsStream<T> {
                     return Ok(self.hs_buf.drain(..4 + len).collect());
                 }
             }
-            let (kind, data) = self.read_record()?;
+            let (kind, data) = self.read_record().await?;
             match kind {
                 CONTENT_HANDSHAKE => self.hs_buf.extend_from_slice(&data),
                 CONTENT_ALERT => return Err(TlsError::Alert(data.get(1).copied().unwrap_or(0))),
@@ -914,12 +966,13 @@ impl<T: Transport> TlsStream<T> {
     /// Whether `read` would return at once: takes what the socket has and
     /// processes whole records until there is application data.
     pub fn ready(&mut self) -> Result<bool, TlsError> {
+        self.step = false; // only whole records are processed below
         loop {
             if self.closed || self.plain_pos < self.plain.len() {
                 return Ok(true);
             }
             if self.record_buffered() {
-                self.process_record()?;
+                run(self.process_record())?;
                 continue;
             }
             if !self.io.ready().map_err(TlsError::Io)? {
@@ -937,11 +990,16 @@ impl<T: Transport> TlsStream<T> {
     /// Reads decrypted application data; `Ok(0)` only at close_notify. A bare
     /// TCP close is an error: it may be an attacker truncating the data.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
+        self.step = false;
+        run(self.read_async(buf))
+    }
+
+    pub(crate) async fn read_async(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
         while self.plain_pos >= self.plain.len() {
             if self.closed {
                 return Ok(0);
             }
-            self.process_record()?;
+            self.process_record().await?;
         }
         let n = buf.len().min(self.plain.len() - self.plain_pos);
         buf[..n].copy_from_slice(&self.plain[self.plain_pos..self.plain_pos + n]);
@@ -950,8 +1008,8 @@ impl<T: Transport> TlsStream<T> {
     }
 
     /// Reads and handles one record after the handshake.
-    fn process_record(&mut self) -> Result<(), TlsError> {
-        let (kind, data) = self.read_record()?;
+    async fn process_record(&mut self) -> Result<(), TlsError> {
+        let (kind, data) = self.read_record().await?;
         match kind {
             CONTENT_APPDATA => {
                 self.plain = data;
@@ -1148,5 +1206,36 @@ mod tests {
             hex(&hs),
             "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"
         );
+    }
+
+    /// Hands out its chunks one at a time; not ready once they run out.
+    struct Trickle(alloc::vec::Vec<alloc::vec::Vec<u8>>);
+    impl Transport for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+            let chunk = self.0.remove(0);
+            buf[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+        fn write_all(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn ready(&mut self) -> Result<bool, String> {
+            Ok(!self.0.is_empty())
+        }
+    }
+
+    #[test]
+    fn partial_record_stays_pending_until_complete() {
+        let io = Trickle(alloc::vec![alloc::vec![22, 3, 3, 0]]);
+        let mut tls = TlsStream::new(io);
+        tls.step = true;
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut record = pin!(tls.read_record());
+            assert!(record.as_mut().poll(&mut cx).is_pending());
+        }
+        tls.io.0.push(alloc::vec![2, 9, 8]);
+        let record = pin!(tls.read_record()).poll(&mut cx);
+        assert!(matches!(record, Poll::Ready(Ok((22, body))) if body == [9, 8]));
     }
 }
