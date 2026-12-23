@@ -6,6 +6,7 @@ All notable changes to IRON OS. Dates are UTC.
 
 ### Added
 
+- Networking: HTTP requests can run without blocking and in parallel (16 in all, 6 per host), cancelled on navigation; binary WebSocket send.
 - Desktop chrome: bars, titles, launcher, menus, file and settings windows use IRON Sans;
   the terminal keeps the monospace font.
 - Rounded items, popups and list selection; minimize and close sit inside the

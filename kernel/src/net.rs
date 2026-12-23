@@ -3314,6 +3314,54 @@ mod tests {
         t.received.iter().copied().collect()
     }
 
+    /// A data segment from the peer of `connection()`.
+    fn deliver_segment(stack: &mut Stack, seq: u32, data: &[u8]) {
+        let mut b = vec![0u8; 20];
+        b[..2].copy_from_slice(&45678u16.to_be_bytes());
+        b[2..4].copy_from_slice(&40000u16.to_be_bytes());
+        b[4..8].copy_from_slice(&seq.to_be_bytes());
+        b[12] = 0x50;
+        b[13] = 0x18;
+        b.extend_from_slice(data);
+        stack.tcp_input(Addr::V4(LOOPBACK), Addr::V4([10, 0, 2, 2]), &b);
+    }
+
+    fn ack_due(stack: &Stack) -> Option<u64> {
+        match &stack.sockets[0] {
+            Socket::Tcp(t) => t.ack_due,
+            _ => panic!("not a connection"),
+        }
+    }
+
+    #[test]
+    fn every_second_segment_is_acknowledged_at_once() {
+        let mut stack = Stack::new(None, || 1000);
+        stack.sockets = vec![Socket::Tcp(connection())];
+        deliver_segment(&mut stack, 100, b"hello");
+        assert_eq!(ack_due(&stack), Some(1000 + ACK_DELAY_MS));
+        deliver_segment(&mut stack, 105, b"world");
+        assert_eq!(ack_due(&stack), None);
+        // Out of order: acknowledged at once.
+        deliver_segment(&mut stack, 200, b"later");
+        assert_eq!(ack_due(&stack), None);
+    }
+
+    #[test]
+    fn unread_data_of_all_connections_is_capped() {
+        let mut stack = Stack::new(None, || 0);
+        stack.sockets = vec![Socket::Tcp(connection())];
+        for port in 0..(RECV_BUDGET / RECV_WINDOW) as u16 {
+            let mut t = connection();
+            t.local_port = 1000 + port;
+            t.received.resize(RECV_WINDOW, 0);
+            stack.sockets.push(Socket::Tcp(t));
+        }
+        // Over budget: a connection still gets its floor, and no more.
+        deliver_segment(&mut stack, 100, &vec![0; RECV_FLOOR]);
+        deliver_segment(&mut stack, 100 + RECV_FLOOR as u32, b"more");
+        assert_eq!(stack.tcp_buffered(), RECV_BUDGET + RECV_FLOOR);
+    }
+
     #[test]
     fn in_order_data_is_delivered_immediately() {
         let mut t = connection();

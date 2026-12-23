@@ -283,6 +283,7 @@ fn address_of(arg: &str) -> String {
 struct LinuxLoader {
     client: Option<iron_net::http::Client<net::LinuxNet>>,
     sockets: Vec<(u32, JsSocket<net::Tcp>)>,
+    fetches: iron_net::http::Batch<net::Tcp>,
     /// Terminal row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
@@ -300,18 +301,40 @@ impl LinuxLoader {
         unsafe extern "C" {
             fn poll(fds: *mut PollFd, count: std::ffi::c_ulong, timeout: i32) -> i32;
         }
-        let watch = |fd| PollFd {
+        let watch = |fd, write: bool| PollFd {
             fd,
-            events: 1, // POLLIN
+            events: if write { 4 } else { 1 }, // POLLOUT or POLLIN
             revents: 0,
         };
-        let mut fds = vec![watch(input)];
+        let mut fds = vec![watch(input, false)];
         let sockets = self.sockets.iter().filter_map(|(_, s)| s.connection());
-        fds.extend(sockets.map(|c| watch(c.as_raw_fd())));
-        let timeout = if busy { 0 } else { -1 };
+        fds.extend(sockets.map(|c| watch(c.as_raw_fd(), false)));
+        let waits = self.fetches.waits();
+        fds.extend(waits.map(|(fd, write)| watch(fd, write)));
+        let timeout = if busy || self.fetches.waits().any(|w| w.0 < 0) {
+            0
+        } else if self.fetches.waits().next().is_some() {
+            1000 // fetches have deadlines
+        } else {
+            -1
+        };
         // SAFETY: `fds` is a live array of `fds.len()` `struct pollfd`.
         unsafe { poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         fds[0].revents != 0
+    }
+
+    /// Checks that `url` can be fetched and sets up the client.
+    fn prepare(&mut self, url: &str) -> Result<iron_net::url::Url, String> {
+        let parsed =
+            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
+        let client = self.client.get_or_insert_with(net::client);
+        if client.roots.is_empty() && parsed.is_https() {
+            return Err(format!(
+                "no hay certificados raíz de confianza ({})",
+                net::ROOTS_PATH
+            ));
+        }
+        Ok(parsed)
     }
 
     fn new(status_row: Option<usize>) -> Self {
@@ -319,8 +342,30 @@ impl LinuxLoader {
             client: None,
             status_row,
             sockets: Vec::new(),
+            fetches: Default::default(),
         }
     }
+}
+
+/// What the browser gets for a response.
+fn fetched(r: iron_net::http::Response) -> Result<browser::Fetched, String> {
+    let content_type = r.content_type();
+    let text = if content_type.starts_with("text/")
+        || content_type.contains("html")
+        || content_type.contains("xml")
+    {
+        r.text().into_bytes()
+    } else {
+        r.body.clone()
+    };
+    Ok(browser::Fetched {
+        url: r.url.to_string(),
+        status: r.status,
+        content_type,
+        body: text,
+        security: r.security,
+        headers: r.headers.clone(),
+    })
 }
 
 impl Loader for LinuxLoader {
@@ -351,39 +396,34 @@ impl Loader for LinuxLoader {
         url: &str,
         post: Option<&browser::Post>,
     ) -> Result<browser::Fetched, String> {
-        let parsed =
-            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
+        let parsed = self.prepare(url)?;
         let client = self.client.get_or_insert_with(net::client);
-        if client.roots.is_empty() && parsed.is_https() {
-            return Err(format!(
-                "no hay certificados raíz de confianza ({})",
-                net::ROOTS_PATH
-            ));
-        }
         let body = post.map(|p| iron_net::http::Body {
             method: &p.method,
             content_type: &p.content_type,
             data: &p.body,
             headers: &p.headers,
         });
-        let r = client.fetch(&parsed, body)?;
-        let content_type = r.content_type();
-        let text = if content_type.starts_with("text/")
-            || content_type.contains("html")
-            || content_type.contains("xml")
-        {
-            r.text().into_bytes()
-        } else {
-            r.body.clone()
+        fetched(client.fetch(&parsed, body)?)
+    }
+
+    fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
+        let parsed = match self.prepare(url) {
+            Ok(parsed) => parsed,
+            Err(e) => return Some(Err(e)),
         };
-        Ok(browser::Fetched {
-            url: r.url.to_string(),
-            status: r.status,
-            content_type,
-            body: text,
-            security: r.security,
-            headers: r.headers.clone(),
-        })
+        let client = self.client.get_or_insert_with(net::client);
+        self.fetches.start(client, id, parsed);
+        None
+    }
+
+    fn poll_fetch(&mut self, id: u32) -> Option<Result<browser::Fetched, String>> {
+        let client = self.client.as_mut()?;
+        Some(self.fetches.poll(client, id)?.and_then(fetched))
+    }
+
+    fn cancel_all(&mut self) {
+        self.fetches.clear();
     }
 
     fn cookies(&mut self, url: &str) -> String {
@@ -406,6 +446,8 @@ impl Loader for LinuxLoader {
         let parsed = iron_net::url::Url::parse(url);
         let client = self.client.get_or_insert_with(net::client);
         client.set_top_level(parsed.as_ref());
+        // Navigating away: nothing in flight is wanted any more.
+        self.fetches.clear();
     }
 
     fn websocket(
@@ -429,6 +471,12 @@ impl Loader for LinuxLoader {
         if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
             // A full queue drops the message.
             let _ = socket.send(false, text.as_bytes());
+        }
+    }
+
+    fn websocket_send_binary(&mut self, id: u32, data: &[u8]) {
+        if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
+            let _ = socket.send(true, data);
         }
     }
 

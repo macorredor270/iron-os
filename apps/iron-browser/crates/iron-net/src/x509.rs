@@ -4,6 +4,7 @@
 use crate::der::{self, DerError, Reader};
 use crate::ec::{self, Curve};
 use crate::rsa::{HashAlg, PublicKey};
+use crate::tls::{run, yield_now};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -352,6 +353,17 @@ pub fn verify_chain(
     roots: &RootStore,
     now: Option<i64>,
 ) -> Result<(), CertError> {
+    run(verify_chain_steps(chain, host, roots, now, false))
+}
+
+/// `verify_chain`, yielding before each signature when `step`.
+pub(crate) async fn verify_chain_steps(
+    chain: &[Certificate],
+    host: &str,
+    roots: &RootStore,
+    now: Option<i64>,
+    step: bool,
+) -> Result<(), CertError> {
     let leaf = chain.first().ok_or(CertError::Malformed)?;
     if !leaf.matches_host(host) {
         return Err(CertError::NameMismatch);
@@ -374,6 +386,7 @@ pub fn verify_chain(
         // A trust anchor that issued the current certificate ends the chain.
         let mut last_error = CertError::UnknownIssuer;
         for root in roots.roots.iter().filter(|r| r.subject == current.issuer) {
+            yield_now(step).await;
             match root.key.as_ref().map(|k| current.verify_signed_by(k)) {
                 Some(Ok(())) => return Ok(()),
                 Some(Err(e)) => last_error = e,
@@ -388,6 +401,7 @@ pub fn verify_chain(
             return Err(last_error);
         };
         let key = next.key.as_ref().ok_or(CertError::UnsupportedAlgorithm)?;
+        yield_now(step).await;
         current.verify_signed_by(key)?;
         current = next;
     }
