@@ -783,6 +783,21 @@ impl Desktop {
         }
     }
 
+    /// One turn of the event loop of every browser window: page timers and
+    /// sockets. True if one of them redrew.
+    pub fn tick_pages(&mut self, loader: &mut dyn Loader) -> bool {
+        let mut redrawn = false;
+        for window in &mut self.windows {
+            if let Content::Browser(gui) = &mut window.content
+                && gui.browser.tick(loader)
+            {
+                window.dirty = true;
+                redrawn = true;
+            }
+        }
+        redrawn
+    }
+
     /// Milliseconds until [`Desktop::tick`] has something to do.
     pub fn pending_ms(&self) -> Option<u64> {
         let layout = self.hold.then(|| self.relaid + RELAYOUT_MS);

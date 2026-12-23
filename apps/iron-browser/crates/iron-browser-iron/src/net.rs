@@ -555,7 +555,7 @@ impl Dial {
     }
 }
 
-fn random_fill(buf: &mut [u8]) -> bool {
+pub(crate) fn random_fill(buf: &mut [u8]) -> bool {
     let mut done = 0;
     while done < buf.len() {
         // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer

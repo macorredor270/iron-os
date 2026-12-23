@@ -307,7 +307,10 @@ impl LinuxLoader {
             revents: 0,
         };
         let mut fds = vec![watch(input, false)];
-        let sockets = self.sockets.iter().filter_map(|(_, s)| s.connection());
+        // A negative `input` waits for downloads only: an unread socket
+        // message would otherwise end every sleep at once.
+        let sockets = self.sockets.iter().filter(|_| input >= 0);
+        let sockets = sockets.filter_map(|(_, s)| s.connection());
         fds.extend(sockets.map(|c| watch(c.as_raw_fd(), false)));
         let waits = self.fetches.waits();
         fds.extend(waits.map(|(fd, write)| watch(fd, write)));
@@ -407,6 +410,17 @@ impl Loader for LinuxLoader {
             headers: &p.headers,
         });
         fetched(client.fetch(&parsed, body)?)
+    }
+
+    fn random(&mut self, buffer: &mut [u8]) -> bool {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(buffer))
+            .is_ok()
+    }
+
+    fn wait_fetch(&mut self) {
+        self.wait(-1, false);
     }
 
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {

@@ -205,6 +205,23 @@ impl Loader for VfsLoader {
         fetched(client.fetch(&parsed, body)?)
     }
 
+    fn random(&mut self, buffer: &mut [u8]) -> bool {
+        // getrandom is in the IRON kernel's table too.
+        net::random_fill(buffer)
+    }
+
+    fn wait_fetch(&mut self) {
+        let fetches = self.fetches.waits().filter(|w| w.0 >= 0);
+        let mut fds: Vec<sys::PollFd> = fetches
+            .map(|(fd, write)| sys::PollFd {
+                fd: fd as i32,
+                events: if write { sys::POLLOUT } else { sys::POLLIN },
+                revents: 0,
+            })
+            .collect();
+        let _ = sys::ppoll(&mut fds, self.wait_limit(false));
+    }
+
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
         let parsed = match self.prepare(url) {
             Ok(parsed) => parsed,

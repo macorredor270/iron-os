@@ -373,6 +373,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                 revents: 0,
             });
         }
+        fds.extend(loader.socket_fds().map(|(fd, write)| sys::PollFd {
+            fd: fd as i32,
+            events: if write { sys::POLLOUT } else { sys::POLLIN },
+            revents: 0,
+        }));
         // Sleep until the clock changes, or a second when meters are shown.
         let mut wait = if desktop.wants_meters() || !zombies.is_empty() {
             1000
@@ -387,6 +392,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         // Do not sleep while a folder is still being read.
         if !listings.is_empty() {
             wait = 0;
+        }
+        // Pages in browser windows: their timers, sockets and deadlines.
+        let busy = desktop.tick_pages(loader);
+        if let Some(limit) = loader.wait_limit(busy) {
+            wait = wait.min(limit);
         }
         let _ = sys::ppoll(&mut fds, Some(wait));
         if let Ok(t) = sys::clock_gettime(CLOCK_MONOTONIC) {
