@@ -52,6 +52,8 @@ pub enum DisplayItem {
         /// Below 255 the items up to the matching `ClipEnd` are an `opacity`
         /// group, blended as a whole.
         alpha: u8,
+        /// Corner radii that images inside are cut to (backgrounds).
+        radius: [i32; 4],
     },
     /// Ends the innermost `Clip`.
     ClipEnd,
@@ -191,6 +193,7 @@ fn paint_box(
         list.push(DisplayItem::Clip {
             rect: ink(b),
             alpha,
+            radius: [0; 4],
         });
     }
     if b.style.visible {
@@ -201,6 +204,7 @@ fn paint_box(
         list.push(DisplayItem::Clip {
             rect: b.padding_box(),
             alpha: 255,
+            radius: [0; 4],
         });
     }
     for child in b.paint_order() {
@@ -265,11 +269,27 @@ fn push_gradient(
     }
 }
 
+/// How much of pixel (`x`, `y`) lies inside the rounded corners of `rect`.
+fn coverage(rect: Rect, radius: [i32; 4], x: i32, y: i32) -> f32 {
+    let half = (rect.w.min(rect.h) / 2).max(0);
+    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    let (left, top) = (px - rect.x as f32, py - rect.y as f32);
+    let (right, bottom) = (rect.w as f32 - left, rect.h as f32 - top);
+    let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
+    for (r, (dx, dy)) in radius.into_iter().zip(corners) {
+        let r = r.clamp(0, half) as f32;
+        if dx < r && dy < r {
+            let d = iron_font::math::sqrt((r - dx) * (r - dx) + (r - dy) * (r - dy));
+            return (r - d + 0.5).clamp(0.0, 1.0);
+        }
+    }
+    1.0
+}
+
 /// Most tiles one background layer paints.
 const MAX_TILES: i64 = 1024;
 
 /// The `url()` layers of `b`, bottom first, and a gradient listed above them.
-// shortcut: images are clipped to the box, not to its rounded corners.
 fn push_layers(
     list: &mut Vec<DisplayItem>,
     b: &LayoutBox,
@@ -313,6 +333,7 @@ fn push_layers(
         list.push(DisplayItem::Clip {
             rect: bb,
             alpha: 255,
+            radius,
         });
         for row in 0..rows {
             for column in 0..columns {
@@ -518,6 +539,7 @@ fn paint_content(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>)
         list.push(DisplayItem::Clip {
             rect: b.padding_box(),
             alpha: 255,
+            radius: [0; 4],
         });
     }
     match &b.marker {
@@ -748,6 +770,7 @@ pub struct Canvas {
     glyphs: BTreeMap<(char, i32, bool), Option<Rc<iron_font::Coverage>>>,
     /// Current clip rectangle (`overflow: hidden`), intersected with the canvas.
     clip: Option<Rect>,
+    round: Option<(Rect, [i32; 4])>,
     /// Open clips, so `Clip`/`ClipEnd` work even when each item is painted
     /// with its own `paint` call (the graphical interfaces do that).
     clips: Vec<Rect>,
@@ -781,6 +804,7 @@ impl Canvas {
             pixels,
             glyphs: BTreeMap::new(),
             clip: None,
+            round: None,
             clips: Vec::new(),
             groups: Vec::new(),
         })
@@ -1111,7 +1135,10 @@ impl Canvas {
                     let bottom = c[k] as u32 * (256 - fx) + d[k] as u32 * fx;
                     px[k] = (top * (256 - fy) + bottom * fy) >> 16;
                 }
-                let alpha = px[3];
+                let alpha = match self.round {
+                    Some((r, radius)) => (px[3] as f32 * coverage(r, radius, x, y)) as u32,
+                    None => px[3],
+                };
                 if alpha == 0 {
                     continue;
                 }
@@ -1168,16 +1195,25 @@ impl Canvas {
     pub fn paint(&mut self, list: &[DisplayItem]) {
         for item in list {
             match item {
-                DisplayItem::Clip { rect, alpha } => {
+                DisplayItem::Clip {
+                    rect,
+                    alpha,
+                    radius,
+                } => {
                     self.begin_group(*rect, *alpha);
                     let clipped = match self.clip {
                         Some(current) => intersect(current, *rect),
                         None => *rect,
                     };
+                    if *radius != [0; 4] {
+                        self.round = Some((*rect, *radius));
+                    }
                     self.clips.push(clipped);
                     self.clip = Some(clipped);
                 }
                 DisplayItem::ClipEnd => {
+                    // A rounded clip only ever holds background tiles.
+                    self.round = None;
                     self.end_group();
                     self.clips.pop();
                     self.clip = self.clips.last().copied();
@@ -1402,7 +1438,11 @@ mod tests {
             h: 4,
         };
         c.paint(&[
-            DisplayItem::Clip { rect, alpha: 128 },
+            DisplayItem::Clip {
+                rect,
+                alpha: 128,
+                radius: [0; 4],
+            },
             DisplayItem::Rect { rect, color: RED },
             DisplayItem::Rect { rect, color: RED },
             DisplayItem::ClipEnd,
@@ -1646,6 +1686,7 @@ mod tests {
                     h: 5,
                 },
                 alpha: 255,
+                radius: [0; 4],
             },
             DisplayItem::Rect {
                 rect: Rect {
@@ -1675,6 +1716,7 @@ mod tests {
                 h: 5,
             },
             alpha: 255,
+            radius: [0; 4],
         }]);
         c.paint(&[DisplayItem::Rect {
             rect: Rect {
@@ -1696,6 +1738,7 @@ mod tests {
         let clip = |x, y, w, h| DisplayItem::Clip {
             rect: Rect { x, y, w, h },
             alpha: 255,
+            radius: [0; 4],
         };
         c.paint(&[
             clip(0, 0, 10, 10),
@@ -1715,5 +1758,54 @@ mod tests {
         assert_eq!(c.pixel(2, 2), [255, 255, 255]);
         assert_eq!(c.pixel(7, 7), [0, 0, 0]);
         assert_eq!(c.pixel(12, 12), [255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::*;
+
+    #[test]
+    fn radius_and_object_position_reach_the_display_list() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 20,
+        };
+        assert_eq!(coverage(rect, [8, 0, 0, 0], 0, 0), 0.0);
+        assert_eq!(coverage(rect, [8, 0, 0, 0], 19, 0), 1.0);
+        assert_eq!(coverage(rect, [8; 4], 10, 10), 1.0);
+    }
+
+    #[test]
+    fn background_images_are_cut_to_rounded_corners() {
+        let red = Rc::new(Image {
+            width: 1,
+            height: 1,
+            rgba: alloc::vec![255, 0, 0, 255],
+        });
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 20,
+        };
+        let mut canvas = Canvas::new(20, 20, Color::TRANSPARENT).unwrap();
+        canvas.paint(&[
+            DisplayItem::Clip {
+                rect,
+                alpha: 255,
+                radius: [8; 4],
+            },
+            DisplayItem::Image {
+                rect,
+                image: red,
+                fit: ObjectFit::Fill,
+                position: [Length::Px(0); 2],
+            },
+            DisplayItem::ClipEnd,
+        ]);
+        assert_ne!(canvas.pixel(0, 0), canvas.pixel(10, 10));
     }
 }
