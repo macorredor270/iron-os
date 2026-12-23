@@ -2,7 +2,7 @@
 
 use crate::console::{self, Screen, put, put_dec, put_hex_bytes, puts};
 use crate::store::{self, Entry};
-use crate::{E820, disk, launch};
+use crate::{E820, disk, launch, snapshot};
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_core::terminal::LineEditor;
@@ -245,6 +245,32 @@ fn reboot() -> ! {
     halt()
 }
 
+fn snapshot_command(argument: &str) {
+    let mut words = argument.split_whitespace();
+    let result = match (words.next(), words.next(), words.next()) {
+        (None, ..) => {
+            snapshot::list();
+            Ok(())
+        }
+        (Some("create"), None, _) => snapshot::create().map(|number| {
+            puts("[guardian] snapshot ");
+            put_dec(number as u64);
+            puts(" created and verified\n");
+        }),
+        (Some("restore"), Some(number), Some("confirm")) => number
+            .parse()
+            .map_err(|_| "not a snapshot number")
+            .and_then(snapshot::restore)
+            .map(|()| puts("[guardian] snapshot restored\n")),
+        _ => Err("usage: snapshot [create | restore N confirm]"),
+    };
+    if let Err(message) = result {
+        puts("[guardian] snapshot: ");
+        puts(message);
+        puts("\n");
+    }
+}
+
 fn execute(command: &str, argument: &str, memory: &[E820]) {
     match command {
         "" => {}
@@ -253,6 +279,9 @@ fn execute(command: &str, argument: &str, memory: &[E820]) {
              restore         copy the protected kernels back to the system area\n\
              boot            start IRON OS (active kernel, protected copy if damaged)\n\
              boot protected  start the protected copy directly\n\
+             snapshot        list the snapshots and check their integrity\n\
+             snapshot create save the system and the data partitions\n\
+             snapshot restore N confirm  put snapshot N back (overwrites)\n\
              passwd          change the Guardian password\n\
              reboot          restart the machine\n",
         ),
@@ -269,6 +298,7 @@ fn execute(command: &str, argument: &str, memory: &[E820]) {
                 puts("\n");
             }
         },
+        "snapshot" => snapshot_command(argument),
         "boot" => {
             let result = if argument == "protected" {
                 launch::boot_protected(launch::kernel_name(), memory)

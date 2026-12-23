@@ -14,6 +14,7 @@ mod console;
 mod disk;
 mod launch;
 mod rescue;
+mod snapshot;
 mod store;
 
 use alloc::vec::Vec;

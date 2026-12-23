@@ -46,7 +46,10 @@ fn read_sector(lba: u64) -> Result<[u8; SECTOR], &'static str> {
 }
 
 pub fn read_table(lba: u64, magic: &[u8; 8]) -> Result<Vec<Entry>, &'static str> {
-    let sector = read_sector(lba)?;
+    parse_table(&read_sector(lba)?, magic)
+}
+
+pub fn parse_table(sector: &[u8; SECTOR], magic: &[u8; 8]) -> Result<Vec<Entry>, &'static str> {
     if &sector[..8] != magic || sector[8..12] != 1u32.to_le_bytes() {
         return Err("table missing or damaged");
     }

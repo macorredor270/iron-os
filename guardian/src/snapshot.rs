@@ -1,0 +1,326 @@
+//! G3 snapshots of the system area and the data partitions, kept inside the
+//! Guardian zone, which IRON OS refuses to write (G2).
+//!
+//! Two slots. A new snapshot replaces a damaged or empty slot, otherwise the
+//! older one, so a good snapshot always survives an interrupted `create`. The
+//! header sector is written last and only after the payload reads back.
+//!
+//! ```text
+//! header   magic "IRONSNP1", version u32, sequence u32, payload sectors u32,
+//!          @32 sha256(payload), @64 sha256(header bytes 0..64)
+//! payload  one sector with the MBR partition table, then records: a sector
+//!          {lba u64, sectors u32} followed by that many sectors. Zero blocks
+//!          of a partition are not stored.
+//! ```
+//!
+//! shortcut: about 6 MiB of non-zero data per snapshot (what is free in the
+//! zone); larger data needs compression or a bigger kernel-protected area.
+
+use crate::console::{put_dec, puts};
+use crate::disk::{self, SECTOR};
+use crate::store::{self, SLOT_SECTORS, SYSTEM_LBA, SYSTEM_MAGIC, ZONE_LBA, ZONE_MAGIC};
+use alloc::vec;
+use alloc::vec::Vec;
+use iron_core::crypto::{constant_time_eq, sha256::Sha256};
+
+const MAGIC: &[u8; 8] = b"IRONSNP1";
+/// Zone sector where the store starts: after two protected kernel slots.
+const STORE: u64 = 8256;
+const SLOTS: u64 = 2;
+const SLOT: u64 = (store::ZONE_SECTORS - STORE) / SLOTS;
+const PAYLOAD: u64 = SLOT - 1;
+/// Partitions must start after the last possible system kernel slot.
+const DATA_FLOOR: u64 = SYSTEM_LBA + 8 + 7 * SLOT_SECTORS;
+/// Disk transfer size in sectors (64 KiB) and zero-detection block (4 KiB).
+const CHUNK: u64 = 128;
+const BLOCK: usize = 8 * SECTOR;
+const TABLE: core::ops::Range<usize> = 446..510;
+
+type Result<T> = core::result::Result<T, &'static str>;
+type Sink<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+
+struct Header {
+    sequence: u32,
+    sectors: u64,
+    sha256: [u8; 32],
+}
+
+fn slot_lba(slot: u64) -> u64 {
+    ZONE_LBA + STORE + slot * SLOT
+}
+
+/// The partitions (start, sectors) of an MBR partition table.
+fn regions(table: &[u8]) -> Result<Vec<(u64, u64)>> {
+    let mut regions = Vec::new();
+    for entry in table.chunks_exact(16) {
+        let start = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as u64;
+        let count = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as u64;
+        match entry[4] {
+            0 => continue,
+            0x05 | 0x0f | 0x85 | 0xee => return Err("extended and GPT partitions not supported"),
+            _ => {}
+        }
+        if start < DATA_FLOOR || start + count > disk::sectors() {
+            return Err("partition outside the data area (starts below LBA 63496?)");
+        }
+        regions.push((start, count));
+    }
+    Ok(regions)
+}
+
+fn record(emit: &mut Sink, lba: u64, data: &[u8]) -> Result<()> {
+    let mut head = [0u8; SECTOR];
+    head[..8].copy_from_slice(&lba.to_le_bytes());
+    head[8..12].copy_from_slice(&((data.len() / SECTOR) as u32).to_le_bytes());
+    emit(&head)?;
+    emit(data)
+}
+
+/// Produces the payload of a snapshot of the current disk.
+fn walk(emit: &mut Sink) -> Result<()> {
+    let mut sector = [0u8; SECTOR];
+    disk::read(0, &mut sector)?;
+    let regions = regions(&sector[TABLE])?;
+    let mut meta = [0u8; SECTOR];
+    meta[TABLE].copy_from_slice(&sector[TABLE]);
+    emit(&meta)?;
+
+    let zone = store::read_table(ZONE_LBA, ZONE_MAGIC)?;
+    disk::read(SYSTEM_LBA, &mut sector)?;
+    record(emit, SYSTEM_LBA, &sector)?;
+    for entry in store::read_table(SYSTEM_LBA, SYSTEM_MAGIC)? {
+        let mut data =
+            store::load(&entry).map_err(|_| "a system kernel is damaged (run 'restore' first)")?;
+        // Kernels identical to the protected copy are not stored twice.
+        if !zone.iter().any(|kept| kept.sha256 == entry.sha256) {
+            data.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);
+            record(emit, entry.lba, &data)?;
+        }
+    }
+
+    let mut buffer = vec![0u8; CHUNK as usize * SECTOR];
+    for (start, count) in regions {
+        for at in (0..count).step_by(CHUNK as usize) {
+            let length = CHUNK.min(count - at) as usize * SECTOR;
+            disk::read(start + at, &mut buffer[..length])?;
+            let used = |offset: usize| {
+                let end = length.min(offset + BLOCK);
+                buffer[offset..end].iter().any(|&byte| byte != 0)
+            };
+            let mut offset = 0;
+            while offset < length {
+                if !used(offset) {
+                    offset += BLOCK;
+                    continue;
+                }
+                let first = offset;
+                while offset < length && used(offset) {
+                    offset += BLOCK;
+                }
+                let lba = start + at + (first / SECTOR) as u64;
+                record(emit, lba, &buffer[first..length.min(offset)])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn header(slot: u64) -> Result<Header> {
+    let mut sector = [0u8; SECTOR];
+    disk::read(slot_lba(slot), &mut sector)?;
+    if &sector[..8] != MAGIC || sector[8..12] != 1u32.to_le_bytes() {
+        return Err("empty");
+    }
+    let sectors = u32::from_le_bytes(sector[16..20].try_into().unwrap()) as u64;
+    if !constant_time_eq(&store::sha256(&sector[..64]), &sector[64..96]) || sectors > PAYLOAD {
+        return Err("header damaged");
+    }
+    Ok(Header {
+        sequence: u32::from_le_bytes(sector[12..16].try_into().unwrap()),
+        sectors,
+        sha256: sector[32..64].try_into().unwrap(),
+    })
+}
+
+fn payload_hash(slot: u64, sectors: u64) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; CHUNK as usize * SECTOR];
+    for at in (0..sectors).step_by(CHUNK as usize) {
+        let length = CHUNK.min(sectors - at) as usize * SECTOR;
+        disk::read(slot_lba(slot) + 1 + at, &mut buffer[..length])?;
+        hash.update(&buffer[..length]);
+    }
+    Ok(hash.finalize())
+}
+
+/// Header of a slot whose whole content matches its hash.
+fn verify(slot: u64) -> Result<Header> {
+    let header = header(slot)?;
+    if payload_hash(slot, header.sectors)? != header.sha256 {
+        return Err("SHA-256 mismatch (damaged or tampered)");
+    }
+    Ok(header)
+}
+
+/// The store must not overlap the protected kernels.
+fn check_store() -> Result<()> {
+    let zone = store::read_table(ZONE_LBA, ZONE_MAGIC)?;
+    let overlaps =
+        |entry: &store::Entry| entry.lba + (entry.bytes as u64).div_ceil(512) > ZONE_LBA + STORE;
+    if zone.iter().any(overlaps) {
+        return Err("protected kernels occupy the snapshot store");
+    }
+    Ok(())
+}
+
+pub fn list() {
+    for slot in 0..SLOTS {
+        puts("  slot ");
+        put_dec(slot + 1);
+        puts(": ");
+        match header(slot) {
+            Ok(found) => {
+                puts("snapshot ");
+                put_dec(found.sequence as u64);
+                puts("  ");
+                put_dec(found.sectors / 2);
+                puts(" KiB  ");
+                puts(verify(slot).map_or_else(|message| message, |_| "OK"));
+                puts("\n");
+            }
+            Err(message) => {
+                puts(message);
+                puts("\n");
+            }
+        }
+    }
+}
+
+/// Returns the number of the new snapshot.
+pub fn create() -> Result<u32> {
+    check_store()?;
+    let found = [verify(0).ok(), verify(1).ok()];
+    let sequence = found
+        .iter()
+        .flatten()
+        .map(|h| h.sequence)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let slot = match &found {
+        [None, _] => 0,
+        [_, None] => 1,
+        [Some(a), Some(b)] => (a.sequence > b.sequence) as u64,
+    };
+
+    // Measure before touching anything: a snapshot that does not fit must not
+    // cost the older one.
+    let mut size = 0u64;
+    walk(&mut |data| {
+        size += (data.len() / SECTOR) as u64;
+        Ok(())
+    })?;
+    if size > PAYLOAD {
+        puts("[guardian] needed ");
+        put_dec(size / 2);
+        puts(" KiB, available ");
+        put_dec(PAYLOAD / 2);
+        puts(" KiB\n");
+        return Err("data does not fit in a snapshot");
+    }
+
+    puts("[guardian] writing snapshot\n");
+    let base = slot_lba(slot);
+    disk::write(base, &[0u8; SECTOR])?;
+    let mut hash = Sha256::new();
+    let mut written = 0u64;
+    walk(&mut |data| {
+        let count = (data.len() / SECTOR) as u64;
+        if written + count > PAYLOAD {
+            return Err("data changed while being saved");
+        }
+        disk::write(base + 1 + written, data)?;
+        hash.update(data);
+        written += count;
+        Ok(())
+    })?;
+    let digest = hash.finalize();
+    if payload_hash(slot, written)? != digest {
+        return Err("the snapshot does not read back (bad disk?)");
+    }
+    let mut sector = [0u8; SECTOR];
+    sector[..8].copy_from_slice(MAGIC);
+    sector[8..12].copy_from_slice(&1u32.to_le_bytes());
+    sector[12..16].copy_from_slice(&sequence.to_le_bytes());
+    sector[16..20].copy_from_slice(&(written as u32).to_le_bytes());
+    sector[32..64].copy_from_slice(&digest);
+    let check = store::sha256(&sector[..64]);
+    sector[64..96].copy_from_slice(&check);
+    disk::write(base, &sector)?;
+    Ok(sequence)
+}
+
+/// Puts the system area and the partitions back as they were. The snapshot is
+/// verified before the first write and never modified, so an interrupted
+/// restore is repeated.
+pub fn restore(sequence: u32) -> Result<()> {
+    let slot = (0..SLOTS)
+        .find(|&slot| header(slot).is_ok_and(|h| h.sequence == sequence))
+        .ok_or("no such snapshot")?;
+    let found = verify(slot)?;
+    let base = slot_lba(slot) + 1;
+    let mut meta = [0u8; SECTOR];
+    disk::read(base, &mut meta)?;
+
+    puts("[guardian] restoring (if interrupted, run it again)\n");
+    let mut buffer = vec![0u8; CHUNK as usize * SECTOR];
+    for (start, count) in regions(&meta[TABLE])? {
+        for at in (0..count).step_by(CHUNK as usize) {
+            let length = CHUNK.min(count - at) as usize * SECTOR;
+            disk::write(start + at, &buffer[..length])?;
+        }
+    }
+
+    let mut table = [0u8; SECTOR];
+    let mut at = 1;
+    while at < found.sectors {
+        let mut head = [0u8; SECTOR];
+        disk::read(base + at, &mut head)?;
+        let lba = u64::from_le_bytes(head[..8].try_into().unwrap());
+        let count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as u64;
+        at += 1;
+        if lba < SYSTEM_LBA || lba + count > disk::sectors() || at + count > found.sectors {
+            return Err("invalid record in the snapshot");
+        }
+        if lba == SYSTEM_LBA {
+            // The system table goes last, once its kernels are in place.
+            disk::read(base + at, &mut table)?;
+        } else {
+            for done in (0..count).step_by(CHUNK as usize) {
+                let length = CHUNK.min(count - done) as usize * SECTOR;
+                disk::read(base + at + done, &mut buffer[..length])?;
+                disk::write(lba + done, &buffer[..length])?;
+            }
+        }
+        at += count;
+    }
+    drop(buffer);
+
+    let zone = store::read_table(ZONE_LBA, ZONE_MAGIC)?;
+    for entry in store::parse_table(&table, SYSTEM_MAGIC)? {
+        if let Some(kept) = zone.iter().find(|kept| kept.sha256 == entry.sha256) {
+            let mut data = store::load(kept)?;
+            data.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);
+            disk::write(entry.lba, &data)?;
+        }
+    }
+    disk::write(SYSTEM_LBA, &table)?;
+
+    let mut mbr = [0u8; SECTOR];
+    disk::read(0, &mut mbr)?;
+    if mbr[TABLE] != meta[TABLE] {
+        mbr[TABLE].copy_from_slice(&meta[TABLE]);
+        disk::write(0, &mbr)?;
+    }
+    Ok(())
+}
