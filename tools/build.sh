@@ -70,6 +70,8 @@ if (( WITH_GRUB )); then
     mkdir -p build/iso/boot/grub
     install -m 0644 "$ELF" build/iso/boot/iron.elf
     install -m 0644 platforms/x86_64/grub/grub.cfg build/iso/boot/grub/grub.cfg
+    python3 -I "$ROOT/tools/multiboot2-gfx.py" "$ELF" build/iso/boot/iron-gfx.elf
+    python3 -I "$ROOT/tools/check-multiboot2.py" build/iso/boot/iron-gfx.elf
     grub-mkrescue -o build/iron-grub.iso build/iso >/dev/null
     OUTPUTS+=(build/iron-grub.iso)
 else

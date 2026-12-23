@@ -42,6 +42,7 @@ multiboot2_header:
     dw 0
     dd 8
 header_end:
+    times 24 db 0                ; room for tools/multiboot2-gfx.py
 
 section .boot32
 pm_continue:
