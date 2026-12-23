@@ -174,6 +174,14 @@ impl Engine {
             last_caught: None,
         };
         crate::stdlib::install_stdlib(&mut engine);
+        // Runs under a budget of its own, whatever the page's limits are.
+        let limits = engine.limits;
+        engine.limits = Limits {
+            max_steps: 10_000,
+            max_memory: usize::MAX,
+        };
+        let _ = engine.eval(include_str!("prelude.js"));
+        engine.limits = limits;
         engine
     }
 

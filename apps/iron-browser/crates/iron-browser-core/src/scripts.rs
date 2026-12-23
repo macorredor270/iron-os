@@ -1064,6 +1064,8 @@ fn pump_sockets(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                     let list = engine.heap_mut().alloc_array(bytes);
                     ("message", Value::Object(list), 0)
                 }
+                // `Event::Close` is what the page hears.
+                websocket::Event::Message(Message::Close { .. }) => continue,
                 websocket::Event::Error(_) => ("error", Value::Null, 0),
                 websocket::Event::Close(code) => ("close", Value::Null, code),
             };

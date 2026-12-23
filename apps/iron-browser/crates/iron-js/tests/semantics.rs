@@ -414,6 +414,25 @@ fn typed_arrays_share_bytes_and_check_bounds() {
 }
 
 #[test]
+fn private_fields_and_small_built_ins() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "class C { #n = 1; #twice() { return this.#n * 2 } get v() { return this.#twice() } }\
+             var c = new C(), w = new WeakMap(); w.set(c, 'w');\
+             var out = [c.v, Object.keys(c).length, w.get(c), Reflect.has(c, 'v')].join();\
+             Promise.allSettled([1, Promise.reject(2)]).then(function (r) {\
+             out += '|' + r[0].status + ',' + r[1].reason })",
+        )
+        .unwrap();
+    let value = engine.eval("out").unwrap();
+    assert_eq!(value.to_js_string(engine.heap()), "2,0,w,true|fulfilled,2");
+}
+
+#[test]
 fn array_iterators_and_to_string_tags() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
