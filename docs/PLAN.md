@@ -281,6 +281,7 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 - ✅ **H6.3 Initramfs:** cpio newc propio (empaquetado en `build.rs` desde `userland/rootfs/`, lector en `initramfs.rs`) dentro de cada kernel. Terminal con `ls [-a] [-l]`, `cat`, `cd` y `pwd`; el prompt muestra el directorio.
 - ✅ **H6.4 Programas propios en Rust** en `/bin`:
   0. **Cargador nativo sin el límite de 512 KiB:** el MBR copia el kernel por encima de 1 MiB (`0x100000`), tanto en x86-64 como en x86-32 (el modo Guardian conserva la carga baja con `-D LOAD_LOW=1`).
+     - ⏳ **Refuerzo del cargador:** escrito y ensamblado, sin probar en QEMU (reintentos, A20, E820, CRC-32 de la imagen, códigos de error, comprobaciones de la entrada x86-64, encadenado desde GRUB/Limine). Falta comprobar A20 también en la entrada de Guardian. El CRC no es arranque seguro.
   1. **`iron-rt` (`userland/iron-rt`):** runtime mínimo propio `#![no_std]` sin libc (`_start`, asignador sobre `brk`, syscalls en x86-64, x86-32 `int 0x80` y AArch64, salida limpia en pánico).
   2. **Binario multiorden `ironbox` (`userland/iron-box`):** `ls`, `cat`, `echo`, `pwd`, `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`, `true`, `false` en un único binario; `/bin/<orden>` y `/bin/busybox` son enlaces a `/bin/ironbox`.
   3. **Initramfs por arquitectura:** el común (`userland/rootfs/`) concatenado con el `initramfs-arch.cpio` generado para cada arquitectura en `/bin`.

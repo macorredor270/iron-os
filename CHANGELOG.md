@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **Cargador BIOS reforzado.** Reintentos con reinicio de disco, CS normalizado, A20 comprobada con alternativas, mapa E820 validado, códigos de error `IRON En` y CRC-32 de la imagen antes del salto (detecta corrupción; no es arranque seguro). El kernel sigue en LBA 1; la segunda etapa (2 sectores) va justo después. La entrada x86-64 comprueba la firma de arranque, CPUID y modo largo. Configuración `limine.conf` y pruebas de encadenado con GRUB y Limine (escritas, sin ejecutar). Guardian puede arrancar un ELF Multiboot2 desde sectores del disco (`boot lba S N`, sin verificación).
+
 - **G3 (primera etapa): instantáneas desde IRON Guardian.** `snapshot create`, `snapshot` y `snapshot restore N confirm` guardan y recuperan el área del sistema y las particiones MBR (primarias y lógicas) del disco de arranque dentro de la zona protegida: dos ranuras, verificación SHA-256 antes de escribir y la copia anterior intacta si se interrumpe. Los datos van comprimidos (LZ propio, `guardian/src/lz.rs`). Límite: unos 6 MiB comprimidos; En un disco con Guardian el kernel rechaza también las escrituras en LBA 0–2047 (MBR y Guardian). Prueba: `tools/tests/test-guardian-snapshot.py`.
 
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
