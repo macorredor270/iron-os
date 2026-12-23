@@ -2024,6 +2024,10 @@ pub struct ComputedStyle {
     pub layers: [BackgroundLayer; MAX_LAYERS],
     /// `list-style: none` (inherited).
     pub no_marker: bool,
+    /// `clear`: 1 left, 2 right, 3 both.
+    pub clear: u8,
+    /// `border-collapse: collapse` (inherited).
+    pub border_collapse: bool,
     /// Further items of comma-separated `animation` / `transition` lists.
     pub more_animations: [Timing; 2],
     pub more_transitions: [Timing; 2],
@@ -2121,6 +2125,8 @@ impl ComputedStyle {
         ellipsis: false,
         layers: [BackgroundLayer::NONE; MAX_LAYERS],
         no_marker: false,
+        clear: 0,
+        border_collapse: false,
         more_animations: [Timing::NONE; 2],
         more_transitions: [Timing::NONE; 2],
         gradient_on_top: false,
@@ -2180,6 +2186,7 @@ impl ComputedStyle {
             text_align: parent.text_align,
             white_space: parent.white_space,
             no_marker: parent.no_marker,
+            border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
             visible: parent.visible,
             ..Self::INITIAL
@@ -2640,8 +2647,15 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
         "list-style" | "list-style-type" => {
             style.no_marker = lower.split_ascii_whitespace().any(|w| w == "none");
         }
-        // shortcut: only the gap goes; adjacent borders are not merged.
-        "border-collapse" if lower == "collapse" => style.border_spacing = 0,
+        "border-collapse" => style.border_collapse = lower == "collapse",
+        "clear" => {
+            style.clear = match lower.as_str() {
+                "left" => 1,
+                "right" => 2,
+                "both" => 3,
+                _ => 0,
+            }
+        }
         "border-spacing" => {
             if let Some(Length::Px(px)) = words.first().and_then(|w| parse_length(w, em, false)) {
                 style.border_spacing = px.clamp(0, 100);

@@ -19,6 +19,22 @@ pub(super) struct LineBuilder {
     face: Face,
     /// Ascent of each inline-block placeholder, by box index.
     box_ascent: Vec<i32>,
+    /// Floats to wrap around, relative to the content box.
+    floats: Vec<(Rect, bool)>,
+    /// Top of the current line, and the room floats leave it.
+    y: i32,
+    lo: i32,
+    hi: i32,
+    /// Opening edges that go wherever the next word goes.
+    lead: Vec<Edge>,
+    /// The area covered by each positioned inline.
+    anchors: Vec<(NodeId, Rect)>,
+}
+
+struct Edge {
+    width: i32,
+    anchor: Option<NodeId>,
+    style: TextStyle,
 }
 
 impl LineBuilder {
@@ -33,6 +49,94 @@ impl LineBuilder {
             face: empty.face,
             empty,
             box_ascent: Vec::new(),
+            floats: Vec::new(),
+            y: 0,
+            lo: 0,
+            hi: width,
+            lead: Vec::new(),
+            anchors: Vec::new(),
+        }
+    }
+
+    fn start_line(&mut self) {
+        let bottom = self.y + self.empty.line_height();
+        let (mut lo, mut hi) = (0, self.width);
+        for (f, right) in &self.floats {
+            if f.y < bottom && f.y + f.h > self.y {
+                if *right {
+                    hi = hi.min(f.x);
+                } else {
+                    lo = lo.max(f.x + f.w);
+                }
+            }
+        }
+        (self.lo, self.hi, self.x) = (lo, hi.max(lo), lo);
+    }
+
+    /// Moves an empty line down until `w` fits beside the floats.
+    fn make_room(&mut self, w: i32) {
+        while self.fragments.is_empty()
+            && self.x + w > self.hi
+            && (self.lo > 0 || self.hi < self.width)
+        {
+            let next = self
+                .floats
+                .iter()
+                .map(|(f, _)| f.y + f.h)
+                .filter(|&b| b > self.y)
+                .min();
+            let Some(next) = next else { break };
+            self.y = next;
+            self.start_line();
+        }
+    }
+
+    fn lead_width(&self) -> i32 {
+        self.lead.iter().map(|e| e.width).sum()
+    }
+
+    fn put_edge(&mut self, width: i32, style: TextStyle) {
+        if width != 0 {
+            self.fragments.push(TextFragment {
+                rect: Rect {
+                    x: self.x,
+                    y: 0,
+                    w: width,
+                    h: style.line_height(),
+                },
+                text: String::new(),
+                style,
+                image: None,
+                inline_box: None,
+            });
+            self.x += width;
+        }
+    }
+
+    fn put_lead(&mut self) {
+        for edge in core::mem::take(&mut self.lead) {
+            if let Some(node) = edge.anchor {
+                let h = edge.style.line_height();
+                let at = Rect {
+                    x: self.x,
+                    y: self.y,
+                    w: 0,
+                    h,
+                };
+                self.anchors.push((node, at));
+            }
+            self.put_edge(edge.width, edge.style);
+        }
+    }
+
+    fn close_edge(&mut self, edge: Edge) {
+        self.put_lead();
+        self.put_edge(edge.width, edge.style);
+        if let Some(node) = edge.anchor
+            && let Some((_, r)) = self.anchors.iter_mut().rev().find(|a| a.0 == node)
+        {
+            r.w = (self.x - r.x).max(0);
+            r.h = self.y + edge.style.line_height() - r.y;
         }
     }
 
@@ -56,8 +160,8 @@ impl LineBuilder {
         let used = fragments.last().map_or(0, |f| f.rect.x + f.rect.w);
         let shift = match self.align {
             TextAlign::Left => 0,
-            TextAlign::Center => ((self.width - used) / 2).max(0),
-            TextAlign::Right => (self.width - used).max(0),
+            TextAlign::Center => ((self.hi - used) / 2).max(0),
+            TextAlign::Right => (self.hi - used).max(0),
         };
         let mut fragments = fragments;
         for f in &mut fragments {
@@ -73,28 +177,35 @@ impl LineBuilder {
         self.lines.push(LineBox {
             rect: Rect {
                 x: 0,
-                y: 0,
+                y: self.y,
                 w: self.width,
                 h: ascent + descent,
             },
             fragments,
         });
-        self.x = 0;
+        self.y += ascent + descent;
+        self.start_line();
         self.pending_space = false;
     }
 
     fn push_word(&mut self, word: &str, style: TextStyle) {
         let space = style.space();
         let w = style.width(word);
+        let lead = self.lead_width();
+        self.make_room(w + lead);
         let need_space = self.pending_space && !self.fragments.is_empty();
-        if !self.fragments.is_empty()
-            && self.x + if need_space { space } else { 0 } + w > self.width
-        {
+        if !self.fragments.is_empty() && self.x + if need_space { space } else { 0 } + w > self.hi {
             self.finish_line();
         }
         let need_space = self.pending_space && !self.fragments.is_empty();
         self.pending_space = false;
-        if let Some(last) = self.fragments.last_mut()
+        if !self.lead.is_empty() {
+            if need_space {
+                self.x += space;
+            }
+            self.put_lead();
+        } else if let Some(last) = self.fragments.last_mut()
+            && !last.text.is_empty()
             && last.style == style
             && last.image.is_none()
         {
@@ -108,7 +219,7 @@ impl LineBuilder {
             self.x += w;
             return;
         }
-        if need_space {
+        if need_space && lead == 0 {
             self.x += space;
         }
         self.fragments.push(TextFragment {
@@ -128,11 +239,11 @@ impl LineBuilder {
 
     /// Places an image of `w`×`h` like a word.
     fn push_image(&mut self, node: NodeId, w: i32, h: i32, style: TextStyle) {
+        self.put_lead();
+        self.make_room(w);
         let space = style.space();
         let need_space = self.pending_space && !self.fragments.is_empty();
-        if !self.fragments.is_empty()
-            && self.x + if need_space { space } else { 0 } + w > self.width
-        {
+        if !self.fragments.is_empty() && self.x + if need_space { space } else { 0 } + w > self.hi {
             self.finish_line();
         }
         if self.pending_space && !self.fragments.is_empty() {
@@ -160,11 +271,11 @@ impl LineBuilder {
     /// Places an inline-block whose margin box is `w`×`h`, with its
     /// baseline `ascent` below the top, like a word.
     fn push_box(&mut self, index: usize, w: i32, h: i32, ascent: i32, style: TextStyle) {
+        self.put_lead();
+        self.make_room(w);
         let space = style.space();
         let need_space = self.pending_space && !self.fragments.is_empty();
-        if !self.fragments.is_empty()
-            && self.x + if need_space { space } else { 0 } + w > self.width
-        {
+        if !self.fragments.is_empty() && self.x + if need_space { space } else { 0 } + w > self.hi {
             self.finish_line();
         }
         if self.pending_space && !self.fragments.is_empty() {
@@ -208,10 +319,10 @@ impl LineBuilder {
                 if !expanded.is_empty() {
                     // Preserved spaces are part of the word: no wrapping in `pre`.
                     self.pending_space = false;
-                    let saved = self.width;
-                    self.width = i32::MAX;
+                    let saved = self.hi;
+                    self.hi = i32::MAX;
                     self.push_word(&expanded, ts);
-                    self.width = saved;
+                    self.hi = saved;
                 }
             }
             return;
@@ -281,9 +392,10 @@ pub(super) fn layout_inline(
     ctx: &Ctx<'_>,
     items: &[Inline],
     style: &ComputedStyle,
+    origin: (i32, i32),
     width: i32,
     depth: usize,
-) -> (Vec<LineBox>, i32, Vec<LayoutBox>) {
+) -> (Vec<LineBox>, i32, Vec<LayoutBox>, Vec<(NodeId, Rect)>) {
     let face = ctx.face;
     let mut boxes = Vec::new();
     let mut b = LineBuilder::new(
@@ -291,6 +403,20 @@ pub(super) fn layout_inline(
         style.text_align,
         text_style(style, InlinePaint::NONE, face),
     );
+    b.floats = ctx
+        .floats
+        .borrow()
+        .iter()
+        .map(|&(f, right)| {
+            let moved = Rect {
+                x: f.x - origin.0,
+                y: f.y - origin.1,
+                ..f
+            };
+            (moved, right)
+        })
+        .collect();
+    b.start_line();
     for item in items {
         match item {
             Inline::Text { text, style, paint } => b.push_text(text, style, *paint),
@@ -340,22 +466,38 @@ pub(super) fn layout_inline(
                 b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h), ts);
                 boxes.push(bx);
             }
+            Inline::Space {
+                width,
+                fill,
+                open,
+                anchor,
+                style,
+                paint,
+            } => {
+                let mut ts = text_style(style, *paint, face);
+                ts.background = *fill;
+                let edge = Edge {
+                    width: *width,
+                    anchor: *anchor,
+                    style: ts,
+                };
+                if *open {
+                    b.lead.push(edge);
+                } else {
+                    b.close_edge(edge);
+                }
+            }
             Inline::Break(s) => {
                 b.empty = text_style(s, InlinePaint::NONE, face);
                 b.finish_line();
             }
         }
     }
+    b.put_lead();
     if !b.fragments.is_empty() {
         b.finish_line();
     }
-    // Stack lines vertically (y relative to the content box).
-    let mut y = 0;
-    for line in &mut b.lines {
-        line.rect.y = y;
-        y += line.rect.h;
-    }
-    (b.lines, y, boxes)
+    (b.lines, b.y, boxes, b.anchors)
 }
 
 /// Lays out an `inline-block` at the origin, shrink-to-fit when its width

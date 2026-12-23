@@ -318,6 +318,17 @@ enum Inline {
         paint: InlinePaint,
     },
     Break(ComputedStyle),
+    /// The left (`open`) or right margin, border or padding of an inline
+    /// element; `anchor` marks a positioned one, a containing block.
+    // shortcut: borders show as side bars only, no top or bottom line.
+    Space {
+        width: i32,
+        fill: Color,
+        open: bool,
+        anchor: Option<NodeId>,
+        style: ComputedStyle,
+        paint: InlinePaint,
+    },
     /// A loaded `<img>`: its natural size and its own style (CSS size).
     Image {
         node: NodeId,
@@ -461,11 +472,44 @@ fn collect_inline(
                     paint.link
                 },
             };
+            let anchor = (style.position != Position::Static).then_some(node);
+            // Outermost first: margin, border, padding.
+            let edges = |side: usize| {
+                let px = |l: Length| l.resolve(0).unwrap_or(0);
+                [
+                    (px(style.margin[side]), Color::TRANSPARENT),
+                    (
+                        style.border[side].used_width(),
+                        style.border[side].color.unwrap_or(style.color),
+                    ),
+                    (px(style.padding[side]).max(0), style.background),
+                ]
+            };
+            let space = |(width, fill): (i32, Color), open, anchor| Inline::Space {
+                width,
+                fill,
+                open,
+                anchor,
+                style: *style,
+                paint,
+            };
+            if anchor.is_some() {
+                out.push(space((0, Color::TRANSPARENT), true, anchor));
+            }
+            for edge in edges(3).into_iter().filter(|e| e.0 != 0) {
+                out.push(space(edge, true, None));
+            }
             push_generated(ctx, node, false, paint, out);
             for &child in doc.children(node) {
                 collect_inline(ctx, child, style, paint, out);
             }
             push_generated(ctx, node, true, paint, out);
+            for edge in edges(1).into_iter().rev().filter(|e| e.0 != 0) {
+                out.push(space(edge, false, None));
+            }
+            if anchor.is_some() {
+                out.push(space((0, Color::TRANSPARENT), false, anchor));
+            }
         }
         _ => {}
     }
@@ -530,9 +574,11 @@ fn is_collapsible_whitespace(items: &[Inline]) -> bool {
         Inline::Text { text, style, .. } => {
             style.white_space == WhiteSpace::Normal && text.chars().all(|c| c.is_ascii_whitespace())
         }
-        Inline::Break(_) | Inline::Image { .. } | Inline::Atomic { .. } | Inline::Box { .. } => {
-            false
-        }
+        Inline::Break(_)
+        | Inline::Space { .. }
+        | Inline::Image { .. }
+        | Inline::Atomic { .. }
+        | Inline::Box { .. } => false,
     })
 }
 
@@ -622,6 +668,9 @@ struct Ctx<'a> {
     links: RefCell<BTreeMap<usize, Option<NodeId>>>,
     /// Laid-out flex and grid containers, and how many are held.
     boxes: RefCell<(BTreeMap<usize, Vec<Cached>>, usize)>,
+    /// Margin boxes of the floats of the current block formatting context,
+    /// and whether each is a right float.
+    floats: RefCell<Vec<(Rect, bool)>>,
     face: Face,
 }
 
@@ -881,9 +930,60 @@ struct Cached {
     pending: Vec<Pending>,
 }
 
+/// Whether a box keeps its floats to itself and ignores those outside.
+fn contains_floats(ctx: &Ctx<'_>, node: Option<NodeId>, style: &ComputedStyle) -> bool {
+    style.float.is_some()
+        || style.clips
+        || style.flex_container
+        || style.grid_container
+        || matches!(style.position, Position::Absolute | Position::Fixed)
+        || matches!(
+            style.display,
+            Display::Table | Display::TableCell | Display::InlineBlock
+        )
+        || node.and_then(|n| ctx.doc.parent(n)).is_some_and(|p| {
+            p == Document::ROOT
+                || ctx
+                    .styles
+                    .get(p)
+                    .is_some_and(|s| s.flex_container || s.grid_container)
+        })
+}
+
+/// The lowest edge of the floats on the sides in `clear` (as in the style).
+fn floats_bottom(ctx: &Ctx<'_>, clear: u8) -> Option<i32> {
+    ctx.floats
+        .borrow()
+        .iter()
+        .filter(|f| clear & (1 << u8::from(f.1)) != 0)
+        .map(|f| f.0.y + f.0.h)
+        .max()
+}
+
+/// [`layout_cached`] with the floats of outside boxes set aside when they
+/// must not reach in.
+fn layout_block(
+    ctx: &Ctx<'_>,
+    node: Option<NodeId>,
+    style: ComputedStyle,
+    content: BlockContent<'_>,
+    x: i32,
+    y: i32,
+    cb: i32,
+    depth: usize,
+) -> LayoutBox {
+    if ctx.measuring.get() == 0 && !contains_floats(ctx, node, &style) {
+        return layout_cached(ctx, node, style, content, x, y, cb, depth);
+    }
+    let outside = core::mem::take(&mut *ctx.floats.borrow_mut());
+    let laid = layout_cached(ctx, node, style, content, x, y, cb, depth);
+    *ctx.floats.borrow_mut() = outside;
+    laid
+}
+
 /// [`layout_fresh`], remembering flex and grid containers: their parents lay
 /// them out more than once, which doubles the work at every nesting level.
-fn layout_block(
+fn layout_cached(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
     style: ComputedStyle,
@@ -1048,7 +1148,8 @@ fn layout_fresh(
     } else if let Some(el) = flex_root {
         layout_flex(ctx, el, &mut lb, depth)
     } else if let Some(items) = inline_items {
-        let (mut lines, h, mut boxes) = layout_inline(ctx, items, &style, width, depth);
+        let (mut lines, h, mut boxes, anchors) =
+            layout_inline(ctx, items, &style, (cx, cy), width, depth);
         for line in &mut lines {
             line.rect.x += cx;
             line.rect.y += cy;
@@ -1069,6 +1170,11 @@ fn layout_fresh(
         }
         lb.lines = lines;
         lb.children.append(&mut boxes);
+        for (anchor, mut rect) in anchors {
+            rect.x += cx;
+            rect.y += cy;
+            place_inside_inline(ctx, &mut lb, anchor, rect, depth);
+        }
         h
     } else {
         let mut cursor = cy;
@@ -1093,12 +1199,30 @@ fn layout_fresh(
                     group.push(children[i].clone());
                     i += 1;
                 }
-                let top = cursor + prev_margin.max(0);
-                let (boxes, bottom) = layout_floats(ctx, &group, cx, top, width);
+                // Out of flow: what follows wraps around them.
+                // shortcut: a later group starts below the earlier floats.
+                let top = (cursor + prev_margin.max(0)).max(floats_bottom(ctx, 3).unwrap_or(0));
+                let (boxes, _) = layout_floats(ctx, &group, cx, top.min(MAX_HEIGHT), width);
+                ctx.floats.borrow_mut().extend(
+                    boxes
+                        .iter()
+                        .map(|b| (b.margin_box(), b.style.float == Some(TextAlign::Right))),
+                );
                 lb.children.extend(boxes);
-                cursor = bottom.max(top).min(MAX_HEIGHT);
-                prev_margin = 0;
                 continue;
+            }
+            if let Child::Block(id, _) = child
+                && let Some(s) = ctx.styles.get(*id)
+            {
+                // `clear`, and boxes too rigid to narrow beside a float.
+                let own =
+                    s.flex_container || s.grid_container || s.clips || s.display == Display::Table;
+                if let Some(bottom) = floats_bottom(ctx, if own { 3 } else { s.clear })
+                    && bottom > cursor + prev_margin.max(0)
+                {
+                    cursor = bottom.min(MAX_HEIGHT);
+                    prev_margin = 0;
+                }
             }
             let child_box = match child {
                 Child::Abs(_) => continue,
@@ -1161,6 +1285,10 @@ fn layout_fresh(
             lb.children.push(child_box);
         }
         cursor + prev_margin - cy
+    };
+    let auto_height = match floats_bottom(ctx, 3) {
+        Some(bottom) if contains_floats(ctx, node, &style) => auto_height.max(bottom - cy),
+        _ => auto_height,
     };
     let height = match style.height {
         Length::Px(h) => (h - outset(&style, 1, cb)).max(0),
@@ -1294,10 +1422,34 @@ impl Layout {
         }
         match self.root.as_mut().and_then(|root| find(root, node)) {
             Some(b) if !iron_css::needs_layout(&b.style, style) => {
+                let size = b.border_box();
+                let moved = |s: &ComputedStyle, axis: usize| {
+                    let length = if axis == 0 { size.w } else { size.h };
+                    s.translate[axis].resolve(length).unwrap_or(0)
+                };
+                let dx = moved(style, 0) - moved(&b.style, 0);
+                let dy = moved(style, 1) - moved(&b.style, 1);
+                translate(b, dx, dy);
+                recolor(b, b.style.color, style.color);
                 b.style = *style;
                 true
             }
             _ => false,
+        }
+    }
+}
+
+/// Replaces an inherited text colour in `b` and everything inside it.
+fn recolor(b: &mut LayoutBox, from: Color, to: Color) {
+    for f in b.lines.iter_mut().flat_map(|l| &mut l.fragments) {
+        if f.style.color == from {
+            f.style.color = to;
+        }
+    }
+    for child in &mut b.children {
+        if child.style.color == from {
+            child.style.color = to;
+            recolor(child, from, to);
         }
     }
 }
@@ -1334,6 +1486,7 @@ pub fn layout_with(
         ordinals: RefCell::new(BTreeMap::new()),
         links: RefCell::new(BTreeMap::new()),
         boxes: RefCell::new((BTreeMap::new(), 0)),
+        floats: RefCell::new(Vec::new()),
         face,
     };
     let root = doc

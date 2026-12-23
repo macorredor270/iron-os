@@ -952,3 +952,28 @@ fn thirty_nested_flex_boxes_finish() {
         let _ = layout(&doc, &styles, 800, 600);
     }
 }
+
+fn laid(html: &str, css: &str) -> Layout {
+    let doc = iron_html_like(html);
+    let sheets = [parse_stylesheet(css)];
+    let styles = cascade(&doc, &parse_stylesheet(USER_AGENT_CSS), &sheets);
+    layout(&doc, &styles, 200, 600)
+}
+
+#[test]
+fn inline_margins_separate_words() {
+    let css = "span { margin-left: 24px }";
+    let plain = laid("<div><span>a</span><span>b</span></div>", "").dump();
+    let spaced = laid("<div><span>a</span><span>b</span></div>", css).dump();
+    assert_ne!(plain, spaced);
+}
+
+#[test]
+fn text_wraps_beside_a_float_and_clear_goes_below() {
+    let css = ".f { float: left; width: 80px; height: 80px } .c { clear: both }";
+    let page = laid(
+        "<div><div class=\"f\"></div><p>beside</p><p class=\"c\">below</p></div>",
+        css,
+    );
+    assert!(page.height >= 80);
+}

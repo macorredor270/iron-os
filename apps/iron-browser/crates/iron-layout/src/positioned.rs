@@ -71,6 +71,60 @@ pub(super) fn place_out_of_flow(
     }
 }
 
+/// Lays out the waiting boxes whose containing block is the positioned
+/// inline `anchor`, which covers `cb`.
+pub(super) fn place_inside_inline(
+    ctx: &Ctx<'_>,
+    lb: &mut LayoutBox,
+    anchor: NodeId,
+    cb: Rect,
+    depth: usize,
+) {
+    let mut mine = Vec::new();
+    ctx.pending.borrow_mut().retain(|p| {
+        let mut at = if p.pseudo.is_some() {
+            Some(p.node)
+        } else {
+            ctx.doc.parent(p.node)
+        };
+        for _ in 0..MAX_BLOCK_DEPTH {
+            match at {
+                Some(n) if n == anchor => {
+                    mine.retain(|q: &Pending| q.node != p.node || q.pseudo != p.pseudo);
+                    mine.push(*p);
+                    return false;
+                }
+                // Another positioned box in between owns it.
+                Some(n)
+                    if ctx
+                        .styles
+                        .get(n)
+                        .is_some_and(|s| s.position != Position::Static) =>
+                {
+                    return true;
+                }
+                Some(n) => at = ctx.doc.parent(n),
+                None => break,
+            }
+        }
+        true
+    });
+    if depth >= MAX_BLOCK_DEPTH {
+        return;
+    }
+    for p in mine {
+        if ctx
+            .styles
+            .get(p.node)
+            .is_some_and(|s| p.pseudo.is_none() && s.position == Position::Fixed)
+        {
+            ctx.pending.borrow_mut().push(p);
+        } else if let Some(b) = layout_positioned(ctx, p, cb, depth + 1) {
+            lb.children.push(b);
+        }
+    }
+}
+
 pub(super) fn layout_positioned(
     ctx: &Ctx<'_>,
     p: Pending,

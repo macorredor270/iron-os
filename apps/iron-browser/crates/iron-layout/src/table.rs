@@ -233,8 +233,14 @@ pub(super) fn layout_table(
     depth: usize,
 ) -> i32 {
     let style = lb.style;
-    let sp = style.border_spacing;
     let (captions, rows) = table_rows(ctx, table);
+    // Collapsed: neighbouring borders share their pixels, so they show once.
+    let sp = if style.border_collapse {
+        let cell = rows.iter().flat_map(|r| r.cells.first()).next();
+        -cell.map_or(0, |c| cell_style(ctx, c.node).border[3].used_width())
+    } else {
+        style.border_spacing
+    };
     // Columns are not known until every cell is placed (a `rowspan` from an
     // earlier row can push later cells to the right), so the sweep uses the
     // maximum width and the real count comes from the placed cells.
