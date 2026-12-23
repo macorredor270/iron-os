@@ -4,8 +4,10 @@
 //! the Guardian's own memory as reserved.
 
 use crate::console::puts;
+use crate::disk::{self, SECTOR};
 use crate::store::{self, Entry};
 use crate::{E820, GUARDIAN_BASE, GUARDIAN_SIZE};
+use alloc::vec;
 
 const MULTIBOOT2_MAGIC: u32 = 0x36d7_6289;
 /// Lowest address a kernel segment may use (below: IVT, BDA, E820 table).
@@ -223,6 +225,36 @@ fn build_info(memory: &[E820]) -> u32 {
     info.as_ptr() as u32
 }
 
+/// A Multiboot2 header with a valid checksum, 64-bit aligned in the first 32 KiB.
+fn has_multiboot2_header(image: &[u8]) -> bool {
+    let head = &image[..image.len().min(32768)];
+    (0..head.len().saturating_sub(15)).step_by(8).any(|at| {
+        let word = |index: usize| u32_at(head, at + index * 4).unwrap_or(0);
+        word(0) == 0xe852_50d6
+            && word(1) == 0
+            && word(0)
+                .wrapping_add(word(1))
+                .wrapping_add(word(2))
+                .wrapping_add(word(3))
+                == 0
+    })
+}
+
+/// Boots a Multiboot2 ELF stored raw at `lba` of the boot disk. It is not
+/// verified against any hash: the operator chooses it at the rescue terminal.
+pub fn boot_sectors(lba: u64, sectors: u64, memory: &[E820]) -> Result<(), &'static str> {
+    // shortcut: 2 MiB, one contiguous image; a filesystem path needs a driver.
+    if sectors == 0 || sectors > store::SLOT_SECTORS {
+        return Err("image size must be 1 to 4096 sectors");
+    }
+    let mut image = vec![0u8; sectors as usize * SECTOR];
+    disk::read(lba, &mut image)?;
+    if !has_multiboot2_header(&image) {
+        return Err("no Multiboot2 header");
+    }
+    boot(&image, memory)
+}
+
 /// Copies the kernel into place and jumps to it. Returns only if the image
 /// is not a valid IRON OS kernel for this machine.
 pub fn boot(image: &[u8], memory: &[E820]) -> Result<(), &'static str> {
@@ -235,6 +267,13 @@ pub fn boot(image: &[u8], memory: &[E820]) -> Result<(), &'static str> {
         return Err("not enough RAM (32 MiB or more needed)");
     }
     let (entry, loads) = parse(image).ok_or("not a loadable Multiboot2 kernel ELF")?;
+    if !loads
+        .iter()
+        .flatten()
+        .all(|load| usable(load.physical, load.physical + load.memory_size))
+    {
+        return Err("kernel segments do not fit in usable RAM");
+    }
     let info = build_info(memory);
     puts("[guardian] handing the machine to IRON OS\n");
     for load in loads.iter().flatten() {
