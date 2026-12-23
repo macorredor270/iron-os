@@ -7,14 +7,22 @@
 
 use super::*;
 
+use iron_css::{MAX_AREAS, MAX_TRACKS};
+
 /// Rows the auto-placement scan may create before giving up; a runaway
 /// document would otherwise allocate without bound.
 const MAX_GRID_ROWS: usize = 64;
 
 /// One grid item: a block or an anonymous run of inline content.
 enum Cell {
-    Block { node: NodeId, depth: usize },
-    Run { items: Vec<Inline> },
+    Block {
+        node: NodeId,
+        depth: usize,
+    },
+    Run {
+        own: Option<ComputedStyle>,
+        items: Vec<Inline>,
+    },
 }
 
 /// Where an item sits in the grid. `col_auto`/`row_auto` mean "let the
@@ -33,10 +41,27 @@ struct Slot {
 /// content height. Every item is a block inside its cells; rows are as tall
 /// as their tallest item (or their `grid-template-rows` track).
 pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth: usize) -> i32 {
-    let style = lb.style;
+    let mut style = lb.style;
     let (cx, cy, width) = (lb.content.x, lb.content.y, lb.content.w);
-    let count = style.grid_column_count.max(1) as usize;
     let column_gap = style.flex.gap[1].resolve(width).unwrap_or(0).max(0);
+    if let Some((minimum, fit)) = style.grid_auto_repeat {
+        let room = (width.saturating_add(column_gap)) / minimum.saturating_add(column_gap);
+        let mut columns = (room.max(1) as usize).min(MAX_TRACKS);
+        if fit {
+            let items = classify_children(ctx, node, depth)
+                .iter()
+                .filter(|c| !matches!(c, Child::Abs(_)))
+                .count();
+            columns = columns.min(items.max(1));
+        }
+        style.grid_columns = [GridTrack {
+            length: Length::Auto,
+            fr: 1000,
+            min: 0,
+        }; MAX_TRACKS];
+        style.grid_column_count = columns as u8;
+    }
+    let count = style.grid_column_count.max(1) as usize;
     let row_gap = style.flex.gap[0].resolve(width).unwrap_or(0).max(0);
 
     // Track widths: fixed lengths first, the rest shared by `fr` factors
@@ -55,6 +80,29 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         }
     }
     let free = (i64::from(width) - column_gap as i64 * (count as i64 - 1) - fixed).max(0);
+    // An `fr` track whose share is below its minimum keeps the minimum and
+    // leaves the sharing; each pass freezes at least one.
+    let mut free = free;
+    let mut frozen = [false; MAX_TRACKS];
+    for _ in 0..count {
+        let mut changed = false;
+        for index in 0..count {
+            let track = column(style, index);
+            if track.fr > 0
+                && !frozen[index]
+                && fr_total > 0
+                && free * i64::from(track.fr) / fr_total < i64::from(track.min)
+            {
+                frozen[index] = true;
+                fr_total -= i64::from(track.fr);
+                free = (free - i64::from(track.min)).max(0);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     // `fr` factors are thousandths, so one unit is "px per 1000fr".
     let unit = if fr_total > 0 {
         free * 1000 / fr_total
@@ -63,17 +111,19 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     } else {
         0
     };
-    let mut widths = [0i32; 6];
-    let mut starts = [0i32; 6];
+    let mut widths = [0i32; MAX_TRACKS];
+    let mut starts = [0i32; MAX_TRACKS];
     let mut x = cx;
     for index in 0..count {
         let track = column(style, index);
-        widths[index] = if track.fr > 0 {
+        widths[index] = if frozen[index] {
+            track.min
+        } else if track.fr > 0 {
             (i64::from(track.fr) * unit / 1000) as i32
         } else if track.length == Length::Auto {
             unit as i32
         } else {
-            track.length.resolve(width).unwrap_or(0).max(0)
+            track.length.resolve(width).unwrap_or(0).max(track.min)
         };
         starts[index] = x;
         x += widths[index] + column_gap;
@@ -85,8 +135,13 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     for child in classify_children(ctx, node, depth) {
         match child {
             Child::Abs(id) => push_pending(ctx, id, Some((cx, cy))),
-            Child::InlineRun(items) => {
-                cells.push(Cell::Run { items });
+            run @ (Child::InlineRun(_) | Child::Generated(..)) => {
+                let (own, items) = match run {
+                    Child::Generated(s, items) => (Some(s), items),
+                    Child::InlineRun(items) => (None, items),
+                    _ => continue,
+                };
+                cells.push(Cell::Run { own, items });
                 // Text spans the whole grid, in its own row.
                 slots.push(Slot {
                     col: 0,
@@ -179,10 +234,10 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                     *child_depth,
                 )
             }
-            Cell::Run { items } => {
+            Cell::Run { own, items } => {
                 let anon = ComputedStyle {
                     display: Display::Block,
-                    ..ComputedStyle::inherit_from(&style)
+                    ..own.unwrap_or_else(|| ComputedStyle::inherit_from(&style))
                 };
                 layout_block(
                     ctx,
@@ -264,8 +319,8 @@ fn row_track(style: ComputedStyle, index: usize) -> GridTrack {
     }
 }
 
-fn span_width(widths: &[i32; 6], col: usize, span: usize, gap: i32) -> i32 {
-    let span = span.max(1).min(6 - col);
+fn span_width(widths: &[i32; MAX_TRACKS], col: usize, span: usize, gap: i32) -> i32 {
+    let span = span.max(1).min(MAX_TRACKS - col);
     let mut total = 0;
     for index in 0..span {
         total += widths[col + index];
@@ -305,8 +360,8 @@ fn named_area(style: &ComputedStyle, hash: u32) -> Option<(usize, usize, usize, 
     if hash == 0 {
         return None;
     }
-    let rows = usize::from(style.grid_area_rows).min(6);
-    let cols = usize::from(style.grid_area_cols).min(6);
+    let rows = usize::from(style.grid_area_rows).min(MAX_AREAS);
+    let cols = usize::from(style.grid_area_cols).min(MAX_AREAS);
     let names = usize::from(style.grid_area_name_count);
     let mut found: Option<(usize, usize, usize, usize)> = None;
     for row in 0..rows {
