@@ -354,12 +354,8 @@ fn protected_byte_range(device: &Device, offset: u64, length: usize) -> bool {
     if !device.guardian_protected || length == 0 {
         return false;
     }
-    let Some(end) = offset.checked_add(length as u64) else {
-        return true;
-    };
-    let first = offset / SECTOR_SIZE as u64;
-    let last = (end - 1) / SECTOR_SIZE as u64;
-    first < GUARDIAN_SYSTEM_LBA && last >= GUARDIAN_ZONE_LBA
+    // MBR, Guardian image and Guardian zone: everything below the system area.
+    offset / (SECTOR_SIZE as u64) < GUARDIAN_SYSTEM_LBA
 }
 
 fn request(
