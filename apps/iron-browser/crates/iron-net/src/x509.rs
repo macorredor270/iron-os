@@ -49,6 +49,8 @@ pub struct Certificate {
     /// pathLenConstraint: how many intermediates may sit below this CA.
     pub path_len: Option<usize>,
     pub dns_names: Vec<String>,
+    /// iPAddress SANs: 4 or 16 raw bytes.
+    pub ip_addresses: Vec<Vec<u8>>,
     pub common_name: Option<String>,
 }
 
@@ -169,6 +171,7 @@ impl Certificate {
         let mut path_len = None;
         let mut may_sign_certs = true;
         let mut dns_names = Vec::new();
+        let mut ip_addresses = Vec::new();
         while !tbs.is_empty() {
             let (tag, body, _) = tbs.any()?;
             if tag != 0xa3 {
@@ -209,6 +212,9 @@ impl Certificate {
                             {
                                 dns_names.push(s.to_ascii_lowercase());
                             }
+                            if tag == 0x87 && matches!(v.len(), 4 | 16) {
+                                ip_addresses.push(v.to_vec());
+                            }
                         }
                     }
                     _ => {}
@@ -229,6 +235,7 @@ impl Certificate {
             is_ca: is_ca && may_sign_certs,
             path_len,
             dns_names,
+            ip_addresses,
         })
     }
 
@@ -254,6 +261,14 @@ impl Certificate {
 
     /// Host name check against the DNS names (one-label `*.` wildcards).
     pub fn matches_host(&self, host: &str) -> bool {
+        // An IP literal only matches an identical iPAddress SAN.
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<core::net::IpAddr>() {
+            let bytes = match ip {
+                core::net::IpAddr::V4(a) => a.octets().to_vec(),
+                core::net::IpAddr::V6(a) => a.octets().to_vec(),
+            };
+            return self.ip_addresses.contains(&bytes);
+        }
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let check = |pattern: &str| {
             if let Some(suffix) = pattern.strip_prefix("*.") {
@@ -498,6 +513,7 @@ mod tests {
             signature: Vec::new(),
             is_ca: false,
             path_len: None,
+            ip_addresses: alloc::vec![alloc::vec![10, 0, 0, 1]],
             dns_names: alloc::vec![String::from("*.example.com"), String::from("example.com")],
             common_name: None,
         };
@@ -505,6 +521,9 @@ mod tests {
         assert!(c.matches_host("EXAMPLE.com."));
         assert!(!c.matches_host("a.b.example.com"));
         assert!(!c.matches_host("example.org"));
+        assert!(c.matches_host("10.0.0.1"));
+        assert!(!c.matches_host("10.0.0.2"));
+        assert!(!c.matches_host("[::1]"));
         c.dns_names.clear();
         c.common_name = Some(String::from("example.org"));
         assert!(c.matches_host("example.org"));

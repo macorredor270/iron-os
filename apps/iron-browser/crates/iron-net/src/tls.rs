@@ -295,7 +295,11 @@ fn client_hello(
     body.extend_from_slice(&[0, 6, 0x13, 0x01, 0x13, 0x03, 0x13, 0x02]);
     body.extend_from_slice(&[1, 0]);
     let mut exts = Vec::new();
-    if host.parse_ip().is_none() {
+    if host
+        .trim_matches(['[', ']'])
+        .parse::<core::net::IpAddr>()
+        .is_err()
+    {
         let mut sni = Vec::new();
         put_u16(&mut sni, host.len() + 3);
         sni.push(0);
@@ -327,17 +331,6 @@ fn client_hello(
     put_u24(&mut msg, body.len());
     msg.extend_from_slice(&body);
     msg
-}
-
-trait ParseIp {
-    fn parse_ip(&self) -> Option<()>;
-}
-
-impl ParseIp for str {
-    fn parse_ip(&self) -> Option<()> {
-        let parts: Vec<&str> = self.split('.').collect();
-        (parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())).then_some(())
-    }
 }
 
 /// Bounds-checked reader over handshake bytes.
