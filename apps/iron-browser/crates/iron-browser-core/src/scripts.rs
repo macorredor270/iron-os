@@ -1644,7 +1644,41 @@ mod tests {
             .descendants(Document::ROOT)
             .into_iter()
             .find(|id| dom.element(*id).is_some_and(|e| e.tag == "noscript"));
-        assert!(noscript.is_none(), "noscript survived with scripting on");
+        // With scripting on, what is inside `<noscript>` is only text.
+        let inside = noscript.map_or(&[][..], |n| dom.children(n));
+        assert!(inside.iter().all(|&n| dom.element(n).is_none()));
+        let meta = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .any(|id| dom.element(id).is_some_and(|e| e.tag == "meta"));
+        assert!(!meta);
+    }
+
+    #[test]
+    fn computed_style_follows_a_change_however_it_is_asked() {
+        let source = "<style>.on{color:rgb(1, 2, 3)}</style><body><p id='a'>x</p><p>y</p>\
+            <script>var a=document.getElementById('a');getComputedStyle(a).color;\
+            a.className='on';var first=getComputedStyle(a).color;\
+            for(const e of document.querySelectorAll('*'))getComputedStyle(e).color;\
+            a.textContent=first+'|'+getComputedStyle(a).color;</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "rgb(1, 2, 3)|rgb(1, 2, 3)"
+        );
+    }
+
+    #[test]
+    fn a_range_has_a_rect_per_line() {
+        let source = "<body><p id='a'>uno<br>dos</p>\
+            <script>var a=document.getElementById('a'),r=document.createRange();\
+            r.selectNodeContents(a);a.textContent=r.getClientRects().length;</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(dom.text_content(element_with_id(&dom, "a")), "2");
     }
 
     fn element_with_id(dom: &Document, id: &str) -> NodeId {
