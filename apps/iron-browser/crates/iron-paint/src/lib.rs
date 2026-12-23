@@ -1708,8 +1708,8 @@ mod corner_tests {
             let rect = Rect {
                 x: 0,
                 y: 0,
-                w: side as i32,
-                h: side as i32,
+                w: side,
+                h: side,
             };
             c.draw_image(rect, &image);
             let grey = c.pixel(1, 1)[0];
