@@ -94,6 +94,59 @@ pub fn first_connected<T>(
     Err(last)
 }
 
+/// Smallest TTL among the answer records of a well-formed response.
+pub fn min_ttl(m: &[u8]) -> Option<u32> {
+    let count = |at: usize| Some(u16::from_be_bytes([*m.get(at)?, *m.get(at + 1)?]));
+    let mut pos = 12;
+    for _ in 0..count(4)? {
+        pos = skip_name(m, pos)? + 4;
+    }
+    let mut ttl: Option<u32> = None;
+    for _ in 0..count(6)? {
+        pos = skip_name(m, pos)?;
+        let h = m.get(pos..pos + 10)?;
+        let t = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+        ttl = Some(ttl.map_or(t, |x| x.min(t)));
+        pos += 10 + u16::from_be_bytes([h[8], h[9]]) as usize;
+    }
+    ttl
+}
+
+const CACHE_ENTRIES: usize = 64;
+/// TTLs are honoured up to this; "no such name" is remembered briefly.
+const CACHE_MAX_TTL: u32 = 300;
+pub const NEGATIVE_TTL: u32 = 10;
+
+/// Resolved names; an empty address list records that there is none.
+#[derive(Default)]
+pub struct Cache {
+    /// (name, addresses, expiry), oldest first.
+    entries: Vec<(String, Vec<IpAddr>, i64)>,
+}
+
+impl Cache {
+    pub fn get(&mut self, host: &str, now: i64) -> Option<&[IpAddr]> {
+        self.entries.retain(|e| e.2 > now);
+        self.entries
+            .iter()
+            .find(|e| e.0.eq_ignore_ascii_case(host))
+            .map(|e| e.1.as_slice())
+    }
+
+    pub fn put(&mut self, host: &str, addrs: &[IpAddr], ttl: u32, now: i64) {
+        self.entries.retain(|e| !e.0.eq_ignore_ascii_case(host));
+        if ttl == 0 {
+            return;
+        }
+        if self.entries.len() >= CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+        let expiry = now.saturating_add(ttl.min(CACHE_MAX_TTL) as i64);
+        self.entries
+            .push((String::from(host), addrs.to_vec(), expiry));
+    }
+}
+
 /// A and AAAA addresses in the answer section of a response to query `id`.
 pub fn parse_addresses(m: &[u8], id: u16) -> Result<Vec<IpAddr>, DnsError> {
     if m.len() < 12 {
@@ -193,6 +246,21 @@ mod tests {
         };
         assert_eq!(first_connected(&addrs, only_v4), Ok(addrs[1]));
         assert!(first_connected(&addrs[..1], only_v4).is_err());
+    }
+
+    #[test]
+    fn cache_honours_ttl_and_bound() {
+        let mut c = Cache::default();
+        let a = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        c.put("a.test", &a, 30, 0);
+        assert_eq!(c.get("A.TEST", 29), Some(&a[..]));
+        assert_eq!(c.get("a.test", 30), None);
+        for i in 0..=CACHE_ENTRIES {
+            c.put(&alloc::format!("h{i}"), &[], 1000, 0);
+        }
+        assert_eq!(c.get("h0", 0), None);
+        assert_eq!(c.get("h1", 0), Some(&[][..]));
+        assert_eq!(c.get("h1", CACHE_MAX_TTL as i64), None);
     }
 
     #[test]

@@ -131,7 +131,8 @@ fn read_text(path: &str) -> Option<String> {
 
 /// Resolves `host`: one A and one AAAA query sent together (3 tries). Once
 /// the A answer is in, AAAA gets only a short extra wait.
-pub fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
+/// Names looked up over DNS are cached for their TTL.
+pub fn resolve(cache: &mut dns::Cache, host: &str) -> Result<Vec<IpAddr>, String> {
     if let Some(ip) = dns::parse_ipv4(host) {
         return Ok(Vec::from([IpAddr::from(ip)]));
     }
@@ -143,6 +144,15 @@ pub fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ]));
+    }
+    let missing = || format!("no se encuentra {host} (DNS)");
+    let now = wall_clock();
+    if let Some(addrs) = now.and_then(|n| cache.get(host, n)) {
+        return if addrs.is_empty() {
+            Err(missing())
+        } else {
+            Ok(addrs.to_vec())
+        };
     }
     let server = read_text("/etc/resolv.conf")
         .and_then(|t| dns::nameserver(&t))
@@ -163,6 +173,7 @@ pub fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
     let addr = sockaddr(IpAddr::from(server), 53).0;
     // Answers for A and AAAA, as they arrive.
     let mut answers: [Option<Result<Vec<IpAddr>, dns::DnsError>>; 2] = [None, None];
+    let mut ttl = u32::MAX;
     for _ in 0..3 {
         for (i, (_, q)) in queries.iter().enumerate() {
             if answers[i].is_some() {
@@ -210,7 +221,12 @@ pub fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
             for (i, (id, _)) in queries.iter().enumerate() {
                 match dns::parse_addresses(&buf[..n], *id) {
                     Err(dns::DnsError::WrongId) => {}
-                    r => answers[i] = Some(r),
+                    r => {
+                        if r.is_ok() {
+                            ttl = ttl.min(dns::min_ttl(&buf[..n]).unwrap_or(0));
+                        }
+                        answers[i] = Some(r);
+                    }
                 }
             }
         }
@@ -230,10 +246,25 @@ pub fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
     };
     let order = dns::connect_order(v6, v4);
     if !order.is_empty() {
+        if let Some(n) = now {
+            // A missing answer means a short life, so it is asked again soon.
+            let both = a.is_some() && aaaa.is_some();
+            let ttl = if both {
+                ttl
+            } else {
+                ttl.min(dns::NEGATIVE_TTL)
+            };
+            cache.put(host, &order, ttl, n);
+        }
         return Ok(order);
     }
     match a {
-        Some(Err(dns::DnsError::NotFound)) => Err(format!("no se encuentra {host} (DNS)")),
+        Some(Err(dns::DnsError::NotFound)) => {
+            if let (Some(n), Some(Err(dns::DnsError::NotFound))) = (now, &aaaa) {
+                cache.put(host, &[], dns::NEGATIVE_TTL, n);
+            }
+            Err(missing())
+        }
         Some(Err(e)) => Err(format!("respuesta DNS no válida para {host}: {e:?}")),
         _ => Err(format!(
             "el servidor DNS no responde ({}.{}.{}.{})",
@@ -310,13 +341,16 @@ fn random_fill(buf: &mut [u8]) -> bool {
     true
 }
 
-pub struct IronNet;
+#[derive(Default)]
+pub struct IronNet {
+    dns: dns::Cache,
+}
 
 impl Platform for IronNet {
     type Conn = Sock;
 
     fn connect(&mut self, host: &str, port: u16) -> Result<Sock, String> {
-        let addrs = resolve(host)?;
+        let addrs = resolve(&mut self.dns, host)?;
         dns::first_connected(&addrs, |ip| open(ip, port))
             .map_err(|e| format!("no se puede conectar con {host} (puerto {port}): {e}"))
     }
@@ -344,7 +378,7 @@ pub fn wall_clock() -> Option<i64> {
 
 pub fn client() -> Client<IronNet> {
     let pem = read_text(ROOTS_PATH).unwrap_or_default();
-    Client::new(IronNet, RootStore::from_pem(&pem))
+    Client::new(IronNet::default(), RootStore::from_pem(&pem))
 }
 
 /// Short reason why networking cannot work, if any.
