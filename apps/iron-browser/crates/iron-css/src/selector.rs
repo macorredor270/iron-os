@@ -396,6 +396,12 @@ fn state_matches(state: State, e: &ElementData) -> bool {
     }
 }
 
+/// `<html>`, or the outermost element of an XML document.
+fn is_root(doc: &Document, node: NodeId, e: &ElementData) -> bool {
+    let xml = |e: &ElementData| e.namespace == iron_dom::Namespace::Xml;
+    e.tag == "html" || xml(e) && !doc.parent(node).and_then(|p| doc.element(p)).is_some_and(xml)
+}
+
 fn compound_matches(
     c: &Compound,
     doc: &Document,
@@ -408,7 +414,7 @@ fn compound_matches(
         .is_none_or(|t| t.eq_ignore_ascii_case(&e.tag))
         && c.ids.iter().all(|id| e.id() == Some(id.as_str()))
         && c.classes.iter().all(|class| e.has_class(class))
-        && (!c.root || e.tag == "html")
+        && (!c.root || is_root(doc, node, e))
         && c.attributes.iter().all(|a| attribute_matches(a, e))
         && c.pseudos
             .iter()
