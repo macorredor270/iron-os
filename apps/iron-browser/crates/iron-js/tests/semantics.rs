@@ -378,14 +378,14 @@ fn big_ints_are_their_own_type() {
         .eval(
             "var h = 0xcbf29ce484222325n; h = BigInt.asUintN(64, (h ^ 97n) * 0x100000001b3n);\
              var i = 1n; i++; var bad; try { 1n + 1 } catch (e) { bad = 'mixed' }\
-             var big; try { 2n ** 200n } catch (e) { big = 'large' }\
+             var big = 2n ** 200n % 1000n;\
              [h.toString(16), typeof i, i, -7n / 2n, -7n % 2n, 1n == 1, 1n === 1, 2n > 1.5,\
               '10' == 10n, BigInt.asIntN(8, 255n), Number(5n), `${1n << 4n}`, !0n, bad, big].join()",
         )
         .unwrap();
     assert_eq!(
         value.to_js_string(engine.heap()),
-        "af63dc4c8601ec8c,bigint,2,-3,-1,true,false,true,true,-1,5,16,true,mixed,large"
+        "af63dc4c8601ec8c,bigint,2,-3,-1,true,false,true,true,-1,5,16,true,mixed,376"
     );
 }
 
@@ -506,5 +506,300 @@ fn async_functions_pause_and_iterate() {
     assert_eq!(
         engine.eval("log").unwrap(),
         iron_js::Value::str("a-bcde1truefalse")
+    );
+}
+
+#[test]
+fn nested_tagged_template() {
+    check(&[
+        (
+            "(()=>{const t=(s,...v)=>s.raw.join('|')+'['+v.join()+']';return t`a${t`b${1}c`}d`})()",
+            "a|d[b|c[1]]",
+        ),
+        (
+            "(()=>{const t=s=>s;const f=()=>t`x`;return f()===f()})()",
+            "true",
+        ),
+        (
+            "(()=>{const t=(s,v)=>s[0]+v+s[1];return t`<${`(${t`[${2}]`})`}>`})()",
+            "<([2])>",
+        ),
+    ]);
+}
+
+#[test]
+fn big_big_int() {
+    check(&[
+        ("(2n**100n).toString()", "1267650600228229401496703205376"),
+        (
+            "String(123456789012345678901234567890n*987654321098765432109876543210n)",
+            "121932631137021795226185032733622923332237463801111263526900",
+        ),
+        (
+            "String((10n**30n)/7n)+','+String((10n**30n)%7n)",
+            "142857142857142857142857142857,1",
+        ),
+        (
+            "String(-(10n**30n)/7n)+','+String(-(10n**30n)%7n)",
+            "-142857142857142857142857142857,-1",
+        ),
+        ("(2n**64n).toString(16)", "10000000000000000"),
+        (
+            "String(BigInt('0x'+'f'.repeat(20))+1n)",
+            "1208925819614629174706176",
+        ),
+    ]);
+}
+
+#[test]
+fn per_pass_let_captured_in_try_and_switch() {
+    check(&[
+        (
+            "(()=>{let f=[];for(let i=0;i<3;i++){try{f.push(()=>i);if(i==1)throw 0}catch(e){f.push(()=>i*10)}finally{i+=0}}return f.map(g=>g()).join()})()",
+            "0,1,10,2",
+        ),
+        (
+            "(()=>{let f=[];for(let i=0;i<4;i++){switch(i%2){case 0:let a=i;f.push(()=>a+':'+i);continue;default:f.push(()=>i)}}return f.map(g=>g()).join()})()",
+            "0:0,1,2:2,3",
+        ),
+        (
+            "(()=>{let f=[],n=0;while(n<3){try{let k=n++;f.push(()=>k);continue}finally{}}return f.map(g=>g()).join()})()",
+            "0,1,2",
+        ),
+    ]);
+}
+
+#[test]
+fn unicode_properties() {
+    check(&[
+        (r#"'aé1 Ω_'.match(/\p{L}/gu).join('')"#, "aéΩ"),
+        (r#"'aé1 Ω_'.replace(/\P{L}/gu,'')"#, "aéΩ"),
+        (r#"/^\p{Lu}\p{Ll}+$/u.test('Éclair')"#, "true"),
+        (
+            r#"/\p{Script=Greek}/u.test('abcΩ')+','+/\p{Script=Greek}/u.test('abc')"#,
+            "true,false",
+        ),
+        (r#"'x٣y'.search(/\p{Nd}/u)"#, "1"),
+        (r#"/^[\p{L}\p{N}]+$/u.test('año2')"#, "true"),
+    ]);
+}
+
+#[test]
+fn regex_after_for_and_if() {
+    check(&[
+        (
+            "(()=>{let n=0;for(let i=0;i<2;i++)/a/.test('a')&&n++;return n})()",
+            "2",
+        ),
+        (
+            "(()=>{if(true)/b/.exec('b');let r='';if(1)r=/c+/.source;return r})()",
+            "c+",
+        ),
+        (
+            "(()=>{let s='';while(s.length<1)/x/.test(s+='x');return s})()",
+            "x",
+        ),
+    ]);
+}
+
+#[test]
+fn member_division() {
+    check(&[
+        ("(()=>{const x={default:10};return x.default/2})()", "5"),
+        (
+            "(()=>{const x={return:12,in:6};return x.return/2/1+x.in /3})()",
+            "8",
+        ),
+        (
+            "(()=>{const x={default:10};let g=1;return x.default/2/g})()",
+            "5",
+        ),
+    ]);
+}
+
+#[test]
+fn var_redeclaration_keeps_value() {
+    check(&[
+        ("var x=1;var x;x", "1"),
+        ("(()=>{var x=2;var x;return x})()", "2"),
+        ("(()=>{function f(a){var a;return a}return f(3)})()", "3"),
+        ("var y=1;{var y}y", "1"),
+        ("var z=4;eval('var z');z", "4"),
+    ]);
+}
+
+#[test]
+fn array_holes() {
+    check(&[
+        ("[1,,3].length+':'+(1 in [1,,3])", "3:false"),
+        ("[1,,3].join()", "1,,3"),
+        ("(()=>{let n=0;[1,,3].forEach(()=>n++);return n})()", "2"),
+        ("Object.keys([1,,3]).join()", "0,2"),
+        ("1 in [1,,3].map(v=>v)", "false"),
+        ("[...[1,,3]].map(String).join()", "1,undefined,3"),
+        ("[,].length+','+[,,].length", "1,2"),
+        (
+            "[3,,1,undefined].sort().map(String).join()+':'+(3 in [3,,1,undefined].sort())",
+            "1,3,undefined,:false",
+        ),
+        (
+            "(()=>{const a=[1,2,3];delete a[1];return a.indexOf(undefined)+','+a.includes(undefined)})()",
+            "-1,true",
+        ),
+        ("JSON.stringify([1,,3])", "[1,null,3]"),
+    ]);
+}
+
+#[test]
+fn redefinition_with_undefined_get() {
+    check(&[
+        (
+            "(()=>{const o={};Object.defineProperty(o,'a',{get:()=>1,configurable:true});Object.defineProperty(o,'a',{get:undefined});const d=Object.getOwnPropertyDescriptor(o,'a');return String(o.a)+','+String(d.get)+','+('get' in d)+','+('value' in d)})()",
+            "undefined,undefined,true,false",
+        ),
+        (
+            "(()=>{const o={a:5};Object.defineProperty(o,'a',{get:undefined});return String(o.a)+','+('value' in Object.getOwnPropertyDescriptor(o,'a'))})()",
+            "undefined,false",
+        ),
+    ]);
+}
+
+#[test]
+fn error_stack() {
+    check(&[
+        ("typeof new Error('boom').stack", "string"),
+        (
+            "(()=>{function inner(){throw new TypeError('bad')}function outer(){inner()}try{outer()}catch(e){return e.stack.includes('bad')+','+e.stack.includes('inner')+','+e.stack.includes('outer')}})()",
+            "true,true,true",
+        ),
+    ]);
+}
+
+#[test]
+fn int32_and_remainder_edges() {
+    check(&[
+        ("(2147483647+1)|0", "-2147483648"),
+        ("-2147483648/-1|0", "-2147483648"),
+        ("2147483647*2147483647", "4611686014132420600"),
+        ("Math.imul(2147483647,2147483647)", "1"),
+        ("1<<31", "-2147483648"),
+        ("1<<32", "1"),
+        ("-1>>>0", "4294967295"),
+        ("4294967296.5|0", "0"),
+        ("(-2147483649)|0", "2147483647"),
+        ("~~NaN", "0"),
+        ("~Infinity", "-1"),
+        ("Object.is(-4%2,-0)", "true"),
+        ("Object.is(4%-2,0)", "true"),
+        ("5%0", "NaN"),
+        ("Infinity%3", "NaN"),
+        ("3%Infinity", "3"),
+        ("-7%3", "-1"),
+        ("7%-3", "1"),
+        ("5.5%2", "1.5"),
+        ("Object.is((-2147483648)%(-1),-0)", "true"),
+        ("2147483648>>0", "-2147483648"),
+        ("Object.is(0*-1,-0)", "true"),
+    ]);
+}
+
+#[test]
+fn many_properties_with_removal() {
+    check(&[
+        (
+            "(()=>{const o={};for(let i=0;i<100;i++)o['k'+i]=i;for(let i=0;i<100;i+=2)delete o['k'+i];let s=0;for(const k in o)s+=o[k];return Object.keys(o).length+','+s+','+Object.keys(o).slice(0,3).join()+','+('k0' in o)+','+o.k99})()",
+            "50,2500,k1,k3,k5,false,99",
+        ),
+        (
+            "(()=>{const o={};for(let i=0;i<40;i++)o['k'+i]=i;delete o.k5;o.k5='back';const k=Object.keys(o);return k.length+','+k[5]+','+k[39]+','+o.k5+','+o.k39})()",
+            "40,k6,k5,back,39",
+        ),
+    ]);
+}
+
+#[test]
+fn finally_shadowing_throw_break() {
+    check(&[
+        (
+            "(()=>{let x='o';try{let x='t';throw x}catch(x){return (()=>{try{return x}finally{let x='f'}})()+x}})()",
+            "tt",
+        ),
+        (
+            "(()=>{let log='';for(let i=0;i<3;i++){try{if(i==1)throw i;log+=i}catch(i){log+='c'+i}finally{let i='f';log+=i}}return log})()",
+            "0fc1f2f",
+        ),
+        (
+            "(()=>{let n=0;a:for(;;){try{try{throw 1}finally{n++}}catch(e){n++}finally{break a}}return n})()",
+            "2",
+        ),
+        (
+            "(()=>{for(const v of [1,2]){try{throw v}finally{break}}return 'swallowed'})()",
+            "swallowed",
+        ),
+        (
+            "(()=>{try{try{return 1}finally{throw 'f'}}catch(e){return e}})()",
+            "f",
+        ),
+        (
+            "(()=>{let r='';do{try{try{throw 'a'}finally{r+='1';continue}}finally{r+='2'}}while(false);return r})()",
+            "12",
+        ),
+    ]);
+}
+
+#[test]
+fn array_methods_on_proxy_arrays() {
+    check(&[
+        ("Array.isArray(new Proxy([],{}))", "true"),
+        ("new Proxy([1,2,3],{}).map(v=>v*2).join()", "2,4,6"),
+        ("[0].concat(new Proxy([1,2],{})).join()", "0,1,2"),
+        ("[[0],new Proxy([1],{})].flat().join()", "0,1"),
+        ("JSON.stringify(new Proxy([1,[2]],{}))", "[1,[2]]"),
+        (
+            "Object.prototype.toString.call(new Proxy([],{}))",
+            "[object Array]",
+        ),
+        (
+            "(()=>{const t=[1];const p=new Proxy(t,{});p.push(2);p.splice(0,1);return t.join()+':'+p.length})()",
+            "2:1",
+        ),
+        (
+            "(()=>{let log=[];const p=new Proxy([5],{get:(t,k,r)=>{log.push(String(k));return Reflect.get(t,k,r)}});for(const v of p);return log.join()})()",
+            "Symbol(Symbol.iterator),length,0,length",
+        ),
+    ]);
+}
+
+#[test]
+fn proxy_traps_with_symbol_keys() {
+    check(&[
+        (
+            "(()=>{const s=Symbol('s');let seen=[];const p=new Proxy({},{get:(t,k)=>{seen.push(typeof k);return k===s},set:(t,k,v)=>{seen.push(k===s);t[k]=v;return true},has:(t,k)=>k===s,deleteProperty:(t,k)=>{seen.push(k.description);return true}});const g=p[s];p[s]=1;const h=s in p;delete p[s];return g+','+h+','+seen.join()})()",
+            "true,true,symbol,true,s",
+        ),
+        (
+            "(()=>{const s=Symbol('d');const t={a:1,[s]:2};const k=Reflect.ownKeys(new Proxy(t,{}));return k.length+','+(k[1]===s)})()",
+            "2,true",
+        ),
+        (
+            "(()=>{const s=Symbol('e');let got;const p=new Proxy({},{defineProperty:(t,k,d)=>{got=k===s;return Reflect.defineProperty(t,k,d)},getOwnPropertyDescriptor:(t,k)=>Reflect.getOwnPropertyDescriptor(t,k)});p[s]=3;return got+','+Object.getOwnPropertySymbols(p).length+','+p[s]})()",
+            "true,1,3",
+        ),
+    ]);
+}
+
+#[test]
+fn closures_share_scopes_across_a_collection() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    engine
+        .eval(
+            "var make=()=>{let n=0,big={a:[1,2,3]};return {inc:()=>++n,get:()=>n+big.a.length}};\
+             var c=make();for(let i=0;i<1000;i++)({i});c.inc()",
+        )
+        .unwrap();
+    engine.collect();
+    assert_eq!(
+        engine.eval("c.inc()+','+c.get()").unwrap(),
+        iron_js::Value::str("2,5")
     );
 }
