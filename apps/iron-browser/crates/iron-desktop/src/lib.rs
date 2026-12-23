@@ -12,8 +12,10 @@
 
 extern crate alloc;
 
+pub mod config;
 mod damage;
 pub mod terminal;
+
 
 use alloc::boxed::Box;
 use alloc::format;
