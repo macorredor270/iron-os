@@ -1922,6 +1922,7 @@ impl Compiler {
         self.chunk.push(Op::Const(first));
         for (index, expression) in template.expressions.iter().enumerate() {
             self.expression(expression)?;
+            self.chunk.push(Op::ToText);
             self.chunk.push(Op::Add);
             if let Some(quasi) = template.quasis.get(index + 1) {
                 let constant = self.chunk.string(quasi);
@@ -2057,7 +2058,29 @@ impl Compiler {
         let old_slot = self.temporary();
         let new_slot = self.temporary();
 
-        self.expression(arg)?;
+        // The object and the key run once, however often they are used.
+        let member = match arg {
+            Expr::Member {
+                object, property, ..
+            } => {
+                let slots = (self.temporary(), self.temporary());
+                self.expression(object)?;
+                self.chunk.push(Op::SetLocal(slots.0));
+                self.chunk.push(Op::Pop);
+                self.push_key(property)?;
+                self.chunk.push(Op::SetLocal(slots.1));
+                self.chunk.push(Op::Pop);
+                self.chunk.push(Op::GetLocal(slots.0));
+                self.chunk.push(Op::GetLocal(slots.1));
+                self.chunk.push(Op::GetProp);
+                Some(slots)
+            }
+            _ => {
+                self.expression(arg)?;
+                None
+            }
+        };
+        self.chunk.push(Op::ToNumeric);
         self.chunk.push(Op::SetLocal(old_slot));
         self.chunk.push(Op::Pop);
         self.chunk.push(Op::GetLocal(old_slot));
@@ -2065,24 +2088,14 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(new_slot));
         self.chunk.push(Op::Pop);
 
-        match arg {
-            Expr::Ident(name) => {
+        match (arg, member) {
+            (Expr::Ident(name), _) => {
                 let resolved = self.resolve(name);
                 self.chunk.push(Op::GetLocal(new_slot));
                 self.store_resolved(&resolved, name);
                 self.chunk.push(Op::Pop);
             }
-            Expr::Member {
-                object, property, ..
-            } => {
-                let object_slot = self.temporary();
-                let key_slot = self.temporary();
-                self.expression(object)?;
-                self.chunk.push(Op::SetLocal(object_slot));
-                self.chunk.push(Op::Pop);
-                self.push_key(property)?;
-                self.chunk.push(Op::SetLocal(key_slot));
-                self.chunk.push(Op::Pop);
+            (_, Some((object_slot, key_slot))) => {
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
                 self.chunk.push(Op::GetLocal(new_slot));

@@ -537,7 +537,7 @@ fn collect_inline(
                 out.push(space(edge, true, None, None));
             }
             if extra != 0 {
-                out.push(space((extra, Color::TRANSPARENT), true, None, None));
+                out.push(space((extra, style.background), true, None, None));
             }
             push_generated(ctx, node, false, paint, out);
             for &child in doc.children(node) {
@@ -547,7 +547,7 @@ fn collect_inline(
             let [margin, border, padding] = edges(1);
             let extra = snap([margin, border, padding]);
             if extra != 0 {
-                out.push(space((extra, Color::TRANSPARENT), false, None, None));
+                out.push(space((extra, style.background), false, None, None));
             }
             for edge in [padding, border].into_iter().filter(|e| e.0 != 0) {
                 out.push(space(edge, false, None, None));

@@ -79,7 +79,10 @@ pub(crate) enum Unwind {
 
 impl From<JsError> for Unwind {
     fn from(error: JsError) -> Unwind {
-        Unwind::Error(error)
+        match error.thrown {
+            Some(value) => Unwind::Throw(value),
+            None => Unwind::Error(error),
+        }
     }
 }
 
@@ -103,7 +106,6 @@ pub struct Engine {
     /// Callbacks waiting to run after the current script.
     microtasks: Vec<Microtask>,
     /// Promise whose executor is running, so `resolve`/`reject` know it.
-    pending_promise: Option<ObjId>,
     /// Timers waiting for the host to let time pass.
     timers: Vec<Timer>,
     /// Id handed to the next timer.
@@ -161,7 +163,6 @@ impl Engine {
             pinned: Vec::new(),
             logs: Vec::new(),
             microtasks: Vec::new(),
-            pending_promise: None,
             timers: Vec::new(),
             next_timer_id: 1,
             clock: None,
@@ -270,16 +271,16 @@ impl Engine {
         this: Value,
         args: Vec<Value>,
     ) -> Result<Value, JsError> {
-        match self.call_value(callee, this, args) {
-            Ok(value) => Ok(value),
-            Err(Unwind::Throw(value)) => Err(JsError::new(value.to_js_string(&self.heap), 0, 0)),
-            Err(Unwind::Error(error)) => Err(error),
-        }
+        self.call_value(callee, this, args)
+            .map_err(|unwind| self.js_error(unwind))
     }
 
     pub(crate) fn js_error(&self, unwind: Unwind) -> JsError {
         match unwind {
-            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
+            Unwind::Throw(value) => JsError {
+                thrown: Some(value.clone()),
+                ..JsError::new(value.to_js_string(&self.heap), 0, 0)
+            },
             Unwind::Error(error) => error,
         }
     }
@@ -338,10 +339,12 @@ impl Engine {
             ready.push(self.timers.remove(index));
         }
         ready.reverse();
+        ready.sort_by_key(|timer| timer.due);
         let ran = ready.len();
         for mut timer in ready {
             let args = core::mem::take(&mut timer.args);
             self.call_function(timer.callback.clone(), Value::Undefined, args)?;
+            self.run_microtasks()?;
             if let Some(step) = timer.every {
                 timer.due = self.now_ms().saturating_add(step);
                 self.timers.push(timer);
@@ -466,6 +469,7 @@ impl Engine {
         for task in &self.microtasks {
             roots.push(task.callback.clone());
             roots.push(task.value.clone());
+            roots.extend(task.child.map(Value::Object));
         }
         if let Some(value) = extra {
             roots.push(value.clone());
@@ -526,7 +530,8 @@ impl Engine {
                 }
                 Err(error) => match task.child {
                     Some(child) => {
-                        self.settle_promise(child, 2.0, Value::str(&error.message));
+                        let value = self.error_object_for(&error);
+                        self.settle_promise(child, 2.0, value);
                     }
                     None => return Err(error),
                 },
@@ -557,9 +562,12 @@ impl Engine {
     ///
     /// A `then` callback that returns a promise must chain: the child settles
     /// with the returned promise's outcome, not with the promise object.
-    fn settle_with_value(&mut self, child: ObjId, value: Value) {
+    pub(crate) fn settle_with_value(&mut self, child: ObjId, value: Value) {
+        if value == Value::Object(child) {
+            let error = self.error_object("TypeError", "a promise cannot resolve to itself");
+            return self.settle_promise(child, 2.0, error);
+        }
         if let Value::Object(source) = &value
-            && *source != child
             && let Value::Number(state) = self.heap.get_property(*source, "$state")
         {
             let settled = self.heap.get_property(*source, "$value");
@@ -583,7 +591,7 @@ impl Engine {
                 _ => {
                     let list = self.heap_mut().alloc_array(Vec::new());
                     self.heap_mut()
-                        .set_property(*source, "$cb", Value::Object(list));
+                        .set_hidden_property(*source, "$cb", Value::Object(list));
                     list
                 }
             };
@@ -594,11 +602,30 @@ impl Engine {
             }
             return;
         }
+        // Any object with a `then` method is waited for, like a promise.
+        if matches!(value, Value::Object(_)) {
+            match self.get_property(&value, "then") {
+                Ok(then) if then.typeof_str(&self.heap) == "function" => {
+                    let job = crate::stdlib::thenable_job(self, then);
+                    return self.queue_microtask(job, value, Some(child), 1.0, false);
+                }
+                Ok(_) => {}
+                Err(unwind) => {
+                    let error = self.js_error(unwind);
+                    let error = self.error_object_for(&error);
+                    return self.settle_promise(child, 2.0, error);
+                }
+            }
+        }
         self.settle_promise(child, 1.0, value);
     }
 
     /// Record that `id` is fulfilled (`1.0`) or rejected (`2.0`).
+    /// The first outcome stays.
     pub fn settle_promise(&mut self, id: ObjId, state: f64, value: Value) {
+        if matches!(self.heap.get_property(id, "$state"), Value::Number(s) if s != 0.0) {
+            return;
+        }
         self.heap_mut()
             .set_property(id, "$state", Value::Number(state));
         self.heap_mut().set_property(id, "$value", value.clone());
@@ -625,16 +652,6 @@ impl Engine {
                 slot.clear();
             }
         }
-    }
-
-    /// Tell `resolve`/`reject` which promise is being built.
-    pub fn set_pending_promise(&mut self, id: ObjId) {
-        self.pending_promise = Some(id);
-    }
-
-    /// Consume the promise whose executor is running.
-    pub fn take_pending_promise(&mut self) -> Option<ObjId> {
-        self.pending_promise.take()
     }
 
     /// Register a global native function, e.g. `console.log`.
@@ -961,7 +978,7 @@ impl Engine {
                     Op::GetProp => {
                         let key = pop!();
                         let object = pop!();
-                        let key = key.to_property_key(&self.heap);
+                        let key = self.key_of(&key)?;
                         self.last_prop = Some(key.clone());
                         let value = self.get_property(&object, &key)?;
                         if value == Value::Undefined {
@@ -974,7 +991,7 @@ impl Engine {
                         let value = pop!();
                         let key = pop!();
                         let object = pop!();
-                        let key = key.to_property_key(&self.heap);
+                        let key = self.key_of(&key)?;
                         self.set_property(&object, &key, value.clone())?;
                         stack.push(value);
                     }
@@ -1028,7 +1045,7 @@ impl Engine {
                         let key = pop!();
                         let object = pop!();
                         if let Value::Object(id) = object {
-                            let key = key.to_property_key(&self.heap);
+                            let key = self.key_of(&key)?;
                             self.heap.set_property(id, &key, value);
                             stack.push(Value::Object(id));
                         } else {
@@ -1218,6 +1235,71 @@ impl Engine {
                             }
                         });
                     }
+                    // Objects become primitives first; then the same operator
+                    // runs again.
+                    Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Mod
+                    | Op::Pow
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Shl
+                    | Op::Shr
+                    | Op::UShr
+                    | Op::Lt
+                    | Op::Gt
+                    | Op::Le
+                    | Op::Ge
+                        if stack.iter().rev().take(2).any(|v| self.is_object(v)) =>
+                    {
+                        let hint = if matches!(op, Op::Add) {
+                            Hint::Default
+                        } else {
+                            Hint::Number
+                        };
+                        let (right, left) = (pop!(), pop!());
+                        let left = self.to_primitive(&left, hint)?;
+                        let right = self.to_primitive(&right, hint)?;
+                        stack.push(left);
+                        stack.push(right);
+                        ip -= 1;
+                    }
+                    Op::Eq | Op::Ne
+                        if matches!(stack.as_slice(), [.., left, right]
+                            if self.is_object(left) != self.is_object(right)
+                                && !left.is_nullish()
+                                && !right.is_nullish()) =>
+                    {
+                        let (right, left) = (pop!(), pop!());
+                        let left = self.to_primitive(&left, Hint::Default)?;
+                        let right = self.to_primitive(&right, Hint::Default)?;
+                        stack.push(left);
+                        stack.push(right);
+                        ip -= 1;
+                    }
+                    Op::Neg | Op::Pos | Op::BitNot | Op::ToNumeric
+                        if stack.last().is_some_and(|v| self.is_object(v)) =>
+                    {
+                        let value = pop!();
+                        let value = self.to_primitive(&value, Hint::Number)?;
+                        stack.push(value);
+                        ip -= 1;
+                    }
+                    Op::ToNumeric => {
+                        let value = pop!();
+                        stack.push(match value {
+                            Value::BigInt(_) => value,
+                            other => Value::Number(other.to_number(&self.heap)?),
+                        });
+                    }
+                    Op::ToText => {
+                        let value = pop!();
+                        let text = self.text_of(&value)?;
+                        stack.push(Value::str(&text));
+                    }
                     Op::Add
                     | Op::Sub
                     | Op::Mul
@@ -1343,7 +1425,7 @@ impl Engine {
                     Op::Delete => {
                         let key = pop!();
                         let object = pop!();
-                        let key = key.to_property_key(&self.heap);
+                        let key = self.key_of(&key)?;
                         let result = match object {
                             Value::Object(id) => self.delete(id, &key)?,
                             _ => true,
@@ -1377,7 +1459,7 @@ impl Engine {
                     Op::In => {
                         let right = pop!();
                         let left = pop!();
-                        let key = left.to_property_key(&self.heap);
+                        let key = self.key_of(&left)?;
                         let result = match right {
                             Value::Object(id) => self.has(id, &key)?,
                             _ => false,
@@ -1386,21 +1468,15 @@ impl Engine {
                     }
                     Op::SetPropStrict => {
                         let value = pop!();
-                        let key = match pop!() {
-                            Value::Str(text) => text.to_string(),
-                            other => other.to_js_string(&self.heap),
-                        };
+                        let key = pop!();
+                        let key = self.key_of(&key)?;
                         let object = pop!();
                         if let Value::Object(id) = object
                             && !self.heap.is_writable(id, &key)
                         {
-                            let error = self.heap.alloc(crate::value::Object::Error {
-                                name: String::from("TypeError"),
-                                message: alloc::format!(
-                                    "cannot assign to read-only property `{key}`"
-                                ),
-                            });
-                            return Err(Unwind::Throw(Value::Object(error)));
+                            let message =
+                                alloc::format!("cannot assign to read-only property `{key}`");
+                            return Err(Unwind::Throw(self.error_object("TypeError", &message)));
                         }
                         self.set_property(&object, &key, value)?;
                     }
@@ -1413,13 +1489,11 @@ impl Engine {
                     Op::TdzCheck(index) => {
                         if matches!(stack.last(), Some(Value::Tdz)) {
                             let name = constant_string(chunk, index)?;
-                            let error = self.heap.alloc(crate::value::Object::Error {
-                                name: String::from("ReferenceError"),
-                                message: alloc::format!(
-                                    "cannot access `{name}` before initialization"
-                                ),
-                            });
-                            return Err(Unwind::Throw(Value::Object(error)));
+                            let message =
+                                alloc::format!("cannot access `{name}` before initialization");
+                            return Err(Unwind::Throw(
+                                self.error_object("ReferenceError", &message),
+                            ));
                         }
                     }
                     Op::LoopEnter(index) => {
@@ -1490,10 +1564,27 @@ impl Engine {
                     }
                     Op::Await => {
                         let value = pop!();
-                        if self.suspendable
-                            && let Value::Object(promise) = value
-                            && matches!(self.heap.get_property(promise, "$state"), Value::Number(_))
-                        {
+                        if self.suspendable {
+                            // Anything else pauses too, as a settled promise.
+                            let promise = match value {
+                                Value::Object(id)
+                                    if matches!(
+                                        self.heap.get_property(id, "$state"),
+                                        Value::Number(_)
+                                    ) =>
+                                {
+                                    id
+                                }
+                                value => {
+                                    let Value::Object(id) =
+                                        self.promise_object(0.0, Value::Undefined)
+                                    else {
+                                        unreachable!("promise_object builds an object")
+                                    };
+                                    self.settle_with_value(id, value);
+                                    id
+                                }
+                            };
                             self.awaiting = Some(promise);
                             self.generator_state = Some(GeneratorState {
                                 chunk: chunk.clone(),
@@ -1533,10 +1624,8 @@ impl Engine {
                         stack.push(base.unwrap_or(Value::Undefined));
                     }
                     Op::SuperGet => {
-                        let key = match pop!() {
-                            Value::Str(text) => text.to_string(),
-                            other => other.to_js_string(&self.heap),
-                        };
+                        let key = pop!();
+                        let key = self.key_of(&key)?;
                         let receiver = pop!();
                         let value = match self.super_base(&receiver) {
                             Some(base) => {
@@ -1627,7 +1716,10 @@ impl Engine {
 
     /// Build an `Error` object for the host, choosing the constructor name
     /// from the message when it is obvious.
-    fn error_object_for(&mut self, error: &JsError) -> Value {
+    pub(crate) fn error_object_for(&mut self, error: &JsError) -> Value {
+        if let Some(value) = &error.thrown {
+            return value.clone();
+        }
         // A callback that threw a real error object arrives here as
         // `"TypeError: …"`: keep its constructor and its clean message.
         for name in [
@@ -1635,6 +1727,7 @@ impl Engine {
             "RangeError",
             "ReferenceError",
             "SyntaxError",
+            "URIError",
             "Error",
         ] {
             let prefix = alloc::format!("{name}: ");
@@ -1657,11 +1750,14 @@ impl Engine {
         self.error_object(name, &message)
     }
 
-    fn error_object(&mut self, name: &str, message: &str) -> Value {
-        let id = self.heap.alloc(Object::Error {
-            name: String::from(name),
-            message: String::from(message),
-        });
+    pub(crate) fn error_object(&mut self, name: &str, message: &str) -> Value {
+        let id = self.heap.alloc_plain();
+        if let Value::Object(constructor) = self.global_value(name)
+            && let Value::Object(prototype) = self.heap.get_property(constructor, "prototype")
+        {
+            self.heap.set_prototype(id, prototype);
+        }
+        crate::stdlib::init_error(self, id, Some(message));
         Value::Object(id)
     }
 
@@ -1673,8 +1769,9 @@ impl Engine {
         {
             self.heap.set_prototype(id, prototype);
         }
-        self.heap.set_property(id, "$state", Value::Number(state));
-        self.heap.set_property(id, "$value", value);
+        self.heap
+            .set_hidden_property(id, "$state", Value::Number(state));
+        self.heap.set_hidden_property(id, "$value", value);
         Value::Object(id)
     }
 
@@ -1708,13 +1805,6 @@ impl Engine {
                     self.run_microtasks().map_err(Unwind::Error)?;
                 }
             }
-        }
-    }
-
-    fn unwind_error(&self, unwind: Unwind) -> JsError {
-        match unwind {
-            Unwind::Error(error) => error,
-            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
         }
     }
 
@@ -1798,7 +1888,7 @@ impl Engine {
         let outer = core::mem::replace(&mut self.suspendable, false);
         let result = self.execute_from(&chunk, env, state.ip, state.stack, state.handlers);
         self.suspendable = outer;
-        let outcome = result.map_err(|unwind| self.unwind_error(unwind));
+        let outcome = result.map_err(|unwind| self.js_error(unwind));
         match outcome {
             Ok(value) => {
                 if let Some(yielded) = self.yielded.take() {
@@ -1840,7 +1930,7 @@ impl Engine {
         stack.truncate(height);
         self.pending_completion = Some(Completion::Return(value));
         let result = self.execute_from(&state.chunk, state.env, target, stack, handlers);
-        let outcome = result.map_err(|unwind| self.unwind_error(unwind));
+        let outcome = result.map_err(|unwind| self.js_error(unwind));
         match outcome {
             Ok(result) => {
                 if let Some(yielded) = self.yielded.take() {
@@ -1889,7 +1979,7 @@ impl Engine {
             state.handlers,
         );
         self.suspendable = outer;
-        let outcome = result.map_err(|unwind| self.unwind_error(unwind));
+        let outcome = result.map_err(|unwind| self.js_error(unwind));
         match outcome {
             Ok(result) => {
                 if let Some(yielded) = self.yielded.take() {
@@ -2016,7 +2106,7 @@ impl Engine {
         };
         let key = match stack.pop() {
             Some(Value::Str(text)) => text.to_string(),
-            Some(other) => other.to_js_string(&self.heap),
+            Some(other) => self.key_of(&other)?,
             None => return Err(type_error("missing accessor key")),
         };
         let object = match stack.last() {
@@ -2258,8 +2348,8 @@ impl Engine {
     }
 
     fn add(&mut self, left: Value, right: Value) -> Result<Value, Unwind> {
-        let left_primitive = self.to_primitive(&left);
-        let right_primitive = self.to_primitive(&right);
+        let left_primitive = self.to_primitive(&left, Hint::Default)?;
+        let right_primitive = self.to_primitive(&right, Hint::Default)?;
         if matches!(left_primitive, Value::Str(_)) || matches!(right_primitive, Value::Str(_)) {
             let mut text = left_primitive.to_js_string(&self.heap);
             text.push_str(&right_primitive.to_js_string(&self.heap));
@@ -2270,26 +2360,87 @@ impl Engine {
         ))
     }
 
-    fn to_primitive(&self, value: &Value) -> Value {
-        if let Value::Object(id) = value {
-            match self.heap.get(*id) {
-                Some(Object::Array(_)) => {
-                    return Value::Str(Rc::from(value.to_js_string(&self.heap).as_str()));
-                }
-                Some(Object::Function { .. }) | Some(Object::Native { .. }) => {
-                    return Value::Str(Rc::from("function"));
-                }
-                Some(Object::Date { time }) => return Value::Number(*time),
-                Some(Object::Plain(_)) => {
-                    if let Some(primitive) = self.heap.primitive_of(*id) {
-                        return primitive;
-                    }
-                    return Value::Str(Rc::from("[object Object]"));
-                }
-                _ => return Value::Str(Rc::from("[object Object]")),
+    /// The language's `ToPrimitive`: runs the page's own `Symbol.toPrimitive`,
+    /// `toString` or `valueOf`. Symbols are primitives and come back as they are.
+    pub(crate) fn to_primitive(&mut self, value: &Value, hint: Hint) -> Result<Value, Unwind> {
+        if !self.is_object(value) {
+            return Ok(value.clone());
+        }
+        let exotic = self.get_property(value, "@@toPrimitive")?;
+        if !exotic.is_nullish() {
+            let name = match hint {
+                Hint::Default => "default",
+                Hint::Number => "number",
+                Hint::Text => "string",
+            };
+            let result = self.call_value(exotic, value.clone(), alloc::vec![Value::str(name)])?;
+            if !self.is_object(&result) {
+                return Ok(result);
+            }
+            return Err(type_error("cannot convert object to primitive value"));
+        }
+        let is_date = matches!(value, Value::Object(id)
+            if matches!(self.heap.get(*id), Some(Object::Date { .. })));
+        let methods = match hint {
+            Hint::Text => ["toString", "valueOf"],
+            Hint::Default if is_date => ["toString", "valueOf"],
+            _ => ["valueOf", "toString"],
+        };
+        for name in methods {
+            let method = self.get_property(value, name)?;
+            if method.typeof_str(&self.heap) != "function" {
+                continue;
+            }
+            let result = self.call_value(method, value.clone(), Vec::new())?;
+            if !self.is_object(&result) {
+                return Ok(result);
             }
         }
-        value.clone()
+        Err(type_error("cannot convert object to primitive value"))
+    }
+
+    /// An object in the language's sense: symbols live in the heap but are not.
+    fn is_object(&self, value: &Value) -> bool {
+        matches!(value, Value::Object(id)
+            if !matches!(self.heap.get(*id), Some(Object::Symbol { .. })))
+    }
+
+    /// `ToPrimitive` without a preference, for built-ins.
+    pub(crate) fn primitive_of(&mut self, value: &Value) -> Result<Value, JsError> {
+        self.to_primitive(value, Hint::Default)
+            .map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// `ToString`, for operators and built-ins.
+    pub(crate) fn text_of(&mut self, value: &Value) -> Result<String, JsError> {
+        if let Value::Object(_) = value {
+            let primitive = self
+                .to_primitive(value, Hint::Text)
+                .map_err(|unwind| self.js_error(unwind))?;
+            return Ok(primitive.to_js_string(&self.heap));
+        }
+        Ok(value.to_js_string(&self.heap))
+    }
+
+    /// `ToNumber`, for operators and built-ins.
+    pub(crate) fn number_of(&mut self, value: &Value) -> Result<f64, JsError> {
+        if let Value::Object(_) = value {
+            let primitive = self
+                .to_primitive(value, Hint::Number)
+                .map_err(|unwind| self.js_error(unwind))?;
+            return primitive.to_number(&self.heap);
+        }
+        value.to_number(&self.heap)
+    }
+
+    /// The property name a value stands for.
+    fn key_of(&mut self, value: &Value) -> Result<String, Unwind> {
+        if self.is_object(value) {
+            return Ok(self
+                .to_primitive(value, Hint::Text)?
+                .to_property_key(&self.heap));
+        }
+        Ok(value.to_property_key(&self.heap))
     }
 
     fn compare(&mut self, stack: &mut Vec<Value>, kind: CompareKind) -> Result<(), Unwind> {
@@ -2544,14 +2695,15 @@ impl Engine {
                 let stateful = !props.is_empty();
                 // A native called on its own receives itself as `this`, so a
                 // built-in like `resolve` can carry state in its own props.
-                let this = if this.is_nullish() && stateful {
+                let itself = props.iter().any(|(key, ..)| key == "$target");
+                let this = if (this.is_nullish() && stateful) || itself {
                     Value::Object(id)
                 } else {
                     this
                 };
                 match function(self, this, &args) {
                     Ok(value) => Ok(value),
-                    Err(error) => Err(Unwind::Error(error)),
+                    Err(error) => Err(error.into()),
                 }
             }
             Some(Object::Function { proto, env, .. }) => {
@@ -2656,7 +2808,7 @@ impl Engine {
     }
 
     /// `left instanceof right`, walking the prototype chain of `left`.
-    fn is_instance_of(&self, left: &Value, right: &Value) -> bool {
+    pub(crate) fn is_instance_of(&self, left: &Value, right: &Value) -> bool {
         use crate::value::Object;
         let id = match right {
             Value::Object(id) => *id,
@@ -2682,12 +2834,6 @@ impl Engine {
                 }
                 return false;
             }
-            if name == "Error" {
-                return matches!(
-                    left,
-                    Value::Object(left) if matches!(self.heap.get(*left), Some(Object::Error { .. }))
-                );
-            }
             if name == "Object" {
                 return matches!(
                     left,
@@ -2710,13 +2856,6 @@ impl Engine {
         }
         if let Value::Str(name) = self.heap.get_property(id, "name") {
             match name.as_ref() {
-                "Error" => {
-                    return matches!(
-                        left,
-                        Value::Object(left)
-                            if matches!(self.heap.get(*left), Some(Object::Error { .. }))
-                    );
-                }
                 "Object" => {
                     return matches!(
                         left,
@@ -2805,6 +2944,14 @@ struct Microtask {
     state: f64,
     /// `true` for `catch`, `false` for `then`.
     catching: bool,
+}
+
+/// What an object is about to be used as.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Hint {
+    Default,
+    Number,
+    Text,
 }
 
 #[derive(Clone, Copy)]
@@ -2942,7 +3089,7 @@ fn is_fatal_limit(error: &JsError) -> bool {
 }
 
 pub(crate) fn type_error(message: &str) -> Unwind {
-    Unwind::Throw(Value::str(message))
+    Unwind::Error(JsError::new(alloc::format!("TypeError: {message}"), 0, 0))
 }
 
 fn constant_string(chunk: &Chunk, index: u32) -> Result<String, Unwind> {

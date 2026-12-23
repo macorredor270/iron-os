@@ -17,6 +17,7 @@ pub mod ast;
 pub mod bigint;
 pub mod bytecode;
 pub mod compiler;
+mod date;
 pub mod lexer;
 pub mod math;
 pub mod parser;
@@ -34,11 +35,13 @@ use alloc::string::String;
 /// `line` and `column` are 1-based and point at the source text that caused
 /// the error. The engine never panics on bad input: every failure is one of
 /// these.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JsError {
     pub message: String,
     pub line: u32,
     pub column: u32,
+    /// What a script threw, when that is where this comes from.
+    pub thrown: Option<value::Value>,
 }
 
 impl JsError {
@@ -47,17 +50,20 @@ impl JsError {
             message: message.into(),
             line,
             column,
+            thrown: None,
         }
     }
 }
 
 impl core::fmt::Display for JsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "SyntaxError: {} ({}:{})",
-            self.message, self.line, self.column
-        )
+        // A runtime error says its own name.
+        let named = self
+            .message
+            .split_once(": ")
+            .is_some_and(|(name, _)| name.ends_with("Error") && !name.contains(' '));
+        let kind = if named { "" } else { "SyntaxError: " };
+        write!(f, "{kind}{} ({}:{})", self.message, self.line, self.column)
     }
 }
 pub use value::{Attr, Heap, Object, PlainObject, Value};

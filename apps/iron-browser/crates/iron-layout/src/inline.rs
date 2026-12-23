@@ -220,10 +220,23 @@ impl LineBuilder {
         for &(start, rules, style) in &self.ruled {
             self.segments.push((start, used, rules, style));
         }
+        for f in &mut fragments {
+            f.rect.x += shift;
+            f.rect.y = if let Some(i) = f.inline_box {
+                ascent - self.box_ascent[i]
+            } else if f.image.is_some() {
+                ascent - f.rect.h
+            } else {
+                ascent - f.style.ascent()
+            };
+        }
+        // Borders go outside the text, so they do not cover it.
         for (start, end, rules, mut style) in core::mem::take(&mut self.segments) {
-            let top = ascent - style.ascent();
-            let bottom = top + style.line_height() - rules[1].0;
-            for ((h, color), y) in rules.into_iter().zip([top, bottom]) {
+            let (up, down) = style.metrics();
+            for ((h, color), y) in rules
+                .into_iter()
+                .zip([ascent - up - rules[0].0, ascent + down])
+            {
                 if h > 0 && end > start {
                     style.background = color;
                     fragments.push(TextFragment {
@@ -240,16 +253,6 @@ impl LineBuilder {
                     });
                 }
             }
-        }
-        for f in &mut fragments {
-            f.rect.x += shift;
-            f.rect.y = if let Some(i) = f.inline_box {
-                ascent - self.box_ascent[i]
-            } else if f.image.is_some() {
-                ascent - f.rect.h
-            } else {
-                ascent - f.style.ascent()
-            };
         }
         self.lines.push(LineBox {
             rect: Rect {

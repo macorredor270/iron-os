@@ -149,10 +149,6 @@ pub enum Object {
         /// Own properties: `prototype`, or a bound function's target.
         props: Vec<(String, Value, Attr)>,
     },
-    Error {
-        name: String,
-        message: String,
-    },
     /// A `Date`, holding milliseconds since the epoch.
     Date {
         time: f64,
@@ -223,7 +219,7 @@ impl Heap {
             date_methods: Vec::new(),
             wrapper_methods: Vec::new(),
         };
-        for (name, function) in crate::stdlib::date_methods() {
+        for (name, function) in crate::date::METHODS {
             let id = heap.alloc(Object::Native {
                 name: String::from(*name),
                 function: *function,
@@ -306,6 +302,26 @@ impl Heap {
                 .find(|(name, ..)| name == "$prim")
                 .map(|(_, value, _)| value.clone()),
             _ => None,
+        }
+    }
+
+    /// Whether `id` was made by `Error` or a class derived from it.
+    pub fn is_error(&self, id: ObjId) -> bool {
+        matches!(self.get(id), Some(Object::Plain(plain))
+            if plain.props.iter().any(|(name, ..)| name == "$error"))
+    }
+
+    /// `name: message` of an error.
+    pub fn error_text(&self, id: ObjId) -> String {
+        let part = |key| match self.get_property(id, key) {
+            Value::Undefined => String::new(),
+            value => value.to_js_string(self),
+        };
+        let (name, message) = (part("name"), part("message"));
+        match (name.is_empty(), message.is_empty()) {
+            (_, true) => name,
+            (true, false) => message,
+            (false, false) => alloc::format!("{name}: {message}"),
         }
     }
 
@@ -731,18 +747,8 @@ impl Heap {
                         _ => Value::Undefined,
                     };
                 }
-                Some(Object::Date { time }) => {
-                    return match key {
-                        "getTime" | "valueOf" | "getUTCFullYear" | "getFullYear"
-                        | "getUTCMonth" | "getMonth" | "getUTCDate" | "getDate" | "getUTCDay"
-                        | "getDay" | "getUTCHours" | "getHours" | "getUTCMinutes"
-                        | "getMinutes" | "getUTCSeconds" | "getSeconds" | "getUTCMilliseconds"
-                        | "getMilliseconds" | "toISOString" | "toJSON" | "toString" => {
-                            let _ = time;
-                            self.date_method(key).unwrap_or(Value::Undefined)
-                        }
-                        _ => Value::Undefined,
-                    };
+                Some(Object::Date { .. }) => {
+                    return self.date_method(key).unwrap_or(Value::Undefined);
                 }
                 Some(Object::RegExp { regex, last_index }) => {
                     return match key {
@@ -753,13 +759,6 @@ impl Heap {
                         "ignoreCase" => Value::Bool(regex.is_case_insensitive()),
                         "lastIndex" => Value::Number(*last_index as f64),
                         other => self.regex_method(other).unwrap_or(Value::Undefined),
-                    };
-                }
-                Some(Object::Error { name, message }) => {
-                    return match key {
-                        "name" => Value::Str(Rc::from(name.as_str())),
-                        "message" => Value::Str(Rc::from(message.as_str())),
-                        _ => Value::Undefined,
                     };
                 }
                 Some(Object::Native { name, props, .. }) => {
@@ -845,14 +844,6 @@ impl Heap {
                     props.push((String::from(key), value, Attr::data()));
                 }
             }
-            // `Error#name` and `Error#message` are ordinary writable own
-            // properties in JavaScript, and pages rely on that (a host can
-            // report a `NotSupportedError` by renaming an `Error`).
-            Some(Object::Error { name, message }) => match (key, value) {
-                ("name", Value::Str(text)) => *name = String::from(&*text),
-                ("message", Value::Str(text)) => *message = String::from(&*text),
-                _ => {}
-            },
             None => {}
         }
     }
@@ -1045,7 +1036,8 @@ impl Value {
                 Some(Object::RegExp { regex, .. }) => {
                     crate::regex::describe(regex.source(), regex.flags())
                 }
-                Some(Object::Date { time }) => crate::stdlib::date_iso(*time),
+                Some(Object::Date { time }) => crate::date::to_text(*time),
+                Some(Object::Plain(_)) if heap.is_error(*id) => heap.error_text(*id),
                 Some(Object::Plain(plain)) => {
                     match plain.props.iter().find(|(name, ..)| name == "$prim") {
                         Some((_, primitive, _)) => primitive.to_js_string(heap),
@@ -1070,13 +1062,6 @@ impl Value {
                 Some(Object::Function { proto, .. }) => {
                     let name = proto.chunk.name.clone().unwrap_or_default();
                     alloc::format!("function {}() {{ [native code] }}", name)
-                }
-                Some(Object::Error { name, message }) => {
-                    if message.is_empty() {
-                        name.clone()
-                    } else {
-                        alloc::format!("{}: {}", name, message)
-                    }
                 }
                 Some(Object::Native { name, .. }) => {
                     alloc::format!("function {}() {{ [native code] }}", name)
