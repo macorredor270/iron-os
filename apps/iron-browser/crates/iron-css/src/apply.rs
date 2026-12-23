@@ -483,7 +483,7 @@ fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
 }
 
 /// Properties by their exact name, besides those [`box_sides`] knows.
-const KNOWN: &[&str] = &[
+pub(crate) const KNOWN: &[&str] = &[
     "align-content",
     "align-items",
     "align-self",

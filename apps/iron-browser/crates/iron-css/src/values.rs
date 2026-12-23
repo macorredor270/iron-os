@@ -507,17 +507,15 @@ pub(crate) fn expand_units(value: &str, units: &Units) -> String {
     while i < b.len() {
         let c = b[i];
         let starts = (c.is_ascii_digit() || c == b'.')
-            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'#' | b'_' | b'.')));
+            && (i == 0
+                || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'#' | b'_' | b'.')));
         let number = starts.then(|| parse_number(&value[i..])).flatten();
         let Some((n, tail)) = number else {
             i = crate::syntax::step(b, i);
             continue;
         };
         let (start, at) = (i, value.len() - tail.len());
-        let length = tail
-            .bytes()
-            .take_while(|b| b.is_ascii_alphabetic())
-            .count();
+        let length = tail.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
         i = at + length;
         let unit = tail[..length].to_ascii_lowercase();
         let ((w, h), kind) = if let Some(kind) = unit.strip_prefix("cq") {

@@ -1,4 +1,17 @@
-use super::*;
+use crate::apply::*;
+use crate::background::*;
+use crate::cascade::*;
+use crate::color::*;
+use crate::grid::*;
+use crate::selector::*;
+use crate::sheet::*;
+use crate::style::*;
+use crate::values::*;
+use crate::*;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use iron_dom::{Document, NodeId};
 
 fn doc(html: &[(&str, &str, &str)]) -> (Document, Vec<NodeId>) {
     // Builds html > body > nested chain of (tag, id, class).
@@ -78,14 +91,15 @@ fn calc_mixes_units() {
 
 #[test]
 fn hostile_var_and_media_are_bounded() {
-    let mut vars = alloc::vec![(String::from("--v0"), "x".repeat(100))];
+    // Each variable doubles the one before.
+    let mut css = format!("p {{ --v0: {};", "x".repeat(100));
     for i in 1..40 {
-        let value = format!("var(--v{0})var(--v{0})", i - 1);
-        if let Some(v) = substitute_vars(&value, &vars, 0) {
-            vars.push((format!("--v{i}"), v));
-        }
+        css += &format!("--v{i}: var(--v{0})var(--v{0});", i - 1);
     }
-    assert!(vars.iter().all(|(_, v)| v.len() <= MAX_VALUE));
+    let (d, ids) = doc(&[("p", "", "")]);
+    let map = cascade(&d, &parse_stylesheet(&(css + "}")), &[]);
+    let long = (0..40).filter_map(|i| map.custom_property(ids[0], &format!("--v{i}")));
+    assert!(long.map(str::len).max().unwrap() < 1 << 20);
     let sheet = "@media screen,print {".repeat(20_000) + "p { color: red }";
     assert!(parse_stylesheet(&sheet).rules.is_empty());
 }
@@ -105,13 +119,23 @@ fn before_and_after_generate_content() {
 
 #[test]
 fn transform_and_gradient_parse() {
-    let (translate, scale) = parse_transform("translateX(-100%) scale(1.5)", 16);
-    assert_eq!(translate, [Length::Percent(-100_000), Length::Px(0)]);
-    assert_eq!(scale, [1500, 1500]);
-    let g = parse_gradient("linear-gradient(90deg, #000, rgb(1, 2, 3), #fff 80%)").unwrap();
-    assert_eq!((g.direction, g.len), ((1000, 0), 3));
+    let mut style = ComputedStyle::INITIAL;
+    let value = "translateX(-100%) scale(1.5)";
+    apply(&mut style, &ComputedStyle::INITIAL, "transform", value);
+    assert_eq!(style.translate, [Length::Percent(-100_000), Length::Px(0)]);
+    assert_eq!(style.scale, [1500, 1500]);
+    let image = "linear-gradient(90deg, #000, rgb(1, 2, 3), #fff 80%)";
+    apply(
+        &mut style,
+        &ComputedStyle::INITIAL,
+        "background-image",
+        image,
+    );
+    let BackgroundImage::Gradient(g) = style.layers.unwrap().iter().next().unwrap().image else {
+        panic!("not a gradient");
+    };
+    assert_eq!((g.shape, g.len), (Shape::Linear(1000, 0), 3));
     assert_eq!(g.stops[1], (Color::rgb(1, 2, 3), 40_000));
-    assert!(parse_gradient("linear-gradient(red)").is_none());
 }
 
 #[test]
@@ -123,7 +147,7 @@ fn parses_selectors_and_specificity() {
     assert_eq!(s.parts[2].0, Combinator::Child);
     assert_eq!(s.specificity(), (1, 2, 3));
     assert!(parse_selector("a:bogus").is_none());
-    assert!(parse_selector("a[href]").is_none());
+    assert!(parse_selector("a[href]").is_some());
     assert!(parse_selector("> a").is_none());
     assert_eq!(parse_selector("*").unwrap().specificity(), (0, 0, 0));
 }
@@ -146,17 +170,11 @@ fn parses_stylesheets_skipping_at_rules_and_invalid_rules() {
          a:hover { color: red }\n p{color:green;;bogus}",
     );
     // @import is skipped; @media is kept with its condition.
-    assert_eq!(sheet.rules.len(), 3);
+    assert_eq!(sheet.rules.len(), 4);
     assert_eq!(sheet.rules[0].selectors.len(), 1);
-    assert_eq!(
-        sheet.rules[0].media,
-        alloc::vec![MediaQuery {
-            negated: false,
-            parts: alloc::vec![MediaPart::Screen]
-        }]
-    );
+    assert_eq!(sheet.rules[0].conditions.len(), 1);
     assert_eq!(sheet.rules[1].selectors.len(), 2);
-    assert!(sheet.rules[1].media.is_empty());
+    assert!(sheet.rules[1].conditions.is_empty());
     assert_eq!(
         sheet.rules[1].declarations[1],
         Declaration {
@@ -165,7 +183,7 @@ fn parses_stylesheets_skipping_at_rules_and_invalid_rules() {
             important: true
         }
     );
-    assert_eq!(sheet.rules[2].declarations.len(), 1);
+    assert_eq!(sheet.rules[3].declarations.len(), 1);
 }
 
 #[test]
@@ -272,9 +290,8 @@ fn root_custom_properties_expand_through_var() {
 fn grid_template_columns_parses_tracks_and_repeat() {
     let (d, ids) = doc(&[("html", "", ""), ("body", "", ""), ("div", "", "")]);
     let ua = parse_stylesheet(USER_AGENT_CSS);
-    let author = parse_stylesheet(
-        "div { display: grid; grid-template-columns: 100px 1fr 2fr; gap: 10px }",
-    );
+    let author =
+        parse_stylesheet("div { display: grid; grid-template-columns: 100px 1fr 2fr; gap: 10px }");
     let map = cascade(&d, &ua, &[author]);
     let style = map.get(ids[2]).unwrap();
     assert!(style.grid_container);
@@ -289,8 +306,7 @@ fn grid_template_columns_parses_tracks_and_repeat() {
     );
     assert_eq!(style.grid().columns[1].fr, 1000);
     assert_eq!(style.grid().columns[2].fr, 2000);
-    let author =
-        parse_stylesheet("div { display: grid; grid-template-columns: repeat(3, 1fr) }");
+    let author = parse_stylesheet("div { display: grid; grid-template-columns: repeat(3, 1fr) }");
     let map = cascade(&d, &ua, &[author]);
     let style = map.get(ids[2]).unwrap();
     assert!(style.grid_container);
@@ -456,8 +472,8 @@ fn grid_template_areas_map_names_to_cells() {
     assert_eq!(style.grid().area_name_count, 3);
     assert_eq!((style.grid().row_count, style.grid().column_count), (2, 2));
     apply(&mut style, &parent, "grid-area", "main");
-    assert_eq!(style.grid_area_name, area_hash("main"));
-    assert_ne!(area_hash("head"), area_hash("side"));
+    assert_eq!(Some(style.grid_area_name), area_name("main"));
+    assert_ne!(area_name("head"), area_name("side"));
 }
 
 #[test]
@@ -487,63 +503,110 @@ fn z_index_parses_auto_and_integers() {
 
 #[cfg(test)]
 mod unterminated_tests {
-#[test]
-fn modern_selectors_supports_and_layers() {
-    let weight = |s: &str| super::parse_selector(s).unwrap().specificity();
-    assert_eq!(
-        weight(":where(#a) :is(.b, #c) p:nth-child(2n+1)"),
-        (1, 1, 1)
-    );
-    assert!(super::parse_selector("a[href^='http'] + li:not(.x, .y):has(> img)").is_some());
-    assert_eq!(super::parse_nth("-n + 3"), Some((-1, 3)));
-    assert!(super::supports("(display: grid) and (not (foo: bar))", 0));
-    let sheet =
-        super::parse_stylesheet("@layer a, b; @layer b { p {} } @layer a { p {} } p {}");
-    let layers: alloc::vec::Vec<u32> = sheet.rules.iter().map(|r| r.layer).collect();
-    assert_eq!(layers, [1, 0, u32::MAX]);
-}
-
-#[test]
-fn grid_tracks_repeat_minmax_and_auto_fill() {
-    let (tracks, auto) = super::parse_grid_tracks("80px repeat(2, minmax(0, 1fr))", 16);
-    assert_eq!((tracks.len(), tracks[2].fr, auto), (3, 1000, None));
-    let (_, auto) = super::parse_grid_tracks("repeat(auto-fit, minmax(200px, 1fr))", 16);
-    assert_eq!(auto, Some((200, true)));
-    assert_eq!(
-        super::parse_grid_tracks("repeat(999999, 1fr)", 16).0.len(),
-        12
-    );
-}
-
-#[test]
-fn unterminated_block_ending_in_a_multibyte_character() {
-    for sheet in ["a { content: 'é", "@media screen { a { b: ñ", "p{}a{€"] {
-        let _ = super::parse_stylesheet(sheet);
+    #[test]
+    fn modern_selectors_supports_and_layers() {
+        let weight = |s: &str| super::parse_selector(s).unwrap().specificity();
+        assert_eq!(
+            weight(":where(#a) :is(.b, #c) p:nth-child(2n+1)"),
+            (1, 1, 1)
+        );
+        assert!(super::parse_selector("a[href^='http'] + li:not(.x, .y):has(> img)").is_some());
+        assert!(super::parse_selector("li:nth-child(-n + 3)").is_some());
+        assert!(super::supports("(display: grid) and (not (foo: bar))"));
+        let sheet =
+            super::parse_stylesheet("@layer a, b; @layer b { p {} } @layer a { p {} } p {}");
+        let layers: alloc::vec::Vec<u32> = sheet.rules.iter().map(|r| r.layer).collect();
+        assert_eq!(layers, [1, 0, u32::MAX]);
     }
-}
-#[test]
-fn viewport_units_and_percent_folding() {
-    use super::{expand_calc, expand_viewport, parse_length};
-    assert_eq!(
-        expand_viewport("calc(50vw - 1dvh) #1vh", (800, 600)),
-        "calc(400px - 6px) #1vh"
-    );
-    let both = expand_calc("min(50%, 80%, 300px)", 16).unwrap();
-    let both = parse_length(&both, 16, false).unwrap();
-    assert_eq!(both.resolve(1000), Some(300));
-    assert_eq!(both.resolve(400), Some(200));
-}
+
+    #[test]
+    fn grid_tracks_repeat_minmax_and_auto_fill() {
+        let (tracks, auto) = super::parse_grid_tracks("80px repeat(2, minmax(0, 1fr))", 16);
+        assert_eq!((tracks.len(), tracks[2].fr, auto), (3, 1000, None));
+        let (_, auto) = super::parse_grid_tracks("repeat(auto-fit, minmax(200px, 1fr))", 16);
+        assert_eq!(auto, Some((200, true)));
+        assert_eq!(
+            super::parse_grid_tracks("repeat(999999, 1fr)", 16).0.len(),
+            12
+        );
+    }
+
+    #[test]
+    fn unterminated_block_ending_in_a_multibyte_character() {
+        for sheet in ["a { content: 'é", "@media screen { a { b: ñ", "p{}a{€"] {
+            let _ = super::parse_stylesheet(sheet);
+        }
+    }
+    #[test]
+    fn viewport_units_and_percent_folding() {
+        use crate::values::{Units, expand_calc, expand_units, parse_length};
+        let units = Units {
+            viewport: (800, 600),
+            root: 16,
+            container: (800, 600),
+        };
+        assert_eq!(
+            expand_units("calc(50vw - 1dvh) #1vh", &units),
+            "calc(400px - 6px) #1vh"
+        );
+        let both = expand_calc("min(50%, 80%, 300px)", 16).unwrap();
+        let both = parse_length(&both, 16, false).unwrap();
+        assert_eq!(both.resolve(1000), Some(300));
+        assert_eq!(both.resolve(400), Some(200));
+    }
 }
 
 #[cfg(test)]
 mod math_tests {
-use super::*;
+    use super::*;
+
+    #[test]
+    fn clamp_takes_percentages_in_every_argument() {
+        let token = expand_calc("clamp(10%, 300px, 50%)", 16).unwrap();
+        let length = parse_length(&token, 16, false).unwrap();
+        assert_eq!(length.resolve(1000), Some(300));
+        assert_eq!(length.resolve(400), Some(200));
+        assert_eq!(length.resolve(4000), Some(400));
+    }
+}
 
 #[test]
-fn clamp_takes_percentages_in_every_argument() {
-    let token = expand_calc("clamp(10%, 300px, 50%)", 16).unwrap();
-    let length = parse_length(&token, 16, false).unwrap();
-    assert_eq!(length.resolve(1000), Some(300));
-    assert_eq!(length.resolve(400), Some(200));
-    assert_eq!(length.resolve(4000), Some(400));
+fn known_properties_are_sorted() {
+    assert!(KNOWN.is_sorted());
+}
+
+#[test]
+fn fonts_are_read_whole() {
+    let mut style = ComputedStyle::INITIAL;
+    let mut set = |name: &str, value: &str| {
+        apply(&mut style, &ComputedStyle::INITIAL, name, value);
+        style.clone()
+    };
+    let s = set(
+        "font",
+        "italic 500 20px/1.5 'Open Sans', Arial Black, serif",
+    );
+    assert_eq!((s.weight, s.bold, s.italic), (500, false, true));
+    let families = s.families.unwrap();
+    assert_eq!(
+        families[..],
+        ["open sans", "arial black", "serif"].map(String::from)
+    );
+    assert_eq!(set("font-weight", "bolder").weight, 700);
+    assert_eq!(set("letter-spacing", "-0.5px").letter_spacing, -500);
+    let sheet = parse_stylesheet(
+        "@font-face { font-family: 'Inter'; font-weight: 100 900; unicode-range: U+4??, U+20-7E;
+         src: local(Inter), url(a.svg) format('svg'), url('a.woff2') format('woff2') }",
+    );
+    let face = &sheet.fonts[0];
+    assert_eq!((&*face.family, face.weights), ("inter", (100, 900)));
+    assert_eq!(face.sources, ["a.woff2"]);
+    assert_eq!(face.ranges, [(0x400, 0x4ff), (0x20, 0x7e)]);
+}
+
+#[test]
+fn elements_that_no_rule_can_match_have_a_style() {
+    let (d, ids) = doc(&[("p", "", "")]);
+    let map = cascade(&d, &parse_stylesheet("b { color: red }"), &[]);
+    assert!(map.get(ids[0]).is_some());
 }

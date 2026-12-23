@@ -1152,9 +1152,10 @@ mod tests {
         stops[0] = (RED, 0);
         stops[1] = (Color::WHITE, 100_000);
         let g = Gradient {
-            direction: (-1000, 0),
+            shape: Shape::Linear(-1000, 0),
             stops,
             len: 2,
+            repeating: false,
         };
         let rect = Rect {
             x: 0,

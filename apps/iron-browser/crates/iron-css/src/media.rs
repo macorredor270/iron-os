@@ -155,8 +155,8 @@ fn media_query(text: &str) -> Condition {
     let list = words(text);
     let lower = |i: usize| list.get(i).map(|w: &&str| w.to_ascii_lowercase());
     let first = lower(0).unwrap_or_default();
-    let modifier = matches!(first.as_str(), "not" | "only")
-        && lower(1).is_some_and(|w| !w.starts_with('('));
+    let modifier =
+        matches!(first.as_str(), "not" | "only") && lower(1).is_some_and(|w| !w.starts_with('('));
     let at = usize::from(modifier);
     let kind = lower(at).unwrap_or_default();
     if kind.starts_with('(') || kind == "not" {

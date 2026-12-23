@@ -260,7 +260,9 @@ fn state_matches(state: State, e: &ElementData) -> bool {
         || e.attr("contenteditable").is_some_and(|v| v != "false");
     match state {
         State::Link => matches!(tag, "a" | "area") && has("href"),
-        State::Checked => (tag == "input" && has("checked")) || (tag == "option" && has("selected")),
+        State::Checked => {
+            (tag == "input" && has("checked")) || (tag == "option" && has("selected"))
+        }
         State::Disabled => control && has("disabled"),
         State::Enabled => control && !has("disabled"),
         State::Required => entry && has("required"),
@@ -307,7 +309,8 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId, e: &ElementData
                 at = at.and_then(|n| doc.parent(n));
             };
             wanted.iter().any(|w| {
-                own.get(..w.len()).is_some_and(|p| p.eq_ignore_ascii_case(w))
+                own.get(..w.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(w))
                     && matches!(own.as_bytes().get(w.len()), None | Some(b'-'))
             })
         }
@@ -487,13 +490,42 @@ fn parse_pseudo(name: &str, argument: Option<&str>, cx: &Context) -> Option<Vec<
             "placeholder-shown" => state(State::PlaceholderShown),
             "open" => state(State::Open),
             "defined" | "valid" => state(State::Always),
-            "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited"
-            | "target" | "target-within" | "autofill" | "-webkit-autofill" | "fullscreen"
-            | "-webkit-full-screen" | "-webkit-any-link" | "invalid" | "user-invalid"
-            | "user-valid" | "in-range" | "out-of-range" | "indeterminate" | "default"
-            | "modal" | "popover-open" | "picture-in-picture" | "playing" | "paused" | "muted"
-            | "seeking" | "buffering" | "stalled" | "local-link" | "current" | "past"
-            | "future" | "host" | "has-slotted" | "active-view-transition" => state(State::Never),
+            "hover"
+            | "active"
+            | "focus"
+            | "focus-visible"
+            | "focus-within"
+            | "visited"
+            | "target"
+            | "target-within"
+            | "autofill"
+            | "-webkit-autofill"
+            | "fullscreen"
+            | "-webkit-full-screen"
+            | "-webkit-any-link"
+            | "invalid"
+            | "user-invalid"
+            | "user-valid"
+            | "in-range"
+            | "out-of-range"
+            | "indeterminate"
+            | "default"
+            | "modal"
+            | "popover-open"
+            | "picture-in-picture"
+            | "playing"
+            | "paused"
+            | "muted"
+            | "seeking"
+            | "buffering"
+            | "stalled"
+            | "local-link"
+            | "current"
+            | "past"
+            | "future"
+            | "host"
+            | "has-slotted"
+            | "active-view-transition" => state(State::Never),
             _ => return None,
         };
     };
