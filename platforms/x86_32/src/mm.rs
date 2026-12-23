@@ -396,7 +396,8 @@ pub fn destroy_address_space(directory: u64) {
         for index in 0..1024 {
             // SAFETY: valid page table of the address space.
             let page = unsafe { table.add(index).read() };
-            if page & PRESENT != 0 {
+            // PROT_NONE pages are not present but still own their frame.
+            if page & ADDRESS_MASK != 0 {
                 free_frame((page & ADDRESS_MASK) as u64);
             }
         }
@@ -437,7 +438,7 @@ pub fn map_user(
         let page = phys_to_virt((entry & ADDRESS_MASK) as u64)
             .cast::<u32>()
             .add(((address >> 12) & 0x3ff) as usize);
-        if page.read_volatile() & PRESENT != 0 {
+        if page.read_volatile() & (PRESENT | ADDRESS_MASK) != 0 {
             return false;
         }
         let mut flags = PRESENT | USER;
@@ -481,7 +482,7 @@ pub fn unmap_user(directory: u64, virtual_address: u64) {
     // SAFETY: valid page entry of a user address space.
     unsafe {
         let value = entry.read_volatile();
-        if value & PRESENT == 0 {
+        if value & ADDRESS_MASK == 0 {
             return;
         }
         entry.write_volatile(0);

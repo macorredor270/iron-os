@@ -283,7 +283,9 @@ pub fn destroy_address_space(root: u64) {
         for slot in first..last {
             // SAFETY: walking a valid table owned by the address space.
             let value = unsafe { entries.add(slot).read() };
-            if value & PRESENT == 0 || value & HUGE != 0 {
+            // A PROT_NONE leaf is not present but still owns its frame.
+            let owns_frame = value & PRESENT != 0 || (level == 0 && value & ADDRESS_MASK != 0);
+            if !owns_frame || value & HUGE != 0 {
                 continue; // absent, or the shared kernel 2 MiB page
             }
             let next = value & ADDRESS_MASK;
@@ -394,11 +396,12 @@ pub fn unmap_user(root: u64, virtual_address: u64) {
     // SAFETY: valid leaf entry of a user address space.
     unsafe {
         let value = entry.read_volatile();
-        if value & PRESENT != 0 {
+        if value & ADDRESS_MASK != 0 {
+            // Mapped or PROT_NONE: both own a frame.
             entry.write_volatile(0);
             free_frame(value & ADDRESS_MASK);
-        } else if value & (USER | SW_MAPPED | ADDRESS_MASK) != 0 {
-            // A reservation or a PROT_NONE page: drop it without a frame.
+        } else if value & (USER | SW_MAPPED) != 0 {
+            // A reservation never had a frame.
             entry.write_volatile(0);
         } else {
             return;
