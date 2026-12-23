@@ -707,4 +707,24 @@ mod tests {
         let frame = gui.frame();
         assert_eq!(frame.pixel(50, 100), [0, 0, 0]);
     }
+
+    #[test]
+    fn a_fixed_element_is_clicked_where_it_is_after_scrolling() {
+        struct Fixed;
+        impl Loader for Fixed {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(
+                    b"<div style='position:fixed;top:0;left:0;width:300px;height:100px' \
+                    onclick=\"location.href='/next'\">go</div>\
+                    <div style='height:3000px'>tall</div>"
+                        .to_vec(),
+                )
+            }
+        }
+        let mut gui = Gui::new(800, 600, "https://example.test/", &mut Fixed);
+        gui.handle(Event::Key(Key::End), &mut Fixed);
+        assert!(gui.scroll > 0);
+        gui.handle(Event::Click(20, CHROME_HEIGHT + 20), &mut Fixed);
+        assert_eq!(gui.browser.url, "https://example.test/next");
+    }
 }

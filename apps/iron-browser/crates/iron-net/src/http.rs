@@ -240,6 +240,91 @@ impl<C: Transport> Transport for Stream<C> {
     }
 }
 
+/// A WebSocket waiting for the server to accept the upgrade.
+pub struct PendingWebSocket<C: Transport> {
+    stream: Option<Stream<C>>,
+    raw: Vec<u8>,
+    key: String,
+    url: Url,
+    protocols: Vec<String>,
+}
+
+impl<C: Transport> PendingWebSocket<C> {
+    /// The connection, to poll its descriptor.
+    pub fn connection(&self) -> Option<&C> {
+        self.stream.as_ref().map(Stream::connection)
+    }
+
+    /// The open socket once the answer is in; `None` while it is not.
+    pub fn poll(
+        &mut self,
+        cookies: &mut CookieJar,
+    ) -> Result<Option<WebSocket<Stream<C>>>, String> {
+        loop {
+            if let Some(socket) = self.finish(cookies)? {
+                return Ok(Some(socket));
+            }
+            let ready = match &mut self.stream {
+                Some(s) => s.ready()?,
+                None => false,
+            };
+            if !ready {
+                return Ok(None);
+            }
+            self.fill()?;
+        }
+    }
+
+    fn fill(&mut self) -> Result<(), String> {
+        let incomplete = || String::from("respuesta WebSocket incompleta");
+        let mut buf = [0u8; 4096];
+        let n = self
+            .stream
+            .as_mut()
+            .ok_or_else(incomplete)?
+            .read(&mut buf)?;
+        if n == 0 || self.raw.len() > 64 * 1024 {
+            return Err(incomplete());
+        }
+        self.raw.extend_from_slice(&buf[..n]);
+        Ok(())
+    }
+
+    /// Checks the answer if its headers are complete.
+    fn finish(&mut self, cookies: &mut CookieJar) -> Result<Option<WebSocket<Stream<C>>>, String> {
+        let Some(end) = find(&self.raw, b"\r\n\r\n") else {
+            return Ok(None);
+        };
+        let raw = core::mem::take(&mut self.raw);
+        let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let switching = lines.next().is_some_and(|l| l.starts_with("HTTP/1.1 101"));
+        let (mut upgraded, mut accepted, mut protocol) = (false, false, None);
+        let mut extended = false; // none was offered
+        for (name, value) in lines.filter_map(|l| l.split_once(':')) {
+            let value = value.trim();
+            match name.trim().to_ascii_lowercase().as_str() {
+                "upgrade" => upgraded = value.eq_ignore_ascii_case("websocket"),
+                "sec-websocket-accept" => accepted = value == websocket::accept_key(&self.key),
+                "sec-websocket-protocol" => protocol = Some(value.to_string()),
+                "sec-websocket-extensions" => extended = true,
+                "set-cookie" => cookies.store(&self.url, value),
+                _ => {}
+            }
+        }
+        let offered = protocol
+            .as_deref()
+            .is_none_or(|p| self.protocols.iter().any(|o| o == p));
+        if !(switching && upgraded && accepted && offered && !extended) {
+            return Err(String::from("el servidor rechazó el WebSocket"));
+        }
+        Ok(self
+            .stream
+            .take()
+            .map(|stream| WebSocket::new(stream, raw[end + 4..].to_vec(), protocol)))
+    }
+}
+
 pub struct Client<P: Platform> {
     pub platform: P,
     pub roots: RootStore,
@@ -350,13 +435,31 @@ impl<P: Platform> Client<P> {
         Err(String::from("demasiadas redirecciones"))
     }
 
-    /// Opens a `ws://` or `wss://` WebSocket. `origin` is the page's origin.
+    /// Opens a `ws://` or `wss://` WebSocket, waiting for the answer.
     pub fn websocket(
         &mut self,
         url: &Url,
         origin: &str,
         protocols: &[&str],
     ) -> Result<WebSocket<Stream<P::Conn>>, String> {
+        let mut pending = self.websocket_start(url, origin, protocols)?;
+        loop {
+            pending.fill()?;
+            if let Some(socket) = pending.finish(&mut self.cookies)? {
+                return Ok(socket);
+            }
+        }
+    }
+
+    /// Connects and sends the upgrade request; `origin` is the page's
+    /// origin. The TCP and TLS handshakes still block (under their timeouts);
+    /// waiting for the server's answer is `PendingWebSocket::poll`.
+    pub fn websocket_start(
+        &mut self,
+        url: &Url,
+        origin: &str,
+        protocols: &[&str],
+    ) -> Result<PendingWebSocket<P::Conn>, String> {
         if !matches!(url.scheme.as_str(), "ws" | "wss")
             || origin.contains(['\r', '\n'])
             || protocols
@@ -385,39 +488,13 @@ impl<P: Platform> Client<P> {
         }
         req.push_str("\r\n");
         stream.write_all(req.as_bytes())?;
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 4096];
-        let end = loop {
-            if let Some(i) = find(&raw, b"\r\n\r\n") {
-                break i;
-            }
-            let n = stream.read(&mut buf)?;
-            if n == 0 || raw.len() > 64 * 1024 {
-                return Err(String::from("respuesta WebSocket incompleta"));
-            }
-            raw.extend_from_slice(&buf[..n]);
-        };
-        let head = String::from_utf8_lossy(&raw[..end]).into_owned();
-        let mut lines = head.split("\r\n");
-        let switching = lines.next().is_some_and(|l| l.starts_with("HTTP/1.1 101"));
-        let (mut upgraded, mut accepted, mut protocol) = (false, false, None);
-        let mut extended = false; // none was offered
-        for (name, value) in lines.filter_map(|l| l.split_once(':')) {
-            let value = value.trim();
-            match name.trim().to_ascii_lowercase().as_str() {
-                "upgrade" => upgraded = value.eq_ignore_ascii_case("websocket"),
-                "sec-websocket-accept" => accepted = value == websocket::accept_key(&key),
-                "sec-websocket-protocol" => protocol = Some(value.to_string()),
-                "sec-websocket-extensions" => extended = true,
-                "set-cookie" => self.cookies.store(url, value),
-                _ => {}
-            }
-        }
-        let offered = protocol.as_deref().is_none_or(|p| protocols.contains(&p));
-        if !(switching && upgraded && accepted && offered && !extended) {
-            return Err(String::from("el servidor rechazó el WebSocket"));
-        }
-        Ok(WebSocket::new(stream, raw[end + 4..].to_vec(), protocol))
+        Ok(PendingWebSocket {
+            stream: Some(stream),
+            raw: Vec::new(),
+            key,
+            url: url.clone(),
+            protocols: protocols.iter().map(|p| p.to_string()).collect(),
+        })
     }
 
     /// One exchange, answered or revalidated by the cache when possible.

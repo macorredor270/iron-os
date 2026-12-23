@@ -3835,16 +3835,11 @@ fn text_encode(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Valu
         let mut buffer = [0u8; 4];
         bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
     }
-    let length = bytes.len() as f64;
     let values: Vec<Value> = bytes
         .into_iter()
         .map(|byte| Value::Number(f64::from(byte)))
         .collect();
-    let encoded = engine.heap_mut().alloc_array(values);
-    engine
-        .heap_mut()
-        .set_property(encoded, "byteLength", Value::Number(length));
-    Ok(Value::Object(encoded))
+    crate::typed::from_values(engine, crate::typed::Kind::U8, &values)
 }
 
 fn text_decode(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -3914,186 +3909,6 @@ fn atob(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsEr
 }
 
 // --------------------------------------------------------------- typed arrays
-
-#[derive(Clone, Copy)]
-enum TypedElement {
-    Uint8,
-    Uint8Clamped,
-    Int8,
-    Uint16,
-    Int16,
-    Uint32,
-    Int32,
-    Float32,
-    Float64,
-}
-
-impl TypedElement {
-    fn bytes(self) -> f64 {
-        match self {
-            TypedElement::Uint8 | TypedElement::Uint8Clamped | TypedElement::Int8 => 1.0,
-            TypedElement::Uint16 | TypedElement::Int16 => 2.0,
-            TypedElement::Uint32 | TypedElement::Int32 | TypedElement::Float32 => 4.0,
-            TypedElement::Float64 => 8.0,
-        }
-    }
-
-    fn normalize(self, value: f64) -> f64 {
-        match self {
-            TypedElement::Uint8 => value as i64 as u8 as f64,
-            TypedElement::Uint8Clamped => value.clamp(0.0, 255.0) as u8 as f64,
-            TypedElement::Int8 => value as i64 as u8 as i8 as f64,
-            TypedElement::Uint16 => value as i64 as u16 as f64,
-            TypedElement::Int16 => value as i64 as u16 as i16 as f64,
-            TypedElement::Uint32 => value as i64 as u32 as f64,
-            TypedElement::Int32 => value as i64 as u32 as i32 as f64,
-            TypedElement::Float32 | TypedElement::Float64 => value,
-        }
-    }
-}
-
-/// A typed array is represented as an ordinary array of numbers with the
-/// `byteLength` an indexed view reports; `set` copies through `Array` methods.
-fn typed_array(
-    engine: &mut Engine,
-    args: &[Value],
-    element: TypedElement,
-) -> Result<Value, JsError> {
-    let values = match argument(args, 0) {
-        Value::Number(length) => {
-            let length = if length > 0.0 { length as usize } else { 0 };
-            let length = length.min(1_000_000);
-            let mut values = Vec::with_capacity(length);
-            values.resize(length, Value::Number(0.0));
-            values
-        }
-        Value::Object(id) => {
-            let source = engine.heap().array_elements(id).unwrap_or_default();
-            let mut values = Vec::with_capacity(source.len());
-            for value in source {
-                let number = value.to_number(engine.heap()).unwrap_or(0.0);
-                values.push(Value::Number(element.normalize(number)));
-            }
-            values
-        }
-        _ => Vec::new(),
-    };
-    let length = values.len() as f64;
-    let array = engine.heap_mut().alloc_array(values);
-    engine
-        .heap_mut()
-        .set_property(array, "byteLength", Value::Number(length * element.bytes()));
-    engine
-        .heap_mut()
-        .set_property(array, "byteOffset", Value::Number(0.0));
-    let buffer = engine.heap_mut().alloc_array(Vec::new());
-    engine
-        .heap_mut()
-        .set_property(array, "buffer", Value::Object(buffer));
-    Ok(Value::Object(array))
-}
-
-fn uint8_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Uint8)
-}
-
-fn int8_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Int8)
-}
-
-fn uint8_clamped_array(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Uint8Clamped)
-}
-
-fn uint16_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Uint16)
-}
-
-fn int16_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Int16)
-}
-
-fn uint32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Uint32)
-}
-
-fn int32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Int32)
-}
-
-fn float32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Float32)
-}
-
-fn float64_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Float64)
-}
-
-fn array_buffer_constructor(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let length = argument(args, 0).to_number(engine.heap()).unwrap_or(0.0);
-    let length = if length > 0.0 { length as usize } else { 0 };
-    let length = length.min(1_000_000);
-    let mut bytes = Vec::with_capacity(length);
-    bytes.resize(length, Value::Number(0.0));
-    let buffer = engine.heap_mut().alloc_array(bytes);
-    engine
-        .heap_mut()
-        .set_property(buffer, "byteLength", Value::Number(length as f64));
-    Ok(Value::Object(buffer))
-}
-
-fn data_view_constructor(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let buffer = argument(args, 0);
-    let view = engine.create_object();
-    engine.set_property_value(&view, "buffer", buffer);
-    engine.set_property_value(&view, "byteOffset", Value::Number(0.0));
-    engine.set_property_value(&view, "byteLength", Value::Number(0.0));
-    for name in [
-        "getUint8",
-        "getInt8",
-        "getUint16",
-        "getInt16",
-        "getUint32",
-        "getInt32",
-        "getFloat32",
-        "getFloat64",
-    ] {
-        engine.define_method(&view, name, byte_view_get);
-    }
-    for name in [
-        "setUint8",
-        "setInt8",
-        "setUint16",
-        "setInt16",
-        "setUint32",
-        "setInt32",
-        "setFloat32",
-        "setFloat64",
-    ] {
-        engine.define_method(&view, name, byte_view_set);
-    }
-    Ok(view)
-}
-
-fn byte_view_get(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Number(0.0))
-}
-
-fn byte_view_set(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Undefined)
-}
 
 // ------------------------------------------------------------------ Array/String static
 
@@ -4363,37 +4178,7 @@ pub fn install_stdlib(engine: &mut Engine) {
         ],
     );
     engine.set_global_value("Set", set_object);
-    for (name, function, bytes) in [
-        ("Uint8Array", uint8_array as NativeFn, 1.0),
-        ("Int8Array", int8_array, 1.0),
-        ("Uint8ClampedArray", uint8_clamped_array, 1.0),
-        ("Uint16Array", uint16_array, 2.0),
-        ("Int16Array", int16_array, 2.0),
-        ("Uint32Array", uint32_array, 4.0),
-        ("Int32Array", int32_array, 4.0),
-        ("Float32Array", float32_array, 4.0),
-        ("Float64Array", float64_array, 8.0),
-    ] {
-        let constructor = native_object(engine, name, function);
-        if let Value::Object(id) = &constructor {
-            let id = *id;
-            let prototype = engine.heap_mut().alloc_plain();
-            engine
-                .heap_mut()
-                .set_property(prototype, "BYTES_PER_ELEMENT", Value::Number(bytes));
-            engine
-                .heap_mut()
-                .set_property(id, "prototype", Value::Object(prototype));
-            engine
-                .heap_mut()
-                .set_property(id, "BYTES_PER_ELEMENT", Value::Number(bytes));
-        }
-        engine.set_global_value(name, constructor);
-    }
-    let array_buffer = native_object(engine, "ArrayBuffer", array_buffer_constructor);
-    engine.set_global_value("ArrayBuffer", array_buffer);
-    let data_view = native_object(engine, "DataView", data_view_constructor);
-    engine.set_global_value("DataView", data_view);
+    install_binary(engine);
     let text_encoder = native_object(engine, "TextEncoder", text_encoder_constructor);
     engine.set_global_value("TextEncoder", text_encoder);
     let text_decoder = native_object(engine, "TextDecoder", text_decoder_constructor);
@@ -4556,4 +4341,61 @@ pub fn install_stdlib(engine: &mut Engine) {
         let constructor = native_object(engine, name, function);
         engine.set_global_value(name, constructor);
     }
+}
+
+/// `ArrayBuffer`, `DataView` and the typed arrays with their prototypes.
+fn install_binary(engine: &mut Engine) {
+    use crate::typed;
+    let shared = engine.heap_mut().alloc_plain();
+    install(engine, shared, &typed::METHODS);
+    // Iteration (`for…of`, spread) goes through `values`.
+    install(engine, shared, &[("@@iterator", array_values)]);
+    let names = typed::KINDS.iter().map(|k| (k.1, k.0.size()));
+    for ((name, size), function) in names.zip(typed::CONSTRUCTORS) {
+        let prototype = constructor_with_prototype(engine, name, function, Some(shared));
+        let id = match engine.global_value(name) {
+            Value::Object(id) => id,
+            _ => continue,
+        };
+        for target in [id, prototype] {
+            engine
+                .heap_mut()
+                .set_property(target, "BYTES_PER_ELEMENT", Value::Number(size as f64));
+        }
+    }
+    let buffer = constructor_with_prototype(engine, "ArrayBuffer", typed::array_buffer, None);
+    install(engine, buffer, &[("slice", typed::buffer_slice)]);
+    if let Value::Object(id) = engine.global_value("ArrayBuffer") {
+        install(engine, id, &[("isView", typed::is_view)]);
+    }
+    let view = constructor_with_prototype(engine, "DataView", typed::data_view, None);
+    for (kind, get, set) in typed::ACCESSORS {
+        if let Some((.., suffix)) = typed::KINDS.iter().find(|k| k.0 == kind) {
+            let (get_name, set_name) = (format!("get{suffix}"), format!("set{suffix}"));
+            for (name, function) in [(get_name, get), (set_name, set)] {
+                let native = native_object(engine, &name, function);
+                engine.heap_mut().set_property(view, &name, native);
+            }
+        }
+    }
+}
+
+fn constructor_with_prototype(
+    engine: &mut Engine,
+    name: &str,
+    function: NativeFn,
+    parent: Option<ObjId>,
+) -> ObjId {
+    let constructor = native_object(engine, name, function);
+    let prototype = engine.heap_mut().alloc_plain();
+    if let Some(Object::Plain(plain)) = engine.heap_mut().get_mut(prototype) {
+        plain.prototype = parent.or(plain.prototype);
+    }
+    if let Value::Object(id) = &constructor {
+        engine
+            .heap_mut()
+            .set_property(*id, "prototype", Value::Object(prototype));
+    }
+    engine.set_global_value(name, constructor);
+    prototype
 }

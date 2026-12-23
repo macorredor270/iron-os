@@ -16,12 +16,14 @@
 //! Limits: at most [`MAX_SCRIPTS`] scripts and [`MAX_SOURCE`] bytes of source
 //! per page. A script that fails does not stop the next one.
 
+use crate::websocket;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use iron_dom::{Attribute, Document, NodeId, NodeKind};
 use iron_js::{Engine, JsError, Limits, Value};
 use iron_net::url::Url;
+use iron_net::websocket::Message;
 
 use crate::browser::Loader;
 
@@ -74,7 +76,8 @@ pub fn fire(
         ("defaultPrevented", Value::Bool(false)),
     ]);
     engine.define_method(&object, "preventDefault", prevent_default);
-    engine.define_method(&object, "stopPropagation", no_op);
+    engine.define_method(&object, "stopPropagation", stop_propagation);
+    engine.define_method(&object, "stopImmediatePropagation", stop_immediate);
     engine.set_global_value("$iron_event", object.clone());
 
     // The path to the root, then the window (-1).
@@ -85,7 +88,15 @@ pub fn fire(
         path.push(node.0 as f64);
     }
     path.push(-1.0);
-    for node in path {
+    // Capture from the window down, the target, then back up if it bubbles.
+    let bubbles = !matches!(event, "focus" | "blur" | "load");
+    let mut steps: Vec<(f64, bool)> = path.iter().rev().map(|&node| (node, true)).collect();
+    let up = if bubbles { path.len() } else { 1 };
+    steps.extend(path[..up].iter().map(|&node| (node, false)));
+    for (node, capture) in steps {
+        if flag(engine, &object, "cancelBubble") {
+            break;
+        }
         let mut callbacks = Vec::new();
         let this = if node >= 0.0 {
             element_object(engine, NodeId(node as usize))
@@ -97,8 +108,11 @@ pub fn fire(
             Value::Object(id) => engine.heap().get_property(*id, &format!("on{event}")),
             _ => engine.global_value(&format!("on{event}")),
         };
-        let property = matches!(property, Value::Object(_)).then_some(property);
-        if node >= 0.0 && property.is_none() {
+        let property = (!capture && matches!(property, Value::Object(_))).then_some(property);
+        let has_property = !capture
+            && matches!(&this, Value::Object(id)
+                if matches!(engine.heap().get_property(*id, &format!("on{event}")), Value::Object(_)));
+        if !capture && node >= 0.0 && !has_property {
             let code = engine.host::<Document>().and_then(|dom| {
                 let element = dom.element(NodeId(node as usize))?;
                 element.attr(&format!("on{event}")).map(String::from)
@@ -115,15 +129,17 @@ pub fn fire(
                 }
             }
         }
+        // The attribute's handler was compiled above, ahead of the listeners.
+        let mut listeners = Vec::new();
         if let Value::Object(list) = engine.global_value("$iron_ready") {
             for entry in engine.heap().array_elements(list).unwrap_or_default() {
                 let Value::Object(pair) = entry else { continue };
                 let items = engine.heap().array_elements(pair).unwrap_or_default();
                 if matches!(items.first(), Some(Value::Str(name)) if &**name == event)
                     && matches!(items.get(2), Some(Value::Number(at)) if *at == node)
-                    && let Some(callback) = items.get(1)
+                    && items.get(3).is_some_and(Value::truthy) == capture
                 {
-                    callbacks.push(callback.clone());
+                    listeners.push((pair, items));
                 }
             }
         }
@@ -142,6 +158,21 @@ pub fn fire(
             if let Err(error) = engine.call_function(callback, this.clone(), args) {
                 fired.errors.push(format!("{event}: {error}"));
             }
+        }
+        for (pair, items) in listeners {
+            if flag(engine, &object, "$immediate") {
+                break;
+            }
+            let Some(callback) = take_listener(engine, pair, &items) else {
+                continue;
+            };
+            let passive = Value::Bool(items.get(4).is_some_and(Value::truthy));
+            engine.set_property_value(&object, "$passive", passive);
+            let args = alloc::vec![object.clone()];
+            if let Err(error) = engine.call_function(callback, this.clone(), args) {
+                fired.errors.push(format!("{event}: {error}"));
+            }
+            engine.set_property_value(&object, "$passive", Value::Bool(false));
         }
     }
     if let Ok(value) = engine.eval("$iron_event.defaultPrevented") {
@@ -169,6 +200,7 @@ pub fn fire(
         .map(|loader| loader.cookies(page_url))
         .unwrap_or_default();
     sync_cookies(engine, page_url, &mut loader, &mut cookies);
+    pump_sockets(engine, page_url, &mut loader);
     if let Ok(Value::Str(url)) = engine.eval("$iron_navigate") {
         fired.navigate = Some(url.to_string());
     }
@@ -179,7 +211,47 @@ pub fn fire(
     fired
 }
 
+fn flag(engine: &Engine, object: &Value, name: &str) -> bool {
+    matches!(object, Value::Object(id) if engine.heap().get_property(*id, name).truthy())
+}
+
+fn stop_propagation(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    engine.set_property_value(&this, "cancelBubble", Value::Bool(true));
+    Ok(Value::Undefined)
+}
+
+fn stop_immediate(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    engine.set_property_value(&this, "$immediate", Value::Bool(true));
+    stop_propagation(engine, this, args)
+}
+
+/// The callback of a registered listener that is still live; a `once` one is
+/// spent, and one whose `AbortSignal` fired is gone.
+fn take_listener(
+    engine: &mut Engine,
+    pair: iron_js::value::ObjId,
+    items: &[Value],
+) -> Option<Value> {
+    // Removed by an earlier listener of this same dispatch.
+    if !engine.heap().get_property(pair, "0").truthy() {
+        return None;
+    }
+    let aborted = items
+        .get(6)
+        .is_some_and(|signal| flag(engine, signal, "aborted"));
+    if aborted || items.get(5).is_some_and(Value::truthy) {
+        engine.heap_mut().set_property(pair, "0", Value::str(""));
+    }
+    if aborted {
+        return None;
+    }
+    items.get(1).cloned()
+}
+
 fn prevent_default(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    if flag(engine, &this, "$passive") {
+        return Ok(Value::Undefined);
+    }
     engine.set_property_value(&this, "defaultPrevented", Value::Bool(true));
     Ok(Value::Undefined)
 }
@@ -215,6 +287,119 @@ const MAX_FETCH_BODY: usize = 1024 * 1024;
 /// and third-party binaries, so every request for them rejects with
 /// `NotSupportedError` — the same answer a browser without those CDMs gives.
 const PRELUDE_JS: &str = r##"
+(function () {
+  var sockets = {}, ops = [], next = 1;
+  function WebSocket(url, protocols) {
+    var id = next++, listeners = [];
+    this.url = String(url); this.readyState = 0; this.protocol = ''; this.binaryType = 'blob';
+    this.onopen = this.onmessage = this.onerror = this.onclose = null;
+    this.addEventListener = function (type, f) { listeners.push([type, f]) };
+    this.removeEventListener = function (type, f) {
+      listeners = listeners.filter(function (l) { return l[0] !== type || l[1] !== f });
+    };
+    this.send = function (data) {
+      if (this.readyState === 0) throw new Error('InvalidStateError');
+      ops.push(['send', id, String(data)]);
+    };
+    this.close = function (code) {
+      if (this.readyState < 2) { this.readyState = 2; ops.push(['close', id, code || 1000]) }
+    };
+    this.$emit = function (event) {
+      event.target = this;
+      var on = this['on' + event.type];
+      if (on) on.call(this, event);
+      var self = this;
+      listeners.slice().forEach(function (l) { if (l[0] === event.type) l[1].call(self, event) });
+    };
+    sockets[id] = this;
+    var list = protocols === undefined ? [] : [].concat(protocols);
+    ops.push(['open', id, this.url, list.join(',')]);
+  }
+  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+  window.WebSocket = WebSocket;
+  $iron_ws_take = function () { return ops.splice(0) };
+  $iron_ws_ids = function () { return Object.keys(sockets) };
+  $iron_ws_event = function (id, type, data, code, state, protocol) {
+    var socket = sockets[id];
+    if (!socket) return;
+    socket.readyState = state;
+    socket.protocol = protocol;
+    if (!type) return;
+    if (data && typeof data !== 'string') data = new Uint8Array(data).buffer;
+    if (type === 'close') { socket.readyState = 3; delete sockets[id] }
+    socket.$emit({ type: type, data: data, code: code, reason: '', wasClean: code !== 1006 });
+  };
+})();
+(function () {
+  var observers = [];
+  window.MutationObserver = function (callback) {
+    var self = this, targets = [], records = [], queued = false;
+    function deliver() {
+      queued = false;
+      var batch = records.splice(0);
+      if (batch.length) callback.call(self, batch, self);
+    }
+    this.observe = function (target, options) {
+      var o = options || {};
+      var found = targets.filter(function (t) { return t.node === target })[0];
+      if (found) found.options = o; else targets.push({ node: target, options: o });
+      if (observers.indexOf(self) < 0) observers.push(self);
+      $iron_mutate = notify;
+    };
+    this.disconnect = function () {
+      targets = []; records = [];
+      observers = observers.filter(function (x) { return x !== self });
+    };
+    this.takeRecords = function () { return records.splice(0) };
+    this.$offer = function (type, node, added, removed, name, old) {
+      var wanted = false, keepOld = false;
+      targets.forEach(function (t) {
+        var o = t.options, n = node;
+        while (n && n !== t.node && o.subtree) n = n.parentNode;
+        if (n !== t.node) return;
+        var filter = o.attributeFilter;
+        if (type === 'childList' && !o.childList) return;
+        if (type === 'attributes') {
+          if (!(o.attributes || o.attributeOldValue || filter)) return;
+          if (filter && filter.indexOf(name) < 0) return;
+          keepOld = keepOld || !!o.attributeOldValue;
+        }
+        if (type === 'characterData') {
+          if (!(o.characterData || o.characterDataOldValue)) return;
+          keepOld = keepOld || !!o.characterDataOldValue;
+        }
+        wanted = true;
+      });
+      if (!wanted) return;
+      records.push({ type: type, target: node, addedNodes: added, removedNodes: removed,
+        attributeName: name, oldValue: keepOld ? old : null });
+      if (!queued) { queued = true; queueMicrotask(deliver) }
+    };
+  };
+  function notify(type, node, added, removed, name, old) {
+    observers.forEach(function (o) { o.$offer(type, node, added, removed, name, old) });
+  }
+})();
+(function () {
+  window.AbortController = function () {
+    var listeners = [];
+    var signal = {
+      aborted: false, reason: undefined, onabort: null,
+      addEventListener: function (type, f) { listeners.push(f) },
+      removeEventListener: function (type, f) { listeners = listeners.filter(function (g) { return g !== f }) },
+      throwIfAborted: function () { if (this.aborted) throw this.reason }
+    };
+    this.signal = signal;
+    this.abort = function (reason) {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      signal.reason = reason === undefined ? new Error('AbortError') : reason;
+      var event = { type: 'abort', target: signal };
+      if (signal.onabort) signal.onabort(event);
+      listeners.slice().forEach(function (f) { f(event) });
+    };
+  };
+})();
 (function () {
   function URLSearchParams(init) {
     var list = this.list = [];
@@ -824,6 +1009,108 @@ fn sync_cookies(
         loader.set_cookie(page_url, &value);
     }
     *last = value;
+}
+
+/// Carries out what the page asked of its sockets and hands it what arrived.
+/// `true` if a handler ran.
+fn pump_sockets(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) -> bool {
+    let Some(loader) = loader.as_deref_mut() else {
+        return false;
+    };
+    let mut ran = false;
+    let Ok(Value::Object(ops)) = engine.eval("$iron_ws_take()") else {
+        return false;
+    };
+    for op in engine.heap().array_elements(ops).unwrap_or_default() {
+        let Value::Object(op) = op else { continue };
+        let items = engine.heap().array_elements(op).unwrap_or_default();
+        let (Some(Value::Str(kind)), Some(Value::Number(id))) = (items.first(), items.get(1))
+        else {
+            continue;
+        };
+        let id = *id as u32;
+        match (&**kind, items.get(2)) {
+            ("open", Some(Value::Str(url))) => {
+                let protocols = match items.get(3) {
+                    Some(Value::Str(list)) => list.to_string(),
+                    _ => String::new(),
+                };
+                let protocols: Vec<&str> = protocols.split(',').filter(|p| !p.is_empty()).collect();
+                if loader.websocket(id, page_url, url, &protocols).is_err() {
+                    socket_event(engine, id, "error", Value::Null, 0, 3, "");
+                    socket_event(engine, id, "close", Value::Null, 1006, 3, "");
+                    ran = true;
+                }
+            }
+            ("send", Some(Value::Str(text))) => loader.websocket_send(id, text),
+            ("close", Some(Value::Number(code))) => loader.websocket_close(id, *code as u16),
+            _ => {}
+        }
+    }
+    let Ok(Value::Object(ids)) = engine.eval("$iron_ws_ids()") else {
+        return ran;
+    };
+    for id in engine.heap().array_elements(ids).unwrap_or_default() {
+        let Ok(id) = id.to_js_string(engine.heap()).parse::<u32>() else {
+            continue;
+        };
+        let (state, protocol, events) = loader.websocket_poll(id);
+        for event in events {
+            let (kind, data, code) = match event {
+                websocket::Event::Open => ("open", Value::Null, 0),
+                websocket::Event::Message(Message::Text(text)) => ("message", Value::str(&text), 0),
+                websocket::Event::Message(Message::Binary(bytes)) => {
+                    let bytes = bytes.iter().map(|&b| Value::Number(f64::from(b))).collect();
+                    let list = engine.heap_mut().alloc_array(bytes);
+                    ("message", Value::Object(list), 0)
+                }
+                // `Event::Close` is what the page hears.
+                websocket::Event::Message(Message::Close { .. }) => continue,
+                websocket::Event::Error(_) => ("error", Value::Null, 0),
+                websocket::Event::Close(code) => ("close", Value::Null, code),
+            };
+            socket_event(engine, id, kind, data, code, state, &protocol);
+            ran = true;
+        }
+    }
+    ran
+}
+
+fn socket_event(
+    engine: &mut Engine,
+    id: u32,
+    kind: &str,
+    data: Value,
+    code: u16,
+    state: u8,
+    protocol: &str,
+) {
+    let emit = engine.global_value("$iron_ws_event");
+    let args = alloc::vec![
+        Value::Number(f64::from(id)),
+        Value::str(kind),
+        data,
+        Value::Number(f64::from(code)),
+        Value::Number(f64::from(state)),
+        Value::str(protocol),
+    ];
+    // A throwing handler must not stop the others.
+    let _ = engine.call_function(emit, Value::Undefined, args);
+}
+
+/// `pump_sockets` for a page at rest.
+pub fn poll_sockets(
+    engine: &mut Engine,
+    dom: &mut Document,
+    page_url: &str,
+    loader: &mut dyn Loader,
+) -> bool {
+    engine.set_host(core::mem::take(dom));
+    let ran = pump_sockets(engine, page_url, &mut Some(loader));
+    // Also runs the microtasks the handlers queued.
+    let _ = engine.eval("");
+    *dom = engine.take_host::<Document>().unwrap_or_default();
+    ran
 }
 
 fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
@@ -1682,6 +1969,7 @@ fn execute(
         }
         pump_fetches(&mut engine, page_url, &mut loader);
     }
+    pump_sockets(&mut engine, page_url, &mut loader);
     // A timer may have set a cookie just before navigating.
     sync_cookies(&mut engine, page_url, &mut loader, &mut last_cookies);
     if let Ok(Value::Str(target)) = engine.eval("$iron_navigate") {
@@ -2311,6 +2599,10 @@ fn remove_event_listener(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let event = text_arg(engine, args, 0);
+    let capture = match args.get(2) {
+        Some(Value::Object(id)) => engine.heap().get_property(*id, "capture").truthy(),
+        other => matches!(other, Some(Value::Bool(true))),
+    };
     let Value::Object(list) = engine.global_value("$iron_ready") else {
         return Ok(Value::Undefined);
     };
@@ -2320,6 +2612,7 @@ fn remove_event_listener(
         if matches!(items.first(), Some(Value::Str(name)) if **name == *event)
             && matches!((items.get(1), args.get(1)),
                 (Some(Value::Object(a)), Some(Value::Object(b))) if a == b)
+            && items.get(3).is_some_and(Value::truthy) == capture
         {
             engine.heap_mut().set_property(pair, "0", Value::str(""));
         }
@@ -2338,8 +2631,10 @@ fn get_parent(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value
 fn remove_self(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     if let Some(id) = node_of(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
+        && let Some(parent) = dom.parent(id)
     {
         detach(dom, id);
+        mutated(engine, "childList", parent, &[], &[id], None, None);
     }
     Ok(Value::Undefined)
 }
@@ -2404,10 +2699,13 @@ fn set_inner_html(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Va
     if let Some(id) = node_of(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
     {
-        for child in dom.children(id).to_vec() {
+        let removed = dom.children(id).to_vec();
+        for &child in &removed {
             detach(dom, child);
         }
         append_html(dom, id, &html);
+        let added = children_of(engine, id);
+        mutated(engine, "childList", id, &added, &removed, None, None);
     }
     Ok(Value::Undefined)
 }
@@ -2519,10 +2817,23 @@ fn add_event_listener(engine: &mut Engine, this: Value, args: &[Value]) -> Resul
     if !matches!(callback, Value::Object(_)) {
         return Ok(Value::Undefined);
     }
-    let pair =
-        engine
-            .heap_mut()
-            .alloc_array(alloc::vec![Value::str(&event), callback, Value::Number(at)]);
+    // The third argument: `true` is capture, or an options object.
+    let options = args.get(2).cloned().unwrap_or(Value::Undefined);
+    let option = |name: &str| match &options {
+        Value::Object(id) => engine.heap().get_property(*id, name),
+        _ => Value::Undefined,
+    };
+    let capture = matches!(options, Value::Bool(true)) || option("capture").truthy();
+    let (passive, once, signal) = (option("passive"), option("once"), option("signal"));
+    let pair = engine.heap_mut().alloc_array(alloc::vec![
+        Value::str(&event),
+        callback,
+        Value::Number(at),
+        Value::Bool(capture),
+        passive,
+        once,
+        signal,
+    ]);
     if let Value::Object(list) = engine.global_value("$iron_ready") {
         let length = match engine.heap().get_property(list, "length") {
             Value::Number(length) if length > 0.0 => length as usize,
@@ -2562,7 +2873,7 @@ fn dispatch(engine: &mut Engine, event_name: &str) -> Vec<String> {
         if &**name != event_name {
             continue;
         }
-        let Some(callback) = items.get(1).cloned() else {
+        let Some(callback) = take_listener(engine, pair, &items) else {
             continue;
         };
         let event = engine.object(&[("type", Value::str(event_name))]);
@@ -2595,8 +2906,18 @@ fn set_text_content(engine: &mut Engine, this: Value, args: &[Value]) -> Result<
     if let Some(id) = element_id(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
     {
-        dom.node_mut(id).children.clear();
-        dom.append_text(id, &text);
+        if let NodeKind::Text(existing) = &mut dom.node_mut(id).kind {
+            let old = core::mem::replace(existing, text);
+            mutated(engine, "characterData", id, &[], &[], None, Some(old));
+        } else {
+            let removed = dom.children(id).to_vec();
+            for &child in &removed {
+                detach(dom, child);
+            }
+            dom.append_text(id, &text);
+            let added = children_of(engine, id);
+            mutated(engine, "childList", id, &added, &removed, None, None);
+        }
     }
     Ok(Value::Undefined)
 }
@@ -2670,7 +2991,9 @@ fn get_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
 
 fn remove_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let name = text_arg(engine, args, 0);
-    let removed = if let Some(id) = element_id(engine, &this) {
+    let target = element_id(engine, &this);
+    let old = target.and_then(|id| attribute_of(engine, id, &name));
+    let removed = if let Some(id) = target {
         if let Some(dom) = engine.host_mut::<Document>() {
             if let NodeKind::Element(element) = &mut dom.node_mut(id).kind {
                 if let Some(pos) = element.attributes.iter().position(|a| a.name == name) {
@@ -2688,10 +3011,58 @@ fn remove_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<
     } else {
         false
     };
+    if removed && let Some(id) = target {
+        mutated(engine, "attributes", id, &[], &[], Some(&name), old);
+    }
     Ok(Value::Bool(removed))
 }
 
+/// Tells the page's `MutationObserver`s, once it has any, about a change.
+fn mutated(
+    engine: &mut Engine,
+    kind: &str,
+    target: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    name: Option<&str>,
+    old: Option<String>,
+) {
+    let notify = engine.global_value("$iron_mutate");
+    if !matches!(notify, Value::Object(_)) {
+        return;
+    }
+    let list = |engine: &mut Engine, ids: &[NodeId]| {
+        let nodes = ids.iter().map(|&id| element_object(engine, id)).collect();
+        Value::Object(engine.heap_mut().alloc_array(nodes))
+    };
+    let added = list(engine, added);
+    let removed = list(engine, removed);
+    let args = alloc::vec![
+        Value::str(kind),
+        element_object(engine, target),
+        added,
+        removed,
+        name.map_or(Value::Null, Value::str),
+        old.as_deref().map_or(Value::Null, Value::str),
+    ];
+    // The page's callback runs later; only the bookkeeping runs here.
+    let _ = engine.call_function(notify, Value::Undefined, args);
+}
+
+fn attribute_of(engine: &Engine, id: NodeId, name: &str) -> Option<String> {
+    let dom = engine.host::<Document>()?;
+    dom.element(id)?.attr(name).map(String::from)
+}
+
+fn children_of(engine: &Engine, id: NodeId) -> Vec<NodeId> {
+    engine
+        .host::<Document>()
+        .map_or_else(Vec::new, |dom| dom.children(id).to_vec())
+}
+
 fn write_attribute(engine: &mut Engine, this: &Value, name: &str, value: &str) {
+    let target = node_of(engine, this);
+    let old = target.and_then(|id| attribute_of(engine, id, name));
     if let Some(id) = node_of(engine, this)
         && let Some(dom) = engine.host_mut::<Document>()
         && let NodeKind::Element(element) = &mut dom.node_mut(id).kind
@@ -2707,6 +3078,7 @@ fn write_attribute(engine: &mut Engine, this: &Value, name: &str, value: &str) {
                 value: String::from(value),
             }),
         }
+        mutated(engine, "attributes", id, &[], &[], Some(name), old);
     }
 }
 
@@ -2718,6 +3090,10 @@ fn append_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
     let Some(child_id) = node_of(engine, &child) else {
         return Ok(child);
     };
+    let from = engine
+        .host::<Document>()
+        .and_then(|dom| dom.parent(child_id));
+    let mut moved = Vec::new();
     if let Some(dom) = engine.host_mut::<Document>()
         && child_id != parent
         && !is_ancestor(dom, child_id, parent)
@@ -2727,11 +3103,19 @@ fn append_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
             for node in dom.children(child_id).to_vec() {
                 detach(dom, node);
                 dom.insert(parent, node);
+                moved.push(node);
             }
         } else {
             detach(dom, child_id);
             dom.insert(parent, child_id);
+            moved.push(child_id);
         }
+    }
+    if !moved.is_empty() {
+        if let Some(from) = from {
+            mutated(engine, "childList", from, &[], &moved, None, None);
+        }
+        mutated(engine, "childList", parent, &moved, &[], None, None);
     }
     Ok(child)
 }
@@ -2743,6 +3127,7 @@ fn remove_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
     {
         if dom.parent(child_id) == Some(parent) {
             detach(dom, child_id);
+            mutated(engine, "childList", parent, &[], &[child_id], None, None);
         }
     }
     Ok(child)
@@ -3225,5 +3610,104 @@ mod external_tests {
         );
         assert!(fired.prevented, "{:?}", fired.errors);
         assert_eq!(dom.text_content(out), "later ran");
+    }
+
+    #[test]
+    fn event_phases_once_passive_and_abort() {
+        struct Nothing;
+        impl Loader for Nothing {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<div><a href='/x'>x</a></div><p></p><script>\
+             var log = '', a = document.querySelector('a'), d = document.querySelector('div');\
+             var c = new AbortController();\
+             function add(t, n, o) { t.addEventListener('click', function (e) {\
+             log += n; e.preventDefault();\
+             document.querySelector('p').textContent = log }, o) }\
+             add(a, 't'); add(d, 'b'); add(d, 'c', true); add(a, 'o', { once: true });\
+             add(a, 'x', { signal: c.signal }); c.abort();\
+             d.addEventListener('keyup', function (e) { e.preventDefault() }, { passive: true });\
+             </script>",
+        )
+        .unwrap();
+        let (report, engine) = run_live(&mut dom, "https://example.test/", &mut Nothing);
+        assert_eq!(report.errors, Vec::<String>::new());
+        let mut engine = engine.unwrap();
+        let link = first_element(&dom, Document::ROOT, "a").unwrap();
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        for expected in ["ctob", "ctobctb"] {
+            let url = "https://example.test/";
+            fire(&mut engine, &mut dom, link, "click", "", url, &mut Nothing);
+            assert_eq!(dom.text_content(out), expected);
+        }
+        let url = "https://example.test/";
+        let fired = fire(&mut engine, &mut dom, link, "keyup", "a", url, &mut Nothing);
+        assert!(!fired.prevented);
+    }
+
+    #[test]
+    fn mutation_observer_reports_changes() {
+        let mut dom = iron_html::parse(
+            "<div id='d'></div><p></p><script>\
+             var d = document.getElementById('d');\
+             new MutationObserver(function (records) {\
+             document.querySelector('p').textContent = records.map(function (r) {\
+             return r.type + ':' + r.oldValue + ':' + r.addedNodes.length }).join() })\
+             .observe(d, { childList: true, attributeOldValue: true, subtree: true });\
+             d.setAttribute('a', '1'); d.setAttribute('a', '2');\
+             d.appendChild(document.createElement('i'));</script>",
+        )
+        .unwrap();
+        let report = run_inline(&mut dom, "https://example.test/");
+        assert_eq!(report.errors, Vec::<String>::new());
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        assert_eq!(
+            dom.text_content(out),
+            "attributes:null:0,attributes:1:0,childList:null:1"
+        );
+    }
+
+    #[test]
+    fn websockets_reach_the_page() {
+        #[derive(Default)]
+        struct Echo(Vec<String>);
+        impl Loader for Echo {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+            fn websocket(&mut self, _: u32, _: &str, _: &str, _: &[&str]) -> Result<(), String> {
+                Ok(())
+            }
+            fn websocket_send(&mut self, _: u32, text: &str) {
+                self.0.push(String::from(text));
+            }
+            fn websocket_poll(&mut self, _: u32) -> (u8, String, Vec<websocket::Event>) {
+                let mut events = Vec::new();
+                for text in self.0.drain(..) {
+                    events.push(websocket::Event::Message(Message::Text(text)));
+                }
+                if events.is_empty() {
+                    events.push(websocket::Event::Open);
+                }
+                (websocket::OPEN, String::new(), events)
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<p></p><script>var s = new WebSocket('wss://example.test/');\
+             s.onopen = function () { s.send('hola') };\
+             s.onmessage = function (e) { document.querySelector('p').textContent = e.data };\
+             </script>",
+        )
+        .unwrap();
+        let mut echo = Echo::default();
+        let url = "https://example.test/";
+        let (_, engine) = run_live(&mut dom, url, &mut echo);
+        let mut engine = engine.unwrap();
+        assert!(poll_sockets(&mut engine, &mut dom, url, &mut echo));
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        assert_eq!(dom.text_content(out), "hola");
     }
 }

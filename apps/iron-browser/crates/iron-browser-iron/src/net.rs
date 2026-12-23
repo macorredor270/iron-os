@@ -86,7 +86,6 @@ impl Drop for Sock {
 
 impl Sock {
     /// The descriptor, for `ppoll`.
-    #[allow(dead_code)] // for the page event loop
     pub fn fd(&self) -> usize {
         self.0
     }

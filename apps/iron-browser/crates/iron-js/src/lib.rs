@@ -22,6 +22,7 @@ pub mod math;
 pub mod parser;
 pub mod regex;
 pub mod stdlib;
+pub mod typed;
 pub mod value;
 pub mod vm;
 

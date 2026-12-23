@@ -27,7 +27,20 @@ const BUF: usize = 2048;
 const RX_BUFFERS: usize = 64;
 const MTU: usize = 1500;
 const MSS: usize = 1460;
-const RECV_WINDOW: usize = 65535;
+// shortcut: fixed 256 KiB per socket; size it from free memory if many
+// connections stall the heap.
+const RECV_WINDOW: usize = 1 << 18;
+/// Our window scale (RFC 7323): 65535 << 3 covers `RECV_WINDOW`.
+const WSCALE: u8 = 3;
+/// Unread bytes all connections together may hold; past it each one is kept
+/// to `RECV_FLOOR`, so `MAX_TCP` bounds the worst case at 24 MiB.
+const RECV_BUDGET: usize = 16 << 20;
+const RECV_FLOOR: usize = 16 << 10;
+const MAX_TCP: usize = 512;
+const TIME_WAIT_MS: u64 = 30_000;
+const MAX_TIME_WAIT: usize = 128;
+/// The network thread wakes every 20 ms, so an ACK waits at most 40.
+const ACK_DELAY_MS: u64 = 20;
 /// Maximum number of segments kept beyond `rcv_nxt`.
 const OOO_LIMIT: usize = 64;
 
@@ -443,6 +456,28 @@ fn pseudo_sum6(src: Ipv6, dst: Ipv6, next: u8, length: usize) -> u32 {
 
 /// TCP options this stack emits: MSS + SACK permitted on SYN segments, and up
 /// to two SACK blocks on pure ACKs. The result is always 4-byte aligned.
+/// The window scale option of a SYN, capped at 14 (RFC 7323).
+fn window_scale(mut options: &[u8]) -> Option<u8> {
+    while let Some((&kind, rest)) = options.split_first() {
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            options = rest;
+            continue;
+        }
+        let length = usize::from(*rest.first()?);
+        if length < 2 || length > options.len() {
+            break;
+        }
+        if kind == 3 && length == 3 {
+            return Some(options[2].min(14));
+        }
+        options = &options[length..];
+    }
+    None
+}
+
 fn tcp_options(flags: u8, blocks: &[(u32, u32)]) -> Vec<u8> {
     let mut options = Vec::new();
     if flags & 0x02 != 0 {
@@ -683,6 +718,17 @@ struct Tcp {
     retries: u32,
     /// Consecutive duplicate ACKs; the third one triggers a fast retransmit.
     dup_acks: u32,
+    /// Congestion window and slow-start threshold, in bytes (RFC 5681).
+    // shortcut: no fast-recovery window inflation; add it if recovery on
+    // lossy links stalls new data.
+    cwnd: usize,
+    ssthresh: usize,
+    /// NewReno: `snd_nxt` when loss recovery began, until it is acknowledged.
+    recover: Option<u32>,
+    /// When a delayed ACK must be sent.
+    ack_due: Option<u64>,
+    /// The peer's window scale; `None` if scaling was not negotiated.
+    peer_scale: Option<u8>,
     /// The peer advertised SACK and we may send SACK blocks.
     sack_permitted: bool,
     /// Ranges the peer reports as received, absolute sequence numbers.
@@ -921,6 +967,17 @@ pub enum Kind {
 
 const ARP_MAX: usize = 64;
 
+/// Renews at half the lease; an infinite lease (all ones) never does.
+fn dhcp_bound(xid: u32, now: u64, lease: u32) -> Dhcp {
+    let ms = u64::from(lease) * 1000;
+    let (renew, expire) = if lease == u32::MAX {
+        (u64::MAX, u64::MAX)
+    } else {
+        (now + (ms / 2).max(1000), now + ms.max(2000))
+    };
+    Dhcp::Bound { xid, renew, expire }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dhcp {
     Idle,
@@ -929,6 +986,11 @@ enum Dhcp {
         next: u64,
         tries: u32,
     },
+    Bound {
+        xid: u32,
+        renew: u64,
+        expire: u64,
+    },
     Requesting {
         xid: u32,
         offered: Ip,
@@ -936,7 +998,6 @@ enum Dhcp {
         next: u64,
         tries: u32,
     },
-    Bound,
 }
 
 struct Stack {
@@ -1202,13 +1263,27 @@ impl Stack {
         } else {
             Vec::new()
         };
-        let options = tcp_options(flags, &blocks);
+        let mut options = tcp_options(flags, &blocks);
+        let syn = flags & 0x02 != 0;
+        // A SYN-ACK offers scaling only if the SYN did.
+        if syn && (flags & 0x10 == 0 || t.peer_scale.is_some()) {
+            options.extend_from_slice(&[1, 3, 3, WSCALE]);
+        }
+        // The window in a SYN is never scaled.
+        let shift = if syn || t.peer_scale.is_none() {
+            0
+        } else {
+            WSCALE
+        };
         let buffered = t.received.len()
             + t.out_of_order
                 .iter()
                 .map(|(_, data)| data.len())
                 .sum::<usize>();
-        let window = RECV_WINDOW.saturating_sub(buffered).min(65535) as u16;
+        let room = RECV_BUDGET
+            .saturating_sub(self.tcp_buffered())
+            .max(RECV_FLOOR.saturating_sub(buffered));
+        let window = (RECV_WINDOW.saturating_sub(buffered).min(room) >> shift).min(65535) as u16;
         let hlen = 20 + options.len();
         let mut s = Vec::with_capacity(hlen + data.len());
         s.extend_from_slice(&lp.to_be_bytes());
@@ -1223,6 +1298,11 @@ impl Stack {
         s.extend_from_slice(data);
         let c = fold(sum16(pseudo_sum_addr(lip, remote, 6, s.len()), &s));
         s[16..18].copy_from_slice(&c.to_be_bytes());
+        if flags & 0x10 != 0
+            && let Socket::Tcp(t) = &mut self.sockets[idx]
+        {
+            t.ack_due = None;
+        }
         self.ip_send_from(lip, remote, 6, &s);
     }
 
@@ -1257,6 +1337,23 @@ impl Stack {
         }
     }
 
+    fn tcp_count(&self) -> usize {
+        self.sockets
+            .iter()
+            .filter(|s| matches!(s, Socket::Tcp(_)))
+            .count()
+    }
+
+    fn tcp_buffered(&self) -> usize {
+        self.sockets
+            .iter()
+            .map(|s| match s {
+                Socket::Tcp(t) => t.buffered(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Whether another socket already owns this local address/port for the
     /// same protocol and family. A wildcard address conflicts with every
     /// address of its family; IPv4 and IPv6 ports are independent.
@@ -1266,6 +1363,7 @@ impl Stack {
                 return false;
             }
             let (local_ip, local_port, slot_tcp) = match slot {
+                Socket::Tcp(t) if t.state == TcpState::TimeWait => return false,
                 Socket::Tcp(t) => (t.local_ip, t.local_port, true),
                 Socket::Listener(l) => (l.local_ip, l.local_port, true),
                 Socket::TcpFresh {
@@ -1685,14 +1783,36 @@ impl Stack {
         let mut sack_blocks = Vec::new();
         let peer_sack = Self::parse_tcp_options(&b[20..off], &mut sack_blocks);
         let now = (self.now)();
-        let existing = self.sockets.iter().position(|s| {
+        // A later SYN may replace a connection in TIME_WAIT (RFC 6191).
+        for slot in self.sockets.iter_mut() {
+            if flags & 0x12 == 0x02
+                && matches!(slot, Socket::Tcp(t)
+                    if t.state == TcpState::TimeWait
+                        && t.orphan_since.is_some()
+                        && t.local_port == dport
+                        && t.remote_port == sport
+                        && t.remote == src
+                        && (seq.wrapping_sub(t.rcv_nxt) as i32) > 0)
+            {
+                *slot = Socket::Free;
+            }
+        }
+        let total_buffered = self.tcp_buffered();
+        // A new connection to the same peer wins over one in TIME_WAIT.
+        let waiting = |s: &Socket| matches!(s, Socket::Tcp(t) if t.state == TcpState::TimeWait);
+        let matching = |s: &Socket| {
             matches!(s, Socket::Tcp(t)
                 if t.local_port == dport
                     && t.remote_port == sport
                     && t.remote == src
                     && t.state != TcpState::Closed
                     && (t.local_ip == dst || t.local_ip.is_unspecified()))
-        });
+        };
+        let existing = self
+            .sockets
+            .iter()
+            .position(|s| matching(s) && !waiting(s))
+            .or_else(|| self.sockets.iter().position(matching));
         if existing.is_none() {
             let listener = self.sockets.iter().position(|s| {
                 matches!(s, Socket::Listener(l)
@@ -1740,6 +1860,9 @@ impl Stack {
                     self.tcp_reset(dst, src, dport, sport, seq.wrapping_add(1));
                     return;
                 }
+                if self.tcp_count() >= MAX_TCP {
+                    return;
+                }
                 let iss = initial_seq(now, dport, sport);
                 let child = match self.sockets.iter().position(|s| matches!(s, Socket::Free)) {
                     Some(i) => i,
@@ -1774,6 +1897,11 @@ impl Stack {
                     retransmit_at: now + 1000,
                     retries: 0,
                     dup_acks: 0,
+                    cwnd: 10 * MSS,
+                    ssthresh: usize::MAX,
+                    recover: None,
+                    ack_due: None,
+                    peer_scale: window_scale(&b[20..off]),
                     sack_permitted: peer_sack,
                     sacked: Vec::new(),
                     syn_acked: false,
@@ -1822,7 +1950,7 @@ impl Stack {
             if t.state == TcpState::SynReceived {
                 if flags & 0x10 != 0 && ack == t.snd_nxt {
                     t.snd_una = ack;
-                    t.snd_wnd = wnd;
+                    t.snd_wnd = wnd << t.peer_scale.unwrap_or(0);
                     t.state = TcpState::Established;
                     t.syn_acked = true;
                     t.retries = 0;
@@ -1834,6 +1962,7 @@ impl Stack {
             } else if t.state == TcpState::SynSent {
                 if flags & 0x12 == 0x12 && ack == t.snd_nxt {
                     t.sack_permitted = peer_sack;
+                    t.peer_scale = window_scale(&b[20..off]);
                     t.rcv_nxt = seq.wrapping_add(1);
                     t.snd_una = ack;
                     t.snd_wnd = wnd;
@@ -1870,6 +1999,21 @@ impl Stack {
                         t.snd_una = ack;
                         t.retries = 0;
                         t.dup_acks = 0;
+                        // A partial ACK exposes the next hole: resend it now.
+                        match t.recover {
+                            Some(end) if (ack.wrapping_sub(end) as i32) < 0 => {
+                                fast_retransmit = true;
+                            }
+                            _ => t.recover = None,
+                        }
+                        let grow = if t.recover.is_some() {
+                            0
+                        } else if t.cwnd < t.ssthresh {
+                            (acked as usize).min(MSS)
+                        } else {
+                            (MSS * MSS / t.cwnd).max(1)
+                        };
+                        t.cwnd = (t.cwnd + grow).min(1 << 20);
                         t.sacked
                             .retain(|(_, right)| (right.wrapping_sub(ack) as i32) > 0);
                         t.retransmit_at = now + t.rto_ms;
@@ -1880,15 +2024,40 @@ impl Stack {
                         && t.note_duplicate_ack()
                     {
                         fast_retransmit = true;
+                        t.ssthresh = (in_flight as usize / 2).max(2 * MSS);
+                        t.cwnd = t.ssthresh;
+                        t.recover = Some(t.snd_nxt);
                     } else {
                         t.dup_acks = 0;
                     }
-                    t.snd_wnd = wnd;
+                    t.snd_wnd = wnd << t.peer_scale.unwrap_or(0);
+                    // A peer that answers zero-window probes is alive: keep
+                    // probing instead of timing the connection out.
+                    if wnd == 0 {
+                        t.retries = 0;
+                    }
                 }
                 // In-order data is delivered; future segments wait in the
                 // out-of-order buffer until the missing gap arrives.
                 if !data.is_empty() {
-                    t.receive_data(seq, data);
+                    let expected = t.rcv_nxt;
+                    if total_buffered < RECV_BUDGET || t.buffered() < RECV_FLOOR {
+                        t.receive_data(seq, data);
+                    }
+                    // Delay only the first of two plainly in-order segments.
+                    if seq == expected
+                        && t.rcv_nxt == expected.wrapping_add(data.len() as u32)
+                        && t.out_of_order.is_empty()
+                        && t.ack_due.is_none()
+                        && flags & 0x01 == 0
+                    {
+                        t.ack_due = Some(now + ACK_DELAY_MS);
+                    } else {
+                        reply_ack = true;
+                    }
+                }
+                // A repeated FIN means our last ACK was lost.
+                if flags & 0x01 != 0 && t.state == TcpState::TimeWait {
                     reply_ack = true;
                 }
                 if flags & 0x01 != 0
@@ -1902,6 +2071,9 @@ impl Stack {
                         TcpState::FinWait1 | TcpState::FinWait2 => TcpState::TimeWait,
                         s => s,
                     };
+                    if t.state == TcpState::TimeWait {
+                        t.retransmit_at = now + TIME_WAIT_MS;
+                    }
                     reply_ack = true;
                 }
             }
@@ -1950,7 +2122,7 @@ impl Stack {
                 return;
             }
             let in_flight = t.unacked.len();
-            let window = (t.snd_wnd as usize).max(1);
+            let window = (t.snd_wnd as usize).max(1).min(t.cwnd);
             if !t.pending.is_empty() && in_flight < window {
                 let n = t.pending.len().min(MSS).min(window - in_flight);
                 let chunk: Vec<u8> = t.pending.drain(..n).collect();
@@ -1988,14 +2160,34 @@ impl Stack {
             self.dhcp_timer(now);
             self.v6_timers();
         }
-        for slot in self.sockets.iter_mut() {
+        let mut time_wait = Vec::new();
+        for (i, slot) in self.sockets.iter_mut().enumerate() {
             if let Socket::Tcp(t) = slot
                 && let Some(since) = t.orphan_since
             {
-                let done = matches!(t.state, TcpState::Closed | TcpState::TimeWait);
-                if done || now.saturating_sub(since) > 30_000 {
+                let done = match t.state {
+                    TcpState::Closed => true,
+                    TcpState::TimeWait => now >= t.retransmit_at,
+                    _ => now.saturating_sub(since) > 30_000,
+                };
+                if done {
                     *slot = Socket::Free;
+                } else if t.state == TcpState::TimeWait {
+                    time_wait.push((t.retransmit_at, i));
                 }
+            }
+        }
+        time_wait.sort_unstable();
+        let excess = time_wait.len().saturating_sub(MAX_TIME_WAIT);
+        for &(_, i) in &time_wait[..excess] {
+            self.sockets[i] = Socket::Free;
+        }
+        for idx in 0..self.sockets.len() {
+            if let Socket::Tcp(t) = &self.sockets[idx]
+                && t.ack_due.is_some_and(|due| now >= due)
+            {
+                let seq = t.snd_nxt;
+                self.tcp_segment(idx, 0x10, seq, &[]);
             }
         }
         for idx in 0..self.sockets.len() {
@@ -2022,6 +2214,9 @@ impl Stack {
             t.rto_ms = (t.rto_ms * 2).min(16_000);
             t.retransmit_at = now + t.rto_ms;
             let una = t.snd_una;
+            t.ssthresh = (t.unacked.len() / 2).max(2 * MSS);
+            t.cwnd = MSS;
+            t.recover = None;
             if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
                 let flags = if t.state == TcpState::SynSent {
                     0x02
@@ -2051,6 +2246,9 @@ impl Stack {
         p[4..8].copy_from_slice(&xid.to_be_bytes());
         p[10] = 0x80; // broadcast reply
         p[28..34].copy_from_slice(&self.mac());
+        if kind == 3 && requested.is_none() {
+            p[12..16].copy_from_slice(&self.ip); // renewing: ciaddr
+        }
         p[236..240].copy_from_slice(&[99, 130, 83, 99]);
         p.extend_from_slice(&[53, 1, kind]);
         if let Some((ip, server)) = requested {
@@ -2070,6 +2268,7 @@ impl Stack {
         let xid = be32(d, 4);
         let yiaddr: Ip = d[16..20].try_into().unwrap();
         let (mut kind, mut mask, mut router, mut dns, mut server) = (0u8, None, None, None, None);
+        let mut lease = u32::MAX;
         let mut i = 240;
         while i + 1 < d.len() && d[i] != 255 {
             if d[i] == 0 {
@@ -2085,6 +2284,7 @@ impl Stack {
                 3 => router = ip(v),
                 6 => dns = ip(v),
                 54 => server = ip(v),
+                51 => lease = ip(v).map_or(u32::MAX, u32::from_be_bytes),
                 _ => {}
             }
             i += 2 + len;
@@ -2104,14 +2304,27 @@ impl Stack {
             }
             Dhcp::Requesting { xid: x, .. } if x == xid && kind == 5 => {
                 self.configure(yiaddr, mask.unwrap_or([255, 255, 255, 0]), router, dns);
-                self.dhcp = Dhcp::Bound;
+                self.dhcp = dhcp_bound(xid, now, lease);
             }
+            Dhcp::Bound { xid: x, .. } if x == xid && kind == 5 => {
+                self.dhcp = dhcp_bound(xid, now, lease);
+            }
+            Dhcp::Bound { xid: x, .. } if x == xid && kind == 6 => self.dhcp_expire(now),
             _ => {}
         }
     }
 
     fn dhcp_timer(&mut self, now: u64) {
         match self.dhcp {
+            Dhcp::Bound { expire, .. } if now >= expire => self.dhcp_expire(now),
+            Dhcp::Bound { xid, renew, expire } if now >= renew => {
+                self.dhcp = Dhcp::Bound {
+                    xid,
+                    renew: now + 60_000,
+                    expire,
+                };
+                self.dhcp_packet(3, xid, None);
+            }
             Dhcp::Discovering { xid, next, tries } if now >= next => {
                 if tries >= 4 {
                     // QEMU user networking defaults.
@@ -2157,6 +2370,17 @@ impl Stack {
             }
             _ => {}
         }
+    }
+
+    /// The lease is gone: drop the address and start over.
+    fn dhcp_expire(&mut self, now: u64) {
+        self.ip = [0; 4];
+        self.configured = false;
+        self.dhcp = Dhcp::Discovering {
+            xid: (now as u32) | 1,
+            next: now,
+            tries: 0,
+        };
     }
 
     fn configure(&mut self, ip: Ip, mask: Ip, router: Option<Ip>, dns: Option<Ip>) {
@@ -2578,6 +2802,9 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
         } else {
             Addr::V4(s.ip)
         };
+        if s.tcp_count() >= MAX_TCP {
+            return Err(EADDRNOTAVAIL);
+        }
         let now = (s.now)();
         let iss = initial_seq(now, local_port, port);
         s.sockets[id] = Socket::Tcp(Tcp {
@@ -2602,6 +2829,11 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
             retransmit_at: now + 1000,
             retries: 0,
             dup_acks: 0,
+            cwnd: 10 * MSS,
+            ssthresh: usize::MAX,
+            recover: None,
+            ack_due: None,
+            peer_scale: None,
             sack_permitted: false,
             sacked: Vec::new(),
             syn_acked: false,
@@ -2900,6 +3132,10 @@ pub fn close(id: usize) {
         }
         if let Some(Socket::Tcp(t)) = s.sockets.get_mut(id) {
             t.orphan_since = Some(now);
+            if t.state == TcpState::TimeWait {
+                t.received.clear();
+                return; // `timers` frees it
+            }
             if matches!(t.state, TcpState::Established | TcpState::CloseWait) {
                 t.fin_queued = true;
                 s.tcp_output(id);
@@ -3061,6 +3297,11 @@ mod tests {
             retransmit_at: 0,
             retries: 0,
             dup_acks: 0,
+            cwnd: 10 * MSS,
+            ssthresh: usize::MAX,
+            recover: None,
+            ack_due: None,
+            peer_scale: None,
             sack_permitted: false,
             sacked: Vec::new(),
             syn_acked: true,
@@ -3093,6 +3334,45 @@ mod tests {
         assert_eq!(received(&t), b"helloworld");
         assert_eq!(t.rcv_nxt, 110);
         assert!(t.out_of_order.is_empty());
+    }
+
+    #[test]
+    fn window_scale_option() {
+        assert_eq!(window_scale(&[2, 4, 5, 0xb4, 1, 3, 3, 7]), Some(7));
+        assert_eq!(window_scale(&[3, 3, 200]), Some(14));
+        assert_eq!(window_scale(&[3, 3]), None);
+    }
+
+    #[test]
+    fn time_wait_is_bounded_in_count() {
+        let mut stack = Stack::new(None, || 0);
+        for _ in 0..MAX_TIME_WAIT + 5 {
+            let mut t = connection();
+            t.state = TcpState::TimeWait;
+            t.orphan_since = Some(0);
+            t.retransmit_at = TIME_WAIT_MS;
+            stack.sockets.push(Socket::Tcp(t));
+        }
+        stack.timers();
+        assert_eq!(stack.tcp_count(), MAX_TIME_WAIT);
+    }
+
+    #[test]
+    fn dhcp_lease_times() {
+        assert!(
+            dhcp_bound(1, 5, 100)
+                == Dhcp::Bound {
+                    xid: 1,
+                    renew: 50_005,
+                    expire: 100_005
+                }
+        );
+        let forever = Dhcp::Bound {
+            xid: 1,
+            renew: u64::MAX,
+            expire: u64::MAX,
+        };
+        assert!(dhcp_bound(1, 5, u32::MAX) == forever);
     }
 
     #[test]

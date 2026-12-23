@@ -8,6 +8,8 @@
 
 use crate::aes::AesGcm;
 use crate::chacha;
+use crate::ec::Curve;
+use crate::ecdh;
 use crate::hmac::{self, Hmac};
 use crate::rsa::{HashAlg, PublicKey};
 use crate::sha2::{Sha256, Sha384};
@@ -144,6 +146,16 @@ fn extract(h: HashAlg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
     match h {
         HashAlg::Sha384 => hmac::hkdf_extract::<Sha384>(salt, ikm),
         _ => hmac::hkdf_extract::<Sha256>(salt, ikm),
+    }
+}
+
+/// A private scalar, erased on every way out of the handshake.
+struct Secret([u8; 32]);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // SAFETY: a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(&mut self.0, [0; 32]) };
     }
 }
 
@@ -330,7 +342,7 @@ fn client_hello(
     host: &str,
     random: &[u8; 32],
     session_id: &[u8; 32],
-    public: &[u8; 32],
+    (group, public): (u16, &[u8]),
     cookie: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut body = vec![3, 3];
@@ -352,7 +364,8 @@ fn client_hello(
         sni.extend_from_slice(host.as_bytes());
         ext(&mut exts, 0, &sni);
     }
-    ext(&mut exts, 10, &[0, 2, 0x00, 0x1d]);
+    // x25519, secp256r1, secp384r1; a share for the first only.
+    ext(&mut exts, 10, &[0, 6, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18]);
     let sigs: [u16; 8] = [
         0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
     ];
@@ -365,8 +378,9 @@ fn client_hello(
     ext(&mut exts, 16, b"\x00\x09\x08http/1.1");
     ext(&mut exts, 43, &[2, 3, 4]);
     let mut ks = Vec::new();
-    put_u16(&mut ks, 36);
-    ks.extend_from_slice(&[0x00, 0x1d, 0x00, 0x20]);
+    put_u16(&mut ks, public.len() + 4);
+    put_u16(&mut ks, group as usize);
+    put_u16(&mut ks, public.len());
     ks.extend_from_slice(public);
     ext(&mut exts, 51, &ks);
     ext(&mut exts, 45, &[1, 1]);
@@ -422,10 +436,12 @@ fn message_hash(h: HashAlg, hello: &[u8]) -> Vec<u8> {
     m
 }
 
-/// Suite and cookie extension of a HelloRetryRequest. X25519 is the only
-/// group offered and its share was already sent, so naming any group is
-/// illegal and the request must carry a cookie to change anything.
-fn parse_hrr(msg: &[u8]) -> Result<(u16, Vec<u8>), TlsError> {
+/// Suite, requested group and cookie extension.
+type Retry = (u16, Option<u16>, Option<Vec<u8>>);
+
+/// A HelloRetryRequest may only name an offered group whose share was not
+/// sent (not x25519), and must change something.
+fn parse_hrr(msg: &[u8]) -> Result<Retry, TlsError> {
     let mut c = Cursor { d: &msg[4..] };
     let version = c.u16()?;
     c.take(32)?;
@@ -433,7 +449,7 @@ fn parse_hrr(msg: &[u8]) -> Result<(u16, Vec<u8>), TlsError> {
     let suite = c.u16()? as u16;
     c.u8()?;
     let mut exts = Cursor { d: c.vec16()? };
-    let (mut tls13, mut cookie) = (false, None);
+    let (mut tls13, mut group, mut cookie) = (false, None, None);
     while !exts.d.is_empty() {
         let kind = exts.u16()?;
         let body = exts.vec16()?;
@@ -441,19 +457,19 @@ fn parse_hrr(msg: &[u8]) -> Result<(u16, Vec<u8>), TlsError> {
             43 => tls13 = body == [3, 4],
             44 if body.len() > 2 && cookie.is_none() => cookie = Some(body.to_vec()),
             51 => {
-                return Err(TlsError::Protocol(if body == [0, 0x1d] {
-                    "grupo ya enviado"
-                } else {
-                    "grupo no ofrecido"
-                }));
+                group = Some(match body {
+                    [0, id @ (0x17 | 0x18)] => *id as u16,
+                    [0, 0x1d] => return Err(TlsError::Protocol("grupo ya enviado")),
+                    _ => return Err(TlsError::Protocol("grupo no ofrecido")),
+                });
             }
             _ => return Err(TlsError::Protocol("HelloRetryRequest no válido")),
         }
     }
-    match cookie {
-        Some(cookie) if tls13 && version == 0x0303 => Ok((suite, cookie)),
-        _ => Err(TlsError::Protocol("HelloRetryRequest no válido")),
+    if !tls13 || version != 0x0303 || (group.is_none() && cookie.is_none()) {
+        return Err(TlsError::Protocol("HelloRetryRequest no válido"));
     }
+    Ok((suite, group, cookie))
 }
 
 /// Bounds-checked reader over handshake bytes.
@@ -574,9 +590,12 @@ impl<T: Transport> TlsStream<T> {
         let mut ticket = ticket.filter(|t| config.now.is_some_and(|n| t.usable(host, n)));
         let client_random: [u8; 32] = random[..32].try_into().unwrap();
         let session_id: [u8; 32] = random[32..64].try_into().unwrap();
-        let secret: [u8; 32] = random[64..96].try_into().unwrap();
-        let public = x25519::public_key(&secret);
-        let mut hello = client_hello(host, &client_random, &session_id, &public, None);
+        let secret = Secret(random[64..96].try_into().unwrap());
+        let public = x25519::public_key(&secret.0);
+        let mut share = (0x001d, public.to_vec());
+        // Set if a retry asks for a NIST curve.
+        let mut nist: Option<(Curve, Vec<u8>)> = None;
+        let mut hello = client_hello(host, &client_random, &session_id, (share.0, &share.1), None);
         if let Some(t) = &ticket {
             offer_psk(&mut hello, t, config.now.unwrap_or(t.received), &[]);
         }
@@ -590,15 +609,34 @@ impl<T: Transport> TlsStream<T> {
         let mut sh = s.next_handshake()?;
         let mut retry_suite = None;
         if sh[0] == HS_SERVER_HELLO && sh.get(6..38) == Some(&HRR_RANDOM[..]) {
-            let (id, cookie) = parse_hrr(&sh)?;
+            let (id, group, cookie) = parse_hrr(&sh)?;
             let h = Suite::from_id(id)
                 .ok_or(TlsError::Protocol("suite no ofrecida"))?
                 .hash();
             retry_suite = Some(id);
             transcript = message_hash(h, &hello);
             transcript.extend_from_slice(&sh);
-            let mut second =
-                client_hello(host, &client_random, &session_id, &public, Some(&cookie));
+            if let Some(group) = group {
+                let curve = if group == 0x17 {
+                    Curve::P256
+                } else {
+                    Curve::P384
+                };
+                // Its own scalar, derived from the handshake's secret bytes.
+                let scalar =
+                    expand_label(HashAlg::Sha256, &secret.0, "nist share", &[], curve.size());
+                let public = ecdh::public_key(curve, &scalar)
+                    .ok_or(TlsError::Protocol("escalar ECDHE fuera de rango"))?;
+                share = (group, public);
+                nist = Some((curve, scalar));
+            }
+            let mut second = client_hello(
+                host,
+                &client_random,
+                &session_id,
+                (share.0, &share.1),
+                cookie.as_deref(),
+            );
             ticket = ticket.filter(|t| hlen(t.suite.hash()) == hlen(h));
             if let Some(t) = &ticket {
                 offer_psk(
@@ -645,7 +683,7 @@ impl<T: Transport> TlsStream<T> {
                     resumed = true;
                 }
                 51 => {
-                    if body.u16()? != 0x001d {
+                    if body.u16()? != share.0 as usize {
                         return Err(TlsError::Protocol("grupo de claves inesperado"));
                     }
                     server_key = Some(body.vec16()?.to_vec());
@@ -656,13 +694,25 @@ impl<T: Transport> TlsStream<T> {
         if !tls13 || version != 0x0303 {
             return Err(TlsError::Unsupported("el servidor no habla TLS 1.3"));
         }
-        let server_key: [u8; 32] = server_key
-            .and_then(|k| k.try_into().ok())
-            .ok_or(TlsError::Protocol("falta key_share"))?;
-        let shared = x25519::x25519(&secret, &server_key);
-        if shared.iter().all(|&b| b == 0) {
-            return Err(TlsError::Protocol("clave X25519 inválida"));
-        }
+        let server_key = server_key.ok_or(TlsError::Protocol("falta key_share"))?;
+        let shared = match nist.take() {
+            Some((curve, mut scalar)) => {
+                let shared = ecdh::shared(curve, &scalar, &server_key);
+                scalar.fill(0);
+                core::hint::black_box(&scalar);
+                shared.ok_or(TlsError::Protocol("clave ECDHE inválida"))?
+            }
+            None => {
+                let key: [u8; 32] = server_key
+                    .try_into()
+                    .map_err(|_| TlsError::Protocol("clave X25519 inválida"))?;
+                let shared = x25519::x25519(&secret.0, &key);
+                if shared.iter().all(|&b| b == 0) {
+                    return Err(TlsError::Protocol("clave X25519 inválida"));
+                }
+                shared.to_vec()
+            }
+        };
         transcript.extend_from_slice(&sh);
         s.info.suite = suite;
 
@@ -1069,7 +1119,7 @@ mod tests {
         assert!(t.usable("a.test", 159));
         assert!(!t.usable("a.test", 160));
         assert!(!t.usable("b.test", 101));
-        let mut hello = client_hello("a.test", &[0; 32], &[0; 32], &[0; 32], None);
+        let mut hello = client_hello("a.test", &[0; 32], &[0; 32], (0x001d, &[0; 32]), None);
         offer_psk(&mut hello, &t, 101, &[]);
         let len = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize;
         assert_eq!(len, hello.len() - 4);

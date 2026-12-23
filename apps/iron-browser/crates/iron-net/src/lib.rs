@@ -17,6 +17,7 @@ pub mod chacha;
 pub mod der;
 pub mod dns;
 pub mod ec;
+pub mod ecdh;
 pub mod hmac;
 pub mod http;
 pub mod rsa;

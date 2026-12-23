@@ -9,6 +9,7 @@
 //! chain. Every function call creates one, so an inner function can write to an
 //! outer variable and the change survives the return of the outer function.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -134,6 +135,13 @@ impl Default for PlainObject {
 pub enum Object {
     Plain(PlainObject),
     Array(Vec<Value>),
+    /// An `ArrayBuffer`.
+    Buffer {
+        data: crate::typed::Bytes,
+        proto: ObjId,
+    },
+    /// A typed array or `DataView` over a buffer.
+    Typed(Box<crate::typed::Typed>),
     /// Compilation unit plus the environment it closed over.
     Function {
         proto: Rc<FunctionProto>,
@@ -171,6 +179,8 @@ pub enum Object {
 /// Heap of objects referenced by [`ObjId`].
 #[derive(Debug, Default)]
 pub struct Heap {
+    /// Bytes ever given to array buffers.
+    pub(crate) buffer_bytes: usize,
     pub(crate) objects: Vec<Option<Object>>,
     /// Slots freed by the collector, ready to be handed out again.
     free: Vec<ObjId>,
@@ -193,6 +203,7 @@ pub struct Heap {
 impl Heap {
     pub fn new() -> Heap {
         let mut heap = Heap {
+            buffer_bytes: 0,
             objects: Vec::new(),
             free: Vec::new(),
             array_methods: Vec::new(),
@@ -339,6 +350,18 @@ impl Heap {
             .map(|(_, id)| Value::Object(*id))
     }
 
+    fn set_typed(&mut self, id: ObjId, key: &str, value: Value) {
+        if let Some(index) = array_index(key)
+            && let Some(Object::Typed(view)) = self.get(id)
+        {
+            // shortcut: a value of the wrong type is dropped, not thrown.
+            let _ = view.set(index, &value, self);
+        } else if let Some(Object::Typed(view)) = self.get_mut(id) {
+            view.props.retain(|(own, _)| own != key);
+            view.props.push((String::from(key), value));
+        }
+    }
+
     /// The raw elements of an array, for the standard library.
     pub fn array_mut(&mut self, id: ObjId) -> Option<&mut Vec<Value>> {
         match self.get_mut(id) {
@@ -432,6 +455,15 @@ impl Heap {
                     }
                     Some(Object::Function { props, .. }) => {
                         for (_, value, _) in props {
+                            if let Value::Object(child) = value {
+                                work.push(*child);
+                            }
+                        }
+                    }
+                    Some(Object::Buffer { proto, .. }) => work.push(*proto),
+                    Some(Object::Typed(view)) => {
+                        work.extend([view.buffer, view.proto]);
+                        for (_, value) in &view.props {
                             if let Value::Object(child) = value {
                                 work.push(*child);
                             }
@@ -620,6 +652,37 @@ impl Heap {
                     }
                     current = plain.prototype;
                 }
+                Some(Object::Buffer { data, proto }) => {
+                    if key == "byteLength" {
+                        return Value::Number(data.borrow().len() as f64);
+                    }
+                    current = Some(*proto);
+                }
+                Some(Object::Typed(view)) => {
+                    let view_only = view.kind == crate::typed::Kind::View;
+                    match key {
+                        "length" if !view_only => return Value::Number(view.len as f64),
+                        "byteLength" => {
+                            return Value::Number((view.len * view.kind.size()) as f64);
+                        }
+                        "byteOffset" => return Value::Number(view.offset as f64),
+                        "buffer" => return Value::Object(view.buffer),
+                        _ => {}
+                    }
+                    if !view_only && let Some(index) = array_index(key) {
+                        return view.get(index).unwrap_or(Value::Undefined);
+                    }
+                    if let Some((_, value)) = view.props.iter().find(|(own, _)| own == key) {
+                        return value.clone();
+                    }
+                    if !view_only
+                        && crate::typed::SHARED.contains(&key)
+                        && let Some(method) = self.array_method(key)
+                    {
+                        return method;
+                    }
+                    current = Some(view.proto);
+                }
                 Some(Object::Array(elements)) => {
                     if key == "length" {
                         return Value::Number(elements.len() as f64);
@@ -703,9 +766,13 @@ impl Heap {
 
     /// Write `object[key] = value`.
     pub fn set_property(&mut self, id: ObjId, key: &str, value: Value) {
+        if matches!(self.get(id), Some(Object::Typed(_))) {
+            self.set_typed(id, key, value);
+            return;
+        }
         match self.get_mut(id) {
             Some(Object::Symbol { .. }) => {}
-            Some(Object::Date { .. }) => {}
+            Some(Object::Date { .. } | Object::Buffer { .. } | Object::Typed(_)) => {}
             Some(Object::RegExp { last_index, .. }) => {
                 if key == "lastIndex"
                     && let Value::Number(number) = value
@@ -842,6 +909,9 @@ impl Heap {
             Some(Object::Array(elements)) => {
                 (0..elements.len()).map(|index| index.to_string()).collect()
             }
+            Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
+                (0..view.len).map(|index| index.to_string()).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -850,6 +920,9 @@ impl Heap {
     pub fn array_elements(&self, id: ObjId) -> Option<Vec<Value>> {
         match self.get(id) {
             Some(Object::Array(elements)) => Some(elements.clone()),
+            Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
+                Some(view.values())
+            }
             _ => None,
         }
     }
@@ -971,6 +1044,9 @@ impl Value {
                         }
                     }
                     out
+                }
+                Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
+                    crate::typed::to_text(view, heap)
                 }
                 Some(Object::Function { proto, .. }) => {
                     let name = proto.chunk.name.clone().unwrap_or_default();

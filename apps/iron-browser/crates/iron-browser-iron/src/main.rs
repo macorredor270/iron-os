@@ -26,6 +26,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use iron_browser_core::browser::{self, Browser, KeyDecoder, Loader};
+use iron_browser_core::websocket::{CLOSED, Event, JsSocket};
 use iron_browser_core::{self as core_engine, Options};
 use iron_rt::sys;
 
@@ -102,15 +103,24 @@ mod window;
 /// Files from the VFS and web pages over the IRON kernel network.
 pub struct VfsLoader {
     client: Option<iron_net::http::Client<net::IronNet>>,
+    sockets: Vec<(u32, JsSocket<net::Sock>)>,
     /// Console row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
 
 impl VfsLoader {
+    /// Descriptors to wait on for WebSocket data.
+    pub(crate) fn socket_fds(&self) -> impl Iterator<Item = usize> + '_ {
+        self.sockets
+            .iter()
+            .filter_map(|(_, s)| s.connection().map(net::Sock::fd))
+    }
+
     fn new(status_row: Option<usize>) -> Self {
         Self {
             client: None,
             status_row,
+            sockets: Vec::new(),
         }
     }
 }
@@ -187,6 +197,63 @@ impl Loader for VfsLoader {
         let parsed = iron_net::url::Url::parse(url);
         let client = self.client.get_or_insert_with(net::client);
         client.set_top_level(parsed.as_ref());
+    }
+
+    fn websocket(
+        &mut self,
+        id: u32,
+        page: &str,
+        url: &str,
+        protocols: &[&str],
+    ) -> Result<(), String> {
+        const MAX_SOCKETS: usize = 16;
+        if self.sockets.len() >= MAX_SOCKETS {
+            return Err(String::from("demasiados WebSocket abiertos"));
+        }
+        let client = self.client.get_or_insert_with(net::client);
+        let socket = JsSocket::open(client, page, url, protocols)?;
+        self.sockets.push((id, socket));
+        Ok(())
+    }
+
+    fn websocket_send(&mut self, id: u32, text: &str) {
+        if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
+            // A full queue drops the message.
+            let _ = socket.send(false, text.as_bytes());
+        }
+    }
+
+    fn websocket_close(&mut self, id: u32, code: u16) {
+        if let Some(client) = &mut self.client
+            && let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id)
+        {
+            socket.close(&mut client.platform, code);
+        }
+    }
+
+    fn websocket_poll(&mut self, id: u32) -> (u8, String, Vec<Event>) {
+        let found = self.sockets.iter().position(|s| s.0 == id);
+        let (Some(i), Some(client)) = (found, &mut self.client) else {
+            return (CLOSED, String::new(), Vec::new());
+        };
+        let socket = &mut self.sockets[i].1;
+        let events = socket.poll(&mut client.platform, &mut client.cookies);
+        let state = socket.ready_state();
+        let protocol = String::from(socket.protocol());
+        // A closed connection stays readable: drop it or the loop would spin.
+        if state == CLOSED {
+            self.sockets.remove(i);
+        }
+        (state, protocol, events)
+    }
+
+    fn websocket_close_all(&mut self) {
+        if let Some(client) = &mut self.client {
+            for (_, socket) in &mut self.sockets {
+                socket.close(&mut client.platform, 1001);
+            }
+        }
+        self.sockets.clear();
     }
 
     fn progress(&mut self, message: &str) {
@@ -297,6 +364,21 @@ fn interactive_with(start: &str, graphical: bool) -> i32 {
     let mut decoder = KeyDecoder::new();
     let mut buf = [0u8; 32];
     'outer: loop {
+        // Sleep until a key or socket data; no timeout unless events are left.
+        let busy = b.tick(&mut loader);
+        if busy {
+            out(&b.screen());
+        }
+        let watch = |fd| sys::PollFd {
+            fd,
+            events: sys::POLLIN,
+            revents: 0,
+        };
+        let mut fds = Vec::from([watch(0)]);
+        fds.extend(loader.socket_fds().map(|fd| watch(fd as i32)));
+        if sys::ppoll(&mut fds, busy.then_some(0)).is_err() || fds[0].revents == 0 {
+            continue;
+        }
         let n = match sys::read(0, &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
