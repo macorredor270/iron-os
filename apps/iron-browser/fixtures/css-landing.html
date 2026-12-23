@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>landing</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: sans-serif; color: #222; }
+.hero { background:linear-gradient(135deg,#4f46e5,#ec4899); color:#fff; text-align:center; padding:64px 16px; }
+.hero h1 { font-size:clamp(28px,6vw,56px); margin:0 0 12px; }
+.btn { display:inline-block; padding:12px 28px; border-radius:999px; background:#fff; color:#4f46e5; margin:8px; text-decoration:none; }
+.btn.ghost { background:transparent; color:#fff; border:2px solid #fff; }
+.features { display:flex; flex-wrap:wrap; justify-content:center; gap:24px; padding:32px 16px; }
+.f { width:280px; padding:24px; background:#f8fafc; border-radius:24px 4px 24px 4px; text-align:center; }
+.dot { width:64px; height:64px; border-radius:50%; margin:0 auto; background:#4f46e5 url(none.png) center / cover no-repeat; }
+footer { background:linear-gradient(to right,#111,#444); color:#ccc; padding:16px; border-radius:16px 16px 0 0; }
+.badge { position:relative; }
+.badge::after { content:"new"; position:absolute; top:-10px; right:-24px; background:#f59e0b; color:#000; font-size:11px; border-radius:6px; padding:0 4px; }</style></head>
+<body>
+<section class="hero"><h1>Build <span class="badge">faster</span> with Iron</h1><p>A small engine for modern pages, written from scratch.</p><a class="btn" href="#">Get started</a><a class="btn ghost" href="#">Read the docs</a></section>
+<div class="features"><div class="f"><div class="dot"></div><h3>Feature 1</h3><p>What it does and why it matters to you.</p></div>
+<div class="f"><div class="dot"></div><h3>Feature 2</h3><p>What it does and why it matters to you.</p></div>
+<div class="f"><div class="dot"></div><h3>Feature 3</h3><p>What it does and why it matters to you.</p></div></div>
+<footer>Iron landing page footer</footer>
+</body></html>

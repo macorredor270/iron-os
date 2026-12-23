@@ -32,8 +32,29 @@ pub struct Timing {
     pub alternate: bool,
     pub reverse: bool,
     pub forwards: bool,
-    pub linear: bool,
+    pub backwards: bool,
+    pub easing: Easing,
+    /// Transitions only: bit mask of the property groups covered.
+    pub property: u8,
 }
+
+/// An `animation-timing-function`; numbers are in thousandths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Easing {
+    Linear,
+    Bezier([i32; 4]),
+    /// Number of steps, and whether the jump is at the start of each.
+    Steps(u16, bool),
+}
+
+impl Default for Easing {
+    fn default() -> Self {
+        Easing::Bezier([250, 100, 250, 1000])
+    }
+}
+
+/// Animations or transitions kept per element.
+pub(crate) const MAX_TIMINGS: usize = 3;
 
 impl Timing {
     pub const NONE: Timing = Timing {
@@ -44,7 +65,9 @@ impl Timing {
         alternate: false,
         reverse: false,
         forwards: false,
-        linear: false,
+        backwards: false,
+        easing: Easing::Bezier([250, 100, 250, 1000]),
+        property: u8::MAX,
     };
 }
 
@@ -97,16 +120,64 @@ fn time(word: &str) -> Option<i32> {
     Some((number.parse::<f32>().ok()? * scale) as i32)
 }
 
-/// Applies one `animation*` / `transition*` value (lower-cased) to `timing`.
-/// Only the first item of a comma list counts.
-pub(crate) fn parse_timing(timing: &mut Timing, property: &str, value: &str) {
-    let first = value.split(',').next().unwrap_or("");
-    let longhand = property.split_once('-').map(|p| p.1);
-    if longhand.is_none() {
-        *timing = Timing::NONE;
+fn parse_easing(word: &str) -> Option<Easing> {
+    let bezier = |p: [i32; 4]| Some(Easing::Bezier(p));
+    match word {
+        "linear" => return Some(Easing::Linear),
+        "ease" => return Some(Easing::default()),
+        "ease-in" => return bezier([420, 0, 1000, 1000]),
+        "ease-out" => return bezier([0, 0, 580, 1000]),
+        "ease-in-out" => return bezier([420, 0, 580, 1000]),
+        "step-start" => return Some(Easing::Steps(1, true)),
+        "step-end" => return Some(Easing::Steps(1, false)),
+        _ => {}
     }
+    let (name, args) = word.strip_suffix(')')?.split_once('(')?;
+    let mut args = args.split(',').map(str::trim);
+    match name {
+        "cubic-bezier" => {
+            let mut p = [0; 4];
+            for (i, slot) in p.iter_mut().enumerate() {
+                let v: f32 = args.next()?.parse().ok()?;
+                // The curve's x must stay within the duration.
+                let limit = if i % 2 == 0 {
+                    (0.0, 1.0)
+                } else {
+                    (-10.0, 10.0)
+                };
+                *slot = (v.clamp(limit.0, limit.1) * 1000.0) as i32;
+            }
+            bezier(p)
+        }
+        "steps" => {
+            let count = args.next()?.parse::<u16>().ok()?.max(1);
+            let start = matches!(args.next(), Some("start" | "jump-start"));
+            Some(Easing::Steps(count, start))
+        }
+        _ => None,
+    }
+}
+
+fn property_mask(name: &str) -> u8 {
+    match name {
+        "all" => u8::MAX,
+        "opacity" => 1,
+        "color" => 2,
+        "background" | "background-color" => 4,
+        "transform" | "translate" | "scale" => 8,
+        "width" | "height" => 16,
+        "top" | "right" | "bottom" | "left" => 64,
+        _ if name.starts_with("margin") => 32,
+        _ => 0,
+    }
+}
+
+/// One comma-separated item of a shorthand or longhand.
+fn parse_item(timing: &mut Timing, property: &str, item: &str) {
+    let longhand = property.split_once('-').map(|p| p.1);
+    let transition = property.starts_with("transition");
     let mut times = 0;
-    for word in first.split_ascii_whitespace() {
+    for word in crate::split_outside(item, |c| c.is_ascii_whitespace()) {
         if let Some(t) = time(word) {
             if longhand == Some("delay") || (longhand.is_none() && times > 0) {
                 timing.delay = t;
@@ -116,15 +187,26 @@ pub(crate) fn parse_timing(timing: &mut Timing, property: &str, value: &str) {
             times += 1;
             continue;
         }
+        if let Some(easing) = parse_easing(word) {
+            timing.easing = easing;
+            continue;
+        }
         match word {
             "infinite" => timing.iterations = None,
-            "alternate" => timing.alternate = true,
-            "reverse" => timing.reverse = true,
+            "normal" => (timing.alternate, timing.reverse) = (false, false),
+            "alternate" => (timing.alternate, timing.reverse) = (true, false),
+            "reverse" => (timing.alternate, timing.reverse) = (false, true),
             "alternate-reverse" => (timing.alternate, timing.reverse) = (true, true),
-            "forwards" | "both" => timing.forwards = true,
-            "linear" => timing.linear = true,
-            "ease" | "ease-in" | "ease-out" | "ease-in-out" | "normal" | "running" | "paused"
-            | "backwards" | "none" | "all" => {}
+            "forwards" => (timing.forwards, timing.backwards) = (true, false),
+            "backwards" => (timing.forwards, timing.backwards) = (false, true),
+            "both" => (timing.forwards, timing.backwards) = (true, true),
+            "running" | "paused" => {}
+            "none" if longhand == Some("fill-mode") => {
+                (timing.forwards, timing.backwards) = (false, false)
+            }
+            "none" if transition => timing.property = 0,
+            "none" => timing.name = 0,
+            _ if transition => timing.property = property_mask(word),
             _ => {
                 if let Ok(n) = word.parse() {
                     timing.iterations = Some(n);
@@ -136,12 +218,56 @@ pub(crate) fn parse_timing(timing: &mut Timing, property: &str, value: &str) {
     }
 }
 
-/// Smoothstep stands in for the `ease` family.
+/// Applies one `animation*` / `transition*` value (lower-cased) to `list`.
+pub(crate) fn parse_timing(list: &mut [Timing; MAX_TIMINGS], property: &str, value: &str) {
+    let items = crate::split_outside(value, |c| c == ',');
+    if items.is_empty() {
+        return;
+    }
+    let shorthand = !property.contains('-');
+    let named = shorthand || property == "transition-property";
+    for (i, timing) in list.iter_mut().enumerate() {
+        if shorthand {
+            *timing = Timing::NONE;
+        }
+        if named && i >= items.len() {
+            if property.starts_with("transition") {
+                timing.property = 0;
+            } else {
+                timing.name = 0;
+            }
+        } else {
+            parse_item(timing, property, items[i % items.len()]);
+        }
+    }
+}
+
+/// Eased progress, in thousandths, at linear progress `t`.
 fn ease(timing: &Timing, t: i64) -> i64 {
-    if timing.linear {
-        t
-    } else {
-        t * t * (3000 - 2 * t) / 1_000_000
+    match timing.easing {
+        Easing::Linear => t,
+        Easing::Steps(count, start) => {
+            let n = i64::from(count);
+            let step = t * n / 1000 + i64::from(start);
+            step.min(n) * 1000 / n
+        }
+        Easing::Bezier([x1, y1, x2, y2]) => {
+            let at = |s: f32, a: i32, b: i32| {
+                let r = 1.0 - s;
+                (3.0 * r * r * s * a as f32) + (3.0 * r * s * s * b as f32) + s * s * s * 1000.0
+            };
+            // x only grows with the parameter, so bisection finds it.
+            let (mut low, mut high) = (0.0f32, 1.0f32);
+            for _ in 0..20 {
+                let middle = (low + high) / 2.0;
+                if at(middle, x1, x2) < t as f32 {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            at((low + high) / 2.0, y1, y2) as i64
+        }
     }
 }
 
@@ -187,16 +313,32 @@ fn mix(a: &ComputedStyle, b: &ComputedStyle, t: i64) -> ComputedStyle {
     out
 }
 
-/// The style of an element with `style.animation`, `elapsed` milliseconds
-/// after it appeared, and whether it will still change. With
-/// `reduced_motion` it jumps to where the animation would leave it.
+/// The style of an element with animations, `elapsed` milliseconds after it
+/// appeared, and whether it will still change. With `reduced_motion` it jumps
+/// to where the animations would leave it.
 pub fn animate(
     style: &ComputedStyle,
     sheets: &[Stylesheet],
     elapsed: u32,
     reduced_motion: bool,
 ) -> (ComputedStyle, bool) {
-    let timing = style.animation;
+    let mut out = *style;
+    let mut running = false;
+    for timing in [style.animation].into_iter().chain(style.more_animations) {
+        let (next, more) = animate_one(&out, timing, sheets, elapsed, reduced_motion);
+        out = next;
+        running |= more;
+    }
+    (out, running)
+}
+
+fn animate_one(
+    style: &ComputedStyle,
+    timing: Timing,
+    sheets: &[Stylesheet],
+    elapsed: u32,
+    reduced_motion: bool,
+) -> (ComputedStyle, bool) {
     let found = sheets
         .iter()
         .rev()
@@ -206,12 +348,13 @@ pub fn animate(
         return (*style, false);
     };
     let duration = i64::from(timing.duration);
-    let since = i64::from(elapsed) - i64::from(timing.delay);
+    let mut since = i64::from(elapsed) - i64::from(timing.delay);
     let total = timing.iterations.map(|n| duration * i64::from(n));
     let done = reduced_motion || total.is_some_and(|t| since >= t);
-    if (done && !timing.forwards) || (!done && since < 0) {
+    if (done && !timing.forwards) || (!done && since < 0 && !timing.backwards) {
         return (*style, !done);
     }
+    since = since.max(0);
     let (iteration, mut at) = if done {
         let last = i64::from(timing.iterations.unwrap_or(1).max(1)) - 1;
         (last, 1000)
@@ -243,20 +386,56 @@ pub fn animate(
 }
 
 /// The style `elapsed` milliseconds after an element's style changed from
-/// `from` to `to`, using `to.transition`, and whether it is still moving.
+/// `from` to `to`, using `to`'s transitions, and whether it is still moving.
 pub fn transition(
     from: &ComputedStyle,
     to: &ComputedStyle,
     elapsed: u32,
     reduced_motion: bool,
 ) -> (ComputedStyle, bool) {
-    let timing = to.transition;
-    let since = i64::from(elapsed) - i64::from(timing.delay);
-    if reduced_motion || timing.duration <= 0 || since >= i64::from(timing.duration) {
-        return (*to, false);
+    let mut out = *to;
+    let mut running = false;
+    if reduced_motion {
+        return (out, false);
     }
-    let t = since.max(0) * 1000 / i64::from(timing.duration);
-    (mix(from, to, ease(&timing, t)), true)
+    for bit in (0..7).map(|i| 1u8 << i) {
+        // The last item naming a property wins.
+        let Some(timing) = [to.transition]
+            .into_iter()
+            .chain(to.more_transitions)
+            .rfind(|t| t.property & bit != 0)
+        else {
+            continue;
+        };
+        let since = i64::from(elapsed) - i64::from(timing.delay);
+        if timing.duration <= 0 || since >= i64::from(timing.duration) {
+            continue;
+        }
+        let t = since.max(0) * 1000 / i64::from(timing.duration);
+        let mixed = mix(from, to, ease(&timing, t));
+        match bit {
+            1 => out.opacity = mixed.opacity,
+            2 => out.color = mixed.color,
+            4 => out.background = mixed.background,
+            8 => (out.translate, out.scale) = (mixed.translate, mixed.scale),
+            16 => (out.width, out.height) = (mixed.width, mixed.height),
+            32 => out.margin = mixed.margin,
+            _ => out.offsets = mixed.offsets,
+        }
+        running = true;
+    }
+    (out, running)
+}
+
+/// Whether going from `a` to `b` moves or resizes anything; if not, only
+/// opacity and background differ and the boxes can be repainted in place.
+pub fn needs_layout(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    let painted = ComputedStyle {
+        opacity: a.opacity,
+        background: a.background,
+        ..*b
+    };
+    painted != *a
 }
 
 #[cfg(test)]
@@ -268,12 +447,30 @@ mod tests {
         let sheet =
             crate::parse_stylesheet("@keyframes fade { from { opacity: 0 } to { opacity: 1 } }");
         let mut style = ComputedStyle::INITIAL;
-        parse_timing(&mut style.animation, "animation", "fade 1s linear forwards");
+        let mut list = [Timing::NONE; MAX_TIMINGS];
+        parse_timing(&mut list, "animation", "fade 1s linear forwards");
+        style.animation = list[0];
         let sheets = [sheet];
         let (mid, running) = animate(&style, &sheets, 500, false);
         assert!(running && (120..136).contains(&mid.opacity));
         assert_eq!(animate(&style, &sheets, 2000, false).0.opacity, 255);
         assert!(!animate(&style, &sheets, 0, true).1);
         assert!(!transition(&style, &style, 0, false).1);
+    }
+
+    #[test]
+    fn easings_and_lists() {
+        let mut list = [Timing::NONE; MAX_TIMINGS];
+        parse_timing(
+            &mut list,
+            "transition",
+            "opacity 1s steps(4), width 2s cubic-bezier(0, 0, 1, 1)",
+        );
+        assert_eq!(
+            (list[0].property, list[1].property, list[2].property),
+            (1, 16, 0)
+        );
+        assert_eq!(ease(&list[0], 600), 500);
+        assert!((495..505).contains(&ease(&list[1], 500)));
     }
 }

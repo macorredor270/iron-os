@@ -19,8 +19,8 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
 use iron_layout::{
-    ADVANCE, ASCENT_PAD, Color, Face, Gradient, Layout, LayoutBox, Marker, ObjectFit, Rect,
-    TextFragment,
+    ADVANCE, ASCENT_PAD, BackgroundSize, Color, Face, Gradient, Layout, LayoutBox, Length, Marker,
+    ObjectFit, Rect, TextFragment,
 };
 
 /// Largest canvas accepted by the rasterizer, in pixels.
@@ -52,6 +52,8 @@ pub enum DisplayItem {
         /// Below 255 the items up to the matching `ClipEnd` are an `opacity`
         /// group, blended as a whole.
         alpha: u8,
+        /// Corner radii that images inside are cut to (backgrounds).
+        radius: [i32; 4],
     },
     /// Ends the innermost `Clip`.
     ClipEnd,
@@ -59,7 +61,8 @@ pub enum DisplayItem {
     /// inside, a ring of `border` pixels in `border_color` along the edge.
     RoundRect {
         rect: Rect,
-        radius: i32,
+        /// Top-left, top-right, bottom-right, bottom-left.
+        radius: [i32; 4],
         fill: Color,
         border: i32,
         border_color: Color,
@@ -77,6 +80,7 @@ pub enum DisplayItem {
         rect: Rect,
         image: Rc<Image>,
         fit: ObjectFit,
+        position: [Length; 2],
     },
     /// A `box-shadow`, blurred when `blur` is greater than zero.
     Shadow {
@@ -84,11 +88,16 @@ pub enum DisplayItem {
         radius: i32,
         blur: i32,
         color: Color,
+        /// The box casting it: an outer shadow never paints under it.
+        hole: (Rect, [i32; 4]),
     },
 }
 
 /// The decoded image of an `<img>` element, if loaded.
 pub type Images<'a> = &'a dyn Fn(NodeId) -> Option<Rc<Image>>;
+
+/// The decoded image of a background `url()`, by its `StyleMap` key.
+pub type Backgrounds<'a> = &'a dyn Fn(u32) -> Option<Rc<Image>>;
 
 fn no_images(_: NodeId) -> Option<Rc<Image>> {
     None
@@ -99,7 +108,6 @@ impl DisplayItem {
         match self {
             DisplayItem::Rect { rect, .. }
             | DisplayItem::Image { rect, .. }
-            | DisplayItem::Shadow { rect, .. }
             | DisplayItem::RoundRect { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
@@ -111,6 +119,12 @@ impl DisplayItem {
             DisplayItem::Clip { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
+            }
+            DisplayItem::Shadow { rect, hole, .. } => {
+                for r in [rect, &mut hole.0] {
+                    r.x += dx;
+                    r.y += dy;
+                }
             }
             DisplayItem::ClipEnd => {}
         }
@@ -131,6 +145,7 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'
                 rect: f.rect,
                 image,
                 fit: f.style.object_fit,
+                position: f.style.object_position,
             });
         }
         return;
@@ -170,7 +185,12 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'
     }
 }
 
-fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
+fn paint_box(
+    list: &mut Vec<DisplayItem>,
+    b: &LayoutBox,
+    images: Images<'_>,
+    backgrounds: Backgrounds<'_>,
+) {
     // Fully transparent boxes vanish.
     let alpha = b.style.opacity;
     if alpha == 0 {
@@ -180,20 +200,22 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
         list.push(DisplayItem::Clip {
             rect: ink(b),
             alpha,
+            radius: [0; 4],
         });
     }
     if b.style.visible {
-        paint_own(list, b, images);
+        paint_own(list, b, images, backgrounds);
     }
     let clip = b.style.clips;
     if clip {
         list.push(DisplayItem::Clip {
             rect: b.padding_box(),
             alpha: 255,
+            radius: [0; 4],
         });
     }
     for child in b.paint_order() {
-        paint_box(list, child, images);
+        paint_box(list, child, images, backgrounds);
     }
     if clip {
         list.push(DisplayItem::ClipEnd);
@@ -234,6 +256,134 @@ fn ink(b: &LayoutBox) -> Rect {
         all = union(all, f.rect);
     }
     b.children.iter().map(ink).fold(all, union)
+}
+
+fn push_gradient(
+    list: &mut Vec<DisplayItem>,
+    rect: Rect,
+    radius: [i32; 4],
+    gradient: Option<Gradient>,
+) {
+    if gradient.is_some() {
+        list.push(DisplayItem::RoundRect {
+            rect,
+            radius,
+            fill: Color::TRANSPARENT,
+            border: 0,
+            border_color: Color::TRANSPARENT,
+            gradient,
+        });
+    }
+}
+
+/// How much of pixel (`x`, `y`) lies inside the rounded corners of `rect`.
+fn coverage(rect: Rect, radius: [i32; 4], x: i32, y: i32) -> f32 {
+    let half = (rect.w.min(rect.h) / 2).max(0);
+    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    let (left, top) = (px - rect.x as f32, py - rect.y as f32);
+    let (right, bottom) = (rect.w as f32 - left, rect.h as f32 - top);
+    let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
+    for (r, (dx, dy)) in radius.into_iter().zip(corners) {
+        let r = r.clamp(0, half) as f32;
+        if dx < r && dy < r {
+            let d = iron_font::math::sqrt((r - dx) * (r - dx) + (r - dy) * (r - dy));
+            return (r - d + 0.5).clamp(0.0, 1.0);
+        }
+    }
+    1.0
+}
+
+/// Most tiles one background layer paints.
+const MAX_TILES: i64 = 1024;
+
+/// The `url()` layers of `b`, bottom first, and a gradient listed above them.
+fn push_layers(
+    list: &mut Vec<DisplayItem>,
+    b: &LayoutBox,
+    radius: [i32; 4],
+    backgrounds: Backgrounds<'_>,
+) {
+    let bb = b.border_box();
+    for layer in b.style.layers.iter().rev() {
+        let Some(image) = (layer.image != 0)
+            .then(|| backgrounds(layer.image))
+            .flatten()
+        else {
+            continue;
+        };
+        if bb.w <= 0 || bb.h <= 0 || image.width == 0 || image.height == 0 {
+            continue;
+        }
+        let (w, h) = tile_size(layer.size, bb, (image.width as i64, image.height as i64));
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        // Where tiles start and how many reach across one axis.
+        let axis = |start: i32, length: i32, tile: i32, position: Length, repeat: bool| {
+            let at = i64::from(start)
+                + i64::from(position.resolve(length.saturating_sub(tile)).unwrap_or(0));
+            if !repeat {
+                return (at, 1);
+            }
+            let tile = i64::from(tile);
+            let first = at - (at - i64::from(start) + tile - 1).div_euclid(tile) * tile;
+            let count = (i64::from(start) + i64::from(length) - first + tile - 1) / tile;
+            (first, count.clamp(0, MAX_TILES))
+        };
+        let (mut x, mut columns) = axis(bb.x, bb.w, w, layer.position[0], layer.repeat[0]);
+        let (mut y, mut rows) = axis(bb.y, bb.h, h, layer.position[1], layer.repeat[1]);
+        let (mut w, mut h) = (w, h);
+        if columns * rows > MAX_TILES {
+            // A tiny pattern over a huge box: stretch one instead.
+            (x, y, columns, rows, w, h) = (bb.x.into(), bb.y.into(), 1, 1, bb.w, bb.h);
+        }
+        list.push(DisplayItem::Clip {
+            rect: bb,
+            alpha: 255,
+            radius,
+        });
+        for row in 0..rows {
+            for column in 0..columns {
+                list.push(DisplayItem::Image {
+                    rect: Rect {
+                        x: (x + column * i64::from(w)) as i32,
+                        y: (y + row * i64::from(h)) as i32,
+                        w,
+                        h,
+                    },
+                    image: image.clone(),
+                    fit: ObjectFit::Fill,
+                    position: [Length::Px(0); 2],
+                });
+            }
+        }
+        list.push(DisplayItem::ClipEnd);
+    }
+    if b.style.gradient_on_top {
+        push_gradient(list, bb, radius, b.style.gradient);
+    }
+}
+
+fn tile_size(size: BackgroundSize, bb: Rect, (iw, ih): (i64, i64)) -> (i32, i32) {
+    let (bw, bh) = (i64::from(bb.w), i64::from(bb.h));
+    let scaled = |w: i64, h: i64| (w as i32, h as i32);
+    match size {
+        BackgroundSize::Cover | BackgroundSize::Contain => {
+            // By width when that is the larger (cover) or smaller (contain).
+            let wider = bw * ih > bh * iw;
+            if wider == (size == BackgroundSize::Cover) {
+                scaled(bw, ih * bw / iw)
+            } else {
+                scaled(iw * bh / ih, bh)
+            }
+        }
+        BackgroundSize::Lengths([w, h]) => match (w.resolve(bb.w), h.resolve(bb.h)) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, (i64::from(w) * ih / iw) as i32),
+            (None, Some(h)) => ((i64::from(h) * iw / ih) as i32, h),
+            (None, None) => scaled(iw, ih),
+        },
+    }
 }
 
 /// Color of `g` at pixel (`x`, `y`) of `rect`.
@@ -283,31 +433,39 @@ fn mix(a: (Color, i32), b: (Color, i32), at: i32) -> Color {
 }
 
 /// Background, borders, marker and text of one box.
-fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
+fn paint_own(
+    list: &mut Vec<DisplayItem>,
+    b: &LayoutBox,
+    images: Images<'_>,
+    backgrounds: Backgrounds<'_>,
+) {
     let bb = b.border_box();
+    let half = bb.w.min(bb.h) / 2;
     let radius = b
         .style
         .radius
-        .resolve(bb.w.min(bb.h))
-        .unwrap_or(0)
-        .min(bb.w.min(bb.h) / 2);
+        .map(|r| r.resolve(bb.w.min(bb.h)).unwrap_or(0).clamp(0, half.max(0)));
+    let rounded = radius.iter().any(|&r| r > 0);
+    // shortcut: a shadow uses the largest corner for all four.
+    let widest = radius.into_iter().max().unwrap_or(0);
     if let Some(shadow) = b.style.shadow {
         let color = shadow.color;
         if color.a > 0 && bb.w > 0 && bb.h > 0 {
             list.push(DisplayItem::Shadow {
+                hole: (bb, b.style.radius.map(|r| r.resolve(bb.w).unwrap_or(0))),
                 rect: Rect {
                     x: bb.x + shadow.dx - shadow.spread,
                     y: bb.y + shadow.dy - shadow.spread,
                     w: bb.w + shadow.spread * 2,
                     h: bb.h + shadow.spread * 2,
                 },
-                radius: (radius + shadow.spread).max(0),
+                radius: (widest + shadow.spread).max(0),
                 blur: shadow.blur,
                 color,
             });
         }
     }
-    if radius > 0 && bb.w > 0 && bb.h > 0 {
+    if rounded && bb.w > 0 && bb.h > 0 {
         // One ring width and colour for all sides (the widest side's).
         let e = b.border;
         let widths = [e.top, e.right, e.bottom, e.left];
@@ -315,7 +473,7 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
         let border = widths[side];
         let border_color = b.style.border[side].color.unwrap_or(b.style.color);
         let fill = b.style.background;
-        let gradient = b.style.gradient;
+        let gradient = b.style.gradient.filter(|_| !b.style.gradient_on_top);
         if !fill.is_transparent()
             || gradient.is_some()
             || (border > 0 && !border_color.is_transparent())
@@ -329,20 +487,15 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
                 gradient,
             });
         }
+        push_layers(list, b, radius, backgrounds);
         paint_content(list, b, images);
         return;
     }
     push_rect(list, bb, b.style.background);
-    if let Some(gradient) = b.style.gradient {
-        list.push(DisplayItem::RoundRect {
-            rect: bb,
-            radius: 0,
-            fill: Color::TRANSPARENT,
-            border: 0,
-            border_color: Color::TRANSPARENT,
-            gradient: Some(gradient),
-        });
+    if !b.style.gradient_on_top {
+        push_gradient(list, bb, [0; 4], b.style.gradient);
     }
+    push_layers(list, b, [0; 4], backgrounds);
     let e = b.border;
     let c = |i: usize| b.style.border[i].color.unwrap_or(b.style.color);
     push_rect(
@@ -394,6 +547,7 @@ fn paint_content(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>)
         list.push(DisplayItem::Clip {
             rect: b.padding_box(),
             alpha: 255,
+            radius: [0; 4],
         });
     }
     match &b.marker {
@@ -434,6 +588,15 @@ pub fn build_display_list(layout: &Layout) -> Vec<DisplayItem> {
 
 /// Like [`build_display_list`], drawing the loaded `<img>` elements.
 pub fn build_display_list_with_images(layout: &Layout, images: Images<'_>) -> Vec<DisplayItem> {
+    build_display_list_with_backgrounds(layout, images, &|_| None)
+}
+
+/// [`build_display_list_with_images`] with `url()` backgrounds too.
+pub fn build_display_list_with_backgrounds(
+    layout: &Layout,
+    images: Images<'_>,
+    backgrounds: Backgrounds<'_>,
+) -> Vec<DisplayItem> {
     let mut list = Vec::new();
     let (w, _) = layout.viewport;
     push_rect(
@@ -447,7 +610,7 @@ pub fn build_display_list_with_images(layout: &Layout, images: Images<'_>) -> Ve
         canvas_background(layout),
     );
     if let Some(root) = &layout.root {
-        paint_box(&mut list, root, images);
+        paint_box(&mut list, root, images, backgrounds);
     }
     list
 }
@@ -474,8 +637,16 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 border_color,
                 ..
             } => out.push_str(&format!(
-                "round x={} y={} w={} h={} r={radius} {fill} border={border} {border_color}\n",
-                rect.x, rect.y, rect.w, rect.h
+                "round x={} y={} w={} h={} r={} {fill} border={border} {border_color}\n",
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                if radius.iter().all(|r| r == &radius[0]) {
+                    format!("{}", radius[0])
+                } else {
+                    format!("{radius:?}")
+                },
             )),
             DisplayItem::Text {
                 x,
@@ -502,7 +673,9 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                     logo::HEIGHT
                 ));
             }
-            DisplayItem::Image { rect, image, fit } => out.push_str(&format!(
+            DisplayItem::Image {
+                rect, image, fit, ..
+            } => out.push_str(&format!(
                 "image x={} y={} w={} h={} from {}x{} {fit:?}\n",
                 rect.x, rect.y, rect.w, rect.h, image.width, image.height
             )),
@@ -511,6 +684,7 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 radius,
                 blur,
                 color,
+                ..
             } => out.push_str(&format!(
                 "shadow x={} y={} w={} h={} radius={radius} blur={blur} {color}\n",
                 rect.x, rect.y, rect.w, rect.h
@@ -540,15 +714,20 @@ impl core::fmt::Display for PaintError {
 }
 
 /// Destination rectangle and optional crop for `object-fit` inside `rect`.
-fn fitted_image(rect: Rect, image: &Image, fit: ObjectFit) -> (Rect, Option<Rect>) {
+fn fitted_image(
+    rect: Rect,
+    image: &Image,
+    fit: ObjectFit,
+    position: [Length; 2],
+) -> (Rect, Option<Rect>) {
     if rect.w <= 0 || rect.h <= 0 || image.width == 0 || image.height == 0 {
         return (rect, None);
     }
     let (iw, ih) = (image.width as i64, image.height as i64);
     let (bw, bh) = (rect.w as i64, rect.h as i64);
     let center = |w: i64, h: i64| Rect {
-        x: rect.x + (bw - w) as i32 / 2,
-        y: rect.y + (bh - h) as i32 / 2,
+        x: rect.x + position[0].resolve((bw - w) as i32).unwrap_or(0),
+        y: rect.y + position[1].resolve((bh - h) as i32).unwrap_or(0),
         w: w as i32,
         h: h as i32,
     };
@@ -600,6 +779,7 @@ pub struct Canvas {
     glyphs: BTreeMap<(char, i32, bool), Option<Rc<iron_font::Coverage>>>,
     /// Current clip rectangle (`overflow: hidden`), intersected with the canvas.
     clip: Option<Rect>,
+    round: Option<(Rect, [i32; 4])>,
     /// Open clips, so `Clip`/`ClipEnd` work even when each item is painted
     /// with its own `paint` call (the graphical interfaces do that).
     clips: Vec<Rect>,
@@ -633,6 +813,7 @@ impl Canvas {
             pixels,
             glyphs: BTreeMap::new(),
             clip: None,
+            round: None,
             clips: Vec::new(),
             groups: Vec::new(),
         })
@@ -782,14 +963,14 @@ impl Canvas {
         border: i32,
         border_color: Color,
     ) {
-        self.fill_shape(rect, radius, border, border_color, |_, _| fill);
+        self.fill_shape(rect, [radius; 4], border, border_color, |_, _| fill);
     }
 
     /// [`Canvas::fill_round_rect`] with the inside color chosen per pixel.
     fn fill_shape(
         &mut self,
         rect: Rect,
-        radius: i32,
+        radius: [i32; 4],
         border: i32,
         border_color: Color,
         fill_at: impl Fn(f32, f32) -> Color,
@@ -803,7 +984,8 @@ impl Canvas {
             y0 = y0.max(clip.y);
             y1 = y1.min(clip.y + clip.h);
         }
-        let r = radius.clamp(0, rect.w.min(rect.h) / 2) as f32;
+        let half = (rect.w.min(rect.h) / 2).max(0);
+        let corners = radius.map(|r| r.clamp(0, half) as f32);
         let (hw, hh) = (rect.w as f32 / 2.0, rect.h as f32 / 2.0);
         let (cx, cy) = (rect.x as f32 + hw, rect.y as f32 + hh);
         let b = border.max(0) as f32;
@@ -819,6 +1001,13 @@ impl Canvas {
             let py = y as f32 + 0.5;
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
+                // The radius of the corner in this quadrant.
+                let r = corners[match (px < cx, py < cy) {
+                    (true, true) => 0,
+                    (false, true) => 1,
+                    (false, false) => 2,
+                    (true, false) => 3,
+                }];
                 let outer = (0.5 - distance(px, py, hw, hh, r)).clamp(0.0, 1.0);
                 if outer <= 0.0 {
                     continue;
@@ -871,11 +1060,35 @@ impl Canvas {
     /// Draws a `box-shadow`: a rounded rect, blurred by stacking softer and
     /// wider rounded rects behind the solid core.
     pub fn draw_shadow(&mut self, rect: Rect, radius: i32, blur: i32, color: Color) {
+        self.shadow(rect, radius, blur, color, None);
+    }
+
+    fn shadow(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        blur: i32,
+        color: Color,
+        hole: Option<(Rect, [i32; 4])>,
+    ) {
+        // `color` outside the box that casts the shadow.
+        let outside = |color: Color, x: f32, y: f32| match hole {
+            Some((r, radii))
+                if (r.x..r.x + r.w).contains(&(x as i32))
+                    && (r.y..r.y + r.h).contains(&(y as i32))
+                    && coverage(r, radii, x as i32, y as i32) >= 0.5 =>
+            {
+                Color::TRANSPARENT
+            }
+            _ => color,
+        };
         if color.a == 0 || rect.w <= 0 || rect.h <= 0 {
             return;
         }
         if blur <= 0 {
-            self.fill_round_rect(rect, radius.max(0), color, 0, color);
+            self.fill_shape(rect, [radius.max(0); 4], 0, color, |x, y| {
+                outside(color, x, y)
+            });
             return;
         }
         let steps = blur.clamp(1, 12);
@@ -890,13 +1103,26 @@ impl Canvas {
             let alpha = (u32::from(color.a) * (steps as u32 - step as u32) / (steps as u32 * 2))
                 .min(255) as u8;
             let layer_color = Color { a: alpha, ..color };
-            self.fill_round_rect(layer, radius.max(0) + grow, layer_color, 0, layer_color);
+            let corners = [radius.max(0) + grow; 4];
+            self.fill_shape(layer, corners, 0, color, |x, y| outside(layer_color, x, y));
         }
     }
 
     /// Draws `image` inside `box_rect` honouring `object-fit`.
     pub fn draw_image_fitted(&mut self, box_rect: Rect, image: &Image, fit: ObjectFit) {
-        let (dest, clip) = fitted_image(box_rect, image, fit);
+        let center = [Length::Percent(50_000); 2];
+        self.draw_image_positioned(box_rect, image, fit, center);
+    }
+
+    /// [`Canvas::draw_image_fitted`] placed by `object-position`.
+    pub fn draw_image_positioned(
+        &mut self,
+        box_rect: Rect,
+        image: &Image,
+        fit: ObjectFit,
+        position: [Length; 2],
+    ) {
+        let (dest, clip) = fitted_image(box_rect, image, fit, position);
         self.draw_image_clipped(dest, image, clip);
     }
 
@@ -943,7 +1169,10 @@ impl Canvas {
                     let bottom = c[k] as u32 * (256 - fx) + d[k] as u32 * fx;
                     px[k] = (top * (256 - fy) + bottom * fy) >> 16;
                 }
-                let alpha = px[3];
+                let alpha = match self.round {
+                    Some((r, radius)) => (px[3] as f32 * coverage(r, radius, x, y)) as u32,
+                    None => px[3],
+                };
                 if alpha == 0 {
                     continue;
                 }
@@ -1000,16 +1229,25 @@ impl Canvas {
     pub fn paint(&mut self, list: &[DisplayItem]) {
         for item in list {
             match item {
-                DisplayItem::Clip { rect, alpha } => {
+                DisplayItem::Clip {
+                    rect,
+                    alpha,
+                    radius,
+                } => {
                     self.begin_group(*rect, *alpha);
                     let clipped = match self.clip {
                         Some(current) => intersect(current, *rect),
                         None => *rect,
                     };
+                    if *radius != [0; 4] {
+                        self.round = Some((*rect, *radius));
+                    }
                     self.clips.push(clipped);
                     self.clip = Some(clipped);
                 }
                 DisplayItem::ClipEnd => {
+                    // A rounded clip only ever holds background tiles.
+                    self.round = None;
                     self.end_group();
                     self.clips.pop();
                     self.clip = self.clips.last().copied();
@@ -1041,18 +1279,22 @@ impl Canvas {
                     Some(g) => self.fill_shape(*rect, *radius, *border, *border_color, |x, y| {
                         over(gradient_at(g, *rect, x, y), *fill)
                     }),
-                    None => self.fill_round_rect(*rect, *radius, *fill, *border, *border_color),
+                    None => self.fill_shape(*rect, *radius, *border, *border_color, |_, _| *fill),
                 },
                 DisplayItem::Logo { x, y, color } => self.draw_logo(*x, *y, *color),
-                DisplayItem::Image { rect, image, fit } => {
-                    self.draw_image_fitted(*rect, image, *fit)
-                }
+                DisplayItem::Image {
+                    rect,
+                    image,
+                    fit,
+                    position,
+                } => self.draw_image_positioned(*rect, image, *fit, *position),
                 DisplayItem::Shadow {
                     rect,
                     radius,
                     blur,
                     color,
-                } => self.draw_shadow(*rect, *radius, *blur, *color),
+                    hole,
+                } => self.shadow(*rect, *radius, *blur, *color, Some(*hole)),
             }
         }
     }
@@ -1231,7 +1473,11 @@ mod tests {
             h: 4,
         };
         c.paint(&[
-            DisplayItem::Clip { rect, alpha: 128 },
+            DisplayItem::Clip {
+                rect,
+                alpha: 128,
+                radius: [0; 4],
+            },
             DisplayItem::Rect { rect, color: RED },
             DisplayItem::Rect { rect, color: RED },
             DisplayItem::ClipEnd,
@@ -1475,6 +1721,7 @@ mod tests {
                     h: 5,
                 },
                 alpha: 255,
+                radius: [0; 4],
             },
             DisplayItem::Rect {
                 rect: Rect {
@@ -1504,6 +1751,7 @@ mod tests {
                 h: 5,
             },
             alpha: 255,
+            radius: [0; 4],
         }]);
         c.paint(&[DisplayItem::Rect {
             rect: Rect {
@@ -1525,6 +1773,7 @@ mod tests {
         let clip = |x, y, w, h| DisplayItem::Clip {
             rect: Rect { x, y, w, h },
             alpha: 255,
+            radius: [0; 4],
         };
         c.paint(&[
             clip(0, 0, 10, 10),
@@ -1544,5 +1793,74 @@ mod tests {
         assert_eq!(c.pixel(2, 2), [255, 255, 255]);
         assert_eq!(c.pixel(7, 7), [0, 0, 0]);
         assert_eq!(c.pixel(12, 12), [255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::*;
+
+    #[test]
+    fn radius_and_object_position_reach_the_display_list() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 20,
+        };
+        assert_eq!(coverage(rect, [8, 0, 0, 0], 0, 0), 0.0);
+        assert_eq!(coverage(rect, [8, 0, 0, 0], 19, 0), 1.0);
+        assert_eq!(coverage(rect, [8; 4], 10, 10), 1.0);
+    }
+
+    #[test]
+    fn background_images_are_cut_to_rounded_corners() {
+        let red = Rc::new(Image {
+            width: 1,
+            height: 1,
+            rgba: alloc::vec![255, 0, 0, 255],
+        });
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 20,
+        };
+        let mut canvas = Canvas::new(20, 20, Color::TRANSPARENT).unwrap();
+        canvas.paint(&[
+            DisplayItem::Clip {
+                rect,
+                alpha: 255,
+                radius: [8; 4],
+            },
+            DisplayItem::Image {
+                rect,
+                image: red,
+                fit: ObjectFit::Fill,
+                position: [Length::Px(0); 2],
+            },
+            DisplayItem::ClipEnd,
+        ]);
+        assert_ne!(canvas.pixel(0, 0), canvas.pixel(10, 10));
+    }
+
+    #[test]
+    fn object_position_moves_a_contained_image() {
+        let red = Image {
+            width: 1,
+            height: 1,
+            rgba: alloc::vec![255, 0, 0, 255],
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 10,
+        };
+        let mut canvas = Canvas::new(20, 10, Color::TRANSPARENT).unwrap();
+        let right = [Length::Percent(100_000), Length::Percent(50_000)];
+        canvas.draw_image_positioned(rect, &red, ObjectFit::Contain, right);
+        assert_eq!(canvas.pixel(19, 5), [255, 0, 0]);
+        assert_ne!(canvas.pixel(0, 5), [255, 0, 0]);
     }
 }

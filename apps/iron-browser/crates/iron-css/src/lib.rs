@@ -506,7 +506,9 @@ pub fn parse_color(text: &str) -> Option<Color> {
 }
 
 mod animation;
-pub use animation::{Keyframes, Timing, animate, transition};
+mod background;
+pub use animation::{Easing, Keyframes, Timing, animate, needs_layout, transition};
+pub use background::{BackgroundLayer, BackgroundSize, MAX_LAYERS};
 
 /// A specified length before layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1398,7 +1400,16 @@ pub enum MediaPart {
 impl MediaQuery {
     /// `width`/`height` are the viewport in CSS pixels.
     pub fn matches(&self, width: i32, height: i32) -> bool {
-        let all = self.parts.iter().all(|part| part.matches(width, height));
+        self.matches_with(width, height, false)
+    }
+
+    /// [`MediaQuery::matches`] with the user's `prefers-reduced-motion`.
+    pub fn matches_with(&self, width: i32, height: i32, reduced_motion: bool) -> bool {
+        let all = self.parts.iter().all(|part| match part {
+            MediaPart::ReducedMotion => reduced_motion,
+            MediaPart::NoReducedMotion => !reduced_motion,
+            _ => part.matches(width, height),
+        });
         if self.negated { !all } else { all }
     }
 }
@@ -1790,6 +1801,7 @@ h6 { font-size: 11px; font-weight: bold; margin: 25px 0 }
 p, ul, ol, dl, pre, figure { margin: 16px 0 }
 blockquote { margin: 16px 40px }
 ul, ol { padding-left: 40px }
+ul ul, ul ol, ol ul, ol ol { margin: 0 }
 dd { margin-left: 40px }
 b, strong, th { font-weight: bold }
 a { color: #0000ee; text-decoration: underline }
@@ -2008,6 +2020,15 @@ pub struct ComputedStyle {
     pub border_box: bool,
     /// `text-overflow: ellipsis`.
     pub ellipsis: bool,
+    /// `url()` backgrounds, topmost first.
+    pub layers: [BackgroundLayer; MAX_LAYERS],
+    /// `list-style: none` (inherited).
+    pub no_marker: bool,
+    /// Further items of comma-separated `animation` / `transition` lists.
+    pub more_animations: [Timing; 2],
+    pub more_transitions: [Timing; 2],
+    /// The gradient is listed before the images, so it covers them.
+    pub gradient_on_top: bool,
     pub animation: Timing,
     pub transition: Timing,
     /// `transform: translate()`; percentages are of the box itself.
@@ -2067,8 +2088,11 @@ pub struct ComputedStyle {
     pub opacity: u8,
     /// `overflow: hidden | clip` (content past a fixed height is dropped).
     pub clips: bool,
-    /// `border-radius` (one radius for all corners; the first value).
-    pub radius: Length,
+    /// `border-radius`: top-left, top-right, bottom-right, bottom-left.
+    // shortcut: corners are circular; the values after `/` are ignored.
+    pub radius: [Length; 4],
+    /// `object-position`; also how `object-fit` centres by default.
+    pub object_position: [Length; 2],
 }
 
 impl ComputedStyle {
@@ -2095,6 +2119,11 @@ impl ComputedStyle {
         order: 0,
         border_box: false,
         ellipsis: false,
+        layers: [BackgroundLayer::NONE; MAX_LAYERS],
+        no_marker: false,
+        more_animations: [Timing::NONE; 2],
+        more_transitions: [Timing::NONE; 2],
+        gradient_on_top: false,
         animation: Timing::NONE,
         transition: Timing::NONE,
         translate: [Length::Px(0); 2],
@@ -2131,7 +2160,8 @@ impl ComputedStyle {
         visible: true,
         opacity: 255,
         clips: false,
-        radius: Length::Px(0),
+        radius: [Length::Px(0); 4],
+        object_position: [Length::Percent(50_000); 2],
     };
 
     /// `position: absolute | fixed`: taken out of the normal flow.
@@ -2149,6 +2179,7 @@ impl ComputedStyle {
             underline: parent.underline,
             text_align: parent.text_align,
             white_space: parent.white_space,
+            no_marker: parent.no_marker,
             border_spacing: parent.border_spacing,
             visible: parent.visible,
             ..Self::INITIAL
@@ -2308,13 +2339,17 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             }
         }
         "transform" => (style.translate, style.scale) = parse_transform(value, em),
-        "background-image" => style.gradient = parse_gradient(value),
+        "background-image" | "background-size" | "background-position" | "background-repeat" => {
+            background::apply_layers(style, name, value, em);
+        }
         "background" if lower.contains("linear-gradient(") => {
-            style.gradient = parse_gradient(value);
+            style.gradient = None;
+            background::apply_layers(style, name, value, em);
         }
         "background" | "background-color" => {
             if name == "background" {
                 style.gradient = None;
+                background::apply_layers(style, name, value, em);
             }
             // Colour functions contain spaces: try them whole first.
             let function = lower
@@ -2602,6 +2637,11 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 Some("hidden" | "clip")
             )
         }
+        "list-style" | "list-style-type" => {
+            style.no_marker = lower.split_ascii_whitespace().any(|w| w == "none");
+        }
+        // shortcut: only the gap goes; adjacent borders are not merged.
+        "border-collapse" if lower == "collapse" => style.border_spacing = 0,
         "border-spacing" => {
             if let Some(Length::Px(px)) = words.first().and_then(|w| parse_length(w, em, false)) {
                 style.border_spacing = px.clamp(0, 100);
@@ -2615,17 +2655,37 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             }
         }
         "border-radius" => {
-            let first = value
-                .split(['/', ' '])
-                .find(|w| !w.is_empty())
-                .unwrap_or("");
-            if let Some(l @ (Length::Px(_) | Length::Percent(_))) = parse_length(first, em, false) {
-                style.radius = match l {
-                    Length::Px(px) => Length::Px(px.max(0)),
-                    l => l,
-                };
+            let values: Vec<Length> = value
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .filter_map(|w| corner_radius(w, em))
+                .collect();
+            style.radius = match values[..] {
+                [a] => [a; 4],
+                [a, b] => [a, b, a, b],
+                [a, b, c] => [a, b, c, b],
+                [a, b, c, d] => [a, b, c, d],
+                _ => return,
+            };
+        }
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius" => {
+            let corner = match name {
+                "border-top-left-radius" => 0,
+                "border-top-right-radius" => 1,
+                "border-bottom-right-radius" => 2,
+                _ => 3,
+            };
+            let first = value.split_ascii_whitespace().next().unwrap_or("");
+            if let Some(l) = corner_radius(first, em) {
+                style.radius[corner] = l;
             }
         }
+        "object-position" => style.object_position = parse_position(&lower, em),
         "min-width" | "min-height" | "max-width" | "max-height" => {
             let parsed = if lower == "none" {
                 Some(Length::Auto)
@@ -2654,10 +2714,28 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
         | "animation-direction"
         | "animation-fill-mode"
         | "animation-timing-function" => {
-            animation::parse_timing(&mut style.animation, name, &lower)
+            let [b, c] = style.more_animations;
+            let mut list = [style.animation, b, c];
+            animation::parse_timing(&mut list, name, &lower);
+            [
+                style.animation,
+                style.more_animations[0],
+                style.more_animations[1],
+            ] = list;
         }
-        "transition" | "transition-duration" | "transition-delay" => {
-            animation::parse_timing(&mut style.transition, name, &lower)
+        "transition"
+        | "transition-duration"
+        | "transition-delay"
+        | "transition-property"
+        | "transition-timing-function" => {
+            let [b, c] = style.more_transitions;
+            let mut list = [style.transition, b, c];
+            animation::parse_timing(&mut list, name, &lower);
+            [
+                style.transition,
+                style.more_transitions[0],
+                style.more_transitions[1],
+            ] = list;
         }
         "text-overflow" => style.ellipsis = lower.starts_with("ellipsis"),
         "order" => {
@@ -2800,9 +2878,11 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
             style.background = source.background;
             if name == "background" {
                 style.gradient = source.gradient;
+                style.layers = source.layers;
+                style.gradient_on_top = source.gradient_on_top;
             }
         }
-        "background-image" => style.gradient = source.gradient,
+        "background-image" => (style.gradient, style.layers) = (source.gradient, source.layers),
         "transform" => (style.translate, style.scale) = (source.translate, source.scale),
         "font-size" => style.font_size = source.font_size,
         "line-height" => style.line_height = source.line_height,
@@ -2847,6 +2927,7 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "overflow" | "overflow-y" => style.clips = source.clips,
         "width" => style.width = source.width,
         "border-radius" => style.radius = source.radius,
+        "object-position" => style.object_position = source.object_position,
         "height" => style.height = source.height,
         "min-width" => style.min_size[0] = source.min_size[0],
         "min-height" => style.min_size[1] = source.min_size[1],
@@ -2868,9 +2949,20 @@ pub struct StyleMap {
     styles: Vec<Option<ComputedStyle>>,
     /// Generated `::before` / `::after` boxes by (node, is after).
     pseudo: BTreeMap<(usize, bool), (ComputedStyle, String)>,
+    urls: BTreeMap<u32, String>,
 }
 
 impl StyleMap {
+    /// Background images to load: the key that styles carry, and the address.
+    pub fn image_urls(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.urls.iter().map(|(&key, url)| (key, url.as_str()))
+    }
+
+    /// One node's style, for applying an animation frame.
+    pub fn get_mut(&mut self, node: NodeId) -> Option<&mut ComputedStyle> {
+        self.styles.get_mut(node.0).and_then(Option::as_mut)
+    }
+
     /// Style and text of `node`'s `::after` (`after`) or `::before`.
     pub fn pseudo(&self, node: NodeId, after: bool) -> Option<(&ComputedStyle, &str)> {
         let (style, text) = self.pseudo.get(&(node.0, after))?;
@@ -3322,7 +3414,11 @@ struct RuleIndex<'a> {
 }
 
 impl<'a> RuleIndex<'a> {
-    fn new(sheets: impl Iterator<Item = (Level, &'a Stylesheet)>, viewport: (i32, i32)) -> Self {
+    fn new(
+        sheets: impl Iterator<Item = (Level, &'a Stylesheet)>,
+        viewport: (i32, i32),
+        reduced: bool,
+    ) -> Self {
         let mut index = RuleIndex {
             rules: Vec::new(),
             buckets: BTreeMap::new(),
@@ -3334,7 +3430,7 @@ impl<'a> RuleIndex<'a> {
                     && !rule
                         .media
                         .iter()
-                        .any(|query| query.matches(viewport.0, viewport.1))
+                        .any(|query| query.matches_with(viewport.0, viewport.1, reduced))
                 {
                     continue;
                 }
@@ -3376,6 +3472,37 @@ impl<'a> RuleIndex<'a> {
     }
 }
 
+fn corner_radius(word: &str, em: i32) -> Option<Length> {
+    match parse_length(word, em, false)? {
+        Length::Px(px) => Some(Length::Px(px.max(0))),
+        l => Some(l),
+    }
+}
+
+/// `left`, `center top`, `25% 8px`… as horizontal and vertical offsets.
+fn parse_position(value: &str, em: i32) -> [Length; 2] {
+    let mut out = [Length::Percent(50_000); 2];
+    let mut words = value.split_ascii_whitespace().take(2).collect::<Vec<_>>();
+    // `top left` names the vertical side first.
+    if matches!(words.first(), Some(&("top" | "bottom")))
+        || matches!(words.get(1), Some(&("left" | "right")))
+    {
+        words.reverse();
+        if words.len() == 1 {
+            words.insert(0, "center");
+        }
+    }
+    for (axis, word) in words.into_iter().enumerate() {
+        out[axis] = match word {
+            "left" | "top" => Length::Percent(0),
+            "right" | "bottom" => Length::Percent(100_000),
+            "center" => Length::Percent(50_000),
+            _ => parse_length(word, em, false).unwrap_or(out[axis]),
+        };
+    }
+    out
+}
+
 /// Applies one declaration, substituting CSS custom properties first.
 fn apply_declaration(
     style: &mut ComputedStyle,
@@ -3383,6 +3510,7 @@ fn apply_declaration(
     vars: &[(String, String)],
     declaration: &Declaration,
     viewport: (i32, i32),
+    urls: &mut BTreeMap<u32, String>,
 ) {
     let mut value = Cow::Borrowed(declaration.value.as_str());
     if value.contains("var(") {
@@ -3411,6 +3539,9 @@ fn apply_declaration(
             None => return,
         }
     }
+    if declaration.name.starts_with("background") && value.contains('(') {
+        background::collect_urls(&value, urls);
+    }
     apply(style, parent, &declaration.name, &value);
 }
 
@@ -3430,14 +3561,28 @@ pub fn cascade_with(
     width: i32,
     height: i32,
 ) -> StyleMap {
+    cascade_motion(doc, user_agent, author, width, height, false)
+}
+
+/// [`cascade_with`], telling `@media (prefers-reduced-motion)` the same flag
+/// that [`animate`] takes.
+pub fn cascade_motion(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    width: i32,
+    height: i32,
+    reduced_motion: bool,
+) -> StyleMap {
     let mut styles: Vec<Option<ComputedStyle>> = alloc::vec![None; doc.len()];
     // Inherited custom properties per node, in cascade order (later wins).
     // Shared with the parent unless a node defines properties of its own.
     let mut custom: Vec<Rc<Vec<(String, String)>>> = alloc::vec![Rc::default(); doc.len()];
     let sheets = core::iter::once((Level::UserAgent, user_agent))
         .chain(author.iter().map(|s| (Level::Author, s)));
-    let index = RuleIndex::new(sheets, (width, height));
+    let index = RuleIndex::new(sheets, (width, height), reduced_motion);
     let mut pseudo = BTreeMap::new();
+    let mut urls = BTreeMap::new();
     for node in doc.descendants(Document::ROOT) {
         let Some(element) = doc.element(node) else {
             continue;
@@ -3519,13 +3664,13 @@ pub fn cascade_with(
             .iter()
             .filter(|(_, d)| !d.name.starts_with("--") && d.name == "font-size")
         {
-            apply_declaration(&mut style, &parent, &vars, d, (width, height));
+            apply_declaration(&mut style, &parent, &vars, d, (width, height), &mut urls);
         }
         for (_, d) in matched
             .iter()
             .filter(|(_, d)| !d.name.starts_with("--") && d.name != "font-size")
         {
-            apply_declaration(&mut style, &parent, &vars, d, (width, height));
+            apply_declaration(&mut style, &parent, &vars, d, (width, height), &mut urls);
         }
         for side in &mut style.border {
             if side.color.is_none() {
@@ -3545,14 +3690,18 @@ pub fn cascade_with(
             let mut own = ComputedStyle::inherit_from(&style);
             list.sort_by_key(|(key, d)| (d.name != "font-size", *key));
             for (_, d) in list.iter().filter(|(_, d)| !d.name.starts_with("--")) {
-                apply_declaration(&mut own, &style, &vars, d, (width, height));
+                apply_declaration(&mut own, &style, &vars, d, (width, height), &mut urls);
             }
             pseudo.insert((node.0, after), (own, text));
         }
         styles[node.0] = Some(style);
         custom[node.0] = vars;
     }
-    StyleMap { styles, pseudo }
+    StyleMap {
+        styles,
+        pseudo,
+        urls,
+    }
 }
 
 #[cfg(test)]
@@ -3796,13 +3945,13 @@ mod tests {
         let map = cascade(&d, &ua, &[author]);
         let sa = map.get(a).unwrap();
         assert_eq!(sa.display, Display::InlineBlock);
-        assert_eq!(sa.radius, Length::Px(8));
+        assert_eq!(sa.radius[..2], [Length::Px(8), Length::Px(4)]);
         let sb = map.get(b).unwrap();
         assert_eq!(sb.display, Display::InlineBlock);
         assert!(sb.flex_container);
-        assert_eq!(sb.radius, Length::Percent(50_000));
+        assert_eq!(sb.radius, [Length::Percent(50_000); 4]);
         // Not inherited.
-        assert_eq!(map.get(body).unwrap().radius, Length::Px(0));
+        assert_eq!(map.get(body).unwrap().radius, [Length::Px(0); 4]);
     }
 
     #[test]

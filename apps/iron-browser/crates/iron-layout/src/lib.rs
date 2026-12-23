@@ -36,8 +36,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 pub use iron_css::{
-    Align, Color, ComputedStyle, Display, Gradient, GridTrack, Justify, Length, MAX_TRACKS,
-    ObjectFit, Position, StyleMap, TextAlign, VerticalAlign, WhiteSpace,
+    Align, BackgroundLayer, BackgroundSize, Color, ComputedStyle, Display, Gradient, GridTrack,
+    Justify, Length, MAX_TRACKS, ObjectFit, Position, StyleMap, TextAlign, VerticalAlign,
+    WhiteSpace,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 
@@ -137,6 +138,7 @@ pub struct TextStyle {
     pub underline: bool,
     /// `object-fit` of the image fragment this style belongs to.
     pub object_fit: ObjectFit,
+    pub object_position: [Length; 2],
     pub background: Color,
     /// CSS `line-height` in pixels; `0` means the font's natural metrics.
     pub line_height: i32,
@@ -371,19 +373,31 @@ fn is_block(style: &ComputedStyle) -> bool {
 }
 
 /// The `<a href>` element `node` is inside of (or is), if any.
-fn link_of(doc: &Document, node: NodeId) -> Option<NodeId> {
+fn link_of(ctx: &Ctx<'_>, node: NodeId) -> Option<NodeId> {
+    let mut walked = Vec::new();
     let mut at = Some(node);
-    for _ in 0..256 {
-        let n = at?;
-        if doc
+    let mut found = None;
+    while let Some(n) = at.filter(|_| walked.len() < 256) {
+        if let Some(&known) = ctx.links.borrow().get(&n.0) {
+            found = known;
+            break;
+        }
+        walked.push(n);
+        if ctx
+            .doc
             .element(n)
             .is_some_and(|e| e.tag == "a" && e.attr("href").is_some())
         {
-            return Some(n);
+            found = Some(n);
+            break;
         }
-        at = doc.parent(n);
+        at = ctx.doc.parent(n);
     }
-    None
+    let mut links = ctx.links.borrow_mut();
+    for n in walked {
+        links.insert(n.0, found);
+    }
+    found
 }
 
 /// Collects inline items from `node` (an inline element or text) into `out`.
@@ -536,7 +550,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
     };
     let paint = InlinePaint {
         background: Color::TRANSPARENT,
-        link: link_of(doc, node),
+        link: link_of(ctx, node),
     };
     let container = style.flex_container || style.grid_container;
     let pseudo = |after: bool, run: &mut Vec<Inline>, out: &mut Vec<Child>| match generated(
@@ -600,6 +614,14 @@ struct Ctx<'a> {
     measuring: Cell<u32>,
     /// Min/max-content border-box widths by element.
     widths: RefCell<BTreeMap<usize, (i32, i32)>>,
+    /// The same for table cells, which honour an explicit width.
+    cell_widths: RefCell<BTreeMap<usize, (i32, i32)>>,
+    /// `<ol>` numbers by item, filled a whole list at a time.
+    ordinals: RefCell<BTreeMap<usize, usize>>,
+    /// The `<a href>` around each node already asked about.
+    links: RefCell<BTreeMap<usize, Option<NodeId>>>,
+    /// Laid-out flex and grid containers, and how many are held.
+    boxes: RefCell<(BTreeMap<usize, Vec<Cached>>, usize)>,
     face: Face,
 }
 
@@ -845,9 +867,81 @@ fn resolve4(values: [Length; 4], cb: i32) -> [Option<i32>; 4] {
     values.map(|l| l.resolve(cb))
 }
 
+/// Layouts kept per container, and in all.
+const CACHED_PER_NODE: usize = 6;
+const CACHED_BOXES: usize = 8192;
+
+/// One layout of a container, and what it left waiting to be positioned.
+struct Cached {
+    style: ComputedStyle,
+    cb: i32,
+    measuring: bool,
+    at: (i32, i32),
+    laid: LayoutBox,
+    pending: Vec<Pending>,
+}
+
+/// [`layout_fresh`], remembering flex and grid containers: their parents lay
+/// them out more than once, which doubles the work at every nesting level.
+fn layout_block(
+    ctx: &Ctx<'_>,
+    node: Option<NodeId>,
+    style: ComputedStyle,
+    content: BlockContent<'_>,
+    x: i32,
+    y: i32,
+    cb: i32,
+    depth: usize,
+) -> LayoutBox {
+    let key = match content {
+        BlockContent::Element(n)
+            if node == Some(n) && (style.flex_container || style.grid_container) =>
+        {
+            n.0
+        }
+        _ => return layout_fresh(ctx, node, style, content, x, y, cb, depth),
+    };
+    let measuring = ctx.measuring.get() > 0;
+    if let Some(hit) = ctx.boxes.borrow().0.get(&key).and_then(|held| {
+        held.iter()
+            .find(|c| c.cb == cb && c.measuring == measuring && c.style == style)
+    }) {
+        let (dx, dy) = (x - hit.at.0, y - hit.at.1);
+        let mut laid = hit.laid.clone();
+        translate(&mut laid, dx, dy);
+        ctx.pending
+            .borrow_mut()
+            .extend(hit.pending.iter().map(|p| Pending {
+                at: p.at.map(|(px, py)| (px + dx, py + dy)),
+                ..*p
+            }));
+        return laid;
+    }
+    let mark = ctx.pending.borrow().len();
+    let laid = layout_fresh(ctx, node, style, content, x, y, cb, depth);
+    let (map, count) = &mut *ctx.boxes.borrow_mut();
+    let held = map.entry(key).or_default();
+    if held.len() >= CACHED_PER_NODE {
+        held.remove(0);
+        *count -= 1;
+    }
+    if *count < CACHED_BOXES {
+        held.push(Cached {
+            style,
+            cb,
+            measuring,
+            at: (x, y),
+            laid: laid.clone(),
+            pending: ctx.pending.borrow().get(mark..).unwrap_or(&[]).to_vec(),
+        });
+        *count += 1;
+    }
+    laid
+}
+
 /// Lays out a block box whose margin box starts at (`x`, `y`) in a containing
 /// block of width `cb`.
-fn layout_block(
+fn layout_fresh(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
     style: ComputedStyle,
@@ -1077,7 +1171,7 @@ fn layout_block(
         // Hidden overflow: the content keeps its layout (links, scroll) and
         // the painter clips it to the padding box.
     }
-    if style.display == Display::ListItem {
+    if style.display == Display::ListItem && !style.no_marker {
         lb.marker = Some(marker(ctx, &lb));
     }
     if style.position != Position::Static {
@@ -1119,27 +1213,30 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
         bold: lb.style.bold,
         underline: false,
         object_fit: ObjectFit::Fill,
+        object_position: [Length::Percent(50_000); 2],
         background: Color::TRANSPARENT,
         line_height: 0,
         link: None,
     };
     let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));
     let ordinal = lb.node.and_then(|n| {
+        if let Some(&number) = ctx.ordinals.borrow().get(&n.0) {
+            return Some(number);
+        }
         let parent = ctx.doc.parent(n)?;
         if ctx.doc.element(parent)?.tag != "ol" {
             return None;
         }
-        let index = ctx
-            .doc
-            .children(parent)
-            .iter()
-            .filter(|&&c| {
-                ctx.styles
-                    .get(c)
-                    .is_some_and(|s| s.display == Display::ListItem)
-            })
-            .position(|&c| c == n)?;
-        Some(index + 1)
+        let mut ordinals = ctx.ordinals.borrow_mut();
+        let items = ctx.doc.children(parent).iter().filter(|&&c| {
+            ctx.styles
+                .get(c)
+                .is_some_and(|s| s.display == Display::ListItem)
+        });
+        for (index, item) in items.enumerate() {
+            ordinals.insert(item.0, index + 1);
+        }
+        ordinals.get(&n.0).copied()
     });
     match ordinal {
         Some(n) => {
@@ -1185,6 +1282,26 @@ pub fn layout(doc: &Document, styles: &StyleMap, width: i32, height: i32) -> Lay
 
 /// Like [`layout`], with the natural sizes of the loaded `<img>` elements
 /// (the others are laid out as their `alt` text by the caller's DOM).
+impl Layout {
+    /// Gives `node`'s box a style that only repaints (see
+    /// [`iron_css::needs_layout`]); false means the page must be laid out again.
+    pub fn repaint(&mut self, node: NodeId, style: &ComputedStyle) -> bool {
+        fn find(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
+            if b.node == Some(node) {
+                return Some(b);
+            }
+            b.children.iter_mut().find_map(|c| find(c, node))
+        }
+        match self.root.as_mut().and_then(|root| find(root, node)) {
+            Some(b) if !iron_css::needs_layout(&b.style, style) => {
+                b.style = *style;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 pub fn layout_with_images(
     doc: &Document,
     styles: &StyleMap,
@@ -1213,6 +1330,10 @@ pub fn layout_with(
         pending: RefCell::new(Vec::new()),
         measuring: Cell::new(0),
         widths: RefCell::new(BTreeMap::new()),
+        cell_widths: RefCell::new(BTreeMap::new()),
+        ordinals: RefCell::new(BTreeMap::new()),
+        links: RefCell::new(BTreeMap::new()),
+        boxes: RefCell::new((BTreeMap::new(), 0)),
         face,
     };
     let root = doc

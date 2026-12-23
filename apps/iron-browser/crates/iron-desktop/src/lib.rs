@@ -340,6 +340,7 @@ impl Window {
         c.paint(&[DisplayItem::Clip {
             rect: inside,
             alpha: 255,
+            radius: [0; 4],
         }]);
         for (i, row) in self.rows.iter().enumerate() {
             let y = cr.y + TERM_PAD + i as i32 * CELL_H;
@@ -1650,6 +1651,7 @@ impl Desktop {
         self.frame.paint(&[DisplayItem::Clip {
             rect: clip,
             alpha: 255,
+            radius: [0; 4],
         }]);
         let theme = self.config.theme.clone();
         let c = &mut self.frame;
