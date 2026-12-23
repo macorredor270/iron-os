@@ -1227,7 +1227,12 @@ fn check_scm_rights(ends: &[i32; 2]) {
 }
 
 fn check_proc() {
-    for path in ["/proc/meminfo", "/proc/self/stat", "/proc/uptime"] {
+    for path in [
+        "/proc/meminfo",
+        "/proc/self/stat",
+        "/proc/uptime",
+        "/proc/self/maps",
+    ] {
         let fd = sys::openat(AT_FDCWD, path, 0, 0).unwrap_or_else(|_| fail("open /proc"));
         let mut head = [0u8; 16];
         if !matches!(sys::read(fd, &mut head), Ok(n) if n > 0) {

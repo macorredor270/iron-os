@@ -645,3 +645,38 @@ pub fn map_device(physical: u64, size: u64) -> Option<u64> {
     }
     Some(base as u64 + (physical & 0xfff))
 }
+
+/// Read-only walk of the user pages in `start..end`, for `/proc/self/maps` and
+/// resident accounting. `flags` are `iron_core::process::PAGE_*`.
+pub fn user_pages(root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+    use iron_core::process::{PAGE_EXEC, PAGE_READ, PAGE_RESIDENT, PAGE_WRITE};
+    for slot in 1..KERNEL_SLOT {
+        let base = (slot as u64) << 22;
+        if base >= end || base + LARGE_PAGE <= start {
+            continue;
+        }
+        // SAFETY: walking a directory of the address space.
+        let entry = unsafe { directory_entries(root as u32).add(slot).read_volatile() };
+        if entry & PRESENT == 0 || entry & USER == 0 || entry & LARGE != 0 {
+            continue;
+        }
+        let table = phys_to_virt((entry & ADDRESS_MASK) as u64).cast::<u32>();
+        for index in 0..1024u64 {
+            let address = base + (index << 12);
+            // SAFETY: valid page table of the address space.
+            let value = unsafe { table.add(index as usize).read_volatile() };
+            if address < start || address >= end || value & USER == 0 || value & ADDRESS_MASK == 0 {
+                continue;
+            }
+            let mut flags = PAGE_RESIDENT;
+            if value & PRESENT != 0 {
+                // Without PAE there is no execute-disable bit.
+                flags |= PAGE_READ | PAGE_EXEC;
+                if value & WRITABLE != 0 {
+                    flags |= PAGE_WRITE;
+                }
+            }
+            visit(address, flags);
+        }
+    }
+}

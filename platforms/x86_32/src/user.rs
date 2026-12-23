@@ -373,6 +373,9 @@ impl Platform for X86_32Platform {
     fn initramfs(&self) -> &'static [u8] {
         ARCH_INITRAMFS
     }
+    fn user_pages(&self, root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+        mm::user_pages(root, start, end, visit);
+    }
     fn memory_bytes(&self) -> (u64, u64) {
         (mm::usable_bytes(), mm::free_frame_bytes())
     }

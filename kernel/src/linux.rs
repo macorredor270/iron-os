@@ -225,6 +225,8 @@ pub trait UserSpace {
     fn random(&mut self) -> u64;
     /// `uname` machine string ("x86_64", "aarch64", "i686").
     fn machine(&self) -> &'static str;
+    /// The caller's own mapped pages with their `process::PAGE_*` flags.
+    fn user_pages(&self, _visit: &mut dyn FnMut(u64, u8)) {}
     /// Usable and free physical memory in bytes, for `sysinfo`.
     fn memory_bytes(&self) -> (u64, u64) {
         (0, 0)

@@ -76,6 +76,8 @@ pub struct Abi {
 
 /// What each architecture provides for user processes.
 pub trait Platform: Sync {
+    /// Calls `visit(page, PAGE_* flags)` for the user pages in `start..end`.
+    fn user_pages(&self, _root: u64, _start: u64, _end: u64, _visit: &mut dyn FnMut(u64, u8)) {}
     fn abi(&self) -> Abi;
     /// Architecture-specific cpio archive unpacked over the common initramfs (`/bin`).
     fn initramfs(&self) -> &'static [u8] {
@@ -346,23 +348,53 @@ pub fn handle_user_fault(address: u64, write: bool, execute: bool) -> bool {
     true
 }
 
+pub const PAGE_READ: u8 = 1;
+pub const PAGE_WRITE: u8 = 2;
+pub const PAGE_EXEC: u8 = 4;
+/// The page has a physical frame.
+pub const PAGE_RESIDENT: u8 = 8;
+
+/// Pages of `start..start + length` that hold a frame.
+fn resident_in(root: u64, start: u64, length: u64) -> u64 {
+    let mut count = 0;
+    let end = start.saturating_add(length);
+    platform().user_pages(root, start & !(PAGE - 1), end, &mut |_, flags| {
+        count += u64::from(flags & PAGE_RESIDENT != 0);
+    });
+    count
+}
+
+/// Maps the missing pages of a range with zeroed frames; on failure the pages
+/// it mapped are released again.
 fn map_zeroed_in(root: u64, address: u64, length: u64, writable: bool, executable: bool) -> bool {
     let arch = platform();
     let mut page = address & !(PAGE - 1);
     let Some(end) = address.checked_add(length) else {
         return false;
     };
+    let mut mapped: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     while page < end {
         if arch.user_translate(root, page, false).is_none() {
-            let Some(frame) = arch.allocate_frame() else {
-                return false;
-            };
-            // SAFETY: fresh frame reached through the direct map.
-            unsafe { core::ptr::write_bytes(arch.phys_to_virt(frame), 0, PAGE as usize) };
-            if !arch.map_user(root, page, frame, writable, executable) {
-                arch.free_frame(frame);
+            let frame = mapped
+                .try_reserve(1)
+                .ok()
+                .and_then(|()| arch.allocate_frame());
+            let ok = frame.is_some_and(|frame| {
+                // SAFETY: fresh frame reached through the direct map.
+                unsafe { core::ptr::write_bytes(arch.phys_to_virt(frame), 0, PAGE as usize) };
+                let ok = arch.map_user(root, page, frame, writable, executable);
+                if !ok {
+                    arch.free_frame(frame);
+                }
+                ok
+            });
+            if !ok {
+                for page in mapped {
+                    arch.unmap_user(root, page);
+                }
                 return false;
             }
+            mapped.push(page);
         }
         page += PAGE;
     }
@@ -479,17 +511,23 @@ impl UserSpace for Context {
         writable: bool,
         executable: bool,
     ) -> bool {
-        platform().reserve_user(self.root, address, length, readable, writable, executable)
+        let before = resident_in(self.root, address, length);
+        if !platform().reserve_user(self.root, address, length, readable, writable, executable) {
+            return false;
+        }
+        // Eager architectures give the range frames here; x86-64 does not.
+        let fresh = resident_in(self.root, address, length).saturating_sub(before);
+        self.process.resident_pages = self.process.resident_pages.saturating_add(fresh);
+        self.process.peak_pages = self.process.peak_pages.max(self.process.resident_pages);
+        true
     }
 
     fn unmap(&mut self, address: u64, length: u64) {
         let arch = platform();
         let mut page = address & !(PAGE - 1);
-        let mut removed = 0u64;
+        // Counted by frame, so PROT_NONE pages are subtracted too.
+        let removed = resident_in(self.root, address, length);
         while page < address.saturating_add(length) {
-            if arch.user_translate(self.root, page, false).is_some() {
-                removed += 1;
-            }
             arch.unmap_user(self.root, page);
             page += PAGE;
         }
@@ -573,6 +611,9 @@ impl UserSpace for Context {
 
     fn memory_bytes(&self) -> (u64, u64) {
         platform().memory_bytes()
+    }
+    fn user_pages(&self, visit: &mut dyn FnMut(u64, u8)) {
+        platform().user_pages(self.root, 0, u64::MAX, visit);
     }
     fn machine(&self) -> &'static str {
         platform().abi().machine

@@ -6,7 +6,7 @@ use super::*;
 use alloc::format;
 
 /// Contents of a `/proc` file, or `None` when the path is not one.
-// shortcut: no `maps` (needs a region list from the memory manager), no
+// shortcut: `maps` has no file names or offsets; no
 // listing of `/proc/self/fd`, and `stat`/`access` answer `ENOENT`; add them
 // with a real procfs when a program needs one.
 pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Option<String> {
@@ -30,6 +30,7 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
         // One CPU is scheduled; model and times are not measured.
         "/proc/cpuinfo" => String::from("processor\t: 0\n\n"),
         "/proc/stat" => String::from("cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\n"),
+        "/proc/self/maps" => maps(user),
         "/proc/self/statm" => format!("{rss} {rss} 0 0 0 0 0\n"),
         "/proc/self/stat" => {
             let name = process.executable.rsplit('/').next().unwrap_or("");
@@ -60,6 +61,37 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
         }
         _ => return None,
     })
+}
+
+/// Adjacent pages with the same rights are one line, as in Linux.
+fn maps(user: &dyn UserSpace) -> String {
+    use crate::process::{PAGE_EXEC, PAGE_READ, PAGE_WRITE};
+    let mut text = String::new();
+    let mut run: Option<(u64, u64, u8)> = None;
+    let line = |text: &mut String, (start, end, flags): (u64, u64, u8)| {
+        let bit = |mask, letter| if flags & mask != 0 { letter } else { '-' };
+        text.push_str(&format!(
+            "{start:08x}-{end:08x} {}{}{}p 00000000 00:00 0 \n",
+            bit(PAGE_READ, 'r'),
+            bit(PAGE_WRITE, 'w'),
+            bit(PAGE_EXEC, 'x')
+        ));
+    };
+    user.user_pages(&mut |page, flags| {
+        let flags = flags & (PAGE_READ | PAGE_WRITE | PAGE_EXEC);
+        match &mut run {
+            Some((_, end, rights)) if *end == page && *rights == flags => *end += PAGE,
+            _ => {
+                if let Some(done) = run.replace((page, page + PAGE, flags)) {
+                    line(&mut text, done);
+                }
+            }
+        }
+    });
+    if let Some(done) = run {
+        line(&mut text, done);
+    }
+    text
 }
 
 /// Target of the `/proc/self` symbolic links.
