@@ -268,8 +268,8 @@ pub(crate) fn apply_layers(style: &mut ComputedStyle, name: &str, value: &str, e
     };
     if part.is_empty() {
         if let Some((color, layers)) = parse_shorthand(value, em) {
-            let drawn = layers.iter().next().is_some();
-            let layers = drawn.then_some(layers);
+            // `none` keeps its size, place and repeat for a later `-image`.
+            let layers = (layers != Layers::initial()).then_some(layers);
             if mask {
                 style.mask = layers;
             } else {

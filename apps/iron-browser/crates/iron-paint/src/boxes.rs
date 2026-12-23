@@ -130,7 +130,8 @@ impl Painter<'_> {
                 radius: [0; 4],
             });
         }
-        if let Some(mask) = &b.style.mask {
+        let mask = b.style.mask.as_ref().filter(|m| m.iter().next().is_some());
+        if let Some(mask) = mask {
             let rect = b.border_box();
             let mut items = Vec::new();
             self.layers(&mut items, mask, rect, [0; 4]);
@@ -146,7 +147,7 @@ impl Painter<'_> {
         for child in b.paint_order() {
             self.tree(list, child);
         }
-        let open = usize::from(clip) + usize::from(b.style.mask.is_some());
+        let open = usize::from(clip) + usize::from(mask.is_some());
         for _ in 0..open + usize::from(alpha < 255) {
             list.push(DisplayItem::ClipEnd);
         }
@@ -636,7 +637,7 @@ fn tile_size(size: BackgroundSize, area: Rect, natural: Option<(i64, i64)>) -> (
 /// The box whose background covers the canvas: the root, or else the body.
 fn canvas_box(layout: &Layout) -> Option<&LayoutBox> {
     let root = layout.root.as_ref()?;
-    let painted = |b: &&LayoutBox| !b.style.background.is_transparent() || b.style.layers.is_some();
+    let painted = |b: &&LayoutBox| !b.style.background.is_transparent() || b.style.layers.as_ref().is_some_and(|l| l.iter().next().is_some());
     Some(root).filter(painted).or_else(|| {
         let mut children = root.children.iter();
         let body = children.find(|c| c.label.starts_with("<body"));

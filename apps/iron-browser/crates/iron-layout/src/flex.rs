@@ -37,7 +37,20 @@ impl FlexItem<'_> {
 pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth: usize) -> i32 {
     let (doc, styles) = (ctx.doc, ctx.styles);
     let style = lb.style.clone();
-    let flex = style.flex;
+    let mut flex = style.flex;
+    if flex.wrap_reverse {
+        // The cross axis runs the other way: its two ends swap.
+        flex.lines = flex.lines.map(|j| match j {
+            Justify::Start => Justify::End,
+            Justify::End => Justify::Start,
+            other => other,
+        });
+        flex.align = match flex.align {
+            Align::Start => Align::End,
+            Align::End => Align::Start,
+            other => other,
+        };
+    }
     let column = flex.column;
     let (cx, cy, width) = (lb.content.x, lb.content.y, lb.content.w);
     let sizing = ctx.measuring.get() > 0;
