@@ -667,12 +667,13 @@ fn start_intel_network(hal: iron_core::virtio::DmaHal) {
         return;
     };
     pci::enable(bus, slot, function);
+    let device = (pci::read(bus, slot, function, 0) >> 16) as u16;
     let card = pci::memory_bar(bus, slot, function, 0)
         .filter(|&(_, size)| size >= WINDOW)
         .and_then(|(physical, _)| mm::map_device(physical, WINDOW))
         .ok_or("no usable register BAR")
         // SAFETY: BAR 0 of the controller, which nothing else drives.
-        .and_then(|base| unsafe { E1000::new(base as usize, hal, interrupts::uptime_ms) });
+        .and_then(|base| unsafe { E1000::new(base as usize, device, hal, interrupts::uptime_ms) });
     match card {
         Ok(card) => {
             serial::write_str("[OK] Intel gigabit Ethernet (e1000): DHCP started\n");

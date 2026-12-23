@@ -1,4 +1,4 @@
-//! Intel gigabit Ethernet (8254x "e1000" and 82583V "e1000e"), legacy
+//! Intel gigabit Ethernet (8254x "e1000", 82574L and 82583V "e1000e"), legacy
 //! descriptors, polled. The device's ring contents are treated as untrusted.
 
 extern crate alloc;
@@ -10,12 +10,14 @@ use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
 /// Copper device ids of vendor 0x8086 found in Intel's documents: the PCI/PCI-X
-/// GbE controllers software developer's manual (82540 to 82547) and the 82583V
-/// datasheet (0x150C).
-pub const DEVICE_IDS: [u16; 17] = [
-    0x100e, 0x100f, 0x1010, 0x1013, 0x1015, 0x1016, 0x1017, 0x1018, 0x1019, 0x101a, 0x101d, 0x1026,
-    0x1076, 0x1077, 0x1078, 0x1079, 0x150c,
+/// GbE controllers software developer's manual (82540 to 82547), the 82583V
+/// datasheet (0x150C) and the 82574 datasheet revision 3.4 (0x10D3).
+pub const DEVICE_IDS: [u16; 18] = [
+    I82574, 0x100e, 0x100f, 0x1010, 0x1013, 0x1015, 0x1016, 0x1017, 0x1018, 0x1019, 0x101a, 0x101d,
+    0x1026, 0x1076, 0x1077, 0x1078, 0x1079, 0x150c,
 ];
+/// The one part with the extra initialization of its datasheet (4.6).
+const I82574: u16 = 0x10d3;
 /// Bytes of registers the driver touches.
 pub const WINDOW: u64 = 0x6000;
 
@@ -28,6 +30,8 @@ const TCTL: usize = 0x400;
 const TIPG: usize = 0x410;
 const RX_RING: usize = 0x2800;
 const TX_RING: usize = 0x3800;
+const TXDCTL: usize = 0x3828;
+const GCR: usize = 0x5b00;
 const MTA: usize = 0x5200;
 const RAL: usize = 0x5400;
 const RAH: usize = 0x5404;
@@ -130,10 +134,24 @@ impl E1000 {
     ///
     /// # Safety
     /// `base` must be that mapping, of a controller nothing else drives.
-    pub unsafe fn new(base: usize, hal: DmaHal, now_ms: fn() -> u64) -> Result<Self, &'static str> {
+    pub unsafe fn new(
+        base: usize,
+        device: u16,
+        hal: DmaHal,
+        now_ms: fn() -> u64,
+    ) -> Result<Self, &'static str> {
+        let is_82574 = device == I82574;
         write(base, IMC, !0);
         write(base, RCTL, 0);
         write(base, TCTL, 0);
+        if is_82574 {
+            // GIO Master Disable, so the reset cuts no PCIe request in half.
+            write(base, CTRL, read(base, CTRL) | (1 << 2));
+            let start = now_ms();
+            while read(base, STATUS) & (1 << 19) != 0 && now_ms() <= start + RESET_MS {
+                core::hint::spin_loop();
+            }
+        }
         write(base, CTRL, read(base, CTRL) | (1 << 26));
         // The registers must not be read for a while after the reset.
         let start = now_ms();
@@ -148,8 +166,14 @@ impl E1000 {
         write(base, IMC, !0);
         read(base, ICR);
         // Set link up with speed detection; no VLAN, link or PHY reset.
-        let control = read(base, CTRL) & !((1 << 3) | (1 << 30) | (1 << 31));
-        write(base, CTRL, control | (1 << 5) | (1 << 6));
+        let control = read(base, CTRL) & !((1 << 2) | (1 << 3) | (1 << 30) | (1 << 31));
+        // Set Link Up; the 82574 resolves the speed from its PHY with ASDE clear.
+        let link = if is_82574 {
+            (control & !(1 << 5)) | (1 << 6)
+        } else {
+            control | (1 << 5) | (1 << 6)
+        };
+        write(base, CTRL, link);
 
         // The reset reloads receive address 0 from the EEPROM.
         let (low, high) = (read(base, RAL), read(base, RAH));
@@ -180,9 +204,22 @@ impl E1000 {
             write(base, registers + 0x10, 0);
             write(base, registers + 0x18, tail);
         }
-        write(base, TIPG, 0x0060_200a);
-        // Enable, pad short packets, collision threshold and distance.
-        write(base, TCTL, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
+        // Inter packet gap, and collision threshold and distance.
+        let (gap, threshold, distance) = if is_82574 {
+            write(base, GCR, read(base, GCR) | (1 << 22));
+            // Write back each descriptor (GRAN, WTHRESH = 1).
+            write(base, TXDCTL, (1 << 24) | (1 << 16));
+            (8 | (2 << 10) | (10 << 20), 0x0f, 0x3f)
+        } else {
+            (0x0060_200a, 0x10, 0x40)
+        };
+        write(base, TIPG, gap);
+        // Enable and pad short packets.
+        write(
+            base,
+            TCTL,
+            (1 << 1) | (1 << 3) | (threshold << 4) | (distance << 12),
+        );
         // Enable, accept broadcast, 2 KiB buffers, strip the CRC.
         write(base, RCTL, (1 << 1) | (1 << 15) | (1 << 26));
         Ok(Self {
