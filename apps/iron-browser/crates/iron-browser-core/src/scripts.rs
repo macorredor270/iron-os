@@ -487,62 +487,6 @@ function $iron_import_classic(spec, options) { return $iron_import('', spec, opt
   }
 })();
 (function () {
-  window.AbortController = function () {
-    var listeners = [];
-    var signal = {
-      aborted: false, reason: undefined, onabort: null,
-      addEventListener: function (type, f) { listeners.push(f) },
-      removeEventListener: function (type, f) { listeners = listeners.filter(function (g) { return g !== f }) },
-      throwIfAborted: function () { if (this.aborted) throw this.reason }
-    };
-    this.signal = signal;
-    this.abort = function (reason) {
-      if (signal.aborted) return;
-      signal.aborted = true;
-      signal.reason = reason === undefined ? new Error('AbortError') : reason;
-      var event = { type: 'abort', target: signal };
-      if (signal.onabort) signal.onabort(event);
-      listeners.slice().forEach(function (f) { f(event) });
-    };
-  };
-})();
-(function () {
-  function URLSearchParams(init) {
-    var list = this.list = [];
-    function decode(text) {
-      var spaced = String(text).split("+").join(" ");
-      try { return decodeURIComponent(spaced); } catch (e) { return spaced; }
-    }
-    if (typeof init === "string") {
-      var parts = (init.charAt(0) === "?" ? init.slice(1) : init).split("&");
-      for (var i = 0; i < parts.length; i++) {
-        if (!parts[i]) continue;
-        var at = parts[i].indexOf("=");
-        list.push(at < 0 ? [decode(parts[i]), ""]
-          : [decode(parts[i].slice(0, at)), decode(parts[i].slice(at + 1))]);
-      }
-    } else if (init) {
-      for (var key in init) list.push([key, String(init[key])]);
-    }
-  }
-  var p = URLSearchParams.prototype;
-  p.append = function (k, v) { this.list.push([String(k), String(v)]); };
-  p.getAll = function (k) {
-    return this.list.filter(function (e) { return e[0] === k; }).map(function (e) { return e[1]; });
-  };
-  p.get = function (k) { var all = this.getAll(k); return all.length ? all[0] : null; };
-  p.has = function (k) { return this.getAll(k).length > 0; };
-  p["delete"] = function (k) { this.list = this.list.filter(function (e) { return e[0] !== k; }); };
-  p.set = function (k, v) { this["delete"](k); this.append(k, v); };
-  p.forEach = function (f, self) {
-    for (var i = 0; i < this.list.length; i++) f.call(self, this.list[i][1], this.list[i][0], this);
-  };
-  p.toString = function () {
-    return this.list.map(function (e) {
-      return encodeURIComponent(e[0]) + "=" + encodeURIComponent(e[1]);
-    }).join("&");
-  };
-  window.URLSearchParams = URLSearchParams;
 
   // Storage lives as long as the page.
   function storage() {
@@ -721,194 +665,6 @@ function $iron_import_classic(spec, options) { return $iron_import('', spec, opt
       });
     };
   }
-  // fetch: requests wait in a queue until the host answers them after the
-  // script. Only GET is supported, and there is no CORS or cookie jar yet.
-  var fetchQueue = [];
-  var fetchSent = {};
-  function IronHeaders(headers) {
-    this._headers = headers || {};
-  }
-  IronHeaders.prototype.get = function (name) {
-    var value = this._headers[String(name).toLowerCase()];
-    return value === undefined ? null : String(value);
-  };
-  IronHeaders.prototype.has = function (name) {
-    return this._headers[String(name).toLowerCase()] !== undefined;
-  };
-  function IronResponse(status, body, url, headers) {
-    this.status = status;
-    this.ok = status >= 200 && status < 300;
-    this.url = url;
-    this.headers = new IronHeaders(headers);
-    this._body = body;
-  }
-  IronResponse.prototype.text = function () { return Promise.resolve(this._body); };
-  IronResponse.prototype.json = function () {
-    try { return Promise.resolve(JSON.parse(this._body)); }
-    catch (error) { return Promise.reject(error); }
-  };
-  IronResponse.prototype.arrayBuffer = function () {
-    var bytes = [];
-    for (var i = 0; i < this._body.length; i += 1) {
-      bytes.push(this._body.charCodeAt(i) & 255);
-    }
-    return Promise.resolve(new Uint8Array(bytes));
-  };
-  if (typeof window !== "undefined") {
-    window.Response = IronResponse;
-    window.XMLHttpRequest = IronXHR;
-    window.fetch = function (input, init) {
-      var url = typeof input === "string" ? input : String(input && input.url);
-      var options = init || {};
-      var headers = {};
-      if (options.headers) {
-        for (var name in options.headers) {
-          headers[String(name).toLowerCase()] = String(options.headers[name]);
-        }
-      }
-      return new Promise(function (resolve, reject) {
-        fetchQueue.push({
-          url: url,
-          method: options.method ? String(options.method).toUpperCase() : "GET",
-          body: options.body,
-          headers: headers,
-          resolve: resolve,
-          reject: reject
-        });
-      });
-    };
-  }
-  $iron_fetch_take = function () {
-    var out = [];
-    for (var i = 0; i < fetchQueue.length; i += 1) {
-      if (fetchSent[i]) continue;
-      fetchSent[i] = true;
-      var request = fetchQueue[i];
-      var pairs = [];
-      for (var name in (request.headers || {})) {
-        pairs.push([String(name), String(request.headers[name])]);
-      }
-      out.push([
-        i,
-        request.url,
-        request.method || "GET",
-        request.body === undefined || request.body === null ? "" : String(request.body),
-        (request.headers && request.headers["content-type"]) || "",
-        pairs
-      ]);
-    }
-    return out;
-  };
-  $iron_fetch_resolve = function (index, status, body, url, contentType, responseHeaders) {
-    var request = fetchQueue[index];
-    if (!request) return;
-    var headers = {};
-    if (responseHeaders) {
-      for (var i = 0; i < responseHeaders.length; i += 1) {
-        headers[String(responseHeaders[i][0]).toLowerCase()] = String(responseHeaders[i][1]);
-      }
-    }
-    if (contentType) headers["content-type"] = String(contentType);
-    if (request.xhr) {
-      var xhr = request.xhr;
-      xhr.status = status;
-      xhr.responseText = body;
-      xhr.response = xhr.responseType === "json" ? parseJson(body) : body;
-      xhr._responseHeaders = headers;
-      xhr.readyState = 4;
-      if (typeof xhr.onreadystatechange === "function") xhr.onreadystatechange();
-      if (typeof xhr.onload === "function") xhr.onload();
-      return;
-    }
-    // Call the stored resolver on its own: as a method of `request` it would
-    // get the wrong `this` and never settle the promise.
-    var resolve = request.resolve;
-    resolve(new IronResponse(status, body, url, headers));
-  };
-  $iron_fetch_reject = function (index, message) {
-    var request = fetchQueue[index];
-    if (!request) return;
-    if (request.xhr) {
-      var xhr = request.xhr;
-      xhr.status = 0;
-      xhr.readyState = 4;
-      if (typeof xhr.onreadystatechange === "function") xhr.onreadystatechange();
-      if (typeof xhr.onerror === "function") xhr.onerror();
-      return;
-    }
-    var reject = request.reject;
-    reject(new TypeError(message));
-  };
-
-  function parseJson(text) {
-    try { return JSON.parse(text); }
-    catch (error) { return null; }
-  }
-
-  // XMLHttpRequest (GET) shares the fetch queue; `send()` answers after the
-  // script, like a network request that is already in flight.
-  function IronXHR() {
-    this.readyState = 0;
-    this.status = 0;
-    this.responseText = "";
-    this.response = "";
-    this.responseType = "";
-    this.onload = null;
-    this.onerror = null;
-    this.onreadystatechange = null;
-    this._url = "";
-    this._method = "GET";
-    this._responseHeaders = {};
-  }
-  IronXHR.prototype.open = function (method, url) {
-    this._method = String(method || "GET");
-    this._url = String(url);
-    this.readyState = 1;
-    if (typeof this.onreadystatechange === "function") this.onreadystatechange();
-  };
-  IronXHR.prototype.setRequestHeader = function (name, value) {
-    if (!this._headers) this._headers = {};
-    this._headers[String(name).toLowerCase()] = String(value);
-  };
-  IronXHR.prototype.getAllResponseHeaders = function () {
-    var out = "";
-    for (var name in (this._responseHeaders || {})) {
-      out += name + ": " + this._responseHeaders[name] + "\r\n";
-    }
-    return out;
-  };
-  IronXHR.prototype.getResponseHeader = function (name) {
-    var value = this._responseHeaders[String(name).toLowerCase()];
-    return value === undefined ? null : value;
-  };
-  IronXHR.prototype.send = function (body) {
-    var xhr = this;
-    var method = String(xhr._method).toUpperCase();
-    if (["GET", "POST", "PUT", "PATCH", "DELETE"].indexOf(method) < 0) {
-      setTimeout(function () {
-        xhr.status = 0;
-        xhr.readyState = 4;
-        if (typeof xhr.onreadystatechange === "function") xhr.onreadystatechange();
-        if (typeof xhr.onerror === "function") xhr.onerror();
-      }, 0);
-      return;
-    }
-    var headers = xhr._headers || {};
-    if (body !== undefined && body !== null && !headers["content-type"]) {
-      headers["content-type"] = "application/x-www-form-urlencoded";
-    }
-    fetchQueue.push({
-      url: xhr._url,
-      xhr: xhr,
-      method: method,
-      body: body,
-      headers: headers
-    });
-  };
-  IronXHR.prototype.abort = function () {
-    this.readyState = 0;
-  };
-
   if (typeof window !== "undefined") {
     window.MediaKeys = function () { throw new TypeError("Illegal constructor"); };
     window.MediaKeySession = function () { throw new TypeError("Illegal constructor"); };
@@ -1590,6 +1346,16 @@ fn execute(
     engine.set_host(core::mem::take(dom));
     // Host APIs (EME feature detection…) before the page gets a chance to run.
     let _ = engine.eval(PRELUDE_JS);
+    if let Err(error) = engine.eval(include_str!("web.js")) {
+        report.errors.push(format!("web.js: {}", error.message));
+    }
+    let mut seed = [0u8; 32];
+    if loader
+        .as_mut()
+        .is_some_and(|loader| loader.random(&mut seed))
+    {
+        let _ = engine.eval(&format!("$iron_seed({seed:?});"));
+    }
     let import = engine.global_value("$iron_import_classic");
     engine.set_global_value("@@import", import);
     let initial_cookies = loader

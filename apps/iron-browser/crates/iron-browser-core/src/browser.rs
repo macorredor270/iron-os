@@ -51,6 +51,11 @@ pub trait Loader {
     fn fetch(&mut self, _url: &str, _post: Option<&Post>) -> Result<Fetched, String> {
         Err(String::from(NO_NETWORK))
     }
+    /// Fills `buffer` from the system's random source; `false` when there is
+    /// none, and then `crypto` in pages throws.
+    fn random(&mut self, _buffer: &mut [u8]) -> bool {
+        false
+    }
     /// Cookies visible to JavaScript for `url` (the `Cookie` header value).
     fn cookies(&mut self, _url: &str) -> String {
         String::new()

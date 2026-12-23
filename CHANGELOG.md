@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **IRON Browser: APIs web.** `web.js` sustituye las versiones mínimas de `URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `FormData`, `Blob`, `fetch`, `XMLHttpRequest`, eventos, `AbortController`, `structuredClone`, `crypto` (con entropía de la interfaz, `Loader::random`), `MessageChannel`, `TextEncoder`/`TextDecoder` e `Intl` para inglés y español.
+
 ### Added
 
 - Browser: name lookup and TCP connect no longer block (addresses tried 250 ms apart); fixed the clock read on x86-32, which broke certificate dates.
