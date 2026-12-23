@@ -13,7 +13,9 @@ extern crate alloc;
 
 pub mod config;
 mod damage;
+pub mod files;
 pub mod keys;
+pub mod popup;
 pub mod stats;
 pub mod terminal;
 pub mod tiling;
@@ -23,9 +25,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use config::{Bar, Chord, Command, Config, Module, WORKSPACES};
+use files::{Files, Request};
 use iron_browser_core::browser::{Fetched, HOME, Key, Loader, Post};
 use iron_browser_core::gui::{self, Event, Gui, Hover};
+use iron_layout::Color;
 use iron_paint::{Canvas, DisplayItem, logo};
+use popup::{Choice, Popup};
 
 pub use iron_layout::Rect;
 pub use terminal::Terminal;
@@ -42,11 +47,15 @@ const POINTER_W: i32 = 12;
 const POINTER_H: i32 = 16;
 const MENU_W: i32 = 168;
 const MENU_ROW: i32 = 28;
-const MENU: [(&str, Command); 3] = [
+const MENU: [(&str, Command); 4] = [
     ("Navegador", Command::Browser),
     ("Terminal", Command::Terminal),
     ("Imágenes", Command::Images),
+    ("Archivos", Command::Files),
 ];
+const POPUP_W: i32 = 360;
+/// Browser windows are laid out at most this often while resizing.
+const RELAYOUT_MS: u64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -62,6 +71,10 @@ pub enum Input {
     Ctrl(u8),
     /// A key with Super or Alt ([`keys`] modifier bits and character).
     Chord(u8, char),
+    /// The Super key went down or up.
+    Super(bool),
+    /// Secondary button pressed at (x, y).
+    RightPress(i32, i32),
 }
 
 /// Requests to the host.
@@ -77,12 +90,18 @@ pub enum Action {
     Hangup(u32),
     /// Leave the desktop (back to the text console).
     Exit,
+    Reboot,
+    PowerOff,
+    /// A change asked for in file window `id`; answer with
+    /// [`Desktop::files_done`].
+    Files(u32, Request),
 }
 
 enum Content {
     /// Boxed: the browser state is about 1 KiB, a terminal much less.
     Browser(Box<Gui>),
     Terminal(Terminal),
+    Files(Files),
 }
 
 struct Window {
@@ -146,10 +165,11 @@ impl Loader for NoLoader {
 
 impl Window {
     /// Makes the content fit `rect`.
-    fn resize(&mut self, border: i32) {
+    fn resize(&mut self, border: i32, relayout: bool) {
         let r = content_rect(self.rect, border);
         match &mut self.content {
-            Content::Browser(gui) => {
+            Content::Files(_) => self.dirty = true,
+            Content::Browser(gui) if relayout => {
                 // The browser has a minimum size of its own.
                 let want = (r.w.clamp(200, 4096), r.h.clamp(150, 4096));
                 if gui.size() != want {
@@ -157,6 +177,7 @@ impl Window {
                     self.dirty = true;
                 }
             }
+            Content::Browser(_) => {}
             Content::Terminal(t) => {
                 let cols = (((r.w - 2 * TERM_PAD) / CELL_W).max(10)) as usize;
                 let rows = (((r.h - 2 * TERM_PAD) / CELL_H).max(3)) as usize;
@@ -206,6 +227,16 @@ impl Window {
                     }
                 }
                 self.canvas = Some(new);
+            }
+            Content::Files(files) => {
+                let cols = ((r.w - 2 * TERM_PAD) / CELL_W).max(10) as usize;
+                let lines = ((r.h - 2 * TERM_PAD) / CELL_H).max(3) as usize;
+                let (rows, selected) = files.view(cols, lines);
+                let cursor = selected.map(|row| (0, row));
+                if rows != self.rows || cursor != self.cursor {
+                    damage::add(damage, screen, r);
+                }
+                (self.rows, self.cursor) = (rows, cursor);
             }
             Content::Terminal(t) => {
                 let (rows, cursor) = t.view();
@@ -280,10 +311,23 @@ impl Window {
             return;
         };
         if let Some(canvas) = &self.canvas {
+            // While a resize waits for its layout the old page is clipped.
+            if (canvas.width as i32) < cr.w || (canvas.height as i32) < cr.h {
+                damage::fill(c, inside, cr, theme.background);
+            }
             damage::blit(c, inside, canvas, cr.x, cr.y);
             return;
         }
         damage::fill(c, inside, cr, theme.background);
+        let files = matches!(self.content, Content::Files(_));
+        if let Some((_, row)) = self.cursor.filter(|_| files) {
+            let line = Rect {
+                y: cr.y + TERM_PAD + row as i32 * CELL_H,
+                h: CELL_H,
+                ..cr
+            };
+            damage::fill(c, inside, line, theme.surface);
+        }
         c.paint(&[DisplayItem::Clip { rect: inside }]);
         for (i, row) in self.rows.iter().enumerate() {
             let y = cr.y + TERM_PAD + i as i32 * CELL_H;
@@ -291,7 +335,7 @@ impl Window {
                 c.draw_text(cr.x + TERM_PAD, y, row, theme.text, TEXT_SCALE, false);
             }
         }
-        if let Some((col, row)) = self.cursor {
+        if let Some((col, row)) = self.cursor.filter(|_| !files) {
             let cursor = Rect {
                 x: cr.x + TERM_PAD + col as i32 * CELL_W,
                 y: cr.y + TERM_PAD + row as i32 * CELL_H + CELL_H - 4,
@@ -365,6 +409,16 @@ pub struct Desktop {
     menu: Option<(Rect, bool)>,
     /// The leader was pressed.
     leader: bool,
+    popup: Option<Popup>,
+    /// Reboot and power off are offered.
+    power: bool,
+    super_held: bool,
+    /// Milliseconds from the host, and the last browser layout while dragging.
+    now: u64,
+    relaid: u64,
+    hold: bool,
+    /// Wallpaper colour of every screen row, rendered once.
+    wallpaper: Vec<Color>,
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -430,7 +484,15 @@ impl Desktop {
             fullscreen: None,
             menu: None,
             leader: false,
+            popup: None,
+            power: false,
+            super_held: false,
+            now: 0,
+            relaid: 0,
+            hold: false,
+            wallpaper: Vec::new(),
         };
+        desktop.render_wallpaper();
         desktop.damage_all();
         desktop
     }
@@ -438,7 +500,154 @@ impl Desktop {
     pub fn set_config(&mut self, config: Config) {
         self.mask = damage::corner_mask(config.radius, config.border);
         self.config = config;
+        self.render_wallpaper();
         self.arrange();
+    }
+
+    fn render_wallpaper(&mut self) {
+        let from = self.config.theme.background;
+        let to = self.config.theme.gradient.unwrap_or(from);
+        let last = (self.height - 1).max(1);
+        let mix =
+            |a: u8, b: u8, y: i32| (i32::from(a) + (i32::from(b) - i32::from(a)) * y / last) as u8;
+        self.wallpaper = (0..self.height.max(1))
+            .map(|y| {
+                Color::rgb(
+                    mix(from.r, to.r, y),
+                    mix(from.g, to.g, y),
+                    mix(from.b, to.b, y),
+                )
+            })
+            .collect();
+    }
+
+    /// The host's monotonic clock, used to pace layouts while resizing.
+    pub fn tick(&mut self, ms: u64) {
+        self.now = ms;
+    }
+
+    /// Whether the host can reboot and power off.
+    pub fn set_power(&mut self, available: bool) {
+        self.power = available;
+    }
+
+    /// A bar shows CPU or memory, so they are worth sampling.
+    pub fn wants_meters(&self) -> bool {
+        self.bars().iter().any(|(_, bar, _)| {
+            [&bar.left, &bar.center, &bar.right]
+                .into_iter()
+                .flatten()
+                .any(|m| matches!(m, Module::Cpu | Module::Memory))
+        })
+    }
+
+    /// The result of an [`Action::Files`] request.
+    pub fn files_done(&mut self, id: u32, error: Option<&str>, loader: &mut dyn Loader) {
+        if let Some(w) = self.window_mut(id)
+            && let Content::Files(files) = &mut w.content
+        {
+            files.reload(loader);
+            if let Some(error) = error {
+                files.report(error);
+            }
+            w.dirty = true;
+        }
+    }
+
+    fn files_request(&mut self, id: u32, request: Option<Request>, loader: &mut dyn Loader) {
+        match request {
+            Some(Request::Open(path)) => {
+                self.open_browser(&path, loader);
+            }
+            Some(change) => self.actions.push(Action::Files(id, change)),
+            None => {}
+        }
+    }
+
+    pub fn open_files(&mut self, path: &str, loader: &mut dyn Loader) {
+        let files = Files::new(path, loader);
+        let rect = self.cascade(640, 480);
+        self.add("Archivos", rect, Content::Files(files));
+    }
+
+    fn open_launcher(&mut self, loader: &mut dyn Loader) {
+        let mut entries: Vec<(String, Choice)> = [
+            ("Navegador", Choice::Browser),
+            ("Terminal", Choice::Terminal),
+            ("Archivos", Choice::Files),
+            ("Imágenes", Choice::Images),
+        ]
+        .into_iter()
+        .map(|(name, c)| (String::from(name), c))
+        .collect();
+        let dir = self.config.launcher_dir.clone();
+        let mut programs = loader.list(&dir).unwrap_or_default();
+        programs.sort_by(|a, b| a.name.cmp(&b.name));
+        // The name is typed into a shell: nothing it would interpret.
+        let plain = |n: &str| {
+            !n.starts_with(['.', '-'])
+                && n.chars()
+                    .all(|c| c.is_alphanumeric() || "._-+[".contains(c))
+        };
+        for p in programs {
+            if !p.dir && plain(&p.name) {
+                let path = format!("{dir}/{}", p.name);
+                entries.push((p.name, Choice::Run(path)));
+            }
+        }
+        self.show_popup(Popup::new(entries, false));
+    }
+
+    fn open_power(&mut self) {
+        let mut entries = alloc::vec![(String::from("Salir a la consola"), Choice::Exit)];
+        if self.power {
+            entries.push((String::from("Reiniciar"), Choice::Reboot));
+            entries.push((String::from("Apagar"), Choice::PowerOff));
+        }
+        self.show_popup(Popup::new(entries, true));
+    }
+
+    fn popup_rect(&self) -> Rect {
+        let h = (popup::ROWS as i32 + 1) * MENU_ROW + 16;
+        Rect {
+            x: (self.width - POPUP_W) / 2,
+            y: (self.height - h) / 2,
+            w: POPUP_W,
+            h,
+        }
+    }
+
+    fn show_popup(&mut self, popup: Popup) {
+        self.close_menu();
+        self.popup = Some(popup);
+        self.damage(self.popup_rect());
+    }
+
+    fn close_popup(&mut self) {
+        self.popup = None;
+        self.damage(self.popup_rect());
+    }
+
+    fn chosen(&mut self, choice: Option<Choice>, loader: &mut dyn Loader) {
+        self.damage(self.popup_rect());
+        let Some(choice) = choice else {
+            return;
+        };
+        self.close_popup();
+        match choice {
+            Choice::Browser => self.run(Command::Browser, loader),
+            Choice::Terminal => self.run(Command::Terminal, loader),
+            Choice::Files => self.run(Command::Files, loader),
+            Choice::Images => self.run(Command::Images, loader),
+            Choice::Run(path) => {
+                let id = self.open_terminal();
+                let line = format!("{path}\n").into_bytes();
+                self.actions.push(Action::Write(id, line));
+            }
+            Choice::Exit => self.actions.push(Action::Exit),
+            Choice::Reboot => self.actions.push(Action::Reboot),
+            Choice::PowerOff => self.actions.push(Action::PowerOff),
+        }
     }
 
     fn screen(&self) -> Rect {
@@ -563,7 +772,7 @@ impl Desktop {
             }
         }
         for i in self.stack() {
-            self.windows[i].resize(self.config.border);
+            self.windows[i].resize(self.config.border, !self.hold);
         }
         self.drag = None;
         self.damage_all();
@@ -807,6 +1016,14 @@ impl Desktop {
             Command::Images => {
                 self.open_browser(IMAGES, loader);
             }
+            Command::Files => self.open_files("/", loader),
+            Command::Launcher => {
+                if self.popup.is_some() {
+                    self.close_popup();
+                } else {
+                    self.open_launcher(loader);
+                }
+            }
             Command::Workspace(n) => self.switch(n),
             Command::Next | Command::Previous => {
                 let mut ids: Vec<u32> = self
@@ -888,6 +1105,11 @@ impl Desktop {
 
     fn dragged(&mut self, x: i32, y: i32) {
         let (sw, area, border) = (self.width, self.area(), self.config.border);
+        let relayout = self.now.saturating_sub(self.relaid) >= RELAYOUT_MS;
+        if relayout && matches!(self.drag, Some(Drag::Size { .. } | Drag::Split)) {
+            self.relaid = self.now;
+        }
+        self.hold = !relayout;
         match self.drag {
             Some(Drag::Move { id, dx, dy }) => self.reshape(id, |r| Rect {
                 x: (x - dx).clamp(-r.w + 60, sw - 60),
@@ -901,7 +1123,7 @@ impl Desktop {
                     ..r
                 });
                 if let Some(w) = self.window_mut(id) {
-                    w.resize(border);
+                    w.resize(border, relayout);
                 }
             }
             Some(Drag::Split) => {
@@ -932,6 +1154,45 @@ impl Desktop {
             self.damage(old);
             self.damage(new);
         }
+    }
+
+    /// Super+drag: moves (or resizes) the window under the pointer from
+    /// anywhere in it, floating it first.
+    fn grab(&mut self, x: i32, y: i32, size: bool) -> bool {
+        let Some(i) = self.window_at(x, y) else {
+            return false;
+        };
+        let id = self.windows[i].id;
+        self.focus(id);
+        if self.fullscreen.is_some() {
+            return true;
+        }
+        let tiled = self
+            .windows
+            .iter()
+            .position(|w| w.id == id && !self.floats(w));
+        if let Some(i) = tiled {
+            self.windows[i].float_rect = self.windows[i].rect;
+            self.windows[i].floating = true;
+            self.arrange();
+        }
+        if let Some(w) = self.window_mut(id) {
+            let r = w.rect;
+            self.drag = Some(if size {
+                Drag::Size {
+                    id,
+                    dx: r.x + r.w - x,
+                    dy: r.y + r.h - y,
+                }
+            } else {
+                Drag::Move {
+                    id,
+                    dx: x - r.x,
+                    dy: y - r.y,
+                }
+            });
+        }
+        true
     }
 
     fn window_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -1111,7 +1372,7 @@ impl Desktop {
                 }
             }
             BarItem::Clock | BarItem::Cpu | BarItem::Memory => {}
-            BarItem::Exit => self.actions.push(Action::Exit),
+            BarItem::Exit => self.open_power(),
         }
         true
     }
@@ -1156,6 +1417,24 @@ impl Desktop {
             }
             Input::Press(x, y) => {
                 self.pointer = (x, y);
+                let r = self.popup_rect();
+                if let Some(popup) = &mut self.popup {
+                    if !contains(r, x, y) {
+                        return self.close_popup();
+                    }
+                    let row = (y - r.y - 8) / MENU_ROW - 1;
+                    let choice = usize::try_from(row).ok().and_then(|n| {
+                        if n < popup::ROWS {
+                            popup.click(n)
+                        } else {
+                            None
+                        }
+                    });
+                    return self.chosen(choice, loader);
+                }
+                if self.super_held && self.grab(x, y, false) {
+                    return;
+                }
                 if self.bar_click(x, y, loader) {
                     return;
                 }
@@ -1203,21 +1482,46 @@ impl Desktop {
                 }
                 let c = content_rect(rect, border);
                 if contains(c, x, y) {
+                    let w = &mut self.windows[i];
+                    if let Content::Files(files) = &mut w.content {
+                        let line = usize::try_from((y - c.y - TERM_PAD) / CELL_H);
+                        let request = line.ok().and_then(|n| files.click(n, loader));
+                        w.dirty = true;
+                        return self.files_request(id, request, loader);
+                    }
                     self.browser_event(i, Event::Click(x - c.x, y - c.y), loader);
                 }
             }
-            Input::Release(..) => self.drag = None,
+            Input::Release(..) => {
+                let dragged = self.drag.take().is_some();
+                // Lay out what was waiting for the end of the drag, even
+                // if something else ended it first.
+                if core::mem::take(&mut self.hold) || dragged {
+                    for i in self.stack() {
+                        self.windows[i].resize(border, true);
+                    }
+                }
+            }
+            Input::Super(held) => self.super_held = held,
+            Input::RightPress(x, y) => {
+                self.pointer = (x, y);
+                if self.super_held && self.popup.is_none() {
+                    self.grab(x, y, true);
+                }
+            }
             Input::Wheel(n) => {
                 let (x, y) = self.pointer;
                 let Some(i) = self.window_at(x, y) else {
                     return;
                 };
-                if let Content::Terminal(t) = &mut self.windows[i].content {
-                    t.scroll_by(-(n as isize) * 3);
-                    self.windows[i].dirty = true;
-                } else {
-                    self.browser_event(i, Event::Wheel(n), loader);
+                match &mut self.windows[i].content {
+                    Content::Terminal(t) => t.scroll_by(-(n as isize) * 3),
+                    Content::Files(f) => f.scroll(n as isize * 3),
+                    Content::Browser(_) => {
+                        return self.browser_event(i, Event::Wheel(n), loader);
+                    }
                 }
+                self.windows[i].dirty = true;
             }
             Input::Chord(mods, c) => {
                 self.leader = false;
@@ -1250,6 +1554,13 @@ impl Desktop {
                         Key::Char(c) => self.shortcut(Chord::After(c), loader),
                         _ => {}
                     }
+                } else if let Some(popup) = &mut self.popup {
+                    if key == Key::Escape {
+                        self.close_popup();
+                    } else {
+                        let choice = popup.key(key);
+                        self.chosen(choice, loader);
+                    }
                 } else if self.menu.is_some() && key == Key::Escape {
                     self.close_menu();
                 } else {
@@ -1274,6 +1585,11 @@ impl Desktop {
         let w = &mut self.windows[i];
         match &mut w.content {
             Content::Browser(_) => self.browser_event(i, Event::Key(key), loader),
+            Content::Files(files) => {
+                let request = files.key(key, loader);
+                w.dirty = true;
+                self.files_request(id, request, loader);
+            }
             Content::Terminal(t) => {
                 match key {
                     Key::Char(c) if !t.exited => t.type_char(c),
@@ -1326,7 +1642,12 @@ impl Desktop {
                 w: sw,
                 h: sh,
             };
-            damage::fill(c, clip, screen, theme.background);
+            // One colour per row, so a gradient costs what a solid fill does.
+            for y in clip.y..clip.y + clip.h {
+                let row = Rect { y, h: 1, ..screen };
+                let color = self.wallpaper.get(y as usize).copied();
+                damage::fill(c, clip, row, color.unwrap_or(theme.background));
+            }
             // Large IRON logo in the middle of the screen.
             let scale = 4;
             let (lw, lh) = (logo::WIDTH as i32 * scale, logo::HEIGHT as i32 * scale);
@@ -1372,6 +1693,7 @@ impl Desktop {
         }
         self.compose_bars(clip);
         self.compose_menu(clip);
+        self.compose_popup(clip);
         self.frame.paint(&[DisplayItem::ClipEnd]);
     }
 
@@ -1434,6 +1756,40 @@ impl Desktop {
         for (row, (label, _)) in MENU.iter().enumerate() {
             let y = r.y + 8 + row as i32 * MENU_ROW;
             c.draw_text(r.x + 12, y, label, theme.text, TEXT_SCALE, false);
+        }
+    }
+
+    fn compose_popup(&mut self, clip: Rect) {
+        let r = self.popup_rect();
+        let Some(popup) = &self.popup else {
+            return;
+        };
+        if damage::intersect(r, clip).is_none() {
+            return;
+        }
+        let (title, rows, selected) = popup.view();
+        let theme = &self.config.theme;
+        let c = &mut self.frame;
+        damage::fill(c, clip, r, theme.surface);
+        for e in edges(r, 2) {
+            damage::fill(c, clip, e, theme.accent);
+        }
+        let max = ((r.w - 32) / CELL_W) as usize;
+        c.draw_text(r.x + 16, r.y + 12, &title, theme.text, TEXT_SCALE, true);
+        for (i, label) in rows.iter().enumerate() {
+            let y = r.y + 8 + (i as i32 + 1) * MENU_ROW;
+            let mut fg = theme.text;
+            if i == selected {
+                let line = Rect {
+                    x: r.x + 8,
+                    y,
+                    w: r.w - 16,
+                    h: MENU_ROW,
+                };
+                damage::fill(c, clip, line, theme.accent);
+                fg = theme.background;
+            }
+            c.draw_text(r.x + 16, y + 4, &shorten(label, max), fg, TEXT_SCALE, false);
         }
     }
 
@@ -1534,6 +1890,7 @@ mod tests {
         let mut d = Desktop::new(1024, 768);
         click_item(&mut d, BarItem::Menu);
         let m = d.menu_rect().unwrap();
+        // Second row: Terminal.
         click(&mut d, m.x + 10, m.y + 4 + MENU_ROW + 2);
         assert_eq!(d.take_actions(), [Action::SpawnShell(1)]);
         assert!(d.menu.is_none());
@@ -1544,6 +1901,9 @@ mod tests {
         click_item(&mut d, BarItem::Close(1));
         assert_eq!(d.window_count(), 0);
         click_item(&mut d, BarItem::Exit);
+        for _ in 0..2 {
+            d.handle(Input::Key(Key::Enter), &mut Pages);
+        }
         assert_eq!(d.take_actions(), [Action::Hangup(1), Action::Exit]);
     }
 

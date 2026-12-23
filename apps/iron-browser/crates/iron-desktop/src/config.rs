@@ -2,6 +2,7 @@
 //! the default of that key, so a broken file never stops the desktop.
 
 use crate::keys::{ALT, SHIFT, SUPER};
+use alloc::string::String;
 use alloc::vec::Vec;
 use iron_layout::Color;
 
@@ -27,6 +28,8 @@ pub enum Command {
     Terminal,
     Browser,
     Images,
+    Launcher,
+    Files,
     Close,
     Next,
     Previous,
@@ -58,6 +61,8 @@ pub struct Bar {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
     pub background: Color,
+    /// Bottom colour of a vertical gradient wallpaper.
+    pub gradient: Option<Color>,
     pub surface: Color,
     pub accent: Color,
     pub text: Color,
@@ -79,6 +84,8 @@ pub struct Config {
     pub theme: Theme,
     /// Control byte that starts an `After` shortcut.
     pub leader: u8,
+    /// Folder of programs the launcher lists.
+    pub launcher_dir: String,
     pub keys: Vec<(Command, Chord)>,
 }
 
@@ -95,6 +102,8 @@ impl Default for Config {
         for (command, key) in [
             (Command::Browser, 'n'),
             (Command::Images, 'i'),
+            (Command::Launcher, 'd'),
+            (Command::Files, 'e'),
             (Command::Close, 'q'),
             (Command::Next, 'j'),
             (Command::Previous, 'k'),
@@ -133,6 +142,7 @@ impl Default for Config {
             },
             theme: Theme {
                 background: Color::rgb(0x0f, 0x11, 0x15),
+                gradient: None,
                 surface: Color::rgb(0x17, 0x1a, 0x21),
                 accent: Color::rgb(0xff, 0x7a, 0x1a),
                 text: Color::rgb(0xd7, 0xda, 0xe0),
@@ -140,6 +150,7 @@ impl Default for Config {
             },
             leader: 1, // ctrl-a
             keys,
+            launcher_dir: String::from("/bin"),
         }
     }
 }
@@ -246,6 +257,8 @@ fn command(name: &str) -> Option<Command> {
         "terminal" => Command::Terminal,
         "navegador" => Command::Browser,
         "imagenes" => Command::Images,
+        "lanzador" => Command::Launcher,
+        "archivos" => Command::Files,
         "cerrar" => Command::Close,
         "siguiente" => Command::Next,
         "anterior" => Command::Previous,
@@ -322,6 +335,14 @@ impl Config {
                 }
             }
             ("tema", "fondo") => color(value, &mut self.theme.background),
+            ("tema", "degradado") => {
+                let mut to = self.theme.background;
+                color(value, &mut to);
+                self.theme.gradient = value.starts_with('#').then_some(to);
+            }
+            ("lanzador", "directorio") if value.starts_with('/') => {
+                self.launcher_dir = String::from(value.trim_end_matches('/'));
+            }
             ("tema", "superficie") => color(value, &mut self.theme.surface),
             ("tema", "acento") => color(value, &mut self.theme.accent),
             ("tema", "texto") => color(value, &mut self.theme.text),
