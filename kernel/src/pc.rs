@@ -700,8 +700,9 @@ impl Keyboard {
             self.caps = !self.caps;
             return;
         }
-        if (self.alt || self.logo != 0)
-            && !self.ctrl
+        // Escape goes the same way: a lone ESC byte would look like the start
+        // of a sequence until the next key.
+        if (make == 0x01 || (self.alt || self.logo != 0) && !self.ctrl)
             && CHORDS.load(core::sync::atomic::Ordering::Relaxed)
             && self.chord(make)
         {
@@ -771,6 +772,10 @@ mod tests {
         let reported = typed(&mut keyboard, &codes);
         CHORDS.store(false, Ordering::Relaxed);
         assert_eq!(reported, "\x1b[4;0u\x1b[5;49u\x1b[0;0u");
+        CHORDS.store(true, Ordering::Relaxed);
+        let escape = typed(&mut keyboard, &[0x01, 0x81]);
+        CHORDS.store(false, Ordering::Relaxed);
+        assert_eq!(escape, "\x1b[0;27u");
     }
 
     fn typed(keyboard: &mut Keyboard, codes: &[u8]) -> String {
