@@ -12,5 +12,3 @@ mod multiboot2;
 mod efi;
 #[cfg(not(test))]
 mod loader;
-#[cfg(all(windows, not(test)))]
-mod mem;

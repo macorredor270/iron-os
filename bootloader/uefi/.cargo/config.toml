@@ -1,7 +1,2 @@
 [build]
 target = "x86_64-unknown-uefi"
-
-# Optional stand-in when the UEFI target is not installed: same PE/COFF output.
-[target.x86_64-pc-windows-msvc]
-linker = "rust-lld"
-rustflags = ["-C", "link-arg=/SUBSYSTEM:EFI_APPLICATION", "-C", "link-arg=/ENTRY:efi_main", "-C", "link-arg=/NODEFAULTLIB"]

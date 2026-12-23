@@ -7,8 +7,7 @@ Own loader, `core` only. **Written, never booted.**
 ./build.sh aarch64   # build/uefi/EFI/BOOT/BOOTAA64.EFI
 ```
 
-Needs the Rust target `<arch>-unknown-uefi`. Without it, x86-64 can be built with
-`UEFI_TARGET=x86_64-pc-windows-msvc ./build.sh` (same PE/COFF format).
+Needs the Rust target `<arch>-unknown-uefi`.
 
 Put the loader in `\EFI\BOOT\` and the kernel ELF in `\iron\iron.elf` on the same
 FAT volume. It is a normal EFI application, so other loaders can start it:

@@ -11,9 +11,8 @@ for tool in qemu-system-x86_64 mkfs.fat mmd mcopy rustup; do
 done
 [[ -r $OVMF/OVMF_CODE.4m.fd && -r $OVMF/OVMF_VARS.4m.fd ]] ||
     { echo "SKIP: UEFI boot (OVMF firmware not found in $OVMF)"; exit 0; }
-export UEFI_TARGET="${UEFI_TARGET:-x86_64-unknown-uefi}"
-rustup target list --installed | grep -qx "$UEFI_TARGET" ||
-    { echo "SKIP: UEFI boot (Rust target $UEFI_TARGET not installed)"; exit 0; }
+rustup target list --installed | grep -qx x86_64-unknown-uefi ||
+    { echo "SKIP: UEFI boot (Rust target x86_64-unknown-uefi not installed)"; exit 0; }
 
 cargo test --manifest-path bootloader/uefi/Cargo.toml --target x86_64-unknown-linux-gnu
 ./tools/build.sh >/dev/null
