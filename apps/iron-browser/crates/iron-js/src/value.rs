@@ -302,10 +302,13 @@ pub enum Proto {
     WeakMap,
     WeakSet,
     Promise,
+    /// What arrays and collections iterate with: between their iterators and
+    /// `%IteratorPrototype%`.
+    ListIterator,
 }
 
 impl Proto {
-    const COUNT: ObjId = 18;
+    const COUNT: ObjId = 19;
 
     pub const fn id(self) -> ObjId {
         self as ObjId
@@ -874,7 +877,7 @@ impl Heap {
             Object::Symbol { .. } => Some(Proto::Symbol.id()),
             Object::Buffer { proto, .. } => Some(*proto),
             Object::Typed(view) => Some(view.proto),
-            Object::Iterator(_) => Some(Proto::Iterator.id()),
+            Object::Iterator(_) => Some(Proto::ListIterator.id()),
             Object::Collection { kind, .. } => Some(kind.id()),
             Object::Coroutine { proto, .. } => Some(*proto),
         })

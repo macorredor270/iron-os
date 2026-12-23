@@ -217,7 +217,7 @@
   function* wrapped(iterator) {
     yield* { [Symbol.iterator]() { return iterator } };
   }
-  var prototype = Object.getPrototypeOf([].values());
+  var prototype = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
   Iterator.prototype = prototype;
   add(prototype, {
     constructor: Iterator,
