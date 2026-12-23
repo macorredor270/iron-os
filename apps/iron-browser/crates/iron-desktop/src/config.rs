@@ -252,24 +252,25 @@ fn chord(value: &str) -> Option<Chord> {
     }
 }
 
-/// A comma separated list; the comma itself can be a key.
-fn chords(value: &str) -> Option<Vec<Chord>> {
+/// The items of a comma separated list; the comma itself can be a key.
+pub fn split_list(value: &str) -> Vec<&str> {
     let mut list = Vec::new();
     let mut rest = value.trim();
     loop {
         let comma = rest
             .char_indices()
             .find(|&(i, c)| c == ',' && i > 0 && !rest[..i].ends_with('+'));
-        let (one, more) = match comma {
-            Some((i, _)) => (&rest[..i], Some(rest[i + 1..].trim())),
-            None => (rest, None),
+        let Some((i, _)) = comma else {
+            list.push(rest);
+            return list;
         };
-        list.push(chord(one.trim())?);
-        match more {
-            Some(more) => rest = more,
-            None => return Some(list),
-        }
+        list.push(rest[..i].trim());
+        rest = rest[i + 1..].trim();
     }
+}
+
+fn chords(value: &str) -> Option<Vec<Chord>> {
+    split_list(value).into_iter().map(chord).collect()
 }
 
 /// The value of `key` in `section`, as written.

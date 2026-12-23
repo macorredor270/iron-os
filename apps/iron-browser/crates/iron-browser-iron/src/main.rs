@@ -205,6 +205,28 @@ impl Loader for VfsLoader {
         fetched(client.fetch(&parsed, body)?)
     }
 
+    fn random(&mut self, buffer: &mut [u8]) -> bool {
+        // getrandom is in the IRON kernel's table too.
+        net::random_fill(buffer)
+    }
+
+    fn now_ms(&mut self) -> Option<u64> {
+        let now = sys::clock_gettime(1).ok()?; // CLOCK_MONOTONIC
+        Some(now.sec as u64 * 1000 + now.nsec as u64 / 1_000_000)
+    }
+
+    fn wait_fetch(&mut self) {
+        let fetches = self.fetches.waits().filter(|w| w.0 >= 0);
+        let mut fds: Vec<sys::PollFd> = fetches
+            .map(|(fd, write)| sys::PollFd {
+                fd: fd as i32,
+                events: if write { sys::POLLOUT } else { sys::POLLIN },
+                revents: 0,
+            })
+            .collect();
+        let _ = sys::ppoll(&mut fds, self.wait_limit(false));
+    }
+
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
         let parsed = match self.prepare(url) {
             Ok(parsed) => parsed,
@@ -441,7 +463,8 @@ fn interactive_with(start: &str, graphical: bool) -> i32 {
     let mut buf = [0u8; 32];
     'outer: loop {
         // Sleep until a key or socket data; no timeout unless events are left.
-        let busy = b.tick(&mut loader);
+        let tick = b.tick(&mut loader);
+        let busy = tick.redrawn;
         if busy {
             out(&b.screen());
         }
@@ -452,7 +475,11 @@ fn interactive_with(start: &str, graphical: bool) -> i32 {
         };
         let mut fds = Vec::from([watch(0, false)]);
         fds.extend(loader.socket_fds().map(|(fd, w)| watch(fd as i32, w)));
-        if sys::ppoll(&mut fds, loader.wait_limit(busy)).is_err() || fds[0].revents == 0 {
+        let wait = match (loader.wait_limit(busy), tick.next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if sys::ppoll(&mut fds, wait).is_err() || fds[0].revents == 0 {
             continue;
         }
         let n = match sys::read(0, &mut buf) {
@@ -567,7 +594,9 @@ fn dump_layout(path: Option<&str>, dump_dom: bool) -> i32 {
     };
     let (w, h) = core_engine::SELF_TEST_VIEWPORT;
     let address = format!("file://{path}");
-    match core_engine::render(&source, &Options::new(w, h, &address)) {
+    let mut loader = VfsLoader::new(None);
+    let browser = Browser::with_images(80, 25, path, &mut loader, true);
+    match core_engine::render_browser(&browser, &Options::new(w, h, &address)) {
         Ok(page) => {
             let mut text = String::new();
             if dump_dom {

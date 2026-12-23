@@ -43,6 +43,14 @@ pub struct Post {
     pub headers: Vec<(String, String)>,
 }
 
+/// What [`Browser::tick`] did and when it wants to be called again.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Tick {
+    pub redrawn: bool,
+    /// Milliseconds until the next timer; `None` when there is none.
+    pub next: Option<u64>,
+}
+
 /// Reads documents for the browser.
 pub trait Loader {
     /// Reads a local file.
@@ -50,6 +58,11 @@ pub trait Loader {
     /// Fetches an absolute http(s) URL (GET, or POST with `post`).
     fn fetch(&mut self, _url: &str, _post: Option<&Post>) -> Result<Fetched, String> {
         Err(String::from(NO_NETWORK))
+    }
+    /// Fills `buffer` from the system's random source; `false` when there is
+    /// none, and then `crypto` in pages throws.
+    fn random(&mut self, _buffer: &mut [u8]) -> bool {
+        false
     }
     /// Cookies visible to JavaScript for `url` (the `Cookie` header value).
     fn cookies(&mut self, _url: &str) -> String {
@@ -86,6 +99,16 @@ pub trait Loader {
     }
     fn poll_fetch(&mut self, _id: u32) -> Option<Result<Fetched, String>> {
         None
+    }
+    /// Monotonic milliseconds. Without them, page timers stay still once the
+    /// page has loaded.
+    fn now_ms(&mut self) -> Option<u64> {
+        None
+    }
+    /// Called between polls while every fetch is still in flight; a front end
+    /// can sleep here until a socket is readable.
+    fn wait_fetch(&mut self) {
+        core::hint::spin_loop();
     }
     /// Drops every fetch in flight.
     fn cancel_all(&mut self) {}
@@ -285,6 +308,76 @@ pub fn classify_input(input: &str) -> Target {
 /// Resolves a link `href` found on the page at `base`.
 /// Images per page, bytes downloaded per page and per image, decoded pixels
 /// per page (64 MiB of RGBA), cached images.
+/// Downloads in flight at once.
+const MAX_PARALLEL: usize = 6;
+
+/// One request through the non-blocking calls, sleeping in `wait_fetch`.
+pub(crate) fn fetch_now(
+    loader: &mut dyn Loader,
+    url: &str,
+    post: Option<&Post>,
+) -> Result<Fetched, String> {
+    const ID: u32 = u32::MAX; // `Prefetched` counts up from 0x8000_0000.
+    let started = match post {
+        Some(post) => loader.start_post(ID, url, post),
+        None => loader.start_fetch(ID, url),
+    };
+    if let Some(result) = started {
+        return result;
+    }
+    loop {
+        if let Some(result) = loader.poll_fetch(ID) {
+            return result;
+        }
+        loader.wait_fetch();
+    }
+}
+
+/// Responses to GETs made ahead of their use, by URL.
+#[derive(Default)]
+pub(crate) struct Prefetched(Vec<(String, Result<Fetched, String>)>);
+
+impl Prefetched {
+    /// Downloads `urls` side by side through `start_fetch`/`poll_fetch`.
+    pub(crate) fn new(loader: &mut dyn Loader, mut urls: Vec<String>) -> Prefetched {
+        let mut seen = alloc::collections::BTreeSet::new();
+        urls.retain(|url| seen.insert(url.clone()));
+        let mut done = Vec::with_capacity(urls.len());
+        let mut flying: Vec<(u32, String)> = Vec::new();
+        let mut rest = urls.into_iter().zip(0x8000_0000u32..).peekable();
+        while rest.peek().is_some() || !flying.is_empty() {
+            while flying.len() < MAX_PARALLEL
+                && let Some((url, id)) = rest.next()
+            {
+                match loader.start_fetch(id, &url) {
+                    Some(result) => done.push((url, result)),
+                    None => flying.push((id, url)),
+                }
+            }
+            let before = done.len();
+            flying.retain(|(id, url)| match loader.poll_fetch(*id) {
+                Some(result) => {
+                    done.push((url.clone(), result));
+                    false
+                }
+                None => true,
+            });
+            if !flying.is_empty() && before == done.len() {
+                loader.wait_fetch();
+            }
+        }
+        Prefetched(done)
+    }
+
+    /// The response for `url`, fetching it now if it was not fetched ahead.
+    pub(crate) fn fetch(&mut self, loader: &mut dyn Loader, url: &str) -> Result<Fetched, String> {
+        match self.0.iter().position(|(own, _)| own == url) {
+            Some(at) => self.0.swap_remove(at).1,
+            None => fetch_now(loader, url, None),
+        }
+    }
+}
+
 const MAX_IMAGES: usize = 64;
 const MAX_IMAGE_TOTAL: usize = 16 << 20;
 const MAX_IMAGE_BYTES: usize = 4 << 20;
@@ -718,6 +811,8 @@ pub struct Browser {
     pub load_images: bool,
     /// Decoded images of the current page.
     images: Vec<(NodeId, Rc<Image>)>,
+    /// Decoded CSS background images of the current page, by their `url()`.
+    backgrounds: Vec<(String, Rc<Image>)>,
     /// Recently fetched images (URL, image or `None` if it failed).
     image_cache: Vec<(String, Option<Rc<Image>>)>,
     /// What the page's scripts did during the last load (diagnostics).
@@ -765,6 +860,7 @@ impl Browser {
             css_cache: Vec::new(),
             load_images: images,
             images: Vec::new(),
+            backgrounds: Vec::new(),
             image_cache: Vec::new(),
             script_report: crate::scripts::ScriptReport::default(),
             js: None,
@@ -871,10 +967,10 @@ impl Browser {
             }
         }
         self.load_stylesheets(&mut dom, &url, loader);
-        self.images = if self.load_images {
+        (self.images, self.backgrounds) = if self.load_images {
             self.fetch_images(&dom, &url, loader)
         } else {
-            Vec::new()
+            Default::default()
         };
         self.url = url;
         if let Some(pushed) = &script_report.pushed {
@@ -901,6 +997,27 @@ impl Browser {
             .map(|(_, i)| i.clone())
     }
 
+    pub fn background(&self, url: &str) -> Option<Rc<Image>> {
+        self.backgrounds
+            .iter()
+            .find(|(own, _)| own == url)
+            .map(|(_, image)| image.clone())
+    }
+
+    /// The `url()`s that backgrounds of `dom` name.
+    fn background_urls(dom: &Document) -> Vec<String> {
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
+        // shortcut: media queries are matched for a 1280x720 window; load from
+        // the view's cascade if pages hide backgrounds behind other sizes.
+        let styles = iron_css::cascade_with(dom, &ua, &[author], 1280, 720);
+        styles
+            .image_urls()
+            .map(|(_, url)| String::from(url))
+            .take(MAX_IMAGES)
+            .collect()
+    }
+
     /// Downloads and decodes the page's `<img>` images (PNG, JPEG, GIF; a
     /// `data:` URL counts too), within the page limits. Images that fail
     /// keep their `alt` text.
@@ -909,12 +1026,32 @@ impl Browser {
         dom: &Document,
         page: &str,
         loader: &mut dyn Loader,
-    ) -> Vec<(NodeId, Rc<Image>)> {
+    ) -> (Vec<(NodeId, Rc<Image>)>, Vec<(String, Rc<Image>)>) {
         let base = base_href(dom)
             .and_then(|b| Url::parse(page).and_then(|u| u.join(&b)))
             .map_or_else(|| String::from(page), |u| u.to_string());
         let mut out = Vec::new();
         let (mut bytes, mut pixels) = (0usize, 0usize);
+        let css = Self::background_urls(dom);
+        let ahead = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .filter_map(|id| dom.element(id))
+            .filter(|e| e.tag == "img")
+            .filter_map(image_source)
+            .take(MAX_IMAGES)
+            .chain(css.iter().cloned())
+            .filter(|src| !src.starts_with("data:"))
+            .filter_map(|src| match resolve_href(&base, &src) {
+                Target::Network(u) => Some(u),
+                _ => None,
+            })
+            .filter(|u| {
+                let slot = partitioned(&self.url, u);
+                !self.image_cache.iter().any(|(own, _)| *own == slot)
+            })
+            .collect();
+        let mut ahead = Prefetched::new(loader, ahead);
         for id in dom.descendants(Document::ROOT) {
             let Some(e) = dom.element(id) else { continue };
             if out.len() == MAX_IMAGES || bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
@@ -934,44 +1071,64 @@ impl Browser {
                 continue;
             }
             let Some(src) = image_source(e) else { continue };
-            let image = if let Some(data) = src.strip_prefix("data:") {
-                decode_data_url(data).and_then(|d| iron_image::decode(&d).ok().map(Rc::new))
-            } else {
-                let key = match resolve_href(&base, &src) {
-                    Target::Network(u) => u,
-                    Target::File(p) => format!("file://{p}"),
-                    _ => continue,
-                };
-                let slot = partitioned(&self.url, &key);
-                if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == slot) {
-                    cached.clone()
-                } else {
-                    let data = if let Some(path) = key.strip_prefix("file://") {
-                        loader.load(path).ok()
-                    } else {
-                        loader.progress(&format!("Cargando imagen {key} …"));
-                        match loader.fetch(&key, None) {
-                            Ok(f) if f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES => {
-                                Some(f.body)
-                            }
-                            _ => None,
-                        }
-                    };
-                    bytes += data.as_ref().map_or(0, |d| d.len());
-                    let image = data.and_then(|d| iron_image::decode(&d).ok().map(Rc::new));
-                    if self.image_cache.len() == IMAGE_CACHE {
-                        self.image_cache.remove(0);
-                    }
-                    self.image_cache.push((slot, image.clone()));
-                    image
-                }
-            };
-            if let Some(image) = image {
+            if let Some(image) = self.image_at(&base, &src, &mut ahead, loader, &mut bytes) {
                 pixels += image.width * image.height;
                 out.push((id, image));
             }
         }
-        out
+        let mut backgrounds = Vec::new();
+        for src in css {
+            if bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
+                break;
+            }
+            if let Some(image) = self.image_at(&base, &src, &mut ahead, loader, &mut bytes) {
+                pixels += image.width * image.height;
+                backgrounds.push((src, image));
+            }
+        }
+        (out, backgrounds)
+    }
+
+    /// One image by address, from the cache or the network; adds what it
+    /// downloads to `bytes`.
+    fn image_at(
+        &mut self,
+        base: &str,
+        src: &str,
+        ahead: &mut Prefetched,
+        loader: &mut dyn Loader,
+        bytes: &mut usize,
+    ) -> Option<Rc<Image>> {
+        if let Some(data) = src.strip_prefix("data:") {
+            decode_data_url(data).and_then(|d| iron_image::decode(&d).ok().map(Rc::new))
+        } else {
+            let key = match resolve_href(base, src) {
+                Target::Network(u) => u,
+                Target::File(p) => format!("file://{p}"),
+                _ => return None,
+            };
+            let slot = partitioned(&self.url, &key);
+            if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == slot) {
+                cached.clone()
+            } else {
+                let data = if let Some(path) = key.strip_prefix("file://") {
+                    loader.load(path).ok()
+                } else {
+                    loader.progress(&format!("Cargando imagen {key} …"));
+                    match ahead.fetch(loader, &key) {
+                        Ok(f) if f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES => Some(f.body),
+                        _ => None,
+                    }
+                };
+                *bytes += data.as_ref().map_or(0, |d| d.len());
+                let image = data.and_then(|d| iron_image::decode(&d).ok().map(Rc::new));
+                if self.image_cache.len() == IMAGE_CACHE {
+                    self.image_cache.remove(0);
+                }
+                self.image_cache.push((slot, image.clone()));
+                image
+            }
+        }
     }
 
     /// A page showing the image at `url` (already downloaded as `data`), or
@@ -1012,6 +1169,23 @@ impl Browser {
         let base = base_href(dom)
             .and_then(|b| Url::parse(page).and_then(|u| u.join(&b)))
             .map_or_else(|| String::from(page), |u| u.to_string());
+        let ahead = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .filter_map(|id| dom.element(id))
+            .filter(|e| e.tag == "link" && is_screen_stylesheet(e))
+            .filter_map(|e| e.attr("href"))
+            .take(MAX_STYLESHEETS)
+            .filter_map(|href| match resolve_href(&base, href) {
+                Target::Network(u) => Some(u),
+                _ => None,
+            })
+            .filter(|u| {
+                let slot = partitioned(page, u);
+                !self.css_cache.iter().any(|(own, _)| *own == slot)
+            })
+            .collect();
+        let mut ahead = Prefetched::new(loader, ahead);
         let mut total = 0usize;
         let mut count = 0usize;
         for id in dom.descendants(Document::ROOT) {
@@ -1037,7 +1211,7 @@ impl Browser {
                 let css = match target {
                     Target::Network(u) => {
                         loader.progress(&format!("Cargando estilos {u} …"));
-                        match loader.fetch(&u, None) {
+                        match ahead.fetch(loader, &u) {
                             Ok(f) if f.status < 400 && !f.content_type.contains("html") => {
                                 String::from_utf8_lossy(&f.body).into_owned()
                             }
@@ -1161,7 +1335,7 @@ impl Browser {
             Target::Network(url) => {
                 loader.progress(&format!("Cargando {url} …"));
                 loader.top_level(&url);
-                match loader.fetch(&url, post.as_ref()) {
+                match fetch_now(loader, &url, post.as_ref()) {
                     Ok(f) => {
                         let ct = f.content_type.to_ascii_lowercase();
                         let image = (ct.starts_with("image/")
@@ -1326,17 +1500,39 @@ impl Browser {
     }
 
     /// One turn of the page's event loop while nothing is typed or clicked:
-    /// WebSocket messages and due timers. `true` if the page was redrawn.
-    pub fn tick(&mut self, loader: &mut dyn Loader) -> bool {
+    /// WebSocket messages and due timers. Sleep at most `Tick::next`
+    /// milliseconds (and until a socket is readable) before the next call.
+    pub fn tick(&mut self, loader: &mut dyn Loader) -> Tick {
         let Some(engine) = self.js.as_mut() else {
-            return false;
+            return Tick::default();
         };
-        if !crate::scripts::poll_sockets(engine, &mut self.dom, &self.url, loader) {
-            return false;
+        let now = loader.now_ms();
+        let turn = crate::scripts::poll_page(engine, &mut self.dom, &self.url, loader, now);
+        if !turn.ran {
+            return Tick {
+                redrawn: false,
+                next: turn.next,
+            };
+        }
+        if let Some(error) = turn.error {
+            self.message = error.chars().take(120).collect();
+        }
+        if let Some(target) = turn.navigate {
+            let next = resolve_href(&self.url, &target);
+            if matches!(next, Target::Network(_) | Target::File(_)) {
+                self.navigate(next, None, loader, 0);
+                return Tick {
+                    redrawn: true,
+                    next: Some(0),
+                };
+            }
         }
         self.forms = forms::extract(&self.dom);
         self.render();
-        true
+        Tick {
+            redrawn: true,
+            next: turn.next,
+        }
     }
 
     /// A click on any other element; only the page's scripts care.

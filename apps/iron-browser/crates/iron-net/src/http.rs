@@ -304,7 +304,7 @@ impl<C: Transport> PendingWebSocket<C> {
 
     fn fill(&mut self) -> Result<(), String> {
         let incomplete = || String::from("respuesta WebSocket incompleta");
-        let mut buf = [0u8; 4096];
+        let mut buf = alloc::vec![0u8; 4096];
         let n = self
             .stream
             .as_mut()
@@ -974,7 +974,7 @@ async fn network<C: Transport>(
     flight.write.set(false);
 
     let mut raw = Vec::new();
-    let mut buf = [0u8; 16384];
+    let mut buf = alloc::vec![0u8; 16384];
     let header_end = loop {
         if let Some(i) = find(&raw, b"\r\n\r\n") {
             break i;
@@ -1192,7 +1192,7 @@ async fn read_chunked<C: Transport>(
     flight: &Status,
 ) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
-    let mut buf = [0u8; 16384];
+    let mut buf = alloc::vec![0u8; 16384];
     let mut pos = 0;
     loop {
         // Ensure a full size line.

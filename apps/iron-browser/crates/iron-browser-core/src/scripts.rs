@@ -16,6 +16,7 @@
 //! Limits: at most [`MAX_SCRIPTS`] scripts and [`MAX_SOURCE`] bytes of source
 //! per page. A script that fails does not stop the next one.
 
+use crate::browser::Prefetched;
 use crate::websocket;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -186,7 +187,7 @@ pub fn fire(
     let mut loader = Some(loader);
     pump_fetches(engine, page_url, &mut loader);
     for _ in 0..4 {
-        match engine.run_timers() {
+        match run_timers(engine) {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
@@ -405,7 +406,8 @@ function $iron_import_classic(spec, options) { return $iron_import('', spec, opt
     };
     this.send = function (data) {
       if (this.readyState === 0) throw new Error('InvalidStateError');
-      ops.push(['send', id, String(data)]);
+      var raw = $iron_binary(data);
+      ops.push(raw === null ? ['send', id, String(data)] : ['sendb', id, raw]);
     };
     this.close = function (code) {
       if (this.readyState < 2) { this.readyState = 2; ops.push(['close', id, code || 1000]) }
@@ -487,62 +489,6 @@ function $iron_import_classic(spec, options) { return $iron_import('', spec, opt
   }
 })();
 (function () {
-  window.AbortController = function () {
-    var listeners = [];
-    var signal = {
-      aborted: false, reason: undefined, onabort: null,
-      addEventListener: function (type, f) { listeners.push(f) },
-      removeEventListener: function (type, f) { listeners = listeners.filter(function (g) { return g !== f }) },
-      throwIfAborted: function () { if (this.aborted) throw this.reason }
-    };
-    this.signal = signal;
-    this.abort = function (reason) {
-      if (signal.aborted) return;
-      signal.aborted = true;
-      signal.reason = reason === undefined ? new Error('AbortError') : reason;
-      var event = { type: 'abort', target: signal };
-      if (signal.onabort) signal.onabort(event);
-      listeners.slice().forEach(function (f) { f(event) });
-    };
-  };
-})();
-(function () {
-  function URLSearchParams(init) {
-    var list = this.list = [];
-    function decode(text) {
-      var spaced = String(text).split("+").join(" ");
-      try { return decodeURIComponent(spaced); } catch (e) { return spaced; }
-    }
-    if (typeof init === "string") {
-      var parts = (init.charAt(0) === "?" ? init.slice(1) : init).split("&");
-      for (var i = 0; i < parts.length; i++) {
-        if (!parts[i]) continue;
-        var at = parts[i].indexOf("=");
-        list.push(at < 0 ? [decode(parts[i]), ""]
-          : [decode(parts[i].slice(0, at)), decode(parts[i].slice(at + 1))]);
-      }
-    } else if (init) {
-      for (var key in init) list.push([key, String(init[key])]);
-    }
-  }
-  var p = URLSearchParams.prototype;
-  p.append = function (k, v) { this.list.push([String(k), String(v)]); };
-  p.getAll = function (k) {
-    return this.list.filter(function (e) { return e[0] === k; }).map(function (e) { return e[1]; });
-  };
-  p.get = function (k) { var all = this.getAll(k); return all.length ? all[0] : null; };
-  p.has = function (k) { return this.getAll(k).length > 0; };
-  p["delete"] = function (k) { this.list = this.list.filter(function (e) { return e[0] !== k; }); };
-  p.set = function (k, v) { this["delete"](k); this.append(k, v); };
-  p.forEach = function (f, self) {
-    for (var i = 0; i < this.list.length; i++) f.call(self, this.list[i][1], this.list[i][0], this);
-  };
-  p.toString = function () {
-    return this.list.map(function (e) {
-      return encodeURIComponent(e[0]) + "=" + encodeURIComponent(e[1]);
-    }).join("&");
-  };
-  window.URLSearchParams = URLSearchParams;
 
   // Storage lives as long as the page.
   function storage() {
@@ -721,194 +667,6 @@ function $iron_import_classic(spec, options) { return $iron_import('', spec, opt
       });
     };
   }
-  // fetch: requests wait in a queue until the host answers them after the
-  // script. Only GET is supported, and there is no CORS or cookie jar yet.
-  var fetchQueue = [];
-  var fetchSent = {};
-  function IronHeaders(headers) {
-    this._headers = headers || {};
-  }
-  IronHeaders.prototype.get = function (name) {
-    var value = this._headers[String(name).toLowerCase()];
-    return value === undefined ? null : String(value);
-  };
-  IronHeaders.prototype.has = function (name) {
-    return this._headers[String(name).toLowerCase()] !== undefined;
-  };
-  function IronResponse(status, body, url, headers) {
-    this.status = status;
-    this.ok = status >= 200 && status < 300;
-    this.url = url;
-    this.headers = new IronHeaders(headers);
-    this._body = body;
-  }
-  IronResponse.prototype.text = function () { return Promise.resolve(this._body); };
-  IronResponse.prototype.json = function () {
-    try { return Promise.resolve(JSON.parse(this._body)); }
-    catch (error) { return Promise.reject(error); }
-  };
-  IronResponse.prototype.arrayBuffer = function () {
-    var bytes = [];
-    for (var i = 0; i < this._body.length; i += 1) {
-      bytes.push(this._body.charCodeAt(i) & 255);
-    }
-    return Promise.resolve(new Uint8Array(bytes));
-  };
-  if (typeof window !== "undefined") {
-    window.Response = IronResponse;
-    window.XMLHttpRequest = IronXHR;
-    window.fetch = function (input, init) {
-      var url = typeof input === "string" ? input : String(input && input.url);
-      var options = init || {};
-      var headers = {};
-      if (options.headers) {
-        for (var name in options.headers) {
-          headers[String(name).toLowerCase()] = String(options.headers[name]);
-        }
-      }
-      return new Promise(function (resolve, reject) {
-        fetchQueue.push({
-          url: url,
-          method: options.method ? String(options.method).toUpperCase() : "GET",
-          body: options.body,
-          headers: headers,
-          resolve: resolve,
-          reject: reject
-        });
-      });
-    };
-  }
-  $iron_fetch_take = function () {
-    var out = [];
-    for (var i = 0; i < fetchQueue.length; i += 1) {
-      if (fetchSent[i]) continue;
-      fetchSent[i] = true;
-      var request = fetchQueue[i];
-      var pairs = [];
-      for (var name in (request.headers || {})) {
-        pairs.push([String(name), String(request.headers[name])]);
-      }
-      out.push([
-        i,
-        request.url,
-        request.method || "GET",
-        request.body === undefined || request.body === null ? "" : String(request.body),
-        (request.headers && request.headers["content-type"]) || "",
-        pairs
-      ]);
-    }
-    return out;
-  };
-  $iron_fetch_resolve = function (index, status, body, url, contentType, responseHeaders) {
-    var request = fetchQueue[index];
-    if (!request) return;
-    var headers = {};
-    if (responseHeaders) {
-      for (var i = 0; i < responseHeaders.length; i += 1) {
-        headers[String(responseHeaders[i][0]).toLowerCase()] = String(responseHeaders[i][1]);
-      }
-    }
-    if (contentType) headers["content-type"] = String(contentType);
-    if (request.xhr) {
-      var xhr = request.xhr;
-      xhr.status = status;
-      xhr.responseText = body;
-      xhr.response = xhr.responseType === "json" ? parseJson(body) : body;
-      xhr._responseHeaders = headers;
-      xhr.readyState = 4;
-      if (typeof xhr.onreadystatechange === "function") xhr.onreadystatechange();
-      if (typeof xhr.onload === "function") xhr.onload();
-      return;
-    }
-    // Call the stored resolver on its own: as a method of `request` it would
-    // get the wrong `this` and never settle the promise.
-    var resolve = request.resolve;
-    resolve(new IronResponse(status, body, url, headers));
-  };
-  $iron_fetch_reject = function (index, message) {
-    var request = fetchQueue[index];
-    if (!request) return;
-    if (request.xhr) {
-      var xhr = request.xhr;
-      xhr.status = 0;
-      xhr.readyState = 4;
-      if (typeof xhr.onreadystatechange === "function") xhr.onreadystatechange();
-      if (typeof xhr.onerror === "function") xhr.onerror();
-      return;
-    }
-    var reject = request.reject;
-    reject(new TypeError(message));
-  };
-
-  function parseJson(text) {
-    try { return JSON.parse(text); }
-    catch (error) { return null; }
-  }
-
-  // XMLHttpRequest (GET) shares the fetch queue; `send()` answers after the
-  // script, like a network request that is already in flight.
-  function IronXHR() {
-    this.readyState = 0;
-    this.status = 0;
-    this.responseText = "";
-    this.response = "";
-    this.responseType = "";
-    this.onload = null;
-    this.onerror = null;
-    this.onreadystatechange = null;
-    this._url = "";
-    this._method = "GET";
-    this._responseHeaders = {};
-  }
-  IronXHR.prototype.open = function (method, url) {
-    this._method = String(method || "GET");
-    this._url = String(url);
-    this.readyState = 1;
-    if (typeof this.onreadystatechange === "function") this.onreadystatechange();
-  };
-  IronXHR.prototype.setRequestHeader = function (name, value) {
-    if (!this._headers) this._headers = {};
-    this._headers[String(name).toLowerCase()] = String(value);
-  };
-  IronXHR.prototype.getAllResponseHeaders = function () {
-    var out = "";
-    for (var name in (this._responseHeaders || {})) {
-      out += name + ": " + this._responseHeaders[name] + "\r\n";
-    }
-    return out;
-  };
-  IronXHR.prototype.getResponseHeader = function (name) {
-    var value = this._responseHeaders[String(name).toLowerCase()];
-    return value === undefined ? null : value;
-  };
-  IronXHR.prototype.send = function (body) {
-    var xhr = this;
-    var method = String(xhr._method).toUpperCase();
-    if (["GET", "POST", "PUT", "PATCH", "DELETE"].indexOf(method) < 0) {
-      setTimeout(function () {
-        xhr.status = 0;
-        xhr.readyState = 4;
-        if (typeof xhr.onreadystatechange === "function") xhr.onreadystatechange();
-        if (typeof xhr.onerror === "function") xhr.onerror();
-      }, 0);
-      return;
-    }
-    var headers = xhr._headers || {};
-    if (body !== undefined && body !== null && !headers["content-type"]) {
-      headers["content-type"] = "application/x-www-form-urlencoded";
-    }
-    fetchQueue.push({
-      url: xhr._url,
-      xhr: xhr,
-      method: method,
-      body: body,
-      headers: headers
-    });
-  };
-  IronXHR.prototype.abort = function () {
-    this.readyState = 0;
-  };
-
   if (typeof window !== "undefined") {
     window.MediaKeys = function () { throw new TypeError("Illegal constructor"); };
     window.MediaKeySession = function () { throw new TypeError("Illegal constructor"); };
@@ -1149,6 +907,9 @@ fn pump_sockets(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                 }
             }
             ("send", Some(Value::Str(text))) => loader.websocket_send(id, text),
+            ("sendb", Some(Value::Str(raw))) => {
+                loader.websocket_send_binary(id, &latin1_bytes(raw))
+            }
             ("close", Some(Value::Number(code))) => loader.websocket_close(id, *code as u16),
             _ => {}
         }
@@ -1204,19 +965,85 @@ fn socket_event(
     let _ = engine.call_function(emit, Value::Undefined, args);
 }
 
-/// `pump_sockets` for a page at rest.
-pub fn poll_sockets(
+/// One round of the load's virtual timers; how many ran.
+fn run_timers(engine: &mut Engine) -> Result<usize, iron_js::JsError> {
+    let ran = engine.eval("$iron_timers(null)[0]")?;
+    Ok(match ran {
+        Value::Number(ran) => ran as usize,
+        _ => 0,
+    })
+}
+
+/// What a turn of a resting page's event loop did.
+#[derive(Default)]
+pub struct Turn {
+    /// Something ran that may have changed the page.
+    pub ran: bool,
+    /// Milliseconds until the next timer is due.
+    pub next: Option<u64>,
+    pub navigate: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Sockets and, given the host's clock, due timers of a page at rest.
+pub fn poll_page(
     engine: &mut Engine,
     dom: &mut Document,
     page_url: &str,
     loader: &mut dyn Loader,
-) -> bool {
+    now: Option<u64>,
+) -> Turn {
+    let mut turn = Turn::default();
     engine.set_host(core::mem::take(dom));
-    let ran = pump_sockets(engine, page_url, &mut Some(loader));
+    let _ = engine.eval("$iron_navigate = undefined;");
+    turn.ran = pump_sockets(engine, page_url, &mut Some(&mut *loader));
+    if let Some(now) = now {
+        match engine.eval(&format!("$iron_timers({now})")) {
+            Ok(Value::Object(result)) => {
+                let number = |at| match engine.heap().get_property(result, at) {
+                    Value::Number(number) => number,
+                    _ => -1.0,
+                };
+                turn.ran |= number("0") > 0.0;
+                turn.next = (number("1") >= 0.0).then(|| number("1") as u64);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                // Look again soon: the wait is unknown after a throw.
+                turn.ran = true;
+                turn.next = Some(4);
+                turn.error = Some(error.message);
+            }
+        }
+    }
     // Also runs the microtasks the handlers queued.
     let _ = engine.eval("");
+    if turn.ran {
+        pump_fetches(engine, page_url, &mut Some(loader));
+        if let Ok(Value::Str(url)) = engine.eval("$iron_navigate") {
+            turn.navigate = Some(url.to_string());
+        }
+    }
     *dom = engine.take_host::<Document>().unwrap_or_default();
-    ran
+    turn
+}
+
+/// Bytes passed from a script as one character each.
+fn latin1_bytes(text: &str) -> Vec<u8> {
+    text.chars().map(|c| c as u8).collect()
+}
+
+/// A response body as a script literal. What is not UTF-8 goes byte for
+/// byte, flagged so that web.js keeps it as bytes.
+fn js_body(bytes: &[u8]) -> (String, bool) {
+    let bytes = &bytes[..bytes.len().min(MAX_FETCH_BODY)];
+    match core::str::from_utf8(bytes) {
+        Ok(text) => (js_string(text), false),
+        Err(_) => {
+            let raw: String = bytes.iter().map(|&b| char::from(b)).collect();
+            (js_string(&raw), true)
+        }
+    }
 }
 
 fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
@@ -1229,6 +1056,29 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
         if requests.is_empty() {
             return;
         }
+        // The GETs of one round download side by side.
+        let ahead = requests
+            .iter()
+            .filter_map(|request| {
+                let Value::Object(pair) = request else {
+                    return None;
+                };
+                let (Value::Str(url), Value::Str(method)) = (
+                    engine.heap().get_property(*pair, "1"),
+                    engine.heap().get_property(*pair, "2"),
+                ) else {
+                    return None;
+                };
+                match resolve_source(page_url, &url) {
+                    Some(Resolved::Network(url)) if method.eq_ignore_ascii_case("GET") => Some(url),
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut ahead = match loader.as_mut() {
+            Some(loader) => Prefetched::new(&mut **loader, ahead),
+            None => Prefetched::default(),
+        };
         for request in requests {
             let Value::Object(pair) = request else {
                 continue;
@@ -1249,6 +1099,7 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                 Value::Str(body) => Some(body.to_string()),
                 _ => None,
             };
+            let binary = matches!(engine.heap().get_property(pair, "6"), Value::Bool(true));
             let content_type = match engine.heap().get_property(pair, "4") {
                 Value::Str(value) => value.to_string(),
                 _ => String::new(),
@@ -1280,13 +1131,19 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                         } else {
                             content_type.clone()
                         },
-                        body: body.clone().unwrap_or_default().into_bytes(),
+                        body: match (&body, binary) {
+                            (Some(body), true) => latin1_bytes(body),
+                            _ => body.clone().unwrap_or_default().into_bytes(),
+                        },
                         headers: headers.clone(),
                     });
                     let fetched = if supported {
-                        loader
-                            .as_mut()
-                            .and_then(|loader| loader.fetch(&target, post.as_ref()).ok())
+                        loader.as_mut().and_then(|loader| match &post {
+                            Some(post) => {
+                                crate::browser::fetch_now(&mut **loader, &target, Some(post)).ok()
+                            }
+                            None => ahead.fetch(&mut **loader, &target).ok(),
+                        })
                     } else {
                         None
                     };
@@ -1295,14 +1152,10 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                             format!("$iron_fetch_reject({index}, \"bloqueado por CORS\")")
                         }
                         Some(fetched) => {
-                            let body = String::from_utf8_lossy(
-                                &fetched.body[..fetched.body.len().min(MAX_FETCH_BODY)],
-                            )
-                            .into_owned();
+                            let (body, binary) = js_body(&fetched.body);
                             format!(
-                                "$iron_fetch_resolve({index}, {}, {}, {}, {}, {})",
+                                "$iron_fetch_resolve({index}, {}, {body}, {}, {}, {}, {binary})",
                                 fetched.status,
-                                js_string(&body),
                                 js_string(&fetched.url),
                                 js_string(&fetched.content_type),
                                 js_headers(&fetched.headers)
@@ -1324,12 +1177,9 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                 Some(Resolved::File(path)) => {
                     match loader.as_mut().and_then(|loader| loader.load(&path).ok()) {
                         Some(bytes) => {
-                            let body =
-                                String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FETCH_BODY)])
-                                    .into_owned();
+                            let (body, binary) = js_body(&bytes);
                             format!(
-                                "$iron_fetch_resolve({index}, 200, {}, {}, \"\", [])",
-                                js_string(&body),
+                                "$iron_fetch_resolve({index}, 200, {body}, {}, \"\", [], {binary})",
                                 js_string(&format!("file://{path}"))
                             )
                         }
@@ -1385,6 +1235,7 @@ fn load_script(
     page_url: &str,
     src: &str,
     loader: &mut Option<&mut dyn Loader>,
+    ahead: &mut Prefetched,
 ) -> Result<(String, String), String> {
     let target =
         resolve_source(page_url, src).ok_or_else(|| format!("no se puede resolver {src}"))?;
@@ -1394,7 +1245,14 @@ fn load_script(
     };
     let code = loader
         .as_mut()
-        .and_then(|loader| fetch_script(&mut **loader, &target))
+        .and_then(|loader| match &target {
+            Resolved::Network(url) => ahead
+                .fetch(&mut **loader, url)
+                .ok()
+                .filter(|response| response.status < 400)
+                .map(|response| String::from_utf8_lossy(&response.body).into_owned()),
+            Resolved::File(_) => fetch_script(&mut **loader, &target),
+        })
         .ok_or_else(|| format!("no se pudo cargar {src}"))?;
     Ok((code, base))
 }
@@ -1482,7 +1340,7 @@ fn fetch_module(
     let Resolved::Network(url) = target else {
         return fetch_script(loader, target);
     };
-    let response = loader.fetch(url, None).ok()?;
+    let response = crate::browser::fetch_now(loader, url, None).ok()?;
     let typed = !json || response.content_type.to_ascii_lowercase().contains("json");
     (response.status < 400 && typed && cors_allows(page_url, url, &response.headers))
         .then(|| String::from_utf8_lossy(&response.body).into_owned())
@@ -1590,6 +1448,30 @@ fn execute(
     engine.set_host(core::mem::take(dom));
     // Host APIs (EME feature detection…) before the page gets a chance to run.
     let _ = engine.eval(PRELUDE_JS);
+    if let Err(error) = engine.eval(include_str!("web.js")) {
+        report.errors.push(format!("web.js: {}", error.message));
+    }
+    // web.js keeps the timers, so they can follow the host's clock.
+    for name in [
+        "setTimeout",
+        "setInterval",
+        "requestAnimationFrame",
+        "clearTimeout",
+        "clearInterval",
+        "cancelAnimationFrame",
+    ] {
+        let function = engine.global_value(&format!("$iron_{name}"));
+        let window = engine.global_value("window");
+        engine.set_property_value(&window, name, function.clone());
+        engine.set_global_value(name, function);
+    }
+    let mut seed = [0u8; 32];
+    if loader
+        .as_mut()
+        .is_some_and(|loader| loader.random(&mut seed))
+    {
+        let _ = engine.eval(&format!("$iron_seed({seed:?});"));
+    }
     let import = engine.global_value("$iron_import_classic");
     engine.set_global_value("@@import", import);
     let initial_cookies = loader
@@ -1604,17 +1486,33 @@ fn execute(
     }
     let mut last_cookies = initial_cookies;
 
+    // External scripts download side by side and still run in document order.
+    let ahead = sources
+        .iter()
+        .filter_map(|source| match source {
+            Source::External(src) | Source::ModuleExternal(src) => {
+                match resolve_source(page_url, src) {
+                    Some(Resolved::Network(url)) => Some(url),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    let mut ahead = match loader.as_mut() {
+        Some(loader) => Prefetched::new(&mut **loader, ahead),
+        None => Prefetched::default(),
+    };
+
     let mut total = 0usize;
     for (index, source) in sources.into_iter().enumerate() {
         let loaded = match source {
             Source::Inline(code) => Ok((code, false, String::from(page_url))),
             Source::Module(code) => Ok((code, true, String::from(page_url))),
-            Source::External(src) => {
-                load_script(page_url, &src, &mut loader).map(|(code, base)| (code, false, base))
-            }
-            Source::ModuleExternal(src) => {
-                load_script(page_url, &src, &mut loader).map(|(code, base)| (code, true, base))
-            }
+            Source::External(src) => load_script(page_url, &src, &mut loader, &mut ahead)
+                .map(|(code, base)| (code, false, base)),
+            Source::ModuleExternal(src) => load_script(page_url, &src, &mut loader, &mut ahead)
+                .map(|(code, base)| (code, true, base)),
         };
         let (code, module, base) = match loaded {
             Ok(loaded) => loaded,
@@ -1673,7 +1571,7 @@ fn execute(
     // Time does not pass for the host: every pending timer is due. Run a few
     // rounds so a callback that schedules another one still gets a turn.
     for _ in 0..4 {
-        match engine.run_timers() {
+        match run_timers(&mut engine) {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
@@ -1709,7 +1607,7 @@ fn execute(
 
 fn fetch_script(loader: &mut dyn Loader, target: &Resolved) -> Option<String> {
     match target {
-        Resolved::Network(url) => match loader.fetch(url, None) {
+        Resolved::Network(url) => match crate::browser::fetch_now(loader, url, None) {
             Ok(response) if response.status < 400 => {
                 Some(String::from_utf8_lossy(&response.body).into_owned())
             }
@@ -2089,8 +1987,6 @@ fn install_globals(engine: &mut Engine, dom: &Document, page_url: &str) {
     engine.define_method(&window, "sendBeacon", beacon);
     engine.define_method(&window, "scrollTo", no_op);
     engine.define_method(&window, "matchMedia", match_media);
-    engine.define_method(&window, "requestAnimationFrame", request_animation_frame);
-    engine.define_method(&window, "cancelAnimationFrame", no_op);
     engine.define_method(&window, "getComputedStyle", get_computed_style);
 
     let ready = engine.heap_mut().alloc_array(Vec::new());
@@ -2130,22 +2026,6 @@ fn clock_now(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Valu
 
 fn beacon(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Bool(true))
-}
-
-fn request_animation_frame(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let Some(callback) = args.first().cloned() else {
-        return Ok(Value::Number(0.0));
-    };
-    Ok(Value::Number(engine.add_timer(
-        callback,
-        Vec::new(),
-        0,
-        false,
-    )))
 }
 
 fn match_media(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -3500,7 +3380,7 @@ mod external_tests {
         let url = "https://example.test/";
         let (_, engine) = run_live(&mut dom, url, &mut echo);
         let mut engine = engine.unwrap();
-        assert!(poll_sockets(&mut engine, &mut dom, url, &mut echo));
+        assert!(poll_page(&mut engine, &mut dom, url, &mut echo, None).ran);
         let out = first_element(&dom, Document::ROOT, "p").unwrap();
         assert_eq!(dom.text_content(out), "hola");
     }

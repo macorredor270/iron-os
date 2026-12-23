@@ -4,6 +4,11 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- IRON Browser: los temporizadores de la página siguen el reloj real (`requestAnimationFrame` a unos 60 Hz), los navegadores duermen hasta el siguiente y el escritorio atiende sus páginas sin sondear en bucle.
+- **IRON Browser: descargas en paralelo.** Estilos, scripts, imágenes y los GET de `fetch()` bajan de seis en seis (`start_fetch`/`poll_fetch`), sin cambiar el orden de ejecución.
+
+- **IRON Browser: APIs web.** `web.js` sustituye las versiones mínimas de `URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `FormData`, `Blob`, `fetch`, `XMLHttpRequest`, eventos, `AbortController`, `structuredClone`, `crypto` (con entropía de la interfaz, `Loader::random`), `MessageChannel`, `TextEncoder`/`TextDecoder` e `Intl` para inglés y español.
+
 ### Added
 
 - Browser: name lookup and TCP connect no longer block (addresses tried 250 ms apart); fixed the clock read on x86-32, which broke certificate dates.
@@ -12,6 +17,12 @@ All notable changes to IRON OS. Dates are UTC.
 - **IRON Browser: módulos ES de verdad.** `iron-js` analiza `import` y `export` (todas las formas estáticas, `import.meta.url`, `import()` con cualquier expresión), sustituyendo la reescritura de texto línea a línea: también los módulos minificados, con enlaces vivos, ciclos, `await` de nivel superior y una caché por página (máximo 64 módulos, contados fuera de la página). Los módulos de otro origen exigen CORS, los ciclos siguen los estados de evaluación de la especificación y `with { type: "json" }` funciona; otros atributos se rechazan.
 - **IRON Browser: campos de clase.** `iron-js` no admitía campos de clase (`x = 1`, `#x`, `static x`) ni bloques `static {}`; ya sí. `in` ve los accesores, `then(ok, error)` llama al segundo callback (antes se ignoraba), `Promise.resolve(promesa)` devuelve la misma promesa y un fallo del preludio deja de ser silencioso.
 - Networking: HTTP requests can run without blocking and in parallel (16 in all, 6 per host), cancelled on navigation; binary WebSocket send.
+- Desktop, second look round (host renders only): dithered wallpaper gradient
+  with the large logo drawn from antialiased outlines on empty workspaces, 16 px
+  icons, readable shortcut names, a notice when reboot or power off is refused,
+  and a fix for stale pixels left around hovered taskbar items.
+- IRON Browser: the graphical window runs page timers and WebSocket messages
+  while idle.
 - Desktop chrome: bars, titles, launcher, menus, file and settings windows use IRON Sans;
   the terminal keeps the monospace font.
 - Rounded items, popups and list selection; minimize and close sit inside the

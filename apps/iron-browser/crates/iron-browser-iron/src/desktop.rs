@@ -218,6 +218,7 @@ const REBOOT_MAGIC: (usize, usize) = (0xfee1_dead, 672_274_793);
 const RESTART: usize = 0x0123_4567;
 const POWER_OFF: usize = 0x4321_fedc;
 const EINVAL: isize = 22;
+const EPERM: isize = 1;
 
 /// Makes a change asked for in a file window.
 fn change_files(request: &Request) -> Result<(), String> {
@@ -322,8 +323,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     .ok();
     let (w, h) = (screen.width as i32, screen.height as i32);
     let mut desktop = Desktop::new(w, h);
-    // Bad magic changes nothing: EINVAL says the call exists and we may use it.
-    desktop.set_power(reboot((0, 0), 0) == -EINVAL);
+    // A bad magic number never reboots. Who may not is told so on use.
+    let probe = reboot((0, 0), 0);
+    desktop.set_power(probe == -EINVAL || probe == -EPERM);
     // Without the file, or with bad values in it, the defaults apply.
     if let Ok(bytes) = loader.load(CONFIG) {
         desktop.load_config(String::from_utf8_lossy(&bytes).into_owned());
@@ -371,6 +373,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                 revents: 0,
             });
         }
+        fds.extend(loader.socket_fds().map(|(fd, write)| sys::PollFd {
+            fd: fd as i32,
+            events: if write { sys::POLLOUT } else { sys::POLLIN },
+            revents: 0,
+        }));
         // Sleep until the clock changes, or a second when meters are shown.
         let mut wait = if desktop.wants_meters() || !zombies.is_empty() {
             1000
@@ -385,6 +392,14 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         // Do not sleep while a folder is still being read.
         if !listings.is_empty() {
             wait = 0;
+        }
+        // Pages in browser windows: their timers, sockets and deadlines.
+        let tick = desktop.tick_pages(loader);
+        if let Some(next) = tick.next {
+            wait = wait.min(next);
+        }
+        if let Some(limit) = loader.wait_limit(tick.redrawn) {
+            wait = wait.min(limit);
         }
         let _ = sys::ppoll(&mut fds, Some(wait));
         if let Ok(t) = sys::clock_gettime(CLOCK_MONOTONIC) {
@@ -522,7 +537,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     };
                     sync();
                     let code = reboot(REBOOT_MAGIC, command);
-                    desktop.notify(&format!("No se pudo reiniciar o apagar ({code})"));
+                    if code == -EPERM {
+                        desktop.notify("Solo el administrador puede reiniciar o apagar");
+                    } else {
+                        desktop.notify(&format!("No se pudo reiniciar o apagar ({code})"));
+                    }
                 }
                 Action::Files(id, Request::List(path)) => {
                     // A newer listing replaces the one still running.
