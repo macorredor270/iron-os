@@ -577,7 +577,8 @@ impl Heap {
                     if let Some((_, value, _)) = plain.props.iter().find(|(name, ..)| name == key) {
                         return value.clone();
                     }
-                    if key == "toString" || key == "hasOwnProperty" {
+                    // Only once the prototype chain has nothing of its own.
+                    if plain.prototype.is_none() && (key == "toString" || key == "hasOwnProperty") {
                         return self.wrapper_method("@@object").unwrap_or(Value::Undefined);
                     }
                     if let Some(primitive) = plain.props.iter().find(|(name, ..)| name == "$prim") {

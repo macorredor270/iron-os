@@ -70,6 +70,66 @@ const MAX_FETCH_BODY: usize = 1024 * 1024;
 /// `NotSupportedError` — the same answer a browser without those CDMs gives.
 const PRELUDE_JS: &str = r##"
 (function () {
+  function URLSearchParams(init) {
+    var list = this.list = [];
+    function decode(text) {
+      var spaced = String(text).split("+").join(" ");
+      try { return decodeURIComponent(spaced); } catch (e) { return spaced; }
+    }
+    if (typeof init === "string") {
+      var parts = (init.charAt(0) === "?" ? init.slice(1) : init).split("&");
+      for (var i = 0; i < parts.length; i++) {
+        if (!parts[i]) continue;
+        var at = parts[i].indexOf("=");
+        list.push(at < 0 ? [decode(parts[i]), ""]
+          : [decode(parts[i].slice(0, at)), decode(parts[i].slice(at + 1))]);
+      }
+    } else if (init) {
+      for (var key in init) list.push([key, String(init[key])]);
+    }
+  }
+  var p = URLSearchParams.prototype;
+  p.append = function (k, v) { this.list.push([String(k), String(v)]); };
+  p.getAll = function (k) {
+    return this.list.filter(function (e) { return e[0] === k; }).map(function (e) { return e[1]; });
+  };
+  p.get = function (k) { var all = this.getAll(k); return all.length ? all[0] : null; };
+  p.has = function (k) { return this.getAll(k).length > 0; };
+  p["delete"] = function (k) { this.list = this.list.filter(function (e) { return e[0] !== k; }); };
+  p.set = function (k, v) { this["delete"](k); this.append(k, v); };
+  p.forEach = function (f, self) {
+    for (var i = 0; i < this.list.length; i++) f.call(self, this.list[i][1], this.list[i][0], this);
+  };
+  p.toString = function () {
+    return this.list.map(function (e) {
+      return encodeURIComponent(e[0]) + "=" + encodeURIComponent(e[1]);
+    }).join("&");
+  };
+  window.URLSearchParams = URLSearchParams;
+
+  // Storage lives as long as the page.
+  function storage() {
+    var data = new Map();
+    return {
+      getItem: function (k) { return data.has(String(k)) ? data.get(String(k)) : null; },
+      setItem: function (k, v) { data.set(String(k), String(v)); },
+      removeItem: function (k) { data["delete"](String(k)); },
+      clear: function () { data = new Map(); }
+    };
+  }
+  window.localStorage = storage();
+  window.sessionStorage = storage();
+
+  // Interface objects that polyfills read `.prototype` from.
+  var names = ["EventTarget", "Node", "Element", "HTMLElement", "HTMLFormElement",
+    "HTMLInputElement", "HTMLAnchorElement", "HTMLImageElement", "HTMLScriptElement",
+    "SVGElement", "Event", "Window", "Document"];
+  for (var n = 0; n < names.length; n++) {
+    if (!window[names[n]]) window[names[n]] = function () {};
+  }
+  window.queueMicrotask = function (f) { Promise.resolve().then(f); };
+})();
+(function () {
   function failure(name, message) {
     var error = new Error(message || ("The key system '" + name + "' is not supported"));
     error.name = name;
@@ -1841,6 +1901,13 @@ fn element_object(engine: &mut Engine, id: NodeId) -> Value {
     engine.define_setter(&object, "id", set_id);
     engine.define_getter(&object, "tagName", get_tag_name);
 
+    // shortcut: inline style written by scripts is not reflected in the DOM.
+    let style = engine.create_object();
+    engine.define_method(&style, "setProperty", no_op);
+    engine.define_method(&style, "removeProperty", empty_string);
+    engine.define_method(&style, "getPropertyValue", empty_string);
+    engine.set_property_value(&object, "style", style);
+
     let class_list = engine.create_object();
     engine.set_host_handle(&class_list, id.0 as u64);
     engine.define_method(&class_list, "add", class_add);
@@ -2575,5 +2642,26 @@ mod external_tests {
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
         assert_eq!(dom.text_content(a), "cargado");
+    }
+
+    #[test]
+    fn web_apis_that_real_sites_use() {
+        let mut dom = iron_html::parse(
+            "<p id='a'></p><script>var q = new URLSearchParams('?q=a+b%26c&x=1');\
+             localStorage.setItem('k', q.get('q'));\
+             document.documentElement.style.removeProperty('color');\
+             Element.prototype.marker = 1;\
+             document.getElementById('a').textContent = localStorage.getItem('k') + '|' + q.toString();\
+             </script>",
+        )
+        .unwrap();
+        let report = run_inline(&mut dom, "https://example.test/");
+        assert_eq!(report.errors, Vec::<String>::new());
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|id| dom.element(*id).is_some_and(|e| e.tag == "p"))
+            .unwrap();
+        assert_eq!(dom.text_content(a), "a b&c|q=a%20b%26c&x=1");
     }
 }
