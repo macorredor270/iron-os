@@ -293,6 +293,92 @@ impl V6 {
     }
 }
 
+/// Datagrams being reassembled at once, and how long one may take.
+const REASSEMBLY_MAX: usize = 4;
+const REASSEMBLY_MS: u64 = 60_000;
+
+/// An IPv6 datagram with fragments still missing.
+struct Datagram {
+    key: (Ipv6, Ipv6, u32),
+    since: u64,
+    next: u8,
+    data: Vec<u8>,
+    /// Byte ranges received so far.
+    have: Vec<(usize, usize)>,
+    total: Option<usize>,
+}
+
+/// Takes one fragment (starting at its fragment header) and returns the next
+/// header and payload once the datagram is complete. Memory is bounded by
+/// `REASSEMBLY_MAX` datagrams of at most 64 KiB; the oldest is dropped first.
+fn reassemble(
+    list: &mut Vec<Datagram>,
+    now: u64,
+    src: Ipv6,
+    dst: Ipv6,
+    fragment: &[u8],
+) -> Option<(u8, Vec<u8>)> {
+    list.retain(|d| now.saturating_sub(d.since) < REASSEMBLY_MS);
+    if fragment.len() < 8 {
+        return None;
+    }
+    let next = fragment[0];
+    let field = be16(fragment, 2);
+    let (start, more) = ((field & 0xfff8) as usize, field & 1 != 0);
+    let data = &fragment[8..];
+    let end = start + data.len();
+    if start == 0 && !more {
+        return Some((next, data.to_vec())); // atomic fragment (RFC 6946)
+    }
+    if data.is_empty() || end > 0xffff || (more && !data.len().is_multiple_of(8)) {
+        return None;
+    }
+    let key = (src, dst, be32(fragment, 4));
+    let i = match list.iter().position(|d| d.key == key) {
+        Some(i) => i,
+        None => {
+            if list.len() >= REASSEMBLY_MAX {
+                list.remove(0);
+            }
+            list.push(Datagram {
+                key,
+                since: now,
+                next,
+                data: Vec::new(),
+                have: Vec::new(),
+                total: None,
+            });
+            list.len() - 1
+        }
+    };
+    let d = &mut list[i];
+    // Overlaps and contradictory lengths discard the whole datagram (RFC 5722).
+    if d.have.iter().any(|&(a, b)| start < b && a < end)
+        || d.total.is_some_and(|t| end > t || !more)
+        || (!more && d.data.len() > end)
+    {
+        list.remove(i);
+        return None;
+    }
+    if d.data.len() < end {
+        d.data.resize(end, 0);
+    }
+    d.data[start..end].copy_from_slice(data);
+    d.have.push((start, end));
+    if start == 0 {
+        d.next = next;
+    }
+    if !more {
+        d.total = Some(end);
+    }
+    let received: usize = d.have.iter().map(|&(a, b)| b - a).sum();
+    if d.total != Some(received) {
+        return None;
+    }
+    let d = list.remove(i);
+    Some((d.next, d.data))
+}
+
 /// 40-byte IPv6 header (no extension headers).
 fn ipv6_header(src: Ipv6, dst: Ipv6, next: u8, payload_len: u16) -> Vec<u8> {
     let mut header = vec![0x60, 0, 0, 0];
@@ -808,6 +894,7 @@ struct Stack {
     arp: Vec<(Ip, Mac)>,
     /// IP packets waiting for an ARP answer: (next hop, packet).
     arp_wait: Vec<(Ip, Vec<u8>, u64)>,
+    reassembly: Vec<Datagram>,
     sockets: Vec<Socket>,
     next_port: u16,
     ip_id: u16,
@@ -1164,9 +1251,6 @@ impl Stack {
                 if total > p.len() {
                     return;
                 }
-                if p[6] == 44 {
-                    return; // fragment extension header: not supported
-                }
                 let dst: Ipv6 = p[24..40].try_into().unwrap();
                 if !self.v6.accepts(dst) {
                     return;
@@ -1175,8 +1259,23 @@ impl Stack {
                 if src != ANY6 && (is_link_local6(src) || self.v6.on_link(src)) {
                     self.v6.learn(src, f[6..12].try_into().unwrap());
                 }
-                let body = &p[40..total];
-                match p[6] {
+                let mut next = p[6];
+                let mut body = &p[40..total];
+                let whole;
+                // Only a fragment header right after the fixed header is handled.
+                if next == 44 {
+                    let now = (self.now)();
+                    let Some(done) = reassemble(&mut self.reassembly, now, src, dst, body) else {
+                        return;
+                    };
+                    (next, whole) = done;
+                    body = &whole;
+                    // RFC 6980: neighbour discovery must not be fragmented.
+                    if next == 58 && matches!(whole.first(), Some(133..=137)) {
+                        return;
+                    }
+                }
+                match next {
                     58 => {
                         let kind = body.first().copied().unwrap_or(0);
                         // Neighbour discovery must arrive with hop limit 255.
@@ -1186,7 +1285,7 @@ impl Stack {
                         self.icmp6_input(dst, src, body)
                     }
                     6 | 17 if !is_multicast6(dst) => {
-                        if p[6] == 6 {
+                        if next == 6 {
                             self.tcp_input(Addr::V6(dst), Addr::V6(src), body)
                         } else {
                             self.udp_input(Addr::V6(dst), Addr::V6(src), body)
@@ -1982,6 +2081,7 @@ pub fn init(
         dns: [0; 4],
         arp: Vec::new(),
         arp_wait: Vec::new(),
+        reassembly: Vec::new(),
         sockets: Vec::new(),
         next_port: 49152 + (now_ms() % 10000) as u16,
         ip_id: 1,
@@ -3011,6 +3111,27 @@ mod tests {
         t.snd_nxt = 7;
         assert_eq!(t.rst_check(0x04, 100, 7), Rst::Ignore);
         assert_eq!(t.rst_check(0x14, 0, 7), Rst::Accept);
+    }
+
+    #[test]
+    fn ipv6_fragments_reassemble_and_overlaps_are_dropped() {
+        let frag = |offset: u16, more: u16, data: &[u8]| {
+            let mut f = vec![17, 0];
+            f.extend_from_slice(&(offset | more).to_be_bytes());
+            f.extend_from_slice(&[0, 0, 0, 9]);
+            f.extend_from_slice(data);
+            f
+        };
+        let mut list = Vec::new();
+        let mut put = |f: Vec<u8>| reassemble(&mut list, 0, ANY6, LOOPBACK6, &f);
+        assert_eq!(put(frag(8, 0, b"tail")), None);
+        assert_eq!(
+            put(frag(0, 1, b"01234567")),
+            Some((17, b"01234567tail".to_vec()))
+        );
+        assert_eq!(put(frag(0, 1, b"01234567")), None);
+        assert_eq!(put(frag(0, 1, b"01234567")), None); // overlap: dropped
+        assert!(list.is_empty());
     }
 
     #[test]
