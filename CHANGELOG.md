@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **IRON Browser: CSS de sitios modernos.** `calc()` con unidades mezcladas; `::before`/`::after` con `content` (solo texto, sin caja propia); `transform` con `translate` (no en `inline-block` ni tablas) y `scale` (solo pintado); fondos `linear-gradient` (ángulos redondeados al lado más cercano). `var()` y `@media` anidados tienen límites de profundidad y tamaño frente a CSS hostil.
+
 - **IRON Browser: sintaxis de google.com y duckduckgo.com.** `iron-js` acepta `in` en inicializadores de `var`, expresiones `async function`, métodos `async` de clase, `do … while` sin `;`, asignación por desestructuración, `new.target` (aproximado como `this.constructor`) y etiquetas en bucles (`break`/`continue`). `iron-css` ya no entra en pánico con un bloque sin cerrar que acaba en un carácter multibyte. Añadidos `eval`, `Function`, `URLSearchParams`, `localStorage`/`sessionStorage` (mientras dura la página), objetos de interfaz (`Element`, `Node`…), `element.style` (sin reflejo en el DOM) y `queueMicrotask`; los `toString` propios de un prototipo ya no quedan tapados. Runner local de test262 (`language`+`built-ins`): 25,5 %. La búsqueda todavía no es usable.
 
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.

@@ -24,6 +24,7 @@
 extern crate alloc;
 
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -652,6 +653,8 @@ pub enum Combinator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selector {
     pub parts: Vec<(Combinator, Compound)>,
+    /// `::before` (`Some(false)`) or `::after` (`Some(true)`).
+    pub pseudo: Option<bool>,
 }
 
 /// (ids, classes, types), compared lexicographically.
@@ -748,6 +751,26 @@ fn parse_compound(text: &str) -> Option<Compound> {
 }
 
 pub fn parse_selector(text: &str) -> Option<Selector> {
+    let mut text = String::from(text.trim());
+    let mut pseudo = None;
+    for (name, after) in [("before", false), ("after", true)] {
+        let cut = text.len().saturating_sub(name.len());
+        if text
+            .get(cut..)
+            .is_some_and(|t| t.eq_ignore_ascii_case(name))
+            && text[..cut].ends_with(':')
+        {
+            text.truncate(cut - 1);
+            if text.ends_with(':') {
+                text.pop();
+            }
+            if text.is_empty() || text.ends_with([' ', '>']) {
+                text.push('*');
+            }
+            pseudo = Some(after);
+            break;
+        }
+    }
     let spaced = text.replace('>', " > ");
     let mut parts: Vec<(Combinator, Compound)> = Vec::new();
     let mut pending = Combinator::Descendant;
@@ -779,7 +802,7 @@ pub fn parse_selector(text: &str) -> Option<Selector> {
             (combinator, parts[n - 1 - k].1.clone())
         })
         .collect();
-    Some(Selector { parts: out })
+    Some(Selector { parts: out, pseudo })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1325,6 +1348,11 @@ pub struct ComputedStyle {
     pub object_fit: ObjectFit,
     /// `box-shadow` (one outer shadow; `None` when there is none).
     pub shadow: Option<BoxShadow>,
+    pub gradient: Option<Gradient>,
+    /// `transform: translate()`; percentages are of the box itself.
+    pub translate: [Length; 2],
+    /// `transform: scale()` in thousandths.
+    pub scale: [i32; 2],
     /// `display: grid`: children are placed in the columns below.
     pub grid_container: bool,
     /// `grid-template-columns` (up to six tracks).
@@ -1398,6 +1426,9 @@ impl ComputedStyle {
         height: Length::Auto,
         object_fit: ObjectFit::Fill,
         shadow: None,
+        gradient: None,
+        translate: [Length::Px(0); 2],
+        scale: [1000; 2],
         grid_container: false,
         grid_columns: [GridTrack::AUTO; 6],
         grid_column_count: 0,
@@ -1604,7 +1635,15 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 style.color = c;
             }
         }
+        "transform" => (style.translate, style.scale) = parse_transform(value, em),
+        "background-image" => style.gradient = parse_gradient(value),
+        "background" if lower.contains("linear-gradient(") => {
+            style.gradient = parse_gradient(value);
+        }
         "background" | "background-color" => {
+            if name == "background" {
+                style.gradient = None;
+            }
             // Colour functions contain spaces: try them whole first.
             let function = lower
                 .find("rgb")
@@ -2044,7 +2083,14 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
             style.grid_row_span = source.grid_row_span;
         }
         "color" => style.color = source.color,
-        "background" | "background-color" => style.background = source.background,
+        "background" | "background-color" => {
+            style.background = source.background;
+            if name == "background" {
+                style.gradient = source.gradient;
+            }
+        }
+        "background-image" => style.gradient = source.gradient,
+        "transform" => (style.translate, style.scale) = (source.translate, source.scale),
         "font-size" => style.font_size = source.font_size,
         "line-height" => style.line_height = source.line_height,
         "font-weight" => style.bold = source.bold,
@@ -2100,9 +2146,17 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
 #[derive(Debug, Clone)]
 pub struct StyleMap {
     styles: Vec<Option<ComputedStyle>>,
+    /// Generated `::before` / `::after` boxes by (node, is after).
+    pseudo: BTreeMap<(usize, bool), (ComputedStyle, String)>,
 }
 
 impl StyleMap {
+    /// Style and text of `node`'s `::after` (`after`) or `::before`.
+    pub fn pseudo(&self, node: NodeId, after: bool) -> Option<(&ComputedStyle, &str)> {
+        let (style, text) = self.pseudo.get(&(node.0, after))?;
+        Some((style, text))
+    }
+
     pub fn get(&self, node: NodeId) -> Option<&ComputedStyle> {
         self.styles.get(node.0).and_then(Option::as_ref)
     }
@@ -2110,7 +2164,10 @@ impl StyleMap {
     /// Mutable access to every computed style (used by presentation modes
     /// such as the text-mode browser, which uses one uniform font size).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
-        self.styles.iter_mut().flatten()
+        self.styles
+            .iter_mut()
+            .flatten()
+            .chain(self.pseudo.values_mut().map(|(style, _)| style))
     }
 }
 
@@ -2303,6 +2360,175 @@ fn substitute_vars(value: &str, vars: &[(String, String)], depth: u8) -> Option<
 /// Longest value `var()` expansion may produce.
 const MAX_VALUE: usize = 16 * 1024;
 
+/// The text of a `content` value: quoted strings and `attr()`. `None` when no
+/// box is generated (`none`, `normal`, or only unsupported functions).
+fn parse_content(
+    value: &str,
+    vars: &[(String, String)],
+    element: &iron_dom::ElementData,
+) -> Option<String> {
+    let value = substitute_vars(value, vars, 0)?;
+    let mut rest = value.trim_start();
+    let mut out = None::<String>;
+    while let Some(first) = rest.chars().next() {
+        if first == '"' || first == '\'' {
+            let text = out.get_or_insert_default();
+            let mut chars = rest[1..].chars();
+            while let Some(c) = chars.next() {
+                if c == first {
+                    break;
+                }
+                if c != '\\' {
+                    text.push(c);
+                    continue;
+                }
+                let tail = chars.as_str();
+                let hex = tail
+                    .bytes()
+                    .take(6)
+                    .take_while(u8::is_ascii_hexdigit)
+                    .count();
+                if hex == 0 {
+                    text.extend(chars.next());
+                    continue;
+                }
+                let code = u32::from_str_radix(&tail[..hex], 16).unwrap_or(0);
+                text.extend(char::from_u32(code));
+                chars = tail[hex..]
+                    .strip_prefix(' ')
+                    .unwrap_or(&tail[hex..])
+                    .chars();
+            }
+            rest = chars.as_str().trim_start();
+        } else if let Some(inner) = rest.strip_prefix("attr(") {
+            let (name, tail) = inner.split_once(')')?;
+            out.get_or_insert_default()
+                .push_str(element.attr(name.trim()).unwrap_or(""));
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// `translate*()` and `scale*()` from a `transform` value; other functions
+/// (rotate, skew, matrix) are ignored.
+fn parse_transform(value: &str, em_px: i32) -> ([Length; 2], [i32; 2]) {
+    let mut translate = [Length::Px(0); 2];
+    let mut scale = [1000; 2];
+    for function in value.split(')') {
+        let Some((name, args)) = function.split_once('(') else {
+            continue;
+        };
+        let mut args = args.split(',').map(str::trim);
+        let (a, b) = (args.next().unwrap_or(""), args.next());
+        let length = |t: &str| parse_length(t, em_px, false).unwrap_or(Length::Px(0));
+        let factor = |t: &str| match parse_number(t) {
+            Some((n, "")) => n,
+            Some((n, "%")) => n / 100,
+            _ => 1000,
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "translate" | "translate3d" => {
+                translate = [length(a), b.map_or(Length::Px(0), length)];
+            }
+            "translatex" => translate[0] = length(a),
+            "translatey" => translate[1] = length(a),
+            "scale" | "scale3d" => scale = [factor(a), factor(b.unwrap_or(a))],
+            "scalex" => scale[0] = factor(a),
+            "scaley" => scale[1] = factor(a),
+            _ => {}
+        }
+    }
+    (translate, scale)
+}
+
+/// Most color stops a gradient keeps.
+const MAX_STOPS: usize = 8;
+
+/// A `linear-gradient()` background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gradient {
+    /// Where it points: 0 top, 1 right, 2 bottom, 3 left.
+    pub toward: u8,
+    /// Color and position (thousandths of a percent), in order.
+    pub stops: [(Color, i32); MAX_STOPS],
+    pub len: u8,
+}
+
+fn parse_gradient(value: &str) -> Option<Gradient> {
+    let lower = value.to_ascii_lowercase();
+    let start = lower.find("linear-gradient(")? + "linear-gradient(".len();
+    let mut args = Vec::new();
+    let (mut depth, mut from) = (0usize, start);
+    for (i, b) in lower.bytes().enumerate().skip(start) {
+        match b {
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b',' | b')' if depth == 0 => {
+                args.push(lower[from..i].trim());
+                from = i + 1;
+                if b == b')' {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    // shortcut: angles snap to the nearest side; draw true diagonals when a
+    // page visibly needs them.
+    let first = *args.first()?;
+    let toward = if let Some(side) = first.strip_prefix("to ") {
+        Some(match side.split_ascii_whitespace().next()? {
+            "top" => 0,
+            "right" => 1,
+            "left" => 3,
+            _ => 2,
+        })
+    } else if let Some((n, "deg")) = parse_number(first) {
+        Some(((n.rem_euclid(360_000) + 45_000) / 90_000 % 4) as u8)
+    } else {
+        None
+    };
+    let mut colors: Vec<(Color, Option<i32>)> = Vec::new();
+    for arg in args.iter().skip(usize::from(toward.is_some())) {
+        let (color, position) = match arg.rsplit_once(char::is_whitespace) {
+            Some((color, p)) if !p.ends_with(')') => (
+                color.trim(),
+                parse_number(p).and_then(|(n, unit)| (unit == "%").then_some(n)),
+            ),
+            _ => (*arg, None),
+        };
+        if colors.len() < MAX_STOPS {
+            colors.push((parse_color(color)?, position));
+        }
+    }
+    let n = colors.len();
+    if n < 2 {
+        return None;
+    }
+    colors[0].1.get_or_insert(0);
+    colors[n - 1].1.get_or_insert(100_000);
+    let mut stops = [(Color::TRANSPARENT, 0); MAX_STOPS];
+    let mut last = 0;
+    for i in 0..n {
+        let position = colors[i].1.unwrap_or_else(|| {
+            // Spread unplaced stops up to the next placed one.
+            let gap = colors[i..].iter().position(|c| c.1.is_some()).unwrap_or(0);
+            let next = colors[i + gap].1.unwrap_or(100_000);
+            last + (next - last) / (gap as i32 + 1)
+        });
+        last = position.clamp(last, 100_000);
+        stops[i] = (colors[i].0, last);
+    }
+    Some(Gradient {
+        toward: toward.unwrap_or(2),
+        stops,
+        len: n as u8,
+    })
+}
+
 /// Applies one declaration, substituting CSS custom properties first.
 fn apply_declaration(
     style: &mut ComputedStyle,
@@ -2351,6 +2577,7 @@ pub fn cascade_with(
     let mut styles: Vec<Option<ComputedStyle>> = alloc::vec![None; doc.len()];
     // Inherited custom properties per node, in cascade order (later wins).
     let mut custom: Vec<Vec<(String, String)>> = alloc::vec![Vec::new(); doc.len()];
+    let mut pseudo = BTreeMap::new();
     for node in doc.descendants(Document::ROOT) {
         let Some(element) = doc.element(node) else {
             continue;
@@ -2361,6 +2588,8 @@ pub fn cascade_with(
             .unwrap_or(ComputedStyle::INITIAL);
         // (level, specificity, order) → declaration.
         let mut matched: Vec<((Level, Specificity, usize), &Declaration)> = Vec::new();
+        let mut generated: [Vec<((Level, Specificity, usize), &Declaration)>; 2] =
+            [Vec::new(), Vec::new()];
         let mut order = 0usize;
         let sheets = core::iter::once((Level::UserAgent, user_agent))
             .chain(author.iter().map(|s| (Level::Author, s)));
@@ -2372,20 +2601,25 @@ pub fn cascade_with(
                     continue;
                 }
                 order += 1;
-                let best = rule
-                    .selectors
-                    .iter()
-                    .filter(|s| s.matches(doc, node))
-                    .map(Selector::specificity)
-                    .max();
-                if let Some(spec) = best {
+                for target in [None, Some(false), Some(true)] {
+                    let best = rule
+                        .selectors
+                        .iter()
+                        .filter(|s| s.pseudo == target && s.matches(doc, node))
+                        .map(Selector::specificity)
+                        .max();
+                    let Some(spec) = best else { continue };
+                    let list = match target {
+                        None => &mut matched,
+                        Some(after) => &mut generated[usize::from(after)],
+                    };
                     for d in &rule.declarations {
                         let lvl = if d.important && level == Level::Author {
                             Level::AuthorImportant
                         } else {
                             level
                         };
-                        matched.push(((lvl, spec, order), d));
+                        list.push(((lvl, spec, order), d));
                     }
                 }
             }
@@ -2445,10 +2679,27 @@ pub fn cascade_with(
                 side.color = Some(style.color);
             }
         }
+        for (after, mut list) in [false, true].into_iter().zip(generated) {
+            list.sort_by_key(|(key, _)| *key);
+            let Some(text) = list
+                .iter()
+                .rev()
+                .find(|(_, d)| d.name == "content")
+                .and_then(|(_, d)| parse_content(&d.value, &vars, element))
+            else {
+                continue;
+            };
+            let mut own = ComputedStyle::inherit_from(&style);
+            list.sort_by_key(|(key, d)| (d.name != "font-size", *key));
+            for (_, d) in list.iter().filter(|(_, d)| !d.name.starts_with("--")) {
+                apply_declaration(&mut own, &style, &vars, d);
+            }
+            pseudo.insert((node.0, after), (own, text));
+        }
         styles[node.0] = Some(style);
         custom[node.0] = vars;
     }
-    StyleMap { styles }
+    StyleMap { styles, pseudo }
 }
 
 #[cfg(test)]
@@ -2532,6 +2783,30 @@ mod tests {
         assert!(vars.iter().all(|(_, v)| v.len() <= MAX_VALUE));
         let sheet = "@media screen,print {".repeat(20_000) + "p { color: red }";
         assert!(parse_stylesheet(&sheet).rules.is_empty());
+    }
+
+    #[test]
+    fn before_and_after_generate_content() {
+        let (d, ids) = doc(&[("p", "", "")]);
+        let sheet = parse_stylesheet(
+            "p::before { content: '\\201C x'; color: #ff0000 } p:after { content: none }",
+        );
+        let map = cascade(&d, &sheet, &[]);
+        let (style, text) = map.pseudo(ids[0], false).unwrap();
+        assert_eq!(text, "\u{201C}x");
+        assert_eq!(style.color, Color::rgb(255, 0, 0));
+        assert!(map.pseudo(ids[0], true).is_none());
+    }
+
+    #[test]
+    fn transform_and_gradient_parse() {
+        let (translate, scale) = parse_transform("translateX(-100%) scale(1.5)", 16);
+        assert_eq!(translate, [Length::Percent(-100_000), Length::Px(0)]);
+        assert_eq!(scale, [1500, 1500]);
+        let g = parse_gradient("linear-gradient(90deg, #000, rgb(1, 2, 3), #fff 80%)").unwrap();
+        assert_eq!((g.toward, g.len), (1, 3));
+        assert_eq!(g.stops[1], (Color::rgb(1, 2, 3), 40_000));
+        assert!(parse_gradient("linear-gradient(red)").is_none());
     }
 
     #[test]

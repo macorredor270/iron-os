@@ -807,3 +807,16 @@ fn rowspan_keeps_later_cells_in_their_columns() {
         "the second row continues after the spanned cell"
     );
 }
+
+#[test]
+fn generated_content_and_translate_reach_layout() {
+    let doc = iron_html_like("<div class=\"a\">mid</div><div class=\"b\">side</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block; width: 100px } .a::before { content: 'pre ' } \
+         .b { transform: translateX(-100%) }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("pre"), "{dump}");
+    assert!(dump.contains("-100"), "{dump}");
+}

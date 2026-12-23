@@ -36,8 +36,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 pub use iron_css::{
-    Align, Color, ComputedStyle, Display, GridTrack, Justify, Length, ObjectFit, Position,
-    StyleMap, TextAlign, VerticalAlign, WhiteSpace,
+    Align, Color, ComputedStyle, Display, Gradient, GridTrack, Justify, Length, ObjectFit,
+    Position, StyleMap, TextAlign, VerticalAlign, WhiteSpace,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 
@@ -439,11 +439,46 @@ fn collect_inline(
                     paint.link
                 },
             };
+            push_generated(ctx, node, false, paint, out);
             for &child in doc.children(node) {
                 collect_inline(ctx, child, style, paint, out);
             }
+            push_generated(ctx, node, true, paint, out);
         }
         _ => {}
+    }
+}
+
+/// Adds the text of `node`'s `::before` or `::after`.
+// shortcut: generated boxes are text only (no size, position or border of
+// their own) and are not added to flex or grid containers.
+fn push_generated(
+    ctx: &Ctx<'_>,
+    node: NodeId,
+    after: bool,
+    mut paint: InlinePaint,
+    out: &mut Vec<Inline>,
+) {
+    let Some((style, text)) = ctx.styles.pseudo(node, after) else {
+        return;
+    };
+    if style.display == Display::None || style.out_of_flow() || text.is_empty() {
+        return;
+    }
+    if !style.background.is_transparent() {
+        paint.background = style.background;
+    }
+    let block = is_block(style);
+    if block && after && !out.is_empty() {
+        out.push(Inline::Break(*style));
+    }
+    out.push(Inline::Text {
+        text: String::from(text),
+        style: *style,
+        paint,
+    });
+    if block && !after {
+        out.push(Inline::Break(*style));
     }
 }
 
@@ -472,6 +507,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         background: Color::TRANSPARENT,
         link: link_of(doc, node),
     };
+    push_generated(ctx, node, false, paint, &mut run);
     for &child in doc.children(node) {
         if styles
             .get(child)
@@ -503,6 +539,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
             collect_inline(ctx, child, &style, paint, &mut run);
         }
     }
+    push_generated(ctx, node, true, paint, &mut run);
     flush(&mut run, &mut out);
     out
 }
@@ -593,20 +630,26 @@ fn content_widths(
 }
 
 /// `position: relative`: moves the laid-out box by its offsets.
+/// Shifts a placed box by its `position: relative` offsets and its
+/// `transform: translate()`.
+// shortcut: not applied to inline-blocks or table parts.
 fn relative(lb: &mut LayoutBox, cb: i32) {
-    if lb.style.position != Position::Relative {
-        return;
+    let own = lb.border_box();
+    let t = lb.style.translate;
+    let mut dx = t[0].resolve(own.w).unwrap_or(0);
+    let mut dy = t[1].resolve(own.h).unwrap_or(0);
+    if lb.style.position == Position::Relative {
+        let o = lb.style.offsets;
+        dx += o[3]
+            .resolve(cb)
+            .or_else(|| o[1].resolve(cb).map(|r| -r))
+            .unwrap_or(0);
+        dy += match (o[0], o[2]) {
+            (Length::Px(t), _) => t,
+            (_, Length::Px(b)) => -b,
+            _ => 0,
+        };
     }
-    let o = lb.style.offsets;
-    let dx = o[3]
-        .resolve(cb)
-        .or_else(|| o[1].resolve(cb).map(|r| -r))
-        .unwrap_or(0);
-    let dy = match (o[0], o[2]) {
-        (Length::Px(t), _) => t,
-        (_, Length::Px(b)) => -b,
-        _ => 0,
-    };
     if dx != 0 || dy != 0 {
         translate(lb, dx, dy);
     }

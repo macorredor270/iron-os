@@ -19,7 +19,8 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
 use iron_layout::{
-    ADVANCE, ASCENT_PAD, Color, Face, Layout, LayoutBox, Marker, ObjectFit, Rect, TextFragment,
+    ADVANCE, ASCENT_PAD, Color, Face, Gradient, Layout, LayoutBox, Marker, ObjectFit, Rect,
+    TextFragment,
 };
 
 /// Largest canvas accepted by the rasterizer, in pixels.
@@ -170,6 +171,7 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
     if alpha == 0 {
         return;
     }
+    let start = list.len();
     if b.style.visible {
         paint_own(list, b, images, alpha);
     }
@@ -184,6 +186,107 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
     }
     if clip {
         list.push(DisplayItem::ClipEnd);
+    }
+    if b.style.scale != [1000; 2] {
+        scale_items(&mut list[start..], b.border_box(), b.style.scale);
+    }
+}
+
+/// `transform: scale()` about the center of `around`.
+// shortcut: paint only (hit testing keeps the unscaled box); logos and text
+// glyph widths follow the vertical factor.
+fn scale_items(items: &mut [DisplayItem], around: Rect, scale: [i32; 2]) {
+    let [sx, sy] = scale.map(|s| i64::from(s.clamp(0, 10_000)));
+    let cx = i64::from(around.x) + i64::from(around.w) / 2;
+    let cy = i64::from(around.y) + i64::from(around.h) / 2;
+    let px = |x: i32| (cx + (i64::from(x) - cx) * sx / 1000) as i32;
+    let py = |y: i32| (cy + (i64::from(y) - cy) * sy / 1000) as i32;
+    let size = |v: i32, f: i64| (i64::from(v) * f / 1000) as i32;
+    for item in items {
+        match item {
+            DisplayItem::Rect { rect, .. }
+            | DisplayItem::Image { rect, .. }
+            | DisplayItem::Shadow { rect, .. }
+            | DisplayItem::RoundRect { rect, .. }
+            | DisplayItem::Clip { rect } => {
+                *rect = Rect {
+                    x: px(rect.x),
+                    y: py(rect.y),
+                    w: size(rect.w, sx),
+                    h: size(rect.h, sy),
+                };
+            }
+            DisplayItem::Text {
+                x,
+                y,
+                scale,
+                px: font,
+                text,
+                ..
+            } => {
+                (*x, *y) = (px(*x), py(*y));
+                if sy == 0 || sx == 0 {
+                    text.clear();
+                } else if *font > 0 {
+                    *font = size(*font, sy).max(1);
+                } else {
+                    *scale = size(*scale, sy).max(1);
+                }
+            }
+            DisplayItem::Logo { x, y, .. } => (*x, *y) = (px(*x), py(*y)),
+            DisplayItem::ClipEnd => {}
+        }
+    }
+}
+
+/// A `linear-gradient()` as solid strips across `rect`.
+fn push_gradient(list: &mut Vec<DisplayItem>, rect: Rect, g: &Gradient, alpha: u8) {
+    let horizontal = g.toward % 2 == 1;
+    let length = if horizontal { rect.w } else { rect.h };
+    // Bounded: a very tall box gets wider strips, not more of them.
+    let strips = length.min(256);
+    let stops = &g.stops[..usize::from(g.len)];
+    for i in 0..strips {
+        let from = (i64::from(length) * i64::from(i) / i64::from(strips)) as i32;
+        let to = (i64::from(length) * i64::from(i + 1) / i64::from(strips)) as i32;
+        let mut at = ((i64::from(from) + i64::from(to)) * 50_000 / i64::from(length)) as i32;
+        // Toward the top or left the first stop is at the far end.
+        if g.toward == 0 || g.toward == 3 {
+            at = 100_000 - at;
+        }
+        let next = stops.iter().position(|s| s.1 >= at);
+        let color = match next {
+            Some(0) => stops[0].0,
+            None => stops[stops.len() - 1].0,
+            Some(n) => mix(stops[n - 1], stops[n], at),
+        };
+        let strip = if horizontal {
+            Rect {
+                x: rect.x + from,
+                w: to - from,
+                ..rect
+            }
+        } else {
+            Rect {
+                y: rect.y + from,
+                h: to - from,
+                ..rect
+            }
+        };
+        push_rect(list, strip, fade(color, alpha));
+    }
+}
+
+fn mix(a: (Color, i32), b: (Color, i32), at: i32) -> Color {
+    let span = i64::from(b.1 - a.1).max(1);
+    let channel = |x: u8, y: u8| {
+        (i64::from(x) + (i64::from(y) - i64::from(x)) * i64::from(at - a.1) / span) as u8
+    };
+    Color {
+        r: channel(a.0.r, b.0.r),
+        g: channel(a.0.g, b.0.g),
+        b: channel(a.0.b, b.0.b),
+        a: channel(a.0.a, b.0.a),
     }
 }
 
@@ -226,7 +329,13 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         let side = (0..4).max_by_key(|&i| widths[i]).unwrap_or(0);
         let border = widths[side];
         let border_color = fade(b.style.border[side].color.unwrap_or(b.style.color), alpha);
-        let fill = fade(b.style.background, alpha);
+        // shortcut: a rounded box shows a gradient's first color.
+        let fill = fade(
+            b.style
+                .gradient
+                .map_or(b.style.background, |g| g.stops[0].0),
+            alpha,
+        );
         if !fill.is_transparent() || (border > 0 && !border_color.is_transparent()) {
             list.push(DisplayItem::RoundRect {
                 rect: bb,
@@ -240,6 +349,9 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         return;
     }
     push_rect(list, bb, fade(b.style.background, alpha));
+    if let Some(g) = &b.style.gradient {
+        push_gradient(list, bb, g, alpha);
+    }
     let e = b.border;
     let c = |i: usize| fade(b.style.border[i].color.unwrap_or(b.style.color), alpha);
     push_rect(
@@ -1011,6 +1123,31 @@ mod tests {
     use super::*;
 
     const RED: Color = Color::rgb(255, 0, 0);
+
+    #[test]
+    fn gradient_strips_run_from_first_to_last_stop() {
+        let mut stops = [(Color::TRANSPARENT, 0); 8];
+        stops[0] = (RED, 0);
+        stops[1] = (Color::WHITE, 100_000);
+        let g = Gradient {
+            toward: 3,
+            stops,
+            len: 2,
+        };
+        let mut list = Vec::new();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 4,
+        };
+        push_gradient(&mut list, rect, &g, 255);
+        assert_eq!(list.len(), 256);
+        let DisplayItem::Rect { color, .. } = list[255] else {
+            panic!("strip");
+        };
+        assert!(color.g < 8, "{color:?}");
+    }
 
     #[test]
     fn rounded_rectangles_are_antialiased() {
