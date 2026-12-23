@@ -465,7 +465,11 @@ impl Window {
             return;
         }
         damage::fill(c, inside, cr, theme.surface);
-        c.paint(&[DisplayItem::Clip { rect: inside }]);
+        c.paint(&[DisplayItem::Clip {
+            rect: inside,
+            alpha: 255,
+            radius: [0; 4],
+        }]);
         if matches!(self.content, Content::Files(_) | Content::Settings(_)) {
             self.draw_list(c, inside, cr, cfg);
             c.paint(&[DisplayItem::ClipEnd]);
@@ -2152,7 +2156,11 @@ impl Desktop {
             damage::intersect(inner, clip) == Some(clip)
         });
         // Text is clipped by the canvas, fills by `damage::fill`.
-        self.frame.paint(&[DisplayItem::Clip { rect: clip }]);
+        self.frame.paint(&[DisplayItem::Clip {
+            rect: clip,
+            alpha: 255,
+            radius: [0; 4],
+        }]);
         let theme = self.config.theme.clone();
         let c = &mut self.frame;
         if cover.is_none() {

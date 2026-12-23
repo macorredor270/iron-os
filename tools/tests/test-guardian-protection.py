@@ -54,8 +54,7 @@ class Machine:
     def close(self): self.process.kill(); self.process.wait()
 def digest_zone(path):
     with open(path, "rb") as disk:
-        disk.seek(ZONE_LBA * SECTOR)
-        return hashlib.sha256(disk.read(ZONE_SECTORS * SECTOR)).hexdigest()
+        return hashlib.sha256(disk.read((ZONE_LBA + ZONE_SECTORS) * SECTOR)).hexdigest()
 def main():
     if not os.path.exists(DISK): sys.exit("missing build/iron-disk.img; run guardian/build.sh")
     with tempfile.TemporaryDirectory() as work:
@@ -72,6 +71,6 @@ def main():
             machine.expect(machine.banner); machine.send("guardian-protect-test\r")
             machine.expect("GUARDIAN-ZONE-READONLY", timeout=20)
         finally: machine.close()
-        if before != digest_zone(virtio_disk): raise AssertionError("protected Guardian zone changed on disk")
-    print("PASS: root-level sector and cross-boundary writes denied; protected 16 MiB unchanged")
+        if before != digest_zone(virtio_disk): raise AssertionError("protected sectors (MBR, Guardian, zone) changed on disk")
+    print("PASS: root-level writes to MBR, zone and across it denied; LBA 0-34815 unchanged")
 if __name__ == "__main__": main()

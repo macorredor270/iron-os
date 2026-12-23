@@ -1,4 +1,6 @@
 #![no_std]
+#[cfg(feature = "alloc")]
+pub mod cred;
 pub mod entropy;
 pub mod errno;
 #[cfg(feature = "alloc")]
@@ -11,6 +13,8 @@ pub mod frame_allocator;
 pub mod heap;
 #[cfg(feature = "alloc")]
 pub mod initramfs;
+#[cfg(feature = "alloc")]
+pub mod inotify;
 #[cfg(feature = "alloc")]
 pub mod linux;
 pub mod logo;
@@ -25,6 +29,7 @@ pub mod pic;
 pub mod pipe;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod port;
+pub mod power;
 #[cfg(feature = "alloc")]
 pub mod process;
 #[cfg(feature = "alloc")]
@@ -41,6 +46,7 @@ pub mod terminal;
 pub mod text;
 #[cfg(feature = "alloc")]
 pub mod tty;
+pub mod usb;
 #[cfg(feature = "alloc")]
 pub mod vfs;
 #[cfg(feature = "alloc")]
@@ -169,6 +175,8 @@ pub trait Console {
 
 pub mod boot_info;
 pub mod crypto;
+#[cfg(feature = "alloc")]
+pub mod e1000;
 pub mod elf;
 #[cfg(feature = "alloc")]
 pub mod exec;

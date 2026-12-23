@@ -390,6 +390,49 @@ fn big_ints_are_their_own_type() {
 }
 
 #[test]
+fn typed_arrays_share_bytes_and_check_bounds() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    let value = engine
+        .eval(
+            "var b = new ArrayBuffer(8); var a = new Uint8Array(b); var v = new DataView(b);\
+             v.setUint16(0, 0x1234); a[9] = 1; a[2] = 257; var sub = a.subarray(2, 4); sub[1] = 9;\
+             var out = 0; try { v.getUint32(5) } catch (e) { out = 'range' }\
+             var big = new BigUint64Array(1); big[0] = -1n;\
+             var sum = 0; for (var x of sub) sum += x;\
+             [a[0], a[1], a[2], a[3], a[9], a.length, sum, out, big[0],\
+              new Int8Array([255]).join(), new Uint8Array(b.slice(0, 2)).join('-'),\
+              ArrayBuffer.isView(v), new Uint8Array([3, 1, 2]).sort().join('')].join()",
+        )
+        .unwrap();
+    assert_eq!(
+        value.to_js_string(engine.heap()),
+        "18,52,1,9,,8,10,range,18446744073709551615,-1,18-52,true,123"
+    );
+}
+
+#[test]
+fn private_fields_and_small_built_ins() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "class C { #n = 1; #twice() { return this.#n * 2 } get v() { return this.#twice() } }\
+             var c = new C(), w = new WeakMap(); w.set(c, 'w');\
+             var out = [c.v, Object.keys(c).length, w.get(c), Reflect.has(c, 'v')].join();\
+             Promise.allSettled([1, Promise.reject(2)]).then(function (r) {\
+             out += '|' + r[0].status + ',' + r[1].reason })",
+        )
+        .unwrap();
+    let value = engine.eval("out").unwrap();
+    assert_eq!(value.to_js_string(engine.heap()), "2,0,w,true|fulfilled,2");
+}
+
+#[test]
 fn array_iterators_and_to_string_tags() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
@@ -406,5 +449,62 @@ fn array_iterators_and_to_string_tags() {
     assert_eq!(
         value.to_js_string(engine.heap()),
         "0,a|false|0,1|5|[object Null]|[object Undefined]|[object Number]|[object String]"
+    );
+}
+
+#[test]
+fn module_records_its_requests() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let source = "import d,{a as b}from'x';import*as n from'y';export*from'z';\
+                  export{b as c,d};export default class{}export const{p,q:r}={}";
+    let (_, requests, _) = engine.compile_module(source).unwrap();
+    assert_eq!(requests, ["x", "y", "z"]);
+}
+
+#[test]
+fn module_attributes_and_limits() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let (_, requests, _) = engine
+        .compile_module("import a from'a'with{type:'json'}")
+        .unwrap();
+    assert_eq!(requests, ["a\0json"]);
+    assert!(
+        engine
+            .compile_module("import a from'a'with{type:'css'}")
+            .is_err()
+    );
+    assert!((0..64).any(|_| engine.compile_module("1").is_err()));
+}
+
+#[test]
+fn proxy_traps_reflect_and_invariants() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let source = "var log='';var t={a:1};\
+        var p=new Proxy(t,{get:function(o,k,r){log+='g';return Reflect.get(o,k,r)+1},\
+        has:function(){return true},ownKeys:function(){return ['z']}});\
+        log+=p.a;log+=('q' in p);var r=Proxy.revocable({},{});r.revoke();\
+        try{r.proxy.x}catch(e){log+='R'}\
+        Object.defineProperty(t,'f',{value:1});\
+        try{Reflect.ownKeys(p)}catch(e){log+='I'}log";
+    assert_eq!(
+        engine.eval(source).unwrap(),
+        iron_js::Value::str("g2trueRI")
+    );
+}
+
+#[test]
+fn async_functions_pause_and_iterate() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let source = "var log='',go;var gate=new Promise(function(r){go=r});\
+        async function f(){log+='a';log+=await gate;try{await Promise.reject('c')}catch(e){log+=e}}\
+        async function* g(){yield 'd';yield 'e'}\
+        class C{#x; static has(o){return #x in o}}\
+        f().then(async function(){for await(const v of g())log+=v;\
+        for await(let n of [Promise.resolve(1)])log+=n;log+=C.has(new C)+''+C.has({})});\
+        log+='-';go('b')";
+    engine.eval(source).unwrap();
+    assert_eq!(
+        engine.eval("log").unwrap(),
+        iron_js::Value::str("a-bcde1truefalse")
     );
 }

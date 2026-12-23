@@ -10,6 +10,7 @@
 //! truthy, and the value of the expression stays on the stack.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 use alloc::vec::Vec;
@@ -72,11 +73,14 @@ pub struct Compiler {
     let_slots: Vec<u16>,
     /// Script-level `let`/`const` names (they live as globals, in the TDZ).
     program_lets: Vec<String>,
+    /// A module's imported bindings, read from their exporter at each use.
+    imports: BTreeMap<String, (usize, Option<String>)>,
 }
 
 impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
+            imports: BTreeMap::new(),
             scopes: Vec::new(),
             loops: Vec::new(),
             finalizers: Vec::new(),
@@ -94,8 +98,24 @@ impl Compiler {
     }
 
     /// Compile a whole script. The script body is a function of its own.
+    /// A script whose value is the module's factory function.
+    pub fn compile_module(module: crate::parser::Module) -> Result<Chunk, JsError> {
+        let program = Program {
+            body: alloc::vec![Stmt::Expr(Expr::Function(Box::new(module.function)))],
+        };
+        Compiler::compile_with(&program, module.imports)
+    }
+
     pub fn compile_program(program: &Program) -> Result<Chunk, JsError> {
+        Compiler::compile_with(program, BTreeMap::new())
+    }
+
+    fn compile_with(
+        program: &Program,
+        imports: BTreeMap<String, (usize, Option<String>)>,
+    ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
+        compiler.imports = imports;
         compiler.scopes.push(Scope {
             names: Vec::new(),
             lets: Vec::new(),
@@ -1533,7 +1553,16 @@ impl Compiler {
                     self.chunk.push(Op::Undefined);
                 } else {
                     let resolved = self.resolve(name);
-                    self.load_resolved(&resolved, name);
+                    match self.imports.get(name) {
+                        Some((index, export)) if matches!(resolved, Resolved::Global) => {
+                            let mut value = crate::parser::namespace(*index);
+                            if let Some(export) = export {
+                                value = crate::parser::property(value, export);
+                            }
+                            self.expression(&value)?;
+                        }
+                        _ => self.load_resolved(&resolved, name),
+                    }
                 }
             }
             Expr::This => {
@@ -1629,7 +1658,43 @@ impl Compiler {
                     .find(|member| member.kind == MethodKind::Constructor)
                     .map(|member| member.function.as_ref())
                     .unwrap_or(&default);
-                let proto = self.compile_function(constructor)?;
+                let fields: Vec<Stmt> = class
+                    .members
+                    .iter()
+                    .filter(|member| member.kind == MethodKind::Field)
+                    .filter_map(|member| match &member.function.body {
+                        FunctionBody::Block(body) => body.first().cloned(),
+                        FunctionBody::Expr(_) => None,
+                    })
+                    .collect();
+                let mut constructor = constructor.clone();
+                if !fields.is_empty()
+                    && let FunctionBody::Block(body) = &mut constructor.body
+                {
+                    let is_super = |statement: &Stmt| {
+                        matches!(statement, Stmt::Expr(Expr::Call { callee, .. })
+                            if matches!(**callee, Expr::Super))
+                    };
+                    // A derived class with no constructor passes its arguments up.
+                    if class.super_class.is_some()
+                        && !class
+                            .members
+                            .iter()
+                            .any(|member| member.kind == MethodKind::Constructor)
+                    {
+                        constructor.params =
+                            alloc::vec![Pattern::Rest(Box::new(Pattern::Ident("@@args".into())))];
+                        body.push(Stmt::Expr(Expr::Call {
+                            callee: Box::new(Expr::Super),
+                            args: alloc::vec![Argument::Spread(Expr::Ident("@@args".into()))],
+                            optional: false,
+                        }));
+                    }
+                    // Fields exist once `super()` has returned.
+                    let at = body.iter().position(is_super).map_or(0, |i| i + 1);
+                    body.splice(at..at, fields);
+                }
+                let proto = self.compile_function(&constructor)?;
                 let index = self.chunk.function(proto);
                 self.chunk.push(Op::MakeClosure(index));
 
@@ -1639,7 +1704,17 @@ impl Compiler {
                 }
 
                 for member in &class.members {
-                    if member.kind == MethodKind::Constructor {
+                    if matches!(member.kind, MethodKind::Constructor | MethodKind::Field) {
+                        continue;
+                    }
+                    if member.kind == MethodKind::Static {
+                        // `SuperCall` calls with the value below as `this`.
+                        self.chunk.push(Op::Dup);
+                        let proto = self.compile_function(&member.function)?;
+                        let index = self.chunk.function(proto);
+                        self.chunk.push(Op::MakeClosure(index));
+                        self.chunk.push(Op::SuperCall(0));
+                        self.chunk.push(Op::Pop);
                         continue;
                     }
                     if member.is_static {
@@ -1847,6 +1922,7 @@ impl Compiler {
         self.chunk.push(Op::Const(first));
         for (index, expression) in template.expressions.iter().enumerate() {
             self.expression(expression)?;
+            self.chunk.push(Op::ToText);
             self.chunk.push(Op::Add);
             if let Some(quasi) = template.quasis.get(index + 1) {
                 let constant = self.chunk.string(quasi);
@@ -1982,7 +2058,29 @@ impl Compiler {
         let old_slot = self.temporary();
         let new_slot = self.temporary();
 
-        self.expression(arg)?;
+        // The object and the key run once, however often they are used.
+        let member = match arg {
+            Expr::Member {
+                object, property, ..
+            } => {
+                let slots = (self.temporary(), self.temporary());
+                self.expression(object)?;
+                self.chunk.push(Op::SetLocal(slots.0));
+                self.chunk.push(Op::Pop);
+                self.push_key(property)?;
+                self.chunk.push(Op::SetLocal(slots.1));
+                self.chunk.push(Op::Pop);
+                self.chunk.push(Op::GetLocal(slots.0));
+                self.chunk.push(Op::GetLocal(slots.1));
+                self.chunk.push(Op::GetProp);
+                Some(slots)
+            }
+            _ => {
+                self.expression(arg)?;
+                None
+            }
+        };
+        self.chunk.push(Op::ToNumeric);
         self.chunk.push(Op::SetLocal(old_slot));
         self.chunk.push(Op::Pop);
         self.chunk.push(Op::GetLocal(old_slot));
@@ -1990,24 +2088,14 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(new_slot));
         self.chunk.push(Op::Pop);
 
-        match arg {
-            Expr::Ident(name) => {
+        match (arg, member) {
+            (Expr::Ident(name), _) => {
                 let resolved = self.resolve(name);
                 self.chunk.push(Op::GetLocal(new_slot));
                 self.store_resolved(&resolved, name);
                 self.chunk.push(Op::Pop);
             }
-            Expr::Member {
-                object, property, ..
-            } => {
-                let object_slot = self.temporary();
-                let key_slot = self.temporary();
-                self.expression(object)?;
-                self.chunk.push(Op::SetLocal(object_slot));
-                self.chunk.push(Op::Pop);
-                self.push_key(property)?;
-                self.chunk.push(Op::SetLocal(key_slot));
-                self.chunk.push(Op::Pop);
+            (_, Some((object_slot, key_slot))) => {
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
                 self.chunk.push(Op::GetLocal(new_slot));

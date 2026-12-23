@@ -417,6 +417,12 @@ extern "C" fn iron_aarch64_main(dtb_register: u64) -> ! {
 
     match mm::init(dtb_register) {
         Ok(()) => {
+            let psci: &[&[u8]] = &[b"arm,psci-1.0", b"arm,psci-0.2", b"arm,psci"];
+            if let Some(tree) = mm::device_tree()
+                && let Ok(Some(method)) = tree.node_property(psci, b"method")
+            {
+                iron_core::power::set_psci_method(method);
+            }
             match mm::map_device(PL011_PHYSICAL as u64, 0x1000) {
                 Some(base) => PL011_BASE.store(base as usize, Ordering::Release),
                 None => puts("[FAIL] Cannot map the UART in the upper half\n"),

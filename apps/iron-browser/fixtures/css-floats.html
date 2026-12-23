@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>floats</title>
+<style>
+body { margin: 8px; color: #222; }
+.l { float: left; width: 90px; height: 70px; background: #9ab; margin-right: 8px; }
+.r { float: right; width: 70px; height: 30px; background: #fc6; }
+.c { clear: both; background: #dfd; }
+.flex { display: flex; background: #eef; gap: 8px; }
+.wide { width: 100%; }
+.ruled { border: 8px solid #c33; padding: 0 12px; }
+.thin { border-top: 2px solid #33c; border-bottom: 2px solid #33c; }
+.sized { width: clamp(40%, 200px, 90%); background: #ddd; }
+</style></head>
+<body>
+<div class="l"></div>
+<p>A left float: this paragraph wraps on its right and then continues underneath once it has passed the bottom of the box.</p>
+<p class="c">This one has clear: both, so it starts below every float.</p>
+<p>Text first, then <span class="r">right</span> a float on the same line, and more words that keep wrapping beside it until it ends.</p>
+<div class="c"></div>
+<div class="l"></div>
+<div class="flex"><span>flex box</span><span>narrowed beside the float</span></div>
+<p class="c">An inline box <span class="ruled">with a border that is long enough to break across at least two lines of this page</span> and text after it, with <span class="thin">thin rules</span> too.</p>
+<div class="sized">width: clamp(40%, 200px, 90%)</div>
+</body></html>

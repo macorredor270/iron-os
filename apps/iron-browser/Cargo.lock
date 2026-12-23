@@ -96,8 +96,10 @@ dependencies = [
 name = "iron-paint"
 version = "0.1.0"
 dependencies = [
+ "iron-css",
  "iron-dom",
  "iron-font",
+ "iron-html",
  "iron-image",
  "iron-layout",
 ]

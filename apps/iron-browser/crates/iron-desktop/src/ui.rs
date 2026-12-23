@@ -78,7 +78,7 @@ pub fn text(c: &mut Canvas, x: i32, y: i32, h: i32, text: &str, color: Color, bo
 pub fn round(c: &mut Canvas, rect: Rect, radius: i32, fill: Color, edge: Color) {
     c.paint(&[DisplayItem::RoundRect {
         rect,
-        radius: radius.min(rect.h / 2).min(rect.w / 2),
+        radius: [radius.min(rect.h / 2).min(rect.w / 2); 4],
         fill,
         border: i32::from(edge != fill),
         border_color: edge,

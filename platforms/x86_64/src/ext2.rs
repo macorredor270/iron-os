@@ -45,11 +45,14 @@ const EXT4_JOURNAL_SUPERBLOCK_V2: u32 = 4;
 const EXT4_JOURNAL_DESCRIPTOR: u32 = 1;
 const EXT4_JOURNAL_COMMIT: u32 = 2;
 const EXT4_JOURNAL_REVOKE: u32 = 5;
+const EXT4_JOURNAL_FLAG_ESCAPE: u32 = 1;
+const EXT4_JOURNAL_FLAG_SAME_UUID: u32 = 2;
 const EXT4_JOURNAL_FLAG_LAST_TAG: u32 = 8;
 const EXTENT_MAGIC: u16 = 0xf30a;
 const EXTENT_HEADER_BYTES: usize = 12;
 const EXTENT_ENTRY_BYTES: usize = 12;
 const EXTENT_MAX_LENGTH: u32 = 32768;
+const EXTENT_MAX_DEPTH: u16 = 5;
 // ext_attr | has_journal | resize_inode | dir_index | orphan_file
 const EXT2_FEATURE_COMPAT_SUPPORTED: u32 = 0x0008
     | EXT2_FEATURE_COMPAT_HAS_JOURNAL
@@ -354,6 +357,23 @@ fn crc16(mut crc: u16, data: &[u8]) -> u16 {
         }
     }
     crc
+}
+
+/// Gives an imported entry the owner and mode it has on disk. `chown` drops
+/// set-id bits, so the mode goes last.
+fn import_owner(path: &str, raw: &[u8], mode: u16) -> Result<(), &'static str> {
+    let id = |low: usize, high: usize| {
+        let half = |at: usize| u16_at(raw, at).map(u32::from).unwrap_or(0);
+        half(low) | (half(high) << 16)
+    };
+    let (uid, gid) = (id(2, 120), id(24, 122));
+    iron_core::vfs::with(|tree| {
+        let ino = tree.lookup(iron_core::vfs::ROOT, path, false)?;
+        tree.chown(ino, uid, gid)?;
+        tree.chmod(ino, u32::from(mode & 0o7777))
+    })
+    .ok_or("VFS is not initialized")?
+    .map_err(|_| "could not set imported ownership")
 }
 
 impl Ext2 {
@@ -820,13 +840,20 @@ impl Ext2 {
         let mut sequence = be32_at(&superblock, 24)?;
         let start = be32_at(&superblock, 28)? as u32;
         let incompat = be32_at(&superblock, 40)?;
-        if journal_block_size != self.block_size || maxlen < 2 || first < 1 || first >= maxlen {
+        let ro_compat = be32_at(&superblock, 44)?;
+        if journal_block_size != self.block_size
+            || maxlen < 2
+            || maxlen as u64 * self.block_size as u64 > inode.size
+            || first < 1
+            || first >= maxlen
+            || (start != 0 && !(first..maxlen).contains(&start))
+        {
             return Err("ext4 journal geometry is invalid");
         }
         if start == 0 {
             return self.clear_recover_flag();
         }
-        if incompat != 0 {
+        if incompat != 0 || ro_compat != 0 {
             return Err("ext4 journal uses features this driver cannot replay");
         }
         let wrap = |logical: u32| -> u32 {
@@ -839,7 +866,10 @@ impl Ext2 {
         let mut cursor = start;
         let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut revoked: Vec<u32> = Vec::new();
-        for _ in 0..(maxlen as usize * 2) {
+        // One pass over the log at most, which also bounds `pending` and `revoked`.
+        let mut consumed = 0u32;
+        while consumed < maxlen {
+            consumed += 1;
             let header = self.read_journal_block(&inode, cursor)?;
             if be32_at(&header, 0)? != EXT4_JOURNAL_MAGIC {
                 break;
@@ -862,16 +892,25 @@ impl Ext2 {
                         if destination == 0 || destination >= self.blocks_count {
                             return Err("ext4 journal descriptor points outside the volume");
                         }
-                        tags.push(destination);
+                        tags.push((destination, flags));
                         offset += 8;
+                        if flags & EXT4_JOURNAL_FLAG_SAME_UUID == 0 {
+                            offset += 16;
+                        }
                         if flags & EXT4_JOURNAL_FLAG_LAST_TAG != 0 {
                             break;
                         }
                     }
                     let mut data_cursor = wrap(cursor + 1);
-                    pending.clear();
-                    for destination in tags {
-                        let data = self.read_journal_block(&inode, data_cursor)?;
+                    for (destination, flags) in tags {
+                        consumed += 1;
+                        if consumed > maxlen {
+                            return Err("ext4 journal transaction is longer than the log");
+                        }
+                        let mut data = self.read_journal_block(&inode, data_cursor)?;
+                        if flags & EXT4_JOURNAL_FLAG_ESCAPE != 0 {
+                            put_be32(&mut data, 0, EXT4_JOURNAL_MAGIC)?;
+                        }
                         pending.push((destination, data));
                         data_cursor = wrap(data_cursor + 1);
                     }
@@ -1040,6 +1079,15 @@ impl Ext2 {
         if !(128..=block_size).contains(&inode_size) || block_size % inode_size != 0 {
             return Err("ext2 inode size is invalid");
         }
+        // One bitmap block covers a group; mke2fs never makes groups under 256 blocks.
+        let bitmap_bits = block_size as u32 * 8;
+        if !(256..=bitmap_bits).contains(&blocks_per_group)
+            || inodes_per_group > bitmap_bits
+            || first_data_block != u32::from(block_size == 1024)
+            || first_data_block >= blocks_count
+        {
+            return Err("ext2 superblock geometry is out of range");
+        }
         if feature_compat & !EXT2_FEATURE_COMPAT_SUPPORTED != 0
             || feature_incompat & !EXT2_FEATURE_INCOMPAT_SUPPORTED != 0
             || feature_ro_compat & !EXT2_FEATURE_RO_COMPAT_SUPPORTED != 0
@@ -1054,6 +1102,11 @@ impl Ext2 {
             return Err("ext2 block and inode group counts disagree");
         }
         let groups_count = groups_by_blocks;
+        let descriptor_blocks =
+            (groups_count as u64 * desc_size as u64).div_ceil(block_size as u64);
+        if first_data_block as u64 + 1 + descriptor_blocks > blocks_count as u64 {
+            return Err("ext2 group descriptor table exceeds the volume");
+        }
         let volume_bytes = (blocks_count as u64)
             .checked_mul(block_size as u64)
             .ok_or("ext2 volume size overflow")?;
@@ -1132,22 +1185,7 @@ impl Ext2 {
         if number == 0 || number > self.inodes_count {
             return Err("ext2 inode number is invalid");
         }
-        let zero_based = number - 1;
-        let group = zero_based / self.inodes_per_group;
-        let index = zero_based % self.inodes_per_group;
-        if group >= self.groups_count {
-            return Err("ext2 inode group is invalid");
-        }
-        let descriptor = self.read_group_descriptor(group)?;
-        let inode_table = self.group_inode_table(&descriptor)?;
-        if inode_table == 0 || inode_table >= self.blocks_count {
-            return Err("ext2 inode table block is invalid");
-        }
-        let inode_offset = (inode_table as u64)
-            .checked_mul(self.block_size as u64)
-            .and_then(|start| start.checked_add(index as u64 * self.inode_size as u64))
-            .and_then(|start| self.base.checked_add(start))
-            .ok_or("ext2 inode offset overflow")?;
+        let inode_offset = self.inode_disk_offset(number)?;
         let mut raw = vec![0u8; self.inode_size];
         crate::block_cache::read(inode_offset, &mut raw)?;
         self.verify_inode(number, &raw)?;
@@ -1161,6 +1199,18 @@ impl Ext2 {
         let mut blocks = [0u32; 15];
         for (index, block) in blocks.iter_mut().enumerate() {
             *block = u32_at(&raw, INODE_BLOCKS_OFFSET + index * 4)?;
+        }
+        // Files may be sparse, so only the block map limits them; directories cannot be.
+        let per_block = self.block_size as u64 / 4;
+        let max_blocks = if mode & EXT2_S_IFMT == EXT2_S_IFDIR {
+            self.blocks_count as u64
+        } else if u32_at(&raw, 32)? & EXT4_EXTENTS_FL != 0 {
+            u32::MAX as u64
+        } else {
+            DIRECT_BLOCKS as u64 + per_block + per_block.pow(2) + per_block.pow(3)
+        };
+        if size_low | (size_high << 32) > max_blocks * self.block_size as u64 {
+            return Err("ext2 inode size is out of range");
         }
         Ok(Inode {
             number,
@@ -1361,7 +1411,9 @@ impl Ext2 {
         let index = zero_based % self.inodes_per_group;
         let descriptor = self.read_group_descriptor(group)?;
         let inode_table = self.group_inode_table(&descriptor)?;
-        if inode_table == 0 || inode_table >= self.blocks_count {
+        let table_blocks = (self.inodes_per_group as u64 * self.inode_size as u64)
+            .div_ceil(self.block_size as u64);
+        if inode_table == 0 || inode_table as u64 + table_blocks > self.blocks_count as u64 {
             return Err("ext2 inode table block is invalid");
         }
         (inode_table as u64)
@@ -1437,11 +1489,15 @@ impl Ext2 {
         if u16_at(bytes, offset)? != EXTENT_MAGIC {
             return Err("ext4 extent header magic mismatch");
         }
-        Ok((
-            u16_at(bytes, offset + 2)?,
-            u16_at(bytes, offset + 4)?,
-            u16_at(bytes, offset + 6)?,
-        ))
+        let entries = u16_at(bytes, offset + 2)?;
+        let max = u16_at(bytes, offset + 4)?;
+        let depth = u16_at(bytes, offset + 6)?;
+        let capacity =
+            bytes.len().saturating_sub(offset + EXTENT_HEADER_BYTES) / EXTENT_ENTRY_BYTES;
+        if entries > max || max as usize > capacity || depth > EXTENT_MAX_DEPTH {
+            return Err("ext4 extent header is invalid");
+        }
+        Ok((entries, max, depth))
     }
 
     /// Reads a leaf extent as (first logical block, length, first block, unwritten).
@@ -1464,6 +1520,12 @@ impl Ext2 {
         } else {
             raw_length as u32
         };
+        if physical == 0
+            || physical as u64 + length as u64 > self.blocks_count as u64
+            || logical.checked_add(length).is_none()
+        {
+            return Err("ext4 extent points outside the volume");
+        }
         Ok((logical, length, physical, unwritten))
     }
 
@@ -1491,9 +1553,6 @@ impl Ext2 {
             }
             if logical >= start.saturating_add(length) {
                 continue;
-            }
-            if physical == 0 || physical.saturating_add(length) > self.blocks_count {
-                return Err("ext4 extent points outside the volume");
             }
             return Ok(Some((physical + (logical - start), unwritten)));
         }
@@ -1721,7 +1780,10 @@ impl Ext2 {
             // The parent has to accept the new leaf before either leaf is rewritten.
             let split_block = self.allocate_block()?;
             let parents = &path[..path.len() - 1];
-            self.insert_index_entry(inode, parents, first, split_block)?;
+            if let Err(error) = self.insert_index_entry(inode, parents, first, split_block) {
+                self.free_block(split_block)?;
+                return Err(error);
+            }
             self.seal_extent_block(inode, &mut new_leaf)?;
             self.write_block(split_block, &new_leaf)?;
             let leaf_block = path[path.len() - 1].1;
@@ -1810,11 +1872,21 @@ impl Ext2 {
             return Ok(block);
         }
         let physical = self.allocate_block()?;
-        if logical > 0 && self.extend_extent(inode, logical - 1, physical)? {
-            self.add_inode_sectors(inode, 1)?;
-            return Ok(physical);
+        let linked = match logical.checked_sub(1) {
+            Some(previous) => self.extend_extent(inode, previous, physical),
+            None => Ok(false),
         }
-        self.insert_extent(inode, logical, 1, physical)?;
+        .and_then(|extended| {
+            if extended {
+                Ok(())
+            } else {
+                self.insert_extent(inode, logical, 1, physical)
+            }
+        });
+        if let Err(error) = linked {
+            self.free_block(physical)?;
+            return Err(error);
+        }
         self.add_inode_sectors(inode, 1)?;
         Ok(physical)
     }
@@ -1851,7 +1923,10 @@ impl Ext2 {
             }
             if depth == 1 {
                 let leaf = self.read_block(block)?;
-                let (leaf_entries, _, _) = self.extent_header(&leaf, 0)?;
+                let (leaf_entries, _, leaf_depth) = self.extent_header(&leaf, 0)?;
+                if leaf_depth != 0 {
+                    return Err("ext4 extent tree depth is inconsistent");
+                }
                 for entry in 0..leaf_entries as usize {
                     let (_, length, physical, _) =
                         self.extent_entry(&leaf, EXTENT_HEADER_BYTES + entry * EXTENT_ENTRY_BYTES)?;
@@ -1861,6 +1936,9 @@ impl Ext2 {
                 }
             } else {
                 let child = self.read_block(block)?;
+                if self.extent_header(&child, 0)?.2 != depth - 1 {
+                    return Err("ext4 extent tree depth is inconsistent");
+                }
                 self.free_extent_node(&child, depth - 1)?;
             }
             self.free_block(block)?;
@@ -2377,20 +2455,11 @@ impl Ext2 {
         if target.is_empty() || target.len() > 1024 {
             return Err("ext2 symlink target length is invalid");
         }
-        let mut inode = self.lookup(path)?;
+        let inode = self.lookup(path)?;
         if inode.mode & EXT2_S_IFMT != EXT2_S_IFLNK {
             return Err("ext2 path is not a symbolic link");
         }
-        self.free_inode_blocks(&mut inode)?;
-        inode.size = target.len() as u64;
-        put_u32(&mut inode.raw, 4, target.len() as u32)?;
-        if target.len() <= 60 {
-            inode.raw[40..100].fill(0);
-            inode.raw[40..40 + target.len()].copy_from_slice(target.as_bytes());
-        } else {
-            self.write_inode_data(&mut inode, target.as_bytes())?;
-        }
-        self.write_inode(&inode)
+        self.replace_inode_data(&inode, target.as_bytes(), target.len() <= 60)
     }
 
     pub fn create_directory(&self, path: &str, permissions: u16) -> Result<u32, &'static str> {
@@ -2699,7 +2768,14 @@ impl Ext2 {
 
     fn read_inode_bytes(&self, inode: &Inode) -> Result<Vec<u8>, &'static str> {
         let size = usize::try_from(inode.size).map_err(|_| "ext2 file too large")?;
-        let mut result = vec![0u8; size];
+        if inode.size > crate::mm::usable_bytes() {
+            return Err("ext2 file does not fit in memory");
+        }
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(size)
+            .map_err(|_| "ext2 file does not fit in memory")?;
+        result.resize(size, 0);
         let mut copied = 0usize;
         while copied < size {
             let logical = copied / self.block_size;
@@ -2754,6 +2830,7 @@ impl Ext2 {
                     })
                     .ok_or("VFS is not initialized")?
                     .map_err(|_| "could not create imported directory in VFS")?;
+                    import_owner(&path, &child.raw, child.mode)?;
                     imported += self.import_directory(child_number, &path, depth + 1, visited)?;
                 }
                 EXT2_S_IFREG => {
@@ -2763,6 +2840,7 @@ impl Ext2 {
                     })
                     .ok_or("VFS is not initialized")?
                     .map_err(|_| "could not import file into VFS")?;
+                    import_owner(&path, &child.raw, child.mode)?;
                     imported += 1;
                 }
                 EXT2_S_IFLNK => {
@@ -2855,17 +2933,48 @@ impl Ext2 {
         self.apply_live_changes(&changes)
     }
 
-    /// Writes a regular file, allocating any missing direct/indirect data and
-    /// pointer blocks before updating its size. Existing trailing blocks are
-    /// retained on shrink; no allocator bitmap is silently cleared.
+    /// Replaces the content of a regular file. A crash or a full disk leaves
+    /// either the old or the new content, never neither.
     pub fn write_existing_file(&self, path: &str, data: &[u8]) -> Result<(), &'static str> {
-        let mut inode = self.lookup(path)?;
+        let inode = self.lookup(path)?;
         if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
             return Err("ext2 path is not a regular file");
         }
-        self.free_inode_blocks(&mut inode)?;
-        self.write_inode_data(&mut inode, data)?;
-        self.write_inode(&inode)
+        self.replace_inode_data(&inode, data, false)
+    }
+
+    /// Writes `data` to new blocks, switches the inode to them and only then
+    /// frees the old ones. `inline` stores a fast symlink inside the inode.
+    fn replace_inode_data(
+        &self,
+        old: &Inode,
+        data: &[u8],
+        inline: bool,
+    ) -> Result<(), &'static str> {
+        let mut new = old.clone();
+        new.blocks = [0; 15];
+        new.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].fill(0);
+        put_u32(&mut new.raw, 28, 0)?;
+        if new.raw.len() >= 118 {
+            put_u16(&mut new.raw, 116, 0)?;
+        }
+        if inline {
+            new.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + data.len()].copy_from_slice(data);
+            new.size = data.len() as u64;
+            put_u32(&mut new.raw, 4, data.len() as u32)?;
+        } else {
+            if self.inode_uses_extents(old) {
+                self.init_inode_blocks(&mut new.raw)?;
+            }
+            if let Err(error) = self.write_inode_data(&mut new, data) {
+                self.free_inode_blocks(&mut new)?;
+                return Err(error);
+            }
+        }
+        self.flush()?;
+        self.write_inode(&new)?;
+        self.flush()?;
+        self.free_inode_blocks(&mut old.clone())
     }
 
     pub fn flush(&self) -> Result<(), &'static str> {
@@ -3007,6 +3116,46 @@ impl Ext2 {
     /// creates it, overwrites it, replaces it when its type changed or removes
     /// it when it disappeared. The caller orders the calls.
     pub fn persist_path(&self, relative: &str) -> Result<(), &'static str> {
+        self.persist_content(relative)?;
+        self.persist_owner(relative)
+    }
+
+    /// Writes a `/mnt` entry's owner to its inode. It is a single inode write
+    /// after the content, so a crash leaves the entry root's, never more open.
+    fn persist_owner(&self, relative: &str) -> Result<(), &'static str> {
+        let path = alloc::format!("/mnt/{relative}");
+        let stat = iron_core::vfs::with(|tree| {
+            let ino = tree.lookup(iron_core::vfs::ROOT, &path, false).ok()?;
+            tree.stat(ino).ok()
+        })
+        .flatten();
+        let Some(stat) = stat else { return Ok(()) };
+        // A link's own owner grants nothing, and `lookup` below would follow it.
+        if stat.mode & iron_core::vfs::S_IFMT == iron_core::vfs::S_IFLNK {
+            return Ok(());
+        }
+        let mut inode = self.lookup(&alloc::format!("/{relative}"))?;
+        let halves = [(2, 120, stat.uid), (24, 122, stat.gid)];
+        let mut changed = false;
+        for (low, high, id) in halves {
+            for (at, half) in [(low, id as u16), (high, (id >> 16) as u16)] {
+                if u16_at(&inode.raw, at)? != half {
+                    put_u16(&mut inode.raw, at, half)?;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if stat.uid != 0 || stat.gid != 0 {
+                inode.mode &= !0o6000;
+                put_u16(&mut inode.raw, 0, inode.mode)?;
+            }
+            self.write_inode(&inode)?;
+        }
+        Ok(())
+    }
+
+    fn persist_content(&self, relative: &str) -> Result<(), &'static str> {
         if relative.is_empty() {
             return Ok(());
         }
@@ -3017,7 +3166,10 @@ impl Ext2 {
                 Err(_) => return Ok(None),
             };
             let stat = tree.stat(inode).map_err(|_| "could not stat a VFS node")?;
-            let permissions = (stat.mode & 0o7777) as u16;
+            let mut permissions = (stat.mode & 0o7777) as u16;
+            if stat.uid != 0 || stat.gid != 0 {
+                permissions &= 0o1777;
+            }
             Ok(match stat.mode & iron_core::vfs::S_IFMT {
                 iron_core::vfs::S_IFDIR => Some(PersistedNode::Directory(permissions)),
                 iron_core::vfs::S_IFREG => {

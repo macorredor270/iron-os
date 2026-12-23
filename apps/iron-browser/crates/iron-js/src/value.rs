@@ -9,6 +9,7 @@
 //! chain. Every function call creates one, so an inner function can write to an
 //! outer variable and the change survives the return of the outer function.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -134,16 +135,19 @@ impl Default for PlainObject {
 pub enum Object {
     Plain(PlainObject),
     Array(Vec<Value>),
+    /// An `ArrayBuffer`.
+    Buffer {
+        data: crate::typed::Bytes,
+        proto: ObjId,
+    },
+    /// A typed array or `DataView` over a buffer.
+    Typed(Box<crate::typed::Typed>),
     /// Compilation unit plus the environment it closed over.
     Function {
         proto: Rc<FunctionProto>,
         env: Option<Rc<ScopeEnv>>,
         /// Own properties: `prototype`, or a bound function's target.
         props: Vec<(String, Value, Attr)>,
-    },
-    Error {
-        name: String,
-        message: String,
     },
     /// A `Date`, holding milliseconds since the epoch.
     Date {
@@ -160,6 +164,12 @@ pub enum Object {
         key: String,
         description: String,
     },
+    /// `new Proxy(target, handler)`; a revoked one has no handler.
+    Proxy {
+        target: ObjId,
+        handler: Option<ObjId>,
+        depth: u8,
+    },
     Native {
         name: String,
         function: crate::vm::NativeFn,
@@ -171,7 +181,11 @@ pub enum Object {
 /// Heap of objects referenced by [`ObjId`].
 #[derive(Debug, Default)]
 pub struct Heap {
+    /// Bytes ever given to array buffers.
+    pub(crate) buffer_bytes: usize,
     pub(crate) objects: Vec<Option<Object>>,
+    /// Objects that take no new properties.
+    pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
     free: Vec<ObjId>,
     /// Natives handed out as array methods, kept alive by the collector.
@@ -193,8 +207,10 @@ pub struct Heap {
 impl Heap {
     pub fn new() -> Heap {
         let mut heap = Heap {
+            buffer_bytes: 0,
             objects: Vec::new(),
             free: Vec::new(),
+            sealed: Default::default(),
             array_methods: Vec::new(),
             string_methods: Vec::new(),
             number_methods: Vec::new(),
@@ -203,7 +219,7 @@ impl Heap {
             date_methods: Vec::new(),
             wrapper_methods: Vec::new(),
         };
-        for (name, function) in crate::stdlib::date_methods() {
+        for (name, function) in crate::date::METHODS {
             let id = heap.alloc(Object::Native {
                 name: String::from(*name),
                 function: *function,
@@ -289,6 +305,26 @@ impl Heap {
         }
     }
 
+    /// Whether `id` was made by `Error` or a class derived from it.
+    pub fn is_error(&self, id: ObjId) -> bool {
+        matches!(self.get(id), Some(Object::Plain(plain))
+            if plain.props.iter().any(|(name, ..)| name == "$error"))
+    }
+
+    /// `name: message` of an error.
+    pub fn error_text(&self, id: ObjId) -> String {
+        let part = |key| match self.get_property(id, key) {
+            Value::Undefined => String::new(),
+            value => value.to_js_string(self),
+        };
+        let (name, message) = (part("name"), part("message"));
+        match (name.is_empty(), message.is_empty()) {
+            (_, true) => name,
+            (true, false) => message,
+            (false, false) => alloc::format!("{name}: {message}"),
+        }
+    }
+
     /// Install an internal property that never shows up in enumerations.
     pub fn set_hidden_property(&mut self, id: ObjId, key: &str, value: Value) {
         if let Some(Object::Plain(plain)) = self.get_mut(id) {
@@ -339,6 +375,18 @@ impl Heap {
             .map(|(_, id)| Value::Object(*id))
     }
 
+    fn set_typed(&mut self, id: ObjId, key: &str, value: Value) {
+        if let Some(index) = array_index(key)
+            && let Some(Object::Typed(view)) = self.get(id)
+        {
+            // shortcut: a value of the wrong type is dropped, not thrown.
+            let _ = view.set(index, &value, self);
+        } else if let Some(Object::Typed(view)) = self.get_mut(id) {
+            view.props.retain(|(own, _)| own != key);
+            view.props.push((String::from(key), value));
+        }
+    }
+
     /// The raw elements of an array, for the standard library.
     pub fn array_mut(&mut self, id: ObjId) -> Option<&mut Vec<Value>> {
         match self.get_mut(id) {
@@ -349,6 +397,7 @@ impl Heap {
 
     pub fn alloc(&mut self, object: Object) -> ObjId {
         if let Some(id) = self.free.pop() {
+            self.sealed.remove(&id);
             self.objects[id as usize] = Some(object);
             return id;
         }
@@ -432,6 +481,18 @@ impl Heap {
                     }
                     Some(Object::Function { props, .. }) => {
                         for (_, value, _) in props {
+                            if let Value::Object(child) = value {
+                                work.push(*child);
+                            }
+                        }
+                    }
+                    Some(Object::Buffer { proto, .. }) => work.push(*proto),
+                    Some(Object::Proxy {
+                        target, handler, ..
+                    }) => work.extend([Some(*target), *handler].into_iter().flatten()),
+                    Some(Object::Typed(view)) => {
+                        work.extend([view.buffer, view.proto]);
+                        for (_, value) in &view.props {
                             if let Value::Object(child) = value {
                                 work.push(*child);
                             }
@@ -620,6 +681,37 @@ impl Heap {
                     }
                     current = plain.prototype;
                 }
+                Some(Object::Buffer { data, proto }) => {
+                    if key == "byteLength" {
+                        return Value::Number(data.borrow().len() as f64);
+                    }
+                    current = Some(*proto);
+                }
+                Some(Object::Typed(view)) => {
+                    let view_only = view.kind == crate::typed::Kind::View;
+                    match key {
+                        "length" if !view_only => return Value::Number(view.len as f64),
+                        "byteLength" => {
+                            return Value::Number((view.len * view.kind.size()) as f64);
+                        }
+                        "byteOffset" => return Value::Number(view.offset as f64),
+                        "buffer" => return Value::Object(view.buffer),
+                        _ => {}
+                    }
+                    if !view_only && let Some(index) = array_index(key) {
+                        return view.get(index).unwrap_or(Value::Undefined);
+                    }
+                    if let Some((_, value)) = view.props.iter().find(|(own, _)| own == key) {
+                        return value.clone();
+                    }
+                    if !view_only
+                        && crate::typed::SHARED.contains(&key)
+                        && let Some(method) = self.array_method(key)
+                    {
+                        return method;
+                    }
+                    current = Some(view.proto);
+                }
                 Some(Object::Array(elements)) => {
                     if key == "length" {
                         return Value::Number(elements.len() as f64);
@@ -655,18 +747,8 @@ impl Heap {
                         _ => Value::Undefined,
                     };
                 }
-                Some(Object::Date { time }) => {
-                    return match key {
-                        "getTime" | "valueOf" | "getUTCFullYear" | "getFullYear"
-                        | "getUTCMonth" | "getMonth" | "getUTCDate" | "getDate" | "getUTCDay"
-                        | "getDay" | "getUTCHours" | "getHours" | "getUTCMinutes"
-                        | "getMinutes" | "getUTCSeconds" | "getSeconds" | "getUTCMilliseconds"
-                        | "getMilliseconds" | "toISOString" | "toJSON" | "toString" => {
-                            let _ = time;
-                            self.date_method(key).unwrap_or(Value::Undefined)
-                        }
-                        _ => Value::Undefined,
-                    };
+                Some(Object::Date { .. }) => {
+                    return self.date_method(key).unwrap_or(Value::Undefined);
                 }
                 Some(Object::RegExp { regex, last_index }) => {
                     return match key {
@@ -679,13 +761,6 @@ impl Heap {
                         other => self.regex_method(other).unwrap_or(Value::Undefined),
                     };
                 }
-                Some(Object::Error { name, message }) => {
-                    return match key {
-                        "name" => Value::Str(Rc::from(name.as_str())),
-                        "message" => Value::Str(Rc::from(message.as_str())),
-                        _ => Value::Undefined,
-                    };
-                }
                 Some(Object::Native { name, props, .. }) => {
                     if let Some((_, value, _)) = props.iter().find(|(own, ..)| own == key) {
                         return value.clone();
@@ -695,6 +770,8 @@ impl Heap {
                         _ => Value::Undefined,
                     };
                 }
+                // Traps need the engine; see `Engine::get_property`.
+                Some(Object::Proxy { .. }) => return Value::Undefined,
                 None => return Value::Undefined,
             }
         }
@@ -703,9 +780,16 @@ impl Heap {
 
     /// Write `object[key] = value`.
     pub fn set_property(&mut self, id: ObjId, key: &str, value: Value) {
+        if self.sealed.contains(&id) && self.attributes(id, key).is_none() {
+            return;
+        }
+        if matches!(self.get(id), Some(Object::Typed(_))) {
+            self.set_typed(id, key, value);
+            return;
+        }
         match self.get_mut(id) {
-            Some(Object::Symbol { .. }) => {}
-            Some(Object::Date { .. }) => {}
+            Some(Object::Symbol { .. } | Object::Proxy { .. }) => {}
+            Some(Object::Date { .. } | Object::Buffer { .. } | Object::Typed(_)) => {}
             Some(Object::RegExp { last_index, .. }) => {
                 if key == "lastIndex"
                     && let Value::Number(number) = value
@@ -760,14 +844,6 @@ impl Heap {
                     props.push((String::from(key), value, Attr::data()));
                 }
             }
-            // `Error#name` and `Error#message` are ordinary writable own
-            // properties in JavaScript, and pages rely on that (a host can
-            // report a `NotSupportedError` by renaming an `Error`).
-            Some(Object::Error { name, message }) => match (key, value) {
-                ("name", Value::Str(text)) => *name = String::from(&*text),
-                ("message", Value::Str(text)) => *message = String::from(&*text),
-                _ => {}
-            },
             None => {}
         }
     }
@@ -842,6 +918,9 @@ impl Heap {
             Some(Object::Array(elements)) => {
                 (0..elements.len()).map(|index| index.to_string()).collect()
             }
+            Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
+                (0..view.len).map(|index| index.to_string()).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -850,6 +929,9 @@ impl Heap {
     pub fn array_elements(&self, id: ObjId) -> Option<Vec<Value>> {
         match self.get(id) {
             Some(Object::Array(elements)) => Some(elements.clone()),
+            Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
+                Some(view.values())
+            }
             _ => None,
         }
     }
@@ -904,6 +986,7 @@ impl Value {
             Value::Str(_) => "string",
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Function { .. }) | Some(Object::Native { .. }) => "function",
+                Some(Object::Proxy { target, .. }) => Value::Object(*target).typeof_str(heap),
                 Some(Object::Symbol { .. }) => "symbol",
                 _ => "object",
             },
@@ -953,7 +1036,8 @@ impl Value {
                 Some(Object::RegExp { regex, .. }) => {
                     crate::regex::describe(regex.source(), regex.flags())
                 }
-                Some(Object::Date { time }) => crate::stdlib::date_iso(*time),
+                Some(Object::Date { time }) => crate::date::to_text(*time),
+                Some(Object::Plain(_)) if heap.is_error(*id) => heap.error_text(*id),
                 Some(Object::Plain(plain)) => {
                     match plain.props.iter().find(|(name, ..)| name == "$prim") {
                         Some((_, primitive, _)) => primitive.to_js_string(heap),
@@ -972,16 +1056,12 @@ impl Value {
                     }
                     out
                 }
+                Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
+                    crate::typed::to_text(view, heap)
+                }
                 Some(Object::Function { proto, .. }) => {
                     let name = proto.chunk.name.clone().unwrap_or_default();
                     alloc::format!("function {}() {{ [native code] }}", name)
-                }
-                Some(Object::Error { name, message }) => {
-                    if message.is_empty() {
-                        name.clone()
-                    } else {
-                        alloc::format!("{}: {}", name, message)
-                    }
                 }
                 Some(Object::Native { name, .. }) => {
                     alloc::format!("function {}() {{ [native code] }}", name)

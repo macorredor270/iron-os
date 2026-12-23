@@ -8,3 +8,7 @@ iron-layout = { path = "../iron-layout" }
 iron-font = { path = "../iron-font" }
 iron-dom = { path = "../iron-dom" }
 iron-image = { path = "../iron-image" }
+
+[dev-dependencies]
+iron-css = { path = "../iron-css" }
+iron-html = { path = "../iron-html" }

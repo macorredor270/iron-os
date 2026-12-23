@@ -2,9 +2,11 @@
 //! command line, reading the document and writing output files; the whole
 //! engine is `iron-browser-core`, shared with the IRON OS executable.
 
+use core::websocket::{CLOSED, Event, JsSocket};
 use iron_browser_core::browser::{self, Browser, KeyDecoder, Loader};
 use iron_browser_core::{self as core, Options};
 use std::io::{IsTerminal, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
@@ -280,17 +282,92 @@ fn address_of(arg: &str) -> String {
 /// Files from the file system and web pages through `iron-net`.
 struct LinuxLoader {
     client: Option<iron_net::http::Client<net::LinuxNet>>,
+    sockets: Vec<(u32, JsSocket<net::Tcp>)>,
+    fetches: iron_net::http::Batch<net::Tcp>,
     /// Terminal row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
 
 impl LinuxLoader {
+    /// Sleeps until `input` or a WebSocket is readable (not at all if
+    /// `busy`). True when `input` is.
+    fn wait(&self, input: RawFd, busy: bool) -> bool {
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, count: std::ffi::c_ulong, timeout: i32) -> i32;
+        }
+        let watch = |fd, write: bool| PollFd {
+            fd,
+            events: if write { 4 } else { 1 }, // POLLOUT or POLLIN
+            revents: 0,
+        };
+        let mut fds = vec![watch(input, false)];
+        let sockets = self.sockets.iter().filter_map(|(_, s)| s.connection());
+        fds.extend(sockets.map(|c| watch(c.as_raw_fd(), false)));
+        let waits = self.fetches.waits();
+        fds.extend(waits.map(|(fd, write)| watch(fd, write)));
+        let timeout = if busy || self.fetches.waits().any(|w| w.0 < 0) {
+            0
+        } else if self.fetches.connecting() {
+            50 // connect deadlines do not wait for the socket
+        } else if self.fetches.waits().next().is_some() {
+            1000 // fetches have deadlines
+        } else {
+            -1
+        };
+        // SAFETY: `fds` is a live array of `fds.len()` `struct pollfd`.
+        unsafe { poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
+        fds[0].revents != 0
+    }
+
+    /// Checks that `url` can be fetched and sets up the client.
+    fn prepare(&mut self, url: &str) -> Result<iron_net::url::Url, String> {
+        let parsed =
+            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
+        let client = self.client.get_or_insert_with(net::client);
+        if client.roots.is_empty() && parsed.is_https() {
+            return Err(format!(
+                "no hay certificados raíz de confianza ({})",
+                net::ROOTS_PATH
+            ));
+        }
+        Ok(parsed)
+    }
+
     fn new(status_row: Option<usize>) -> Self {
         Self {
             client: None,
             status_row,
+            sockets: Vec::new(),
+            fetches: Default::default(),
         }
     }
+}
+
+/// What the browser gets for a response.
+fn fetched(r: iron_net::http::Response) -> Result<browser::Fetched, String> {
+    let content_type = r.content_type();
+    let text = if content_type.starts_with("text/")
+        || content_type.contains("html")
+        || content_type.contains("xml")
+    {
+        r.text().into_bytes()
+    } else {
+        r.body.clone()
+    };
+    Ok(browser::Fetched {
+        url: r.url.to_string(),
+        status: r.status,
+        content_type,
+        body: text,
+        security: r.security,
+        headers: r.headers.clone(),
+    })
 }
 
 impl Loader for LinuxLoader {
@@ -321,39 +398,55 @@ impl Loader for LinuxLoader {
         url: &str,
         post: Option<&browser::Post>,
     ) -> Result<browser::Fetched, String> {
-        let parsed =
-            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
+        let parsed = self.prepare(url)?;
         let client = self.client.get_or_insert_with(net::client);
-        if client.roots.is_empty() && parsed.is_https() {
-            return Err(format!(
-                "no hay certificados raíz de confianza ({})",
-                net::ROOTS_PATH
-            ));
-        }
         let body = post.map(|p| iron_net::http::Body {
             method: &p.method,
             content_type: &p.content_type,
             data: &p.body,
             headers: &p.headers,
         });
-        let r = client.fetch(&parsed, body)?;
-        let content_type = r.content_type();
-        let text = if content_type.starts_with("text/")
-            || content_type.contains("html")
-            || content_type.contains("xml")
-        {
-            r.text().into_bytes()
-        } else {
-            r.body.clone()
+        fetched(client.fetch(&parsed, body)?)
+    }
+
+    fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
+        let parsed = match self.prepare(url) {
+            Ok(parsed) => parsed,
+            Err(e) => return Some(Err(e)),
         };
-        Ok(browser::Fetched {
-            url: r.url.to_string(),
-            status: r.status,
-            content_type,
-            body: text,
-            security: r.security,
-            headers: r.headers.clone(),
-        })
+        let client = self.client.get_or_insert_with(net::client);
+        self.fetches.start(client, id, parsed, None);
+        None
+    }
+
+    fn start_post(
+        &mut self,
+        id: u32,
+        url: &str,
+        post: &browser::Post,
+    ) -> Option<Result<browser::Fetched, String>> {
+        let parsed = match self.prepare(url) {
+            Ok(parsed) => parsed,
+            Err(e) => return Some(Err(e)),
+        };
+        let client = self.client.get_or_insert_with(net::client);
+        let post = (
+            post.method.clone(),
+            post.content_type.clone(),
+            post.body.clone(),
+            post.headers.clone(),
+        );
+        self.fetches.start(client, id, parsed, Some(post));
+        None
+    }
+
+    fn poll_fetch(&mut self, id: u32) -> Option<Result<browser::Fetched, String>> {
+        let client = self.client.as_mut()?;
+        Some(self.fetches.poll(client, id)?.and_then(fetched))
+    }
+
+    fn cancel_all(&mut self) {
+        self.fetches.clear();
     }
 
     fn cookies(&mut self, url: &str) -> String {
@@ -370,6 +463,77 @@ impl Loader for LinuxLoader {
         };
         let client = self.client.get_or_insert_with(net::client);
         client.cookies.store(&parsed, cookie);
+    }
+
+    fn top_level(&mut self, url: &str) {
+        let parsed = iron_net::url::Url::parse(url);
+        let client = self.client.get_or_insert_with(net::client);
+        client.set_top_level(parsed.as_ref());
+        // Navigating away: nothing in flight is wanted any more.
+        self.fetches.clear();
+    }
+
+    fn websocket(
+        &mut self,
+        id: u32,
+        page: &str,
+        url: &str,
+        protocols: &[&str],
+    ) -> Result<(), String> {
+        const MAX_SOCKETS: usize = 16;
+        if self.sockets.len() >= MAX_SOCKETS {
+            return Err(String::from("demasiados WebSocket abiertos"));
+        }
+        let client = self.client.get_or_insert_with(net::client);
+        let socket = JsSocket::open(client, page, url, protocols)?;
+        self.sockets.push((id, socket));
+        Ok(())
+    }
+
+    fn websocket_send(&mut self, id: u32, text: &str) {
+        if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
+            // A full queue drops the message.
+            let _ = socket.send(false, text.as_bytes());
+        }
+    }
+
+    fn websocket_send_binary(&mut self, id: u32, data: &[u8]) {
+        if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
+            let _ = socket.send(true, data);
+        }
+    }
+
+    fn websocket_close(&mut self, id: u32, code: u16) {
+        if let Some(client) = &mut self.client
+            && let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id)
+        {
+            socket.close(&mut client.platform, code);
+        }
+    }
+
+    fn websocket_poll(&mut self, id: u32) -> (u8, String, Vec<Event>) {
+        let found = self.sockets.iter().position(|s| s.0 == id);
+        let (Some(i), Some(client)) = (found, &mut self.client) else {
+            return (CLOSED, String::new(), Vec::new());
+        };
+        let socket = &mut self.sockets[i].1;
+        let events = socket.poll(&mut client.platform, &mut client.cookies);
+        let state = socket.ready_state();
+        let protocol = String::from(socket.protocol());
+        // A closed connection stays readable: drop it or the loop would spin.
+        if state == CLOSED {
+            self.sockets.remove(i);
+        }
+        (state, protocol, events)
+    }
+
+    fn websocket_close_all(&mut self) {
+        if let Some(client) = &mut self.client {
+            for (_, socket) in &mut self.sockets {
+                socket.close(&mut client.platform, 1001);
+            }
+        }
+        self.sockets.clear();
     }
 
     fn progress(&mut self, message: &str) {
@@ -412,12 +576,26 @@ fn run_interactive(target: &str) -> ExitCode {
     let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J{}", b.screen());
     let _ = stdout.flush();
     let mut decoder = KeyDecoder::new();
-    let mut stdin = std::io::stdin().lock();
+    // Unbuffered, so that `poll` sees every byte not yet read.
+    let Ok(stdin) = std::io::stdin().as_fd().try_clone_to_owned() else {
+        return fail("cannot read the terminal");
+    };
+    let mut stdin = std::fs::File::from(stdin);
     let mut buf = [0u8; 64];
-    'outer: while let Ok(n) = stdin.read(&mut buf) {
-        if n == 0 {
-            break;
+    'outer: loop {
+        // Sleep until a key or socket data; no timeout unless events are left.
+        let busy = b.tick(&mut loader);
+        if busy {
+            let _ = write!(stdout, "{}", b.screen());
+            let _ = stdout.flush();
         }
+        if !loader.wait(stdin.as_raw_fd(), busy) {
+            continue;
+        }
+        let n = match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
         for &byte in &buf[..n] {
             if let Some(key) = decoder.feed(byte)
                 && !b.handle(key, &mut loader)
@@ -496,8 +674,10 @@ fn run_window(target: &str) -> ExitCode {
     'events: loop {
         // Wait for one event, then take every event already queued (mouse
         // motion comes in bursts) before drawing once.
-        let mut force = false;
-        let mut first = true;
+        let busy = gui.browser.tick(&mut loader);
+        let mut force = busy;
+        let input = display.pending() || loader.wait(display.fd(), busy || shown.is_none());
+        let mut first = input;
         while first || display.pending() {
             first = false;
             let event = match display.next_event() {

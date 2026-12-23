@@ -10,14 +10,21 @@ const NVME: u8 = 3;
 
 static BACKEND: AtomicU8 = AtomicU8::new(NONE);
 
-// Guardian metadata lives in two sectors of the disk; the kernel may read the
-// protected zone but never write it, whatever driver is in charge.
+// Guardian metadata lives in two sectors of the disk. On a disk that carries it
+// the kernel may read but never write anything below the system area: the MBR
+// and Guardian image (LBA 0-2047) and the Guardian zone.
 const GUARDIAN_ZONE_LBA: u64 = 2048;
 const GUARDIAN_ZONE_SECTORS: u64 = 32768;
 const GUARDIAN_SYSTEM_LBA: u64 = GUARDIAN_ZONE_LBA + GUARDIAN_ZONE_SECTORS;
 const SECTOR_SIZE: u64 = 512;
 
 static GUARDIAN: AtomicBool = AtomicBool::new(false);
+/// Set before power off: no write may start after the last flush.
+static FROZEN: AtomicBool = AtomicBool::new(false);
+
+pub fn freeze() {
+    FROZEN.store(true, Ordering::Release);
+}
 
 // Contadores del despachador: la unidad de las métricas de almacenamiento.
 static READ_OPS: AtomicU64 = AtomicU64::new(0);
@@ -80,7 +87,7 @@ fn guardian_table(sector: &[u8; SECTOR_SIZE as usize], magic: &[u8; 8]) -> bool 
         && u32::from_le_bytes([sector[12], sector[13], sector[14], sector[15]]) <= 7
 }
 
-/// Reads the Guardian tables and remembers whether writes to the zone are off limits.
+/// Reads the Guardian tables and remembers whether this disk has protected sectors.
 fn detect_guardian() -> bool {
     let capacity = info().map(|(sectors, _, _)| sectors).unwrap_or(0);
     if capacity <= GUARDIAN_SYSTEM_LBA {
@@ -98,20 +105,15 @@ pub fn guardian_protected() -> bool {
     GUARDIAN.load(Ordering::Acquire)
 }
 
-/// True when the byte range overlaps the protected Guardian zone.
+/// True when the byte range touches the protected sectors (LBA 0 to the system area).
 fn guarded_range(offset: u64, length: usize) -> bool {
     if !guardian_protected() || length == 0 {
         return false;
     }
-    let Some(end) = offset.checked_add(length as u64) else {
-        return true;
-    };
-    let first = offset / SECTOR_SIZE;
-    let last = (end - 1) / SECTOR_SIZE;
-    first < GUARDIAN_SYSTEM_LBA && last >= GUARDIAN_ZONE_LBA
+    offset / SECTOR_SIZE < GUARDIAN_SYSTEM_LBA
 }
 
-/// Proves the current driver refuses writes into the protected zone.
+/// Proves the current driver refuses writes into the protected sectors.
 pub fn guardian_protection_test() -> Result<bool, &'static str> {
     if !guardian_protected() {
         return Err("the block device does not contain valid Guardian metadata");
@@ -125,9 +127,13 @@ pub fn guardian_protection_test() -> Result<bool, &'static str> {
     let mut crossing = [0u8; 512];
     read_bytes(start, &mut crossing)?;
     let crossing_denied = write_bytes(start, &crossing).is_err();
+    // Writing a sector back unchanged is harmless if the protection ever failed.
+    let mut mbr = [0u8; SECTOR_SIZE as usize];
+    read_bytes(0, &mut mbr)?;
+    let mbr_denied = write_bytes(0, &mbr).is_err();
     let mut after = [0u8; SECTOR_SIZE as usize];
     read_bytes(GUARDIAN_ZONE_LBA * SECTOR_SIZE, &mut after)?;
-    Ok(sector_denied && crossing_denied && before == after)
+    Ok(sector_denied && crossing_denied && mbr_denied && before == after)
 }
 
 pub fn name() -> &'static str {
@@ -182,6 +188,9 @@ pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<(), &'static str> {
 }
 
 pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
+    if FROZEN.load(Ordering::Acquire) {
+        return Err("disks are stopped for power off");
+    }
     if guarded_range(offset, input.len()) {
         ERRORS.fetch_add(1, Ordering::Relaxed);
         return Err("write into the Guardian protected zone was refused");

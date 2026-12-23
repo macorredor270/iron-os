@@ -26,6 +26,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use iron_browser_core::browser::{self, Browser, KeyDecoder, Loader};
+use iron_browser_core::websocket::{CLOSED, Event, JsSocket};
 use iron_browser_core::{self as core_engine, Options};
 use iron_rt::sys;
 
@@ -102,17 +103,81 @@ mod window;
 /// Files from the VFS and web pages over the IRON kernel network.
 pub struct VfsLoader {
     client: Option<iron_net::http::Client<net::IronNet>>,
+    sockets: Vec<(u32, JsSocket<net::Sock>)>,
+    fetches: iron_net::http::Batch<net::Sock>,
     /// Console row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
 
 impl VfsLoader {
+    /// Descriptors to wait on, and whether for writability.
+    pub(crate) fn socket_fds(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let sockets = self.sockets.iter().filter_map(|(_, s)| s.connection());
+        let sockets = sockets.map(|c| (c.fd(), false));
+        let fetches = self.fetches.waits().filter(|w| w.0 >= 0);
+        sockets.chain(fetches.map(|(fd, write)| (fd as usize, write)))
+    }
+
+    /// Longest the loop may sleep: fetches have deadlines.
+    pub(crate) fn wait_limit(&self, busy: bool) -> Option<u64> {
+        let waits = || self.fetches.waits();
+        if busy {
+            Some(0)
+        } else if self.fetches.connecting() {
+            Some(50) // staggered connects and DNS retries are timed
+        } else if waits().any(|w| w.0 < 0) {
+            Some(0)
+        } else {
+            waits().next().map(|_| 1000)
+        }
+    }
+
+    /// Checks that `url` can be fetched and sets up the client.
+    fn prepare(&mut self, url: &str) -> Result<iron_net::url::Url, String> {
+        let parsed =
+            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
+        if let Some(reason) = net::unavailable() {
+            return Err(reason);
+        }
+        let client = self.client.get_or_insert_with(net::client);
+        if parsed.is_https() && client.roots.is_empty() {
+            return Err(format!(
+                "no hay certificados raíz de confianza en {}",
+                net::ROOTS_PATH
+            ));
+        }
+        Ok(parsed)
+    }
+
     fn new(status_row: Option<usize>) -> Self {
         Self {
             client: None,
             status_row,
+            sockets: Vec::new(),
+            fetches: Default::default(),
         }
     }
+}
+
+/// What the browser gets for a response.
+fn fetched(r: iron_net::http::Response) -> Result<browser::Fetched, String> {
+    let content_type = r.content_type();
+    let text = if content_type.starts_with("text/")
+        || content_type.contains("html")
+        || content_type.contains("xml")
+    {
+        r.text().into_bytes()
+    } else {
+        r.body.clone()
+    };
+    Ok(browser::Fetched {
+        url: r.url.to_string(),
+        status: r.status,
+        content_type,
+        body: text,
+        security: net::describe_security(&r.security),
+        headers: r.headers.clone(),
+    })
 }
 
 impl Loader for VfsLoader {
@@ -129,42 +194,55 @@ impl Loader for VfsLoader {
         url: &str,
         post: Option<&browser::Post>,
     ) -> Result<browser::Fetched, String> {
-        let parsed =
-            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
-        if let Some(reason) = net::unavailable() {
-            return Err(reason);
-        }
+        let parsed = self.prepare(url)?;
         let client = self.client.get_or_insert_with(net::client);
-        if parsed.is_https() && client.roots.is_empty() {
-            return Err(format!(
-                "no hay certificados raíz de confianza en {}",
-                net::ROOTS_PATH
-            ));
-        }
         let body = post.map(|p| iron_net::http::Body {
             method: &p.method,
             content_type: &p.content_type,
             data: &p.body,
             headers: &p.headers,
         });
-        let r = client.fetch(&parsed, body)?;
-        let content_type = r.content_type();
-        let text = if content_type.starts_with("text/")
-            || content_type.contains("html")
-            || content_type.contains("xml")
-        {
-            r.text().into_bytes()
-        } else {
-            r.body.clone()
+        fetched(client.fetch(&parsed, body)?)
+    }
+
+    fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
+        let parsed = match self.prepare(url) {
+            Ok(parsed) => parsed,
+            Err(e) => return Some(Err(e)),
         };
-        Ok(browser::Fetched {
-            url: r.url.to_string(),
-            status: r.status,
-            content_type,
-            body: text,
-            security: net::describe_security(&r.security),
-            headers: r.headers.clone(),
-        })
+        let client = self.client.get_or_insert_with(net::client);
+        self.fetches.start(client, id, parsed, None);
+        None
+    }
+
+    fn start_post(
+        &mut self,
+        id: u32,
+        url: &str,
+        post: &browser::Post,
+    ) -> Option<Result<browser::Fetched, String>> {
+        let parsed = match self.prepare(url) {
+            Ok(parsed) => parsed,
+            Err(e) => return Some(Err(e)),
+        };
+        let client = self.client.get_or_insert_with(net::client);
+        let post = (
+            post.method.clone(),
+            post.content_type.clone(),
+            post.body.clone(),
+            post.headers.clone(),
+        );
+        self.fetches.start(client, id, parsed, Some(post));
+        None
+    }
+
+    fn poll_fetch(&mut self, id: u32) -> Option<Result<browser::Fetched, String>> {
+        let client = self.client.as_mut()?;
+        Some(self.fetches.poll(client, id)?.and_then(fetched))
+    }
+
+    fn cancel_all(&mut self) {
+        self.fetches.clear();
     }
 
     fn cookies(&mut self, url: &str) -> String {
@@ -181,6 +259,77 @@ impl Loader for VfsLoader {
         };
         let client = self.client.get_or_insert_with(net::client);
         client.cookies.store(&parsed, cookie);
+    }
+
+    fn top_level(&mut self, url: &str) {
+        let parsed = iron_net::url::Url::parse(url);
+        let client = self.client.get_or_insert_with(net::client);
+        client.set_top_level(parsed.as_ref());
+        // Navigating away: nothing in flight is wanted any more.
+        self.fetches.clear();
+    }
+
+    fn websocket(
+        &mut self,
+        id: u32,
+        page: &str,
+        url: &str,
+        protocols: &[&str],
+    ) -> Result<(), String> {
+        const MAX_SOCKETS: usize = 16;
+        if self.sockets.len() >= MAX_SOCKETS {
+            return Err(String::from("demasiados WebSocket abiertos"));
+        }
+        let client = self.client.get_or_insert_with(net::client);
+        let socket = JsSocket::open(client, page, url, protocols)?;
+        self.sockets.push((id, socket));
+        Ok(())
+    }
+
+    fn websocket_send(&mut self, id: u32, text: &str) {
+        if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
+            // A full queue drops the message.
+            let _ = socket.send(false, text.as_bytes());
+        }
+    }
+
+    fn websocket_send_binary(&mut self, id: u32, data: &[u8]) {
+        if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
+            let _ = socket.send(true, data);
+        }
+    }
+
+    fn websocket_close(&mut self, id: u32, code: u16) {
+        if let Some(client) = &mut self.client
+            && let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id)
+        {
+            socket.close(&mut client.platform, code);
+        }
+    }
+
+    fn websocket_poll(&mut self, id: u32) -> (u8, String, Vec<Event>) {
+        let found = self.sockets.iter().position(|s| s.0 == id);
+        let (Some(i), Some(client)) = (found, &mut self.client) else {
+            return (CLOSED, String::new(), Vec::new());
+        };
+        let socket = &mut self.sockets[i].1;
+        let events = socket.poll(&mut client.platform, &mut client.cookies);
+        let state = socket.ready_state();
+        let protocol = String::from(socket.protocol());
+        // A closed connection stays readable: drop it or the loop would spin.
+        if state == CLOSED {
+            self.sockets.remove(i);
+        }
+        (state, protocol, events)
+    }
+
+    fn websocket_close_all(&mut self) {
+        if let Some(client) = &mut self.client {
+            for (_, socket) in &mut self.sockets {
+                socket.close(&mut client.platform, 1001);
+            }
+        }
+        self.sockets.clear();
     }
 
     fn progress(&mut self, message: &str) {
@@ -291,6 +440,21 @@ fn interactive_with(start: &str, graphical: bool) -> i32 {
     let mut decoder = KeyDecoder::new();
     let mut buf = [0u8; 32];
     'outer: loop {
+        // Sleep until a key or socket data; no timeout unless events are left.
+        let busy = b.tick(&mut loader);
+        if busy {
+            out(&b.screen());
+        }
+        let watch = |fd, write| sys::PollFd {
+            fd,
+            events: if write { sys::POLLOUT } else { sys::POLLIN },
+            revents: 0,
+        };
+        let mut fds = Vec::from([watch(0, false)]);
+        fds.extend(loader.socket_fds().map(|(fd, w)| watch(fd as i32, w)));
+        if sys::ppoll(&mut fds, loader.wait_limit(busy)).is_err() || fds[0].revents == 0 {
+            continue;
+        }
         let n = match sys::read(0, &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,

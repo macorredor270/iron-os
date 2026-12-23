@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>effects</title>
+<style>
+body { margin: 8px; color: #222; }
+div { margin-bottom: 8px; }
+.tile { height: 70px; background: url(tile.png); border: 2px solid #000; }
+.cover { height: 90px; background: url(tile.png) center / cover no-repeat; border-radius: 24px; }
+.one { height: 90px; background: #ddd url(tile.png) right bottom / 40px no-repeat; }
+#move { width: 200px; padding: 8px; background: #cde; border: 3px solid currentColor; }
+#keep { width: 200px; padding: 8px; border: 3px solid #222; }
+</style></head>
+<body>
+<div class="tile"></div>
+<div class="cover"></div>
+<div class="one"></div>
+<div id="move">repainted box</div>
+<div id="keep">same colour, must not change</div>
+</body></html>

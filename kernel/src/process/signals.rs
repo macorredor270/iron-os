@@ -284,6 +284,7 @@ pub(super) fn queue_thread_signal(
         signal,
         code,
         pid: context.process.tgid,
+        // Both ids are filled in by the table, from the sender's entry.
         uid: 0,
     };
     let target = match PROC_TABLE.lock().signal_thread(tid, tgid, signal, info) {

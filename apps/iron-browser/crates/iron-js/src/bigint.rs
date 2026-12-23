@@ -131,7 +131,15 @@ fn to_big(engine: &Engine, input: &Value) -> Result<i128, JsError> {
         }
         Value::Str(_) | Value::Object(_) => {
             let text = input.to_js_string(engine.heap());
-            parse(&text).ok_or_else(|| syntax_error(&text))
+            parse(&text).ok_or_else(|| {
+                // Well-formed but beyond 128 bits is a size error, not a typo.
+                let digits = text.trim().trim_start_matches(['+', '-']);
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    range_error("BigInt too large")
+                } else {
+                    syntax_error(&text)
+                }
+            })
         }
         _ => Err(JsError::new("TypeError: cannot convert to a BigInt", 0, 0)),
     }

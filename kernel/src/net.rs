@@ -27,7 +27,20 @@ const BUF: usize = 2048;
 const RX_BUFFERS: usize = 64;
 const MTU: usize = 1500;
 const MSS: usize = 1460;
-const RECV_WINDOW: usize = 65535;
+// shortcut: fixed 256 KiB per socket; size it from free memory if many
+// connections stall the heap.
+const RECV_WINDOW: usize = 1 << 18;
+/// Our window scale (RFC 7323): 65535 << 3 covers `RECV_WINDOW`.
+const WSCALE: u8 = 3;
+/// Unread bytes all connections together may hold; past it each one is kept
+/// to `RECV_FLOOR`, so `MAX_TCP` bounds the worst case at 24 MiB.
+const RECV_BUDGET: usize = 16 << 20;
+const RECV_FLOOR: usize = 16 << 10;
+const MAX_TCP: usize = 512;
+const TIME_WAIT_MS: u64 = 30_000;
+const MAX_TIME_WAIT: usize = 128;
+/// The network thread wakes every 20 ms, so an ACK waits at most 40.
+const ACK_DELAY_MS: u64 = 20;
 /// Maximum number of segments kept beyond `rcv_nxt`.
 const OOO_LIMIT: usize = 64;
 
@@ -201,6 +214,8 @@ fn fmt_ip6(ip: Ipv6) -> alloc::string::String {
     text
 }
 
+const NEIGHBOR_MS: u64 = 300_000;
+
 /// NDP/SLAAC state of the interface.
 struct V6 {
     /// fe80::/64 address derived from the MAC; always present.
@@ -213,7 +228,8 @@ struct V6 {
     prefix: Option<(Ipv6, u8)>,
     /// Link-local address of the router that advertised the prefix.
     router: Option<Ipv6>,
-    neighbors: Vec<(Ipv6, Mac)>,
+    /// (address, MAC, last heard)
+    neighbors: Vec<(Ipv6, Mac, u64)>,
     /// Frames waiting for a neighbour advertisement: (next hop, frame, since).
     pending: Vec<(Ipv6, Vec<u8>, u64)>,
     rs_next: u64,
@@ -266,16 +282,22 @@ impl V6 {
     fn neighbor(&self, addr: Ipv6) -> Option<Mac> {
         self.neighbors
             .iter()
-            .find(|(a, _)| *a == addr)
-            .map(|(_, mac)| *mac)
+            .find(|(a, ..)| *a == addr)
+            .map(|(_, mac, _)| *mac)
     }
 
-    fn learn(&mut self, addr: Ipv6, mac: Mac) {
-        self.neighbors.retain(|(a, _)| *a != addr);
+    fn learn(&mut self, addr: Ipv6, mac: Mac, now: u64) {
+        self.neighbors.retain(|(a, ..)| *a != addr);
         if self.neighbors.len() >= 16 {
             self.neighbors.remove(0);
         }
-        self.neighbors.push((addr, mac));
+        self.neighbors.push((addr, mac, now));
+    }
+
+    /// Forgets quiet neighbours; the next packet to one solicits it again.
+    fn expire(&mut self, now: u64) {
+        self.neighbors
+            .retain(|&(.., heard)| now.saturating_sub(heard) < NEIGHBOR_MS);
     }
 
     /// Whether a received IPv6 packet is addressed to this interface.
@@ -291,6 +313,124 @@ impl V6 {
         }
         dst == self.link_local || (self.global_ready && self.global == Some(dst))
     }
+}
+
+/// Datagrams being reassembled at once, and how long one may take.
+const REASSEMBLY_MAX: usize = 4;
+const REASSEMBLY_MS: u64 = 60_000;
+
+/// An IPv6 datagram with fragments still missing.
+struct Datagram {
+    key: (Ipv6, Ipv6, u32),
+    since: u64,
+    next: u8,
+    data: Vec<u8>,
+    /// Byte ranges received so far.
+    have: Vec<(usize, usize)>,
+    total: Option<usize>,
+}
+
+/// Takes one fragment (starting at its fragment header) and returns the next
+/// header and payload once the datagram is complete. Memory is bounded by
+/// `REASSEMBLY_MAX` datagrams of at most 64 KiB; the oldest is dropped first.
+fn reassemble(
+    list: &mut Vec<Datagram>,
+    now: u64,
+    src: Ipv6,
+    dst: Ipv6,
+    fragment: &[u8],
+) -> Option<(u8, Vec<u8>)> {
+    if fragment.len() < 8 {
+        return None;
+    }
+    let next = fragment[0];
+    let field = be16(fragment, 2);
+    let (start, more) = ((field & 0xfff8) as usize, field & 1 != 0);
+    let data = &fragment[8..];
+    if start == 0 && !more {
+        return Some((next, data.to_vec())); // atomic fragment (RFC 6946)
+    }
+    let key = (src, dst, be32(fragment, 4));
+    add_fragment(list, now, key, next, start, more, data)
+}
+
+/// The IPv4 counterpart, keyed by the v4-mapped addresses, protocol and
+/// identification. `packet` is a whole IPv4 fragment with a valid header.
+fn reassemble4(list: &mut Vec<Datagram>, now: u64, packet: &[u8]) -> Option<Vec<u8>> {
+    let ihl = (packet[0] & 0x0f) as usize * 4;
+    let mapped = |at: usize| {
+        let mut a = [0u8; 16];
+        a[10] = 0xff;
+        a[11] = 0xff;
+        a[12..].copy_from_slice(&packet[at..at + 4]);
+        a
+    };
+    let field = be16(packet, 6);
+    let start = (field & 0x1fff) as usize * 8;
+    let id = (packet[9] as u32) << 16 | be16(packet, 4) as u32;
+    let data = &packet[ihl..be16(packet, 2) as usize];
+    let key = (mapped(12), mapped(16), id);
+    let more = field & 0x2000 != 0;
+    add_fragment(list, now, key, packet[9], start, more, data).map(|(_, whole)| whole)
+}
+
+fn add_fragment(
+    list: &mut Vec<Datagram>,
+    now: u64,
+    key: (Ipv6, Ipv6, u32),
+    next: u8,
+    start: usize,
+    more: bool,
+    data: &[u8],
+) -> Option<(u8, Vec<u8>)> {
+    list.retain(|d| now.saturating_sub(d.since) < REASSEMBLY_MS);
+    let end = start + data.len();
+    if data.is_empty() || end > 0xffff || (more && !data.len().is_multiple_of(8)) {
+        return None;
+    }
+    let i = match list.iter().position(|d| d.key == key) {
+        Some(i) => i,
+        None => {
+            if list.len() >= REASSEMBLY_MAX {
+                list.remove(0);
+            }
+            list.push(Datagram {
+                key,
+                since: now,
+                next,
+                data: Vec::new(),
+                have: Vec::new(),
+                total: None,
+            });
+            list.len() - 1
+        }
+    };
+    let d = &mut list[i];
+    // Overlaps and contradictory lengths discard the whole datagram (RFC 5722).
+    if d.have.iter().any(|&(a, b)| start < b && a < end)
+        || d.total.is_some_and(|t| end > t || !more)
+        || (!more && d.data.len() > end)
+    {
+        list.remove(i);
+        return None;
+    }
+    if d.data.len() < end {
+        d.data.resize(end, 0);
+    }
+    d.data[start..end].copy_from_slice(data);
+    d.have.push((start, end));
+    if start == 0 {
+        d.next = next;
+    }
+    if !more {
+        d.total = Some(end);
+    }
+    let received: usize = d.have.iter().map(|&(a, b)| b - a).sum();
+    if d.total != Some(received) {
+        return None;
+    }
+    let d = list.remove(i);
+    Some((d.next, d.data))
 }
 
 /// 40-byte IPv6 header (no extension headers).
@@ -316,6 +456,28 @@ fn pseudo_sum6(src: Ipv6, dst: Ipv6, next: u8, length: usize) -> u32 {
 
 /// TCP options this stack emits: MSS + SACK permitted on SYN segments, and up
 /// to two SACK blocks on pure ACKs. The result is always 4-byte aligned.
+/// The window scale option of a SYN, capped at 14 (RFC 7323).
+fn window_scale(mut options: &[u8]) -> Option<u8> {
+    while let Some((&kind, rest)) = options.split_first() {
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            options = rest;
+            continue;
+        }
+        let length = usize::from(*rest.first()?);
+        if length < 2 || length > options.len() {
+            break;
+        }
+        if kind == 3 && length == 3 {
+            return Some(options[2].min(14));
+        }
+        options = &options[length..];
+    }
+    None
+}
+
 fn tcp_options(flags: u8, blocks: &[(u32, u32)]) -> Vec<u8> {
     let mut options = Vec::new();
     if flags & 0x02 != 0 {
@@ -347,7 +509,18 @@ fn is_loopback(ip: Ip) -> bool {
     ip[0] == 127
 }
 
+/// A network card: whole Ethernet frames, without the FCS.
+pub trait Nic: Send {
+    fn send(&mut self, frame: &[u8]) -> bool;
+    fn receive(&mut self, out: &mut Vec<Vec<u8>>);
+}
+
 struct Device {
+    mac: Mac,
+    nic: alloc::boxed::Box<dyn Nic>,
+}
+
+struct Virtio {
     t: Transport,
     mac: Mac,
     rx: Queue,
@@ -357,7 +530,7 @@ struct Device {
 }
 
 // SAFETY: only reached through the NET lock.
-unsafe impl Send for Device {}
+unsafe impl Send for Virtio {}
 
 fn buffers(hal: DmaHal, n: usize) -> Option<Vec<(u64, *mut u8)>> {
     let mut v = Vec::with_capacity(n);
@@ -372,8 +545,8 @@ fn buffers(hal: DmaHal, n: usize) -> Option<Vec<(u64, *mut u8)>> {
     Some(v)
 }
 
-impl Device {
-    fn new(t: Transport, hal: DmaHal) -> Result<Device, &'static str> {
+impl Virtio {
+    fn new(t: Transport, hal: DmaHal) -> Result<Virtio, &'static str> {
         t.set_status(0);
         t.set_status(virtio::STATUS_ACKNOWLEDGE);
         t.set_status(virtio::STATUS_ACKNOWLEDGE | virtio::STATUS_DRIVER);
@@ -401,7 +574,7 @@ impl Device {
         if t.status() & virtio::STATUS_FAILED != 0 {
             return Err("device refused the driver");
         }
-        Ok(Device {
+        Ok(Virtio {
             t,
             mac,
             rx,
@@ -410,7 +583,9 @@ impl Device {
             tx_bufs,
         })
     }
+}
 
+impl Nic for Virtio {
     fn send(&mut self, frame: &[u8]) -> bool {
         while self.tx.pop_used().is_some() {}
         let Some(id) = self.tx.next_free() else {
@@ -507,6 +682,13 @@ enum TcpState {
     TimeWait,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Rst {
+    Accept,
+    Challenge,
+    Ignore,
+}
+
 struct Tcp {
     state: TcpState,
     /// Address the connection is bound to (the interface address or the
@@ -536,6 +718,17 @@ struct Tcp {
     retries: u32,
     /// Consecutive duplicate ACKs; the third one triggers a fast retransmit.
     dup_acks: u32,
+    /// Congestion window and slow-start threshold, in bytes (RFC 5681).
+    // shortcut: no fast-recovery window inflation; add it if recovery on
+    // lossy links stalls new data.
+    cwnd: usize,
+    ssthresh: usize,
+    /// NewReno: `snd_nxt` when loss recovery began, until it is acknowledged.
+    recover: Option<u32>,
+    /// When a delayed ACK must be sent.
+    ack_due: Option<u64>,
+    /// The peer's window scale; `None` if scaling was not negotiated.
+    peer_scale: Option<u8>,
     /// The peer advertised SACK and we may send SACK blocks.
     sack_permitted: bool,
     /// Ranges the peer reports as received, absolute sequence numbers.
@@ -598,6 +791,24 @@ impl Tcp {
     }
 
     /// Counts an ACK that repeats `snd_una` while data is in flight.
+    /// RFC 5961: only a RST at exactly the expected sequence number (or one
+    /// acknowledging our SYN) kills the connection.
+    fn rst_check(&self, flags: u8, seq: u32, ack: u32) -> Rst {
+        if self.state == TcpState::SynSent {
+            if flags & 0x10 != 0 && ack == self.snd_nxt {
+                Rst::Accept
+            } else {
+                Rst::Ignore
+            }
+        } else if seq == self.rcv_nxt {
+            Rst::Accept
+        } else if seq.wrapping_sub(self.rcv_nxt) < 65535 {
+            Rst::Challenge
+        } else {
+            Rst::Ignore
+        }
+    }
+
     fn note_duplicate_ack(&mut self) -> bool {
         self.dup_acks += 1;
         if self.dup_acks >= 3 {
@@ -754,6 +965,19 @@ pub enum Kind {
 
 // --- Stack state ---------------------------------------------------------------
 
+const ARP_MAX: usize = 64;
+
+/// Renews at half the lease; an infinite lease (all ones) never does.
+fn dhcp_bound(xid: u32, now: u64, lease: u32) -> Dhcp {
+    let ms = u64::from(lease) * 1000;
+    let (renew, expire) = if lease == u32::MAX {
+        (u64::MAX, u64::MAX)
+    } else {
+        (now + (ms / 2).max(1000), now + ms.max(2000))
+    };
+    Dhcp::Bound { xid, renew, expire }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dhcp {
     Idle,
@@ -762,6 +986,11 @@ enum Dhcp {
         next: u64,
         tries: u32,
     },
+    Bound {
+        xid: u32,
+        renew: u64,
+        expire: u64,
+    },
     Requesting {
         xid: u32,
         offered: Ip,
@@ -769,11 +998,13 @@ enum Dhcp {
         next: u64,
         tries: u32,
     },
-    Bound,
 }
 
 struct Stack {
-    dev: Device,
+    /// `None` without a network card: only loopback works.
+    dev: Option<Device>,
+    /// A loopback packet was delivered since the last `poll`.
+    looped: bool,
     ip: Ip,
     mask: Ip,
     gateway: Ip,
@@ -781,6 +1012,8 @@ struct Stack {
     arp: Vec<(Ip, Mac)>,
     /// IP packets waiting for an ARP answer: (next hop, packet).
     arp_wait: Vec<(Ip, Vec<u8>, u64)>,
+    reassembly: Vec<Datagram>,
+    reassembly4: Vec<Datagram>,
     sockets: Vec<Socket>,
     next_port: u16,
     ip_id: u16,
@@ -848,22 +1081,61 @@ pub fn mark_irq_enabled() {
 }
 
 impl Stack {
+    fn new(dev: Option<Device>, now_ms: fn() -> u64) -> Stack {
+        let mac = dev.as_ref().map_or([0; 6], |d| d.mac);
+        let xid = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ (now_ms() as u32);
+        Stack {
+            dev,
+            looped: false,
+            ip: [0; 4],
+            mask: [0; 4],
+            gateway: [0; 4],
+            dns: [0; 4],
+            arp: Vec::new(),
+            arp_wait: Vec::new(),
+            reassembly: Vec::new(),
+            reassembly4: Vec::new(),
+            sockets: Vec::new(),
+            next_port: 49152 + (now_ms() % 10000) as u16,
+            ip_id: 1,
+            dhcp: Dhcp::Discovering {
+                xid,
+                next: 0,
+                tries: 0,
+            },
+            v6: V6::new(mac),
+            now: now_ms,
+            configured: false,
+        }
+    }
+
     fn ether(&mut self, dst: Mac, kind: u16, payload: &[u8]) {
         let mut f = Vec::with_capacity(14 + payload.len());
         f.extend_from_slice(&dst);
-        f.extend_from_slice(&self.dev.mac);
+        f.extend_from_slice(&self.mac());
         f.extend_from_slice(&kind.to_be_bytes());
         f.extend_from_slice(payload);
         while f.len() < 60 {
             f.push(0);
         }
-        self.dev.send(&f);
+        if let Some(dev) = &mut self.dev {
+            dev.nic.send(&f);
+        }
+    }
+
+    fn mac(&self) -> Mac {
+        self.dev.as_ref().map_or([0; 6], |d| d.mac)
+    }
+
+    /// Anything beyond loopback needs a network card.
+    fn require_nic(&self) -> Result<(), i64> {
+        self.dev.as_ref().map(drop).ok_or(ENETDOWN)
     }
 
     fn arp_send(&mut self, op: u16, target_mac: Mac, target_ip: Ip) {
         let mut p = vec![0, 1, 8, 0, 6, 4];
         p.extend_from_slice(&op.to_be_bytes());
-        p.extend_from_slice(&self.dev.mac);
+        p.extend_from_slice(&self.mac());
         p.extend_from_slice(&self.ip);
         p.extend_from_slice(&target_mac);
         p.extend_from_slice(&target_ip);
@@ -903,10 +1175,11 @@ impl Stack {
                 h.extend_from_slice(payload);
                 if is_loopback(dst) {
                     let mut frame = Vec::with_capacity(14 + h.len());
-                    frame.extend_from_slice(&self.dev.mac);
-                    frame.extend_from_slice(&self.dev.mac);
+                    frame.extend_from_slice(&self.mac());
+                    frame.extend_from_slice(&self.mac());
                     frame.extend_from_slice(&0x0800u16.to_be_bytes());
                     frame.extend_from_slice(&h);
+                    self.looped = true;
                     self.input(&frame);
                     return;
                 }
@@ -931,10 +1204,11 @@ impl Stack {
                     let mut packet = ipv6_header(src, dst, proto, payload.len() as u16);
                     packet.extend_from_slice(payload);
                     let mut frame = Vec::with_capacity(14 + packet.len());
-                    frame.extend_from_slice(&self.dev.mac);
-                    frame.extend_from_slice(&self.dev.mac);
+                    frame.extend_from_slice(&self.mac());
+                    frame.extend_from_slice(&self.mac());
                     frame.extend_from_slice(&0x86ddu16.to_be_bytes());
                     frame.extend_from_slice(&packet);
+                    self.looped = true;
                     self.input(&frame);
                     return;
                 }
@@ -989,13 +1263,27 @@ impl Stack {
         } else {
             Vec::new()
         };
-        let options = tcp_options(flags, &blocks);
+        let mut options = tcp_options(flags, &blocks);
+        let syn = flags & 0x02 != 0;
+        // A SYN-ACK offers scaling only if the SYN did.
+        if syn && (flags & 0x10 == 0 || t.peer_scale.is_some()) {
+            options.extend_from_slice(&[1, 3, 3, WSCALE]);
+        }
+        // The window in a SYN is never scaled.
+        let shift = if syn || t.peer_scale.is_none() {
+            0
+        } else {
+            WSCALE
+        };
         let buffered = t.received.len()
             + t.out_of_order
                 .iter()
                 .map(|(_, data)| data.len())
                 .sum::<usize>();
-        let window = RECV_WINDOW.saturating_sub(buffered).min(65535) as u16;
+        let room = RECV_BUDGET
+            .saturating_sub(self.tcp_buffered())
+            .max(RECV_FLOOR.saturating_sub(buffered));
+        let window = (RECV_WINDOW.saturating_sub(buffered).min(room) >> shift).min(65535) as u16;
         let hlen = 20 + options.len();
         let mut s = Vec::with_capacity(hlen + data.len());
         s.extend_from_slice(&lp.to_be_bytes());
@@ -1010,6 +1298,11 @@ impl Stack {
         s.extend_from_slice(data);
         let c = fold(sum16(pseudo_sum_addr(lip, remote, 6, s.len()), &s));
         s[16..18].copy_from_slice(&c.to_be_bytes());
+        if flags & 0x10 != 0
+            && let Socket::Tcp(t) = &mut self.sockets[idx]
+        {
+            t.ack_due = None;
+        }
         self.ip_send_from(lip, remote, 6, &s);
     }
 
@@ -1044,6 +1337,23 @@ impl Stack {
         }
     }
 
+    fn tcp_count(&self) -> usize {
+        self.sockets
+            .iter()
+            .filter(|s| matches!(s, Socket::Tcp(_)))
+            .count()
+    }
+
+    fn tcp_buffered(&self) -> usize {
+        self.sockets
+            .iter()
+            .map(|s| match s {
+                Socket::Tcp(t) => t.buffered(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Whether another socket already owns this local address/port for the
     /// same protocol and family. A wildcard address conflicts with every
     /// address of its family; IPv4 and IPv6 ports are independent.
@@ -1053,6 +1363,7 @@ impl Stack {
                 return false;
             }
             let (local_ip, local_port, slot_tcp) = match slot {
+                Socket::Tcp(t) if t.state == TcpState::TimeWait => return false,
                 Socket::Tcp(t) => (t.local_ip, t.local_port, true),
                 Socket::Listener(l) => (l.local_ip, l.local_port, true),
                 Socket::TcpFresh {
@@ -1085,8 +1396,7 @@ impl Stack {
                 let sip: Ip = p[14..18].try_into().unwrap();
                 let tip: Ip = p[24..28].try_into().unwrap();
                 if sip != [0; 4] {
-                    self.arp.retain(|(ip, _)| *ip != sip);
-                    self.arp.push((sip, smac));
+                    learn_arp(&mut self.arp, self.gateway, sip, smac);
                     // Flush packets waiting for this address.
                     let waiting: Vec<Vec<u8>> = {
                         let mut out = Vec::new();
@@ -1114,15 +1424,21 @@ impl Stack {
                 if p[0] >> 4 != 4 || ihl < 20 || total > p.len() || total < ihl {
                     return;
                 }
-                if be16(p, 6) & 0x3fff != 0 {
-                    return; // fragment: not supported
-                }
                 let dst: Ip = p[16..20].try_into().unwrap();
                 if dst != self.ip && dst != [255; 4] && !is_loopback(dst) && self.configured {
                     return;
                 }
                 let src: Ip = p[12..16].try_into().unwrap();
-                let body = &p[ihl..total];
+                let mut body = &p[ihl..total];
+                let whole;
+                if be16(p, 6) & 0x3fff != 0 {
+                    let now = (self.now)();
+                    let Some(done) = reassemble4(&mut self.reassembly4, now, &p[..total]) else {
+                        return;
+                    };
+                    whole = done;
+                    body = &whole;
+                }
                 match p[9] {
                     1 => self.icmp_input(src, body),
                     6 => self.tcp_input(Addr::V4(dst), Addr::V4(src), body),
@@ -1138,19 +1454,32 @@ impl Stack {
                 if total > p.len() {
                     return;
                 }
-                if p[6] == 44 {
-                    return; // fragment extension header: not supported
-                }
                 let dst: Ipv6 = p[24..40].try_into().unwrap();
                 if !self.v6.accepts(dst) {
                     return;
                 }
                 let src: Ipv6 = p[8..24].try_into().unwrap();
                 if src != ANY6 && (is_link_local6(src) || self.v6.on_link(src)) {
-                    self.v6.learn(src, f[6..12].try_into().unwrap());
+                    self.v6
+                        .learn(src, f[6..12].try_into().unwrap(), (self.now)());
                 }
-                let body = &p[40..total];
-                match p[6] {
+                let mut next = p[6];
+                let mut body = &p[40..total];
+                let whole;
+                // Only a fragment header right after the fixed header is handled.
+                if next == 44 {
+                    let now = (self.now)();
+                    let Some(done) = reassemble(&mut self.reassembly, now, src, dst, body) else {
+                        return;
+                    };
+                    (next, whole) = done;
+                    body = &whole;
+                    // RFC 6980: neighbour discovery must not be fragmented.
+                    if next == 58 && matches!(whole.first(), Some(133..=137)) {
+                        return;
+                    }
+                }
+                match next {
                     58 => {
                         let kind = body.first().copied().unwrap_or(0);
                         // Neighbour discovery must arrive with hop limit 255.
@@ -1160,7 +1489,7 @@ impl Stack {
                         self.icmp6_input(dst, src, body)
                     }
                     6 | 17 if !is_multicast6(dst) => {
-                        if p[6] == 6 {
+                        if next == 6 {
                             self.tcp_input(Addr::V6(dst), Addr::V6(src), body)
                         } else {
                             self.udp_input(Addr::V6(dst), Addr::V6(src), body)
@@ -1212,7 +1541,7 @@ impl Stack {
         b.extend_from_slice(&target);
         b.push(1); // source link-layer address
         b.push(1);
-        b.extend_from_slice(&self.dev.mac);
+        b.extend_from_slice(&self.mac());
         self.icmp6_send(src, solicited_node(target), b);
     }
 
@@ -1221,13 +1550,14 @@ impl Stack {
         b.extend_from_slice(&target);
         b.push(2); // target link-layer address
         b.push(1);
-        b.extend_from_slice(&self.dev.mac);
+        b.extend_from_slice(&self.mac());
         self.icmp6_send(target, to, b);
     }
 
     /// Router solicitations, duplicate address detection and stale NDP queues.
     fn v6_timers(&mut self) {
         let now = (self.now)();
+        self.v6.expire(now);
         if let Some(global) = self.v6.global
             && !self.v6.global_ready
             && now >= self.v6.dad_until
@@ -1241,7 +1571,7 @@ impl Stack {
             let mut b = vec![133, 0, 0, 0, 0, 0, 0, 0];
             b.push(1);
             b.push(1);
-            b.extend_from_slice(&self.dev.mac);
+            b.extend_from_slice(&self.mac());
             let src = self.v6.link_local;
             self.icmp6_send(src, ALL_ROUTERS6, b);
             self.v6.rs_tries += 1;
@@ -1276,7 +1606,8 @@ impl Stack {
                 };
                 self.v6.router = Some(src);
                 if let Some(option) = ndp_option(b, 16, 1).filter(|o| o.len() >= 8) {
-                    self.v6.learn(src, option[2..8].try_into().unwrap());
+                    self.v6
+                        .learn(src, option[2..8].try_into().unwrap(), (self.now)());
                 }
                 self.v6.prefix = Some((prefix, len));
                 let iid = self.v6.link_local;
@@ -1321,7 +1652,7 @@ impl Stack {
                     return;
                 };
                 let mac: Mac = option[2..8].try_into().unwrap();
-                self.v6.learn(target, mac);
+                self.v6.learn(target, mac, (self.now)());
                 let waiting: Vec<Vec<u8>> = {
                     let mut out = Vec::new();
                     self.v6.pending.retain(|(hop, frame, _)| {
@@ -1452,14 +1783,36 @@ impl Stack {
         let mut sack_blocks = Vec::new();
         let peer_sack = Self::parse_tcp_options(&b[20..off], &mut sack_blocks);
         let now = (self.now)();
-        let existing = self.sockets.iter().position(|s| {
+        // A later SYN may replace a connection in TIME_WAIT (RFC 6191).
+        for slot in self.sockets.iter_mut() {
+            if flags & 0x12 == 0x02
+                && matches!(slot, Socket::Tcp(t)
+                    if t.state == TcpState::TimeWait
+                        && t.orphan_since.is_some()
+                        && t.local_port == dport
+                        && t.remote_port == sport
+                        && t.remote == src
+                        && (seq.wrapping_sub(t.rcv_nxt) as i32) > 0)
+            {
+                *slot = Socket::Free;
+            }
+        }
+        let total_buffered = self.tcp_buffered();
+        // A new connection to the same peer wins over one in TIME_WAIT.
+        let waiting = |s: &Socket| matches!(s, Socket::Tcp(t) if t.state == TcpState::TimeWait);
+        let matching = |s: &Socket| {
             matches!(s, Socket::Tcp(t)
                 if t.local_port == dport
                     && t.remote_port == sport
                     && t.remote == src
                     && t.state != TcpState::Closed
                     && (t.local_ip == dst || t.local_ip.is_unspecified()))
-        });
+        };
+        let existing = self
+            .sockets
+            .iter()
+            .position(|s| matching(s) && !waiting(s))
+            .or_else(|| self.sockets.iter().position(matching));
         if existing.is_none() {
             let listener = self.sockets.iter().position(|s| {
                 matches!(s, Socket::Listener(l)
@@ -1481,13 +1834,36 @@ impl Stack {
                     .iter()
                     .filter(|s| matches!(s, Socket::Tcp(t) if t.listener == Some(li)))
                     .count();
-                if in_use >= backlog {
+                // A full backlog drops its most retried half-open connection,
+                // so spoofed SYNs cannot lock real clients out.
+                let stale = self
+                    .sockets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| match s {
+                        Socket::Tcp(t)
+                            if t.listener == Some(li) && t.state == TcpState::SynReceived =>
+                        {
+                            Some((i, (t.retries, u64::MAX - t.retransmit_at)))
+                        }
+                        _ => None,
+                    })
+                    .max_by_key(|&(_, age)| age);
+                if in_use >= backlog
+                    && let Some((i, _)) = stale
+                {
+                    {
+                        self.sockets[i] = Socket::Free;
+                    }
+                }
+                if in_use >= backlog && stale.is_none() {
                     self.tcp_reset(dst, src, dport, sport, seq.wrapping_add(1));
                     return;
                 }
-                let iss = (now as u32).wrapping_mul(2_654_435_761)
-                    ^ ((dport as u32) << 16)
-                    ^ sport as u32;
+                if self.tcp_count() >= MAX_TCP {
+                    return;
+                }
+                let iss = initial_seq(now, dport, sport);
                 let child = match self.sockets.iter().position(|s| matches!(s, Socket::Free)) {
                     Some(i) => i,
                     None => {
@@ -1521,6 +1897,11 @@ impl Stack {
                     retransmit_at: now + 1000,
                     retries: 0,
                     dup_acks: 0,
+                    cwnd: 10 * MSS,
+                    ssthresh: usize::MAX,
+                    recover: None,
+                    ack_due: None,
+                    peer_scale: window_scale(&b[20..off]),
                     sack_permitted: peer_sack,
                     sacked: Vec::new(),
                     syn_acked: false,
@@ -1546,20 +1927,32 @@ impl Stack {
                 return;
             };
             if flags & 0x04 != 0 {
-                // RST
+                match t.rst_check(flags, seq, ack) {
+                    Rst::Accept => {}
+                    Rst::Ignore => return,
+                    Rst::Challenge => {
+                        let next = t.snd_nxt;
+                        self.tcp_segment(idx, 0x10, next, &[]);
+                        return;
+                    }
+                }
                 t.error = if t.state == TcpState::SynSent {
                     ECONNREFUSED
                 } else {
                     ECONNRESET
                 };
                 t.state = TcpState::Closed;
+                if t.listener.is_some() && !t.syn_acked {
+                    self.sockets[idx] = Socket::Free;
+                }
                 return;
             }
             if t.state == TcpState::SynReceived {
                 if flags & 0x10 != 0 && ack == t.snd_nxt {
                     t.snd_una = ack;
-                    t.snd_wnd = wnd;
+                    t.snd_wnd = wnd << t.peer_scale.unwrap_or(0);
                     t.state = TcpState::Established;
+                    t.syn_acked = true;
                     t.retries = 0;
                     t.retransmit_at = now + t.rto_ms;
                     newly_established = true;
@@ -1569,6 +1962,7 @@ impl Stack {
             } else if t.state == TcpState::SynSent {
                 if flags & 0x12 == 0x12 && ack == t.snd_nxt {
                     t.sack_permitted = peer_sack;
+                    t.peer_scale = window_scale(&b[20..off]);
                     t.rcv_nxt = seq.wrapping_add(1);
                     t.snd_una = ack;
                     t.snd_wnd = wnd;
@@ -1605,6 +1999,21 @@ impl Stack {
                         t.snd_una = ack;
                         t.retries = 0;
                         t.dup_acks = 0;
+                        // A partial ACK exposes the next hole: resend it now.
+                        match t.recover {
+                            Some(end) if (ack.wrapping_sub(end) as i32) < 0 => {
+                                fast_retransmit = true;
+                            }
+                            _ => t.recover = None,
+                        }
+                        let grow = if t.recover.is_some() {
+                            0
+                        } else if t.cwnd < t.ssthresh {
+                            (acked as usize).min(MSS)
+                        } else {
+                            (MSS * MSS / t.cwnd).max(1)
+                        };
+                        t.cwnd = (t.cwnd + grow).min(1 << 20);
                         t.sacked
                             .retain(|(_, right)| (right.wrapping_sub(ack) as i32) > 0);
                         t.retransmit_at = now + t.rto_ms;
@@ -1615,15 +2024,40 @@ impl Stack {
                         && t.note_duplicate_ack()
                     {
                         fast_retransmit = true;
+                        t.ssthresh = (in_flight as usize / 2).max(2 * MSS);
+                        t.cwnd = t.ssthresh;
+                        t.recover = Some(t.snd_nxt);
                     } else {
                         t.dup_acks = 0;
                     }
-                    t.snd_wnd = wnd;
+                    t.snd_wnd = wnd << t.peer_scale.unwrap_or(0);
+                    // A peer that answers zero-window probes is alive: keep
+                    // probing instead of timing the connection out.
+                    if wnd == 0 {
+                        t.retries = 0;
+                    }
                 }
                 // In-order data is delivered; future segments wait in the
                 // out-of-order buffer until the missing gap arrives.
                 if !data.is_empty() {
-                    t.receive_data(seq, data);
+                    let expected = t.rcv_nxt;
+                    if total_buffered < RECV_BUDGET || t.buffered() < RECV_FLOOR {
+                        t.receive_data(seq, data);
+                    }
+                    // Delay only the first of two plainly in-order segments.
+                    if seq == expected
+                        && t.rcv_nxt == expected.wrapping_add(data.len() as u32)
+                        && t.out_of_order.is_empty()
+                        && t.ack_due.is_none()
+                        && flags & 0x01 == 0
+                    {
+                        t.ack_due = Some(now + ACK_DELAY_MS);
+                    } else {
+                        reply_ack = true;
+                    }
+                }
+                // A repeated FIN means our last ACK was lost.
+                if flags & 0x01 != 0 && t.state == TcpState::TimeWait {
                     reply_ack = true;
                 }
                 if flags & 0x01 != 0
@@ -1637,6 +2071,9 @@ impl Stack {
                         TcpState::FinWait1 | TcpState::FinWait2 => TcpState::TimeWait,
                         s => s,
                     };
+                    if t.state == TcpState::TimeWait {
+                        t.retransmit_at = now + TIME_WAIT_MS;
+                    }
                     reply_ack = true;
                 }
             }
@@ -1685,7 +2122,7 @@ impl Stack {
                 return;
             }
             let in_flight = t.unacked.len();
-            let window = (t.snd_wnd as usize).max(1);
+            let window = (t.snd_wnd as usize).max(1).min(t.cwnd);
             if !t.pending.is_empty() && in_flight < window {
                 let n = t.pending.len().min(MSS).min(window - in_flight);
                 let chunk: Vec<u8> = t.pending.drain(..n).collect();
@@ -1719,16 +2156,38 @@ impl Stack {
         let now = (self.now)();
         self.arp_wait
             .retain(|(_, _, t)| now.saturating_sub(*t) < 3000);
-        self.dhcp_timer(now);
-        self.v6_timers();
-        for slot in self.sockets.iter_mut() {
+        if self.dev.is_some() {
+            self.dhcp_timer(now);
+            self.v6_timers();
+        }
+        let mut time_wait = Vec::new();
+        for (i, slot) in self.sockets.iter_mut().enumerate() {
             if let Socket::Tcp(t) = slot
                 && let Some(since) = t.orphan_since
             {
-                let done = matches!(t.state, TcpState::Closed | TcpState::TimeWait);
-                if done || now.saturating_sub(since) > 30_000 {
+                let done = match t.state {
+                    TcpState::Closed => true,
+                    TcpState::TimeWait => now >= t.retransmit_at,
+                    _ => now.saturating_sub(since) > 30_000,
+                };
+                if done {
                     *slot = Socket::Free;
+                } else if t.state == TcpState::TimeWait {
+                    time_wait.push((t.retransmit_at, i));
                 }
+            }
+        }
+        time_wait.sort_unstable();
+        let excess = time_wait.len().saturating_sub(MAX_TIME_WAIT);
+        for &(_, i) in &time_wait[..excess] {
+            self.sockets[i] = Socket::Free;
+        }
+        for idx in 0..self.sockets.len() {
+            if let Socket::Tcp(t) = &self.sockets[idx]
+                && t.ack_due.is_some_and(|due| now >= due)
+            {
+                let seq = t.snd_nxt;
+                self.tcp_segment(idx, 0x10, seq, &[]);
             }
         }
         for idx in 0..self.sockets.len() {
@@ -1743,6 +2202,11 @@ impl Stack {
             }
             t.retries += 1;
             if t.retries > 8 {
+                // Nobody will ever accept a half-open child: free it.
+                if t.state == TcpState::SynReceived {
+                    self.sockets[idx] = Socket::Free;
+                    continue;
+                }
                 t.error = ETIMEDOUT;
                 t.state = TcpState::Closed;
                 continue;
@@ -1750,6 +2214,9 @@ impl Stack {
             t.rto_ms = (t.rto_ms * 2).min(16_000);
             t.retransmit_at = now + t.rto_ms;
             let una = t.snd_una;
+            t.ssthresh = (t.unacked.len() / 2).max(2 * MSS);
+            t.cwnd = MSS;
+            t.recover = None;
             if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
                 let flags = if t.state == TcpState::SynSent {
                     0x02
@@ -1778,7 +2245,10 @@ impl Stack {
         p[2] = 6;
         p[4..8].copy_from_slice(&xid.to_be_bytes());
         p[10] = 0x80; // broadcast reply
-        p[28..34].copy_from_slice(&self.dev.mac);
+        p[28..34].copy_from_slice(&self.mac());
+        if kind == 3 && requested.is_none() {
+            p[12..16].copy_from_slice(&self.ip); // renewing: ciaddr
+        }
         p[236..240].copy_from_slice(&[99, 130, 83, 99]);
         p.extend_from_slice(&[53, 1, kind]);
         if let Some((ip, server)) = requested {
@@ -1798,6 +2268,7 @@ impl Stack {
         let xid = be32(d, 4);
         let yiaddr: Ip = d[16..20].try_into().unwrap();
         let (mut kind, mut mask, mut router, mut dns, mut server) = (0u8, None, None, None, None);
+        let mut lease = u32::MAX;
         let mut i = 240;
         while i + 1 < d.len() && d[i] != 255 {
             if d[i] == 0 {
@@ -1813,6 +2284,7 @@ impl Stack {
                 3 => router = ip(v),
                 6 => dns = ip(v),
                 54 => server = ip(v),
+                51 => lease = ip(v).map_or(u32::MAX, u32::from_be_bytes),
                 _ => {}
             }
             i += 2 + len;
@@ -1832,14 +2304,27 @@ impl Stack {
             }
             Dhcp::Requesting { xid: x, .. } if x == xid && kind == 5 => {
                 self.configure(yiaddr, mask.unwrap_or([255, 255, 255, 0]), router, dns);
-                self.dhcp = Dhcp::Bound;
+                self.dhcp = dhcp_bound(xid, now, lease);
             }
+            Dhcp::Bound { xid: x, .. } if x == xid && kind == 5 => {
+                self.dhcp = dhcp_bound(xid, now, lease);
+            }
+            Dhcp::Bound { xid: x, .. } if x == xid && kind == 6 => self.dhcp_expire(now),
             _ => {}
         }
     }
 
     fn dhcp_timer(&mut self, now: u64) {
         match self.dhcp {
+            Dhcp::Bound { expire, .. } if now >= expire => self.dhcp_expire(now),
+            Dhcp::Bound { xid, renew, expire } if now >= renew => {
+                self.dhcp = Dhcp::Bound {
+                    xid,
+                    renew: now + 60_000,
+                    expire,
+                };
+                self.dhcp_packet(3, xid, None);
+            }
             Dhcp::Discovering { xid, next, tries } if now >= next => {
                 if tries >= 4 {
                     // QEMU user networking defaults.
@@ -1887,6 +2372,17 @@ impl Stack {
         }
     }
 
+    /// The lease is gone: drop the address and start over.
+    fn dhcp_expire(&mut self, now: u64) {
+        self.ip = [0; 4];
+        self.configured = false;
+        self.dhcp = Dhcp::Discovering {
+            xid: (now as u32) | 1,
+            next: now,
+            tries: 0,
+        };
+    }
+
     fn configure(&mut self, ip: Ip, mask: Ip, router: Option<Ip>, dns: Option<Ip>) {
         self.ip = ip;
         self.mask = mask;
@@ -1908,37 +2404,54 @@ pub fn init(
         Transport::Mmio { base } => base | 1,
         Transport::Pci { io } => io as usize,
     };
-    let dev = Device::new(transport, hal)?;
-    let mac = dev.mac;
-    let xid = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ (now_ms() as u32);
-    let mut stack = Stack {
-        dev,
-        ip: [0; 4],
-        mask: [0; 4],
-        gateway: [0; 4],
-        dns: [0; 4],
-        arp: Vec::new(),
-        arp_wait: Vec::new(),
-        sockets: Vec::new(),
-        next_port: 49152 + (now_ms() % 10000) as u16,
-        ip_id: 1,
-        dhcp: Dhcp::Discovering {
-            xid,
-            next: 0,
-            tries: 0,
-        },
-        v6: V6::new(mac),
-        now: now_ms,
-        configured: false,
-    };
-    stack.dhcp_timer(now_ms());
-    *NET.lock() = Some(stack);
+    let nic = Virtio::new(transport, hal)?;
+    let mac = nic.mac;
+    start_stack(mac, alloc::boxed::Box::new(nic), now_ms);
     IRQ_DEVICE.store(irq_device, Ordering::Release);
     Ok(mac)
 }
 
+fn start_stack(mac: Mac, nic: alloc::boxed::Box<dyn Nic>, now_ms: fn() -> u64) {
+    let mut stack = Stack::new(Some(Device { mac, nic }), now_ms);
+    stack.dhcp_timer(now_ms());
+    *NET.lock() = Some(stack);
+}
+
+/// Runs the stack, polled, on a card other than VirtIO.
+pub fn register(mac: Mac, nic: alloc::boxed::Box<dyn Nic>, now_ms: fn() -> u64, log: fn(&str)) {
+    // A loopback-only stack, if installed, already has its thread.
+    let running = NET.lock().is_some();
+    start_stack(mac, nic, now_ms);
+    set_logger(log);
+    if !running {
+        crate::sched::spawn("net", thread_main, 0);
+    }
+}
+
+/// Whether a network card drives the stack (loopback alone does not count).
 pub fn is_present() -> bool {
-    NET.lock().is_some()
+    NET.lock().as_ref().is_some_and(|stack| stack.dev.is_some())
+}
+
+/// Installs a loopback-only stack when no network card came up.
+fn start_loopback(now_ms: fn() -> u64) {
+    let mut net = NET.lock();
+    if net.is_none() {
+        *net = Some(Stack::new(None, now_ms));
+        crate::sched::spawn("net", thread_main, 0);
+    }
+}
+
+/// A frame from the wire claiming a loopback address: forged, to be dropped.
+fn martian(f: &[u8]) -> bool {
+    let Some((head, p)) = f.split_at_checked(14) else {
+        return false;
+    };
+    match be16(head, 12) {
+        0x0800 if p.len() >= 20 => p[12] == 127 || p[16] == 127,
+        0x86dd if p.len() >= 40 => p[8..24] == LOOPBACK6 || p[24..40] == LOOPBACK6,
+        _ => false,
+    }
 }
 
 /// Processes received frames and timers. Called by the network thread and
@@ -1946,12 +2459,16 @@ pub fn is_present() -> bool {
 pub fn poll() {
     let mut frames = Vec::new();
     let mut configured_now = None;
+    let looped;
     {
         let mut guard = NET.lock();
         let Some(stack) = guard.as_mut() else { return };
         let was = stack.configured;
-        stack.dev.receive(&mut frames);
-        for f in &frames {
+        if let Some(dev) = &mut stack.dev {
+            dev.nic.receive(&mut frames);
+        }
+        looped = core::mem::take(&mut stack.looped);
+        for f in frames.iter().filter(|f| !martian(f)) {
             stack.input(f);
         }
         stack.timers();
@@ -1963,7 +2480,7 @@ pub fn poll() {
             stack.tcp_output(i);
         }
     }
-    if !frames.is_empty() {
+    if looped || !frames.is_empty() {
         // Sockets may have become readable: wake poll/ppoll/epoll waiters.
         crate::files::wake_poll();
     }
@@ -2242,6 +2759,7 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
         _ => Err(EBADF),
     })??;
     if !ip.is_loopback() {
+        with_stack(|s| s.require_nic())??;
         if let Addr::V6(dst) = ip {
             let source = with_stack(|s| s.v6.source_for(dst))?;
             if source.is_none() {
@@ -2284,9 +2802,11 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
         } else {
             Addr::V4(s.ip)
         };
+        if s.tcp_count() >= MAX_TCP {
+            return Err(EADDRNOTAVAIL);
+        }
         let now = (s.now)();
-        let iss =
-            (now as u32).wrapping_mul(2_654_435_761) ^ ((local_port as u32) << 16) ^ port as u32;
+        let iss = initial_seq(now, local_port, port);
         s.sockets[id] = Socket::Tcp(Tcp {
             state: TcpState::SynSent,
             local_ip,
@@ -2309,6 +2829,11 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
             retransmit_at: now + 1000,
             retries: 0,
             dup_acks: 0,
+            cwnd: 10 * MSS,
+            ssthresh: usize::MAX,
+            recover: None,
+            ack_due: None,
+            peer_scale: None,
             sack_permitted: false,
             sacked: Vec::new(),
             syn_acked: false,
@@ -2350,6 +2875,7 @@ pub fn send(
     if is_udp {
         let (ip, _dport) = udp_dst.ok_or(EDESTADDRREQ)?;
         if !ip.is_loopback() {
+            with_stack(|s| s.require_nic())??;
             if ip.family() == 10 {
                 return Err(ENETUNREACH); // no global IPv6 yet
             }
@@ -2606,6 +3132,10 @@ pub fn close(id: usize) {
         }
         if let Some(Socket::Tcp(t)) = s.sockets.get_mut(id) {
             t.orphan_since = Some(now);
+            if t.state == TcpState::TimeWait {
+                t.received.clear();
+                return; // `timers` frees it
+            }
             if matches!(t.state, TcpState::Established | TcpState::CloseWait) {
                 t.fin_queued = true;
                 s.tcp_output(id);
@@ -2658,10 +3188,13 @@ fn start_net(t: Transport, hal: DmaHal, now_ms: fn() -> u64, log: fn(&str)) {
             set_logger(log);
             crate::sched::spawn("net", thread_main, 0);
         }
-        Err(message) => log_line(
-            log,
-            &["[FAIL] VirtIO network initialization: ", message, "\n"],
-        ),
+        Err(message) => {
+            log_line(
+                log,
+                &["[FAIL] VirtIO network initialization: ", message, "\n"],
+            );
+            start_loopback(now_ms);
+        }
     }
 }
 
@@ -2684,7 +3217,10 @@ pub fn start_pci(hal: DmaHal, now_ms: fn() -> u64, log: fn(&str)) {
                 log("[INFO] Network device without a usable IRQ line: polling\n");
             }
         }
-        None => log("[INFO] No legacy VirtIO network device found\n"),
+        None => {
+            log("[INFO] No legacy VirtIO network device found\n");
+            start_loopback(now_ms);
+        }
     }
 }
 
@@ -2705,8 +3241,33 @@ pub fn start_mmio(slots: &[usize], hal: DmaHal, now_ms: fn() -> u64, log: fn(&st
     }
     match net {
         Some(base) => start_net(Transport::Mmio { base }, hal, now_ms, log),
-        None => log("[INFO] No VirtIO-MMIO network device found\n"),
+        None => {
+            log("[INFO] No VirtIO-MMIO network device found\n");
+            start_loopback(now_ms);
+        }
     }
+}
+
+/// Inserts or refreshes an ARP entry; a full table drops its stalest one, but
+/// never the gateway, so a flood of claimed addresses cannot push it out.
+fn learn_arp(table: &mut Vec<(Ip, Mac)>, gateway: Ip, ip: Ip, mac: Mac) {
+    table.retain(|(a, _)| *a != ip);
+    if table.len() >= ARP_MAX
+        && let Some(i) = table.iter().position(|(a, _)| *a != gateway)
+    {
+        table.remove(i);
+    }
+    table.push((ip, mac));
+}
+
+/// Initial sequence number, unpredictable to an off-path attacker.
+fn initial_seq(now: u64, local: u16, remote: u16) -> u32 {
+    let mut b = [0; 4];
+    if crate::entropy::fill(&mut b) {
+        return u32::from_le_bytes(b);
+    }
+    // shortcut: guessable without an entropy device; needs another seed source.
+    (now as u32).wrapping_mul(2_654_435_761) ^ ((local as u32) << 16) ^ remote as u32
 }
 
 #[cfg(test)]
@@ -2736,6 +3297,11 @@ mod tests {
             retransmit_at: 0,
             retries: 0,
             dup_acks: 0,
+            cwnd: 10 * MSS,
+            ssthresh: usize::MAX,
+            recover: None,
+            ack_due: None,
+            peer_scale: None,
             sack_permitted: false,
             sacked: Vec::new(),
             syn_acked: true,
@@ -2746,6 +3312,54 @@ mod tests {
 
     fn received(t: &Tcp) -> Vec<u8> {
         t.received.iter().copied().collect()
+    }
+
+    /// A data segment from the peer of `connection()`.
+    fn deliver_segment(stack: &mut Stack, seq: u32, data: &[u8]) {
+        let mut b = vec![0u8; 20];
+        b[..2].copy_from_slice(&45678u16.to_be_bytes());
+        b[2..4].copy_from_slice(&40000u16.to_be_bytes());
+        b[4..8].copy_from_slice(&seq.to_be_bytes());
+        b[12] = 0x50;
+        b[13] = 0x18;
+        b.extend_from_slice(data);
+        stack.tcp_input(Addr::V4(LOOPBACK), Addr::V4([10, 0, 2, 2]), &b);
+    }
+
+    fn ack_due(stack: &Stack) -> Option<u64> {
+        match &stack.sockets[0] {
+            Socket::Tcp(t) => t.ack_due,
+            _ => panic!("not a connection"),
+        }
+    }
+
+    #[test]
+    fn every_second_segment_is_acknowledged_at_once() {
+        let mut stack = Stack::new(None, || 1000);
+        stack.sockets = vec![Socket::Tcp(connection())];
+        deliver_segment(&mut stack, 100, b"hello");
+        assert_eq!(ack_due(&stack), Some(1000 + ACK_DELAY_MS));
+        deliver_segment(&mut stack, 105, b"world");
+        assert_eq!(ack_due(&stack), None);
+        // Out of order: acknowledged at once.
+        deliver_segment(&mut stack, 200, b"later");
+        assert_eq!(ack_due(&stack), None);
+    }
+
+    #[test]
+    fn unread_data_of_all_connections_is_capped() {
+        let mut stack = Stack::new(None, || 0);
+        stack.sockets = vec![Socket::Tcp(connection())];
+        for port in 0..(RECV_BUDGET / RECV_WINDOW) as u16 {
+            let mut t = connection();
+            t.local_port = 1000 + port;
+            t.received.resize(RECV_WINDOW, 0);
+            stack.sockets.push(Socket::Tcp(t));
+        }
+        // Over budget: a connection still gets its floor, and no more.
+        deliver_segment(&mut stack, 100, &vec![0; RECV_FLOOR]);
+        deliver_segment(&mut stack, 100 + RECV_FLOOR as u32, b"more");
+        assert_eq!(stack.tcp_buffered(), RECV_BUDGET + RECV_FLOOR);
     }
 
     #[test]
@@ -2768,6 +3382,45 @@ mod tests {
         assert_eq!(received(&t), b"helloworld");
         assert_eq!(t.rcv_nxt, 110);
         assert!(t.out_of_order.is_empty());
+    }
+
+    #[test]
+    fn window_scale_option() {
+        assert_eq!(window_scale(&[2, 4, 5, 0xb4, 1, 3, 3, 7]), Some(7));
+        assert_eq!(window_scale(&[3, 3, 200]), Some(14));
+        assert_eq!(window_scale(&[3, 3]), None);
+    }
+
+    #[test]
+    fn time_wait_is_bounded_in_count() {
+        let mut stack = Stack::new(None, || 0);
+        for _ in 0..MAX_TIME_WAIT + 5 {
+            let mut t = connection();
+            t.state = TcpState::TimeWait;
+            t.orphan_since = Some(0);
+            t.retransmit_at = TIME_WAIT_MS;
+            stack.sockets.push(Socket::Tcp(t));
+        }
+        stack.timers();
+        assert_eq!(stack.tcp_count(), MAX_TIME_WAIT);
+    }
+
+    #[test]
+    fn dhcp_lease_times() {
+        assert!(
+            dhcp_bound(1, 5, 100)
+                == Dhcp::Bound {
+                    xid: 1,
+                    renew: 50_005,
+                    expire: 100_005
+                }
+        );
+        let forever = Dhcp::Bound {
+            xid: 1,
+            renew: u64::MAX,
+            expire: u64::MAX,
+        };
+        assert!(dhcp_bound(1, 5, u32::MAX) == forever);
     }
 
     #[test]
@@ -2906,6 +3559,100 @@ mod tests {
     }
 
     #[test]
+    fn arp_table_is_bounded_and_keeps_the_gateway() {
+        let gateway = [10, 0, 2, 2];
+        let mut table = Vec::new();
+        learn_arp(&mut table, gateway, gateway, [1; 6]);
+        for i in 0..=255 {
+            learn_arp(&mut table, gateway, [10, 0, 3, i], [2; 6]);
+        }
+        assert_eq!(table.len(), ARP_MAX);
+        assert!(table.contains(&(gateway, [1; 6])));
+    }
+
+    #[test]
+    fn rst_needs_the_exact_sequence_number() {
+        let mut t = connection();
+        assert_eq!(t.rst_check(0x04, 100, 0), Rst::Accept);
+        assert_eq!(t.rst_check(0x04, 101, 0), Rst::Challenge);
+        assert_eq!(t.rst_check(0x04, 99, 0), Rst::Ignore);
+        t.state = TcpState::SynSent;
+        t.snd_nxt = 7;
+        assert_eq!(t.rst_check(0x04, 100, 7), Rst::Ignore);
+        assert_eq!(t.rst_check(0x14, 0, 7), Rst::Accept);
+    }
+
+    #[test]
+    fn ipv6_fragments_reassemble_and_overlaps_are_dropped() {
+        let frag = |offset: u16, more: u16, data: &[u8]| {
+            let mut f = vec![17, 0];
+            f.extend_from_slice(&(offset | more).to_be_bytes());
+            f.extend_from_slice(&[0, 0, 0, 9]);
+            f.extend_from_slice(data);
+            f
+        };
+        let mut list = Vec::new();
+        let mut put = |f: Vec<u8>| reassemble(&mut list, 0, ANY6, LOOPBACK6, &f);
+        assert_eq!(put(frag(8, 0, b"tail")), None);
+        assert_eq!(
+            put(frag(0, 1, b"01234567")),
+            Some((17, b"01234567tail".to_vec()))
+        );
+        assert_eq!(put(frag(0, 1, b"01234567")), None);
+        assert_eq!(put(frag(0, 1, b"01234567")), None); // overlap: dropped
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn loopback_works_without_a_network_card() {
+        *NET.lock() = Some(Stack::new(None, || 0));
+        for (family, ip) in [(2, Addr::V4(LOOPBACK)), (10, Addr::V6(LOOPBACK6))] {
+            let server = socket(Kind::Stream, family).unwrap();
+            bind(server, ip, 3000).unwrap();
+            listen(server, 4).unwrap();
+            let client = socket(Kind::Stream, family).unwrap();
+            let _ = connect(client, ip, 3000, true);
+            let peer = accept(server, true).unwrap();
+            assert_eq!(send(client, b"ping", None, true), Ok(4));
+            poll();
+            let mut buf = [0; 8];
+            assert!(recv(peer, &mut buf, true).is_ok());
+            assert_eq!(&buf[..4], b"ping");
+        }
+        let udp = socket(Kind::Datagram, 2).unwrap();
+        let remote = Addr::V4([10, 0, 2, 2]);
+        assert_eq!(connect(udp, remote, 53, true), Err(ENETDOWN));
+        *NET.lock() = None;
+    }
+
+    #[test]
+    fn wire_frames_with_loopback_addresses_are_martians() {
+        let mut f = vec![0; 34];
+        f[12] = 8;
+        assert!(!martian(&f));
+        f[26] = 127;
+        assert!(martian(&f));
+    }
+
+    #[test]
+    fn ipv4_fragments_reassemble() {
+        let frag = |field: u16, data: &[u8]| {
+            let mut p = vec![0x45, 0, 0, 20 + data.len() as u8, 0, 7];
+            p.extend_from_slice(&field.to_be_bytes());
+            p.extend_from_slice(&[64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+            p.extend_from_slice(data);
+            p
+        };
+        let mut list = Vec::new();
+        assert_eq!(reassemble4(&mut list, 0, &frag(1, b"tail")), None);
+        assert_eq!(
+            reassemble4(&mut list, 0, &frag(0x2000, b"01234567")),
+            Some(b"01234567tail".to_vec())
+        );
+        assert!(list.is_empty());
+    }
+
+    #[test]
     fn closed_socket_does_not_accept_data() {
         let mut t = connection();
         t.state = TcpState::Closed;
@@ -2989,9 +3736,11 @@ mod tests {
         let mut v6 = V6::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         let peer = solicited_node(v6.link_local);
         assert_eq!(v6.neighbor(peer), None);
-        v6.learn(peer, [2, 0, 0, 0, 0, 1]);
-        v6.learn(peer, [2, 0, 0, 0, 0, 2]);
+        v6.learn(peer, [2, 0, 0, 0, 0, 1], 0);
+        v6.learn(peer, [2, 0, 0, 0, 0, 2], 0);
         assert_eq!(v6.neighbor(peer), Some([2, 0, 0, 0, 0, 2]));
         assert_eq!(v6.neighbors.len(), 1);
+        v6.expire(NEIGHBOR_MS);
+        assert_eq!(v6.neighbor(peer), None);
     }
 }

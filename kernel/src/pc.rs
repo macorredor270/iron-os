@@ -514,6 +514,11 @@ impl Keyboard {
         true
     }
 
+    /// Caps Lock state, for keyboard LEDs.
+    pub fn caps_lock(&self) -> bool {
+        self.caps
+    }
+
     /// Next decoded byte, if any.
     pub fn pop(&mut self) -> Option<u8> {
         if self.head == self.tail {
@@ -1046,6 +1051,30 @@ pub mod x86 {
         }
         drop(keyboard);
         deliver(&bytes[..count]);
+    }
+
+    /// Scancodes from another keyboard (USB) through the same state as PS/2, so
+    /// modifiers, chords and Caps Lock are shared.
+    pub fn inject(codes: &[u8], deliver: impl FnOnce(&[u8])) {
+        let mut bytes = [0u8; 64];
+        let mut count = 0;
+        interrupts_off(|| {
+            let mut keyboard = KEYBOARD.lock();
+            for &code in codes {
+                keyboard.feed(code);
+                while let Some(byte) = keyboard.pop() {
+                    if count < bytes.len() {
+                        bytes[count] = byte;
+                        count += 1;
+                    }
+                }
+            }
+        });
+        deliver(&bytes[..count]);
+    }
+
+    pub fn caps_lock() -> bool {
+        interrupts_off(|| KEYBOARD.lock().caps_lock())
     }
 
     /// IRQ 4 handler body: drains the UART receive FIFO into `deliver`.

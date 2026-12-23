@@ -268,10 +268,28 @@ fn map_number(number: u64) -> Sys {
         59 => Sys::Execve,
         60 => Sys::Exit,
         61 => Sys::Wait4,
+        98 => Sys::Getrusage,
         62 => Sys::Kill,
         63 => Sys::Uname,
+        99 => Sys::Sysinfo,
         96 => Sys::Gettimeofday,
         102 => Sys::Getuid,
+        105 => Sys::Setuid,
+        106 => Sys::Setgid,
+        113 => Sys::Setreuid,
+        114 => Sys::Setregid,
+        115 => Sys::Getgroups,
+        116 => Sys::Setgroups,
+        117 => Sys::Setresuid,
+        118 => Sys::Getresuid,
+        119 => Sys::Setresgid,
+        120 => Sys::Getresgid,
+        122 => Sys::Setfsuid,
+        123 => Sys::Setfsgid,
+        92 => Sys::Chown,
+        93 => Sys::Fchown,
+        94 => Sys::Lchown,
+        260 => Sys::Fchownat,
         104 => Sys::Getgid,
         107 => Sys::Geteuid,
         108 => Sys::Getegid,
@@ -293,6 +311,10 @@ fn map_number(number: u64) -> Sys {
         143 => Sys::SchedGetparam,
         145 => Sys::SchedGetscheduler,
         290 => Sys::Eventfd2,
+        253 => Sys::InotifyInit,
+        294 => Sys::InotifyInit1,
+        254 => Sys::InotifyAddWatch,
+        255 => Sys::InotifyRmWatch,
         218 => Sys::SetTidAddress,
         228 => Sys::ClockGettime,
         229 => Sys::ClockGetres,
@@ -353,10 +375,12 @@ fn map_number(number: u64) -> Sys {
         280 => Sys::Utimensat,
         292 => Sys::Dup3,
         41 => Sys::Socket,
+        53 => Sys::Socketpair,
         42 => Sys::Connect,
         43 => Sys::Accept,
         49 => Sys::Bind,
         50 => Sys::Listen,
+        169 => Sys::Reboot,
         288 => Sys::Accept4,
         44 => Sys::Sendto,
         45 => Sys::Recvfrom,
@@ -435,7 +459,7 @@ impl Platform for X86_64Platform {
             user_start: mm::USER_START,
             user_end: mm::USER_END,
             stack_top: 0x0000_7fff_ffff_e000,
-            stack_size: 256 * 1024,
+            stack_size: 8 << 20,
             mmap_top: 0x0000_7f00_0000_0000,
             pie_base: 0x0000_5555_5555_4000,
             hwcap: 0,
@@ -443,6 +467,12 @@ impl Platform for X86_64Platform {
     }
     fn initramfs(&self) -> &'static [u8] {
         ARCH_INITRAMFS
+    }
+    fn user_pages(&self, root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+        mm::user_pages(root, start, end, visit);
+    }
+    fn memory_bytes(&self) -> (u64, u64) {
+        (mm::usable_bytes(), mm::free_frame_bytes())
     }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()
@@ -496,10 +526,15 @@ impl Platform for X86_64Platform {
         writable: bool,
         executable: bool,
     ) -> bool {
-        let mut page = address & !4095;
+        let start = address & !4095;
+        let mut page = start;
         let end = address.saturating_add(length);
         while page < end {
             if !mm::reserve_user(root, page, readable, writable, executable) {
+                // Every page before this one was reserved by this call.
+                for reserved in (start..page).step_by(4096) {
+                    mm::unmap_user(root, reserved);
+                }
                 return false;
             }
             page += 4096;

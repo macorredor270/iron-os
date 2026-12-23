@@ -11,12 +11,12 @@ pub enum Curve {
     P384,
 }
 
-struct Params {
-    p: &'static str,
-    b: &'static str,
-    n: &'static str,
-    gx: &'static str,
-    gy: &'static str,
+pub(crate) struct Params {
+    pub p: &'static str,
+    pub b: &'static str,
+    pub n: &'static str,
+    pub gx: &'static str,
+    pub gy: &'static str,
 }
 
 const P256: Params = Params {
@@ -46,7 +46,7 @@ impl Curve {
             Curve::P384 => 48,
         }
     }
-    fn params(self) -> &'static Params {
+    pub(crate) fn params(self) -> &'static Params {
         match self {
             Curve::P256 => &P256,
             Curve::P384 => &P384,

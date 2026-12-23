@@ -10,7 +10,7 @@ use iron_rt::sys::{self, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat};
 
 pub const APPLETS: &[&str] = &[
     "ls", "cat", "echo", "pwd", "mkdir", "rmdir", "rm", "mv", "ln", "touch", "stat", "uname",
-    "true", "false",
+    "true", "false", "poweroff", "reboot",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +47,8 @@ pub trait SysEnv {
     fn touch(&mut self, path: &str, create: bool) -> Result<(), i64>;
     fn getcwd(&self) -> Result<String, i64>;
     fn uname(&self) -> Result<SysInfo, i64>;
+    /// reboot(2) with this command word.
+    fn reboot(&mut self, command: u32) -> Result<(), i64>;
 }
 
 fn out(env: &mut dyn SysEnv, text: &str) {
@@ -107,6 +109,20 @@ pub fn dispatch(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
         "uname" => cmd_uname(env, &args[1..]),
         "true" => 0,
         "false" => 1,
+        "poweroff" | "reboot" => {
+            let command = if name == "reboot" {
+                0x0123_4567
+            } else {
+                0x4321_fedc
+            };
+            match env.reboot(command) {
+                Ok(()) => 0,
+                Err(code) => {
+                    err(env, name, "", code);
+                    1
+                }
+            }
+        }
         _ => {
             err_msg(env, &format!("{name}: applet not found\n"));
             127
@@ -1006,6 +1022,9 @@ mod tests {
         }
         fn getcwd(&self) -> Result<String, i64> {
             self.fs.path_of(self.cwd)
+        }
+        fn reboot(&mut self, _command: u32) -> Result<(), i64> {
+            Err(-1)
         }
         fn uname(&self) -> Result<SysInfo, i64> {
             Ok(SysInfo {

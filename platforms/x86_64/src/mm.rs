@@ -283,7 +283,9 @@ pub fn destroy_address_space(root: u64) {
         for slot in first..last {
             // SAFETY: walking a valid table owned by the address space.
             let value = unsafe { entries.add(slot).read() };
-            if value & PRESENT == 0 || value & HUGE != 0 {
+            // A PROT_NONE leaf is not present but still owns its frame.
+            let owns_frame = value & PRESENT != 0 || (level == 0 && value & ADDRESS_MASK != 0);
+            if !owns_frame || value & HUGE != 0 {
                 continue; // absent, or the shared kernel 2 MiB page
             }
             let next = value & ADDRESS_MASK;
@@ -394,11 +396,12 @@ pub fn unmap_user(root: u64, virtual_address: u64) {
     // SAFETY: valid leaf entry of a user address space.
     unsafe {
         let value = entry.read_volatile();
-        if value & PRESENT != 0 {
+        if value & ADDRESS_MASK != 0 {
+            // Mapped or PROT_NONE: both own a frame.
             entry.write_volatile(0);
             free_frame(value & ADDRESS_MASK);
-        } else if value & (USER | SW_MAPPED | ADDRESS_MASK) != 0 {
-            // A reservation or a PROT_NONE page: drop it without a frame.
+        } else if value & (USER | SW_MAPPED) != 0 {
+            // A reservation never had a frame.
             entry.write_volatile(0);
         } else {
             return;
@@ -497,17 +500,18 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                     if !(USER_START..USER_END).contains(&va) {
                         continue;
                     }
-                    if pte & PRESENT == 0 {
-                        // Reservations (and PROT_NONE pages) are recreated
-                        // without a frame; their contents are unreachable.
-                        if pte & (SW_MAPPED | ADDRESS_MASK) != 0 {
-                            reserve_user(
+                    if pte & PRESENT == 0 && pte & ADDRESS_MASK == 0 {
+                        if pte & SW_MAPPED != 0
+                            && !reserve_user(
                                 dst,
                                 va,
                                 pte & SW_READ != 0,
                                 pte & WRITABLE != 0,
                                 pte & nx == 0,
-                            );
+                            )
+                        {
+                            destroy_address_space(dst);
+                            return None;
                         }
                         continue;
                     }
@@ -529,6 +533,13 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                         free_frame(frame);
                         destroy_address_space(dst);
                         return None;
+                    }
+                    // PROT_NONE: the child keeps the contents and the same protection.
+                    if pte & PRESENT == 0
+                        && let Some(entry) = user_entry(dst, va)
+                    {
+                        // SAFETY: leaf just mapped in the not yet active child.
+                        unsafe { entry.write_volatile((pte & !ADDRESS_MASK) | frame) };
                     }
                 }
             }
@@ -847,6 +858,37 @@ fn init_heap() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Like `map_device`, write-combining when the CPU has PAT (else unchanged).
+/// Without it every store to the framebuffer is a separate bus write.
+pub fn map_framebuffer(physical: u64, size: u64) -> Option<u64> {
+    // PTE bit 7 selects PAT entry 4, which nothing else uses.
+    let combining = if enable_write_combining() { 1 << 7 } else { 0 };
+    let mut page = physical & !0xfff;
+    let end = physical.checked_add(size)?.next_multiple_of(0x1000);
+    while page < end {
+        if translate(HHDM_BASE + page) != Some(page) {
+            map_4k(HHDM_BASE + page, page, WRITABLE | NO_EXECUTE | combining).ok()?;
+        }
+        page += 0x1000;
+    }
+    Some(HHDM_BASE + physical)
+}
+
+/// Sets PAT entry 4 to write-combining; false without PAT.
+fn enable_write_combining() -> bool {
+    if core::arch::x86_64::__cpuid(1).edx & (1 << 16) == 0 {
+        return false;
+    }
+    let (low, high): (u32, u32);
+    // SAFETY: IA32_PAT exists (checked above); only entry 4 changes.
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") 0x277u32, out("eax") low, out("edx") high);
+        core::arch::asm!("wrmsr", in("ecx") 0x277u32, in("eax") low,
+            in("edx") (high & !0xff) | 0x01);
+    }
+    true
+}
+
 /// Maps device memory (e.g. a PCI framebuffer BAR) into the HHDM at
 /// `HHDM_BASE + physical`, writable and never executable. Returns the
 /// virtual address.
@@ -861,4 +903,50 @@ pub fn map_device(physical: u64, size: u64) -> Option<u64> {
         page += 0x1000;
     }
     Some(HHDM_BASE + physical)
+}
+
+/// Read-only walk of the user pages in `start..end`, for `/proc/self/maps` and
+/// resident accounting. `flags` are `iron_core::process::PAGE_*`.
+pub fn user_pages(root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+    use iron_core::process::{PAGE_EXEC, PAGE_READ, PAGE_RESIDENT, PAGE_WRITE};
+    fn walk(table: u64, level: u32, base: u64, range: (u64, u64), visit: &mut dyn FnMut(u64, u8)) {
+        let size = 1u64 << (12 + 9 * level);
+        // The top level covers only the user half.
+        let slots = if level == 3 { 256 } else { 512 };
+        for slot in 0..slots {
+            let address = base + slot as u64 * size;
+            if address >= range.1 || address + size <= range.0 {
+                continue;
+            }
+            // SAFETY: walking a valid table of the address space.
+            let value = unsafe {
+                phys_to_virt(table)
+                    .cast::<u64>()
+                    .wrapping_add(slot)
+                    .read_volatile()
+            };
+            if level > 0 {
+                if value & PRESENT != 0 && value & HUGE == 0 && value & USER != 0 {
+                    walk(value & ADDRESS_MASK, level - 1, address, range, visit);
+                }
+            } else if value & USER != 0 && value & (PRESENT | ADDRESS_MASK | SW_MAPPED) != 0 {
+                let present = value & PRESENT != 0;
+                let mut flags = 0;
+                if present || value & (SW_MAPPED | SW_READ) == SW_MAPPED | SW_READ {
+                    flags |= PAGE_READ;
+                    if value & WRITABLE != 0 {
+                        flags |= PAGE_WRITE;
+                    }
+                    if value & NO_EXECUTE == 0 {
+                        flags |= PAGE_EXEC;
+                    }
+                }
+                if value & ADDRESS_MASK != 0 {
+                    flags |= PAGE_RESIDENT;
+                }
+                visit(address, flags);
+            }
+        }
+    }
+    walk(root, 3, 0, (start, end), visit);
 }

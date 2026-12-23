@@ -16,12 +16,15 @@
 //! Limits: at most [`MAX_SCRIPTS`] scripts and [`MAX_SOURCE`] bytes of source
 //! per page. A script that fails does not stop the next one.
 
+use crate::websocket;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use iron_dom::{Attribute, Document, NodeId, NodeKind};
 use iron_js::{Engine, JsError, Limits, Value};
 use iron_net::url::Url;
+use iron_net::websocket::Message;
 
 use crate::browser::Loader;
 
@@ -74,7 +77,8 @@ pub fn fire(
         ("defaultPrevented", Value::Bool(false)),
     ]);
     engine.define_method(&object, "preventDefault", prevent_default);
-    engine.define_method(&object, "stopPropagation", no_op);
+    engine.define_method(&object, "stopPropagation", stop_propagation);
+    engine.define_method(&object, "stopImmediatePropagation", stop_immediate);
     engine.set_global_value("$iron_event", object.clone());
 
     // The path to the root, then the window (-1).
@@ -85,7 +89,15 @@ pub fn fire(
         path.push(node.0 as f64);
     }
     path.push(-1.0);
-    for node in path {
+    // Capture from the window down, the target, then back up if it bubbles.
+    let bubbles = !matches!(event, "focus" | "blur" | "load");
+    let mut steps: Vec<(f64, bool)> = path.iter().rev().map(|&node| (node, true)).collect();
+    let up = if bubbles { path.len() } else { 1 };
+    steps.extend(path[..up].iter().map(|&node| (node, false)));
+    for (node, capture) in steps {
+        if flag(engine, &object, "cancelBubble") {
+            break;
+        }
         let mut callbacks = Vec::new();
         let this = if node >= 0.0 {
             element_object(engine, NodeId(node as usize))
@@ -97,8 +109,11 @@ pub fn fire(
             Value::Object(id) => engine.heap().get_property(*id, &format!("on{event}")),
             _ => engine.global_value(&format!("on{event}")),
         };
-        let property = matches!(property, Value::Object(_)).then_some(property);
-        if node >= 0.0 && property.is_none() {
+        let property = (!capture && matches!(property, Value::Object(_))).then_some(property);
+        let has_property = !capture
+            && matches!(&this, Value::Object(id)
+                if matches!(engine.heap().get_property(*id, &format!("on{event}")), Value::Object(_)));
+        if !capture && node >= 0.0 && !has_property {
             let code = engine.host::<Document>().and_then(|dom| {
                 let element = dom.element(NodeId(node as usize))?;
                 element.attr(&format!("on{event}")).map(String::from)
@@ -115,15 +130,17 @@ pub fn fire(
                 }
             }
         }
+        // The attribute's handler was compiled above, ahead of the listeners.
+        let mut listeners = Vec::new();
         if let Value::Object(list) = engine.global_value("$iron_ready") {
             for entry in engine.heap().array_elements(list).unwrap_or_default() {
                 let Value::Object(pair) = entry else { continue };
                 let items = engine.heap().array_elements(pair).unwrap_or_default();
                 if matches!(items.first(), Some(Value::Str(name)) if &**name == event)
                     && matches!(items.get(2), Some(Value::Number(at)) if *at == node)
-                    && let Some(callback) = items.get(1)
+                    && items.get(3).is_some_and(Value::truthy) == capture
                 {
-                    callbacks.push(callback.clone());
+                    listeners.push((pair, items));
                 }
             }
         }
@@ -142,6 +159,21 @@ pub fn fire(
             if let Err(error) = engine.call_function(callback, this.clone(), args) {
                 fired.errors.push(format!("{event}: {error}"));
             }
+        }
+        for (pair, items) in listeners {
+            if flag(engine, &object, "$immediate") {
+                break;
+            }
+            let Some(callback) = take_listener(engine, pair, &items) else {
+                continue;
+            };
+            let passive = Value::Bool(items.get(4).is_some_and(Value::truthy));
+            engine.set_property_value(&object, "$passive", passive);
+            let args = alloc::vec![object.clone()];
+            if let Err(error) = engine.call_function(callback, this.clone(), args) {
+                fired.errors.push(format!("{event}: {error}"));
+            }
+            engine.set_property_value(&object, "$passive", Value::Bool(false));
         }
     }
     if let Ok(value) = engine.eval("$iron_event.defaultPrevented") {
@@ -169,6 +201,7 @@ pub fn fire(
         .map(|loader| loader.cookies(page_url))
         .unwrap_or_default();
     sync_cookies(engine, page_url, &mut loader, &mut cookies);
+    pump_sockets(engine, page_url, &mut loader);
     if let Ok(Value::Str(url)) = engine.eval("$iron_navigate") {
         fired.navigate = Some(url.to_string());
     }
@@ -179,7 +212,47 @@ pub fn fire(
     fired
 }
 
+fn flag(engine: &Engine, object: &Value, name: &str) -> bool {
+    matches!(object, Value::Object(id) if engine.heap().get_property(*id, name).truthy())
+}
+
+fn stop_propagation(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    engine.set_property_value(&this, "cancelBubble", Value::Bool(true));
+    Ok(Value::Undefined)
+}
+
+fn stop_immediate(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    engine.set_property_value(&this, "$immediate", Value::Bool(true));
+    stop_propagation(engine, this, args)
+}
+
+/// The callback of a registered listener that is still live; a `once` one is
+/// spent, and one whose `AbortSignal` fired is gone.
+fn take_listener(
+    engine: &mut Engine,
+    pair: iron_js::value::ObjId,
+    items: &[Value],
+) -> Option<Value> {
+    // Removed by an earlier listener of this same dispatch.
+    if !engine.heap().get_property(pair, "0").truthy() {
+        return None;
+    }
+    let aborted = items
+        .get(6)
+        .is_some_and(|signal| flag(engine, signal, "aborted"));
+    if aborted || items.get(5).is_some_and(Value::truthy) {
+        engine.heap_mut().set_property(pair, "0", Value::str(""));
+    }
+    if aborted {
+        return None;
+    }
+    items.get(1).cloned()
+}
+
 fn prevent_default(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    if flag(engine, &this, "$passive") {
+        return Ok(Value::Undefined);
+    }
     engine.set_property_value(&this, "defaultPrevented", Value::Bool(true));
     Ok(Value::Undefined)
 }
@@ -215,6 +288,224 @@ const MAX_FETCH_BODY: usize = 1024 * 1024;
 /// and third-party binaries, so every request for them rejects with
 /// `NotSupportedError` — the same answer a browser without those CDMs gives.
 const PRELUDE_JS: &str = r##"
+var $iron_modules = {}, $iron_module_errors = [], $iron_imports = [],
+    $iron_import_id = 0, $iron_importing = {};
+function $iron_has(key) { return Object.prototype.hasOwnProperty.call($iron_modules, key); }
+function $iron_define(key, url, factory, deps, tla) {
+  // `state`: 0 new, 1 on the stack of the linking walk, 2 in a finished cycle group.
+  $iron_modules[key] = { url: url, factory: factory, deps: deps, tla: tla,
+    async: false, state: 0, ns: null, done: null, root: null, stars: [] };
+}
+// Links the graph under `key` and schedules its evaluation, as the spec does
+// (Tarjan's strongly connected components): a module waits for what it imports,
+// except along the edge that closes a cycle, and an importer from outside a
+// cycle waits for the whole of it. Synchronous modules run in import order.
+function $iron_require(key) {
+  var index = 0, stack = [], linked = [], previous = null;
+  function visit(key) {
+    if (!$iron_has(key)) throw new TypeError('no se pudo cargar ' + key);
+    var m = $iron_modules[key];
+    if (m.state) return m;
+    m.state = 1; m.index = m.low = index++; m.ns = {}; m.done = null; m.stars = [];
+    m.async = m.tla;
+    stack.push(m);
+    var waits = [];
+    Object.keys(m.deps).forEach(function (spec) {
+      var d = visit(m.deps[spec]);
+      if (d.state === 1) {
+        m.low = Math.min(m.low, d.low);
+        if (d.done) waits.push(d.done);
+      } else {
+        waits.push(d.root.done);
+      }
+      if (d.async) m.async = true;
+    });
+    var open, fail, gate = new Promise(function (resolve, reject) { open = resolve; fail = reject; });
+    m.done = m.factory(
+      function (name, get) {
+        Object.defineProperty(m.ns, name, { get: get, enumerable: true, configurable: true });
+      },
+      function (spec) { return spec === undefined ? gate : $iron_modules[m.deps[spec]].ns; },
+      function (from) { m.stars.push(from); },
+      { url: m.url },
+      function (spec, options) { return $iron_import(m.url, spec, options); },
+      []
+    );
+    linked.push(m);
+    if (previous) waits.push(previous);
+    if (!m.async) previous = m.done;
+    Promise.all(waits).then(open, fail);
+    if (m.low === m.index) {
+      var member;
+      do { member = stack.pop(); member.state = 2; member.root = m; } while (member !== m);
+    }
+    return m;
+  }
+  try {
+    var top = visit(key);
+  } catch (error) {
+    stack.forEach(function (m) { m.state = 0; });
+    return Promise.reject(error);
+  }
+  // `export * from`, once every name exists; repeated because stars chain.
+  var more = true;
+  while (more) {
+    more = false;
+    linked.forEach(function (m) {
+      m.stars.forEach(function (from) {
+        Object.keys(from).forEach(function (name) {
+          if (name === 'default' || Object.prototype.hasOwnProperty.call(m.ns, name)) return;
+          Object.defineProperty(m.ns, name,
+            { get: function () { return from[name]; }, enumerable: true, configurable: true });
+          more = true;
+        });
+      });
+    });
+  }
+  return top.root.done.then(function () { return top.ns; });
+}
+function $iron_module_start(key) {
+  $iron_require(key).catch(function (e) { $iron_module_errors.push(String(e)); });
+}
+function $iron_import(referrer, spec, options) {
+  return new Promise(function (resolve, reject) {
+    var attributes = (options && options.with) || {};
+    spec = String(spec);
+    Object.keys(attributes).forEach(function (name) {
+      if (name !== 'type' || attributes[name] !== 'json') {
+        throw new TypeError('unsupported import attribute');
+      }
+      spec += '\0json';
+    });
+    $iron_imports.push([++$iron_import_id, referrer, spec, resolve, reject]);
+  });
+}
+function $iron_import_next() {
+  var request = $iron_imports.shift();
+  if (request) $iron_importing[request[0]] = request;
+  return request;
+}
+function $iron_import_settle(id, key, error) {
+  var request = $iron_importing[id];
+  delete $iron_importing[id];
+  if (error) request[4](new TypeError(error));
+  else $iron_require(key).then(request[3], request[4]);
+}
+// `import()` in a classic script resolves against the page.
+function $iron_import_classic(spec, options) { return $iron_import('', spec, options); }
+(function () {
+  var sockets = {}, ops = [], next = 1;
+  function WebSocket(url, protocols) {
+    var id = next++, listeners = [];
+    this.url = String(url); this.readyState = 0; this.protocol = ''; this.binaryType = 'blob';
+    this.onopen = this.onmessage = this.onerror = this.onclose = null;
+    this.addEventListener = function (type, f) { listeners.push([type, f]) };
+    this.removeEventListener = function (type, f) {
+      listeners = listeners.filter(function (l) { return l[0] !== type || l[1] !== f });
+    };
+    this.send = function (data) {
+      if (this.readyState === 0) throw new Error('InvalidStateError');
+      ops.push(['send', id, String(data)]);
+    };
+    this.close = function (code) {
+      if (this.readyState < 2) { this.readyState = 2; ops.push(['close', id, code || 1000]) }
+    };
+    this.$emit = function (event) {
+      event.target = this;
+      var on = this['on' + event.type];
+      if (on) on.call(this, event);
+      var self = this;
+      listeners.slice().forEach(function (l) { if (l[0] === event.type) l[1].call(self, event) });
+    };
+    sockets[id] = this;
+    var list = protocols === undefined ? [] : [].concat(protocols);
+    ops.push(['open', id, this.url, list.join(',')]);
+  }
+  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+  window.WebSocket = WebSocket;
+  $iron_ws_take = function () { return ops.splice(0) };
+  $iron_ws_ids = function () { return Object.keys(sockets) };
+  $iron_ws_event = function (id, type, data, code, state, protocol) {
+    var socket = sockets[id];
+    if (!socket) return;
+    socket.readyState = state;
+    socket.protocol = protocol;
+    if (!type) return;
+    if (data && typeof data !== 'string') data = new Uint8Array(data).buffer;
+    if (type === 'close') { socket.readyState = 3; delete sockets[id] }
+    socket.$emit({ type: type, data: data, code: code, reason: '', wasClean: code !== 1006 });
+  };
+})();
+(function () {
+  var observers = [];
+  window.MutationObserver = function (callback) {
+    var self = this, targets = [], records = [], queued = false;
+    function deliver() {
+      queued = false;
+      var batch = records.splice(0);
+      if (batch.length) callback.call(self, batch, self);
+    }
+    this.observe = function (target, options) {
+      var o = options || {};
+      var found = targets.filter(function (t) { return t.node === target })[0];
+      if (found) found.options = o; else targets.push({ node: target, options: o });
+      if (observers.indexOf(self) < 0) observers.push(self);
+      $iron_mutate = notify;
+    };
+    this.disconnect = function () {
+      targets = []; records = [];
+      observers = observers.filter(function (x) { return x !== self });
+    };
+    this.takeRecords = function () { return records.splice(0) };
+    this.$offer = function (type, node, added, removed, name, old) {
+      var wanted = false, keepOld = false;
+      targets.forEach(function (t) {
+        var o = t.options, n = node;
+        while (n && n !== t.node && o.subtree) n = n.parentNode;
+        if (n !== t.node) return;
+        var filter = o.attributeFilter;
+        if (type === 'childList' && !o.childList) return;
+        if (type === 'attributes') {
+          if (!(o.attributes || o.attributeOldValue || filter)) return;
+          if (filter && filter.indexOf(name) < 0) return;
+          keepOld = keepOld || !!o.attributeOldValue;
+        }
+        if (type === 'characterData') {
+          if (!(o.characterData || o.characterDataOldValue)) return;
+          keepOld = keepOld || !!o.characterDataOldValue;
+        }
+        wanted = true;
+      });
+      if (!wanted) return;
+      records.push({ type: type, target: node, addedNodes: added, removedNodes: removed,
+        attributeName: name, oldValue: keepOld ? old : null });
+      if (!queued) { queued = true; queueMicrotask(deliver) }
+    };
+  };
+  function notify(type, node, added, removed, name, old) {
+    observers.forEach(function (o) { o.$offer(type, node, added, removed, name, old) });
+  }
+})();
+(function () {
+  window.AbortController = function () {
+    var listeners = [];
+    var signal = {
+      aborted: false, reason: undefined, onabort: null,
+      addEventListener: function (type, f) { listeners.push(f) },
+      removeEventListener: function (type, f) { listeners = listeners.filter(function (g) { return g !== f }) },
+      throwIfAborted: function () { if (this.aborted) throw this.reason }
+    };
+    this.signal = signal;
+    this.abort = function (reason) {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      signal.reason = reason === undefined ? new Error('AbortError') : reason;
+      var event = { type: 'abort', target: signal };
+      if (signal.onabort) signal.onabort(event);
+      listeners.slice().forEach(function (f) { f(event) });
+    };
+  };
+})();
 (function () {
   function URLSearchParams(init) {
     var list = this.list = [];
@@ -826,8 +1117,111 @@ fn sync_cookies(
     *last = value;
 }
 
+/// Carries out what the page asked of its sockets and hands it what arrived.
+/// `true` if a handler ran.
+fn pump_sockets(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) -> bool {
+    let Some(loader) = loader.as_deref_mut() else {
+        return false;
+    };
+    let mut ran = false;
+    let Ok(Value::Object(ops)) = engine.eval("$iron_ws_take()") else {
+        return false;
+    };
+    for op in engine.heap().array_elements(ops).unwrap_or_default() {
+        let Value::Object(op) = op else { continue };
+        let items = engine.heap().array_elements(op).unwrap_or_default();
+        let (Some(Value::Str(kind)), Some(Value::Number(id))) = (items.first(), items.get(1))
+        else {
+            continue;
+        };
+        let id = *id as u32;
+        match (&**kind, items.get(2)) {
+            ("open", Some(Value::Str(url))) => {
+                let protocols = match items.get(3) {
+                    Some(Value::Str(list)) => list.to_string(),
+                    _ => String::new(),
+                };
+                let protocols: Vec<&str> = protocols.split(',').filter(|p| !p.is_empty()).collect();
+                if loader.websocket(id, page_url, url, &protocols).is_err() {
+                    socket_event(engine, id, "error", Value::Null, 0, 3, "");
+                    socket_event(engine, id, "close", Value::Null, 1006, 3, "");
+                    ran = true;
+                }
+            }
+            ("send", Some(Value::Str(text))) => loader.websocket_send(id, text),
+            ("close", Some(Value::Number(code))) => loader.websocket_close(id, *code as u16),
+            _ => {}
+        }
+    }
+    let Ok(Value::Object(ids)) = engine.eval("$iron_ws_ids()") else {
+        return ran;
+    };
+    for id in engine.heap().array_elements(ids).unwrap_or_default() {
+        let Ok(id) = id.to_js_string(engine.heap()).parse::<u32>() else {
+            continue;
+        };
+        let (state, protocol, events) = loader.websocket_poll(id);
+        for event in events {
+            let (kind, data, code) = match event {
+                websocket::Event::Open => ("open", Value::Null, 0),
+                websocket::Event::Message(Message::Text(text)) => ("message", Value::str(&text), 0),
+                websocket::Event::Message(Message::Binary(bytes)) => {
+                    let bytes = bytes.iter().map(|&b| Value::Number(f64::from(b))).collect();
+                    let list = engine.heap_mut().alloc_array(bytes);
+                    ("message", Value::Object(list), 0)
+                }
+                // `Event::Close` is what the page hears.
+                websocket::Event::Message(Message::Close { .. }) => continue,
+                websocket::Event::Error(_) => ("error", Value::Null, 0),
+                websocket::Event::Close(code) => ("close", Value::Null, code),
+            };
+            socket_event(engine, id, kind, data, code, state, &protocol);
+            ran = true;
+        }
+    }
+    ran
+}
+
+fn socket_event(
+    engine: &mut Engine,
+    id: u32,
+    kind: &str,
+    data: Value,
+    code: u16,
+    state: u8,
+    protocol: &str,
+) {
+    let emit = engine.global_value("$iron_ws_event");
+    let args = alloc::vec![
+        Value::Number(f64::from(id)),
+        Value::str(kind),
+        data,
+        Value::Number(f64::from(code)),
+        Value::Number(f64::from(state)),
+        Value::str(protocol),
+    ];
+    // A throwing handler must not stop the others.
+    let _ = engine.call_function(emit, Value::Undefined, args);
+}
+
+/// `pump_sockets` for a page at rest.
+pub fn poll_sockets(
+    engine: &mut Engine,
+    dom: &mut Document,
+    page_url: &str,
+    loader: &mut dyn Loader,
+) -> bool {
+    engine.set_host(core::mem::take(dom));
+    let ran = pump_sockets(engine, page_url, &mut Some(loader));
+    // Also runs the microtasks the handlers queued.
+    let _ = engine.eval("");
+    *dom = engine.take_host::<Document>().unwrap_or_default();
+    ran
+}
+
 fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
     for _ in 0..4 {
+        pump_imports(engine, page_url, loader);
         let Ok(Value::Object(list)) = engine.eval("$iron_fetch_take()") else {
             return;
         };
@@ -1005,562 +1399,176 @@ fn load_script(
     Ok((code, base))
 }
 
-/// Runs a module: builds a registry of its dependency graph, linking named
-/// imports/exports, and executes the entry once.
-fn run_module(
+/// Compiles `code` as a module, registers it under `key` and does the same for
+/// everything it imports. The registry is the page's module cache.
+fn load_module(
     engine: &mut Engine,
+    page_url: &str,
+    loader: &mut Option<&mut dyn Loader>,
+    key: &str,
     code: &str,
     base: &str,
-    key: &str,
-    loader: &mut Option<&mut dyn Loader>,
-    seen: &mut Vec<String>,
 ) -> Result<(), String> {
-    let mut defs = String::new();
-    build_module(code, key, base, loader, seen, &mut defs, 0)?;
-    let script = format!(
-        "var __iron_modules = {{}};\nvar __iron_cache = {{}};\nfunction __iron_require(key) {{\n  if (__iron_cache[key]) return __iron_cache[key];\n  var exports = {{}};\n  __iron_cache[key] = exports;\n  var factory = __iron_modules[key];\n  factory(exports, __iron_require);\n  return exports;\n}}\nfunction __iron_import(key) {{ return Promise.resolve(__iron_require(key)); }}\n{defs}__iron_require({});",
-        js_string(key)
-    );
+    let (factory, requests, is_async) = engine
+        .compile_module(code)
+        .map_err(|error| format!("{base}: {}", error.message))?;
+    // Nothing else holds the factory until the registry does.
+    engine.pin(factory.clone());
+    let mut targets = Vec::new();
+    for spec in &requests {
+        targets.push(module_target(base, spec)?);
+    }
+    let deps = engine.create_object();
+    engine.pin(deps.clone());
+    for (spec, (dep_key, _)) in requests.iter().zip(&targets) {
+        engine.set_property_value(&deps, spec, Value::str(dep_key));
+    }
+    let define = engine.global_value("$iron_define");
+    let args = vec![
+        Value::str(key),
+        Value::str(base),
+        factory,
+        deps,
+        Value::Bool(is_async),
+    ];
     engine
-        .eval(&script)
-        .map(|_| ())
-        .map_err(|error| error.message)
-}
-
-fn build_module(
-    code: &str,
-    key: &str,
-    base: &str,
-    loader: &mut Option<&mut dyn Loader>,
-    seen: &mut Vec<String>,
-    defs: &mut String,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > 8 {
-        return Err(String::from("grafo de módulos demasiado profundo"));
+        .call_function(define, Value::Undefined, args)
+        .map_err(|error| error.message)?;
+    for (dep_key, target) in targets {
+        ensure_module(engine, page_url, loader, &dep_key, &target)?;
     }
-    if seen.iter().any(|seen| seen == key) {
-        return Ok(());
-    }
-    seen.push(String::from(key));
-    let mut body = String::new();
-    let joined = join_export_lines(code);
-    for line in joined.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("import ") || trimmed.starts_with("import{") {
-            let rest = trimmed[6..].trim();
-            let (bindings, spec) = match rest.chars().next() {
-                Some(quote @ ('\'' | '"')) => {
-                    let end = rest[1..].find(quote).ok_or("import sin ruta")? + 1;
-                    (String::new(), String::from(&rest[1..end]))
-                }
-                _ => {
-                    let index = rest.find(" from ").ok_or("import sin 'from'")?;
-                    let spec_part = rest[index + 6..].trim();
-                    let quote = spec_part.chars().next().ok_or("import sin ruta")?;
-                    let end = spec_part[1..].find(quote).ok_or("import sin ruta")? + 1;
-                    (
-                        String::from(rest[..index].trim()),
-                        String::from(&spec_part[1..end]),
-                    )
-                }
-            };
-            let target = resolve_source(base, &spec)
-                .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
-            let (dep_key, dep_base) = match &target {
-                Resolved::Network(url) => (url.clone(), url.clone()),
-                Resolved::File(path) => (path.clone(), format!("file://{path}")),
-            };
-            let dep_code = loader
-                .as_mut()
-                .and_then(|loader| fetch_script(&mut **loader, &target))
-                .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
-            build_module(
-                &dep_code,
-                &dep_key,
-                &dep_base,
-                loader,
-                seen,
-                defs,
-                depth + 1,
-            )?;
-            body.push_str(&import_bindings(&bindings, &dep_key)?);
-            continue;
-        }
-        if trimmed.starts_with("export *") {
-            let spec = trimmed
-                .split_once(" from ")
-                .map(|(_, spec)| spec.trim())
-                .ok_or_else(|| format!("re-export no soportado: {trimmed}"))?;
-            let quote = spec.chars().next().ok_or("re-export sin ruta")?;
-            let end = spec[1..].find(quote).ok_or("re-export sin ruta")? + 1;
-            let spec = &spec[1..end];
-            let target = resolve_source(base, spec)
-                .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
-            let (dep_key, dep_base) = match &target {
-                Resolved::Network(url) => (url.clone(), url.clone()),
-                Resolved::File(path) => (path.clone(), format!("file://{path}")),
-            };
-            let dep_code = loader
-                .as_mut()
-                .and_then(|loader| fetch_script(&mut **loader, &target))
-                .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
-            build_module(
-                &dep_code,
-                &dep_key,
-                &dep_base,
-                loader,
-                seen,
-                defs,
-                depth + 1,
-            )?;
-            let source = js_string(&dep_key);
-            for name in exported_names(&dep_code) {
-                if name != "default" {
-                    body.push_str(&format!("__exports.{name} = __require({source}).{name};\n"));
-                }
-            }
-            continue;
-        }
-        if trimmed.starts_with("export ") && trimmed.contains(" from ") {
-            let rest = trimmed[7..].trim();
-            let open = rest
-                .find('{')
-                .ok_or_else(|| format!("re-export no soportado: {trimmed}"))?;
-            let close = rest[open..]
-                .find('}')
-                .ok_or_else(|| format!("re-export sin cerrar: {trimmed}"))?
-                + open;
-            let spec_part = rest[close + 1..]
-                .trim()
-                .strip_prefix("from")
-                .unwrap_or(rest[close + 1..].trim())
-                .trim();
-            let quote = spec_part.chars().next().ok_or("re-export sin ruta")?;
-            let end = spec_part[1..].find(quote).ok_or("re-export sin ruta")? + 1;
-            let spec = &spec_part[1..end];
-            let target = resolve_source(base, spec)
-                .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
-            let (dep_key, dep_base) = match &target {
-                Resolved::Network(url) => (url.clone(), url.clone()),
-                Resolved::File(path) => (path.clone(), format!("file://{path}")),
-            };
-            let dep_code = loader
-                .as_mut()
-                .and_then(|loader| fetch_script(&mut **loader, &target))
-                .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
-            build_module(
-                &dep_code,
-                &dep_key,
-                &dep_base,
-                loader,
-                seen,
-                defs,
-                depth + 1,
-            )?;
-            let source = js_string(&dep_key);
-            for part in rest[open + 1..close].split(',') {
-                let part = part.trim();
-                if part.is_empty() {
-                    continue;
-                }
-                let (name, alias) = match part.split_once(" as ") {
-                    Some((name, alias)) => (name.trim(), alias.trim()),
-                    None => (part, part),
-                };
-                body.push_str(&format!(
-                    "__exports.{alias} = __require({source}).{name};\n"
-                ));
-            }
-            continue;
-        }
-        if trimmed.starts_with("export ") {
-            body.push_str(&transform_export(line)?);
-            body.push('\n');
-            continue;
-        }
-        if line.contains("import(") {
-            body.push_str(&dynamic_import_line(line, base, loader, seen, defs, depth)?);
-            body.push('\n');
-            continue;
-        }
-        body.push_str(line);
-        body.push('\n');
-    }
-    let top_level_await = has_top_level_await(code);
-    if top_level_await && depth > 0 {
-        return Err(String::from(
-            "top-level await solo se admite en el módulo de entrada",
-        ));
-    }
-    let factory = if top_level_await {
-        format!("async (__exports, __require) => {{\n{body}}};\n")
-    } else {
-        format!("function __iron_module (__exports, __require) {{\n{body}}};\n")
-    };
-    defs.push_str(&format!("__iron_modules[{}] = {factory}", js_string(key)));
     Ok(())
 }
 
-/// Joins an exported `const`/`let`/`var` whose initializer spans lines
-/// (objects, arrays, calls) into one line, so the line-based export transform
-/// sees the whole declaration. Braces inside strings are ignored.
-fn join_export_lines(code: &str) -> String {
-    let mut out = String::new();
-    let mut pending: Option<(String, i32)> = None;
-    for line in code.lines() {
-        if let Some((mut joined, mut depth)) = pending.take() {
-            joined.push(' ');
-            joined.push_str(line.trim());
-            depth += balance(line);
-            if depth <= 0 {
-                out.push_str(&joined);
-                out.push('\n');
-            } else {
-                pending = Some((joined, depth));
-            }
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let declaration = trimmed.starts_with("import ")
-            || trimmed.starts_with("import{")
-            || ["export const ", "export let ", "export var "]
-                .iter()
-                .any(|prefix| trimmed.starts_with(prefix));
-        let depth = balance(line);
-        if declaration && depth > 0 {
-            pending = Some((String::from(line), depth));
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    if let Some((joined, _)) = pending {
-        out.push_str(&joined);
-        out.push('\n');
-    }
-    out
-}
+/// The suffix the parser puts on a `type: "json"` request.
+const JSON_TYPE: &str = "\0json";
 
-fn balance(line: &str) -> i32 {
-    let mut depth = 0;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for character in line.chars() {
-        if let Some(open) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == open {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' | '`' => quote = Some(character),
-            '{' | '[' | '(' => depth += 1,
-            '}' | ']' | ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    depth
-}
-
-/// Rewrites `import('./x.js')` into `__iron_import("key")` after registering
-/// the module in the graph, so the promise resolves from the registry.
-/// Only literal specifiers are supported.
-fn dynamic_import_line(
-    line: &str,
-    base: &str,
+fn ensure_module(
+    engine: &mut Engine,
+    page_url: &str,
     loader: &mut Option<&mut dyn Loader>,
-    seen: &mut Vec<String>,
-    defs: &mut String,
-    depth: usize,
-) -> Result<String, String> {
-    let mut out = String::new();
-    let mut rest = line;
-    while let Some(index) = rest.find("import(") {
-        out.push_str(&rest[..index]);
-        let after = &rest[index + 7..];
-        let quote = after.chars().next().ok_or("import() sin ruta")?;
-        if quote != '\'' && quote != '"' {
-            return Err(String::from("solo import() con ruta literal"));
-        }
-        let end = after[1..].find(quote).ok_or("import() sin ruta")? + 1;
-        let spec = &after[1..end];
-        let target = resolve_source(base, spec)
-            .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
-        let (dep_key, dep_base) = match &target {
-            Resolved::Network(url) => (url.clone(), url.clone()),
-            Resolved::File(path) => (path.clone(), format!("file://{path}")),
-        };
-        let dep_code = loader
-            .as_mut()
-            .and_then(|loader| fetch_script(&mut **loader, &target))
-            .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
-        build_module(
-            &dep_code,
-            &dep_key,
-            &dep_base,
-            loader,
-            seen,
-            defs,
-            depth + 1,
-        )?;
-        out.push_str(&format!("__iron_import({})", js_string(&dep_key)));
-        let tail = &after[end + 1..];
-        let tail = tail.strip_prefix(quote).unwrap_or(tail);
-        rest = tail.strip_prefix(')').unwrap_or(tail);
+    key: &str,
+    target: &Resolved,
+) -> Result<(), String> {
+    let has = engine.global_value("$iron_has");
+    let known = engine.call_function(has, Value::Undefined, vec![Value::str(key)]);
+    if matches!(known, Ok(Value::Bool(true))) {
+        return Ok(());
     }
-    out.push_str(rest);
-    Ok(out)
+    let json = key.ends_with(JSON_TYPE);
+    let name = key.strip_suffix(JSON_TYPE).unwrap_or(key);
+    let mut code = loader
+        .as_mut()
+        .and_then(|loader| fetch_module(&mut **loader, page_url, target, json))
+        .ok_or_else(|| format!("no se pudo cargar {name}"))?;
+    if json {
+        code = format!("export default JSON.parse({})", js_string(&code));
+    }
+    let base = match target {
+        Resolved::Network(url) => url.clone(),
+        Resolved::File(path) => format!("file://{path}"),
+    };
+    load_module(engine, page_url, loader, key, &code, &base)
 }
 
-/// Export names declared by a module, used by `export *`. Only the forms the
-/// linker understands are returned; `default` is filtered by the caller.
-fn exported_names(code: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in join_export_lines(code).lines() {
-        let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("export ") else {
-            continue;
-        };
-        // Re-exports are resolved where they appear, not copied from this source.
-        if trimmed.contains(" from ") {
-            continue;
-        }
-        if rest.starts_with("default") {
-            names.push(String::from("default"));
-        } else if let Some(rest) = rest.strip_prefix("async function ") {
-            names.push(name_before(rest, '('));
-        } else if let Some(rest) = rest.strip_prefix("function ") {
-            names.push(name_before(rest, '('));
-        } else if let Some(rest) = rest.strip_prefix("class ") {
-            names.push(name_before(rest, '{'));
-        } else if let Some(inner) = rest
-            .strip_prefix('{')
-            .and_then(|rest| rest.split_once('}'))
-            .map(|(inner, _)| inner)
-        {
-            for part in inner.split(',') {
-                let part = part.trim();
-                if let Some((name, _)) = part.split_once(" as ") {
-                    names.push(String::from(name.trim()));
-                } else if !part.is_empty() {
-                    names.push(String::from(part));
-                }
+/// Like [`fetch_script`], but a module from another origin needs CORS, and JSON
+/// must be served as JSON.
+fn fetch_module(
+    loader: &mut dyn Loader,
+    page_url: &str,
+    target: &Resolved,
+    json: bool,
+) -> Option<String> {
+    let Resolved::Network(url) = target else {
+        return fetch_script(loader, target);
+    };
+    let response = loader.fetch(url, None).ok()?;
+    let typed = !json || response.content_type.to_ascii_lowercase().contains("json");
+    (response.status < 400 && typed && cors_allows(page_url, url, &response.headers))
+        .then(|| String::from_utf8_lossy(&response.body).into_owned())
+}
+
+/// The cache key and location of `spec` as imported from `base`.
+fn module_target(base: &str, spec: &str) -> Result<(String, Resolved), String> {
+    let (spec, kind) = match spec.strip_suffix(JSON_TYPE) {
+        Some(spec) => (spec, JSON_TYPE),
+        None => (spec, ""),
+    };
+    let target =
+        resolve_source(base, spec).ok_or_else(|| format!("no se puede resolver {spec}"))?;
+    let key = match &target {
+        Resolved::Network(url) => url.clone(),
+        Resolved::File(path) => {
+            if base.starts_with("http:") || base.starts_with("https:") {
+                return Err(format!("una página remota no puede importar {spec}"));
             }
+            path.clone()
+        }
+    };
+    Ok((key + kind, target))
+}
+
+/// Runs an entry module and reports what failed by the time the microtask queue
+/// drained. A top-level await still pending then finishes later.
+fn run_module(
+    engine: &mut Engine,
+    page_url: &str,
+    code: &str,
+    base: &str,
+    key: &str,
+    loader: &mut Option<&mut dyn Loader>,
+) -> Result<(), String> {
+    load_module(engine, page_url, loader, key, code, base)?;
+    let start = engine.global_value("$iron_module_start");
+    engine
+        .call_function(start, Value::Undefined, vec![Value::str(key)])
+        .and_then(|_| engine.run_microtasks())
+        .map_err(|error| error.message)?;
+    match engine.eval("$iron_module_errors.splice(0).join('; ')") {
+        Ok(Value::Str(errors)) if !errors.is_empty() => Err(errors.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Loads what `import()` asked for and settles its promise.
+fn pump_imports(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
+    for _ in 0..256 {
+        // One at a time: the callbacks stay in the page until settled.
+        let Ok(Value::Object(request)) = engine.eval("$iron_import_next()") else {
+            return;
+        };
+        let Value::Number(id) = engine.heap().get_property(request, "0") else {
+            return;
+        };
+        let Value::Str(referrer) = engine.heap().get_property(request, "1") else {
+            return;
+        };
+        let Value::Str(spec) = engine.heap().get_property(request, "2") else {
+            return;
+        };
+        let (referrer, spec) = (referrer.to_string(), spec.to_string());
+        let referrer = if referrer.is_empty() {
+            String::from(page_url)
         } else {
-            for keyword in ["const ", "let ", "var "] {
-                if let Some(value) = rest.strip_prefix(keyword) {
-                    if value.starts_with('{') {
-                        if let Some((inner, _)) = value[1..].split_once('}') {
-                            for part in inner.split(',') {
-                                let part = part.trim();
-                                let local = part
-                                    .split_once(':')
-                                    .map(|(_, local)| local.trim())
-                                    .unwrap_or(part);
-                                let local = local.split(" = ").next().unwrap_or(local).trim();
-                                names.push(String::from(local));
-                            }
-                        }
-                    } else {
-                        names.push(name_before(value, '='));
-                    }
-                }
-            }
-        }
-    }
-    names
-}
-
-fn has_top_level_await(code: &str) -> bool {
-    code.lines().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("await ")
-            || trimmed.starts_with("await(")
-            || trimmed.contains("= await ")
-            || trimmed.contains("= await(")
-    })
-}
-
-fn name_before(text: &str, stop: char) -> String {
-    String::from(
-        text.split(|c: char| c == stop || c.is_whitespace())
-            .next()
-            .unwrap_or("")
-            .trim(),
-    )
-}
-
-fn import_bindings(bindings: &str, key: &str) -> Result<String, String> {
-    let key = js_string(key);
-    if bindings.is_empty() {
-        return Ok(format!("__require({key});\n"));
-    }
-    if let Some(namespace) = bindings.strip_prefix("* as ") {
-        return Ok(format!("const {} = __require({key});\n", namespace.trim()));
-    }
-    let mut out = String::new();
-    let mut bindings = bindings;
-    if let Some((default, rest)) = bindings.split_once(',') {
-        let default = default.trim();
-        if default.starts_with('{') || default.starts_with('*') {
-            return Err(format!("import con enlaces no soportado: {bindings}"));
-        }
-        out.push_str(&format!("const {default} = __require({key}).default;\n"));
-        bindings = rest.trim();
-        if bindings.is_empty() {
-            return Ok(out);
-        }
-        if let Some(inner) = bindings
-            .strip_prefix('{')
-            .and_then(|rest| rest.strip_suffix('}'))
+            referrer
+        };
+        let loaded = module_target(&referrer, &spec).and_then(|(key, target)| {
+            ensure_module(engine, page_url, loader, &key, &target).map(|()| key)
+        });
+        let (key, error) = match loaded {
+            Ok(key) => (key, String::new()),
+            Err(error) => (String::new(), error),
+        };
+        let settle = engine.global_value("$iron_import_settle");
+        let args = vec![Value::Number(id), Value::str(&key), Value::str(&error)];
+        if engine
+            .call_function(settle, Value::Undefined, args)
+            .and_then(|_| engine.run_microtasks())
+            .is_err()
         {
-            for part in inner.split(',') {
-                let part = part.trim();
-                if part.is_empty() {
-                    continue;
-                }
-                match part.split_once(" as ") {
-                    Some((name, alias)) => out.push_str(&format!(
-                        "const {} = __require({key}).{};\n",
-                        alias.trim(),
-                        name.trim()
-                    )),
-                    None => out.push_str(&format!("const {part} = __require({key}).{part};\n")),
-                }
-            }
-            return Ok(out);
-        }
-        if let Some(namespace) = bindings.strip_prefix("* as ") {
-            out.push_str(&format!("const {} = __require({key});\n", namespace.trim()));
-            return Ok(out);
-        }
-        return Err(format!("import con enlaces no soportado: {bindings}"));
-    }
-    if let Some(inner) = bindings
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-    {
-        for part in inner.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            match part.split_once(" as ") {
-                Some((name, alias)) => out.push_str(&format!(
-                    "const {} = __require({key}).{};\n",
-                    alias.trim(),
-                    name.trim()
-                )),
-                None => out.push_str(&format!("const {part} = __require({key}).{part};\n")),
-            }
-        }
-        return Ok(out);
-    }
-    if bindings.contains('{') || bindings.contains('*') || bindings.contains(',') {
-        return Err(format!("import con enlaces no soportado: {bindings}"));
-    }
-    Ok(format!(
-        "const {} = __require({key}).default;\n",
-        bindings.trim()
-    ))
-}
-
-fn transform_export(line: &str) -> Result<String, String> {
-    let trimmed = line.trim_start();
-    let indent = &line[..line.len() - trimmed.len()];
-    let rest = trimmed
-        .strip_prefix("export ")
-        .ok_or_else(|| format!("export no soportado: {trimmed}"))?
-        .trim_start();
-    if let Some(value) = rest.strip_prefix("default ") {
-        return Ok(format!("{indent}__exports.default = {value}"));
-    }
-    for keyword in ["const ", "let ", "var "] {
-        if let Some(value) = rest.strip_prefix(keyword) {
-            if value.starts_with('{') {
-                let end = value
-                    .find('}')
-                    .ok_or_else(|| format!("export sin cerrar: {trimmed}"))?;
-                let mut out = format!("{indent}{}{value}\n", keyword.trim_end());
-                for part in value[1..end].split(',') {
-                    let part = part.trim();
-                    if part.is_empty() {
-                        continue;
-                    }
-                    let (local, exported) = match part.split_once(':') {
-                        Some((exported, local)) => (local.trim(), exported.trim()),
-                        None => (part, part),
-                    };
-                    let local = local.split(" = ").next().unwrap_or(local).trim();
-                    let exported = exported.split(" = ").next().unwrap_or(exported).trim();
-                    out.push_str(&format!("{indent}__exports.{exported} = {local};\n"));
-                }
-                return Ok(out);
-            }
-            let name = value
-                .split(|c: char| c == '=' || c.is_whitespace())
-                .next()
-                .unwrap_or("");
-            if name.is_empty() {
-                return Err(format!("export sin nombre: {trimmed}"));
-            }
-            let keyword = keyword.trim_end();
-            return Ok(format!(
-                "{indent}{keyword} {value}\n{indent}__exports.{name} = {name};"
-            ));
+            return;
         }
     }
-    if let Some(value) = rest.strip_prefix("function ") {
-        let name = value
-            .split(|c: char| c == '(' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        return Ok(format!("{indent}__exports.{name} = function {value}"));
-    }
-    if let Some(value) = rest.strip_prefix("class ") {
-        let name = value
-            .split(|c: char| c == '{' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        return Ok(format!("{indent}__exports.{name} = class {value}"));
-    }
-    if let Some(value) = rest.strip_prefix("async function ") {
-        let name = value
-            .split(|c: char| c == '(' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        return Ok(format!("{indent}__exports.{name} = async function {value}"));
-    }
-    if let Some(inner) = rest
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix("};").or(Some(rest)))
-    {
-        let end = inner
-            .find('}')
-            .ok_or_else(|| format!("export no soportado: {trimmed}"))?;
-        let mut out = String::new();
-        for part in inner[..end].split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            match part.split_once(" as ") {
-                Some((name, alias)) => out.push_str(&format!(
-                    "{indent}__exports.{} = {};\n",
-                    alias.trim(),
-                    name.trim()
-                )),
-                None => out.push_str(&format!("{indent}__exports.{part} = {part};\n")),
-            }
-        }
-        return Ok(out);
-    }
-    Err(format!("export no soportado: {trimmed}"))
 }
 
 fn execute(
@@ -1582,6 +1590,8 @@ fn execute(
     engine.set_host(core::mem::take(dom));
     // Host APIs (EME feature detection…) before the page gets a chance to run.
     let _ = engine.eval(PRELUDE_JS);
+    let import = engine.global_value("$iron_import_classic");
+    engine.set_global_value("@@import", import);
     let initial_cookies = loader
         .as_mut()
         .map(|loader| loader.cookies(page_url))
@@ -1621,14 +1631,13 @@ fn execute(
             break;
         }
         if module {
-            let mut seen = Vec::new();
             match run_module(
                 &mut engine,
+                page_url,
                 &code,
                 &base,
                 &format!("{base}#{index}"),
                 &mut loader,
-                &mut seen,
             ) {
                 Ok(()) => report.ran += 1,
                 Err(error) => report.errors.push(format!("{}: {error}", index + 1)),
@@ -1682,6 +1691,7 @@ fn execute(
         }
         pump_fetches(&mut engine, page_url, &mut loader);
     }
+    pump_sockets(&mut engine, page_url, &mut loader);
     // A timer may have set a cookie just before navigating.
     sync_cookies(&mut engine, page_url, &mut loader, &mut last_cookies);
     if let Ok(Value::Str(target)) = engine.eval("$iron_navigate") {
@@ -1867,6 +1877,78 @@ mod tests {
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
         assert_eq!(dom.text_content(a), "error:bloqueado por CORS");
+    }
+
+    #[test]
+    fn minified_modules_link_live_bindings_and_import() {
+        let source = "<body><p id='a'></p><script type='module'>\
+            export let n=1;export function bump(){n++}\
+            const x=await 2;let m='';try{await import('./no'+x+'.js')}catch(e){m='x'}\
+            bump();document.getElementById('a').textContent=n+m+(import.meta.url.length>0);\
+            </script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://m");
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(a), "2xtrue", "{:?}", report.errors);
+    }
+
+    /// Same-origin modules by file name; `j` is JSON.
+    struct ModuleLoader(&'static [(&'static str, &'static str)]);
+
+    impl Loader for ModuleLoader {
+        fn load(&mut self, _path: &str) -> Result<Vec<u8>, String> {
+            Err(String::from("no files"))
+        }
+        fn fetch(
+            &mut self,
+            url: &str,
+            _post: Option<&crate::browser::Post>,
+        ) -> Result<crate::browser::Fetched, String> {
+            let name = url.rsplit('/').next().unwrap_or_default();
+            let (name, body) = self.0.iter().find(|m| m.0 == name).ok_or("404")?;
+            Ok(crate::browser::Fetched {
+                url: String::from(url),
+                status: 200,
+                content_type: String::from(if *name == "j" {
+                    "application/json"
+                } else {
+                    "text/javascript"
+                }),
+                body: Vec::from(body.as_bytes()),
+                security: String::new(),
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn cyclic_module_branches_do_not_hang() {
+        let source = "<body><p id='a'></p><script type='module'>\
+            import {a} from './a.js';import {b} from './b.js';import j from './j' with{type:'json'};\
+            document.getElementById('a').textContent=a()+b()+j.n;</script></body>";
+        let mut loader = ModuleLoader(&[
+            (
+                "a.js",
+                "import{b}from'./b.js';await 0;export function a(){return'a'}",
+            ),
+            (
+                "b.js",
+                "import{a}from'./a.js';export function b(){return'b'}",
+            ),
+            ("j", "{\"n\":1}"),
+        ]);
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_page(&mut dom, "https://m.test/", &mut loader);
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(a), "ab1", "{:?}", report.errors);
     }
 
     #[test]
@@ -2311,6 +2393,10 @@ fn remove_event_listener(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let event = text_arg(engine, args, 0);
+    let capture = match args.get(2) {
+        Some(Value::Object(id)) => engine.heap().get_property(*id, "capture").truthy(),
+        other => matches!(other, Some(Value::Bool(true))),
+    };
     let Value::Object(list) = engine.global_value("$iron_ready") else {
         return Ok(Value::Undefined);
     };
@@ -2320,6 +2406,7 @@ fn remove_event_listener(
         if matches!(items.first(), Some(Value::Str(name)) if **name == *event)
             && matches!((items.get(1), args.get(1)),
                 (Some(Value::Object(a)), Some(Value::Object(b))) if a == b)
+            && items.get(3).is_some_and(Value::truthy) == capture
         {
             engine.heap_mut().set_property(pair, "0", Value::str(""));
         }
@@ -2338,8 +2425,10 @@ fn get_parent(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value
 fn remove_self(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     if let Some(id) = node_of(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
+        && let Some(parent) = dom.parent(id)
     {
         detach(dom, id);
+        mutated(engine, "childList", parent, &[], &[id], None, None);
     }
     Ok(Value::Undefined)
 }
@@ -2404,10 +2493,13 @@ fn set_inner_html(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Va
     if let Some(id) = node_of(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
     {
-        for child in dom.children(id).to_vec() {
+        let removed = dom.children(id).to_vec();
+        for &child in &removed {
             detach(dom, child);
         }
         append_html(dom, id, &html);
+        let added = children_of(engine, id);
+        mutated(engine, "childList", id, &added, &removed, None, None);
     }
     Ok(Value::Undefined)
 }
@@ -2519,10 +2611,23 @@ fn add_event_listener(engine: &mut Engine, this: Value, args: &[Value]) -> Resul
     if !matches!(callback, Value::Object(_)) {
         return Ok(Value::Undefined);
     }
-    let pair =
-        engine
-            .heap_mut()
-            .alloc_array(alloc::vec![Value::str(&event), callback, Value::Number(at)]);
+    // The third argument: `true` is capture, or an options object.
+    let options = args.get(2).cloned().unwrap_or(Value::Undefined);
+    let option = |name: &str| match &options {
+        Value::Object(id) => engine.heap().get_property(*id, name),
+        _ => Value::Undefined,
+    };
+    let capture = matches!(options, Value::Bool(true)) || option("capture").truthy();
+    let (passive, once, signal) = (option("passive"), option("once"), option("signal"));
+    let pair = engine.heap_mut().alloc_array(alloc::vec![
+        Value::str(&event),
+        callback,
+        Value::Number(at),
+        Value::Bool(capture),
+        passive,
+        once,
+        signal,
+    ]);
     if let Value::Object(list) = engine.global_value("$iron_ready") {
         let length = match engine.heap().get_property(list, "length") {
             Value::Number(length) if length > 0.0 => length as usize,
@@ -2562,7 +2667,7 @@ fn dispatch(engine: &mut Engine, event_name: &str) -> Vec<String> {
         if &**name != event_name {
             continue;
         }
-        let Some(callback) = items.get(1).cloned() else {
+        let Some(callback) = take_listener(engine, pair, &items) else {
             continue;
         };
         let event = engine.object(&[("type", Value::str(event_name))]);
@@ -2595,8 +2700,18 @@ fn set_text_content(engine: &mut Engine, this: Value, args: &[Value]) -> Result<
     if let Some(id) = element_id(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
     {
-        dom.node_mut(id).children.clear();
-        dom.append_text(id, &text);
+        if let NodeKind::Text(existing) = &mut dom.node_mut(id).kind {
+            let old = core::mem::replace(existing, text);
+            mutated(engine, "characterData", id, &[], &[], None, Some(old));
+        } else {
+            let removed = dom.children(id).to_vec();
+            for &child in &removed {
+                detach(dom, child);
+            }
+            dom.append_text(id, &text);
+            let added = children_of(engine, id);
+            mutated(engine, "childList", id, &added, &removed, None, None);
+        }
     }
     Ok(Value::Undefined)
 }
@@ -2670,7 +2785,9 @@ fn get_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
 
 fn remove_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let name = text_arg(engine, args, 0);
-    let removed = if let Some(id) = element_id(engine, &this) {
+    let target = element_id(engine, &this);
+    let old = target.and_then(|id| attribute_of(engine, id, &name));
+    let removed = if let Some(id) = target {
         if let Some(dom) = engine.host_mut::<Document>() {
             if let NodeKind::Element(element) = &mut dom.node_mut(id).kind {
                 if let Some(pos) = element.attributes.iter().position(|a| a.name == name) {
@@ -2688,10 +2805,58 @@ fn remove_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<
     } else {
         false
     };
+    if removed && let Some(id) = target {
+        mutated(engine, "attributes", id, &[], &[], Some(&name), old);
+    }
     Ok(Value::Bool(removed))
 }
 
+/// Tells the page's `MutationObserver`s, once it has any, about a change.
+fn mutated(
+    engine: &mut Engine,
+    kind: &str,
+    target: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    name: Option<&str>,
+    old: Option<String>,
+) {
+    let notify = engine.global_value("$iron_mutate");
+    if !matches!(notify, Value::Object(_)) {
+        return;
+    }
+    let list = |engine: &mut Engine, ids: &[NodeId]| {
+        let nodes = ids.iter().map(|&id| element_object(engine, id)).collect();
+        Value::Object(engine.heap_mut().alloc_array(nodes))
+    };
+    let added = list(engine, added);
+    let removed = list(engine, removed);
+    let args = alloc::vec![
+        Value::str(kind),
+        element_object(engine, target),
+        added,
+        removed,
+        name.map_or(Value::Null, Value::str),
+        old.as_deref().map_or(Value::Null, Value::str),
+    ];
+    // The page's callback runs later; only the bookkeeping runs here.
+    let _ = engine.call_function(notify, Value::Undefined, args);
+}
+
+fn attribute_of(engine: &Engine, id: NodeId, name: &str) -> Option<String> {
+    let dom = engine.host::<Document>()?;
+    dom.element(id)?.attr(name).map(String::from)
+}
+
+fn children_of(engine: &Engine, id: NodeId) -> Vec<NodeId> {
+    engine
+        .host::<Document>()
+        .map_or_else(Vec::new, |dom| dom.children(id).to_vec())
+}
+
 fn write_attribute(engine: &mut Engine, this: &Value, name: &str, value: &str) {
+    let target = node_of(engine, this);
+    let old = target.and_then(|id| attribute_of(engine, id, name));
     if let Some(id) = node_of(engine, this)
         && let Some(dom) = engine.host_mut::<Document>()
         && let NodeKind::Element(element) = &mut dom.node_mut(id).kind
@@ -2707,6 +2872,7 @@ fn write_attribute(engine: &mut Engine, this: &Value, name: &str, value: &str) {
                 value: String::from(value),
             }),
         }
+        mutated(engine, "attributes", id, &[], &[], Some(name), old);
     }
 }
 
@@ -2718,6 +2884,10 @@ fn append_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
     let Some(child_id) = node_of(engine, &child) else {
         return Ok(child);
     };
+    let from = engine
+        .host::<Document>()
+        .and_then(|dom| dom.parent(child_id));
+    let mut moved = Vec::new();
     if let Some(dom) = engine.host_mut::<Document>()
         && child_id != parent
         && !is_ancestor(dom, child_id, parent)
@@ -2727,11 +2897,19 @@ fn append_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
             for node in dom.children(child_id).to_vec() {
                 detach(dom, node);
                 dom.insert(parent, node);
+                moved.push(node);
             }
         } else {
             detach(dom, child_id);
             dom.insert(parent, child_id);
+            moved.push(child_id);
         }
+    }
+    if !moved.is_empty() {
+        if let Some(from) = from {
+            mutated(engine, "childList", from, &[], &moved, None, None);
+        }
+        mutated(engine, "childList", parent, &moved, &[], None, None);
     }
     Ok(child)
 }
@@ -2743,6 +2921,7 @@ fn remove_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
     {
         if dom.parent(child_id) == Some(parent) {
             detach(dom, child_id);
+            mutated(engine, "childList", parent, &[], &[child_id], None, None);
         }
     }
     Ok(child)
@@ -3045,7 +3224,7 @@ mod external_tests {
             fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
                 if path.ends_with("main.js") {
                     Ok(Vec::from(
-                        &b"import d, {\n  value as v,\n  Box,\n  config,\n  name,\n  size,\n  twice,\n  star\n} from './dep.js';\ndocument.getElementById('a').textContent = v + new Box().answer() + config.name + name + size + twice(3) + d + star;\nimport('./extra.js').then(function (m) { document.getElementById('b').textContent = m.doubled(5); });"[..],
+                        &b"import d, {\n  value as v,\n  Box,\n  config,\n  name,\n  n,\n  twice,\n  star\n} from './dep.js';\ndocument.getElementById('a').textContent = v + new Box().answer() + config.name + name + n + twice(3) + d + star;\nimport('./extra.js').then(function (m) { document.getElementById('b').textContent = m.doubled(5); });"[..],
                     ))
                 } else if path.ends_with("star.js") {
                     Ok(Vec::from(&b"export const star = 'S';"[..]))
@@ -3225,5 +3404,104 @@ mod external_tests {
         );
         assert!(fired.prevented, "{:?}", fired.errors);
         assert_eq!(dom.text_content(out), "later ran");
+    }
+
+    #[test]
+    fn event_phases_once_passive_and_abort() {
+        struct Nothing;
+        impl Loader for Nothing {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<div><a href='/x'>x</a></div><p></p><script>\
+             var log = '', a = document.querySelector('a'), d = document.querySelector('div');\
+             var c = new AbortController();\
+             function add(t, n, o) { t.addEventListener('click', function (e) {\
+             log += n; e.preventDefault();\
+             document.querySelector('p').textContent = log }, o) }\
+             add(a, 't'); add(d, 'b'); add(d, 'c', true); add(a, 'o', { once: true });\
+             add(a, 'x', { signal: c.signal }); c.abort();\
+             d.addEventListener('keyup', function (e) { e.preventDefault() }, { passive: true });\
+             </script>",
+        )
+        .unwrap();
+        let (report, engine) = run_live(&mut dom, "https://example.test/", &mut Nothing);
+        assert_eq!(report.errors, Vec::<String>::new());
+        let mut engine = engine.unwrap();
+        let link = first_element(&dom, Document::ROOT, "a").unwrap();
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        for expected in ["ctob", "ctobctb"] {
+            let url = "https://example.test/";
+            fire(&mut engine, &mut dom, link, "click", "", url, &mut Nothing);
+            assert_eq!(dom.text_content(out), expected);
+        }
+        let url = "https://example.test/";
+        let fired = fire(&mut engine, &mut dom, link, "keyup", "a", url, &mut Nothing);
+        assert!(!fired.prevented);
+    }
+
+    #[test]
+    fn mutation_observer_reports_changes() {
+        let mut dom = iron_html::parse(
+            "<div id='d'></div><p></p><script>\
+             var d = document.getElementById('d');\
+             new MutationObserver(function (records) {\
+             document.querySelector('p').textContent = records.map(function (r) {\
+             return r.type + ':' + r.oldValue + ':' + r.addedNodes.length }).join() })\
+             .observe(d, { childList: true, attributeOldValue: true, subtree: true });\
+             d.setAttribute('a', '1'); d.setAttribute('a', '2');\
+             d.appendChild(document.createElement('i'));</script>",
+        )
+        .unwrap();
+        let report = run_inline(&mut dom, "https://example.test/");
+        assert_eq!(report.errors, Vec::<String>::new());
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        assert_eq!(
+            dom.text_content(out),
+            "attributes:null:0,attributes:1:0,childList:null:1"
+        );
+    }
+
+    #[test]
+    fn websockets_reach_the_page() {
+        #[derive(Default)]
+        struct Echo(Vec<String>);
+        impl Loader for Echo {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+            fn websocket(&mut self, _: u32, _: &str, _: &str, _: &[&str]) -> Result<(), String> {
+                Ok(())
+            }
+            fn websocket_send(&mut self, _: u32, text: &str) {
+                self.0.push(String::from(text));
+            }
+            fn websocket_poll(&mut self, _: u32) -> (u8, String, Vec<websocket::Event>) {
+                let mut events = Vec::new();
+                for text in self.0.drain(..) {
+                    events.push(websocket::Event::Message(Message::Text(text)));
+                }
+                if events.is_empty() {
+                    events.push(websocket::Event::Open);
+                }
+                (websocket::OPEN, String::new(), events)
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<p></p><script>var s = new WebSocket('wss://example.test/');\
+             s.onopen = function () { s.send('hola') };\
+             s.onmessage = function (e) { document.querySelector('p').textContent = e.data };\
+             </script>",
+        )
+        .unwrap();
+        let mut echo = Echo::default();
+        let url = "https://example.test/";
+        let (_, engine) = run_live(&mut dom, url, &mut echo);
+        let mut engine = engine.unwrap();
+        assert!(poll_sockets(&mut engine, &mut dom, url, &mut echo));
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        assert_eq!(dom.text_content(out), "hola");
     }
 }

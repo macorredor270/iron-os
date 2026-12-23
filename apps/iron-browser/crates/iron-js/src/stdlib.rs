@@ -22,21 +22,21 @@ fn argument(args: &[Value], index: usize) -> Value {
 }
 
 fn number_argument(
-    engine: &Engine,
+    engine: &mut Engine,
     args: &[Value],
     index: usize,
     default: f64,
 ) -> Result<f64, JsError> {
     match args.get(index) {
         None | Some(Value::Undefined) => Ok(default),
-        Some(value) => value.to_number(engine.heap()),
+        Some(value) => engine.number_of(value),
     }
 }
 
-fn text_argument(engine: &Engine, args: &[Value], index: usize) -> String {
+fn text_argument(engine: &mut Engine, args: &[Value], index: usize) -> Result<String, JsError> {
     match args.get(index) {
-        None => String::new(),
-        Some(value) => value.to_js_string(engine.heap()),
+        None => Ok(String::new()),
+        Some(value) => engine.text_of(value),
     }
 }
 
@@ -123,7 +123,7 @@ fn array_join(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value,
     let elements = engine.heap().array_elements(id).unwrap_or_default();
     let separator = match args.first() {
         None | Some(Value::Undefined) => String::from(","),
-        Some(value) => value.to_js_string(engine.heap()),
+        Some(value) => engine.text_of(value)?,
     };
     let mut text = String::new();
     for (index, value) in elements.iter().enumerate() {
@@ -131,7 +131,7 @@ fn array_join(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value,
             text.push_str(&separator);
         }
         if !value.is_nullish() {
-            text.push_str(&value.to_js_string(engine.heap()));
+            text.push_str(&engine.text_of(value)?);
         }
     }
     Ok(Value::str(&text))
@@ -304,7 +304,7 @@ fn string_char_code_at(engine: &mut Engine, this: Value, args: &[Value]) -> Resu
 
 fn string_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let text = string_this(engine, &this)?;
-    let needle = text_argument(engine, args, 0);
+    let needle = text_argument(engine, args, 0)?;
     if needle.is_empty() {
         return Ok(Value::Number(0.0));
     }
@@ -390,19 +390,19 @@ fn string_trim(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Valu
 
 fn string_includes(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let text = string_this(engine, &this)?;
-    let needle = text_argument(engine, args, 0);
+    let needle = text_argument(engine, args, 0)?;
     Ok(Value::Bool(text.contains(&needle)))
 }
 
 fn string_starts_with(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let text = string_this(engine, &this)?;
-    let needle = text_argument(engine, args, 0);
+    let needle = text_argument(engine, args, 0)?;
     Ok(Value::Bool(text.starts_with(&needle)))
 }
 
 fn string_ends_with(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let text = string_this(engine, &this)?;
-    let needle = text_argument(engine, args, 0);
+    let needle = text_argument(engine, args, 0)?;
     Ok(Value::Bool(text.ends_with(&needle)))
 }
 
@@ -433,7 +433,7 @@ fn string_split(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
         )));
         return Ok(Value::Object(engine.heap_mut().alloc_array(parts)));
     }
-    let separator = text_argument(engine, args, 0);
+    let separator = text_argument(engine, args, 0)?;
     let parts: Vec<Value> = if separator.is_empty() {
         text.chars().map(|c| Value::str(&c.to_string())).collect()
     } else {
@@ -458,7 +458,7 @@ fn string_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Va
         let replacement = argument(args, 1);
         return replace_with_regex(engine, &text, id, regex, &replacement, false);
     }
-    let needle = text_argument(engine, args, 0);
+    let needle = text_argument(engine, args, 0)?;
     match text.find(&needle) {
         Some(position) => {
             let replacement = if let Value::Object(_) = argument(args, 1) {
@@ -471,9 +471,9 @@ fn string_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Va
                         Value::str(&text),
                     ],
                 )?;
-                value.to_js_string(engine.heap())
+                engine.text_of(&value)?
             } else {
-                text_argument(engine, args, 1)
+                text_argument(engine, args, 1)?
             };
             let mut result = String::with_capacity(text.len());
             result.push_str(&text[..position]);
@@ -488,7 +488,7 @@ fn string_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Va
 fn string_concat(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let mut text = string_this(engine, &this)?;
     for value in args {
-        text.push_str(&value.to_js_string(engine.heap()));
+        text.push_str(&engine.text_of(value)?);
     }
     Ok(Value::str(&text))
 }
@@ -509,7 +509,7 @@ fn object_has_own_property(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let key = text_argument(engine, args, 0);
+    let key = text_argument(engine, args, 0)?;
     let Value::Object(id) = this else {
         return Ok(Value::Bool(false));
     };
@@ -538,7 +538,8 @@ fn object_to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Result
             Some(Object::Array(_)) => "Array",
             Some(Object::Function { .. }) | Some(Object::Native { .. }) => "Function",
             Some(Object::Date { .. }) => "Date",
-            Some(Object::Error { .. }) => "Error",
+            Some(Object::Plain(_)) if engine.heap().is_error(*id) => "Error",
+            _ if engine.heap().get_property(*id, "$state") != Value::Undefined => "Promise",
             _ => "Object",
         },
     };
@@ -688,7 +689,7 @@ fn regex_test(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value,
     let Some((id, regex)) = regex_slot(engine, &this) else {
         return Err(JsError::new("test called on a non-RegExp", 0, 0));
     };
-    let text = argument(args, 0).to_js_string(engine.heap());
+    let text = engine.text_of(&argument(args, 0))?;
     let from = if regex.is_global() || regex.is_sticky() {
         regex_last_index(engine, id)
     } else {
@@ -714,7 +715,7 @@ fn regex_exec(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value,
     let Some((id, regex)) = regex_slot(engine, &this) else {
         return Err(JsError::new("exec called on a non-RegExp", 0, 0));
     };
-    let text = argument(args, 0).to_js_string(engine.heap());
+    let text = engine.text_of(&argument(args, 0))?;
     let from = if regex.is_global() || regex.is_sticky() {
         regex_last_index(engine, id)
     } else {
@@ -761,17 +762,17 @@ fn regexp_constructor(engine: &mut Engine, _this: Value, args: &[Value]) -> Resu
         let flags = if flags == Value::Undefined {
             inherited
         } else {
-            flags.to_js_string(engine.heap())
+            engine.text_of(&flags)?
         };
         return engine.make_regex(&source, &flags);
     }
     let pattern = match pattern {
         Value::Undefined => String::new(),
-        other => other.to_js_string(engine.heap()),
+        other => engine.text_of(&other)?,
     };
     let flags = match flags {
         Value::Undefined => String::new(),
-        other => other.to_js_string(engine.heap()),
+        other => engine.text_of(&other)?,
     };
     engine.make_regex(&pattern, &flags)
 }
@@ -861,10 +862,10 @@ fn replace_with_regex(
                 call_args.push(Value::str(text));
                 let value =
                     engine.call_function(replacement.clone(), Value::Undefined, call_args)?;
-                result.push_str(&value.to_js_string(engine.heap()));
+                result.push_str(&engine.text_of(&value)?);
             }
             other => {
-                let template = other.to_js_string(engine.heap());
+                let template = engine.text_of(&other)?;
                 result.push_str(&expand_replacement(&template, text, found));
             }
         }
@@ -897,7 +898,7 @@ fn string_match(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
             None => Ok(Value::Null),
         };
     }
-    let needle = pattern.to_js_string(engine.heap());
+    let needle = engine.text_of(&pattern)?;
     if text.contains(needle.as_str()) {
         Ok(Value::Object(
             engine
@@ -918,7 +919,7 @@ fn string_search(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
             None => Value::Number(-1.0),
         });
     }
-    let needle = pattern.to_js_string(engine.heap());
+    let needle = engine.text_of(&pattern)?;
     Ok(Value::Number(
         text.find(needle.as_str())
             .map(|index| text[..index].chars().count() as f64)
@@ -926,43 +927,69 @@ fn string_search(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
     ))
 }
 
-fn compare_text(left: &Value, right: &Value, engine: &Engine) -> f64 {
-    let left = left.to_js_string(engine.heap());
-    let right = right.to_js_string(engine.heap());
-    match left.as_str().cmp(right.as_str()) {
-        core::cmp::Ordering::Less => -1.0,
-        core::cmp::Ordering::Equal => 0.0,
-        core::cmp::Ordering::Greater => 1.0,
+/// A stable merge sort: the comparison may run page code, so it cannot be a
+/// `sort_by` closure. `undefined` always goes last.
+fn sort_values(
+    engine: &mut Engine,
+    values: Vec<Value>,
+    comparator: Value,
+) -> Result<Vec<Value>, JsError> {
+    let total = values.len();
+    let mut values: Vec<Value> = values
+        .into_iter()
+        .filter(|value| !matches!(value, Value::Undefined))
+        .collect();
+    if matches!(comparator, Value::Undefined) {
+        let mut keyed = Vec::with_capacity(values.len());
+        for value in values {
+            keyed.push((engine.text_of(&value)?, value));
+        }
+        keyed.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+        values = keyed.into_iter().map(|(_, value)| value).collect();
+    } else {
+        let mut width = 1;
+        while width < values.len() {
+            let mut merged = Vec::with_capacity(values.len());
+            for pair in values.chunks(width * 2) {
+                let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+                while let ([first, left_rest @ ..], [second, right_rest @ ..]) = (left, right) {
+                    let order = engine.call_function(
+                        comparator.clone(),
+                        Value::Undefined,
+                        alloc::vec![first.clone(), second.clone()],
+                    )?;
+                    if engine.number_of(&order)? > 0.0 {
+                        merged.push(second.clone());
+                        right = right_rest;
+                    } else {
+                        merged.push(first.clone());
+                        left = left_rest;
+                    }
+                }
+                merged.extend_from_slice(left);
+                merged.extend_from_slice(right);
+            }
+            values = merged;
+            width *= 2;
+        }
     }
+    values.resize(total, Value::Undefined);
+    Ok(values)
 }
 
 fn array_sort(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let id = array_this(engine, &this)?;
-    let mut elements = engine.heap().array_elements(id).unwrap_or_default();
-    let comparator = args.first().cloned().filter(|value| !value.is_nullish());
-    // Insertion sort: it can call the comparison back into the VM, which a
-    // `sort_by` closure could not do without borrowing the engine twice.
-    for index in 1..elements.len() {
-        let mut position = index;
-        while position > 0 {
-            let order = match &comparator {
-                Some(callback) => engine
-                    .call_function(
-                        callback.clone(),
-                        Value::Undefined,
-                        alloc::vec![elements[position - 1].clone(), elements[position].clone()],
-                    )?
-                    .to_number(engine.heap())?,
-                None => compare_text(&elements[position - 1], &elements[position], engine),
-            };
-            if order > 0.0 {
-                elements.swap(position - 1, position);
-                position -= 1;
-            } else {
-                break;
-            }
-        }
+    let comparator = argument(args, 0);
+    if !matches!(comparator, Value::Undefined) && comparator.typeof_str(engine.heap()) != "function"
+    {
+        return Err(JsError::new(
+            "TypeError: the comparison function must be a function or undefined",
+            0,
+            0,
+        ));
     }
+    let elements = engine.heap().array_elements(id).unwrap_or_default();
+    let elements = sort_values(engine, elements, comparator)?;
     if let Some(slot) = engine.heap_mut().array_mut(id) {
         *slot = elements;
     }
@@ -976,7 +1003,7 @@ fn array_splice(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
     let start = clamp_index(number_argument(engine, args, 0, 0.0)? as i64, length, 0);
     let delete_count = match args.get(1) {
         None | Some(Value::Undefined) => length.saturating_sub(start),
-        Some(value) => (value.to_number(engine.heap())?.max(0.0) as usize).min(length - start),
+        Some(value) => (engine.number_of(value)?.max(0.0) as usize).min(length - start),
     };
     let removed: Vec<Value> = elements
         .splice(start..start + delete_count, args.iter().skip(2).cloned())
@@ -1157,18 +1184,6 @@ fn write_json(
                         out.push(':');
                         out.push_str(&item);
                     }
-                    out.push('}');
-                    Ok(true)
-                }
-                Some(Object::Error { name, message }) => {
-                    out.push('{');
-                    write_json_string("name", out);
-                    out.push(':');
-                    write_json_string(name, out);
-                    out.push(',');
-                    write_json_string("message", out);
-                    out.push(':');
-                    write_json_string(message, out);
                     out.push('}');
                     Ok(true)
                 }
@@ -1402,7 +1417,7 @@ impl JsonParser {
 }
 
 fn json_parse(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let text = text_argument(engine, args, 0);
+    let text = text_argument(engine, args, 0)?;
     let mut parser = JsonParser {
         chars: text.chars().collect(),
         pos: 0,
@@ -1432,17 +1447,17 @@ fn function_constructor(
 ) -> Result<Value, JsError> {
     let mut parts: Vec<String> = args
         .iter()
-        .map(|arg| arg.to_js_string(engine.heap()))
-        .collect();
+        .map(|arg| engine.text_of(arg))
+        .collect::<Result<_, _>>()?;
     let body = parts.pop().unwrap_or_default();
     engine.eval_nested(&format!("(function({}\n) {{\n{body}\n}})", parts.join(",")))
 }
 
 fn parse_int(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let text = text_argument(engine, args, 0).trim().to_string();
+    let text = text_argument(engine, args, 0)?.trim().to_string();
     let radix = match args.get(1) {
         None | Some(Value::Undefined) => 0,
-        Some(value) => value.to_number(engine.heap())? as u32,
+        Some(value) => engine.number_of(value)? as u32,
     };
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -1485,7 +1500,7 @@ fn parse_int(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value,
 }
 
 fn parse_float(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let text = text_argument(engine, args, 0);
+    let text = text_argument(engine, args, 0)?;
     let trimmed = text.trim_start();
     let start = trimmed;
     let mut end = 0;
@@ -1518,14 +1533,12 @@ fn parse_float(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Valu
 }
 
 fn is_nan(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Bool(
-        argument(args, 0).to_number(engine.heap())?.is_nan(),
-    ))
+    Ok(Value::Bool(engine.number_of(&argument(args, 0))?.is_nan()))
 }
 
 fn is_finite(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Bool(
-        argument(args, 0).to_number(engine.heap())?.is_finite(),
+        engine.number_of(&argument(args, 0))?.is_finite(),
     ))
 }
 
@@ -1643,7 +1656,7 @@ fn same_value(a: &Value, b: &Value) -> bool {
 fn symbol_constructor(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let description = match args.first() {
         Some(Value::Undefined) | None => String::new(),
-        Some(value) => value.to_js_string(engine.heap()),
+        Some(value) => engine.text_of(value)?,
     };
     let index = engine.next_symbol;
     engine.next_symbol += 1;
@@ -1655,7 +1668,7 @@ fn symbol_constructor(engine: &mut Engine, _this: Value, args: &[Value]) -> Resu
 fn symbol_for(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let description = match args.first() {
         Some(Value::Undefined) | None => String::new(),
-        Some(value) => value.to_js_string(engine.heap()),
+        Some(value) => engine.text_of(value)?,
     };
     if let Some((_, id)) = engine
         .symbol_registry
@@ -2136,7 +2149,7 @@ pub fn number_methods() -> &'static [(&'static str, NativeFn)] {
 
 fn math_abs(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Number(
-        match argument(args, 0).to_number(engine.heap())? {
+        match engine.number_of(&argument(args, 0))? {
             value if value < 0.0 => -value,
             value => value,
         },
@@ -2145,44 +2158,44 @@ fn math_abs(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, 
 
 fn math_floor(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Number(math::floor(
-        argument(args, 0).to_number(engine.heap())?,
+        engine.number_of(&argument(args, 0))?,
     )))
 }
 
 fn math_ceil(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Number(math::ceil(
-        argument(args, 0).to_number(engine.heap())?,
+        engine.number_of(&argument(args, 0))?,
     )))
 }
 
 fn math_round(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Number(math::round(
-        argument(args, 0).to_number(engine.heap())?,
+        engine.number_of(&argument(args, 0))?,
     )))
 }
 
 fn math_trunc(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Number(math::trunc(
-        argument(args, 0).to_number(engine.heap())?,
+        engine.number_of(&argument(args, 0))?,
     )))
 }
 
 fn math_sqrt(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Number(math::sqrt(
-        argument(args, 0).to_number(engine.heap())?,
+        engine.number_of(&argument(args, 0))?,
     )))
 }
 
 fn math_pow(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let base = argument(args, 0).to_number(engine.heap())?;
-    let exponent = argument(args, 1).to_number(engine.heap())?;
+    let base = engine.number_of(&argument(args, 0))?;
+    let exponent = engine.number_of(&argument(args, 1))?;
     Ok(Value::Number(math::pow(base, exponent)))
 }
 
 fn math_min(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let mut result = f64::INFINITY;
     for value in args {
-        let value = value.to_number(engine.heap())?;
+        let value = engine.number_of(value)?;
         if value.is_nan() {
             return Ok(Value::Number(f64::NAN));
         }
@@ -2196,7 +2209,7 @@ fn math_min(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, 
 fn math_max(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let mut result = f64::NEG_INFINITY;
     for value in args {
-        let value = value.to_number(engine.heap())?;
+        let value = engine.number_of(value)?;
         if value.is_nan() {
             return Ok(Value::Number(f64::NAN));
         }
@@ -2208,7 +2221,7 @@ fn math_max(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, 
 }
 
 fn math_sign(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let value = argument(args, 0).to_number(engine.heap())?;
+    let value = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(if value.is_nan() {
         f64::NAN
     } else if value > 0.0 {
@@ -2222,83 +2235,83 @@ fn math_sign(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value,
 
 fn math_log(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Number(math::ln(
-        argument(args, 0).to_number(engine.heap())?,
+        engine.number_of(&argument(args, 0))?,
     )))
 }
 
 fn math_exp(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Number(math::exp(
-        argument(args, 0).to_number(engine.heap())?,
+        engine.number_of(&argument(args, 0))?,
     )))
 }
 
 fn math_sin(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::sin(x)))
 }
 
 fn math_cos(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::cos(x)))
 }
 
 fn math_tan(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::tan(x)))
 }
 
 fn math_asin(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::asin(x)))
 }
 
 fn math_acos(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::acos(x)))
 }
 
 fn math_atan(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::atan(x)))
 }
 
 fn math_cbrt(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::cbrt(x)))
 }
 
 fn math_log2(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::log_base(x, 2.0)))
 }
 
 fn math_log10(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::log_base(x, 10.0)))
 }
 
 fn math_log1p(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::ln(1.0 + x)))
 }
 
 fn math_expm1(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(math::exp(x) - 1.0))
 }
 
 fn math_sinh(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number((math::exp(x) - math::exp(-x)) / 2.0))
 }
 
 fn math_cosh(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number((math::exp(x) + math::exp(-x)) / 2.0))
 }
 
 fn math_tanh(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(if math::abs(x) > 20.0 {
         if x > 0.0 { 1.0 } else { -1.0 }
     } else {
@@ -2308,13 +2321,13 @@ fn math_tanh(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value,
 }
 
 fn math_fround(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let x = argument(args, 0).to_number(engine.heap())?;
+    let x = engine.number_of(&argument(args, 0))?;
     Ok(Value::Number(x as f32 as f64))
 }
 
 fn math_atan2(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let y = argument(args, 0).to_number(engine.heap())?;
-    let x = argument(args, 1).to_number(engine.heap())?;
+    let y = engine.number_of(&argument(args, 0))?;
+    let x = engine.number_of(&argument(args, 1))?;
     Ok(Value::Number(math::atan2(y, x)))
 }
 
@@ -2325,7 +2338,7 @@ fn math_hypot(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value
     let mut infinite = false;
     let mut largest = 0.0f64;
     for value in args {
-        let value = math::abs(value.to_number(engine.heap())?);
+        let value = math::abs(engine.number_of(value)?);
         if value.is_infinite() {
             infinite = true;
         } else if value.is_nan() {
@@ -2422,7 +2435,7 @@ fn string_pad(
     let length = number_argument(engine, args, 0, 0.0)?.max(0.0) as usize;
     let padding = match args.get(1) {
         None | Some(Value::Undefined) => String::from(" "),
-        Some(value) => value.to_js_string(engine.heap()),
+        Some(value) => engine.text_of(value)?,
     };
     if text.chars().count() >= length || padding.is_empty() {
         return Ok(Value::str(&text));
@@ -2455,7 +2468,7 @@ fn string_last_index_of(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let text = string_this(engine, &this)?;
-    let needle = text_argument(engine, args, 0);
+    let needle = text_argument(engine, args, 0)?;
     if needle.is_empty() {
         return Ok(Value::Number(text.chars().count() as f64));
     }
@@ -2489,11 +2502,11 @@ fn string_replace_all(engine: &mut Engine, this: Value, args: &[Value]) -> Resul
         let replacement = argument(args, 1);
         return replace_with_regex(engine, &text, id, regex, &replacement, true);
     }
-    let needle = text_argument(engine, args, 0);
+    let needle = text_argument(engine, args, 0)?;
     if needle.is_empty() {
         return Ok(Value::str(&text));
     }
-    let replacement = text_argument(engine, args, 1);
+    let replacement = text_argument(engine, args, 1)?;
     Ok(Value::str(
         &text.replace(needle.as_str(), replacement.as_str()),
     ))
@@ -2788,14 +2801,14 @@ fn wrapper_to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Resul
         Value::Object(id) => engine.heap().primitive_of(id).unwrap_or(Value::Undefined),
         other => other,
     };
-    Ok(Value::str(&primitive.to_js_string(engine.heap())))
+    Ok(Value::str(&engine.text_of(&primitive)?))
 }
 
 fn object_method(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     if let Value::Object(id) = &this {
         // `hasOwnProperty` is the only extra method the object cache exposes.
         if !args.is_empty() {
-            let key = argument(args, 0).to_js_string(engine.heap());
+            let key = engine.text_of(&argument(args, 0))?;
             return Ok(Value::Bool(match engine.heap().get(*id) {
                 Some(Object::Plain(plain)) => plain.props.iter().any(|(name, ..)| name == &key),
                 Some(Object::Array(_)) => key == "length",
@@ -2817,7 +2830,7 @@ pub fn wrapper_methods() -> &'static [(&'static str, NativeFn)] {
 fn string_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let text = match args.first() {
         None => String::new(),
-        Some(value) => value.to_js_string(engine.heap()),
+        Some(value) => engine.text_of(value)?,
     };
     wrap_primitive(engine, &this, Value::str(&text));
     Ok(Value::str(&text))
@@ -2828,7 +2841,7 @@ fn number_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Resul
         None => 0.0,
         // The one explicit BigInt to Number conversion.
         Some(Value::BigInt(big)) => **big as f64,
-        Some(value) => value.to_number(engine.heap())?,
+        Some(value) => engine.number_of(value)?,
     };
     wrap_primitive(engine, &this, Value::Number(number));
     Ok(Value::Number(number))
@@ -2893,373 +2906,12 @@ fn number_to_string_radix(
     Ok(Value::str(&digits))
 }
 
-fn date_parse(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Number(parse_date(
-        &argument(args, 0).to_js_string(engine.heap()),
-    )))
-}
-
-fn date_now(engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Number(engine.now_ms() as f64))
-}
-
-/// Days since the epoch to a civil (year, month, day) date.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month as u32, day as u32)
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_index = (month as i64 + 9) % 12;
-    let day_of_year = (153 * month_index + 2) / 5 + day as i64 - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-fn date_parts(time: f64) -> (i64, u32, u32, u32, u32, u32, u32) {
-    let millis = if time.is_finite() { time as i64 } else { 0 };
-    let days = millis.div_euclid(86_400_000);
-    let rest = millis.rem_euclid(86_400_000);
-    let (year, month, day) = civil_from_days(days);
-    (
-        year,
-        month,
-        day,
-        (rest / 3_600_000) as u32,
-        ((rest / 60_000) % 60) as u32,
-        ((rest / 1_000) % 60) as u32,
-        (rest % 1_000) as u32,
-    )
-}
-
-pub fn date_iso(time: f64) -> String {
-    if !time.is_finite() {
-        return String::from("Invalid Date");
-    }
-    let (year, month, day, hours, minutes, seconds, millis) = date_parts(time);
-    let mut text = alloc::format!(
-        "{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z"
-    );
-    if year < 0 {
-        text = alloc::format!(
-            "-{:06}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z",
-            -year
-        );
-    }
-    text
-}
-
-fn parse_date(text: &str) -> f64 {
-    let bytes: Vec<char> = text.chars().collect();
-    let digits = |start: usize, count: usize| -> Option<i64> {
-        let slice: String = bytes.get(start..start + count)?.iter().collect();
-        slice.parse::<i64>().ok()
-    };
-    let Some(year) = digits(0, 4) else {
-        return f64::NAN;
-    };
-    let month = match bytes.get(4).copied() {
-        Some('-') => digits(5, 2).unwrap_or(1),
-        _ => 1,
-    } as u32;
-    let day = if bytes.get(7) == Some(&'-') {
-        digits(8, 2).unwrap_or(1) as u32
-    } else {
-        1
-    };
-    let hours = if bytes.get(10) == Some(&'T') || bytes.get(10) == Some(&' ') {
-        digits(11, 2).unwrap_or(0) as u32
-    } else {
-        0
-    };
-    let minutes = if bytes.get(13) == Some(&':') {
-        digits(14, 2).unwrap_or(0) as u32
-    } else {
-        0
-    };
-    let seconds = if bytes.get(16) == Some(&':') {
-        digits(17, 2).unwrap_or(0) as u32
-    } else {
-        0
-    };
-    let millis = if bytes.get(19) == Some(&'.') {
-        digits(20, 3).unwrap_or(0) as u32
-    } else {
-        0
-    };
-    ((days_from_civil(year, month, day) * 86_400
-        + hours as i64 * 3_600
-        + minutes as i64 * 60
-        + seconds as i64) as f64)
-        * 1_000.0
-        + millis as f64
-}
-
-fn date_this(engine: &Engine, this: &Value) -> Result<f64, JsError> {
-    match this {
-        Value::Object(id) => match engine.heap().get(*id) {
-            Some(Object::Date { time }) => Ok(*time),
-            _ => Err(JsError::new("not a Date", 0, 0)),
-        },
-        _ => Err(JsError::new("not a Date", 0, 0)),
-    }
-}
-
-fn date_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let time = if args.len() >= 2 {
-        let field = |index: usize, default: f64| -> f64 {
-            match args.get(index) {
-                Some(value) => value.to_number(engine.heap()).unwrap_or(default),
-                None => default,
-            }
-        };
-        let year = field(0, 0.0) as i64;
-        let month = field(1, 0.0) as u32 + 1;
-        let day = field(2, 1.0) as u32;
-        let hours = field(3, 0.0) as u32;
-        let minutes = field(4, 0.0) as u32;
-        let seconds = field(5, 0.0) as u32;
-        let millis = field(6, 0.0) as u32;
-        (days_from_civil(year, month.clamp(1, 12), day.max(1)) * 86_400
-            + hours as i64 * 3_600
-            + minutes as i64 * 60
-            + seconds as i64) as f64
-            * 1_000.0
-            + millis as f64
-    } else {
-        match args.first() {
-            None | Some(Value::Undefined) => engine.now_ms() as f64,
-            Some(Value::Number(number)) => *number,
-            Some(other) => parse_date(&other.to_js_string(engine.heap())),
-        }
-    };
-    let _ = &this;
-    Ok(Value::Object(
-        engine.heap_mut().alloc(Object::Date { time }),
-    ))
-}
-
-fn date_get_time(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Number(date_this(engine, &this)?))
-}
-
-fn date_iso_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::str(&date_iso(date_this(engine, &this)?)))
-}
-
-fn date_field(engine: &mut Engine, this: Value, index: usize) -> Result<Value, JsError> {
-    let time = date_this(engine, &this)?;
-    let (year, month, day, hours, minutes, seconds, millis) = date_parts(time);
-    let value = match index {
-        0 => year as f64,
-        1 => month as f64 - 1.0,
-        2 => day as f64,
-        3 => hours as f64,
-        4 => minutes as f64,
-        5 => seconds as f64,
-        6 => millis as f64,
-        _ => f64::NAN,
-    };
-    Ok(Value::Number(value))
-}
-
-fn date_day_of_week(engine: &mut Engine, this: Value) -> Result<Value, JsError> {
-    let time = date_this(engine, &this)?;
-    let millis = if time.is_finite() { time as i64 } else { 0 };
-    let days = millis.div_euclid(86_400_000);
-    Ok(Value::Number((days + 4).rem_euclid(7) as f64))
-}
-
-macro_rules! date_getter {
-    ($name:ident, $index:expr) => {
-        fn $name(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
-            date_field(engine, this, $index)
-        }
-    };
-}
-date_getter!(date_get_full_year, 0);
-date_getter!(date_get_month, 1);
-date_getter!(date_get_date, 2);
-date_getter!(date_get_hours, 3);
-date_getter!(date_get_minutes, 4);
-date_getter!(date_get_seconds, 5);
-date_getter!(date_get_milliseconds, 6);
-
-fn date_get_day(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    date_day_of_week(engine, this)
-}
-
-pub fn date_methods() -> &'static [(&'static str, NativeFn)] {
-    &[
-        ("getTime", date_get_time),
-        ("valueOf", date_get_time),
-        ("toISOString", date_iso_string),
-        ("toJSON", date_iso_string),
-        ("toString", date_iso_string),
-        ("getFullYear", date_get_full_year),
-        ("getUTCFullYear", date_get_full_year),
-        ("getMonth", date_get_month),
-        ("getUTCMonth", date_get_month),
-        ("getDate", date_get_date),
-        ("getUTCDate", date_get_date),
-        ("getDay", date_get_day),
-        ("getUTCDay", date_get_day),
-        ("getHours", date_get_hours),
-        ("getUTCHours", date_get_hours),
-        ("getMinutes", date_get_minutes),
-        ("getUTCMinutes", date_get_minutes),
-        ("getSeconds", date_get_seconds),
-        ("getUTCSeconds", date_get_seconds),
-        ("getMilliseconds", date_get_milliseconds),
-        ("getUTCMilliseconds", date_get_milliseconds),
-    ]
-}
-
-fn promise_all(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let values = match argument(args, 0) {
-        Value::Object(id) => match engine.heap().array_elements(id) {
-            Some(items) => items,
-            None => engine
-                .iterate(&Value::Object(id))
-                .map_err(|_| JsError::new("Promise.all needs an iterable", 0, 0))?,
-        },
-        _ => Vec::new(),
-    };
-    let result = make_promise(engine)?;
-    let count = values.len();
-    let results = make_array(engine, alloc::vec![Value::Undefined; count]);
-    let all = engine.heap_mut().alloc_plain();
-    engine
-        .heap_mut()
-        .set_property(all, "$results", results.clone());
-    engine
-        .heap_mut()
-        .set_property(all, "$promise", Value::Object(result));
-    engine
-        .heap_mut()
-        .set_property(all, "$remaining", Value::Number(count as f64));
-    if count == 0 {
-        engine.settle_promise(result, 1.0, results);
-        return Ok(Value::Object(result));
-    }
-    let mut pending = 0usize;
-    for (index, value) in values.into_iter().enumerate() {
-        let then = match &value {
-            Value::Object(id) if promise_state(engine, *id) >= 0.0 => {
-                engine.heap().get_property(*id, "then")
-            }
-            _ => Value::Undefined,
-        };
-        if then.is_nullish() {
-            store_all_result(engine, all, index, value);
-            continue;
-        }
-        pending += 1;
-        let collect = engine.heap_mut().alloc(Object::Native {
-            name: String::from("Promise.all"),
-            function: all_collect,
-            props: Vec::new(),
-        });
-        engine
-            .heap_mut()
-            .set_property(collect, "$all", Value::Object(all));
-        engine
-            .heap_mut()
-            .set_property(collect, "$index", Value::Number(index as f64));
-        engine
-            .heap_mut()
-            .set_property(collect, "$pass_this", Value::Bool(true));
-        let reject = engine.heap_mut().alloc(Object::Native {
-            name: String::from("Promise.all"),
-            function: all_reject,
-            props: Vec::new(),
-        });
-        engine
-            .heap_mut()
-            .set_property(reject, "$all", Value::Object(all));
-        engine
-            .heap_mut()
-            .set_property(reject, "$pass_this", Value::Bool(true));
-        engine.call_function(
-            then,
-            value,
-            alloc::vec![Value::Object(collect), Value::Object(reject)],
-        )?;
-    }
-    if pending == 0 {
-        engine.settle_promise(result, 1.0, results);
-    }
-    Ok(Value::Object(result))
-}
-
-fn store_all_result(engine: &mut Engine, all: ObjId, index: usize, value: Value) {
-    let results = match engine.heap().get_property(all, "$results") {
-        Value::Object(id) => id,
-        _ => return,
-    };
-    engine
-        .heap_mut()
-        .set_property(results, &index.to_string(), value);
-    let remaining = match engine.heap().get_property(all, "$remaining") {
-        Value::Number(number) => number - 1.0,
-        _ => 0.0,
-    };
-    engine
-        .heap_mut()
-        .set_property(all, "$remaining", Value::Number(remaining));
-    if remaining <= 0.0 {
-        let promise = match engine.heap().get_property(all, "$promise") {
-            Value::Object(id) => id,
-            _ => return,
-        };
-        engine.settle_promise(promise, 1.0, Value::Object(results));
-    }
-}
-
-fn all_collect(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    if let Value::Object(id) = this {
-        let all = engine.heap().get_property(id, "$all");
-        let index = engine.heap().get_property(id, "$index");
-        if let (Value::Object(all), Value::Number(index)) = (all, index) {
-            store_all_result(engine, all, index as usize, argument(args, 0));
-        }
-    }
-    Ok(Value::Undefined)
-}
-
-fn all_reject(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    if let Value::Object(id) = this
-        && let Value::Object(all) = engine.heap().get_property(id, "$all")
-        && let Value::Object(promise) = engine.heap().get_property(all, "$promise")
-    {
-        engine.settle_promise(promise, 2.0, argument(args, 0));
-    }
-    Ok(Value::Undefined)
-}
-
 // ------------------------------------------------------------ temporizadores
 
 fn timer_delay(engine: &mut Engine, args: &[Value]) -> f64 {
     match args.get(1) {
         None | Some(Value::Undefined) => 0.0,
-        Some(value) => value.to_number(engine.heap()).unwrap_or(0.0).max(0.0),
+        Some(value) => engine.number_of(value).unwrap_or(0.0).max(0.0),
     }
 }
 
@@ -3311,10 +2963,10 @@ fn make_promise(engine: &mut Engine) -> Result<ObjId, JsError> {
     }
     engine
         .heap_mut()
-        .set_property(id, "$state", Value::Number(0.0));
+        .set_hidden_property(id, "$state", Value::Number(0.0));
     engine
         .heap_mut()
-        .set_property(id, "$value", Value::Undefined);
+        .set_hidden_property(id, "$value", Value::Undefined);
     Ok(id)
 }
 
@@ -3343,19 +2995,39 @@ fn promise_target(engine: &Engine, this: &Value) -> Option<ObjId> {
     }
 }
 
-fn settle_from_native(
-    engine: &mut Engine,
-    this: &Value,
-    state: f64,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let target = engine
-        .take_pending_promise()
-        .or_else(|| promise_target(engine, this));
-    if let Some(id) = target {
-        engine.settle_promise(id, state, argument(args, 0));
+/// The `resolve` and `reject` of promise `id`; only the first call counts.
+fn resolvers(engine: &mut Engine, id: ObjId) -> [Value; 2] {
+    // Both share one flag, as the promise may stay pending after `resolve`.
+    let once = engine.heap_mut().alloc_plain();
+    [
+        ("resolve", promise_resolve_native as NativeFn),
+        ("reject", promise_reject_native),
+    ]
+    .map(|(name, function)| {
+        let resolver = native_object(engine, name, function);
+        if let Value::Object(resolver) = resolver {
+            let heap = engine.heap_mut();
+            heap.set_property(resolver, "$target", Value::Object(id));
+            heap.set_property(resolver, "$once", Value::Object(once));
+        }
+        resolver
+    })
+}
+
+/// The promise of a resolver that was not used yet.
+fn claim(engine: &mut Engine, resolver: &Value) -> Option<ObjId> {
+    let id = promise_target(engine, resolver)?;
+    if let Value::Object(resolver) = resolver
+        && let Value::Object(once) = engine.heap().get_property(*resolver, "$once")
+    {
+        if engine.heap().get_property(once, "used").truthy() {
+            return None;
+        }
+        engine
+            .heap_mut()
+            .set_property(once, "used", Value::Bool(true));
     }
-    Ok(Value::Undefined)
+    Some(id)
 }
 
 fn promise_resolve_native(
@@ -3363,7 +3035,10 @@ fn promise_resolve_native(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    settle_from_native(engine, &this, 1.0, args)
+    if let Some(id) = claim(engine, &this) {
+        engine.settle_with_value(id, argument(args, 0));
+    }
+    Ok(Value::Undefined)
 }
 
 fn promise_reject_native(
@@ -3371,7 +3046,41 @@ fn promise_reject_native(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    settle_from_native(engine, &this, 2.0, args)
+    if let Some(id) = claim(engine, &this) {
+        engine.settle_promise(id, 2.0, argument(args, 0));
+    }
+    Ok(Value::Undefined)
+}
+
+/// Calls `function` with the resolvers of promise `id`; a throw rejects it.
+fn run_executor(engine: &mut Engine, id: ObjId, function: Value, this: Value) {
+    let [resolve, reject] = resolvers(engine, id);
+    let outcome = engine.call_function(function, this, alloc::vec![resolve, reject.clone()]);
+    if let Err(error) = outcome
+        && claim(engine, &reject).is_some()
+    {
+        let value = engine.error_object_for(&error);
+        engine.settle_promise(id, 2.0, value);
+    }
+}
+
+/// A callback that turns its argument, an object whose `then` was already
+/// read, into a promise.
+pub(crate) fn thenable_job(engine: &mut Engine, then: Value) -> Value {
+    fn run(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+        let Value::Object(job) = this else {
+            return Ok(Value::Undefined);
+        };
+        let then = engine.heap().get_property(job, "$then");
+        let id = make_promise(engine)?;
+        run_executor(engine, id, then, argument(args, 0));
+        Ok(Value::Object(id))
+    }
+    let job = native_object(engine, "then", run);
+    if let Value::Object(id) = job {
+        engine.heap_mut().set_property(id, "$then", then);
+    }
+    job
 }
 
 fn promise_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -3386,30 +3095,14 @@ fn promise_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Resu
     }
     engine
         .heap_mut()
-        .set_property(id, "$state", Value::Number(0.0));
+        .set_hidden_property(id, "$state", Value::Number(0.0));
     engine
         .heap_mut()
-        .set_property(id, "$value", Value::Undefined);
+        .set_hidden_property(id, "$value", Value::Undefined);
 
     let executor = argument(args, 0);
     if matches!(executor, Value::Object(_)) {
-        let resolve = native_object(engine, "resolve", promise_resolve_native);
-        let reject = native_object(engine, "reject", promise_reject_native);
-        // The resolvers remember their promise, so they still work later.
-        for resolver in [&resolve, &reject] {
-            if let Value::Object(resolver_id) = resolver {
-                engine
-                    .heap_mut()
-                    .set_property(*resolver_id, "$target", Value::Object(id));
-            }
-        }
-        engine.set_pending_promise(id);
-        let outcome =
-            engine.call_function(executor, Value::Undefined, alloc::vec![resolve, reject]);
-        engine.take_pending_promise();
-        if let Err(error) = outcome {
-            engine.settle_promise(id, 2.0, Value::str(&error.message));
-        }
+        run_executor(engine, id, executor, Value::Undefined);
     }
     Ok(Value::Object(id))
 }
@@ -3421,10 +3114,16 @@ fn register_continuation(
     callback: Value,
     child: ObjId,
     catching: bool,
+    on_rejected: Value,
 ) {
     let pair = make_array(
         engine,
-        alloc::vec![callback, Value::Object(child), Value::Bool(catching)],
+        alloc::vec![
+            callback,
+            Value::Object(child),
+            Value::Bool(catching),
+            on_rejected,
+        ],
     );
     let list = match engine.heap().get_property(id, "$cb") {
         Value::Object(list) if matches!(engine.heap().get(list), Some(Object::Array(_))) => list,
@@ -3435,7 +3134,7 @@ fn register_continuation(
             };
             engine
                 .heap_mut()
-                .set_property(id, "$cb", Value::Object(list));
+                .set_hidden_property(id, "$cb", Value::Object(list));
             list
         }
     };
@@ -3446,16 +3145,32 @@ fn register_continuation(
     }
 }
 
-fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+/// A callback argument; anything but a function counts as missing.
+fn callable(engine: &Engine, args: &[Value], index: usize) -> Value {
+    match argument(args, index) {
+        value if value.typeof_str(engine.heap()) == "function" => value,
+        _ => Value::Undefined,
+    }
+}
+
+pub(crate) fn promise_then(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
     let id = promise_this(engine, &this)?;
     let child = make_promise(engine)?;
-    let callback = argument(args, 0);
+    let callback = callable(engine, args, 0);
     let state = promise_state(engine, id);
     let value = engine.heap().get_property(id, "$value");
-    if state != 0.0 {
+    // `then(ok, failed)`: the second callback handles a rejection.
+    let failed = callable(engine, args, 1);
+    if state == 2.0 && matches!(failed, Value::Object(_)) {
+        engine.queue_microtask(failed, value, Some(child), state, true);
+    } else if state != 0.0 {
         engine.queue_microtask(callback, value, Some(child), state, false);
     } else {
-        register_continuation(engine, id, callback, child, false);
+        register_continuation(engine, id, callback, child, false, failed);
     }
     Ok(Value::Object(child))
 }
@@ -3464,13 +3179,13 @@ fn promise_catch(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
     // `catch` is `then` that only fires on rejection.
     let id = promise_this(engine, &this)?;
     let child = make_promise(engine)?;
-    let callback = argument(args, 0);
+    let callback = callable(engine, args, 0);
     let state = promise_state(engine, id);
     let value = engine.heap().get_property(id, "$value");
     if state != 0.0 {
         engine.queue_microtask(callback, value, Some(child), state, true);
     } else {
-        register_continuation(engine, id, callback, child, true);
+        register_continuation(engine, id, callback, child, true, Value::Undefined);
     }
     Ok(Value::Object(child))
 }
@@ -3480,8 +3195,14 @@ fn promise_static_resolve(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    // A promise comes back as it is, rejection included.
+    if let value @ Value::Object(id) = argument(args, 0)
+        && !matches!(engine.heap().get_property(id, "$state"), Value::Undefined)
+    {
+        return Ok(value);
+    }
     let id = make_promise(engine)?;
-    engine.settle_promise(id, 1.0, argument(args, 0));
+    engine.settle_with_value(id, argument(args, 0));
     Ok(Value::Object(id))
 }
 
@@ -3555,7 +3276,7 @@ fn decode_uri_text(text: &str) -> String {
 
 fn encode_uri(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::str(&encode_uri_text(
-        &text_argument(engine, args, 0),
+        &text_argument(engine, args, 0)?,
         false,
     )))
 }
@@ -3566,7 +3287,7 @@ fn encode_uri_component(
     args: &[Value],
 ) -> Result<Value, JsError> {
     Ok(Value::str(&encode_uri_text(
-        &text_argument(engine, args, 0),
+        &text_argument(engine, args, 0)?,
         true,
     )))
 }
@@ -3574,7 +3295,7 @@ fn encode_uri_component(
 fn decode_uri(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::str(&decode_uri_text(&text_argument(
         engine, args, 0,
-    ))))
+    )?)))
 }
 
 fn decode_uri_component(
@@ -3584,7 +3305,7 @@ fn decode_uri_component(
 ) -> Result<Value, JsError> {
     Ok(Value::str(&decode_uri_text(&text_argument(
         engine, args, 0,
-    ))))
+    )?)))
 }
 
 // ------------------------------------------------------------------ Object
@@ -3789,7 +3510,7 @@ fn object_get_own_property_descriptor(
     let Some(Value::Object(id)) = args.first() else {
         return Ok(Value::Undefined);
     };
-    let key = text_argument(engine, args, 1);
+    let key = text_argument(engine, args, 1)?;
     if engine.heap().get_property(*id, &key) == Value::Undefined
         && !engine.heap().own_keys(*id).iter().any(|own| own == &key)
     {
@@ -3829,22 +3550,17 @@ fn text_decoder_constructor(
 }
 
 fn text_encode(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let text = text_argument(engine, args, 0);
+    let text = text_argument(engine, args, 0)?;
     let mut bytes = Vec::new();
     for character in text.chars() {
         let mut buffer = [0u8; 4];
         bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
     }
-    let length = bytes.len() as f64;
     let values: Vec<Value> = bytes
         .into_iter()
         .map(|byte| Value::Number(f64::from(byte)))
         .collect();
-    let encoded = engine.heap_mut().alloc_array(values);
-    engine
-        .heap_mut()
-        .set_property(encoded, "byteLength", Value::Number(length));
-    Ok(Value::Object(encoded))
+    crate::typed::from_values(engine, crate::typed::Kind::U8, &values)
 }
 
 fn text_decode(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -3854,7 +3570,7 @@ fn text_decode(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Valu
     };
     let bytes: Vec<u8> = bytes
         .into_iter()
-        .map(|value| value.to_number(engine.heap()).unwrap_or(0.0) as u8)
+        .map(|value| engine.number_of(&value).unwrap_or(0.0) as u8)
         .collect();
     Ok(Value::str(String::from_utf8_lossy(&bytes).as_ref()))
 }
@@ -3883,13 +3599,13 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn btoa(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let text = text_argument(engine, args, 0);
+    let text = text_argument(engine, args, 0)?;
     let bytes: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
     Ok(Value::str(&base64_encode(&bytes)))
 }
 
 fn atob(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let text = text_argument(engine, args, 0);
+    let text = text_argument(engine, args, 0)?;
     let mut bytes = Vec::new();
     let mut buffer = 0u32;
     let mut bits = 0u32;
@@ -3915,186 +3631,6 @@ fn atob(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsEr
 
 // --------------------------------------------------------------- typed arrays
 
-#[derive(Clone, Copy)]
-enum TypedElement {
-    Uint8,
-    Uint8Clamped,
-    Int8,
-    Uint16,
-    Int16,
-    Uint32,
-    Int32,
-    Float32,
-    Float64,
-}
-
-impl TypedElement {
-    fn bytes(self) -> f64 {
-        match self {
-            TypedElement::Uint8 | TypedElement::Uint8Clamped | TypedElement::Int8 => 1.0,
-            TypedElement::Uint16 | TypedElement::Int16 => 2.0,
-            TypedElement::Uint32 | TypedElement::Int32 | TypedElement::Float32 => 4.0,
-            TypedElement::Float64 => 8.0,
-        }
-    }
-
-    fn normalize(self, value: f64) -> f64 {
-        match self {
-            TypedElement::Uint8 => value as i64 as u8 as f64,
-            TypedElement::Uint8Clamped => value.clamp(0.0, 255.0) as u8 as f64,
-            TypedElement::Int8 => value as i64 as u8 as i8 as f64,
-            TypedElement::Uint16 => value as i64 as u16 as f64,
-            TypedElement::Int16 => value as i64 as u16 as i16 as f64,
-            TypedElement::Uint32 => value as i64 as u32 as f64,
-            TypedElement::Int32 => value as i64 as u32 as i32 as f64,
-            TypedElement::Float32 | TypedElement::Float64 => value,
-        }
-    }
-}
-
-/// A typed array is represented as an ordinary array of numbers with the
-/// `byteLength` an indexed view reports; `set` copies through `Array` methods.
-fn typed_array(
-    engine: &mut Engine,
-    args: &[Value],
-    element: TypedElement,
-) -> Result<Value, JsError> {
-    let values = match argument(args, 0) {
-        Value::Number(length) => {
-            let length = if length > 0.0 { length as usize } else { 0 };
-            let length = length.min(1_000_000);
-            let mut values = Vec::with_capacity(length);
-            values.resize(length, Value::Number(0.0));
-            values
-        }
-        Value::Object(id) => {
-            let source = engine.heap().array_elements(id).unwrap_or_default();
-            let mut values = Vec::with_capacity(source.len());
-            for value in source {
-                let number = value.to_number(engine.heap()).unwrap_or(0.0);
-                values.push(Value::Number(element.normalize(number)));
-            }
-            values
-        }
-        _ => Vec::new(),
-    };
-    let length = values.len() as f64;
-    let array = engine.heap_mut().alloc_array(values);
-    engine
-        .heap_mut()
-        .set_property(array, "byteLength", Value::Number(length * element.bytes()));
-    engine
-        .heap_mut()
-        .set_property(array, "byteOffset", Value::Number(0.0));
-    let buffer = engine.heap_mut().alloc_array(Vec::new());
-    engine
-        .heap_mut()
-        .set_property(array, "buffer", Value::Object(buffer));
-    Ok(Value::Object(array))
-}
-
-fn uint8_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Uint8)
-}
-
-fn int8_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Int8)
-}
-
-fn uint8_clamped_array(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Uint8Clamped)
-}
-
-fn uint16_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Uint16)
-}
-
-fn int16_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Int16)
-}
-
-fn uint32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Uint32)
-}
-
-fn int32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Int32)
-}
-
-fn float32_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Float32)
-}
-
-fn float64_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    typed_array(engine, args, TypedElement::Float64)
-}
-
-fn array_buffer_constructor(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let length = argument(args, 0).to_number(engine.heap()).unwrap_or(0.0);
-    let length = if length > 0.0 { length as usize } else { 0 };
-    let length = length.min(1_000_000);
-    let mut bytes = Vec::with_capacity(length);
-    bytes.resize(length, Value::Number(0.0));
-    let buffer = engine.heap_mut().alloc_array(bytes);
-    engine
-        .heap_mut()
-        .set_property(buffer, "byteLength", Value::Number(length as f64));
-    Ok(Value::Object(buffer))
-}
-
-fn data_view_constructor(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let buffer = argument(args, 0);
-    let view = engine.create_object();
-    engine.set_property_value(&view, "buffer", buffer);
-    engine.set_property_value(&view, "byteOffset", Value::Number(0.0));
-    engine.set_property_value(&view, "byteLength", Value::Number(0.0));
-    for name in [
-        "getUint8",
-        "getInt8",
-        "getUint16",
-        "getInt16",
-        "getUint32",
-        "getInt32",
-        "getFloat32",
-        "getFloat64",
-    ] {
-        engine.define_method(&view, name, byte_view_get);
-    }
-    for name in [
-        "setUint8",
-        "setInt8",
-        "setUint16",
-        "setInt16",
-        "setUint32",
-        "setInt32",
-        "setFloat32",
-        "setFloat64",
-    ] {
-        engine.define_method(&view, name, byte_view_set);
-    }
-    Ok(view)
-}
-
-fn byte_view_get(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Number(0.0))
-}
-
-fn byte_view_set(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Undefined)
-}
-
 // ------------------------------------------------------------------ Array/String static
 
 fn array_is_array(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -4111,7 +3647,7 @@ fn string_from_char_code(
 ) -> Result<Value, JsError> {
     let mut text = String::new();
     for value in args {
-        let code = value.to_number(engine.heap())? as u32;
+        let code = engine.number_of(value)? as u32;
         text.push(char::from_u32(code).unwrap_or('\u{fffd}'));
     }
     Ok(Value::str(&text))
@@ -4125,7 +3661,7 @@ fn console_log(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Valu
         if index > 0 {
             line.push(' ');
         }
-        line.push_str(&value.to_js_string(engine.heap()));
+        line.push_str(&engine.text_of(value)?);
     }
     engine.push_log(line);
     Ok(Value::Undefined)
@@ -4133,41 +3669,69 @@ fn console_log(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Valu
 
 // ------------------------------------------------------------------ errores
 
-fn error_of(engine: &mut Engine, args: &[Value], name: &str) -> Result<Value, JsError> {
-    let message = text_argument(engine, args, 0);
-    let id = engine.heap_mut().alloc(Object::Error {
-        name: String::from(name),
-        message,
-    });
+const ERRORS: [(&str, NativeFn); 7] = [
+    ("Error", error_constructor::<0>),
+    ("TypeError", error_constructor::<1>),
+    ("RangeError", error_constructor::<2>),
+    ("SyntaxError", error_constructor::<3>),
+    ("ReferenceError", error_constructor::<4>),
+    ("EvalError", error_constructor::<5>),
+    ("URIError", error_constructor::<6>),
+];
+
+/// Makes plain object `id` an error.
+pub(crate) fn init_error(engine: &mut Engine, id: ObjId, message: Option<&str>) {
+    let heap = engine.heap_mut();
+    heap.set_hidden_property(id, "$error", Value::Bool(true));
+    if let Some(message) = message {
+        heap.set_hidden_property(id, "message", Value::str(message));
+    }
+    // shortcut: no call trace, only what failed; needs frames that keep lines.
+    let stack = Value::str(&heap.error_text(id));
+    heap.set_hidden_property(id, "stack", stack);
+}
+
+fn error_constructor<const N: usize>(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let message = match argument(args, 0) {
+        Value::Undefined => None,
+        value => Some(engine.text_of(&value)?),
+    };
+    // `new` and `super()` bring the object; a plain call makes one.
+    let base = engine.global_value(ERRORS[N].0);
+    let id = match this {
+        Value::Object(id)
+            if matches!(engine.heap().get(id), Some(Object::Plain(_)))
+                && engine.is_instance_of(&this, &base) =>
+        {
+            id
+        }
+        _ => {
+            let value = engine.error_object(ERRORS[N].0, "");
+            let Value::Object(id) = value else {
+                return Ok(value);
+            };
+            id
+        }
+    };
+    init_error(engine, id, message.as_deref());
+    if let Value::Object(options) = argument(args, 1) {
+        let cause = engine.heap().get_property(options, "cause");
+        if cause != Value::Undefined {
+            engine.heap_mut().set_hidden_property(id, "cause", cause);
+        }
+    }
     Ok(Value::Object(id))
 }
 
-fn error_constructor(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    error_of(engine, args, "Error")
-}
-
-fn type_error_constructor(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    error_of(engine, args, "TypeError")
-}
-
-fn range_error_constructor(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    error_of(engine, args, "RangeError")
-}
-
-fn syntax_error_constructor(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    error_of(engine, args, "SyntaxError")
+fn error_to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    match this {
+        Value::Object(id) => Ok(Value::str(&engine.heap().error_text(id))),
+        _ => Err(JsError::new("TypeError: not an object", 0, 0)),
+    }
 }
 
 /// Fill `target` with the given natives, one own property each.
@@ -4256,6 +3820,7 @@ pub fn install_stdlib(engine: &mut Engine) {
         .heap_mut()
         .set_property(object_object, "name", Value::str("Object"));
     engine.set_global_value("Object", Value::Object(object_object));
+    crate::proxy::install(engine, &Value::Object(object_object));
 
     // Array: callable, with its statics.
     let array_constructor_object = native_object(engine, "Array", array_constructor);
@@ -4330,6 +3895,15 @@ pub fn install_stdlib(engine: &mut Engine) {
             .heap_mut()
             .set_property(id, "iterator", Value::Object(iterator_symbol));
     }
+    if let Value::Object(id) = engine.global_value("Symbol") {
+        let symbol = engine.heap_mut().alloc(Object::Symbol {
+            key: String::from("@@asyncIterator"),
+            description: String::from("Symbol.asyncIterator"),
+        });
+        engine
+            .heap_mut()
+            .set_property(id, "asyncIterator", Value::Object(symbol));
+    }
     engine.set_global_value("Symbol", symbol_function);
     let map_object = native_object(engine, "Map", map_constructor);
     install_collection_prototype(
@@ -4363,37 +3937,7 @@ pub fn install_stdlib(engine: &mut Engine) {
         ],
     );
     engine.set_global_value("Set", set_object);
-    for (name, function, bytes) in [
-        ("Uint8Array", uint8_array as NativeFn, 1.0),
-        ("Int8Array", int8_array, 1.0),
-        ("Uint8ClampedArray", uint8_clamped_array, 1.0),
-        ("Uint16Array", uint16_array, 2.0),
-        ("Int16Array", int16_array, 2.0),
-        ("Uint32Array", uint32_array, 4.0),
-        ("Int32Array", int32_array, 4.0),
-        ("Float32Array", float32_array, 4.0),
-        ("Float64Array", float64_array, 8.0),
-    ] {
-        let constructor = native_object(engine, name, function);
-        if let Value::Object(id) = &constructor {
-            let id = *id;
-            let prototype = engine.heap_mut().alloc_plain();
-            engine
-                .heap_mut()
-                .set_property(prototype, "BYTES_PER_ELEMENT", Value::Number(bytes));
-            engine
-                .heap_mut()
-                .set_property(id, "prototype", Value::Object(prototype));
-            engine
-                .heap_mut()
-                .set_property(id, "BYTES_PER_ELEMENT", Value::Number(bytes));
-        }
-        engine.set_global_value(name, constructor);
-    }
-    let array_buffer = native_object(engine, "ArrayBuffer", array_buffer_constructor);
-    engine.set_global_value("ArrayBuffer", array_buffer);
-    let data_view = native_object(engine, "DataView", data_view_constructor);
-    engine.set_global_value("DataView", data_view);
+    install_binary(engine);
     let text_encoder = native_object(engine, "TextEncoder", text_encoder_constructor);
     engine.set_global_value("TextEncoder", text_encoder);
     let text_decoder = native_object(engine, "TextDecoder", text_decoder_constructor);
@@ -4431,9 +3975,9 @@ pub fn install_stdlib(engine: &mut Engine) {
     engine.set_global_value("Boolean", boolean_constructor_object);
     let regexp_object = native_object(engine, "RegExp", regexp_constructor);
     engine.set_global_value("RegExp", regexp_object);
-    let date_object = native_object(engine, "Date", date_constructor);
+    let date_object = native_object(engine, "Date", crate::date::constructor);
     if let Value::Object(id) = date_object {
-        install(engine, id, &[("now", date_now), ("parse", date_parse)]);
+        install(engine, id, crate::date::STATICS);
     }
     engine.set_global_value("Date", date_object);
 
@@ -4458,6 +4002,7 @@ pub fn install_stdlib(engine: &mut Engine) {
         ("Array", array_methods()),
         ("String", string_methods()),
         ("RegExp", regex_methods()),
+        ("Date", crate::date::METHODS),
     ] {
         let Value::Object(constructor) = engine.global_value(name) else {
             continue;
@@ -4494,10 +4039,8 @@ pub fn install_stdlib(engine: &mut Engine) {
             .set_property(id, "prototype", Value::Object(promise_prototype));
         let resolve = native_object(engine, "resolve", promise_static_resolve);
         let reject = native_object(engine, "reject", promise_static_reject);
-        let all = native_object(engine, "all", promise_all);
         engine.heap_mut().set_property(id, "resolve", resolve);
         engine.heap_mut().set_property(id, "reject", reject);
-        engine.heap_mut().set_property(id, "all", all);
     }
     engine.set_global_value("Promise", constructor);
 
@@ -4546,14 +4089,78 @@ pub fn install_stdlib(engine: &mut Engine) {
         engine.set_global_value(name, value);
     }
 
-    // Error constructors, one per name.
-    for (name, function) in [
-        ("Error", error_constructor as NativeFn),
-        ("TypeError", type_error_constructor as NativeFn),
-        ("RangeError", range_error_constructor as NativeFn),
-        ("SyntaxError", syntax_error_constructor as NativeFn),
-    ] {
-        let constructor = native_object(engine, name, function);
-        engine.set_global_value(name, constructor);
+    // Error constructors; the others inherit from `Error`.
+    let mut parent = None;
+    for (name, function) in ERRORS {
+        let prototype = constructor_with_prototype(engine, name, function, parent);
+        let constructor = engine.global_value(name);
+        let heap = engine.heap_mut();
+        heap.set_hidden_property(prototype, "name", Value::str(name));
+        heap.set_hidden_property(prototype, "constructor", constructor);
+        heap.set_hidden_property(prototype, "message", Value::str(""));
+        if parent.is_none() {
+            parent = Some(prototype);
+            let text = native_object(engine, "toString", error_to_string);
+            engine
+                .heap_mut()
+                .set_hidden_property(prototype, "toString", text);
+        }
     }
+}
+
+/// `ArrayBuffer`, `DataView` and the typed arrays with their prototypes.
+fn install_binary(engine: &mut Engine) {
+    use crate::typed;
+    let shared = engine.heap_mut().alloc_plain();
+    install(engine, shared, &typed::METHODS);
+    // Iteration (`for…of`, spread) goes through `values`.
+    install(engine, shared, &[("@@iterator", array_values)]);
+    let names = typed::KINDS.iter().map(|k| (k.1, k.0.size()));
+    for ((name, size), function) in names.zip(typed::CONSTRUCTORS) {
+        let prototype = constructor_with_prototype(engine, name, function, Some(shared));
+        let id = match engine.global_value(name) {
+            Value::Object(id) => id,
+            _ => continue,
+        };
+        for target in [id, prototype] {
+            engine
+                .heap_mut()
+                .set_property(target, "BYTES_PER_ELEMENT", Value::Number(size as f64));
+        }
+    }
+    let buffer = constructor_with_prototype(engine, "ArrayBuffer", typed::array_buffer, None);
+    install(engine, buffer, &[("slice", typed::buffer_slice)]);
+    if let Value::Object(id) = engine.global_value("ArrayBuffer") {
+        install(engine, id, &[("isView", typed::is_view)]);
+    }
+    let view = constructor_with_prototype(engine, "DataView", typed::data_view, None);
+    for (kind, get, set) in typed::ACCESSORS {
+        if let Some((.., suffix)) = typed::KINDS.iter().find(|k| k.0 == kind) {
+            let (get_name, set_name) = (format!("get{suffix}"), format!("set{suffix}"));
+            for (name, function) in [(get_name, get), (set_name, set)] {
+                let native = native_object(engine, &name, function);
+                engine.heap_mut().set_property(view, &name, native);
+            }
+        }
+    }
+}
+
+fn constructor_with_prototype(
+    engine: &mut Engine,
+    name: &str,
+    function: NativeFn,
+    parent: Option<ObjId>,
+) -> ObjId {
+    let constructor = native_object(engine, name, function);
+    let prototype = engine.heap_mut().alloc_plain();
+    if let Some(Object::Plain(plain)) = engine.heap_mut().get_mut(prototype) {
+        plain.prototype = parent.or(plain.prototype);
+    }
+    if let Value::Object(id) = &constructor {
+        engine
+            .heap_mut()
+            .set_property(*id, "prototype", Value::Object(prototype));
+    }
+    engine.set_global_value(name, constructor);
+    prototype
 }

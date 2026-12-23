@@ -11,6 +11,7 @@ mod ahci;
 mod block;
 mod block_cache;
 mod ext2;
+mod fbcon;
 mod interrupts;
 mod mm;
 mod nvme;
@@ -19,6 +20,7 @@ mod serial;
 mod threads;
 mod user;
 mod virtio_blk;
+mod xhci;
 
 const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 const IRON_BOOT_MAGIC: u32 = 0x4952_4F4E;
@@ -63,8 +65,14 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         halt();
     };
 
+    iron_core::power::set_stop_disks(stop_disks);
     match mm::init(boot) {
         Ok(()) => {
+            // Put the loader's framebuffer console up first: on a machine
+            // without a serial port this is where later failures show.
+            loader_console(mm::multiboot2_info(), mm::map_framebuffer);
+            // SAFETY: map_device mappings are permanent.
+            unsafe { iron_core::power::init_acpi(mm::multiboot2_info(), Some(mm::map_device)) };
             if memory_self_test() {
                 serial::write_str(
                     "[OK] Memory self-test passed (frames, HHDM, page mapper, heap)\n",
@@ -74,6 +82,12 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
             }
         }
         Err(message) => {
+            // entry.asm's identity map of the first 4 GiB is still in place.
+            if magic == MULTIBOOT2_MAGIC {
+                loader_console(boot_info_address.into(), |physical, size| {
+                    (physical.checked_add(size)? <= 1 << 32).then_some(physical)
+                });
+            }
             serial::write_str("[FAIL] Memory management disabled: ");
             serial::write_str(message);
             serial::write_str("\n");
@@ -146,6 +160,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         start_wall_clock();
         start_network();
         start_graphics();
+        xhci::init();
     }
 
     // fw_cfg is probed only on the QEMU/Bochs display (a virtual machine).
@@ -159,6 +174,34 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
     serial::write_str("\n[READY] IRON OS kernel initialized. Entering native terminal.\n");
     let mut console = X86Console;
     iron_core::terminal::run(&mut console, "0.1.0", "x86_64")
+}
+
+/// Before power off: saves /mnt, empties the cache and refuses later writes.
+fn stop_disks() -> bool {
+    if block::info().is_none() {
+        return true;
+    }
+    let saved = match ext2::sync_mounted_vfs() {
+        Err(message) if message != "ext2 is not mounted" => Err(message),
+        _ => match block_cache::flush() {
+            Err(message) if message != "block cache is not initialized" => Err(message),
+            // A device without a flush command has nothing left to write back.
+            _ if block::info().is_some_and(|info| info.2) => block::flush(),
+            _ => Ok(()),
+        },
+    };
+    match saved {
+        Ok(()) => {
+            block::freeze();
+            true
+        }
+        Err(message) => {
+            serial::write_str("[FAIL] Not powering off, disks not saved: ");
+            serial::write_str(message);
+            serial::write_str("\n");
+            false
+        }
+    }
 }
 
 /// Installs Multiboot2 modules into `/bin/<name>`. Their memory is
@@ -612,6 +655,40 @@ fn start_network() {
         phys_to_virt: mm::phys_to_virt,
     };
     iron_core::net::start_pci(hal, interrupts::uptime_ms, serial::write_str);
+    if !iron_core::net::is_present() {
+        start_intel_network(hal);
+    }
+}
+
+/// Real PCs: an Intel gigabit card when there is no VirtIO one.
+fn start_intel_network(hal: iron_core::virtio::DmaHal) {
+    use iron_core::e1000::{DEVICE_IDS, E1000, WINDOW};
+    let Some((bus, slot, function)) = pci::find_device(0x8086, &DEVICE_IDS) else {
+        return;
+    };
+    pci::enable(bus, slot, function);
+    let card = pci::memory_bar(bus, slot, function, 0)
+        .filter(|&(_, size)| size >= WINDOW)
+        .and_then(|(physical, _)| mm::map_device(physical, WINDOW))
+        .ok_or("no usable register BAR")
+        // SAFETY: BAR 0 of the controller, which nothing else drives.
+        .and_then(|base| unsafe { E1000::new(base as usize, hal, interrupts::uptime_ms) });
+    match card {
+        Ok(card) => {
+            serial::write_str("[OK] Intel gigabit Ethernet (e1000): DHCP started\n");
+            iron_core::net::register(
+                card.mac(),
+                alloc::boxed::Box::new(card),
+                interrupts::uptime_ms,
+                serial::write_str,
+            );
+        }
+        Err(message) => {
+            serial::write_str("[FAIL] e1000: ");
+            serial::write_str(message);
+            serial::write_str("\n");
+        }
+    }
 }
 
 /// H10: date from the CMOS real-time clock for CLOCK_REALTIME.
@@ -625,22 +702,58 @@ fn start_wall_clock() {
     }
 }
 
+/// The framebuffer the Multiboot2 loader set up, if any.
+fn loader_console(info: u64, map: fn(u64, u64) -> Option<u64>) {
+    if info == 0 {
+        return;
+    }
+    // Before mm::init the pointer is used as it is (identity mapped).
+    let pointer = if mm::multiboot2_info() == 0 {
+        info as usize as *const u8
+    } else {
+        mm::phys_to_virt(info).cast_const()
+    };
+    // SAFETY: the loader's information structure, reserved and mapped.
+    match unsafe { fbcon::register(pointer, map) } {
+        Ok(true) => {
+            serial::write_str("[OK] Framebuffer: loader mode as /dev/fb0 and text console\n")
+        }
+        Ok(false) => {}
+        Err(message) => {
+            serial::write_str("[FAIL] Loader framebuffer: ");
+            serial::write_str(message);
+            serial::write_str("\n");
+        }
+    }
+}
+
 /// B7: QEMU/Bochs display adapter as /dev/fb0 and the PS/2 mouse as
 /// /dev/input/mice.
 fn start_graphics() {
-    match iron_core::fb::x86::bga_find() {
-        Some((physical, size, offset)) => match mm::map_device(physical, size) {
-            Some(base) => {
-                iron_core::fb::register(iron_core::fb::Adapter {
-                    base: (base + offset) as usize,
-                    info: iron_core::fb::x86::info(),
-                    set_graphics: iron_core::fb::x86::bga_set_graphics,
-                });
-                serial::write_str("[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n");
+    // The loader's framebuffer wins: with it there is no VGA text to return to.
+    if fbcon::registered() {
+        // Unmasked again by `enable_mouse`.
+        iron_core::pic::mask_line(1);
+        fbcon::keyboard_defaults();
+    } else {
+        match iron_core::fb::x86::bga_find() {
+            Some((physical, size, offset)) => match mm::map_framebuffer(physical, size) {
+                Some(base) => {
+                    iron_core::fb::register(iron_core::fb::Adapter {
+                        base: (base + offset) as usize,
+                        info: iron_core::fb::x86::info(),
+                        set_graphics: iron_core::fb::x86::bga_set_graphics,
+                    });
+                    serial::write_str(
+                        "[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n",
+                    );
+                }
+                None => serial::write_str("[FAIL] Framebuffer: cannot map video memory\n"),
+            },
+            None => {
+                serial::write_str("[INFO] No QEMU/Bochs display adapter: /dev/fb0 unavailable\n")
             }
-            None => serial::write_str("[FAIL] Framebuffer: cannot map video memory\n"),
-        },
-        None => serial::write_str("[INFO] No QEMU/Bochs display adapter: /dev/fb0 unavailable\n"),
+        }
     }
     if interrupts::enable_mouse() {
         serial::write_str("[OK] PS/2 mouse on IRQ 12 as /dev/input/mice\n");

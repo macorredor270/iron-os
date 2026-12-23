@@ -920,3 +920,60 @@ fn overflowing_text_ends_in_an_ellipsis() {
     let dump = layout(&doc, &styles, 800, 600).dump();
     assert!(dump.contains("...") && !dump.contains("xyz"), "{dump}");
 }
+
+#[test]
+fn deeply_nested_tables_and_lists_finish() {
+    let mut html = String::new();
+    for _ in 0..16 {
+        html.push_str("<table><tr><td>");
+    }
+    html.push_str("<ol><li>a</li><li>b</li></ol>");
+    for _ in 0..16 {
+        html.push_str("</td></tr></table>");
+    }
+    let doc = iron_html_like(&html);
+    let styles = cascade(&doc, &parse_stylesheet(USER_AGENT_CSS), &[]);
+    let _ = layout(&doc, &styles, 800, 600);
+}
+
+#[test]
+fn thirty_nested_flex_boxes_finish() {
+    for direction in ["column", "row"] {
+        let mut html = String::new();
+        for _ in 0..30 {
+            html.push_str("<div class=\"f\">");
+        }
+        html.push('a');
+        html.push_str(&"</div>".repeat(30));
+        let doc = iron_html_like(&html);
+        let css = format!(".f {{ display: flex; flex-direction: {direction} }}");
+        let sheets = [parse_stylesheet(&css)];
+        let styles = cascade(&doc, &parse_stylesheet(USER_AGENT_CSS), &sheets);
+        let _ = layout(&doc, &styles, 800, 600);
+    }
+}
+
+fn laid(html: &str, css: &str) -> Layout {
+    let doc = iron_html_like(html);
+    let sheets = [parse_stylesheet(css)];
+    let styles = cascade(&doc, &parse_stylesheet(USER_AGENT_CSS), &sheets);
+    layout(&doc, &styles, 200, 600)
+}
+
+#[test]
+fn inline_margins_separate_words() {
+    let css = "span { margin-left: 24px }";
+    let plain = laid("<div><span>a</span><span>b</span></div>", "").dump();
+    let spaced = laid("<div><span>a</span><span>b</span></div>", css).dump();
+    assert_ne!(plain, spaced);
+}
+
+#[test]
+fn text_wraps_beside_a_float_and_clear_goes_below() {
+    let css = ".f { float: left; width: 80px; height: 80px } .c { clear: both }";
+    let page = laid(
+        "<div><div class=\"f\"></div><p>beside</p><p class=\"c\">below</p></div>",
+        css,
+    );
+    assert!(page.height >= 80);
+}

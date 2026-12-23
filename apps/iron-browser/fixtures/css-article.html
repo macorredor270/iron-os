@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>article</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: sans-serif; color: #222; }
+article { max-width:680px; margin:0 auto; padding:16px; line-height:1.6; }
+h1 { font-size:2rem; line-height:1.2; }
+.by { color:#777; font-style:italic; }
+figure { float:right; width:200px; margin:0 0 12px 16px; background:#eee; padding:8px; }
+figure div { height:100px; background:#9ab; }
+blockquote { border-left:4px solid #999; margin:16px 0; padding-left:16px; color:#555; }
+table { border-collapse:collapse; width:100%; }
+th, td { border:1px solid #ccc; padding:6px 10px; text-align:left; }
+th { background:#f0f0f0; }
+tr:nth-child(even) td { background:#fafafa; }</style></head>
+<body>
+<article><h1>How pages get from text to pixels, one stage at a time</h1><p class="by">By the staff writer</p><figure><div></div><figcaption>Fig. 1: a floated figure.</figcaption></figure><p>The parser builds a tree from the text. The cascade decides which declarations win for every node. The parser builds a tree from the text. The cascade decides which declarations win for every node. The parser builds a tree from the text. The cascade decides which declarations win for every node. The parser builds a tree from the text. The cascade decides which declarations win for every node. </p><blockquote>Layout is the part where most of the surprises live.</blockquote><h2>Stages</h2><ul><li>Parsing<ul><li>Tokens</li><li>Tree</li></ul></li><li>Style</li><li>Layout</li></ul><table><tr><th>Stage</th><th>Input</th><th>Output</th></tr><tr><td>Parse</td><td>Bytes</td><td>Document tree</td></tr><tr><td>Cascade</td><td>Tree and sheets</td><td>Computed style</td></tr><tr><td>Layout</td><td>Styles</td><td>Boxes</td></tr><tr><td>Paint</td><td>Boxes</td><td>Pixels</td></tr></table></article>
+</body></html>

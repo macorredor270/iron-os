@@ -12,16 +12,19 @@ extern crate std;
 
 pub mod aes;
 pub mod bigint;
+pub mod cache;
 pub mod chacha;
 pub mod der;
 pub mod dns;
 pub mod ec;
+pub mod ecdh;
 pub mod hmac;
 pub mod http;
 pub mod rsa;
 pub mod sha2;
 pub mod tls;
 pub mod url;
+pub mod websocket;
 pub mod x25519;
 pub mod x509;
 

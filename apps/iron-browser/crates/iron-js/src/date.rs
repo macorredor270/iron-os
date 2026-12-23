@@ -1,0 +1,564 @@
+//! `Date`: time values, parsing, setters and the text forms.
+//!
+//! shortcut: local time is UTC; needs the host's time zone when IRON OS has one.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::{format, vec};
+
+use crate::JsError;
+use crate::value::{Object, Value};
+use crate::vm::{Engine, NativeFn};
+
+const DAY: f64 = 86_400_000.0;
+const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Year, month (from 0), day, hours, minutes, seconds, milliseconds.
+type Fields = [f64; 7];
+
+/// Days since the epoch to a civil (year, month from 1, day) date.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468
+}
+
+/// `time` must be finite, as every stored time value is (or NaN).
+fn fields(time: f64) -> Fields {
+    let millis = time as i64;
+    let rest = millis.rem_euclid(DAY as i64);
+    let (year, month, day) = civil_from_days(millis.div_euclid(DAY as i64));
+    [
+        year,
+        month - 1,
+        day,
+        rest / 3_600_000,
+        rest / 60_000 % 60,
+        rest / 1_000 % 60,
+        rest % 1_000,
+    ]
+    .map(|field| field as f64)
+}
+
+fn week_day(time: f64) -> usize {
+    ((time as i64).div_euclid(DAY as i64) + 4).rem_euclid(7) as usize
+}
+
+/// Out-of-range fields carry over: month 12 is January of the next year.
+fn time_from(fields: Fields) -> f64 {
+    // Larger values are out of range whatever the other fields say.
+    if fields.iter().any(|field| !(-1e15..=1e15).contains(field)) {
+        return f64::NAN;
+    }
+    let [year, month, day, hours, minutes, seconds, millis] = fields.map(|field| field as i64);
+    if !(-400_000..=400_000).contains(&(year + month / 12)) {
+        return f64::NAN;
+    }
+    let first = days_from_civil(year + month.div_euclid(12), month.rem_euclid(12) + 1, 1);
+    clip(
+        (first + day - 1) as f64 * DAY
+            + hours as f64 * 3_600_000.0
+            + minutes as f64 * 60_000.0
+            + seconds as f64 * 1_000.0
+            + millis as f64,
+    )
+}
+
+/// The range the language allows; anything else is an invalid date.
+fn clip(time: f64) -> f64 {
+    if (-8.64e15..=8.64e15).contains(&time) {
+        time as i64 as f64
+    } else {
+        f64::NAN
+    }
+}
+
+pub fn to_iso(time: f64) -> String {
+    let [year, month, day, hours, minutes, seconds, millis] = fields(time).map(|f| f as i64);
+    let year = match year {
+        0..=9999 => format!("{year:04}"),
+        _ => format!("{}{:06}", if year < 0 { '-' } else { '+' }, year.abs()),
+    };
+    format!(
+        "{year}-{:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z",
+        month + 1
+    )
+}
+
+fn date_text(time: f64) -> String {
+    let [year, month, day, ..] = fields(time).map(|f| f as i64);
+    let sign = if year < 0 { "-" } else { "" };
+    format!(
+        "{} {} {day:02} {sign}{:04}",
+        DAYS[week_day(time)],
+        MONTHS[month as usize],
+        year.abs()
+    )
+}
+
+fn time_text(time: f64) -> String {
+    let [_, _, _, hours, minutes, seconds, _] = fields(time).map(|f| f as i64);
+    format!("{hours:02}:{minutes:02}:{seconds:02} GMT+0000 (Coordinated Universal Time)")
+}
+
+/// `String(date)`.
+pub fn to_text(time: f64) -> String {
+    if time.is_nan() {
+        return String::from("Invalid Date");
+    }
+    format!("{} {}", date_text(time), time_text(time))
+}
+
+fn utc_text(time: f64) -> String {
+    let [year, month, day, hours, minutes, seconds, _] = fields(time).map(|f| f as i64);
+    let sign = if year < 0 { "-" } else { "" };
+    format!(
+        "{}, {day:02} {} {sign}{:04} {hours:02}:{minutes:02}:{seconds:02} GMT",
+        DAYS[week_day(time)],
+        MONTHS[month as usize],
+        year.abs()
+    )
+}
+
+// shortcut: en-US without options; needs `Intl.DateTimeFormat` for the rest.
+fn locale_date(time: f64) -> String {
+    let [year, month, day, ..] = fields(time).map(|f| f as i64);
+    format!("{}/{day}/{year}", month + 1)
+}
+
+fn locale_time(time: f64) -> String {
+    let [_, _, _, hours, minutes, seconds, _] = fields(time).map(|f| f as i64);
+    let half = if hours < 12 { "AM" } else { "PM" };
+    format!("{}:{minutes:02}:{seconds:02} {half}", (hours + 11) % 12 + 1)
+}
+
+fn locale_text(time: f64) -> String {
+    format!("{}, {}", locale_date(time), locale_time(time))
+}
+
+/// `Date.parse`: ISO 8601, then the free forms browsers accept.
+pub fn parse(text: &str) -> f64 {
+    parse_iso(text.trim())
+        .or_else(|| parse_free(text))
+        .unwrap_or(f64::NAN)
+}
+
+/// Exactly `count` digits at the front of `text`.
+fn take_digits(text: &mut &str, count: usize) -> Option<f64> {
+    let digits = text.get(..count)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    *text = &text[count..];
+    digits.parse().ok()
+}
+
+fn take(text: &mut &str, prefix: char) -> bool {
+    match text.strip_prefix(prefix) {
+        Some(rest) => {
+            *text = rest;
+            true
+        }
+        None => false,
+    }
+}
+
+fn parse_iso(text: &str) -> Option<f64> {
+    let mut text = text;
+    let year = if take(&mut text, '+') {
+        take_digits(&mut text, 6)?
+    } else if take(&mut text, '-') {
+        -take_digits(&mut text, 6)?
+    } else {
+        take_digits(&mut text, 4)?
+    };
+    let mut date = [year, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    if take(&mut text, '-') {
+        date[1] = take_digits(&mut text, 2)? - 1.0;
+        if take(&mut text, '-') {
+            date[2] = take_digits(&mut text, 2)?;
+        }
+    }
+    let mut offset = 0.0;
+    if take(&mut text, 'T') || take(&mut text, 't') || take(&mut text, ' ') {
+        date[3] = take_digits(&mut text, 2)?;
+        if !take(&mut text, ':') {
+            return None;
+        }
+        date[4] = take_digits(&mut text, 2)?;
+        if take(&mut text, ':') {
+            date[5] = take_digits(&mut text, 2)?;
+            if take(&mut text, '.') {
+                let count = text.bytes().take_while(u8::is_ascii_digit).count();
+                let mut scale = 100.0;
+                for digit in text[..count].bytes().take(3) {
+                    date[6] += f64::from(digit - b'0') * scale;
+                    scale /= 10.0;
+                }
+                if count == 0 {
+                    return None;
+                }
+                text = &text[count..];
+            }
+        }
+        if !(take(&mut text, 'Z') || take(&mut text, 'z')) && !text.is_empty() {
+            let sign = match (take(&mut text, '+'), take(&mut text, '-')) {
+                (true, _) => 1.0,
+                (_, true) => -1.0,
+                _ => return None,
+            };
+            let hours = take_digits(&mut text, 2)?;
+            take(&mut text, ':');
+            offset = sign * (hours * 60.0 + take_digits(&mut text, 2)?);
+        }
+    }
+    let [_, month, day, hours, minutes, seconds, millis] = date;
+    let in_range = (0.0..12.0).contains(&month)
+        && (1.0..=31.0).contains(&day)
+        && minutes < 60.0
+        && seconds < 60.0
+        && (hours < 24.0 || hours == 24.0 && minutes + seconds + millis == 0.0);
+    (text.is_empty() && in_range).then(|| time_from(date) - offset * 60_000.0)
+}
+
+/// `25 Dec 1995 13:30 GMT+0200`, `Dec 25, 1995`, `12/25/1995 1:30 PM`.
+fn parse_free(text: &str) -> Option<f64> {
+    let mut numbers: Vec<f64> = Vec::new();
+    let mut month = None;
+    let mut clock: Option<Vec<f64>> = None;
+    let mut offset = 0.0;
+    let mut half = None;
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        if first == '(' {
+            // A time zone's name, after its offset.
+            rest = rest.find(')').map_or("", |end| &rest[end + 1..]);
+        } else if first.is_ascii_digit() {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit() && c != ':')
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            rest = &rest[end..];
+            if word.contains(':') {
+                if clock.is_some() {
+                    return None;
+                }
+                let parts: Result<Vec<f64>, _> = word.split(':').map(str::parse).collect();
+                clock = Some(parts.ok().filter(|parts| parts.len() <= 3)?);
+            } else {
+                numbers.push(word.parse().ok()?);
+            }
+        } else if (first == '+' || first == '-') && clock.is_some() {
+            let digits: String = rest[1..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == ':')
+                .collect();
+            rest = &rest[1 + digits.len()..];
+            let value: f64 = digits.replace(':', "").parse().ok()?;
+            let (hours, minutes) = if digits.len() <= 2 {
+                (value, 0.0)
+            } else {
+                ((value as i64 / 100) as f64, (value as i64 % 100) as f64)
+            };
+            offset = (hours * 60.0 + minutes) * if first == '-' { -1.0 } else { 1.0 };
+        } else if first.is_ascii_alphabetic() {
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len());
+            let word = rest[..end].to_ascii_lowercase();
+            rest = &rest[end..];
+            let named = |names: &[&str]| {
+                let start = word.get(..3)?;
+                names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(start))
+            };
+            match word.as_str() {
+                "am" => half = Some(0.0),
+                "pm" => half = Some(12.0),
+                "gmt" | "utc" | "ut" | "z" | "t" => {}
+                _ => match named(&MONTHS) {
+                    Some(index) => month = Some(index as f64),
+                    None => {
+                        named(&DAYS)?;
+                    }
+                },
+            }
+        } else {
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    let (year, month, day) = match (month, numbers.as_slice()) {
+        (Some(month), [day, year]) if *day <= 31.0 => (*year, month, *day),
+        (Some(month), [year, day]) => (*year, month, *day),
+        (Some(month), [year]) if *year > 31.0 => (*year, month, 1.0),
+        (None, [year, month, day]) if *year > 31.0 => (*year, month - 1.0, *day),
+        (None, [month, day, year]) => (*year, month - 1.0, *day),
+        _ => return None,
+    };
+    if !(0.0..12.0).contains(&month) || !(1.0..=31.0).contains(&day) {
+        return None;
+    }
+    let year = match year {
+        y if y < 50.0 => y + 2000.0,
+        y if y < 100.0 => y + 1900.0,
+        y => y,
+    };
+    let clock = clock.unwrap_or_default();
+    let part = |index: usize| clock.get(index).copied().unwrap_or(0.0);
+    let hours = match half {
+        Some(_) if !(1.0..=12.0).contains(&part(0)) => return None,
+        Some(half) => part(0) % 12.0 + half,
+        None => part(0),
+    };
+    if hours > 24.0 || part(1) >= 60.0 || part(2) >= 60.0 {
+        return None;
+    }
+    Some(time_from([year, month, day, hours, part(1), part(2), 0.0]) - offset * 60_000.0)
+}
+
+// ------------------------------------------------------------- the constructor
+
+/// The arguments of `new Date(y, m, …)` and `Date.UTC(y, m, …)`.
+fn from_arguments(engine: &mut Engine, args: &[Value]) -> Result<f64, JsError> {
+    let mut date = [f64::NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    for (field, value) in date.iter_mut().zip(args) {
+        *field = engine.number_of(value)?;
+    }
+    if date[0] > -1.0 && date[0] < 100.0 {
+        date[0] = (date[0] as i64 + 1900) as f64;
+    }
+    Ok(time_from(date))
+}
+
+pub fn constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    // Called without `new`, it is the current time as text.
+    if matches!(this, Value::Undefined) {
+        return Ok(Value::str(&to_text(engine.now_ms() as f64)));
+    }
+    let time = match args {
+        [] => engine.now_ms() as f64,
+        [value] => {
+            let copied = match value {
+                Value::Object(id) => match engine.heap().get(*id) {
+                    Some(Object::Date { time }) => Some(*time),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match copied {
+                Some(time) => time,
+                None => match engine.primitive_of(value)? {
+                    Value::Str(text) => parse(&text),
+                    other => clip(engine.number_of(&other)?),
+                },
+            }
+        }
+        _ => from_arguments(engine, args)?,
+    };
+    Ok(Value::Object(
+        engine.heap_mut().alloc(Object::Date { time }),
+    ))
+}
+
+fn now(engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Number(engine.now_ms() as f64))
+}
+
+fn parse_static(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let text = engine.text_of(args.first().unwrap_or(&Value::Undefined))?;
+    Ok(Value::Number(parse(&text)))
+}
+
+fn utc(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Number(from_arguments(engine, args)?))
+}
+
+pub const STATICS: &[(&str, NativeFn)] = &[("now", now), ("parse", parse_static), ("UTC", utc)];
+
+// ----------------------------------------------------------------- the methods
+
+fn time_of(engine: &Engine, this: &Value) -> Result<f64, JsError> {
+    if let Value::Object(id) = this
+        && let Some(Object::Date { time }) = engine.heap().get(*id)
+    {
+        return Ok(*time);
+    }
+    Err(JsError::new("TypeError: this is not a Date object", 0, 0))
+}
+
+fn store(engine: &mut Engine, this: &Value, value: f64) -> Value {
+    if let Value::Object(id) = this
+        && let Some(Object::Date { time }) = engine.heap_mut().get_mut(*id)
+    {
+        *time = value;
+    }
+    Value::Number(value)
+}
+
+fn get_time(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Number(time_of(engine, &this)?))
+}
+
+fn set_time(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    time_of(engine, &this)?;
+    let time = engine.number_of(args.first().unwrap_or(&Value::Undefined))?;
+    Ok(store(engine, &this, clip(time)))
+}
+
+fn get<const FIELD: usize>(
+    engine: &mut Engine,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let time = time_of(engine, &this)?;
+    Ok(Value::Number(if time.is_nan() {
+        time
+    } else {
+        fields(time)[FIELD]
+    }))
+}
+
+fn get_day(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let time = time_of(engine, &this)?;
+    Ok(Value::Number(if time.is_nan() {
+        time
+    } else {
+        week_day(time) as f64
+    }))
+}
+
+fn get_offset(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let time = time_of(engine, &this)?;
+    Ok(Value::Number(if time.is_nan() { time } else { 0.0 }))
+}
+
+/// `setMinutes(m, s, ms)` and its family: consecutive fields from `FIRST`, up
+/// to the last one of its group (date or time).
+fn set<const FIRST: usize>(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let time = time_of(engine, &this)?;
+    let end = if FIRST < 3 { 3 } else { 7 };
+    let count = args.len().clamp(1, end - FIRST);
+    let mut values = vec![f64::NAN; count];
+    for (slot, value) in values.iter_mut().zip(args) {
+        *slot = engine.number_of(value)?;
+    }
+    // Only a year can bring an invalid date back.
+    let mut date = match (time.is_nan(), FIRST) {
+        (true, 0) => fields(0.0),
+        (true, _) => return Ok(Value::Number(f64::NAN)),
+        (false, _) => fields(time),
+    };
+    date[FIRST..FIRST + count].copy_from_slice(&values);
+    Ok(store(engine, &this, time_from(date)))
+}
+
+macro_rules! text_methods {
+    ($($name:ident => $text:expr),* $(,)?) => {$(
+        fn $name(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+            let time = time_of(engine, &this)?;
+            if time.is_nan() {
+                return Ok(Value::str("Invalid Date"));
+            }
+            Ok(Value::str(&$text(time)))
+        }
+    )*};
+}
+text_methods! {
+    to_string => to_text,
+    to_date_string => date_text,
+    to_time_string => time_text,
+    to_utc_string => utc_text,
+    to_locale_string => locale_text,
+    to_locale_date_string => locale_date,
+    to_locale_time_string => locale_time,
+}
+
+fn to_iso_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let time = time_of(engine, &this)?;
+    if time.is_nan() {
+        return Err(JsError::new("RangeError: Invalid time value", 0, 0));
+    }
+    Ok(Value::str(&to_iso(time)))
+}
+
+fn to_json(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    if time_of(engine, &this)?.is_nan() {
+        return Ok(Value::Null);
+    }
+    to_iso_string(engine, this, args)
+}
+
+pub const METHODS: &[(&str, NativeFn)] = &[
+    ("getTime", get_time),
+    ("valueOf", get_time),
+    ("setTime", set_time),
+    ("getTimezoneOffset", get_offset),
+    ("getFullYear", get::<0>),
+    ("getUTCFullYear", get::<0>),
+    ("getMonth", get::<1>),
+    ("getUTCMonth", get::<1>),
+    ("getDate", get::<2>),
+    ("getUTCDate", get::<2>),
+    ("getDay", get_day),
+    ("getUTCDay", get_day),
+    ("getHours", get::<3>),
+    ("getUTCHours", get::<3>),
+    ("getMinutes", get::<4>),
+    ("getUTCMinutes", get::<4>),
+    ("getSeconds", get::<5>),
+    ("getUTCSeconds", get::<5>),
+    ("getMilliseconds", get::<6>),
+    ("getUTCMilliseconds", get::<6>),
+    ("setFullYear", set::<0>),
+    ("setUTCFullYear", set::<0>),
+    ("setMonth", set::<1>),
+    ("setUTCMonth", set::<1>),
+    ("setDate", set::<2>),
+    ("setUTCDate", set::<2>),
+    ("setHours", set::<3>),
+    ("setUTCHours", set::<3>),
+    ("setMinutes", set::<4>),
+    ("setUTCMinutes", set::<4>),
+    ("setSeconds", set::<5>),
+    ("setUTCSeconds", set::<5>),
+    ("setMilliseconds", set::<6>),
+    ("setUTCMilliseconds", set::<6>),
+    ("toString", to_string),
+    ("toDateString", to_date_string),
+    ("toTimeString", to_time_string),
+    ("toUTCString", to_utc_string),
+    ("toGMTString", to_utc_string),
+    ("toISOString", to_iso_string),
+    ("toJSON", to_json),
+    ("toLocaleString", to_locale_string),
+    ("toLocaleDateString", to_locale_date_string),
+    ("toLocaleTimeString", to_locale_time_string),
+];

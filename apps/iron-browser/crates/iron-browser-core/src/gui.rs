@@ -148,7 +148,10 @@ impl Gui {
         let dom = self.browser.presented_graphical();
         let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
         let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
-        let styles = iron_css::cascade_with(&dom, &ua, &[author], self.width, self.view_height());
+        // The toolbar has the logo; the one in block characters is for text mode.
+        let own = iron_css::parse_stylesheet("#iron-text-logo { display: none }");
+        let styles =
+            iron_css::cascade_with(&dom, &ua, &[author, own], self.width, self.view_height());
         let browser = &self.browser;
         let sizes = |id| browser.image(id).map(|i| (i.width as i32, i.height as i32));
         let layout = iron_layout::layout_with(
@@ -576,7 +579,7 @@ fn item_span(item: &DisplayItem) -> (i32, i32) {
         ),
         DisplayItem::Logo { y, .. } => (*y, iron_paint::logo::HEIGHT as i32),
         DisplayItem::Image { rect, .. } => (rect.y, rect.h),
-        DisplayItem::Clip { rect } => (rect.y, rect.h),
+        DisplayItem::Clip { rect, .. } => (rect.y, rect.h),
         DisplayItem::ClipEnd => (0, 0),
     }
 }
@@ -706,5 +709,25 @@ mod tests {
         gui.handle(Event::Move(50, 100), &mut Long);
         let frame = gui.frame();
         assert_eq!(frame.pixel(50, 100), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_fixed_element_is_clicked_where_it_is_after_scrolling() {
+        struct Fixed;
+        impl Loader for Fixed {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(
+                    b"<div style='position:fixed;top:0;left:0;width:300px;height:100px' \
+                    onclick=\"location.href='/next'\">go</div>\
+                    <div style='height:3000px'>tall</div>"
+                        .to_vec(),
+                )
+            }
+        }
+        let mut gui = Gui::new(800, 600, "https://example.test/", &mut Fixed);
+        gui.handle(Event::Key(Key::End), &mut Fixed);
+        assert!(gui.scroll > 0);
+        gui.handle(Event::Click(20, CHROME_HEIGHT + 20), &mut Fixed);
+        assert_eq!(gui.browser.url, "https://example.test/next");
     }
 }

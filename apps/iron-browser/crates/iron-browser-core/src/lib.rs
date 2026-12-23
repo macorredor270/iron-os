@@ -18,6 +18,7 @@ pub mod forms;
 pub mod gui;
 pub mod scripts;
 pub mod text;
+pub mod websocket;
 
 pub use iron_css as css;
 pub use iron_dom as dom;

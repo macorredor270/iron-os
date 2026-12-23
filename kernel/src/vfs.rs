@@ -12,7 +12,12 @@
 
 extern crate alloc;
 
+use crate::cred::{Cred, KEEP, W, X};
 use crate::errno::*;
+use crate::inotify::{
+    self, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM,
+    IN_MOVED_TO,
+};
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -74,6 +79,8 @@ pub enum Node {
     File(Vec<u8>),
     Symlink(String),
     Device(Device),
+    /// The name of a bound `AF_UNIX` socket, by its registry number.
+    Socket(u64),
 }
 
 #[derive(Debug)]
@@ -111,6 +118,7 @@ pub enum EntryType {
     File = 8,
     Symlink = 10,
     CharDevice = 2,
+    Socket = 12,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -124,6 +132,25 @@ pub struct FileSystem {
     inodes: BTreeMap<Ino, Inode>,
     next: Ino,
     clock: fn() -> u64,
+    /// Who the current operation is for. `None` is root and the kernel itself.
+    pub actor: Option<alloc::sync::Arc<Cred>>,
+}
+
+/// Clears set-user-id, and set-group-id where it means execution.
+fn drop_set_id(permissions: &mut u32) {
+    *permissions &= !0o4000;
+    if *permissions & 0o010 != 0 {
+        *permissions &= !0o2000;
+    }
+}
+
+/// Changes are refused once the machine is going down (see `power`).
+fn writable() -> Result<()> {
+    if crate::power::writes_stopped() {
+        Err(-crate::errno::EROFS)
+    } else {
+        Ok(())
+    }
 }
 
 impl FileSystem {
@@ -146,11 +173,77 @@ impl FileSystem {
             inodes,
             next: ROOT + 1,
             clock,
+            actor: None,
         }
     }
 
     pub fn inode(&self, ino: Ino) -> Result<&Inode> {
         self.inodes.get(&ino).ok_or(ENOENT)
+    }
+
+    /// The one permission check: may the actor use `ino` in the `mask` ways?
+    pub fn access(&self, ino: Ino, mask: u32) -> Result<()> {
+        let Some(cred) = &self.actor else {
+            return Ok(());
+        };
+        let inode = self.inode(ino)?;
+        if cred.permits(inode.permissions, inode.uid, inode.gid, mask) {
+            Ok(())
+        } else {
+            Err(EACCES)
+        }
+    }
+
+    /// Changing what a directory holds: write and search on it, and in a
+    /// sticky one only the owner of the entry or of the directory.
+    fn may_remove(&self, parent: Ino, ino: Ino) -> Result<()> {
+        self.access(parent, W | X)?;
+        if let Some(cred) = &self.actor {
+            let directory = self.inode(parent)?;
+            if directory.permissions & 0o1000 != 0
+                && cred.fsuid != directory.uid
+                && cred.fsuid != self.inode(ino)?.uid
+            {
+                return Err(EPERM);
+            }
+        }
+        Ok(())
+    }
+
+    fn owns(&self, ino: Ino) -> Result<()> {
+        match &self.actor {
+            Some(cred) if cred.fsuid != self.inode(ino)?.uid => Err(EPERM),
+            _ => Ok(()),
+        }
+    }
+
+    /// `chown`; `KEEP` leaves an id as it is. Only root gives files away, the
+    /// owner may move one to a group of theirs.
+    pub fn chown(&mut self, ino: Ino, uid: u32, gid: u32) -> Result<()> {
+        writable()?;
+        let inode = self.inode(ino)?;
+        if let Some(cred) = &self.actor {
+            let owner = cred.fsuid == inode.uid;
+            if (uid != KEEP && !(owner && uid == inode.uid))
+                || (gid != KEEP && !(owner && cred.in_group(gid)))
+            {
+                return Err(EPERM);
+            }
+        }
+        let now = (self.clock)();
+        let inode = self.inode_mut(ino)?;
+        if uid != KEEP {
+            inode.uid = uid;
+        }
+        if gid != KEEP {
+            inode.gid = gid;
+        }
+        if matches!(inode.node, Node::File(_)) && (uid != KEEP || gid != KEEP) {
+            drop_set_id(&mut inode.permissions);
+        }
+        inode.modified = now;
+        inotify::inode_changed(self, ino, IN_ATTRIB);
+        Ok(())
     }
 
     fn inode_mut(&mut self, ino: Ino) -> Result<&mut Inode> {
@@ -208,9 +301,11 @@ impl FileSystem {
                 return Err(ENAMETOOLONG);
             }
             if name == ".." {
+                self.access(current, X)?;
                 current = self.inode(current)?.parent;
                 continue;
             }
+            self.access(current, X)?;
             let next = *self.children(current)?.get(name).ok_or(ENOENT)?;
             if let Node::Symlink(target) = &self.inode(next)?.node
                 && (!last || follow)
@@ -260,7 +355,21 @@ impl FileSystem {
         if self.children(parent)?.contains_key(name) {
             return Err(EEXIST);
         }
+        self.access(parent, W | X)?;
         let directory = matches!(node, Node::Directory(_));
+        let mut permissions = permissions & 0o7777;
+        let (uid, mut gid) = self
+            .actor
+            .as_ref()
+            .map_or((0, 0), |cred| (cred.fsuid, cred.fsgid));
+        // A set-group-id directory hands its group down.
+        let above = self.inode(parent)?;
+        if above.permissions & 0o2000 != 0 {
+            gid = above.gid;
+            if directory {
+                permissions |= 0o2000;
+            }
+        }
         let ino = self.next;
         self.next += 1;
         let now = (self.clock)();
@@ -268,9 +377,9 @@ impl FileSystem {
             ino,
             Inode {
                 node,
-                permissions: permissions & 0o7777,
-                uid: 0,
-                gid: 0,
+                permissions,
+                uid,
+                gid,
                 links: if directory { 2 } else { 1 },
                 modified: now,
                 parent: if directory { parent } else { 0 },
@@ -286,12 +395,25 @@ impl FileSystem {
     }
 
     /// Creates a node at `path`; `EEXIST` if the name is taken.
+    /// Name under which `directory` holds `ino`, if it does.
+    pub fn name_in(&self, directory: Ino, ino: Ino) -> Option<String> {
+        self.children(directory)
+            .ok()?
+            .iter()
+            .find(|(_, child)| **child == ino)
+            .map(|(name, _)| name.clone())
+    }
+
     pub fn create(&mut self, start: Ino, path: &str, node: Node, permissions: u32) -> Result<Ino> {
+        writable()?;
         let (parent, name) = self.lookup_parent(start, path)?;
         if name == "." || name == ".." {
             return Err(EEXIST);
         }
-        self.insert(parent, name, node, permissions)
+        let ino = self.insert(parent, name, node, permissions)?;
+        let directory = if self.is_directory(ino) { IN_ISDIR } else { 0 };
+        inotify::entry_changed(parent, name, IN_CREATE | directory, 0);
+        Ok(ino)
     }
 
     pub fn mkdir(&mut self, start: Ino, path: &str, permissions: u32) -> Result<Ino> {
@@ -340,14 +462,20 @@ impl FileSystem {
 
     /// Removes a non-directory name (`unlink`).
     pub fn unlink(&mut self, start: Ino, path: &str) -> Result<()> {
+        writable()?;
         let (parent, name) = self.lookup_parent(start, path)?;
         let ino = *self.children(parent)?.get(name).ok_or(ENOENT)?;
         if self.is_directory(ino) {
             return Err(EISDIR);
         }
+        self.may_remove(parent, ino)?;
         self.children_mut(parent)?.remove(name);
         self.inode_mut(parent)?.modified = (self.clock)();
         self.release(ino);
+        inotify::entry_changed(parent, name, IN_DELETE, 0);
+        if !self.inodes.contains_key(&ino) {
+            inotify::inode_removed(ino);
+        }
         Ok(())
     }
 
@@ -367,6 +495,7 @@ impl FileSystem {
         if ino == ROOT {
             return Err(EBUSY);
         }
+        self.may_remove(parent, ino)?;
         if !self.children(ino)?.is_empty() {
             return Err(ENOTEMPTY);
         }
@@ -376,6 +505,8 @@ impl FileSystem {
         parent_inode.links -= 1;
         parent_inode.modified = now;
         self.inodes.remove(&ino);
+        inotify::inode_removed(ino);
+        inotify::entry_changed(parent, name, IN_DELETE | IN_ISDIR, 0);
         Ok(())
     }
 
@@ -396,6 +527,7 @@ impl FileSystem {
 
     /// Moves `from` to `to`, replacing a compatible existing target.
     pub fn rename(&mut self, start: Ino, from: &str, to: &str) -> Result<()> {
+        writable()?;
         let (old_parent, old_name) = self.lookup_parent(start, from)?;
         let (new_parent, new_name) = self.lookup_parent(start, to)?;
         if [old_name, new_name]
@@ -409,10 +541,13 @@ impl FileSystem {
         if directory && self.is_ancestor(ino, new_parent) {
             return Err(EINVAL); // moving a directory inside itself
         }
+        self.may_remove(old_parent, ino)?;
+        self.access(new_parent, W | X)?;
         if let Some(&existing) = self.children(new_parent)?.get(new_name) {
             if existing == ino {
                 return Ok(());
             }
+            self.may_remove(new_parent, existing)?;
             match (directory, self.is_directory(existing)) {
                 (true, false) => return Err(ENOTDIR),
                 (false, true) => return Err(EISDIR),
@@ -438,6 +573,12 @@ impl FileSystem {
         }
         self.inode_mut(old_parent)?.modified = now;
         self.inode_mut(new_parent)?.modified = now;
+        // Both halves of a rename share a cookie.
+        let cookie = ino as u32;
+        let kind = if directory { IN_ISDIR } else { 0 };
+        inotify::entry_changed(old_parent, old_name, IN_MOVED_FROM | kind, cookie);
+        inotify::entry_changed(new_parent, new_name, IN_MOVED_TO | kind, cookie);
+        inotify::inode_changed(self, ino, IN_MOVE_SELF);
         Ok(())
     }
 
@@ -474,8 +615,14 @@ impl FileSystem {
 
     /// Writes a regular file at `offset`, growing it (holes read as zeros).
     pub fn write(&mut self, ino: Ino, offset: u64, bytes: &[u8]) -> Result<usize> {
+        writable()?;
         let now = (self.clock)();
+        // Rewriting a program takes its set-id bits away (not for root).
+        let unprivileged = self.actor.is_some();
         let inode = self.inode_mut(ino)?;
+        if unprivileged {
+            drop_set_id(&mut inode.permissions);
+        }
         match &mut inode.node {
             Node::File(data) => {
                 let end = (offset as usize)
@@ -488,6 +635,7 @@ impl FileSystem {
                 }
                 data[offset as usize..end].copy_from_slice(bytes);
                 inode.modified = now;
+                inotify::inode_changed(self, ino, IN_MODIFY);
                 Ok(bytes.len())
             }
             Node::Directory(_) => Err(EISDIR),
@@ -496,6 +644,7 @@ impl FileSystem {
     }
 
     pub fn truncate(&mut self, ino: Ino, length: u64) -> Result<()> {
+        writable()?;
         if length as usize > FILE_MAX {
             return Err(EFBIG);
         }
@@ -505,6 +654,7 @@ impl FileSystem {
             Node::File(data) => {
                 data.resize(length as usize, 0);
                 inode.modified = now;
+                inotify::inode_changed(self, ino, IN_MODIFY);
                 Ok(())
             }
             Node::Directory(_) => Err(EISDIR),
@@ -519,6 +669,7 @@ impl FileSystem {
             Node::File(data) => (S_IFREG, data.len() as u64, 0),
             Node::Symlink(target) => (S_IFLNK, target.len() as u64, 0),
             Node::Device(device) => (S_IFCHR, 0, device.rdev()),
+            Node::Socket(_) => (0o140000, 0, 0),
         };
         Ok(Stat {
             ino,
@@ -532,15 +683,27 @@ impl FileSystem {
         })
     }
 
-    pub fn chmod(&mut self, ino: Ino, permissions: u32) -> Result<()> {
+    pub fn chmod(&mut self, ino: Ino, mut permissions: u32) -> Result<()> {
+        writable()?;
+        self.owns(ino)?;
+        // Set-group-id is only for members of the file's group.
+        if let Some(cred) = &self.actor
+            && !cred.in_group(self.inode(ino)?.gid)
+        {
+            permissions &= !0o2000;
+        }
         let now = (self.clock)();
         let inode = self.inode_mut(ino)?;
         inode.permissions = permissions & 0o7777;
         inode.modified = now;
+        inotify::inode_changed(self, ino, IN_ATTRIB);
         Ok(())
     }
 
     pub fn touch(&mut self, ino: Ino) -> Result<()> {
+        if self.owns(ino).is_err() {
+            self.access(ino, W)?;
+        }
         let now = (self.clock)();
         self.inode_mut(ino)?.modified = now;
         Ok(())
@@ -566,6 +729,7 @@ impl FileSystem {
                 Node::File(_) => EntryType::File,
                 Node::Symlink(_) => EntryType::Symlink,
                 Node::Device(_) => EntryType::CharDevice,
+                Node::Socket(_) => EntryType::Socket,
             };
             list.push(DirEntry {
                 name: name.clone(),
@@ -636,6 +800,8 @@ pub fn init(clock: fn() -> u64) {
         ("/dev/input", 0o755),
         ("/dev/pts", 0o755),
         ("/etc", 0o755),
+        // Contents are synthesised by `files::proc`.
+        ("/proc", 0o555),
         ("/home", 0o755),
         ("/root", 0o700),
         ("/tmp", 0o1777),
@@ -656,10 +822,11 @@ pub fn init(clock: fn() -> u64) {
         ("ptmx", Device::Ptmx),
     ] {
         let path = alloc::format!("/dev/{name}");
-        let permissions = if device == Device::Console {
-            0o620
-        } else {
-            0o666
+        let permissions = match device {
+            Device::Console => 0o620,
+            // The screen and raw input are root's.
+            Device::Framebuffer | Device::Mouse => 0o660,
+            _ => 0o666,
         };
         let _ = fs.create(ROOT, &path, Node::Device(device), permissions);
     }
