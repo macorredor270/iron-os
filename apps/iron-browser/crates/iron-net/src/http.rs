@@ -2,7 +2,7 @@
 //! chunked bodies, cookies and charset conversion to UTF-8.
 
 use crate::cache::{self, HttpCache, Lookup};
-use crate::tls::{self, Config, Ticket, TlsError, TlsStream, Transport, readable, run};
+use crate::tls::{self, Config, Ticket, TlsError, TlsStream, Transport, readable, run, send};
 use crate::url::Url;
 use crate::websocket::{self, WebSocket};
 use crate::x509::RootStore;
@@ -11,10 +11,13 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::task::Wake;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
 /// What a platform provides: TCP connections, randomness and the time.
@@ -364,8 +367,47 @@ pub struct Client<P: Platform> {
 }
 
 const MAX_IDLE: usize = 6;
-/// Longest one request of a `Pending` may take, so none waits for ever.
-const HOP_SECONDS: i64 = 120;
+/// Seconds a `Pending` request may go without progress in each phase, and
+/// in all.
+const CONNECT_SECONDS: i64 = 30;
+const TLS_SECONDS: i64 = 30;
+const RESPONSE_SECONDS: i64 = 60;
+const BODY_IDLE_SECONDS: i64 = 30;
+const TOTAL_SECONDS: i64 = 600;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Connect,
+    Tls,
+    /// Sending the request and waiting for the headers.
+    Response,
+    Body,
+}
+
+/// What a request in flight tells its `Pending`.
+struct Status {
+    phase: Cell<Phase>,
+    /// Bumped on every read or partial write.
+    progress: Cell<u32>,
+    fd: Cell<i32>,
+    write: Cell<bool>,
+}
+
+impl Status {
+    fn advance(&self) {
+        // Headers trickling in do not extend their limit.
+        if self.phase.get() != Phase::Response {
+            self.progress.set(self.progress.get().wrapping_add(1));
+        }
+    }
+}
+
+struct Woken(AtomicBool);
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 const MAX_TICKETS: usize = 16;
 /// Servers and NATs drop quiet connections without saying so.
 const IDLE_SECONDS: i64 = 30;
@@ -381,8 +423,8 @@ struct Idle<C: Transport> {
 }
 
 struct Failed {
-    /// The connect itself failed.
-    unconnected: bool,
+    /// A TLS ticket that was never offered, to keep.
+    ticket: Option<Box<Ticket>>,
     /// `Set-Cookie` values of a response whose body failed.
     cookies: Vec<String>,
     /// Nothing came back: a reused connection may simply have been closed.
@@ -421,7 +463,15 @@ impl<P: Platform> Client<P> {
 
     /// GET (or POST with `body`) following redirects.
     pub fn fetch(&mut self, url: &Url, body: Option<Body>) -> Result<Response, String> {
-        let mut pending = self.start_with(url, body, false);
+        let post = body.map(|b| {
+            (
+                b.method.to_string(),
+                b.content_type.to_string(),
+                b.data.to_vec(),
+                b.headers.to_vec(),
+            )
+        });
+        let mut pending = self.pending(url, post, false);
         loop {
             if let Some(result) = pending.poll(self) {
                 return result;
@@ -432,25 +482,25 @@ impl<P: Platform> Client<P> {
     /// A GET that advances with `Pending::poll`; dropping it closes its
     /// connection. Name resolution and sends still block.
     pub fn start(&mut self, url: &Url) -> Pending<P::Conn> {
-        self.start_with(url, None, true)
+        self.pending(url, None, true)
     }
 
-    fn start_with(&mut self, url: &Url, body: Option<Body>, step: bool) -> Pending<P::Conn> {
+    /// Like `start`, with a method, body and headers (forms, XHR).
+    pub fn start_request(&mut self, url: &Url, post: Option<Post>) -> Pending<P::Conn> {
+        self.pending(url, post, true)
+    }
+
+    fn pending(&mut self, url: &Url, post: Option<Post>, step: bool) -> Pending<P::Conn> {
         let mut p = Pending {
             url: url.clone(),
-            post: body.map(|b| {
-                (
-                    b.method.to_string(),
-                    b.content_type.to_string(),
-                    b.data.to_vec(),
-                    b.headers.to_vec(),
-                )
-            }),
+            post,
             redirects: 0,
             partition: self.partition.clone(),
             cached: None,
             now: None,
             step,
+            started: self.platform.now(),
+            woken: false,
             hop: None,
             done: None,
         };
@@ -565,14 +615,23 @@ impl<P: Platform> Client<P> {
         let method = p.post.as_ref().map_or("GET", |b| b.0.as_str());
         let extra = p.cached.as_ref().map_or("", |c| c.2.as_str());
         let bytes = self.request_bytes(url, method, p.post.as_ref(), extra);
-        let connecting = Rc::new(Cell::new(!reused && step));
+        let status = Rc::new(Status {
+            phase: Cell::new(if reused {
+                Phase::Response
+            } else {
+                Phase::Connect
+            }),
+            progress: Cell::new(0),
+            fd: Cell::new(fd),
+            write: Cell::new(false),
+        });
         let head = method == "HEAD";
         p.hop = Some(Hop {
-            net: Box::pin(network(link, bytes, head, step, connecting.clone())),
-            fd,
-            connecting,
+            net: Box::pin(network(link, bytes, head, step, status.clone())),
+            status,
+            seen: (Phase::Connect, 0),
+            since: now,
             reused,
-            deadline: now.map(|n| n + HOP_SECONDS),
         });
     }
 
@@ -628,14 +687,14 @@ impl<P: Platform> Client<P> {
         let mut raw = match out {
             Ok(raw) => raw,
             Err(f) => {
+                if let (Some(ticket), Some(partition)) = (f.ticket, &p.partition) {
+                    self.tickets.push((partition.clone(), p.url.port, *ticket));
+                }
                 for v in &f.cookies {
                     self.cookies.store(&p.url, v);
                 }
                 if reused && f.unanswered {
                     self.send(p, false, p.step);
-                } else if f.unconnected {
-                    // The blocking connect tries every address of the host.
-                    self.send(p, false, false);
                 } else {
                     p.done = Some(Err(f.error));
                 }
@@ -810,7 +869,8 @@ impl<P: Platform> Client<P> {
 
 /// What a fresh HTTPS connection needs: roots, time, randomness, ticket.
 type Handshake = (Rc<RootStore>, Option<i64>, [u8; 96], Option<Ticket>);
-type Post = (String, String, Vec<u8>, Vec<(String, String)>);
+/// Method, content type, body and extra headers of a request.
+pub type Post = (String, String, Vec<u8>, Vec<(String, String)>);
 
 /// Wraps a connected socket, running the TLS handshake for HTTPS.
 async fn secure<C: Transport>(
@@ -863,11 +923,11 @@ async fn network<C: Transport>(
     bytes: Vec<u8>,
     head_only: bool,
     step: bool,
-    connecting: Rc<Cell<bool>>,
+    flight: Rc<Status>,
 ) -> Result<Raw<C>, Failed> {
     let failed = |unanswered, error| Failed {
         unanswered,
-        unconnected: false,
+        ticket: None,
         cookies: Vec::new(),
         error,
     };
@@ -875,25 +935,43 @@ async fn network<C: Transport>(
         Link::Idle(conn) => conn,
         Link::New(mut socket, target, tls) => {
             if step {
-                poll_fn(|_| match socket.connected() {
-                    Ok(true) => Poll::Ready(Ok(())),
-                    Ok(false) => Poll::Pending,
-                    Err(e) => Poll::Ready(Err(e)),
+                let up = poll_fn(|_| {
+                    let up = socket.connected();
+                    flight.fd.set(socket.descriptor());
+                    flight.write.set(socket.wants_write());
+                    match up {
+                        Ok(true) => Poll::Ready(Ok(())),
+                        Ok(false) => Poll::Pending,
+                        Err(e) => Poll::Ready(Err(e)),
+                    }
                 })
-                .await
-                .map_err(|e| Failed {
-                    unconnected: true,
-                    ..failed(false, e)
-                })?;
-                connecting.set(false);
+                .await;
+                flight.write.set(false);
+                if let Err(e) = up {
+                    return Err(Failed {
+                        ticket: tls.and_then(|t| t.3).map(Box::new),
+                        ..failed(false, e)
+                    });
+                }
             }
+            flight.phase.set(Phase::Tls);
             secure(socket, target, tls, step)
                 .await
                 .map_err(|e| failed(false, e))?
         }
     };
+    flight.phase.set(Phase::Response);
     let stream = &mut conn.stream;
-    stream.write_all(&bytes).map_err(|e| failed(true, e))?;
+    flight.write.set(true);
+    match stream {
+        Stream::Plain(c) => send(c, &bytes, step, || flight.advance()).await,
+        Stream::Tls(t) => t
+            .send_async(&bytes, step, || flight.advance())
+            .await
+            .map_err(|e| e.to_string()),
+    }
+    .map_err(|e| failed(true, e))?;
+    flight.write.set(false);
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
@@ -919,6 +997,7 @@ async fn network<C: Transport>(
             ));
         }
     };
+    flight.phase.set(Phase::Body);
     let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or("");
@@ -965,7 +1044,9 @@ async fn network<C: Transport>(
         clean &= status >= 200 && rest.is_empty();
         Vec::new()
     } else if chunked {
-        let (body, ended) = read_chunked(stream, rest, step).await.map_err(&answered)?;
+        let (body, ended) = read_chunked(stream, rest, step, &flight)
+            .await
+            .map_err(&answered)?;
         clean &= ended;
         body
     } else {
@@ -978,6 +1059,7 @@ async fn network<C: Transport>(
                 }
                 break;
             }
+            flight.advance();
             rest.extend_from_slice(&buf[..n]);
             if rest.len() > MAX_BODY {
                 return Err(answered(format!(
@@ -1003,10 +1085,11 @@ async fn network<C: Transport>(
 
 struct Hop<C: Transport> {
     net: Pin<Box<dyn Future<Output = Result<Raw<C>, Failed>>>>,
-    fd: i32,
-    connecting: Rc<Cell<bool>>,
+    status: Rc<Status>,
+    /// Last (phase, progress) seen, and since when it has not changed.
+    seen: (Phase, u32),
+    since: Option<i64>,
     reused: bool,
-    deadline: Option<i64>,
 }
 
 /// A request in flight. Dropping it cancels it and closes its connection.
@@ -1019,6 +1102,9 @@ pub struct Pending<C: Transport> {
     cached: Option<(String, Vec<(String, String)>, String)>,
     now: Option<i64>,
     step: bool,
+    started: Option<i64>,
+    /// The last poll stopped only to let the caller run.
+    woken: bool,
     hop: Option<Hop<C>>,
     done: Option<Result<Response, String>>,
 }
@@ -1030,12 +1116,22 @@ impl<C: Transport + 'static> Pending<C> {
 
     /// The descriptor to wait on; -1 means poll again at once.
     pub fn fd(&self) -> i32 {
-        self.hop.as_ref().map_or(-1, |h| h.fd)
+        match &self.hop {
+            Some(h) if !self.woken => h.status.fd.get(),
+            _ => -1,
+        }
     }
 
-    /// Wait for writability (a connect in progress), not readability.
+    /// Wait for writability, not readability.
     pub fn wants_write(&self) -> bool {
-        self.hop.as_ref().is_some_and(|h| h.connecting.get())
+        self.hop.as_ref().is_some_and(|h| h.status.write.get())
+    }
+
+    /// Still resolving or connecting: poll again soon, whatever `fd` does.
+    pub fn connecting(&self) -> bool {
+        self.hop
+            .as_ref()
+            .is_some_and(|h| h.status.phase.get() == Phase::Connect)
     }
 
     /// Advances without blocking on reads; the result is returned once.
@@ -1048,7 +1144,9 @@ impl<C: Transport + 'static> Pending<C> {
                 return Some(result);
             }
             let hop = self.hop.as_mut()?;
-            let mut cx = Context::from_waker(Waker::noop());
+            let woken = Arc::new(Woken(AtomicBool::new(false)));
+            let waker = Waker::from(woken.clone());
+            let mut cx = Context::from_waker(&waker);
             match hop.net.as_mut().poll(&mut cx) {
                 Poll::Ready(out) => {
                     let reused = hop.reused;
@@ -1056,8 +1154,23 @@ impl<C: Transport + 'static> Pending<C> {
                     client.complete(self, out, reused);
                 }
                 Poll::Pending => {
-                    let late = client.platform.now().zip(hop.deadline);
-                    if late.is_some_and(|(now, end)| now >= end) {
+                    self.woken = woken.0.load(Ordering::Relaxed);
+                    let now = client.platform.now();
+                    let seen = (hop.status.phase.get(), hop.status.progress.get());
+                    if seen != hop.seen {
+                        hop.seen = seen;
+                        hop.since = now;
+                    }
+                    let limit = match seen.0 {
+                        Phase::Connect => CONNECT_SECONDS,
+                        Phase::Tls => TLS_SECONDS,
+                        Phase::Response => RESPONSE_SECONDS,
+                        Phase::Body => BODY_IDLE_SECONDS,
+                    };
+                    let over = |start: Option<i64>, limit| {
+                        now.zip(start).is_some_and(|(n, s)| n - s >= limit)
+                    };
+                    if over(hop.since, limit) || over(self.started, TOTAL_SECONDS) {
                         self.hop = None;
                         return Some(Err(String::from("tiempo de espera agotado")));
                     }
@@ -1076,6 +1189,7 @@ async fn read_chunked<C: Transport>(
     stream: &mut Stream<C>,
     mut data: Vec<u8>,
     step: bool,
+    flight: &Status,
 ) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     let mut buf = [0u8; 16384];
@@ -1086,6 +1200,7 @@ async fn read_chunked<C: Transport>(
             if let Some(i) = find(&data[pos..], b"\r\n") {
                 break pos + i;
             }
+            flight.advance();
             let n = stream.read_step(&mut buf, step).await?;
             if n == 0 {
                 return Err(String::from("respuesta HTTP incompleta"));
@@ -1110,6 +1225,7 @@ async fn read_chunked<C: Transport>(
         }
         let start = line_end + 2;
         while data.len() < start + size + 2 {
+            flight.advance();
             let n = stream.read_step(&mut buf, step).await?;
             if n == 0 {
                 return Err(String::from("respuesta HTTP incompleta"));
@@ -1134,7 +1250,7 @@ const MAX_PER_HOST: usize = 6;
 /// GETs in parallel, keyed by the caller's ids, within those limits.
 pub struct Batch<C: Transport> {
     active: Vec<(u32, Pending<C>, String)>,
-    queued: VecDeque<(u32, Url)>,
+    queued: VecDeque<(u32, Url, Option<Post>)>,
 }
 
 impl<C: Transport> Default for Batch<C> {
@@ -1147,8 +1263,14 @@ impl<C: Transport> Default for Batch<C> {
 }
 
 impl<C: Transport + 'static> Batch<C> {
-    pub fn start<P: Platform<Conn = C>>(&mut self, client: &mut Client<P>, id: u32, url: Url) {
-        self.queued.push_back((id, url));
+    pub fn start<P: Platform<Conn = C>>(
+        &mut self,
+        client: &mut Client<P>,
+        id: u32,
+        url: Url,
+        post: Option<Post>,
+    ) {
+        self.queued.push_back((id, url, post));
         self.fill(client);
     }
 
@@ -1159,8 +1281,8 @@ impl<C: Transport + 'static> Batch<C> {
             let host = &self.queued[i].1.host;
             if self.active.iter().filter(|a| a.2 == *host).count() >= MAX_PER_HOST {
                 i += 1;
-            } else if let Some((id, url)) = self.queued.remove(i) {
-                let pending = client.start(&url);
+            } else if let Some((id, url, post)) = self.queued.remove(i) {
+                let pending = client.start_request(&url, post);
                 self.active.push((id, pending, url.host));
             }
         }
@@ -1183,6 +1305,10 @@ impl<C: Transport + 'static> Batch<C> {
     pub fn clear(&mut self) {
         self.active.clear();
         self.queued.clear();
+    }
+
+    pub fn connecting(&self) -> bool {
+        self.active.iter().any(|a| a.1.connecting())
     }
 
     /// (descriptor or -1, wants writability) of each request in flight.
@@ -1233,11 +1359,18 @@ mod tests {
     #[test]
     fn truncated_chunked_body_is_an_error() {
         for data in [&b"5\r\nho"[..], b"2\r\nho\r\n"] {
+            let status = Status {
+                phase: Cell::new(Phase::Body),
+                progress: Cell::new(0),
+                fd: Cell::new(-1),
+                write: Cell::new(false),
+            };
             assert!(
                 run(read_chunked(
                     &mut Stream::Plain(Closed),
                     data.to_vec(),
-                    false
+                    false,
+                    &status
                 ))
                 .is_err()
             );
@@ -1400,7 +1533,7 @@ mod tests {
         let url = Url::parse("http://a.test/").unwrap();
         let mut pending = client.start(&url);
         assert!(pending.poll(&mut client).is_none());
-        clock.set(HOP_SECONDS);
+        clock.set(RESPONSE_SECONDS);
         assert!(pending.poll(&mut client).unwrap().is_err());
         assert_eq!(closed.get(), 1);
         let cancelled = client.start(&url);
