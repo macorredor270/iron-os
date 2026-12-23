@@ -1482,7 +1482,29 @@ impl Stack {
                     .iter()
                     .filter(|s| matches!(s, Socket::Tcp(t) if t.listener == Some(li)))
                     .count();
-                if in_use >= backlog {
+                // A full backlog drops its most retried half-open connection,
+                // so spoofed SYNs cannot lock real clients out.
+                let stale = self
+                    .sockets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| match s {
+                        Socket::Tcp(t)
+                            if t.listener == Some(li) && t.state == TcpState::SynReceived =>
+                        {
+                            Some((i, (t.retries, u64::MAX - t.retransmit_at)))
+                        }
+                        _ => None,
+                    })
+                    .max_by_key(|&(_, age)| age);
+                if in_use >= backlog
+                    && let Some((i, _)) = stale
+                {
+                    {
+                        self.sockets[i] = Socket::Free;
+                    }
+                }
+                if in_use >= backlog && stale.is_none() {
                     self.tcp_reset(dst, src, dport, sport, seq.wrapping_add(1));
                     return;
                 }
@@ -1554,6 +1576,9 @@ impl Stack {
                     ECONNRESET
                 };
                 t.state = TcpState::Closed;
+                if t.listener.is_some() && !t.syn_acked {
+                    self.sockets[idx] = Socket::Free;
+                }
                 return;
             }
             if t.state == TcpState::SynReceived {
@@ -1561,6 +1586,7 @@ impl Stack {
                     t.snd_una = ack;
                     t.snd_wnd = wnd;
                     t.state = TcpState::Established;
+                    t.syn_acked = true;
                     t.retries = 0;
                     t.retransmit_at = now + t.rto_ms;
                     newly_established = true;
@@ -1744,6 +1770,11 @@ impl Stack {
             }
             t.retries += 1;
             if t.retries > 8 {
+                // Nobody will ever accept a half-open child: free it.
+                if t.state == TcpState::SynReceived {
+                    self.sockets[idx] = Socket::Free;
+                    continue;
+                }
                 t.error = ETIMEDOUT;
                 t.state = TcpState::Closed;
                 continue;
