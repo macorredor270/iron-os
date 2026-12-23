@@ -7,6 +7,8 @@
 
 use super::*;
 
+use iron_css::MAX_TRACKS;
+
 /// Rows the auto-placement scan may create before giving up; a runaway
 /// document would otherwise allocate without bound.
 const MAX_GRID_ROWS: usize = 64;
@@ -39,10 +41,26 @@ struct Slot {
 /// content height. Every item is a block inside its cells; rows are as tall
 /// as their tallest item (or their `grid-template-rows` track).
 pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth: usize) -> i32 {
-    let style = lb.style;
+    let mut style = lb.style;
     let (cx, cy, width) = (lb.content.x, lb.content.y, lb.content.w);
-    let count = style.grid_column_count.max(1) as usize;
     let column_gap = style.flex.gap[1].resolve(width).unwrap_or(0).max(0);
+    if let Some((minimum, fit)) = style.grid_auto_repeat {
+        let room = (width.saturating_add(column_gap)) / minimum.saturating_add(column_gap);
+        let mut columns = (room.max(1) as usize).min(MAX_TRACKS);
+        if fit {
+            let items = classify_children(ctx, node, depth)
+                .iter()
+                .filter(|c| !matches!(c, Child::Abs(_)))
+                .count();
+            columns = columns.min(items.max(1));
+        }
+        style.grid_columns = [GridTrack {
+            length: Length::Auto,
+            fr: 1000,
+        }; MAX_TRACKS];
+        style.grid_column_count = columns as u8;
+    }
+    let count = style.grid_column_count.max(1) as usize;
     let row_gap = style.flex.gap[0].resolve(width).unwrap_or(0).max(0);
 
     // Track widths: fixed lengths first, the rest shared by `fr` factors
@@ -69,8 +87,8 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     } else {
         0
     };
-    let mut widths = [0i32; 6];
-    let mut starts = [0i32; 6];
+    let mut widths = [0i32; MAX_TRACKS];
+    let mut starts = [0i32; MAX_TRACKS];
     let mut x = cx;
     for index in 0..count {
         let track = column(style, index);
@@ -275,8 +293,8 @@ fn row_track(style: ComputedStyle, index: usize) -> GridTrack {
     }
 }
 
-fn span_width(widths: &[i32; 6], col: usize, span: usize, gap: i32) -> i32 {
-    let span = span.max(1).min(6 - col);
+fn span_width(widths: &[i32; MAX_TRACKS], col: usize, span: usize, gap: i32) -> i32 {
+    let span = span.max(1).min(MAX_TRACKS - col);
     let mut total = 0;
     for index in 0..span {
         total += widths[col + index];

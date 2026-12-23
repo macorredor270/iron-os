@@ -159,33 +159,80 @@ fn parse_grid_track(token: &str, em: i32) -> Option<GridTrack> {
     }
 }
 
-/// `grid-template-columns`, including a single `repeat(n, …)`.
-fn parse_grid_tracks(value: &str, em: i32) -> Vec<GridTrack> {
-    let mut tracks = Vec::new();
-    let lower = value.to_ascii_lowercase();
-    let mut repeat: Option<(usize, &str)> = None;
-    if let Some(start) = lower.find("repeat(") {
-        let open = start + "repeat(".len();
-        if let Some(close) = lower[open..].find(')')
-            && let Some((times, list)) = value[open..open + close].split_once(',')
-            && let Some((n, unit)) = parse_number(times.trim())
-            && unit.is_empty()
-        {
-            repeat = Some((((n / 1000).max(0) as usize).min(6), list));
+/// Most tracks an explicit grid keeps.
+pub const MAX_TRACKS: usize = 12;
+
+/// Splits `text` at `separator`s that are outside parentheses.
+fn split_outside(text: &str, separator: impl Fn(char) -> bool) -> Vec<&str> {
+    let mut depth = 0usize;
+    text.split(|c| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
         }
-    }
-    let (times, list) = repeat.unwrap_or((1, value));
-    for _ in 0..times {
-        for token in list.split_whitespace() {
-            if let Some(track) = parse_grid_track(token, em) {
-                tracks.push(track);
-                if tracks.len() == 6 {
-                    return tracks;
+        depth == 0 && separator(c)
+    })
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+    .collect()
+}
+
+/// `name(args)` → `args`, ignoring case.
+fn call<'a>(token: &'a str, name: &str) -> Option<&'a str> {
+    let head = token.get(..name.len())?;
+    head.eq_ignore_ascii_case(name).then_some(())?;
+    token[name.len()..].strip_prefix('(')?.strip_suffix(')')
+}
+
+/// `grid-template-columns` / `-rows`: tracks, `repeat(n, …)` and `minmax()`.
+/// The second value is the minimum track width of `repeat(auto-fill|auto-fit,
+/// …)` and whether it is `auto-fit`; layout then decides the count.
+// shortcut: of `minmax()` only the maximum is used, or the minimum when the
+// maximum is not a length; auto repetition counts its first track only.
+fn parse_grid_tracks(value: &str, em: i32) -> (Vec<GridTrack>, Option<(i32, bool)>) {
+    let track = |token: &str| match call(token, "minmax") {
+        Some(args) => {
+            let (low, high) = args.split_once(',')?;
+            parse_grid_track(high, em).or_else(|| parse_grid_track(low, em))
+        }
+        None => parse_grid_track(token, em),
+    };
+    let mut tracks = Vec::new();
+    for token in split_outside(value, char::is_whitespace) {
+        let Some(args) = call(token, "repeat") else {
+            if tracks.len() < MAX_TRACKS {
+                tracks.extend(track(token));
+            }
+            continue;
+        };
+        let Some((times, list)) = args.split_once(',') else {
+            continue;
+        };
+        let list = split_outside(list, char::is_whitespace);
+        let times = times.trim().to_ascii_lowercase();
+        if times == "auto-fill" || times == "auto-fit" {
+            let minimum = list.first().and_then(|first| {
+                let low = call(first, "minmax")
+                    .and_then(|a| a.split_once(','))
+                    .map_or(*first, |(low, _)| low.trim());
+                parse_length(low, em, false)
+            });
+            if let Some(Length::Px(px)) = minimum {
+                return (Vec::new(), Some((px.max(1), times == "auto-fit")));
+            }
+            continue;
+        }
+        let times = times.parse::<usize>().unwrap_or(0).min(MAX_TRACKS);
+        for _ in 0..times {
+            for token in &list {
+                if tracks.len() < MAX_TRACKS {
+                    tracks.extend(track(token));
                 }
             }
         }
     }
-    tracks
+    (tracks, None)
 }
 
 /// One side of `grid-column`/`grid-row`: a line, a span or `auto`.
@@ -213,7 +260,7 @@ fn grid_line(text: &str) -> Option<GridLine> {
     if !rest.trim().is_empty() || value < 1000 {
         return None;
     }
-    let line = u8::try_from((value / 1000).min(6)).ok()?;
+    let line = u8::try_from((value / 1000).min(MAX_TRACKS as i32)).ok()?;
     Some(if span {
         GridLine::Span(line.max(1))
     } else {
@@ -233,10 +280,15 @@ fn grid_pair(first: &str, second: Option<&str>) -> Option<(u8, u8)> {
         GridLine::Span(lines) => span = lines,
         GridLine::Auto => {}
     }
-    if let Some(second) = second {
+    if second == Some("-1") {
+        // To the last line: layout clamps the span to the column count.
+        span = MAX_TRACKS as u8;
+    } else if let Some(second) = second {
         match grid_line(second)? {
             GridLine::Span(lines) => span = lines,
-            GridLine::Number(end) if start > 0 => span = end.saturating_sub(start).clamp(1, 6),
+            GridLine::Number(end) if start > 0 => {
+                span = end.saturating_sub(start).clamp(1, MAX_TRACKS as u8)
+            }
             _ => {}
         }
     }
@@ -1484,10 +1536,12 @@ pub struct ComputedStyle {
     /// `display: grid`: children are placed in the columns below.
     pub grid_container: bool,
     /// `grid-template-columns` (up to six tracks).
-    pub grid_columns: [GridTrack; 6],
+    pub grid_columns: [GridTrack; MAX_TRACKS],
     pub grid_column_count: u8,
+    /// `repeat(auto-fill | auto-fit, …)` columns: minimum width, `auto-fit`.
+    pub grid_auto_repeat: Option<(i32, bool)>,
     /// `grid-template-rows` (up to six tracks).
-    pub grid_rows: [GridTrack; 6],
+    pub grid_rows: [GridTrack; MAX_TRACKS],
     pub grid_row_count: u8,
     /// `grid-column`/`grid-row`: 1-based start line (0: auto) and span.
     pub grid_column_start: u8,
@@ -1561,9 +1615,10 @@ impl ComputedStyle {
         translate: [Length::Px(0); 2],
         scale: [1000; 2],
         grid_container: false,
-        grid_columns: [GridTrack::AUTO; 6],
+        grid_columns: [GridTrack::AUTO; MAX_TRACKS],
         grid_column_count: 0,
-        grid_rows: [GridTrack::AUTO; 6],
+        grid_auto_repeat: None,
+        grid_rows: [GridTrack::AUTO; MAX_TRACKS],
         grid_row_count: 0,
         grid_column_start: 0,
         grid_column_span: 1,
@@ -1707,19 +1762,20 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             style.display = display;
         }
         "grid-template-columns" => {
-            let tracks = parse_grid_tracks(value, em);
+            let (tracks, auto) = parse_grid_tracks(value, em);
+            style.grid_auto_repeat = auto;
             if !tracks.is_empty() {
-                let count = tracks.len().min(6);
-                style.grid_columns = [GridTrack::AUTO; 6];
+                let count = tracks.len().min(MAX_TRACKS);
+                style.grid_columns = [GridTrack::AUTO; MAX_TRACKS];
                 style.grid_columns[..count].copy_from_slice(&tracks[..count]);
                 style.grid_column_count = count as u8;
             }
         }
         "grid-template-rows" => {
-            let tracks = parse_grid_tracks(value, em);
+            let (tracks, _) = parse_grid_tracks(value, em);
             if !tracks.is_empty() {
-                let count = tracks.len().min(6);
-                style.grid_rows = [GridTrack::AUTO; 6];
+                let count = tracks.len().min(MAX_TRACKS);
+                style.grid_rows = [GridTrack::AUTO; MAX_TRACKS];
                 style.grid_rows[..count].copy_from_slice(&tracks[..count]);
                 style.grid_row_count = count as u8;
             }
@@ -2227,6 +2283,7 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
             style.grid_container = source.grid_container;
             style.grid_columns = source.grid_columns;
             style.grid_column_count = source.grid_column_count;
+            style.grid_auto_repeat = source.grid_auto_repeat;
             style.grid_rows = source.grid_rows;
             style.grid_row_count = source.grid_row_count;
             style.grid_column_start = source.grid_column_start;
@@ -3421,6 +3478,18 @@ mod tests {
 
 #[cfg(test)]
 mod unterminated_tests {
+    #[test]
+    fn grid_tracks_repeat_minmax_and_auto_fill() {
+        let (tracks, auto) = super::parse_grid_tracks("80px repeat(2, minmax(0, 1fr))", 16);
+        assert_eq!((tracks.len(), tracks[2].fr, auto), (3, 1000, None));
+        let (_, auto) = super::parse_grid_tracks("repeat(auto-fit, minmax(200px, 1fr))", 16);
+        assert_eq!(auto, Some((200, true)));
+        assert_eq!(
+            super::parse_grid_tracks("repeat(999999, 1fr)", 16).0.len(),
+            12
+        );
+    }
+
     #[test]
     fn unterminated_block_ending_in_a_multibyte_character() {
         for sheet in ["a { content: 'é", "@media screen { a { b: ñ", "p{}a{€"] {
