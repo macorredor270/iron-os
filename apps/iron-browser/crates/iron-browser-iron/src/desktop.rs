@@ -218,6 +218,7 @@ const REBOOT_MAGIC: (usize, usize) = (0xfee1_dead, 672_274_793);
 const RESTART: usize = 0x0123_4567;
 const POWER_OFF: usize = 0x4321_fedc;
 const EINVAL: isize = 22;
+const EPERM: isize = 1;
 
 /// Makes a change asked for in a file window.
 fn change_files(request: &Request) -> Result<(), String> {
@@ -322,8 +323,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     .ok();
     let (w, h) = (screen.width as i32, screen.height as i32);
     let mut desktop = Desktop::new(w, h);
-    // Bad magic changes nothing: EINVAL says the call exists and we may use it.
-    desktop.set_power(reboot((0, 0), 0) == -EINVAL);
+    // A bad magic number never reboots. Who may not is told so on use.
+    let probe = reboot((0, 0), 0);
+    desktop.set_power(probe == -EINVAL || probe == -EPERM);
     // Without the file, or with bad values in it, the defaults apply.
     if let Ok(bytes) = loader.load(CONFIG) {
         desktop.load_config(String::from_utf8_lossy(&bytes).into_owned());
@@ -522,7 +524,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     };
                     sync();
                     let code = reboot(REBOOT_MAGIC, command);
-                    desktop.notify(&format!("No se pudo reiniciar o apagar ({code})"));
+                    if code == -EPERM {
+                        desktop.notify("Solo el administrador puede reiniciar o apagar");
+                    } else {
+                        desktop.notify(&format!("No se pudo reiniciar o apagar ({code})"));
+                    }
                 }
                 Action::Files(id, Request::List(path)) => {
                     // A newer listing replaces the one still running.

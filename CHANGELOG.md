@@ -4,6 +4,14 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+### Desktop: second look round (rendered on the host only)
+
+- Dithered wallpaper gradient; the large logo is drawn from antialiased
+  outlines and only on an empty workspace.
+- 16 px icons; settings show shortcuts as readable names, with aligned values.
+- A refused reboot or power off (EPERM) is explained instead of failing silently.
+- Fixed: partial repaint left stale pixels around hovered taskbar items.
+
 ### Desktop: modern chrome (rendered on the host only)
 
 - Bars, titles, launcher, menus, file and settings windows use IRON Sans;

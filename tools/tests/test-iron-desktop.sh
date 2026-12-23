@@ -119,7 +119,7 @@ run_case() {
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 10
         monitor "$sock" "screendump $dir/images.ppm"
-        # "Salir" (x 940..1016, taskbar).
+        # "Salir" (x 958..1016, taskbar).
         pointer_to "$sock" 980 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
