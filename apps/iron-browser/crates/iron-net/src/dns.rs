@@ -1,6 +1,7 @@
 //! DNS stub resolver messages (RFC 1035, 3596): A and AAAA queries and answers.
 //! The transport (one UDP datagram each way) is the platform's.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -76,6 +77,21 @@ pub fn connect_order(v6: &[IpAddr], v4: &[IpAddr]) -> Vec<IpAddr> {
         .flatten()
         .copied()
         .collect()
+}
+
+/// Tries each address until one connects; the last error if none does.
+pub fn first_connected<T>(
+    addrs: &[IpAddr],
+    mut connect: impl FnMut(IpAddr) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last = String::from("sin direcciones");
+    for &addr in addrs {
+        match connect(addr) {
+            Ok(c) => return Ok(c),
+            Err(e) => last = alloc::format!("{addr}: {e}"),
+        }
+    }
+    Err(last)
 }
 
 /// A and AAAA addresses in the answer section of a response to query `id`.
@@ -160,6 +176,23 @@ mod tests {
         assert_eq!(parse_answer(&r, 7), Err(DnsError::NotFound));
         let v4 = [IpAddr::V4(Ipv4Addr::LOCALHOST); 2];
         assert_eq!(connect_order(&v6, &v4), [v6[0], v4[0], v4[1]]);
+    }
+
+    #[test]
+    fn falls_back_to_the_next_address() {
+        let addrs = [
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ];
+        let only_v4 = |a: IpAddr| {
+            if a.is_ipv4() {
+                Ok(a)
+            } else {
+                Err(String::from("no"))
+            }
+        };
+        assert_eq!(first_connected(&addrs, only_v4), Ok(addrs[1]));
+        assert!(first_connected(&addrs[..1], only_v4).is_err());
     }
 
     #[test]

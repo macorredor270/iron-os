@@ -2,11 +2,12 @@
 //! from `/dev/urandom`, the system clock and the system root certificates.
 //! Everything above TCP (TLS 1.3, HTTP, cookies) is `iron-net`.
 
+use iron_net::dns;
 use iron_net::http::{Client, Platform};
 use iron_net::tls::Transport;
 use iron_net::x509::RootStore;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ROOTS_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
@@ -28,22 +29,19 @@ impl Platform for LinuxNet {
     type Conn = Tcp;
 
     fn connect(&mut self, host: &str, port: u16) -> Result<Tcp, String> {
-        let addrs: Vec<_> = (host, port)
+        let (v6, v4): (Vec<IpAddr>, Vec<IpAddr>) = (host, port)
             .to_socket_addrs()
             .map_err(|e| format!("no se encuentra {host}: {e}"))?
-            .collect();
-        let mut last = String::from("sin direcciones");
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
-                Ok(s) => {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-                    let _ = s.set_nodelay(true);
-                    return Ok(Tcp(s));
-                }
-                Err(e) => last = format!("{addr}: {e}"),
-            }
-        }
-        Err(format!("no se puede conectar con {host}: {last}"))
+            .map(|a| a.ip())
+            .partition(IpAddr::is_ipv6);
+        dns::first_connected(&dns::connect_order(&v6, &v4), |ip| {
+            let s = TcpStream::connect_timeout(&(ip, port).into(), Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = s.set_nodelay(true);
+            Ok(Tcp(s))
+        })
+        .map_err(|e| format!("no se puede conectar con {host}: {e}"))
     }
 
     fn random(&mut self, buf: &mut [u8]) {
