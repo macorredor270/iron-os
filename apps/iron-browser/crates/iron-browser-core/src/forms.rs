@@ -488,14 +488,7 @@ fn present_images(dom: &mut Document, loaded: &dyn Fn(NodeId) -> bool) {
         .collect();
     for (id, alt) in images {
         if !alt.is_empty() {
-            let text = dom.append(id, NodeKind::Text(format!("[{alt}]")));
-            let node = dom.node_mut(id);
-            node.kind = NodeKind::Element(ElementData {
-                tag: String::from("span"),
-                attributes: Vec::new(),
-                ..ElementData::default()
-            });
-            node.children = alloc::vec![text];
+            dom.append(id, NodeKind::Text(alt));
         }
     }
 }
@@ -575,7 +568,7 @@ mod tests {
         let text = dom.text_content(Document::ROOT);
         assert!(text.contains("[pan rico"), "{text}");
         assert!(text.contains("( )(*)") || text.contains("(*)( )"), "{text}");
-        assert!(text.contains("[logo]"));
+        assert!(text.contains("logo"));
         assert!(!text.contains("1 2"));
         assert_eq!(parse_ref("iron-form:0:7"), Some((0, 7)));
     }
