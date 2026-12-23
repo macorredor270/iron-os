@@ -142,6 +142,15 @@ impl SysEnv for LinuxEnv {
         Ok(String::from(text))
     }
 
+    fn reboot(&mut self, command: u32) -> Result<(), i64> {
+        let result = sys::reboot(command);
+        if result < 0 {
+            Err(result as i64)
+        } else {
+            Ok(())
+        }
+    }
+
     fn uname(&self) -> Result<SysInfo, i64> {
         let u = sys::uname()?;
         Ok(SysInfo {

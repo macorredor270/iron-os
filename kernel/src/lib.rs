@@ -25,6 +25,7 @@ pub mod pic;
 pub mod pipe;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod port;
+pub mod power;
 #[cfg(feature = "alloc")]
 pub mod process;
 #[cfg(feature = "alloc")]

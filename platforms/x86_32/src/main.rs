@@ -394,6 +394,14 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
     };
     puts("[OK] Freestanding Rust kernel running\n");
 
+    // SAFETY: paging is still off.
+    unsafe {
+        iron_core::power::init_acpi(if magic == MULTIBOOT2_MAGIC {
+            boot_info.into()
+        } else {
+            0
+        })
+    };
     match mm::init(boot) {
         Ok(()) => {
             // 4 MiB vector: forces heap growth past its initial 1 MiB.

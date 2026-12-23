@@ -153,6 +153,7 @@ pub enum Sys {
     RtSigreturn,
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
+    Reboot,
     // Sockets (H10).
     Socket,
     Bind,
@@ -835,6 +836,34 @@ fn brk(process: &mut Process, user: &mut dyn UserSpace, requested: u64) -> i64 {
     requested as i64
 }
 
+/// reboot(2). Every process is uid 0 today, so "root only" holds by
+/// construction; sandboxed programs are refused.
+fn reboot(process: &Process, args: [u64; 6]) -> i64 {
+    use crate::power::{self, Action};
+    if process.sandbox.is_active() {
+        return -EPERM;
+    }
+    if args[0] as u32 != 0xfee1_dead
+        || !matches!(
+            args[1] as u32,
+            672_274_793 | 85_072_278 | 369_367_448 | 537_993_216
+        )
+    {
+        return -EINVAL;
+    }
+    let action = match args[2] as u32 {
+        0x0123_4567 => Action::Restart,
+        0x4321_fedc => Action::PowerOff,
+        0xcdef_0123 => Action::Halt,
+        // Ctrl-Alt-Del on/off: nothing to configure.
+        0x89ab_cdef | 0 => return 0,
+        _ => return -EINVAL,
+    };
+    // Comes back only when the disks could not be saved.
+    power::execute(action);
+    -crate::errno::EIO
+}
+
 /// Executes one generic system call.
 pub fn dispatch(
     process: &mut Process,
@@ -848,6 +877,7 @@ pub fn dispatch(
         return Outcome::Return(error);
     }
     let result = match sys {
+        Sys::Reboot => reboot(process, args),
         Sys::Read => files::read(process, user, args[0], args[1], args[2], None),
         Sys::Write => files::write(process, user, args[0], args[1], args[2], None),
         Sys::Readv => files::vectored(process, user, args[0], args[1], args[2], false),

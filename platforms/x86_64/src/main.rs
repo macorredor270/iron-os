@@ -63,6 +63,15 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         halt();
     };
 
+    // SAFETY: entry.asm identity-maps the first 4 GiB until mm::init.
+    unsafe {
+        iron_core::power::init_acpi(if magic == MULTIBOOT2_MAGIC {
+            boot_info_address.into()
+        } else {
+            0
+        })
+    };
+    iron_core::power::set_stop_disks(stop_disks);
     match mm::init(boot) {
         Ok(()) => {
             if memory_self_test() {
@@ -159,6 +168,34 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
     serial::write_str("\n[READY] IRON OS kernel initialized. Entering native terminal.\n");
     let mut console = X86Console;
     iron_core::terminal::run(&mut console, "0.1.0", "x86_64")
+}
+
+/// Before power off: saves /mnt, empties the cache and refuses later writes.
+fn stop_disks() -> bool {
+    if block::info().is_none() {
+        return true;
+    }
+    let saved = match ext2::sync_mounted_vfs() {
+        Err(message) if message != "ext2 is not mounted" => Err(message),
+        _ => match block_cache::flush() {
+            Err(message) if message != "block cache is not initialized" => Err(message),
+            // A device without a flush command has nothing left to write back.
+            _ if block::info().is_some_and(|info| info.2) => block::flush(),
+            _ => Ok(()),
+        },
+    };
+    match saved {
+        Ok(()) => {
+            block::freeze();
+            true
+        }
+        Err(message) => {
+            serial::write_str("[FAIL] Not powering off, disks not saved: ");
+            serial::write_str(message);
+            serial::write_str("\n");
+            false
+        }
+    }
 }
 
 /// Installs Multiboot2 modules into `/bin/<name>`. Their memory is

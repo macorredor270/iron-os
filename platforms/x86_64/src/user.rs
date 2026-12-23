@@ -357,6 +357,7 @@ fn map_number(number: u64) -> Sys {
         43 => Sys::Accept,
         49 => Sys::Bind,
         50 => Sys::Listen,
+        169 => Sys::Reboot,
         288 => Sys::Accept4,
         44 => Sys::Sendto,
         45 => Sys::Recvfrom,

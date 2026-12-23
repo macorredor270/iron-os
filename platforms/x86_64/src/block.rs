@@ -19,6 +19,12 @@ const GUARDIAN_SYSTEM_LBA: u64 = GUARDIAN_ZONE_LBA + GUARDIAN_ZONE_SECTORS;
 const SECTOR_SIZE: u64 = 512;
 
 static GUARDIAN: AtomicBool = AtomicBool::new(false);
+/// Set before power off: no write may start after the last flush.
+static FROZEN: AtomicBool = AtomicBool::new(false);
+
+pub fn freeze() {
+    FROZEN.store(true, Ordering::Release);
+}
 
 // Contadores del despachador: la unidad de las métricas de almacenamiento.
 static READ_OPS: AtomicU64 = AtomicU64::new(0);
@@ -182,6 +188,9 @@ pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<(), &'static str> {
 }
 
 pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
+    if FROZEN.load(Ordering::Acquire) {
+        return Err("disks are stopped for power off");
+    }
     if guarded_range(offset, input.len()) {
         ERRORS.fetch_add(1, Ordering::Relaxed);
         return Err("write into the Guardian protected zone was refused");

@@ -125,6 +125,7 @@ fn map_number(number: u64) -> Sys {
         156 => Sys::Getsid,
         157 => Sys::Setsid,
         160 => Sys::Uname,
+        142 => Sys::Reboot,
         172 => Sys::Getpid,
         173 => Sys::Getppid,
         174 => Sys::Getuid,
