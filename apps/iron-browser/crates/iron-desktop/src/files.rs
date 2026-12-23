@@ -1,5 +1,7 @@
 //! The file manager: a list of the entries of one folder.
 
+use crate::icons;
+use crate::ui::{Line, Mark};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,6 +36,14 @@ pub struct Files {
     mode: Mode,
     message: String,
     loading: bool,
+}
+
+fn picture(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["png", "jpg", "jpeg", "gif", "webp", "svg"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 /// A bound on memory; no real folder is meant to reach it.
@@ -213,9 +223,9 @@ impl Files {
         None
     }
 
-    /// The lines of a `cols` by `rows` window and which one is selected.
-    /// Only those are built, however long the list.
-    pub fn view(&mut self, cols: usize, rows: usize) -> (Vec<String>, Option<usize>) {
+    /// The lines of a window that holds `rows` of them and which one is
+    /// selected. Only those are built, however long the list.
+    pub fn view(&mut self, rows: usize) -> (Vec<Line>, Option<usize>) {
         let visible = rows.saturating_sub(HEADER).max(1);
         self.first = self.first.min(self.selected);
         self.first = self.first.max((self.selected + 1).saturating_sub(visible));
@@ -226,23 +236,24 @@ impl Files {
                 "¿Borrar {}? (s/n)",
                 self.entries.get(self.selected).map_or("", |e| &e.name)
             ),
-            Mode::Browse if self.loading => format!("Cargando.. {}", self.entries.len()),
+            Mode::Browse if self.loading => format!("Cargando… {}", self.entries.len()),
             Mode::Browse if !self.message.is_empty() => self.message.clone(),
-            Mode::Browse => String::from("Intro abre·n nueva·r nombre·d borra"),
+            Mode::Browse => String::from("Intro abrir · N carpeta nueva · R renombrar · D borrar"),
         };
-        let mut out = alloc::vec![self.path.clone(), help];
-        out.extend(
-            self.entries
-                .iter()
-                .skip(self.first)
-                .take(visible)
-                .map(|e| format!("{}{}", e.name, if e.dir { "/" } else { "" })),
-        );
-        for line in &mut out {
-            if let Some((at, _)) = line.char_indices().nth(cols) {
-                line.truncate(at);
-            }
-        }
+        let mut out = alloc::vec![
+            Line::new(self.path.clone(), Mark::Title),
+            Line::new(help, Mark::Help),
+        ];
+        out.extend(self.entries.iter().skip(self.first).take(visible).map(|e| {
+            let icon = if e.dir {
+                &icons::FOLDER
+            } else if picture(&e.name) {
+                &icons::IMAGE
+            } else {
+                &icons::TEXT
+            };
+            Line::new(e.name.clone(), Mark::Row(Some(icon)))
+        }));
         let selected = (!self.entries.is_empty()).then(|| self.selected - self.first + HEADER);
         (out, selected)
     }

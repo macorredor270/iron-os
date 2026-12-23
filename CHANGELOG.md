@@ -6,6 +6,13 @@ All notable changes to IRON OS. Dates are UTC.
 
 ### Added
 
+- Desktop chrome: bars, titles, launcher, menus, file and settings windows use IRON Sans;
+  the terminal keeps the monospace font.
+- Rounded items, popups and list selection; minimize and close sit inside the
+  taskbar item; settings with Spanish labels, groups and colour swatches; file
+  and launcher icons.
+- Cached wallpaper (gradient, accent glow, logo). `degradado` now defaults to
+  `#1D2233`; `degradado = no` gives the flat colour.
 - **IRON Browser: WebSocket y lenguaje.** Los scripts tienen `WebSocket` (cada interfaz debe aportar la conexión en `Loader`); las cachés de imágenes y CSS se separan por sitio; `iron-js` admite campos y métodos `#privados` (sin privacidad real) y añade `WeakMap`, `WeakSet`, `WeakRef`, `Reflect`, `Promise.allSettled` y `finally`.
 - **IRON Browser: datos binarios, eventos y observadores.** `ArrayBuffer`, los arrays tipados (incluidos `BigInt64Array`/`BigUint64Array`) y `DataView` comparten bytes y comprueban los límites; `addEventListener` admite captura, `once`, `passive` y `AbortSignal`, y funcionan `stopPropagation`/`stopImmediatePropagation`; `MutationObserver` entrega los cambios como microtareas.
 - Red para PC reales en x86-64 (sin probar): driver propio Intel gigabit (8254x y 82583V, descriptores clásicos, por sondeo), usado solo si no hay VirtIO. No incluye el 82574L (`10d3`, el e1000e de QEMU, sin confirmar en documentación de Intel) ni I217/I219/I225.

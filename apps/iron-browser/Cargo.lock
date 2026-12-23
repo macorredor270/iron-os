@@ -48,6 +48,7 @@ name = "iron-desktop"
 version = "0.1.0"
 dependencies = [
  "iron-browser-core",
+ "iron-font",
  "iron-layout",
  "iron-paint",
 ]
