@@ -626,21 +626,14 @@ impl<T: Transport> TlsStream<T> {
         }
     }
 
-    /// Reads decrypted application data; `Ok(0)` at close_notify or EOF.
+    /// Reads decrypted application data; `Ok(0)` only at close_notify. A bare
+    /// TCP close is an error: it may be an attacker truncating the data.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
         while self.plain_pos >= self.plain.len() {
             if self.closed {
                 return Ok(0);
             }
-            let (kind, data) = match self.read_record() {
-                Ok(r) => r,
-                // Many servers just close the TCP connection.
-                Err(TlsError::Io(_)) => {
-                    self.closed = true;
-                    return Ok(0);
-                }
-                Err(e) => return Err(e),
-            };
+            let (kind, data) = self.read_record()?;
             match kind {
                 CONTENT_APPDATA => {
                     self.plain = data;
@@ -659,6 +652,11 @@ impl<T: Transport> TlsStream<T> {
                         let len = ((self.hs_buf[1] as usize) << 16)
                             | ((self.hs_buf[2] as usize) << 8)
                             | self.hs_buf[3] as usize;
+                        if len > 1 << 17 {
+                            return Err(TlsError::Protocol(
+                                "mensaje de handshake demasiado grande",
+                            ));
+                        }
                         if self.hs_buf.len() < 4 + len {
                             break;
                         }
@@ -773,6 +771,37 @@ mod tests {
 
     /// RFC 8448 §3 (simple 1-RTT handshake): key schedule from the X25519
     /// shared secret and the ClientHello/ServerHello transcript hash.
+    struct Closed;
+    impl Transport for Closed {
+        fn read(&mut self, _: &mut [u8]) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn write_all(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn eof_without_close_notify_is_an_error() {
+        let mut t = TlsStream {
+            io: Closed,
+            raw: Vec::new(),
+            read_prot: None,
+            write_prot: None,
+            plain: Vec::new(),
+            plain_pos: 0,
+            hs_buf: Vec::new(),
+            closed: false,
+            info: SessionInfo {
+                suite: Suite::Aes128Gcm,
+                alpn: None,
+                subject: None,
+                issuer_chain: Vec::new(),
+            },
+        };
+        assert!(matches!(t.read(&mut [0; 8]), Err(TlsError::Io(_))));
+    }
+
     #[test]
     fn rfc8448_handshake_secrets() {
         let h = HashAlg::Sha256;

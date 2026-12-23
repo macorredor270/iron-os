@@ -379,6 +379,9 @@ impl<P: Platform> Client<P> {
             while rest.len() < want {
                 let n = stream.read(&mut buf)?;
                 if n == 0 {
+                    if length.is_some() {
+                        return Err(String::from("respuesta HTTP incompleta"));
+                    }
                     break;
                 }
                 rest.extend_from_slice(&buf[..n]);
@@ -426,7 +429,7 @@ fn read_chunked<C: Transport>(
             }
             let n = stream.read(&mut buf)?;
             if n == 0 {
-                return Ok(body); // truncated: keep what arrived
+                return Err(String::from("respuesta HTTP incompleta"));
             }
             data.extend_from_slice(&buf[..n]);
         };
@@ -440,8 +443,7 @@ fn read_chunked<C: Transport>(
         while data.len() < start + size + 2 {
             let n = stream.read(&mut buf)?;
             if n == 0 {
-                body.extend_from_slice(&data[start..data.len().min(start + size)]);
-                return Ok(body);
+                return Err(String::from("respuesta HTTP incompleta"));
             }
             data.extend_from_slice(&buf[..n]);
         }
@@ -483,6 +485,23 @@ mod tests {
         zlib.extend_from_slice(&iron_image::inflate::adler32(b"hola").to_be_bytes());
         assert_eq!(decode_body(Some("Deflate"), zlib).unwrap(), b"hola");
         assert!(decode_body(Some("gzip"), b"not gzip".to_vec()).is_err());
+    }
+
+    struct Closed;
+    impl Transport for Closed {
+        fn read(&mut self, _: &mut [u8]) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn write_all(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn truncated_chunked_body_is_an_error() {
+        for data in [&b"5\r\nho"[..], b"2\r\nho\r\n"] {
+            assert!(read_chunked(&mut Stream::Plain(Closed), data.to_vec()).is_err());
+        }
     }
 
     #[test]
