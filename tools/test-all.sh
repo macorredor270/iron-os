@@ -58,7 +58,7 @@ for t in storage ext2 ext2-ahci ext2-nvme ext2-part ext2-blocksizes ext2-multigr
     "$ROOT/tools/tests/test-$t.sh"
 done
 # Processes, networking and graphics; iron-net needs Internet on the host.
-for t in dynamic-elf epoll job-control net-server h9-node iron-gui iron-desktop iron-net; do
+for t in dynamic-elf epoll job-control net-server h9-node iron-gui iron-desktop iron-net usb-input; do
     "$ROOT/tools/tests/test-$t.sh"
 done
 echo "All boot tests, terminal tests and cross-architecture builds passed (see SKIP lines above, if any)."

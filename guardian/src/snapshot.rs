@@ -267,6 +267,12 @@ fn check_store() -> Result<()> {
 }
 
 pub fn list() {
+    if let Err(message) = check_store() {
+        puts("  ");
+        puts(message);
+        puts("\n");
+        return;
+    }
     for slot in 0..SLOTS {
         puts("  slot ");
         put_dec(slot + 1);
@@ -425,6 +431,7 @@ fn announce(regions: &[(u64, u64)], table_differs: bool) {
 /// verified and listed before the first write, and only `confirmed` writes.
 /// The snapshot is never modified, so an interrupted restore is repeated.
 pub fn restore(sequence: u32, confirmed: bool) -> Result<()> {
+    check_store()?;
     let slot = (0..SLOTS)
         .find(|&slot| header(slot).is_ok_and(|h| h.sequence == sequence))
         .ok_or("no such snapshot")?;
