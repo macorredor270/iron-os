@@ -321,3 +321,19 @@ fn functions_see_siblings_declared_later() {
         )
         .unwrap();
 }
+
+#[test]
+fn super_spread_and_object_rest() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "class A { constructor(a, b) { this.s = a + b } }\
+             class B extends A { constructor(...x) { super(...x) } }\
+             if (new B(1, 2).s !== 3) throw 'super';\
+             var {a, ...r} = {a: 1, b: 2}; if (r.b !== 2 || 'a' in r) throw 'rest';",
+        )
+        .unwrap();
+}
