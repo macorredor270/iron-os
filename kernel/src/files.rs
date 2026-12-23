@@ -93,6 +93,8 @@ pub struct OpenFile {
     inotify: Option<Arc<crate::inotify::Inotify>>,
     /// A network socket (H10); closed when the last descriptor goes away.
     socket: Option<Arc<SocketHandle>>,
+    /// An `AF_UNIX` socket, from `socket` or `socketpair`.
+    unix: Option<Arc<sockets::unix::Sock>>,
     /// Holds the display in graphics mode while `/dev/fb0` is open (B7).
     #[allow(dead_code)] // kept for its Drop (leaves graphics mode)
     fb: Option<Arc<FbHandle>>,
@@ -174,6 +176,7 @@ impl Files {
             pty: None,
             pty_master: false,
             duplex: None,
+            unix: None,
             snapshot: None,
             socket: None,
             fb: None,
@@ -371,6 +374,7 @@ pub fn openat(
                 pty: None,
                 pty_master: false,
                 duplex: None,
+                unix: None,
                 snapshot: Some(snapshot),
                 socket: None,
                 fb: None,
@@ -422,6 +426,7 @@ pub fn openat(
             }
             match &inode.node {
                 Node::Symlink(_) => return Err(ELOOP),
+                Node::Socket(_) => return Err(ENXIO),
                 Node::Directory(_) if writing => return Err(EISDIR),
                 node if flags & o_directory != 0 && !matches!(node, Node::Directory(_)) => {
                     return Err(ENOTDIR);
@@ -457,6 +462,7 @@ pub fn openat(
             pty,
             pty_master,
             duplex: None,
+            unix: None,
             snapshot: None,
             socket: None,
             fb,
@@ -503,6 +509,7 @@ pub fn socketpair(
                 pty: None,
                 pty_master: false,
                 duplex: Some(SpinLock::new(Some(send))),
+                unix: Some(sockets::unix::pair_end(process)),
                 snapshot: None,
                 socket: None,
                 fb: None,
@@ -555,6 +562,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             pty: None,
             pty_master: false,
             duplex: None,
+            unix: None,
             snapshot: None,
             socket: None,
             fb: None,
@@ -574,6 +582,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             pty: None,
             pty_master: false,
             duplex: None,
+            unix: None,
             snapshot: None,
             socket: None,
             fb: None,
@@ -623,6 +632,14 @@ fn read_file(
     let length = length.min(MAX_TRANSFER);
     if file.epoll.is_some() {
         return Err(EINVAL);
+    }
+    if let Some(sock) = &file.unix {
+        if sock.unconnected() {
+            return Err(EINVAL);
+        }
+        if sock.is_datagram() {
+            return sock.read(file.nonblocking(), length);
+        }
     }
     if let Some(sock) = &file.socket {
         let mut buf = vec![0u8; length];
@@ -836,6 +853,19 @@ fn write_file(
             settings.lflag & crate::tty::TOSTOP != 0,
         )?;
         return pty.write_slave(data, file.nonblocking());
+    }
+    if let Some(sock) = &file.unix
+        && sock.is_datagram()
+    {
+        let count = sockets::unix::send(
+            process,
+            sock,
+            data.to_vec(),
+            Default::default(),
+            None,
+            file.nonblocking(),
+        )?;
+        return Ok(count as usize);
     }
     if let Some(send) = &file.duplex {
         // Cloned out so the lock is not held while the write blocks.
@@ -1149,6 +1179,11 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
         } else {
             0
         };
+    }
+    if let Some(sock) = &file.unix
+        && let Some(ready) = sock.poll(requested)
+    {
+        return ready;
     }
     if let Some(send) = &file.duplex {
         let receive = file

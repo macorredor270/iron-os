@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(crate) mod unix;
+
 // --- Sockets (H10) -------------------------------------------------------------
 
 /// Owner of a kernel socket slot; releases it when the last descriptor
@@ -110,6 +112,7 @@ fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool
         pty: None,
         pty_master: false,
         duplex: None,
+        unix: None,
         snapshot: None,
         socket: Some(Arc::new(SocketHandle { id })),
         fb: None,
@@ -130,6 +133,9 @@ fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool
 /// `socket(AF_INET | AF_INET6, SOCK_STREAM | SOCK_DGRAM [| flags], 0)`.
 pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i64 {
     result((|| {
+        if domain == 1 {
+            return unix::socket(process, kind, protocol);
+        }
         let family = match domain {
             d if d == AF_INET as u64 => AF_INET,
             d if d == AF_INET6 as u64 => AF_INET6,
@@ -158,6 +164,10 @@ pub fn bind(
     length: u64,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix {
+            return unix::bind(process, user, sock, address, length);
+        }
         let (id, _) = socket_of(process, fd)?;
         let (ip, port) = read_sockaddr(user, address, length)?;
         // Ports below 1024 are root's (0 asks for any free one).
@@ -170,6 +180,10 @@ pub fn bind(
 
 pub fn listen(process: &mut Process, fd: u64, backlog: u64) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix {
+            return unix::listen(process, sock, backlog);
+        }
         let (id, _) = socket_of(process, fd)?;
         crate::net::listen(id, backlog as usize).map(|()| 0)
     })())
@@ -186,6 +200,22 @@ pub fn accept(
     flags: u64,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix {
+            if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+                return Err(EINVAL);
+            }
+            let nonblocking = local.nonblocking();
+            return unix::accept(
+                process,
+                user,
+                sock,
+                nonblocking,
+                address,
+                length_address,
+                flags,
+            );
+        }
         let (id, file) = socket_of(process, fd)?;
         if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
             return Err(EINVAL);
@@ -216,6 +246,10 @@ pub fn connect(
     length: u64,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix {
+            return unix::connect(process, user, &local, sock, address, length);
+        }
         let (id, file) = socket_of(process, fd)?;
         let (ip, port) = read_sockaddr(user, address, length)?;
         crate::net::connect(id, ip, port, file.nonblocking()).map(|()| 0)
@@ -233,6 +267,22 @@ pub fn sendto(
     flags: u64,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix
+            && sock.is_datagram()
+        {
+            let mut data = vec![0u8; (length as usize).min(MAX_TRANSFER)];
+            if !user.copy_from_user(buffer, &mut data) {
+                return Err(EFAULT);
+            }
+            let to = if address != 0 {
+                Some(unix::read_name(user, address, address_length)?)
+            } else {
+                None
+            };
+            let nonblocking = local.nonblocking() || flags & MSG_DONTWAIT != 0;
+            return unix::send(process, sock, data, Default::default(), to, nonblocking);
+        }
         let pair = process.files.lock().get(fd)?;
         if let Some(send) = &pair.duplex {
             if address != 0 {
@@ -274,6 +324,22 @@ pub fn recvfrom(
     flags: u64,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix {
+            if sock.unconnected() {
+                return Err(ENOTCONN);
+            }
+            if sock.is_datagram() {
+                let nonblocking = local.nonblocking() || flags & MSG_DONTWAIT != 0;
+                let (data, _) = unix::receive(user, sock, address, length_address, nonblocking)?;
+                let count = data.len().min(length as usize);
+                return if user.copy_to_user(buffer, &data[..count]) {
+                    Ok(count as i64)
+                } else {
+                    Err(EFAULT)
+                };
+            }
+        }
         let pair = process.files.lock().get(fd)?;
         if pair.duplex.is_some() {
             if flags & (MSG_OOB | MSG_PEEK) != 0 {
@@ -498,7 +564,7 @@ fn read_rights(
             let file = process.files.lock().get(fd as u64)?;
             // shortcut: a socket pair end cannot be passed, which rules out
             // reference cycles without a garbage collector.
-            if rights.len() == SCM_MAX_FD || file.duplex.is_some() {
+            if rights.len() == SCM_MAX_FD || file.unix.is_some() {
                 return Err(EINVAL);
             }
             rights.push(file);
@@ -570,6 +636,21 @@ pub fn sendmsg(
     flags: u64,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix
+            && sock.is_datagram()
+        {
+            let msg = read_msghdr(user, header)?;
+            let data = gather_iov(user, msg.iov, msg.iovlen)?;
+            let rights = read_rights(process, user, &msg)?;
+            let to = if msg.name != 0 {
+                Some(unix::read_name(user, msg.name, msg.namelen as u64)?)
+            } else {
+                None
+            };
+            let nonblocking = local.nonblocking() || flags & MSG_DONTWAIT != 0;
+            return unix::send(process, sock, data, rights, to, nonblocking);
+        }
         let file = process.files.lock().get(fd)?;
         if let Some(send) = &file.duplex {
             if flags & MSG_OOB != 0 {
@@ -611,6 +692,23 @@ pub fn recvmsg(
     flags: u64,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix {
+            if sock.unconnected() {
+                return Err(ENOTCONN);
+            }
+            if sock.is_datagram() {
+                let msg = read_msghdr(user, header)?;
+                let nonblocking = local.nonblocking() || flags & MSG_DONTWAIT != 0;
+                let length_address = msg.header + MSG_NAMELEN as u64;
+                let (data, rights) =
+                    unix::receive(user, sock, msg.name, length_address, nonblocking)?;
+                let count = data.len().min(iov_len(user, msg.iov, msg.iovlen)?);
+                scatter_iov(user, msg.iov, msg.iovlen, &data[..count])?;
+                write_rights(process, user, &msg, rights, flags & MSG_CMSG_CLOEXEC != 0)?;
+                return Ok(count as i64);
+            }
+        }
         let file = process.files.lock().get(fd)?;
         if file.duplex.is_some() {
             if flags & (MSG_OOB | MSG_PEEK) != 0 {
@@ -690,6 +788,10 @@ pub fn socket_name(
     peer: bool,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix {
+            return unix::name(user, sock, address, length_address, peer);
+        }
         if process.files.lock().get(fd)?.duplex.is_some() {
             // An unnamed AF_UNIX socket is just its family.
             return if user.copy_to_user(address, &1u16.to_le_bytes())
@@ -719,6 +821,10 @@ pub fn getsockopt(
     length_address: u64,
 ) -> i64 {
     result((|| {
+        let local = process.files.lock().get(fd)?;
+        if let Some(sock) = &local.unix {
+            return unix::option(user, sock, level, name, value, length_address);
+        }
         const SOL_SOCKET: u64 = 1;
         if process.files.lock().get(fd)?.duplex.is_some() {
             let v: i32 = match (level, name) {

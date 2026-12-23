@@ -37,7 +37,9 @@ pub const ETIMEDOUT: i64 = 110;
 // Networking (H10), Linux values.
 pub const ENOTSOCK: i64 = 88;
 pub const EDESTADDRREQ: i64 = 89;
+pub const ENXIO: i64 = 6;
 pub const EMSGSIZE: i64 = 90;
+pub const EPROTOTYPE: i64 = 91;
 pub const ENOPROTOOPT: i64 = 92;
 pub const EPROTONOSUPPORT: i64 = 93;
 pub const EOPNOTSUPP: i64 = 95;
