@@ -1278,7 +1278,7 @@ fn check_local_ipc_and_accounting(ends: &[i32; 2]) {
     if sys::getrusage(-1, &mut usage) != 0 {
         fail("getrusage children");
     }
-    for path in ["/proc/stat", "/proc/1/cmdline"] {
+    for path in ["/proc/stat", "/proc/self/cmdline"] {
         let fd = sys::openat(AT_FDCWD, path, 0, 0).unwrap_or_else(|_| fail("open /proc/<pid>"));
         if !matches!(sys::read(fd, &mut byte), Ok(1)) {
             fail("read /proc/<pid>");
