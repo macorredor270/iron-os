@@ -631,10 +631,7 @@ impl Canvas {
         if w.checked_mul(h).is_none_or(|n| n > MAX_PIXELS) {
             return Err(too_large);
         }
-        let mut pixels = Vec::with_capacity(w * h * 3);
-        for _ in 0..w * h {
-            pixels.extend_from_slice(&[fill.r, fill.g, fill.b]);
-        }
+        let pixels = [fill.r, fill.g, fill.b].repeat(w * h);
         Ok(Self {
             width: w,
             height: h,
@@ -669,18 +666,25 @@ impl Canvas {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        for y in (y0 as usize)..(y1 as usize) {
-            for x in (x0 as usize)..(x1 as usize) {
-                let i = (y * self.width + x) * 3;
-                if a == 255 {
-                    self.pixels[i] = color.r;
-                    self.pixels[i + 1] = color.g;
-                    self.pixels[i + 2] = color.b;
-                } else {
-                    for (k, v) in [color.r, color.g, color.b].into_iter().enumerate() {
-                        let below = u32::from(self.pixels[i + k]);
-                        self.pixels[i + k] = ((u32::from(v) * a + below * (255 - a)) / 255) as u8;
-                    }
+        let stride = self.width * 3;
+        let (from, to) = (x0 as usize * 3, x1 as usize * 3);
+        let rows = &mut self.pixels[y0 as usize * stride..y1 as usize * stride];
+        if a == 255 {
+            // Build the first row once and copy it over the others.
+            let (first, rest) = rows.split_at_mut(stride);
+            let first = &mut first[from..to];
+            for pixel in first.chunks_exact_mut(3) {
+                pixel.copy_from_slice(&[color.r, color.g, color.b]);
+            }
+            for row in rest.chunks_exact_mut(stride) {
+                row[from..to].copy_from_slice(first);
+            }
+            return;
+        }
+        for row in rows.chunks_exact_mut(stride) {
+            for pixel in row[from..to].chunks_exact_mut(3) {
+                for (below, v) in pixel.iter_mut().zip([color.r, color.g, color.b]) {
+                    *below = ((u32::from(v) * a + u32::from(*below) * (255 - a)) / 255) as u8;
                 }
             }
         }
@@ -1147,6 +1151,21 @@ mod tests {
             panic!("strip");
         };
         assert!(color.g < 8, "{color:?}");
+    }
+
+    #[test]
+    fn row_fill_touches_only_the_rect() {
+        let mut c = Canvas::new(4, 3, Color::WHITE).unwrap();
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 5,
+        };
+        c.fill_rect(rect, RED);
+        assert_eq!(c.pixel(1, 2), [255, 0, 0]);
+        assert_eq!(c.pixel(3, 2), [255, 255, 255]);
+        assert_eq!(c.pixel(1, 0), [255, 255, 255]);
     }
 
     #[test]
