@@ -1687,6 +1687,13 @@ fn layout_fresh(
                     }
                 }
             }
+            // A generated box clears too: that is how a clearfix holds floats.
+            if let Child::Generated(s, _) = child
+                && let Some(bottom) = floats_bottom(ctx, s.clear)
+                && bottom > cursor + prev_margin.max(0)
+            {
+                (cursor, prev_margin) = (bottom.min(MAX_HEIGHT), 0);
+            }
             let child_box = match child {
                 Child::Abs(_) => continue,
                 Child::Generated(s, items) => {
