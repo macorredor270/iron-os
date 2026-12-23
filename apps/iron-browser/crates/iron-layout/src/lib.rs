@@ -159,8 +159,8 @@ pub struct TextStyle {
     pub object_fit: ObjectFit,
     pub object_position: [Length; 2],
     pub background: Color,
-    /// CSS `line-height` in pixels; `0` means the font's natural metrics.
-    pub line_height: i32,
+    /// CSS `line-height` in pixels; `None` for the font's natural metrics.
+    pub line_height: Option<i32>,
     /// The `<a href>` element this text belongs to, if any.
     pub link: Option<NodeId>,
     /// Index plus one of the element whose `color` this is; 0 for none.
@@ -182,23 +182,27 @@ impl TextStyle {
         }
     }
 
-    /// From the top of the line slot to the baseline, including half of the
-    /// leading when `line-height` is larger than the font metrics.
-    pub fn ascent(&self) -> i32 {
+    /// Space added above the text to fill `line-height`, half of the total;
+    /// negative when the lines are closer than the font asks.
+    pub fn half_leading(&self) -> i32 {
         let (ascent, descent) = self.metrics();
-        ascent + (self.line_height - ascent - descent).max(0) / 2
+        let natural = ascent + descent;
+        (self.line_height.unwrap_or(natural) - natural).div_euclid(2)
     }
 
-    /// From the baseline to the bottom of the line slot (the other half of
-    /// the leading).
+    /// From the top of the line slot to the baseline.
+    pub fn ascent(&self) -> i32 {
+        self.metrics().0 + self.half_leading()
+    }
+
+    /// From the baseline to the bottom of the line slot.
     pub fn descent(&self) -> i32 {
-        let (ascent, descent) = self.metrics();
-        let extra = (self.line_height - ascent - descent).max(0);
-        descent + (extra - extra / 2)
+        self.line_height() - self.ascent()
     }
 
     pub fn line_height(&self) -> i32 {
-        self.ascent() + self.descent()
+        let (ascent, descent) = self.metrics();
+        self.line_height.unwrap_or(ascent + descent)
     }
 
     /// How the text is set in [`Face::Sans`].
@@ -1714,7 +1718,7 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
     let style = TextStyle {
         underline: false,
         strike: false,
-        line_height: 0,
+        line_height: None,
         ..text_style(&lb.style, InlinePaint::NONE, ctx.fonts)
     };
     let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));

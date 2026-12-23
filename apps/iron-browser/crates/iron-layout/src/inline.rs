@@ -237,6 +237,7 @@ impl<'a> LineBuilder<'a> {
         // Borders go outside the text, so they do not cover it.
         for (start, end, rules, mut style) in core::mem::take(&mut self.segments) {
             let (up, down) = style.metrics();
+            style.line_height = None;
             for ((h, color), y) in rules
                 .into_iter()
                 .zip([ascent - up - rules[0].0, ascent + down])
@@ -526,8 +527,12 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
         object_position: style.object_position,
         background: paint.background,
         line_height: match style.line_height {
-            Length::Px(px) => px,
-            _ => 0,
+            // Text mode has rows of one height at least.
+            Length::Px(px) if fonts.face == Face::Mono => {
+                Some(px.max(LINE * font_scale(style.font_size)))
+            }
+            Length::Px(px) => Some(px),
+            _ => None,
         },
         link: paint.link,
         owner: paint.owner,
