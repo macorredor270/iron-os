@@ -137,6 +137,7 @@ pub struct TextStyle {
     pub underline: bool,
     /// `object-fit` of the image fragment this style belongs to.
     pub object_fit: ObjectFit,
+    pub object_position: [Length; 2],
     pub background: Color,
     /// CSS `line-height` in pixels; `0` means the font's natural metrics.
     pub line_height: i32,
@@ -1119,6 +1120,7 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
         bold: lb.style.bold,
         underline: false,
         object_fit: ObjectFit::Fill,
+        object_position: [Length::Percent(50_000); 2],
         background: Color::TRANSPARENT,
         line_height: 0,
         link: None,

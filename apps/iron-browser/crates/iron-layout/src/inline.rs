@@ -243,6 +243,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, face: Face) 
         bold: style.bold,
         underline: style.underline,
         object_fit: style.object_fit,
+        object_position: style.object_position,
         background: paint.background,
         line_height: match style.line_height {
             Length::Px(px) => px,

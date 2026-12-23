@@ -2067,8 +2067,11 @@ pub struct ComputedStyle {
     pub opacity: u8,
     /// `overflow: hidden | clip` (content past a fixed height is dropped).
     pub clips: bool,
-    /// `border-radius` (one radius for all corners; the first value).
-    pub radius: Length,
+    /// `border-radius`: top-left, top-right, bottom-right, bottom-left.
+    // shortcut: corners are circular; the values after `/` are ignored.
+    pub radius: [Length; 4],
+    /// `object-position`; also how `object-fit` centres by default.
+    pub object_position: [Length; 2],
 }
 
 impl ComputedStyle {
@@ -2131,7 +2134,8 @@ impl ComputedStyle {
         visible: true,
         opacity: 255,
         clips: false,
-        radius: Length::Px(0),
+        radius: [Length::Px(0); 4],
+        object_position: [Length::Percent(50_000); 2],
     };
 
     /// `position: absolute | fixed`: taken out of the normal flow.
@@ -2615,17 +2619,37 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             }
         }
         "border-radius" => {
-            let first = value
-                .split(['/', ' '])
-                .find(|w| !w.is_empty())
-                .unwrap_or("");
-            if let Some(l @ (Length::Px(_) | Length::Percent(_))) = parse_length(first, em, false) {
-                style.radius = match l {
-                    Length::Px(px) => Length::Px(px.max(0)),
-                    l => l,
-                };
+            let values: Vec<Length> = value
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .filter_map(|w| corner_radius(w, em))
+                .collect();
+            style.radius = match values[..] {
+                [a] => [a; 4],
+                [a, b] => [a, b, a, b],
+                [a, b, c] => [a, b, c, b],
+                [a, b, c, d] => [a, b, c, d],
+                _ => return,
+            };
+        }
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius" => {
+            let corner = match name {
+                "border-top-left-radius" => 0,
+                "border-top-right-radius" => 1,
+                "border-bottom-right-radius" => 2,
+                _ => 3,
+            };
+            let first = value.split_ascii_whitespace().next().unwrap_or("");
+            if let Some(l) = corner_radius(first, em) {
+                style.radius[corner] = l;
             }
         }
+        "object-position" => style.object_position = parse_position(&lower, em),
         "min-width" | "min-height" | "max-width" | "max-height" => {
             let parsed = if lower == "none" {
                 Some(Length::Auto)
@@ -2847,6 +2871,7 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "overflow" | "overflow-y" => style.clips = source.clips,
         "width" => style.width = source.width,
         "border-radius" => style.radius = source.radius,
+        "object-position" => style.object_position = source.object_position,
         "height" => style.height = source.height,
         "min-width" => style.min_size[0] = source.min_size[0],
         "min-height" => style.min_size[1] = source.min_size[1],
@@ -3376,6 +3401,37 @@ impl<'a> RuleIndex<'a> {
     }
 }
 
+fn corner_radius(word: &str, em: i32) -> Option<Length> {
+    match parse_length(word, em, false)? {
+        Length::Px(px) => Some(Length::Px(px.max(0))),
+        l => Some(l),
+    }
+}
+
+/// `left`, `center top`, `25% 8px`… as horizontal and vertical offsets.
+fn parse_position(value: &str, em: i32) -> [Length; 2] {
+    let mut out = [Length::Percent(50_000); 2];
+    let mut words = value.split_ascii_whitespace().take(2).collect::<Vec<_>>();
+    // `top left` names the vertical side first.
+    if matches!(words.first(), Some(&("top" | "bottom")))
+        || matches!(words.get(1), Some(&("left" | "right")))
+    {
+        words.reverse();
+        if words.len() == 1 {
+            words.insert(0, "center");
+        }
+    }
+    for (axis, word) in words.into_iter().enumerate() {
+        out[axis] = match word {
+            "left" | "top" => Length::Percent(0),
+            "right" | "bottom" => Length::Percent(100_000),
+            "center" => Length::Percent(50_000),
+            _ => parse_length(word, em, false).unwrap_or(out[axis]),
+        };
+    }
+    out
+}
+
 /// Applies one declaration, substituting CSS custom properties first.
 fn apply_declaration(
     style: &mut ComputedStyle,
@@ -3796,13 +3852,13 @@ mod tests {
         let map = cascade(&d, &ua, &[author]);
         let sa = map.get(a).unwrap();
         assert_eq!(sa.display, Display::InlineBlock);
-        assert_eq!(sa.radius, Length::Px(8));
+        assert_eq!(sa.radius[..2], [Length::Px(8), Length::Px(4)]);
         let sb = map.get(b).unwrap();
         assert_eq!(sb.display, Display::InlineBlock);
         assert!(sb.flex_container);
-        assert_eq!(sb.radius, Length::Percent(50_000));
+        assert_eq!(sb.radius, [Length::Percent(50_000); 4]);
         // Not inherited.
-        assert_eq!(map.get(body).unwrap().radius, Length::Px(0));
+        assert_eq!(map.get(body).unwrap().radius, [Length::Px(0); 4]);
     }
 
     #[test]
