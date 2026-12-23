@@ -74,7 +74,8 @@ pub fn fire(
         ("defaultPrevented", Value::Bool(false)),
     ]);
     engine.define_method(&object, "preventDefault", prevent_default);
-    engine.define_method(&object, "stopPropagation", no_op);
+    engine.define_method(&object, "stopPropagation", stop_propagation);
+    engine.define_method(&object, "stopImmediatePropagation", stop_immediate);
     engine.set_global_value("$iron_event", object.clone());
 
     // The path to the root, then the window (-1).
@@ -85,7 +86,15 @@ pub fn fire(
         path.push(node.0 as f64);
     }
     path.push(-1.0);
-    for node in path {
+    // Capture from the window down, the target, then back up if it bubbles.
+    let bubbles = !matches!(event, "focus" | "blur" | "load");
+    let mut steps: Vec<(f64, bool)> = path.iter().rev().map(|&node| (node, true)).collect();
+    let up = if bubbles { path.len() } else { 1 };
+    steps.extend(path[..up].iter().map(|&node| (node, false)));
+    for (node, capture) in steps {
+        if flag(engine, &object, "cancelBubble") {
+            break;
+        }
         let mut callbacks = Vec::new();
         let this = if node >= 0.0 {
             element_object(engine, NodeId(node as usize))
@@ -97,8 +106,11 @@ pub fn fire(
             Value::Object(id) => engine.heap().get_property(*id, &format!("on{event}")),
             _ => engine.global_value(&format!("on{event}")),
         };
-        let property = matches!(property, Value::Object(_)).then_some(property);
-        if node >= 0.0 && property.is_none() {
+        let property = (!capture && matches!(property, Value::Object(_))).then_some(property);
+        let has_property = !capture
+            && matches!(&this, Value::Object(id)
+                if matches!(engine.heap().get_property(*id, &format!("on{event}")), Value::Object(_)));
+        if !capture && node >= 0.0 && !has_property {
             let code = engine.host::<Document>().and_then(|dom| {
                 let element = dom.element(NodeId(node as usize))?;
                 element.attr(&format!("on{event}")).map(String::from)
@@ -115,15 +127,17 @@ pub fn fire(
                 }
             }
         }
+        // The attribute's handler was compiled above, ahead of the listeners.
+        let mut listeners = Vec::new();
         if let Value::Object(list) = engine.global_value("$iron_ready") {
             for entry in engine.heap().array_elements(list).unwrap_or_default() {
                 let Value::Object(pair) = entry else { continue };
                 let items = engine.heap().array_elements(pair).unwrap_or_default();
                 if matches!(items.first(), Some(Value::Str(name)) if &**name == event)
                     && matches!(items.get(2), Some(Value::Number(at)) if *at == node)
-                    && let Some(callback) = items.get(1)
+                    && items.get(3).is_some_and(Value::truthy) == capture
                 {
-                    callbacks.push(callback.clone());
+                    listeners.push((pair, items));
                 }
             }
         }
@@ -142,6 +156,21 @@ pub fn fire(
             if let Err(error) = engine.call_function(callback, this.clone(), args) {
                 fired.errors.push(format!("{event}: {error}"));
             }
+        }
+        for (pair, items) in listeners {
+            if flag(engine, &object, "$immediate") {
+                break;
+            }
+            let Some(callback) = take_listener(engine, pair, &items) else {
+                continue;
+            };
+            let passive = Value::Bool(items.get(4).is_some_and(Value::truthy));
+            engine.set_property_value(&object, "$passive", passive);
+            let args = alloc::vec![object.clone()];
+            if let Err(error) = engine.call_function(callback, this.clone(), args) {
+                fired.errors.push(format!("{event}: {error}"));
+            }
+            engine.set_property_value(&object, "$passive", Value::Bool(false));
         }
     }
     if let Ok(value) = engine.eval("$iron_event.defaultPrevented") {
@@ -179,7 +208,47 @@ pub fn fire(
     fired
 }
 
+fn flag(engine: &Engine, object: &Value, name: &str) -> bool {
+    matches!(object, Value::Object(id) if engine.heap().get_property(*id, name).truthy())
+}
+
+fn stop_propagation(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    engine.set_property_value(&this, "cancelBubble", Value::Bool(true));
+    Ok(Value::Undefined)
+}
+
+fn stop_immediate(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    engine.set_property_value(&this, "$immediate", Value::Bool(true));
+    stop_propagation(engine, this, args)
+}
+
+/// The callback of a registered listener that is still live; a `once` one is
+/// spent, and one whose `AbortSignal` fired is gone.
+fn take_listener(
+    engine: &mut Engine,
+    pair: iron_js::value::ObjId,
+    items: &[Value],
+) -> Option<Value> {
+    // Removed by an earlier listener of this same dispatch.
+    if !engine.heap().get_property(pair, "0").truthy() {
+        return None;
+    }
+    let aborted = items
+        .get(6)
+        .is_some_and(|signal| flag(engine, signal, "aborted"));
+    if aborted || items.get(5).is_some_and(Value::truthy) {
+        engine.heap_mut().set_property(pair, "0", Value::str(""));
+    }
+    if aborted {
+        return None;
+    }
+    items.get(1).cloned()
+}
+
 fn prevent_default(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    if flag(engine, &this, "$passive") {
+        return Ok(Value::Undefined);
+    }
     engine.set_property_value(&this, "defaultPrevented", Value::Bool(true));
     Ok(Value::Undefined)
 }
@@ -215,6 +284,26 @@ const MAX_FETCH_BODY: usize = 1024 * 1024;
 /// and third-party binaries, so every request for them rejects with
 /// `NotSupportedError` — the same answer a browser without those CDMs gives.
 const PRELUDE_JS: &str = r##"
+(function () {
+  window.AbortController = function () {
+    var listeners = [];
+    var signal = {
+      aborted: false, reason: undefined, onabort: null,
+      addEventListener: function (type, f) { listeners.push(f) },
+      removeEventListener: function (type, f) { listeners = listeners.filter(function (g) { return g !== f }) },
+      throwIfAborted: function () { if (this.aborted) throw this.reason }
+    };
+    this.signal = signal;
+    this.abort = function (reason) {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      signal.reason = reason === undefined ? new Error('AbortError') : reason;
+      var event = { type: 'abort', target: signal };
+      if (signal.onabort) signal.onabort(event);
+      listeners.slice().forEach(function (f) { f(event) });
+    };
+  };
+})();
 (function () {
   function URLSearchParams(init) {
     var list = this.list = [];
@@ -2311,6 +2400,10 @@ fn remove_event_listener(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let event = text_arg(engine, args, 0);
+    let capture = match args.get(2) {
+        Some(Value::Object(id)) => engine.heap().get_property(*id, "capture").truthy(),
+        other => matches!(other, Some(Value::Bool(true))),
+    };
     let Value::Object(list) = engine.global_value("$iron_ready") else {
         return Ok(Value::Undefined);
     };
@@ -2320,6 +2413,7 @@ fn remove_event_listener(
         if matches!(items.first(), Some(Value::Str(name)) if **name == *event)
             && matches!((items.get(1), args.get(1)),
                 (Some(Value::Object(a)), Some(Value::Object(b))) if a == b)
+            && items.get(3).is_some_and(Value::truthy) == capture
         {
             engine.heap_mut().set_property(pair, "0", Value::str(""));
         }
@@ -2519,10 +2613,23 @@ fn add_event_listener(engine: &mut Engine, this: Value, args: &[Value]) -> Resul
     if !matches!(callback, Value::Object(_)) {
         return Ok(Value::Undefined);
     }
-    let pair =
-        engine
-            .heap_mut()
-            .alloc_array(alloc::vec![Value::str(&event), callback, Value::Number(at)]);
+    // The third argument: `true` is capture, or an options object.
+    let options = args.get(2).cloned().unwrap_or(Value::Undefined);
+    let option = |name: &str| match &options {
+        Value::Object(id) => engine.heap().get_property(*id, name),
+        _ => Value::Undefined,
+    };
+    let capture = matches!(options, Value::Bool(true)) || option("capture").truthy();
+    let (passive, once, signal) = (option("passive"), option("once"), option("signal"));
+    let pair = engine.heap_mut().alloc_array(alloc::vec![
+        Value::str(&event),
+        callback,
+        Value::Number(at),
+        Value::Bool(capture),
+        passive,
+        once,
+        signal,
+    ]);
     if let Value::Object(list) = engine.global_value("$iron_ready") {
         let length = match engine.heap().get_property(list, "length") {
             Value::Number(length) if length > 0.0 => length as usize,
@@ -2562,7 +2669,7 @@ fn dispatch(engine: &mut Engine, event_name: &str) -> Vec<String> {
         if &**name != event_name {
             continue;
         }
-        let Some(callback) = items.get(1).cloned() else {
+        let Some(callback) = take_listener(engine, pair, &items) else {
             continue;
         };
         let event = engine.object(&[("type", Value::str(event_name))]);
@@ -3225,5 +3332,41 @@ mod external_tests {
         );
         assert!(fired.prevented, "{:?}", fired.errors);
         assert_eq!(dom.text_content(out), "later ran");
+    }
+
+    #[test]
+    fn event_phases_once_passive_and_abort() {
+        struct Nothing;
+        impl Loader for Nothing {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<div><a href='/x'>x</a></div><p></p><script>\
+             var log = '', a = document.querySelector('a'), d = document.querySelector('div');\
+             var c = new AbortController();\
+             function add(t, n, o) { t.addEventListener('click', function (e) {\
+             log += n; e.preventDefault();\
+             document.querySelector('p').textContent = log }, o) }\
+             add(a, 't'); add(d, 'b'); add(d, 'c', true); add(a, 'o', { once: true });\
+             add(a, 'x', { signal: c.signal }); c.abort();\
+             d.addEventListener('keyup', function (e) { e.preventDefault() }, { passive: true });\
+             </script>",
+        )
+        .unwrap();
+        let (report, engine) = run_live(&mut dom, "https://example.test/", &mut Nothing);
+        assert_eq!(report.errors, Vec::<String>::new());
+        let mut engine = engine.unwrap();
+        let link = first_element(&dom, Document::ROOT, "a").unwrap();
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        for expected in ["ctob", "ctobctb"] {
+            let url = "https://example.test/";
+            fire(&mut engine, &mut dom, link, "click", "", url, &mut Nothing);
+            assert_eq!(dom.text_content(out), expected);
+        }
+        let url = "https://example.test/";
+        let fired = fire(&mut engine, &mut dom, link, "keyup", "a", url, &mut Nothing);
+        assert!(!fired.prevented);
     }
 }

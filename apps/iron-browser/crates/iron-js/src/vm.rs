@@ -2438,6 +2438,19 @@ impl Engine {
             Value::Object(id) => *id,
             _ => return false,
         };
+        // Binary objects keep their prototype outside a plain object.
+        if let Value::Object(left) = left
+            && let Some(Object::Typed(view)) = self.heap.get(*left)
+        {
+            let wanted = self.heap.get_property(id, "prototype");
+            return matches!(wanted, Value::Object(p) if p == view.proto);
+        }
+        if let Value::Object(left) = left
+            && let Some(Object::Buffer { proto, .. }) = self.heap.get(*left)
+        {
+            let wanted = self.heap.get_property(id, "prototype");
+            return matches!(wanted, Value::Object(p) if p == *proto);
+        }
         if let Some(Object::Native { name, .. }) = self.heap.get(id) {
             if name == "Array" {
                 if let Value::Object(left) = left {
