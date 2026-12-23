@@ -125,7 +125,7 @@ const PRELUDE_JS: &str = r##"
   // Interface objects that polyfills read `.prototype` from.
   var names = ["EventTarget", "Node", "Element", "HTMLElement", "HTMLFormElement",
     "HTMLInputElement", "HTMLAnchorElement", "HTMLImageElement", "HTMLScriptElement",
-    "SVGElement", "Event", "Window", "Document"];
+    "SVGElement", "Event", "Window", "Document", "DocumentFragment"];
   for (var n = 0; n < names.length; n++) {
     if (!window[names[n]]) window[names[n]] = function () {};
   }
@@ -1468,6 +1468,7 @@ fn execute(
             pump_fetches(&mut engine, page_url, &mut loader);
             continue;
         }
+        set_current_script(&mut engine, &code, &base, page_url);
         match engine.eval(&code) {
             Ok(_) => report.ran += 1,
             Err(error) => {
@@ -1759,6 +1760,10 @@ fn install_globals(engine: &mut Engine, dom: &Document, page_url: &str) {
     engine.define_method(&document, "createElement", create_element);
     engine.define_method(&document, "createTextNode", create_text_node);
     engine.define_method(&document, "addEventListener", add_event_listener);
+    engine.define_method(&document, "removeEventListener", remove_event_listener);
+    engine.define_method(&document, "createDocumentFragment", create_fragment);
+    engine.define_method(&document, "write", document_write);
+    engine.define_method(&document, "writeln", document_write);
     for (name, tag) in [
         ("documentElement", "html"),
         ("head", "head"),
@@ -1824,6 +1829,7 @@ fn install_globals(engine: &mut Engine, dom: &Document, page_url: &str) {
     engine.define_method(&performance, "now", clock_now);
     engine.set_property_value(&window, "performance", performance);
     engine.define_method(&window, "addEventListener", add_event_listener);
+    engine.define_method(&window, "removeEventListener", remove_event_listener);
     engine.define_method(&window, "alert", no_op);
     engine.define_method(&window, "sendBeacon", beacon);
     engine.define_method(&window, "scrollTo", no_op);
@@ -1922,6 +1928,14 @@ fn element_object(engine: &mut Engine, id: NodeId) -> Value {
     engine.define_method(&object, "appendChild", append_child);
     engine.define_method(&object, "removeChild", remove_child);
     engine.define_method(&object, "addEventListener", add_event_listener);
+    engine.define_method(&object, "removeEventListener", remove_event_listener);
+    engine.define_method(&object, "remove", remove_self);
+    engine.define_getter(&object, "parentNode", get_parent);
+    engine.define_getter(&object, "parentElement", get_parent);
+    engine.define_getter(&object, "src", get_src);
+    engine.define_setter(&object, "src", set_src);
+    engine.define_getter(&object, "innerHTML", get_inner_html);
+    engine.define_setter(&object, "innerHTML", set_inner_html);
     engine.define_method(&object, "querySelector", query_selector);
     engine.define_method(&object, "querySelectorAll", query_selector_all);
     engine.define_method(&object, "getElementsByTagName", get_elements_by_tag_name);
@@ -2086,6 +2100,172 @@ fn get_elements_by_tag_name(
         .collect();
     let array = engine.heap_mut().alloc_array(values);
     Ok(Value::Object(array))
+}
+
+const FRAGMENT: &str = "#fragment";
+
+fn create_fragment(engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let tag = [Value::str(FRAGMENT)];
+    create_element(engine, Value::Undefined, &tag)
+}
+
+fn remove_event_listener(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let event = text_arg(engine, args, 0);
+    let Value::Object(list) = engine.global_value("$iron_ready") else {
+        return Ok(Value::Undefined);
+    };
+    for entry in engine.heap().array_elements(list).unwrap_or_default() {
+        let Value::Object(pair) = entry else { continue };
+        let items = engine.heap().array_elements(pair).unwrap_or_default();
+        if matches!(items.first(), Some(Value::Str(name)) if **name == *event)
+            && matches!((items.get(1), args.get(1)),
+                (Some(Value::Object(a)), Some(Value::Object(b))) if a == b)
+        {
+            engine.heap_mut().set_property(pair, "0", Value::str(""));
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn get_parent(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let parent = node_of(engine, &this).and_then(|id| {
+        let dom = engine.host::<Document>()?;
+        dom.parent(id).filter(|p| dom.element(*p).is_some())
+    });
+    Ok(parent.map_or(Value::Null, |id| element_object(engine, id)))
+}
+
+fn remove_self(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    if let Some(id) = node_of(engine, &this)
+        && let Some(dom) = engine.host_mut::<Document>()
+    {
+        detach(dom, id);
+    }
+    Ok(Value::Undefined)
+}
+
+fn get_src(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    get_attribute(engine, this, &[Value::str("src")])
+}
+
+fn set_src(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let value = args.first().cloned().unwrap_or(Value::Undefined);
+    set_attribute(engine, this, &[Value::str("src"), value])
+}
+
+/// Copies the parsed `html` under `parent`.
+fn append_html(dom: &mut Document, parent: NodeId, html: &str) {
+    fn import(dom: &mut Document, source: &Document, node: NodeId) -> NodeId {
+        let copy = dom.create_detached(source.node(node).kind.clone());
+        for child in source.children(node) {
+            let child = import(dom, source, *child);
+            dom.insert(copy, child);
+        }
+        copy
+    }
+    let Ok(source) = iron_html::parse(html) else {
+        return;
+    };
+    for tag in ["head", "body"] {
+        if let Some(root) = first_element(&source, Document::ROOT, tag) {
+            for child in source.children(root) {
+                let child = import(dom, &source, *child);
+                dom.insert(parent, child);
+            }
+        }
+    }
+}
+
+fn set_inner_html(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let html = text_arg(engine, args, 0);
+    if let Some(id) = node_of(engine, &this)
+        && let Some(dom) = engine.host_mut::<Document>()
+    {
+        for child in dom.children(id).to_vec() {
+            detach(dom, child);
+        }
+        append_html(dom, id, &html);
+    }
+    Ok(Value::Undefined)
+}
+
+fn get_inner_html(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    fn escape(out: &mut String, text: &str) {
+        for c in text.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                _ => out.push(c),
+            }
+        }
+    }
+    fn write(out: &mut String, dom: &Document, id: NodeId) {
+        for child in dom.children(id) {
+            if let NodeKind::Element(element) = &dom.node(*child).kind {
+                out.push('<');
+                out.push_str(&element.tag);
+                for attribute in &element.attributes {
+                    out.push(' ');
+                    out.push_str(&attribute.name);
+                    out.push_str("=\"");
+                    escape(out, &attribute.value);
+                    out.push('"');
+                }
+                out.push('>');
+                write(out, dom, *child);
+                if !matches!(
+                    &*element.tag,
+                    "br" | "img" | "input" | "meta" | "link" | "hr"
+                ) {
+                    out.push_str(&format!("</{}>", element.tag));
+                }
+            } else if let NodeKind::Text(text) = &dom.node(*child).kind {
+                escape(out, text);
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(id) = node_of(engine, &this)
+        && let Some(dom) = engine.host::<Document>()
+    {
+        write(&mut out, dom, id);
+    }
+    Ok(Value::str(&out))
+}
+
+// shortcut: writes at the end of the body, not after the running script.
+fn document_write(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let html: String = (0..args.len()).map(|i| text_arg(engine, args, i)).collect();
+    if let Some(dom) = engine.host_mut::<Document>()
+        && let Some(body) = first_element(dom, Document::ROOT, "body")
+    {
+        append_html(dom, body, &html);
+    }
+    Ok(Value::Undefined)
+}
+
+/// Points `document.currentScript` at the element whose code is about to run.
+fn set_current_script(engine: &mut Engine, code: &str, base: &str, page_url: &str) {
+    let found = engine.host::<Document>().and_then(|dom| {
+        dom.descendants(Document::ROOT).into_iter().find(|id| {
+            dom.element(*id).is_some_and(|element| {
+                element.tag == "script"
+                    && match element.attr("src") {
+                        Some(src) => base != page_url && base.ends_with(src),
+                        None => dom.text_content(*id) == code,
+                    }
+            })
+        })
+    });
+    let script = found.map_or(Value::Null, |id| element_object(engine, id));
+    let document = engine.global_value("document");
+    engine.set_property_value(&document, "currentScript", script);
 }
 
 fn create_element(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -2312,7 +2492,16 @@ fn append_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
         && child_id != parent
         && !is_ancestor(dom, child_id, parent)
     {
-        dom.insert(parent, child_id);
+        // A fragment hands over its children and stays behind.
+        if dom.element(child_id).is_some_and(|e| e.tag == FRAGMENT) {
+            for node in dom.children(child_id).to_vec() {
+                detach(dom, node);
+                dom.insert(parent, node);
+            }
+        } else {
+            detach(dom, child_id);
+            dom.insert(parent, child_id);
+        }
     }
     Ok(child)
 }
@@ -2716,5 +2905,22 @@ mod external_tests {
             let report = run_inline(&mut dom, "https://example.test/p");
             assert_eq!(report.navigate.unwrap_or_default(), target, "{script}");
         }
+    }
+
+    #[test]
+    fn dom_apis_that_real_sites_use() {
+        let mut dom = iron_html::parse(
+            "<body><p id='a'></p><script>var a = document.getElementById('a');\
+             var f = document.createDocumentFragment(); var s = document.createElement('span');\
+             f.appendChild(s); a.appendChild(f); s.innerHTML = '<b>x</b>';\
+             var ok = s.parentElement.id === 'a' && s.innerHTML === '<b>x</b>' && document.currentScript !== null;\
+             function g() { ok = false } document.addEventListener('load', g);\
+             document.removeEventListener('load', g);\
+             addEventListener('DOMContentLoaded', function () { if (ok) document.write('<i>done</i>') })</script>",
+        )
+        .unwrap();
+        let report = run_inline(&mut dom, "https://example.test/");
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert!(dom.text_content(Document::ROOT).contains("done"));
     }
 }
