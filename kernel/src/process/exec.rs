@@ -418,7 +418,11 @@ pub(super) fn sys_execve(
     context.process.executable = resolved.clone();
     // H7.6: the policy follows the executable, not the parent process.
     context.process.sandbox = crate::sandbox::Sandbox::for_program(&resolved);
-    PROC_TABLE.lock().mark_exec(context.process.pid);
+    {
+        let mut table = PROC_TABLE.lock();
+        table.set_image(context.process.pid, &resolved, &arg_refs);
+        table.mark_exec(context.process.pid);
+    }
     sched::wake(vfork_channel());
     let short = resolved.rsplit('/').next().unwrap_or(&resolved);
     context.name = String::from(short);
