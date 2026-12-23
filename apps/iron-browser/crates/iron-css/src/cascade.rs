@@ -308,6 +308,18 @@ fn replace_word(value: &str, name: &str, by: &str) -> String {
     out
 }
 
+/// The system colours that differ on a dark scheme, as the whole value.
+fn dark_system_color(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "canvas" | "field" => "#121212",
+        "canvastext" | "fieldtext" | "buttontext" => "#fff",
+        "buttonface" => "#6b6b6b",
+        "linktext" => "#9e9eff",
+        "visitedtext" => "#d0adf0",
+        _ => return None,
+    })
+}
+
 /// Every `light-dark(a, b)` as the side in use.
 fn pick_scheme(value: &str, dark: bool) -> Option<String> {
     let mut out = String::from(value);
@@ -342,6 +354,11 @@ impl Context<'_> {
         let lower = value.to_ascii_lowercase();
         if lower.contains("light-dark(") {
             value = Cow::Owned(pick_scheme(&value, style.dark)?);
+        }
+        if style.dark
+            && let Some(dark) = dark_system_color(&lower)
+        {
+            value = Cow::Borrowed(dark);
         }
         if lower.contains("currentcolor") {
             let Color { r, g, b, a } = match name {
@@ -625,7 +642,12 @@ pub fn cascade_sized(
             vars: &vars,
             units,
         };
-        let style = context.style(matched, &mut seen);
+        let mut style = context.style(matched, &mut seen);
+        // A dark page writes in white unless told otherwise.
+        let is_root = above.is_none_or(|p| doc.element(p).is_none());
+        if is_root && style.dark && style.color == Color::BLACK {
+            style.color = Color::WHITE;
+        }
         if element.tag == "html" {
             root_font = style.font_size;
         }

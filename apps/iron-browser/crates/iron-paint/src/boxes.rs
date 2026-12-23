@@ -640,7 +640,10 @@ pub fn canvas_background(layout: &Layout) -> Color {
     canvas_box(layout)
         .map(|b| b.style.background)
         .filter(|c| !c.is_transparent())
-        .unwrap_or(Color::WHITE)
+        .unwrap_or_else(|| match layout.root.as_ref().is_some_and(|b| b.style.dark) {
+            true => Color::rgb(0x12, 0x12, 0x12),
+            false => Color::WHITE,
+        })
 }
 
 /// Builds the display list for a layout, in painting order.
