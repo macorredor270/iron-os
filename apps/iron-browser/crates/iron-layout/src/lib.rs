@@ -1311,6 +1311,7 @@ fn contains_floats(ctx: &Ctx<'_>, node: Option<NodeId>, style: &ComputedStyle) -
         || style.clips_x
         || style.flex_container
         || style.grid_container
+        || style.flow_root
         || matches!(style.position, Position::Absolute | Position::Fixed)
         || matches!(
             style.display,
@@ -1322,33 +1323,6 @@ fn contains_floats(ctx: &Ctx<'_>, node: Option<NodeId>, style: &ComputedStyle) -
                     .styles
                     .get(p)
                     .is_some_and(|s| s.flex_container || s.grid_container)
-        })
-}
-
-/// The lowest edge of the floats on the sides in `clear` (as in the style).
-fn floats_bottom(ctx: &Ctx<'_>, clear: u8) -> Option<i32> {
-    ctx.floats
-        .borrow()
-        .iter()
-        .filter(|f| clear & (1 << u8::from(f.1)) != 0)
-        .map(|f| f.0.y + f.0.h)
-        .max()
-}
-
-/// The part of the content box from `x` that no float below `top` covers.
-// shortcut: counts every float still open below `top`, not only those level
-// with the box.
-fn beside_floats(ctx: &Ctx<'_>, x: i32, width: i32, top: i32) -> (i32, i32) {
-    let floats = ctx.floats.borrow();
-    floats
-        .iter()
-        .filter(|f| f.0.y + f.0.h > top)
-        .fold((0, width), |(lo, hi), &(f, right)| {
-            if right {
-                (lo, hi.min(f.x - x))
-            } else {
-                (lo.max(f.x + f.w - x), hi)
-            }
         })
 }
 
@@ -1628,28 +1602,25 @@ fn layout_fresh(
                 push_pending(ctx, *id, Some((cx, cursor + prev_margin.max(0))));
                 continue;
             }
-            if let Child::Block(id, _) = child
-                && ctx.styles.get(*id).is_some_and(|s| s.float.is_some())
+            // Out of flow: what follows wraps around it.
+            if let Child::Block(id, d) = child
+                && let Some(float) = ctx.styles.get(*id).filter(|s| s.float.is_some())
             {
-                // A run of floats: side by side, wrapping, then below them.
-                let mut group = alloc::vec![children[i - 1].clone()];
-                while let Some(Child::Block(next, _)) = children.get(i) {
-                    if !ctx.styles.get(*next).is_some_and(|s| s.float.is_some()) {
-                        break;
-                    }
-                    group.push(children[i].clone());
-                    i += 1;
+                if let Some(mut bx) = layout_float(ctx, *id, *d, width) {
+                    let top = cursor.saturating_add(prev_margin.max(0)).min(MAX_HEIGHT);
+                    let mb = bx.margin_box();
+                    let at = place_beside(
+                        &mut ctx.floats.borrow_mut(),
+                        (cx, cx.saturating_add(width)),
+                        top,
+                        (mb.w, mb.h),
+                        float.float == Some(TextAlign::Right),
+                        float.clear,
+                    );
+                    translate(&mut bx, at.x - mb.x, at.y - mb.y);
+                    relative(&mut bx, width);
+                    lb.children.push(bx);
                 }
-                // Out of flow: what follows wraps around them.
-                // shortcut: a later group starts below the earlier floats.
-                let top = (cursor + prev_margin.max(0)).max(floats_bottom(ctx, 3).unwrap_or(0));
-                let (boxes, _) = layout_floats(ctx, &group, cx, top.min(MAX_HEIGHT), width);
-                ctx.floats.borrow_mut().extend(
-                    boxes
-                        .iter()
-                        .map(|b| (b.margin_box(), b.style.float == Some(TextAlign::Right))),
-                );
-                lb.children.extend(boxes);
                 continue;
             }
             let (mut at_x, mut room) = (cx, width);
@@ -1659,20 +1630,19 @@ fn layout_fresh(
                 // `clear`; a box with its own formatting context narrows to
                 // fit beside floats, and drops below them if it cannot.
                 let mut top = cursor + prev_margin.max(0);
-                if let Some(bottom) = floats_bottom(ctx, s.clear)
+                if let Some(bottom) = floats_bottom(&ctx.floats.borrow(), s.clear)
                     && bottom > top
                 {
                     (cursor, prev_margin, top) = (bottom.min(MAX_HEIGHT), 0, bottom);
                 }
                 if (s.flex_container
                     || s.grid_container
+                    || s.flow_root
                     || s.clips
                     || s.clips_x
                     || s.display == Display::Table)
-                    && let Some(bottom) = floats_bottom(ctx, 3)
-                    && bottom > top
+                    && !ctx.floats.borrow().is_empty()
                 {
-                    let (lo, hi) = beside_floats(ctx, cx, width, top);
                     let need = match s.width.resolve(width) {
                         Some(w) => w + edges_of(s, width).0,
                         None => {
@@ -1680,10 +1650,11 @@ fn layout_fresh(
                             content_widths(ctx, Some(*id), Rc::clone(s), content, depth + 1).0
                         }
                     };
-                    if need <= hi - lo {
-                        (at_x, room) = (cx + lo, hi - lo);
-                    } else {
-                        (cursor, prev_margin) = (bottom.min(MAX_HEIGHT), 0);
+                    let range = (cx, cx.saturating_add(width));
+                    let (lo, hi, y) = fit(&ctx.floats.borrow(), range, top, (need, 1));
+                    (at_x, room) = (lo, (hi - lo).max(0));
+                    if y > top {
+                        (cursor, prev_margin) = (y.min(MAX_HEIGHT), 0);
                     }
                 }
             }
@@ -1773,7 +1744,7 @@ fn layout_fresh(
             cursor + prev_margin - cy
         }
     };
-    let auto_height = match floats_bottom(ctx, 3) {
+    let auto_height = match floats_bottom(&ctx.floats.borrow(), 3) {
         Some(bottom) if contains_floats(ctx, node, &style) => auto_height.max(bottom - cy),
         _ => auto_height,
     };

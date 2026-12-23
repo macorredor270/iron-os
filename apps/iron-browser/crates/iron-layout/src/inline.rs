@@ -72,18 +72,19 @@ impl<'a> LineBuilder<'a> {
     }
 
     fn start_line(&mut self) {
-        let bottom = self.y + self.empty.line_height();
-        let (mut lo, mut hi) = (0, self.width);
-        for (f, right) in &self.floats {
-            if f.y < bottom && f.y + f.h > self.y {
-                if *right {
-                    hi = hi.min(f.x);
-                } else {
-                    lo = lo.max(f.x + f.w);
-                }
-            }
+        self.fit_floats();
+        self.x = self.lo;
+    }
+
+    /// Takes the room the floats leave the current line, moving its text along.
+    fn fit_floats(&mut self) {
+        let h = self.empty.line_height();
+        let (lo, hi, _) = band(&self.floats, (0, self.width), self.y, h);
+        for f in &mut self.fragments {
+            f.rect.x += lo - self.lo;
         }
-        (self.lo, self.hi, self.x) = (lo, hi.max(lo), lo);
+        self.x += lo - self.lo;
+        (self.lo, self.hi) = (lo, hi.max(lo));
     }
 
     /// Moves an empty line down until `w` fits beside the floats.
@@ -111,25 +112,20 @@ impl<'a> LineBuilder<'a> {
         origin: (i32, i32),
     ) -> Result<LayoutBox, LayoutBox> {
         let mb = bx.margin_box();
-        self.make_room(mb.w);
-        if !self.fragments.is_empty() && self.x + mb.w > self.hi {
+        let style = &bx.style;
+        let (right, clear) = (style.float == Some(TextAlign::Right), style.clear);
+        // Beside text already on the line, or else below it.
+        let lower = self.floats.iter().map(|f| f.0.y).max() > Some(self.y)
+            || floats_bottom(&self.floats, clear) > Some(self.y);
+        if !self.fragments.is_empty() && (lower || self.x + mb.w > self.hi) {
             return Err(bx);
         }
-        let right = bx.style.float == Some(TextAlign::Right);
-        let x = if right {
-            self.hi -= mb.w;
-            self.hi
-        } else {
-            for f in &mut self.fragments {
-                f.rect.x += mb.w;
-            }
-            self.lo += mb.w;
-            self.x += mb.w;
-            self.lo - mb.w
-        };
-        translate(&mut bx, origin.0 + x - mb.x, origin.1 + self.y - mb.y);
-        let at = Rect { x, y: self.y, ..mb };
-        self.floats.push((at, right));
+        let size = (mb.w, mb.h);
+        let range = (0, self.width);
+        let at = place_beside(&mut self.floats, range, self.y, size, right, clear);
+        translate(&mut bx, origin.0 + at.x - mb.x, origin.1 + at.y - mb.y);
+        relative(&mut bx, self.width);
+        self.fit_floats();
         Ok(bx)
     }
 
@@ -725,9 +721,7 @@ pub(super) fn layout_inline(
                 if depth >= MAX_BLOCK_DEPTH {
                     continue;
                 }
-                let one = [Child::Block(*node, *d)];
-                let (laid, _) = layout_floats(ctx, &one, origin.0, origin.1, width);
-                for bx in laid {
+                if let Some(bx) = layout_float(ctx, *node, *d, width) {
                     match b.place_float(bx, origin) {
                         Ok(bx) => floats.push(bx),
                         Err(bx) => waiting.push(bx),

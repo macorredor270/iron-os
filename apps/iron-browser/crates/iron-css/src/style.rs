@@ -409,6 +409,8 @@ pub struct ComputedStyle {
     pub z_index: Option<i32>,
     /// `display: flex`: the box lays its children out as flex items.
     pub flex_container: bool,
+    /// `display: flow-root`: it keeps its floats to itself.
+    pub flow_root: bool,
     pub flex: Flex,
     /// `flex-grow` and `flex-shrink` in thousandths (`1` → 1000).
     pub grow: i32,
@@ -544,6 +546,7 @@ impl ComputedStyle {
         offsets: [Length::Auto; 4],
         z_index: None,
         flex_container: false,
+        flow_root: false,
         flex: Flex::INITIAL,
         grow: 0,
         shrink: 1000,

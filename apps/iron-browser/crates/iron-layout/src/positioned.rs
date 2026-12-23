@@ -203,73 +203,104 @@ pub(super) fn layout_positioned(
 // Floats
 // ---------------------------------------------------------------------------
 
-/// Lays out a run of floats from `top`: left ones from the left edge, right
-/// ones from the right edge, wrapping to a new row when full. Text does not
-/// flow around them: what follows starts below. Returns the boxes and the
-/// bottom of the last row.
-pub(super) fn layout_floats(
-    ctx: &Ctx<'_>,
-    group: &[Child],
-    cx: i32,
-    top: i32,
-    width: i32,
-) -> (Vec<LayoutBox>, i32) {
-    let mut out = Vec::new();
-    let (mut left, mut right, mut row_y, mut row_h) = (0, width, top, 0);
-    for child in group {
-        let Child::Block(id, d) = child else { continue };
-        let Some(s) = ctx.styles.get(*id).cloned() else {
-            continue;
-        };
-        let m = resolve4(s.margin, width).map(|v| v.unwrap_or(0));
-        let content = BlockContent::Element(*id);
-        let st = restyle(&s, |new| {
-            new.display = if matches!(s.display, Display::Inline | Display::InlineBlock) {
-                Display::Block
+/// Margin boxes of floats, and whether each is a right one.
+type Floats = [(Rect, bool)];
+
+/// The room that floats leave of `lo..hi` level with `y..y + h`, and the next
+/// float edge below `y` among those in the way.
+pub(super) fn band(
+    floats: &Floats,
+    (mut lo, mut hi): (i32, i32),
+    y: i32,
+    h: i32,
+) -> (i32, i32, Option<i32>) {
+    let mut next = None;
+    let bottom = y.saturating_add(h.max(1));
+    for &(f, right) in floats {
+        let end = f.y.saturating_add(f.h);
+        if f.y < bottom && end > y {
+            if right {
+                hi = hi.min(f.x);
             } else {
-                s.display
-            };
-            new.margin = m.map(Length::Px);
-        });
-        let mut st = settle(ctx, Some(*id), st, content, width, *d);
-        if st.width.resolve(width).is_none()
-            && s.display != Display::Table
-            && natural_size(ctx, *id).is_none()
-        {
-            let (eh, _) = edges_of(&s, width);
-            let (_, max) =
-                content_widths(ctx, Some(*id), st.clone(), BlockContent::Element(*id), *d);
-            let w = (max.min(width - m[1] - m[3]) - eh).max(0);
-            Rc::make_mut(&mut st).width = Length::Px(w + outset(&s, 0, width));
+                lo = lo.max(f.x.saturating_add(f.w));
+            }
+            next = Some(next.map_or(end, |n: i32| n.min(end)));
         }
-        let mut b = layout_block(
-            ctx,
-            Some(*id),
-            st,
-            BlockContent::Element(*id),
-            0,
-            0,
-            width,
-            *d,
-        );
-        let mb = b.margin_box();
-        if left + mb.w > right && (left > 0 || right < width) {
-            row_y += row_h;
-            row_h = 0;
-            left = 0;
-            right = width;
-        }
-        let x = if s.float == Some(TextAlign::Right) {
-            right -= mb.w;
-            right
-        } else {
-            left += mb.w;
-            left - mb.w
-        };
-        translate(&mut b, cx + x - mb.x, row_y - mb.y);
-        relative(&mut b, width);
-        row_h = row_h.max(mb.h);
-        out.push(b);
     }
-    (out, row_y + row_h)
+    (lo, hi, next)
+}
+
+/// The first height from `y` down where `w` by `h` fits beside the floats (or
+/// nothing is in the way), and the room there.
+pub(super) fn fit(
+    floats: &Floats,
+    range: (i32, i32),
+    mut y: i32,
+    (w, h): (i32, i32),
+) -> (i32, i32, i32) {
+    loop {
+        let (lo, hi, next) = band(floats, range, y, h);
+        match next {
+            Some(next) if w > hi.saturating_sub(lo) => y = next,
+            _ => return (lo, hi, y),
+        }
+    }
+}
+
+/// The lowest edge of the floats on the sides in `clear` (as in the style).
+pub(super) fn floats_bottom(floats: &Floats, clear: u8) -> Option<i32> {
+    floats
+        .iter()
+        .filter(|f| clear & (1 << u8::from(f.1)) != 0)
+        .map(|f| f.0.y.saturating_add(f.0.h))
+        .max()
+}
+
+/// Adds a float of margin size `size` to `floats`, at `y` or below: not above
+/// an earlier float, past those it clears, where there is room (CSS 2, 9.5).
+pub(super) fn place_beside(
+    floats: &mut Vec<(Rect, bool)>,
+    range: (i32, i32),
+    y: i32,
+    (w, h): (i32, i32),
+    right: bool,
+    clear: u8,
+) -> Rect {
+    let y = floats.iter().map(|f| f.0.y).fold(y, i32::max);
+    let y = floats_bottom(floats, clear).map_or(y, |b| y.max(b));
+    let (lo, hi, y) = fit(floats, range, y, (w, h));
+    let x = if right { hi.saturating_sub(w) } else { lo };
+    let at = Rect { x, y, w, h };
+    floats.push((at, right));
+    at
+}
+
+/// Lays out float `id` at the origin, shrink-to-fit when it has no width. The
+/// caller places it, then applies its offsets.
+pub(super) fn layout_float(ctx: &Ctx<'_>, id: NodeId, d: usize, width: i32) -> Option<LayoutBox> {
+    let s = ctx.styles.get(id).cloned()?;
+    let m = resolve4(s.margin, width).map(|v| v.unwrap_or(0));
+    let content = BlockContent::Element(id);
+    let st = restyle(&s, |new| {
+        new.display = if matches!(s.display, Display::Inline | Display::InlineBlock) {
+            Display::Block
+        } else {
+            s.display
+        };
+        new.margin = m.map(Length::Px);
+    });
+    let mut st = settle(ctx, Some(id), st, content, width, d);
+    if st.width.resolve(width).is_none()
+        && s.display != Display::Table
+        && natural_size(ctx, id).is_none()
+    {
+        let (eh, _) = edges_of(&s, width);
+        let (_, max) = content_widths(ctx, Some(id), st.clone(), BlockContent::Element(id), d);
+        let w = (max.min(width - m[1] - m[3]) - eh).max(0);
+        Rc::make_mut(&mut st).width = Length::Px(w + outset(&s, 0, width));
+    }
+    let mut b = layout_block(ctx, Some(id), st, BlockContent::Element(id), 0, 0, width, d);
+    // Auto margins are zero and none takes up the rest of the line.
+    (b.margin.right, b.margin.left) = (m[1], m[3]);
+    Some(b)
 }
