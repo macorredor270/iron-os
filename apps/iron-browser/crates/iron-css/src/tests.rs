@@ -484,7 +484,6 @@ fn z_index_parses_auto_and_integers() {
     apply(&mut style, &parent, "z-index", "1.5");
     assert_eq!(style.z_index, Some(7), "a fractional value is ignored");
 }
-}
 
 #[cfg(test)]
 mod unterminated_tests {

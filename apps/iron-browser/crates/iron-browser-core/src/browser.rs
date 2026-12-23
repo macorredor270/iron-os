@@ -832,10 +832,10 @@ fn meta_refresh(dom: &Document) -> Option<String> {
 
 /// At most this many external sheets per page, each and all together under
 /// these sizes; the last `CSS_CACHE` sheets are kept for back/reload.
-const MAX_STYLESHEETS: usize = 32;
+const MAX_STYLESHEETS: usize = 64;
 const MAX_CSS_SHEET: usize = 1024 * 1024;
-const MAX_CSS_TOTAL: usize = 4096 * 1024;
-const CSS_CACHE: usize = 32;
+const MAX_CSS_TOTAL: usize = 8 << 20;
+const CSS_CACHE: usize = 64;
 
 /// `<link>` with a stylesheet that may apply on screens.
 fn is_screen_stylesheet(e: &iron_dom::ElementData) -> bool {
@@ -1399,7 +1399,20 @@ impl Browser {
         let mut ahead = Prefetched::new(loader, ahead);
         let mut total: usize = filled.iter().map(|&id| dom.text_content(id).len()).sum();
         let mut count = filled.len();
-        for id in links {
+        let source = |dom: &Document, id| {
+            let e = dom.element(id)?;
+            Some((
+                String::from(e.attr("href")?),
+                e.attr("media").map(String::from),
+            ))
+        };
+        let sources: Vec<_> = links.iter().map(|&id| source(dom, id)).collect();
+        for (at, id) in links.into_iter().enumerate() {
+            // Of a sheet linked more than once only the last one counts.
+            if sources[at].is_some() && sources[at + 1..].contains(&sources[at]) {
+                dom.append(id, NodeKind::Text(String::new()));
+                continue;
+            }
             let Some(e) = dom.element(id) else { continue };
             let media = String::from(e.attr("media").unwrap_or("").trim());
             let Some(href) = e.attr("href") else { continue };
