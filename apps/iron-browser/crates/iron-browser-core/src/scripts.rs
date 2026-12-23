@@ -2702,9 +2702,15 @@ mod external_tests {
         for (script, target) in [
             ("location.replace('/a')", "/a"),
             ("window.location.assign('/b')", "/b"),
-            ("setTimeout(function () { location.href = '/c' }, 100)", "/c"),
+            (
+                "setTimeout(function () { location.href = '/c' }, 100)",
+                "/c",
+            ),
             ("location.reload()", "https://example.test/p"),
-            ("if (location.href !== 'https://example.test/p') location.href = '/bad'", ""),
+            (
+                "if (location.href !== 'https://example.test/p') location.href = '/bad'",
+                "",
+            ),
         ] {
             let mut dom = iron_html::parse(&format!("<script>{script}</script>")).unwrap();
             let report = run_inline(&mut dom, "https://example.test/p");

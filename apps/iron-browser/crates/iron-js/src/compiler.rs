@@ -403,6 +403,17 @@ impl Compiler {
                 }
             }
         }
+        // Every function name exists before any of the bodies is compiled, or
+        // an earlier one would resolve a later one as a global.
+        if self.scopes.iter().skip(1).any(|scope| scope.is_function) {
+            for statement in body {
+                if let Stmt::Function(function) = statement
+                    && let Some(name) = &function.name
+                {
+                    self.declare_var(name);
+                }
+            }
+        }
         for statement in body {
             if matches!(statement, Stmt::Function(_)) {
                 self.statement(statement)?;

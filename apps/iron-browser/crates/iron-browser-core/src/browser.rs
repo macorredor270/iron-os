@@ -813,7 +813,10 @@ impl Browser {
         let script_report = crate::scripts::run_page(&mut dom, &url, loader);
         self.script_report = script_report.clone();
         if hops < 3
-            && let Some(target) = script_report.navigate.clone().or_else(|| meta_refresh(&dom))
+            && let Some(target) = script_report
+                .navigate
+                .clone()
+                .or_else(|| meta_refresh(&dom))
         {
             let next = resolve_href(&url, &target);
             if matches!(next, Target::Network(_) | Target::File(_)) {

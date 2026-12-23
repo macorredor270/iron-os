@@ -307,3 +307,17 @@ fn function_constructor_and_prototype() {
         )
         .unwrap();
 }
+
+#[test]
+fn functions_see_siblings_declared_later() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "(function () { function a() { return b() } if (a() !== 1) throw 'a';\
+             function b() { return 1 } })();",
+        )
+        .unwrap();
+}
