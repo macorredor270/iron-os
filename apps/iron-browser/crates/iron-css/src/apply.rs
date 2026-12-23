@@ -1102,6 +1102,14 @@ fn set(
                 return None;
             }
             let axis = usize::from(name.ends_with("height"));
+            if axis == 0 {
+                let bit = match &name[..3] {
+                    "min" => 2,
+                    "max" => 4,
+                    _ => 1,
+                };
+                style.ch = style.ch & !bit | if lower.ends_with("ch") { bit } else { 0 };
+            }
             match (&name[..3], axis) {
                 ("min", _) => style.min_size[axis] = length,
                 ("max", _) => style.max_size[axis] = length,

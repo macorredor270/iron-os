@@ -990,6 +990,32 @@ const UNBOUNDED: i32 = 1 << 15;
 
 /// `style` with the widths that follow the contents (`max-content`,
 /// `fit-content`…) or the height (`aspect-ratio`) in pixels.
+/// Widths in `ch` came in as half an em each; the font's `0` may differ.
+fn in_font_ch(ctx: &Ctx<'_>, style: Style) -> Style {
+    if style.ch == 0 || ctx.face != Face::Sans || style.font_size <= 0 {
+        return style;
+    }
+    let chosen = ctx.fonts.choose(&style);
+    let run = iron_font::Run {
+        font: chosen.as_deref(),
+        px: style.font_size,
+        bold: style.bold,
+        spacing: 0,
+    };
+    // Ten of them, for the fraction.
+    let zeros = i64::from(run.width("0000000000"));
+    restyle(&style, |new| {
+        let lengths = [&mut new.width, &mut new.min_size[0], &mut new.max_size[0]];
+        for (bit, length) in lengths.into_iter().enumerate() {
+            if let Length::Px(px) = length
+                && style.ch & 1 << bit != 0
+            {
+                *px = (i64::from(*px) * zeros / (5 * i64::from(style.font_size))) as i32;
+            }
+        }
+    })
+}
+
 fn settle(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
@@ -998,6 +1024,7 @@ fn settle(
     cb: i32,
     depth: usize,
 ) -> Style {
+    let style = in_font_ch(ctx, style);
     let by_content = |l: Length| {
         matches!(
             l,
