@@ -528,7 +528,7 @@ pub fn clone_address_space(directory: u64) -> Option<u64> {
             // SAFETY: walking valid page tables reached through present entries and mapped via
             // phys_to_virt; indices are < the table size.
             let page = unsafe { table.add(index).read() };
-            if page & PRESENT == 0 || page & USER == 0 {
+            if page & ADDRESS_MASK == 0 || page & USER == 0 {
                 continue;
             }
             let va = ((slot as u64) << 22) | ((index as u64) << 12);
@@ -552,6 +552,13 @@ pub fn clone_address_space(directory: u64) -> Option<u64> {
                 free_frame(frame);
                 destroy_address_space(dst);
                 return None;
+            }
+            // PROT_NONE: the child keeps the contents and the same protection.
+            if page & PRESENT == 0
+                && let Some(entry) = user_entry(dst, va)
+            {
+                // SAFETY: leaf just mapped in the not yet active child.
+                unsafe { entry.write_volatile((page & !ADDRESS_MASK) | frame as u32) };
             }
         }
     }

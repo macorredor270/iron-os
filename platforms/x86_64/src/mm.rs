@@ -500,17 +500,18 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                     if !(USER_START..USER_END).contains(&va) {
                         continue;
                     }
-                    if pte & PRESENT == 0 {
-                        // Reservations (and PROT_NONE pages) are recreated
-                        // without a frame; their contents are unreachable.
-                        if pte & (SW_MAPPED | ADDRESS_MASK) != 0 {
-                            reserve_user(
+                    if pte & PRESENT == 0 && pte & ADDRESS_MASK == 0 {
+                        if pte & SW_MAPPED != 0
+                            && !reserve_user(
                                 dst,
                                 va,
                                 pte & SW_READ != 0,
                                 pte & WRITABLE != 0,
                                 pte & nx == 0,
-                            );
+                            )
+                        {
+                            destroy_address_space(dst);
+                            return None;
                         }
                         continue;
                     }
@@ -532,6 +533,13 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                         free_frame(frame);
                         destroy_address_space(dst);
                         return None;
+                    }
+                    // PROT_NONE: the child keeps the contents and the same protection.
+                    if pte & PRESENT == 0
+                        && let Some(entry) = user_entry(dst, va)
+                    {
+                        // SAFETY: leaf just mapped in the not yet active child.
+                        unsafe { entry.write_volatile((pte & !ADDRESS_MASK) | frame) };
                     }
                 }
             }
