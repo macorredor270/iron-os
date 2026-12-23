@@ -54,6 +54,7 @@ pub enum Hover {
 struct LinkArea {
     rect: Rect,
     href: String,
+    node: NodeId,
 }
 
 pub struct Gui {
@@ -227,13 +228,15 @@ impl Gui {
                         self.browser.input = Some(String::new());
                     }
                     Hover::Link => {
-                        if let Some(href) = self.link_at(x, y).map(|l| l.href.clone()) {
+                        if let Some((node, href)) =
+                            self.link_at(x, y).map(|l| (l.node, l.href.clone()))
+                        {
                             self.browser.input = None;
                             // Clicking elsewhere ends a text edit (kept).
                             if self.browser.editing.is_some() {
                                 self.browser.handle(Key::Tab, loader);
                             }
-                            self.browser.follow(&href, loader);
+                            self.browser.click_link(Some(node), &href, loader);
                         }
                     }
                     Hover::Nothing => {
@@ -515,13 +518,13 @@ fn item_span(item: &DisplayItem) -> (i32, i32) {
 
 fn collect_links(b: &LayoutBox, dom: &iron_dom::Document, out: &mut Vec<LinkArea>) {
     let mut push = |link: Option<NodeId>, rect: Rect| {
-        if let Some(href) = link
-            .and_then(|id| dom.element(id))
-            .and_then(|e| e.attr("href"))
+        if let Some(node) = link
+            && let Some(href) = dom.element(node).and_then(|e| e.attr("href"))
         {
             out.push(LinkArea {
                 rect,
                 href: String::from(href),
+                node,
             });
         }
     };

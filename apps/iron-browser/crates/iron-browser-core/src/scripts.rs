@@ -59,6 +59,8 @@ pub fn fire(
     target: NodeId,
     event: &str,
     key: &str,
+    page_url: &str,
+    loader: &mut dyn Loader,
 ) -> Fired {
     let mut fired = Fired::default();
     engine.set_host(core::mem::take(dom));
@@ -85,7 +87,18 @@ pub fn fire(
     path.push(-1.0);
     for node in path {
         let mut callbacks = Vec::new();
-        if node >= 0.0 {
+        let this = if node >= 0.0 {
+            element_object(engine, NodeId(node as usize))
+        } else {
+            Value::Undefined
+        };
+        // `el.onclick = …` replaces the attribute's handler.
+        let property = match &this {
+            Value::Object(id) => engine.heap().get_property(*id, &format!("on{event}")),
+            _ => engine.global_value(&format!("on{event}")),
+        };
+        let property = matches!(property, Value::Object(_)).then_some(property);
+        if node >= 0.0 && property.is_none() {
             let code = engine.host::<Document>().and_then(|dom| {
                 let element = dom.element(NodeId(node as usize))?;
                 element.attr(&format!("on{event}")).map(String::from)
@@ -114,9 +127,19 @@ pub fn fire(
                 }
             }
         }
+        if let Some(handler) = property {
+            let args = alloc::vec![object.clone()];
+            match engine.call_function(handler, this.clone(), args) {
+                Ok(Value::Bool(false)) => {
+                    let _ = prevent_default(engine, object.clone(), &[]);
+                }
+                Ok(_) => {}
+                Err(error) => fired.errors.push(format!("on{event}: {error}")),
+            }
+        }
         for callback in callbacks {
             let args = alloc::vec![object.clone()];
-            if let Err(error) = engine.call_function(callback, Value::Undefined, args) {
+            if let Err(error) = engine.call_function(callback, this.clone(), args) {
                 fired.errors.push(format!("{event}: {error}"));
             }
         }
@@ -124,6 +147,28 @@ pub fn fire(
     if let Ok(value) = engine.eval("$iron_event.defaultPrevented") {
         fired.prevented = matches!(value, Value::Bool(true));
     }
+    // Let what the handlers scheduled run: microtasks (each `eval`), fetches
+    // and timers.
+    // shortcut: the budget is interpreter steps and a few rounds, not wall
+    // clock, so a page cannot loop for ever but a slow server still blocks.
+    let mut loader = Some(loader);
+    pump_fetches(engine, page_url, &mut loader);
+    for _ in 0..4 {
+        match engine.run_timers() {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                fired.errors.push(format!("timer: {error}"));
+                break;
+            }
+        }
+        pump_fetches(engine, page_url, &mut loader);
+    }
+    let mut cookies = loader
+        .as_mut()
+        .map(|loader| loader.cookies(page_url))
+        .unwrap_or_default();
+    sync_cookies(engine, page_url, &mut loader, &mut cookies);
     if let Ok(Value::Str(url)) = engine.eval("$iron_navigate") {
         fired.navigate = Some(url.to_string());
     }
@@ -2047,8 +2092,28 @@ fn empty_string(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<V
     Ok(Value::str(""))
 }
 
+/// The one JS object of a node: `el === el`, and what a page sets on it stays.
+/// Arena ids are never reused, so `$iron_nodes` is bounded by the document and
+/// dies with the page's engine.
+/// shortcut: detached nodes keep their entry until then.
 fn element_object(engine: &mut Engine, id: NodeId) -> Value {
+    let cache = match engine.global_value("$iron_nodes") {
+        Value::Object(list) => list,
+        _ => {
+            let list = engine.create_object();
+            engine.set_global_value("$iron_nodes", list.clone());
+            let Value::Object(list) = list else {
+                return Value::Null;
+            };
+            list
+        }
+    };
+    let slot = id.0.to_string();
+    if let found @ Value::Object(_) = engine.heap().get_property(cache, &slot) {
+        return found;
+    }
     let object = engine.create_object();
+    engine.heap_mut().set_property(cache, &slot, object.clone());
     engine.set_host_handle(&object, id.0 as u64);
     engine.define_method(&object, "setAttribute", set_attribute);
     engine.define_method(&object, "getAttribute", get_attribute);
@@ -2474,6 +2539,14 @@ fn add_event_listener(engine: &mut Engine, this: Value, args: &[Value]) -> Resul
 /// fire: nothing bubbles and there is no capture phase.
 fn dispatch(engine: &mut Engine, event_name: &str) -> Vec<String> {
     let mut errors = Vec::new();
+    if event_name == "load"
+        && let handler @ Value::Object(_) = engine.global_value("onload")
+    {
+        let event = engine.object(&[("type", Value::str(event_name))]);
+        if let Err(error) = engine.call_function(handler, Value::Undefined, alloc::vec![event]) {
+            errors.push(format!("onload: {error}"));
+        }
+    }
     let Value::Object(list) = engine.global_value("$iron_ready") else {
         return errors;
     };
@@ -3101,10 +3174,56 @@ mod external_tests {
         assert_eq!(report.errors, Vec::<String>::new());
         let mut engine = engine.unwrap();
         let input = first_element(&dom, Document::ROOT, "input").unwrap();
-        let fired = fire(&mut engine, &mut dom, input, "submit", "");
+        let fired = fire(
+            &mut engine,
+            &mut dom,
+            input,
+            "submit",
+            "",
+            "https://example.test/",
+            &mut Nothing,
+        );
         assert!(fired.prevented, "{:?}", fired.errors);
         assert_eq!(fired.pushed.as_deref(), Some("/r"));
         let out = first_element(&dom, Document::ROOT, "p").unwrap();
         assert_eq!(dom.text_content(out), "hi");
+    }
+
+    #[test]
+    fn nodes_keep_one_object_and_its_handlers() {
+        struct Nothing;
+        impl Loader for Nothing {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<a id='a' href='/x'>x</a><p id='out'></p><script>\
+             var a = document.getElementById('a'); a.mine = 1;\
+             var out = document.getElementById('out');\
+             out.textContent = (a === document.querySelector('a')) + ' ' + a.mine;\
+             a.onclick = function () {\
+             Promise.resolve().then(function () { setTimeout(function () {\
+             out.textContent = 'later ' + this_is_a; }, 5) }); return false };\
+             var this_is_a = 'ran';</script>",
+        )
+        .unwrap();
+        let (report, engine) = run_live(&mut dom, "https://example.test/", &mut Nothing);
+        assert_eq!(report.errors, Vec::<String>::new());
+        let mut engine = engine.unwrap();
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        assert_eq!(dom.text_content(out), "true 1");
+        let link = first_element(&dom, Document::ROOT, "a").unwrap();
+        let fired = fire(
+            &mut engine,
+            &mut dom,
+            link,
+            "click",
+            "",
+            "https://example.test/",
+            &mut Nothing,
+        );
+        assert!(fired.prevented, "{:?}", fired.errors);
+        assert_eq!(dom.text_content(out), "later ran");
     }
 }

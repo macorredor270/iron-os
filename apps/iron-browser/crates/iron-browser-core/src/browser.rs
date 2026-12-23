@@ -1186,13 +1186,35 @@ impl Browser {
         key: &str,
         loader: &mut dyn Loader,
     ) -> bool {
-        if self.js.is_none() {
-            return false;
-        }
         let control = self.forms.get(f).and_then(|form| form.controls.get(c));
         let Some(mut node) = control.map(|control| control.node()) else {
             return false;
         };
+        if event == "submit" {
+            let mut current = Some(node);
+            while let Some(id) = current {
+                if self.dom.element(id).is_some_and(|e| e.tag == "form") {
+                    node = id;
+                    break;
+                }
+                current = self.dom.parent(id);
+            }
+        }
+        self.node_event(node, event, key, loader)
+    }
+
+    /// Fires `event` on a node of the live page; `true` if the default action
+    /// must not happen.
+    fn node_event(
+        &mut self,
+        node: NodeId,
+        event: &str,
+        key: &str,
+        loader: &mut dyn Loader,
+    ) -> bool {
+        if self.js.is_none() || node.0 >= self.dom.len() {
+            return false;
+        }
         // What the user typed must be visible to `element.value`.
         for control in self.forms.iter().flat_map(|form| &form.controls) {
             if let iron_dom::NodeKind::Element(element) =
@@ -1205,20 +1227,11 @@ impl Browser {
                 });
             }
         }
-        if event == "submit" {
-            let mut current = Some(node);
-            while let Some(id) = current {
-                if self.dom.element(id).is_some_and(|e| e.tag == "form") {
-                    node = id;
-                    break;
-                }
-                current = self.dom.parent(id);
-            }
-        }
         let Some(engine) = self.js.as_mut() else {
             return false;
         };
-        let fired = crate::scripts::fire(engine, &mut self.dom, node, event, key);
+        let fired =
+            crate::scripts::fire(engine, &mut self.dom, node, event, key, &self.url, loader);
         if let Some(error) = fired.errors.first() {
             self.message = error.chars().take(120).collect();
         }
@@ -1239,6 +1252,49 @@ impl Browser {
         fired.prevented
     }
 
+    /// One typed character (`None` is Backspace), as the page sees it:
+    /// keydown, the edit, input, keyup.
+    fn edit_key(&mut self, f: usize, c: usize, ch: Option<char>, loader: &mut dyn Loader) {
+        let name = ch.map_or_else(|| String::from("Backspace"), String::from);
+        let prevented = self.page_event(f, c, "keydown", &name, loader);
+        if let Some(edit) = &mut self.editing
+            && !prevented
+        {
+            match ch {
+                Some(ch) => edit.value.push(ch),
+                None => {
+                    edit.value.pop();
+                }
+            }
+            let value = edit.value.clone();
+            if let Some(control) = self.forms.get_mut(f).and_then(|x| x.controls.get_mut(c)) {
+                control.value = value;
+                self.page_event(f, c, "input", "", loader);
+            }
+        }
+        self.page_event(f, c, "keyup", &name, loader);
+        // A handler may have rewritten the value.
+        if let Some(edit) = &mut self.editing
+            && self.js.is_some()
+            && let Some(control) = self.forms.get(f).and_then(|x| x.controls.get(c))
+        {
+            edit.value.clone_from(&control.value);
+        }
+    }
+
+    /// A click on a link: the page hears it first and may cancel it.
+    pub fn click_link(&mut self, node: Option<NodeId>, href: &str, loader: &mut dyn Loader) {
+        let target = resolve_href(&self.link_base(), href);
+        // Controls are drawn as links; `activate` fires their click.
+        if !matches!(target, Target::Control(..))
+            && let Some(node) = node
+            && self.node_event(node, "click", "", loader)
+        {
+            return;
+        }
+        self.open(target, loader, true);
+    }
+
     fn activate(&mut self, f: usize, c: usize, loader: &mut dyn Loader) {
         if self.page_event(f, c, "click", "", loader) {
             return;
@@ -1253,6 +1309,7 @@ impl Browser {
                     control: c,
                     value: control.value.clone(),
                 });
+                self.page_event(f, c, "focus", "", loader);
             }
             Kind::Checkbox => {
                 let ctl = &mut self.forms[f].controls[c];
@@ -1360,20 +1417,23 @@ impl Browser {
     /// Handles one key. Returns `false` when the user quits.
     pub fn handle(&mut self, key: Key, loader: &mut dyn Loader) -> bool {
         if let Some(edit) = &mut self.editing {
+            let (f, c) = (edit.form, edit.control);
             match key {
                 Key::Enter | Key::Tab => {
-                    let (f, c) = (edit.form, edit.control);
                     let value = core::mem::take(&mut edit.value);
                     self.editing = None;
                     self.forms[f].controls[c].value = value;
                     self.render();
                     let name = if key == Key::Enter { "Enter" } else { "Tab" };
-                    // `|`: all three events fire even if one is prevented.
-                    if self.page_event(f, c, "input", "", loader)
-                        | self.page_event(f, c, "change", "", loader)
-                        | self.page_event(f, c, "keydown", name, loader)
-                        || self.forms.get(f).and_then(|f| f.controls.get(c)).is_none()
-                    {
+                    let prevented = self.page_event(f, c, "keydown", name, loader);
+                    if !prevented {
+                        self.page_event(f, c, "change", "", loader);
+                    }
+                    self.page_event(f, c, "keyup", name, loader);
+                    if key == Key::Tab {
+                        self.page_event(f, c, "blur", "", loader);
+                    }
+                    if prevented || self.forms.get(f).and_then(|f| f.controls.get(c)).is_none() {
                         return true;
                     }
                     if key == Key::Enter && self.forms[f].controls[c].kind != Kind::TextArea {
@@ -1381,11 +1441,14 @@ impl Browser {
                         self.submit(f, button, loader);
                     }
                 }
-                Key::Escape | Key::Interrupt => self.editing = None,
-                Key::Backspace => {
-                    edit.value.pop();
+                Key::Escape | Key::Interrupt => {
+                    self.editing = None;
+                    self.page_event(f, c, "blur", "", loader);
                 }
-                Key::Char(ch) if edit.value.chars().count() < 2000 => edit.value.push(ch),
+                Key::Backspace => self.edit_key(f, c, None, loader),
+                Key::Char(ch) if edit.value.chars().count() < 2000 => {
+                    self.edit_key(f, c, Some(ch), loader)
+                }
                 _ => {}
             }
             return true;
@@ -1432,8 +1495,8 @@ impl Browser {
             }
             Key::Enter => {
                 if let Some(link) = self.focus.and_then(|i| self.page.links.get(i)) {
-                    let target = resolve_href(&self.link_base(), &link.href);
-                    self.open(target, loader, true);
+                    let (node, href) = (link.node, link.href.clone());
+                    self.click_link(Some(node), &href, loader);
                 }
             }
             Key::Char('g') | Key::Char('/') => self.input = Some(String::new()),
