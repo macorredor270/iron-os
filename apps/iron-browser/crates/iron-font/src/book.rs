@@ -58,13 +58,16 @@ pub struct FontSet {
     members: Vec<Member>,
     bold: bool,
     italic: bool,
+    /// What no font has is drawn in fixed-width IRON Sans.
+    mono: bool,
 }
 
 /// Families that stand for a font of the system.
-const GENERIC: [&str; 6] = [
+const GENERIC: [&str; 7] = [
     "sans-serif",
     "serif",
     "monospace",
+    "ui-monospace",
     "system-ui",
     "cursive",
     "ui-sans-serif",
@@ -177,7 +180,9 @@ impl FontBook {
         italic: bool,
     ) -> Option<Rc<FontSet>> {
         static NEXT_ID: AtomicU32 = AtomicU32::new(1);
-        if self.faces.is_empty() && !italic {
+        let generic = families.iter().find(|f| GENERIC.contains(&f.as_str()));
+        let mono = generic.is_some_and(|f| f.ends_with("monospace"));
+        if self.faces.is_empty() && !italic && !mono {
             return None;
         }
         let same = |(f, w, i, _): &&Choice| {
@@ -203,12 +208,13 @@ impl FontBook {
                 });
             }
         }
-        let set = (italic || !members.is_empty()).then(|| {
+        let set = (italic || mono || !members.is_empty()).then(|| {
             Rc::new(FontSet {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1),
                 members,
                 bold: weight >= 600,
                 italic,
+                mono,
             })
         });
         let mut chosen = self.chosen.borrow_mut();
@@ -237,7 +243,7 @@ impl FontSet {
         let (ink, thicken, slant) = match self.member(c) {
             Some(m) => (m.font.rasterize(c, px)?, m.thicken, m.slant),
             None => {
-                let ink = crate::render(c.encode_utf8(&mut [0; 4]), px, self.bold)?;
+                let ink = crate::draw(c.encode_utf8(&mut [0; 4]), px, self.bold, self.mono)?;
                 (ink, false, self.italic)
             }
         };
@@ -324,6 +330,7 @@ impl Run<'_> {
             pen += spacing
                 + match member {
                     Some(m) => m.font.advance(c, px),
+                    None if self.font.is_some_and(|f| f.mono) => crate::MONO_ADVANCE * px / UNITS,
                     None => crate::advance(c, self.bold) * px / UNITS,
                 };
             before = member.map(|m| (c, m));
@@ -354,6 +361,21 @@ mod tests {
             [500, 600, 350, 100, 900].map(best),
             [400, 700, 300, 300, 700]
         );
+    }
+
+    #[test]
+    fn code_is_set_in_equal_cells() {
+        let families: Rc<[String]> = Rc::from([String::from("menlo"), String::from("monospace")]);
+        let set = FontBook::default().choose(&families, 400, false).unwrap();
+        let run = Run {
+            font: Some(&set),
+            px: 20,
+            bold: false,
+            spacing: 0,
+        };
+        assert_eq!([run.width("iiii"), run.width("WWWW")], [48, 48]);
+        let ink = set.glyph('W', 20).unwrap();
+        assert!(ink.x >= -1 && ink.x + ink.width as i32 <= 14);
     }
 
     #[test]

@@ -31,6 +31,7 @@ i, em, cite, dfn, var, address { font-style: italic }
 :any-link { color: #0000ee; text-decoration: underline }
 u, ins { text-decoration: underline }
 pre { white-space: pre }
+pre, code, kbd, samp, tt { font-family: monospace }
 hr { border: 1px solid #808080; margin: 8px 0 }
 center { text-align: center }
 input, textarea, select, button { display: inline-block; font-size: 13px;

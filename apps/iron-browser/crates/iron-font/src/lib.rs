@@ -63,6 +63,27 @@ pub fn advance(c: char, bold: bool) -> f32 {
     if bold { base + BOLD_EXTRA } else { base }
 }
 
+/// Advance of every character in the fixed-width face.
+pub(crate) const MONO_ADVANCE: f32 = 600.0;
+
+/// How `c` sits in a fixed-width cell: squeezed if it is wide, else centred.
+fn cell(c: char) -> (f32, f32) {
+    let own = advance(c, false);
+    let squeeze = (MONO_ADVANCE / own).min(1.0);
+    (squeeze, (MONO_ADVANCE - own * squeeze) / 2.0)
+}
+
+/// Bars that let the narrow letters fill their cell.
+fn slabs(c: char) -> &'static [[f32; 4]] {
+    match c {
+        'i' | 'í' | 'ı' => &[[120.0, 0.0, 500.0, 0.0], [150.0, 520.0, 300.0, 520.0]],
+        'l' => &[[120.0, 0.0, 500.0, 0.0], [150.0, 740.0, 300.0, 740.0]],
+        'I' | 'Í' => &[[130.0, 0.0, 470.0, 0.0], [130.0, 700.0, 470.0, 700.0]],
+        '1' => &[[140.0, 0.0, 510.0, 0.0]],
+        _ => &[],
+    }
+}
+
 /// Width of `text` set at `px` pixels, rounded up to whole pixels.
 pub fn text_width(text: &str, px: i32, bold: bool) -> i32 {
     let units: f32 = text.chars().map(|c| advance(c, bold)).sum();
@@ -100,6 +121,11 @@ struct Segment {
 /// Rasterizes `text` at `px` pixels with the pen starting at x = 0 on the
 /// baseline. Returns `None` for text with no ink (spaces only).
 pub fn render(text: &str, px: i32, bold: bool) -> Option<Coverage> {
+    draw(text, px, bold, false)
+}
+
+/// [`render`], in the fixed-width face if `mono`.
+pub(crate) fn draw(text: &str, px: i32, bold: bool, mono: bool) -> Option<Coverage> {
     let scale = px.max(1) as f32 / UNITS;
     let stroke = if bold { BOLD_STROKE } else { REGULAR_STROKE };
     // Keep small text readable: at least ~1.1 px of stroke.
@@ -108,14 +134,23 @@ pub fn render(text: &str, px: i32, bold: bool) -> Option<Coverage> {
     let mut pen = 0.0f32;
     for c in text.chars() {
         let mut segments = Vec::new();
-        glyphs::strokes(c, &mut |x0, y0, x1, y1| {
+        let (squeeze, left) = if mono { cell(c) } else { (1.0, 0.0) };
+        let mut stroke = |x0, y0: f32, x1, y1: f32| {
             segments.push(Segment {
                 x0: pen + x0 * scale,
                 y0: -y0 * scale,
                 x1: pen + x1 * scale,
                 y1: -y1 * scale,
             });
+        };
+        glyphs::strokes(c, &mut |x0, y0, x1, y1| {
+            stroke(left + x0 * squeeze, y0, left + x1 * squeeze, y1);
         });
+        if mono {
+            for &[x0, y0, x1, y1] in slabs(c) {
+                stroke(x0, y0, x1, y1);
+            }
+        }
         if !segments.is_empty() {
             let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             for s in &segments {
@@ -126,7 +161,7 @@ pub fn render(text: &str, px: i32, bold: bool) -> Option<Coverage> {
             }
             glyph_segments.push((segments, b));
         }
-        pen += advance(c, bold) * scale;
+        pen += scale * if mono { MONO_ADVANCE } else { advance(c, bold) };
     }
     if glyph_segments.is_empty() {
         return None;
