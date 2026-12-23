@@ -1,10 +1,10 @@
-//! TLS 1.3 client (RFC 8446), written from scratch.
+//! TLS 1.3 client (RFC 8446), written from scratch, with TLS 1.2 (`v12`) for
+//! the servers that need it.
 //!
-//! Key exchange X25519; cipher suites TLS_AES_128_GCM_SHA256,
+//! Key exchange X25519, P-256 and P-384; cipher suites TLS_AES_128_GCM_SHA256,
 //! TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256; server
 //! authentication with X.509 chains (RSA PKCS #1/PSS, ECDSA P-256/P-384)
-//! against a root store. No session resumption, no 0-RTT, no client
-//! certificates, no TLS 1.2.
+//! against a root store. No 0-RTT and no client certificates.
 
 use crate::aes::AesGcm;
 use crate::chacha;
@@ -22,6 +22,8 @@ use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
+
+mod v12;
 
 /// A byte stream (a TCP connection), supplied by the platform.
 pub trait Transport {
@@ -273,6 +275,7 @@ struct Protection {
     seq: u64,
     suite: Suite,
     secret: Vec<u8>,
+    v12: bool,
 }
 
 impl Protection {
@@ -290,6 +293,7 @@ impl Protection {
             seq: 0,
             suite,
             secret: secret.to_vec(),
+            v12: false,
         }
     }
 
@@ -303,6 +307,9 @@ impl Protection {
     }
 
     fn seal(&mut self, content_type: u8, data: &[u8]) -> Vec<u8> {
+        if self.v12 {
+            return self.v12_seal(content_type, data);
+        }
         let mut inner = data.to_vec();
         inner.push(content_type);
         let len = (inner.len() + 16) as u16;
@@ -318,6 +325,12 @@ impl Protection {
     }
 
     fn open(&mut self, header: &[u8], body: &[u8]) -> Result<(u8, Vec<u8>), TlsError> {
+        if self.v12 {
+            return Ok((header[0], self.v12_open(header[0], body)?));
+        }
+        if header[0] != CONTENT_APPDATA {
+            return Err(TlsError::Protocol("registro sin cifrar tras el handshake"));
+        }
         let nonce = self.next_nonce();
         let plain = match &self.aead {
             Aead::Gcm(g) => g.open(&nonce, header, body),
@@ -351,6 +364,8 @@ pub struct Config<'a> {
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
     pub suite: Suite,
+    /// TLS 1.2 instead of 1.3.
+    pub v12: bool,
     pub alpn: Option<String>,
     pub subject: Option<String>,
     pub issuer_chain: Vec<String>,
@@ -393,6 +408,8 @@ pub struct TlsStream<T: Transport> {
     raw: Vec<u8>,
     read_prot: Option<Protection>,
     write_prot: Option<Protection>,
+    /// TLS 1.2: protects what follows the server's ChangeCipherSpec.
+    next_read: Option<Protection>,
     plain: Vec<u8>,
     plain_pos: usize,
     hs_buf: Vec<u8>,
@@ -422,6 +439,9 @@ fn ext(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
+/// Bytes of cipher suites offered.
+const SUITES_LEN: usize = 6 + v12::SUITES.len();
+
 /// Builds the ClientHello handshake message.
 /// `cookie` is the body of the extension a HelloRetryRequest asked to echo.
 fn client_hello(
@@ -435,7 +455,8 @@ fn client_hello(
     body.extend_from_slice(random);
     body.push(32);
     body.extend_from_slice(session_id);
-    body.extend_from_slice(&[0, 6, 0x13, 0x01, 0x13, 0x03, 0x13, 0x02]);
+    body.extend_from_slice(&[0, SUITES_LEN as u8, 0x13, 0x01, 0x13, 0x03, 0x13, 0x02]);
+    body.extend_from_slice(&v12::SUITES);
     body.extend_from_slice(&[1, 0]);
     let mut exts = Vec::new();
     if host
@@ -462,7 +483,12 @@ fn client_hello(
     }
     ext(&mut exts, 13, &s);
     ext(&mut exts, 16, b"\x00\x09\x08http/1.1");
-    ext(&mut exts, 43, &[2, 3, 4]);
+    ext(&mut exts, 43, &[4, 3, 4, 3, 3]);
+    // For TLS 1.2: uncompressed points, extended master secret and no
+    // renegotiation.
+    ext(&mut exts, 11, &[1, 0]);
+    ext(&mut exts, 23, &[]);
+    ext(&mut exts, 0xff01, &[0]);
     let mut ks = Vec::new();
     put_u16(&mut ks, public.len() + 4);
     put_u16(&mut ks, group as usize);
@@ -497,7 +523,7 @@ fn offer_psk(hello: &mut Vec<u8>, t: &Ticket, now: i64, before: &[u8]) {
     body.push(hlen(h) as u8);
     body.resize(body.len() + hlen(h), 0);
     // Extensions length sits after the fixed fields (see `client_hello`).
-    let at = 4 + 2 + 32 + 33 + 8 + 2;
+    let at = 4 + 2 + 32 + 33 + 2 + SUITES_LEN + 2;
     let exts = u16::from_be_bytes([hello[at], hello[at + 1]]) as usize + body.len() + 4;
     hello[at..at + 2].copy_from_slice(&(exts as u16).to_be_bytes());
     ext(hello, EXT_PRE_SHARED_KEY as u16, &body);
@@ -558,6 +584,25 @@ fn parse_hrr(msg: &[u8]) -> Result<Retry, TlsError> {
     Ok((suite, group, cookie))
 }
 
+/// Whether a ServerHello's extensions, which 1.2 may leave out altogether,
+/// carry `supported_versions`.
+fn chose_tls13(exts: &[u8]) -> Result<bool, TlsError> {
+    if exts.is_empty() {
+        return Ok(false);
+    }
+    let mut exts = Cursor {
+        d: Cursor { d: exts }.vec16()?,
+    };
+    while !exts.d.is_empty() {
+        let kind = exts.u16()?;
+        exts.vec16()?;
+        if kind == 43 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Bounds-checked reader over handshake bytes.
 struct Cursor<'a> {
     d: &'a [u8],
@@ -605,12 +650,14 @@ impl<T: Transport> TlsStream<T> {
             raw: Vec::new(),
             read_prot: None,
             write_prot: None,
+            next_read: None,
             plain: Vec::new(),
             plain_pos: 0,
             hs_buf: Vec::new(),
             closed: false,
             info: SessionInfo {
                 suite: Suite::Aes128Gcm,
+                v12: false,
                 alpn: None,
                 subject: None,
                 issuer_chain: Vec::new(),
@@ -768,12 +815,18 @@ impl<T: Transport> TlsStream<T> {
             return Err(TlsError::Protocol("segundo HelloRetryRequest"));
         }
         c.vec8()?;
-        let suite =
-            Suite::from_id(c.u16()? as u16).ok_or(TlsError::Protocol("suite no ofrecida"))?;
+        let suite = Suite::from_id(c.u16()? as u16);
+        c.u8()?;
+        if version == 0x0303 && retry_suite.is_none() && !chose_tls13(c.d)? {
+            transcript.extend_from_slice(&sh);
+            s.finish_v12(config, &client_random, &secret, &sh, transcript)
+                .await?;
+            return Ok(s);
+        }
+        let suite = suite.ok_or(TlsError::Protocol("suite no ofrecida"))?;
         if retry_suite.is_some_and(|id| Suite::from_id(id) != Some(suite)) {
             return Err(TlsError::Protocol("suite cambiada tras el reintento"));
         }
-        c.u8()?;
         let mut exts = Cursor { d: c.vec16()? };
         let (mut tls13, mut server_key, mut resumed) = (false, None, false);
         while !exts.d.is_empty() {
@@ -797,7 +850,7 @@ impl<T: Transport> TlsStream<T> {
             }
         }
         if !tls13 || version != 0x0303 {
-            return Err(TlsError::Unsupported("el servidor no habla TLS 1.3"));
+            return Err(TlsError::Unsupported("el servidor no habla TLS 1.2 ni 1.3"));
         }
         let server_key = server_key.ok_or(TlsError::Protocol("falta key_share"))?;
         // Key exchange and signatures are long: let the caller run first.
@@ -880,18 +933,7 @@ impl<T: Transport> TlsStream<T> {
                         list.vec16()?;
                         certs.push(Certificate::parse(der).map_err(TlsError::Certificate)?);
                     }
-                    x509::verify_chain_steps(&certs, host, config.roots, config.now, step)
-                        .await
-                        .map_err(TlsError::Certificate)?;
-                    s.not_after = certs.iter().map(|c| c.not_after).min().unwrap_or(0);
-                    s.info.subject = certs[0]
-                        .common_name
-                        .clone()
-                        .or_else(|| certs[0].dns_names.first().cloned());
-                    s.info.issuer_chain = certs[1..]
-                        .iter()
-                        .filter_map(|c| c.common_name.clone())
-                        .collect();
+                    s.accept_chain(&certs, config).await?;
                 }
                 HS_CERTIFICATE_VERIFY => {
                     let leaf = certs
@@ -951,6 +993,27 @@ impl<T: Transport> TlsStream<T> {
         Ok(s)
     }
 
+    /// Verifies the server's chain and notes who it is.
+    async fn accept_chain(
+        &mut self,
+        certs: &[Certificate],
+        config: &Config<'_>,
+    ) -> Result<(), TlsError> {
+        x509::verify_chain_steps(certs, &self.host, config.roots, config.now, self.step)
+            .await
+            .map_err(TlsError::Certificate)?;
+        self.not_after = certs.iter().map(|c| c.not_after).min().unwrap_or(0);
+        self.info.subject = certs[0]
+            .common_name
+            .clone()
+            .or_else(|| certs[0].dns_names.first().cloned());
+        self.info.issuer_chain = certs[1..]
+            .iter()
+            .filter_map(|c| c.common_name.clone())
+            .collect();
+        Ok(())
+    }
+
     /// Reads one record: (content type, plaintext).
     async fn read_record(&mut self) -> Result<(u8, Vec<u8>), TlsError> {
         loop {
@@ -964,14 +1027,18 @@ impl<T: Transport> TlsStream<T> {
                     let (header, body) = rec.split_at(5);
                     let kind = header[0];
                     if kind == CONTENT_CCS {
+                        if let Some(next) = self.next_read.take() {
+                            // No message may straddle the change of keys.
+                            if !self.hs_buf.is_empty() {
+                                return Err(TlsError::Protocol("ChangeCipherSpec inesperado"));
+                            }
+                            self.read_prot = Some(next);
+                        }
                         continue;
                     }
-                    return match (&mut self.read_prot, kind) {
-                        (Some(p), CONTENT_APPDATA) => p.open(header, body),
-                        (Some(_), _) => {
-                            Err(TlsError::Protocol("registro sin cifrar tras el handshake"))
-                        }
-                        (None, _) => Ok((kind, body.to_vec())),
+                    return match &mut self.read_prot {
+                        Some(p) => p.open(header, body),
+                        None => Ok((kind, body.to_vec())),
                     };
                 }
             }
@@ -1098,6 +1165,7 @@ impl<T: Transport> TlsStream<T> {
                     }
                     let msg: Vec<u8> = self.hs_buf.drain(..4 + len).collect();
                     match msg[0] {
+                        kind if self.info.v12 => Self::v12_message(kind)?,
                         HS_NEW_SESSION_TICKET => self.new_ticket(&msg[4..])?,
                         HS_KEY_UPDATE => {
                             if let Some(p) = &mut self.read_prot {
@@ -1204,7 +1272,12 @@ fn verify_cert_verify(key: Option<&Key>, scheme: u16, signed: &[u8], sig: &[u8])
 
 /// Human-readable summary of an established session.
 pub fn describe(info: &SessionInfo) -> String {
-    let mut s = format!("TLS 1.3 · {} · X25519", info.suite.name());
+    let mut s = if info.v12 {
+        let suite = info.suite.name().replacen("TLS_", "TLS_ECDHE_", 1);
+        format!("TLS 1.2 · {suite}")
+    } else {
+        format!("TLS 1.3 · {} · X25519", info.suite.name())
+    };
     if let Some(subject) = &info.subject {
         s.push_str(&format!(" · certificado de {subject}"));
     }
@@ -1261,7 +1334,7 @@ mod tests {
         offer_psk(&mut hello, &t, 101, &[]);
         let len = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize;
         assert_eq!(len, hello.len() - 4);
-        let at = 81;
+        let at = 93;
         let exts = u16::from_be_bytes([hello[at], hello[at + 1]]) as usize;
         assert_eq!(at + 2 + exts, hello.len());
     }
@@ -1285,6 +1358,22 @@ mod tests {
         assert_eq!(
             hex(&hs),
             "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"
+        );
+    }
+
+    /// The widely published SHA-256 vector for the TLS 1.2 PRF.
+    #[test]
+    fn v12_prf() {
+        let out = v12::prf(
+            HashAlg::Sha256,
+            &unhex("9bbe436ba940f017b17652849a71db35"),
+            "test label",
+            &unhex("a0ba9f936cda311827a6f796ffd5198c"),
+            32,
+        );
+        assert_eq!(
+            hex(&out),
+            "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a"
         );
     }
 

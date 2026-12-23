@@ -1474,7 +1474,7 @@ fn new_page(
     // shortcut: fixed budgets; a page past them stops with an error instead of
     // hanging or taking the machine's memory.
     let mut engine = Engine::new(Limits {
-        max_steps: 60_000_000,
+        max_steps: 1_000_000_000,
         max_memory: 3_000_000,
     });
     let window = engine.create_object();

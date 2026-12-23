@@ -539,7 +539,7 @@ pub(super) fn layout_inline(
                 // Baseline: its first line's, else the bottom margin edge.
                 let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
                 let ts = text_style(style, InlinePaint::NONE, face);
-                b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h), ts);
+                b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h.max(0)), ts);
                 boxes.push(bx);
             }
             Inline::Box { style, items } => {
@@ -563,7 +563,7 @@ pub(super) fn layout_inline(
                 let mb = bx.margin_box();
                 let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
                 let ts = text_style(style, InlinePaint::NONE, face);
-                b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h), ts);
+                b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h.max(0)), ts);
                 boxes.push(bx);
             }
             Inline::Space {

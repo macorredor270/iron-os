@@ -2009,10 +2009,16 @@
   }
 
   // ---- SVG ----
+  // The value objects pages test for with `instanceof`.
+  class SVGAnimatedString { constructor(owner, name) { hidden(this, '$owner', owner); hidden(this, '$name', name); }
+    get baseVal() { return getAttr.call(this.$owner, this.$name) || ''; }
+    set baseVal(value) { this.$owner.setAttribute(this.$name, value); }
+    get animVal() { return this.baseVal; }
+  }
   class SVGElement extends Element {
     get tagName() { return dom.tag.call(this); }
     get namespaceURI() { return SVG_NS; }
-    get className() { var value = getAttr.call(this, 'class') || ''; return { baseVal: value, animVal: value }; }
+    get className() { return new SVGAnimatedString(this, 'class'); }
     get ownerSVGElement() { return this.parentElement ? this.parentElement.closest('svg') : null; }
     get viewportElement() { return this.ownerSVGElement; }
   }
@@ -2020,6 +2026,7 @@
   handlers(SVGElement);
   reflect(SVGElement, 'text', 'nonce');
   class SVGGraphicsElement extends SVGElement {
+    get href() { return new SVGAnimatedString(this, hasAttr.call(this, 'href') ? 'href' : 'xlink:href'); }
     getBBox() { var b = box(this); return new DOMRect(0, 0, b[2], b[3]); }
     getCTM() { return null; }
     getScreenCTM() { return null; }
@@ -2998,7 +3005,7 @@
     DOMRectReadOnly: DOMRectReadOnly, DOMPoint: DOMPoint, Element: Element, Animation: Animation, HTMLElement: HTMLElement,
     CustomElementRegistry: CustomElementRegistry, DocumentFragment: DocumentFragment, ShadowRoot: ShadowRoot,
     FileList: FileList, HTMLOptionsCollection: HTMLOptionsCollection, RadioNodeList: RadioNodeList,
-    HTMLFormControlsCollection: HTMLFormControlsCollection, SVGElement: SVGElement, SVGGraphicsElement: SVGGraphicsElement,
+    HTMLFormControlsCollection: HTMLFormControlsCollection, SVGElement: SVGElement, SVGAnimatedString: SVGAnimatedString, SVGGraphicsElement: SVGGraphicsElement,
     SVGSVGElement: SVGSVGElement, SVGGeometryElement: SVGGeometryElement, SVGPathElement: SVGPathElement,
     Location: Location, History: History, Document: Document, HTMLDocument: HTMLDocument, XMLDocument: XMLDocument,
     DOMParser: DOMParser, XMLSerializer: XMLSerializer, FontFace: FontFace, NodeFilter: NodeFilter, TreeWalker: TreeWalker,
