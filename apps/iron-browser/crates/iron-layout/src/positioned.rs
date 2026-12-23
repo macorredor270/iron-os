@@ -82,6 +82,7 @@ pub(super) fn layout_positioned(
         Some(after) => generated(ctx, node, after)?,
         None => (*ctx.styles.get(node)?, Vec::new()),
     };
+    let s = definite(s, Some(cb.h));
     // Generated boxes have no element of their own.
     let own = p.pseudo.is_none().then_some(node);
     let o = s.offsets;

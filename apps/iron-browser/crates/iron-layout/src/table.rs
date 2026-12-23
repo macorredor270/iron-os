@@ -108,7 +108,7 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
     }
     for c in &lb.children {
         let inner = match c.style.width {
-            Length::Px(px) => px,
+            Length::Px(px) => (px - outset(&c.style, 0, 0)).max(0),
             _ => extent(c),
         };
         let side = |l: Length, used: i32| if l == Length::Auto { 0 } else { used.max(0) };
