@@ -327,7 +327,6 @@ fn reassemble(
     dst: Ipv6,
     fragment: &[u8],
 ) -> Option<(u8, Vec<u8>)> {
-    list.retain(|d| now.saturating_sub(d.since) < REASSEMBLY_MS);
     if fragment.len() < 8 {
         return None;
     }
@@ -335,14 +334,47 @@ fn reassemble(
     let field = be16(fragment, 2);
     let (start, more) = ((field & 0xfff8) as usize, field & 1 != 0);
     let data = &fragment[8..];
-    let end = start + data.len();
     if start == 0 && !more {
         return Some((next, data.to_vec())); // atomic fragment (RFC 6946)
     }
+    let key = (src, dst, be32(fragment, 4));
+    add_fragment(list, now, key, next, start, more, data)
+}
+
+/// The IPv4 counterpart, keyed by the v4-mapped addresses, protocol and
+/// identification. `packet` is a whole IPv4 fragment with a valid header.
+fn reassemble4(list: &mut Vec<Datagram>, now: u64, packet: &[u8]) -> Option<Vec<u8>> {
+    let ihl = (packet[0] & 0x0f) as usize * 4;
+    let mapped = |at: usize| {
+        let mut a = [0u8; 16];
+        a[10] = 0xff;
+        a[11] = 0xff;
+        a[12..].copy_from_slice(&packet[at..at + 4]);
+        a
+    };
+    let field = be16(packet, 6);
+    let start = (field & 0x1fff) as usize * 8;
+    let id = (packet[9] as u32) << 16 | be16(packet, 4) as u32;
+    let data = &packet[ihl..be16(packet, 2) as usize];
+    let key = (mapped(12), mapped(16), id);
+    let more = field & 0x2000 != 0;
+    add_fragment(list, now, key, packet[9], start, more, data).map(|(_, whole)| whole)
+}
+
+fn add_fragment(
+    list: &mut Vec<Datagram>,
+    now: u64,
+    key: (Ipv6, Ipv6, u32),
+    next: u8,
+    start: usize,
+    more: bool,
+    data: &[u8],
+) -> Option<(u8, Vec<u8>)> {
+    list.retain(|d| now.saturating_sub(d.since) < REASSEMBLY_MS);
+    let end = start + data.len();
     if data.is_empty() || end > 0xffff || (more && !data.len().is_multiple_of(8)) {
         return None;
     }
-    let key = (src, dst, be32(fragment, 4));
     let i = match list.iter().position(|d| d.key == key) {
         Some(i) => i,
         None => {
@@ -907,6 +939,7 @@ struct Stack {
     /// IP packets waiting for an ARP answer: (next hop, packet).
     arp_wait: Vec<(Ip, Vec<u8>, u64)>,
     reassembly: Vec<Datagram>,
+    reassembly4: Vec<Datagram>,
     sockets: Vec<Socket>,
     next_port: u16,
     ip_id: u16,
@@ -987,6 +1020,7 @@ impl Stack {
             arp: Vec::new(),
             arp_wait: Vec::new(),
             reassembly: Vec::new(),
+            reassembly4: Vec::new(),
             sockets: Vec::new(),
             next_port: 49152 + (now_ms() % 10000) as u16,
             ip_id: 1,
@@ -1279,15 +1313,21 @@ impl Stack {
                 if p[0] >> 4 != 4 || ihl < 20 || total > p.len() || total < ihl {
                     return;
                 }
-                if be16(p, 6) & 0x3fff != 0 {
-                    return; // fragment: not supported
-                }
                 let dst: Ip = p[16..20].try_into().unwrap();
                 if dst != self.ip && dst != [255; 4] && !is_loopback(dst) && self.configured {
                     return;
                 }
                 let src: Ip = p[12..16].try_into().unwrap();
-                let body = &p[ihl..total];
+                let mut body = &p[ihl..total];
+                let whole;
+                if be16(p, 6) & 0x3fff != 0 {
+                    let now = (self.now)();
+                    let Some(done) = reassemble4(&mut self.reassembly4, now, &p[..total]) else {
+                        return;
+                    };
+                    whole = done;
+                    body = &whole;
+                }
                 match p[9] {
                     1 => self.icmp_input(src, body),
                     6 => self.tcp_input(Addr::V4(dst), Addr::V4(src), body),
@@ -3231,6 +3271,24 @@ mod tests {
         assert!(!martian(&f));
         f[26] = 127;
         assert!(martian(&f));
+    }
+
+    #[test]
+    fn ipv4_fragments_reassemble() {
+        let frag = |field: u16, data: &[u8]| {
+            let mut p = vec![0x45, 0, 0, 20 + data.len() as u8, 0, 7];
+            p.extend_from_slice(&field.to_be_bytes());
+            p.extend_from_slice(&[64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+            p.extend_from_slice(data);
+            p
+        };
+        let mut list = Vec::new();
+        assert_eq!(reassemble4(&mut list, 0, &frag(1, b"tail")), None);
+        assert_eq!(
+            reassemble4(&mut list, 0, &frag(0x2000, b"01234567")),
+            Some(b"01234567tail".to_vec())
+        );
+        assert!(list.is_empty());
     }
 
     #[test]
