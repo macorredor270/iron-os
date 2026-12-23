@@ -855,7 +855,13 @@ impl Heap {
         accessor(&self.fields(id)?.setters, key)
     }
 
-    /// Install a `get`/`set` accessor, replacing a value.
+    /// Whether an own property is an accessor, even one without functions.
+    pub fn is_accessor(&self, id: ObjId, key: &str) -> bool {
+        matches!(self.own(id, key), Some(Slot::Accessor(_)))
+    }
+
+    /// Install a `get`/`set` accessor, replacing a value; `undefined` leaves it
+    /// without that function.
     pub fn define_accessor(
         &mut self,
         id: ObjId,
@@ -874,7 +880,9 @@ impl Heap {
             &mut fields.setters
         };
         list.retain(|(name, _)| name != key);
-        list.push((String::from(key), function));
+        if function != Value::Undefined {
+            list.push((String::from(key), function));
+        }
     }
 
     /// Creates or replaces an own property, whatever its attributes were.

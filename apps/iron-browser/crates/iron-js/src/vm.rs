@@ -1908,7 +1908,7 @@ impl Engine {
             if self.proxy(own).is_some() {
                 return self.define_value(own, key, value);
             }
-            if self.heap.getter(own, key).is_some() || self.heap.setter(own, key).is_some() {
+            if self.heap.is_accessor(own, key) {
                 return Ok(false);
             }
         }

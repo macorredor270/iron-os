@@ -110,7 +110,7 @@ impl Engine {
                 configurable: Some(attr.configurable),
                 ..Desc::default()
             };
-            if get.is_some() || set.is_some() {
+            if self.heap().is_accessor(id, key) {
                 desc.get = Some(get.unwrap_or(Value::Undefined));
                 desc.set = Some(set.unwrap_or(Value::Undefined));
             } else {
@@ -189,8 +189,7 @@ impl Engine {
             self.ensure_own_prototype(id, key);
             let current = self.heap().attributes(id, key);
             let exists = current.is_some();
-            let was_accessor =
-                self.heap().getter(id, key).is_some() || self.heap().setter(id, key).is_some();
+            let was_accessor = self.heap().is_accessor(id, key);
             let refused = match current {
                 Some(attr) if !attr.configurable => {
                     desc.configurable == Some(true)
@@ -223,8 +222,11 @@ impl Engine {
             let mut installed = false;
             for (function, getter) in [(desc.get, true), (desc.set, false)] {
                 match function {
-                    None | Some(Value::Undefined) => {}
-                    Some(function) if function.typeof_str(self.heap()) == "function" => {
+                    None => {}
+                    Some(function)
+                        if function == Value::Undefined
+                            || function.typeof_str(self.heap()) == "function" =>
+                    {
                         self.heap_mut()
                             .define_accessor(id, key, function, getter, attr);
                         installed = true;
