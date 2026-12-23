@@ -2520,7 +2520,10 @@ mod tests {
             .flat_map(|r| r.iter().map(|c| c.ch))
             .collect();
         assert!(
-            text.contains("[tres]") && !text.contains("[uno]") && !text.contains("[dos]"),
+            text.contains("tres")
+                && !text.contains("[tres]")
+                && !text.contains("[uno]")
+                && !text.contains("[dos]"),
             "{text}"
         );
     }
@@ -2614,7 +2617,7 @@ mod tests {
         assert_eq!(img.natural(), (40, 20));
         assert_eq!(img.get(20, 10), [255, 0, 0, 255]);
         let dom = b.presented();
-        assert_eq!(dom.element(b.images[0].0).unwrap().tag, "img");
+        assert_eq!(dom.element(b.images[0].0).unwrap().tag, "svg");
     }
 
     fn keys(b: &mut Browser, l: &mut Files, keys: &[Key]) {
@@ -2900,6 +2903,40 @@ mod tests {
         assert_eq!(
             partitioned("https://one.test/x", resource),
             partitioned("https://one.test/y", resource)
+        );
+    }
+
+    #[test]
+    fn a_picture_takes_the_first_source_that_applies() {
+        let dom = iron_html::parse(
+            "<picture><source type='image/avif' srcset='a'><source media='(max-width:1px)' \
+             srcset='b'><source type='image/png' srcset='c 1x, d 2x'><source srcset='e'>\
+             <img src='f'></picture>",
+        )
+        .unwrap();
+        let img = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&id| dom.element(id).is_some_and(|e| e.tag == "img"))
+            .unwrap();
+        assert_eq!(
+            image_source(&dom, img, View::default()).as_deref(),
+            Some("c")
+        );
+    }
+
+    #[test]
+    fn hidden_pictures_show_no_alt_text_and_data_sheets_apply() {
+        let mut f = files();
+        let page = "<link rel=stylesheet href='data:text/css,.no%7Bdisplay:none%7D'>\
+                    <p><img class=no src='x.png' alt='oculto'> <span class=no>tapado</span> visto</p>";
+        f.0.insert(String::from("/www/h.html"), Vec::from(page.as_bytes()));
+        let b = Browser::with_images(60, 10, "/www/h.html", &mut f, true);
+        let text = b.page.plain();
+        assert!(text.contains("visto"), "{text}");
+        assert!(
+            !text.contains("oculto") && !text.contains("tapado"),
+            "{text}"
         );
     }
 }

@@ -1691,4 +1691,27 @@ mod corner_tests {
         assert_eq!(canvas.pixel(19, 5), [255, 0, 0]);
         assert_ne!(canvas.pixel(0, 5), [255, 0, 0]);
     }
+
+    #[test]
+    fn reducing_to_half_or_less_averages() {
+        let mut image = iron_image::Image::new(8, 8);
+        for y in 0..8 {
+            for x in 0..8 {
+                let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+                image.set(x, y, [v, v, v, 255]);
+            }
+        }
+        for side in [4, 2] {
+            let mut c = Canvas::new(side, side, Color::WHITE).unwrap();
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                w: side as i32,
+                h: side as i32,
+            };
+            c.draw_image(rect, &image);
+            let grey = c.pixel(1, 1)[0];
+            assert!((126..=129).contains(&grey), "{side}: {grey}");
+        }
+    }
 }
