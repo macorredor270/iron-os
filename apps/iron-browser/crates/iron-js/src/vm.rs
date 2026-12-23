@@ -126,6 +126,10 @@ pub struct Engine {
     pending_completion: Option<Completion>,
     /// Value `next(value)` sends into a suspended `yield`.
     pending_send: Option<Value>,
+    /// Set while an async function's own frame runs, the one `await` can pause.
+    suspendable: bool,
+    /// The promise the frame just paused on.
+    awaiting: Option<ObjId>,
     /// Counter for unique symbols.
     pub(crate) next_symbol: u32,
     /// `Symbol.for` registry, by description.
@@ -173,6 +177,8 @@ impl Engine {
             yielded: None,
             pending_completion: None,
             pending_send: None,
+            suspendable: false,
+            awaiting: None,
             next_symbol: 1,
             symbol_registry: Vec::new(),
             host: None,
@@ -1484,6 +1490,22 @@ impl Engine {
                     }
                     Op::Await => {
                         let value = pop!();
+                        if self.suspendable
+                            && let Value::Object(promise) = value
+                            && matches!(self.heap.get_property(promise, "$state"), Value::Number(_))
+                        {
+                            self.awaiting = Some(promise);
+                            self.generator_state = Some(GeneratorState {
+                                chunk: chunk.clone(),
+                                env: env.clone(),
+                                ip,
+                                stack: core::mem::take(&mut stack),
+                                handlers: core::mem::take(&mut handlers),
+                                delegate: None,
+                                completion: self.pending_completion.take(),
+                            });
+                            return Ok(Some(Value::Undefined));
+                        }
                         stack.push(self.await_value(value)?);
                     }
                     Op::YieldStar => {
@@ -1696,6 +1718,25 @@ impl Engine {
         }
     }
 
+    fn answer_generator(
+        &mut self,
+        generator: &Value,
+        result: Result<Value, JsError>,
+    ) -> Result<Value, JsError> {
+        let is_async = matches!(generator, Value::Object(id)
+            if self.heap.get_property(*id, "$async") == Value::Bool(true));
+        if !is_async {
+            return result;
+        }
+        Ok(match result {
+            Ok(value) => self.promise_object(1.0, value),
+            Err(error) => {
+                let value = self.error_object_for(&error);
+                self.promise_object(2.0, value)
+            }
+        })
+    }
+
     fn make_generator(&mut self, index: usize) -> Value {
         let object = self.heap.alloc_plain();
         self.heap
@@ -1754,7 +1795,9 @@ impl Engine {
         }
         let chunk = state.chunk.clone();
         let env = state.env.clone();
+        let outer = core::mem::replace(&mut self.suspendable, false);
         let result = self.execute_from(&chunk, env, state.ip, state.stack, state.handlers);
+        self.suspendable = outer;
         let outcome = result.map_err(|unwind| self.unwind_error(unwind));
         match outcome {
             Ok(value) => {
@@ -1837,6 +1880,7 @@ impl Engine {
         } else {
             state.stack.push(value);
         }
+        let outer = core::mem::replace(&mut self.suspendable, false);
         let result = self.execute_from(
             &state.chunk,
             state.env,
@@ -1844,6 +1888,7 @@ impl Engine {
             state.stack,
             state.handlers,
         );
+        self.suspendable = outer;
         let outcome = result.map_err(|unwind| self.unwind_error(unwind));
         match outcome {
             Ok(result) => {
@@ -1863,6 +1908,86 @@ impl Engine {
                 self.pending_completion = None;
                 Err(error)
             }
+        }
+    }
+
+    /// Resumes paused frame `index` once `promise` settles; `result` is the
+    /// async function's own promise.
+    fn resume_after(&mut self, promise: ObjId, index: usize, result: ObjId) -> Result<(), Unwind> {
+        let mut callbacks = Vec::new();
+        for function in [resume_fulfilled as NativeFn, resume_rejected] {
+            let native = self.heap.alloc(crate::value::Object::Native {
+                name: String::from("resume"),
+                function,
+                props: Vec::new(),
+            });
+            self.heap
+                .set_property(native, "$i", Value::Number(index as f64));
+            self.heap.set_property(native, "$p", Value::Object(result));
+            callbacks.push(Value::Object(native));
+        }
+        crate::stdlib::promise_then(self, Value::Object(promise), &callbacks)
+            .map(drop)
+            .map_err(Unwind::Error)
+    }
+
+    fn resume_async(&mut self, index: usize, result: ObjId, input: Value, thrown: bool) {
+        let Some(mut state) = self.generators.get_mut(index).and_then(|slot| slot.take()) else {
+            return;
+        };
+        let mut ip = state.ip;
+        self.pending_completion = state.completion.take();
+        if !thrown {
+            state.stack.push(input);
+        } else if let Some(handler) = state.handlers.pop() {
+            state.stack.truncate(handler.stack_len);
+            if handler.is_finally {
+                self.pending_completion = Some(Completion::Throw(input));
+            } else {
+                state.stack.push(input);
+            }
+            ip = handler.target;
+        } else {
+            return self.settle_promise(result, 2.0, input);
+        }
+        let outer = core::mem::replace(&mut self.suspendable, true);
+        let outcome = self.execute_from(&state.chunk, state.env, ip, state.stack, state.handlers);
+        self.suspendable = outer;
+        let outcome = match self.awaiting.take() {
+            Some(waiting) => {
+                if let Some(slot) = self.generators.get_mut(index) {
+                    *slot = self.generator_state.take();
+                }
+                match self.resume_after(waiting, index, result) {
+                    Ok(()) => return,
+                    Err(unwind) => Err(unwind),
+                }
+            }
+            None => outcome,
+        };
+        match outcome {
+            Ok(value) => self.settle_with_value(result, value),
+            Err(Unwind::Throw(value)) => self.settle_promise(result, 2.0, value),
+            Err(Unwind::Error(error)) => {
+                let value = self.error_object_for(&error);
+                self.settle_promise(result, 2.0, value)
+            }
+        }
+    }
+
+    /// `next`, `return` and `throw` of an `async function*` answer in promises.
+    // shortcut: `await` inside one drains the queue instead of pausing, and a
+    // yielded promise is left to `for await` to unwrap; needs a request queue.
+    fn make_async_generator(&mut self, generator: &Value) {
+        if let Value::Object(id) = generator {
+            self.heap.set_property(*id, "$async", Value::Bool(true));
+            let itself = self.heap.alloc(crate::value::Object::Native {
+                name: String::from("@@asyncIterator"),
+                function: |_, this, _| Ok(this),
+                props: Vec::new(),
+            });
+            self.heap
+                .set_property(*id, "@@asyncIterator", Value::Object(itself));
         }
     }
 
@@ -2485,11 +2610,27 @@ impl Engine {
                         delegate: None,
                         completion: None,
                     }));
-                    return Ok(self.make_generator(index));
+                    let generator = self.make_generator(index);
+                    if proto.is_async {
+                        self.make_async_generator(&generator);
+                    }
+                    return Ok(generator);
                 }
+                let outer = core::mem::replace(&mut self.suspendable, proto.is_async);
                 let outcome = self.execute(&chunk, frame_env);
+                self.suspendable = outer;
                 if !proto.is_async {
                     return outcome;
+                }
+                if let Some(waiting) = self.awaiting.take() {
+                    let index = self.generators.len();
+                    let state = self.generator_state.take();
+                    self.generators.push(state);
+                    let Value::Object(result) = self.promise_object(0.0, Value::Undefined) else {
+                        return outcome;
+                    };
+                    self.resume_after(waiting, index, result)?;
+                    return Ok(Value::Object(result));
                 }
                 // An async function never unwinds: a throw rejects its promise.
                 match outcome {
@@ -2744,13 +2885,39 @@ fn generator_index(engine: &Engine, this: &Value) -> Result<usize, JsError> {
 fn generator_return(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let index = generator_index(engine, &this)?;
     let value = args.first().cloned().unwrap_or(Value::Undefined);
-    engine.generator_return(index, value)
+    let result = engine.generator_return(index, value);
+    engine.answer_generator(&this, result)
 }
 
 fn generator_throw(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let index = generator_index(engine, &this)?;
     let value = args.first().cloned().unwrap_or(Value::Undefined);
-    engine.generator_throw(index, value)
+    let result = engine.generator_throw(index, value);
+    engine.answer_generator(&this, result)
+}
+
+fn resume(engine: &mut Engine, this: Value, args: &[Value], thrown: bool) {
+    let Value::Object(native) = this else {
+        return;
+    };
+    let (Value::Number(index), Value::Object(result)) = (
+        engine.heap.get_property(native, "$i"),
+        engine.heap.get_property(native, "$p"),
+    ) else {
+        return;
+    };
+    let input = args.first().cloned().unwrap_or(Value::Undefined);
+    engine.resume_async(index as usize, result, input, thrown);
+}
+
+fn resume_fulfilled(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    resume(engine, this, args, false);
+    Ok(Value::Undefined)
+}
+
+fn resume_rejected(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    resume(engine, this, args, true);
+    Ok(Value::Undefined)
 }
 
 fn generator_next(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -2762,7 +2929,8 @@ fn generator_next(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Va
         _ => return Err(JsError::new("next on a non-generator", 0, 0)),
     };
     engine.pending_send = Some(args.first().cloned().unwrap_or(Value::Undefined));
-    engine.resume_generator(index)
+    let result = engine.resume_generator(index);
+    engine.answer_generator(&this, result)
 }
 
 /// Limits that must stop the script even from inside a `try/catch`: letting a

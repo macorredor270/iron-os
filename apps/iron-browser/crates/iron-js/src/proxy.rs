@@ -220,7 +220,8 @@ impl Engine {
             return Ok(
                 !matches!(self.heap().get_property(id, key), Value::Undefined)
                     || self.heap().own_keys(id).iter().any(|name| name == key)
-                    || self.has_accessor(id, key),
+                    || self.has_accessor(id, key)
+                    || self.heap().attributes(id, key).is_some(),
             );
         };
         let Some(trap) = trap else {

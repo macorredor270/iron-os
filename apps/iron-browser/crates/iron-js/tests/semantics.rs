@@ -491,3 +491,20 @@ fn proxy_traps_reflect_and_invariants() {
         iron_js::Value::str("g2trueRI")
     );
 }
+
+#[test]
+fn async_functions_pause_and_iterate() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let source = "var log='',go;var gate=new Promise(function(r){go=r});\
+        async function f(){log+='a';log+=await gate;try{await Promise.reject('c')}catch(e){log+=e}}\
+        async function* g(){yield 'd';yield 'e'}\
+        class C{#x; static has(o){return #x in o}}\
+        f().then(async function(){for await(const v of g())log+=v;\
+        for await(let n of [Promise.resolve(1)])log+=n;log+=C.has(new C)+''+C.has({})});\
+        log+='-';go('b')";
+    engine.eval(source).unwrap();
+    assert_eq!(
+        engine.eval("log").unwrap(),
+        iron_js::Value::str("a-bcde1truefalse")
+    );
+}

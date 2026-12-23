@@ -3452,7 +3452,11 @@ fn register_continuation(
     }
 }
 
-fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+pub(crate) fn promise_then(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
     let id = promise_this(engine, &this)?;
     let child = make_promise(engine)?;
     let callback = argument(args, 0);
@@ -4161,6 +4165,15 @@ pub fn install_stdlib(engine: &mut Engine) {
         engine
             .heap_mut()
             .set_property(id, "iterator", Value::Object(iterator_symbol));
+    }
+    if let Value::Object(id) = engine.global_value("Symbol") {
+        let symbol = engine.heap_mut().alloc(Object::Symbol {
+            key: String::from("@@asyncIterator"),
+            description: String::from("Symbol.asyncIterator"),
+        });
+        engine
+            .heap_mut()
+            .set_property(id, "asyncIterator", Value::Object(symbol));
     }
     engine.set_global_value("Symbol", symbol_function);
     let map_object = native_object(engine, "Map", map_constructor);

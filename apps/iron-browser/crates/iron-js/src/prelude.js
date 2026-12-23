@@ -20,3 +20,7 @@
       function (reason) { return Promise.resolve(done()).then(function () { throw reason }) });
   };
 })();
+$iron_async_iterator = function (source) {
+  var make = source[Symbol.asyncIterator] || source[Symbol.iterator];
+  return make.call(source);
+};

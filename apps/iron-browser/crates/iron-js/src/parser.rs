@@ -411,8 +411,87 @@ impl Parser {
         })
     }
 
+    /// `for await (x of y)`, rewritten as a loop over `await iterator.next()`.
+    // shortcut: leaving early does not call the iterator's `return`.
+    fn parse_for_await(&mut self) -> Result<Stmt, JsError> {
+        self.bump();
+        self.saw_await = true;
+        self.expect_punct(Punct::LParen)?;
+        let kind = match self.current_kind() {
+            TokenKind::Keyword(Keyword::Var) => Some(VarKind::Var),
+            TokenKind::Keyword(Keyword::Let) => Some(VarKind::Let),
+            TokenKind::Keyword(Keyword::Const) => Some(VarKind::Const),
+            _ => None,
+        };
+        let (pattern, target) = if kind.is_some() {
+            self.bump();
+            (Some(self.parse_binding_target()?), None)
+        } else {
+            (None, Some(self.parse_postfix()?))
+        };
+        if !self.at_ident("of") {
+            return Err(self.error("expected `of`"));
+        }
+        self.bump();
+        let source = self.parse_assignment()?;
+        self.expect_punct(Punct::RParen)?;
+        let body = self.parse_statement()?;
+
+        let iterator = || Expr::Ident(String::from("@@it"));
+        let step = || Expr::Ident(String::from("@@step"));
+        let declare = |kind, name: &str, init| {
+            Stmt::Var(VarDecl {
+                kind,
+                decls: vec![Declarator {
+                    pattern: Pattern::Ident(String::from(name)),
+                    init,
+                }],
+            })
+        };
+        let next = Expr::Call {
+            callee: Box::new(property(iterator(), "next")),
+            args: Vec::new(),
+            optional: false,
+        };
+        let advance = Expr::Assign {
+            op: AssignOp::Assign,
+            target: Box::new(step()),
+            value: Box::new(Expr::Await(Box::new(next))),
+        };
+        let value = Expr::Await(Box::new(property(step(), "value")));
+        let bind = match (kind, pattern, target) {
+            (Some(kind), Some(pattern), _) => Stmt::Var(VarDecl {
+                kind,
+                decls: vec![Declarator {
+                    pattern,
+                    init: Some(value),
+                }],
+            }),
+            (_, _, Some(target)) => assign(target, value),
+            _ => return Err(self.error("expected a binding")),
+        };
+        Ok(Stmt::Block(vec![
+            declare(
+                VarKind::Const,
+                "@@it",
+                Some(call("$iron_async_iterator", vec![source])),
+            ),
+            declare(VarKind::Let, "@@step", None),
+            Stmt::While {
+                test: Expr::Unary {
+                    op: UnaryOp::Not,
+                    arg: Box::new(property(advance, "done")),
+                },
+                body: Box::new(Stmt::Block(vec![bind, body])),
+            },
+        ]))
+    }
+
     fn parse_for(&mut self) -> Result<Stmt, JsError> {
         self.bump();
+        if self.at_kw(Keyword::Await) {
+            return self.parse_for_await();
+        }
         self.expect_punct(Punct::LParen)?;
 
         // `for (;;)`
@@ -1323,6 +1402,10 @@ impl Parser {
                 if name == "async" && !line_break && self.at_kw(Keyword::Function) {
                     let function = self.parse_function_expr(true)?;
                     return Ok(Expr::Function(Box::new(function)));
+                }
+                // `#name in obj` asks for the private member itself.
+                if name.starts_with("@@#") && self.at_kw(Keyword::In) {
+                    return Ok(Expr::Str(name));
                 }
                 Ok(Expr::Ident(name))
             }
