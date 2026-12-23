@@ -43,11 +43,12 @@ pub use terminal::Terminal;
 
 /// Height of a window title bar.
 pub const TITLE_H: i32 = 24;
-/// Terminal character cell (IRON font at scale 2).
-pub const CELL_W: i32 = 12;
+/// Terminal text size, and its character cell: the fixed-width font is 0.6 em
+/// wide.
+const MONO_PX: i32 = 15;
+pub const CELL_W: i32 = 9;
 pub const CELL_H: i32 = 20;
 const TERM_PAD: i32 = GAP_M;
-const TEXT_SCALE: i32 = 2;
 /// Size of the pointer drawn by `gui::draw_pointer`.
 const POINTER_W: i32 = 12;
 const POINTER_H: i32 = 16;
@@ -478,7 +479,7 @@ impl Window {
         for (i, row) in self.rows.iter().enumerate() {
             let y = cr.y + TERM_PAD + i as i32 * CELL_H;
             if y < inside.y + inside.h && y + CELL_H > inside.y {
-                c.draw_text(cr.x + TERM_PAD, y, row, theme.text, TEXT_SCALE, false);
+                ui::mono(c, cr.x + TERM_PAD, y, row, theme.text);
             }
         }
         if let Some((from, to)) = selection {
@@ -498,7 +499,7 @@ impl Window {
                     h: CELL_H,
                 };
                 damage::fill(c, inside, at, theme.accent);
-                c.draw_text(at.x, at.y, &part, theme.background, TEXT_SCALE, false);
+                ui::mono(c, at.x, at.y, &part, theme.background);
             }
         }
         if let Some((col, row)) = self.cursor {

@@ -3,8 +3,10 @@
 //! cached by the canvas.
 
 use crate::icons::Icon;
+use crate::{CELL_H, MONO_PX};
 use alloc::borrow::Cow;
 use alloc::string::String;
+use iron_font::{FontSet, Run};
 use iron_layout::{Color, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
@@ -72,6 +74,19 @@ pub fn text(c: &mut Canvas, x: i32, y: i32, h: i32, text: &str, color: Color, bo
     let m = iron_font::line_metrics(PX);
     let top = y + (h - m.ascent - m.descent) / 2;
     c.draw_sans(x, top, text, color, PX, bold);
+}
+
+/// Terminal text: one [`CELL_W`] cell per character, centred in the
+/// [`CELL_H`] pixels from `y`.
+pub fn mono(c: &mut Canvas, x: i32, y: i32, text: &str, color: Color) {
+    let m = iron_font::line_metrics(MONO_PX);
+    let run = Run {
+        font: Some(&FontSet::MONO),
+        px: MONO_PX,
+        bold: false,
+        spacing: 0,
+    };
+    c.draw_run(x, y + (CELL_H - m.ascent - m.descent) / 2, text, color, run);
 }
 
 /// A rounded box with a 1 pixel ring of `edge` (pass `fill` for none).
