@@ -271,6 +271,13 @@ impl Engine {
         }
     }
 
+    pub(crate) fn js_error(&self, unwind: Unwind) -> JsError {
+        match unwind {
+            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
+            Unwind::Error(error) => error,
+        }
+    }
+
     /// Install the host clock, in milliseconds. Without one, every timer is
     /// considered due as soon as the host asks for them.
     pub fn set_clock(&mut self, clock: fn() -> u64) {
@@ -1332,7 +1339,7 @@ impl Engine {
                         let object = pop!();
                         let key = key.to_property_key(&self.heap);
                         let result = match object {
-                            Value::Object(id) => self.heap.delete_property(id, &key),
+                            Value::Object(id) => self.delete(id, &key)?,
                             _ => true,
                         };
                         stack.push(Value::Bool(result));
@@ -1366,11 +1373,7 @@ impl Engine {
                         let left = pop!();
                         let key = left.to_property_key(&self.heap);
                         let result = match right {
-                            Value::Object(id) => {
-                                !matches!(self.heap.get_property(id, &key), Value::Undefined)
-                                    || self.heap.own_keys(id).iter().any(|name| name == &key)
-                                    || self.has_accessor(id, &key)
-                            }
+                            Value::Object(id) => self.has(id, &key)?,
                             _ => false,
                         };
                         stack.push(Value::Bool(result));
@@ -2013,7 +2016,12 @@ impl Engine {
             })
     }
 
-    fn get_property(&mut self, object: &Value, key: &str) -> Result<Value, Unwind> {
+    pub(crate) fn get_property(&mut self, object: &Value, key: &str) -> Result<Value, Unwind> {
+        if let Value::Object(id) = object
+            && self.proxy(*id).is_some()
+        {
+            return self.get_from(*id, key, object);
+        }
         match object {
             Value::Undefined | Value::Null => {
                 let origin = match &self.last_global {
@@ -2107,6 +2115,10 @@ impl Engine {
                 key,
                 object.to_js_string(&self.heap)
             ))),
+            Value::Object(id) if self.proxy(*id).is_some() => {
+                self.set_on(*id, key, value, object)?;
+                Ok(())
+            }
             Value::Object(id) => {
                 if let Some(setter) = self.heap.setter(*id, key) {
                     self.call_function(setter, object.clone(), alloc::vec![value])
@@ -2246,7 +2258,7 @@ impl Engine {
     }
 
     /// A getter on the object or up its chain, without calling it.
-    fn has_accessor(&self, id: ObjId, key: &str) -> bool {
+    pub(crate) fn has_accessor(&self, id: ObjId, key: &str) -> bool {
         let mut current = Some(id);
         while let Some(id) = current {
             if self.heap.getter(id, key).is_some() {
@@ -2370,7 +2382,7 @@ impl Engine {
         Ok(args)
     }
 
-    fn call_value(
+    pub(crate) fn call_value(
         &mut self,
         callee: Value,
         this: Value,
@@ -2395,6 +2407,9 @@ impl Engine {
                 )));
             }
         };
+        if self.proxy(id).is_some() {
+            return self.call_proxy(id, this, args);
+        }
         match self.heap.get(id) {
             Some(Object::Native {
                 function, props, ..
@@ -2604,8 +2619,13 @@ impl Engine {
         false
     }
 
-    fn construct(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Unwind> {
+    pub(crate) fn construct(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Unwind> {
         self.check_memory()?;
+        if let Value::Object(id) = callee
+            && self.proxy(id).is_some()
+        {
+            return self.construct_proxy(id, args);
+        }
         let prototype = match &callee {
             Value::Object(id) => match self.heap.get_property(*id, "prototype") {
                 Value::Object(prototype) => Some(prototype),
@@ -2753,7 +2773,7 @@ fn is_fatal_limit(error: &JsError) -> bool {
         || error.message.contains("microtask loop")
 }
 
-fn type_error(message: &str) -> Unwind {
+pub(crate) fn type_error(message: &str) -> Unwind {
     Unwind::Throw(Value::str(message))
 }
 

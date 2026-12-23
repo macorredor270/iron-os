@@ -475,3 +475,19 @@ fn module_attributes_and_limits() {
     );
     assert!((0..64).any(|_| engine.compile_module("1").is_err()));
 }
+
+#[test]
+fn proxy_traps_reflect_and_invariants() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let source = "var log='';var t={a:1};\
+        var p=new Proxy(t,{get:function(o,k,r){log+='g';return Reflect.get(o,k,r)+1},\
+        has:function(){return true},ownKeys:function(){return ['z']}});\
+        log+=p.a;log+=('q' in p);var r=Proxy.revocable({},{});r.revoke();\
+        try{r.proxy.x}catch(e){log+='R'}\
+        Object.defineProperty(t,'f',{value:1});\
+        try{Reflect.ownKeys(p)}catch(e){log+='I'}log";
+    assert_eq!(
+        engine.eval(source).unwrap(),
+        iron_js::Value::str("g2trueRI")
+    );
+}

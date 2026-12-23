@@ -168,6 +168,12 @@ pub enum Object {
         key: String,
         description: String,
     },
+    /// `new Proxy(target, handler)`; a revoked one has no handler.
+    Proxy {
+        target: ObjId,
+        handler: Option<ObjId>,
+        depth: u8,
+    },
     Native {
         name: String,
         function: crate::vm::NativeFn,
@@ -182,6 +188,8 @@ pub struct Heap {
     /// Bytes ever given to array buffers.
     pub(crate) buffer_bytes: usize,
     pub(crate) objects: Vec<Option<Object>>,
+    /// Objects that take no new properties.
+    pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
     free: Vec<ObjId>,
     /// Natives handed out as array methods, kept alive by the collector.
@@ -206,6 +214,7 @@ impl Heap {
             buffer_bytes: 0,
             objects: Vec::new(),
             free: Vec::new(),
+            sealed: Default::default(),
             array_methods: Vec::new(),
             string_methods: Vec::new(),
             number_methods: Vec::new(),
@@ -372,6 +381,7 @@ impl Heap {
 
     pub fn alloc(&mut self, object: Object) -> ObjId {
         if let Some(id) = self.free.pop() {
+            self.sealed.remove(&id);
             self.objects[id as usize] = Some(object);
             return id;
         }
@@ -461,6 +471,9 @@ impl Heap {
                         }
                     }
                     Some(Object::Buffer { proto, .. }) => work.push(*proto),
+                    Some(Object::Proxy {
+                        target, handler, ..
+                    }) => work.extend([Some(*target), *handler].into_iter().flatten()),
                     Some(Object::Typed(view)) => {
                         work.extend([view.buffer, view.proto]);
                         for (_, value) in &view.props {
@@ -758,6 +771,8 @@ impl Heap {
                         _ => Value::Undefined,
                     };
                 }
+                // Traps need the engine; see `Engine::get_property`.
+                Some(Object::Proxy { .. }) => return Value::Undefined,
                 None => return Value::Undefined,
             }
         }
@@ -766,12 +781,15 @@ impl Heap {
 
     /// Write `object[key] = value`.
     pub fn set_property(&mut self, id: ObjId, key: &str, value: Value) {
+        if self.sealed.contains(&id) && self.attributes(id, key).is_none() {
+            return;
+        }
         if matches!(self.get(id), Some(Object::Typed(_))) {
             self.set_typed(id, key, value);
             return;
         }
         match self.get_mut(id) {
-            Some(Object::Symbol { .. }) => {}
+            Some(Object::Symbol { .. } | Object::Proxy { .. }) => {}
             Some(Object::Date { .. } | Object::Buffer { .. } | Object::Typed(_)) => {}
             Some(Object::RegExp { last_index, .. }) => {
                 if key == "lastIndex"
@@ -977,6 +995,7 @@ impl Value {
             Value::Str(_) => "string",
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Function { .. }) | Some(Object::Native { .. }) => "function",
+                Some(Object::Proxy { target, .. }) => Value::Object(*target).typeof_str(heap),
                 Some(Object::Symbol { .. }) => "symbol",
                 _ => "object",
             },

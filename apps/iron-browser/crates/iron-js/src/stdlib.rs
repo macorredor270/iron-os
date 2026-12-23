@@ -4087,6 +4087,7 @@ pub fn install_stdlib(engine: &mut Engine) {
         .heap_mut()
         .set_property(object_object, "name", Value::str("Object"));
     engine.set_global_value("Object", Value::Object(object_object));
+    crate::proxy::install(engine, &Value::Object(object_object));
 
     // Array: callable, with its statics.
     let array_constructor_object = native_object(engine, "Array", array_constructor);

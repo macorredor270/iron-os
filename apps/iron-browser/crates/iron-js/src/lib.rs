@@ -20,6 +20,7 @@ pub mod compiler;
 pub mod lexer;
 pub mod math;
 pub mod parser;
+mod proxy;
 pub mod regex;
 pub mod stdlib;
 pub mod typed;
