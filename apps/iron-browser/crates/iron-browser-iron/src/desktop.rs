@@ -11,7 +11,8 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use iron_browser_core::browser::KeyDecoder;
+use iron_browser_core::browser::{KeyDecoder, Loader};
+use iron_desktop::config::Config;
 use iron_desktop::{Action, Desktop, Input};
 use iron_rt::sys;
 
@@ -25,6 +26,7 @@ const CLOCK_REALTIME: usize = 0;
 const ECHO_FLAGS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0040; // ECHO ECHOE ECHOK ECHONL
 /// Interrupt character (VINTR) written to the master for Ctrl-C.
 const CTRL_C: u8 = 0x03;
+const CONFIG: &str = "/etc/iron/desktop.conf";
 
 /// The shell of one terminal window.
 struct Shell {
@@ -181,6 +183,10 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     .ok();
     let (w, h) = (screen.width as i32, screen.height as i32);
     let mut desktop = Desktop::new(w, h);
+    // Without the file, or with bad values in it, the defaults apply.
+    if let Ok(bytes) = loader.load(CONFIG) {
+        desktop.set_config(Config::parse(&String::from_utf8_lossy(&bytes)));
+    }
     desktop.set_clock(&clock());
     let mut shells: Vec<Shell> = Vec::new();
     // Hung-up shells still to be reaped.
@@ -225,7 +231,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
             let mut buf = [0u8; 64];
             if let Ok(n) = sys::read(0, &mut buf) {
                 for &b in &buf[..n] {
-                    if let Some(key) = decoder.feed(b) {
+                    // Ctrl plus a letter is a shortcut. The bytes of Ctrl-C,
+                    // Backspace, Tab and Enter stay keys.
+                    if matches!(b, 1..=26 if !matches!(b, 3 | 8 | 9 | 10 | 13)) {
+                        inputs.push(Input::Ctrl(b));
+                    } else if let Some(key) = decoder.feed(b) {
                         inputs.push(Input::Key(key));
                     }
                 }

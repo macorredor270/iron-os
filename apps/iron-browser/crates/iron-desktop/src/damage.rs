@@ -139,6 +139,92 @@ pub fn changes(old: &Canvas, new: &Canvas) -> Vec<Rect> {
     out
 }
 
+/// Coverage of the top-left corner of radius `radius`, row by row: of the
+/// rounded window and of the area inside its `border`, 0..=255.
+pub fn corner_mask(radius: i32, border: i32) -> Vec<(u8, u8)> {
+    // Distances in eighths of a pixel; 4x4 samples per pixel.
+    let inside = |x: i32, y: i32, r: i32| {
+        let centre = radius * 8;
+        let hits = (0..16)
+            .filter(|s| {
+                let dx = centre - (x * 8 + 2 * (s % 4) + 1);
+                let dy = centre - (y * 8 + 2 * (s / 4) + 1);
+                r > 0 && dx * dx + dy * dy <= (r * 8) * (r * 8)
+            })
+            .count();
+        (hits * 255 / 16) as u8
+    };
+    (0..radius)
+        .flat_map(|y| (0..radius).map(move |x| (x, y)))
+        .map(|(x, y)| (inside(x, y, radius), inside(x, y, radius - border)))
+        .collect()
+}
+
+/// Screen positions of mask entry (`x`, `y`) mirrored into the four corners.
+fn mirrored(r: Rect, x: i32, y: i32) -> [(i32, i32); 4] {
+    let (right, bottom) = (r.x + r.w - 1 - x, r.y + r.h - 1 - y);
+    [
+        (r.x + x, r.y + y),
+        (right, r.y + y),
+        (r.x + x, bottom),
+        (right, bottom),
+    ]
+}
+
+/// Keeps what is behind the corners of `r` before the window is drawn: one
+/// entry per corner pixel, `usize::MAX` for those outside `clip`.
+pub fn save_corners(c: &Canvas, clip: Rect, r: Rect, radius: i32, out: &mut Vec<(usize, [u8; 3])>) {
+    out.clear();
+    let Some(clip) = intersect(clip, bounds(c)) else {
+        return;
+    };
+    if 2 * radius > r.w.min(r.h) {
+        return;
+    }
+    for y in 0..radius {
+        for x in 0..radius {
+            for (px, py) in mirrored(r, x, y) {
+                let seen =
+                    px >= clip.x && py >= clip.y && px < clip.x + clip.w && py < clip.y + clip.h;
+                out.push(if seen {
+                    let i = (py as usize * c.width + px as usize) * 3;
+                    (i, [c.pixels[i], c.pixels[i + 1], c.pixels[i + 2]])
+                } else {
+                    (usize::MAX, [0; 3])
+                });
+            }
+        }
+    }
+}
+
+/// Blends the corners of the window just drawn over what was behind.
+pub fn round_corners(
+    c: &mut Canvas,
+    r: Rect,
+    mask: &[(u8, u8)],
+    edge: Color,
+    saved: &[(usize, [u8; 3])],
+) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    let edge = [edge.r, edge.g, edge.b];
+    for (quad, &(outer, inner)) in saved.chunks_exact(4).zip(mask) {
+        let (outer, inner) = (u32::from(outer), u32::from(inner.min(outer)));
+        for &(i, under) in quad {
+            if i == usize::MAX {
+                continue;
+            }
+            for k in 0..3 {
+                let v = u32::from(under[k]) * (255 - outer)
+                    + u32::from(edge[k]) * (outer - inner)
+                    + u32::from(c.pixels[i + k]) * inner;
+                c.pixels[i + k] = (v / 255) as u8;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
