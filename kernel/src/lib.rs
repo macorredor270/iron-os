@@ -170,6 +170,8 @@ pub trait Console {
 
 pub mod boot_info;
 pub mod crypto;
+#[cfg(feature = "alloc")]
+pub mod e1000;
 pub mod elf;
 #[cfg(feature = "alloc")]
 pub mod exec;
