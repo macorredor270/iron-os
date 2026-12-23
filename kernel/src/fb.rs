@@ -61,6 +61,7 @@ pub fn acquire() -> bool {
     st.users += 1;
     if st.users == 1 {
         (adapter.set_graphics)(true);
+        crate::pc::CHORDS.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     true
 }
@@ -73,6 +74,7 @@ pub fn release() {
         && let Some(adapter) = st.adapter
     {
         (adapter.set_graphics)(false);
+        crate::pc::CHORDS.store(false, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -801,6 +803,8 @@ pub mod virtio_input {
             108 => (true, 0x50), // Down
             109 => (true, 0x51), // Page Down
             111 => (true, 0x53), // Delete
+            125 => (true, 0x5b), // left Super
+            126 => (true, 0x5c), // right Super
             _ => return None,
         })
     }

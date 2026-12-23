@@ -401,7 +401,14 @@ enum Key {
     Dead(Dead),
 }
 
+/// Set while a program holds `/dev/fb0` (see `fb::acquire`): only then are
+/// Super and Alt reported, so the text console receives what it always did.
+pub static CHORDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub struct Keyboard {
+    alt: bool,
+    /// Left and right Super, one bit each.
+    logo: u8,
     layout: Layout,
     shift: u8,
     ctrl: bool,
@@ -437,6 +444,8 @@ impl Keyboard {
     pub const fn new(layout: Layout) -> Self {
         Self {
             layout,
+            alt: false,
+            logo: 0,
             shift: 0,
             ctrl: false,
             alt_gr: false,
@@ -473,6 +482,36 @@ impl Keyboard {
         let mut buffer = [0u8; 4];
         let length = utf8::encode(ch, &mut buffer).len();
         self.push(&buffer[..length]);
+    }
+
+    /// Queues `ESC [ mods ; code u` (1 shift, 2 Alt, 4 Super; `code` is the
+    /// key's character without Shift). `false` for keys without one.
+    fn chord(&mut self, make: u8) -> bool {
+        let held = (self.shift, self.alt_gr);
+        (self.shift, self.alt_gr) = (0, false);
+        let key = self.key(make);
+        (self.shift, self.alt_gr) = held;
+        let Key::Char(ch) = key else {
+            return false;
+        };
+        let mods =
+            u8::from(self.shift != 0) | u8::from(self.alt) << 1 | u8::from(self.logo != 0) << 2;
+        self.push(b"\x1b[");
+        self.push(&[b'0' + mods, b';']);
+        let mut code = u32::from(ch);
+        let mut digits = [0u8; 7];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (code % 10) as u8;
+            code /= 10;
+            if code == 0 {
+                break;
+            }
+        }
+        self.push(&digits[at..]);
+        self.push(b"u");
+        true
     }
 
     /// Next decoded byte, if any.
@@ -603,6 +642,8 @@ impl Keyboard {
             match make {
                 0x38 => self.alt_gr = !released,
                 0x1d => self.ctrl = !released,
+                0x5b => self.logo = self.logo & !1 | u8::from(!released),
+                0x5c => self.logo = self.logo & !2 | u8::from(!released) << 1,
                 _ if released => {}
                 0x48 => self.push(b"\x1b[A"),
                 0x50 => self.push(b"\x1b[B"),
@@ -638,7 +679,10 @@ impl Keyboard {
                 self.ctrl = !released;
                 return;
             }
-            0x38 => return, // left Alt: ignored for now
+            0x38 => {
+                self.alt = !released;
+                return;
+            }
             _ => {}
         }
         if released {
@@ -646,6 +690,13 @@ impl Keyboard {
         }
         if make == 0x3a {
             self.caps = !self.caps;
+            return;
+        }
+        if (self.alt || self.logo != 0)
+            && !self.ctrl
+            && CHORDS.load(core::sync::atomic::Ordering::Relaxed)
+            && self.chord(make)
+        {
             return;
         }
         // Keypad with Num Lock assumed on.
