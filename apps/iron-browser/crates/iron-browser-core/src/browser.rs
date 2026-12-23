@@ -618,18 +618,41 @@ fn svg_markup(
     w.out
 }
 
-/// The address of an `<img>`: `src`, else the first `srcset` candidate.
-fn image_source(e: &iron_dom::ElementData) -> Option<String> {
-    let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty());
-    let set = || {
-        e.attr("srcset")?
-            .split(',')
-            .next()?
-            .split_whitespace()
-            .next()
-            .map(String::from)
+/// The address of the picture that `<img>` `id` shows in a page of that size:
+/// of the `<source>`s before it in a `<picture>`, else its own.
+fn image_source(dom: &Document, id: NodeId, view: View) -> Option<String> {
+    let first = |e: &iron_dom::ElementData| {
+        // A `data:` address holds commas: a candidate ends at white space.
+        let address = e.attr("srcset")?.split_whitespace().next()?;
+        Some(String::from(address.trim_end_matches(',')))
     };
-    src.map(String::from).or_else(set)
+    let picture = dom
+        .parent(id)
+        .filter(|&p| dom.element(p).is_some_and(|e| e.tag == "picture"));
+    let sources = picture.map_or(&[][..], |p| dom.children(p));
+    let source = sources
+        .iter()
+        .take_while(|&&n| n != id)
+        .filter_map(|&n| dom.element(n).filter(|e| e.tag == "source"))
+        .filter(|e| {
+            let kind = e.attr("type").unwrap_or("").trim();
+            let media = iron_css::parse_media_list(e.attr("media").unwrap_or(""));
+            let known = [
+                "",
+                "image/png",
+                "image/jpeg",
+                "image/gif",
+                "image/webp",
+                "image/svg+xml",
+            ];
+            known.contains(&kind) && media.matches(view.width, view.height)
+        })
+        .find_map(first);
+    let e = dom.element(id)?;
+    let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty());
+    source
+        .or_else(|| src.map(String::from))
+        .or_else(|| first(e))
 }
 
 /// Bytes of a `data:` URL body (`image/png;base64,....` or percent-encoded).
@@ -874,7 +897,7 @@ pub(crate) fn document_base(dom: &Document, page: &str) -> String {
 
 /// The pictures of `dom`: the address of each `<img>`, the markup of each
 /// inline `<svg>` (outermost only) that is shown.
-fn pictures(dom: &Document, styles: &StyleMap) -> Vec<(NodeId, String)> {
+fn pictures(dom: &Document, styles: &StyleMap, view: View) -> Vec<(NodeId, String)> {
     let nodes = dom.descendants(Document::ROOT);
     let named: BTreeMap<&str, NodeId> = nodes
         .iter()
@@ -895,7 +918,7 @@ fn pictures(dom: &Document, styles: &StyleMap) -> Vec<(NodeId, String)> {
             }
             let e = dom.element(id)?;
             match e.tag.as_str() {
-                "img" => Some((id, image_source(e)?)),
+                "img" => Some((id, image_source(dom, id, view)?)),
                 "svg" if !hidden.contains_key(&id) && !inside_svg(dom, id) => {
                     Some((id, svg_markup(dom, styles, &named, id)))
                 }
@@ -1288,7 +1311,7 @@ impl Browser {
         let view = self.view;
         let styles = iron_css::cascade_with(dom, &ua, &[author], view.width, view.height);
         self.fetch_fonts(dom, &styles, declared, loader);
-        let wanted = pictures(dom, &styles);
+        let wanted = pictures(dom, &styles, view);
         let css: Vec<String> = styles
             .image_urls()
             .map(|(_, url)| String::from(url))
@@ -1330,7 +1353,7 @@ impl Browser {
                 Some(image.clone())
             } else if is_svg(src) {
                 bytes += src.len();
-                iron_image::svg::decode(src.as_bytes()).ok().map(Rc::new)
+                iron_image::svg::sharp(src.as_bytes()).ok().map(Rc::new)
             } else {
                 self.image_at(&base, src, &mut ahead, loader, &mut bytes)
             };
@@ -2483,8 +2506,7 @@ mod tests {
         let b = Browser::new(60, 10, "/www/i.html", &mut f);
         assert!(b.images.is_empty());
         let b = Browser::with_images(60, 10, "/www/i.html", &mut f, true);
-        let sizes: Vec<(usize, usize)> =
-            b.images.iter().map(|(_, i)| (i.width, i.height)).collect();
+        let sizes: Vec<(usize, usize)> = b.images.iter().map(|(_, i)| i.natural()).collect();
         assert_eq!(sizes, [(10, 7), (40, 30)]);
         // Loaded images are pictures; the missing one keeps its alt text.
         let text: String = b
@@ -2549,7 +2571,7 @@ mod tests {
             let b = Browser::with_images(60, 10, start, &mut l, true);
             assert_eq!(b.images.len(), 1, "{start}");
             let img = &b.images[0].1;
-            assert_eq!((img.width, img.height), size, "{start}");
+            assert_eq!(img.natural(), size, "{start}");
             let dims = format!("{}×{}", size.0, size.1);
             assert!(b.page.title.contains(&dims), "{}", b.page.title);
         }
@@ -2585,7 +2607,7 @@ mod tests {
         assert_eq!(b.images.len(), 1);
         let img = &b.images[0].1;
         // viewBox and linearGradient keep their capitals.
-        assert_eq!((img.width, img.height), (40, 20));
+        assert_eq!(img.natural(), (40, 20));
         assert_eq!(img.get(20, 10), [255, 0, 0, 255]);
         let dom = b.presented();
         assert_eq!(dom.element(b.images[0].0).unwrap().tag, "img");

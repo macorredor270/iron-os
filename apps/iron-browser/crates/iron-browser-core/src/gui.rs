@@ -168,7 +168,12 @@ impl Gui {
         // The toolbar has the logo; the one in block characters is for text mode.
         let own = iron_css::parse_stylesheet("#iron-text-logo { display: none }");
         let browser = &self.browser;
-        let sizes = |id| browser.image(id).map(|i| (i.width as i32, i.height as i32));
+        let sizes = |id| {
+            browser
+                .image(id)
+                .map(|i| i.natural())
+                .map(|(w, h)| (w as i32, h as i32))
+        };
         let view = (self.width, self.view_height());
         let (styles, layout) =
             crate::lay_out(&dom, &ua, &[author, own], view, &sizes, &browser.fonts());

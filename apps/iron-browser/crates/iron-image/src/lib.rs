@@ -36,14 +36,24 @@ pub struct Image {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
+    /// Pixels per pixel of its natural size: more than 1 for small drawings,
+    /// which pages like to enlarge.
+    pub density: usize,
 }
 
 impl Image {
+    /// Width and height in pixels of the page.
+    pub fn natural(&self) -> (usize, usize) {
+        let side = |n: usize| ((n + self.density / 2) / self.density).max(1);
+        (side(self.width), side(self.height))
+    }
+
     pub fn new(width: usize, height: usize) -> Self {
         Self {
             width,
             height,
             rgba: alloc::vec![0; width * height * 4],
+            density: 1,
         }
     }
 
@@ -80,7 +90,7 @@ pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
         return webp::decode(data);
     }
     if svg::is_svg(data) {
-        return svg::decode(data);
+        return svg::sharp(data);
     }
     Err(ImageError::Unsupported)
 }

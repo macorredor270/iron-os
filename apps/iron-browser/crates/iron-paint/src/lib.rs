@@ -430,7 +430,8 @@ fn fitted_image(
     if rect.w <= 0 || rect.h <= 0 || image.width == 0 || image.height == 0 {
         return (rect, None);
     }
-    let (iw, ih) = (image.width as i64, image.height as i64);
+    let (iw, ih) = image.natural();
+    let (iw, ih) = (iw as i64, ih as i64);
     let (bw, bh) = (rect.w as i64, rect.h as i64);
     let center = |w: i64, h: i64| Rect {
         x: rect.x + position[0].resolve((bw - w) as i32).unwrap_or(0),
@@ -896,6 +897,9 @@ impl Canvas {
             y1 = y1.min(clip.y + clip.h);
         }
         let (iw, ih) = (image.width as i64, image.height as i64);
+        // Reduced to half or less, a pixel averages several of the image.
+        let samples = |from: i64, to: i32| (from / to as i64).clamp(1, 4);
+        let (nx, ny) = (samples(iw, rect.w), samples(ih, rect.h));
         for y in y0..y1 {
             // Source position in 1/256 pixels (pixel centres aligned).
             let sy = (((y - rect.y) as i64 * 2 + 1) * ih * 128 / rect.h as i64 - 128)
@@ -914,10 +918,33 @@ impl Canvas {
                     image.get(tx1, ty1),
                 );
                 let mut px = [0u32; 4];
-                for k in 0..4 {
-                    let top = a[k] as u32 * (256 - fx) + b[k] as u32 * fx;
-                    let bottom = c[k] as u32 * (256 - fx) + d[k] as u32 * fx;
-                    px[k] = (top * (256 - fy) + bottom * fy) >> 16;
+                if nx > 1 || ny > 1 {
+                    let (dx, dy) = ((x - rect.x) as i64, (y - rect.y) as i64);
+                    let mut sum = [0u32; 4];
+                    for j in 0..ny {
+                        let v = (dy * ny + j) * 2 + 1;
+                        let v = v * ih / (2 * ny * rect.h as i64);
+                        for i in 0..nx {
+                            let u = (dx * nx + i) * 2 + 1;
+                            let u = u * iw / (2 * nx * rect.w as i64);
+                            let [r, g, b, a] = image.get(u as usize, v as usize).map(u32::from);
+                            sum[0] += r * a;
+                            sum[1] += g * a;
+                            sum[2] += b * a;
+                            sum[3] += a;
+                        }
+                    }
+                    if sum[3] == 0 {
+                        continue;
+                    }
+                    px = [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3], 0];
+                    px[3] = sum[3] / (nx * ny) as u32;
+                } else {
+                    for k in 0..4 {
+                        let top = a[k] as u32 * (256 - fx) + b[k] as u32 * fx;
+                        let bottom = c[k] as u32 * (256 - fx) + d[k] as u32 * fx;
+                        px[k] = (top * (256 - fy) + bottom * fy) >> 16;
+                    }
                 }
                 if self.silhouette {
                     px[..3].fill(255);
@@ -1618,6 +1645,7 @@ mod corner_tests {
             width: 1,
             height: 1,
             rgba: alloc::vec![255, 0, 0, 255],
+            density: 1,
         });
         let rect = Rect {
             x: 0,
@@ -1649,6 +1677,7 @@ mod corner_tests {
             width: 1,
             height: 1,
             rgba: alloc::vec![255, 0, 0, 255],
+            density: 1,
         };
         let rect = Rect {
             x: 0,

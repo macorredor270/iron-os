@@ -229,7 +229,11 @@ fn compose(
     let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
     let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
     let image = |id| browser.and_then(|b| b.image(id));
-    let sizes = |id| image(id).map(|i| (i.width as i32, i.height as i32));
+    let sizes = |id| {
+        image(id)
+            .map(|i| i.natural())
+            .map(|(w, h)| (w as i32, h as i32))
+    };
     let fonts = browser.map(browser::Browser::fonts).unwrap_or_default();
     let (styles, layout) = lay_out(&dom, &ua, &[author], (w, h), &sizes, &fonts);
     let background = |key| {
