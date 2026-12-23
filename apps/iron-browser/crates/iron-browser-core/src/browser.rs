@@ -311,6 +311,28 @@ pub fn classify_input(input: &str) -> Target {
 /// Downloads in flight at once.
 const MAX_PARALLEL: usize = 6;
 
+/// One request through the non-blocking calls, sleeping in `wait_fetch`.
+pub(crate) fn fetch_now(
+    loader: &mut dyn Loader,
+    url: &str,
+    post: Option<&Post>,
+) -> Result<Fetched, String> {
+    const ID: u32 = u32::MAX; // `Prefetched` counts up from 0x8000_0000.
+    let started = match post {
+        Some(post) => loader.start_post(ID, url, post),
+        None => loader.start_fetch(ID, url),
+    };
+    if let Some(result) = started {
+        return result;
+    }
+    loop {
+        if let Some(result) = loader.poll_fetch(ID) {
+            return result;
+        }
+        loader.wait_fetch();
+    }
+}
+
 /// Responses to GETs made ahead of their use, by URL.
 #[derive(Default)]
 pub(crate) struct Prefetched(Vec<(String, Result<Fetched, String>)>);
@@ -351,7 +373,7 @@ impl Prefetched {
     pub(crate) fn fetch(&mut self, loader: &mut dyn Loader, url: &str) -> Result<Fetched, String> {
         match self.0.iter().position(|(own, _)| own == url) {
             Some(at) => self.0.swap_remove(at).1,
-            None => loader.fetch(url, None),
+            None => fetch_now(loader, url, None),
         }
     }
 }
@@ -1267,7 +1289,7 @@ impl Browser {
             Target::Network(url) => {
                 loader.progress(&format!("Cargando {url} …"));
                 loader.top_level(&url);
-                match loader.fetch(&url, post.as_ref()) {
+                match fetch_now(loader, &url, post.as_ref()) {
                     Ok(f) => {
                         let ct = f.content_type.to_ascii_lowercase();
                         let image = (ct.starts_with("image/")

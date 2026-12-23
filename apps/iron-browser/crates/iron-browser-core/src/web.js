@@ -568,26 +568,40 @@
   Headers.prototype[iterator] = Headers.prototype.entries;
 
   // What goes on the wire, and the Content-Type it implies.
-  // shortcut: the host takes text, so binary request bodies are read as UTF-8.
+  // Bytes cross to and from the host as strings of one character per byte.
+  function toLatin1(bytes) {
+    var out = '';
+    for (var i = 0; i < bytes.length; i += 4096) {
+      out += String.fromCharCode.apply(null, Array.from(bytes.slice(i, i + 4096)));
+    }
+    return out;
+  }
+  w.$iron_binary = function (data) {
+    if (data instanceof Blob) return toLatin1(data._bytes);
+    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) return toLatin1(view(data));
+    return null;
+  };
   function extract(body) {
     if (body === null || body === undefined) return { text: null, type: null };
     if (body instanceof URLSearchParams) {
       return { text: body.toString(), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
     }
-    if (body instanceof Blob) return { text: decodeUtf8(body._bytes), type: body.type || null };
-    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return { text: decodeUtf8(view(body)), type: null };
+    if (body instanceof Blob) return { text: body._bytes.slice(), type: body.type || null };
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return { text: new Uint8Array(view(body)), type: null };
     if (body instanceof FormData) {
       var boundary = '----iron' + Date.now().toString(36) + (++boundaries);
       var quote = function (s) { return s.replace(/\r|\n|"/g, function (c) { return encodeURIComponent(c); }); };
-      var text = body._list.map(function (e) {
+      var parts = [];
+      body._list.forEach(function (e) {
         var head = '--' + boundary + '\r\nContent-Disposition: form-data; name="' + quote(e[0]) + '"';
         if (e[1] instanceof Blob) {
           head += '; filename="' + quote(e[1].name) + '"\r\nContent-Type: ' +
             (e[1].type || 'application/octet-stream');
-          return head + '\r\n\r\n' + decodeUtf8(e[1]._bytes) + '\r\n';
-        }
-        return head + '\r\n\r\n' + e[1] + '\r\n';
-      }).join('') + '--' + boundary + '--\r\n';
+          parts.push(head + '\r\n\r\n', e[1], '\r\n');
+        } else parts.push(head + '\r\n\r\n' + e[1] + '\r\n');
+      });
+      parts.push('--' + boundary + '--\r\n');
+      var text = new Blob(parts)._bytes;
       return { text: text, type: 'multipart/form-data; boundary=' + boundary };
     }
     return { text: String(body), type: 'text/plain;charset=UTF-8' };
@@ -601,17 +615,22 @@
       if (this._body !== null) this.bodyUsed = true;
       return Promise.resolve(this._body === null ? '' : this._body);
     }
-    text() { return this._take(); }
-    json() { return this._take().then(function (t) { return JSON.parse(t); }); }
-    bytes() { return this._take().then(encodeUtf8); }
-    arrayBuffer() { return this._take().then(function (t) { return encodeUtf8(t).buffer; }); }
+    // `_body` is text, or a Uint8Array when the bytes are not text.
+    text() {
+      return this._take().then(function (t) { return typeof t === 'string' ? t : decodeUtf8(t); });
+    }
+    json() { return this.text().then(function (t) { return JSON.parse(t); }); }
+    bytes() {
+      return this._take().then(function (t) { return typeof t === 'string' ? encodeUtf8(t) : t.slice(); });
+    }
+    arrayBuffer() { return this.bytes().then(function (b) { return b.buffer; }); }
     blob() {
       var type = this.headers.get('content-type') || '';
       return this._take().then(function (t) { return new Blob([t], { type: type }); });
     }
     formData() {
       var type = this.headers.get('content-type') || '';
-      return this._take().then(function (t) {
+      return this.text().then(function (t) {
         if (type.indexOf('application/x-www-form-urlencoded') < 0) throw new TypeError('not a form body');
         var form = new FormData();
         new URLSearchParams(t).forEach(function (v, k) { form.append(k, v); });
@@ -695,17 +714,18 @@
     return queue.splice(0).filter(function (r) { return !r.dead; }).map(function (r) {
       waiting[r.id] = r;
       var headers = r.request.headers;
-      return [r.id, r.request.url, r.request.method, r.request._body,
-        headers.get('content-type') || '', headers._pairs()];
+      var body = r.request._body, binary = body !== null && typeof body !== 'string';
+      return [r.id, r.request.url, r.request.method, binary ? toLatin1(body) : body,
+        headers.get('content-type') || '', headers._pairs(), binary];
     });
   };
-  w.$iron_fetch_resolve = function (id, status, body, url, contentType, headers) {
+  w.$iron_fetch_resolve = function (id, status, body, url, contentType, headers, binary) {
     var entry = waiting[id];
     delete waiting[id];
     if (!entry || entry.dead) return;
     var response = new Response(null);
     response.status = status;
-    response._body = body;
+    response._body = binary ? Uint8Array.from(body, function (c) { return c.charCodeAt(0); }) : body;
     response.url = url;
     response.type = 'basic';
     response.redirected = url !== entry.request.url.split('#')[0];
@@ -801,13 +821,14 @@
         self.responseURL = response.url;
         self._headers = response.headers;
         self._state(2);
-        var text = response._body || '';
+        var raw = response._body || '';
         var type = self.responseType;
+        var text = typeof raw === 'string' ? raw : decodeUtf8(raw);
         if (type === '' || type === 'text') self._text = text;
         else if (type === 'json') {
           try { self._response = JSON.parse(text); } catch (e) { self._response = null; }
-        } else if (type === 'arraybuffer') self._response = encodeUtf8(text).buffer;
-        else if (type === 'blob') self._response = new Blob([text], { type: response.headers.get('content-type') || '' });
+        } else if (type === 'arraybuffer') self._response = (typeof raw === 'string' ? encodeUtf8(raw) : raw.slice()).buffer;
+        else if (type === 'blob') self._response = new Blob([raw], { type: response.headers.get('content-type') || '' });
         self._state(3);
         self.dispatchEvent(new Event('progress'));
         self._finish('load');

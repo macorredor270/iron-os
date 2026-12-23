@@ -406,7 +406,8 @@ function $iron_import_classic(spec, options) { return $iron_import('', spec, opt
     };
     this.send = function (data) {
       if (this.readyState === 0) throw new Error('InvalidStateError');
-      ops.push(['send', id, String(data)]);
+      var raw = $iron_binary(data);
+      ops.push(raw === null ? ['send', id, String(data)] : ['sendb', id, raw]);
     };
     this.close = function (code) {
       if (this.readyState < 2) { this.readyState = 2; ops.push(['close', id, code || 1000]) }
@@ -906,6 +907,9 @@ fn pump_sockets(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                 }
             }
             ("send", Some(Value::Str(text))) => loader.websocket_send(id, text),
+            ("sendb", Some(Value::Str(raw))) => {
+                loader.websocket_send_binary(id, &latin1_bytes(raw))
+            }
             ("close", Some(Value::Number(code))) => loader.websocket_close(id, *code as u16),
             _ => {}
         }
@@ -1024,6 +1028,24 @@ pub fn poll_page(
     turn
 }
 
+/// Bytes passed from a script as one character each.
+fn latin1_bytes(text: &str) -> Vec<u8> {
+    text.chars().map(|c| c as u8).collect()
+}
+
+/// A response body as a script literal. What is not UTF-8 goes byte for
+/// byte, flagged so that web.js keeps it as bytes.
+fn js_body(bytes: &[u8]) -> (String, bool) {
+    let bytes = &bytes[..bytes.len().min(MAX_FETCH_BODY)];
+    match core::str::from_utf8(bytes) {
+        Ok(text) => (js_string(text), false),
+        Err(_) => {
+            let raw: String = bytes.iter().map(|&b| char::from(b)).collect();
+            (js_string(&raw), true)
+        }
+    }
+}
+
 fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
     for _ in 0..4 {
         pump_imports(engine, page_url, loader);
@@ -1077,6 +1099,7 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                 Value::Str(body) => Some(body.to_string()),
                 _ => None,
             };
+            let binary = matches!(engine.heap().get_property(pair, "6"), Value::Bool(true));
             let content_type = match engine.heap().get_property(pair, "4") {
                 Value::Str(value) => value.to_string(),
                 _ => String::new(),
@@ -1108,12 +1131,17 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                         } else {
                             content_type.clone()
                         },
-                        body: body.clone().unwrap_or_default().into_bytes(),
+                        body: match (&body, binary) {
+                            (Some(body), true) => latin1_bytes(body),
+                            _ => body.clone().unwrap_or_default().into_bytes(),
+                        },
                         headers: headers.clone(),
                     });
                     let fetched = if supported {
                         loader.as_mut().and_then(|loader| match &post {
-                            Some(post) => loader.fetch(&target, Some(post)).ok(),
+                            Some(post) => {
+                                crate::browser::fetch_now(&mut **loader, &target, Some(post)).ok()
+                            }
                             None => ahead.fetch(&mut **loader, &target).ok(),
                         })
                     } else {
@@ -1124,14 +1152,10 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                             format!("$iron_fetch_reject({index}, \"bloqueado por CORS\")")
                         }
                         Some(fetched) => {
-                            let body = String::from_utf8_lossy(
-                                &fetched.body[..fetched.body.len().min(MAX_FETCH_BODY)],
-                            )
-                            .into_owned();
+                            let (body, binary) = js_body(&fetched.body);
                             format!(
-                                "$iron_fetch_resolve({index}, {}, {}, {}, {}, {})",
+                                "$iron_fetch_resolve({index}, {}, {body}, {}, {}, {}, {binary})",
                                 fetched.status,
-                                js_string(&body),
                                 js_string(&fetched.url),
                                 js_string(&fetched.content_type),
                                 js_headers(&fetched.headers)
@@ -1153,12 +1177,9 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                 Some(Resolved::File(path)) => {
                     match loader.as_mut().and_then(|loader| loader.load(&path).ok()) {
                         Some(bytes) => {
-                            let body =
-                                String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FETCH_BODY)])
-                                    .into_owned();
+                            let (body, binary) = js_body(&bytes);
                             format!(
-                                "$iron_fetch_resolve({index}, 200, {}, {}, \"\", [])",
-                                js_string(&body),
+                                "$iron_fetch_resolve({index}, 200, {body}, {}, \"\", [], {binary})",
                                 js_string(&format!("file://{path}"))
                             )
                         }
@@ -1319,7 +1340,7 @@ fn fetch_module(
     let Resolved::Network(url) = target else {
         return fetch_script(loader, target);
     };
-    let response = loader.fetch(url, None).ok()?;
+    let response = crate::browser::fetch_now(loader, url, None).ok()?;
     let typed = !json || response.content_type.to_ascii_lowercase().contains("json");
     (response.status < 400 && typed && cors_allows(page_url, url, &response.headers))
         .then(|| String::from_utf8_lossy(&response.body).into_owned())
@@ -1586,7 +1607,7 @@ fn execute(
 
 fn fetch_script(loader: &mut dyn Loader, target: &Resolved) -> Option<String> {
     match target {
-        Resolved::Network(url) => match loader.fetch(url, None) {
+        Resolved::Network(url) => match crate::browser::fetch_now(loader, url, None) {
             Ok(response) if response.status < 400 => {
                 Some(String::from_utf8_lossy(&response.body).into_owned())
             }
