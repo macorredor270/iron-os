@@ -25,6 +25,8 @@ const MAX_DEPTH: u8 = 32;
 /// Separates the sheets of a page in one text, so that a brace missing in
 /// one of them does not swallow the next.
 pub(crate) const SHEET_END: char = '\u{1}';
+/// Around the numbers of the shadow trees a sheet is for, before its text.
+pub(crate) const SHEET_TREES: char = '\u{2}';
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declaration {
@@ -42,6 +44,8 @@ pub struct Rule {
     pub layer: u32,
     /// What `@media` and `@container` ask for; all must hold.
     pub conditions: Rc<Vec<Condition>>,
+    /// The shadow trees it is for, sorted; none when it is for the page.
+    pub trees: Rc<[u32]>,
 }
 
 /// An `@property` registration.
@@ -213,6 +217,8 @@ struct Parser {
     sheet: Stylesheet,
     /// Every layer named so far; the first is the page itself, no layer.
     layers: Vec<Layer>,
+    /// The shadow trees the sheet being read is for.
+    trees: Rc<[u32]>,
 }
 
 /// Where a block is.
@@ -237,8 +243,16 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
             name: String::new(),
             parent: 0,
         }],
+        trees: Rc::default(),
     };
     for sheet in text[..cut].split(SHEET_END) {
+        let (trees, sheet) = sheet
+            .strip_prefix(SHEET_TREES)
+            .and_then(|rest| rest.split_once(SHEET_TREES))
+            .unwrap_or(("", sheet));
+        let mut trees: Vec<u32> = trees.split(',').filter_map(|t| t.parse().ok()).collect();
+        trees.sort_unstable();
+        parser.trees = trees.into();
         let sheet = strip_comments(sheet);
         parser.block(
             &sheet,
@@ -310,6 +324,7 @@ impl Parser {
                 declarations: core::mem::take(pending),
                 layer: scope.layer as u32,
                 conditions: Rc::clone(&scope.conditions),
+                trees: Rc::clone(&self.trees),
             });
         }
         pending.clear();

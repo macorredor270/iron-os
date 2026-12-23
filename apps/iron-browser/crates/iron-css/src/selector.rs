@@ -59,6 +59,14 @@ pub enum PseudoClass {
     Empty,
     /// `:lang()`: any of these language prefixes.
     Lang(Vec<String>),
+    /// `:host`, or `:host()` with what the host must match.
+    Host(Vec<Selector>),
+    /// `:host-context()`: the host or something around it matches.
+    HostContext(Vec<Selector>),
+    /// The argument of `::slotted()`.
+    Slotted(Vec<Selector>),
+    /// The names of `::part()`.
+    Part(Vec<String>),
     State(State),
 }
 
@@ -91,6 +99,10 @@ pub enum Combinator {
     Next,
     /// `a ~ b`: any later sibling.
     Later,
+    /// `slot::slotted(a)`: from the element to the slot it is in.
+    Slotted,
+    /// `host::part(a)`: from the element to the host of its tree.
+    Part,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +145,15 @@ impl Selector {
                     PseudoClass::Is { any, .. } => heaviest(any.iter()),
                     PseudoClass::Not(list) => heaviest(list.iter()),
                     PseudoClass::Has(list) => heaviest(list.iter().map(|(_, s)| s)),
+                    PseudoClass::Host(list) | PseudoClass::HostContext(list) => {
+                        let (i, c, t) = heaviest(list.iter());
+                        (i, c + 1, t)
+                    }
+                    PseudoClass::Slotted(list) => {
+                        let (i, c, t) = heaviest(list.iter());
+                        (i, c, t + 1)
+                    }
+                    PseudoClass::Part(_) => (0, 0, 1),
                     PseudoClass::Nth { of, .. } => {
                         let (i, c, t) = heaviest(of.iter());
                         (i, c + 1, t)
@@ -155,36 +176,92 @@ impl Selector {
 
     /// Whether `node` (or the element whose pseudo-element this names) matches.
     pub fn matches(&self, doc: &Document, node: NodeId) -> bool {
-        self.match_from(doc, node, 0)
+        self.match_from(doc, node, 0, None)
     }
 
-    fn match_from(&self, doc: &Document, node: NodeId, index: usize) -> bool {
+    /// [`Selector::matches`] for a rule of the shadow tree `tree`, which sees
+    /// nothing outside it but its host.
+    pub fn matches_in(&self, doc: &Document, node: NodeId, tree: u32) -> bool {
+        self.match_from(doc, node, 0, Some(tree))
+    }
+
+    /// The tree whose rules this selector would have to come from to match
+    /// `node`, and how far outside of `node`'s own that is.
+    pub(crate) fn trees_reached(&self, doc: &Document, node: NodeId) -> [Option<(u32, u8)>; 2] {
+        let own = doc.tree(node);
+        match self.parts.get(1).map(|(how, _)| how) {
+            Some(Combinator::Slotted) => {
+                let slot = doc.parent(node).map_or(own, |p| doc.tree(p));
+                [(slot != own).then_some((slot, 0)), None]
+            }
+            Some(Combinator::Part) => {
+                let host = host_of(doc, node);
+                [host.map(|host| (doc.tree(host), 2)), None]
+            }
+            _ => {
+                let hosted = doc.hosted(node);
+                let host = hosted != 0 && self.parts.first().is_some_and(|(_, c)| names_host(c));
+                [Some((own, 1)), host.then_some((hosted, 0))]
+            }
+        }
+    }
+
+    fn match_from(&self, doc: &Document, node: NodeId, index: usize, tree: Tree) -> bool {
         let Some((_, compound)) = self.parts.get(index) else {
             return true;
         };
         let Some(element) = doc.element(node) else {
             return false;
         };
-        if !compound_matches(compound, doc, node, element) {
+        let next = self.parts.get(index + 1).map(|(combinator, _)| *combinator);
+        // What `::slotted()` and `::part()` name lives in another tree.
+        let here = match next {
+            Some(Combinator::Slotted | Combinator::Part) => None,
+            _ => tree,
+        };
+        let at_host = here.is_some_and(|t| doc.tree(node) != t);
+        if at_host && !(here == Some(doc.hosted(node)) && names_host(compound)) {
             return false;
         }
-        let Some((combinator, _)) = self.parts.get(index + 1) else {
+        if !compound_matches(compound, doc, node, element, here) {
+            return false;
+        }
+        let Some(combinator) = next else {
             return true;
         };
-        let combinator = *combinator;
+        if at_host {
+            return false; // Nothing is above or beside the host.
+        }
         let step = |n: NodeId| match combinator {
-            Combinator::Descendant | Combinator::Child => doc.parent(n),
+            Combinator::Descendant | Combinator::Child => match tree {
+                None => doc.parent(n),
+                Some(_) if at_or_above(doc, n, tree) => None,
+                Some(t) => {
+                    let mut above = doc.parent(n);
+                    while let Some(a) = above
+                        && doc.tree(a) != t
+                        && (t == 0 || doc.hosted(a) != t)
+                    {
+                        above = doc.parent(a);
+                    }
+                    above
+                }
+            },
             Combinator::Next | Combinator::Later => previous_element(doc, n),
+            Combinator::Slotted => doc
+                .parent(n)
+                .filter(|&p| doc.element(p).is_some_and(|e| e.tag == "slot")),
+            Combinator::Part => host_of(doc, n),
         };
         let mut other = step(node);
         while let Some(a) = other {
             if doc.element(a).is_none() {
                 return false;
             }
-            if self.match_from(doc, a, index + 1) {
+            if self.match_from(doc, a, index + 1, tree) {
                 return true;
             }
-            if matches!(combinator, Combinator::Child | Combinator::Next) {
+            if !matches!(combinator, Combinator::Descendant | Combinator::Later) {
                 return false;
             }
             other = step(a);
@@ -193,10 +270,41 @@ impl Selector {
     }
 }
 
+/// The shadow tree a selector is confined to; `None` when it sees everything.
+type Tree = Option<u32>;
+
+/// Whether `node` is the host of `tree`, seen from inside.
+fn at_or_above(doc: &Document, node: NodeId, tree: Tree) -> bool {
+    tree.is_some_and(|t| t != 0 && doc.hosted(node) == t)
+}
+
+/// The element whose shadow tree `node` is in.
+fn host_of(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let tree = doc.tree(node);
+    let mut above = doc.parent(node).filter(|_| tree != 0);
+    while let Some(a) = above
+        && doc.hosted(a) != tree
+    {
+        above = doc.parent(a);
+    }
+    above
+}
+
+/// Whether `compound` may match the host of the tree it is in.
+pub(crate) fn names_host(compound: &Compound) -> bool {
+    compound.pseudos.iter().any(|p| match p {
+        PseudoClass::Host(_) | PseudoClass::HostContext(_) => true,
+        PseudoClass::Is { any, .. } => any
+            .iter()
+            .any(|s| s.parts.first().is_some_and(|(_, c)| names_host(c))),
+        _ => false,
+    })
+}
+
 /// Whether `node` itself matches one of `list`; pseudo-elements do not count.
-fn any_matches(list: &[Selector], doc: &Document, node: NodeId) -> bool {
+fn any_matches(list: &[Selector], doc: &Document, node: NodeId, tree: Tree) -> bool {
     list.iter()
-        .any(|s| s.pseudo.is_none() && s.matches(doc, node))
+        .any(|s| s.pseudo.is_none() && s.match_from(doc, node, 0, tree))
 }
 
 fn previous_element(doc: &Document, node: NodeId) -> Option<NodeId> {
@@ -206,13 +314,19 @@ fn previous_element(doc: &Document, node: NodeId) -> Option<NodeId> {
         .iter()
         .rev()
         .copied()
-        .find(|&s| doc.element(s).is_some())
+        .find(|&s| doc.element(s).is_some() && doc.tree(s) == doc.tree(node))
 }
 
 /// Most elements one `:has()` looks at.
 const MAX_HAS_VISITS: usize = 256;
 
-fn has_matches(doc: &Document, anchor: NodeId, how: Combinator, selector: &Selector) -> bool {
+fn has_matches(
+    doc: &Document,
+    anchor: NodeId,
+    how: Combinator,
+    selector: &Selector,
+    tree: Tree,
+) -> bool {
     let siblings = || {
         let all = doc.parent(anchor).map_or(&[][..], |p| doc.children(p));
         let at = all
@@ -230,16 +344,19 @@ fn has_matches(doc: &Document, anchor: NodeId, how: Combinator, selector: &Selec
             .children(anchor)
             .iter()
             .take(MAX_HAS_VISITS)
-            .any(|&c| selector.matches(doc, c)),
-        Combinator::Next => siblings().take(1).any(|c| selector.matches(doc, c)),
+            .any(|&c| selector.match_from(doc, c, 0, tree)),
+        Combinator::Next => siblings()
+            .take(1)
+            .any(|c| selector.match_from(doc, c, 0, tree)),
         Combinator::Later => siblings()
             .take(MAX_HAS_VISITS)
-            .any(|c| selector.matches(doc, c)),
-        Combinator::Descendant => {
+            .any(|c| selector.match_from(doc, c, 0, tree)),
+        // The other two are never written before the argument.
+        Combinator::Descendant | Combinator::Slotted | Combinator::Part => {
             let mut stack = doc.children(anchor).to_vec();
             for _ in 0..MAX_HAS_VISITS {
                 let Some(c) = stack.pop() else { break };
-                if selector.matches(doc, c) {
+                if selector.match_from(doc, c, 0, tree) {
                     return true;
                 }
                 stack.extend_from_slice(doc.children(c));
@@ -279,7 +396,13 @@ fn state_matches(state: State, e: &ElementData) -> bool {
     }
 }
 
-fn compound_matches(c: &Compound, doc: &Document, node: NodeId, e: &ElementData) -> bool {
+fn compound_matches(
+    c: &Compound,
+    doc: &Document,
+    node: NodeId,
+    e: &ElementData,
+    tree: Tree,
+) -> bool {
     c.tag
         .as_ref()
         .is_none_or(|t| t.eq_ignore_ascii_case(&e.tag))
@@ -287,15 +410,40 @@ fn compound_matches(c: &Compound, doc: &Document, node: NodeId, e: &ElementData)
         && c.classes.iter().all(|class| e.has_class(class))
         && (!c.root || e.tag == "html")
         && c.attributes.iter().all(|a| attribute_matches(a, e))
-        && c.pseudos.iter().all(|p| pseudo_matches(p, doc, node, e))
+        && c.pseudos
+            .iter()
+            .all(|p| pseudo_matches(p, doc, node, e, tree))
 }
 
-fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId, e: &ElementData) -> bool {
+fn pseudo_matches(
+    p: &PseudoClass,
+    doc: &Document,
+    node: NodeId,
+    e: &ElementData,
+    tree: Tree,
+) -> bool {
     match p {
-        PseudoClass::Is { any, .. } => any_matches(any, doc, node),
-        PseudoClass::Not(list) => !any_matches(list, doc, node),
-        PseudoClass::Has(list) => list.iter().any(|(how, s)| has_matches(doc, node, *how, s)),
+        PseudoClass::Is { any, .. } => any_matches(any, doc, node, tree),
+        PseudoClass::Not(list) => !any_matches(list, doc, node, tree),
+        PseudoClass::Has(list) => list
+            .iter()
+            .any(|(how, s)| has_matches(doc, node, *how, s, tree)),
         PseudoClass::State(state) => state_matches(*state, e),
+        PseudoClass::Host(list) => {
+            at_or_above(doc, node, tree) && (list.is_empty() || any_matches(list, doc, node, None))
+        }
+        PseudoClass::HostContext(list) => {
+            at_or_above(doc, node, tree)
+                && core::iter::successors(Some(node), |&n| doc.parent(n))
+                    .any(|n| any_matches(list, doc, n, None))
+        }
+        PseudoClass::Slotted(list) => any_matches(list, doc, node, None),
+        PseudoClass::Part(names) => {
+            let parts = e.attr("part").unwrap_or("");
+            names
+                .iter()
+                .all(|name| parts.split_ascii_whitespace().any(|p| p == name))
+        }
         PseudoClass::Empty => doc.children(node).iter().all(|&c| {
             doc.element(c).is_none()
                 && !matches!(&doc.node(c).kind, NodeKind::Text(t) if !t.is_empty())
@@ -324,14 +472,14 @@ fn pseudo_matches(p: &PseudoClass, doc: &Document, node: NodeId, e: &ElementData
             of_type,
             of,
         } => {
-            if !of.is_empty() && !any_matches(of, doc, node) {
+            if !of.is_empty() && !any_matches(of, doc, node, tree) {
                 return false;
             }
             let all = doc.parent(node).map_or(&[][..], |p| doc.children(p));
             let counted = |&&s: &&NodeId| {
                 doc.element(s)
                     .is_some_and(|other| !of_type || other.tag == e.tag)
-                    && (of.is_empty() || any_matches(of, doc, s))
+                    && (of.is_empty() || any_matches(of, doc, s, tree))
             };
             let index = if *from_end {
                 all.iter().rev().filter(counted).position(|&s| s == node)
@@ -525,7 +673,6 @@ fn parse_pseudo(name: &str, argument: Option<&str>, cx: &Context) -> Option<Vec<
             | "current"
             | "past"
             | "future"
-            | "host"
             | "has-slotted"
             | "active-view-transition" => state(State::Never),
             _ => return None,
@@ -595,9 +742,9 @@ fn parse_pseudo(name: &str, argument: Option<&str>, cx: &Context) -> Option<Vec<
         } else {
             State::Never
         }),
-        "host" | "host-context" | "state" | "active-view-transition-type" => {
-            PseudoClass::State(State::Never)
-        }
+        "host" => PseudoClass::Host(strict_list(argument, &inner)?),
+        "host-context" => PseudoClass::HostContext(strict_list(argument, &inner)?),
+        "state" | "active-view-transition-type" => PseudoClass::State(State::Never),
         _ => return None,
     }])
 }
@@ -689,7 +836,24 @@ fn parse_compound<'t>(
                     name.as_str(),
                     "before" | "after" | "first-line" | "first-letter"
                 );
-                if element || old {
+                if let Some(argument) = argument
+                    && element
+                    && matches!(name.as_str(), "slotted" | "part")
+                {
+                    let inner = Context {
+                        depth: cx.depth + 1,
+                        ..*cx
+                    };
+                    c.pseudos.push(match name.as_str() {
+                        _ if cx.depth >= MAX_SELECTOR_DEPTH => return None,
+                        "part" => PseudoClass::Part(
+                            (argument.split_ascii_whitespace())
+                                .map(String::from)
+                                .collect(),
+                        ),
+                        _ => PseudoClass::Slotted(strict_list(argument, &inner)?),
+                    });
+                } else if element || old {
                     pseudo = Some(match name.as_str() {
                         "before" => PseudoElement::Before,
                         "after" => PseudoElement::After,
@@ -700,6 +864,8 @@ fn parse_compound<'t>(
                     });
                 } else if argument.is_none() && name == "root" {
                     c.root = true;
+                } else if argument.is_none() && name == "host" {
+                    c.pseudos.push(PseudoClass::Host(Vec::new()));
                 } else {
                     let state = parse_pseudo(&name, argument, cx)?;
                     // `::-webkit-scrollbar:horizontal` and the like never show.
@@ -752,7 +918,26 @@ fn parse_complex(text: &str, cx: &Context) -> Option<Selector> {
     let mut parts = Vec::new();
     let mut link = Combinator::Descendant;
     loop {
-        let (compound, mut pseudo, tail) = parse_compound(rest, cx)?;
+        let (mut compound, mut pseudo, tail) = parse_compound(rest, cx)?;
+        let other = compound.pseudos.iter().find_map(|p| match p {
+            PseudoClass::Slotted(_) => Some(Combinator::Slotted),
+            PseudoClass::Part(_) => Some(Combinator::Part),
+            _ => None,
+        });
+        if let Some(how) = other {
+            // From here on it is about an element of another tree.
+            let at = compound
+                .pseudos
+                .iter()
+                .position(|p| matches!(p, PseudoClass::Slotted(_) | PseudoClass::Part(_)))?;
+            let pseudos = compound.pseudos.split_off(at);
+            parts.push((link, compound));
+            compound = Compound {
+                pseudos,
+                ..Compound::default()
+            };
+            link = how;
+        }
         parts.push((link, compound));
         // The browser draws a placeholder as a child of its control.
         if rest[..rest.len() - tail.len()].ends_with("::placeholder") {

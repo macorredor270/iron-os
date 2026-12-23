@@ -104,6 +104,9 @@ pub struct Document {
     pub quirks: bool,
     /// Counts changes, so what is derived from the tree knows when it is old.
     version: u64,
+    /// By node, the shadow tree it belongs to and the one it hosts; 0 is the
+    /// page. Only known once the shadow trees are in place.
+    trees: Vec<(u32, u32)>,
 }
 
 impl Default for Document {
@@ -124,7 +127,33 @@ impl Document {
             }],
             quirks: false,
             version: 0,
+            trees: Vec::new(),
         }
+    }
+
+    /// The shadow tree `id` belongs to; 0 is the page.
+    pub fn tree(&self, id: NodeId) -> u32 {
+        self.trees.get(id.0).map_or(0, |t| t.0)
+    }
+
+    /// The shadow tree `id` is the host of, or 0.
+    pub fn hosted(&self, id: NodeId) -> u32 {
+        self.trees.get(id.0).map_or(0, |t| t.1)
+    }
+
+    fn trees_of(&mut self, id: NodeId) -> &mut (u32, u32) {
+        if self.trees.len() <= id.0 {
+            self.trees.resize(self.nodes.len(), (0, 0));
+        }
+        &mut self.trees[id.0]
+    }
+
+    pub fn set_tree(&mut self, id: NodeId, tree: u32) {
+        self.trees_of(id).0 = tree;
+    }
+
+    pub fn set_hosted(&mut self, id: NodeId, tree: u32) {
+        self.trees_of(id).1 = tree;
     }
 
     pub fn version(&self) -> u64 {
@@ -174,6 +203,10 @@ impl Document {
             children: Vec::new(),
         });
         self.nodes[parent.0].children.push(id);
+        let tree = self.tree(parent);
+        if tree != 0 {
+            self.set_tree(id, tree);
+        }
         id
     }
 

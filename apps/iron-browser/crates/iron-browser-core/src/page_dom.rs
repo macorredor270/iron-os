@@ -7,6 +7,7 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use iron_css::ADOPTS;
 use iron_css::{Color, Length, StyleMap, Stylesheet, SvgPaint, TextTransform};
 use iron_dom::{
     Attribute, Document, ElementData, Namespace, NodeId, NodeKind, SHADOW,
@@ -164,6 +165,7 @@ const NATIVES: &[(&str, Native)] = &[
     }),
     ("content", template_content),
     ("shadow", shadow_root),
+    ("adopt", adopt),
     ("childNodes", |e, this, _| {
         list(e, this, |dom, id| kids(dom, id).collect())
     }),
@@ -613,7 +615,8 @@ fn objects(engine: &mut Engine, ids: &[NodeId]) -> Value {
 
 /// Kept in the tree without being one of its nodes: see [`FRAGMENT`].
 fn is_internal(dom: &Document, id: NodeId) -> bool {
-    dom.element(id).is_some_and(|e| e.tag.starts_with('#'))
+    dom.element(id)
+        .is_some_and(|e| e.tag.starts_with('#') || (e.tag == "style" && e.attr(ADOPTS).is_some()))
 }
 
 fn is_element(dom: &Document, id: NodeId) -> bool {
@@ -794,6 +797,34 @@ fn shadow_root(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value
         })
     });
     Ok(root.map_or(Value::Null, |id| element_object(engine, id)))
+}
+
+/// Makes the sheet with its text in the element given apply to this tree; with
+/// nothing given, drops the ones that did.
+fn adopt(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let source = args.first().and_then(|v| node_of(engine, v));
+    let Some(home) = node_of(engine, &this) else {
+        return Ok(Value::Undefined);
+    };
+    let Some(dom) = document_mut(engine) else {
+        return Ok(Value::Undefined);
+    };
+    if let Some(source) = source {
+        let marker = new_element(dom, "style");
+        let attribute = Attribute {
+            name: String::from(ADOPTS),
+            value: format!("{}", source.0),
+        };
+        dom.add_attributes(marker, alloc::vec![attribute]);
+        dom.insert(home, marker);
+    } else {
+        for child in dom.children(home).to_vec() {
+            if dom.element(child).is_some_and(|e| e.attr(ADOPTS).is_some()) {
+                dom.detach(child);
+            }
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 /// Whether `dom.js` must look at a subtree that enters or leaves the
@@ -1225,13 +1256,25 @@ fn union(a: Rect, b: Rect) -> Rect {
 
 /// Puts every shadow tree where its host's children are, and those in the
 /// `<slot>` that takes them.
-// shortcut: the shadow tree's styles apply to the whole page and `:host` and
-// `::slotted()` do nothing; scope the rules in the cascade to change that.
+// shortcut: a slot inside another component's slot is not matched by the
+// inner component's `::slotted()`, and `exportparts` does nothing.
 pub(crate) fn flatten_shadows(dom: &mut Document) {
     let hosts: Vec<(NodeId, NodeId)> = (0..dom.len())
         .map(NodeId)
         .filter_map(|id| Some((id, dom.child_element(id, SHADOW)?)))
         .collect();
+    // Where each element lives, before anything moves.
+    for &(host, shadow) in &hosts {
+        let tree = shadow.0 as u32;
+        dom.set_hosted(host, tree);
+        let mut stack = dom.children(shadow).to_vec();
+        while let Some(node) = stack.pop() {
+            if dom.element(node).is_some_and(|e| e.tag != SHADOW) {
+                dom.set_tree(node, tree);
+                stack.extend_from_slice(dom.children(node));
+            }
+        }
+    }
     for (host, shadow) in hosts {
         let light: Vec<NodeId> = kids(dom, host).collect();
         for &node in &light {
