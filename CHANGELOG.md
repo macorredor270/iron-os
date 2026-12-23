@@ -4,6 +4,16 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+### Desktop: modern chrome (rendered on the host only)
+
+- Bars, titles, launcher, menus, file and settings windows use IRON Sans;
+  the terminal keeps the monospace font.
+- Rounded items, popups and list selection; minimize and close sit inside the
+  taskbar item; settings with Spanish labels, groups and colour swatches; file
+  and launcher icons.
+- Cached wallpaper (gradient, accent glow, logo). `degradado` now defaults to
+  `#1D2233`; `degradado = no` gives the flat colour.
+
 ### Desktop: look (rendered on the host only)
 
 - `cargo run --example shots -p iron-desktop` draws the desktop at 1920x1080

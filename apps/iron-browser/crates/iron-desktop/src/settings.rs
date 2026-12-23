@@ -2,6 +2,7 @@
 //! change edits the text of the file, so comments and unknown keys stay.
 
 use crate::config;
+use crate::ui::{Line, Mark};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,27 +20,74 @@ enum Kind {
 
 const BARS: Kind = Kind::Choice(&["tareas", "waybar", "ambas"]);
 
-/// Section, key, kind and default.
-const ROWS: &[(&str, &str, Kind, &str)] = &[
-    ("escritorio", "barra", BARS, "tareas"),
-    ("escritorio", "hueco", Kind::Number(0, 64), "8"),
-    ("escritorio", "radio", Kind::Number(0, 24), "8"),
-    ("tema", "fondo", Kind::Text, "#0F1115"),
-    ("tema", "degradado", Kind::Text, "no"),
-    ("tema", "superficie", Kind::Text, "#171A21"),
-    ("tema", "acento", Kind::Text, "#FF7A1A"),
-    ("tema", "texto", Kind::Text, "#d7dae0"),
-    ("tema", "apagado", Kind::Text, "#8b909a"),
-    ("atajos", "terminal", Kind::Text, "super+enter, enter"),
-    ("atajos", "cerrar", Kind::Text, "super+q, q"),
-    ("atajos", "lanzador", Kind::Text, "super+d, d"),
-    ("atajos", "archivos", Kind::Text, "super+e, e"),
-    ("atajos", "ajustes", Kind::Text, "super+,, ,"),
-    ("atajos", "copiar", Kind::Text, "super+c, c"),
-    ("atajos", "pegar", Kind::Text, "super+v, v"),
-    ("atajos", "pantalla_completa", Kind::Text, "super+f, f"),
-    ("atajos", "flotante", Kind::Text, "super+espacio, espacio"),
+/// Section, key, kind, default and label.
+const ROWS: &[(&str, &str, Kind, &str, &str)] = &[
+    ("escritorio", "barra", BARS, "tareas", "Tipo de barra"),
+    (
+        "escritorio",
+        "hueco",
+        Kind::Number(0, 64),
+        "8",
+        "Hueco entre ventanas",
+    ),
+    (
+        "escritorio",
+        "radio",
+        Kind::Number(0, 24),
+        "8",
+        "Radio de las esquinas",
+    ),
+    ("tema", "fondo", Kind::Text, "#0F1115", "Fondo"),
+    ("tema", "degradado", Kind::Text, "#1D2233", "Degradado"),
+    ("tema", "superficie", Kind::Text, "#171A21", "Superficie"),
+    ("tema", "acento", Kind::Text, "#FF7A1A", "Acento"),
+    ("tema", "texto", Kind::Text, "#d7dae0", "Texto"),
+    ("tema", "apagado", Kind::Text, "#8b909a", "Texto atenuado"),
+    (
+        "atajos",
+        "terminal",
+        Kind::Text,
+        "super+enter, enter",
+        "Abrir terminal",
+    ),
+    (
+        "atajos",
+        "cerrar",
+        Kind::Text,
+        "super+q, q",
+        "Cerrar ventana",
+    ),
+    ("atajos", "lanzador", Kind::Text, "super+d, d", "Lanzador"),
+    ("atajos", "archivos", Kind::Text, "super+e, e", "Archivos"),
+    ("atajos", "ajustes", Kind::Text, "super+,, ,", "Ajustes"),
+    ("atajos", "copiar", Kind::Text, "super+c, c", "Copiar"),
+    ("atajos", "pegar", Kind::Text, "super+v, v", "Pegar"),
+    (
+        "atajos",
+        "pantalla_completa",
+        Kind::Text,
+        "super+f, f",
+        "Pantalla completa",
+    ),
+    (
+        "atajos",
+        "flotante",
+        Kind::Text,
+        "super+espacio, espacio",
+        "Ventana flotante",
+    ),
 ];
+
+/// First row of each group.
+const GROUPS: [(usize, &str); 4] = [(0, "Barra"), (1, "Ventanas"), (3, "Colores"), (9, "Atajos")];
+
+/// What the list shows: a heading or the row with that index.
+fn layout() -> impl Iterator<Item = Result<usize, &'static str>> {
+    (0..ROWS.len()).flat_map(|row| {
+        let heading = GROUPS.iter().find(|g| g.0 == row).map(|g| Err(g.1));
+        heading.into_iter().chain([Ok(row)])
+    })
+}
 
 /// Lines above the list.
 pub const HEADER: usize = 1;
@@ -54,7 +102,7 @@ pub struct Settings {
 
 impl Settings {
     fn value(text: &str, row: usize) -> String {
-        let (section, key, _, default) = ROWS[row];
+        let (section, key, _, default, _) = ROWS[row];
         String::from(config::get(text, section, key).unwrap_or(default))
     }
 
@@ -121,10 +169,8 @@ impl Settings {
 
     /// A click selects; on the selected line it acts like Enter.
     pub fn click(&mut self, line: usize, text: &str) -> Option<String> {
-        let index = self.first + line.checked_sub(HEADER)?;
-        if index >= ROWS.len() {
-            return None;
-        }
+        let at = self.first + line.checked_sub(HEADER)?;
+        let index = layout().nth(at)?.ok()?;
         if index == self.selected {
             return self.key(Key::Enter, text);
         }
@@ -132,23 +178,36 @@ impl Settings {
         None
     }
 
-    pub fn view(&mut self, rows: usize, text: &str) -> (Vec<String>, Option<usize>) {
+    pub fn view(&mut self, rows: usize, text: &str) -> (Vec<Line>, Option<usize>) {
         let visible = rows.saturating_sub(HEADER).max(1);
-        self.first = self.first.min(self.selected);
-        self.first = self.first.max((self.selected + 1).saturating_sub(visible));
+        let at = layout().position(|l| l == Ok(self.selected)).unwrap_or(0);
+        // Keeps the heading of the first row in sight when it can.
+        self.first = self.first.min(at.saturating_sub(1));
+        self.first = self.first.max((at + 1).saturating_sub(visible));
         let help = if self.message.is_empty() {
-            "Intro cambia · + y - en números"
+            "Intro cambia · + y - en los números"
         } else {
             &self.message
         };
-        let mut out = alloc::vec![String::from(help)];
-        for row in (self.first..ROWS.len()).take(visible) {
-            let value = match &self.typed {
-                Some(typed) if row == self.selected => format!("{typed}_"),
-                _ => Self::value(text, row),
-            };
-            out.push(format!("{:<18}{value}", ROWS[row].1));
-        }
-        (out, Some(self.selected - self.first + HEADER))
+        let mut out = alloc::vec![Line::new(help, Mark::Help)];
+        out.extend(layout().skip(self.first).take(visible).map(|l| match l {
+            Err(heading) => Line::new(heading, Mark::Heading),
+            Ok(row) => {
+                let saved = Self::value(text, row);
+                let value = match &self.typed {
+                    Some(typed) if row == self.selected => format!("{typed}_"),
+                    _ => saved.clone(),
+                };
+                let mark = match ROWS[row].0 {
+                    "tema" => config::parse_color(&saved).map_or(Mark::Row(None), Mark::Swatch),
+                    _ => Mark::Row(None),
+                };
+                Line {
+                    value,
+                    ..Line::new(ROWS[row].4, mark)
+                }
+            }
+        }));
+        (out, Some(at - self.first + HEADER))
     }
 }

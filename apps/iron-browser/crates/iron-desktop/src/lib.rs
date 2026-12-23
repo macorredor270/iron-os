@@ -21,6 +21,7 @@ pub mod settings;
 pub mod stats;
 pub mod terminal;
 pub mod tiling;
+pub mod ui;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -34,6 +35,7 @@ use iron_layout::Color;
 use iron_paint::{Canvas, DisplayItem, logo};
 use popup::{Choice, Popup};
 use settings::Settings;
+use ui::{LIST_ROW, Line, Mark};
 
 pub use iron_layout::Rect;
 pub use terminal::Terminal;
@@ -48,7 +50,7 @@ const TEXT_SCALE: i32 = 2;
 /// Size of the pointer drawn by `gui::draw_pointer`.
 const POINTER_W: i32 = 12;
 const POINTER_H: i32 = 16;
-const MENU_W: i32 = 168;
+const MENU_W: i32 = 184;
 const MENU_ROW: i32 = 28;
 const MENU: [(&str, Command); 4] = [
     ("Navegador", Command::Browser),
@@ -64,8 +66,14 @@ const CLIPBOARD_MAX: usize = 16 * 1024;
 /// How long a notification stays, and how many show.
 const NOTICE_MS: u64 = 5000;
 const NOTICES: usize = 4;
-const NOTICE_W: i32 = 640;
-const NOTICE_H: i32 = 32;
+const NOTICE_W: i32 = 480;
+const NOTICE_H: i32 = 40;
+/// Height of a launcher row.
+const POPUP_ROW: i32 = 32;
+/// The minimize and close boxes inside a taskbar item.
+const TASK_BOX: i32 = 22;
+/// Column of the values in the settings list.
+const VALUE_X: i32 = 240;
 /// The spacing scale: every pad and gap is one of these.
 const GAP_S: i32 = 4;
 const GAP_M: i32 = 8;
@@ -138,6 +146,8 @@ struct Window {
     rows: Vec<String>,
     cursor: Option<(usize, usize)>,
     dirty: bool,
+    /// Lines last drawn by a file or settings window.
+    list: Vec<Line>,
     /// Browser state last drawn (hover and status line).
     shown: Option<(Hover, String)>,
 }
@@ -261,24 +271,18 @@ impl Window {
                     }
                 }
             }
-            Content::Files(files) => {
-                let cols = ((r.w - 2 * TERM_PAD) / CELL_W).max(10) as usize;
-                let lines = ((r.h - 2 * TERM_PAD) / CELL_H).max(3) as usize;
-                let (rows, selected) = files.view(cols, lines);
+            Content::Files(_) | Content::Settings(_) => {
+                let lines = ((r.h - 2 * TERM_PAD) / LIST_ROW).max(3) as usize;
+                let (list, selected) = match &mut self.content {
+                    Content::Files(f) => f.view(lines),
+                    Content::Settings(s) => s.view(lines, conf),
+                    _ => return,
+                };
                 let cursor = selected.map(|row| (0, row));
-                if rows != self.rows || cursor != self.cursor {
+                if list != self.list || cursor != self.cursor {
                     damage::add(damage, screen, r);
                 }
-                (self.rows, self.cursor) = (rows, cursor);
-            }
-            Content::Settings(settings) => {
-                let lines = ((r.h - 2 * TERM_PAD) / CELL_H).max(3) as usize;
-                let (rows, selected) = settings.view(lines, conf);
-                let cursor = selected.map(|row| (0, row));
-                if rows != self.rows || cursor != self.cursor {
-                    damage::add(damage, screen, r);
-                }
-                (self.rows, self.cursor) = (rows, cursor);
+                (self.list, self.cursor) = (list, cursor);
             }
             Content::Terminal(t) => {
                 let (rows, cursor) = t.view();
@@ -317,6 +321,66 @@ impl Window {
         }
     }
 
+    /// The lines of a file or settings window, inside `cr`.
+    fn draw_list(&self, c: &mut Canvas, inside: Rect, cr: Rect, cfg: &Config) {
+        let theme = &cfg.theme;
+        let left = cr.x + GAP_L;
+        let right = cr.x + cr.w - GAP_L;
+        for (i, line) in self.list.iter().enumerate() {
+            let row = Rect {
+                x: cr.x + GAP_M,
+                y: cr.y + TERM_PAD + i as i32 * LIST_ROW,
+                w: cr.w - GAP_L,
+                h: LIST_ROW,
+            };
+            if damage::intersect(row, inside).is_none() {
+                continue;
+            }
+            let chosen = self.cursor.is_some_and(|(_, at)| at == i);
+            if chosen {
+                ui::round(c, row, cfg.radius, theme.accent, theme.accent);
+            }
+            let (color, bold) = match line.mark {
+                _ if chosen => (theme.background, false),
+                Mark::Title => (theme.text, true),
+                Mark::Heading => (theme.accent, true),
+                Mark::Help => (theme.muted, false),
+                _ => (theme.text, false),
+            };
+            let mut x = left;
+            if let Mark::Row(Some(icon)) = line.mark {
+                let y = row.y + (LIST_ROW - icons::SIZE) / 2;
+                let tint = if chosen { color } else { theme.accent };
+                icons::draw(c, inside, icon, x, y, tint);
+                x += icons::SIZE + GAP_M;
+            }
+            let room = if line.value.is_empty() {
+                right - x
+            } else {
+                VALUE_X - GAP_M
+            };
+            let text = ui::fit(&line.text, room, bold);
+            ui::text(c, x, row.y, LIST_ROW, &text, color, bold);
+            if line.value.is_empty() {
+                continue;
+            }
+            let mut x = left + VALUE_X;
+            if let Mark::Swatch(swatch) = line.mark {
+                let at = Rect {
+                    x,
+                    y: row.y + (LIST_ROW - GAP_L) / 2,
+                    w: GAP_L,
+                    h: GAP_L,
+                };
+                let ring = if chosen { color } else { theme.muted };
+                ui::round(c, at, GAP_S, swatch, ring);
+                x += GAP_L + GAP_M;
+            }
+            let value = ui::fit(&line.value, right - x, false);
+            ui::text(c, x, row.y, LIST_ROW, &value, color, false);
+        }
+    }
+
     /// Draws the window into `c`, touching only `clip`.
     fn draw(
         &self,
@@ -331,7 +395,7 @@ impl Window {
         let edge = if focused {
             theme.accent
         } else {
-            mix(theme.muted, theme.background)
+            idle_edge(theme)
         };
         for e in edges(r, b) {
             damage::fill(c, clip, e, edge);
@@ -342,19 +406,12 @@ impl Window {
             w: r.w - 2 * b,
             h: TITLE_H,
         };
-        damage::fill(c, clip, bar, theme.surface);
+        damage::fill(c, clip, bar, ui::blend(theme.surface, theme.text, 1));
         let fg = if focused { theme.text } else { theme.muted };
         if damage::intersect(bar, clip).is_some() {
-            let max = ((r.w - 2 * TITLE_H - GAP_L) / CELL_W).max(1) as usize;
-            let y = r.y + b + 2;
-            c.draw_text(
-                r.x + b + GAP_M,
-                y,
-                &shorten(&self.title, max),
-                fg,
-                TEXT_SCALE,
-                focused,
-            );
+            let max = r.w - 2 * TITLE_H - GAP_L;
+            let title = ui::fit(&self.title, max, focused);
+            ui::text(c, r.x + b + GAP_M, bar.y, TITLE_H, &title, fg, focused);
             for (i, icon) in [&icons::CLOSE, &icons::MINIMIZE].into_iter().enumerate() {
                 let at = title_box(r, b, i as i32);
                 let pad = (TITLE_H - icons::SIZE) / 2;
@@ -373,41 +430,17 @@ impl Window {
             damage::blit(c, inside, canvas, cr.x, cr.y);
             return;
         }
-        damage::fill(c, inside, cr, theme.background);
-        let files = matches!(self.content, Content::Files(_) | Content::Settings(_));
-        if let Some((_, row)) = self.cursor.filter(|_| files) {
-            let line = Rect {
-                y: cr.y + TERM_PAD + row as i32 * CELL_H,
-                h: CELL_H,
-                ..cr
-            };
-            damage::fill(c, inside, line, theme.accent);
-        }
-        // Lines above a list: where it is, then what the keys do.
-        let header = match self.content {
-            Content::Files(_) => files::HEADER,
-            Content::Settings(_) => settings::HEADER,
-            _ => 0,
-        };
-        let cols = ((cr.w - 2 * TERM_PAD) / CELL_W).max(1) as usize;
+        damage::fill(c, inside, cr, theme.surface);
         c.paint(&[DisplayItem::Clip { rect: inside }]);
+        if matches!(self.content, Content::Files(_) | Content::Settings(_)) {
+            self.draw_list(c, inside, cr, cfg);
+            c.paint(&[DisplayItem::ClipEnd]);
+            return;
+        }
         for (i, row) in self.rows.iter().enumerate() {
             let y = cr.y + TERM_PAD + i as i32 * CELL_H;
             if y < inside.y + inside.h && y + CELL_H > inside.y {
-                let chosen = files && self.cursor.is_some_and(|(_, at)| at == i);
-                let fg = if chosen {
-                    theme.background
-                } else if header > 0 && i == header - 1 {
-                    theme.muted
-                } else {
-                    theme.text
-                };
-                let x = cr.x + TERM_PAD;
-                if files {
-                    c.draw_text(x, y, &shorten(row, cols), fg, TEXT_SCALE, false);
-                } else {
-                    c.draw_text(x, y, row, fg, TEXT_SCALE, false);
-                }
+                c.draw_text(cr.x + TERM_PAD, y, row, theme.text, TEXT_SCALE, false);
             }
         }
         if let Some((from, to)) = selection {
@@ -430,7 +463,7 @@ impl Window {
                 c.draw_text(at.x, at.y, &part, theme.background, TEXT_SCALE, false);
             }
         }
-        if let Some((col, row)) = self.cursor.filter(|_| !files) {
+        if let Some((col, row)) = self.cursor {
             let cursor = Rect {
                 x: cr.x + TERM_PAD + col as i32 * CELL_W,
                 y: cr.y + TERM_PAD + row as i32 * CELL_H + CELL_H - 4,
@@ -517,7 +550,7 @@ pub struct Desktop {
     relaid: u64,
     hold: bool,
     /// Wallpaper colour of every screen row, rendered once.
-    wallpaper: Vec<Color>,
+    wallpaper: Canvas,
     /// Text of `desktop.conf`, edited by the settings window.
     config_text: String,
     executable: fn(&str) -> bool,
@@ -534,15 +567,9 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
-/// Halfway between two colors.
-fn mix(a: Color, b: Color) -> Color {
-    let half = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) / 2) as u8;
-    Color {
-        r: half(a.r, b.r),
-        g: half(a.g, b.g),
-        b: half(a.b, b.b),
-        ..a
-    }
+/// The border of a window without focus: faded, so the focused one stands out.
+fn idle_edge(theme: &config::Theme) -> Color {
+    ui::blend(theme.muted, theme.background, 8)
 }
 
 fn edges(r: Rect, t: i32) -> [Rect; 4] {
@@ -564,16 +591,6 @@ fn edges(r: Rect, t: i32) -> [Rect; 4] {
 
 fn text_width(text: &str) -> i32 {
     text.chars().count() as i32 * CELL_W
-}
-
-/// `text` cut to `max` characters with an ellipsis.
-fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return String::from(text);
-    }
-    let mut s: String = text.chars().take(max.saturating_sub(2)).collect();
-    s.push_str("..");
-    s
 }
 
 impl Desktop {
@@ -611,7 +628,7 @@ impl Desktop {
             now: 0,
             relaid: 0,
             hold: false,
-            wallpaper: Vec::new(),
+            wallpaper: Canvas::new(1, 1, Color::rgb(0, 0, 0)).unwrap_or_else(|_| unreachable!()),
             config_text: String::new(),
             executable: |_| true,
             notices: Vec::new(),
@@ -631,21 +648,60 @@ impl Desktop {
         self.arrange();
     }
 
+    /// The whole background, drawn once per configuration: a gradient, a
+    /// soft accent glow and the logo.
+    /// shortcut: one screen of memory; drop the glow if that ever matters.
     fn render_wallpaper(&mut self) {
-        let from = self.config.theme.background;
-        let to = self.config.theme.gradient.unwrap_or(from);
-        let last = (self.height - 1).max(1);
-        let mix =
-            |a: u8, b: u8, y: i32| (i32::from(a) + (i32::from(b) - i32::from(a)) * y / last) as u8;
-        self.wallpaper = (0..self.height.max(1))
-            .map(|y| {
-                Color::rgb(
-                    mix(from.r, to.r, y),
-                    mix(from.g, to.g, y),
-                    mix(from.b, to.b, y),
-                )
-            })
-            .collect();
+        let theme = &self.config.theme;
+        let (w, h) = (self.width.max(1), self.height.max(1));
+        let Ok(mut wall) = Canvas::new(w, h, theme.background) else {
+            return;
+        };
+        let (from, to) = (theme.background, theme.gradient.unwrap_or(theme.background));
+        let glow = theme.accent;
+        let (cx, cy, radius) = (i64::from(w) * 4 / 5, i64::from(h), i64::from(w) * 2 / 3);
+        let r2 = (radius * radius).max(1);
+        // Ordered dithering hides the bands of dark gradients.
+        const DITHER: [[i64; 4]; 4] =
+            [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (i64::from(x) - cx, i64::from(y) - cy);
+                // 0..=1024, falling off smoothly from the centre.
+                let near = (r2 - (dx * dx + dy * dy)).max(0) * 1024 / r2;
+                let light = near * near / 1024 / 7;
+                let noise = DITHER[y as usize % 4][x as usize % 4] * 64;
+                let channel = |a: u8, b: u8, g: u8| {
+                    let base = i64::from(a) * 1024
+                        + (i64::from(b) - i64::from(a)) * 1024 * i64::from(y) / i64::from(h);
+                    let lit = base + (i64::from(g) * 1024 - base) * light / 1024;
+                    ((lit + noise) / 1024).clamp(0, 255) as u8
+                };
+                let i = (y as usize * wall.width + x as usize) * 3;
+                wall.pixels[i] = channel(from.r, to.r, glow.r);
+                wall.pixels[i + 1] = channel(from.g, to.g, glow.g);
+                wall.pixels[i + 2] = channel(from.b, to.b, glow.b);
+            }
+        }
+        let scale = 4;
+        let (lw, lh) = (logo::WIDTH as i32 * scale, logo::HEIGHT as i32 * scale);
+        let (lx, ly) = ((w - lw) / 2, (h - lh) / 2);
+        let screen = Rect { x: 0, y: 0, w, h };
+        let mark = ui::blend(to, theme.text, 1);
+        for y in 0..logo::HEIGHT {
+            for x in 0..logo::WIDTH {
+                if logo::pixel(x, y) {
+                    let dot = Rect {
+                        x: lx + x as i32 * scale,
+                        y: ly + y as i32 * scale,
+                        w: scale,
+                        h: scale,
+                    };
+                    damage::fill(&mut wall, screen, dot, mark);
+                }
+            }
+        }
+        self.wallpaper = wall;
     }
 
     /// The host's monotonic clock: paces layouts while resizing and expires
@@ -950,7 +1006,7 @@ impl Desktop {
 
     fn popup_rect(&self) -> Rect {
         let rows = self.popup.as_ref().map_or(popup::ROWS, Popup::rows);
-        let h = (rows as i32 + 1) * MENU_ROW + GAP_L;
+        let h = (rows as i32 + 1) * POPUP_ROW + GAP_L;
         Rect {
             x: (self.width - POPUP_W) / 2,
             y: (self.height - h) / 2,
@@ -1223,6 +1279,7 @@ impl Desktop {
             cursor: None,
             dirty: true,
             shown: None,
+            list: Vec::new(),
         });
         self.arrange();
         id
@@ -1582,7 +1639,7 @@ impl Desktop {
             items.push((rect, item, label));
             *x += w + gap;
         };
-        let button = |label: &str| text_width(label) + GAP_L;
+        let button = |label: &str| ui::width(label, false) + GAP_L + GAP_M;
         for module in modules {
             match module {
                 Module::Menu => push(
@@ -1607,13 +1664,12 @@ impl Desktop {
                         .collect();
                     list.sort_by_key(|w| w.id);
                     let end = x + room;
-                    let boxes = if taskbar { 2 * 22 } else { 0 };
+                    let boxes = if taskbar { 2 * TASK_BOX } else { 0 };
                     // Shorter titles before a window drops off the bar.
                     let each = room / (list.len() as i32).max(1);
-                    let fit = (each - boxes - GAP_L - GAP_S) / text_width("x");
-                    let chars = fit.clamp(4, 12) as usize;
+                    let room_for_title = (each - boxes - GAP_L - GAP_M - GAP_S).clamp(32, 144);
                     for w in list {
-                        let label = shorten(&w.title, chars);
+                        let label = ui::fit(&w.title, room_for_title, false).into_owned();
                         if x + button(&label) + boxes > end {
                             break;
                         }
@@ -1621,8 +1677,14 @@ impl Desktop {
                         push(&mut x, button(&label), BarItem::Window(w.id), label, gap);
                         if taskbar {
                             let mark = String::from("_");
-                            push(&mut x, 22, BarItem::Minimize(w.id), mark, 0);
-                            push(&mut x, 22, BarItem::Close(w.id), String::from("x"), GAP_S);
+                            push(&mut x, TASK_BOX, BarItem::Minimize(w.id), mark, 0);
+                            push(
+                                &mut x,
+                                TASK_BOX,
+                                BarItem::Close(w.id),
+                                String::from("x"),
+                                GAP_S,
+                            );
                         }
                     }
                 }
@@ -1794,7 +1856,7 @@ impl Desktop {
                     if !contains(r, x, y) {
                         return self.close_popup();
                     }
-                    let row = (y - r.y - 8) / MENU_ROW - 1;
+                    let row = (y - r.y - GAP_M) / POPUP_ROW - 1;
                     let choice = usize::try_from(row).ok().and_then(|n| {
                         if n < popup::ROWS {
                             popup.click(n)
@@ -1856,13 +1918,13 @@ impl Desktop {
                 if contains(c, x, y) {
                     let w = &mut self.windows[i];
                     if let Content::Files(files) = &mut w.content {
-                        let line = usize::try_from((y - c.y - TERM_PAD) / CELL_H);
+                        let line = usize::try_from((y - c.y - TERM_PAD) / LIST_ROW);
                         let request = line.ok().and_then(|n| files.click(n));
                         w.dirty = true;
                         return self.files_request(id, request, loader);
                     }
                     if let Content::Settings(s) = &mut w.content {
-                        let line = usize::try_from((y - c.y - TERM_PAD) / CELL_H);
+                        let line = usize::try_from((y - c.y - TERM_PAD) / LIST_ROW);
                         let text = line.ok().and_then(|n| s.click(n, &self.config_text));
                         w.dirty = true;
                         return self.save_config(text);
@@ -2031,45 +2093,13 @@ impl Desktop {
         let theme = self.config.theme.clone();
         let c = &mut self.frame;
         if cover.is_none() {
-            let screen = Rect {
-                x: 0,
-                y: 0,
-                w: sw,
-                h: sh,
-            };
-            // One colour per row, so a gradient costs what a solid fill does.
-            for y in clip.y..clip.y + clip.h {
-                let row = Rect { y, h: 1, ..screen };
-                let color = self.wallpaper.get(y as usize).copied();
-                damage::fill(c, clip, row, color.unwrap_or(theme.background));
-            }
-            // Large IRON logo in the middle of the screen.
-            let scale = 4;
-            let (lw, lh) = (logo::WIDTH as i32 * scale, logo::HEIGHT as i32 * scale);
-            let (lx, ly) = ((sw - lw) / 2, (sh - lh) / 2);
-            for y in 0..logo::HEIGHT {
-                for x in 0..logo::WIDTH {
-                    if logo::pixel(x, y) {
-                        let dot = Rect {
-                            x: lx + x as i32 * scale,
-                            y: ly + y as i32 * scale,
-                            w: scale,
-                            h: scale,
-                        };
-                        damage::fill(c, clip, dot, theme.surface);
-                    }
-                }
-            }
+            damage::blit(c, clip, &self.wallpaper, 0, 0);
+            let lh = logo::HEIGHT as i32 * 4;
+            let ly = (sh - lh) / 2;
             if stack.is_empty() {
                 let hint = "Terminal (Super+Intro) · Navegador (Super+N) · Imágenes (Super+I)";
-                c.draw_text(
-                    (sw - text_width(hint)) / 2,
-                    ly + lh + 24,
-                    hint,
-                    theme.muted,
-                    TEXT_SCALE,
-                    false,
-                );
+                let x = (sw - ui::width(hint, false)) / 2;
+                ui::text(c, x, ly + lh + GAP_L, CELL_H, hint, theme.muted, false);
             }
         }
         for &i in stack.iter().skip(cover.unwrap_or(0)) {
@@ -2086,7 +2116,7 @@ impl Desktop {
             let edge = if focused == Some(i) {
                 theme.accent
             } else {
-                theme.muted
+                idle_edge(&theme)
             };
             damage::round_corners(c, w.rect, &self.mask, edge, &self.corners);
         }
@@ -2103,6 +2133,7 @@ impl Desktop {
             return;
         }
         let items = self.bar_items();
+        let taskbar = self.bars().into_iter().find(|b| b.2).map(|b| b.0);
         let focused = self.focused().map(|i| self.windows[i].id);
         let theme = &self.config.theme;
         let c = &mut self.frame;
@@ -2113,21 +2144,14 @@ impl Desktop {
             if damage::intersect(r, clip).is_none() {
                 continue;
             }
-            let active = match item {
-                BarItem::Window(id) => Some(id) == focused,
-                BarItem::Workspace(n) => n == self.workspace,
-                _ => false,
+            let (active, task) = match item {
+                BarItem::Window(id) => (Some(id) == focused, Some(id)),
+                BarItem::Minimize(id) | BarItem::Close(id) => (Some(id) == focused, None),
+                BarItem::Workspace(n) => (n == self.workspace, None),
+                _ => (false, None),
             };
-            if active {
-                damage::fill(c, clip, r, theme.accent);
-            }
-            if item == BarItem::Menu {
-                let y = r.y + (r.h - logo::HEIGHT as i32) / 2;
-                c.draw_logo(r.x + 8, y, theme.accent);
-                continue;
-            }
-            let minimized = matches!(item, BarItem::Window(id)
-                if self.windows.iter().any(|w| w.id == id && w.minimized));
+            let minimized =
+                task.is_some_and(|id| self.windows.iter().any(|w| w.id == id && w.minimized));
             let fg = if active {
                 theme.background
             } else if minimized {
@@ -2135,10 +2159,34 @@ impl Desktop {
             } else {
                 theme.text
             };
-            if self.hover == Some(r) {
-                for e in edges(r, 1) {
-                    damage::fill(c, clip, e, theme.text);
-                }
+            // One rounded item; in the taskbar it holds its two boxes too.
+            let part = matches!(item, BarItem::Minimize(_) | BarItem::Close(_));
+            let mut pill = r;
+            if task.is_some() && taskbar.is_some_and(|t| contains(t, r.x, r.y)) {
+                pill.w += 2 * TASK_BOX;
+            }
+            let hover = self.hover == Some(r);
+            if !part && (active || task.is_some() || hover) {
+                let fill = if active {
+                    theme.accent
+                } else {
+                    ui::blend(theme.surface, theme.text, if hover { 3 } else { 1 })
+                };
+                ui::round(c, pill, self.config.radius, fill, fill);
+            }
+            if part && hover {
+                let fill = ui::blend(theme.surface, theme.text, 4);
+                let fill = if active {
+                    ui::blend(theme.accent, theme.text, 8)
+                } else {
+                    fill
+                };
+                ui::round(c, r, GAP_S, fill, fill);
+            }
+            if item == BarItem::Menu {
+                let y = r.y + (r.h - logo::HEIGHT as i32) / 2;
+                c.draw_logo(r.x + GAP_M, y, theme.accent);
+                continue;
             }
             let icon = match item {
                 BarItem::Minimize(_) => Some(&icons::MINIMIZE),
@@ -2150,8 +2198,8 @@ impl Desktop {
                 icons::draw(c, clip, icon, x, r.y + (r.h - icons::SIZE) / 2, fg);
                 continue;
             }
-            let x = r.x + (r.w - text_width(&label)) / 2;
-            c.draw_text(x, r.y + (r.h - CELL_H) / 2, &label, fg, TEXT_SCALE, false);
+            let x = r.x + (r.w - ui::width(&label, false)) / 2;
+            ui::text(c, x, r.y, r.h, &label, fg, false);
         }
     }
 
@@ -2164,10 +2212,7 @@ impl Desktop {
         }
         let theme = &self.config.theme;
         let c = &mut self.frame;
-        damage::fill(c, clip, r, theme.surface);
-        for e in edges(r, 2) {
-            damage::fill(c, clip, e, theme.accent);
-        }
+        ui::round(c, r, self.config.radius, theme.surface, theme.accent);
         let marks = [
             &icons::BROWSER,
             &icons::TERMINAL,
@@ -2176,23 +2221,19 @@ impl Desktop {
         ];
         for (row, ((label, _), icon)) in MENU.iter().zip(marks).enumerate() {
             let y = r.y + 8 + row as i32 * MENU_ROW;
-            if self
-                .hover
-                .is_some_and(|h| h.x == r.x + GAP_S && h.y == y - 4)
-            {
-                for e in edges(self.hover.unwrap_or(r), 1) {
-                    damage::fill(c, clip, e, theme.text);
-                }
+            let over = Rect {
+                x: r.x + GAP_S,
+                y: y - GAP_S,
+                w: r.w - 2 * GAP_S,
+                h: MENU_ROW,
+            };
+            if self.hover == Some(over) {
+                let fill = ui::blend(theme.surface, theme.text, 2);
+                ui::round(c, over, self.config.radius, fill, fill);
             }
             icons::draw(c, clip, icon, r.x + GAP_L, y + GAP_S, theme.accent);
-            c.draw_text(
-                r.x + 2 * GAP_L + GAP_S,
-                y,
-                label,
-                theme.text,
-                TEXT_SCALE,
-                false,
-            );
+            let x = r.x + 2 * GAP_L + GAP_S;
+            ui::text(c, x, y - GAP_S, MENU_ROW, label, theme.text, false);
         }
     }
 
@@ -2207,40 +2248,38 @@ impl Desktop {
         let (title, rows, selected) = popup.view();
         let theme = &self.config.theme;
         let c = &mut self.frame;
-        damage::fill(c, clip, r, theme.surface);
-        for e in edges(r, 2) {
-            damage::fill(c, clip, e, theme.accent);
-        }
-        let max = ((r.w - 2 * GAP_L) / CELL_W) as usize;
-        c.draw_text(
-            r.x + GAP_L,
-            r.y + GAP_M + GAP_S,
-            &title,
-            theme.text,
-            TEXT_SCALE,
-            true,
-        );
-        for (i, label) in rows.iter().enumerate() {
-            let y = r.y + 8 + (i as i32 + 1) * MENU_ROW;
+        ui::round(c, r, self.config.radius, theme.surface, theme.accent);
+        let x = r.x + GAP_L;
+        ui::text(c, x, r.y + GAP_M, POPUP_ROW, &title, theme.text, true);
+        for (i, (label, choice)) in rows.iter().enumerate() {
+            let y = r.y + GAP_M + (i as i32 + 1) * POPUP_ROW;
             let mut fg = theme.text;
+            let mut tint = theme.accent;
             if i == selected {
                 let line = Rect {
                     x: r.x + GAP_M,
                     y,
                     w: r.w - GAP_L,
-                    h: MENU_ROW,
+                    h: POPUP_ROW,
                 };
-                damage::fill(c, clip, line, theme.accent);
-                fg = theme.background;
+                ui::round(c, line, self.config.radius, theme.accent, theme.accent);
+                (fg, tint) = (theme.background, theme.background);
             }
-            c.draw_text(
-                r.x + GAP_L,
-                y + GAP_S,
-                &shorten(label, max),
-                fg,
-                TEXT_SCALE,
-                false,
-            );
+            let icon = match choice {
+                Choice::Browser => Some(&icons::BROWSER),
+                Choice::Terminal | Choice::Run(_) => Some(&icons::TERMINAL),
+                Choice::Files => Some(&icons::FOLDER),
+                Choice::Images => Some(&icons::IMAGE),
+                Choice::Settings => Some(&icons::GEAR),
+                Choice::Exit | Choice::Reboot | Choice::PowerOff => None,
+            };
+            let mut at = x;
+            if let Some(icon) = icon {
+                icons::draw(c, clip, icon, at, y + (POPUP_ROW - icons::SIZE) / 2, tint);
+                at += icons::SIZE + GAP_M;
+            }
+            let label = ui::fit(label, r.x + r.w - GAP_L - at, false);
+            ui::text(c, at, y, POPUP_ROW, &label, fg, false);
         }
     }
 
@@ -2257,20 +2296,9 @@ impl Desktop {
                 h: NOTICE_H,
                 ..at
             };
-            damage::fill(c, clip, r, theme.surface);
-            for e in edges(r, 2) {
-                damage::fill(c, clip, e, theme.accent);
-            }
-            let max = ((r.w - 2 * GAP_M) / CELL_W) as usize;
-            let y = r.y + (r.h - CELL_H) / 2;
-            c.draw_text(
-                r.x + GAP_M,
-                y,
-                &shorten(text, max),
-                theme.text,
-                TEXT_SCALE,
-                false,
-            );
+            ui::round(c, r, self.config.radius, theme.surface, theme.accent);
+            let text = ui::fit(text, r.w - 2 * GAP_L, false);
+            ui::text(c, r.x + GAP_L, r.y, r.h, &text, theme.text, false);
         }
     }
 

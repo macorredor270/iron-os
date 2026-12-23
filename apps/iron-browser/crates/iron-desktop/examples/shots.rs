@@ -96,6 +96,8 @@ fn main() {
         d.handle(Input::Move(w / 2 + 300, h / 2), &mut Fake);
         save(&mut d, "a-tareas");
 
+        save(&mut desktop(w, h, "tareas"), "i-vacio");
+
         let mut d = desktop(w, h, "waybar");
         d.open_browser("/inicio.html", &mut Fake);
         terminal(&mut d);

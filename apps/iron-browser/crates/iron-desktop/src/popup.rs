@@ -63,16 +63,16 @@ impl Popup {
         }
     }
 
-    pub fn view(&self) -> (String, Vec<String>, usize) {
+    pub fn view(&self) -> (String, Vec<(String, Choice)>, usize) {
         let title = if self.asking {
             String::from("¿Seguro? Intro otra vez")
         } else if self.confirm {
             String::from("Salir")
         } else {
-            alloc::format!("> {}_", self.filter)
+            alloc::format!("Buscar: {}_", self.filter)
         };
         let rows = self.matches().skip(self.first()).take(ROWS);
-        let rows = rows.map(|e| e.0.clone()).collect();
+        let rows = rows.cloned().collect();
         (title, rows, self.selected - self.first())
     }
 

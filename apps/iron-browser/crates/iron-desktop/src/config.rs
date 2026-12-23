@@ -148,7 +148,7 @@ impl Default for Config {
             },
             theme: Theme {
                 background: Color::rgb(0x0f, 0x11, 0x15),
-                gradient: None,
+                gradient: Some(Color::rgb(0x1D, 0x22, 0x33)),
                 surface: Color::rgb(0x17, 0x1a, 0x21),
                 accent: Color::rgb(0xff, 0x7a, 0x1a),
                 text: Color::rgb(0xd7, 0xda, 0xe0),
@@ -321,6 +321,16 @@ pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
         }
     }
     lines.join("\n") + "\n"
+}
+
+/// `#RRGGBB`, if `value` is one.
+pub fn parse_color(value: &str) -> Option<iron_layout::Color> {
+    if !valid("tema", "fondo", value) {
+        return None;
+    }
+    let mut out = iron_layout::Color::rgb(0, 0, 0);
+    color(value, &mut out);
+    Some(out)
 }
 
 /// Whether the parser would take `value` for one of the editable keys.
