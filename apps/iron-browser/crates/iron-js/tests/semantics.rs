@@ -254,3 +254,24 @@ fn promise_all_waits_for_every_value() {
     let value = engine.eval("out").expect("second script");
     assert_eq!(value.to_js_string(engine.heap()), "1,2,3");
 }
+
+#[test]
+fn syntax_that_real_sites_use() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "var o = {x: 1}; var has = 'x' in o; if (!has) throw 1;\
+             var a, b, c, d = {}; [a, d.q] = [1, 2]; ({y: b, z: c = 3} = {y: 2});\
+             if (a + d.q + b + c !== 8) throw 2;\
+             var f = async function () {}; class K { async m() {} }\
+             var i = 0; do i++; while (i < 2) i++;\
+             outer: for (;;) { if (i++ < 5) continue; break; }\
+             l: for (var k in o) { break l; }\
+             m: for (var j = function () { for (;;) break; }; ; ) { for (;;) break m; }\
+             if (i !== 6) throw 3;",
+        )
+        .unwrap();
+}

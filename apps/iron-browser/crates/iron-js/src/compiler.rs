@@ -929,7 +929,8 @@ impl Compiler {
                     }
                 }
                 None => {
-                    if context.label.is_none() && (!is_continue || context.is_loop) {
+                    // A labelled loop is still the target of a bare jump.
+                    if context.is_loop || (!is_continue && context.label.is_none()) {
                         return Ok(index);
                     }
                 }
@@ -1128,7 +1129,7 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(iter));
         self.chunk.push(Op::Pop);
         self.loops.push(LoopContext {
-            label: None,
+            label: self.pending_label.take(),
             breaks: Vec::new(),
             continues: Vec::new(),
             continue_target: None,
@@ -1208,6 +1209,80 @@ impl Compiler {
                 self.chunk.push(Op::GetLocal(source));
                 self.chunk.push(self.set_prop_op());
                 self.chunk.push(Op::Pop);
+                Ok(())
+            }
+            // `[a, b.c] = …` and `({x, y: z = 1} = …)`.
+            Expr::Array(elements) => {
+                for (index, element) in elements.iter().enumerate() {
+                    let Some(element) = element else { continue };
+                    let slot = self.temporary();
+                    self.chunk.push(Op::GetLocal(source));
+                    if let Expr::Spread(rest) = element {
+                        // The rest is `source.slice(index)`.
+                        self.chunk.push(Op::Dup);
+                        let key = self.chunk.string("slice");
+                        self.chunk.push(Op::Const(key));
+                        self.chunk.push(Op::GetProp);
+                        let start = self.chunk.number(index as f64);
+                        self.chunk.push(Op::Const(start));
+                        self.chunk.push(Op::CallMethod(1));
+                        self.chunk.push(Op::SetLocal(slot));
+                        self.chunk.push(Op::Pop);
+                        self.assign_expression(rest, slot)?;
+                    } else {
+                        let key = self.chunk.number(index as f64);
+                        self.chunk.push(Op::Const(key));
+                        self.chunk.push(Op::GetProp);
+                        self.chunk.push(Op::SetLocal(slot));
+                        self.chunk.push(Op::Pop);
+                        self.assign_expression(element, slot)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Object(props) => {
+                for prop in props {
+                    let slot = self.temporary();
+                    self.chunk.push(Op::GetLocal(source));
+                    let target = match prop {
+                        ObjectProp::KeyValue { key, value } => {
+                            self.push_prop_key(key)?;
+                            value.clone()
+                        }
+                        ObjectProp::Shorthand(name) => {
+                            let key = self.chunk.string(name);
+                            self.chunk.push(Op::Const(key));
+                            Expr::Ident(name.clone())
+                        }
+                        _ => return Err(JsError::new("invalid assignment target", 0, 0)),
+                    };
+                    self.chunk.push(Op::GetProp);
+                    self.chunk.push(Op::SetLocal(slot));
+                    self.chunk.push(Op::Pop);
+                    self.assign_expression(&target, slot)?;
+                }
+                Ok(())
+            }
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } => {
+                let chosen = self.temporary();
+                self.chunk.push(Op::GetLocal(source));
+                self.chunk.push(Op::Undefined);
+                self.chunk.push(Op::StrictEq);
+                let skip = self.chunk.emit_jump(Op::JumpIfFalse(0));
+                self.chunk.push(Op::Pop);
+                self.expression(value)?;
+                self.chunk.push(Op::SetLocal(chosen));
+                self.chunk.push(Op::Pop);
+                self.assign_expression(target, chosen)?;
+                let end = self.chunk.emit_jump(Op::Jump(0));
+                self.chunk.patch_jump(skip);
+                self.chunk.push(Op::Pop);
+                self.assign_expression(target, source)?;
+                self.chunk.patch_jump(end);
                 Ok(())
             }
             _ => Err(JsError::new("invalid assignment target", 0, 0)),
@@ -1944,6 +2019,15 @@ impl Compiler {
                     self.expression(value)?;
                     self.chunk.push(self.set_prop_op());
                 }
+                Expr::Array(_) | Expr::Object(_) => {
+                    // The value of the assignment is the whole right side.
+                    let source = self.temporary();
+                    self.expression(value)?;
+                    self.chunk.push(Op::SetLocal(source));
+                    self.chunk.push(Op::Pop);
+                    self.assign_expression(target, source)?;
+                    self.chunk.push(Op::GetLocal(source));
+                }
                 _ => return Err(JsError::new("invalid assignment target", 0, 0)),
             }
             return Ok(());
@@ -2079,6 +2163,8 @@ impl Compiler {
     fn compile_function(&mut self, function: &Function) -> Result<FunctionProto, JsError> {
         let outer_chunk = core::mem::take(&mut self.chunk);
         let outer_loops = core::mem::take(&mut self.loops);
+        // A function in a labelled loop's head must not steal its label.
+        let outer_label = self.pending_label.take();
         let outer_slots = self.slot_count;
         let outer_env_layers = self.env_layers;
         let outer_lets = core::mem::take(&mut self.let_slots);
@@ -2136,6 +2222,7 @@ impl Compiler {
 
         let mut chunk = core::mem::replace(&mut self.chunk, outer_chunk);
         self.loops = outer_loops;
+        self.pending_label = outer_label;
         self.finalizers = outer_finalizers;
         self.handler_depth = outer_handler_depth;
         self.env_layers = outer_env_layers;

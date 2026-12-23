@@ -213,7 +213,8 @@ impl Parser {
                 self.expect_punct(Punct::LParen)?;
                 let test = self.parse_expression()?;
                 self.expect_punct(Punct::RParen)?;
-                self.expect_semicolon()?;
+                // The semicolon after `do … while (…)` is always optional.
+                self.eat_punct(Punct::Semicolon);
                 Ok(Stmt::DoWhile {
                     body: Box::new(body),
                     test,
@@ -361,7 +362,7 @@ impl Parser {
         loop {
             let pattern = self.parse_binding_target()?;
             let init = if self.eat_punct(Punct::Assign) {
-                Some(self.parse_assignment_no_in()?)
+                Some(self.parse_assignment()?)
             } else {
                 if kind == VarKind::Const && !allow_no_init {
                     return Err(self.error("`const` needs an initialiser"));
@@ -618,6 +619,13 @@ impl Parser {
                 self.bump();
                 is_static = true;
             }
+            let is_async = self.at_ident("async")
+                && !self.at(1).nl_before
+                && (self.starts_property_key(1)
+                    || matches!(&self.at(1).kind, TokenKind::Punct(Punct::Star)));
+            if is_async {
+                self.bump();
+            }
             let is_generator = self.eat_punct(Punct::Star);
             let mut kind = MethodKind::Method;
             if (self.at_ident("get") || self.at_ident("set")) && self.starts_property_key(1) {
@@ -629,7 +637,7 @@ impl Parser {
                 self.bump();
             }
             let key = self.parse_property_key()?;
-            let function = self.parse_method_function(false, is_generator)?;
+            let function = self.parse_method_function(is_async, is_generator)?;
             if !is_static
                 && let PropKey::Ident(ref n) = key
                 && n == "constructor"
@@ -1245,7 +1253,12 @@ impl Parser {
             }
             TokenKind::Template { .. } => Ok(Expr::Template(self.parse_template()?)),
             TokenKind::Ident(name) => {
+                let line_break = self.at(1).nl_before;
                 self.bump();
+                if name == "async" && !line_break && self.at_kw(Keyword::Function) {
+                    let function = self.parse_function_expr(true)?;
+                    return Ok(Expr::Function(Box::new(function)));
+                }
                 Ok(Expr::Ident(name))
             }
             TokenKind::Keyword(Keyword::This) => {
@@ -1311,8 +1324,18 @@ impl Parser {
 
     fn parse_new(&mut self) -> Result<Expr, JsError> {
         self.bump();
-        if self.at_punct(Punct::Dot) {
-            return Err(self.error("`new.target` is not supported"));
+        if self.eat_punct(Punct::Dot) {
+            if self.expect_property_name()? != "target" {
+                return Err(self.error("expected `new.target`"));
+            }
+            // shortcut: `new.target` reads `this.constructor` (right inside
+            // constructors, not undefined in plain calls); track it in the VM
+            // if a page branches on that.
+            return Ok(Expr::Member {
+                object: Box::new(Expr::This),
+                property: MemberProperty::Named(String::from("constructor")),
+                optional: false,
+            });
         }
         let mut callee = self.parse_primary()?;
         loop {
