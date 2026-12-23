@@ -290,3 +290,20 @@ fn eval_runs_in_the_global_scope() {
         )
         .unwrap();
 }
+
+#[test]
+fn function_constructor_and_prototype() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "if (Function('a', 'b', 'return a + b')(1, 2) !== 3) throw 'ctor';\
+             function f() { return this.v }\
+             if (Function.prototype.call.call(f, {v: 4}) !== 4) throw 'call';\
+             if (Function.prototype.bind.call(f, {v: 5})() !== 5) throw 'bind';\
+             if (!(f instanceof Function)) throw 'instanceof';",
+        )
+        .unwrap();
+}

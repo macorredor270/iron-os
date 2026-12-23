@@ -4,6 +4,7 @@
 //! `this` de la llamada y trabajan sobre el [`Heap`]. Las cadenas se indexan por
 //! carácter (no por unidad UTF-16), igual que el resto del motor.
 
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -1379,6 +1380,20 @@ fn eval(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsEr
         Some(Value::Str(source)) => engine.eval_nested(source),
         other => Ok(other.cloned().unwrap_or(Value::Undefined)),
     }
+}
+
+/// `Function('a', 'b', 'return a + b')`: compiled in the global scope.
+fn function_constructor(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let mut parts: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_js_string(engine.heap()))
+        .collect();
+    let body = parts.pop().unwrap_or_default();
+    engine.eval_nested(&format!("(function({}\n) {{\n{body}\n}})", parts.join(",")))
 }
 
 fn parse_int(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -4299,6 +4314,18 @@ pub fn install_stdlib(engine: &mut Engine) {
             continue;
         };
         install(engine, prototype, methods);
+    }
+
+    // `Function` and `Function.prototype.call/apply/bind`.
+    // shortcut: functions do not inherit what a page adds to this prototype;
+    // needs a real [[Prototype]] on function objects.
+    let function_prototype = engine.heap_mut().alloc_plain();
+    install(engine, function_prototype, function_methods());
+    if let Value::Object(id) = native_object(engine, "Function", function_constructor) {
+        engine
+            .heap_mut()
+            .set_property(id, "prototype", Value::Object(function_prototype));
+        engine.set_global_value("Function", Value::Object(id));
     }
 
     // Promise, with its prototype and statics.

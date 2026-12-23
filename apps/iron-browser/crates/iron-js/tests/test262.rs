@@ -101,7 +101,10 @@ fn run(root: &Path, path: &Path) -> Result<Option<()>, String> {
     if has("async") {
         let logs = engine.take_logs();
         if !logs.iter().any(|l| l.contains("Test262:AsyncTestComplete")) {
-            return Err(logs.first().cloned().unwrap_or("async never finished".into()));
+            return Err(logs
+                .first()
+                .cloned()
+                .unwrap_or("async never finished".into()));
         }
     }
     Ok(Some(()))
@@ -164,9 +167,11 @@ fn shard(list_file: &Path, len: usize) -> Vec<String> {
 #[test]
 #[ignore = "minutes long; needs a test262 checkout"]
 fn test262() {
-    let root = std::env::var("TEST262_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/iron-test262")
-    });
+    let root = std::env::var("TEST262_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/iron-test262")
+        });
     if let Ok(list_file) = std::env::var("TEST262_LIST") {
         let from = std::env::var("TEST262_FROM").unwrap().parse().unwrap();
         let worker = std::thread::Builder::new().stack_size(8 << 20);
@@ -220,7 +225,9 @@ fn test262() {
         if result == "P" {
             count.0 += 1;
         } else {
-            *reasons.entry(result.chars().skip(1).take(70).collect()).or_default() += 1;
+            *reasons
+                .entry(result.chars().skip(1).take(70).collect())
+                .or_default() += 1;
         }
     }
     let (mut passed, mut total) = (0, 0);
