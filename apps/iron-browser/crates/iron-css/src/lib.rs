@@ -2555,11 +2555,19 @@ const MAX_STOPS: usize = 8;
 /// A `linear-gradient()` background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gradient {
-    /// Where it points: 0 top, 1 right, 2 bottom, 3 left.
-    pub toward: u8,
+    /// Unit vector it points along, in thousandths (`y` grows downwards).
+    pub direction: (i32, i32),
     /// Color and position (thousandths of a percent), in order.
     pub stops: [(Color, i32); MAX_STOPS],
     pub len: u8,
+}
+
+/// `sin(degrees)` in thousandths (Bhaskara's approximation, without `libm`).
+fn sine(degrees: i32) -> i32 {
+    let d = degrees.rem_euclid(360);
+    let (d, sign) = if d > 180 { (d - 180, -1) } else { (d, 1) };
+    let p = d * (180 - d);
+    sign * (4000 * p / (40500 - p))
 }
 
 fn parse_gradient(value: &str) -> Option<Gradient> {
@@ -2581,23 +2589,31 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
             _ => {}
         }
     }
-    // shortcut: angles snap to the nearest side; draw true diagonals when a
-    // page visibly needs them.
     let first = *args.first()?;
-    let toward = if let Some(side) = first.strip_prefix("to ") {
-        Some(match side.split_ascii_whitespace().next()? {
-            "top" => 0,
-            "right" => 1,
-            "left" => 3,
-            _ => 2,
+    let degrees = if let Some(side) = first.strip_prefix("to ") {
+        // shortcut: corners are 45° steps, not the box-dependent CSS angle.
+        let has = |name| side.split_ascii_whitespace().any(|w| w == name);
+        let x = i32::from(has("right")) - i32::from(has("left"));
+        let y = i32::from(has("bottom")) - i32::from(has("top"));
+        Some(match (x, y) {
+            (0, -1) => 0,
+            (1, -1) => 45,
+            (1, 0) => 90,
+            (1, 1) => 135,
+            (-1, 1) => 225,
+            (-1, 0) => 270,
+            (-1, -1) => 315,
+            _ => 180,
         })
-    } else if let Some((n, "deg")) = parse_number(first) {
-        Some(((n.rem_euclid(360_000) + 45_000) / 90_000 % 4) as u8)
     } else {
-        None
+        match parse_number(first) {
+            Some((n, "deg")) => Some(n / 1000),
+            Some((n, "turn")) => Some((i64::from(n) * 360 / 1000) as i32),
+            _ => None,
+        }
     };
     let mut colors: Vec<(Color, Option<i32>)> = Vec::new();
-    for arg in args.iter().skip(usize::from(toward.is_some())) {
+    for arg in args.iter().skip(usize::from(degrees.is_some())) {
         let (color, position) = match arg.rsplit_once(char::is_whitespace) {
             Some((color, p)) if !p.ends_with(')') => (
                 color.trim(),
@@ -2628,7 +2644,10 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
         stops[i] = (colors[i].0, last);
     }
     Some(Gradient {
-        toward: toward.unwrap_or(2),
+        direction: {
+            let a = degrees.unwrap_or(180);
+            (sine(a), -sine(a.rem_euclid(360) + 90))
+        },
         stops,
         len: n as u8,
     })
@@ -2920,7 +2939,7 @@ mod tests {
         assert_eq!(translate, [Length::Percent(-100_000), Length::Px(0)]);
         assert_eq!(scale, [1500, 1500]);
         let g = parse_gradient("linear-gradient(90deg, #000, rgb(1, 2, 3), #fff 80%)").unwrap();
-        assert_eq!((g.toward, g.len), (1, 3));
+        assert_eq!((g.direction, g.len), ((1000, 0), 3));
         assert_eq!(g.stops[1], (Color::rgb(1, 2, 3), 40_000));
         assert!(parse_gradient("linear-gradient(red)").is_none());
     }

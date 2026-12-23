@@ -60,6 +60,8 @@ pub enum DisplayItem {
         fill: Color,
         border: i32,
         border_color: Color,
+        /// A `linear-gradient()` painted over `fill`.
+        gradient: Option<Gradient>,
     },
     /// The 1-bit IRON logo with its top-left corner at (`x`, `y`).
     Logo {
@@ -239,41 +241,36 @@ fn scale_items(items: &mut [DisplayItem], around: Rect, scale: [i32; 2]) {
     }
 }
 
-/// A `linear-gradient()` as solid strips across `rect`.
-fn push_gradient(list: &mut Vec<DisplayItem>, rect: Rect, g: &Gradient, alpha: u8) {
-    let horizontal = g.toward % 2 == 1;
-    let length = if horizontal { rect.w } else { rect.h };
-    // Bounded: a very tall box gets wider strips, not more of them.
-    let strips = length.min(256);
+/// Color of `g` at pixel (`x`, `y`) of `rect`.
+fn gradient_at(g: &Gradient, rect: Rect, x: f32, y: f32) -> Color {
+    let (dx, dy) = (g.direction.0 as f32 / 1000.0, g.direction.1 as f32 / 1000.0);
+    let (w, h) = (rect.w as f32, rect.h as f32);
+    // The gradient line spans the box's projection on its direction.
+    let length = (w * dx.abs() + h * dy.abs()).max(1.0);
+    let along = (x - rect.x as f32 - w / 2.0) * dx + (y - rect.y as f32 - h / 2.0) * dy;
+    let at = ((along / length + 0.5).clamp(0.0, 1.0) * 100_000.0) as i32;
     let stops = &g.stops[..usize::from(g.len)];
-    for i in 0..strips {
-        let from = (i64::from(length) * i64::from(i) / i64::from(strips)) as i32;
-        let to = (i64::from(length) * i64::from(i + 1) / i64::from(strips)) as i32;
-        let mut at = ((i64::from(from) + i64::from(to)) * 50_000 / i64::from(length)) as i32;
-        // Toward the top or left the first stop is at the far end.
-        if g.toward == 0 || g.toward == 3 {
-            at = 100_000 - at;
-        }
-        let next = stops.iter().position(|s| s.1 >= at);
-        let color = match next {
-            Some(0) => stops[0].0,
-            None => stops[stops.len() - 1].0,
-            Some(n) => mix(stops[n - 1], stops[n], at),
-        };
-        let strip = if horizontal {
-            Rect {
-                x: rect.x + from,
-                w: to - from,
-                ..rect
-            }
-        } else {
-            Rect {
-                y: rect.y + from,
-                h: to - from,
-                ..rect
-            }
-        };
-        push_rect(list, strip, fade(color, alpha));
+    match stops.iter().position(|s| s.1 >= at) {
+        Some(0) => stops[0].0,
+        None => stops[stops.len() - 1].0,
+        Some(n) => mix(stops[n - 1], stops[n], at),
+    }
+}
+
+/// `top` composited over `below`.
+fn over(top: Color, below: Color) -> Color {
+    let (ta, ba) = (u32::from(top.a), u32::from(below.a));
+    let under = ba * (255 - ta) / 255;
+    let a = ta + under;
+    if a == 0 {
+        return Color::TRANSPARENT;
+    }
+    let channel = |t: u8, b: u8| ((u32::from(t) * ta + u32::from(b) * under) / a) as u8;
+    Color {
+        r: channel(top.r, below.r),
+        g: channel(top.g, below.g),
+        b: channel(top.b, below.b),
+        a: a as u8,
     }
 }
 
@@ -288,6 +285,15 @@ fn mix(a: (Color, i32), b: (Color, i32), at: i32) -> Color {
         b: channel(a.0.b, b.0.b),
         a: channel(a.0.a, b.0.a),
     }
+}
+
+fn faded(gradient: Option<Gradient>, alpha: u8) -> Option<Gradient> {
+    gradient.map(|mut g| {
+        for stop in &mut g.stops {
+            stop.0 = fade(stop.0, alpha);
+        }
+        g
+    })
 }
 
 fn fade(c: Color, alpha: u8) -> Color {
@@ -329,28 +335,34 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         let side = (0..4).max_by_key(|&i| widths[i]).unwrap_or(0);
         let border = widths[side];
         let border_color = fade(b.style.border[side].color.unwrap_or(b.style.color), alpha);
-        // shortcut: a rounded box shows a gradient's first color.
-        let fill = fade(
-            b.style
-                .gradient
-                .map_or(b.style.background, |g| g.stops[0].0),
-            alpha,
-        );
-        if !fill.is_transparent() || (border > 0 && !border_color.is_transparent()) {
+        let fill = fade(b.style.background, alpha);
+        let gradient = faded(b.style.gradient, alpha);
+        if !fill.is_transparent()
+            || gradient.is_some()
+            || (border > 0 && !border_color.is_transparent())
+        {
             list.push(DisplayItem::RoundRect {
                 rect: bb,
                 radius,
                 fill,
                 border,
                 border_color,
+                gradient,
             });
         }
         paint_content(list, b, images);
         return;
     }
     push_rect(list, bb, fade(b.style.background, alpha));
-    if let Some(g) = &b.style.gradient {
-        push_gradient(list, bb, g, alpha);
+    if let Some(gradient) = faded(b.style.gradient, alpha) {
+        list.push(DisplayItem::RoundRect {
+            rect: bb,
+            radius: 0,
+            fill: Color::TRANSPARENT,
+            border: 0,
+            border_color: Color::TRANSPARENT,
+            gradient: Some(gradient),
+        });
     }
     let e = b.border;
     let c = |i: usize| fade(b.style.border[i].color.unwrap_or(b.style.color), alpha);
@@ -480,6 +492,7 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 fill,
                 border,
                 border_color,
+                ..
             } => out.push_str(&format!(
                 "round x={} y={} w={} h={} r={radius} {fill} border={border} {border_color}\n",
                 rect.x, rect.y, rect.w, rect.h
@@ -786,6 +799,18 @@ impl Canvas {
         border: i32,
         border_color: Color,
     ) {
+        self.fill_shape(rect, radius, border, border_color, |_, _| fill);
+    }
+
+    /// [`Canvas::fill_round_rect`] with the inside color chosen per pixel.
+    fn fill_shape(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        border: i32,
+        border_color: Color,
+        fill_at: impl Fn(f32, f32) -> Color,
+    ) {
         let (cw, ch) = (self.width as i32, self.height as i32);
         let (mut x0, mut x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
         let (mut y0, mut y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
@@ -821,6 +846,7 @@ impl Canvas {
                     outer
                 };
                 let i = (y as usize * self.width + x as usize) * 3;
+                let fill = fill_at(px, py);
                 for (layer, coverage) in [(border_color, outer - inner), (fill, inner)] {
                     let a = (coverage * f32::from(layer.a) + 0.5) as u32;
                     if a == 0 {
@@ -984,7 +1010,13 @@ impl Canvas {
                     fill,
                     border,
                     border_color,
-                } => self.fill_round_rect(*rect, *radius, *fill, *border, *border_color),
+                    gradient,
+                } => match gradient {
+                    Some(g) => self.fill_shape(*rect, *radius, *border, *border_color, |x, y| {
+                        over(gradient_at(g, *rect, x, y), *fill)
+                    }),
+                    None => self.fill_round_rect(*rect, *radius, *fill, *border, *border_color),
+                },
                 DisplayItem::Logo { x, y, color } => self.draw_logo(*x, *y, *color),
                 DisplayItem::Image { rect, image, fit } => {
                     self.draw_image_fitted(*rect, image, *fit)
@@ -1129,28 +1161,23 @@ mod tests {
     const RED: Color = Color::rgb(255, 0, 0);
 
     #[test]
-    fn gradient_strips_run_from_first_to_last_stop() {
+    fn gradients_follow_their_direction() {
         let mut stops = [(Color::TRANSPARENT, 0); 8];
         stops[0] = (RED, 0);
         stops[1] = (Color::WHITE, 100_000);
         let g = Gradient {
-            toward: 3,
+            direction: (-1000, 0),
             stops,
             len: 2,
         };
-        let mut list = Vec::new();
         let rect = Rect {
             x: 0,
             y: 0,
-            w: 1000,
+            w: 100,
             h: 4,
         };
-        push_gradient(&mut list, rect, &g, 255);
-        assert_eq!(list.len(), 256);
-        let DisplayItem::Rect { color, .. } = list[255] else {
-            panic!("strip");
-        };
-        assert!(color.g < 8, "{color:?}");
+        assert!(gradient_at(&g, rect, 99.5, 2.0).g < 8);
+        assert!(gradient_at(&g, rect, 0.5, 2.0).g > 247);
     }
 
     #[test]
