@@ -703,7 +703,7 @@ fn start_graphics() {
         fbcon::keyboard_defaults();
     } else {
         match iron_core::fb::x86::bga_find() {
-            Some((physical, size, offset)) => match mm::map_device(physical, size) {
+            Some((physical, size, offset)) => match mm::map_framebuffer(physical, size) {
                 Some(base) => {
                     iron_core::fb::register(iron_core::fb::Adapter {
                         base: (base + offset) as usize,
