@@ -4,8 +4,8 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use iron_layout::{
-    BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, Face, Layers, Layout,
-    LayoutBox, Length, ListStyle, Marker, ObjectFit, Rect, TextFragment,
+    BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, Display, Face, Layers,
+    Layout, LayoutBox, Length, ListStyle, Marker, ObjectFit, Position, Rect, TextFragment,
 };
 
 use crate::{Backgrounds, DisplayItem, Images, no_images};
@@ -144,14 +144,54 @@ impl Painter<'_> {
                 self.gradient_text(list, layers, b);
             }
             self.own(list, b);
+            self.content(list, b);
         }
         let clip = push_clip(list, b);
-        for child in b.paint_order() {
-            self.tree(list, child);
+        if floats_within(b) {
+            self.around_floats(list, b);
+        } else {
+            for child in b.paint_order() {
+                self.tree(list, child);
+            }
         }
         let open = usize::from(clip) + usize::from(mask.is_some());
         for _ in 0..open + usize::from(alpha < 255) {
             list.push(DisplayItem::ClipEnd);
+        }
+    }
+
+    /// What is inside `b` in the order of CSS 2 appendix E: the backgrounds
+    /// of its in-flow blocks, then the floats, then the text.
+    fn around_floats(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+        let mut found = Found::default();
+        found.walk(b);
+        let level = |c: &&LayoutBox| {
+            let sticky = c.style.position == Position::Sticky;
+            (c.style.z_index.unwrap_or(0), sticky)
+        };
+        found.positioned.sort_by_key(level);
+        let above = found.positioned.partition_point(|c| level(c).0 < 0);
+        let (below, above) = found.positioned.split_at(above);
+        for child in below {
+            self.tree(list, child);
+        }
+        for (child, plain) in &found.flow {
+            if *plain && child.style.visible {
+                self.own(list, child);
+            }
+        }
+        for child in &found.floats {
+            self.tree(list, child);
+        }
+        for (child, plain) in &found.flow {
+            if !plain {
+                self.tree(list, child);
+            } else if child.style.visible {
+                self.content(list, child);
+            }
+        }
+        for child in above {
+            self.tree(list, child);
         }
     }
 
@@ -255,7 +295,6 @@ impl Painter<'_> {
         // shortcut: a shadow uses the largest corner for all four.
         let widest = radius.into_iter().max().unwrap_or(0);
         if bb.w <= 0 || bb.h <= 0 {
-            self.content(list, b);
             return;
         }
         let shadows = b.style.shadows.as_deref().map_or(&[][..], |s| &s[..]);
@@ -355,7 +394,6 @@ impl Painter<'_> {
         for shadow in shadows.iter().rev().filter(|s| s.inset) {
             push_inset(list, b.padding_box(), radius, widths, shadow);
         }
-        self.content(list, b);
     }
 
     fn content(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
@@ -423,6 +461,53 @@ impl Painter<'_> {
         });
         self.layers(list, layers, area, [0; 4], [0; 4]);
         list.push(DisplayItem::ClipEnd);
+    }
+}
+
+/// An in-flow block that paints nothing as one piece: its background, floats
+/// and text can be interleaved with its neighbours'.
+fn plain(b: &LayoutBox) -> bool {
+    let s = &b.style;
+    matches!(s.display, Display::Block | Display::ListItem)
+        && s.position == Position::Static
+        && s.float.is_none()
+        && !(s.flex_container || s.grid_container || s.clips || s.clips_x)
+        && !(s.clip_text || s.clipped_away)
+        && s.opacity == 255
+        && s.mask.is_none()
+        && !s.effects.as_ref().is_some_and(|e| e.layered())
+}
+
+fn floats_within(b: &LayoutBox) -> bool {
+    b.children
+        .iter()
+        .any(|c| c.style.float.is_some() || (plain(c) && floats_within(c)))
+}
+
+/// What is inside a box, apart by the step that paints it.
+#[derive(Default)]
+struct Found<'a> {
+    /// In tree order, and whether each is [`plain`].
+    flow: Vec<(&'a LayoutBox, bool)>,
+    floats: Vec<&'a LayoutBox>,
+    positioned: Vec<&'a LayoutBox>,
+}
+
+impl<'a> Found<'a> {
+    fn walk(&mut self, b: &'a LayoutBox) {
+        for child in &b.children {
+            if child.style.position != Position::Static {
+                self.positioned.push(child);
+            } else if child.style.float.is_some() {
+                self.floats.push(child);
+            } else {
+                let plain = plain(child);
+                self.flow.push((child, plain));
+                if plain {
+                    self.walk(child);
+                }
+            }
+        }
     }
 }
 
