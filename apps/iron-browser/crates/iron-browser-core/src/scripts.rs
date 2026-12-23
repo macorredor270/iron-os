@@ -54,7 +54,7 @@ impl ScriptReport {
 }
 
 const MAX_SCRIPTS: usize = 48;
-const MAX_SOURCE: usize = 2 * 1024 * 1024;
+const MAX_SOURCE: usize = 8 * 1024 * 1024;
 /// Largest body a script can read through `fetch`, in bytes.
 const MAX_FETCH_BODY: usize = 1024 * 1024;
 
