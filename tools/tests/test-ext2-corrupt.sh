@@ -75,3 +75,11 @@ for field in "log_block_size 20" "blocks_per_group 0" "blocks_per_group 1000000"
     debugfs -w -R "set_super_value $field" "$DISK" >/dev/null 2>&1
     reject "superblock $field"
 done
+
+for field in "block[0] 0xfffff30a" "block[1] 0x00000400" "block[1] 0xffff0004" "block[5] 0xfffffff0"; do
+    fresh_disk ext4
+    printf 'x' > "$WORK/one"
+    debugfs -w -R "write $WORK/one /f" "$DISK" >/dev/null 2>&1
+    debugfs -w -R "set_inode_field /f $field" "$DISK" >/dev/null 2>&1
+    reject "extent $field"
+done

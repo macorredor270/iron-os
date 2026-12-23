@@ -50,6 +50,7 @@ const EXTENT_MAGIC: u16 = 0xf30a;
 const EXTENT_HEADER_BYTES: usize = 12;
 const EXTENT_ENTRY_BYTES: usize = 12;
 const EXTENT_MAX_LENGTH: u32 = 32768;
+const EXTENT_MAX_DEPTH: u16 = 5;
 // ext_attr | has_journal | resize_inode | dir_index | orphan_file
 const EXT2_FEATURE_COMPAT_SUPPORTED: u32 = 0x0008
     | EXT2_FEATURE_COMPAT_HAS_JOURNAL
@@ -1441,11 +1442,14 @@ impl Ext2 {
         if u16_at(bytes, offset)? != EXTENT_MAGIC {
             return Err("ext4 extent header magic mismatch");
         }
-        Ok((
-            u16_at(bytes, offset + 2)?,
-            u16_at(bytes, offset + 4)?,
-            u16_at(bytes, offset + 6)?,
-        ))
+        let entries = u16_at(bytes, offset + 2)?;
+        let max = u16_at(bytes, offset + 4)?;
+        let depth = u16_at(bytes, offset + 6)?;
+        let capacity = bytes.len().saturating_sub(offset + EXTENT_HEADER_BYTES) / EXTENT_ENTRY_BYTES;
+        if entries > max || max as usize > capacity || depth > EXTENT_MAX_DEPTH {
+            return Err("ext4 extent header is invalid");
+        }
+        Ok((entries, max, depth))
     }
 
     /// Reads a leaf extent as (first logical block, length, first block, unwritten).
@@ -1468,6 +1472,12 @@ impl Ext2 {
         } else {
             raw_length as u32
         };
+        if physical == 0
+            || physical as u64 + length as u64 > self.blocks_count as u64
+            || logical.checked_add(length).is_none()
+        {
+            return Err("ext4 extent points outside the volume");
+        }
         Ok((logical, length, physical, unwritten))
     }
 
@@ -1495,9 +1505,6 @@ impl Ext2 {
             }
             if logical >= start.saturating_add(length) {
                 continue;
-            }
-            if physical == 0 || physical.saturating_add(length) > self.blocks_count {
-                return Err("ext4 extent points outside the volume");
             }
             return Ok(Some((physical + (logical - start), unwritten)));
         }
@@ -1855,7 +1862,10 @@ impl Ext2 {
             }
             if depth == 1 {
                 let leaf = self.read_block(block)?;
-                let (leaf_entries, _, _) = self.extent_header(&leaf, 0)?;
+                let (leaf_entries, _, leaf_depth) = self.extent_header(&leaf, 0)?;
+                if leaf_depth != 0 {
+                    return Err("ext4 extent tree depth is inconsistent");
+                }
                 for entry in 0..leaf_entries as usize {
                     let (_, length, physical, _) =
                         self.extent_entry(&leaf, EXTENT_HEADER_BYTES + entry * EXTENT_ENTRY_BYTES)?;
@@ -1865,6 +1875,9 @@ impl Ext2 {
                 }
             } else {
                 let child = self.read_block(block)?;
+                if self.extent_header(&child, 0)?.2 != depth - 1 {
+                    return Err("ext4 extent tree depth is inconsistent");
+                }
                 self.free_extent_node(&child, depth - 1)?;
             }
             self.free_block(block)?;
