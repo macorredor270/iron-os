@@ -796,6 +796,29 @@
     return false;
   }
   function scrollTop() { return dom.view()[2]; }
+  function textRects(node, from, to) {
+    var flat = dom.textRects.call(node, from, to) || [], scroll = scrollTop(), out = [];
+    for (var i = 0; i < flat.length; i += 4) {
+      out.push(new DOMRect(flat[i], flat[i + 1] - scroll, flat[i + 2], flat[i + 3]));
+    }
+    return out;
+  }
+  // The text node and offset drawn at a point.
+  function textAt(x, y) {
+    var found = null;
+    (function walk(node) {
+      for (var c = node.firstChild; c && !found; c = c.nextSibling) {
+        if (c.nodeType !== 3) walk(c);
+        else if (textRects(c, 0, c.length).some(function (r) { return y >= r.top && y < r.bottom && x >= r.left && x < r.right; })) {
+          for (var i = 0; i < c.length && !found; i++) {
+            var r = textRects(c, i, i + 1)[0];
+            if (r && y >= r.top && y < r.bottom && x >= r.left && x < r.right) found = [c, x < r.left + r.width / 2 ? i : i + 1];
+          }
+        }
+      }
+    })(dom.fromPoint(x, y) || document.body);
+    return found;
+  }
   function isViewport(element) { return element === document.documentElement || element === document.body; }
   function scrollPage(y) {
     y = Math.max(0, Math.min(Math.round(Number(y) || 0), dom.pageHeight() - dom.view()[1]));
@@ -928,7 +951,8 @@
       return new DOMRect(b[0], b[1] - (scroll && !isFixed(this) ? scroll : 0), b[2], b[3]);
     }
     getClientRects() {
-      var rect = dom.rect.call(this) ? [this.getBoundingClientRect()] : [];
+      var lines = dom.computed.call(this, 'display') === 'inline' ? textRects(this) : [];
+      var rect = lines.length ? lines : dom.rect.call(this) ? [this.getBoundingClientRect()] : [];
       rect.item = function (i) { return rect[i] || null; };
       return rect;
     }
@@ -2374,6 +2398,18 @@
     }
     adoptNode(node) { take(node); return node; }
     elementFromPoint(x, y) { return dom.fromPoint(Number(x) || 0, Number(y) || 0); }
+    caretRangeFromPoint(x, y) {
+      var at = textAt(Number(x) || 0, Number(y) || 0);
+      if (!at) return null;
+      var range = document.createRange();
+      range.setStart(at[0], at[1]);
+      range.collapse(true);
+      return range;
+    }
+    caretPositionFromPoint(x, y) {
+      var at = textAt(Number(x) || 0, Number(y) || 0);
+      return at && { offsetNode: at[0], offset: at[1], getClientRect: function () { return textRects(at[0], at[1], at[1])[0] || null; } };
+    }
     elementsFromPoint(x, y) {
       var out = [];
       for (var e = this.elementFromPoint(x, y); e; e = e.parentElement) out.push(e);
@@ -2700,11 +2736,39 @@
       return dom.parse(String(html), !at || at === document.documentElement ? document.body : at);
     }
     getBoundingClientRect() {
-      var node = this.commonAncestorContainer;
-      if (node.nodeType === 3) node = node.parentNode;
-      return node.getBoundingClientRect ? node.getBoundingClientRect() : new DOMRect();
+      var list = this.$textRects();
+      if (!list.length) {
+        var node = this.commonAncestorContainer;
+        if (node.nodeType === 3) node = node.parentNode;
+        return node.getBoundingClientRect ? node.getBoundingClientRect() : new DOMRect();
+      }
+      var l = Math.min.apply(null, list.map(function (r) { return r.left; }));
+      var t = Math.min.apply(null, list.map(function (r) { return r.top; }));
+      return new DOMRect(l, t, Math.max.apply(null, list.map(function (r) { return r.right; })) - l,
+        Math.max.apply(null, list.map(function (r) { return r.bottom; })) - t);
     }
-    getClientRects() { var rect = this.getBoundingClientRect(); return rect.width || rect.height ? [rect] : []; }
+    getClientRects() {
+      var list = this.$textRects();
+      if (!list.length) {
+        var rect = this.getBoundingClientRect();
+        if (rect.width || rect.height) list = [rect];
+      }
+      list.item = function (i) { return list[i] || null; };
+      return list;
+    }
+    $textRects() {
+      var range = this, out = [];
+      (function walk(node) {
+        if (node.nodeType === 3) {
+          var from = node === range.startContainer ? range.startOffset : 0;
+          var to = node === range.endContainer ? range.endOffset : node.length;
+          if (from < to || range.collapsed) out.push.apply(out, textRects(node, from, to));
+          return;
+        }
+        for (var c = node.firstChild; c; c = c.nextSibling) if (range.intersectsNode(c)) walk(c);
+      })(range.commonAncestorContainer);
+      return out;
+    }
     toString() {
       if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
         return this.startContainer.data.slice(this.startOffset, this.endOffset);

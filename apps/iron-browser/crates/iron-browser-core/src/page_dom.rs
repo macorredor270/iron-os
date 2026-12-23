@@ -42,6 +42,8 @@ pub(crate) struct Host {
     /// Where a script scrolled the page to.
     scrolled: Option<i32>,
     geometry: Option<Geometry>,
+    /// The layout tree behind [`text_rects`], kept apart from the boxes.
+    lines: Option<((u64, i32, i32), Option<LayoutBox>)>,
     /// The fonts loaded for the page.
     fonts: Rc<iron_font::FontBook>,
     /// The page's sheets, parsed, with the text they came from.
@@ -482,6 +484,21 @@ const NATIVES: &[(&str, Native)] = &[
             host.scrolled = Some(*y as i32);
         }
         Ok(Value::Undefined)
+    }),
+    ("textRects", |e, this, args| {
+        let Some(id) = node_of(e, &this) else {
+            return Ok(Value::Null);
+        };
+        let offset = |i: usize, or: usize| match args.get(i) {
+            Some(&Value::Number(n)) if n >= 0.0 => n as usize,
+            _ => or,
+        };
+        let range = (offset(0, 0), offset(1, usize::MAX));
+        let flat: Vec<i32> = text_rects(e, id, range)
+            .iter()
+            .flat_map(|r| [r.x, r.y, r.w, r.h])
+            .collect();
+        Ok(numbers(e, &flat))
     }),
     ("pageHeight", |e, _, _| {
         Ok(Value::Number(
@@ -1265,6 +1282,160 @@ fn geometry(engine: &mut Engine) -> Option<&Laid> {
         lay_out(engine.host_mut::<Host>()?);
     }
     engine.host::<Host>()?.geometry.as_ref()?.laid.as_ref()
+}
+
+/// The rects of characters `from..to` (UTF-16) of a text node, or of all
+/// the text of an inline element, one per line and text node.
+// shortcut: text is matched to fragments by its characters, so `::before`
+// text that repeats it can take its place; record source offsets to lift.
+fn text_rects(engine: &mut Engine, id: NodeId, (from, to): (usize, usize)) -> Vec<Rect> {
+    if geometry(engine).is_none() {
+        return Vec::new();
+    }
+    let Some(host) = engine.host_mut::<Host>() else {
+        return Vec::new();
+    };
+    let Some(geometry) = host.geometry.as_ref() else {
+        return Vec::new();
+    };
+    if host.lines.as_ref().is_none_or(|l| l.0 != geometry.of) {
+        let (_, width, height) = geometry.of;
+        let (size, face) = ((width, height), iron_layout::Face::Sans);
+        let (dom, images) = (&geometry.dom, &iron_layout::no_images);
+        let layout =
+            iron_layout::layout_fonts(dom, &geometry.styles, size, images, face, &host.fonts);
+        host.lines = Some((geometry.of, layout.root));
+    }
+    let Some((_, Some(root))) = &host.lines else {
+        return Vec::new();
+    };
+    let dom = &geometry.dom;
+    let mut own = BTreeMap::new();
+    index_boxes(root, &mut own);
+    // The nearest box that holds the node: its lines have the node's text.
+    let mut at = Some(id);
+    while let Some(node) = at.filter(|n| n.0 < dom.len() && !own.contains_key(&n.0)) {
+        at = dom.parent(node);
+    }
+    let Some((block, b)) = at.and_then(|n| Some((n, *own.get(&n.0)?))) else {
+        return Vec::new();
+    };
+    // Every character drawn, with its place; `rect.h` is that of the font.
+    let mut drawn = Vec::new();
+    drawn_chars(b, &mut drawn);
+    // The block's own text in document order, and whether it was asked for.
+    let mut text = Vec::new();
+    let mut stack = alloc::vec![(block, block == id)];
+    while let Some((node, asked)) = stack.pop() {
+        match &dom.node(node).kind {
+            NodeKind::Text(data) => {
+                let mut unit = 0;
+                for c in data.chars() {
+                    let inside = asked && (node != id || (unit >= from && unit < to));
+                    let caret = node == id && from == to && unit == from;
+                    text.push((c, node, inside, caret));
+                    unit += c.len_utf16();
+                }
+            }
+            _ => {
+                let hidden = |n: NodeId| {
+                    let style = geometry.styles.get(n);
+                    style.is_some_and(|s| s.display == iron_css::Display::None)
+                };
+                for &child in dom.children(node).iter().rev() {
+                    if !own.contains_key(&child.0) && !hidden(child) {
+                        stack.push((child, asked || child == id));
+                    }
+                }
+            }
+        }
+    }
+    let lower = |c: char| c.to_lowercase().next();
+    let mut next = 0;
+    let mut places = Vec::with_capacity(text.len());
+    for &(c, ..) in &text {
+        let found = (!c.is_whitespace())
+            .then(|| {
+                let ahead = drawn[next..].iter().take(64);
+                ahead.into_iter().position(|d| lower(d.0) == lower(c))
+            })
+            .flatten();
+        places.push(found.map(|i| {
+            next += i + 1;
+            drawn[next - 1]
+        }));
+    }
+    // A space is as wide as the gap it leaves between its neighbours.
+    let mut after: Option<(char, usize, Rect)> = None;
+    let mut before = alloc::vec![None; places.len()];
+    for (i, place) in places.iter().enumerate() {
+        before[i] = after;
+        after = place.or(after);
+    }
+    after = None;
+    for i in (0..places.len()).rev() {
+        match (places[i], before[i], after) {
+            (Some(p), ..) => after = Some(p),
+            (None, Some((_, line, l)), Some((_, other, r))) if line == other => {
+                let gap = Rect {
+                    x: l.x + l.w,
+                    w: (r.x - l.x - l.w).max(0),
+                    ..l
+                };
+                places[i] = Some((' ', line, gap));
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<((NodeId, usize), Rect)> = Vec::new();
+    for (&(_, node, inside, caret), place) in text.iter().zip(places) {
+        let Some((_, line, mut rect)) = place.filter(|_| inside || caret) else {
+            continue;
+        };
+        if caret {
+            rect.w = 0;
+        }
+        match out.last_mut() {
+            Some((key, r)) if *key == (node, line) => *r = union(*r, rect),
+            _ => out.push(((node, line), rect)),
+        }
+    }
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
+fn index_boxes<'a>(b: &'a LayoutBox, out: &mut BTreeMap<usize, &'a LayoutBox>) {
+    if let Some(node) = b.node {
+        out.entry(node.0).or_insert(b);
+    }
+    for child in &b.children {
+        index_boxes(child, out);
+    }
+}
+
+/// `(character, line, rect)` for the text of a box and its anonymous ones.
+fn drawn_chars(b: &LayoutBox, out: &mut Vec<(char, usize, Rect)>) {
+    for line in &b.lines {
+        // Lines are told apart by where they start.
+        let key = line.rect.y as usize;
+        for f in &line.fragments {
+            let half = f.style.half_leading();
+            let mut x = f.rect.x;
+            for (i, c) in f.text.char_indices() {
+                let end = f.rect.x + f.style.width(&f.text[..i + c.len_utf8()]);
+                let rect = Rect {
+                    x,
+                    y: f.rect.y + half,
+                    w: end - x,
+                    h: f.style.line_height() - 2 * half,
+                };
+                out.push((c, key, rect));
+                x = end;
+            }
+        }
+    }
+    for child in b.children.iter().filter(|c| c.node.is_none()) {
+        drawn_chars(child, out);
+    }
 }
 
 fn collect_boxes(b: &LayoutBox, out: &mut BTreeMap<usize, (Rect, Rect)>) {
