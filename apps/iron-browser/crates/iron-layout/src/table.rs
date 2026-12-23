@@ -143,6 +143,16 @@ pub(super) fn cell_style(ctx: &Ctx<'_>, cell: NodeId) -> ComputedStyle {
 
 /// Minimum and maximum border-box widths of a cell.
 pub(super) fn cell_widths(ctx: &Ctx<'_>, cell: NodeId, depth: usize) -> (i32, i32) {
+    // Without this, each level of nested tables triples the work.
+    if let Some(&widths) = ctx.cell_widths.borrow().get(&cell.0) {
+        return widths;
+    }
+    let widths = measure_cell(ctx, cell, depth);
+    ctx.cell_widths.borrow_mut().insert(cell.0, widths);
+    widths
+}
+
+fn measure_cell(ctx: &Ctx<'_>, cell: NodeId, depth: usize) -> (i32, i32) {
     let style = cell_style(ctx, cell);
     let measure = |cb: i32| {
         let lb = layout_block(

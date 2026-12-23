@@ -920,3 +920,18 @@ fn overflowing_text_ends_in_an_ellipsis() {
     let dump = layout(&doc, &styles, 800, 600).dump();
     assert!(dump.contains("...") && !dump.contains("xyz"), "{dump}");
 }
+
+#[test]
+fn deeply_nested_tables_and_lists_finish() {
+    let mut html = String::new();
+    for _ in 0..16 {
+        html.push_str("<table><tr><td>");
+    }
+    html.push_str("<ol><li>a</li><li>b</li></ol>");
+    for _ in 0..16 {
+        html.push_str("</td></tr></table>");
+    }
+    let doc = iron_html_like(&html);
+    let styles = cascade(&doc, &parse_stylesheet(USER_AGENT_CSS), &[]);
+    let _ = layout(&doc, &styles, 800, 600);
+}

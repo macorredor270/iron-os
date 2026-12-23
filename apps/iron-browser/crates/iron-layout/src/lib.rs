@@ -602,6 +602,10 @@ struct Ctx<'a> {
     measuring: Cell<u32>,
     /// Min/max-content border-box widths by element.
     widths: RefCell<BTreeMap<usize, (i32, i32)>>,
+    /// The same for table cells, which honour an explicit width.
+    cell_widths: RefCell<BTreeMap<usize, (i32, i32)>>,
+    /// `<ol>` numbers by item, filled a whole list at a time.
+    ordinals: RefCell<BTreeMap<usize, usize>>,
     face: Face,
 }
 
@@ -1128,21 +1132,23 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
     };
     let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));
     let ordinal = lb.node.and_then(|n| {
+        if let Some(&number) = ctx.ordinals.borrow().get(&n.0) {
+            return Some(number);
+        }
         let parent = ctx.doc.parent(n)?;
         if ctx.doc.element(parent)?.tag != "ol" {
             return None;
         }
-        let index = ctx
-            .doc
-            .children(parent)
-            .iter()
-            .filter(|&&c| {
-                ctx.styles
-                    .get(c)
-                    .is_some_and(|s| s.display == Display::ListItem)
-            })
-            .position(|&c| c == n)?;
-        Some(index + 1)
+        let mut ordinals = ctx.ordinals.borrow_mut();
+        let items = ctx.doc.children(parent).iter().filter(|&&c| {
+            ctx.styles
+                .get(c)
+                .is_some_and(|s| s.display == Display::ListItem)
+        });
+        for (index, item) in items.enumerate() {
+            ordinals.insert(item.0, index + 1);
+        }
+        ordinals.get(&n.0).copied()
     });
     match ordinal {
         Some(n) => {
@@ -1216,6 +1222,8 @@ pub fn layout_with(
         pending: RefCell::new(Vec::new()),
         measuring: Cell::new(0),
         widths: RefCell::new(BTreeMap::new()),
+        cell_widths: RefCell::new(BTreeMap::new()),
+        ordinals: RefCell::new(BTreeMap::new()),
         face,
     };
     let root = doc

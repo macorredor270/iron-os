@@ -374,7 +374,10 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 b.margin_box().h
             };
             let mut free = line_cross - size;
+            // Heights do not change widths, so a measurement skips the
+            // second layout.
             if !column
+                && ctx.measuring.get() == 0
                 && align == Align::Stretch
                 && it.style.height == Length::Auto
                 && !it.auto[cs]
