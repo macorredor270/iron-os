@@ -1,0 +1,470 @@
+//! `JSON.parse` and `JSON.stringify`, with every option of the language.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::{format, vec};
+
+use crate::JsError;
+use crate::stdlib::argument;
+use crate::value::{ObjId, Object, Value};
+use crate::vm::{Engine, NativeFn};
+
+type Res = Result<Value, JsError>;
+
+/// Deeper data would exhaust the native stack.
+const MAX_DEPTH: usize = 200;
+
+pub const STATICS: &[(&str, NativeFn)] = &[("parse", parse), ("stringify", stringify)];
+
+// ------------------------------------------------------------------ stringify
+
+pub fn write_string(text: &str, out: &mut String) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            control if (control as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+struct Writer {
+    out: String,
+    /// The function that may replace each value, or `undefined`.
+    replacer: Value,
+    /// The only keys to write, when the replacer is a list.
+    allowed: Option<Vec<String>>,
+    gap: String,
+    path: Vec<ObjId>,
+}
+
+impl Writer {
+    fn new_line(&mut self) {
+        if !self.gap.is_empty() {
+            self.out.push('\n');
+            for _ in 0..self.path.len() {
+                self.out.push_str(&self.gap);
+            }
+        }
+    }
+
+    /// Writes `holder[key]`; false when it has no JSON form.
+    fn write(
+        &mut self,
+        engine: &mut Engine,
+        holder: &Value,
+        key: &str,
+        value: Value,
+    ) -> Result<bool, JsError> {
+        let mut value = value;
+        if matches!(value, Value::Object(_) | Value::BigInt(_)) {
+            let method = engine.read(&value, "toJSON")?;
+            if method.typeof_str(engine.heap()) == "function" {
+                value = engine.call_function(method, value, vec![Value::str(key)])?;
+            }
+        }
+        if !matches!(self.replacer, Value::Undefined) {
+            let args = vec![Value::str(key), value];
+            value = engine.call_function(self.replacer.clone(), holder.clone(), args)?;
+        }
+        let id = match &value {
+            Value::Undefined | Value::Tdz => return Ok(false),
+            Value::BigInt(_) => {
+                return Err(JsError::new(
+                    "TypeError: Do not know how to serialize a BigInt",
+                    0,
+                    0,
+                ));
+            }
+            Value::Number(number) if !number.is_finite() => {
+                self.out.push_str("null");
+                return Ok(true);
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {
+                self.out.push_str(&value.to_js_string(engine.heap()));
+                return Ok(true);
+            }
+            Value::Str(text) => {
+                write_string(text, &mut self.out);
+                return Ok(true);
+            }
+            Value::Object(id) => *id,
+        };
+        if let Some(primitive) = engine.heap().primitive_of(id) {
+            // `new String('a')` and its family, whose hooks have run already.
+            match primitive {
+                Value::Str(text) => write_string(&text, &mut self.out),
+                other => self.out.push_str(&other.to_js_string(engine.heap())),
+            }
+            return Ok(true);
+        }
+        let is_array = match engine.heap().get(id) {
+            Some(Object::Array(_)) => true,
+            Some(Object::Function { .. } | Object::Native { .. } | Object::Symbol { .. }) => {
+                return Ok(false);
+            }
+            _ => false,
+        };
+        if self.path.contains(&id) {
+            return Err(JsError::new(
+                "TypeError: Converting circular structure to JSON",
+                0,
+                0,
+            ));
+        }
+        if self.path.len() >= MAX_DEPTH {
+            return Err(JsError::new("RangeError: JSON nested too deeply", 0, 0));
+        }
+        self.path.push(id);
+        let mut first = true;
+        if is_array {
+            self.out.push('[');
+            let length = engine
+                .heap()
+                .array_elements(id)
+                .map_or(0, |list| list.len());
+            for index in 0..length {
+                if !first {
+                    self.out.push(',');
+                }
+                first = false;
+                self.new_line();
+                let key = format!("{index}");
+                let element = engine.read(&value, &key)?;
+                if !self.write(engine, &value, &key, element)? {
+                    self.out.push_str("null");
+                }
+            }
+        } else {
+            self.out.push('{');
+            let keys = match &self.allowed {
+                Some(keys) => keys.clone(),
+                None => engine.keys_of(id)?,
+            };
+            for key in keys {
+                let start = self.out.len();
+                if !first {
+                    self.out.push(',');
+                }
+                self.new_line();
+                write_string(&key, &mut self.out);
+                self.out
+                    .push_str(if self.gap.is_empty() { ":" } else { ": " });
+                let member = engine.read(&value, &key)?;
+                if self.write(engine, &value, &key, member)? {
+                    first = false;
+                } else {
+                    self.out.truncate(start);
+                }
+            }
+        }
+        self.path.pop();
+        if !first {
+            self.new_line();
+        }
+        self.out.push(if is_array { ']' } else { '}' });
+        Ok(true)
+    }
+}
+
+fn stringify(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
+    let mut writer = Writer {
+        out: String::new(),
+        replacer: Value::Undefined,
+        allowed: None,
+        gap: String::new(),
+        path: Vec::new(),
+    };
+    let replacer = argument(args, 1);
+    if replacer.typeof_str(engine.heap()) == "function" {
+        writer.replacer = replacer;
+    } else if let Value::Object(id) = replacer
+        && let Some(items) = engine.heap().array_elements(id)
+    {
+        let mut keys: Vec<String> = Vec::new();
+        for item in items {
+            let key = engine.text_of(&item)?;
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        writer.allowed = Some(keys);
+    }
+    let gap = engine.primitive_of(&argument(args, 2))?;
+    writer.gap = match gap {
+        Value::Number(count) => " ".repeat(count.clamp(0.0, 10.0) as usize),
+        Value::Str(text) => text.chars().take(10).collect(),
+        _ => String::new(),
+    };
+    let value = argument(args, 0);
+    let holder = Value::Object(engine.heap_mut().alloc_plain());
+    if let Value::Object(id) = holder {
+        engine.heap_mut().set_property(id, "", value.clone());
+    }
+    Ok(if writer.write(engine, &holder, "", value)? {
+        Value::str(&writer.out)
+    } else {
+        Value::Undefined
+    })
+}
+
+// ---------------------------------------------------------------------- parse
+
+struct Parser<'a> {
+    text: &'a str,
+    at: usize,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn skip_spaces(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    fn error(&self) -> JsError {
+        let message = match self
+            .text
+            .get(self.at..)
+            .and_then(|rest| rest.chars().next())
+        {
+            Some(found) => format!(
+                "SyntaxError: Unexpected token '{found}' in JSON at position {}",
+                self.at
+            ),
+            None => String::from("SyntaxError: Unexpected end of JSON input"),
+        };
+        JsError::new(message, 0, 0)
+    }
+
+    fn take(&mut self, wanted: u8) -> bool {
+        let found = self.peek() == Some(wanted);
+        self.at += usize::from(found);
+        found
+    }
+
+    fn digits(&mut self) -> Result<(), JsError> {
+        let start = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        if self.at == start {
+            return Err(self.error());
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Res {
+        let start = self.at;
+        self.take(b'-');
+        if !self.take(b'0') {
+            self.digits()?;
+        }
+        if self.take(b'.') {
+            self.digits()?;
+        }
+        if self.take(b'e') || self.take(b'E') {
+            let _ = self.take(b'+') || self.take(b'-');
+            self.digits()?;
+        }
+        self.text[start..self.at]
+            .parse()
+            .map(Value::Number)
+            .map_err(|_| self.error())
+    }
+
+    fn unit(&mut self) -> Result<u32, JsError> {
+        let code = self
+            .text
+            .get(self.at..self.at + 4)
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .ok_or_else(|| self.error())?;
+        self.at += 4;
+        Ok(code)
+    }
+
+    fn string(&mut self) -> Result<String, JsError> {
+        if !self.take(b'"') {
+            return Err(self.error());
+        }
+        let mut out = String::new();
+        loop {
+            let start = self.at;
+            while !matches!(self.peek(), None | Some(b'"' | b'\\' | 0..0x20)) {
+                self.at += 1;
+            }
+            out.push_str(&self.text[start..self.at]);
+            if self.take(b'"') {
+                return Ok(out);
+            }
+            if !self.take(b'\\') {
+                return Err(self.error());
+            }
+            let escape = self.peek().ok_or_else(|| self.error())?;
+            self.at += 1;
+            out.push(match escape {
+                b'"' | b'\\' | b'/' => escape as char,
+                b'n' => '\n',
+                b't' => '\t',
+                b'r' => '\r',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'u' => {
+                    let mut code = self.unit()?;
+                    if (0xD800..0xDC00).contains(&code)
+                        && self.text.as_bytes()[self.at..].starts_with(b"\\u")
+                    {
+                        let mark = self.at;
+                        self.at += 2;
+                        let low = self.unit()?;
+                        if (0xDC00..0xE000).contains(&low) {
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                        } else {
+                            self.at = mark;
+                        }
+                    }
+                    // Strings are UTF-8 here: half a pair has no form.
+                    char::from_u32(code).unwrap_or('\u{fffd}')
+                }
+                _ => {
+                    self.at -= 1;
+                    return Err(self.error());
+                }
+            });
+        }
+    }
+
+    fn word(&mut self, word: &str, value: Value) -> Res {
+        for byte in word.bytes() {
+            if !self.take(byte) {
+                return Err(self.error());
+            }
+        }
+        Ok(value)
+    }
+
+    fn value(&mut self, engine: &mut Engine) -> Res {
+        self.skip_spaces();
+        let value = match self.peek() {
+            Some(b'"') => Value::str(&self.string()?),
+            Some(b'-' | b'0'..=b'9') => self.number()?,
+            Some(b't') => self.word("true", Value::Bool(true))?,
+            Some(b'f') => self.word("false", Value::Bool(false))?,
+            Some(b'n') => self.word("null", Value::Null)?,
+            Some(open @ (b'[' | b'{')) => {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    return Err(JsError::new("RangeError: JSON nested too deeply", 0, 0));
+                }
+                self.at += 1;
+                let value = if open == b'[' {
+                    self.array(engine)?
+                } else {
+                    self.object(engine)?
+                };
+                self.depth -= 1;
+                value
+            }
+            _ => return Err(self.error()),
+        };
+        self.skip_spaces();
+        Ok(value)
+    }
+
+    fn array(&mut self, engine: &mut Engine) -> Res {
+        let mut items = Vec::new();
+        self.skip_spaces();
+        if !self.take(b']') {
+            loop {
+                items.push(self.value(engine)?);
+                if self.take(b']') {
+                    break;
+                }
+                if !self.take(b',') {
+                    return Err(self.error());
+                }
+            }
+        }
+        Ok(Value::Object(engine.heap_mut().alloc_array(items)))
+    }
+
+    fn object(&mut self, engine: &mut Engine) -> Res {
+        let id = engine.heap_mut().alloc_plain();
+        self.skip_spaces();
+        if !self.take(b'}') {
+            loop {
+                self.skip_spaces();
+                let key = self.string()?;
+                self.skip_spaces();
+                if !self.take(b':') {
+                    return Err(self.error());
+                }
+                let value = self.value(engine)?;
+                engine.heap_mut().set_property(id, &key, value);
+                if self.take(b'}') {
+                    break;
+                }
+                if !self.take(b',') {
+                    return Err(self.error());
+                }
+            }
+        }
+        Ok(Value::Object(id))
+    }
+}
+
+/// Runs the reviver from the leaves up; `undefined` removes a member.
+fn revive(engine: &mut Engine, reviver: &Value, holder: &Value, key: &str) -> Res {
+    let value = engine.read(holder, key)?;
+    if let Value::Object(id) = value {
+        for name in engine.keys_of(id)? {
+            match revive(engine, reviver, &value, &name)? {
+                Value::Undefined => {
+                    engine.heap_mut().delete_property(id, &name);
+                }
+                new => engine.heap_mut().set_property(id, &name, new),
+            }
+        }
+    }
+    engine.call_function(
+        reviver.clone(),
+        holder.clone(),
+        vec![Value::str(key), value],
+    )
+}
+
+fn parse(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
+    let text = engine.text_of(&argument(args, 0))?;
+    let mut parser = Parser {
+        text: &text,
+        at: 0,
+        depth: 0,
+    };
+    let value = parser.value(engine)?;
+    if parser.at != text.len() {
+        return Err(parser.error());
+    }
+    let reviver = argument(args, 1);
+    if reviver.typeof_str(engine.heap()) != "function" {
+        return Ok(value);
+    }
+    let id = engine.heap_mut().alloc_plain();
+    engine.heap_mut().set_property(id, "", value);
+    revive(engine, &reviver, &Value::Object(id), "")
+}

@@ -1,8 +1,5 @@
 //! The object internal methods, `Proxy` (every trap, with the usual
 //! invariants) and `Reflect`.
-// shortcut: symbol keys reach traps as strings and are not listed by `ownKeys`;
-// a proxy used as a prototype, `for-in`, `Object.values/entries/assign` and
-// JSON.stringify do not consult traps yet.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,13 +14,13 @@ const MAX_DEPTH: u8 = 32;
 type Res<T> = Result<T, Unwind>;
 
 #[derive(Default)]
-struct Desc {
+pub(crate) struct Desc {
     value: Option<Value>,
     get: Option<Value>,
     set: Option<Value>,
-    writable: Option<bool>,
-    enumerable: Option<bool>,
-    configurable: Option<bool>,
+    pub(crate) writable: Option<bool>,
+    pub(crate) enumerable: Option<bool>,
+    pub(crate) configurable: Option<bool>,
 }
 
 fn broken(trap: &str) -> Unwind {
@@ -61,29 +58,71 @@ impl Engine {
         Ok(Some((target, handler, trap)))
     }
 
-    fn own_descriptor(&mut self, id: ObjId, key: &str) -> Res<Option<Desc>> {
+    fn ensure_own_prototype(&mut self, id: ObjId, key: &str) {
+        if key == "prototype" {
+            self.ensure_prototype(id);
+        }
+    }
+
+    /// A property name as the page sees it: text, or its symbol.
+    pub(crate) fn key_value(&mut self, key: &str) -> Value {
+        if !key.starts_with("@@") {
+            return Value::str(key);
+        }
+        // shortcut: a scan; a table by key if a page uses many symbols.
+        let count = self.heap().len() as ObjId;
+        let known = (0..count).find(|id| {
+            matches!(self.heap().get(*id), Some(Object::Symbol { key: own, .. }) if **own == *key)
+        });
+        Value::Object(known.unwrap_or_else(|| {
+            let (key, description) = (key.into(), "".into());
+            self.heap_mut().alloc(Object::Symbol { key, description })
+        }))
+    }
+
+    /// Defines a plain value on a proxy, as an assignment through it does.
+    pub(crate) fn define_value(&mut self, id: ObjId, key: &str, value: Value) -> Res<bool> {
+        let mut fields = alloc::vec![("value", value)];
+        if self.own_descriptor(id, key)?.is_none() {
+            let on = Value::Bool(true);
+            fields.extend([
+                ("writable", on.clone()),
+                ("enumerable", on.clone()),
+                ("configurable", on),
+            ]);
+        }
+        let descriptor = self.object(&fields);
+        match descriptor {
+            Value::Object(descriptor) => self.define(id, key, descriptor),
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn own_descriptor(&mut self, id: ObjId, key: &str) -> Res<Option<Desc>> {
         let Some((target, handler, trap)) = self.trap(id, "getOwnPropertyDescriptor")? else {
+            self.ensure_own_prototype(id, key);
+            let Some(attr) = self.heap().attributes(id, key) else {
+                return Ok(None);
+            };
             let (get, set) = (self.heap().getter(id, key), self.heap().setter(id, key));
-            let attr = self.heap().attributes(id, key);
             let mut desc = Desc {
-                enumerable: Some(attr.is_none_or(|a| a.enumerable)),
-                configurable: Some(attr.is_none_or(|a| a.configurable)),
+                enumerable: Some(attr.enumerable),
+                configurable: Some(attr.configurable),
                 ..Desc::default()
             };
             if get.is_some() || set.is_some() {
-                (desc.get, desc.set) = (get, set);
-            } else if attr.is_some() || self.all_keys(id)?.iter().any(|own| own == key) {
-                desc.value = Some(self.heap().get_property(id, key));
-                desc.writable = Some(attr.is_none_or(|a| a.writable));
+                desc.get = Some(get.unwrap_or(Value::Undefined));
+                desc.set = Some(set.unwrap_or(Value::Undefined));
             } else {
-                return Ok(None);
+                desc.value = Some(self.heap().get_property(id, key));
+                desc.writable = Some(attr.writable);
             }
             return Ok(Some(desc));
         };
         let Some(trap) = trap else {
             return self.own_descriptor(target, key);
         };
-        let args = alloc::vec![Value::Object(target), Value::str(key)];
+        let args = alloc::vec![Value::Object(target), self.key_value(key)];
         let result = self.call_value(trap, handler, args)?;
         let found = match result {
             Value::Undefined => None,
@@ -144,17 +183,23 @@ impl Engine {
         object
     }
 
-    fn define(&mut self, id: ObjId, key: &str, attributes: ObjId) -> Res<bool> {
+    pub(crate) fn define(&mut self, id: ObjId, key: &str, attributes: ObjId) -> Res<bool> {
         let desc = self.to_desc(attributes)?;
         let Some((target, handler, trap)) = self.trap(id, "defineProperty")? else {
+            self.ensure_own_prototype(id, key);
             let current = self.heap().attributes(id, key);
-            let exists = current.is_some() || self.own_descriptor(id, key)?.is_some();
+            let exists = current.is_some();
+            let was_accessor =
+                self.heap().getter(id, key).is_some() || self.heap().setter(id, key).is_some();
             let refused = match current {
                 Some(attr) if !attr.configurable => {
                     desc.configurable == Some(true)
+                        || desc.enumerable.is_some_and(|new| new != attr.enumerable)
                         || desc.get.is_some()
                         || desc.set.is_some()
-                        || (!attr.writable
+                        || (was_accessor && (desc.value.is_some() || desc.writable.is_some()))
+                        || (!was_accessor
+                            && !attr.writable
                             && (desc.writable == Some(true)
                                 || desc
                                     .value
@@ -166,30 +211,38 @@ impl Engine {
             if refused {
                 return Ok(false);
             }
-            if desc.get.is_some() || desc.set.is_some() {
-                for (function, getter) in [(desc.get, true), (desc.set, false)] {
-                    if let Some(function @ Value::Object(_)) = function {
-                        self.heap_mut().define_accessor(id, key, function, getter);
-                    }
-                }
-                return Ok(true);
-            }
             let keep = |new: Option<bool>, old: fn(Attr) -> bool| {
-                new.unwrap_or_else(|| current.map(old).unwrap_or(exists))
+                new.unwrap_or_else(|| current.is_some_and(old))
             };
             let attr = Attr {
-                writable: keep(desc.writable, |a| a.writable),
+                writable: keep(desc.writable, |a| a.writable) && !was_accessor
+                    || desc.writable == Some(true),
                 enumerable: keep(desc.enumerable, |a| a.enumerable),
                 configurable: keep(desc.configurable, |a| a.configurable),
             };
-            if let Some(value) = desc.value {
-                // Writable for the write itself; the real flags follow.
-                self.heap_mut().set_attributes(id, key, Attr::data());
-                self.heap_mut().set_property(id, key, value);
-            } else if !exists {
-                self.heap_mut().set_property(id, key, Value::Undefined);
+            let mut installed = false;
+            for (function, getter) in [(desc.get, true), (desc.set, false)] {
+                match function {
+                    None | Some(Value::Undefined) => {}
+                    Some(function) if function.typeof_str(self.heap()) == "function" => {
+                        self.heap_mut()
+                            .define_accessor(id, key, function, getter, attr);
+                        installed = true;
+                    }
+                    Some(_) => return Err(type_error("a getter or setter must be a function")),
+                }
             }
-            self.heap_mut().set_attributes(id, key, attr);
+            if installed || (was_accessor && desc.value.is_none() && desc.writable.is_none()) {
+                self.heap_mut().set_attributes(id, key, attr);
+                return Ok(true);
+            }
+            if let Some(value) = desc.value {
+                self.heap_mut().define(id, key, value, attr);
+            } else if !exists || was_accessor {
+                self.heap_mut().define(id, key, Value::Undefined, attr);
+            } else {
+                self.heap_mut().set_attributes(id, key, attr);
+            }
             return Ok(true);
         };
         let Some(trap) = trap else {
@@ -197,7 +250,7 @@ impl Engine {
         };
         let args = alloc::vec![
             Value::Object(target),
-            Value::str(key),
+            self.key_value(key),
             Value::Object(attributes)
         ];
         if !self.call_value(trap, handler, args)?.truthy() {
@@ -217,17 +270,19 @@ impl Engine {
 
     pub(crate) fn has(&mut self, id: ObjId, key: &str) -> Res<bool> {
         let Some((target, handler, trap)) = self.trap(id, "has")? else {
-            return Ok(
-                !matches!(self.heap().get_property(id, key), Value::Undefined)
-                    || self.heap().own_keys(id).iter().any(|name| name == key)
-                    || self.has_accessor(id, key)
-                    || self.heap().attributes(id, key).is_some(),
-            );
+            self.ensure_own_prototype(id, key);
+            if self.heap().find(id, key).is_some() {
+                return Ok(true);
+            }
+            return match self.last_proxy(id) {
+                Some(proxy) => self.has(proxy, key),
+                None => Ok(false),
+            };
         };
         let Some(trap) = trap else {
             return self.has(target, key);
         };
-        let args = alloc::vec![Value::Object(target), Value::str(key)];
+        let args = alloc::vec![Value::Object(target), self.key_value(key)];
         let found = self.call_value(trap, handler, args)?.truthy();
         if !found
             && let Some(real) = self.own_descriptor(target, key)?
@@ -240,15 +295,12 @@ impl Engine {
 
     pub(crate) fn get_from(&mut self, id: ObjId, key: &str, receiver: &Value) -> Res<Value> {
         let Some((target, handler, trap)) = self.trap(id, "get")? else {
-            if let Some(getter) = self.heap().getter(id, key) {
-                return self.call_value(getter, receiver.clone(), Vec::new());
-            }
-            return self.get_property(&Value::Object(id), key);
+            return self.get_through(id, key, receiver);
         };
         let Some(trap) = trap else {
             return self.get_from(target, key, receiver);
         };
-        let args = alloc::vec![Value::Object(target), Value::str(key), receiver.clone()];
+        let args = alloc::vec![Value::Object(target), self.key_value(key), receiver.clone()];
         let value = self.call_value(trap, handler, args)?;
         if let Some(real) = self.own_descriptor(target, key)?
             && real.configurable == Some(false)
@@ -271,36 +323,14 @@ impl Engine {
         receiver: &Value,
     ) -> Res<bool> {
         let Some((target, handler, trap)) = self.trap(id, "set")? else {
-            if let Some(setter) = self.heap().setter(id, key) {
-                self.call_value(setter, receiver.clone(), alloc::vec![value])?;
-                return Ok(true);
-            }
-            if self.heap().attributes(id, key).is_some_and(|a| !a.writable) {
-                return Ok(false);
-            }
-            let &Value::Object(own) = receiver else {
-                return Ok(false);
-            };
-            if own != id && self.proxy(own).is_some() {
-                let descriptor = self.create_object();
-                self.set_property_value(&descriptor, "value", value);
-                let Value::Object(descriptor) = descriptor else {
-                    return Ok(false);
-                };
-                return self.define(own, key, descriptor);
-            }
-            if self.own_descriptor(own, key)?.is_none() && !self.extensible(own)? {
-                return Ok(false);
-            }
-            self.heap_mut().set_property(own, key, value);
-            return Ok(true);
+            return self.set_through(id, key, value, receiver);
         };
         let Some(trap) = trap else {
             return self.set_on(target, key, value, receiver);
         };
         let args = alloc::vec![
             Value::Object(target),
-            Value::str(key),
+            self.key_value(key),
             value.clone(),
             receiver.clone()
         ];
@@ -320,12 +350,13 @@ impl Engine {
 
     pub(crate) fn delete(&mut self, id: ObjId, key: &str) -> Res<bool> {
         let Some((target, handler, trap)) = self.trap(id, "deleteProperty")? else {
+            self.ensure_own_prototype(id, key);
             return Ok(self.heap_mut().delete_property(id, key));
         };
         let Some(trap) = trap else {
             return self.delete(target, key);
         };
-        let args = alloc::vec![Value::Object(target), Value::str(key)];
+        let args = alloc::vec![Value::Object(target), self.key_value(key)];
         let done = self.call_value(trap, handler, args)?.truthy();
         if done
             && let Some(real) = self.own_descriptor(target, key)?
@@ -336,28 +367,12 @@ impl Engine {
         Ok(done)
     }
 
-    /// Every own string key, enumerable or not.
+    /// Every own key, enumerable or not: names first, then symbols.
     pub(crate) fn all_keys(&mut self, id: ObjId) -> Res<Vec<String>> {
         let Some((target, handler, trap)) = self.trap(id, "ownKeys")? else {
-            let mut keys: Vec<String> = match self.heap().get(id) {
-                Some(Object::Plain(plain)) => plain
-                    .props
-                    .iter()
-                    .map(|p| &p.0)
-                    .chain(plain.getters.iter().map(|g| &g.0))
-                    .chain(plain.setters.iter().map(|s| &s.0))
-                    .filter(|key| !key.starts_with("@@"))
-                    .cloned()
-                    .collect(),
-                Some(Object::Array(_)) => {
-                    let mut keys = self.heap().own_keys(id);
-                    keys.push(String::from("length"));
-                    keys
-                }
-                _ => self.heap().own_keys(id),
-            };
-            let mut seen = alloc::collections::BTreeSet::new();
-            keys.retain(|key| seen.insert(key.clone()));
+            self.ensure_prototype(id);
+            let mut keys = self.heap().own_names(id, true);
+            keys.extend(self.heap().own_symbols(id, true));
             return Ok(keys);
         };
         let Some(trap) = trap else {
@@ -397,9 +412,10 @@ impl Engine {
         let mut keys = self.all_keys(id)?;
         let mut kept = Vec::new();
         for key in keys.drain(..) {
-            if self
-                .own_descriptor(id, &key)?
-                .is_some_and(|d| d.enumerable == Some(true))
+            if !key.starts_with("@@")
+                && self
+                    .own_descriptor(id, &key)?
+                    .is_some_and(|d| d.enumerable == Some(true))
             {
                 kept.push(key);
             }
@@ -409,10 +425,8 @@ impl Engine {
 
     pub(crate) fn prototype_of(&mut self, id: ObjId) -> Res<Value> {
         let Some((target, handler, trap)) = self.trap(id, "getPrototypeOf")? else {
-            return Ok(match self.heap().get(id) {
-                Some(Object::Plain(plain)) => plain.prototype.map_or(Value::Null, Value::Object),
-                _ => Value::Null,
-            });
+            let prototype = self.heap().prototype(id);
+            return Ok(prototype.map_or(Value::Null, Value::Object));
         };
         let Some(trap) = trap else {
             return self.prototype_of(target);
@@ -431,27 +445,18 @@ impl Engine {
             if self.prototype_of(id)? == proto {
                 return Ok(true);
             }
-            let Value::Object(mut next) = proto else {
-                // shortcut: a null prototype cannot be installed yet.
-                return Ok(false);
-            };
             if !self.extensible(id)? {
                 return Ok(false);
             }
-            for _ in 0..1000 {
-                if next == id {
-                    return Ok(false);
-                }
-                match self.heap().get(next) {
-                    Some(Object::Plain(plain)) if plain.prototype.is_some() => {
-                        next = plain.prototype.unwrap_or(id);
-                    }
-                    _ => break,
-                }
+            let next = match proto {
+                Value::Object(next) => Some(next),
+                Value::Null => None,
+                _ => return Err(type_error("a prototype is an object or null")),
+            };
+            if next.is_some_and(|next| self.heap().chain(next).any(|other| other == id)) {
+                return Ok(false);
             }
-            if let Value::Object(proto) = proto {
-                self.heap_mut().set_prototype(id, proto);
-            }
+            self.heap_mut().set_prototype(id, next);
             return Ok(true);
         };
         let Some(trap) = trap else {
@@ -515,15 +520,21 @@ impl Engine {
         )
     }
 
-    pub(crate) fn construct_proxy(&mut self, id: ObjId, args: Vec<Value>) -> Res<Value> {
+    pub(crate) fn construct_proxy(
+        &mut self,
+        id: ObjId,
+        args: Vec<Value>,
+        new_target: ObjId,
+    ) -> Res<Value> {
         let Some((target, handler, trap)) = self.trap(id, "construct")? else {
             return Err(type_error("not a constructor"));
         };
         let Some(trap) = trap else {
-            return self.construct(Value::Object(target), args);
+            let new_target = if new_target == id { target } else { new_target };
+            return self.construct_with(Value::Object(target), args, Value::Object(new_target));
         };
         let list = self.array(args);
-        let call = alloc::vec![Value::Object(target), list, Value::Object(id)];
+        let call = alloc::vec![Value::Object(target), list, Value::Object(new_target)];
         match self.call_value(trap, handler, call)? {
             object @ Value::Object(_) => Ok(object),
             _ => Err(broken("construct")),
@@ -535,7 +546,7 @@ impl Engine {
     }
 
     /// The items of an array or array-like.
-    fn list(&mut self, value: Value) -> Res<Vec<Value>> {
+    pub(crate) fn list(&mut self, value: Value) -> Res<Vec<Value>> {
         let Value::Object(id) = value else {
             return Err(type_error("expected an array-like object"));
         };
@@ -563,8 +574,26 @@ fn object(args: &[Value], index: usize) -> Res<ObjId> {
     }
 }
 
-fn key(engine: &Engine, args: &[Value]) -> String {
-    arg(args, 1).to_property_key(engine.heap())
+fn key(engine: &mut Engine, args: &[Value]) -> Res<String> {
+    engine.key_of(&arg(args, 1))
+}
+
+/// Texts have properties too: `Object.keys("ab")`.
+pub(crate) fn names_of(engine: &mut Engine, value: &Value, hidden: bool) -> Res<Vec<String>> {
+    Ok(match value {
+        Value::Object(id) if hidden => engine
+            .all_keys(*id)?
+            .into_iter()
+            .filter(|key| !key.starts_with("@@"))
+            .collect(),
+        Value::Object(id) => engine.enumerable_keys(*id)?,
+        Value::Undefined | Value::Null => return Err(type_error("expected an object")),
+        Value::Str(text) => (0..text.chars().count())
+            .map(|index| alloc::format!("{index}"))
+            .chain(hidden.then(|| String::from("length")))
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// Declares natives whose body works with [`Unwind`] errors.
@@ -595,13 +624,9 @@ natives! {
         Ok(Value::Object(engine.heap_mut().alloc(proxy)))
     }
     revocable(engine, this, args) {
-        let proxy = new_proxy(engine, this, args).map_err(Unwind::Error)?;
+        let proxy = new_proxy(engine, this, args)?;
         let result = engine.create_object();
-        let revoke = engine.heap_mut().alloc(Object::Native {
-            name: String::from("revoke"),
-            function: revoke,
-            props: Vec::new(),
-        });
+        let revoke = engine.heap_mut().alloc_native("revoke", revoke);
         let revoke = Value::Object(revoke);
         engine.set_property_value(&revoke, "proxy", proxy.clone());
         engine.set_property_value(&result, "proxy", proxy);
@@ -618,34 +643,35 @@ natives! {
         Ok(Value::Undefined)
     }
     reflect_get(engine, _, args) {
-        let (id, key) = (object(args, 0)?, key(engine, args));
+        let (id, key) = (object(args, 0)?, key(engine, args)?);
         let receiver = args.get(2).cloned().unwrap_or(Value::Object(id));
         engine.get_from(id, &key, &receiver)
     }
     reflect_set(engine, _, args) {
-        let (id, key) = (object(args, 0)?, key(engine, args));
+        let (id, key) = (object(args, 0)?, key(engine, args)?);
         let receiver = args.get(3).cloned().unwrap_or(Value::Object(id));
         engine.set_on(id, &key, arg(args, 2), &receiver).map(Value::Bool)
     }
     reflect_has(engine, _, args) {
-        let (id, key) = (object(args, 0)?, key(engine, args));
+        let (id, key) = (object(args, 0)?, key(engine, args)?);
         engine.has(id, &key).map(Value::Bool)
     }
     reflect_delete(engine, _, args) {
-        let (id, key) = (object(args, 0)?, key(engine, args));
+        let (id, key) = (object(args, 0)?, key(engine, args)?);
         engine.delete(id, &key).map(Value::Bool)
     }
     reflect_own_keys(engine, _, args) {
         let id = object(args, 0)?;
-        let keys = engine.all_keys(id)?.iter().map(|k| Value::str(k)).collect();
+        let keys = engine.all_keys(id)?;
+        let keys = keys.iter().map(|key| engine.key_value(key)).collect();
         Ok(engine.array(keys))
     }
     reflect_define(engine, _, args) {
-        let (id, key) = (object(args, 0)?, key(engine, args));
+        let (id, key) = (object(args, 0)?, key(engine, args)?);
         engine.define(id, &key, object(args, 2)?).map(Value::Bool)
     }
     object_define(engine, _, args) {
-        let (id, key) = (object(args, 0)?, key(engine, args));
+        let (id, key) = (object(args, 0)?, key(engine, args)?);
         if !engine.define(id, &key, object(args, 2)?)? {
             return Err(type_error(&alloc::format!("cannot redefine `{key}`")));
         }
@@ -655,7 +681,7 @@ natives! {
         let Ok(id) = object(args, 0) else {
             return Ok(Value::Undefined);
         };
-        let key = key(engine, args);
+        let key = key(engine, args)?;
         Ok(match engine.own_descriptor(id, &key)? {
             Some(found) => engine.from_desc(found),
             None => Value::Undefined,
@@ -674,7 +700,6 @@ natives! {
     object_set_prototype(engine, _, args) {
         if let Ok(id) = object(args, 0)
             && !engine.set_prototype_of(id, arg(args, 1))?
-            && engine.proxy(id).is_some()
         {
             return Err(type_error("cannot set the prototype"));
         }
@@ -699,40 +724,64 @@ natives! {
         Ok(arg(args, 0))
     }
     freeze(engine, _, args) {
-        let Ok(id) = object(args, 0) else {
-            return Ok(arg(args, 0));
+        lock(engine, arg(args, 0), true)
+    }
+    seal(engine, _, args) {
+        lock(engine, arg(args, 0), false)
+    }
+    is_frozen(engine, _, args) {
+        is_locked(engine, &arg(args, 0), true).map(Value::Bool)
+    }
+    is_sealed(engine, _, args) {
+        is_locked(engine, &arg(args, 0), false).map(Value::Bool)
+    }
+    define_all(engine, _, args) {
+        let id = object(args, 0)?;
+        define_each(engine, id, &arg(args, 1))?;
+        Ok(Value::Object(id))
+    }
+    create(engine, _, args) {
+        let prototype = match arg(args, 0) {
+            Value::Object(prototype) => Some(prototype),
+            Value::Null => None,
+            _ => return Err(type_error("a prototype is an object or null")),
         };
-        if !engine.prevent_extensions(id)? {
-            return Err(type_error("cannot freeze"));
-        }
-        for key in engine.all_keys(id)? {
-            if engine.proxy(id).is_none() {
-                engine.heap_mut().set_attributes(id, &key, Attr::frozen());
-                continue;
-            }
-            let descriptor = engine.create_object();
-            engine.set_property_value(&descriptor, "writable", Value::Bool(false));
-            engine.set_property_value(&descriptor, "configurable", Value::Bool(false));
-            if let Value::Object(descriptor) = descriptor {
-                engine.define(id, &key, descriptor)?;
-            }
+        let id = engine.heap_mut().alloc_plain();
+        engine.heap_mut().set_prototype(id, prototype);
+        if !matches!(arg(args, 1), Value::Undefined) {
+            define_each(engine, id, &arg(args, 1))?;
         }
         Ok(Value::Object(id))
     }
-    keys(engine, _, args) {
-        let keys = match object(args, 0) {
-            Ok(id) => engine.enumerable_keys(id)?,
-            Err(_) => Vec::new(),
-        };
-        let keys = keys.iter().map(|k| Value::str(k)).collect();
-        Ok(engine.array(keys))
+    descriptors(engine, _, args) {
+        let result = engine.create_object();
+        if let (Ok(id), Value::Object(into)) = (object(args, 0), &result) {
+            for key in engine.all_keys(id)? {
+                if let Some(found) = engine.own_descriptor(id, &key)? {
+                    let found = engine.from_desc(found);
+                    engine.heap_mut().define(*into, &key, found, Attr::data());
+                }
+            }
+        }
+        Ok(result)
     }
-    own_names(engine, _, args) {
+    own_symbols(engine, _, args) {
         let keys = match object(args, 0) {
             Ok(id) => engine.all_keys(id)?,
             Err(_) => Vec::new(),
         };
-        let keys = keys.iter().map(|k| Value::str(k)).collect();
+        let symbols = keys.iter().filter(|key| key.starts_with("@@"));
+        let symbols = symbols.map(|key| engine.key_value(key)).collect();
+        Ok(engine.array(symbols))
+    }
+    keys(engine, _, args) {
+        let keys = names_of(engine, &arg(args, 0), false)?;
+        let keys = keys.iter().map(|key| Value::str(key)).collect();
+        Ok(engine.array(keys))
+    }
+    own_names(engine, _, args) {
+        let keys = names_of(engine, &arg(args, 0), true)?;
+        let keys = keys.iter().map(|key| Value::str(key)).collect();
         Ok(engine.array(keys))
     }
     reflect_apply(engine, _, args) {
@@ -742,21 +791,97 @@ natives! {
     reflect_construct(engine, _, args) {
         let list = engine.list(arg(args, 1))?;
         let callee = arg(args, 0);
-        let new_target = args.get(2).cloned();
-        let result = engine.construct(callee, list)?;
-        if let (Value::Object(id), Some(new_target)) = (&result, new_target)
-            && let Value::Object(prototype) = engine.get_property(&new_target, "prototype")?
-        {
-            engine.heap_mut().set_prototype(*id, prototype);
+        let new_target = arg(args, 2);
+        if new_target != Value::Undefined && !engine.is_constructor(&new_target) {
+            return Err(type_error("new.target is not a constructor"));
         }
-        Ok(result)
+        engine.construct_with(callee, list, new_target)
     }
+}
+
+/// `Object.freeze` and `Object.seal`.
+fn lock(engine: &mut Engine, value: Value, freeze: bool) -> Res<Value> {
+    let Value::Object(id) = value else {
+        return Ok(value);
+    };
+    if !engine.prevent_extensions(id)? {
+        return Err(type_error("cannot lock the object"));
+    }
+    let is_proxy = engine.proxy(id).is_some();
+    for key in engine.all_keys(id)? {
+        if !is_proxy {
+            if let Some(attr) = engine.heap().attributes(id, &key) {
+                let attr = Attr {
+                    writable: attr.writable && !freeze,
+                    configurable: false,
+                    ..attr
+                };
+                engine.heap_mut().set_attributes(id, &key, attr);
+            }
+            continue;
+        }
+        let mut flags = alloc::vec![("configurable", Value::Bool(false))];
+        let is_data = engine
+            .own_descriptor(id, &key)?
+            .is_some_and(|desc| desc.value.is_some());
+        if freeze && is_data {
+            flags.push(("writable", Value::Bool(false)));
+        }
+        if let Value::Object(descriptor) = engine.object(&flags) {
+            engine.define(id, &key, descriptor)?;
+        }
+    }
+    // shortcut: the elements of a sealed array can still be deleted.
+    if freeze && matches!(engine.heap().get(id), Some(Object::Array(_))) {
+        engine.heap_mut().freeze_array(id);
+    }
+    Ok(value)
+}
+
+fn is_locked(engine: &mut Engine, value: &Value, frozen: bool) -> Res<bool> {
+    let &Value::Object(id) = value else {
+        return Ok(true);
+    };
+    if engine.extensible(id)? {
+        return Ok(false);
+    }
+    if engine.heap().is_frozen_array(id) {
+        return Ok(true);
+    }
+    for key in engine.all_keys(id)? {
+        if let Some(desc) = engine.own_descriptor(id, &key)?
+            && (desc.configurable == Some(true) || (frozen && desc.writable == Some(true)))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Defines on `id` the descriptors found in `source`.
+fn define_each(engine: &mut Engine, id: ObjId, source: &Value) -> Res<()> {
+    let &Value::Object(from) = source else {
+        return Err(type_error("expected an object with descriptors"));
+    };
+    for key in engine.all_keys(from)? {
+        let listed = engine.own_descriptor(from, &key)?;
+        if listed.is_none_or(|desc| desc.enumerable != Some(true)) {
+            continue;
+        }
+        let Value::Object(attributes) = engine.get_property(source, &key)? else {
+            return Err(type_error("a property descriptor is an object"));
+        };
+        if !engine.define(id, &key, attributes)? {
+            return Err(type_error(&alloc::format!("cannot redefine `{key}`")));
+        }
+    }
+    Ok(())
 }
 
 /// Adds `Proxy` and `Reflect`, and routes the matching `Object` statics through
 /// the internal methods so that they consult traps.
 pub(crate) fn install(engine: &mut Engine, object_object: &Value) {
-    let statics: [(&str, NativeFn); 9] = [
+    let statics: [(&str, NativeFn); 16] = [
         ("keys", keys),
         ("getOwnPropertyNames", own_names),
         ("defineProperty", object_define),
@@ -766,6 +891,13 @@ pub(crate) fn install(engine: &mut Engine, object_object: &Value) {
         ("preventExtensions", object_prevent),
         ("isExtensible", is_extensible),
         ("freeze", freeze),
+        ("seal", seal),
+        ("isFrozen", is_frozen),
+        ("isSealed", is_sealed),
+        ("create", create),
+        ("defineProperties", define_all),
+        ("getOwnPropertyDescriptors", descriptors),
+        ("getOwnPropertySymbols", own_symbols),
     ];
     for (name, function) in statics {
         engine.define_method(object_object, name, function);

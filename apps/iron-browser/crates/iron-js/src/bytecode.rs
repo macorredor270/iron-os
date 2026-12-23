@@ -5,12 +5,13 @@
 //! is written for clarity and correctness first. Every jump is relative and
 //! counted in instructions, not bytes.
 
-use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// One instruction.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
     /// `++` and `--`, which keep a BigInt a BigInt.
     Inc,
@@ -42,6 +43,8 @@ pub enum Op {
     GetGlobal(u32),
     SetGlobal(u32),
     DefineGlobal(u32),
+    /// A script-level `var`: exists as `undefined` until it gets a value.
+    DeclareGlobal(u32),
 
     // ---- functions and objects
     /// Build a closure from a function prototype constant, capturing the
@@ -91,20 +94,42 @@ pub enum Op {
     LoopNext(u32),
     /// Leave the current iteration environment.
     LoopExit,
-    /// Push the parent prototype (`super`).
-    SuperBase,
-    /// Pop a key and read it from the parent prototype with `this` as receiver.
+    /// `[this, key] -> [value]`: read `super[key]` for the method being run.
     SuperGet,
-    /// Call the parent constructor: `super(...)` with `n` plain arguments.
-    SuperCall(u8),
-    /// Make the class object on the stack inherit from the parent on top.
-    ClassExtend,
+    /// `[this, key, value] -> [value]`: `super[key] = value`.
+    SuperSet,
+    /// Push the constructor `super(…)` calls.
+    SuperCtor,
+    /// `[constructor, arguments] -> [this]`: run `super(…)`.
+    SuperCall,
+    /// `[this] -> [result]`: run the field initialisers of the constructor's
+    /// class.
+    InitFields,
+    /// `[class, parent?] -> [class]`: link a class to its parent, if it has
+    /// one, and to its prototype.
+    DefineClass(bool),
+    /// Push the strings of a tagged template and jump over their creation, if
+    /// this one ran before.
+    TagCached(i32),
+    /// `[strings, raw strings] -> [strings]`: the first argument of a tag.
+    TagStrings,
+    /// `[object, prototype] -> [object]`: `{ __proto__: … }`.
+    ObjectProto,
+    /// `[object, key, function] -> [object]`: a method, enumerable in object
+    /// literals and not in classes.
+    DefineMethod(bool),
+    /// `[iterable] -> [array]`: at most `n` items, for `[a, b] = …`.
+    IterTake(u16),
+    /// Ends the iterator of a loop left early: `hops` environments up.
+    IterClose(u16, u16),
+    /// Read a global, `undefined` when there is none (`typeof x`).
+    GetGlobalOrUndefined(u32),
     /// Like `SetProp`, but a read-only property is an error (strict mode).
     SetPropStrict,
     /// Pop a function and a key, install it as that property's getter.
-    DefineGetter,
+    DefineGetter(bool),
     /// Same, as a setter.
-    DefineSetter,
+    DefineSetter(bool),
     /// `[object, source] -> [object]`: copy own enumerable properties.
     ObjectAssign,
 
@@ -113,14 +138,13 @@ pub enum Op {
     Call(u8),
     /// `[this, callee, args…] -> [result]`
     CallMethod(u8),
-    /// Same as [`Op::Call`], but with `plain` fixed arguments followed by
-    /// `spread` arrays (`plain + spread` values on the stack).
-    CallSpread(u8, u8),
-    /// Same as [`Op::CallMethod`], with spreads.
-    CallMethodSpread(u8, u8),
+    /// `[callee, array] -> [result]`, for calls with spreads.
+    CallSpread,
+    /// `[this, callee, array] -> [result]`
+    CallMethodSpread,
     /// `[callee, args…] -> [object]`
     New(u8),
-    NewSpread(u8, u8),
+    NewSpread,
     Return,
     Throw,
 
@@ -180,24 +204,40 @@ pub enum Op {
 pub enum Constant {
     BigInt(i128),
     Number(f64),
-    Str(String),
-    Function(Box<FunctionProto>),
+    Str(Rc<str>),
+    Function(Rc<FunctionProto>),
 }
 
 /// A function body ready to be turned into a closure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionProto {
-    pub chunk: Chunk,
+    pub chunk: Rc<Chunk>,
     pub is_arrow: bool,
     pub is_generator: bool,
     pub is_async: bool,
+    /// Only `new` may call it.
+    pub is_class: bool,
+    /// A class that extends another: `this` exists once `super()` returns.
+    pub is_derived: bool,
+    /// Strict functions get `this` as it was passed.
+    pub strict: bool,
+    /// The body reads `arguments`, which is built only then.
+    pub uses_arguments: bool,
+    /// What `length` says.
+    pub length: u16,
+    /// Which parameter collects the remaining arguments.
+    pub rest: Option<u16>,
+    /// The slot that holds the function itself, for its own name.
+    pub itself: Option<u16>,
 }
 
 /// Environment a `for (let …)` head creates for each iteration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoopEnv {
-    /// Slots the iteration environment reserves.
-    pub size: u16,
+    /// First slot of the iteration environment.
+    pub start: u16,
+    /// The slot after its last one.
+    pub end: u16,
     /// (slot in the new environment, slot in the previous one).
     pub copy: Vec<(u16, u16)>,
 }
@@ -215,6 +255,8 @@ pub struct Chunk {
     pub name: Option<String>,
     /// Slots that hold `let`/`const` bindings, which start in the TDZ.
     pub let_slots: Vec<u16>,
+    /// Where each string constant is.
+    strings: BTreeMap<Rc<str>, u32>,
 }
 
 impl Chunk {
@@ -258,19 +300,18 @@ impl Chunk {
 
     /// Add a string constant, reusing an existing one.
     pub fn string(&mut self, value: &str) -> u32 {
-        for (index, constant) in self.constants.iter().enumerate() {
-            if let Constant::Str(existing) = constant
-                && existing == value
-            {
-                return index as u32;
-            }
+        if let Some(index) = self.strings.get(value) {
+            return *index;
         }
-        self.constants.push(Constant::Str(String::from(value)));
-        (self.constants.len() - 1) as u32
+        let text: Rc<str> = Rc::from(value);
+        let index = self.constants.len() as u32;
+        self.constants.push(Constant::Str(text.clone()));
+        self.strings.insert(text, index);
+        index
     }
 
     pub fn function(&mut self, proto: FunctionProto) -> u32 {
-        self.constants.push(Constant::Function(Box::new(proto)));
+        self.constants.push(Constant::Function(Rc::new(proto)));
         (self.constants.len() - 1) as u32
     }
 
@@ -280,6 +321,7 @@ impl Chunk {
         let offset = target as i32 - (at as i32 + 1);
         match &mut self.code[at] {
             Op::Jump(operand)
+            | Op::TagCached(operand)
             | Op::JumpIfFalse(operand)
             | Op::JumpIfTrue(operand)
             | Op::JumpIfNullish(operand)

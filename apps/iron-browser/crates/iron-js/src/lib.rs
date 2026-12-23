@@ -13,17 +13,24 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod array;
 pub mod ast;
 pub mod bigint;
 pub mod bytecode;
+mod collections;
 pub mod compiler;
 mod date;
+mod json;
 pub mod lexer;
 pub mod math;
+mod number;
+mod object;
 pub mod parser;
 mod proxy;
 pub mod regex;
+mod regex_data;
 pub mod stdlib;
+mod strings;
 pub mod typed;
 pub mod value;
 pub mod vm;

@@ -1,0 +1,751 @@
+//! `Array`. Every method reads the receiver through [`length_of`] and
+//! [`item`], and changes it through [`resize`], so all work on array-likes.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::{format, vec};
+
+use crate::JsError;
+use crate::object::write;
+use crate::stdlib::{argument, constructor, fail, is_callable, list_of, make_array};
+use crate::value::{IterState, Object, Proto, Value, same_value_zero, strict_equals};
+use crate::vm::{Engine, NativeFn};
+
+type Res = Result<Value, JsError>;
+
+/// What pages may build before it counts as running away.
+const MAX_LENGTH: usize = 50_000_000;
+
+fn is_array(engine: &Engine, value: &Value) -> bool {
+    matches!(value, Value::Object(id)
+        if matches!(engine.heap().get(*id), Some(Object::Array(_))))
+}
+
+/// Changes the elements of `this`; an array-like gets them written back.
+fn resize<T>(
+    engine: &mut Engine,
+    this: &Value,
+    change: impl FnOnce(&mut Vec<Value>) -> T,
+) -> Result<T, JsError> {
+    if let Value::Object(id) = this
+        && is_array(engine, this)
+    {
+        if engine.heap().is_frozen_array(*id) {
+            return fail("TypeError: Cannot change a frozen array");
+        }
+        if let Some(items) = engine.heap_mut().array_mut(*id) {
+            return Ok(change(items));
+        }
+    }
+    let before = list_of(engine, this)?;
+    let mut items = before.clone();
+    let result = change(&mut items);
+    for (index, value) in items.iter().enumerate() {
+        if before.get(index) != Some(value) {
+            write(engine, this, &format!("{index}"), value.clone())?;
+        }
+    }
+    if let Value::Object(id) = this {
+        for index in items.len()..before.len() {
+            let done = engine.delete(*id, &format!("{index}"));
+            done.map_err(|unwind| engine.js_error(unwind))?;
+        }
+    }
+    write(engine, this, "length", Value::Number(items.len() as f64))?;
+    Ok(result)
+}
+
+pub(crate) fn length_of(engine: &mut Engine, this: &Value) -> Result<usize, JsError> {
+    if let Value::Object(id) = this
+        && let Some(Object::Array(items)) = engine.heap().get(*id)
+    {
+        return Ok(items.len());
+    }
+    let length = engine.read(this, "length")?;
+    let length = engine.number_of(&length)?;
+    if length > MAX_LENGTH as f64 {
+        return fail("RangeError: Invalid array length");
+    }
+    Ok(length as usize)
+}
+
+/// Reads one element now: a callback may have changed the array.
+fn item(engine: &mut Engine, this: &Value, index: usize) -> Res {
+    if let Value::Object(id) = this
+        && let Some(Object::Array(items)) = engine.heap().get(*id)
+    {
+        return Ok(items.get(index).cloned().unwrap_or(Value::Undefined));
+    }
+    engine.read(this, &format!("{index}"))
+}
+
+/// A whole-number argument, truncated; infinities stay at the ends.
+pub(crate) fn integer(
+    engine: &mut Engine,
+    args: &[Value],
+    index: usize,
+    default: f64,
+) -> Result<f64, JsError> {
+    match args.get(index) {
+        None | Some(Value::Undefined) => Ok(default),
+        Some(value) => {
+            let number = engine.number_of(value)?;
+            Ok(if number.is_nan() {
+                0.0
+            } else {
+                crate::math::trunc(number)
+            })
+        }
+    }
+}
+
+/// A position that may count from the end.
+pub(crate) fn position(
+    engine: &mut Engine,
+    args: &[Value],
+    index: usize,
+    length: usize,
+    default: usize,
+) -> Result<usize, JsError> {
+    let at = integer(engine, args, index, default as f64)?;
+    let at = if at < 0.0 { at + length as f64 } else { at };
+    Ok(at.clamp(0.0, length as f64) as usize)
+}
+
+fn callback(engine: &Engine, args: &[Value]) -> Res {
+    crate::stdlib::callback(engine, args, 0)
+}
+
+/// Calls `callback(item, index, array)` for each index until `step` says stop.
+fn walk(
+    engine: &mut Engine,
+    this: &Value,
+    args: &[Value],
+    backwards: bool,
+    mut step: impl FnMut(&Engine, usize, &Value, Value) -> bool,
+) -> Result<(), JsError> {
+    let function = callback(engine, args)?;
+    let receiver = argument(args, 1);
+    let length = length_of(engine, this)?;
+    for count in 0..length {
+        let index = if backwards { length - 1 - count } else { count };
+        let value = item(engine, this, index)?;
+        let result = engine.call_function(
+            function.clone(),
+            receiver.clone(),
+            vec![value.clone(), Value::Number(index as f64), this.clone()],
+        )?;
+        if !step(engine, index, &value, result) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------- resizing
+
+fn push(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = resize(engine, &this, |items| {
+        items.extend_from_slice(args);
+        items.len()
+    })?;
+    Ok(Value::Number(length as f64))
+}
+
+fn pop(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    Ok(resize(engine, &this, Vec::pop)?.unwrap_or(Value::Undefined))
+}
+
+fn shift(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    resize(engine, &this, |items| {
+        if items.is_empty() {
+            Value::Undefined
+        } else {
+            items.remove(0)
+        }
+    })
+}
+
+fn unshift(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = resize(engine, &this, |items| {
+        items.splice(0..0, args.iter().cloned());
+        items.len()
+    })?;
+    Ok(Value::Number(length as f64))
+}
+
+/// The range and the new items of `splice(start, count, …items)`.
+fn cut<'a>(
+    engine: &mut Engine,
+    args: &'a [Value],
+    length: usize,
+) -> Result<(core::ops::Range<usize>, &'a [Value]), JsError> {
+    let start = position(engine, args, 0, length, 0)?;
+    let count = match args.len() {
+        0 => 0,
+        1 => length - start,
+        _ => integer(engine, args, 1, 0.0)?.clamp(0.0, (length - start) as f64) as usize,
+    };
+    Ok((start..start + count, args.get(2..).unwrap_or(&[])))
+}
+
+fn splice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = length_of(engine, &this)?;
+    let (range, new) = cut(engine, args, length)?;
+    let removed = resize(engine, &this, |items| {
+        // Converting the arguments may have run page code that shrank it.
+        let range = range.start.min(items.len())..range.end.min(items.len());
+        items.splice(range, new.iter().cloned()).collect()
+    })?;
+    Ok(make_array(engine, removed))
+}
+
+fn reverse(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    resize(engine, &this, |items| items.reverse())?;
+    Ok(this)
+}
+
+fn fill(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = length_of(engine, &this)?;
+    let start = position(engine, args, 1, length, 0)?;
+    let end = position(engine, args, 2, length, length)?;
+    let value = argument(args, 0);
+    resize(engine, &this, |items| {
+        if let Some(items) = items.get_mut(start..end.max(start)) {
+            items.fill(value);
+        }
+    })?;
+    Ok(this)
+}
+
+fn copy_within(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = length_of(engine, &this)?;
+    let target = position(engine, args, 0, length, 0)?;
+    let start = position(engine, args, 1, length, 0)?;
+    let end = position(engine, args, 2, length, length)?;
+    resize(engine, &this, |items| {
+        let copied = items.get(start..end.max(start)).unwrap_or(&[]).to_vec();
+        for (slot, value) in items.iter_mut().skip(target).zip(copied) {
+            *slot = value;
+        }
+    })?;
+    Ok(this)
+}
+
+/// A stable merge sort: the comparison may run page code, so it cannot be a
+/// `sort_by` closure. `undefined` always goes last.
+fn sorted(engine: &mut Engine, values: Vec<Value>, args: &[Value]) -> Result<Vec<Value>, JsError> {
+    let comparator = argument(args, 0);
+    let total = values.len();
+    let mut values: Vec<Value> = values
+        .into_iter()
+        .filter(|value| !matches!(value, Value::Undefined))
+        .collect();
+    if matches!(comparator, Value::Undefined) {
+        let mut keyed = Vec::with_capacity(values.len());
+        for value in values {
+            keyed.push((engine.text_of(&value)?, value));
+        }
+        keyed.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+        values = keyed.into_iter().map(|(_, value)| value).collect();
+    } else {
+        callback(engine, args)?;
+        let mut width = 1;
+        while width < values.len() {
+            let mut merged = Vec::with_capacity(values.len());
+            for pair in values.chunks(width * 2) {
+                let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+                while let ([first, left_rest @ ..], [second, right_rest @ ..]) = (left, right) {
+                    let order = engine.call_function(
+                        comparator.clone(),
+                        Value::Undefined,
+                        vec![first.clone(), second.clone()],
+                    )?;
+                    if engine.number_of(&order)? > 0.0 {
+                        merged.push(second.clone());
+                        right = right_rest;
+                    } else {
+                        merged.push(first.clone());
+                        left = left_rest;
+                    }
+                }
+                merged.extend_from_slice(left);
+                merged.extend_from_slice(right);
+            }
+            values = merged;
+            width *= 2;
+        }
+    }
+    values.resize(total, Value::Undefined);
+    Ok(values)
+}
+
+fn sort(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let values = list_of(engine, &this)?;
+    let values = sorted(engine, values, args)?;
+    resize(engine, &this, |items| *items = values)?;
+    Ok(this)
+}
+
+// -------------------------------------------------------------------- copying
+
+fn to_sorted(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let values = list_of(engine, &this)?;
+    let values = sorted(engine, values, args)?;
+    Ok(make_array(engine, values))
+}
+
+fn to_reversed(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    let mut values = list_of(engine, &this)?;
+    values.reverse();
+    Ok(make_array(engine, values))
+}
+
+fn to_spliced(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let mut values = list_of(engine, &this)?;
+    let (range, items) = cut(engine, args, values.len())?;
+    values.splice(range, items.iter().cloned());
+    Ok(make_array(engine, values))
+}
+
+fn with(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let mut values = list_of(engine, &this)?;
+    let at = integer(engine, args, 0, 0.0)?;
+    let at = if at < 0.0 {
+        at + values.len() as f64
+    } else {
+        at
+    };
+    if !(0.0..values.len() as f64).contains(&at) {
+        return fail("RangeError: Invalid index");
+    }
+    values[at as usize] = argument(args, 1);
+    Ok(make_array(engine, values))
+}
+
+fn slice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let values = list_of(engine, &this)?;
+    let start = position(engine, args, 0, values.len(), 0)?;
+    let end = position(engine, args, 1, values.len(), values.len())?;
+    let part = values.get(start..end.max(start)).unwrap_or(&[]).to_vec();
+    Ok(make_array(engine, part))
+}
+
+/// Whether `concat` adds the elements of a value instead of the value.
+fn spreads(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
+    if !engine.is_object(value) {
+        return Ok(false);
+    }
+    Ok(match engine.read(value, "@@isConcatSpreadable")? {
+        Value::Undefined => is_array(engine, value),
+        chosen => chosen.truthy(),
+    })
+}
+
+fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let mut values = list_of(engine, &this)?;
+    for value in args {
+        if spreads(engine, value)? {
+            values.extend(list_of(engine, value)?);
+        } else {
+            values.push(value.clone());
+        }
+    }
+    Ok(make_array(engine, values))
+}
+
+fn flatten(
+    engine: &Engine,
+    value: &Value,
+    depth: f64,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    if out.len() > MAX_LENGTH {
+        return fail("RangeError: Invalid array length");
+    }
+    if let Value::Object(id) = value
+        && let Some(Object::Array(items)) = engine.heap().get(*id)
+        && depth >= 1.0
+    {
+        for value in items {
+            flatten(engine, value, depth - 1.0, out)?;
+        }
+    } else {
+        out.push(value.clone());
+    }
+    Ok(())
+}
+
+fn flat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    // An array that contains itself never ends; no real data nests this much.
+    let depth = integer(engine, args, 0, 1.0)?.min(1_000.0);
+    let mut out = Vec::new();
+    for value in list_of(engine, &this)? {
+        flatten(engine, &value, depth, &mut out)?;
+    }
+    Ok(make_array(engine, out))
+}
+
+fn flat_map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let mut mapped = Vec::new();
+    walk(engine, &this, args, false, |_, _, _, result| {
+        mapped.push(result);
+        true
+    })?;
+    let mut out = Vec::new();
+    for value in mapped {
+        flatten(engine, &value, 1.0, &mut out)?;
+    }
+    Ok(make_array(engine, out))
+}
+
+fn map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let mut out = Vec::new();
+    walk(engine, &this, args, false, |_, _, _, result| {
+        out.push(result);
+        true
+    })?;
+    Ok(make_array(engine, out))
+}
+
+fn filter(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let mut out = Vec::new();
+    walk(engine, &this, args, false, |_, _, value, result| {
+        if result.truthy() {
+            out.push(value.clone());
+        }
+        true
+    })?;
+    Ok(make_array(engine, out))
+}
+
+// -------------------------------------------------------------------- reading
+
+fn for_each(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    walk(engine, &this, args, false, |_, _, _, _| true)?;
+    Ok(Value::Undefined)
+}
+
+fn some(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let mut found = false;
+    walk(engine, &this, args, false, |_, _, _, result| {
+        found = result.truthy();
+        !found
+    })?;
+    Ok(Value::Bool(found))
+}
+
+fn every(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let mut all = true;
+    walk(engine, &this, args, false, |_, _, _, result| {
+        all = result.truthy();
+        all
+    })?;
+    Ok(Value::Bool(all))
+}
+
+fn search(
+    engine: &mut Engine,
+    this: &Value,
+    args: &[Value],
+    backwards: bool,
+) -> Result<Option<(usize, Value)>, JsError> {
+    let mut found = None;
+    walk(engine, this, args, backwards, |_, index, value, result| {
+        if result.truthy() {
+            found = Some((index, value.clone()));
+        }
+        found.is_none()
+    })?;
+    Ok(found)
+}
+
+/// `find` and `findLast` give the element; the `…Index` pair, its place.
+fn find<const LAST: bool, const INDEX: bool>(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Res {
+    Ok(match search(engine, &this, args, LAST)? {
+        Some((index, _)) if INDEX => Value::Number(index as f64),
+        Some((_, value)) => value,
+        None if INDEX => Value::Number(-1.0),
+        None => Value::Undefined,
+    })
+}
+
+fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let function = callback(engine, args)?;
+    let length = length_of(engine, &this)?;
+    let mut order = 0..length;
+    let place = |count: usize| if RIGHT { length - 1 - count } else { count };
+    let mut total = match args.get(1) {
+        Some(value) => value.clone(),
+        None => match order.next() {
+            Some(first) => item(engine, &this, place(first))?,
+            None => {
+                return fail("TypeError: Reduce of empty array with no initial value");
+            }
+        },
+    };
+    for count in order {
+        let index = place(count);
+        let value = item(engine, &this, index)?;
+        total = engine.call_function(
+            function.clone(),
+            Value::Undefined,
+            vec![total, value, Value::Number(index as f64), this.clone()],
+        )?;
+    }
+    Ok(total)
+}
+
+fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = length_of(engine, &this)?;
+    let start = position(engine, args, 1, length, 0)?;
+    let needle = argument(args, 0);
+    for index in start..length {
+        if strict_equals(&item(engine, &this, index)?, &needle) {
+            return Ok(Value::Number(index as f64));
+        }
+    }
+    Ok(Value::Number(-1.0))
+}
+
+fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = length_of(engine, &this)?;
+    let last = match args.len() {
+        0 | 1 => length as f64 - 1.0,
+        _ => integer(engine, args, 1, 0.0)?,
+    };
+    let end = if last < 0.0 && args.len() > 1 {
+        last + length as f64 + 1.0
+    } else {
+        last + 1.0
+    };
+    let end = end.clamp(0.0, length as f64) as usize;
+    let needle = argument(args, 0);
+    for index in (0..end).rev() {
+        if strict_equals(&item(engine, &this, index)?, &needle) {
+            return Ok(Value::Number(index as f64));
+        }
+    }
+    Ok(Value::Number(-1.0))
+}
+
+fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = length_of(engine, &this)?;
+    let start = position(engine, args, 1, length, 0)?;
+    let needle = argument(args, 0);
+    for index in start..length {
+        if same_value_zero(&item(engine, &this, index)?, &needle) {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
+}
+
+fn at(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let index = integer(engine, args, 0, 0.0)?;
+    let length = length_of(engine, &this)? as f64;
+    let index = if index < 0.0 { index + length } else { index };
+    if (0.0..length).contains(&index) {
+        item(engine, &this, index as usize)
+    } else {
+        Ok(Value::Undefined)
+    }
+}
+
+/// The text between `separator`s; an array inside itself adds nothing.
+fn joined(engine: &mut Engine, this: &Value, separator: &str) -> Res {
+    if let Value::Object(id) = this {
+        if engine.joining.contains(id) {
+            return Ok(Value::str(""));
+        }
+        engine.joining.push(*id);
+    }
+    let text = join_items(engine, this, separator);
+    if matches!(this, Value::Object(_)) {
+        engine.joining.pop();
+    }
+    text.map(|text| Value::str(&text))
+}
+
+fn join_items(engine: &mut Engine, this: &Value, separator: &str) -> Result<String, JsError> {
+    let mut text = String::new();
+    for index in 0..length_of(engine, this)? {
+        if index > 0 {
+            text.push_str(separator);
+        }
+        let value = item(engine, this, index)?;
+        if !value.is_nullish() {
+            text.push_str(&engine.text_of(&value)?);
+        }
+    }
+    Ok(text)
+}
+
+fn join(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let separator = match argument(args, 0) {
+        Value::Undefined => String::from(","),
+        value => engine.text_of(&value)?,
+    };
+    joined(engine, &this, &separator)
+}
+
+fn to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    joined(engine, &this, ",")
+}
+
+fn keys(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    let keys = 0..length_of(engine, &this)?;
+    let keys = keys.map(|index| Value::Number(index as f64)).collect();
+    Ok(engine.iterator_over(keys))
+}
+
+fn values(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    if let Value::Object(id) = this
+        && is_array(engine, &this)
+    {
+        let state = Object::Iterator(IterState::Array(id, 0));
+        return Ok(Value::Object(engine.heap_mut().alloc(state)));
+    }
+    let values = list_of(engine, &this)?;
+    Ok(engine.iterator_over(values))
+}
+
+fn entries(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    let mut pairs = Vec::new();
+    for (index, value) in list_of(engine, &this)?.into_iter().enumerate() {
+        pairs.push(make_array(engine, vec![Value::Number(index as f64), value]));
+    }
+    Ok(engine.iterator_over(pairs))
+}
+
+// ------------------------------------------------------------------- statics
+
+fn make(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    let [Value::Number(length)] = args else {
+        return Ok(make_array(engine, args.to_vec()));
+    };
+    if *length < 0.0 || *length > MAX_LENGTH as f64 || crate::math::trunc(*length) != *length {
+        return fail("RangeError: Invalid array length");
+    }
+    Ok(make_array(engine, vec![Value::Undefined; *length as usize]))
+}
+
+fn array_check(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    let mut value = argument(args, 0);
+    while let Value::Object(id) = value
+        && let Some((target, _)) = engine.proxy(id)
+    {
+        value = Value::Object(target);
+    }
+    Ok(Value::Bool(is_array(engine, &value)))
+}
+
+/// `items` as an object of class `this`, when it is not plain `Array`.
+fn made<const TYPED: bool>(engine: &mut Engine, class: Value, items: Vec<Value>) -> Res {
+    let array = make_array(engine, items);
+    if class == engine.global_value("Array") || !engine.is_constructor(&class) {
+        return Ok(array);
+    }
+    let args = if TYPED {
+        vec![array.clone()]
+    } else {
+        Vec::new()
+    };
+    let result = engine
+        .construct(class, args)
+        .map_err(|unwind| engine.js_error(unwind))?;
+    if !TYPED {
+        let items = list_of(engine, &array)?;
+        for (index, value) in items.iter().enumerate() {
+            write(engine, &result, &format!("{index}"), value.clone())?;
+        }
+        write(engine, &result, "length", Value::Number(items.len() as f64))?;
+    }
+    Ok(result)
+}
+
+/// `Array.from` and the one of typed arrays.
+pub(crate) fn from<const TYPED: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let source = argument(args, 0);
+    let function = match argument(args, 1) {
+        Value::Undefined => None,
+        value if is_callable(engine, &value) => Some(value),
+        _ => return callback(engine, &[argument(args, 1)]),
+    };
+    let mut items = if engine.read(&source, "@@iterator")?.is_nullish() {
+        list_of(engine, &source)?
+    } else {
+        engine.iterate_values(&source)?
+    };
+    if let Some(function) = function {
+        for (index, item) in items.iter_mut().enumerate() {
+            let passed = vec![item.clone(), Value::Number(index as f64)];
+            *item = engine.call_function(function.clone(), argument(args, 2), passed)?;
+        }
+    }
+    made::<TYPED>(engine, this, items)
+}
+
+pub(crate) fn of<const TYPED: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    made::<TYPED>(engine, this, args.to_vec())
+}
+
+pub(crate) fn install(engine: &mut Engine) {
+    let statics: &[(&str, NativeFn)] = &[
+        ("from", from::<false>),
+        ("isArray", array_check),
+        ("of", of::<false>),
+    ];
+    constructor(engine, "Array", make, Proto::Array, METHODS, statics);
+    let id = Proto::Array.id();
+    let values = engine.heap().get_property(id, "values");
+    engine
+        .heap_mut()
+        .set_hidden_property(id, "@@iterator", values);
+    crate::collections::species(engine, "Array");
+}
+
+const METHODS: &[(&str, NativeFn)] = &[
+    ("keys", keys),
+    ("values", values),
+    ("entries", entries),
+    ("push", push),
+    ("pop", pop),
+    ("shift", shift),
+    ("unshift", unshift),
+    ("join", join),
+    ("slice", slice),
+    ("indexOf", index_of),
+    ("lastIndexOf", last_index_of),
+    ("includes", includes),
+    ("reverse", reverse),
+    ("concat", concat),
+    ("map", map),
+    ("filter", filter),
+    ("forEach", for_each),
+    ("reduce", reduce::<false>),
+    ("reduceRight", reduce::<true>),
+    ("sort", sort),
+    ("splice", splice),
+    ("find", find::<false, false>),
+    ("findIndex", find::<false, true>),
+    ("findLast", find::<true, false>),
+    ("findLastIndex", find::<true, true>),
+    ("some", some),
+    ("every", every),
+    ("at", at),
+    ("fill", fill),
+    ("copyWithin", copy_within),
+    ("flat", flat),
+    ("flatMap", flat_map),
+    ("toReversed", to_reversed),
+    ("toSorted", to_sorted),
+    ("toSpliced", to_spliced),
+    ("with", with),
+    ("toString", to_string),
+    ("toLocaleString", to_string),
+];

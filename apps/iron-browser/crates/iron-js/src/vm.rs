@@ -1,15 +1,16 @@
 //! Stack virtual machine and the public engine entry point.
 //!
-//! Each frame keeps its own operand stack and environment, so a call is a
-//! recursion in Rust rather than a manual frame array. Exception handlers are a
-//! stack of `(instruction, stack length)` pairs: a `throw` unwinds the innermost
-//! handler of the current frame, and if there is none the frame returns the
-//! thrown value to its caller.
+//! What a call needs lives in a [`Frame`], which a generator or an async
+//! function keeps while it is paused. Calls between JavaScript functions stack
+//! frames in a list; only built-ins that call back recurse in Rust. A `throw`
+//! lands in the innermost handler of the running frame, and without one it goes
+//! to the caller.
 //!
 //! Two limits keep hostile scripts in check: a step budget and a call-depth
 //! limit. Neither can be disabled from JavaScript.
 
 use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -17,10 +18,11 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::JsError;
-use crate::bytecode::{Chunk, Constant, Op};
+use crate::bytecode::{Chunk, Constant, LoopEnv, Op};
 use crate::math;
 use crate::value::{
-    Attr, Heap, ObjId, Object, PlainObject, ScopeEnv, Value, loose_equals, strict_equals,
+    Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value,
+    loose_equals, strict_equals,
 };
 
 /// Resource limits of an [`Engine`].
@@ -42,25 +44,13 @@ impl Default for Limits {
 /// Native function callable from JavaScript.
 pub type NativeFn = fn(&mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError>;
 
-/// Why a frame stopped before producing a value.
-/// A generator body paused at `ip`.
-struct GeneratorState {
-    chunk: Rc<Chunk>,
-    env: Rc<ScopeEnv>,
-    ip: usize,
-    stack: Vec<Value>,
-    handlers: Vec<Handler>,
-    /// `yield*` is currently delegating to this iterator.
-    delegate: Option<Value>,
-    /// Completion that was in progress when the generator was suspended.
-    completion: Option<Completion>,
-}
-
 #[derive(Clone, Debug)]
 struct Handler {
     target: usize,
     stack_len: usize,
     is_finally: bool,
+    env: Rc<ScopeEnv>,
+    completions: usize,
 }
 
 /// An abrupt completion travelling through `finally` blocks.
@@ -68,6 +58,209 @@ struct Handler {
 enum Completion {
     Return(Value),
     Throw(Value),
+}
+
+impl Completion {
+    fn value(&self) -> &Value {
+        match self {
+            Completion::Return(value) | Completion::Throw(value) => value,
+        }
+    }
+}
+
+/// One activation of a function: everything needed to go on running it.
+#[derive(Debug)]
+pub struct Frame {
+    chunk: Rc<Chunk>,
+    env: Rc<ScopeEnv>,
+    ip: usize,
+    stack: Vec<Value>,
+    handlers: Vec<Handler>,
+    /// What the `finally` block about to start has to continue with.
+    pending: Option<Completion>,
+    /// The same for the `finally` blocks being run, innermost last.
+    // shortcut: `break` out of a `finally` leaves its entry behind.
+    completions: Vec<Option<Completion>>,
+    /// The iterator `yield*` forwards to, and its `next`.
+    delegate: Option<(Value, Value)>,
+    /// `await` pauses it.
+    is_async: bool,
+    /// Set by `new`: where `this` is, the result unless it returns an object.
+    construct: Option<Rc<ScopeEnv>>,
+}
+
+impl Frame {
+    fn new(chunk: Rc<Chunk>, env: Rc<ScopeEnv>, is_async: bool) -> Frame {
+        Frame {
+            chunk,
+            env,
+            ip: 0,
+            stack: Vec::new(),
+            handlers: Vec::new(),
+            pending: None,
+            completions: Vec::new(),
+            delegate: None,
+            is_async,
+            construct: None,
+        }
+    }
+
+    fn push(&mut self, value: Value) {
+        self.stack.push(value);
+    }
+
+    fn pop(&mut self) -> Value {
+        self.stack.pop().unwrap_or(Value::Undefined)
+    }
+
+    fn top(&self) -> Value {
+        self.stack.last().cloned().unwrap_or(Value::Undefined)
+    }
+
+    fn top_object(&self) -> Result<ObjId, Unwind> {
+        match self.stack.last() {
+            Some(Value::Object(id)) => Ok(*id),
+            _ => Err(broken("object expected")),
+        }
+    }
+
+    /// The last `count` values, in order.
+    fn take(&mut self, count: usize) -> Vec<Value> {
+        self.stack.split_off(self.stack.len().saturating_sub(count))
+    }
+
+    /// What the call results in when the body returned `value`.
+    fn finish(&self, value: Value) -> Result<Value, Unwind> {
+        match &self.construct {
+            Some(env) if !matches!(value, Value::Object(_)) => match env.get(0) {
+                Value::Tdz => Err(reference_error("the constructor did not call super()")),
+                this => Ok(this),
+            },
+            _ => Ok(value),
+        }
+    }
+
+    fn push_handler(&mut self, target: u32, is_finally: bool) {
+        self.handlers.push(Handler {
+            target: target as usize,
+            stack_len: self.stack.len(),
+            is_finally,
+            env: self.env.clone(),
+            completions: self.completions.len(),
+        });
+    }
+
+    fn enter(&mut self, handler: Handler) {
+        self.stack.truncate(handler.stack_len);
+        self.completions.truncate(handler.completions);
+        self.env = handler.env;
+        self.ip = handler.target;
+    }
+
+    /// Hands a thrown value to the innermost handler, or back.
+    fn catch(&mut self, value: Value) -> Option<Value> {
+        let Some(handler) = self.handlers.pop() else {
+            return Some(value);
+        };
+        let is_finally = handler.is_finally;
+        self.enter(handler);
+        if is_finally {
+            self.pending = Some(Completion::Throw(value));
+        } else {
+            self.stack.push(value);
+        }
+        None
+    }
+
+    /// Returns `value`; `None` when a `finally` block has to run first.
+    fn leave(&mut self, value: Value) -> Option<Exit> {
+        let Some(position) = self.handlers.iter().rposition(|handler| handler.is_finally) else {
+            return Some(Exit::Return(value));
+        };
+        self.handlers.truncate(position + 1);
+        if let Some(handler) = self.handlers.pop() {
+            self.enter(handler);
+        }
+        self.pending = Some(Completion::Return(value));
+        None
+    }
+
+    fn slot(&self, hops: u16, slot: u16) -> Value {
+        match outer_env(&self.env, hops) {
+            Some(env) => env.get(slot),
+            None => Value::Undefined,
+        }
+    }
+
+    fn trace(&self, values: &mut dyn FnMut(&Value), envs: &mut Vec<Rc<ScopeEnv>>) {
+        self.stack.iter().for_each(&mut *values);
+        envs.push(self.env.clone());
+        envs.extend(self.handlers.iter().map(|handler| handler.env.clone()));
+        for completion in self.completions.iter().flatten().chain(&self.pending) {
+            values(completion.value());
+        }
+        if let Some((iterator, next)) = &self.delegate {
+            values(iterator);
+            values(next);
+        }
+    }
+}
+
+/// Why a frame stopped running.
+enum Exit {
+    Return(Value),
+    Yield(Value),
+    /// Until this promise settles.
+    Await(ObjId),
+    /// Until this call returns.
+    Call(Box<Frame>),
+}
+
+/// What a paused frame goes on with.
+#[derive(Clone, Debug)]
+pub enum Resume {
+    Next(Value),
+    Throw(Value),
+    Return(Value),
+}
+
+/// A generator, or an async function that is waiting.
+#[derive(Debug)]
+pub struct Coroutine {
+    /// `None` while it runs and once it has ended.
+    frame: Option<Box<Frame>>,
+    /// It is running, or waiting for a promise.
+    running: bool,
+    kind: Kind,
+}
+
+#[derive(Debug)]
+enum Kind {
+    Generator,
+    /// With the promise of its result.
+    AsyncFunction(ObjId),
+    /// With the calls waiting for their turn, and the promises they returned.
+    AsyncGenerator(VecDeque<(Resume, ObjId)>),
+}
+
+impl Coroutine {
+    pub(crate) fn trace(&self, values: &mut dyn FnMut(&Value), envs: &mut Vec<Rc<ScopeEnv>>) {
+        if let Some(frame) = &self.frame {
+            frame.trace(values, envs);
+        }
+        match &self.kind {
+            Kind::Generator => {}
+            Kind::AsyncFunction(promise) => values(&Value::Object(*promise)),
+            Kind::AsyncGenerator(requests) => {
+                for (input, promise) in requests {
+                    let (Resume::Next(value) | Resume::Throw(value) | Resume::Return(value)) =
+                        input;
+                    values(value);
+                    values(&Value::Object(*promise));
+                }
+            }
+        }
+    }
 }
 
 pub(crate) enum Unwind {
@@ -90,22 +283,28 @@ impl From<JsError> for Unwind {
 const MAX_MODULES: usize = 64;
 const MAX_MODULE_BYTES: usize = 8 * 1024 * 1024;
 
+/// JavaScript calls inside each other.
+const MAX_FRAMES: usize = 10_000;
+/// How far the engine recurses in Rust, bounded by the host's stack: three for
+/// each run of the machine and one for each built-in.
+const MAX_DEPTH: usize = 180;
+
 /// A JavaScript engine with its own heap and globals.
 pub struct Engine {
     pub(crate) heap: Heap,
-    globals: Vec<(String, Value)>,
-    /// `this` at the top level of a script: the page's `window` when the host
-    /// provides one, `undefined` otherwise.
+    /// `let`, `const` and classes at the top level of scripts.
+    lexicals: BTreeMap<Rc<str>, Value>,
+    /// Every other global is a property of this object.
+    global_object: ObjId,
+    /// `this` at the top level of a script and in sloppy functions.
     global_this: Value,
-    natives: Vec<(String, NativeFn)>,
     limits: Limits,
     /// Values the host holds across collections.
     pinned: Vec<Value>,
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
-    microtasks: Vec<Microtask>,
-    /// Promise whose executor is running, so `resolve`/`reject` know it.
+    microtasks: VecDeque<Microtask>,
     /// Timers waiting for the host to let time pass.
     timers: Vec<Timer>,
     /// Id handed to the next timer.
@@ -113,25 +312,23 @@ pub struct Engine {
     /// Host clock in milliseconds; without one every timer is due.
     clock: Option<fn() -> u64>,
     steps: u64,
+    /// Live objects that make the next round of timers collect first.
+    collect_at: usize,
     /// Modules compiled and their source bytes. Kept here so no script can
     /// reset them.
     modules: (usize, usize),
+    /// Nesting in Rust, and calls in progress.
     depth: usize,
-    max_depth: usize,
-    /// Paused generator bodies, by index.
-    generators: Vec<Option<GeneratorState>>,
-    /// State saved by the last `yield` for `resume_generator`.
-    generator_state: Option<GeneratorState>,
-    /// Value the last `yield` produced.
-    yielded: Option<Value>,
-    /// Completion a `finally` block is unwinding.
-    pending_completion: Option<Completion>,
-    /// Value `next(value)` sends into a suspended `yield`.
-    pending_send: Option<Value>,
-    /// Set while an async function's own frame runs, the one `await` can pause.
-    suspendable: bool,
-    /// The promise the frame just paused on.
-    awaiting: Option<ObjId>,
+    frames: usize,
+    /// `call` and `apply`, which run without nesting.
+    call_id: ObjId,
+    apply_id: ObjId,
+    /// `new.target` of the native being called, for it to read first thing.
+    pub(crate) new_target: Option<ObjId>,
+    /// The strings of the tagged templates that ran, by where they are.
+    templates: BTreeMap<(usize, usize), (Rc<Chunk>, Value)>,
+    /// Arrays being joined, so one inside itself ends.
+    pub(crate) joining: Vec<ObjId>,
     /// Counter for unique symbols.
     pub(crate) next_symbol: u32,
     /// `Symbol.for` registry, by description.
@@ -140,59 +337,62 @@ pub struct Engine {
     /// its DOM here while page scripts run).
     host: Option<Box<dyn Any>>,
     /// Last property read, so "undefined is not a function" can name it.
-    last_prop: Option<String>,
+    last_prop: Option<Rc<str>>,
     /// Last global read, for "cannot read `x` of undefined" reports.
-    last_global: Option<String>,
-    /// Reads that produced `undefined`, newest last (diagnostics: a page that
-    /// swallows its error hides which API was missing).
-    missing: Vec<String>,
-    /// Message of the last exception a `catch` swallowed, for host reports:
-    /// a page that fails inside its own `try` ends up reporting a secondary
-    /// error from the handler instead.
-    last_caught: Option<String>,
+    last_global: Option<Rc<str>>,
+    /// Reads that found nothing, newest last, with the object they were made
+    /// on: a page that swallows its error hides which API was missing.
+    missing: VecDeque<(Option<Value>, Rc<str>)>,
+    /// The last exception a `catch` swallowed, for host reports: a page that
+    /// fails inside its own `try` ends up reporting a secondary error from the
+    /// handler instead.
+    last_caught: Option<Value>,
+    /// See [`Engine::chars_of`].
+    last_text: Option<(Rc<str>, Rc<[char]>)>,
 }
 
 impl Engine {
     pub fn new(limits: Limits) -> Engine {
+        let mut heap = Heap::new();
+        let global_object = heap.alloc_plain();
         let mut engine = Engine {
-            heap: Heap::new(),
-            globals: Vec::new(),
-            global_this: Value::Undefined,
-            natives: Vec::new(),
+            heap,
+            lexicals: BTreeMap::new(),
+            global_object,
+            global_this: Value::Object(global_object),
             limits,
             pinned: Vec::new(),
             logs: Vec::new(),
-            microtasks: Vec::new(),
+            microtasks: VecDeque::new(),
             timers: Vec::new(),
             next_timer_id: 1,
             clock: None,
             steps: 0,
+            collect_at: 0,
             modules: (0, 0),
             depth: 0,
-            // The interpreter recurses in Rust, one frame per JavaScript call,
-            // so this limit is bounded by the host stack as well. A page that
-            // needs more can run the engine on a thread with a bigger stack.
-            max_depth: 60,
-            generators: Vec::new(),
-            generator_state: None,
-            yielded: None,
-            pending_completion: None,
-            pending_send: None,
-            suspendable: false,
-            awaiting: None,
+            frames: 0,
+            call_id: ObjId::MAX,
+            apply_id: ObjId::MAX,
+            new_target: None,
+            templates: BTreeMap::new(),
+            joining: Vec::new(),
             next_symbol: 1,
             symbol_registry: Vec::new(),
             host: None,
             last_prop: None,
             last_global: None,
-            missing: Vec::new(),
+            missing: VecDeque::new(),
             last_caught: None,
+            last_text: None,
         };
+        engine.set_global_value("globalThis", Value::Object(global_object));
+        install_core(&mut engine);
         crate::stdlib::install_stdlib(&mut engine);
         // Runs under a budget of its own, whatever the page's limits are.
         let limits = engine.limits;
         engine.limits = Limits {
-            max_steps: 10_000,
+            max_steps: 20_000,
             max_memory: usize::MAX,
         };
         if let Err(error) = engine.eval(include_str!("prelude.js")) {
@@ -205,7 +405,9 @@ impl Engine {
 
     /// Store a global from a native or the host.
     pub fn set_global_value(&mut self, name: &str, value: Value) {
-        self.set_global(name, value);
+        self.lexicals.remove(name);
+        self.heap
+            .define(self.global_object, name, value, Attr::hidden());
     }
 
     /// What `this` is at the top level of the next scripts (the page's
@@ -216,52 +418,54 @@ impl Engine {
 
     /// The last exception a page handler swallowed, if any.
     pub fn take_last_caught(&mut self) -> Option<String> {
-        self.last_caught.take()
+        self.last_caught
+            .take()
+            .map(|value| value.to_js_string(&self.heap))
     }
 
-    /// Reads that produced `undefined` since the last [`Engine::eval`].
+    /// Reads that found nothing since the last [`Engine::eval`].
     pub fn take_missing(&mut self) -> Vec<String> {
         core::mem::take(&mut self.missing)
+            .into_iter()
+            .map(|(object, name)| match object {
+                Some(object) => alloc::format!("{}.{name}", object.to_js_string(&self.heap)),
+                None => alloc::format!("global `{name}`"),
+            })
+            .collect()
     }
 
-    fn push_missing(&mut self, text: String) {
+    fn push_missing(&mut self, object: Option<Value>, name: Rc<str>) {
         if self.missing.len() >= 8 {
-            self.missing.remove(0);
+            self.missing.pop_front();
         }
-        self.missing.push(text);
+        self.missing.push_back((object, name));
     }
 
-    /// Makes `object` the global object: every existing global becomes a
-    /// property of it, later globals are mirrored too, and `window.foo = 1`
-    /// is visible as a bare `foo` (read through [`Engine::global`]).
+    /// Makes `object` the global object: the globals become properties of it.
     pub fn link_global_object(&mut self, object: &Value) {
         let Value::Object(object) = object else {
             return;
         };
         let object = *object;
-        let globals = self.globals.clone();
-        for (name, value) in globals {
-            self.heap.set_property(object, &name, value);
+        for name in self.heap.own_names(self.global_object, true) {
+            if self.heap.attributes(object, &name).is_none() {
+                let value = self.heap.get_property(self.global_object, &name);
+                self.heap.define(object, &name, value, Attr::hidden());
+            }
         }
-        self.heap
-            .set_property(object, "window", Value::Object(object));
-        self.heap
-            .set_property(object, "globalThis", Value::Object(object));
-        self.heap
-            .set_property(object, "self", Value::Object(object));
-        self.set_global("window", Value::Object(object));
-        self.set_global("globalThis", Value::Object(object));
-        self.set_global("self", Value::Object(object));
+        self.global_object = object;
         self.global_this = Value::Object(object);
+        for name in ["window", "globalThis", "self"] {
+            self.set_global_value(name, Value::Object(object));
+        }
     }
 
     /// Read a global, `undefined` when it does not exist.
     pub fn global_value(&self, name: &str) -> Value {
-        self.globals
-            .iter()
-            .find(|(existing, _)| existing == name)
-            .map(|(_, value)| value.clone())
-            .unwrap_or(Value::Undefined)
+        match self.lexicals.get(name) {
+            Some(value) => value.clone(),
+            None => self.heap.get_property(self.global_object, name),
+        }
     }
 
     /// Call a function value from a native, mapping unwinds to errors.
@@ -271,6 +475,10 @@ impl Engine {
         this: Value,
         args: Vec<Value>,
     ) -> Result<Value, JsError> {
+        // Called by the host: a new task, with a budget of its own.
+        if self.depth == 0 {
+            self.steps = 0;
+        }
         self.call_value(callee, this, args)
             .map_err(|unwind| self.js_error(unwind))
     }
@@ -282,6 +490,14 @@ impl Engine {
                 ..JsError::new(value.to_js_string(&self.heap), 0, 0)
             },
             Unwind::Error(error) => error,
+        }
+    }
+
+    /// The value a `catch` would get.
+    fn thrown(&mut self, unwind: Unwind) -> Value {
+        match unwind {
+            Unwind::Throw(value) => value,
+            Unwind::Error(error) => self.error_object_for(&error),
         }
     }
 
@@ -323,6 +539,9 @@ impl Engine {
     /// Each call runs one round: an interval set here does not fire again
     /// until the host asks for the next round.
     pub fn run_timers(&mut self) -> Result<usize, JsError> {
+        if self.depth == 0 && self.heap.live_len() > self.collect_at {
+            self.collect();
+        }
         let now = self.now_ms();
         let has_clock = self.clock.is_some();
         let mut due: Vec<usize> = self
@@ -378,11 +597,7 @@ impl Engine {
                 self.sweep_keeping(&value);
                 Ok(value)
             }
-            Err(Unwind::Throw(value)) => {
-                let message = value.to_js_string(&self.heap);
-                Err(JsError::new(message, 0, 0))
-            }
-            Err(Unwind::Error(error)) => Err(error),
+            Err(unwind) => Err(self.js_error(unwind)),
         }
     }
 
@@ -391,10 +606,8 @@ impl Engine {
     // shortcut: always an indirect eval (no access to the caller's locals);
     // needs compiler support if a page depends on direct eval.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
-        self.run_global(source).map_err(|unwind| match unwind {
-            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
-            Unwind::Error(error) => error,
-        })
+        self.run_global(source)
+            .map_err(|unwind| self.js_error(unwind))
     }
 
     /// Compile an ES module to its factory function (see
@@ -416,8 +629,7 @@ impl Engine {
         self.steps = 0;
         match self.run_chunk(chunk) {
             Ok(factory) => Ok((factory, requests, is_async)),
-            Err(Unwind::Throw(value)) => Err(JsError::new(value.to_js_string(&self.heap), 0, 0)),
-            Err(Unwind::Error(error)) => Err(error),
+            Err(unwind) => Err(self.js_error(unwind)),
         }
     }
 
@@ -427,17 +639,13 @@ impl Engine {
         self.run_chunk(chunk)
     }
 
-    fn run_chunk(&mut self, chunk: crate::bytecode::Chunk) -> Result<Value, Unwind> {
-        let env = ScopeEnv::with_tdz(chunk.n_locals as usize, None, &chunk.let_slots);
-        {
-            let mut values = env.values.borrow_mut();
-            if values.is_empty() {
-                values.push(self.global_this.clone());
-            } else {
-                values[0] = self.global_this.clone();
-            }
+    fn run_chunk(&mut self, chunk: Chunk) -> Result<Value, Unwind> {
+        let env = ScopeEnv::new(0, chunk.n_locals, None, &chunk.let_slots);
+        env.set(0, self.global_this.clone());
+        match self.run(&mut Frame::new(Rc::new(chunk), env, false))? {
+            Exit::Return(value) => Ok(value),
+            _ => Err(broken("a script cannot pause")),
         }
-        self.execute(&Rc::new(chunk), env)
     }
 
     /// Objects still allocated. Useful after [`Engine::collect`].
@@ -448,20 +656,25 @@ impl Engine {
     /// Free every object the script left unreachable. Run automatically after
     /// each script; safe to call between scripts.
     pub fn collect(&mut self) -> usize {
-        let roots = self.roots(None);
-        self.heap.collect(&roots)
+        self.sweep_keeping(&Value::Undefined)
     }
 
-    /// Everything the collector must keep: globals, pinned values, pending
-    /// timers, queued promise work and (optionally) the script's result.
-    fn roots(&self, extra: Option<&Value>) -> Vec<Value> {
-        let mut roots: Vec<Value> = self
-            .globals
-            .iter()
-            .map(|(_, value)| value.clone())
-            .collect();
-        roots.push(self.global_this.clone());
-        roots.extend(self.pinned.iter().cloned());
+    /// Collects, keeping globals, pinned values, pending timers, queued promise
+    /// work and `value`.
+    fn sweep_keeping(&mut self, value: &Value) -> usize {
+        let mut roots: Vec<Value> = self.lexicals.values().cloned().collect();
+        roots.extend([
+            value.clone(),
+            self.global_this.clone(),
+            Value::Object(self.global_object),
+        ]);
+        roots.extend(self.pinned.iter().chain(&self.last_caught).cloned());
+        roots.extend(self.templates.values().map(|(_, strings)| strings.clone()));
+        roots.extend(
+            self.symbol_registry
+                .iter()
+                .map(|(_, id)| Value::Object(*id)),
+        );
         for timer in &self.timers {
             roots.push(timer.callback.clone());
             roots.extend(timer.args.iter().cloned());
@@ -471,17 +684,9 @@ impl Engine {
             roots.push(task.value.clone());
             roots.extend(task.child.map(Value::Object));
         }
-        if let Some(value) = extra {
-            roots.push(value.clone());
-        }
-        for state in self.generators.iter().flatten() {
-            roots.extend(state.stack.iter().cloned());
-            roots.extend(state.env.values.borrow().iter().cloned());
-        }
-        if let Some(value) = &self.yielded {
-            roots.push(value.clone());
-        }
-        roots
+        let collected = self.heap.collect(&roots);
+        self.collect_at = self.heap.live_len() * 2 + 10_000;
+        collected
     }
 
     /// Hold a value across collections, e.g. an object a native keeps.
@@ -489,51 +694,46 @@ impl Engine {
         self.pinned.push(value);
     }
 
-    fn sweep_keeping(&mut self, value: &Value) {
-        let roots = self.roots(Some(value));
-        self.heap.collect(&roots);
-    }
-
     /// Run the promise callbacks queued by the script, in order.
     pub fn run_microtasks(&mut self) -> Result<(), JsError> {
-        let mut budget = 10_000usize;
-        while !self.microtasks.is_empty() {
+        let mut budget = 200_000usize;
+        while let Some(task) = self.microtasks.pop_front() {
             if budget == 0 {
                 return Err(JsError::new("microtask loop", 0, 0));
             }
             budget -= 1;
-            let task = self.microtasks.remove(0);
+            if let Value::Object(id) = task.callback
+                && matches!(self.heap.get(id), Some(Object::Coroutine { .. }))
+            {
+                let input = match task.catching {
+                    true => Resume::Throw(task.value),
+                    false => Resume::Next(task.value),
+                };
+                self.wake(id, input)
+                    .map_err(|unwind| self.js_error(unwind))?;
+                continue;
+            }
             // `then` only runs its callback on fulfilment; `catch` only on
             // rejection. In every other case the state flows to the child.
-            let should_call = if task.catching {
-                task.state == 2.0
-            } else {
-                task.state == 1.0
-            };
+            let should_call = task.catching == (task.state == 2.0);
             if !should_call || task.callback.is_nullish() {
                 if let Some(child) = task.child {
                     self.settle_promise(child, task.state, task.value);
                 }
                 continue;
             }
-            let receiver = match &task.callback {
-                Value::Object(id) if self.heap.get_property(*id, "$pass_this").truthy() => {
-                    task.callback.clone()
-                }
-                _ => Value::Undefined,
-            };
-            match self.call_function(task.callback, receiver, alloc::vec![task.value]) {
+            match self.call_value(task.callback, Value::Undefined, vec![task.value]) {
                 Ok(value) => {
                     if let Some(child) = task.child {
                         self.settle_with_value(child, value);
                     }
                 }
-                Err(error) => match task.child {
-                    Some(child) => {
-                        let value = self.error_object_for(&error);
+                Err(unwind) => match task.child {
+                    Some(child) if !is_fatal_limit(&unwind) => {
+                        let value = self.thrown(unwind);
                         self.settle_promise(child, 2.0, value);
                     }
-                    None => return Err(error),
+                    _ => return Err(self.js_error(unwind)),
                 },
             }
         }
@@ -549,7 +749,7 @@ impl Engine {
         state: f64,
         catching: bool,
     ) {
-        self.microtasks.push(Microtask {
+        self.microtasks.push_back(Microtask {
             callback,
             value,
             child,
@@ -579,27 +779,8 @@ impl Engine {
             }
             // Still pending: forward its outcome to `child`. A nullish
             // callback only passes the state and value along.
-            let pair = self.heap_mut().alloc_array(vec![
-                Value::Undefined,
-                Value::Object(child),
-                Value::Bool(false),
-            ]);
-            let list = match self.heap().get_property(*source, "$cb") {
-                Value::Object(list) if matches!(self.heap().get(list), Some(Object::Array(_))) => {
-                    list
-                }
-                _ => {
-                    let list = self.heap_mut().alloc_array(Vec::new());
-                    self.heap_mut()
-                        .set_hidden_property(*source, "$cb", Value::Object(list));
-                    list
-                }
-            };
-            let mut entries = self.heap().array_elements(list).unwrap_or_default();
-            entries.push(Value::Object(pair));
-            if let Some(slot) = self.heap_mut().array_mut(list) {
-                *slot = entries;
-            }
+            let reaction = vec![Value::Undefined, Value::Object(child), Value::Bool(false)];
+            self.add_reaction(*source, reaction);
             return;
         }
         // Any object with a `then` method is waited for, like a promise.
@@ -611,8 +792,7 @@ impl Engine {
                 }
                 Ok(_) => {}
                 Err(unwind) => {
-                    let error = self.js_error(unwind);
-                    let error = self.error_object_for(&error);
+                    let error = self.thrown(unwind);
                     return self.settle_promise(child, 2.0, error);
                 }
             }
@@ -656,8 +836,8 @@ impl Engine {
 
     /// Register a global native function, e.g. `console.log`.
     pub fn define_native(&mut self, name: &str, function: NativeFn) {
-        self.natives.retain(|(existing, _)| existing != name);
-        self.natives.push((String::from(name), function));
+        let id = self.heap.alloc_native(name, function);
+        self.set_global_value(name, Value::Object(id));
     }
 
     /// Heap access for native functions.
@@ -712,37 +892,25 @@ impl Engine {
     /// Add a native getter for a host object property (`el.textContent`).
     pub fn define_getter(&mut self, object: &Value, name: &str, function: NativeFn) {
         if let Value::Object(id) = object {
-            let accessor = self.heap.alloc(Object::Native {
-                name: String::from(name),
-                function,
-                props: Vec::new(),
-            });
+            let accessor = self.heap.alloc_native(name, function);
             self.heap
-                .define_accessor(*id, name, Value::Object(accessor), true);
+                .define_accessor(*id, name, Value::Object(accessor), true, Attr::hidden());
         }
     }
 
     /// Add a native setter for a host object property.
     pub fn define_setter(&mut self, object: &Value, name: &str, function: NativeFn) {
         if let Value::Object(id) = object {
-            let accessor = self.heap.alloc(Object::Native {
-                name: String::from(name),
-                function,
-                props: Vec::new(),
-            });
+            let accessor = self.heap.alloc_native(name, function);
             self.heap
-                .define_accessor(*id, name, Value::Object(accessor), false);
+                .define_accessor(*id, name, Value::Object(accessor), false, Attr::hidden());
         }
     }
 
     /// Add a native method to a host object, e.g. `document.getElementById`.
     pub fn define_method(&mut self, object: &Value, name: &str, function: NativeFn) {
         if let Value::Object(id) = object {
-            let method = self.heap.alloc(Object::Native {
-                name: String::from(name),
-                function,
-                props: Vec::new(),
-            });
+            let method = self.heap.alloc_native(name, function);
             self.heap.set_property(*id, name, Value::Object(method));
             self.heap.set_attributes(*id, name, Attr::hidden());
         }
@@ -786,1579 +954,1882 @@ impl Engine {
         }
     }
 
-    // ------------------------------------------------------------------ running
+    // --------------------------------------------------------------- running
 
-    fn execute(&mut self, chunk: &Rc<Chunk>, env: Rc<ScopeEnv>) -> Result<Value, Unwind> {
-        self.execute_from(chunk, env, 0, Vec::new(), Vec::new())
+    /// Counts what is about to nest in the Rust stack, which has to hold it.
+    fn nest(&mut self, units: usize) -> Result<(), Unwind> {
+        if self.depth + units > MAX_DEPTH {
+            return Err(stack_overflow());
+        }
+        self.depth += units;
+        Ok(())
     }
 
-    fn execute_from(
-        &mut self,
-        chunk: &Rc<Chunk>,
-        env: Rc<ScopeEnv>,
-        ip: usize,
-        stack: Vec<Value>,
-        handlers: Vec<Handler>,
-    ) -> Result<Value, Unwind> {
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            self.depth -= 1;
-            return Err(Unwind::Error(JsError::new(
-                "maximum call stack size exceeded",
-                0,
-                0,
-            )));
+    /// Spends one step of the budget.
+    fn count(&mut self) -> Result<(), Unwind> {
+        self.steps += 1;
+        if self.steps > self.limits.max_steps {
+            return Err(broken("execution step limit exceeded"));
         }
-        let result = self.run(chunk, env, ip, stack, handlers);
-        self.depth -= 1;
-        result
+        Ok(())
     }
 
-    fn run(
-        &mut self,
-        chunk: &Rc<Chunk>,
-        mut env: Rc<ScopeEnv>,
-        mut ip: usize,
-        mut stack: Vec<Value>,
-        mut handlers: Vec<Handler>,
-    ) -> Result<Value, Unwind> {
-        macro_rules! pop {
-            () => {
-                stack.pop().unwrap_or(Value::Undefined)
-            };
+    fn check_memory(&self) -> Result<(), Unwind> {
+        if self.heap.live_len() > self.limits.max_memory {
+            return Err(broken("memory limit exceeded"));
         }
-        macro_rules! binary_numbers {
-            ($op:expr, $name:expr) => {{
-                let right = pop!();
-                let left = pop!();
-                let a = left.to_number(&self.heap)?;
-                let b = right.to_number(&self.heap)?;
-                stack.push(Value::Number($op(a, b)));
-            }};
-        }
+        Ok(())
+    }
 
+    /// Runs `base` until it stops, with the calls it makes.
+    fn run(&mut self, base: &mut Frame) -> Result<Exit, Unwind> {
+        self.nest(3)?;
+        let frames = self.frames;
+        let exit = self.run_frames(base);
+        self.frames = frames;
+        self.depth -= 3;
+        exit
+    }
+
+    #[allow(clippy::vec_box)] // Frames move between here and coroutines.
+    fn run_frames(&mut self, base: &mut Frame) -> Result<Exit, Unwind> {
+        let mut calls: Vec<Box<Frame>> = Vec::new();
         loop {
-            self.steps += 1;
-            if self.steps > self.limits.max_steps {
-                return Err(Unwind::Error(JsError::new(
-                    "execution step limit exceeded",
-                    0,
-                    0,
-                )));
-            }
-            let op = match chunk.code.get(ip) {
-                Some(op) => op.clone(),
-                None => return Ok(pop!()),
+            let frame = calls.last_mut().map_or(&mut *base, |frame| &mut **frame);
+            let unwind = match self.dispatch(frame) {
+                Ok(Exit::Call(next)) => {
+                    if self.frames < MAX_FRAMES {
+                        self.frames += 1;
+                        calls.push(next);
+                        continue;
+                    }
+                    stack_overflow()
+                }
+                Ok(Exit::Return(value)) if !calls.is_empty() => {
+                    self.frames -= 1;
+                    let result = calls
+                        .pop()
+                        .map_or(Ok(Value::Undefined), |f| f.finish(value));
+                    match result {
+                        Ok(value) => {
+                            calls
+                                .last_mut()
+                                .map_or(&mut *base, |frame| &mut **frame)
+                                .push(value);
+                            continue;
+                        }
+                        Err(unwind) => unwind,
+                    }
+                }
+                Ok(exit) => return Ok(exit),
+                Err(unwind) => unwind,
             };
-            ip += 1;
+            if is_fatal_limit(&unwind) {
+                return Err(unwind);
+            }
+            let mut value = self.thrown(unwind);
+            self.last_caught = Some(value.clone());
+            loop {
+                let frame = calls.last_mut().map_or(&mut *base, |frame| &mut **frame);
+                let Some(uncaught) = frame.catch(value) else {
+                    break;
+                };
+                value = uncaught;
+                if calls.pop().is_none() {
+                    self.last_caught = None;
+                    return Err(Unwind::Throw(value));
+                }
+                self.frames -= 1;
+            }
+        }
+    }
 
-            let outcome: Result<Option<Value>, Unwind> = (|| {
-                match op {
-                    Op::Const(index) => {
-                        let value = match chunk.constants.get(index as usize) {
-                            Some(Constant::Number(number)) => Value::Number(*number),
-                            Some(Constant::BigInt(number)) => crate::bigint::value(*number),
-                            Some(Constant::Str(text)) => Value::Str(Rc::from(text.as_str())),
-                            Some(Constant::Function(_)) => {
-                                return Err(Unwind::Error(JsError::new(
-                                    "function constant used as a value",
-                                    0,
-                                    0,
-                                )));
-                            }
-                            None => {
-                                return Err(Unwind::Error(JsError::new(
-                                    "constant index out of range",
-                                    0,
-                                    0,
-                                )));
-                            }
-                        };
-                        stack.push(value);
+    /// Runs `frame` until it returns, pauses or calls a function.
+    fn dispatch(&mut self, frame: &mut Frame) -> Result<Exit, Unwind> {
+        let chunk = frame.chunk.clone();
+        loop {
+            self.count()?;
+            let Some(op) = chunk.code.get(frame.ip).copied() else {
+                return Err(broken("execution ran past the end of the code"));
+            };
+            frame.ip += 1;
+            match op {
+                Op::Const(index) => frame.push(match chunk.constants.get(index as usize) {
+                    Some(Constant::Number(number)) => Value::Number(*number),
+                    Some(Constant::Str(text)) => Value::Str(text.clone()),
+                    Some(Constant::BigInt(number)) => crate::bigint::value(*number),
+                    _ => return Err(broken("invalid constant")),
+                }),
+                Op::Undefined => frame.push(Value::Undefined),
+                Op::Null => frame.push(Value::Null),
+                Op::True => frame.push(Value::Bool(true)),
+                Op::False => frame.push(Value::Bool(false)),
+                Op::Pop => {
+                    frame.pop();
+                }
+                Op::Dup => frame.push(frame.top()),
+                Op::Swap => {
+                    let (upper, lower) = (frame.pop(), frame.pop());
+                    frame.push(upper);
+                    frame.push(lower);
+                }
+
+                // ------------------------------------------------- variables
+                Op::GetLocal(slot) => {
+                    let value = frame.env.get(slot);
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
+                Op::GetOuter(hops, slot) => {
+                    let value = frame.slot(hops, slot);
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
+                Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
+                Op::SetOuter(hops, slot) => {
+                    if let Some(env) = outer_env(&frame.env, hops) {
+                        env.set(slot, frame.top());
                     }
-                    Op::Undefined => stack.push(Value::Undefined),
-                    Op::Null => stack.push(Value::Null),
-                    Op::True => stack.push(Value::Bool(true)),
-                    Op::False => stack.push(Value::Bool(false)),
-                    Op::Pop => {
-                        pop!();
+                }
+                Op::TdzCheck(index) => {
+                    if matches!(frame.stack.last(), Some(Value::Tdz)) {
+                        return Err(uninitialised(&text(&chunk, index)?));
                     }
-                    Op::Dup => {
-                        let value = stack.last().cloned().unwrap_or(Value::Undefined);
-                        stack.push(value);
+                }
+                Op::GetGlobal(index) => {
+                    let name = text(&chunk, index)?;
+                    let Some(value) = self.global(&name)? else {
+                        self.push_missing(None, name.clone());
+                        return Err(reference_error(&alloc::format!("{name} is not defined")));
+                    };
+                    self.last_global = Some(name);
+                    self.last_prop = None;
+                    frame.push(value);
+                }
+                Op::GetGlobalOrUndefined(index) => {
+                    let name = text(&chunk, index)?;
+                    let value = self.global(&name)?.unwrap_or(Value::Undefined);
+                    frame.push(value);
+                }
+                Op::SetGlobal(index) => {
+                    let name = text(&chunk, index)?;
+                    if self.lexicals.get(&name) == Some(&Value::Tdz) {
+                        return Err(uninitialised(&name));
                     }
-                    Op::Swap => {
-                        let length = stack.len();
-                        if length >= 2 {
-                            stack.swap(length - 1, length - 2);
-                        }
-                    }
-                    Op::GetLocal(slot) => {
-                        let values = env.values.borrow();
-                        stack.push(
-                            values
-                                .get(slot as usize)
-                                .cloned()
-                                .unwrap_or(Value::Undefined),
-                        );
-                    }
-                    Op::SetLocal(slot) => {
-                        let value = pop!();
-                        if let Some(target) = env.values.borrow_mut().get_mut(slot as usize) {
-                            *target = value.clone();
-                        }
-                        stack.push(value);
-                    }
-                    Op::GetOuter(hops, slot) => match outer_env(&env, hops) {
-                        Some(target) => {
-                            let values = target.values.borrow();
-                            stack.push(
-                                values
-                                    .get(slot as usize)
-                                    .cloned()
-                                    .unwrap_or(Value::Undefined),
-                            );
-                        }
-                        None => stack.push(Value::Undefined),
-                    },
-                    Op::SetOuter(hops, slot) => {
-                        let value = pop!();
-                        if let Some(target) = outer_env(&env, hops)
-                            && let Some(slot) = target.values.borrow_mut().get_mut(slot as usize)
-                        {
-                            *slot = value.clone();
-                        }
-                        stack.push(value);
-                    }
-                    Op::GetGlobal(index) => {
-                        let name = constant_string(chunk, index)?;
-                        self.last_global = Some(name.clone());
-                        let value = self.global(&name);
-                        if value == Value::Undefined {
-                            self.push_missing(alloc::format!("global `{name}`"));
-                        }
-                        stack.push(value);
-                    }
-                    Op::SetGlobal(index) | Op::DefineGlobal(index) => {
-                        let name = constant_string(chunk, index)?;
-                        let value = pop!();
-                        self.set_global(&name, value.clone());
-                        stack.push(value);
-                    }
-                    Op::MakeClosure(index) => {
-                        let proto = match chunk.constants.get(index as usize) {
-                            Some(Constant::Function(proto)) => proto.clone(),
-                            _ => {
-                                return Err(Unwind::Error(JsError::new(
-                                    "closure without a function prototype",
-                                    0,
-                                    0,
-                                )));
-                            }
-                        };
-                        self.check_memory()?;
-                        let id = self.heap.alloc(Object::Function {
-                            proto: Rc::from(proto),
-                            env: Some(env.clone()),
-                            props: Vec::new(),
-                        });
-                        // Every function owns a `prototype` object that `new`
-                        // uses and that methods can be attached to.
-                        let prototype = self.heap.alloc_plain();
+                    self.set_global(&name, frame.top())?;
+                }
+                Op::DefineGlobal(index) => self.set_global(&text(&chunk, index)?, frame.top())?,
+                Op::GlobalTdz(index) => {
+                    self.lexicals
+                        .entry(text(&chunk, index)?)
+                        .or_insert(Value::Tdz);
+                }
+                Op::DeclareGlobal(index) => {
+                    let name = text(&chunk, index)?;
+                    let global = self.global_object;
+                    if !self.lexicals.contains_key(&name)
+                        && self.heap.attributes(global, &name).is_none()
+                    {
                         self.heap
-                            .set_property(prototype, "constructor", Value::Object(id));
-                        self.heap
-                            .set_property(id, "prototype", Value::Object(prototype));
-                        stack.push(Value::Object(id));
+                            .define(global, &name, Value::Undefined, Attr::data());
                     }
-                    Op::This => {
-                        let values = env.values.borrow();
-                        stack.push(values.first().cloned().unwrap_or(Value::Undefined));
+                }
+                Op::LoopEnter(index) => {
+                    frame.env = loop_env(&chunk, index, frame.env.clone())?.0;
+                }
+                Op::LoopNext(index) => {
+                    let Some(parent) = frame.env.parent.clone() else {
+                        return Err(broken("no loop to go on with"));
+                    };
+                    let (env, spec) = loop_env(&chunk, index, parent)?;
+                    for (new, old) in &spec.copy {
+                        env.set(*new, frame.env.get(*old));
                     }
-                    Op::GetProp => {
-                        let key = pop!();
-                        let object = pop!();
-                        let key = self.key_of(&key)?;
-                        self.last_prop = Some(key.clone());
-                        let value = self.get_property(&object, &key)?;
-                        if value == Value::Undefined {
-                            let base = object.to_js_string(&self.heap);
-                            self.push_missing(alloc::format!("{base}.{key}"));
-                        }
-                        stack.push(value);
+                    frame.env = env;
+                }
+                Op::LoopExit => {
+                    if let Some(parent) = frame.env.parent.clone() {
+                        frame.env = parent;
                     }
-                    Op::SetProp => {
-                        let value = pop!();
-                        let key = pop!();
-                        let object = pop!();
-                        let key = self.key_of(&key)?;
-                        self.set_property(&object, &key, value.clone())?;
-                        stack.push(value);
+                }
+
+                // ------------------------------------------------ properties
+                Op::GetProp => {
+                    let (key, object) = (frame.pop(), frame.pop());
+                    let value = self.member(&object, &key)?;
+                    frame.push(value);
+                }
+                Op::SetProp | Op::SetPropStrict => {
+                    let (value, key, object) = (frame.pop(), frame.pop(), frame.pop());
+                    let done = self.set_member(&object, &key, value.clone())?;
+                    if !done && op == Op::SetPropStrict {
+                        return Err(type_error(&alloc::format!(
+                            "cannot assign to read-only property `{}`",
+                            key.to_property_key(&self.heap)
+                        )));
                     }
-                    Op::NewArray => {
-                        self.check_memory()?;
-                        let id = self.heap.alloc_array(Vec::new());
-                        stack.push(Value::Object(id));
-                    }
-                    Op::ArrayPush => {
-                        let value = pop!();
-                        let array = pop!();
-                        if let Value::Object(id) = array {
-                            if let Some(Object::Array(elements)) = self.heap.get_mut(id) {
-                                elements.push(value);
-                            }
-                            stack.push(Value::Object(id));
-                        } else {
-                            stack.push(array);
-                        }
-                    }
-                    Op::ArrayPushSpread => {
-                        let source = pop!();
-                        let array = pop!();
-                        if let Value::Object(id) = array {
-                            let items = self.iterate(&source)?;
-                            if let Some(Object::Array(elements)) = self.heap.get_mut(id) {
-                                elements.extend(items);
-                            }
-                            stack.push(Value::Object(id));
-                        } else {
-                            stack.push(array);
-                        }
-                    }
-                    Op::NewObject => {
-                        self.check_memory()?;
-                        let id = self.heap.alloc_plain();
-                        stack.push(Value::Object(id));
-                    }
-                    Op::MakeRegExp => {
-                        self.check_memory()?;
-                        let flags = pop!();
-                        let pattern = pop!();
-                        let regex = self.make_regex(
-                            &pattern.to_js_string(&self.heap),
-                            &flags.to_js_string(&self.heap),
-                        )?;
-                        stack.push(regex);
-                    }
-                    Op::ObjectSet => {
-                        let value = pop!();
-                        let key = pop!();
-                        let object = pop!();
-                        if let Value::Object(id) = object {
+                    frame.push(value);
+                }
+                Op::Delete => {
+                    let (key, object) = (frame.pop(), frame.pop());
+                    let done = match object {
+                        Value::Object(id) => {
                             let key = self.key_of(&key)?;
-                            self.heap.set_property(id, &key, value);
-                            stack.push(Value::Object(id));
-                        } else {
-                            stack.push(object);
+                            self.delete(id, &key)?
                         }
-                    }
-                    Op::ObjectAssign => {
-                        let source = pop!();
-                        let object = pop!();
-                        if let Value::Object(target) = object {
-                            let keys = self.own_key_values(&source);
-                            for (key, value) in keys {
-                                self.heap.set_property(target, &key, value);
-                            }
-                            stack.push(Value::Object(target));
-                        } else {
-                            stack.push(object);
+                        _ if object.is_nullish() => {
+                            return Err(type_error("cannot delete a property of nothing"));
                         }
-                    }
-                    Op::Call(count) => {
-                        let args = take_args(&mut stack, count as usize);
-                        let callee = pop!();
-                        let result = self.call_value(callee, Value::Undefined, args)?;
-                        stack.push(result);
-                    }
-                    Op::CallMethod(count) => {
-                        let args = take_args(&mut stack, count as usize);
-                        let callee = pop!();
-                        let this = pop!();
-                        let result = self.call_value(callee, this, args)?;
-                        stack.push(result);
-                    }
-                    Op::CallSpread(plain, spread) => {
-                        let args =
-                            self.take_spread_args(&mut stack, plain as usize, spread as usize)?;
-                        let callee = pop!();
-                        let result = self.call_value(callee, Value::Undefined, args)?;
-                        stack.push(result);
-                    }
-                    Op::CallMethodSpread(plain, spread) => {
-                        let args =
-                            self.take_spread_args(&mut stack, plain as usize, spread as usize)?;
-                        let callee = pop!();
-                        let this = pop!();
-                        let result = self.call_value(callee, this, args)?;
-                        stack.push(result);
-                    }
-                    Op::New(count) => {
-                        let args = take_args(&mut stack, count as usize);
-                        let callee = pop!();
-                        let result = self.construct(callee, args)?;
-                        stack.push(result);
-                    }
-                    Op::NewSpread(plain, spread) => {
-                        let args =
-                            self.take_spread_args(&mut stack, plain as usize, spread as usize)?;
-                        let callee = pop!();
-                        let result = self.construct(callee, args)?;
-                        stack.push(result);
-                    }
-                    Op::Return => {
-                        let value = pop!();
-                        if let Some(position) =
-                            handlers.iter().rposition(|handler| handler.is_finally)
-                        {
-                            let target = handlers[position].target;
-                            let height = handlers[position].stack_len;
-                            handlers.truncate(position);
-                            stack.truncate(height);
-                            self.pending_completion = Some(Completion::Return(value));
-                            ip = target;
-                        } else {
-                            return Ok(Some(value));
-                        }
-                    }
-                    Op::Throw => return Err(Unwind::Throw(pop!())),
-                    Op::Jump(offset) => {
-                        ip = jump_target(ip, offset)?;
-                    }
-                    Op::JumpIfFalse(offset) => {
-                        let value = stack.last().cloned().unwrap_or(Value::Undefined);
-                        if !value.truthy() {
-                            ip = jump_target(ip, offset)?;
-                        }
-                    }
-                    Op::JumpIfTrue(offset) => {
-                        let value = stack.last().cloned().unwrap_or(Value::Undefined);
-                        if value.truthy() {
-                            ip = jump_target(ip, offset)?;
-                        }
-                    }
-                    Op::JumpIfNullish(offset) => {
-                        let value = stack.last().cloned().unwrap_or(Value::Undefined);
-                        if value.is_nullish() {
-                            ip = jump_target(ip, offset)?;
-                        }
-                    }
-                    Op::PushHandler(target) => handlers.push(Handler {
-                        target: target as usize,
-                        stack_len: stack.len(),
-                        is_finally: false,
-                    }),
-                    Op::PushFinally(target) => handlers.push(Handler {
-                        target: target as usize,
-                        stack_len: stack.len(),
-                        is_finally: true,
-                    }),
-                    Op::PopHandler => {
-                        handlers.pop();
-                    }
-                    Op::PopHandlers(count) => {
-                        let keep = handlers.len().saturating_sub(count as usize);
-                        handlers.truncate(keep);
-                    }
-                    Op::FinallyBegin => {
-                        if let Some(handler) = handlers.last()
-                            && handler.is_finally
-                            && handler.target + 1 == ip
-                        {
-                            handlers.pop();
-                        }
-                    }
-                    Op::FinallyComplete => match self.pending_completion.take() {
-                        None => {}
-                        Some(Completion::Throw(value)) => return Err(Unwind::Throw(value)),
-                        Some(Completion::Return(value)) => {
-                            if let Some(position) =
-                                handlers.iter().rposition(|handler| handler.is_finally)
-                            {
-                                let target = handlers[position].target;
-                                let height = handlers[position].stack_len;
-                                handlers.truncate(position);
-                                stack.truncate(height);
-                                self.pending_completion = Some(Completion::Return(value));
-                                ip = target;
-                            } else {
-                                return Ok(Some(value));
-                            }
-                        }
-                    },
-                    Op::IterNew => {
-                        let source = pop!();
-                        let items = self.iterate(&source)?;
-                        let state = self.make_iterator(items)?;
-                        stack.push(state);
-                    }
-                    Op::ForInKeys => {
-                        let source = pop!();
-                        let keys = match source {
-                            Value::Object(id) => self.heap.own_keys(id),
-                            _ => Vec::new(),
-                        };
-                        let items: Vec<Value> = keys
-                            .into_iter()
-                            .map(|key| Value::Str(Rc::from(key.as_str())))
-                            .collect();
-                        let state = self.make_iterator(items)?;
-                        stack.push(state);
-                    }
-                    Op::IterNext(slot, offset) | Op::ForInNext(slot, offset) => {
-                        let state = env
-                            .values
-                            .borrow()
-                            .get(slot as usize)
-                            .cloned()
-                            .unwrap_or(Value::Undefined);
-                        match self.iterator_next(&state) {
-                            Some(value) => stack.push(value),
-                            None => ip = jump_target(ip, offset)?,
-                        }
-                    }
-                    Op::Inc | Op::Dec => {
-                        let by = if matches!(op, Op::Inc) {
-                            Op::Add
-                        } else {
-                            Op::Sub
-                        };
-                        let value = pop!();
-                        stack.push(match value {
-                            Value::BigInt(n) => {
-                                crate::bigint::value(crate::bigint::binary(&by, *n, 1)?)
-                            }
-                            other => {
-                                let n = other.to_number(&self.heap)?;
-                                let one = if matches!(by, Op::Add) { 1.0 } else { -1.0 };
-                                Value::Number(n + one)
-                            }
-                        });
-                    }
-                    // Objects become primitives first; then the same operator
-                    // runs again.
-                    Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Div
-                    | Op::Mod
-                    | Op::Pow
-                    | Op::BitAnd
-                    | Op::BitOr
-                    | Op::BitXor
-                    | Op::Shl
-                    | Op::Shr
-                    | Op::UShr
-                    | Op::Lt
-                    | Op::Gt
-                    | Op::Le
-                    | Op::Ge
-                        if stack.iter().rev().take(2).any(|v| self.is_object(v)) =>
-                    {
-                        let hint = if matches!(op, Op::Add) {
-                            Hint::Default
-                        } else {
-                            Hint::Number
-                        };
-                        let (right, left) = (pop!(), pop!());
-                        let left = self.to_primitive(&left, hint)?;
-                        let right = self.to_primitive(&right, hint)?;
-                        stack.push(left);
-                        stack.push(right);
-                        ip -= 1;
-                    }
-                    Op::Eq | Op::Ne
-                        if matches!(stack.as_slice(), [.., left, right]
-                            if self.is_object(left) != self.is_object(right)
-                                && !left.is_nullish()
-                                && !right.is_nullish()) =>
-                    {
-                        let (right, left) = (pop!(), pop!());
-                        let left = self.to_primitive(&left, Hint::Default)?;
-                        let right = self.to_primitive(&right, Hint::Default)?;
-                        stack.push(left);
-                        stack.push(right);
-                        ip -= 1;
-                    }
-                    Op::Neg | Op::Pos | Op::BitNot | Op::ToNumeric
-                        if stack.last().is_some_and(|v| self.is_object(v)) =>
-                    {
-                        let value = pop!();
-                        let value = self.to_primitive(&value, Hint::Number)?;
-                        stack.push(value);
-                        ip -= 1;
-                    }
-                    Op::ToNumeric => {
-                        let value = pop!();
-                        stack.push(match value {
-                            Value::BigInt(_) => value,
-                            other => Value::Number(other.to_number(&self.heap)?),
-                        });
-                    }
-                    Op::ToText => {
-                        let value = pop!();
-                        let text = self.text_of(&value)?;
-                        stack.push(Value::str(&text));
-                    }
-                    Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Div
-                    | Op::Mod
-                    | Op::Pow
-                    | Op::BitAnd
-                    | Op::BitOr
-                    | Op::BitXor
-                    | Op::Shl
-                    | Op::Shr
-                    | Op::UShr
-                        if stack
-                            .iter()
-                            .rev()
-                            .take(2)
-                            .any(|v| matches!(v, Value::BigInt(_))) =>
-                    {
-                        let right = pop!();
-                        let left = pop!();
-                        let value = match (&left, &right) {
-                            (Value::BigInt(a), Value::BigInt(b)) => {
-                                crate::bigint::value(crate::bigint::binary(&op, **a, **b)?)
-                            }
-                            // `1n + "a"` concatenates.
-                            (Value::Str(_) | Value::Object(_), _)
-                            | (_, Value::Str(_) | Value::Object(_))
-                                if matches!(op, Op::Add) =>
-                            {
-                                self.add(left, right)?
-                            }
-                            _ => return Err(type_error("cannot mix BigInt and other types")),
-                        };
-                        stack.push(value);
-                    }
-                    Op::Neg | Op::BitNot if matches!(stack.last(), Some(Value::BigInt(_))) => {
-                        if let Value::BigInt(n) = pop!() {
-                            let result = if matches!(op, Op::Neg) {
-                                n.checked_neg()
-                            } else {
-                                Some(!*n)
-                            };
-                            let Some(result) = result else {
-                                return Err(type_error("BigInt too large"));
-                            };
-                            stack.push(crate::bigint::value(result));
-                        }
-                    }
-                    Op::Add => {
-                        let right = pop!();
-                        let left = pop!();
-                        let value = self.add(left, right)?;
-                        stack.push(value);
-                    }
-                    Op::Sub => binary_numbers!(|a: f64, b: f64| a - b, "sub"),
-                    Op::Mul => binary_numbers!(|a: f64, b: f64| a * b, "mul"),
-                    Op::Div => binary_numbers!(|a: f64, b: f64| a / b, "div"),
-                    Op::Mod => binary_numbers!(|a: f64, b: f64| math::modulo(a, b), "mod"),
-                    Op::Pow => binary_numbers!(|a: f64, b: f64| math::pow(a, b), "pow"),
-                    Op::BitAnd => {
-                        let right = pop!();
-                        let left = pop!();
-                        stack.push(Value::Number(
-                            (left.to_int32(&self.heap) & right.to_int32(&self.heap)) as f64,
-                        ));
-                    }
-                    Op::BitOr => {
-                        let right = pop!();
-                        let left = pop!();
-                        stack.push(Value::Number(
-                            (left.to_int32(&self.heap) | right.to_int32(&self.heap)) as f64,
-                        ));
-                    }
-                    Op::BitXor => {
-                        let right = pop!();
-                        let left = pop!();
-                        stack.push(Value::Number(
-                            (left.to_int32(&self.heap) ^ right.to_int32(&self.heap)) as f64,
-                        ));
-                    }
-                    Op::Shl => {
-                        let right = pop!();
-                        let left = pop!();
-                        let shift = right.to_uint32(&self.heap) & 31;
-                        stack.push(Value::Number((left.to_int32(&self.heap) << shift) as f64));
-                    }
-                    Op::Shr => {
-                        let right = pop!();
-                        let left = pop!();
-                        let shift = right.to_uint32(&self.heap) & 31;
-                        stack.push(Value::Number((left.to_int32(&self.heap) >> shift) as f64));
-                    }
-                    Op::UShr => {
-                        let right = pop!();
-                        let left = pop!();
-                        let shift = right.to_uint32(&self.heap) & 31;
-                        stack.push(Value::Number((left.to_uint32(&self.heap) >> shift) as f64));
-                    }
-                    Op::Neg => {
-                        let value = pop!();
-                        stack.push(Value::Number(-value.to_number(&self.heap)?));
-                    }
-                    Op::Pos => {
-                        let value = pop!();
-                        stack.push(Value::Number(value.to_number(&self.heap)?));
-                    }
-                    Op::BitNot => {
-                        let value = pop!();
-                        stack.push(Value::Number((!value.to_int32(&self.heap)) as f64));
-                    }
-                    Op::Not => {
-                        let value = pop!();
-                        stack.push(Value::Bool(!value.truthy()));
-                    }
-                    Op::Typeof => {
-                        let value = pop!();
-                        stack.push(Value::str(value.typeof_str(&self.heap)));
-                    }
-                    Op::Void => {
-                        pop!();
-                        stack.push(Value::Undefined);
-                    }
-                    Op::Delete => {
-                        let key = pop!();
-                        let object = pop!();
-                        let key = self.key_of(&key)?;
-                        let result = match object {
-                            Value::Object(id) => self.delete(id, &key)?,
-                            _ => true,
-                        };
-                        stack.push(Value::Bool(result));
-                    }
-                    Op::Eq => {
-                        let right = pop!();
-                        let left = pop!();
-                        stack.push(Value::Bool(loose_equals(&left, &right, &self.heap)?));
-                    }
-                    Op::Ne => {
-                        let right = pop!();
-                        let left = pop!();
-                        stack.push(Value::Bool(!loose_equals(&left, &right, &self.heap)?));
-                    }
-                    Op::StrictEq => {
-                        let right = pop!();
-                        let left = pop!();
-                        stack.push(Value::Bool(strict_equals(&left, &right)));
-                    }
-                    Op::StrictNe => {
-                        let right = pop!();
-                        let left = pop!();
-                        stack.push(Value::Bool(!strict_equals(&left, &right)));
-                    }
-                    Op::Lt => self.compare(&mut stack, CompareKind::Lt)?,
-                    Op::Gt => self.compare(&mut stack, CompareKind::Gt)?,
-                    Op::Le => self.compare(&mut stack, CompareKind::Le)?,
-                    Op::Ge => self.compare(&mut stack, CompareKind::Ge)?,
-                    Op::In => {
-                        let right = pop!();
-                        let left = pop!();
-                        let key = self.key_of(&left)?;
-                        let result = match right {
-                            Value::Object(id) => self.has(id, &key)?,
-                            _ => false,
-                        };
-                        stack.push(Value::Bool(result));
-                    }
-                    Op::SetPropStrict => {
-                        let value = pop!();
-                        let key = pop!();
-                        let key = self.key_of(&key)?;
-                        let object = pop!();
-                        if let Value::Object(id) = object
-                            && !self.heap.is_writable(id, &key)
-                        {
-                            let message =
-                                alloc::format!("cannot assign to read-only property `{key}`");
-                            return Err(Unwind::Throw(self.error_object("TypeError", &message)));
-                        }
-                        self.set_property(&object, &key, value)?;
-                    }
-                    Op::GlobalTdz(index) => {
-                        let name = constant_string(chunk, index)?;
-                        if !self.globals.iter().any(|(own, _)| own == &name) {
-                            self.set_global(&name, Value::Tdz);
-                        }
-                    }
-                    Op::TdzCheck(index) => {
-                        if matches!(stack.last(), Some(Value::Tdz)) {
-                            let name = constant_string(chunk, index)?;
-                            let message =
-                                alloc::format!("cannot access `{name}` before initialization");
-                            return Err(Unwind::Throw(
-                                self.error_object("ReferenceError", &message),
-                            ));
-                        }
-                    }
-                    Op::LoopEnter(index) => {
-                        let spec = match chunk.loop_envs.get(index as usize) {
-                            Some(spec) => spec.clone(),
-                            None => {
-                                return Err(Unwind::Error(JsError::new(
-                                    "loop environment out of range",
-                                    0,
-                                    0,
-                                )));
-                            }
-                        };
-                        env = ScopeEnv::with_tdz(
-                            spec.size as usize,
-                            Some(env.clone()),
-                            &chunk.let_slots,
-                        );
-                    }
-                    Op::LoopNext(index) => {
-                        let spec = match chunk.loop_envs.get(index as usize) {
-                            Some(spec) => spec.clone(),
-                            None => {
-                                return Err(Unwind::Error(JsError::new(
-                                    "loop environment out of range",
-                                    0,
-                                    0,
-                                )));
-                            }
-                        };
-                        let next = ScopeEnv::with_tdz(
-                            spec.size as usize,
-                            env.parent.clone(),
-                            &chunk.let_slots,
-                        );
-                        {
-                            let previous = env.values.borrow();
-                            let mut fresh = next.values.borrow_mut();
-                            for (child, parent) in &spec.copy {
-                                if let (Some(value), Some(slot)) = (
-                                    previous.get(*parent as usize),
-                                    fresh.get_mut(*child as usize),
-                                ) {
-                                    *slot = value.clone();
-                                }
-                            }
-                        }
-                        env = next;
-                    }
-                    Op::LoopExit => {
-                        if let Some(parent) = env.parent.clone() {
-                            env = parent;
-                        }
-                    }
-                    Op::Yield => {
-                        let value = pop!();
-                        self.generator_state = Some(GeneratorState {
-                            chunk: chunk.clone(),
-                            env: env.clone(),
-                            ip,
-                            stack: core::mem::take(&mut stack),
-                            handlers: core::mem::take(&mut handlers),
-                            delegate: None,
-                            completion: self.pending_completion.take(),
-                        });
-                        self.yielded = Some(value);
-                        return Ok(Some(Value::Undefined));
-                    }
-                    Op::Await => {
-                        let value = pop!();
-                        if self.suspendable {
-                            // Anything else pauses too, as a settled promise.
-                            let promise = match value {
-                                Value::Object(id)
-                                    if matches!(
-                                        self.heap.get_property(id, "$state"),
-                                        Value::Number(_)
-                                    ) =>
-                                {
-                                    id
-                                }
-                                value => {
-                                    let Value::Object(id) =
-                                        self.promise_object(0.0, Value::Undefined)
-                                    else {
-                                        unreachable!("promise_object builds an object")
-                                    };
-                                    self.settle_with_value(id, value);
-                                    id
-                                }
-                            };
-                            self.awaiting = Some(promise);
-                            self.generator_state = Some(GeneratorState {
-                                chunk: chunk.clone(),
-                                env: env.clone(),
-                                ip,
-                                stack: core::mem::take(&mut stack),
-                                handlers: core::mem::take(&mut handlers),
-                                delegate: None,
-                                completion: self.pending_completion.take(),
-                            });
-                            return Ok(Some(Value::Undefined));
-                        }
-                        stack.push(self.await_value(value)?);
-                    }
-                    Op::YieldStar => {
-                        let source = pop!();
-                        let items = self.iterate(&source)?;
-                        let iterator = self.make_iterator(items)?;
-                        if let Some(value) = self.iterator_next(&iterator) {
-                            self.generator_state = Some(GeneratorState {
-                                chunk: chunk.clone(),
-                                env: env.clone(),
-                                ip,
-                                stack: core::mem::take(&mut stack),
-                                handlers: core::mem::take(&mut handlers),
-                                delegate: Some(iterator),
-                                completion: self.pending_completion.take(),
-                            });
-                            self.yielded = Some(value);
-                            return Ok(Some(Value::Undefined));
-                        }
-                        stack.push(Value::Undefined);
-                    }
-                    Op::SuperBase => {
-                        let this = pop!();
-                        let base = self.super_base(&this).map(Value::Object);
-                        stack.push(base.unwrap_or(Value::Undefined));
-                    }
-                    Op::SuperGet => {
-                        let key = pop!();
-                        let key = self.key_of(&key)?;
-                        let receiver = pop!();
-                        let value = match self.super_base(&receiver) {
-                            Some(base) => {
-                                if let Some(getter) = self.heap.getter(base, &key) {
-                                    self.call_function(getter, receiver, Vec::new())
-                                        .map_err(Unwind::Error)?
-                                } else {
-                                    self.heap.get_property(base, &key)
-                                }
-                            }
-                            None => Value::Undefined,
-                        };
-                        stack.push(value);
-                    }
-                    Op::SuperCall(count) => {
-                        let count = count as usize;
-                        let at = stack.len().saturating_sub(count);
-                        let args = stack.split_off(at);
-                        let callee = pop!();
-                        let this = pop!();
-                        let value = self.call_value(callee, this, args)?;
-                        stack.push(value);
-                    }
-                    Op::ClassExtend => {
-                        let parent = pop!();
-                        let class = stack.last().cloned().unwrap_or(Value::Undefined);
-                        if let (Value::Object(class), Value::Object(parent)) = (class, parent) {
-                            let parent_prototype = self.heap.get_property(parent, "prototype");
-                            let class_prototype = self.heap.get_property(class, "prototype");
-                            if let (
-                                Value::Object(class_prototype),
-                                Value::Object(parent_prototype),
-                            ) = (class_prototype, parent_prototype)
-                            {
-                                self.heap.set_prototype(class_prototype, parent_prototype);
-                            }
-                        }
-                    }
-                    Op::DefineGetter => self.take_accessor(true, &mut stack)?,
-                    Op::DefineSetter => self.take_accessor(false, &mut stack)?,
-                    Op::Instanceof => {
-                        let right = pop!();
-                        let left = pop!();
-                        let result = self.is_instance_of(&left, &right);
-                        stack.push(Value::Bool(result));
+                        _ => true,
+                    };
+                    frame.push(Value::Bool(done));
+                }
+                Op::In => {
+                    let (object, key) = (frame.pop(), frame.pop());
+                    let Value::Object(id) = object else {
+                        return Err(type_error("the right side of `in` is not an object"));
+                    };
+                    let key = self.key_of(&key)?;
+                    let found = self.has(id, &key)?;
+                    frame.push(Value::Bool(found));
+                }
+                Op::NewArray => {
+                    self.check_memory()?;
+                    frame.push(Value::Object(self.heap.alloc_array(Vec::new())));
+                }
+                Op::ArrayPush => {
+                    let value = frame.pop();
+                    self.extend_array(frame, vec![value])?;
+                }
+                Op::ArrayPushSpread => {
+                    let source = frame.pop();
+                    let items = self.iterate(&source)?;
+                    self.extend_array(frame, items)?;
+                }
+                Op::NewObject => {
+                    self.check_memory()?;
+                    frame.push(Value::Object(self.heap.alloc_plain()));
+                }
+                Op::ObjectSet => {
+                    let (value, key) = (frame.pop(), frame.pop());
+                    let key = self.key_of(&key)?;
+                    let object = frame.top_object()?;
+                    self.heap.define(object, &key, value, Attr::data());
+                }
+                Op::ObjectProto => {
+                    let prototype = frame.pop();
+                    let object = frame.top_object()?;
+                    match prototype {
+                        Value::Object(prototype) => self.heap.set_prototype(object, prototype),
+                        Value::Null => self.heap.set_prototype(object, None),
+                        _ => {}
                     }
                 }
-                Ok(None)
-            })();
+                Op::ObjectAssign => {
+                    let source = frame.pop();
+                    let object = frame.top_object()?;
+                    self.copy_properties(object, &source)?;
+                }
+                Op::DefineMethod(enumerable)
+                | Op::DefineGetter(enumerable)
+                | Op::DefineSetter(enumerable) => {
+                    let (function, key) = (frame.pop(), frame.pop());
+                    let key = self.key_of(&key)?;
+                    let object = frame.top_object()?;
+                    if let Value::Object(function) = function
+                        && let Some(Object::Function { home, .. }) = self.heap.get_mut(function)
+                    {
+                        *home = Some(object);
+                    }
+                    let attr = Attr {
+                        enumerable,
+                        ..Attr::hidden()
+                    };
+                    match op {
+                        Op::DefineMethod(_) => self.heap.define(object, &key, function, attr),
+                        _ => {
+                            let getter = matches!(op, Op::DefineGetter(_));
+                            self.heap
+                                .define_accessor(object, &key, function, getter, attr);
+                        }
+                    }
+                }
+                Op::MakeRegExp => {
+                    let (flags, pattern) = (frame.pop(), frame.pop());
+                    let (Value::Str(pattern), Value::Str(flags)) = (pattern, flags) else {
+                        return Err(broken("invalid regular expression"));
+                    };
+                    let regex = self.make_regex(&pattern, &flags)?;
+                    frame.push(regex);
+                }
+                Op::TagCached(offset) => {
+                    let after = jump_target(frame.ip, offset)?;
+                    let place = (Rc::as_ptr(&chunk) as usize, after);
+                    if let Some((_, strings)) = self.templates.get(&place) {
+                        frame.push(strings.clone());
+                        frame.ip = after;
+                    }
+                }
+                Op::TagStrings => {
+                    let raw = frame.pop();
+                    let strings = frame.top_object()?;
+                    self.heap.set_hidden_property(strings, "raw", raw.clone());
+                    if let Value::Object(raw) = raw {
+                        self.heap.freeze_array(raw);
+                    }
+                    self.heap.freeze_array(strings);
+                    let place = (Rc::as_ptr(&chunk) as usize, frame.ip);
+                    self.templates
+                        .insert(place, (chunk.clone(), Value::Object(strings)));
+                }
 
-            match outcome {
-                Ok(Some(value)) => return Ok(value),
-                Ok(None) => {}
-                Err(unwind) => match unwind {
-                    // A JavaScript `throw` and an engine failure are both
-                    // catchable: the second one becomes a real `Error` object
-                    // so `try { … } catch (error) { error.message }` works.
-                    Unwind::Throw(value) if !handlers.is_empty() => {
-                        self.last_caught = Some(value.to_js_string(&self.heap));
-                        let handler = handlers.pop().expect("handler");
-                        stack.truncate(handler.stack_len);
-                        if handler.is_finally {
-                            self.pending_completion = Some(Completion::Throw(value));
-                        } else {
-                            stack.push(value);
-                        }
-                        ip = handler.target;
+                // ----------------------------------------- functions, classes
+                Op::MakeClosure(index) => {
+                    self.check_memory()?;
+                    let Some(Constant::Function(proto)) = chunk.constants.get(index as usize)
+                    else {
+                        return Err(broken("invalid function"));
+                    };
+                    let id = self.heap.alloc(Object::Function {
+                        proto: proto.clone(),
+                        env: Some(frame.env.clone()),
+                        home: None,
+                        props: PlainObject::default(),
+                    });
+                    frame.push(Value::Object(id));
+                }
+                Op::Call(count) => {
+                    let args = frame.take(count as usize);
+                    let callee = frame.pop();
+                    if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
+                        return Ok(call);
                     }
-                    Unwind::Error(error) if !handlers.is_empty() && !is_fatal_limit(&error) => {
-                        self.last_caught = Some(error.message.clone());
-                        let value = self.error_object_for(&error);
-                        let handler = handlers.pop().expect("handler");
-                        stack.truncate(handler.stack_len);
-                        if handler.is_finally {
-                            self.pending_completion = Some(Completion::Throw(value));
-                        } else {
-                            stack.push(value);
-                        }
-                        ip = handler.target;
+                }
+                Op::CallMethod(count) => {
+                    let args = frame.take(count as usize);
+                    let (callee, this) = (frame.pop(), frame.pop());
+                    if let Some(call) = self.enter(frame, callee, this, args)? {
+                        return Ok(call);
                     }
-                    other => return Err(other),
+                }
+                Op::CallSpread => {
+                    let args = self.spread(frame);
+                    let callee = frame.pop();
+                    if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
+                        return Ok(call);
+                    }
+                }
+                Op::CallMethodSpread => {
+                    let args = self.spread(frame);
+                    let (callee, this) = (frame.pop(), frame.pop());
+                    if let Some(call) = self.enter(frame, callee, this, args)? {
+                        return Ok(call);
+                    }
+                }
+                Op::New(_) | Op::NewSpread => {
+                    let args = match op {
+                        Op::New(count) => frame.take(count as usize),
+                        _ => self.spread(frame),
+                    };
+                    match self.begin_construct(frame.pop(), args, None)? {
+                        Called::Done(value) => frame.push(value),
+                        Called::Frame(next) => return Ok(Exit::Call(next)),
+                    }
+                }
+                Op::Return => return Ok(Exit::Return(frame.pop())),
+                Op::DefineClass(derived) => {
+                    let parent = derived.then(|| frame.pop());
+                    let class = frame.top_object()?;
+                    self.define_class(class, parent)?;
+                }
+                Op::InitFields => {
+                    let this = frame.pop();
+                    let (_, home) = home_env(&frame.env)?;
+                    let fields = self.heap.get_property(home, "$fields");
+                    let result = self.call_value(fields, this, Vec::new())?;
+                    frame.push(result);
+                }
+                Op::SuperCtor => {
+                    let (_, home) = home_env(&frame.env)?;
+                    let parent = match self.heap.get_property(home, "constructor") {
+                        Value::Object(class) => self.heap.prototype(class),
+                        _ => None,
+                    };
+                    frame.push(parent.map_or(Value::Null, Value::Object));
+                }
+                Op::SuperCall => {
+                    let args = self.spread(frame);
+                    let parent = frame.pop();
+                    let (env, _) = home_env(&frame.env)?;
+                    let this = self.construct_with(parent, args, env.get(2))?;
+                    if env.get(0) != Value::Tdz {
+                        return Err(reference_error("super() called twice"));
+                    }
+                    env.set(0, this.clone());
+                    frame.push(this);
+                }
+                Op::SuperGet => {
+                    let (key, this) = (frame.pop(), frame.pop());
+                    let key = self.key_of(&key)?;
+                    let (_, home) = home_env(&frame.env)?;
+                    let value = match self.heap.prototype(home) {
+                        Some(parent) => self.get_through(parent, &key, &this)?,
+                        None => Value::Undefined,
+                    };
+                    frame.push(value);
+                }
+                Op::SuperSet => {
+                    let (value, key, this) = (frame.pop(), frame.pop(), frame.pop());
+                    let key = self.key_of(&key)?;
+                    let (_, home) = home_env(&frame.env)?;
+                    let start = self.heap.prototype(home).unwrap_or(home);
+                    self.set_through(start, &key, value.clone(), &this)?;
+                    frame.push(value);
+                }
+
+                // -------------------------------------------------- jumps
+                Op::Jump(offset) => frame.ip = jump_target(frame.ip, offset)?,
+                Op::JumpIfFalse(offset) => {
+                    if !frame.stack.last().is_some_and(Value::truthy) {
+                        frame.ip = jump_target(frame.ip, offset)?;
+                    }
+                }
+                Op::JumpIfTrue(offset) => {
+                    if frame.stack.last().is_some_and(Value::truthy) {
+                        frame.ip = jump_target(frame.ip, offset)?;
+                    }
+                }
+                Op::JumpIfNullish(offset) => {
+                    if frame.stack.last().is_none_or(Value::is_nullish) {
+                        frame.ip = jump_target(frame.ip, offset)?;
+                    }
+                }
+                Op::Throw => return Err(Unwind::Throw(frame.pop())),
+                Op::PushHandler(target) => frame.push_handler(target, false),
+                Op::PushFinally(target) => frame.push_handler(target, true),
+                Op::PopHandler => {
+                    frame.handlers.pop();
+                }
+                Op::PopHandlers(count) => {
+                    let left = frame.handlers.len().saturating_sub(count as usize);
+                    frame.handlers.truncate(left);
+                }
+                Op::FinallyBegin => {
+                    let pending = frame.pending.take();
+                    // Reached without a jump, its handler is still there.
+                    if pending.is_none() {
+                        frame.handlers.pop();
+                    }
+                    frame.completions.push(pending);
+                }
+                Op::FinallyComplete => match frame.completions.pop().flatten() {
+                    Some(Completion::Throw(value)) => return Err(Unwind::Throw(value)),
+                    Some(Completion::Return(value)) => {
+                        if let Some(exit) = frame.leave(value) {
+                            return Ok(exit);
+                        }
+                    }
+                    None => {}
                 },
-            }
-        }
-    }
 
-    // ---------------------------------------------------------------- helpers
-
-    /// Build an `Error` object for the host, choosing the constructor name
-    /// from the message when it is obvious.
-    pub(crate) fn error_object_for(&mut self, error: &JsError) -> Value {
-        if let Some(value) = &error.thrown {
-            return value.clone();
-        }
-        // A callback that threw a real error object arrives here as
-        // `"TypeError: …"`: keep its constructor and its clean message.
-        for name in [
-            "TypeError",
-            "RangeError",
-            "ReferenceError",
-            "SyntaxError",
-            "URIError",
-            "Error",
-        ] {
-            let prefix = alloc::format!("{name}: ");
-            if let Some(message) = error.message.strip_prefix(&prefix) {
-                let message = String::from(message);
-                return self.error_object(name, &message);
-            }
-        }
-        let name = if error.message.contains("call stack") {
-            "RangeError"
-        } else if error.message.contains("is not a function")
-            || error.message.starts_with("cannot ")
-            || error.message.contains("not a promise")
-        {
-            "TypeError"
-        } else {
-            "Error"
-        };
-        let message = error.message.clone();
-        self.error_object(name, &message)
-    }
-
-    pub(crate) fn error_object(&mut self, name: &str, message: &str) -> Value {
-        let id = self.heap.alloc_plain();
-        if let Value::Object(constructor) = self.global_value(name)
-            && let Value::Object(prototype) = self.heap.get_property(constructor, "prototype")
-        {
-            self.heap.set_prototype(id, prototype);
-        }
-        crate::stdlib::init_error(self, id, Some(message));
-        Value::Object(id)
-    }
-
-    /// A promise settled as fulfilled (`1.0`) or rejected (`2.0`).
-    fn promise_object(&mut self, state: f64, value: Value) -> Value {
-        let id = self.heap.alloc_plain();
-        if let Value::Object(promise) = self.global("Promise")
-            && let Value::Object(prototype) = self.heap.get_property(promise, "prototype")
-        {
-            self.heap.set_prototype(id, prototype);
-        }
-        self.heap
-            .set_hidden_property(id, "$state", Value::Number(state));
-        self.heap.set_hidden_property(id, "$value", value);
-        Value::Object(id)
-    }
-
-    /// `await value`: unwrap a promise, throwing its rejection. When the
-    /// promise is still waiting, its callbacks are run first; a promise that
-    /// only the host could settle is returned as it is (the engine cannot
-    /// suspend a whole frame yet).
-    fn await_value(&mut self, value: Value) -> Result<Value, Unwind> {
-        let id = match &value {
-            Value::Object(id)
-                if matches!(self.heap.get_property(*id, "$state"), Value::Number(_)) =>
-            {
-                *id
-            }
-            _ => return Ok(value),
-        };
-        let mut rounds = 0usize;
-        loop {
-            let state = match self.heap.get_property(id, "$state") {
-                Value::Number(state) => state,
-                _ => return Ok(value),
-            };
-            match state {
-                1.0 => return Ok(self.heap.get_property(id, "$value")),
-                2.0 => return Err(Unwind::Throw(self.heap.get_property(id, "$value"))),
-                _ => {
-                    if self.microtasks.is_empty() || rounds >= 1000 {
-                        return Ok(value);
+                // ------------------------------------------------- iteration
+                Op::IterNew => {
+                    let source = frame.pop();
+                    let iterator = self.make_iter(&source)?;
+                    frame.push(Value::Object(iterator));
+                }
+                Op::ForInKeys => {
+                    let source = frame.pop();
+                    let keys = self.for_in_keys(&source)?;
+                    let keys: Vec<Value> = keys.iter().map(|key| Value::str(key)).collect();
+                    frame.push(self.iterator_over(keys));
+                }
+                Op::IterNext(slot, offset) | Op::ForInNext(slot, offset) => {
+                    let Value::Object(iterator) = frame.env.get(slot) else {
+                        return Err(broken("no iterator"));
+                    };
+                    match self.iterator_next(iterator)? {
+                        Some(value) => frame.push(value),
+                        None => frame.ip = jump_target(frame.ip, offset)?,
                     }
-                    rounds += 1;
-                    self.run_microtasks().map_err(Unwind::Error)?;
                 }
-            }
-        }
-    }
-
-    fn answer_generator(
-        &mut self,
-        generator: &Value,
-        result: Result<Value, JsError>,
-    ) -> Result<Value, JsError> {
-        let is_async = matches!(generator, Value::Object(id)
-            if self.heap.get_property(*id, "$async") == Value::Bool(true));
-        if !is_async {
-            return result;
-        }
-        Ok(match result {
-            Ok(value) => self.promise_object(1.0, value),
-            Err(error) => {
-                let value = self.error_object_for(&error);
-                self.promise_object(2.0, value)
-            }
-        })
-    }
-
-    fn make_generator(&mut self, index: usize) -> Value {
-        let object = self.heap.alloc_plain();
-        self.heap
-            .set_property(object, "$gen", Value::Number(index as f64));
-        let next = self.heap.alloc(crate::value::Object::Native {
-            name: String::from("next"),
-            function: generator_next,
-            props: Vec::new(),
-        });
-        self.heap.set_property(object, "next", Value::Object(next));
-        let ret = self.heap.alloc(crate::value::Object::Native {
-            name: String::from("return"),
-            function: generator_return,
-            props: Vec::new(),
-        });
-        self.heap.set_property(object, "return", Value::Object(ret));
-        let throw = self.heap.alloc(crate::value::Object::Native {
-            name: String::from("throw"),
-            function: generator_throw,
-            props: Vec::new(),
-        });
-        self.heap
-            .set_property(object, "throw", Value::Object(throw));
-        Value::Object(object)
-    }
-
-    fn iterator_result(&mut self, value: Value, done: bool) -> Value {
-        let object = self.heap.alloc_plain();
-        self.heap.set_property(object, "value", value);
-        self.heap.set_property(object, "done", Value::Bool(done));
-        Value::Object(object)
-    }
-
-    /// Run a paused generator up to its next `yield` (or its end) and build
-    /// the `{ value, done }` object `next()` returns.
-    pub fn resume_generator(&mut self, index: usize) -> Result<Value, JsError> {
-        let mut state = match self.generators.get_mut(index).and_then(|slot| slot.take()) {
-            Some(state) => state,
-            None => return Ok(self.iterator_result(Value::Undefined, true)),
-        };
-        self.yielded = None;
-        self.generator_state = None;
-        self.pending_completion = state.completion.take();
-        if let Some(delegate) = state.delegate.take() {
-            if let Some(value) = self.iterator_next(&delegate) {
-                state.delegate = Some(delegate);
-                if let Some(slot) = self.generators.get_mut(index) {
-                    *slot = Some(state);
-                }
-                return Ok(self.iterator_result(value, false));
-            }
-            state.stack.push(Value::Undefined);
-        }
-        if let Some(sent) = self.pending_send.take() {
-            state.stack.push(sent);
-        }
-        let chunk = state.chunk.clone();
-        let env = state.env.clone();
-        let outer = core::mem::replace(&mut self.suspendable, false);
-        let result = self.execute_from(&chunk, env, state.ip, state.stack, state.handlers);
-        self.suspendable = outer;
-        let outcome = result.map_err(|unwind| self.js_error(unwind));
-        match outcome {
-            Ok(value) => {
-                if let Some(yielded) = self.yielded.take() {
-                    if let Some(paused) = self.generator_state.take()
-                        && let Some(slot) = self.generators.get_mut(index)
-                    {
-                        *slot = Some(paused);
+                Op::IterClose(hops, slot) => {
+                    if let Value::Object(iterator) = frame.slot(hops, slot) {
+                        self.iterator_close(iterator)?;
                     }
-                    Ok(self.iterator_result(yielded, false))
-                } else {
-                    Ok(self.iterator_result(value, true))
                 }
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// `generator.return(value)`: closes the generator, running `finally`
-    /// blocks on the way out.
-    pub fn generator_return(&mut self, index: usize, value: Value) -> Result<Value, JsError> {
-        let state = match self.generators.get_mut(index).and_then(|slot| slot.take()) {
-            Some(state) => state,
-            None => return Ok(self.iterator_result(value, true)),
-        };
-        self.yielded = None;
-        self.generator_state = None;
-        let Some(position) = state
-            .handlers
-            .iter()
-            .rposition(|handler| handler.is_finally)
-        else {
-            return Ok(self.iterator_result(value, true));
-        };
-        let target = state.handlers[position].target;
-        let height = state.handlers[position].stack_len;
-        let mut handlers = state.handlers;
-        handlers.truncate(position);
-        let mut stack = state.stack;
-        stack.truncate(height);
-        self.pending_completion = Some(Completion::Return(value));
-        let result = self.execute_from(&state.chunk, state.env, target, stack, handlers);
-        let outcome = result.map_err(|unwind| self.js_error(unwind));
-        match outcome {
-            Ok(result) => {
-                if let Some(yielded) = self.yielded.take() {
-                    if let Some(paused) = self.generator_state.take()
-                        && let Some(slot) = self.generators.get_mut(index)
-                    {
-                        *slot = Some(paused);
+                Op::IterTake(count) => {
+                    let source = frame.pop();
+                    let iterator = self.make_iter(&source)?;
+                    let mut items = Vec::new();
+                    while items.len() < count as usize {
+                        match self.iterator_next(iterator)? {
+                            Some(value) => items.push(value),
+                            None => break,
+                        }
                     }
-                    Ok(self.iterator_result(yielded, false))
-                } else {
-                    self.pending_completion = None;
-                    Ok(self.iterator_result(result, true))
-                }
-            }
-            Err(error) => {
-                self.pending_completion = None;
-                Err(error)
-            }
-        }
-    }
-
-    /// `generator.throw(value)`: throws at the suspension point.
-    pub fn generator_throw(&mut self, index: usize, value: Value) -> Result<Value, JsError> {
-        let state = match self.generators.get_mut(index).and_then(|slot| slot.take()) {
-            Some(state) => state,
-            None => return Err(JsError::new(value.to_js_string(&self.heap), 0, 0)),
-        };
-        self.yielded = None;
-        self.generator_state = None;
-        let mut state = state;
-        let Some(handler) = state.handlers.pop() else {
-            return Err(JsError::new(value.to_js_string(&self.heap), 0, 0));
-        };
-        state.stack.truncate(handler.stack_len);
-        if handler.is_finally {
-            self.pending_completion = Some(Completion::Throw(value));
-        } else {
-            state.stack.push(value);
-        }
-        let outer = core::mem::replace(&mut self.suspendable, false);
-        let result = self.execute_from(
-            &state.chunk,
-            state.env,
-            handler.target,
-            state.stack,
-            state.handlers,
-        );
-        self.suspendable = outer;
-        let outcome = result.map_err(|unwind| self.js_error(unwind));
-        match outcome {
-            Ok(result) => {
-                if let Some(yielded) = self.yielded.take() {
-                    if let Some(paused) = self.generator_state.take()
-                        && let Some(slot) = self.generators.get_mut(index)
-                    {
-                        *slot = Some(paused);
+                    if items.len() == count as usize {
+                        self.iterator_close(iterator)?;
                     }
-                    Ok(self.iterator_result(yielded, false))
-                } else {
-                    self.pending_completion = None;
-                    Ok(self.iterator_result(result, true))
+                    frame.push(Value::Object(self.heap.alloc_array(items)));
                 }
-            }
-            Err(error) => {
-                self.pending_completion = None;
-                Err(error)
-            }
-        }
-    }
 
-    /// Resumes paused frame `index` once `promise` settles; `result` is the
-    /// async function's own promise.
-    fn resume_after(&mut self, promise: ObjId, index: usize, result: ObjId) -> Result<(), Unwind> {
-        let mut callbacks = Vec::new();
-        for function in [resume_fulfilled as NativeFn, resume_rejected] {
-            let native = self.heap.alloc(crate::value::Object::Native {
-                name: String::from("resume"),
-                function,
-                props: Vec::new(),
-            });
-            self.heap
-                .set_property(native, "$i", Value::Number(index as f64));
-            self.heap.set_property(native, "$p", Value::Object(result));
-            callbacks.push(Value::Object(native));
-        }
-        crate::stdlib::promise_then(self, Value::Object(promise), &callbacks)
-            .map(drop)
-            .map_err(Unwind::Error)
-    }
-
-    fn resume_async(&mut self, index: usize, result: ObjId, input: Value, thrown: bool) {
-        let Some(mut state) = self.generators.get_mut(index).and_then(|slot| slot.take()) else {
-            return;
-        };
-        let mut ip = state.ip;
-        self.pending_completion = state.completion.take();
-        if !thrown {
-            state.stack.push(input);
-        } else if let Some(handler) = state.handlers.pop() {
-            state.stack.truncate(handler.stack_len);
-            if handler.is_finally {
-                self.pending_completion = Some(Completion::Throw(input));
-            } else {
-                state.stack.push(input);
-            }
-            ip = handler.target;
-        } else {
-            return self.settle_promise(result, 2.0, input);
-        }
-        let outer = core::mem::replace(&mut self.suspendable, true);
-        let outcome = self.execute_from(&state.chunk, state.env, ip, state.stack, state.handlers);
-        self.suspendable = outer;
-        let outcome = match self.awaiting.take() {
-            Some(waiting) => {
-                if let Some(slot) = self.generators.get_mut(index) {
-                    *slot = self.generator_state.take();
+                // --------------------------------------------------- pausing
+                Op::Yield => return Ok(Exit::Yield(frame.pop())),
+                Op::YieldStar => {
+                    let source = frame.pop();
+                    let iterator = self.open_iterator(&source)?;
+                    let next = self.get_property(&iterator, "next")?;
+                    let first = Resume::Next(Value::Undefined);
+                    match self.step_delegate(&iterator, &next, first)? {
+                        Delegated::Yield(value) => {
+                            frame.delegate = Some((iterator, next));
+                            return Ok(Exit::Yield(value));
+                        }
+                        Delegated::Done(
+                            Resume::Next(value) | Resume::Return(value) | Resume::Throw(value),
+                        ) => frame.push(value),
+                    }
                 }
-                match self.resume_after(waiting, index, result) {
-                    Ok(()) => return,
-                    Err(unwind) => Err(unwind),
+                Op::Await => {
+                    let value = frame.pop();
+                    if frame.is_async {
+                        return Ok(Exit::Await(self.promise_of(value)));
+                    }
+                    let value = self.await_value(value)?;
+                    frame.push(value);
                 }
+
+                // ------------------------------------------------- operators
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Pow
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::UShr => {
+                    let (right, left) = (frame.pop(), frame.pop());
+                    let value = self.binary(op, left, right)?;
+                    frame.push(value);
+                }
+                Op::Lt | Op::Gt | Op::Le | Op::Ge => {
+                    let (right, left) = (frame.pop(), frame.pop());
+                    let value = self.compare(op, left, right)?;
+                    frame.push(Value::Bool(value));
+                }
+                Op::StrictEq | Op::StrictNe => {
+                    let (right, left) = (frame.pop(), frame.pop());
+                    let equal = strict_equals(&left, &right);
+                    frame.push(Value::Bool(equal == (op == Op::StrictEq)));
+                }
+                Op::Eq | Op::Ne => {
+                    let (right, left) = (frame.pop(), frame.pop());
+                    let equal = self.equals(left, right)?;
+                    frame.push(Value::Bool(equal == (op == Op::Eq)));
+                }
+                Op::Instanceof => {
+                    let (right, left) = (frame.pop(), frame.pop());
+                    let value = self.is_instance_of(&left, &right)?;
+                    frame.push(Value::Bool(value));
+                }
+                Op::Inc | Op::Dec => {
+                    let step = if op == Op::Inc { 1 } else { -1 };
+                    let value = frame.pop();
+                    let value = match self.numeric(value)? {
+                        Value::BigInt(number) => {
+                            crate::bigint::value(crate::bigint::binary(&Op::Add, *number, step)?)
+                        }
+                        Value::Number(number) => Value::Number(number + step as f64),
+                        other => other,
+                    };
+                    frame.push(value);
+                }
+                Op::Neg | Op::BitNot | Op::Pos | Op::ToNumeric => {
+                    let value = frame.pop();
+                    let value = match (op, self.numeric(value)?) {
+                        (Op::ToNumeric, value) => value,
+                        (Op::Pos, Value::BigInt(_)) => {
+                            return Err(type_error("cannot convert a BigInt to a number"));
+                        }
+                        (Op::Neg, Value::Number(number)) => Value::Number(-number),
+                        (Op::BitNot, Value::Number(number)) => {
+                            Value::Number(f64::from(!int32(number)))
+                        }
+                        (Op::Neg, Value::BigInt(number)) => {
+                            crate::bigint::value(crate::bigint::binary(&Op::Sub, 0, *number)?)
+                        }
+                        (Op::BitNot, Value::BigInt(number)) => crate::bigint::value(!*number),
+                        (_, value) => value,
+                    };
+                    frame.push(value);
+                }
+                Op::ToText => {
+                    let value = frame.pop();
+                    let value = match value {
+                        Value::Str(_) => value,
+                        _ => Value::str(&self.text_of(&value)?),
+                    };
+                    frame.push(value);
+                }
+                Op::Not => {
+                    let value = frame.pop();
+                    frame.push(Value::Bool(!value.truthy()));
+                }
+                Op::Typeof => {
+                    let value = frame.pop();
+                    frame.push(Value::str(value.typeof_str(&self.heap)));
+                }
+                Op::Void => {
+                    frame.pop();
+                    frame.push(Value::Undefined);
+                }
+                Op::This => frame.push(frame.env.get(0)),
             }
-            None => outcome,
-        };
-        match outcome {
-            Ok(value) => self.settle_with_value(result, value),
-            Err(Unwind::Throw(value)) => self.settle_promise(result, 2.0, value),
-            Err(Unwind::Error(error)) => {
-                let value = self.error_object_for(&error);
-                self.settle_promise(result, 2.0, value)
-            }
         }
     }
 
-    /// `next`, `return` and `throw` of an `async function*` answer in promises.
-    // shortcut: `await` inside one drains the queue instead of pausing, and a
-    // yielded promise is left to `for await` to unwrap; needs a request queue.
-    fn make_async_generator(&mut self, generator: &Value) {
-        if let Value::Object(id) = generator {
-            self.heap.set_property(*id, "$async", Value::Bool(true));
-            let itself = self.heap.alloc(crate::value::Object::Native {
-                name: String::from("@@asyncIterator"),
-                function: |_, this, _| Ok(this),
-                props: Vec::new(),
-            });
-            self.heap
-                .set_property(*id, "@@asyncIterator", Value::Object(itself));
-        }
-    }
-
-    /// The parent prototype of `this` (`super`).
-    fn super_base(&self, this: &Value) -> Option<crate::value::ObjId> {
-        let id = match this {
-            Value::Object(id) => *id,
-            _ => return None,
-        };
-        let own = match self.heap.get(id) {
-            Some(crate::value::Object::Plain(plain)) => plain.prototype?,
-            _ => return None,
-        };
-        match self.heap.get(own) {
-            Some(crate::value::Object::Plain(plain)) => plain.prototype,
-            _ => None,
-        }
-    }
-
-    /// Pop a function and a key and install them as an accessor on the
-    /// object still on the stack.
-    fn take_accessor(&mut self, getter: bool, stack: &mut Vec<Value>) -> Result<(), Unwind> {
-        let function = match stack.pop() {
-            Some(function) => function,
-            None => return Err(type_error("missing accessor function")),
-        };
-        let key = match stack.pop() {
-            Some(Value::Str(text)) => text.to_string(),
-            Some(other) => self.key_of(&other)?,
-            None => return Err(type_error("missing accessor key")),
-        };
-        let object = match stack.last() {
-            Some(Value::Object(id)) => *id,
-            _ => return Err(type_error("cannot define an accessor on a non-object")),
-        };
-        self.heap.define_accessor(object, &key, function, getter);
-        Ok(())
-    }
-
-    /// State object walked by `IterNext` and `ForInNext`.
-    fn make_iterator(&mut self, items: Vec<Value>) -> Result<Value, Unwind> {
-        self.check_memory()?;
-        let items_id = self.heap.alloc_array(items);
-        let state = self.heap.alloc(Object::Plain(PlainObject {
-            props: vec![
-                (
-                    String::from("$items"),
-                    Value::Object(items_id),
-                    Attr::hidden(),
-                ),
-                (String::from("$index"), Value::Number(0.0), Attr::hidden()),
-            ],
-            prototype: None,
-            getters: Vec::new(),
-            setters: Vec::new(),
-        }));
-        Ok(Value::Object(state))
-    }
-
-    fn check_memory(&mut self) -> Result<(), Unwind> {
-        if self.heap.len() > self.limits.max_memory {
-            return Err(Unwind::Error(JsError::new("memory limit exceeded", 0, 0)));
+    /// Stops a value that does not exist yet from getting out.
+    fn check_tdz(&self, chunk: &Chunk, ip: usize, value: &Value) -> Result<(), Unwind> {
+        // `TdzCheck` knows the name.
+        if matches!(value, Value::Tdz) && !matches!(chunk.code.get(ip), Some(Op::TdzCheck(_))) {
+            return Err(reference_error(
+                "`this` before super(), or a variable before its declaration",
+            ));
         }
         Ok(())
     }
 
-    fn global(&mut self, name: &str) -> Value {
-        if let Some((_, value)) = self.globals.iter().find(|(existing, _)| existing == name) {
-            return value.clone();
+    fn extend_array(&mut self, frame: &Frame, items: Vec<Value>) -> Result<(), Unwind> {
+        let array = frame.top_object()?;
+        if let Some(elements) = self.heap.array_mut(array) {
+            elements.extend(items);
         }
-        // `window` is the global object in a browser: `window.foo = 1` and a
-        // bare `foo` are the same binding. The host aliases them by putting
-        // its `window` object here; read through it when the flat table has
-        // no entry.
-        let window = self
-            .globals
-            .iter()
-            .find(|(existing, _)| existing == "window")
-            .and_then(|(_, value)| match value {
-                Value::Object(id) => Some(*id),
-                _ => None,
-            });
-        if let Some(window) = window
-            && name != "window"
-        {
-            let value = self.heap.get_property(window, name);
-            if value != Value::Undefined {
-                return value;
+        Ok(())
+    }
+
+    /// The arguments a call left in one array.
+    fn spread(&mut self, frame: &mut Frame) -> Vec<Value> {
+        match frame.pop() {
+            Value::Object(id) => self
+                .heap
+                .array_mut(id)
+                .map(core::mem::take)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    // --------------------------------------------------------------- globals
+
+    /// The value of a global; `None` when nothing declares it.
+    fn global(&mut self, name: &str) -> Result<Option<Value>, Unwind> {
+        match self.lexicals.get(name) {
+            Some(Value::Tdz) => return Err(uninitialised(name)),
+            Some(value) => return Ok(Some(value.clone())),
+            None => {}
+        }
+        match self.heap.find(self.global_object, name) {
+            Some((_, Slot::Data(value))) => Ok(Some(value)),
+            Some((_, Slot::Accessor(Some(getter)))) => {
+                let global = Value::Object(self.global_object);
+                self.call_value(getter, global, Vec::new()).map(Some)
             }
+            Some(_) => Ok(Some(Value::Undefined)),
+            None => Ok(None),
         }
-        if let Some((_, function)) = self.natives.iter().find(|(existing, _)| existing == name) {
-            let function = *function;
-            let id = self.heap.alloc(Object::Native {
-                name: String::from(name),
-                function,
-                props: Vec::new(),
-            });
-            return Value::Object(id);
-        }
-        Value::Undefined
     }
 
-    fn set_global(&mut self, name: &str, value: Value) {
-        if let Some((_, slot)) = self
-            .globals
-            .iter_mut()
-            .find(|(existing, _)| existing == name)
+    // shortcut: a new name in strict mode creates the global too.
+    fn set_global(&mut self, name: &str, value: Value) -> Result<(), Unwind> {
+        if let Some(slot) = self.lexicals.get_mut(name) {
+            *slot = value;
+            return Ok(());
+        }
+        let global = self.global_object;
+        let done = self.set_property(&Value::Object(global), name, value.clone())?;
+        // `var parent = …`: a page's own variable hides what only reads.
+        if !done && matches!(self.heap.find(global, name), Some((_, Slot::Accessor(_)))) {
+            self.heap.define(global, name, value, Attr::data());
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ properties
+
+    /// `object[key]`, as the program wrote it.
+    fn member(&mut self, object: &Value, key: &Value) -> Result<Value, Unwind> {
+        if let (Value::Object(id), Value::Number(number)) = (object, key)
+            && let Some(Object::Array(elements)) = self.heap.get(*id)
+            && let Some(value) = elements.get(*number as usize)
+            && *number as usize as f64 == *number
         {
-            *slot = value.clone();
-        } else {
-            self.globals.push((String::from(name), value.clone()));
+            return Ok(value.clone());
         }
-        // Keep `window` in step with the flat table so `window.name` answers
-        // even for globals defined after the object was linked.
-        if let Some(window) = self.window_id()
-            && name != "window"
-        {
-            self.heap.set_property(window, name, value);
-        }
-    }
-
-    /// ` (property `x` of global `Y`)` for call errors, when it is known.
-    fn call_detail(&self) -> alloc::string::String {
-        match (&self.last_prop, &self.last_global) {
-            (Some(property), Some(global)) => {
-                alloc::format!(" (property `{property}` of global `{global}`)")
-            }
-            (Some(property), None) => alloc::format!(" (property `{property}`)"),
-            _ => alloc::string::String::new(),
-        }
-    }
-
-    /// The `Object.prototype` object the host installed, if any.
-    fn object_prototype(&self) -> Option<ObjId> {
-        let Value::Object(object) = self.global_value("Object") else {
-            return None;
+        let name = match key {
+            Value::Str(name) => name.clone(),
+            _ if object.is_nullish() => Rc::from(key.to_property_key(&self.heap)),
+            _ => Rc::from(self.key_of(key)?),
         };
-        match self.heap.get_property(object, "prototype") {
-            Value::Object(id) => Some(id),
-            _ => None,
+        let value = self.get_property(object, &name)?;
+        if value == Value::Undefined {
+            self.push_missing(Some(object.clone()), name.clone());
         }
+        self.last_prop = Some(name);
+        Ok(value)
     }
 
-    fn window_id(&self) -> Option<ObjId> {
-        self.globals
-            .iter()
-            .find(|(name, _)| name == "window")
-            .and_then(|(_, value)| match value {
-                Value::Object(id) => Some(*id),
-                _ => None,
-            })
+    fn set_member(&mut self, object: &Value, key: &Value, value: Value) -> Result<bool, Unwind> {
+        if let (Value::Object(id), Value::Number(number)) = (object, key)
+            && *number as usize as f64 == *number
+            && !self.heap.sealed.contains(id)
+            && let Some(elements) = self.heap.array_mut(*id)
+        {
+            let index = *number as usize;
+            if let Some(slot) = elements.get_mut(index) {
+                *slot = value;
+                return Ok(true);
+            }
+            if index == elements.len() {
+                elements.push(value);
+                return Ok(true);
+            }
+        }
+        if let Value::Str(name) = key {
+            return self.set_property(object, name, value);
+        }
+        let key = self.key_of(key)?;
+        self.set_property(object, &key, value)
     }
 
     pub(crate) fn get_property(&mut self, object: &Value, key: &str) -> Result<Value, Unwind> {
-        if let Value::Object(id) = object
-            && self.proxy(*id).is_some()
-        {
-            return self.get_from(*id, key, object);
-        }
-        match object {
-            Value::Undefined | Value::Null => {
+        let start = match object {
+            Value::Undefined | Value::Null | Value::Tdz => {
                 let origin = match &self.last_global {
                     Some(name) => alloc::format!(" (global `{name}`)"),
                     None => String::new(),
                 };
-                Err(type_error(&alloc::format!(
-                    "cannot read `{}` of {}{origin}",
-                    key,
+                return Err(type_error(&alloc::format!(
+                    "cannot read `{key}` of {}{origin}",
                     object.to_js_string(&self.heap)
-                )))
+                )));
             }
             Value::Str(text) => {
                 if key == "length" {
-                    return Ok(Value::Number(text.chars().count() as f64));
+                    let count = match &self.last_text {
+                        Some((last, chars)) if Rc::ptr_eq(last, text) => chars.len(),
+                        _ => text.chars().count(),
+                    };
+                    return Ok(Value::Number(count as f64));
                 }
                 if let Some(index) = crate::value::array_index(key) {
-                    return Ok(text
-                        .chars()
-                        .nth(index)
-                        .map(|c| Value::str(&c.to_string()))
-                        .unwrap_or(Value::Undefined));
+                    let found = self.char_at(text, index);
+                    return Ok(found.map_or(Value::Undefined, character));
                 }
-                if let Some(method) = self.heap.string_method(key) {
-                    return Ok(method);
-                }
-                Ok(Value::Undefined)
+                Proto::String.id()
             }
-            Value::Number(_) => Ok(self.heap.number_method(key).unwrap_or(Value::Undefined)),
-            Value::BigInt(_) => {
-                let Value::Object(function) = self.global_value("BigInt") else {
-                    return Ok(Value::Undefined);
-                };
-                Ok(match self.heap.get_property(function, "prototype") {
-                    Value::Object(prototype) => self.heap.get_property(prototype, key),
-                    _ => Value::Undefined,
-                })
+            Value::Number(_) => Proto::Number.id(),
+            Value::Bool(_) => Proto::Boolean.id(),
+            Value::BigInt(_) => Proto::BigInt.id(),
+            Value::Object(id) => *id,
+        };
+        self.get_through(start, key, object)
+    }
+
+    /// The characters of a text. The last one is kept: loops ask for the same.
+    pub(crate) fn chars_of(&mut self, text: &Rc<str>) -> Rc<[char]> {
+        if let Some((last, chars)) = &self.last_text
+            && Rc::ptr_eq(last, text)
+        {
+            return chars.clone();
+        }
+        let chars: Rc<[char]> = text.chars().collect();
+        if text.len() > 64 {
+            self.last_text = Some((text.clone(), chars.clone()));
+        }
+        chars
+    }
+
+    pub(crate) fn char_at(&mut self, text: &Rc<str>, index: usize) -> Option<char> {
+        if text.len() <= 64 {
+            return text.chars().nth(index);
+        }
+        self.chars_of(text).get(index).copied()
+    }
+
+    /// Reads `key` from `id` and its prototypes; getters see `receiver`.
+    pub(crate) fn get_through(
+        &mut self,
+        id: ObjId,
+        key: &str,
+        receiver: &Value,
+    ) -> Result<Value, Unwind> {
+        if key == "prototype" {
+            self.ensure_prototype(id);
+        }
+        match self.heap.find(id, key) {
+            Some((_, Slot::Data(value))) => Ok(value),
+            Some((_, Slot::Accessor(Some(getter)))) => {
+                self.call_value(getter, receiver.clone(), Vec::new())
             }
-            Value::Object(id) => {
-                // Accessors live on the object or anywhere up its chain.
-                let mut current = Some(*id);
-                while let Some(object_id) = current {
-                    if let Some(getter) = self.heap.getter(object_id, key) {
-                        return self
-                            .call_function(getter, object.clone(), Vec::new())
-                            .map_err(Unwind::Error);
-                    }
-                    current = match self.heap.get(object_id) {
-                        Some(crate::value::Object::Plain(plain)) => plain.prototype,
-                        _ => None,
-                    };
+            Some(_) => Ok(Value::Undefined),
+            None => match self.last_proxy(id) {
+                Some(proxy) => {
+                    self.nest(1)?;
+                    let value = self.get_from(proxy, key, receiver);
+                    self.depth -= 1;
+                    value
                 }
-                let mut value = self.heap.get_property(*id, key);
-                // Every object answers `Object.prototype`'s methods
-                // (`hasOwnProperty`, `toString`, `valueOf`). Pages call them
-                // on functions and on objects built without a prototype.
-                if value == Value::Undefined
-                    && let Some(prototype) = self.object_prototype()
-                {
-                    value = self.heap.get_property(prototype, key);
-                }
-                // `Function.prototype.call/apply/bind`, shared by natives and
-                // closures. Pages (and Google's loader) rely on them.
-                if value == Value::Undefined
-                    && let Some(function) = function_method(key)
-                {
-                    let callable = matches!(
-                        self.heap.get(*id),
-                        Some(crate::value::Object::Function { .. })
-                            | Some(crate::value::Object::Native { .. })
-                    );
-                    if callable {
-                        let method = self.heap.alloc(crate::value::Object::Native {
-                            name: String::from(key),
-                            function,
-                            props: Vec::new(),
-                        });
-                        return Ok(Value::Object(method));
-                    }
-                }
-                Ok(value)
-            }
-            _ => Ok(Value::Undefined),
+                None => Ok(Value::Undefined),
+            },
         }
     }
 
-    fn set_property(&mut self, object: &Value, key: &str, value: Value) -> Result<(), Unwind> {
+    /// The proxy a prototype chain ends in, which answers for the rest.
+    pub(crate) fn last_proxy(&self, id: ObjId) -> Option<ObjId> {
+        let last = self.heap.chain(id).last()?;
+        self.proxy(last).map(|_| last)
+    }
+
+    /// Any property, running its getter, for built-ins and the host.
+    pub fn read(&mut self, object: &Value, key: &str) -> Result<Value, JsError> {
+        self.get_property(object, key)
+            .map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// False when the property could not be written.
+    pub(crate) fn set_property(
+        &mut self,
+        object: &Value,
+        key: &str,
+        value: Value,
+    ) -> Result<bool, Unwind> {
         match object {
-            Value::Undefined | Value::Null => Err(type_error(&alloc::format!(
-                "cannot set `{}` of {}",
-                key,
+            Value::Object(id) => self.set_through(*id, key, value, object),
+            Value::Undefined | Value::Null | Value::Tdz => Err(type_error(&alloc::format!(
+                "cannot set `{key}` of {}",
                 object.to_js_string(&self.heap)
             ))),
-            Value::Object(id) if self.proxy(*id).is_some() => {
-                self.set_on(*id, key, value, object)?;
-                Ok(())
-            }
-            Value::Object(id) => {
-                if let Some(setter) = self.heap.setter(*id, key) {
-                    self.call_function(setter, object.clone(), alloc::vec![value])
-                        .map_err(Unwind::Error)?;
-                    return Ok(());
-                }
-                self.heap.set_property(*id, key, value);
-                Ok(())
-            }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
-    fn add(&mut self, left: Value, right: Value) -> Result<Value, Unwind> {
-        let left_primitive = self.to_primitive(&left, Hint::Default)?;
-        let right_primitive = self.to_primitive(&right, Hint::Default)?;
-        if matches!(left_primitive, Value::Str(_)) || matches!(right_primitive, Value::Str(_)) {
-            let mut text = left_primitive.to_js_string(&self.heap);
-            text.push_str(&right_primitive.to_js_string(&self.heap));
-            return Ok(Value::Str(Rc::from(text.as_str())));
+    /// Writes `key` of `receiver`, unless `id` or a prototype decides otherwise.
+    pub(crate) fn set_through(
+        &mut self,
+        id: ObjId,
+        key: &str,
+        value: Value,
+        receiver: &Value,
+    ) -> Result<bool, Unwind> {
+        if key == "prototype" {
+            self.ensure_prototype(id);
         }
-        Ok(Value::Number(
-            left_primitive.to_number(&self.heap)? + right_primitive.to_number(&self.heap)?,
+        match self.heap.find(id, key) {
+            Some((owner, Slot::Accessor(_))) => {
+                let Some(setter) = self.heap.setter(owner, key) else {
+                    return Ok(false);
+                };
+                self.call_value(setter, receiver.clone(), vec![value])?;
+                return Ok(true);
+            }
+            Some((owner, _)) if !self.heap.is_writable(owner, key) => return Ok(false),
+            Some(_) => {}
+            None => {
+                if let Some(proxy) = self.last_proxy(id) {
+                    self.nest(1)?;
+                    let done = self.set_on(proxy, key, value, receiver);
+                    self.depth -= 1;
+                    return done;
+                }
+            }
+        }
+        let &Value::Object(own) = receiver else {
+            return Ok(false);
+        };
+        if own != id {
+            if self.proxy(own).is_some() {
+                return self.define_value(own, key, value);
+            }
+            if self.heap.getter(own, key).is_some() || self.heap.setter(own, key).is_some() {
+                return Ok(false);
+            }
+        }
+        if !self.heap.is_writable(own, key) {
+            return Ok(false);
+        }
+        self.heap.set_property(own, key, value);
+        Ok(true)
+    }
+
+    /// Functions get their `prototype` the first time someone looks at it.
+    pub(crate) fn ensure_prototype(&mut self, id: ObjId) {
+        let Some(Object::Function {
+            proto, home, props, ..
+        }) = self.heap.get(id)
+        else {
+            return;
+        };
+        let generator = proto.is_generator;
+        if props.props.get("prototype").is_some()
+            || (!generator && (proto.is_arrow || proto.is_async || home.is_some()))
+        {
+            return;
+        }
+        let parent = match (generator, proto.is_async) {
+            (true, true) => Proto::AsyncGenerator,
+            (true, false) => Proto::Generator,
+            _ => Proto::Object,
+        };
+        let prototype = self.heap.alloc_plain();
+        self.heap.set_prototype(prototype, parent.id());
+        if !generator {
+            self.heap
+                .set_hidden_property(prototype, "constructor", Value::Object(id));
+        }
+        let attr = Attr {
+            configurable: false,
+            ..Attr::hidden()
+        };
+        self.heap
+            .define(id, "prototype", Value::Object(prototype), attr);
+    }
+
+    /// `{...source}`: its own enumerable properties, read through getters.
+    pub(crate) fn copy_properties(&mut self, target: ObjId, source: &Value) -> Result<(), Unwind> {
+        let keys = match source {
+            Value::Object(id) => {
+                let mut keys = self.enumerable_keys(*id)?;
+                keys.extend(self.heap.own_symbols(*id, false));
+                keys
+            }
+            Value::Str(text) => (0..text.chars().count()).map(|i| i.to_string()).collect(),
+            _ => return Ok(()),
+        };
+        for key in keys {
+            let value = self.get_property(source, &key)?;
+            self.heap.define(target, &key, value, Attr::data());
+        }
+        Ok(())
+    }
+
+    /// `Object.keys`, for built-ins.
+    pub(crate) fn keys_of(&mut self, id: ObjId) -> Result<Vec<String>, JsError> {
+        self.enumerable_keys(id)
+            .map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// What `for…in` visits: own keys, then those the prototypes add.
+    fn for_in_keys(&mut self, source: &Value) -> Result<Vec<String>, Unwind> {
+        let id = match source {
+            Value::Object(id) => *id,
+            Value::Str(text) => {
+                return Ok((0..text.chars().count()).map(|i| i.to_string()).collect());
+            }
+            _ => return Ok(Vec::new()),
+        };
+        let owners: Vec<ObjId> = self.heap.chain(id).collect();
+        let mut keys = self.enumerable_keys(id)?;
+        for (index, owner) in owners.iter().enumerate().skip(1) {
+            for key in self.enumerable_keys(*owner)? {
+                let hidden = |earlier: &ObjId| self.heap.attributes(*earlier, &key).is_some();
+                if !owners[..index].iter().any(hidden) {
+                    keys.push(key);
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    // ----------------------------------------------------------------- calls
+
+    /// Calls from the running frame: what it returns is a frame to run first.
+    fn enter(
+        &mut self,
+        frame: &mut Frame,
+        callee: Value,
+        this: Value,
+        args: Vec<Value>,
+    ) -> Result<Option<Exit>, Unwind> {
+        Ok(match self.begin(callee, this, args)? {
+            Called::Done(value) => {
+                frame.push(value);
+                None
+            }
+            Called::Frame(next) => Some(Exit::Call(next)),
+        })
+    }
+
+    pub(crate) fn call_value(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: Vec<Value>,
+    ) -> Result<Value, Unwind> {
+        match self.begin(callee, this, args)? {
+            Called::Done(value) => Ok(value),
+            Called::Frame(frame) => self.complete(frame),
+        }
+    }
+
+    fn complete(&mut self, mut frame: Box<Frame>) -> Result<Value, Unwind> {
+        match self.run(&mut frame)? {
+            Exit::Return(value) => frame.finish(value),
+            _ => Err(broken("this function cannot pause")),
+        }
+    }
+
+    fn not_callable(&self, callee: &Value, what: &str) -> Unwind {
+        let detail = match (&self.last_prop, &self.last_global) {
+            (Some(property), Some(global)) => {
+                alloc::format!(" (property `{property}` of global `{global}`)")
+            }
+            (Some(property), None) => alloc::format!(" (property `{property}`)"),
+            _ => String::new(),
+        };
+        type_error(&alloc::format!(
+            "{} is not {what}{detail}",
+            callee.to_js_string(&self.heap)
         ))
     }
+
+    /// The target of a bound function, its `this`, and its arguments before
+    /// `args`.
+    fn unbind(&self, id: ObjId, args: &mut Vec<Value>) -> Option<(Value, Value)> {
+        let Some(Object::Native { props, .. }) = self.heap.get(id) else {
+            return None;
+        };
+        let field = |key| props.props.get(key).map(|(_, value, _)| value.clone());
+        let Value::Object(first) = field("$args")? else {
+            return None;
+        };
+        args.splice(0..0, self.heap.array_elements(first).unwrap_or_default());
+        Some((field("$target")?, field("$this")?))
+    }
+
+    /// Calls a function, up to running its body.
+    fn begin(
+        &mut self,
+        mut callee: Value,
+        mut this: Value,
+        mut args: Vec<Value>,
+    ) -> Result<Called, Unwind> {
+        loop {
+            let Value::Object(id) = callee else {
+                return Err(self.not_callable(&callee, "a function"));
+            };
+            // `f.call(…)`, `f.apply(…)` and bound functions are the call they
+            // stand for, so they do not nest.
+            if id == self.call_id || id == self.apply_id {
+                self.count()?;
+                callee = this;
+                this = args.first().cloned().unwrap_or(Value::Undefined);
+                args = if id == self.call_id {
+                    args.drain(1.min(args.len())..).collect()
+                } else {
+                    match args.get(1) {
+                        Some(list) if !list.is_nullish() => self.list(list.clone())?,
+                        _ => Vec::new(),
+                    }
+                };
+                continue;
+            }
+            let (function, stateful) = match self.heap.get(id) {
+                Some(Object::Function { proto, .. }) => {
+                    let proto = proto.clone();
+                    if proto.is_class {
+                        return Err(type_error(&alloc::format!(
+                            "class constructor {} cannot be called without `new`",
+                            proto.chunk.name.as_deref().unwrap_or("")
+                        )));
+                    }
+                    let frame = self.activate(id, this, args, None)?;
+                    return if proto.is_generator {
+                        let generator = self.make_generator(id, frame, proto.is_async)?;
+                        Ok(Called::Done(generator))
+                    } else if proto.is_async {
+                        self.start_async(frame).map(Called::Done)
+                    } else {
+                        Ok(Called::Frame(frame))
+                    };
+                }
+                Some(Object::Native {
+                    function, props, ..
+                }) => {
+                    if props.props.get("$args").is_some()
+                        && let Some((target, bound_this)) = self.unbind(id, &mut args)
+                    {
+                        self.count()?;
+                        (callee, this) = (target, bound_this);
+                        continue;
+                    }
+                    // A native with state of its own receives itself; one
+                    // without must see `toString.call(null)` as it is.
+                    let own = &props.props;
+                    let stateful =
+                        own.get("$target").is_some() || (this.is_nullish() && !own.is_empty());
+                    (*function, stateful)
+                }
+                Some(Object::Proxy { .. }) => {
+                    self.nest(1)?;
+                    let result = self.call_proxy(id, this, args);
+                    self.depth -= 1;
+                    return result.map(Called::Done);
+                }
+                _ => return Err(self.not_callable(&callee, "a function")),
+            };
+            let this = if stateful { Value::Object(id) } else { this };
+            return self.native(function, this, &args, None).map(Called::Done);
+        }
+    }
+
+    fn native(
+        &mut self,
+        function: NativeFn,
+        this: Value,
+        args: &[Value],
+        new_target: Option<ObjId>,
+    ) -> Result<Value, Unwind> {
+        self.nest(1)?;
+        self.new_target = new_target;
+        let result = function(self, this, args);
+        self.depth -= 1;
+        Ok(result?)
+    }
+
+    /// The frame of a call to the closure `id`.
+    fn activate(
+        &mut self,
+        id: ObjId,
+        this: Value,
+        mut args: Vec<Value>,
+        new_target: Option<ObjId>,
+    ) -> Result<Box<Frame>, Unwind> {
+        let Some(Object::Function {
+            proto, env, home, ..
+        }) = self.heap.get(id)
+        else {
+            return Err(type_error("not a function"));
+        };
+        let (proto, parent, home) = (proto.clone(), env.clone(), *home);
+        let chunk = proto.chunk.clone();
+        let env = ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots);
+        env.home.set(home);
+        let mut slot = 0;
+        if !proto.is_arrow {
+            let this = if this.is_nullish() && !proto.strict {
+                self.global_this.clone()
+            } else {
+                this
+            };
+            env.set(0, this);
+            if proto.uses_arguments {
+                // shortcut: a real array, not linked to the parameters.
+                let list = self.heap.alloc_array(args.clone());
+                env.set(1, Value::Object(list));
+            }
+            env.set(2, new_target.map_or(Value::Undefined, Value::Object));
+            slot = 3;
+        }
+        if let Some(rest) = proto.rest {
+            let extra = args.split_off(args.len().min(rest as usize));
+            let extra = self.heap.alloc_array(extra);
+            env.set(slot + rest, Value::Object(extra));
+        }
+        for value in args.into_iter().take(chunk.n_params as usize) {
+            env.set(slot, value);
+            slot += 1;
+        }
+        if let Some(itself) = proto.itself {
+            env.set(itself, Value::Object(id));
+        }
+        Ok(Box::new(Frame::new(chunk, env, proto.is_async)))
+    }
+
+    // shortcut: every native counts; `new parseInt()` should throw.
+    pub(crate) fn is_constructor(&self, value: &Value) -> bool {
+        let Value::Object(id) = value else {
+            return false;
+        };
+        match self.heap.get(*id) {
+            Some(Object::Native { .. }) => true,
+            Some(Object::Function { proto, home, .. }) => {
+                proto.is_class
+                    || !(proto.is_arrow || proto.is_generator || proto.is_async || home.is_some())
+            }
+            Some(Object::Proxy { target, .. }) => self.is_constructor(&Value::Object(*target)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn construct(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Unwind> {
+        self.construct_with(callee, args, Value::Undefined)
+    }
+
+    /// `new callee(…args)` with another `new.target`, unless it is undefined.
+    pub(crate) fn construct_with(
+        &mut self,
+        callee: Value,
+        args: Vec<Value>,
+        new_target: Value,
+    ) -> Result<Value, Unwind> {
+        let new_target = match new_target {
+            Value::Object(id) => Some(id),
+            _ => None,
+        };
+        match self.begin_construct(callee, args, new_target)? {
+            Called::Done(value) => Ok(value),
+            Called::Frame(frame) => self.complete(frame),
+        }
+    }
+
+    fn begin_construct(
+        &mut self,
+        mut callee: Value,
+        mut args: Vec<Value>,
+        mut new_target: Option<ObjId>,
+    ) -> Result<Called, Unwind> {
+        self.check_memory()?;
+        loop {
+            let id = match callee {
+                Value::Object(id) if self.is_constructor(&callee) => id,
+                _ => return Err(self.not_callable(&callee, "a constructor")),
+            };
+            if let Some((target, _)) = self.unbind(id, &mut args) {
+                self.count()?;
+                new_target = new_target.filter(|other| *other != id);
+                callee = target;
+                continue;
+            }
+            let target = new_target.unwrap_or(id);
+            if self.proxy(id).is_some() {
+                self.nest(1)?;
+                let result = self.construct_proxy(id, args, target);
+                self.depth -= 1;
+                return result.map(Called::Done);
+            }
+            if matches!(self.heap.get(id), Some(Object::Function { proto, .. }) if proto.is_derived)
+            {
+                // `super()` makes the object.
+                let mut frame = self.activate(id, Value::Tdz, args, Some(target))?;
+                frame.construct = Some(frame.env.clone());
+                return Ok(Called::Frame(frame));
+            }
+            let prototype = match self.get_property(&Value::Object(target), "prototype")? {
+                Value::Object(prototype) => prototype,
+                _ => Proto::Object.id(),
+            };
+            let object = self.heap.alloc_plain();
+            self.heap.set_prototype(object, prototype);
+            let this = Value::Object(object);
+            let Some(Object::Native { function, .. }) = self.heap.get(id) else {
+                let mut frame = self.activate(id, this, args, Some(target))?;
+                frame.construct = Some(frame.env.clone());
+                return Ok(Called::Frame(frame));
+            };
+            let made = self.native(*function, this.clone(), &args, Some(target))?;
+            return Ok(Called::Done(match made {
+                Value::Object(made) => {
+                    // `class List extends Array`: what `Array` made is a List.
+                    if target != id && made != object {
+                        self.heap.set_prototype(made, prototype);
+                    }
+                    Value::Object(made)
+                }
+                _ => this,
+            }));
+        }
+    }
+
+    /// Links a class with its prototype object and the class it extends.
+    fn define_class(&mut self, class: ObjId, parent: Option<Value>) -> Result<(), Unwind> {
+        let above = match &parent {
+            None => Some(Proto::Object.id()),
+            Some(Value::Null) => None,
+            Some(parent) => {
+                if !self.is_constructor(parent) {
+                    return Err(self.not_callable(parent, "a class to extend"));
+                }
+                match self.get_property(parent, "prototype")? {
+                    Value::Object(prototype) => Some(prototype),
+                    Value::Null => None,
+                    _ => return Err(type_error("the parent class has no valid prototype")),
+                }
+            }
+        };
+        if let Some(Value::Object(parent)) = parent {
+            self.heap.set_prototype(class, parent);
+        }
+        let prototype = self.heap.alloc_plain();
+        self.heap.set_prototype(prototype, above);
+        self.heap
+            .set_hidden_property(prototype, "constructor", Value::Object(class));
+        let fixed = Attr {
+            enumerable: false,
+            ..Attr::frozen()
+        };
+        self.heap
+            .define(class, "prototype", Value::Object(prototype), fixed);
+        if let Some(Object::Function { home, .. }) = self.heap.get_mut(class) {
+            *home = Some(prototype);
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------ generators and `await`
+
+    fn make_generator(
+        &mut self,
+        function: ObjId,
+        frame: Box<Frame>,
+        is_async: bool,
+    ) -> Result<Value, Unwind> {
+        self.check_memory()?;
+        let (kind, default) = if is_async {
+            let requests = VecDeque::new();
+            (Kind::AsyncGenerator(requests), Proto::AsyncGenerator)
+        } else {
+            (Kind::Generator, Proto::Generator)
+        };
+        let proto = match self.get_property(&Value::Object(function), "prototype")? {
+            Value::Object(prototype) => prototype,
+            _ => default.id(),
+        };
+        Ok(Value::Object(self.alloc_coroutine(frame, kind, proto)))
+    }
+
+    fn alloc_coroutine(&mut self, frame: Box<Frame>, kind: Kind, proto: ObjId) -> ObjId {
+        self.heap.alloc(Object::Coroutine {
+            state: Box::new(Coroutine {
+                frame: Some(frame),
+                running: false,
+                kind,
+            }),
+            proto,
+        })
+    }
+
+    fn coroutine(&mut self, id: ObjId) -> Option<&mut Coroutine> {
+        match self.heap.get_mut(id) {
+            Some(Object::Coroutine { state, .. }) => Some(state),
+            _ => None,
+        }
+    }
+
+    /// Goes on with a paused frame.
+    fn resume(&mut self, frame: &mut Frame, mut input: Resume) -> Result<Exit, Unwind> {
+        if let Some((iterator, next)) = frame.delegate.clone() {
+            match self.step_delegate(&iterator, &next, input) {
+                Ok(Delegated::Yield(value)) => return Ok(Exit::Yield(value)),
+                Ok(Delegated::Done(result)) => input = result,
+                Err(unwind) if is_fatal_limit(&unwind) => return Err(unwind),
+                Err(unwind) => input = Resume::Throw(self.thrown(unwind)),
+            }
+            frame.delegate = None;
+        }
+        match input {
+            // The first value sent has no `yield` to come out of.
+            Resume::Next(value) => {
+                if frame.ip > 0 {
+                    frame.push(value);
+                }
+            }
+            Resume::Throw(value) => {
+                if let Some(value) = frame.catch(value) {
+                    return Err(Unwind::Throw(value));
+                }
+            }
+            Resume::Return(value) => {
+                if let Some(exit) = frame.leave(value) {
+                    return Ok(exit);
+                }
+            }
+        }
+        self.run(frame)
+    }
+
+    /// Passes to the iterator of a `yield*` what the generator received.
+    fn step_delegate(
+        &mut self,
+        iterator: &Value,
+        next: &Value,
+        input: Resume,
+    ) -> Result<Delegated, Unwind> {
+        let (method, value, returning) = match input {
+            Resume::Next(value) => (next.clone(), value, false),
+            Resume::Throw(value) => {
+                let method = self.get_property(iterator, "throw")?;
+                if method.is_nullish() {
+                    self.close(iterator)?;
+                    return Err(type_error("the iterator has no `throw`"));
+                }
+                (method, value, false)
+            }
+            Resume::Return(value) => {
+                let method = self.get_property(iterator, "return")?;
+                if method.is_nullish() {
+                    return Ok(Delegated::Done(Resume::Return(value)));
+                }
+                (method, value, true)
+            }
+        };
+        let result = self.call_value(method, iterator.clone(), vec![value])?;
+        let (value, done) = self.open_result(&result)?;
+        Ok(match (done, returning) {
+            (false, _) => Delegated::Yield(value),
+            (true, false) => Delegated::Done(Resume::Next(value)),
+            (true, true) => Delegated::Done(Resume::Return(value)),
+        })
+    }
+
+    /// The value of an iterator's answer, and whether it is the last.
+    fn open_result(&mut self, result: &Value) -> Result<(Value, bool), Unwind> {
+        if !self.is_object(result) {
+            return Err(type_error("the iterator's answer is not an object"));
+        }
+        let done = self.get_property(result, "done")?.truthy();
+        Ok((self.get_property(result, "value")?, done))
+    }
+
+    /// Runs a generator to its next `yield`; true when it ended.
+    fn generator_step(&mut self, id: ObjId, input: Resume) -> Result<(Value, bool), Unwind> {
+        let Some(state) = self.coroutine(id) else {
+            return Err(type_error("this is not a generator"));
+        };
+        if state.running {
+            return Err(type_error("the generator is already running"));
+        }
+        let Some(mut frame) = state.frame.take() else {
+            return match input {
+                Resume::Next(_) => Ok((Value::Undefined, true)),
+                Resume::Return(value) => Ok((value, true)),
+                Resume::Throw(value) => Err(Unwind::Throw(value)),
+            };
+        };
+        state.running = true;
+        let exit = self.resume(&mut frame, input);
+        let Some(state) = self.coroutine(id) else {
+            return Err(broken("the generator is gone"));
+        };
+        state.running = false;
+        match exit? {
+            Exit::Yield(value) => {
+                state.frame = Some(frame);
+                Ok((value, false))
+            }
+            Exit::Return(value) => Ok((value, true)),
+            _ => Err(broken("a generator cannot wait")),
+        }
+    }
+
+    /// Runs an async function to its first `await` and returns its promise.
+    fn start_async(&mut self, mut frame: Box<Frame>) -> Result<Value, Unwind> {
+        self.check_memory()?;
+        let promise = self.promise_object(0.0, Value::Undefined);
+        let exit = self.run(&mut frame);
+        if let Ok(Exit::Await(on)) = exit {
+            let kind = Kind::AsyncFunction(promise);
+            let id = self.alloc_coroutine(frame, kind, Proto::Object.id());
+            self.resume_after(on, id);
+        } else {
+            self.finish_async(promise, exit)?;
+        }
+        Ok(Value::Object(promise))
+    }
+
+    /// Settles the promise of an async function that ended.
+    fn finish_async(&mut self, promise: ObjId, exit: Result<Exit, Unwind>) -> Result<(), Unwind> {
+        match exit {
+            Ok(Exit::Return(value)) => self.settle_with_value(promise, value),
+            Ok(_) => return Err(broken("an async function cannot yield")),
+            Err(unwind) if is_fatal_limit(&unwind) => return Err(unwind),
+            Err(unwind) => {
+                let value = self.thrown(unwind);
+                self.settle_promise(promise, 2.0, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes on with the coroutine `id` once `promise` settles.
+    fn resume_after(&mut self, promise: ObjId, id: ObjId) {
+        let waiting = Value::Object(id);
+        match self.heap.get_property(promise, "$state") {
+            Value::Number(state) if state != 0.0 => {
+                let value = self.heap.get_property(promise, "$value");
+                self.queue_microtask(waiting, value, None, state, state == 2.0);
+            }
+            _ => self.add_reaction(
+                promise,
+                vec![
+                    waiting.clone(),
+                    Value::Undefined,
+                    Value::Bool(false),
+                    waiting,
+                ],
+            ),
+        }
+    }
+
+    /// Adds `[callback, child, catching, on failure]` to a pending promise.
+    fn add_reaction(&mut self, promise: ObjId, reaction: Vec<Value>) {
+        let reaction = Value::Object(self.heap.alloc_array(reaction));
+        if let Value::Object(list) = self.heap.get_property(promise, "$cb")
+            && let Some(list) = self.heap.array_mut(list)
+        {
+            list.push(reaction);
+            return;
+        }
+        let list = self.heap.alloc_array(vec![reaction]);
+        self.heap
+            .set_hidden_property(promise, "$cb", Value::Object(list));
+    }
+
+    /// The promise a coroutine waited for has settled.
+    fn wake(&mut self, id: ObjId, input: Resume) -> Result<(), Unwind> {
+        self.advance(id, input)?;
+        self.pump(id)
+    }
+
+    /// Runs an async function or generator until it waits, yields or ends.
+    fn advance(&mut self, id: ObjId, input: Resume) -> Result<(), Unwind> {
+        let Some(state) = self.coroutine(id) else {
+            return Ok(());
+        };
+        let Some(mut frame) = state.frame.take() else {
+            return Ok(());
+        };
+        state.running = true;
+        let function = match state.kind {
+            Kind::AsyncFunction(promise) => Some(promise),
+            _ => None,
+        };
+        let exit = self.resume(&mut frame, input);
+        let paused = matches!(exit, Ok(Exit::Await(_) | Exit::Yield(_)));
+        if let Some(state) = self.coroutine(id) {
+            state.running = matches!(exit, Ok(Exit::Await(_)));
+            if paused {
+                state.frame = Some(frame);
+            }
+        }
+        if let Ok(Exit::Await(on)) = exit {
+            self.resume_after(on, id);
+            return Ok(());
+        }
+        if let Some(promise) = function {
+            return self.finish_async(promise, exit);
+        }
+        match exit {
+            Ok(Exit::Yield(value)) => self.answer(id, Ok((value, false))),
+            Ok(Exit::Return(value)) => self.answer(id, Ok((value, true))),
+            Ok(_) => return Err(broken("an async generator stopped halfway")),
+            Err(unwind) if is_fatal_limit(&unwind) => return Err(unwind),
+            Err(unwind) => {
+                let value = self.thrown(unwind);
+                self.answer(id, Err(value));
+            }
+        }
+        Ok(())
+    }
+
+    /// Settles the oldest request of an async generator.
+    fn answer(&mut self, id: ObjId, result: Result<(Value, bool), Value>) {
+        let Some(Coroutine {
+            kind: Kind::AsyncGenerator(requests),
+            ..
+        }) = self.coroutine(id)
+        else {
+            return;
+        };
+        let Some((_, promise)) = requests.pop_front() else {
+            return;
+        };
+        match result {
+            Ok((value, done)) => {
+                let result = self.iterator_result(value, done);
+                self.settle_promise(promise, 1.0, result);
+            }
+            Err(value) => self.settle_promise(promise, 2.0, value),
+        }
+    }
+
+    /// Serves the requests of an async generator until one has to wait.
+    fn pump(&mut self, id: ObjId) -> Result<(), Unwind> {
+        loop {
+            let Some(state) = self.coroutine(id) else {
+                return Ok(());
+            };
+            let Kind::AsyncGenerator(requests) = &state.kind else {
+                return Ok(());
+            };
+            if state.running {
+                return Ok(());
+            }
+            let Some((input, _)) = requests.front().cloned() else {
+                return Ok(());
+            };
+            self.count()?;
+            if self
+                .coroutine(id)
+                .is_some_and(|state| state.frame.is_some())
+            {
+                self.advance(id, input)?;
+                continue;
+            }
+            self.answer(
+                id,
+                match input {
+                    Resume::Next(_) => Ok((Value::Undefined, true)),
+                    Resume::Return(value) => Ok((value, true)),
+                    Resume::Throw(value) => Err(value),
+                },
+            );
+        }
+    }
+
+    /// `next`, `return` and `throw` of both kinds of generator.
+    fn generator_method(&mut self, this: &Value, input: Resume) -> Result<Value, Unwind> {
+        let Value::Object(id) = *this else {
+            return Err(type_error("this is not a generator"));
+        };
+        let promise = match self.coroutine(id).map(|state| &state.kind) {
+            Some(Kind::AsyncGenerator(_)) => self.promise_object(0.0, Value::Undefined),
+            _ => {
+                let (value, done) = self.generator_step(id, input)?;
+                return Ok(self.iterator_result(value, done));
+            }
+        };
+        if let Some(Coroutine {
+            kind: Kind::AsyncGenerator(requests),
+            ..
+        }) = self.coroutine(id)
+        {
+            requests.push_back((input, promise));
+        }
+        self.pump(id)?;
+        Ok(Value::Object(promise))
+    }
+
+    fn iterator_result(&mut self, value: Value, done: bool) -> Value {
+        self.object(&[("value", value), ("done", Value::Bool(done))])
+    }
+
+    /// A promise: waiting (`0.0`), fulfilled (`1.0`) or rejected (`2.0`).
+    pub(crate) fn promise_object(&mut self, state: f64, value: Value) -> ObjId {
+        let id = self.heap.alloc_plain();
+        self.heap.set_prototype(id, Proto::Promise.id());
+        self.heap
+            .set_hidden_property(id, "$state", Value::Number(state));
+        self.heap.set_hidden_property(id, "$value", value);
+        id
+    }
+
+    /// `value` if it is a promise, or one that settles with it.
+    fn promise_of(&mut self, value: Value) -> ObjId {
+        if let Value::Object(id) = value
+            && matches!(self.heap.get_property(id, "$state"), Value::Number(_))
+        {
+            return id;
+        }
+        let promise = self.promise_object(0.0, Value::Undefined);
+        self.settle_with_value(promise, value);
+        promise
+    }
+
+    /// `await` where nothing can pause: runs the queue until `value` settles.
+    fn await_value(&mut self, value: Value) -> Result<Value, Unwind> {
+        let id = self.promise_of(value);
+        for _ in 0..1000 {
+            match self.heap.get_property(id, "$state") {
+                Value::Number(1.0) => break,
+                Value::Number(2.0) => {
+                    return Err(Unwind::Throw(self.heap.get_property(id, "$value")));
+                }
+                _ if self.microtasks.is_empty() => return Ok(Value::Object(id)),
+                _ => self.run_microtasks()?,
+            }
+        }
+        Ok(self.heap.get_property(id, "$value"))
+    }
+
+    // ------------------------------------------------------------- iteration
+
+    /// `source[Symbol.iterator]()`.
+    fn open_iterator(&mut self, source: &Value) -> Result<Value, Unwind> {
+        let method = match source {
+            Value::Undefined | Value::Null => Value::Undefined,
+            _ => self.get_property(source, "@@iterator")?,
+        };
+        if method.is_nullish() {
+            return Err(type_error(&alloc::format!(
+                "{} is not iterable",
+                source.to_js_string(&self.heap)
+            )));
+        }
+        let iterator = self.call_value(method, source.clone(), Vec::new())?;
+        if !self.is_object(&iterator) {
+            return Err(type_error("Symbol.iterator did not return an object"));
+        }
+        Ok(iterator)
+    }
+
+    /// The state of an iteration over `source`.
+    // shortcut: a page's own `Array.prototype[Symbol.iterator]` is not used.
+    pub(crate) fn make_iter(&mut self, source: &Value) -> Result<ObjId, Unwind> {
+        self.check_memory()?;
+        if let Value::Str(text) = source {
+            let items: Vec<Value> = text.chars().map(character).collect();
+            let state = IterState::Items(items.into_iter());
+            return Ok(self.heap.alloc(Object::Iterator(state)));
+        }
+        if let Value::Object(id) = source
+            && matches!(self.heap.get(*id), Some(Object::Array(_)))
+            && self.heap.prototype(*id) == Some(Proto::Array.id())
+        {
+            let state = IterState::Array(*id, 0);
+            return Ok(self.heap.alloc(Object::Iterator(state)));
+        }
+        let iterator = match source {
+            Value::Object(id) if self.is_built_in_iterator(*id) => source.clone(),
+            _ => self.open_iterator(source)?,
+        };
+        let state = match iterator {
+            Value::Object(id) if self.is_built_in_iterator(id) => {
+                if self.coroutine(id).is_none() {
+                    return Ok(id);
+                }
+                IterState::Generator(id)
+            }
+            _ => {
+                let next = self.get_property(&iterator, "next")?;
+                IterState::Object(iterator, next)
+            }
+        };
+        Ok(self.heap.alloc(Object::Iterator(state)))
+    }
+
+    /// Whether the engine can step it without going through its `next`.
+    fn is_built_in_iterator(&self, id: ObjId) -> bool {
+        match self.heap.get(id) {
+            Some(Object::Iterator(_)) => true,
+            Some(Object::Coroutine { state, .. }) => matches!(state.kind, Kind::Generator),
+            _ => false,
+        }
+    }
+
+    /// The next value of an iteration; `None` at its end.
+    pub(crate) fn iterator_next(&mut self, id: ObjId) -> Result<Option<Value>, Unwind> {
+        let Some(Object::Iterator(state)) = self.heap.get_mut(id) else {
+            return Err(type_error("this is not an iterator"));
+        };
+        let next = match state {
+            IterState::Done => return Ok(None),
+            IterState::Items(items) => items.next(),
+            IterState::Array(array, index) => {
+                let (array, position) = (*array, *index);
+                *index += 1;
+                match self.heap.get(array) {
+                    Some(Object::Array(elements)) => elements.get(position).cloned(),
+                    Some(Object::Typed(view)) => view.get(position),
+                    _ => None,
+                }
+            }
+            IterState::Entries(collection, place, part) => {
+                let (collection, start, part) = (*collection, *place, *part);
+                let found = match self.heap.get(collection) {
+                    Some(Object::Collection { entries, .. }) => entries.from(start),
+                    _ => None,
+                };
+                match found {
+                    Some((after, key, value)) => {
+                        if let Some(Object::Iterator(IterState::Entries(_, place, _))) =
+                            self.heap.get_mut(id)
+                        {
+                            *place = after;
+                        }
+                        Some(match part {
+                            Part::Keys => key,
+                            Part::Values => value,
+                            Part::Pairs => Value::Object(self.heap.alloc_array(vec![key, value])),
+                        })
+                    }
+                    None => None,
+                }
+            }
+            IterState::Generator(generator) => {
+                let generator = *generator;
+                let input = Resume::Next(Value::Undefined);
+                let (value, done) = self.generator_step(generator, input)?;
+                (!done).then_some(value)
+            }
+            IterState::Object(iterator, next) => {
+                let (iterator, next) = (iterator.clone(), next.clone());
+                let result = self.call_value(next, iterator, Vec::new())?;
+                let (value, done) = self.open_result(&result)?;
+                (!done).then_some(value)
+            }
+        };
+        if next.is_none()
+            && let Some(Object::Iterator(state)) = self.heap.get_mut(id)
+        {
+            *state = IterState::Done;
+        }
+        Ok(next)
+    }
+
+    /// Tells an iteration that nobody will ask for more.
+    fn iterator_close(&mut self, id: ObjId) -> Result<(), Unwind> {
+        let iterator = match self.heap.get(id) {
+            Some(Object::Iterator(IterState::Generator(generator))) => {
+                let input = Resume::Return(Value::Undefined);
+                return self.generator_step(*generator, input).map(|_| ());
+            }
+            Some(Object::Iterator(IterState::Object(iterator, _))) => iterator.clone(),
+            _ => return Ok(()),
+        };
+        self.close(&iterator)
+    }
+
+    fn close(&mut self, iterator: &Value) -> Result<(), Unwind> {
+        let method = self.get_property(iterator, "return")?;
+        if !method.is_nullish() {
+            self.call_value(method, iterator.clone(), Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// Every value of an iterable.
+    pub(crate) fn iterate(&mut self, source: &Value) -> Result<Vec<Value>, Unwind> {
+        let iterator = self.make_iter(source)?;
+        if let Some(Object::Iterator(IterState::Array(array, 0))) = self.heap.get(iterator)
+            && let Some(elements) = self.heap.array_elements(*array)
+        {
+            return Ok(elements);
+        }
+        let mut items = Vec::new();
+        while let Some(value) = self.iterator_next(iterator)? {
+            self.count()?;
+            items.push(value);
+        }
+        Ok(items)
+    }
+
+    /// `iterate` for built-ins, which report a `JsError`.
+    pub(crate) fn iterate_values(&mut self, source: &Value) -> Result<Vec<Value>, JsError> {
+        self.iterate(source).map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// An iterator over `items`, as `values()` and the like return.
+    pub(crate) fn iterator_over(&mut self, items: Vec<Value>) -> Value {
+        let state = IterState::Items(items.into_iter());
+        Value::Object(self.heap.alloc(Object::Iterator(state)))
+    }
+
+    // ------------------------------------------------- conversions, operators
 
     /// The language's `ToPrimitive`: runs the page's own `Symbol.toPrimitive`,
     /// `toString` or `valueOf`. Symbols are primitives and come back as they are.
@@ -2373,7 +2844,7 @@ impl Engine {
                 Hint::Number => "number",
                 Hint::Text => "string",
             };
-            let result = self.call_value(exotic, value.clone(), alloc::vec![Value::str(name)])?;
+            let result = self.call_value(exotic, value.clone(), vec![Value::str(name)])?;
             if !self.is_object(&result) {
                 return Ok(result);
             }
@@ -2399,10 +2870,14 @@ impl Engine {
         Err(type_error("cannot convert object to primitive value"))
     }
 
-    /// An object in the language's sense: symbols live in the heap but are not.
-    fn is_object(&self, value: &Value) -> bool {
+    fn is_symbol(&self, value: &Value) -> bool {
         matches!(value, Value::Object(id)
-            if !matches!(self.heap.get(*id), Some(Object::Symbol { .. })))
+            if matches!(self.heap.get(*id), Some(Object::Symbol { .. })))
+    }
+
+    /// An object in the language's sense: symbols live in the heap but are not.
+    pub(crate) fn is_object(&self, value: &Value) -> bool {
+        matches!(value, Value::Object(_)) && !self.is_symbol(value)
     }
 
     /// `ToPrimitive` without a preference, for built-ins.
@@ -2413,515 +2888,215 @@ impl Engine {
 
     /// `ToString`, for operators and built-ins.
     pub(crate) fn text_of(&mut self, value: &Value) -> Result<String, JsError> {
-        if let Value::Object(_) = value {
-            let primitive = self
-                .to_primitive(value, Hint::Text)
-                .map_err(|unwind| self.js_error(unwind))?;
-            return Ok(primitive.to_js_string(&self.heap));
+        let value = self
+            .to_primitive(value, Hint::Text)
+            .map_err(|unwind| self.js_error(unwind))?;
+        if self.is_symbol(&value) {
+            let message = "TypeError: cannot convert a Symbol to a string";
+            return Err(JsError::new(message, 0, 0));
         }
         Ok(value.to_js_string(&self.heap))
     }
 
     /// `ToNumber`, for operators and built-ins.
     pub(crate) fn number_of(&mut self, value: &Value) -> Result<f64, JsError> {
-        if let Value::Object(_) = value {
-            let primitive = self
-                .to_primitive(value, Hint::Number)
-                .map_err(|unwind| self.js_error(unwind))?;
-            return primitive.to_number(&self.heap);
+        if let Value::Number(number) = value {
+            return Ok(*number);
         }
+        let value = self
+            .numeric(value.clone())
+            .map_err(|unwind| self.js_error(unwind))?;
         value.to_number(&self.heap)
     }
 
-    /// The property name a value stands for.
-    fn key_of(&mut self, value: &Value) -> Result<String, Unwind> {
-        if self.is_object(value) {
-            return Ok(self
-                .to_primitive(value, Hint::Text)?
-                .to_property_key(&self.heap));
+    /// `ToNumeric`: a number or a BigInt.
+    fn numeric(&mut self, value: Value) -> Result<Value, Unwind> {
+        if matches!(value, Value::Number(_) | Value::BigInt(_)) {
+            return Ok(value);
         }
-        Ok(value.to_property_key(&self.heap))
+        let value = self.to_primitive(&value, Hint::Number)?;
+        if self.is_symbol(&value) {
+            return Err(type_error("cannot convert a Symbol to a number"));
+        }
+        if matches!(value, Value::BigInt(_)) {
+            return Ok(value);
+        }
+        Ok(Value::Number(value.to_number(&self.heap)?))
     }
 
-    fn compare(&mut self, stack: &mut Vec<Value>, kind: CompareKind) -> Result<(), Unwind> {
-        let right = stack.pop().unwrap_or(Value::Undefined);
-        let left = stack.pop().unwrap_or(Value::Undefined);
-        let result = match (&left, &right) {
-            (Value::Str(a), Value::Str(b)) => match kind {
-                CompareKind::Lt => a < b,
-                CompareKind::Gt => a > b,
-                CompareKind::Le => a <= b,
-                CompareKind::Ge => a >= b,
-            },
-            (Value::BigInt(_), _) | (_, Value::BigInt(_)) => {
-                let order = crate::value::big_order(&left, &right, &self.heap)?;
-                order.is_some_and(|order| match kind {
-                    CompareKind::Lt => order.is_lt(),
-                    CompareKind::Gt => order.is_gt(),
-                    CompareKind::Le => order.is_le(),
-                    CompareKind::Ge => order.is_ge(),
-                })
+    /// The property name a value stands for.
+    pub(crate) fn key_of(&mut self, value: &Value) -> Result<String, Unwind> {
+        Ok(self
+            .to_primitive(value, Hint::Text)?
+            .to_property_key(&self.heap))
+    }
+
+    fn binary(&mut self, op: Op, left: Value, right: Value) -> Result<Value, Unwind> {
+        if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+            return Ok(Value::Number(arithmetic(op, *a, *b)));
+        }
+        let (left, right) = if op == Op::Add {
+            let left = self.to_primitive(&left, Hint::Default)?;
+            let right = self.to_primitive(&right, Hint::Default)?;
+            if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
+                let mut joined = self.text_of(&left)?;
+                match &right {
+                    Value::Str(text) => joined.push_str(text),
+                    _ => joined.push_str(&self.text_of(&right)?),
+                }
+                return Ok(Value::Str(Rc::from(joined)));
             }
-            _ => {
-                let a = left.to_number(&self.heap)?;
-                let b = right.to_number(&self.heap)?;
-                match kind {
-                    CompareKind::Lt => a < b,
-                    CompareKind::Gt => a > b,
-                    CompareKind::Le => a <= b,
-                    CompareKind::Ge => a >= b,
+            (left, right)
+        } else {
+            (left, right)
+        };
+        let left = self.numeric(left)?;
+        let right = self.numeric(right)?;
+        match (&left, &right) {
+            (Value::Number(a), Value::Number(b)) => Ok(Value::Number(arithmetic(op, *a, *b))),
+            (Value::BigInt(a), Value::BigInt(b)) => {
+                Ok(crate::bigint::value(crate::bigint::binary(&op, **a, **b)?))
+            }
+            _ => Err(type_error("cannot mix BigInt and other types")),
+        }
+    }
+
+    fn compare(&mut self, op: Op, left: Value, right: Value) -> Result<bool, Unwind> {
+        use core::cmp::Ordering::{Equal, Greater, Less};
+        let order = if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+            a.partial_cmp(b)
+        } else {
+            let left = self.to_primitive(&left, Hint::Number)?;
+            let right = self.to_primitive(&right, Hint::Number)?;
+            match (&left, &right) {
+                (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+                (Value::BigInt(_), Value::Str(_)) | (Value::Str(_), Value::BigInt(_)) => {
+                    crate::value::big_order(&left, &right, &self.heap)?
+                }
+                _ => {
+                    let left = self.numeric(left)?;
+                    let right = self.numeric(right)?;
+                    match (&left, &right) {
+                        (Value::Number(a), Value::Number(b)) => a.partial_cmp(b),
+                        _ => crate::value::big_order(&left, &right, &self.heap)?,
+                    }
                 }
             }
         };
-        stack.push(Value::Bool(result));
-        Ok(())
+        Ok(match op {
+            Op::Lt => order == Some(Less),
+            Op::Gt => order == Some(Greater),
+            Op::Le => matches!(order, Some(Less | Equal)),
+            _ => matches!(order, Some(Greater | Equal)),
+        })
     }
 
-    fn own_key_values(&self, source: &Value) -> Vec<(String, Value)> {
-        match source {
-            Value::Object(id) => {
-                let keys = self.heap.own_keys(*id);
-                keys.into_iter()
-                    .map(|key| {
-                        let value = self.heap.get_property(*id, &key);
-                        (key, value)
-                    })
-                    .collect()
-            }
-            _ => Vec::new(),
+    /// `a == b`, running the conversions of the page.
+    fn equals(&mut self, mut left: Value, mut right: Value) -> Result<bool, Unwind> {
+        let nullish = |value: &Value| value.is_nullish();
+        if nullish(&left) || nullish(&right) {
+            return Ok(nullish(&left) && nullish(&right));
         }
+        match (self.is_object(&left), self.is_object(&right)) {
+            (true, false) => left = self.to_primitive(&left, Hint::Default)?,
+            (false, true) => right = self.to_primitive(&right, Hint::Default)?,
+            _ => {}
+        }
+        if self.is_symbol(&left) || self.is_symbol(&right) {
+            return Ok(strict_equals(&left, &right));
+        }
+        Ok(loose_equals(&left, &right, &self.heap)?)
     }
 
-    /// Elements of anything `for…of` and spread can walk.
+    /// `left instanceof right`.
+    pub(crate) fn is_instance_of(&mut self, left: &Value, right: &Value) -> Result<bool, Unwind> {
+        let mut class = right.clone();
+        while let Value::Object(id) = class
+            && let Some((target, _)) = self.unbind(id, &mut Vec::new())
+        {
+            class = target;
+        }
+        if !self.is_object(&class) {
+            return Err(type_error(
+                "the right side of `instanceof` is not an object",
+            ));
+        }
+        let custom = self.get_property(&class, "@@hasInstance")?;
+        if !custom.is_nullish() {
+            return Ok(self.call_value(custom, class, vec![left.clone()])?.truthy());
+        }
+        if class.typeof_str(&self.heap) != "function" {
+            return Err(self.not_callable(&class, "a function"));
+        }
+        let Value::Object(object) = *left else {
+            return Ok(false);
+        };
+        if !self.is_object(left) {
+            return Ok(false);
+        }
+        let Value::Object(target) = self.get_property(&class, "prototype")? else {
+            return Err(type_error("the class has no valid prototype"));
+        };
+        let mut current = self.prototype_of(object)?;
+        for _ in 0..1000 {
+            match current {
+                Value::Object(id) if id == target => return Ok(true),
+                Value::Object(id) => current = self.prototype_of(id)?,
+                _ => break,
+            }
+        }
+        Ok(false)
+    }
+
     /// Compiles a regular expression, reporting the usual `SyntaxError`.
     pub fn make_regex(&mut self, pattern: &str, flags: &str) -> Result<Value, JsError> {
         let regex = crate::regex::Regex::new(pattern, flags)
             .map_err(|message| JsError::new(message, 0, 0))?;
-        let id = self.heap.alloc(crate::value::Object::RegExp {
-            regex: alloc::rc::Rc::new(regex),
+        let id = self.heap.alloc(Object::RegExp {
+            regex: Rc::new(regex),
             last_index: 0,
         });
         Ok(Value::Object(id))
     }
 
-    pub(crate) fn iterate(&mut self, source: &Value) -> Result<Vec<Value>, Unwind> {
-        match source {
-            Value::Object(id) => {
-                if let Some(elements) = self.heap.array_elements(*id) {
-                    return Ok(elements);
-                }
-                if let Value::Number(index) = self.heap.get_property(*id, "$gen") {
-                    return self.drain_generator(index as usize);
-                }
-                let method = self.get_property(source, "@@iterator")?;
-                if !matches!(method, Value::Undefined | Value::Null) {
-                    let iterator = self.call_value(method, source.clone(), Vec::new())?;
-                    return self.drain_iterator(iterator);
-                }
-                Err(type_error("value is not iterable"))
-            }
-            Value::Str(text) => Ok(text.chars().map(|c| Value::str(&c.to_string())).collect()),
-            _ => Err(type_error("value is not iterable")),
-        }
-    }
+    // ---------------------------------------------------------------- errors
 
-    /// `iterate` for built-ins, which report a `JsError`.
-    pub(crate) fn iterate_values(&mut self, source: &Value) -> Result<Vec<Value>, JsError> {
-        self.iterate(source).map_err(|unwind| match unwind {
-            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
-            Unwind::Error(error) => error,
-        })
-    }
-
-    /// A getter on the object or up its chain, without calling it.
-    pub(crate) fn has_accessor(&self, id: ObjId, key: &str) -> bool {
-        let mut current = Some(id);
-        while let Some(id) = current {
-            if self.heap.getter(id, key).is_some() {
-                return true;
-            }
-            current = match self.heap.get(id) {
-                Some(crate::value::Object::Plain(plain)) => plain.prototype,
-                _ => None,
-            };
+    /// The `Error` object of an engine error, whose message may name its class.
+    pub(crate) fn error_object_for(&mut self, error: &JsError) -> Value {
+        if let Some(value) = &error.thrown {
+            return value.clone();
         }
-        false
-    }
-
-    fn drain_generator(&mut self, index: usize) -> Result<Vec<Value>, Unwind> {
-        let mut items = Vec::new();
-        loop {
-            let result = self.resume_generator(index).map_err(Unwind::Error)?;
-            let id = match result {
-                Value::Object(id) => id,
-                _ => break,
-            };
-            let done = self.heap.get_property(id, "done").truthy();
-            let value = self.heap.get_property(id, "value");
-            if done {
-                break;
-            }
-            items.push(value);
-            if items.len() >= self.limits.max_memory {
-                return Err(Unwind::Error(JsError::new(
-                    "generator produced too many values",
-                    0,
-                    0,
-                )));
-            }
-        }
-        Ok(items)
-    }
-
-    fn drain_iterator(&mut self, iterator: Value) -> Result<Vec<Value>, Unwind> {
-        let next = self.get_property(&iterator, "next")?;
-        let mut items = Vec::new();
-        loop {
-            let result = self.call_value(next.clone(), iterator.clone(), Vec::new())?;
-            let id = match result {
-                Value::Object(id) => id,
-                _ => break,
-            };
-            let done = self.heap.get_property(id, "done").truthy();
-            let value = self.heap.get_property(id, "value");
-            if done {
-                break;
-            }
-            items.push(value);
-            if items.len() >= self.limits.max_memory {
-                return Err(Unwind::Error(JsError::new(
-                    "iterator produced too many values",
-                    0,
-                    0,
-                )));
-            }
-        }
-        Ok(items)
-    }
-
-    pub(crate) fn iterator_next(&mut self, state: &Value) -> Option<Value> {
-        let id = match state {
-            Value::Object(id) => *id,
-            _ => return None,
-        };
-        let items = match self.heap.get_property(id, "$items") {
-            Value::Object(items) => items,
-            _ => return None,
-        };
-        let index = match self.heap.get_property(id, "$index") {
-            Value::Number(index) => index as usize,
-            _ => return None,
-        };
-        let element = self.heap.get_property(items, &index.to_string());
-        if matches!(element, Value::Undefined) {
-            // Distinguish a genuine `undefined` element from the end.
-            let length = match self.heap.get_property(items, "length") {
-                Value::Number(length) => length as usize,
-                _ => 0,
-            };
-            if index >= length {
-                return None;
-            }
-        }
-        self.heap
-            .set_property(id, "$index", Value::Number((index + 1) as f64));
-        Some(element)
-    }
-
-    fn take_spread_args(
-        &mut self,
-        stack: &mut Vec<Value>,
-        plain: usize,
-        spread: usize,
-    ) -> Result<Vec<Value>, Unwind> {
-        let mut sources: Vec<Value> = Vec::new();
-        for _ in 0..spread {
-            sources.push(stack.pop().unwrap_or(Value::Undefined));
-        }
-        sources.reverse();
-        let mut args: Vec<Value> = Vec::new();
-        let mut plain_values: Vec<Value> = Vec::new();
-        for _ in 0..plain {
-            plain_values.push(stack.pop().unwrap_or(Value::Undefined));
-        }
-        plain_values.reverse();
-        let mut plain_iter = plain_values.into_iter();
-        // Arguments are laid out as plain values first, then spreads.
-        for _ in 0..plain {
-            if let Some(value) = plain_iter.next() {
-                args.push(value);
-            }
-        }
-        for source in sources {
-            args.extend(self.iterate(&source)?);
-        }
-        Ok(args)
-    }
-
-    pub(crate) fn call_value(
-        &mut self,
-        callee: Value,
-        this: Value,
-        args: Vec<Value>,
-    ) -> Result<Value, Unwind> {
-        self.call_value_inner(callee, this, args)
-    }
-
-    fn call_value_inner(
-        &mut self,
-        callee: Value,
-        this: Value,
-        args: Vec<Value>,
-    ) -> Result<Value, Unwind> {
-        let id = match callee {
-            Value::Object(id) => id,
-            _ => {
-                return Err(type_error(&alloc::format!(
-                    "{} is not a function{}",
-                    callee.to_js_string(&self.heap),
-                    self.call_detail()
-                )));
-            }
-        };
-        if self.proxy(id).is_some() {
-            return self.call_proxy(id, this, args);
-        }
-        match self.heap.get(id) {
-            Some(Object::Native {
-                function, props, ..
-            }) => {
-                let function = *function;
-                // With no state to carry, `toString.call(null)` must see null.
-                let stateful = !props.is_empty();
-                // A native called on its own receives itself as `this`, so a
-                // built-in like `resolve` can carry state in its own props.
-                let itself = props.iter().any(|(key, ..)| key == "$target");
-                let this = if (this.is_nullish() && stateful) || itself {
-                    Value::Object(id)
-                } else {
-                    this
-                };
-                match function(self, this, &args) {
-                    Ok(value) => Ok(value),
-                    Err(error) => Err(error.into()),
-                }
-            }
-            Some(Object::Function { proto, env, .. }) => {
-                let proto = proto.clone();
-                // A plain call in sloppy mode receives the global object as
-                // `this`; page libraries rely on it (`this.gbar_`).
-                let this = if this.is_nullish() && !proto.is_arrow {
-                    self.global_this.clone()
-                } else {
-                    this
-                };
-                let parent = env.clone();
-                let frame_env = ScopeEnv::with_tdz(
-                    proto.chunk.n_locals as usize,
-                    parent,
-                    &proto.chunk.let_slots,
-                );
-                {
-                    // Slot 0 is `this`, slot 1 `arguments`, then the
-                    // parameters and finally the function's own name. An arrow
-                    // has none of those and starts at 0.
-                    let base = if proto.is_arrow { 0 } else { 2 };
-                    let mut values = frame_env.values.borrow_mut();
-                    if !proto.is_arrow {
-                        if let Some(slot) = values.first_mut() {
-                            *slot = this;
-                        }
-                        if let Some(slot) = values.get_mut(1) {
-                            let list = self.heap.alloc_array(args.clone());
-                            *slot = Value::Object(list);
-                        }
-                    }
-                    for (index, argument) in args.iter().enumerate() {
-                        if index + base < values.len() {
-                            values[index + base] = argument.clone();
-                        }
-                    }
-                    if proto.chunk.name.is_some() {
-                        let name_slot = base + proto.chunk.n_params as usize;
-                        if let Some(slot) = values.get_mut(name_slot) {
-                            *slot = Value::Object(id);
-                        }
-                    }
-                }
-                let chunk = Rc::new(proto.chunk.clone());
-                if proto.is_generator {
-                    // Calling a generator only builds it; the body starts on
-                    // the first `next()`.
-                    let index = self.generators.len();
-                    self.generators.push(Some(GeneratorState {
-                        chunk,
-                        env: frame_env,
-                        ip: 0,
-                        stack: Vec::new(),
-                        handlers: Vec::new(),
-                        delegate: None,
-                        completion: None,
-                    }));
-                    let generator = self.make_generator(index);
-                    if proto.is_async {
-                        self.make_async_generator(&generator);
-                    }
-                    return Ok(generator);
-                }
-                let outer = core::mem::replace(&mut self.suspendable, proto.is_async);
-                let outcome = self.execute(&chunk, frame_env);
-                self.suspendable = outer;
-                if !proto.is_async {
-                    return outcome;
-                }
-                if let Some(waiting) = self.awaiting.take() {
-                    let index = self.generators.len();
-                    let state = self.generator_state.take();
-                    self.generators.push(state);
-                    let Value::Object(result) = self.promise_object(0.0, Value::Undefined) else {
-                        return outcome;
-                    };
-                    self.resume_after(waiting, index, result)?;
-                    return Ok(Value::Object(result));
-                }
-                // An async function never unwinds: a throw rejects its promise.
-                match outcome {
-                    Ok(Value::Object(value))
-                        if matches!(self.heap.get_property(value, "$state"), Value::Number(_)) =>
-                    {
-                        Ok(Value::Object(value))
-                    }
-                    Ok(value) => Ok(self.promise_object(1.0, value)),
-                    Err(Unwind::Throw(value)) => Ok(self.promise_object(2.0, value)),
-                    Err(Unwind::Error(error)) => {
-                        let value = self.error_object_for(&error);
-                        Ok(self.promise_object(2.0, value))
-                    }
-                }
-            }
-            _ => Err(type_error(&alloc::format!(
-                "{} is not a function{}",
-                callee.to_js_string(&self.heap),
-                self.call_detail()
-            ))),
-        }
-    }
-
-    /// `left instanceof right`, walking the prototype chain of `left`.
-    pub(crate) fn is_instance_of(&self, left: &Value, right: &Value) -> bool {
-        use crate::value::Object;
-        let id = match right {
-            Value::Object(id) => *id,
-            _ => return false,
-        };
-        // Binary objects keep their prototype outside a plain object.
-        if let Value::Object(left) = left
-            && let Some(Object::Typed(view)) = self.heap.get(*left)
+        let known = [
+            "TypeError",
+            "RangeError",
+            "ReferenceError",
+            "SyntaxError",
+            "URIError",
+            "Error",
+        ];
+        if let Some((name, message)) = error.message.split_once(": ")
+            && known.contains(&name)
         {
-            let wanted = self.heap.get_property(id, "prototype");
-            return matches!(wanted, Value::Object(p) if p == view.proto);
+            return self.error_object(name, message);
         }
-        if let Value::Object(left) = left
-            && let Some(Object::Buffer { proto, .. }) = self.heap.get(*left)
-        {
-            let wanted = self.heap.get_property(id, "prototype");
-            return matches!(wanted, Value::Object(p) if p == *proto);
-        }
-        if let Some(Object::Native { name, .. }) = self.heap.get(id) {
-            if name == "Array" {
-                if let Value::Object(left) = left {
-                    return matches!(self.heap.get(*left), Some(Object::Array(_)));
-                }
-                return false;
-            }
-            if name == "Object" {
-                return matches!(
-                    left,
-                    Value::Object(left) if !matches!(
-                        self.heap.get(*left),
-                        Some(Object::Symbol { .. })
-                    )
-                );
-            }
-            if name == "Function" {
-                return matches!(
-                    left,
-                    Value::Object(left)
-                        if matches!(
-                            self.heap.get(*left),
-                            Some(Object::Function { .. }) | Some(Object::Native { .. })
-                        )
-                );
-            }
-        }
-        if let Value::Str(name) = self.heap.get_property(id, "name") {
-            match name.as_ref() {
-                "Object" => {
-                    return matches!(
-                        left,
-                        Value::Object(left)
-                            if !matches!(self.heap.get(*left), Some(Object::Symbol { .. }))
-                    );
-                }
-                "Function" => {
-                    return matches!(
-                        left,
-                        Value::Object(left)
-                            if matches!(
-                                self.heap.get(*left),
-                                Some(Object::Function { .. }) | Some(Object::Native { .. })
-                            )
-                    );
-                }
-                _ => {}
-            }
-        }
-        let target = match self.heap.get_property(id, "prototype") {
-            Value::Object(target) => target,
-            _ => return false,
+        // Without a class, only the lexer and the parser know the line.
+        let name = if error.line > 0 {
+            "SyntaxError"
+        } else {
+            "Error"
         };
-        let mut current = match left {
-            Value::Object(left) => match self.heap.get(*left) {
-                Some(Object::Plain(object)) => object.prototype,
-                _ => None,
-            },
-            _ => None,
-        };
-        while let Some(prototype) = current {
-            if prototype == target {
-                return true;
-            }
-            current = match self.heap.get(prototype) {
-                Some(Object::Plain(object)) => object.prototype,
-                _ => None,
-            };
-        }
-        false
+        self.error_object(name, &error.message)
     }
 
-    pub(crate) fn construct(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, Unwind> {
-        self.check_memory()?;
-        if let Value::Object(id) = callee
-            && self.proxy(id).is_some()
+    pub(crate) fn error_object(&mut self, name: &str, message: &str) -> Value {
+        let id = self.heap.alloc_plain();
+        if let Value::Object(constructor) = self.global_value(name)
+            && let Value::Object(prototype) = self.heap.get_property(constructor, "prototype")
         {
-            return self.construct_proxy(id, args);
+            self.heap.set_prototype(id, prototype);
         }
-        let prototype = match &callee {
-            Value::Object(id) => match self.heap.get_property(*id, "prototype") {
-                Value::Object(prototype) => Some(prototype),
-                _ => None,
-            },
-            _ => None,
-        };
-        let object = self.heap.alloc_plain();
-        if let Some(prototype) = prototype {
-            self.heap.set_prototype(object, prototype);
-        }
-        let result = self.call_value(callee, Value::Object(object), args)?;
-        match result {
-            Value::Object(_) => Ok(result),
-            _ => Ok(Value::Object(object)),
-        }
+        crate::stdlib::init_error(self, id, Some(message));
+        Value::Object(id)
     }
 }
 
@@ -2937,6 +3112,7 @@ struct Timer {
 
 /// A promise callback waiting for the script to finish.
 struct Microtask {
+    /// A function, or the coroutine to go on with.
     callback: Value,
     value: Value,
     child: Option<ObjId>,
@@ -2954,179 +3130,230 @@ pub(crate) enum Hint {
     Text,
 }
 
-#[derive(Clone, Copy)]
-enum CompareKind {
-    Lt,
-    Gt,
-    Le,
-    Ge,
+/// What a call led to.
+enum Called {
+    Done(Value),
+    /// The body of a function, ready to run.
+    Frame(Box<Frame>),
 }
 
-fn function_method(key: &str) -> Option<NativeFn> {
-    match key {
-        "call" => Some(function_call),
-        "apply" => Some(function_apply),
-        "bind" => Some(function_bind),
-        _ => None,
-    }
-}
-
-fn function_call(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
-    let rest = args.get(1..).unwrap_or(&[]).to_vec();
-    crate::stdlib::call_on(engine, this, this_arg, rest)
-}
-
-fn function_apply(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
-    let rest = args
-        .get(1)
-        .map_or_else(Vec::new, |list| crate::stdlib::list_of(engine, list));
-    crate::stdlib::call_on(engine, this, this_arg, rest)
-}
-
-fn function_bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let bound = engine.heap_mut().alloc(crate::value::Object::Native {
-        name: String::from("bound"),
-        function: bound_function,
-        props: Vec::new(),
-    });
-    engine.heap_mut().set_property(bound, "$target", this);
-    engine.heap_mut().set_property(
-        bound,
-        "$this",
-        args.first().cloned().unwrap_or(Value::Undefined),
-    );
-    let rest = args.get(1..).unwrap_or(&[]).to_vec();
-    let list = engine.heap_mut().alloc_array(rest);
-    engine
-        .heap_mut()
-        .set_property(bound, "$args", Value::Object(list));
-    Ok(Value::Object(bound))
-}
-
-fn bound_function(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let Value::Object(id) = this else {
-        return Ok(Value::Undefined);
-    };
-    let target = engine.heap().get_property(id, "$target");
-    let this_arg = engine.heap().get_property(id, "$this");
-    let mut combined = match engine.heap().get_property(id, "$args") {
-        Value::Object(args_id) => engine.heap().array_elements(args_id).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    combined.extend(args.iter().cloned());
-    engine.call_function(target, this_arg, combined)
-}
-
-fn generator_index(engine: &Engine, this: &Value) -> Result<usize, JsError> {
-    match this {
-        Value::Object(id) => match engine.heap().get_property(*id, "$gen") {
-            Value::Number(index) => Ok(index as usize),
-            _ => Err(JsError::new("method called on a non-generator", 0, 0)),
-        },
-        _ => Err(JsError::new("method called on a non-generator", 0, 0)),
-    }
-}
-
-fn generator_return(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let index = generator_index(engine, &this)?;
-    let value = args.first().cloned().unwrap_or(Value::Undefined);
-    let result = engine.generator_return(index, value);
-    engine.answer_generator(&this, result)
-}
-
-fn generator_throw(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let index = generator_index(engine, &this)?;
-    let value = args.first().cloned().unwrap_or(Value::Undefined);
-    let result = engine.generator_throw(index, value);
-    engine.answer_generator(&this, result)
-}
-
-fn resume(engine: &mut Engine, this: Value, args: &[Value], thrown: bool) {
-    let Value::Object(native) = this else {
-        return;
-    };
-    let (Value::Number(index), Value::Object(result)) = (
-        engine.heap.get_property(native, "$i"),
-        engine.heap.get_property(native, "$p"),
-    ) else {
-        return;
-    };
-    let input = args.first().cloned().unwrap_or(Value::Undefined);
-    engine.resume_async(index as usize, result, input, thrown);
-}
-
-fn resume_fulfilled(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    resume(engine, this, args, false);
-    Ok(Value::Undefined)
-}
-
-fn resume_rejected(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    resume(engine, this, args, true);
-    Ok(Value::Undefined)
+/// What the iterator of a `yield*` answered.
+enum Delegated {
+    Yield(Value),
+    /// It ended: how the generator goes on.
+    Done(Resume),
 }
 
 fn generator_next(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let index = match this {
-        Value::Object(id) => match engine.heap().get_property(id, "$gen") {
-            Value::Number(index) => index as usize,
-            _ => return Err(JsError::new("next on a non-generator", 0, 0)),
-        },
-        _ => return Err(JsError::new("next on a non-generator", 0, 0)),
+    let value = args.first().cloned().unwrap_or(Value::Undefined);
+    engine
+        .generator_method(&this, Resume::Next(value))
+        .map_err(|unwind| engine.js_error(unwind))
+}
+
+fn generator_return(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let value = args.first().cloned().unwrap_or(Value::Undefined);
+    engine
+        .generator_method(&this, Resume::Return(value))
+        .map_err(|unwind| engine.js_error(unwind))
+}
+
+fn generator_throw(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let value = args.first().cloned().unwrap_or(Value::Undefined);
+    engine
+        .generator_method(&this, Resume::Throw(value))
+        .map_err(|unwind| engine.js_error(unwind))
+}
+
+/// `next` of what `values()`, `entries()` and the like return.
+fn list_next(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let next = match this {
+        Value::Object(id) => engine.iterator_next(id),
+        _ => Err(type_error("this is not an iterator")),
     };
-    engine.pending_send = Some(args.first().cloned().unwrap_or(Value::Undefined));
-    let result = engine.resume_generator(index);
-    engine.answer_generator(&this, result)
+    let next = next.map_err(|unwind| engine.js_error(unwind))?;
+    let done = next.is_none();
+    Ok(engine.iterator_result(next.unwrap_or(Value::Undefined), done))
+}
+
+fn itself(_: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    Ok(this)
+}
+
+/// `call` and `apply`, which [`Engine::begin`] turns into the call they make.
+fn forwarded(_: &mut Engine, _: Value, _: &[Value]) -> Result<Value, JsError> {
+    Err(JsError::new("TypeError: not a constructor", 0, 0))
+}
+
+/// The function `bind` returns, which [`Engine::begin`] never calls either.
+fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    if this.typeof_str(&engine.heap) != "function" {
+        return Err(JsError::new("TypeError: bind needs a function", 0, 0));
+    }
+    let name = engine.read(&this, "name")?.to_js_string(&engine.heap);
+    let bound = engine
+        .heap
+        .alloc_native(&alloc::format!("bound {name}"), forwarded);
+    let rest = engine
+        .heap
+        .alloc_array(args.get(1..).unwrap_or(&[]).to_vec());
+    let receiver = args.first().cloned().unwrap_or(Value::Undefined);
+    for (key, value) in [
+        ("$target", this),
+        ("$this", receiver),
+        ("$args", Value::Object(rest)),
+    ] {
+        engine.heap.set_hidden_property(bound, key, value);
+    }
+    Ok(Value::Object(bound))
+}
+
+/// The methods the machine itself depends on.
+fn install_core(engine: &mut Engine) {
+    engine
+        .heap
+        .set_prototype(Proto::Generator.id(), Proto::Iterator.id());
+    let methods: [(Proto, &str, NativeFn); 12] = [
+        (Proto::Function, "call", forwarded),
+        (Proto::Function, "apply", forwarded),
+        (Proto::Function, "bind", bind),
+        (Proto::Iterator, "next", list_next),
+        (Proto::Iterator, "@@iterator", itself),
+        (Proto::Generator, "next", generator_next),
+        (Proto::Generator, "return", generator_return),
+        (Proto::Generator, "throw", generator_throw),
+        (Proto::AsyncGenerator, "next", generator_next),
+        (Proto::AsyncGenerator, "return", generator_return),
+        (Proto::AsyncGenerator, "throw", generator_throw),
+        (Proto::AsyncGenerator, "@@asyncIterator", itself),
+    ];
+    for (proto, name, function) in methods {
+        engine.define_method(&Value::Object(proto.id()), name, function);
+    }
+    for (proto, tag) in [
+        (Proto::Generator, "Generator"),
+        (Proto::AsyncGenerator, "AsyncGenerator"),
+    ] {
+        let attr = Attr {
+            writable: false,
+            ..Attr::hidden()
+        };
+        engine
+            .heap
+            .define(proto.id(), "@@toStringTag", Value::str(tag), attr);
+    }
+    let id = |name| match engine.heap.get_property(Proto::Function.id(), name) {
+        Value::Object(id) => id,
+        _ => ObjId::MAX,
+    };
+    (engine.call_id, engine.apply_id) = (id("call"), id("apply"));
 }
 
 /// Limits that must stop the script even from inside a `try/catch`: letting a
 /// handler swallow them would turn a hostile loop into a hang.
-fn is_fatal_limit(error: &JsError) -> bool {
-    error.message.contains("step limit")
-        || error.message.contains("memory limit")
-        || error.message.contains("microtask loop")
+fn is_fatal_limit(unwind: &Unwind) -> bool {
+    matches!(unwind, Unwind::Error(error) if is_fatal(error))
+}
+
+fn is_fatal(error: &JsError) -> bool {
+    error.thrown.is_none()
+        && ["step limit", "memory limit", "microtask loop"]
+            .iter()
+            .any(|limit| error.message.contains(limit))
+}
+
+fn broken(message: &str) -> Unwind {
+    Unwind::Error(JsError::new(message, 0, 0))
 }
 
 pub(crate) fn type_error(message: &str) -> Unwind {
-    Unwind::Error(JsError::new(alloc::format!("TypeError: {message}"), 0, 0))
+    broken(&alloc::format!("TypeError: {message}"))
 }
 
-fn constant_string(chunk: &Chunk, index: u32) -> Result<String, Unwind> {
+fn reference_error(message: &str) -> Unwind {
+    broken(&alloc::format!("ReferenceError: {message}"))
+}
+
+fn uninitialised(name: &str) -> Unwind {
+    reference_error(&alloc::format!(
+        "cannot access `{name}` before initialization"
+    ))
+}
+
+fn stack_overflow() -> Unwind {
+    broken("RangeError: maximum call stack size exceeded")
+}
+
+fn character(c: char) -> Value {
+    Value::str(c.encode_utf8(&mut [0; 4]))
+}
+
+fn text(chunk: &Chunk, index: u32) -> Result<Rc<str>, Unwind> {
     match chunk.constants.get(index as usize) {
         Some(Constant::Str(text)) => Ok(text.clone()),
-        _ => Err(Unwind::Error(JsError::new(
-            "string constant expected",
-            0,
-            0,
-        ))),
+        _ => Err(broken("string constant expected")),
     }
 }
 
-fn outer_env(env: &Rc<ScopeEnv>, hops: u16) -> Option<Rc<ScopeEnv>> {
-    let mut current = env.clone();
-    let mut remaining = hops;
-    while remaining > 0 {
-        current = current.parent.clone()?;
-        remaining -= 1;
+fn outer_env(env: &Rc<ScopeEnv>, hops: u16) -> Option<&Rc<ScopeEnv>> {
+    let mut current = env;
+    for _ in 0..hops {
+        current = current.parent.as_ref()?;
     }
     Some(current)
 }
 
-fn jump_target(ip: usize, offset: i32) -> Result<usize, Unwind> {
-    let target = ip as i64 + offset as i64;
-    if target < 0 {
-        return Err(Unwind::Error(JsError::new(
-            "jump before the start of the chunk",
-            0,
-            0,
-        )));
+/// The environment of the method around the running code, and its object.
+fn home_env(env: &Rc<ScopeEnv>) -> Result<(Rc<ScopeEnv>, ObjId), Unwind> {
+    let mut current = Some(env);
+    while let Some(env) = current {
+        if let Some(home) = env.home.get() {
+            return Ok((env.clone(), home));
+        }
+        current = env.parent.as_ref();
     }
-    Ok(target as usize)
+    Err(broken("SyntaxError: `super` outside a method"))
 }
 
-fn take_args(stack: &mut Vec<Value>, count: usize) -> Vec<Value> {
-    let length = stack.len();
-    let start = length - count.min(length);
-    stack.split_off(start)
+fn loop_env(
+    chunk: &Chunk,
+    index: u32,
+    parent: Rc<ScopeEnv>,
+) -> Result<(Rc<ScopeEnv>, &LoopEnv), Unwind> {
+    let Some(spec) = chunk.loop_envs.get(index as usize) else {
+        return Err(broken("invalid loop"));
+    };
+    let env = ScopeEnv::new(spec.start, spec.end, Some(parent), &chunk.let_slots);
+    Ok((env, spec))
+}
+
+fn jump_target(ip: usize, offset: i32) -> Result<usize, Unwind> {
+    ip.checked_add_signed(offset as isize)
+        .ok_or_else(|| broken("jump before the start of the code"))
+}
+
+fn int32(number: f64) -> i32 {
+    let whole = number as i32;
+    if f64::from(whole) == number {
+        return whole;
+    }
+    Value::Number(number).to_int32(&Heap::default())
+}
+
+fn arithmetic(op: Op, a: f64, b: f64) -> f64 {
+    let shift = || int32(b) as u32 & 31;
+    match op {
+        Op::Add => a + b,
+        Op::Sub => a - b,
+        Op::Mul => a * b,
+        Op::Div => a / b,
+        Op::Mod => math::modulo(a, b),
+        Op::Pow => math::pow(a, b),
+        Op::BitAnd => f64::from(int32(a) & int32(b)),
+        Op::BitOr => f64::from(int32(a) | int32(b)),
+        Op::BitXor => f64::from(int32(a) ^ int32(b)),
+        Op::Shl => f64::from(int32(a) << shift()),
+        Op::Shr => f64::from(int32(a) >> shift()),
+        _ => f64::from(int32(a) as u32 >> shift()),
+    }
 }

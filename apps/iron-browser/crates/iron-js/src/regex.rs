@@ -1,57 +1,40 @@
-//! A small regular-expression engine: parser and backtracking matcher.
+//! ECMAScript regular expressions.
 //!
-//! Supports literals, `.`, character classes, anchors, groups, alternation,
-//! greedy/lazy quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`),
-//! backreferences and the usual escapes. Flags: `i`, `m`, `s`, `g`, `y`.
+//! The pattern is parsed into a tree, compiled into a small instruction program
+//! and run by a backtracking matcher with an explicit stack, so matching never
+//! recurses. A step budget ends catastrophic patterns (the result is `None`).
+//! Positions are offsets in `char`s. Strings hold no lone surrogates, so text
+//! is matched by code point with or without the `u` flag.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
+
+use crate::regex_data as data;
+
+/// Instructions one search may execute, on top of an allowance per character.
+const MATCH_BUDGET: u64 = 20_000_000;
+/// shortcut: bounds the memory of one search; raise it if long inputs need it.
+const STACK_LIMIT: usize = 2_000_000;
+const NESTING_LIMIT: usize = 200;
+const UNSET: usize = usize::MAX;
 
 #[derive(Clone, Debug)]
 pub struct Regex {
     source: String,
     flags: String,
-    case_insensitive: bool,
-    multiline: bool,
-    dot_all: bool,
-    global: bool,
-    sticky: bool,
-    root: Node,
+    program: Vec<Inst>,
+    sets: Vec<Set>,
+    names: Vec<(String, usize)>,
+    /// One of these must match the first character of any match.
+    first: Option<Vec<Unit>>,
+    /// Starts with `^` without the `m` flag.
+    anchored: bool,
+    unicode: bool,
+    slots: usize,
     pub groups: usize,
-}
-
-#[derive(Clone, Debug)]
-pub enum Node {
-    Empty,
-    Char(char),
-    Any,
-    Class {
-        negated: bool,
-        items: Vec<ClassItem>,
-    },
-    Start,
-    End,
-    WordBoundary(bool),
-    Group(Option<usize>, alloc::boxed::Box<Node>),
-    Concat(Vec<Node>),
-    Alt(Vec<Node>),
-    Repeat {
-        node: alloc::boxed::Box<Node>,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-    },
-    Backref(usize),
-}
-
-#[derive(Clone, Debug)]
-pub enum ClassItem {
-    Char(char),
-    Range(char, char),
-    Digit(bool),
-    Word(bool),
-    Space(bool),
 }
 
 /// A match: character offsets plus the capture positions.
@@ -59,48 +42,189 @@ pub enum ClassItem {
 pub struct Match {
     pub start: usize,
     pub end: usize,
+    /// `groups[0]` is capture 1.
     pub groups: Vec<Option<(usize, usize)>>,
 }
 
 impl Match {
     pub fn group(&self, index: usize) -> Option<(usize, usize)> {
-        if index == 0 {
-            Some((self.start, self.end))
-        } else {
-            self.groups.get(index).cloned().flatten()
+        match index.checked_sub(1) {
+            None => Some((self.start, self.end)),
+            Some(index) => self.groups.get(index).copied().flatten(),
         }
     }
 }
 
-const MATCH_BUDGET: u32 = 400_000;
+/// Something that consumes exactly one character.
+#[derive(Clone, Copy, Debug)]
+enum Unit {
+    Char(u32),
+    Fold(u32),
+    /// `.` with the `s` flag.
+    Any,
+    Dot,
+    Set(usize),
+}
+
+#[derive(Clone, Debug)]
+struct Set {
+    class: Class,
+    negated: bool,
+    fold: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Class {
+    Ranges(Vec<(u32, u32)>),
+    /// Bit mask of General_Category indexes.
+    Category(u32),
+    Table(&'static [(u32, u32)]),
+    Core(fn(char) -> bool),
+    Union(Vec<Class>),
+    Not(Box<Class>),
+    And(Vec<Class>),
+    /// The first class without all the others.
+    Minus(Vec<Class>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Assert {
+    Start,
+    LineStart,
+    End,
+    LineEnd,
+    /// `\b` (true) or `\B`; the second flag widens `\w` for `u` with `i`.
+    Boundary(bool, bool),
+}
+
+#[derive(Debug)]
+enum Node {
+    Empty,
+    Unit(Unit),
+    Assert(Assert),
+    Group(usize, Box<Node>),
+    Concat(Vec<Node>),
+    Alt(Vec<Node>),
+    Look {
+        behind: bool,
+        negate: bool,
+        node: Box<Node>,
+    },
+    Repeat {
+        node: Box<Node>,
+        min: u32,
+        max: u32,
+        greedy: bool,
+        groups: Range<usize>,
+    },
+    Backref(usize, bool),
+    NamedRef(String, bool),
+}
+
+#[derive(Clone, Debug)]
+enum Inst {
+    One(Unit, bool),
+    /// A repeated single character: backtracks by position, not per entry.
+    Run {
+        unit: Unit,
+        min: u32,
+        max: u32,
+        greedy: bool,
+        back: bool,
+    },
+    /// Continue here, and at the target on failure.
+    Split(usize),
+    Jump(usize),
+    Assert(Assert),
+    Save(usize),
+    Set(usize, usize),
+    Clear(Range<usize>),
+    /// Decides between another iteration (next instruction) and `exit`. The
+    /// count is in slot `counter`, the iteration's start in `counter + 1`.
+    Loop {
+        counter: usize,
+        min: u32,
+        max: u32,
+        greedy: bool,
+        exit: usize,
+    },
+    Mark(usize),
+    Again {
+        counter: usize,
+        min: u32,
+        head: usize,
+    },
+    Backref(Vec<usize>, bool, bool),
+    Look {
+        negate: bool,
+        next: usize,
+    },
+    LookEnd,
+    Accept,
+}
 
 impl Regex {
     pub fn new(source: &str, flags: &str) -> Result<Regex, String> {
+        let mut seen = String::new();
         for flag in flags.chars() {
-            if !matches!(flag, 'g' | 'i' | 'm' | 's' | 'y' | 'u') {
-                return Err(alloc::format!("invalid regular expression flag: {flag}"));
+            if !"dgimsuvy".contains(flag) || seen.contains(flag) {
+                return Err(alloc::format!(
+                    "SyntaxError: Invalid flags supplied to RegExp constructor '{flags}'"
+                ));
             }
+            seen.push(flag);
         }
-        let chars: Vec<char> = source.chars().collect();
-        let mut parser = Parser {
-            chars,
-            at: 0,
-            groups: 0,
+        let fail = |message: &str| {
+            alloc::format!("SyntaxError: Invalid regular expression: /{source}/{flags}: {message}")
         };
-        let root = parser.parse_alt()?;
-        if parser.at < parser.chars.len() {
-            return Err(String::from("unexpected character in regular expression"));
+        if flags.contains('u') && flags.contains('v') {
+            return Err(alloc::format!(
+                "SyntaxError: Invalid flags supplied to RegExp constructor '{flags}'"
+            ));
         }
+        let mut parser = Parser {
+            chars: source.chars().map(u32::from).collect(),
+            at: 0,
+            unicode: flags.contains(['u', 'v']),
+            sets_mode: flags.contains('v'),
+            fold: flags.contains('i'),
+            multiline: flags.contains('m'),
+            dot_all: flags.contains('s'),
+            total_groups: 0,
+            has_names: false,
+            groups: 0,
+            names: Vec::new(),
+            sets: Vec::new(),
+            depth: 0,
+        };
+        parser.prescan();
+        let (root, _) = parser.disjunction().map_err(fail)?;
+        if parser.at < parser.chars.len() {
+            return Err(fail("Unmatched ')'"));
+        }
+        let mut compiler = Compiler {
+            program: Vec::new(),
+            names: &parser.names,
+            slots: 2 * (parser.groups + 1),
+        };
+        compiler.emit(&root, false).map_err(fail)?;
+        compiler.program.push(Inst::Accept);
+        let (program, slots) = (compiler.program, compiler.slots);
+        let anchored = match &root {
+            Node::Concat(items) => matches!(items.first(), Some(Node::Assert(Assert::Start))),
+            node => matches!(node, Node::Assert(Assert::Start)),
+        };
         Ok(Regex {
             source: String::from(source),
             flags: String::from(flags),
-            case_insensitive: flags.contains('i'),
-            multiline: flags.contains('m'),
-            dot_all: flags.contains('s'),
-            global: flags.contains('g'),
-            sticky: flags.contains('y'),
-            root,
+            program,
+            first: first_units(&root),
+            anchored,
+            unicode: parser.unicode,
+            slots,
             groups: parser.groups,
+            names: parser.names,
+            sets: parser.sets,
         })
     }
 
@@ -113,38 +237,65 @@ impl Regex {
     }
 
     pub fn is_global(&self) -> bool {
-        self.global
+        self.flags.contains('g')
     }
 
     pub fn is_sticky(&self) -> bool {
-        self.sticky
+        self.flags.contains('y')
     }
 
     pub fn is_case_insensitive(&self) -> bool {
-        self.case_insensitive
+        self.flags.contains('i')
+    }
+
+    /// Group names with their capture numbers, in pattern order.
+    pub fn names(&self) -> &[(String, usize)] {
+        &self.names
     }
 
     /// First match at or after `from` (character offset).
     pub fn find(&self, text: &str, from: usize) -> Option<Match> {
         let chars: Vec<char> = text.chars().collect();
-        let mut budget = MATCH_BUDGET;
-        self.scan(&chars, from, &mut budget)
+        self.find_in(&chars, from)
     }
 
-    fn scan(&self, chars: &[char], from: usize, budget: &mut u32) -> Option<Match> {
-        if self.sticky {
-            return self.match_at(chars, from, budget);
-        }
-        let mut start = from.min(chars.len());
-        loop {
-            if let Some(found) = self.match_at(chars, start, budget) {
-                return Some(found);
+    pub fn find_in(&self, chars: &[char], from: usize) -> Option<Match> {
+        let sticky = self.is_sticky();
+        let mut vm = Vm {
+            regex: self,
+            chars,
+            slots: vec![UNSET; self.slots],
+            stack: Vec::new(),
+            steps: MATCH_BUDGET + 64 * chars.len() as u64,
+        };
+        let mut start = from;
+        while start <= chars.len() {
+            let possible = match &self.first {
+                Some(units) => chars
+                    .get(start)
+                    .is_some_and(|c| units.iter().any(|unit| self.accepts(*unit, *c))),
+                None => true,
+            };
+            if possible {
+                if let Some(end) = vm.run(start) {
+                    let groups = vm.slots[2..2 * (self.groups + 1)]
+                        .chunks(2)
+                        .map(|pair| {
+                            (pair[0] != UNSET && pair[1] != UNSET).then(|| (pair[0], pair[1]))
+                        })
+                        .collect();
+                    return Some(Match { start, end, groups });
+                }
+                if vm.steps == 0 {
+                    return None;
+                }
             }
-            if start >= chars.len() || *budget == 0 {
+            if sticky || self.anchored {
                 return None;
             }
             start += 1;
         }
+        None
     }
 
     pub fn test(&self, text: &str) -> bool {
@@ -154,510 +305,1441 @@ impl Regex {
     pub fn find_all(&self, text: &str) -> Vec<Match> {
         let chars: Vec<char> = text.chars().collect();
         let mut out = Vec::new();
-        let mut at = 0usize;
-        let mut budget = MATCH_BUDGET;
-        while at <= chars.len() {
-            let Some(found) = self.scan(&chars, at, &mut budget) else {
-                break;
-            };
-            let end = found.end;
+        let mut at = 0;
+        while let Some(found) = self.find_in(&chars, at) {
+            // An empty match must not be found again.
+            at = found.end + usize::from(found.start == found.end);
             out.push(found);
-            if end == at {
-                at += 1;
-            } else {
-                at = end;
-            }
-            if budget == 0 {
-                break;
-            }
         }
         out
     }
 
-    fn match_at(&self, chars: &[char], start: usize, budget: &mut u32) -> Option<Match> {
-        let mut caps = vec![None; self.groups + 1];
-        let mut ends = Vec::new();
-        self.ends(&self.root, chars, start, &caps, budget, &mut ends);
-        // Greedy overall: the longest match wins.
-        let (end, groups) = ends.into_iter().max_by_key(|(end, _)| *end)?;
-        caps = groups;
-        caps[0] = Some((start, end));
-        Some(Match {
-            start,
-            end,
-            groups: caps[1..].to_vec(),
+    fn accepts(&self, unit: Unit, actual: char) -> bool {
+        let code = u32::from(actual);
+        match unit {
+            Unit::Char(expected) => code == expected,
+            Unit::Fold(expected) => same_letter(code, expected, self.unicode),
+            Unit::Any => true,
+            Unit::Dot => !is_line_end(code),
+            Unit::Set(index) => {
+                let set = &self.sets[index];
+                let inside = set.class.contains(code)
+                    || (set.fold
+                        && case_variants(code).into_iter().any(|other| {
+                            other != code
+                                && same_letter(code, other, self.unicode)
+                                && set.class.contains(other)
+                        }));
+                inside != set.negated
+            }
+        }
+    }
+}
+
+impl Class {
+    fn contains(&self, code: u32) -> bool {
+        match self {
+            Class::Ranges(ranges) => ranges.iter().any(|&(a, b)| a <= code && code <= b),
+            Class::Category(mask) => {
+                let runs = data::CATEGORY_RUNS;
+                let index = runs.partition_point(|run| run >> 5 <= code);
+                mask & (1 << (runs[index - 1] & 31)) != 0
+            }
+            Class::Table(table) => {
+                let index = table.partition_point(|range| range.0 <= code);
+                index > 0 && code <= table[index - 1].1
+            }
+            Class::Core(test) => char::from_u32(code).is_some_and(test),
+            Class::Union(parts) => parts.iter().any(|part| part.contains(code)),
+            Class::Not(inner) => !inner.contains(code),
+            Class::And(parts) => parts.iter().all(|part| part.contains(code)),
+            Class::Minus(parts) => {
+                parts[0].contains(code) && !parts[1..].iter().any(|part| part.contains(code))
+            }
+        }
+    }
+}
+
+/// Letters with more case forms than one lower and one upper.
+const ORBITS: &[&str] = &[
+    "sSſ",
+    "kK\u{212a}",
+    "µμΜ",
+    "åÅ\u{212b}",
+    "ßẞ",
+    "βΒϐ",
+    "εΕϵ",
+    "θΘϑϴ",
+    "\u{345}ιΙ\u{1fbe}",
+    "κΚϰ",
+    "πΠϖ",
+    "ρΡϱ",
+    "σΣς",
+    "φΦϕ",
+    "ωΩ\u{2126}",
+    "ṡṠẛ",
+    "Ǆǅǆ",
+    "Ǉǈǉ",
+    "Ǌǋǌ",
+    "Ǳǲǳ",
+    "вВᲀ",
+    "дДᲁ",
+    "оОᲂ",
+    "сСᲃ",
+    "тТᲄᲅ",
+    "ъЪᲆ",
+    "ѣѢᲇ",
+    "Ꙋꙋᲈ",
+    // The dotless i folds to nothing else.
+    "ı",
+    "\u{390}\u{1fd3}",
+    "\u{3b0}\u{1fe3}",
+    "\u{fb05}\u{fb06}",
+];
+
+/// Every character that case folding may treat like `code`, itself included.
+/// shortcut: built on `char` case mappings plus `ORBITS`, not CaseFolding.txt.
+fn case_variants(code: u32) -> Vec<u32> {
+    let Some(c) = char::from_u32(code) else {
+        return vec![code];
+    };
+    if let Some(orbit) = ORBITS.iter().find(|orbit| orbit.contains(c)) {
+        return orbit.chars().map(u32::from).collect();
+    }
+    // Greek letters with iota: the title case is the only partner.
+    match code {
+        0x1f80..=0x1faf => return vec![code, code ^ 8],
+        0x1fb3 | 0x1fbc => return vec![0x1fb3, 0x1fbc],
+        0x1fc3 | 0x1fcc => return vec![0x1fc3, 0x1fcc],
+        0x1ff3 | 0x1ffc => return vec![0x1ff3, 0x1ffc],
+        _ => {}
+    }
+    let single = |mut mapped: core::char::ToLowercase| match (mapped.next(), mapped.next()) {
+        (Some(one), None) => u32::from(one),
+        _ => code,
+    };
+    let mut upper = c.to_uppercase();
+    let upper = match (upper.next(), upper.next()) {
+        (Some(one), None) => u32::from(one),
+        _ => code,
+    };
+    vec![code, single(c.to_lowercase()), upper]
+}
+
+fn same_letter(a: u32, b: u32, unicode: bool) -> bool {
+    // Only full Unicode folding links these to another letter.
+    let unicode_only = |c| {
+        matches!(
+            c,
+            0x17f | 0x212a | 0x212b | 0x2126 | 0x1e9e | 0x3f4 | 0x1fd3 | 0x1fe3 | 0xfb05
+        ) || matches!(
+            c,
+            0x1f80..=0x1faf | 0x1fb3 | 0x1fbc | 0x1fc3 | 0x1fcc | 0x1ff3 | 0x1ffc
+        )
+    };
+    a == b || ((unicode || !(unicode_only(a) || unicode_only(b))) && case_variants(a).contains(&b))
+}
+
+fn is_line_end(code: u32) -> bool {
+    matches!(code, 0x0a | 0x0d | 0x2028 | 0x2029)
+}
+
+fn digit_ranges() -> Vec<(u32, u32)> {
+    vec![(0x30, 0x39)]
+}
+
+fn word_ranges(wide: bool) -> Vec<(u32, u32)> {
+    let mut ranges = vec![(0x30, 0x39), (0x41, 0x5a), (0x5f, 0x5f), (0x61, 0x7a)];
+    if wide {
+        ranges.extend([(0x17f, 0x17f), (0x212a, 0x212a)]);
+    }
+    ranges
+}
+
+/// WhiteSpace and LineTerminator, which is what `\s` means.
+fn space_ranges() -> Vec<(u32, u32)> {
+    vec![
+        (0x09, 0x0d),
+        (0x20, 0x20),
+        (0xa0, 0xa0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200a),
+        (0x2028, 0x2029),
+        (0x202f, 0x202f),
+        (0x205f, 0x205f),
+        (0x3000, 0x3000),
+        (0xfeff, 0xfeff),
+    ]
+}
+
+const CATEGORIES: &str = "LuLlLtLmLoMnMcMeNdNlNoPcPdPsPePiPfPoSmScSkSoZsZlZpCcCfCsCoCn";
+const LONG_CATEGORIES: &[(&str, &str)] = &[
+    ("Letter", "L"),
+    ("Cased_Letter", "LC"),
+    ("Uppercase_Letter", "Lu"),
+    ("Lowercase_Letter", "Ll"),
+    ("Titlecase_Letter", "Lt"),
+    ("Modifier_Letter", "Lm"),
+    ("Other_Letter", "Lo"),
+    ("Mark", "M"),
+    ("Combining_Mark", "M"),
+    ("Nonspacing_Mark", "Mn"),
+    ("Spacing_Mark", "Mc"),
+    ("Enclosing_Mark", "Me"),
+    ("Number", "N"),
+    ("Decimal_Number", "Nd"),
+    ("digit", "Nd"),
+    ("Letter_Number", "Nl"),
+    ("Other_Number", "No"),
+    ("Punctuation", "P"),
+    ("punct", "P"),
+    ("Connector_Punctuation", "Pc"),
+    ("Dash_Punctuation", "Pd"),
+    ("Open_Punctuation", "Ps"),
+    ("Close_Punctuation", "Pe"),
+    ("Initial_Punctuation", "Pi"),
+    ("Final_Punctuation", "Pf"),
+    ("Other_Punctuation", "Po"),
+    ("Symbol", "S"),
+    ("Math_Symbol", "Sm"),
+    ("Currency_Symbol", "Sc"),
+    ("Modifier_Symbol", "Sk"),
+    ("Other_Symbol", "So"),
+    ("Separator", "Z"),
+    ("Space_Separator", "Zs"),
+    ("Line_Separator", "Zl"),
+    ("Paragraph_Separator", "Zp"),
+    ("Other", "C"),
+    ("Control", "Cc"),
+    ("cntrl", "Cc"),
+    ("Format", "Cf"),
+    ("Surrogate", "Cs"),
+    ("Private_Use", "Co"),
+    ("Unassigned", "Cn"),
+];
+
+fn category(name: &str) -> Option<Class> {
+    let short = LONG_CATEGORIES
+        .iter()
+        .find(|(long, _)| *long == name)
+        .map_or(name, |(_, short)| short);
+    let mut mask = 0u32;
+    for index in 0..CATEGORIES.len() / 2 {
+        let code = &CATEGORIES[2 * index..2 * index + 2];
+        let cased = short == "LC" && matches!(code, "Lu" | "Ll" | "Lt");
+        if code == short || (short.len() == 1 && code.starts_with(short)) || cased {
+            mask |= 1 << index;
+        }
+    }
+    (mask != 0).then_some(Class::Category(mask))
+}
+
+/// The class named inside `\p{…}`.
+fn property(text: &str) -> Option<Class> {
+    if let Some((key, value)) = text.split_once('=') {
+        return match key {
+            "General_Category" | "gc" => category(value),
+            "Script" | "sc" => Some(Class::Table(match value {
+                "Latin" | "Latn" => data::LATIN,
+                "Greek" | "Grek" => data::GREEK,
+                "Cyrillic" | "Cyrl" => data::CYRILLIC,
+                "Han" | "Hani" => data::HAN,
+                "Hiragana" | "Hira" => data::HIRAGANA,
+                "Katakana" | "Kana" => data::KATAKANA,
+                "Hangul" | "Hang" => data::HANGUL,
+                "Arabic" | "Arab" => data::ARABIC,
+                "Hebrew" | "Hebr" => data::HEBREW,
+                _ => return None,
+            })),
+            _ => None,
+        };
+    }
+    Some(match text {
+        "Alphabetic" | "Alpha" => Class::Core(char::is_alphabetic),
+        "Lowercase" | "Lower" => Class::Core(char::is_lowercase),
+        "Uppercase" | "Upper" => Class::Core(char::is_uppercase),
+        "White_Space" | "space" => Class::Core(char::is_whitespace),
+        "ASCII" => Class::Ranges(vec![(0, 0x7f)]),
+        "Any" => Class::Ranges(vec![(0, 0x10ffff)]),
+        "Assigned" => Class::Not(Box::new(category("Cn")?)),
+        "Emoji" => Class::Table(data::EMOJI),
+        "Extended_Pictographic" | "ExtPict" => Class::Table(data::EXTENDED_PICTOGRAPHIC),
+        _ => return category(text),
+    })
+}
+
+type Parsed<T> = Result<T, &'static str>;
+/// A node and the group names it defines.
+type Named = (Node, Vec<String>);
+
+/// One member of a class: a single character or a whole set such as `\d`.
+enum Member {
+    Char(u32),
+    Class(Class),
+}
+
+impl Member {
+    fn into_class(self) -> Class {
+        match self {
+            Member::Char(c) => Class::Ranges(vec![(c, c)]),
+            Member::Class(class) => class,
+        }
+    }
+}
+
+/// An operand of a `v` class: its characters and its longer strings.
+struct Operand {
+    class: Class,
+    strings: Vec<Vec<u32>>,
+    single: Option<u32>,
+}
+
+struct Parser {
+    chars: Vec<u32>,
+    at: usize,
+    unicode: bool,
+    sets_mode: bool,
+    fold: bool,
+    multiline: bool,
+    dot_all: bool,
+    total_groups: usize,
+    has_names: bool,
+    groups: usize,
+    names: Vec<(String, usize)>,
+    sets: Vec<Set>,
+    depth: usize,
+}
+
+impl Parser {
+    fn peek_at(&self, ahead: usize) -> Option<char> {
+        let code = *self.chars.get(self.at + ahead)?;
+        Some(char::from_u32(code).unwrap_or('\u{fffd}'))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.peek_at(0)
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.at += 1;
+        Some(c)
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        let found = text
+            .chars()
+            .enumerate()
+            .all(|(i, c)| self.peek_at(i) == Some(c));
+        if found {
+            self.at += text.len();
+        }
+        found
+    }
+
+    /// Counts the groups first: whether `\2` or `\k` is a reference depends on
+    /// groups that may come later.
+    fn prescan(&mut self) {
+        let mut in_class = false;
+        while let Some(c) = self.bump() {
+            match c {
+                '\\' => self.at += 1,
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '(' if !in_class => {
+                    if self.peek() != Some('?') {
+                        self.total_groups += 1;
+                    } else if self.peek_at(1) == Some('<')
+                        && !matches!(self.peek_at(2), Some('=' | '!'))
+                    {
+                        self.total_groups += 1;
+                        self.has_names = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.at = 0;
+    }
+
+    fn disjunction(&mut self) -> Parsed<Named> {
+        self.depth += 1;
+        if self.depth > NESTING_LIMIT {
+            return Err("Regular expression too large");
+        }
+        let mut branches = Vec::new();
+        let mut names = Vec::new();
+        loop {
+            let (branch, found) = self.alternative()?;
+            branches.push(branch);
+            names.extend(found);
+            if !self.eat("|") {
+                break;
+            }
+        }
+        self.depth -= 1;
+        let node = match branches.len() {
+            1 => branches.pop().unwrap_or(Node::Empty),
+            _ => Node::Alt(branches),
+        };
+        Ok((node, names))
+    }
+
+    fn alternative(&mut self) -> Parsed<Named> {
+        let mut items = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        while !matches!(self.peek(), None | Some('|' | ')')) {
+            let before = self.groups + 1;
+            let (atom, found, repeatable) = self.term()?;
+            if found.iter().any(|name| names.contains(name)) {
+                return Err("Duplicate capture group name");
+            }
+            names.extend(found);
+            let node = match self.quantifier()? {
+                None => atom,
+                Some(_) if !repeatable => {
+                    // Only lookarounds are groups that cannot be repeated.
+                    return Err(match atom {
+                        Node::Look { .. } => "Invalid quantifier",
+                        _ => "Nothing to repeat",
+                    });
+                }
+                Some((min, max, greedy)) => Node::Repeat {
+                    node: Box::new(atom),
+                    min,
+                    max,
+                    greedy,
+                    groups: before..self.groups + 1,
+                },
+            };
+            items.push(node);
+        }
+        let node = match items.len() {
+            0 => Node::Empty,
+            1 => items.pop().unwrap_or(Node::Empty),
+            _ => Node::Concat(items),
+        };
+        Ok((node, names))
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        let mut value = None;
+        while let Some(digit) = self.peek().and_then(|c| c.to_digit(10)) {
+            self.at += 1;
+            value = Some(
+                value
+                    .unwrap_or(0u32)
+                    .saturating_mul(10)
+                    .saturating_add(digit),
+            );
+        }
+        value
+    }
+
+    /// `{n}`, `{n,}` or `{n,m}`; consumes nothing if it is none of them.
+    fn braces(&mut self) -> Option<(u32, u32)> {
+        let saved = self.at;
+        if self.eat("{")
+            && let Some(min) = self.number()
+        {
+            let max = match self.eat(",") {
+                true => self.number().unwrap_or(u32::MAX),
+                false => min,
+            };
+            if self.eat("}") {
+                return Some((min, max));
+            }
+        }
+        self.at = saved;
+        None
+    }
+
+    fn quantifier(&mut self) -> Parsed<Option<(u32, u32, bool)>> {
+        let (min, max) = if self.eat("*") {
+            (0, u32::MAX)
+        } else if self.eat("+") {
+            (1, u32::MAX)
+        } else if self.eat("?") {
+            (0, 1)
+        } else if let Some(bounds) = self.braces() {
+            bounds
+        } else if self.unicode && self.peek() == Some('{') {
+            return Err("Incomplete quantifier");
+        } else {
+            return Ok(None);
+        };
+        if min > max {
+            return Err("numbers out of order in {} quantifier");
+        }
+        Ok(Some((min, max, !self.eat("?"))))
+    }
+
+    fn literal(&self, code: u32) -> Node {
+        Node::Unit(if self.fold {
+            Unit::Fold(code)
+        } else {
+            Unit::Char(code)
         })
     }
 
-    fn ends(
-        &self,
-        node: &Node,
-        chars: &[char],
-        pos: usize,
-        caps: &[Option<(usize, usize)>],
-        budget: &mut u32,
-        out: &mut Vec<(usize, Vec<Option<(usize, usize)>>)>,
-    ) {
-        if *budget == 0 || out.len() > 4096 {
-            return;
+    fn set(&mut self, class: Class, negated: bool) -> Node {
+        self.sets.push(Set {
+            class,
+            negated,
+            fold: self.fold,
+        });
+        Node::Unit(Unit::Set(self.sets.len() - 1))
+    }
+
+    /// One atom or assertion, and whether a quantifier may follow it.
+    fn term(&mut self) -> Parsed<(Node, Vec<String>, bool)> {
+        let start = self.at;
+        let c = self.bump().ok_or("Unexpected end")?;
+        let atom = |node| Ok((node, Vec::new(), true));
+        let assertion = |assert| Ok((Node::Assert(assert), Vec::new(), false));
+        match c {
+            '^' if self.multiline => assertion(Assert::LineStart),
+            '^' => assertion(Assert::Start),
+            '$' if self.multiline => assertion(Assert::LineEnd),
+            '$' => assertion(Assert::End),
+            '.' if self.dot_all => atom(Node::Unit(Unit::Any)),
+            '.' => atom(Node::Unit(Unit::Dot)),
+            '(' => self.group(),
+            '[' if self.sets_mode => atom(self.set_class()?),
+            '[' => atom(self.class()?),
+            '*' | '+' | '?' => Err("Nothing to repeat"),
+            '{' | '}' | ']' if self.unicode => Err("Lone quantifier brackets"),
+            '{' => {
+                self.at = start;
+                if self.braces().is_some() {
+                    return Err("Nothing to repeat");
+                }
+                self.at = start + 1;
+                atom(self.literal(u32::from('{')))
+            }
+            '\\' => {
+                let wide = self.unicode && self.fold;
+                match self.peek() {
+                    Some(b @ ('b' | 'B')) => {
+                        self.at += 1;
+                        assertion(Assert::Boundary(b == 'b', wide))
+                    }
+                    Some('1'..='9') => {
+                        let saved = self.at;
+                        let index = self.number().unwrap_or(0) as usize;
+                        if index <= self.total_groups {
+                            return atom(Node::Backref(index, self.fold));
+                        }
+                        if self.unicode {
+                            return Err("Invalid escape");
+                        }
+                        self.at = saved;
+                        let code = self.character_escape(false)?;
+                        atom(self.literal(code))
+                    }
+                    Some('k') if self.unicode || self.has_names => {
+                        self.at += 1;
+                        if !self.eat("<") {
+                            return Err("Invalid named reference");
+                        }
+                        let name = self.group_name()?;
+                        atom(Node::NamedRef(name, self.fold))
+                    }
+                    _ => match self.class_escape()? {
+                        Some(class) => atom(self.set(class, false)),
+                        None => {
+                            let code = self.character_escape(false)?;
+                            atom(self.literal(code))
+                        }
+                    },
+                }
+            }
+            other => atom(self.literal(u32::from(other))),
         }
-        *budget -= 1;
+    }
+
+    /// The rest of a group, after `(`.
+    fn group(&mut self) -> Parsed<(Node, Vec<String>, bool)> {
+        let mut capture = None;
+        let mut look = None;
+        let mut name = None;
+        let outer = (self.fold, self.multiline, self.dot_all);
+        if !self.eat("?") {
+            self.groups += 1;
+            capture = Some(self.groups);
+        } else if self.eat("=") {
+            look = Some((false, false));
+        } else if self.eat("!") {
+            look = Some((false, true));
+        } else if self.eat("<=") {
+            look = Some((true, false));
+        } else if self.eat("<!") {
+            look = Some((true, true));
+        } else if self.eat("<") {
+            let found = self.group_name()?;
+            self.groups += 1;
+            capture = Some(self.groups);
+            self.names.push((found.clone(), self.groups));
+            name = Some(found);
+        } else if !self.eat(":") {
+            self.modifiers()?;
+        }
+        let (inner, mut names) = self.disjunction()?;
+        if !self.eat(")") {
+            return Err("Unterminated group");
+        }
+        (self.fold, self.multiline, self.dot_all) = outer;
+        if let Some(name) = name {
+            if names.contains(&name) {
+                return Err("Duplicate capture group name");
+            }
+            names.push(name);
+        }
+        let node = match (capture, look) {
+            (Some(index), _) => Node::Group(index, Box::new(inner)),
+            (None, Some((behind, negate))) => Node::Look {
+                behind,
+                negate,
+                node: Box::new(inner),
+            },
+            (None, None) => inner,
+        };
+        // Annex B lets a lookahead be repeated.
+        let repeatable = look.is_none_or(|(behind, _)| !behind && !self.unicode);
+        Ok((node, names, repeatable))
+    }
+
+    /// `ims-ims:` after `(?`.
+    fn modifiers(&mut self) -> Parsed<()> {
+        let mut enable = true;
+        let mut seen = String::new();
+        loop {
+            match self.bump() {
+                Some(':') if !enable && seen.is_empty() => return Err("Invalid flag group"),
+                Some(':') => return Ok(()),
+                Some('-') if enable => enable = false,
+                Some(flag @ ('i' | 'm' | 's')) if !seen.contains(flag) => {
+                    seen.push(flag);
+                    match flag {
+                        'i' => self.fold = enable,
+                        'm' => self.multiline = enable,
+                        _ => self.dot_all = enable,
+                    }
+                }
+                Some('i' | 'm' | 's') => return Err("Repeated flag in flag group"),
+                _ => return Err("Invalid group"),
+            }
+        }
+    }
+
+    /// An identifier up to `>`.
+    fn group_name(&mut self) -> Parsed<String> {
+        const BAD: &str = "Invalid capture group name";
+        let mut name = String::new();
+        loop {
+            let mut c = self.bump().ok_or(BAD)?;
+            if c == '>' && !name.is_empty() {
+                return Ok(name);
+            }
+            if c == '\\' {
+                if !self.eat("u") {
+                    return Err(BAD);
+                }
+                c = self
+                    .unicode_escape(true)
+                    .and_then(char::from_u32)
+                    .ok_or(BAD)?;
+            }
+            // shortcut: `char` classes instead of ID_Start and ID_Continue.
+            let valid = c == '$'
+                || c == '_'
+                || c.is_alphabetic()
+                || (!name.is_empty()
+                    && (c.is_alphanumeric() || matches!(c, '\u{200c}' | '\u{200d}')));
+            if !valid {
+                return Err(BAD);
+            }
+            name.push(c);
+        }
+    }
+
+    fn hex(&mut self, length: usize) -> Option<u32> {
+        let mut value = 0;
+        for i in 0..length {
+            value = value * 16 + self.peek_at(i)?.to_digit(16)?;
+        }
+        self.at += length;
+        Some(value)
+    }
+
+    /// What follows `\u`; `None` (nothing consumed) if it is malformed.
+    fn unicode_escape(&mut self, unicode: bool) -> Option<u32> {
+        let saved = self.at;
+        if unicode && self.eat("{") {
+            let mut value = 0u32;
+            let mut digits = 0;
+            while let Some(digit) = self.peek().and_then(|c| c.to_digit(16)) {
+                self.at += 1;
+                digits += 1;
+                value = value.saturating_mul(16).saturating_add(digit);
+            }
+            if digits > 0 && value <= 0x10ffff && self.eat("}") {
+                return Some(value);
+            }
+            self.at = saved;
+            return None;
+        }
+        let high = self.hex(4)?;
+        let after = self.at;
+        if (0xd800..0xdc00).contains(&high) && self.eat("\\u") {
+            match self.hex(4) {
+                Some(low @ 0xdc00..0xe000) => {
+                    return Some(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00));
+                }
+                _ => self.at = after,
+            }
+        }
+        Some(high)
+    }
+
+    /// `\d \D \w \W \s \S \p \P`, after the backslash.
+    fn class_escape(&mut self) -> Parsed<Option<Class>> {
+        let Some(c) = self.peek() else {
+            return Ok(None);
+        };
+        let class = match c.to_ascii_lowercase() {
+            'd' => Class::Ranges(digit_ranges()),
+            's' => Class::Ranges(space_ranges()),
+            'w' => Class::Ranges(word_ranges(self.unicode && self.fold)),
+            'p' if self.unicode => {
+                self.at += 1;
+                if !self.eat("{") {
+                    return Err("Invalid property name");
+                }
+                let mut name = String::new();
+                loop {
+                    match self.bump() {
+                        Some('}') => break,
+                        Some(c) => name.push(c),
+                        None => return Err("Invalid property name"),
+                    }
+                }
+                self.at -= 1;
+                property(&name).ok_or("Invalid property name")?
+            }
+            _ => return Ok(None),
+        };
+        self.at += 1;
+        Ok(Some(if c.is_ascii_uppercase() {
+            Class::Not(Box::new(class))
+        } else {
+            class
+        }))
+    }
+
+    /// The character an escape stands for, after the backslash.
+    fn character_escape(&mut self, in_class: bool) -> Parsed<u32> {
+        let c = self.bump().ok_or("\\ at end of pattern")?;
+        Ok(match c {
+            't' => 9,
+            'n' => 10,
+            'v' => 11,
+            'f' => 12,
+            'r' => 13,
+            'b' if in_class => 8,
+            '-' if in_class => u32::from('-'),
+            'c' => match self.peek() {
+                Some(l)
+                    if l.is_ascii_alphabetic()
+                        || (in_class && !self.unicode && (l.is_ascii_digit() || l == '_')) =>
+                {
+                    self.at += 1;
+                    u32::from(l) % 32
+                }
+                _ if self.unicode => return Err("Invalid Unicode escape"),
+                // A lone `\c` is a backslash followed by `c`.
+                _ => {
+                    self.at -= 1;
+                    u32::from('\\')
+                }
+            },
+            '0' if !self.peek().is_some_and(|d| d.is_ascii_digit()) => 0,
+            '0' if self.unicode => return Err("Invalid decimal escape"),
+            '0'..='7' if !self.unicode => {
+                let mut value = c.to_digit(8).unwrap_or(0);
+                while let Some(digit) = self.peek().and_then(|d| d.to_digit(8))
+                    && value * 8 + digit <= 0o377
+                {
+                    self.at += 1;
+                    value = value * 8 + digit;
+                }
+                value
+            }
+            'x' => match self.hex(2) {
+                Some(value) => value,
+                None if self.unicode => return Err("Invalid escape"),
+                None => u32::from('x'),
+            },
+            'u' => match self.unicode_escape(self.unicode) {
+                Some(value) => value,
+                None if self.unicode => return Err("Invalid Unicode escape"),
+                None => u32::from('u'),
+            },
+            other if self.unicode && !"^$\\.*+?()[]{}|/".contains(other) => {
+                return Err("Invalid escape");
+            }
+            'k' if self.has_names => return Err("Invalid escape"),
+            other => u32::from(other),
+        })
+    }
+
+    fn member(&mut self) -> Parsed<Member> {
+        match self.bump().ok_or("Unterminated character class")? {
+            '\\' => match self.class_escape()? {
+                Some(class) => Ok(Member::Class(class)),
+                None => Ok(Member::Char(self.character_escape(true)?)),
+            },
+            other => Ok(Member::Char(u32::from(other))),
+        }
+    }
+
+    /// The rest of a class, after `[`, without the `v` flag.
+    fn class(&mut self) -> Parsed<Node> {
+        let negated = self.eat("^");
+        let mut ranges = Vec::new();
+        let mut parts = Vec::new();
+        while !self.eat("]") {
+            let first = self.member()?;
+            if self.peek() == Some('-') && !matches!(self.peek_at(1), None | Some(']')) {
+                self.at += 1;
+                match (first, self.member()?) {
+                    (Member::Char(a), Member::Char(b)) if a <= b => ranges.push((a, b)),
+                    (Member::Char(_), Member::Char(_)) => {
+                        return Err("Range out of order in character class");
+                    }
+                    _ if self.unicode => return Err("Invalid character class"),
+                    (a, b) => parts.extend([
+                        a.into_class(),
+                        Member::Char(u32::from('-')).into_class(),
+                        b.into_class(),
+                    ]),
+                }
+            } else {
+                match first {
+                    Member::Char(c) => ranges.push((c, c)),
+                    Member::Class(class) => parts.push(class),
+                }
+            }
+        }
+        let class = if parts.is_empty() {
+            Class::Ranges(ranges)
+        } else {
+            parts.push(Class::Ranges(ranges));
+            Class::Union(parts)
+        };
+        Ok(self.set(class, negated))
+    }
+
+    /// A class with the `v` flag, after `[`. Strings become alternatives.
+    fn set_class(&mut self) -> Parsed<Node> {
+        let negated = self.peek() == Some('^');
+        let Operand {
+            class, mut strings, ..
+        } = self.nested_class()?;
+        let set = self.set(class, false);
+        if negated || strings.is_empty() {
+            return Ok(set);
+        }
+        // Longest first; the empty string comes after the single characters.
+        strings.sort_by_key(|s| core::cmp::Reverse(s.len()));
+        let mut branches = Vec::new();
+        let mut empty = false;
+        for string in strings {
+            if string.is_empty() {
+                empty = true;
+            } else {
+                let items = string.iter().map(|&c| self.literal(c)).collect();
+                branches.push(Node::Concat(items));
+            }
+        }
+        branches.push(set);
+        if empty {
+            branches.push(Node::Empty);
+        }
+        Ok(Node::Alt(branches))
+    }
+
+    fn nested_class(&mut self) -> Parsed<Operand> {
+        self.depth += 1;
+        if self.depth > NESTING_LIMIT {
+            return Err("Regular expression too large");
+        }
+        const MIXED: &str = "Invalid set operation in character class";
+        let negated = self.eat("^");
+        let mut parts = Vec::new();
+        let mut strings: Vec<Vec<u32>> = Vec::new();
+        let mut operator = None;
+        let mut first = true;
+        let mut ranged = false;
+        while !self.eat("]") {
+            let next = if self.eat("&&") {
+                Some('&')
+            } else if self.eat("--") {
+                Some('-')
+            } else {
+                None
+            };
+            if next == Some('&') && self.peek() == Some('&') {
+                return Err("Invalid character in character class");
+            }
+            match (operator, next) {
+                // The first operator fixes the kind of the whole class.
+                (None, Some(op)) if parts.len() == 1 && !ranged => operator = Some(op),
+                (Some(a), Some(b)) if a == b => {}
+                (None, None) => {}
+                _ => return Err(MIXED),
+            }
+            let mut operand = self.operand()?;
+            if operator.is_none()
+                && let Some(a) = operand.single
+                && self.peek() == Some('-')
+                && self.peek_at(1) != Some('-')
+            {
+                self.at += 1;
+                let b = self.operand()?.single.ok_or("Invalid character class")?;
+                if a > b {
+                    return Err("Range out of order in character class");
+                }
+                operand.class = Class::Ranges(vec![(a, b)]);
+                ranged = true;
+            }
+            match operator {
+                _ if first => strings = operand.strings,
+                Some('&') => strings.retain(|s| operand.strings.contains(s)),
+                Some(_) => strings.retain(|s| !operand.strings.contains(s)),
+                None => strings.extend(operand.strings),
+            }
+            first = false;
+            parts.push(operand.class);
+        }
+        self.depth -= 1;
+        let mut class = match operator {
+            Some('&') => Class::And(parts),
+            Some(_) => Class::Minus(parts),
+            None => Class::Union(parts),
+        };
+        if negated {
+            if !strings.is_empty() {
+                return Err("Negated character class may contain strings");
+            }
+            class = Class::Not(Box::new(class));
+        }
+        Ok(Operand {
+            class,
+            strings,
+            single: None,
+        })
+    }
+
+    fn operand(&mut self) -> Parsed<Operand> {
+        const BAD: &str = "Invalid character in character class";
+        let simple = |member: Member| Operand {
+            single: match member {
+                Member::Char(c) => Some(c),
+                Member::Class(_) => None,
+            },
+            class: member.into_class(),
+            strings: Vec::new(),
+        };
+        if self.eat("[") {
+            return self.nested_class();
+        }
+        if self.eat("\\q{") {
+            let mut strings = Vec::new();
+            let mut singles = Vec::new();
+            let mut string = Vec::new();
+            loop {
+                let c = self.bump().ok_or("Unterminated character class")?;
+                if c == '}' || c == '|' {
+                    match string.as_slice() {
+                        &[one] => singles.push((one, one)),
+                        _ => strings.push(string.clone()),
+                    }
+                    string.clear();
+                    if c == '}' {
+                        break;
+                    }
+                } else if c == '\\' {
+                    string.push(self.set_escape()?);
+                } else {
+                    string.push(u32::from(c));
+                }
+            }
+            return Ok(Operand {
+                class: Class::Ranges(singles),
+                strings,
+                single: None,
+            });
+        }
+        let c = self.peek().ok_or("Unterminated character class")?;
+        if c == '\\' {
+            self.at += 1;
+            return Ok(simple(match self.class_escape()? {
+                Some(class) => Member::Class(class),
+                None => Member::Char(self.set_escape()?),
+            }));
+        }
+        if "(){}/-|".contains(c)
+            || ("&!#$%*+,.:;<=>?@^`~".contains(c) && self.peek_at(1) == Some(c))
+        {
+            return Err(BAD);
+        }
+        self.at += 1;
+        Ok(simple(Member::Char(u32::from(c))))
+    }
+
+    /// An escaped character in a `v` class, which may also escape punctuators.
+    fn set_escape(&mut self) -> Parsed<u32> {
+        match self.peek() {
+            Some(c) if "&-!#%,:;<=>@`~".contains(c) => {
+                self.at += 1;
+                Ok(u32::from(c))
+            }
+            _ => self.character_escape(true),
+        }
+    }
+}
+
+struct Compiler<'a> {
+    program: Vec<Inst>,
+    names: &'a [(String, usize)],
+    slots: usize,
+}
+
+impl Compiler<'_> {
+    /// Appends the code for `node`; `back` runs it right to left (lookbehind).
+    fn emit(&mut self, node: &Node, back: bool) -> Parsed<()> {
+        let at = self.program.len();
         match node {
-            Node::Empty => out.push((pos, caps.to_vec())),
-            Node::Char(expected) => {
-                if let Some(actual) = chars.get(pos)
-                    && self.char_equals(*actual, *expected)
-                {
-                    out.push((pos + 1, caps.to_vec()));
-                }
-            }
-            Node::Any => {
-                if let Some(actual) = chars.get(pos)
-                    && (self.dot_all || *actual != '\n')
-                {
-                    out.push((pos + 1, caps.to_vec()));
-                }
-            }
-            Node::Class { negated, items } => {
-                if let Some(actual) = chars.get(pos) {
-                    let mut inside = false;
-                    for item in items {
-                        if self.class_matches(item, *actual) {
-                            inside = true;
-                            break;
-                        }
-                    }
-                    if inside != *negated {
-                        out.push((pos + 1, caps.to_vec()));
-                    }
-                }
-            }
-            Node::Start => {
-                let at_start = pos == 0 || (self.multiline && chars.get(pos - 1) == Some(&'\n'));
-                if at_start {
-                    out.push((pos, caps.to_vec()));
-                }
-            }
-            Node::End => {
-                let at_end =
-                    pos == chars.len() || (self.multiline && chars.get(pos) == Some(&'\n'));
-                if at_end {
-                    out.push((pos, caps.to_vec()));
-                }
-            }
-            Node::WordBoundary(want) => {
-                let before = pos > 0 && is_word(chars[pos - 1]);
-                let after = chars.get(pos).map(|c| is_word(*c)).unwrap_or(false);
-                if (before != after) == *want {
-                    out.push((pos, caps.to_vec()));
-                }
-            }
+            Node::Empty => {}
+            Node::Unit(unit) => self.program.push(Inst::One(*unit, back)),
+            Node::Assert(assert) => self.program.push(Inst::Assert(*assert)),
             Node::Group(index, inner) => {
-                let mut inner_ends = Vec::new();
-                self.ends(inner, chars, pos, caps, budget, &mut inner_ends);
-                for (end, mut groups) in inner_ends {
-                    if let Some(index) = index
-                        && let Some(slot) = groups.get_mut(*index)
-                    {
-                        *slot = Some((pos, end));
-                    }
-                    out.push((end, groups));
-                }
-            }
-            Node::Backref(index) => {
-                if let Some(Some((start, end))) = caps.get(*index) {
-                    let length = end.saturating_sub(*start);
-                    if *end <= chars.len() && pos + length <= chars.len() {
-                        let expected = &chars[*start..*end];
-                        let actual = &chars[pos..pos + length];
-                        if expected
-                            .iter()
-                            .zip(actual.iter())
-                            .all(|(a, b)| self.char_equals(*a, *b))
-                        {
-                            out.push((pos + length, caps.to_vec()));
-                        }
-                    }
-                }
+                let (open, close) = (2 * index, 2 * index + 1);
+                self.program
+                    .push(Inst::Save(if back { close } else { open }));
+                self.emit(inner, back)?;
+                self.program
+                    .push(Inst::Save(if back { open } else { close }));
             }
             Node::Concat(items) => {
-                let mut current: Vec<(usize, Vec<Option<(usize, usize)>>)> =
-                    vec![(pos, caps.to_vec())];
-                for item in items {
-                    let mut next = Vec::new();
-                    for (at, groups) in &current {
-                        self.ends(item, chars, *at, groups, budget, &mut next);
-                    }
-                    if next.is_empty() {
-                        return;
-                    }
-                    current = next;
+                for i in 0..items.len() {
+                    let item = &items[if back { items.len() - 1 - i } else { i }];
+                    self.emit(item, back)?;
                 }
-                out.extend(current);
             }
             Node::Alt(branches) => {
-                for branch in branches {
-                    self.ends(branch, chars, pos, caps, budget, out);
+                let mut jumps = Vec::new();
+                for (i, branch) in branches.iter().enumerate() {
+                    let split = self.program.len();
+                    let last = i + 1 == branches.len();
+                    if !last {
+                        self.program.push(Inst::Split(0));
+                    }
+                    self.emit(branch, back)?;
+                    if !last {
+                        jumps.push(self.program.len());
+                        self.program.push(Inst::Jump(0));
+                        self.program[split] = Inst::Split(self.program.len());
+                    }
                 }
+                for jump in jumps {
+                    self.program[jump] = Inst::Jump(self.program.len());
+                }
+            }
+            Node::Look {
+                behind,
+                negate,
+                node,
+            } => {
+                self.program.push(Inst::Jump(0));
+                self.emit(node, *behind)?;
+                self.program.push(Inst::LookEnd);
+                self.program[at] = Inst::Look {
+                    negate: *negate,
+                    next: self.program.len(),
+                };
             }
             Node::Repeat {
                 node,
                 min,
                 max,
                 greedy,
+                groups,
             } => {
-                let mut frontier: Vec<(usize, usize, Vec<Option<(usize, usize)>>)> =
-                    vec![(pos, 0, caps.to_vec())];
-                let mut results = Vec::new();
-                let mut guard = 0u32;
-                while let Some((at, count, groups)) = frontier.pop() {
-                    guard += 1;
-                    if guard > 2000 || *budget == 0 {
-                        break;
-                    }
-                    if count >= *min {
-                        results.push((at, groups.clone()));
-                    }
-                    if max.map(|max| count < max).unwrap_or(true) {
-                        let mut step_ends = Vec::new();
-                        self.ends(node, chars, at, &groups, budget, &mut step_ends);
-                        for (next_at, next_groups) in step_ends {
-                            // An empty repetition would loop forever.
-                            if next_at > at {
-                                frontier.push((next_at, count + 1, next_groups));
-                            }
-                        }
-                    }
+                let (min, max, greedy) = (*min, *max, *greedy);
+                if let Node::Unit(unit) = **node {
+                    self.program.push(Inst::Run {
+                        unit,
+                        min,
+                        max,
+                        greedy,
+                        back,
+                    });
+                    return Ok(());
                 }
-                if *greedy {
-                    results.sort_by_key(|a| core::cmp::Reverse(a.0));
-                } else {
-                    results.sort_by_key(|a| a.0);
+                let counter = self.slots;
+                self.slots += 2;
+                self.program.push(Inst::Set(counter, 0));
+                let head = self.program.len();
+                self.program.push(Inst::Jump(0));
+                self.program.push(Inst::Mark(counter + 1));
+                if !groups.is_empty() {
+                    self.program
+                        .push(Inst::Clear(2 * groups.start..2 * groups.end));
                 }
-                out.extend(results);
+                self.emit(node, back)?;
+                self.program.push(Inst::Again { counter, min, head });
+                self.program[head] = Inst::Loop {
+                    counter,
+                    min,
+                    max,
+                    greedy,
+                    exit: self.program.len(),
+                };
+            }
+            Node::Backref(index, fold) => {
+                self.program.push(Inst::Backref(vec![*index], *fold, back));
+            }
+            Node::NamedRef(name, fold) => {
+                let indexes: Vec<usize> = self
+                    .names
+                    .iter()
+                    .filter(|(other, _)| other == name)
+                    .map(|(_, index)| *index)
+                    .collect();
+                if indexes.is_empty() {
+                    return Err("Invalid named capture referenced");
+                }
+                self.program.push(Inst::Backref(indexes, *fold, back));
             }
         }
+        Ok(())
     }
+}
 
-    fn char_equals(&self, actual: char, expected: char) -> bool {
-        if actual == expected {
-            return true;
-        }
-        if self.case_insensitive {
-            return actual.eq_ignore_ascii_case(&expected);
-        }
-        false
-    }
-
-    fn class_matches(&self, item: &ClassItem, actual: char) -> bool {
-        match item {
-            ClassItem::Char(expected) => self.char_equals(actual, *expected),
-            ClassItem::Range(start, end) => {
-                let actual = if self.case_insensitive {
-                    actual.to_ascii_lowercase()
-                } else {
-                    actual
-                };
-                let start = if self.case_insensitive {
-                    start.to_ascii_lowercase()
-                } else {
-                    *start
-                };
-                let end = if self.case_insensitive {
-                    end.to_ascii_lowercase()
-                } else {
-                    *end
-                };
-                actual >= start && actual <= end
+/// The units one of which must start a match; `None` if that is not known.
+fn first_units(node: &Node) -> Option<Vec<Unit>> {
+    match node {
+        Node::Unit(unit) => Some(vec![*unit]),
+        Node::Group(_, inner) => first_units(inner),
+        Node::Repeat { node, min, .. } if *min > 0 => first_units(node),
+        Node::Concat(items) => items
+            .iter()
+            .find(|item| !matches!(item, Node::Empty | Node::Assert(_) | Node::Look { .. }))
+            .and_then(first_units),
+        Node::Alt(branches) => {
+            let mut units = Vec::new();
+            for branch in branches {
+                units.extend(first_units(branch)?);
             }
-            ClassItem::Digit(positive) => actual.is_ascii_digit() == *positive,
-            ClassItem::Word(positive) => is_word(actual) == *positive,
-            ClassItem::Space(positive) => actual.is_whitespace() == *positive,
+            Some(units)
         }
+        _ => None,
     }
 }
 
-fn is_word(character: char) -> bool {
-    character.is_ascii_alphanumeric() || character == '_'
+enum Frame {
+    /// Resume at `pc`.
+    Retry { pc: usize, pos: usize },
+    /// Restore a slot.
+    Undo { slot: usize, value: usize },
+    /// Give back one character of a greedy run, down to `limit`.
+    Shorter {
+        pc: usize,
+        pos: usize,
+        limit: usize,
+        back: bool,
+    },
+    /// Take one more character in the lazy run at `pc`.
+    Longer { pc: usize, pos: usize, count: u32 },
+    Look {
+        negate: bool,
+        next: usize,
+        pos: usize,
+    },
 }
 
-struct Parser {
-    chars: Vec<char>,
-    at: usize,
-    groups: usize,
+struct Vm<'a> {
+    regex: &'a Regex,
+    chars: &'a [char],
+    slots: Vec<usize>,
+    stack: Vec<Frame>,
+    steps: u64,
 }
 
-impl Parser {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.at).copied()
-    }
-
-    fn bump(&mut self) -> Option<char> {
-        let character = self.peek()?;
-        self.at += 1;
-        Some(character)
-    }
-
-    fn eat(&mut self, character: char) -> bool {
-        if self.peek() == Some(character) {
-            self.at += 1;
-            true
+impl Vm<'_> {
+    /// Position after the unit, if it matches next to `pos`.
+    fn step(&self, unit: Unit, pos: usize, back: bool) -> Option<usize> {
+        let (index, next) = if back {
+            (pos.checked_sub(1)?, pos - 1)
         } else {
-            false
-        }
-    }
-
-    fn parse_alt(&mut self) -> Result<Node, String> {
-        let mut branches = vec![self.parse_concat()?];
-        while self.eat('|') {
-            branches.push(self.parse_concat()?);
-        }
-        Ok(if branches.len() == 1 {
-            branches.pop().expect("one branch")
-        } else {
-            Node::Alt(branches)
-        })
-    }
-
-    fn parse_concat(&mut self) -> Result<Node, String> {
-        let mut items = Vec::new();
-        while let Some(character) = self.peek() {
-            if character == '|' || character == ')' {
-                break;
-            }
-            let atom = self.parse_atom()?;
-            let atom = self.parse_quantifier(atom)?;
-            items.push(atom);
-        }
-        Ok(match items.len() {
-            0 => Node::Empty,
-            1 => items.pop().expect("one item"),
-            _ => Node::Concat(items),
-        })
-    }
-
-    fn parse_quantifier(&mut self, atom: Node) -> Result<Node, String> {
-        let (min, max) = match self.peek() {
-            Some('*') => {
-                self.at += 1;
-                (0, None)
-            }
-            Some('+') => {
-                self.at += 1;
-                (1, None)
-            }
-            Some('?') => {
-                self.at += 1;
-                (0, Some(1))
-            }
-            Some('{') => {
-                let saved = self.at;
-                self.at += 1;
-                match self.parse_braces() {
-                    Some(bounds) => bounds,
-                    None => {
-                        self.at = saved;
-                        return Ok(atom);
-                    }
-                }
-            }
-            _ => return Ok(atom),
+            (pos, pos + 1)
         };
-        let greedy = !self.eat('?');
-        Ok(Node::Repeat {
-            node: alloc::boxed::Box::new(atom),
-            min,
-            max,
-            greedy,
-        })
+        let c = *self.chars.get(index)?;
+        self.regex.accepts(unit, c).then_some(next)
     }
 
-    fn parse_braces(&mut self) -> Option<(usize, Option<usize>)> {
-        let min = self.parse_number()?;
-        if self.eat('}') {
-            return Some((min, Some(min)));
+    fn set_slot(&mut self, slot: usize, value: usize) {
+        let old = self.slots[slot];
+        if old != value {
+            self.stack.push(Frame::Undo { slot, value: old });
+            self.slots[slot] = value;
         }
-        if !self.eat(',') {
-            return None;
-        }
-        if self.eat('}') {
-            return Some((min, None));
-        }
-        let max = self.parse_number()?;
-        if !self.eat('}') {
-            return None;
-        }
-        Some((min, Some(max)))
     }
 
-    fn parse_number(&mut self) -> Option<usize> {
-        let mut digits = String::new();
-        while let Some(character) = self.peek() {
-            if character.is_ascii_digit() {
-                digits.push(character);
-                self.at += 1;
-            } else {
-                break;
+    fn holds(&self, assert: Assert, pos: usize) -> bool {
+        let before = pos.checked_sub(1).map(|i| u32::from(self.chars[i]));
+        let after = self.chars.get(pos).map(|&c| u32::from(c));
+        match assert {
+            Assert::Start => before.is_none(),
+            Assert::LineStart => before.is_none_or(is_line_end),
+            Assert::End => after.is_none(),
+            Assert::LineEnd => after.is_none_or(is_line_end),
+            Assert::Boundary(want, wide) => {
+                let is_word = |code: Option<u32>| {
+                    code.and_then(char::from_u32).is_some_and(|c| {
+                        c.is_ascii_alphanumeric()
+                            || c == '_'
+                            || (wide && matches!(c, '\u{17f}' | '\u{212a}'))
+                    })
+                };
+                (is_word(before) != is_word(after)) == want
             }
         }
-        if digits.is_empty() {
-            return None;
-        }
-        digits.parse::<usize>().ok()
     }
 
-    fn parse_atom(&mut self) -> Result<Node, String> {
-        let character = self.bump().ok_or_else(|| String::from("unexpected end"))?;
-        match character {
-            '.' => Ok(Node::Any),
-            '^' => Ok(Node::Start),
-            '$' => Ok(Node::End),
-            '(' => {
-                let mut index = Some({
-                    self.groups += 1;
-                    self.groups
-                });
-                if self.eat('?') {
-                    match self.peek() {
-                        Some(':') => {
-                            self.at += 1;
-                            index = None;
-                        }
-                        Some('=') | Some('!') => {
-                            // Lookahead is not supported; treat as a group so
-                            // the pattern still matches something sensible.
-                            self.at += 1;
-                            index = None;
-                        }
-                        Some('<') => {
-                            // Named group: `(?<name>…)` behaves like a group.
-                            self.at += 1;
-                            while let Some(c) = self.bump() {
-                                if c == '>' {
-                                    break;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let inner = self.parse_alt()?;
-                if !self.eat(')') {
-                    return Err(String::from("missing `)` in regular expression"));
-                }
-                Ok(Node::Group(index, alloc::boxed::Box::new(inner)))
-            }
-            '[' => self.parse_class(),
-            '\\' => self.parse_escape(),
-            '*' | '+' | '?' => Err(String::from("nothing to repeat")),
-            ')' => Err(String::from("unmatched `)`")),
-            other => Ok(Node::Char(other)),
-        }
-    }
-
-    fn parse_escape(&mut self) -> Result<Node, String> {
-        let escaped = self
-            .bump()
-            .ok_or_else(|| String::from("trailing backslash"))?;
-        let item = match escaped {
-            'd' => Some(ClassItem::Digit(true)),
-            'D' => Some(ClassItem::Digit(false)),
-            'w' => Some(ClassItem::Word(true)),
-            'W' => Some(ClassItem::Word(false)),
-            's' => Some(ClassItem::Space(true)),
-            'S' => Some(ClassItem::Space(false)),
-            _ => None,
+    fn backref(&self, groups: &[usize], fold: bool, back: bool, pos: usize) -> Option<usize> {
+        // With duplicate names at most one of the groups has matched.
+        let Some((start, end)) = groups.iter().find_map(|&g| {
+            let (start, end) = (self.slots[2 * g], self.slots[2 * g + 1]);
+            (start != UNSET && end != UNSET).then_some((start, end))
+        }) else {
+            return Some(pos);
         };
-        if let Some(item) = item {
-            return Ok(Node::Class {
-                negated: false,
-                items: vec![item],
-            });
-        }
-        match escaped {
-            'b' => Ok(Node::WordBoundary(true)),
-            'B' => Ok(Node::WordBoundary(false)),
-            'n' => Ok(Node::Char('\n')),
-            'r' => Ok(Node::Char('\r')),
-            't' => Ok(Node::Char('\t')),
-            'f' => Ok(Node::Char('\u{c}')),
-            'v' => Ok(Node::Char('\u{b}')),
-            '0' => Ok(Node::Char('\0')),
-            'u' => {
-                let mut hex = String::new();
-                for _ in 0..4 {
-                    if let Some(character) = self.bump() {
-                        hex.push(character);
-                    }
-                }
-                let value =
-                    u32::from_str_radix(&hex, 16).map_err(|_| String::from("bad \\u escape"))?;
-                Ok(Node::Char(char::from_u32(value).unwrap_or('\u{fffd}')))
-            }
-            'x' => {
-                let mut hex = String::new();
-                for _ in 0..2 {
-                    if let Some(character) = self.bump() {
-                        hex.push(character);
-                    }
-                }
-                let value =
-                    u32::from_str_radix(&hex, 16).map_err(|_| String::from("bad \\x escape"))?;
-                Ok(Node::Char(char::from_u32(value).unwrap_or('\u{fffd}')))
-            }
-            digit if digit.is_ascii_digit() => {
-                let index = digit.to_digit(10).unwrap_or(0) as usize;
-                Ok(Node::Backref(index))
-            }
-            other => Ok(Node::Char(other)),
-        }
+        let length = end - start;
+        let from = if back { pos.checked_sub(length)? } else { pos };
+        let actual = self.chars.get(from..from + length)?;
+        let same = self.chars[start..end].iter().zip(actual).all(|(&a, &b)| {
+            a == b || (fold && same_letter(a.into(), b.into(), self.regex.unicode))
+        });
+        same.then_some(if back { from } else { from + length })
     }
 
-    fn parse_class(&mut self) -> Result<Node, String> {
-        let negated = self.eat('^');
-        let mut items = Vec::new();
-        let mut first = true;
+    /// Matches at `start` and returns the end. `steps == 0` means it gave up.
+    fn run(&mut self, start: usize) -> Option<usize> {
+        let regex = self.regex;
+        self.slots.fill(UNSET);
+        self.stack.clear();
+        let (mut pc, mut pos) = (0, start);
         loop {
-            let character = match self.bump() {
-                Some(character) => character,
-                None => return Err(String::from("missing `]` in regular expression")),
-            };
-            if character == ']' && !first {
-                break;
+            if self.steps == 0 || self.stack.len() > STACK_LIMIT {
+                self.steps = 0;
+                return None;
             }
-            first = false;
-            if character == '\\' {
-                let escaped = self
-                    .bump()
-                    .ok_or_else(|| String::from("trailing backslash"))?;
-                match escaped {
-                    'd' => items.push(ClassItem::Digit(true)),
-                    'D' => items.push(ClassItem::Digit(false)),
-                    'w' => items.push(ClassItem::Word(true)),
-                    'W' => items.push(ClassItem::Word(false)),
-                    's' => items.push(ClassItem::Space(true)),
-                    'S' => items.push(ClassItem::Space(false)),
-                    'n' => items.push(ClassItem::Char('\n')),
-                    'r' => items.push(ClassItem::Char('\r')),
-                    't' => items.push(ClassItem::Char('\t')),
-                    other => items.push(ClassItem::Char(other)),
+            self.steps -= 1;
+            let mut ok = true;
+            let at = pc;
+            pc += 1;
+            match &regex.program[at] {
+                Inst::One(unit, back) => match self.step(*unit, pos, *back) {
+                    Some(next) => pos = next,
+                    None => ok = false,
+                },
+                &Inst::Run {
+                    unit,
+                    min,
+                    max,
+                    greedy,
+                    back,
+                } => {
+                    let mut count = 0;
+                    let goal = if greedy { max } else { min };
+                    let mut limit = pos;
+                    while count < goal
+                        && let Some(next) = self.step(unit, pos, back)
+                    {
+                        pos = next;
+                        count += 1;
+                        if count == min {
+                            limit = pos;
+                        }
+                    }
+                    self.steps = self.steps.saturating_sub(u64::from(count));
+                    if count < min {
+                        ok = false;
+                    } else if greedy {
+                        if pos != limit {
+                            self.stack.push(Frame::Shorter {
+                                pc,
+                                pos,
+                                limit,
+                                back,
+                            });
+                        }
+                    } else if count < max {
+                        self.stack.push(Frame::Longer { pc: at, pos, count });
+                    }
                 }
-                continue;
-            }
-            if character == '-' && !items.is_empty() && self.peek().is_some_and(|c| c != ']') {
-                let end = self.bump().unwrap_or('-');
-                // Turn the previous single character into a range.
-                if let Some(ClassItem::Char(start)) = items.pop() {
-                    items.push(ClassItem::Range(start, end));
-                    continue;
+                &Inst::Split(other) => self.stack.push(Frame::Retry { pc: other, pos }),
+                &Inst::Jump(target) => pc = target,
+                &Inst::Assert(assert) => ok = self.holds(assert, pos),
+                &Inst::Save(slot) => self.set_slot(slot, pos),
+                &Inst::Set(slot, value) => {
+                    self.set_slot(slot, value);
+                    // Saves the old value of the iteration start as well.
+                    self.set_slot(slot + 1, UNSET);
                 }
-                items.push(ClassItem::Char('-'));
-                items.push(ClassItem::Char(end));
-                continue;
+                Inst::Clear(range) => {
+                    for slot in range.clone() {
+                        self.set_slot(slot, UNSET);
+                    }
+                }
+                &Inst::Loop {
+                    counter,
+                    min,
+                    max,
+                    greedy,
+                    exit,
+                } => {
+                    let count = self.slots[counter];
+                    if count < min as usize {
+                        // Another iteration is required.
+                    } else if max != u32::MAX && count >= max as usize {
+                        pc = exit;
+                    } else if greedy {
+                        self.stack.push(Frame::Retry { pc: exit, pos });
+                    } else {
+                        self.stack.push(Frame::Retry { pc, pos });
+                        pc = exit;
+                    }
+                }
+                &Inst::Mark(slot) => self.set_slot(slot, pos),
+                &Inst::Again { counter, min, head } => {
+                    let count = self.slots[counter];
+                    // An optional iteration that consumed nothing would loop.
+                    if count >= min as usize && self.slots[counter + 1] == pos {
+                        ok = false;
+                    } else {
+                        self.set_slot(counter, count + 1);
+                        pc = head;
+                    }
+                }
+                Inst::Backref(groups, fold, back) => {
+                    match self.backref(groups, *fold, *back, pos) {
+                        Some(next) => pos = next,
+                        None => ok = false,
+                    }
+                }
+                &Inst::Look { negate, next } => {
+                    self.stack.push(Frame::Look { negate, next, pos });
+                }
+                Inst::LookEnd => ok = self.leave_look(&mut pc, &mut pos),
+                Inst::Accept => return Some(pos),
             }
-            items.push(ClassItem::Char(character));
+            if !ok {
+                (pc, pos) = self.backtrack()?;
+            }
         }
-        Ok(Node::Class { negated, items })
+    }
+
+    /// The body of a lookaround matched: drop its choice points.
+    fn leave_look(&mut self, pc: &mut usize, pos: &mut usize) -> bool {
+        let Some(base) = self
+            .stack
+            .iter()
+            .rposition(|frame| matches!(frame, Frame::Look { .. }))
+        else {
+            return false;
+        };
+        let Frame::Look {
+            negate,
+            next,
+            pos: saved,
+        } = self.stack[base]
+        else {
+            return false;
+        };
+        if negate {
+            for frame in self.stack.drain(base..).rev() {
+                if let Frame::Undo { slot, value } = frame {
+                    self.slots[slot] = value;
+                }
+            }
+            return false;
+        }
+        // Captures stay, so their undo records must too.
+        let mut keep = base;
+        for i in base + 1..self.stack.len() {
+            if matches!(self.stack[i], Frame::Undo { .. }) {
+                self.stack.swap(keep, i);
+                keep += 1;
+            }
+        }
+        self.stack.truncate(keep);
+        (*pc, *pos) = (next, saved);
+        true
+    }
+
+    fn backtrack(&mut self) -> Option<(usize, usize)> {
+        while let Some(frame) = self.stack.pop() {
+            match frame {
+                Frame::Retry { pc, pos } => return Some((pc, pos)),
+                Frame::Undo { slot, value } => self.slots[slot] = value,
+                Frame::Shorter {
+                    pc,
+                    pos,
+                    limit,
+                    back,
+                } => {
+                    let pos = if back { pos + 1 } else { pos - 1 };
+                    if pos != limit {
+                        self.stack.push(Frame::Shorter {
+                            pc,
+                            pos,
+                            limit,
+                            back,
+                        });
+                    }
+                    return Some((pc, pos));
+                }
+                Frame::Longer { pc, pos, count } => {
+                    let Inst::Run {
+                        unit, max, back, ..
+                    } = self.regex.program[pc]
+                    else {
+                        continue;
+                    };
+                    if let Some(next) = self.step(unit, pos, back) {
+                        if count + 1 < max {
+                            self.stack.push(Frame::Longer {
+                                pc,
+                                pos: next,
+                                count: count + 1,
+                            });
+                        }
+                        return Some((pc + 1, next));
+                    }
+                }
+                // A negative lookaround succeeds when its body cannot match.
+                Frame::Look { negate, next, pos } => {
+                    if negate {
+                        return Some((next, pos));
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

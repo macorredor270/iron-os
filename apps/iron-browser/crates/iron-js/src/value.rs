@@ -10,10 +10,11 @@
 //! outer variable and the change survives the return of the outer function.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use crate::JsError;
 use crate::bytecode::FunctionProto;
@@ -35,37 +36,53 @@ pub enum Value {
     Object(ObjId),
 }
 
-/// Environment of one function activation.
+/// Environment of one function activation, or of one iteration of a loop.
 #[derive(Debug)]
 pub struct ScopeEnv {
+    /// Number of the first slot: a loop's environment only holds its own.
+    start: usize,
     pub values: RefCell<Vec<Value>>,
     pub parent: Option<Rc<ScopeEnv>>,
+    /// Set in the frame of a method: the object `super` starts from.
+    pub home: Cell<Option<ObjId>>,
 }
 
 impl ScopeEnv {
-    pub fn new(len: usize, parent: Option<Rc<ScopeEnv>>) -> Rc<ScopeEnv> {
-        Rc::new(ScopeEnv {
-            values: RefCell::new(alloc::vec![Value::Undefined; len]),
-            parent,
-        })
-    }
-
-    /// An environment where the given slots start in the temporal dead zone.
-    pub fn with_tdz(len: usize, parent: Option<Rc<ScopeEnv>>, tdz: &[u16]) -> Rc<ScopeEnv> {
-        let mut values = alloc::vec![Value::Undefined; len];
+    /// Holds the slots `start..end`; those in `tdz` are not initialised yet.
+    pub fn new(start: u16, end: u16, parent: Option<Rc<ScopeEnv>>, tdz: &[u16]) -> Rc<ScopeEnv> {
+        let mut values = alloc::vec![Value::Undefined; end.saturating_sub(start) as usize];
         for slot in tdz {
-            if let Some(value) = values.get_mut(*slot as usize) {
+            if let Some(value) = slot
+                .checked_sub(start)
+                .and_then(|slot| values.get_mut(slot as usize))
+            {
                 *value = Value::Tdz;
             }
         }
         Rc::new(ScopeEnv {
+            start: start as usize,
             values: RefCell::new(values),
             parent,
+            home: Cell::new(None),
         })
+    }
+
+    pub fn get(&self, slot: u16) -> Value {
+        (slot as usize)
+            .checked_sub(self.start)
+            .and_then(|slot| self.values.borrow().get(slot).cloned())
+            .unwrap_or(Value::Undefined)
+    }
+
+    pub fn set(&self, slot: u16, value: Value) {
+        if let Some(slot) = (slot as usize).checked_sub(self.start)
+            && let Some(target) = self.values.borrow_mut().get_mut(slot)
+        {
+            *target = value;
+        }
     }
 }
 
-/// Properties of an ordinary object.
 /// Whether an own property can be written, listed or removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attr {
@@ -103,9 +120,86 @@ impl Attr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Properties past this count get an index; a scan wins below it.
+const INDEXED: usize = 12;
+
+/// Own properties, in insertion order.
+#[derive(Debug, Clone, Default)]
+pub struct Props {
+    list: Vec<(String, Value, Attr)>,
+    /// Where each key is in `list`; empty while the list is short.
+    index: BTreeMap<String, usize>,
+}
+
+impl Props {
+    fn position(&self, key: &str) -> Option<usize> {
+        if self.index.is_empty() {
+            self.list.iter().position(|(name, ..)| name == key)
+        } else {
+            self.index.get(key).copied()
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&(String, Value, Attr)> {
+        self.list.get(self.position(key)?)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut (String, Value, Attr)> {
+        let position = self.position(key)?;
+        self.list.get_mut(position)
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, (String, Value, Attr)> {
+        self.list.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Adds or replaces a property.
+    pub fn put(&mut self, key: &str, value: Value, attr: Attr) {
+        if let Some(slot) = self.get_mut(key) {
+            (slot.1, slot.2) = (value, attr);
+            return;
+        }
+        self.list.push((String::from(key), value, attr));
+        if !self.index.is_empty() {
+            self.index.insert(String::from(key), self.list.len() - 1);
+        } else if self.list.len() > INDEXED {
+            self.reindex();
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(position) = self.position(key) {
+            self.list.remove(position);
+            // The last one removed (a stack, a cache) needs no new index.
+            if position == self.list.len() {
+                self.index.remove(key);
+            } else if !self.index.is_empty() {
+                self.reindex();
+            }
+        }
+    }
+
+    fn reindex(&mut self) {
+        self.index = self
+            .list
+            .iter()
+            .enumerate()
+            .map(|(position, (name, ..))| (name.clone(), position))
+            .collect();
+    }
+}
+
+/// Named properties and prototype of any object.
+#[derive(Debug, Clone, Default)]
 pub struct PlainObject {
-    pub props: Vec<(String, Value, Attr)>,
+    /// An accessor keeps its place here with [`Value::Tdz`] as its value.
+    pub props: Props,
+    /// `None` is `null` for a plain object, and the prototype of its kind for
+    /// the others.
     pub prototype: Option<ObjId>,
     /// `get name()` accessors, called when the property is read.
     pub getters: Vec<(String, Value)>,
@@ -113,21 +207,153 @@ pub struct PlainObject {
     pub setters: Vec<(String, Value)>,
 }
 
-impl PlainObject {
-    pub fn new() -> PlainObject {
-        PlainObject {
-            props: Vec::new(),
-            prototype: None,
-            getters: Vec::new(),
-            setters: Vec::new(),
+fn accessor(list: &[(String, Value)], key: &str) -> Option<Value> {
+    list.iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, function)| function.clone())
+}
+
+/// What a property holds.
+pub enum Slot {
+    Data(Value),
+    /// The getter, when there is one.
+    Accessor(Option<Value>),
+}
+
+/// The built-in prototypes, always the first objects of a heap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Proto {
+    Object,
+    Function,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Symbol,
+    BigInt,
+    Date,
+    RegExp,
+    Iterator,
+    Generator,
+    AsyncGenerator,
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+    Promise,
+}
+
+impl Proto {
+    const COUNT: ObjId = 18;
+
+    pub const fn id(self) -> ObjId {
+        self as ObjId
+    }
+}
+
+/// What a collection finds its entries by: equal for the same value.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(u64),
+    BigInt(i128),
+    Str(Rc<str>),
+    Object(ObjId),
+}
+
+impl Key {
+    fn of(value: &Value) -> Key {
+        match value {
+            Value::Undefined | Value::Tdz => Key::Undefined,
+            Value::Null => Key::Null,
+            Value::Bool(value) => Key::Bool(*value),
+            // One `NaN` and one zero.
+            Value::Number(value) if value.is_nan() => Key::Number(f64::NAN.to_bits()),
+            Value::Number(value) => Key::Number((value + 0.0).to_bits()),
+            Value::BigInt(value) => Key::BigInt(**value),
+            Value::Str(value) => Key::Str(value.clone()),
+            Value::Object(id) => Key::Object(*id),
         }
     }
 }
 
-impl Default for PlainObject {
-    fn default() -> Self {
-        Self::new()
+/// The entries of a `Map` or `Set`, in insertion order.
+#[derive(Debug, Default)]
+pub struct Entries {
+    list: BTreeMap<u64, (Value, Value)>,
+    index: BTreeMap<Key, u64>,
+    /// Never reused, so an iteration survives any change.
+    next: u64,
+}
+
+impl Entries {
+    pub fn get(&self, key: &Value) -> Option<&Value> {
+        let place = self.index.get(&Key::of(key))?;
+        self.list.get(place).map(|(_, value)| value)
     }
+
+    pub fn set(&mut self, key: Value, value: Value) {
+        let place = *self.index.entry(Key::of(&key)).or_insert(self.next);
+        if let Some(entry) = self.list.get_mut(&place) {
+            entry.1 = value;
+            return;
+        }
+        let key = match key {
+            Value::Number(number) => Value::Number(number + 0.0),
+            key => key,
+        };
+        self.list.insert(place, (key, value));
+        self.next += 1;
+    }
+
+    pub fn remove(&mut self, key: &Value) -> bool {
+        let place = self.index.remove(&Key::of(key));
+        place.is_some_and(|place| self.list.remove(&place).is_some())
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.index.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// The first entry at `place` or later, and the place after it.
+    pub fn from(&self, place: u64) -> Option<(u64, Value, Value)> {
+        let (found, (key, value)) = self.list.range(place..).next()?;
+        Some((found + 1, key.clone(), value.clone()))
+    }
+}
+
+/// What an iteration over a collection gives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Keys,
+    Values,
+    Pairs,
+}
+
+/// Where an iteration is.
+#[derive(Debug)]
+pub enum IterState {
+    /// An array, read as it goes, and the next index.
+    Array(ObjId, usize),
+    /// A `Map` or `Set`, and the place to go on from.
+    Entries(ObjId, u64, Part),
+    Items(alloc::vec::IntoIter<Value>),
+    /// A generator nobody has given a `next` of its own.
+    Generator(ObjId),
+    /// Anything else, with its `next`.
+    Object(Value, Value),
+    Done,
 }
 
 /// A heap object.
@@ -146,8 +372,14 @@ pub enum Object {
     Function {
         proto: Rc<FunctionProto>,
         env: Option<Rc<ScopeEnv>>,
-        /// Own properties: `prototype`, or a bound function's target.
-        props: Vec<(String, Value, Attr)>,
+        /// The object a method was written in: where `super` starts.
+        home: Option<ObjId>,
+        props: PlainObject,
+    },
+    /// A `Map`, `Set`, `WeakMap` or `WeakSet`, named by its prototype.
+    Collection {
+        entries: Entries,
+        kind: Proto,
     },
     /// A `Date`, holding milliseconds since the epoch.
     Date {
@@ -174,34 +406,38 @@ pub enum Object {
         name: String,
         function: crate::vm::NativeFn,
         /// Own properties, e.g. `Promise.resolve`.
-        props: Vec<(String, Value, Attr)>,
+        props: PlainObject,
+    },
+    /// The state of a `for…of`, and what `values()` and the like return.
+    Iterator(IterState),
+    /// A generator, or an async function that is waiting.
+    Coroutine {
+        state: Box<crate::vm::Coroutine>,
+        proto: ObjId,
     },
 }
 
+/// Longest array an assignment may grow, so a stray index cannot exhaust memory.
+pub const MAX_ARRAY: usize = 50_000_000;
+
 /// Heap of objects referenced by [`ObjId`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Heap {
     /// Bytes ever given to array buffers.
     pub(crate) buffer_bytes: usize,
     pub(crate) objects: Vec<Option<Object>>,
+    /// Named properties of arrays, dates and the like, which seldom have any.
+    extras: BTreeMap<ObjId, PlainObject>,
     /// Objects that take no new properties.
     pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
     free: Vec<ObjId>,
-    /// Natives handed out as array methods, kept alive by the collector.
-    array_methods: Vec<(String, ObjId)>,
-    /// Natives handed out as string methods.
-    string_methods: Vec<(String, ObjId)>,
-    /// Natives handed out as number methods.
-    number_methods: Vec<(String, ObjId)>,
-    /// Natives handed out as function methods.
-    function_methods: Vec<(String, ObjId)>,
-    /// Natives handed out as regular-expression methods.
-    regex_methods: Vec<(String, ObjId)>,
-    /// Natives handed out as `Date` methods.
-    date_methods: Vec<(String, ObjId)>,
-    /// `valueOf`/`toString` handed out to primitive wrappers.
-    wrapper_methods: Vec<(String, ObjId)>,
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Heap {
@@ -209,106 +445,30 @@ impl Heap {
         let mut heap = Heap {
             buffer_bytes: 0,
             objects: Vec::new(),
+            extras: BTreeMap::new(),
             free: Vec::new(),
             sealed: Default::default(),
-            array_methods: Vec::new(),
-            string_methods: Vec::new(),
-            number_methods: Vec::new(),
-            function_methods: Vec::new(),
-            regex_methods: Vec::new(),
-            date_methods: Vec::new(),
-            wrapper_methods: Vec::new(),
         };
-        for (name, function) in crate::date::METHODS {
-            let id = heap.alloc(Object::Native {
-                name: String::from(*name),
-                function: *function,
-                props: Vec::new(),
-            });
-            heap.date_methods.push((String::from(*name), id));
-        }
-        for (name, function) in crate::stdlib::wrapper_methods() {
-            let id = heap.alloc(Object::Native {
-                name: String::from(*name),
-                function: *function,
-                props: Vec::new(),
-            });
-            heap.wrapper_methods.push((String::from(*name), id));
-        }
-        for (name, function) in crate::stdlib::regex_methods() {
-            let id = heap.alloc(Object::Native {
-                name: String::from(*name),
-                function: *function,
-                props: Vec::new(),
-            });
-            heap.regex_methods.push((String::from(*name), id));
-        }
-        for (name, function) in crate::stdlib::array_methods() {
-            let id = heap.alloc(Object::Native {
-                name: String::from(*name),
-                function: *function,
-                props: Vec::new(),
-            });
-            heap.array_methods.push((String::from(*name), id));
-        }
-        for (name, function) in crate::stdlib::string_methods() {
-            let id = heap.alloc(Object::Native {
-                name: String::from(*name),
-                function: *function,
-                props: Vec::new(),
-            });
-            heap.string_methods.push((String::from(*name), id));
-        }
-        for (name, function) in crate::stdlib::function_methods() {
-            let id = heap.alloc(Object::Native {
-                name: String::from(*name),
-                function: *function,
-                props: Vec::new(),
-            });
-            heap.function_methods.push((String::from(*name), id));
-        }
-        for (name, function) in crate::stdlib::number_methods() {
-            let id = heap.alloc(Object::Native {
-                name: String::from(*name),
-                function: *function,
-                props: Vec::new(),
-            });
-            heap.number_methods.push((String::from(*name), id));
+        for id in 0..Proto::COUNT {
+            heap.alloc(Object::Plain(PlainObject {
+                prototype: (id != Proto::Object.id()).then_some(Proto::Object.id()),
+                ..PlainObject::default()
+            }));
         }
         heap
-    }
-
-    /// Cached native method for arrays, if the standard library has it.
-    pub fn date_method(&self, name: &str) -> Option<Value> {
-        self.date_methods
-            .iter()
-            .find(|(method, _)| method == name)
-            .map(|(_, id)| Value::Object(*id))
-    }
-
-    pub fn wrapper_method(&self, name: &str) -> Option<Value> {
-        self.wrapper_methods
-            .iter()
-            .find(|(method, _)| method == name)
-            .map(|(_, id)| Value::Object(*id))
     }
 
     /// The primitive a `new String`/`new Number`/`new Boolean` wraps.
     pub fn primitive_of(&self, id: ObjId) -> Option<Value> {
         match self.get(id) {
-            Some(Object::Plain(plain)) => plain
-                .props
-                .iter()
-                .find(|(name, ..)| name == "$prim")
-                .map(|(_, value, _)| value.clone()),
+            Some(Object::Plain(plain)) => plain.props.get("$prim").map(|p| p.1.clone()),
             _ => None,
         }
     }
 
     /// Whether `id` was made by `Error` or a class derived from it.
     pub fn is_error(&self, id: ObjId) -> bool {
-        matches!(self.get(id), Some(Object::Plain(plain))
-            if plain.props.iter().any(|(name, ..)| name == "$error"))
+        matches!(self.get(id), Some(Object::Plain(plain)) if plain.props.get("$error").is_some())
     }
 
     /// `name: message` of an error.
@@ -322,68 +482,6 @@ impl Heap {
             (_, true) => name,
             (true, false) => message,
             (false, false) => alloc::format!("{name}: {message}"),
-        }
-    }
-
-    /// Install an internal property that never shows up in enumerations.
-    pub fn set_hidden_property(&mut self, id: ObjId, key: &str, value: Value) {
-        if let Some(Object::Plain(plain)) = self.get_mut(id) {
-            if let Some((_, slot, attr)) = plain.props.iter_mut().find(|(name, ..)| name == key) {
-                *slot = value;
-                *attr = Attr::hidden();
-            } else {
-                plain.props.push((String::from(key), value, Attr::hidden()));
-            }
-        }
-    }
-
-    pub fn regex_method(&self, name: &str) -> Option<Value> {
-        self.regex_methods
-            .iter()
-            .find(|(method, _)| method == name)
-            .map(|(_, id)| Value::Object(*id))
-    }
-
-    pub fn array_method(&self, name: &str) -> Option<Value> {
-        self.array_methods
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, id)| Value::Object(*id))
-    }
-
-    /// Cached native method for strings.
-    pub fn string_method(&self, name: &str) -> Option<Value> {
-        self.string_methods
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, id)| Value::Object(*id))
-    }
-
-    /// Cached native method for functions.
-    pub fn function_method(&self, name: &str) -> Option<Value> {
-        self.function_methods
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, id)| Value::Object(*id))
-    }
-
-    /// Cached native method for numbers.
-    pub fn number_method(&self, name: &str) -> Option<Value> {
-        self.number_methods
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, id)| Value::Object(*id))
-    }
-
-    fn set_typed(&mut self, id: ObjId, key: &str, value: Value) {
-        if let Some(index) = array_index(key)
-            && let Some(Object::Typed(view)) = self.get(id)
-        {
-            // shortcut: a value of the wrong type is dropped, not thrown.
-            let _ = view.set(index, &value, self);
-        } else if let Some(Object::Typed(view)) = self.get_mut(id) {
-            view.props.retain(|(own, _)| own != key);
-            view.props.push((String::from(key), value));
         }
     }
 
@@ -407,33 +505,22 @@ impl Heap {
 
     /// Objects still alive, i.e. slots that are not holes.
     pub fn live_len(&self) -> usize {
-        self.objects.iter().filter(|slot| slot.is_some()).count()
+        self.objects.len() - self.free.len()
     }
 
     /// Mark and sweep. `roots` are the values the host still needs; everything
     /// reachable from them survives, the rest is freed and its slot reused.
     pub fn collect(&mut self, roots: &[Value]) -> usize {
-        let mut marks = alloc::vec![false; self.objects.len()];
-        let mut work: Vec<ObjId> = Vec::new();
-        let mut envs: Vec<Rc<ScopeEnv>> = Vec::new();
-        for value in roots {
+        fn push(work: &mut Vec<ObjId>, value: &Value) {
             if let Value::Object(id) = value {
                 work.push(*id);
             }
         }
-        // The method cache is permanent: those natives are always roots.
-        for (_, id) in self
-            .array_methods
-            .iter()
-            .chain(self.string_methods.iter())
-            .chain(self.number_methods.iter())
-            .chain(self.function_methods.iter())
-            .chain(self.regex_methods.iter())
-            .chain(self.date_methods.iter())
-            .chain(self.wrapper_methods.iter())
-        {
-            work.push(*id);
-        }
+        let mut marks = alloc::vec![false; self.objects.len()];
+        let mut work: Vec<ObjId> = (0..Proto::COUNT).collect();
+        let mut envs: Vec<Rc<ScopeEnv>> = Vec::new();
+        let mut weak: Vec<ObjId> = Vec::new();
+        roots.iter().for_each(|value| push(&mut work, value));
         loop {
             while let Some(id) = work.pop() {
                 let index = id as usize;
@@ -441,69 +528,63 @@ impl Heap {
                     continue;
                 }
                 marks[index] = true;
+                if let Some(fields) = self.fields(id) {
+                    for (_, value, _) in fields.props.iter() {
+                        push(&mut work, value);
+                    }
+                    // Accessors are values too: a getter left unmarked
+                    // would be freed and its slot reused, so reading the
+                    // property later would call whatever object took it.
+                    for (_, value) in fields.getters.iter().chain(&fields.setters) {
+                        push(&mut work, value);
+                    }
+                    work.extend(fields.prototype);
+                }
                 match &self.objects[index] {
-                    Some(Object::Plain(plain)) => {
-                        for (_, value, _) in &plain.props {
-                            if let Value::Object(child) = value {
-                                work.push(*child);
-                            }
-                        }
-                        // Accessors are values too: a getter left unmarked
-                        // would be freed and its slot reused, so reading the
-                        // property later would call whatever object took it.
-                        for (_, value) in plain.getters.iter().chain(plain.setters.iter()) {
-                            if let Value::Object(child) = value {
-                                work.push(*child);
-                            }
-                        }
-                        if let Some(proto) = plain.prototype {
-                            work.push(proto);
-                        }
-                    }
                     Some(Object::Array(elements)) => {
-                        for value in elements {
-                            if let Value::Object(child) = value {
-                                work.push(*child);
-                            }
-                        }
+                        elements.iter().for_each(|value| push(&mut work, value));
                     }
-                    Some(Object::Function {
-                        env: Some(env),
-                        props,
+                    Some(Object::Function { env, home, .. }) => {
+                        envs.extend(env.clone());
+                        work.extend(*home);
+                    }
+                    Some(Object::Collection {
+                        kind: Proto::WeakMap | Proto::WeakSet,
                         ..
-                    }) => {
-                        envs.push(env.clone());
-                        for (_, value, _) in props {
-                            if let Value::Object(child) = value {
-                                work.push(*child);
-                            }
-                        }
-                    }
-                    Some(Object::Function { props, .. }) => {
-                        for (_, value, _) in props {
-                            if let Value::Object(child) = value {
-                                work.push(*child);
-                            }
+                    }) => weak.push(id),
+                    Some(Object::Collection { entries, .. }) => {
+                        for (key, value) in entries.list.values() {
+                            push(&mut work, key);
+                            push(&mut work, value);
                         }
                     }
                     Some(Object::Buffer { proto, .. }) => work.push(*proto),
                     Some(Object::Proxy {
                         target, handler, ..
-                    }) => work.extend([Some(*target), *handler].into_iter().flatten()),
-                    Some(Object::Typed(view)) => {
-                        work.extend([view.buffer, view.proto]);
-                        for (_, value) in &view.props {
-                            if let Value::Object(child) = value {
-                                work.push(*child);
-                            }
-                        }
+                    }) => {
+                        work.push(*target);
+                        work.extend(*handler);
                     }
-                    Some(Object::Native { props, .. }) => {
-                        for (_, value, _) in props {
-                            if let Value::Object(child) = value {
-                                work.push(*child);
-                            }
+                    Some(Object::Typed(view)) => work.extend([view.buffer, view.proto]),
+                    Some(Object::Iterator(state)) => match state {
+                        IterState::Array(id, _)
+                        | IterState::Entries(id, ..)
+                        | IterState::Generator(id) => work.push(*id),
+                        IterState::Items(items) => {
+                            items
+                                .as_slice()
+                                .iter()
+                                .for_each(|value| push(&mut work, value));
                         }
+                        IterState::Object(iterator, next) => {
+                            push(&mut work, iterator);
+                            push(&mut work, next);
+                        }
+                        IterState::Done => {}
+                    },
+                    Some(Object::Coroutine { state, proto }) => {
+                        work.push(*proto);
+                        state.trace(&mut |value| push(&mut work, value), &mut envs);
                     }
                     _ => {}
                 }
@@ -511,15 +592,37 @@ impl Heap {
             match envs.pop() {
                 Some(env) => {
                     for value in env.values.borrow().iter() {
-                        if let Value::Object(id) = value {
-                            work.push(*id);
+                        push(&mut work, value);
+                    }
+                    work.extend(env.home.get());
+                    envs.extend(env.parent.clone());
+                }
+                None => {
+                    // The value of a weak key lives as long as the key does.
+                    for id in &weak {
+                        if let Some(Object::Collection { entries, .. }) = self.get(*id) {
+                            for (key, value) in entries.list.values() {
+                                if let (Value::Object(key), Value::Object(value)) = (key, value)
+                                    && marks[*key as usize]
+                                    && !marks[*value as usize]
+                                {
+                                    work.push(*value);
+                                }
+                            }
                         }
                     }
-                    if let Some(parent) = &env.parent {
-                        envs.push(parent.clone());
+                    if work.is_empty() {
+                        break;
                     }
                 }
-                None => break,
+            }
+        }
+        for id in weak {
+            if let Some(Object::Collection { entries, .. }) = self.get_mut(id) {
+                let dead = |key: &Value| matches!(key, Value::Object(key) if !marks[*key as usize]);
+                entries.list.retain(|_, (key, _)| !dead(key));
+                let list = &entries.list;
+                entries.index.retain(|_, place| list.contains_key(place));
             }
         }
 
@@ -531,6 +634,7 @@ impl Heap {
                 collected += 1;
             }
         }
+        self.extras.retain(|id, _| marks[*id as usize]);
         collected
     }
 
@@ -553,376 +657,421 @@ impl Heap {
     }
 
     pub fn alloc_plain(&mut self) -> ObjId {
-        self.alloc(Object::Plain(PlainObject::new()))
-    }
-
-    /// Install a `get`/`set` accessor on a plain object.
-    pub fn define_accessor(&mut self, id: ObjId, key: &str, function: Value, getter: bool) {
-        if let Some(Object::Plain(object)) = self
-            .objects
-            .get_mut(id as usize)
-            .and_then(|slot| slot.as_mut())
-        {
-            let list = if getter {
-                &mut object.getters
-            } else {
-                &mut object.setters
-            };
-            if let Some((_, slot)) = list.iter_mut().find(|(name, _)| name == key) {
-                *slot = function;
-            } else {
-                list.push((String::from(key), function));
-            }
-        }
-    }
-
-    pub fn getter(&self, id: ObjId, key: &str) -> Option<Value> {
-        match self.get(id) {
-            Some(Object::Plain(object)) => object
-                .getters
-                .iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, function)| function.clone()),
-            _ => None,
-        }
-    }
-
-    pub fn setter(&self, id: ObjId, key: &str) -> Option<Value> {
-        match self.get(id) {
-            Some(Object::Plain(object)) => object
-                .setters
-                .iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, function)| function.clone()),
-            _ => None,
-        }
-    }
-
-    /// Whether an ordinary assignment would be kept.
-    pub fn is_writable(&self, id: ObjId, key: &str) -> bool {
-        match self.get(id) {
-            Some(Object::Plain(object)) => match object.props.iter().find(|(name, ..)| name == key)
-            {
-                Some((_, _, attr)) => attr.writable,
-                None => true,
-            },
-            _ => true,
-        }
-    }
-
-    /// Give a plain object a prototype, for `new F()`.
-    pub fn set_prototype(&mut self, id: ObjId, prototype: ObjId) {
-        if let Some(Object::Plain(object)) = self
-            .objects
-            .get_mut(id as usize)
-            .and_then(|slot| slot.as_mut())
-        {
-            object.prototype = Some(prototype);
-        }
+        self.alloc(Object::Plain(PlainObject {
+            prototype: Some(Proto::Object.id()),
+            ..PlainObject::default()
+        }))
     }
 
     pub fn alloc_array(&mut self, elements: Vec<Value>) -> ObjId {
         self.alloc(Object::Array(elements))
     }
 
-    /// Read `object[key]`, following the prototype chain of plain objects.
-    pub fn get_property(&self, id: ObjId, key: &str) -> Value {
-        let mut current = Some(id);
-        let mut depth = 0;
-        while let Some(object_id) = current {
-            depth += 1;
-            if depth > 1000 {
-                break;
-            }
-            match self.get(object_id) {
-                Some(Object::Plain(plain)) => {
-                    if let Some((_, value, _)) = plain.props.iter().find(|(name, ..)| name == key) {
-                        return value.clone();
-                    }
-                    // Only once the prototype chain has nothing of its own.
-                    if plain.prototype.is_none() && (key == "toString" || key == "hasOwnProperty") {
-                        return self.wrapper_method("@@object").unwrap_or(Value::Undefined);
-                    }
-                    if let Some(primitive) = plain.props.iter().find(|(name, ..)| name == "$prim") {
-                        match &primitive.1 {
-                            Value::Str(text) => {
-                                if key == "length" {
-                                    return Value::Number(text.chars().count() as f64);
-                                }
-                                if key == "valueOf" || key == "toString" {
-                                    return self.wrapper_method(key).unwrap_or(Value::Undefined);
-                                }
-                                if let Some(index) = array_index(key) {
-                                    return text
-                                        .chars()
-                                        .nth(index)
-                                        .map(|character| {
-                                            Value::Str(Rc::from(character.to_string().as_str()))
-                                        })
-                                        .unwrap_or(Value::Undefined);
-                                }
-                                if let Some(method) = self.string_method(key) {
-                                    return method;
-                                }
-                            }
-                            Value::Number(_) => {
-                                if key == "valueOf" || key == "toString" {
-                                    return self.wrapper_method(key).unwrap_or(Value::Undefined);
-                                }
-                                if let Some(method) = self.number_method(key) {
-                                    return method;
-                                }
-                            }
-                            Value::Bool(_) if (key == "valueOf" || key == "toString") => {
-                                return self.wrapper_method(key).unwrap_or(Value::Undefined);
-                            }
-                            _ => {}
-                        }
-                    }
-                    current = plain.prototype;
-                }
-                Some(Object::Buffer { data, proto }) => {
-                    if key == "byteLength" {
-                        return Value::Number(data.borrow().len() as f64);
-                    }
-                    current = Some(*proto);
-                }
-                Some(Object::Typed(view)) => {
-                    let view_only = view.kind == crate::typed::Kind::View;
-                    match key {
-                        "length" if !view_only => return Value::Number(view.len as f64),
-                        "byteLength" => {
-                            return Value::Number((view.len * view.kind.size()) as f64);
-                        }
-                        "byteOffset" => return Value::Number(view.offset as f64),
-                        "buffer" => return Value::Object(view.buffer),
-                        _ => {}
-                    }
-                    if !view_only && let Some(index) = array_index(key) {
-                        return view.get(index).unwrap_or(Value::Undefined);
-                    }
-                    if let Some((_, value)) = view.props.iter().find(|(own, _)| own == key) {
-                        return value.clone();
-                    }
-                    if !view_only
-                        && crate::typed::SHARED.contains(&key)
-                        && let Some(method) = self.array_method(key)
-                    {
-                        return method;
-                    }
-                    current = Some(view.proto);
-                }
-                Some(Object::Array(elements)) => {
-                    if key == "length" {
-                        return Value::Number(elements.len() as f64);
-                    }
-                    if let Some(index) = array_index(key) {
-                        return elements.get(index).cloned().unwrap_or(Value::Undefined);
-                    }
-                    if let Some(method) = self.array_method(key) {
-                        return method;
-                    }
-                    return Value::Undefined;
-                }
-                Some(Object::Function { proto, props, .. }) => {
-                    if let Some((_, value, _)) = props.iter().find(|(own, ..)| own == key) {
-                        return value.clone();
-                    }
-                    if let Some(method) = self.function_method(key) {
-                        return method;
-                    }
-                    return match key {
-                        "length" => Value::Number(proto.chunk.n_params as f64),
-                        "name" => match &proto.chunk.name {
-                            Some(name) => Value::Str(Rc::from(name.as_str())),
-                            None => Value::Str(Rc::from("")),
-                        },
-                        _ => Value::Undefined,
-                    };
-                }
-                Some(Object::Symbol { description, .. }) => {
-                    return match key {
-                        "description" => Value::Str(Rc::from(description.as_str())),
-                        "toString" => self.function_method("toString").unwrap_or(Value::Undefined),
-                        _ => Value::Undefined,
-                    };
-                }
-                Some(Object::Date { .. }) => {
-                    return self.date_method(key).unwrap_or(Value::Undefined);
-                }
-                Some(Object::RegExp { regex, last_index }) => {
-                    return match key {
-                        "source" => Value::Str(Rc::from(regex.source())),
-                        "flags" => Value::Str(Rc::from(regex.flags())),
-                        "global" => Value::Bool(regex.is_global()),
-                        "sticky" => Value::Bool(regex.is_sticky()),
-                        "ignoreCase" => Value::Bool(regex.is_case_insensitive()),
-                        "lastIndex" => Value::Number(*last_index as f64),
-                        other => self.regex_method(other).unwrap_or(Value::Undefined),
-                    };
-                }
-                Some(Object::Native { name, props, .. }) => {
-                    if let Some((_, value, _)) = props.iter().find(|(own, ..)| own == key) {
-                        return value.clone();
-                    }
-                    return match key {
-                        "name" => Value::Str(Rc::from(name.as_str())),
-                        _ => Value::Undefined,
-                    };
-                }
-                // Traps need the engine; see `Engine::get_property`.
-                Some(Object::Proxy { .. }) => return Value::Undefined,
-                None => return Value::Undefined,
-            }
-        }
-        Value::Undefined
+    pub fn alloc_native(&mut self, name: &str, function: crate::vm::NativeFn) -> ObjId {
+        self.alloc(Object::Native {
+            name: String::from(name),
+            function,
+            props: PlainObject::default(),
+        })
     }
 
-    /// Write `object[key] = value`.
-    pub fn set_property(&mut self, id: ObjId, key: &str, value: Value) {
-        if self.sealed.contains(&id) && self.attributes(id, key).is_none() {
+    // --------------------------------------------------------- own properties
+
+    /// The named properties, whatever the kind of object.
+    fn fields(&self, id: ObjId) -> Option<&PlainObject> {
+        match self.get(id)? {
+            Object::Plain(fields)
+            | Object::Function { props: fields, .. }
+            | Object::Native { props: fields, .. } => Some(fields),
+            _ => self.extras.get(&id),
+        }
+    }
+
+    fn fields_mut(&mut self, id: ObjId) -> Option<&mut PlainObject> {
+        match self.objects.get_mut(id as usize)?.as_mut()? {
+            Object::Plain(fields)
+            | Object::Function { props: fields, .. }
+            | Object::Native { props: fields, .. } => Some(fields),
+            Object::Symbol { .. } | Object::Proxy { .. } => None,
+            _ => Some(self.extras.entry(id).or_default()),
+        }
+    }
+
+    /// Properties an object has by being what it is: `length`, elements….
+    fn built_in(&self, id: ObjId, key: &str) -> Option<(Value, Attr)> {
+        const FIXED: Attr = Attr {
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        };
+        const LENGTH: Attr = Attr {
+            writable: true,
+            ..FIXED
+        };
+        const NAME: Attr = Attr {
+            configurable: true,
+            ..FIXED
+        };
+        let count = |count: usize| Value::Number(count as f64);
+        Some(match self.get(id)? {
+            Object::Array(elements) => match array_index(key) {
+                Some(index) => (elements.get(index)?.clone(), Attr::data()),
+                None if key == "length" => (count(elements.len()), LENGTH),
+                None => return None,
+            },
+            Object::Plain(fields) => {
+                // Only `new String('…')` has any.
+                let index = array_index(key);
+                if index.is_none() && key != "length" {
+                    return None;
+                }
+                let Some((_, Value::Str(text), _)) = fields.props.get("$prim") else {
+                    return None;
+                };
+                match index {
+                    Some(index) => {
+                        let found = text.chars().nth(index)?;
+                        (Value::str(found.encode_utf8(&mut [0; 4])), Attr::frozen())
+                    }
+                    None => (count(text.chars().count()), FIXED),
+                }
+            }
+            Object::Buffer { data, .. } if key == "byteLength" => {
+                (count(data.borrow().len()), FIXED)
+            }
+            Object::Typed(view) => {
+                let elements = view.kind != crate::typed::Kind::View;
+                match key {
+                    "length" if elements => (count(view.len), FIXED),
+                    "byteLength" => (count(view.len * view.kind.size()), FIXED),
+                    "byteOffset" => (count(view.offset), FIXED),
+                    "buffer" => (Value::Object(view.buffer), FIXED),
+                    _ if elements => (view.get(array_index(key)?)?, Attr::data()),
+                    _ => return None,
+                }
+            }
+            Object::Function { proto, .. } => match key {
+                "length" => (count(proto.length as usize), NAME),
+                "name" => (Value::str(proto.chunk.name.as_deref().unwrap_or("")), NAME),
+                _ => return None,
+            },
+            // shortcut: natives do not know how many parameters they take.
+            Object::Native { name, .. } => match key {
+                "length" => (count(0), NAME),
+                "name" => (Value::str(name), NAME),
+                _ => return None,
+            },
+            Object::Symbol { description, .. } if key == "description" => {
+                (Value::str(description), FIXED)
+            }
+            Object::RegExp { regex, last_index } => match key {
+                "source" => (Value::str(regex.source()), FIXED),
+                "flags" => (Value::str(regex.flags()), FIXED),
+                "global" => (Value::Bool(regex.is_global()), FIXED),
+                "sticky" => (Value::Bool(regex.is_sticky()), FIXED),
+                "ignoreCase" => (Value::Bool(regex.is_case_insensitive()), FIXED),
+                "multiline" => (Value::Bool(regex.flags().contains('m')), FIXED),
+                "dotAll" => (Value::Bool(regex.flags().contains('s')), FIXED),
+                "unicode" => (Value::Bool(regex.flags().contains('u')), FIXED),
+                "hasIndices" => (Value::Bool(regex.flags().contains('d')), FIXED),
+                "lastIndex" => (count(*last_index), LENGTH),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn own(&self, id: ObjId, key: &str) -> Option<Slot> {
+        if let Some(fields) = self.fields(id)
+            && let Some((_, value, _)) = fields.props.get(key)
+        {
+            return Some(match value {
+                Value::Tdz => Slot::Accessor(accessor(&fields.getters, key)),
+                value => Slot::Data(value.clone()),
+            });
+        }
+        self.built_in(id, key).map(|(value, _)| Slot::Data(value))
+    }
+
+    pub fn prototype(&self, id: ObjId) -> Option<ObjId> {
+        let own = self.fields(id).and_then(|fields| fields.prototype);
+        own.or_else(|| match self.get(id)? {
+            Object::Plain(_) | Object::Proxy { .. } => None,
+            Object::Array(_) => Some(Proto::Array.id()),
+            Object::Function { .. } | Object::Native { .. } => Some(Proto::Function.id()),
+            Object::Date { .. } => Some(Proto::Date.id()),
+            Object::RegExp { .. } => Some(Proto::RegExp.id()),
+            Object::Symbol { .. } => Some(Proto::Symbol.id()),
+            Object::Buffer { proto, .. } => Some(*proto),
+            Object::Typed(view) => Some(view.proto),
+            Object::Iterator(_) => Some(Proto::Iterator.id()),
+            Object::Collection { kind, .. } => Some(kind.id()),
+            Object::Coroutine { proto, .. } => Some(*proto),
+        })
+    }
+
+    // shortcut: only plain objects can lose their prototype.
+    pub fn set_prototype(&mut self, id: ObjId, prototype: impl Into<Option<ObjId>>) {
+        if let Some(fields) = self.fields_mut(id) {
+            fields.prototype = prototype.into();
+        }
+    }
+
+    /// `id` followed by its prototypes.
+    // shortcut: a proxy used as a prototype ends the chain.
+    pub fn chain(&self, id: ObjId) -> impl Iterator<Item = ObjId> + '_ {
+        core::iter::successors(Some(id), |id| self.prototype(*id)).take(1000)
+    }
+
+    /// The property `key` and the object of the chain that has it.
+    pub fn find(&self, id: ObjId, key: &str) -> Option<(ObjId, Slot)> {
+        self.chain(id)
+            .find_map(|owner| self.own(owner, key).map(|slot| (owner, slot)))
+    }
+
+    /// The value of a property; accessors need [`crate::vm::Engine::read`].
+    pub fn get_property(&self, id: ObjId, key: &str) -> Value {
+        match self.find(id, key) {
+            Some((_, Slot::Data(value))) => value,
+            _ => Value::Undefined,
+        }
+    }
+
+    pub fn getter(&self, id: ObjId, key: &str) -> Option<Value> {
+        accessor(&self.fields(id)?.getters, key)
+    }
+
+    pub fn setter(&self, id: ObjId, key: &str) -> Option<Value> {
+        accessor(&self.fields(id)?.setters, key)
+    }
+
+    /// Install a `get`/`set` accessor, replacing a value.
+    pub fn define_accessor(
+        &mut self,
+        id: ObjId,
+        key: &str,
+        function: Value,
+        getter: bool,
+        attr: Attr,
+    ) {
+        let Some(fields) = self.fields_mut(id) else {
+            return;
+        };
+        fields.props.put(key, Value::Tdz, attr);
+        let list = if getter {
+            &mut fields.getters
+        } else {
+            &mut fields.setters
+        };
+        list.retain(|(name, _)| name != key);
+        list.push((String::from(key), function));
+    }
+
+    /// Creates or replaces an own property, whatever its attributes were.
+    pub fn define(&mut self, id: ObjId, key: &str, value: Value, attr: Attr) {
+        if self.assign_built_in(id, key, &value) {
             return;
         }
-        if matches!(self.get(id), Some(Object::Typed(_))) {
-            self.set_typed(id, key, value);
-            return;
+        if let Some(fields) = self.fields_mut(id) {
+            fields.getters.retain(|(name, _)| name != key);
+            fields.setters.retain(|(name, _)| name != key);
+            fields.props.put(key, value, attr);
         }
+    }
+
+    /// A property that never shows up in enumerations.
+    pub fn set_hidden_property(&mut self, id: ObjId, key: &str, value: Value) {
+        self.define(id, key, value, Attr::hidden());
+    }
+
+    /// Writes elements, `length` and `lastIndex`; false for anything else.
+    fn assign_built_in(&mut self, id: ObjId, key: &str, value: &Value) -> bool {
+        let number = match value {
+            Value::Number(number) if *number > 0.0 => *number as usize,
+            _ => 0,
+        };
         match self.get_mut(id) {
-            Some(Object::Symbol { .. } | Object::Proxy { .. }) => {}
-            Some(Object::Date { .. } | Object::Buffer { .. } | Object::Typed(_)) => {}
-            Some(Object::RegExp { last_index, .. }) => {
-                if key == "lastIndex"
-                    && let Value::Number(number) = value
-                {
-                    *last_index = if number < 0.0 { 0 } else { number as usize };
+            Some(Object::Array(elements)) => match array_index(key) {
+                Some(index) if index < elements.len() => elements[index] = value.clone(),
+                Some(index) if index < MAX_ARRAY => {
+                    elements.resize(index, Value::Undefined);
+                    elements.push(value.clone());
+                }
+                None if key == "length" => {
+                    elements.resize(number.min(MAX_ARRAY), Value::Undefined);
+                }
+                _ => return false,
+            },
+            Some(Object::RegExp { last_index, .. }) if key == "lastIndex" => *last_index = number,
+            Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
+                let Some(index) = array_index(key) else {
+                    return false;
+                };
+                if let Some(Object::Typed(view)) = self.get(id) {
+                    // shortcut: a value of the wrong type is dropped, not thrown.
+                    let _ = view.set(index, value, self);
                 }
             }
-            Some(Object::Plain(plain)) => {
-                if let Some((_, slot, attr)) = plain.props.iter_mut().find(|(name, ..)| name == key)
-                {
-                    if attr.writable {
-                        *slot = value;
-                    }
-                } else {
-                    plain.props.push((String::from(key), value, Attr::data()));
-                }
-            }
-            Some(Object::Array(elements)) => {
-                if key == "length" {
-                    if let Value::Number(length) = value {
-                        let length = if length.is_nan() || length < 0.0 {
-                            0
-                        } else {
-                            length as usize
-                        };
-                        elements.resize(length, Value::Undefined);
-                    }
-                    return;
-                }
-                if let Some(index) = array_index(key) {
-                    if index >= elements.len() {
-                        elements.resize(index + 1, Value::Undefined);
-                    }
-                    elements[index] = value;
-                }
-            }
-            Some(Object::Native { props, .. }) => {
-                if let Some((_, slot, attr)) = props.iter_mut().find(|(name, ..)| name == key) {
-                    if attr.writable {
-                        *slot = value;
-                    }
-                } else {
-                    props.push((String::from(key), value, Attr::data()));
-                }
-            }
-            Some(Object::Function { props, .. }) => {
-                if let Some((_, slot, attr)) = props.iter_mut().find(|(own, ..)| own == key) {
-                    if attr.writable {
-                        *slot = value;
-                    }
-                } else {
-                    props.push((String::from(key), value, Attr::data()));
-                }
-            }
-            None => {}
+            _ => return false,
         }
+        true
+    }
+
+    /// Write `object[key] = value`, unless its attributes forbid it.
+    pub fn set_property(&mut self, id: ObjId, key: &str, value: Value) {
+        if self.sealed.contains(&id)
+            && self
+                .attributes(id, key)
+                .is_none_or(|attr| !attr.writable || self.is_frozen_array(id))
+        {
+            return;
+        }
+        if self.assign_built_in(id, key, &value) {
+            return;
+        }
+        let fixed = matches!(self.built_in(id, key), Some((_, attr)) if !attr.writable);
+        if let Some(fields) = self.fields_mut(id) {
+            match fields.props.get_mut(key) {
+                Some((_, slot, attr)) => {
+                    if attr.writable && *slot != Value::Tdz {
+                        *slot = value;
+                    }
+                }
+                None if fixed => {}
+                None => fields.props.put(key, value, Attr::data()),
+            }
+        }
+    }
+
+    /// Arrays freeze as a whole: their elements have no attributes.
+    pub fn is_frozen_array(&self, id: ObjId) -> bool {
+        self.sealed.contains(&id)
+            && matches!(self.get(id), Some(Object::Array(_)))
+            && self
+                .fields(id)
+                .is_some_and(|fields| fields.props.get("$frozen").is_some())
+    }
+
+    pub fn freeze_array(&mut self, id: ObjId) {
+        self.set_hidden_property(id, "$frozen", Value::Bool(true));
+        self.sealed.insert(id);
+    }
+
+    /// Whether an ordinary assignment would be kept.
+    pub fn is_writable(&self, id: ObjId, key: &str) -> bool {
+        !self.is_frozen_array(id)
+            && match self.attributes(id, key) {
+                Some(attr) => attr.writable,
+                None => !self.sealed.contains(&id),
+            }
     }
 
     /// Change the attributes of an existing own property.
     pub fn set_attributes(&mut self, id: ObjId, key: &str, attr: Attr) -> bool {
-        match self.get_mut(id) {
-            Some(Object::Plain(plain)) => {
-                if let Some((_, _, slot)) = plain.props.iter_mut().find(|(name, ..)| name == key) {
-                    *slot = attr;
-                    true
-                } else {
-                    false
-                }
+        match self
+            .fields_mut(id)
+            .and_then(|fields| fields.props.get_mut(key))
+        {
+            Some((_, _, slot)) => {
+                *slot = attr;
+                true
             }
-            _ => false,
+            None => false,
         }
     }
 
     /// Attributes of an own property, if it has one.
     pub fn attributes(&self, id: ObjId, key: &str) -> Option<Attr> {
-        match self.get(id) {
-            Some(Object::Plain(plain)) => plain
-                .props
-                .iter()
-                .find(|(name, ..)| name == key)
-                .map(|(_, _, attr)| *attr),
-            _ => None,
-        }
+        self.fields(id)
+            .and_then(|fields| fields.props.get(key))
+            .map(|(_, _, attr)| *attr)
+            .or_else(|| self.built_in(id, key).map(|(_, attr)| attr))
     }
 
+    /// Removes an own property; false when it has to stay.
     pub fn delete_property(&mut self, id: ObjId, key: &str) -> bool {
-        match self.get_mut(id) {
-            Some(Object::Plain(plain)) => {
-                let removable = plain
-                    .props
-                    .iter()
-                    .find(|(name, ..)| name == key)
-                    .map(|(_, _, attr)| attr.configurable)
-                    .unwrap_or(false);
-                if !removable {
-                    return false;
-                }
-                let before = plain.props.len();
-                plain.props.retain(|(name, ..)| name != key);
-                plain.props.len() != before
-            }
-            Some(Object::Array(elements)) => {
-                if let Some(index) = array_index(key)
-                    && index < elements.len()
-                {
-                    elements[index] = Value::Undefined;
-                }
-                true
-            }
-            _ => true,
+        match self.attributes(id, key) {
+            None => return true,
+            Some(attr) if !attr.configurable || self.is_frozen_array(id) => return false,
+            Some(_) => {}
         }
+        if let Some(Object::Array(elements)) = self.get_mut(id)
+            && let Some(index) = array_index(key)
+            && let Some(slot) = elements.get_mut(index)
+        {
+            *slot = Value::Undefined;
+        } else if let Some(fields) = self.fields_mut(id) {
+            fields.props.remove(key);
+            fields.getters.retain(|(name, _)| name != key);
+            fields.setters.retain(|(name, _)| name != key);
+        }
+        true
     }
 
-    /// Own enumerable keys, in insertion order (array indices included).
-    pub fn own_keys(&self, id: ObjId) -> Vec<String> {
-        match self.get(id) {
-            Some(Object::Plain(plain)) => plain
-                .props
-                .iter()
-                .filter(|(_, _, attr)| attr.enumerable)
-                .map(|(key, _, _)| key.clone())
-                // Symbol keys (and other internal "@@" keys) never show up in
-                // `for…in` or `Object.keys`.
-                .filter(|key| !key.starts_with("@@"))
-                .collect(),
-            Some(Object::Array(elements)) => {
-                (0..elements.len()).map(|index| index.to_string()).collect()
-            }
+    /// Own string keys in the language's order: indices first, then the rest
+    /// as they were added.
+    pub fn own_names(&self, id: ObjId, hidden: bool) -> Vec<String> {
+        let mut names: Vec<String> = match self.get(id) {
+            Some(Object::Array(elements)) => (0..elements.len()).map(|i| i.to_string()).collect(),
             Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
-                (0..view.len).map(|index| index.to_string()).collect()
+                (0..view.len).map(|i| i.to_string()).collect()
             }
+            Some(Object::Plain(_)) => match self.primitive_of(id) {
+                Some(Value::Str(text)) => {
+                    (0..text.chars().count()).map(|i| i.to_string()).collect()
+                }
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
+        };
+        if hidden {
+            let built_in: &[&str] = match self.get(id) {
+                Some(Object::Function { .. } | Object::Native { .. }) => &["length", "name"],
+                Some(Object::Array(_)) => &["length"],
+                Some(Object::RegExp { .. }) => &["lastIndex"],
+                _ => &[],
+            };
+            names.extend(built_in.iter().map(|name| String::from(*name)));
         }
+        let Some(fields) = self.fields(id) else {
+            return names;
+        };
+        let listed = fields.props.iter().filter(|(name, _, attr)| {
+            // Symbol keys (`@@…`) are listed apart, and the engine's own
+            // notes (`$…`) not at all.
+            !name.starts_with("@@") && (attr.enumerable || (hidden && !name.starts_with('$')))
+        });
+        let mut numbers = Vec::new();
+        for (name, ..) in listed {
+            match array_index(name) {
+                Some(index) => numbers.push(index),
+                None if hidden && names.contains(name) => {}
+                None => names.push(name.clone()),
+            }
+        }
+        if !numbers.is_empty() {
+            numbers.sort_unstable();
+            names.splice(0..0, numbers.iter().map(|index| index.to_string()));
+        }
+        names
+    }
+
+    /// Own enumerable string keys.
+    pub fn own_keys(&self, id: ObjId) -> Vec<String> {
+        self.own_names(id, false)
+    }
+
+    /// Own symbol keys, in their `@@…` form.
+    pub fn own_symbols(&self, id: ObjId, hidden: bool) -> Vec<String> {
+        let Some(fields) = self.fields(id) else {
+            return Vec::new();
+        };
+        fields
+            .props
+            .iter()
+            .filter(|(name, _, attr)| name.starts_with("@@") && (hidden || attr.enumerable))
+            .map(|(name, ..)| name.clone())
+            .collect()
     }
 
     /// Elements of an array, for spread and iteration.
@@ -1038,19 +1187,20 @@ impl Value {
                 }
                 Some(Object::Date { time }) => crate::date::to_text(*time),
                 Some(Object::Plain(_)) if heap.is_error(*id) => heap.error_text(*id),
-                Some(Object::Plain(plain)) => {
-                    match plain.props.iter().find(|(name, ..)| name == "$prim") {
-                        Some((_, primitive, _)) => primitive.to_js_string(heap),
-                        None => String::from("[object Object]"),
-                    }
-                }
+                Some(Object::Plain(plain)) => match plain.props.get("$prim") {
+                    Some((_, primitive, _)) => primitive.to_js_string(heap),
+                    None => String::from("[object Object]"),
+                },
                 Some(Object::Array(elements)) => {
+                    // A label for messages: real conversions run page code.
                     let mut out = String::new();
-                    for (index, element) in elements.iter().enumerate() {
+                    for (index, element) in elements.iter().take(100).enumerate() {
                         if index > 0 {
                             out.push(',');
                         }
-                        if !element.is_nullish() {
+                        if matches!(element, Value::Object(_)) {
+                            out.push_str("[object]");
+                        } else if !element.is_nullish() {
                             out.push_str(&element.to_js_string(heap));
                         }
                     }
@@ -1143,7 +1293,7 @@ pub fn number_to_string(value: f64) -> String {
 
 /// `Number(string)` semantics, including the radix prefixes.
 pub fn string_to_number(text: &str) -> f64 {
-    let trimmed = text.trim();
+    let trimmed = text.trim_matches(is_space);
     if trimmed.is_empty() {
         return 0.0;
     }
@@ -1154,7 +1304,7 @@ pub fn string_to_number(text: &str) -> f64 {
     } else {
         (1.0, trimmed)
     };
-    if rest.eq_ignore_ascii_case("infinity") {
+    if rest == "Infinity" {
         return sign * f64::INFINITY;
     }
     for (prefix, radix) in [
@@ -1165,8 +1315,8 @@ pub fn string_to_number(text: &str) -> f64 {
         ("0b", 2),
         ("0B", 2),
     ] {
-        if let Some(digits) = rest.strip_prefix(prefix) {
-            return sign * parse_radix(digits, radix);
+        if let Some(digits) = trimmed.strip_prefix(prefix) {
+            return parse_radix(digits, radix);
         }
     }
     parse_decimal(rest) * sign
@@ -1188,83 +1338,17 @@ fn parse_radix(digits: &str, radix: u32) -> f64 {
 }
 
 fn parse_decimal(text: &str) -> f64 {
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-    let mut value = 0.0f64;
-    let mut digits = 0usize;
-    let mut fraction_digits = 0i32;
-    let mut seen_dot = false;
-
-    while index < bytes.len() {
-        let c = bytes[index] as char;
-        if c.is_ascii_digit() {
-            value = value * 10.0 + (c as u8 - b'0') as f64;
-            digits += 1;
-            if seen_dot {
-                fraction_digits += 1;
-            }
-            index += 1;
-        } else if c == '.' && !seen_dot {
-            seen_dot = true;
-            index += 1;
-        } else {
-            break;
-        }
-    }
-    if digits == 0 {
+    let digits = |c: u8| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-');
+    // `core` also takes signs and names that are not part of a number here.
+    if text.starts_with(['+', '-']) || !text.bytes().all(digits) {
         return f64::NAN;
     }
-    let mut exponent = 0i32;
-    if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
-        index += 1;
-        let mut negative = false;
-        if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
-            negative = bytes[index] == b'-';
-            index += 1;
-        }
-        let mut exponent_digits = 0usize;
-        while index < bytes.len() {
-            let c = bytes[index] as char;
-            if !c.is_ascii_digit() {
-                break;
-            }
-            exponent = (exponent * 10 + (c as u8 - b'0') as i32).min(1_000_000);
-            exponent_digits += 1;
-            index += 1;
-        }
-        if exponent_digits == 0 {
-            return f64::NAN;
-        }
-        if negative {
-            exponent = -exponent;
-        }
-    }
-    if index != bytes.len() {
-        return f64::NAN;
-    }
-    scale_by_power_of_ten(value, exponent - fraction_digits)
+    text.parse().unwrap_or(f64::NAN)
 }
 
-fn scale_by_power_of_ten(value: f64, exponent: i32) -> f64 {
-    if exponent == 0 || value == 0.0 {
-        return value;
-    }
-    let negative = exponent < 0;
-    let mut remaining = if negative { -exponent } else { exponent };
-    let mut factor = 10.0f64;
-    let mut scale = 1.0f64;
-    while remaining > 0 {
-        if remaining & 1 == 1 {
-            scale *= factor;
-        }
-        factor *= factor;
-        remaining >>= 1;
-    }
-    if negative {
-        value / scale
-    } else {
-        value * scale
-    }
+/// What the language calls white space, line ends included.
+pub fn is_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
 }
 
 /// How two values order when at least one is a BigInt; `None` if they do not
@@ -1284,6 +1368,12 @@ pub(crate) fn big_order(
         (_, Value::BigInt(_)) => big_order(right, left, heap)?.map(|order| order.reverse()),
         _ => None,
     })
+}
+
+/// `===`, except that `NaN` equals itself: what `includes`, `Map` and `Set` use.
+pub fn same_value_zero(left: &Value, right: &Value) -> bool {
+    strict_equals(left, right)
+        || matches!((left, right), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
 }
 
 /// `a === b`.

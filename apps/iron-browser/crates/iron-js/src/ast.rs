@@ -37,6 +37,9 @@ pub struct VarDecl {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Block(Vec<Stmt>),
+    /// A block inside a loop whose `let`s a closure may capture: they are new
+    /// each time it runs.
+    FreshBlock(Vec<Stmt>),
     Empty,
     Debugger,
     Expr(Expr),
@@ -53,6 +56,8 @@ pub enum Stmt {
         test: Option<Expr>,
         update: Option<Expr>,
         body: Box<Stmt>,
+        /// Whether any function is written inside the loop.
+        closures: bool,
     },
     /// `for (x in y)` or `for (x of y)`.
     ForInOf {
@@ -60,6 +65,7 @@ pub enum Stmt {
         right: Expr,
         of: bool,
         body: Box<Stmt>,
+        closures: bool,
     },
     While {
         test: Expr,
@@ -291,6 +297,8 @@ pub enum Argument {
 pub struct TemplateLiteral {
     /// `quasis.len() == expressions.len() + 1`.
     pub quasis: Vec<String>,
+    /// The same texts as written, for tag functions.
+    pub raws: Vec<String>,
     pub expressions: Vec<Expr>,
 }
 
@@ -308,6 +316,10 @@ pub enum Expr {
     Ident(String),
     This,
     Super,
+    /// `new.target`.
+    NewTarget,
+    /// `a?.b.c`: a nullish `a` ends the whole chain.
+    Chain(Box<Expr>),
     /// `None` is an elision: `[1, , 3]`.
     Array(Vec<Option<Expr>>),
     Object(Vec<ObjectProp>),

@@ -30,6 +30,8 @@ pub fn parse(src: &str) -> Result<Program, JsError> {
         no_in: false,
         in_template: false,
         saw_await: false,
+        functions: 0,
+        loops: 0,
     };
     parser.parse_program()
 }
@@ -47,6 +49,10 @@ pub struct Parser {
     // shortcut: an `await` inside a function counts too, which only lets later
     // siblings not queue behind that module; track function depth if it matters.
     saw_await: bool,
+    /// Functions and classes parsed so far.
+    functions: usize,
+    /// Loops around the current position.
+    loops: usize,
 }
 
 impl Parser {
@@ -58,6 +64,8 @@ impl Parser {
             no_in: false,
             in_template: false,
             saw_await: false,
+            functions: 0,
+            loops: 0,
         })
     }
 
@@ -181,7 +189,13 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Stmt, JsError> {
         if self.at_punct(Punct::LBrace) {
-            return Ok(Stmt::Block(self.parse_block()?));
+            let before = self.functions;
+            let body = self.parse_block()?;
+            return Ok(if self.loops > 0 && self.functions > before {
+                fresh_block(body)
+            } else {
+                Stmt::Block(body)
+            });
         }
         if self.at_punct(Punct::Semicolon) {
             self.bump();
@@ -207,7 +221,7 @@ impl Parser {
                 self.expect_punct(Punct::LParen)?;
                 let test = self.parse_expression()?;
                 self.expect_punct(Punct::RParen)?;
-                let body = self.parse_statement()?;
+                let body = self.parse_loop_body()?;
                 Ok(Stmt::While {
                     test,
                     body: Box::new(body),
@@ -215,7 +229,7 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::Do) => {
                 self.bump();
-                let body = self.parse_statement()?;
+                let body = self.parse_loop_body()?;
                 self.expect_kw(Keyword::While)?;
                 self.expect_punct(Punct::LParen)?;
                 let test = self.parse_expression()?;
@@ -265,7 +279,7 @@ impl Parser {
                 self.expect_punct(Punct::LParen)?;
                 let object = self.parse_expression()?;
                 self.expect_punct(Punct::RParen)?;
-                let body = self.parse_statement()?;
+                let body = self.parse_loop_body()?;
                 Ok(Stmt::With {
                     object,
                     body: Box::new(body),
@@ -415,6 +429,7 @@ impl Parser {
     // shortcut: leaving early does not call the iterator's `return`.
     fn parse_for_await(&mut self) -> Result<Stmt, JsError> {
         self.bump();
+        let before = self.functions;
         self.saw_await = true;
         self.expect_punct(Punct::LParen)?;
         let kind = match self.current_kind() {
@@ -435,7 +450,7 @@ impl Parser {
         self.bump();
         let source = self.parse_assignment()?;
         self.expect_punct(Punct::RParen)?;
-        let body = self.parse_statement()?;
+        let body = self.parse_loop_body()?;
 
         let iterator = || Expr::Ident(String::from("@@it"));
         let step = || Expr::Ident(String::from("@@step"));
@@ -482,13 +497,25 @@ impl Parser {
                     op: UnaryOp::Not,
                     arg: Box::new(property(advance, "done")),
                 },
-                body: Box::new(Stmt::Block(vec![bind, body])),
+                body: Box::new(if self.functions > before {
+                    fresh_block(vec![bind, body])
+                } else {
+                    Stmt::Block(vec![bind, body])
+                }),
             },
         ]))
     }
 
+    fn parse_loop_body(&mut self) -> Result<Stmt, JsError> {
+        self.loops += 1;
+        let body = self.parse_statement();
+        self.loops -= 1;
+        body
+    }
+
     fn parse_for(&mut self) -> Result<Stmt, JsError> {
         self.bump();
+        let before = self.functions;
         if self.at_kw(Keyword::Await) {
             return self.parse_for_await();
         }
@@ -508,12 +535,13 @@ impl Parser {
                 Some(self.parse_expression()?)
             };
             self.expect_punct(Punct::RParen)?;
-            let body = self.parse_statement()?;
+            let body = self.parse_loop_body()?;
             return Ok(Stmt::For {
                 init: None,
                 test,
                 update,
                 body: Box::new(body),
+                closures: self.functions > before,
             });
         }
 
@@ -545,7 +573,7 @@ impl Parser {
                     self.parse_expression()?
                 };
                 self.expect_punct(Punct::RParen)?;
-                let body = self.parse_statement()?;
+                let body = self.parse_loop_body()?;
                 return Ok(Stmt::ForInOf {
                     left: ForInit::Var(VarDecl {
                         kind,
@@ -554,6 +582,7 @@ impl Parser {
                     right,
                     of,
                     body: Box::new(body),
+                    closures: self.functions > before,
                 });
             }
             let mut decls = vec![first_decl];
@@ -581,12 +610,13 @@ impl Parser {
                     self.parse_expression()?
                 };
                 self.expect_punct(Punct::RParen)?;
-                let body = self.parse_statement()?;
+                let body = self.parse_loop_body()?;
                 return Ok(Stmt::ForInOf {
                     left: ForInit::Expr(expr),
                     right,
                     of,
                     body: Box::new(body),
+                    closures: self.functions > before,
                 });
             }
             ForInit::Expr(expr)
@@ -605,12 +635,13 @@ impl Parser {
             Some(self.parse_expression()?)
         };
         self.expect_punct(Punct::RParen)?;
-        let body = self.parse_statement()?;
+        let body = self.parse_loop_body()?;
         Ok(Stmt::For {
             init: Some(init),
             test,
             update,
             body: Box::new(body),
+            closures: self.functions > before,
         })
     }
 
@@ -686,6 +717,7 @@ impl Parser {
 
     fn parse_class(&mut self, is_declaration: bool) -> Result<Class, JsError> {
         self.bump();
+        self.functions += 1;
         let name = if let TokenKind::Ident(n) = self.current_kind() {
             self.bump();
             Some(n)
@@ -725,7 +757,11 @@ impl Parser {
                 continue;
             }
             let mut is_static = false;
-            if self.at_ident("static") && self.starts_property_key(1) && !self.at(1).nl_before {
+            if self.at_ident("static")
+                && !self.at(1).nl_before
+                && (self.starts_property_key(1)
+                    || matches!(&self.at(1).kind, TokenKind::Punct(Punct::Star)))
+            {
                 self.bump();
                 is_static = true;
             }
@@ -842,6 +878,7 @@ impl Parser {
 
     fn parse_function_decl(&mut self, is_async: bool) -> Result<Function, JsError> {
         self.expect_kw(Keyword::Function)?;
+        self.functions += 1;
         let is_generator = self.eat_punct(Punct::Star);
         let name = if let TokenKind::Ident(n) = self.current_kind() {
             self.bump();
@@ -863,6 +900,7 @@ impl Parser {
 
     fn parse_function_expr(&mut self, is_async: bool) -> Result<Function, JsError> {
         self.expect_kw(Keyword::Function)?;
+        self.functions += 1;
         let is_generator = self.eat_punct(Punct::Star);
         let name = if let TokenKind::Ident(n) = self.current_kind() {
             self.bump();
@@ -887,6 +925,7 @@ impl Parser {
         is_async: bool,
         is_generator: bool,
     ) -> Result<Function, JsError> {
+        self.functions += 1;
         let params = self.parse_params()?;
         let body = self.parse_block()?;
         Ok(Function {
@@ -917,6 +956,7 @@ impl Parser {
     }
 
     fn parse_arrow_body(&mut self) -> Result<FunctionBody, JsError> {
+        self.functions += 1;
         if self.at_punct(Punct::LBrace) {
             Ok(FunctionBody::Block(self.parse_block()?))
         } else {
@@ -1273,6 +1313,7 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, JsError> {
         let mut expr = self.parse_primary()?;
+        let mut chain = false;
         loop {
             if self.at_punct(Punct::Dot) {
                 self.bump();
@@ -1300,6 +1341,7 @@ impl Parser {
                 };
             } else if self.at_punct(Punct::OptChain) {
                 self.bump();
+                chain = true;
                 if self.at_punct(Punct::LParen) {
                     let args = self.parse_arguments()?;
                     expr = Expr::Call {
@@ -1354,7 +1396,11 @@ impl Parser {
                 break;
             }
         }
-        Ok(expr)
+        Ok(if chain {
+            Expr::Chain(Box::new(expr))
+        } else {
+            expr
+        })
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<Argument>, JsError> {
@@ -1494,14 +1540,7 @@ impl Parser {
             if self.expect_property_name()? != "target" {
                 return Err(self.error("expected `new.target`"));
             }
-            // shortcut: `new.target` reads `this.constructor` (right inside
-            // constructors, not undefined in plain calls); track it in the VM
-            // if a page branches on that.
-            return Ok(Expr::Member {
-                object: Box::new(Expr::This),
-                property: MemberProperty::Named(String::from("constructor")),
-                optional: false,
-            });
+            return Ok(Expr::NewTarget);
         }
         let mut callee = self.parse_primary()?;
         loop {
@@ -1580,11 +1619,13 @@ impl Parser {
                     }
                 } else if self.at_ident("async")
                     && !self.at(1).nl_before
-                    && self.starts_property_key(1)
+                    && (self.starts_property_key(1)
+                        || matches!(&self.at(1).kind, TokenKind::Punct(Punct::Star)))
                 {
                     is_async = true;
                     self.bump();
                 }
+                let is_generator = is_generator || (is_async && self.eat_punct(Punct::Star));
                 let key = self.parse_property_key()?;
                 if self.at_punct(Punct::LParen) {
                     let function = self.parse_method_function(is_async, is_generator)?;
@@ -1600,7 +1641,19 @@ impl Parser {
                     if is_async || kind != MethodKind::Method {
                         return Err(self.error("expected `:` or `(`"));
                     }
-                    props.push(ObjectProp::Shorthand(name));
+                    // `({ name = value } = …)`; not valid as a plain literal.
+                    if self.eat_punct(Punct::Assign) {
+                        let value = assign(Expr::Ident(name.clone()), self.parse_assignment()?);
+                        let Stmt::Expr(value) = value else {
+                            return Err(self.error("expected a default value"));
+                        };
+                        props.push(ObjectProp::KeyValue {
+                            key: PropKey::Ident(name),
+                            value,
+                        });
+                    } else {
+                        props.push(ObjectProp::Shorthand(name));
+                    }
                 } else {
                     return Err(self.error("expected `:`"));
                 }
@@ -1615,14 +1668,16 @@ impl Parser {
 
     fn parse_template(&mut self) -> Result<TemplateLiteral, JsError> {
         let mut quasis = Vec::new();
+        let mut raws = Vec::new();
         let mut expressions = Vec::new();
         loop {
-            let (cooked, tail) = match self.current_kind() {
-                TokenKind::Template { cooked, tail } => (cooked, tail),
+            let (cooked, raw, tail) = match self.current_kind() {
+                TokenKind::Template { cooked, raw, tail } => (cooked, raw, tail),
                 _ => return Err(self.error("expected a template chunk")),
             };
             self.bump();
             quasis.push(cooked);
+            raws.push(raw);
             if tail {
                 break;
             }
@@ -1634,10 +1689,25 @@ impl Parser {
         }
         Ok(TemplateLiteral {
             quasis,
+            raws,
             expressions,
         })
     }
 }
+
+/// A block of a loop that contains functions.
+fn fresh_block(body: Vec<Stmt>) -> Stmt {
+    let lexical = body.iter().any(|statement| {
+        matches!(statement, Stmt::Class(_))
+            || matches!(statement, Stmt::Var(declaration) if declaration.kind != VarKind::Var)
+    });
+    if lexical {
+        Stmt::FreshBlock(body)
+    } else {
+        Stmt::Block(body)
+    }
+}
+
 /// A field or static block, kept as a function so that `this` binds.
 fn class_initialiser(is_static: bool, key: PropKey, body: Vec<Stmt>) -> ClassMember {
     ClassMember {

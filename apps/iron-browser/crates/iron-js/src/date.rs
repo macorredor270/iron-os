@@ -354,9 +354,9 @@ fn from_arguments(engine: &mut Engine, args: &[Value]) -> Result<f64, JsError> {
     Ok(time_from(date))
 }
 
-pub fn constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+pub fn constructor(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
     // Called without `new`, it is the current time as text.
-    if matches!(this, Value::Undefined) {
+    if engine.new_target.is_none() {
         return Ok(Value::str(&to_text(engine.now_ms() as f64)));
     }
     let time = match args {

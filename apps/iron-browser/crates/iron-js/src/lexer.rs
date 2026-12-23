@@ -325,6 +325,8 @@ pub enum TokenKind {
     /// a backtick and false for the one that ends with `${`.
     Template {
         cooked: String,
+        /// The text as written.
+        raw: String,
         tail: bool,
     },
     /// Operator or punctuation.
@@ -715,115 +717,58 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let mut value = 0.0f64;
-        let mut digits = 0usize;
-        let mut frac_digits = 0i32;
-        let mut last_sep = false;
-
-        while let Some(c) = self.peek() {
-            if c == '_' {
-                if digits == 0 || last_sep {
-                    return Err(self.error("invalid numeric separator"));
-                }
-                last_sep = true;
-                self.bump();
-                continue;
-            }
-            if c.is_ascii_digit() {
-                value = value * 10.0 + (c as u32 - '0' as u32) as f64;
-                digits += 1;
-                last_sep = false;
-                self.bump();
-            } else {
-                break;
-            }
-        }
-
+        let start = self.pos;
+        let mut digits = self.skip_digits()?;
         if self.peek() == Some('.') {
             self.bump();
-            while let Some(c) = self.peek() {
-                if c == '_' {
-                    if digits == 0 || last_sep {
-                        return Err(self.error("invalid numeric separator"));
-                    }
-                    last_sep = true;
-                    self.bump();
-                    continue;
-                }
-                if c.is_ascii_digit() {
-                    value = value * 10.0 + (c as u32 - '0' as u32) as f64;
-                    digits += 1;
-                    frac_digits += 1;
-                    last_sep = false;
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
+            digits += self.skip_digits()?;
         }
-
-        if digits == 0 || last_sep {
+        if digits == 0 {
             return Err(self.error("invalid numeric literal"));
         }
-
-        let mut exponent = 0i32;
-        if matches!(self.peek(), Some('e') | Some('E')) {
-            let save_pos = self.pos;
-            let save_line = self.line;
-            let save_column = self.column;
+        let signed = matches!(self.peek_at(1), Some('+' | '-'));
+        let after = self.peek_at(if signed { 2 } else { 1 });
+        if matches!(self.peek(), Some('e' | 'E')) && after.is_some_and(|c| c.is_ascii_digit()) {
             self.bump();
-            let mut negative = false;
-            match self.peek() {
-                Some('-') => {
-                    negative = true;
-                    self.bump();
-                }
-                Some('+') => {
-                    self.bump();
-                }
-                _ => {}
+            if signed {
+                self.bump();
             }
-            let mut exp_digits = 0usize;
-            let mut exp_sep = false;
-            let mut bad_sep = false;
-            while let Some(c) = self.peek() {
-                if c == '_' {
-                    if exp_digits == 0 || exp_sep {
-                        bad_sep = true;
-                    }
-                    exp_sep = true;
-                    self.bump();
-                    continue;
-                }
-                if c.is_ascii_digit() {
-                    exponent = (exponent * 10 + (c as i32 - '0' as i32)).min(1_000_000);
-                    exp_digits += 1;
-                    exp_sep = false;
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-            if exp_digits == 0 || exp_sep || bad_sep {
-                // Not an exponent after all: `1e` is a syntax error reported by
-                // the trailing identifier check below.
-                self.pos = save_pos;
-                self.line = save_line;
-                self.column = save_column;
-                exponent = 0;
-            } else if negative {
-                exponent = -exponent;
-            }
+            self.skip_digits()?;
         }
-
+        let end = self.pos;
         if let Some(c) = self.peek()
             && is_ident_start(c)
             && c != 'n'
         {
             return Err(self.error("identifier starts immediately after numeric literal"));
         }
+        let text: String = self.src[start..end].chars().filter(|c| *c != '_').collect();
+        text.parse()
+            .map_err(|_| self.error("invalid numeric literal"))
+    }
 
-        Ok(mul_pow10(value, exponent - frac_digits))
+    /// Goes past decimal digits and the separators between them.
+    fn skip_digits(&mut self) -> Result<usize, JsError> {
+        let mut digits = 0;
+        let mut separator = false;
+        while let Some(c) = self.peek() {
+            match c {
+                '_' if digits == 0 || separator => {
+                    return Err(self.error("invalid numeric separator"));
+                }
+                '_' => separator = true,
+                '0'..='9' => {
+                    digits += 1;
+                    separator = false;
+                }
+                _ => break,
+            }
+            self.bump();
+        }
+        if separator {
+            return Err(self.error("invalid numeric separator"));
+        }
+        Ok(digits)
     }
 
     // ----------------------------------------------------------------- strings
@@ -1005,7 +950,9 @@ impl<'a> Lexer<'a> {
     /// that closes a substitution.
     fn lex_template_chunk(&mut self) -> Result<TokenKind, JsError> {
         let mut codepoints = Vec::new();
+        let start = self.pos;
         loop {
+            let end = self.pos;
             let c = match self.peek() {
                 Some(c) => c,
                 None => return Err(self.error("unterminated template literal")),
@@ -1015,6 +962,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     return Ok(TokenKind::Template {
                         cooked: codepoints_to_string(codepoints),
+                        raw: self.src[start..end].replace("\r\n", "\n"),
                         tail: true,
                     });
                 }
@@ -1024,6 +972,7 @@ impl<'a> Lexer<'a> {
                     self.brace_stack.push(b'$');
                     return Ok(TokenKind::Template {
                         cooked: codepoints_to_string(codepoints),
+                        raw: self.src[start..end].replace("\r\n", "\n"),
                         tail: false,
                     });
                 }
@@ -1371,31 +1320,6 @@ fn codepoints_to_string(codepoints: Vec<u32>) -> String {
     out
 }
 
-/// `value * 10^exponent`, without `libm` or `std`.
-fn mul_pow10(value: f64, mut exponent: i32) -> f64 {
-    if exponent == 0 {
-        return value;
-    }
-    let negative = exponent < 0;
-    if negative {
-        exponent = -exponent;
-    }
-    let mut factor = 10.0f64;
-    let mut scale = 1.0f64;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            scale *= factor;
-        }
-        factor *= factor;
-        exponent >>= 1;
-    }
-    if negative {
-        value / scale
-    } else {
-        value * scale
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1493,16 +1417,19 @@ mod tests {
             vec![
                 TokenKind::Template {
                     cooked: String::from("a"),
+                    raw: String::from("a"),
                     tail: false
                 },
                 ident("b"),
                 TokenKind::Template {
                     cooked: String::from("c"),
+                    raw: String::from("c"),
                     tail: false
                 },
                 ident("d"),
                 TokenKind::Template {
                     cooked: String::from("e"),
+                    raw: String::from("e"),
                     tail: true
                 },
                 TokenKind::Eof,
@@ -1517,6 +1444,7 @@ mod tests {
             vec![
                 TokenKind::Template {
                     cooked: String::from("x"),
+                    raw: String::from("x"),
                     tail: false
                 },
                 punct(Punct::LBrace),
@@ -1528,6 +1456,7 @@ mod tests {
                 ident("a"),
                 TokenKind::Template {
                     cooked: String::from("y"),
+                    raw: String::from("y"),
                     tail: true
                 },
                 TokenKind::Eof,

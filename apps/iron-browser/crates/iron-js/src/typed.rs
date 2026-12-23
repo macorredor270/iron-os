@@ -118,7 +118,6 @@ pub struct Typed {
     pub len: usize,
     pub buffer: ObjId,
     pub proto: ObjId,
-    pub props: Vec<(String, Value)>,
 }
 
 impl Typed {
@@ -259,7 +258,6 @@ fn alloc_view(
             len,
             buffer,
             proto,
-            props: Vec::new(),
         })));
     Ok(Value::Object(id))
 }
@@ -327,7 +325,7 @@ fn construct(engine: &mut Engine, kind: Kind, args: &[Value]) -> Result<Value, J
                 engine.heap().get_property(id, "@@iterator"),
                 Value::Undefined
             ) {
-                crate::stdlib::list_of(engine, &source)
+                crate::stdlib::list_of(engine, &source)?
             } else {
                 engine.iterate_values(&source)?
             };
@@ -446,7 +444,7 @@ fn set(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let target = typed(e, &this)?;
     let offset = index_of(e, &argument(args, 1))?;
     // Read first: source and target may share bytes.
-    let values = crate::stdlib::list_of(e, &argument(args, 0));
+    let values = crate::stdlib::list_of(e, &argument(args, 0))?;
     if offset
         .checked_add(values.len())
         .is_none_or(|n| n > target.len)
@@ -552,6 +550,13 @@ fn filter(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError>
     from_values(e, view.kind, &out)
 }
 
+/// The getter behind `Object.prototype.toString.call(new Uint8Array())`.
+pub(crate) fn kind_name(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let kind = typed(e, &this).map(|view| view.kind);
+    let known = KINDS.iter().find(|known| kind == Ok(known.0));
+    Ok(known.map_or(Value::Undefined, |known| Value::str(known.1)))
+}
+
 pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
     ("set", set),
     ("subarray", subarray),
@@ -564,7 +569,7 @@ pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
 ];
 
 /// The array methods that only read, which typed arrays share.
-pub(crate) const SHARED: [&str; 16] = [
+pub(crate) const SHARED: [&str; 19] = [
     "join",
     "indexOf",
     "lastIndexOf",
@@ -574,6 +579,9 @@ pub(crate) const SHARED: [&str; 16] = [
     "reduceRight",
     "find",
     "findIndex",
+    "findLast",
+    "findLastIndex",
+    "toLocaleString",
     "some",
     "every",
     "at",

@@ -11,6 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 
 use alloc::vec::Vec;
@@ -21,11 +22,14 @@ use crate::bytecode::{Chunk, FunctionProto, Op};
 
 struct Scope {
     names: Vec<(String, u16)>,
-    /// Names declared with `let`/`const` here: they start in the TDZ.
+    /// `let`/`const` names whose declaration has not been compiled yet: reading
+    /// one may find it in the TDZ. After it, no check is needed.
     lets: Vec<String>,
     is_function: bool,
     /// This scope is backed by a real environment at run time.
     is_env: bool,
+    /// Something in this function reads its `arguments`.
+    uses_arguments: bool,
 }
 
 struct LoopContext {
@@ -41,6 +45,8 @@ struct LoopContext {
     /// `finally` blocks (and handlers) active when the loop was entered.
     finalizer_depth: usize,
     handler_depth: usize,
+    /// The iterator of a `for…of`: its slot, and the environments active there.
+    iterator: Option<(u16, u16)>,
 }
 
 enum Resolved {
@@ -65,14 +71,26 @@ pub struct Compiler {
     program_result: Option<u16>,
     /// Label of the loop about to be compiled (`out: for (…)`).
     pending_label: Option<String>,
+    /// Name for the anonymous function or class about to be compiled.
+    pending_name: Option<String>,
+    /// The function about to be compiled is a declaration: its name belongs to
+    /// the scope around it.
+    is_declaration: bool,
+    /// Where a nullish value leaves the optional chains being compiled, with
+    /// one value on the stack or with two.
+    chains: Vec<[Vec<usize>; 2]>,
     /// Whether this code runs in strict mode.
     strict: bool,
+    /// The function being compiled is an `async function*`.
+    async_generator: bool,
     /// Iteration environments currently active in this function.
     env_layers: u16,
     /// Slots of this function that hold `let`/`const` bindings.
     let_slots: Vec<u16>,
-    /// Script-level `let`/`const` names (they live as globals, in the TDZ).
-    program_lets: Vec<String>,
+    /// The class being compiled has fields, which its constructor creates.
+    has_fields: bool,
+    /// The next function creates the fields before anything else.
+    fields_first: bool,
     /// A module's imported bindings, read from their exporter at each use.
     imports: BTreeMap<String, (usize, Option<String>)>,
 }
@@ -84,16 +102,21 @@ impl Compiler {
             scopes: Vec::new(),
             loops: Vec::new(),
             finalizers: Vec::new(),
+            async_generator: false,
             handler_depth: 0,
             chunk: Chunk::default(),
             slot_count: 0,
             temp_counter: 0,
             program_result: None,
             pending_label: None,
+            pending_name: None,
+            is_declaration: false,
+            chains: Vec::new(),
             strict: false,
             env_layers: 0,
             let_slots: Vec::new(),
-            program_lets: Vec::new(),
+            has_fields: false,
+            fields_first: false,
         }
     }
 
@@ -103,29 +126,38 @@ impl Compiler {
         let program = Program {
             body: alloc::vec![Stmt::Expr(Expr::Function(Box::new(module.function)))],
         };
-        Compiler::compile_with(&program, module.imports)
+        Compiler::compile_with(&program, module.imports, true)
     }
 
     pub fn compile_program(program: &Program) -> Result<Chunk, JsError> {
-        Compiler::compile_with(program, BTreeMap::new())
+        Compiler::compile_with(program, BTreeMap::new(), has_use_strict(&program.body))
     }
 
     fn compile_with(
         program: &Program,
         imports: BTreeMap<String, (usize, Option<String>)>,
+        strict: bool,
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
         compiler.imports = imports;
+        compiler.strict = strict;
         compiler.scopes.push(Scope {
             names: Vec::new(),
             lets: Vec::new(),
             is_function: true,
             is_env: false,
+            uses_arguments: false,
         });
         // Slot 0 is `this`, as in a function: at the top level of a classic
         // script it is the page's `window` (set by the host through
         // `Engine::set_global_this`).
         compiler.declare("this");
+        compiler.hoist_vars(&program.body);
+        for (name, _) in compiler.scopes[0].names.split_off(1) {
+            let index = compiler.chunk.string(&name);
+            compiler.chunk.push(Op::DeclareGlobal(index));
+        }
+        compiler.slot_count = 1;
         compiler.statements(&program.body)?;
         if let Some(slot) = compiler.program_result {
             compiler.chunk.push(Op::GetLocal(slot));
@@ -146,6 +178,7 @@ impl Compiler {
             lets: Vec::new(),
             is_function: false,
             is_env: false,
+            uses_arguments: false,
         });
     }
 
@@ -179,19 +212,14 @@ impl Compiler {
                     self.declare_var_pattern(&declarator.pattern);
                 }
             }
-            // Function and class names too, also inside blocks: a function
-            // compiled earlier must not resolve them as globals.
+            // Function names too, also inside blocks: a function compiled
+            // earlier must not resolve them as globals.
             Stmt::Function(function) => {
                 if let Some(name) = &function.name {
                     self.declare_var(name);
                 }
             }
-            Stmt::Class(class) => {
-                if let Some(name) = &class.name {
-                    self.declare_var(name);
-                }
-            }
-            Stmt::Block(body) => self.hoist_vars(body),
+            Stmt::Block(body) | Stmt::FreshBlock(body) => self.hoist_vars(body),
             Stmt::If {
                 consequent,
                 alternate,
@@ -309,7 +337,7 @@ impl Compiler {
                 return scope.lets.iter().any(|own| own == name);
             }
         }
-        self.program_lets.iter().any(|own| own == name)
+        false
     }
 
     /// A scope the VM backs with a new environment (loop iterations).
@@ -319,6 +347,7 @@ impl Compiler {
             lets: Vec::new(),
             is_function: false,
             is_env: true,
+            uses_arguments: false,
         });
     }
 
@@ -328,6 +357,7 @@ impl Compiler {
             lets: Vec::new(),
             is_function: true,
             is_env: false,
+            uses_arguments: false,
         });
     }
 
@@ -405,9 +435,19 @@ impl Compiler {
     }
 
     fn statements(&mut self, body: &[Stmt]) -> Result<(), JsError> {
-        // `var`, `let` and function declarations exist before the first
-        // statement: `var` initialised, `let`/`const` in the TDZ.
+        // Declarations exist before the first statement: `var` initialised,
+        // `let`, `const` and `class` in the TDZ.
         for statement in body {
+            if let Stmt::Class(class) = statement
+                && let Some(name) = &class.name
+            {
+                if self.scopes.len() == 1 {
+                    let index = self.chunk.string(name);
+                    self.chunk.push(Op::GlobalTdz(index));
+                } else {
+                    self.declare_let(name);
+                }
+            }
             if let Stmt::Var(declaration) = statement {
                 for declarator in &declaration.decls {
                     if declaration.kind == VarKind::Var {
@@ -425,9 +465,6 @@ impl Compiler {
                         if let Pattern::Ident(name) = &declarator.pattern {
                             let index = self.chunk.string(name);
                             self.chunk.push(Op::GlobalTdz(index));
-                            if !self.program_lets.iter().any(|own| own == name) {
-                                self.program_lets.push(name.clone());
-                            }
                         }
                     } else {
                         self.declare_pattern_lets(&declarator.pattern);
@@ -458,7 +495,27 @@ impl Compiler {
                 self.pop_scope();
                 result
             }
+            Stmt::FreshBlock(body) => {
+                let spec_index = self.chunk.loop_envs.len();
+                self.chunk.loop_envs.push(crate::bytecode::LoopEnv {
+                    start: self.slot_count,
+                    end: 0,
+                    copy: Vec::new(),
+                });
+                self.push_env_block();
+                self.chunk.push(Op::LoopEnter(spec_index as u32));
+                self.env_layers += 1;
+                self.statements(body)?;
+                self.env_layers -= 1;
+                self.chunk.push(Op::LoopExit);
+                self.chunk.loop_envs[spec_index].end = self.slot_count;
+                self.pop_scope();
+                Ok(())
+            }
             Stmt::Expr(expr) => {
+                if self.scopes.len() > 1 {
+                    return self.effect(expr);
+                }
                 self.expression(expr)?;
                 if self.scopes.len() == 1 {
                     let slot = match self.program_result {
@@ -480,6 +537,7 @@ impl Compiler {
                     .name
                     .clone()
                     .ok_or_else(|| JsError::new("anonymous function declaration", 0, 0))?;
+                self.is_declaration = true;
                 let proto = self.compile_function(function)?;
                 let index = self.chunk.function(proto);
                 self.chunk.push(Op::MakeClosure(index));
@@ -534,6 +592,7 @@ impl Compiler {
                     own_env: false,
                     finalizer_depth: self.finalizers.len(),
                     handler_depth: self.handler_depth,
+                    iterator: None,
                 });
                 self.statement(body)?;
                 self.chunk.emit_loop(start);
@@ -551,6 +610,7 @@ impl Compiler {
                     own_env: false,
                     finalizer_depth: self.finalizers.len(),
                     handler_depth: self.handler_depth,
+                    iterator: None,
                 });
                 self.statement(body)?;
                 let continue_target = self.chunk.len();
@@ -568,16 +628,10 @@ impl Compiler {
                 test,
                 update,
                 body,
+                closures,
             } => {
-                let let_head = matches!(
-                    init,
-                    Some(ForInit::Var(declaration))
-                        if declaration.kind != VarKind::Var
-                            && declaration
-                                .decls
-                                .iter()
-                                .all(|declarator| matches!(declarator.pattern, Pattern::Ident(_)))
-                );
+                let let_head = *closures
+                    && matches!(init, Some(ForInit::Var(declaration)) if declaration.kind != VarKind::Var);
                 if let_head {
                     return self.for_let_loop(init, test, update, body);
                 }
@@ -608,6 +662,7 @@ impl Compiler {
                     own_env: false,
                     finalizer_depth: self.finalizers.len(),
                     handler_depth: self.handler_depth,
+                    iterator: None,
                 });
                 self.statement(body)?;
                 let update_target = self.chunk.len();
@@ -615,8 +670,7 @@ impl Compiler {
                     context.continue_target = Some(update_target);
                 }
                 if let Some(update) = update {
-                    self.expression(update)?;
-                    self.chunk.push(Op::Pop);
+                    self.effect(update)?;
                 }
                 self.chunk.emit_loop(start);
                 match conditional_exit {
@@ -635,18 +689,13 @@ impl Compiler {
                 right,
                 of,
                 body,
+                closures,
             } => {
-                let let_head = matches!(
-                    left,
-                    ForInit::Var(declaration)
-                        if declaration.kind != VarKind::Var
-                            && declaration
-                                .decls
-                                .iter()
-                                .all(|declarator| matches!(declarator.pattern, Pattern::Ident(_)))
-                );
-                if let_head {
-                    self.for_in_of_let(left, right, *of, body)
+                if *closures
+                    && let ForInit::Var(declaration) = left
+                    && declaration.kind != VarKind::Var
+                {
+                    self.for_in_of_let(declaration, right, *of, body)
                 } else {
                     self.for_in_of(left, right, *of, body)
                 }
@@ -656,11 +705,15 @@ impl Compiler {
                     return Err(JsError::new("return outside a function", 0, 0));
                 }
                 match argument {
-                    Some(argument) => self.expression(argument)?,
+                    Some(argument) => {
+                        self.expression(argument)?;
+                        self.await_generated();
+                    }
                     None => {
                         self.chunk.push(Op::Undefined);
                     }
                 }
+                self.close_iterators(0);
                 self.emit_finalizers(0)?;
                 if self.handler_depth > 0 {
                     self.chunk.push(Op::PopHandlers(self.handler_depth as u16));
@@ -677,6 +730,7 @@ impl Compiler {
                 let index = self.find_loop(label.as_deref(), false)?;
                 let finalizer_depth = self.loops[index].finalizer_depth;
                 let handler_depth = self.loops[index].handler_depth;
+                self.close_iterators(index);
                 self.emit_finalizers(finalizer_depth)?;
                 let pop = self.handler_depth.saturating_sub(handler_depth);
                 if pop > 0 {
@@ -694,6 +748,7 @@ impl Compiler {
                 let index = self.find_loop(label.as_deref(), true)?;
                 let finalizer_depth = self.loops[index].finalizer_depth;
                 let handler_depth = self.loops[index].handler_depth;
+                self.close_iterators(index + 1);
                 self.emit_finalizers(finalizer_depth)?;
                 let pop = self.handler_depth.saturating_sub(handler_depth);
                 if pop > 0 {
@@ -739,6 +794,7 @@ impl Compiler {
                     own_env: false,
                     finalizer_depth: self.finalizers.len(),
                     handler_depth: self.handler_depth,
+                    iterator: None,
                 });
                 self.statement(body)?;
                 let exit = self.chunk.len();
@@ -774,14 +830,15 @@ impl Compiler {
     /// environment each iteration, so closures keep that iteration's value.
     fn for_in_of_let(
         &mut self,
-        left: &ForInit,
+        declaration: &VarDecl,
         right: &Expr,
         of: bool,
         body: &Stmt,
     ) -> Result<(), JsError> {
         let spec_index = self.chunk.loop_envs.len() as u32;
         self.chunk.loop_envs.push(crate::bytecode::LoopEnv {
-            size: 0,
+            start: self.slot_count,
+            end: 0,
             copy: Vec::new(),
         });
         self.push_env_block();
@@ -795,19 +852,11 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(iter));
         self.chunk.push(Op::Pop);
 
-        let declaration = match left {
-            ForInit::Var(declaration) => declaration,
-            ForInit::Expr(_) => return Err(JsError::new("invalid for-in declaration", 0, 0)),
+        let Some(pattern) = declaration.decls.first().map(|first| &first.pattern) else {
+            return Err(JsError::new("invalid for-in declaration", 0, 0));
         };
-        let name = match declaration
-            .decls
-            .first()
-            .map(|declarator| &declarator.pattern)
-        {
-            Some(Pattern::Ident(name)) => name.clone(),
-            _ => return Err(JsError::new("invalid for-in declaration", 0, 0)),
-        };
-        let slot = self.declare_let(&name);
+        self.declare_pattern_lets(pattern);
+        let value = self.temporary();
 
         self.loops.push(LoopContext {
             label: self.pending_label.take(),
@@ -819,6 +868,7 @@ impl Compiler {
             own_env: true,
             finalizer_depth: self.finalizers.len(),
             handler_depth: self.handler_depth,
+            iterator: of.then_some((iter, self.env_layers + 1)),
         });
         self.env_layers += 1;
 
@@ -831,8 +881,9 @@ impl Compiler {
         } else {
             Op::ForInNext(iter, 0)
         });
-        self.chunk.push(Op::SetLocal(slot));
+        self.chunk.push(Op::SetLocal(value));
         self.chunk.push(Op::Pop);
+        self.destructure(pattern, value)?;
         self.statement(body)?;
         if let Some(context) = self.loops.last_mut() {
             context.continue_target = Some(step);
@@ -843,10 +894,10 @@ impl Compiler {
         self.patch_to(done, exit_label);
         self.chunk.push(Op::LoopExit);
         self.env_layers -= 1;
-        let size = self.slot_count;
+        let end = self.slot_count;
         if let Some(spec) = self.chunk.loop_envs.get_mut(spec_index as usize) {
-            spec.size = size;
-            spec.copy = alloc::vec![(slot, slot), (iter, iter)];
+            spec.end = end;
+            spec.copy = alloc::vec![(iter, iter)];
         }
         let unreachable = self.chunk.emit_jump(Op::Jump(0));
         self.close_loop(unreachable, false)?;
@@ -865,7 +916,8 @@ impl Compiler {
     ) -> Result<(), JsError> {
         let spec_index = self.chunk.loop_envs.len() as u32;
         self.chunk.loop_envs.push(crate::bytecode::LoopEnv {
-            size: 0,
+            start: self.slot_count,
+            end: 0,
             copy: Vec::new(),
         });
 
@@ -891,6 +943,7 @@ impl Compiler {
             own_env: true,
             finalizer_depth: self.finalizers.len(),
             handler_depth: self.handler_depth,
+            iterator: None,
         });
         self.env_layers += 1;
         self.statement(body)?;
@@ -900,14 +953,14 @@ impl Compiler {
         }
         self.chunk.push(Op::LoopNext(spec_index));
         if let Some(update) = update {
-            self.expression(update)?;
-            self.chunk.push(Op::Pop);
+            self.effect(update)?;
         }
         self.chunk.emit_loop(start);
 
         let exit_label = self.chunk.len();
         if let Some(exit) = conditional_exit {
             self.patch_to(exit, exit_label);
+            self.chunk.push(Op::Pop);
         }
         self.chunk.push(Op::LoopExit);
         self.env_layers -= 1;
@@ -919,9 +972,9 @@ impl Compiler {
             .last()
             .map(|scope| scope.names.iter().map(|(_, slot)| *slot).collect())
             .unwrap_or_default();
-        let size = self.slot_count;
+        let end = self.slot_count;
         if let Some(spec) = self.chunk.loop_envs.get_mut(spec_index as usize) {
-            spec.size = size;
+            spec.end = end;
             spec.copy = slots.iter().map(|slot| (*slot, *slot)).collect();
         }
         self.close_loop(unreachable, false)?;
@@ -931,6 +984,11 @@ impl Compiler {
 
     fn close_loop(&mut self, exit: usize, conditional: bool) -> Result<(), JsError> {
         let context = self.loops.pop().expect("loop context");
+        if conditional {
+            // The test jumped here with its value still on the stack.
+            self.chunk.patch_jump(exit);
+            self.chunk.push(Op::Pop);
+        }
         let target = self.chunk.len();
         for position in context.breaks {
             self.patch_to(position, target);
@@ -941,9 +999,7 @@ impl Compiler {
                 None => return Err(JsError::new("`continue` outside a loop", 0, 0)),
             }
         }
-        if conditional {
-            self.chunk.patch_jump(exit);
-        } else {
+        if !conditional {
             self.patch_to(exit, target);
         }
         Ok(())
@@ -982,6 +1038,16 @@ impl Compiler {
     /// Store the value on top of the stack into `name`, leaving it there. At
     /// script level the binding is a global, so it outlives the script.
     fn store_binding(&mut self, name: &str) {
+        if let Some(resolved) = self.resolve_here(name) {
+            self.store_resolved(&resolved, name);
+            for scope in self.scopes.iter_mut().rev() {
+                if scope.names.iter().any(|(own, _)| own == name) {
+                    scope.lets.retain(|own| own != name);
+                    break;
+                }
+            }
+            return;
+        }
         let function_scope = self
             .scopes
             .iter()
@@ -991,9 +1057,39 @@ impl Compiler {
             let index = self.chunk.string(name);
             self.chunk.push(Op::DefineGlobal(index));
         } else {
-            let slot = self.declare_var(name);
-            self.chunk.push(Op::SetLocal(slot));
+            self.declare_var(name);
+            let resolved = self.resolve(name);
+            self.store_resolved(&resolved, name);
         }
+    }
+
+    /// `name`, if the function being compiled declares it.
+    fn resolve_here(&self, name: &str) -> Option<Resolved> {
+        let mut hops = 0;
+        for scope in self.scopes.iter().rev() {
+            if let Some((_, slot)) = scope.names.iter().rev().find(|(own, _)| own == name) {
+                return Some(match hops {
+                    0 => Resolved::Local(*slot),
+                    _ => Resolved::Outer(hops, *slot),
+                });
+            }
+            if scope.is_function {
+                return None;
+            }
+            hops += u16::from(scope.is_env);
+        }
+        None
+    }
+
+    /// An expression whose value, when it is a nameless function, takes `name`.
+    fn named(&mut self, value: &Expr, name: &str) -> Result<(), JsError> {
+        let nameless = match value {
+            Expr::Function(function) => function.name.is_none(),
+            Expr::Class(class) => class.name.is_none(),
+            _ => false,
+        };
+        self.pending_name = nameless.then(|| String::from(name));
+        self.expression(value)
     }
 
     fn var_declaration(&mut self, declaration: &VarDecl) -> Result<(), JsError> {
@@ -1006,17 +1102,12 @@ impl Compiler {
             match &declarator.pattern {
                 Pattern::Ident(name) => {
                     match &declarator.init {
-                        Some(init) => self.expression(init)?,
+                        Some(init) => self.named(init, name)?,
                         None => {
                             self.chunk.push(Op::Undefined);
                         }
                     }
-                    if declaration.kind == VarKind::Var || self.scopes.len() == 1 {
-                        self.store_binding(name);
-                    } else {
-                        let slot = self.declare_let(name);
-                        self.chunk.push(Op::SetLocal(slot));
-                    }
+                    self.store_binding(name);
                     self.chunk.push(Op::Pop);
                 }
                 pattern => {
@@ -1038,6 +1129,24 @@ impl Compiler {
 
     // --------------------------------------------------------------- patterns
 
+    /// An array with the items a pattern takes from the iterable in `source`:
+    /// all of them when it ends in a rest element.
+    fn items(&mut self, source: u16, count: usize, rest: bool) -> u16 {
+        let list = self.temporary();
+        if rest {
+            self.chunk.push(Op::NewArray);
+        }
+        self.chunk.push(Op::GetLocal(source));
+        self.chunk.push(if rest {
+            Op::ArrayPushSpread
+        } else {
+            Op::IterTake(count as u16)
+        });
+        self.chunk.push(Op::SetLocal(list));
+        self.chunk.push(Op::Pop);
+        list
+    }
+
     fn destructure(&mut self, pattern: &Pattern, source: u16) -> Result<(), JsError> {
         match pattern {
             Pattern::Ident(name) => {
@@ -1053,7 +1162,10 @@ impl Compiler {
                 self.chunk.push(Op::StrictEq);
                 let skip = self.chunk.emit_jump(Op::JumpIfFalse(0));
                 self.chunk.push(Op::Pop);
-                self.expression(value)?;
+                match &**target {
+                    Pattern::Ident(name) => self.named(value, name)?,
+                    _ => self.expression(value)?,
+                }
                 self.chunk.push(Op::SetLocal(use_default));
                 self.chunk.push(Op::Pop);
                 self.destructure(target, use_default)?;
@@ -1064,21 +1176,14 @@ impl Compiler {
                 self.chunk.patch_jump(end);
             }
             Pattern::Array(elements) => {
-                // Any iterable (a `Set`, `map.entries()`) is spread first.
-                let list = self.temporary();
-                self.chunk.push(Op::NewArray);
-                self.chunk.push(Op::GetLocal(source));
-                self.chunk.push(Op::ArrayPushSpread);
-                self.chunk.push(Op::SetLocal(list));
-                self.chunk.push(Op::Pop);
-                let source = list;
+                let rest = matches!(elements.last(), Some(Some(Pattern::Rest(_))));
+                let source = self.items(source, elements.len(), rest);
                 for (index, element) in elements.iter().enumerate() {
                     let element = match element {
                         Some(element) => element,
                         None => continue,
                     };
                     if let Pattern::Rest(inner) = element {
-                        // The rest is `source.slice(index)`.
                         let slot = self.temporary();
                         self.chunk.push(Op::GetLocal(source));
                         self.chunk.push(Op::Dup);
@@ -1131,12 +1236,7 @@ impl Compiler {
                                     };
                                     self.destructure(&pattern, slot)?;
                                 }
-                                None => {
-                                    let target = self.declare(name);
-                                    self.chunk.push(Op::GetLocal(slot));
-                                    self.chunk.push(Op::SetLocal(target));
-                                    self.chunk.push(Op::Pop);
-                                }
+                                None => self.destructure(&Pattern::Ident(name.clone()), slot)?,
                             }
                         }
                         ObjectPatternProp::Rest(name) => {
@@ -1195,6 +1295,7 @@ impl Compiler {
             own_env: false,
             finalizer_depth: self.finalizers.len(),
             handler_depth: self.handler_depth,
+            iterator: of.then_some((iter, self.env_layers)),
         });
         let step = self.chunk.len();
         let done = self.chunk.emit_jump(if of {
@@ -1209,22 +1310,10 @@ impl Compiler {
         match left {
             ForInit::Var(declaration) => {
                 if let Some(declarator) = declaration.decls.first() {
-                    match &declarator.pattern {
-                        Pattern::Ident(name) => {
-                            let slot = if declaration.kind == VarKind::Var {
-                                match self.resolve(name) {
-                                    Resolved::Local(slot) => slot,
-                                    _ => self.declare(name),
-                                }
-                            } else {
-                                self.declare_let(name)
-                            };
-                            self.chunk.push(Op::GetLocal(value));
-                            self.chunk.push(Op::SetLocal(slot));
-                            self.chunk.push(Op::Pop);
-                        }
-                        pattern => self.destructure(pattern, value)?,
+                    if declaration.kind != VarKind::Var {
+                        self.declare_pattern_lets(&declarator.pattern);
                     }
+                    self.destructure(&declarator.pattern, value)?;
                 }
             }
             ForInit::Expr(target) => self.assign_expression(target, value)?,
@@ -1235,7 +1324,7 @@ impl Compiler {
             context.continue_target = Some(step);
         }
         self.chunk.emit_loop(step);
-        self.close_loop(done, true)?;
+        self.close_loop(done, false)?;
         self.pop_scope();
         Ok(())
     }
@@ -1264,12 +1353,15 @@ impl Compiler {
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
                 self.chunk.push(Op::GetLocal(source));
-                self.chunk.push(self.set_prop_op());
+                let set = member_ops(object).1.unwrap_or(self.set_prop_op());
+                self.chunk.push(set);
                 self.chunk.push(Op::Pop);
                 Ok(())
             }
             // `[a, b.c] = …` and `({x, y: z = 1} = …)`.
             Expr::Array(elements) => {
+                let rest = matches!(elements.last(), Some(Some(Expr::Spread(_))));
+                let source = self.items(source, elements.len(), rest);
                 for (index, element) in elements.iter().enumerate() {
                     let Some(element) = element else { continue };
                     let slot = self.temporary();
@@ -1311,6 +1403,32 @@ impl Compiler {
                             self.chunk.push(Op::Const(key));
                             Expr::Ident(name.clone())
                         }
+                        ObjectProp::Spread(target) => {
+                            // A copy of the source without the keys before.
+                            self.chunk.push(Op::NewObject);
+                            self.chunk.push(Op::Swap);
+                            self.chunk.push(Op::ObjectAssign);
+                            for taken in props {
+                                self.chunk.push(Op::Dup);
+                                match taken {
+                                    ObjectProp::KeyValue { key, .. } => self.push_prop_key(key)?,
+                                    ObjectProp::Shorthand(name) => {
+                                        let key = self.chunk.string(name);
+                                        self.chunk.push(Op::Const(key));
+                                    }
+                                    _ => {
+                                        self.chunk.push(Op::Pop);
+                                        continue;
+                                    }
+                                }
+                                self.chunk.push(Op::Delete);
+                                self.chunk.push(Op::Pop);
+                            }
+                            self.chunk.push(Op::SetLocal(slot));
+                            self.chunk.push(Op::Pop);
+                            self.assign_expression(target, slot)?;
+                            continue;
+                        }
                         _ => return Err(JsError::new("invalid assignment target", 0, 0)),
                     };
                     self.chunk.push(Op::GetProp);
@@ -1343,6 +1461,19 @@ impl Compiler {
                 Ok(())
             }
             _ => Err(JsError::new("invalid assignment target", 0, 0)),
+        }
+    }
+
+    /// Ends the iterators of the loops, from `from` inwards, a jump leaves.
+    // shortcut: an exception that leaves the loop does not end its iterator.
+    fn close_iterators(&mut self, from: usize) {
+        for (slot, layers) in self.loops[from..]
+            .iter()
+            .rev()
+            .filter_map(|context| context.iterator)
+        {
+            let hops = self.env_layers - layers;
+            self.chunk.push(Op::IterClose(hops, slot));
         }
     }
 
@@ -1387,6 +1518,7 @@ impl Compiler {
                 match &handler.param {
                     Some(pattern) => {
                         let thrown = self.temporary();
+                        self.declare_pattern_lets(pattern);
                         self.chunk.push(Op::SetLocal(thrown));
                         self.chunk.push(Op::Pop);
                         self.destructure(pattern, thrown)?;
@@ -1433,6 +1565,7 @@ impl Compiler {
             match &handler.param {
                 Some(pattern) => {
                     let thrown = self.temporary();
+                    self.declare_pattern_lets(pattern);
                     self.chunk.push(Op::SetLocal(thrown));
                     self.chunk.push(Op::Pop);
                     self.destructure(pattern, thrown)?;
@@ -1469,23 +1602,26 @@ impl Compiler {
         discriminant: &Expr,
         cases: &[SwitchCase],
     ) -> Result<(), JsError> {
+        self.push_block();
+        let value = self.temporary();
         self.expression(discriminant)?;
-        let mut case_jumps: Vec<usize> = Vec::new();
-        for case in cases {
-            let jump = match &case.test {
-                Some(test) => {
-                    self.chunk.push(Op::Dup);
-                    self.expression(test)?;
-                    self.chunk.push(Op::StrictEq);
-                    let jump = self.chunk.emit_jump(Op::JumpIfTrue(0));
-                    self.chunk.push(Op::Pop);
-                    jump
-                }
-                None => usize::MAX,
-            };
-            case_jumps.push(jump);
-        }
+        self.chunk.push(Op::SetLocal(value));
         self.chunk.push(Op::Pop);
+        let mut case_jumps: Vec<Option<usize>> = Vec::new();
+        for case in cases {
+            let Some(test) = &case.test else {
+                case_jumps.push(None);
+                continue;
+            };
+            self.chunk.push(Op::GetLocal(value));
+            self.expression(test)?;
+            self.chunk.push(Op::StrictEq);
+            let next = self.chunk.emit_jump(Op::JumpIfFalse(0));
+            self.chunk.push(Op::Pop);
+            case_jumps.push(Some(self.chunk.emit_jump(Op::Jump(0))));
+            self.chunk.patch_jump(next);
+            self.chunk.push(Op::Pop);
+        }
         let no_match = self.chunk.emit_jump(Op::Jump(0));
 
         self.loops.push(LoopContext {
@@ -1498,21 +1634,19 @@ impl Compiler {
             own_env: false,
             finalizer_depth: self.finalizers.len(),
             handler_depth: self.handler_depth,
+            iterator: None,
         });
 
         let mut default_position = None;
         for (index, case) in cases.iter().enumerate() {
             let body_start = self.chunk.len();
-            if case_jumps[index] == usize::MAX {
-                default_position = Some(body_start);
-            } else {
-                self.chunk.patch_jump(case_jumps[index]);
+            match case_jumps[index] {
+                Some(jump) => self.chunk.patch_jump(jump),
+                None => default_position = Some(body_start),
             }
-            self.chunk.push(Op::Pop);
-            self.push_block();
             self.statements(&case.body)?;
-            self.pop_scope();
         }
+        self.pop_scope();
 
         let end = self.chunk.len();
         self.patch_to(no_match, default_position.unwrap_or(end));
@@ -1549,6 +1683,15 @@ impl Compiler {
                 self.chunk.push(Op::Null);
             }
             Expr::Ident(name) => {
+                if name == "arguments"
+                    && let Some(scope) = self
+                        .scopes
+                        .iter_mut()
+                        .rev()
+                        .find(|scope| scope.names.iter().any(|(own, _)| own == "arguments"))
+                {
+                    scope.uses_arguments = true;
+                }
                 if name == "undefined" {
                     self.chunk.push(Op::Undefined);
                 } else {
@@ -1569,9 +1712,30 @@ impl Compiler {
                 let resolved = self.resolve("this");
                 self.load_resolved(&resolved, "this");
             }
-            Expr::Super => {
-                self.expression(&Expr::This)?;
-                self.chunk.push(Op::SuperBase);
+            // `super.x` reads the parent with the current `this`; `member_ops`
+            // chooses the instructions.
+            Expr::Super => self.expression(&Expr::This)?,
+            Expr::NewTarget => {
+                let resolved = self.resolve("new.target");
+                self.load_resolved(&resolved, "new.target");
+            }
+            Expr::Chain(inner) => {
+                self.chains.push([Vec::new(), Vec::new()]);
+                self.expression(inner)?;
+                let [one, two] = self.chains.pop().unwrap_or_default();
+                let end = self.chunk.emit_jump(Op::Jump(0));
+                if !two.is_empty() {
+                    for jump in two {
+                        self.chunk.patch_jump(jump);
+                    }
+                    self.chunk.push(Op::Pop);
+                }
+                for jump in one {
+                    self.chunk.patch_jump(jump);
+                }
+                self.chunk.push(Op::Pop);
+                self.chunk.push(Op::Undefined);
+                self.chunk.patch_jump(end);
             }
             Expr::Regex { pattern, flags } => {
                 let pattern = pattern.clone();
@@ -1606,8 +1770,20 @@ impl Compiler {
                 for prop in props {
                     match prop {
                         ObjectProp::KeyValue { key, value } => {
+                            let name = match key {
+                                PropKey::Ident(name) | PropKey::Str(name) => Some(name),
+                                _ => None,
+                            };
+                            if name.is_some_and(|name| name == "__proto__") {
+                                self.expression(value)?;
+                                self.chunk.push(Op::ObjectProto);
+                                continue;
+                            }
                             self.push_prop_key(key)?;
-                            self.expression(value)?;
+                            match name {
+                                Some(name) => self.named(value, name)?,
+                                None => self.expression(value)?,
+                            }
                             self.chunk.push(Op::ObjectSet);
                         }
                         ObjectProp::Shorthand(name) => {
@@ -1621,15 +1797,7 @@ impl Compiler {
                             function,
                             kind,
                         } => {
-                            self.push_prop_key(key)?;
-                            let proto = self.compile_function(function)?;
-                            let index = self.chunk.function(proto);
-                            self.chunk.push(Op::MakeClosure(index));
-                            self.chunk.push(match kind {
-                                MethodKind::Get => Op::DefineGetter,
-                                MethodKind::Set => Op::DefineSetter,
-                                _ => Op::ObjectSet,
-                            });
+                            self.method(*kind, key, function, true)?;
                         }
                         ObjectProp::Spread(inner) => {
                             self.expression(inner)?;
@@ -1643,99 +1811,46 @@ impl Compiler {
                 let index = self.chunk.function(proto);
                 self.chunk.push(Op::MakeClosure(index));
             }
-            Expr::Class(class) => {
-                let default = Function {
-                    name: class.name.clone(),
-                    params: Vec::new(),
-                    body: FunctionBody::Block(Vec::new()),
-                    is_arrow: false,
-                    is_async: false,
-                    is_generator: false,
-                };
-                let constructor = class
-                    .members
-                    .iter()
-                    .find(|member| member.kind == MethodKind::Constructor)
-                    .map(|member| member.function.as_ref())
-                    .unwrap_or(&default);
-                let fields: Vec<Stmt> = class
-                    .members
-                    .iter()
-                    .filter(|member| member.kind == MethodKind::Field)
-                    .filter_map(|member| match &member.function.body {
-                        FunctionBody::Block(body) => body.first().cloned(),
-                        FunctionBody::Expr(_) => None,
-                    })
-                    .collect();
-                let mut constructor = constructor.clone();
-                if !fields.is_empty()
-                    && let FunctionBody::Block(body) = &mut constructor.body
-                {
-                    let is_super = |statement: &Stmt| {
-                        matches!(statement, Stmt::Expr(Expr::Call { callee, .. })
-                            if matches!(**callee, Expr::Super))
-                    };
-                    // A derived class with no constructor passes its arguments up.
-                    if class.super_class.is_some()
-                        && !class
-                            .members
-                            .iter()
-                            .any(|member| member.kind == MethodKind::Constructor)
-                    {
-                        constructor.params =
-                            alloc::vec![Pattern::Rest(Box::new(Pattern::Ident("@@args".into())))];
-                        body.push(Stmt::Expr(Expr::Call {
-                            callee: Box::new(Expr::Super),
-                            args: alloc::vec![Argument::Spread(Expr::Ident("@@args".into()))],
-                            optional: false,
-                        }));
-                    }
-                    // Fields exist once `super()` has returned.
-                    let at = body.iter().position(is_super).map_or(0, |i| i + 1);
-                    body.splice(at..at, fields);
+            Expr::Class(class) => self.class(class)?,
+            Expr::Unary {
+                op: UnaryOp::Delete,
+                arg,
+            } => match &**arg {
+                Expr::Member {
+                    object,
+                    property,
+                    optional,
+                } => {
+                    self.expression(object)?;
+                    self.leave_chain(*optional, 0)?;
+                    self.push_key(property)?;
+                    self.chunk.push(Op::Delete);
                 }
-                let proto = self.compile_function(&constructor)?;
-                let index = self.chunk.function(proto);
-                self.chunk.push(Op::MakeClosure(index));
-
-                if let Some(parent) = &class.super_class {
-                    self.expression(parent)?;
-                    self.chunk.push(Op::ClassExtend);
+                Expr::Chain(inner) => {
+                    self.expression(&Expr::Chain(Box::new(Expr::Unary {
+                        op: UnaryOp::Delete,
+                        arg: inner.clone(),
+                    })))?;
                 }
-
-                for member in &class.members {
-                    if matches!(member.kind, MethodKind::Constructor | MethodKind::Field) {
-                        continue;
-                    }
-                    if member.kind == MethodKind::Static {
-                        // `SuperCall` calls with the value below as `this`.
-                        self.chunk.push(Op::Dup);
-                        let proto = self.compile_function(&member.function)?;
-                        let index = self.chunk.function(proto);
-                        self.chunk.push(Op::MakeClosure(index));
-                        self.chunk.push(Op::SuperCall(0));
-                        self.chunk.push(Op::Pop);
-                        continue;
-                    }
-                    if member.is_static {
-                        self.chunk.push(Op::Dup);
-                    } else {
-                        self.chunk.push(Op::Dup);
-                        let key = self.chunk.string("prototype");
-                        self.chunk.push(Op::Const(key));
-                        self.chunk.push(Op::GetProp);
-                    }
-                    self.push_prop_key(&member.key)?;
-                    let proto = self.compile_function(&member.function)?;
-                    let index = self.chunk.function(proto);
-                    self.chunk.push(Op::MakeClosure(index));
-                    self.chunk.push(match member.kind {
-                        MethodKind::Get => Op::DefineGetter,
-                        MethodKind::Set => Op::DefineSetter,
-                        _ => Op::ObjectSet,
-                    });
+                other => {
+                    self.expression(other)?;
                     self.chunk.push(Op::Pop);
+                    self.chunk.push(Op::True);
                 }
+            },
+            Expr::Unary {
+                op: UnaryOp::Typeof,
+                arg,
+            } if matches!(&**arg, Expr::Ident(name)
+                if name != "undefined"
+                    && !self.imports.contains_key(name)
+                    && matches!(self.resolve(name), Resolved::Global)) =>
+            {
+                if let Expr::Ident(name) = &**arg {
+                    let index = self.chunk.string(name);
+                    self.chunk.push(Op::GetGlobalOrUndefined(index));
+                }
+                self.chunk.push(Op::Typeof);
             }
             Expr::Unary { op, arg } => {
                 self.expression(arg)?;
@@ -1745,8 +1860,7 @@ impl Compiler {
                     UnaryOp::Not => Op::Not,
                     UnaryOp::BitNot => Op::BitNot,
                     UnaryOp::Typeof => Op::Typeof,
-                    UnaryOp::Void => Op::Void,
-                    UnaryOp::Delete => Op::Delete,
+                    UnaryOp::Void | UnaryOp::Delete => Op::Void,
                 });
             }
             Expr::Update { op, prefix, arg } => self.update(*op, *prefix, arg)?,
@@ -1802,55 +1916,21 @@ impl Compiler {
             } => self.call(callee, args, *optional)?,
             Expr::New { callee, args } => {
                 self.expression(callee)?;
-                let mut spread = 0u8;
-                for argument in args {
-                    match argument {
-                        Argument::Expr(argument) => self.expression(argument)?,
-                        Argument::Spread(argument) => {
-                            self.expression(argument)?;
-                            spread += 1;
-                        }
-                    }
-                }
-                let plain = (args.len() - spread as usize) as u8;
-                self.chunk.push(if spread == 0 {
-                    Op::New(plain)
-                } else {
-                    Op::NewSpread(plain, spread)
+                let count = self.arguments(args)?;
+                self.chunk.push(match count {
+                    Some(count) => Op::New(count),
+                    None => Op::NewSpread,
                 });
             }
             Expr::Member {
                 object,
                 property,
                 optional,
-            } if matches!(**object, Expr::Super) => {
-                self.expression(&Expr::This)?;
-                self.push_key(property)?;
-                self.chunk.push(Op::SuperGet);
-            }
-            Expr::Member {
-                object,
-                property,
-                optional,
             } => {
-                if *optional {
-                    self.expression(object)?;
-                    self.chunk.push(Op::Dup);
-                    let nullish = self.chunk.emit_jump(Op::JumpIfNullish(0));
-                    self.chunk.push(Op::Pop);
-                    self.push_key(property)?;
-                    self.chunk.push(Op::GetProp);
-                    let end = self.chunk.emit_jump(Op::Jump(0));
-                    self.chunk.patch_jump(nullish);
-                    self.chunk.push(Op::Pop);
-                    self.chunk.push(Op::Pop);
-                    self.chunk.push(Op::Undefined);
-                    self.chunk.patch_jump(end);
-                } else {
-                    self.expression(object)?;
-                    self.push_key(property)?;
-                    self.chunk.push(Op::GetProp);
-                }
+                self.expression(object)?;
+                self.leave_chain(*optional, 0)?;
+                self.push_key(property)?;
+                self.chunk.push(member_ops(object).0);
             }
             Expr::Sequence(items) => {
                 if items.is_empty() {
@@ -1865,15 +1945,34 @@ impl Compiler {
             }
             Expr::Template(template) => self.template(template)?,
             Expr::TaggedTemplate { tag, template } => {
-                self.expression(tag)?;
-                self.expression(&Expr::Template(template.clone()))?;
-                self.chunk.push(Op::Call(1));
+                let method = self.callee(tag)?;
+                let cached = self.chunk.emit_jump(Op::TagCached(0));
+                for list in [&template.quasis, &template.raws] {
+                    self.chunk.push(Op::NewArray);
+                    for text in list {
+                        let index = self.chunk.string(text);
+                        self.chunk.push(Op::Const(index));
+                        self.chunk.push(Op::ArrayPush);
+                    }
+                }
+                self.chunk.push(Op::TagStrings);
+                self.chunk.patch_jump(cached);
+                for value in &template.expressions {
+                    self.expression(value)?;
+                }
+                let count = template.expressions.len() as u8 + 1;
+                self.chunk.push(if method {
+                    Op::CallMethod(count)
+                } else {
+                    Op::Call(count)
+                });
             }
             Expr::Spread(inner) => self.expression(inner)?,
             Expr::Await(inner) => {
                 self.expression(inner)?;
                 self.chunk.push(Op::Await);
             }
+            Expr::YieldStar(inner) if self.async_generator => self.yield_star_async(inner)?,
             Expr::YieldStar(inner) => {
                 self.expression(inner)?;
                 self.chunk.push(Op::YieldStar);
@@ -1885,8 +1984,61 @@ impl Compiler {
                         self.chunk.push(Op::Undefined);
                     }
                 }
+                self.await_generated();
                 self.chunk.push(Op::Yield);
             }
+        }
+        Ok(())
+    }
+
+    /// An async generator waits for what it yields and returns.
+    fn await_generated(&mut self) {
+        if self.async_generator {
+            self.chunk.push(Op::Await);
+        }
+    }
+
+    /// `yield*` in an async generator: a loop over the other iterator.
+    // shortcut: what the caller sends, throws or returns stays here; forward it
+    // if a page needs it.
+    fn yield_star_async(&mut self, inner: &Expr) -> Result<(), JsError> {
+        let (iterator, result) = (self.temporary(), self.temporary());
+        let [open, next, done, value] =
+            ["$iron_async_iterator", "next", "done", "value"].map(|name| self.chunk.string(name));
+        self.chunk.push(Op::GetGlobal(open));
+        self.expression(inner)?;
+        self.chunk.push(Op::Call(1));
+        self.chunk.push(Op::SetLocal(iterator));
+        self.chunk.push(Op::Pop);
+        let start = self.chunk.len();
+        for op in [
+            Op::GetLocal(iterator),
+            Op::Dup,
+            Op::Const(next),
+            Op::GetProp,
+            Op::CallMethod(0),
+            Op::Await,
+            Op::SetLocal(result),
+            Op::Const(done),
+            Op::GetProp,
+        ] {
+            self.chunk.push(op);
+        }
+        let end = self.chunk.emit_jump(Op::JumpIfTrue(0));
+        for op in [
+            Op::Pop,
+            Op::GetLocal(result),
+            Op::Const(value),
+            Op::GetProp,
+            Op::Yield,
+            Op::Pop,
+        ] {
+            self.chunk.push(op);
+        }
+        self.chunk.emit_loop(start);
+        self.chunk.patch_jump(end);
+        for op in [Op::Pop, Op::GetLocal(result), Op::Const(value), Op::GetProp] {
+            self.chunk.push(op);
         }
         Ok(())
     }
@@ -1935,118 +2087,257 @@ impl Compiler {
 
     fn call(&mut self, callee: &Expr, args: &[Argument], optional: bool) -> Result<(), JsError> {
         if matches!(callee, Expr::Super) {
-            self.expression(&Expr::This)?;
-            self.chunk.push(Op::Dup);
-            self.chunk.push(Op::SuperBase);
-            let key = self.chunk.string("constructor");
-            self.chunk.push(Op::Const(key));
-            self.chunk.push(Op::GetProp);
-            if args.iter().any(|a| matches!(a, Argument::Spread(_))) {
-                // `[this, constructor, …]` is the layout of a method call.
-                let mut spread = 0u8;
-                for argument in args {
-                    match argument {
-                        Argument::Expr(argument) => self.expression(argument)?,
-                        Argument::Spread(argument) => {
-                            self.expression(argument)?;
-                            spread += 1;
-                        }
-                    }
-                }
-                let plain = (args.len() - spread as usize) as u8;
-                self.chunk.push(Op::CallMethodSpread(plain, spread));
-                return Ok(());
-            }
-            for argument in args {
-                match argument {
-                    Argument::Expr(argument) => self.expression(argument)?,
-                    Argument::Spread(_) => {
-                        return Err(JsError::new("spread in super() is not supported", 0, 0));
-                    }
-                }
-            }
-            self.chunk.push(Op::SuperCall(args.len() as u8));
-            return Ok(());
-        }
-        if let Expr::Member {
-            object, property, ..
-        } = callee
-        {
-            self.expression(object)?;
-            self.chunk.push(Op::Dup);
-            self.push_key(property)?;
-            self.chunk.push(Op::GetProp);
-            let nullish = if optional {
-                self.chunk.push(Op::Dup);
-                Some(self.chunk.emit_jump(Op::JumpIfNullish(0)))
-            } else {
-                None
-            };
-            if nullish.is_some() {
-                self.chunk.push(Op::Pop);
-            }
-            let mut spread = 0u8;
-            for argument in args {
-                match argument {
-                    Argument::Expr(argument) => self.expression(argument)?,
-                    Argument::Spread(argument) => {
-                        self.expression(argument)?;
-                        spread += 1;
-                    }
-                }
-            }
-            let plain = (args.len() - spread as usize) as u8;
-            self.chunk.push(if spread == 0 {
-                Op::CallMethod(plain)
-            } else {
-                Op::CallMethodSpread(plain, spread)
-            });
-            if let Some(nullish) = nullish {
-                let end = self.chunk.emit_jump(Op::Jump(0));
-                self.chunk.patch_jump(nullish);
-                self.chunk.push(Op::Pop);
-                self.chunk.push(Op::Pop);
-                self.chunk.push(Op::Pop);
-                self.chunk.push(Op::Undefined);
-                self.chunk.patch_jump(end);
+            self.chunk.push(Op::SuperCtor);
+            self.argument_list(args)?;
+            self.chunk.push(Op::SuperCall);
+            // Fields exist once `super()` has returned.
+            if self.has_fields {
+                self.create_fields()?;
             }
             return Ok(());
         }
+        let method = self.callee(callee)?;
+        self.leave_chain(optional, usize::from(method))?;
+        let count = self.arguments(args)?;
+        self.chunk.push(match (count, method) {
+            (Some(count), true) => Op::CallMethod(count),
+            (Some(count), false) => Op::Call(count),
+            (None, true) => Op::CallMethodSpread,
+            (None, false) => Op::CallSpread,
+        });
+        Ok(())
+    }
 
-        self.expression(callee)?;
-        let nullish = if optional {
-            self.chunk.push(Op::Dup);
-            Some(self.chunk.emit_jump(Op::JumpIfNullish(0)))
-        } else {
-            None
+    /// Push what is called, after its `this` when it is a method (`true`).
+    fn callee(&mut self, callee: &Expr) -> Result<bool, JsError> {
+        let Expr::Member {
+            object,
+            property,
+            optional,
+        } = callee
+        else {
+            self.expression(callee)?;
+            return Ok(false);
         };
-        if nullish.is_some() {
-            self.chunk.push(Op::Pop);
+        self.expression(object)?;
+        self.leave_chain(*optional, 0)?;
+        self.chunk.push(Op::Dup);
+        self.push_key(property)?;
+        self.chunk.push(member_ops(object).0);
+        Ok(true)
+    }
+
+    /// After `?.`: a nullish value on top ends the whole chain. `below` is what
+    /// the chain keeps on the stack under it.
+    fn leave_chain(&mut self, optional: bool, below: usize) -> Result<(), JsError> {
+        if optional {
+            let jump = self.chunk.emit_jump(Op::JumpIfNullish(0));
+            let chain = self
+                .chains
+                .last_mut()
+                .ok_or_else(|| JsError::new("`?.` outside a chain", 0, 0))?;
+            chain[below].push(jump);
         }
-        let mut spread = 0u8;
+        Ok(())
+    }
+
+    /// Push the arguments of a call. `None`: they are one array, because of a
+    /// spread or because there are too many for the instruction.
+    fn arguments(&mut self, args: &[Argument]) -> Result<Option<u8>, JsError> {
+        if args.len() > 200 || args.iter().any(|arg| matches!(arg, Argument::Spread(_))) {
+            self.argument_list(args)?;
+            return Ok(None);
+        }
+        for argument in args {
+            if let Argument::Expr(argument) = argument {
+                self.expression(argument)?;
+            }
+        }
+        Ok(Some(args.len() as u8))
+    }
+
+    fn argument_list(&mut self, args: &[Argument]) -> Result<(), JsError> {
+        self.chunk.push(Op::NewArray);
         for argument in args {
             match argument {
-                Argument::Expr(argument) => self.expression(argument)?,
+                Argument::Expr(argument) => {
+                    self.expression(argument)?;
+                    self.chunk.push(Op::ArrayPush);
+                }
                 Argument::Spread(argument) => {
                     self.expression(argument)?;
-                    spread += 1;
+                    self.chunk.push(Op::ArrayPushSpread);
                 }
             }
         }
-        let plain = (args.len() - spread as usize) as u8;
-        self.chunk.push(if spread == 0 {
-            Op::Call(plain)
-        } else {
-            Op::CallSpread(plain, spread)
-        });
-        if let Some(nullish) = nullish {
-            let end = self.chunk.emit_jump(Op::Jump(0));
-            self.chunk.patch_jump(nullish);
-            self.chunk.push(Op::Pop);
-            self.chunk.push(Op::Pop);
-            self.chunk.push(Op::Undefined);
-            self.chunk.patch_jump(end);
+        Ok(())
+    }
+
+    /// Run the class's field initialisers on `this`.
+    fn create_fields(&mut self) -> Result<(), JsError> {
+        self.expression(&Expr::This)?;
+        self.chunk.push(Op::InitFields);
+        self.chunk.push(Op::Pop);
+        Ok(())
+    }
+
+    /// Define a method or accessor on the object on top of the stack.
+    fn method(
+        &mut self,
+        kind: MethodKind,
+        key: &PropKey,
+        function: &Function,
+        enumerable: bool,
+    ) -> Result<(), JsError> {
+        self.push_prop_key(key)?;
+        if let PropKey::Ident(name) | PropKey::Str(name) = key {
+            self.pending_name = Some(match kind {
+                MethodKind::Get => alloc::format!("get {name}"),
+                MethodKind::Set => alloc::format!("set {name}"),
+                _ => name.clone(),
+            });
         }
+        self.closure(function)?;
+        self.chunk.push(match kind {
+            MethodKind::Get => Op::DefineGetter(enumerable),
+            MethodKind::Set => Op::DefineSetter(enumerable),
+            _ => Op::DefineMethod(enumerable),
+        });
+        Ok(())
+    }
+
+    /// Push a function that does not see its own name.
+    fn closure(&mut self, function: &Function) -> Result<(), JsError> {
+        self.is_declaration = true;
+        let proto = self.compile_function(function)?;
+        let index = self.chunk.function(proto);
+        self.chunk.push(Op::MakeClosure(index));
+        Ok(())
+    }
+
+    /// Push a class.
+    fn class(&mut self, class: &Class) -> Result<(), JsError> {
+        let name = self.pending_name.take().or_else(|| class.name.clone());
+        let outer_strict = core::mem::replace(&mut self.strict, true);
+        let function = |params, body| Function {
+            name: None,
+            params,
+            body: FunctionBody::Block(body),
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+        };
+        let fields: Vec<Stmt> = class
+            .members
+            .iter()
+            .filter(|member| member.kind == MethodKind::Field)
+            .filter_map(|member| match &member.function.body {
+                FunctionBody::Block(body) => body.first().cloned(),
+                FunctionBody::Expr(_) => None,
+            })
+            .collect();
+        let is_derived = class.super_class.is_some();
+        let default = if is_derived {
+            // Without a constructor, the arguments go up.
+            function(
+                alloc::vec![Pattern::Rest(Box::new(Pattern::Ident("@@args".into())))],
+                alloc::vec![Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Super),
+                    args: alloc::vec![Argument::Spread(Expr::Ident("@@args".into()))],
+                    optional: false,
+                })],
+            )
+        } else {
+            function(Vec::new(), Vec::new())
+        };
+        let constructor = class
+            .members
+            .iter()
+            .find(|member| member.kind == MethodKind::Constructor)
+            .map_or(&default, |member| member.function.as_ref());
+
+        // The class's own name, for its members.
+        self.push_block();
+        let own_slot = class.name.as_ref().map(|name| self.declare(name));
+
+        let outer_fields =
+            core::mem::replace(&mut self.has_fields, is_derived && !fields.is_empty());
+        self.fields_first = !is_derived && !fields.is_empty();
+        self.pending_name = name;
+        self.is_declaration = true;
+        let mut proto = self.compile_function(constructor)?;
+        proto.is_class = true;
+        proto.is_derived = is_derived;
+        let index = self.chunk.function(proto);
+        self.chunk.push(Op::MakeClosure(index));
+        self.has_fields = outer_fields;
+
+        if let Some(parent) = &class.super_class {
+            self.expression(parent)?;
+        }
+        self.chunk.push(Op::DefineClass(is_derived));
+        if let Some(slot) = own_slot {
+            self.chunk.push(Op::SetLocal(slot));
+        }
+
+        let prototype = self.chunk.string("prototype");
+        if !fields.is_empty() {
+            self.chunk.push(Op::Dup);
+            self.chunk.push(Op::Const(prototype));
+            self.chunk.push(Op::GetProp);
+            self.method(
+                MethodKind::Method,
+                &PropKey::Ident("$fields".into()),
+                &function(Vec::new(), fields),
+                false,
+            )?;
+            self.chunk.push(Op::Pop);
+        }
+        for member in &class.members {
+            if matches!(
+                member.kind,
+                MethodKind::Constructor | MethodKind::Field | MethodKind::Static
+            ) {
+                continue;
+            }
+            self.chunk.push(Op::Dup);
+            if !member.is_static {
+                self.chunk.push(Op::Const(prototype));
+                self.chunk.push(Op::GetProp);
+            }
+            self.method(member.kind, &member.key, &member.function, false)?;
+            self.chunk.push(Op::Pop);
+        }
+        // Static fields and blocks run last, with the class as `this`.
+        for member in &class.members {
+            if member.kind == MethodKind::Static {
+                self.method(
+                    MethodKind::Method,
+                    &PropKey::Ident("$static".into()),
+                    &member.function,
+                    false,
+                )?;
+                self.chunk.push(Op::Dup);
+                self.chunk.push(Op::Dup);
+                let key = self.chunk.string("$static");
+                self.chunk.push(Op::Const(key));
+                self.chunk.push(Op::GetProp);
+                self.chunk.push(Op::CallMethod(0));
+                self.chunk.push(Op::Pop);
+            }
+        }
+        self.pop_scope();
+        self.strict = outer_strict;
+        Ok(())
+    }
+
+    /// An expression whose value nobody reads.
+    fn effect(&mut self, expr: &Expr) -> Result<(), JsError> {
+        match expr {
+            Expr::Update { op, arg, .. } => self.update(*op, true, arg)?,
+            _ => self.expression(expr)?,
+        }
+        self.chunk.push(Op::Pop);
         Ok(())
     }
 
@@ -2055,31 +2346,41 @@ impl Compiler {
             UpdateOp::Inc => Op::Inc,
             UpdateOp::Dec => Op::Dec,
         };
+        if let Expr::Ident(name) = arg {
+            let resolved = self.resolve(name);
+            self.load_resolved(&resolved, name);
+            self.chunk.push(Op::ToNumeric);
+            if !prefix {
+                self.chunk.push(Op::Dup);
+            }
+            self.chunk.push(step);
+            self.store_resolved(&resolved, name);
+            if !prefix {
+                self.chunk.push(Op::Pop);
+            }
+            return Ok(());
+        }
+        let Expr::Member {
+            object, property, ..
+        } = arg
+        else {
+            return Err(JsError::new("invalid target for `++`/`--`", 0, 0));
+        };
         let old_slot = self.temporary();
         let new_slot = self.temporary();
 
         // The object and the key run once, however often they are used.
-        let member = match arg {
-            Expr::Member {
-                object, property, ..
-            } => {
-                let slots = (self.temporary(), self.temporary());
-                self.expression(object)?;
-                self.chunk.push(Op::SetLocal(slots.0));
-                self.chunk.push(Op::Pop);
-                self.push_key(property)?;
-                self.chunk.push(Op::SetLocal(slots.1));
-                self.chunk.push(Op::Pop);
-                self.chunk.push(Op::GetLocal(slots.0));
-                self.chunk.push(Op::GetLocal(slots.1));
-                self.chunk.push(Op::GetProp);
-                Some(slots)
-            }
-            _ => {
-                self.expression(arg)?;
-                None
-            }
-        };
+        let (object_slot, key_slot) = (self.temporary(), self.temporary());
+        let (get, set) = member_ops(object);
+        self.expression(object)?;
+        self.chunk.push(Op::SetLocal(object_slot));
+        self.chunk.push(Op::Pop);
+        self.push_key(property)?;
+        self.chunk.push(Op::SetLocal(key_slot));
+        self.chunk.push(Op::Pop);
+        self.chunk.push(Op::GetLocal(object_slot));
+        self.chunk.push(Op::GetLocal(key_slot));
+        self.chunk.push(get);
         self.chunk.push(Op::ToNumeric);
         self.chunk.push(Op::SetLocal(old_slot));
         self.chunk.push(Op::Pop);
@@ -2088,22 +2389,11 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(new_slot));
         self.chunk.push(Op::Pop);
 
-        match (arg, member) {
-            (Expr::Ident(name), _) => {
-                let resolved = self.resolve(name);
-                self.chunk.push(Op::GetLocal(new_slot));
-                self.store_resolved(&resolved, name);
-                self.chunk.push(Op::Pop);
-            }
-            (_, Some((object_slot, key_slot))) => {
-                self.chunk.push(Op::GetLocal(object_slot));
-                self.chunk.push(Op::GetLocal(key_slot));
-                self.chunk.push(Op::GetLocal(new_slot));
-                self.chunk.push(self.set_prop_op());
-                self.chunk.push(Op::Pop);
-            }
-            _ => return Err(JsError::new("invalid target for `++`/`--`", 0, 0)),
-        }
+        self.chunk.push(Op::GetLocal(object_slot));
+        self.chunk.push(Op::GetLocal(key_slot));
+        self.chunk.push(Op::GetLocal(new_slot));
+        self.chunk.push(set.unwrap_or(self.set_prop_op()));
+        self.chunk.push(Op::Pop);
 
         self.chunk
             .push(Op::GetLocal(if prefix { new_slot } else { old_slot }));
@@ -2150,7 +2440,7 @@ impl Compiler {
         if op == AssignOp::Assign {
             match target {
                 Expr::Ident(name) => {
-                    self.expression(value)?;
+                    self.named(value, name)?;
                     let resolved = self.resolve(name);
                     self.store_resolved(&resolved, name);
                 }
@@ -2160,7 +2450,8 @@ impl Compiler {
                     self.expression(object)?;
                     self.push_key(property)?;
                     self.expression(value)?;
-                    self.chunk.push(self.set_prop_op());
+                    let set = member_ops(object).1.unwrap_or(self.set_prop_op());
+                    self.chunk.push(set);
                 }
                 Expr::Array(_) | Expr::Object(_) => {
                     // The value of the assignment is the whole right side.
@@ -2226,7 +2517,7 @@ impl Compiler {
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
-                self.chunk.push(Op::GetProp);
+                self.chunk.push(member_ops(object).0);
                 self.expression(value)?;
                 self.chunk.push(binary);
                 self.chunk.push(Op::SetLocal(result_slot));
@@ -2234,7 +2525,8 @@ impl Compiler {
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
                 self.chunk.push(Op::GetLocal(result_slot));
-                self.chunk.push(self.set_prop_op());
+                let set = member_ops(object).1.unwrap_or(self.set_prop_op());
+                self.chunk.push(set);
                 Ok(())
             }
             _ => Err(JsError::new("invalid assignment target", 0, 0)),
@@ -2266,7 +2558,8 @@ impl Compiler {
                 let end = self.chunk.emit_jump(Op::Jump(0));
                 self.chunk.patch_jump(assign);
                 self.chunk.push(Op::Pop);
-                self.expression(value)?;
+                self.chunk.push(Op::Pop);
+                self.named(value, name)?;
                 self.store_resolved(&resolved, name);
                 self.chunk.patch_jump(end);
             }
@@ -2283,17 +2576,19 @@ impl Compiler {
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
-                self.chunk.push(Op::GetProp);
+                self.chunk.push(member_ops(object).0);
                 self.chunk.push(Op::Dup);
                 let assign = self.chunk.emit_jump(test);
                 self.chunk.push(Op::Pop);
                 let end = self.chunk.emit_jump(Op::Jump(0));
                 self.chunk.patch_jump(assign);
                 self.chunk.push(Op::Pop);
+                self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
                 self.expression(value)?;
-                self.chunk.push(self.set_prop_op());
+                let set = member_ops(object).1.unwrap_or(self.set_prop_op());
+                self.chunk.push(set);
                 self.chunk.patch_jump(end);
             }
             _ => return Err(JsError::new("invalid assignment target", 0, 0)),
@@ -2304,12 +2599,19 @@ impl Compiler {
     // --------------------------------------------------------------- functions
 
     fn compile_function(&mut self, function: &Function) -> Result<FunctionProto, JsError> {
+        let name = self.pending_name.take().or_else(|| function.name.clone());
+        let sees_itself = !core::mem::take(&mut self.is_declaration) && !function.is_arrow;
+        let fields_first = core::mem::take(&mut self.fields_first);
         let outer_chunk = core::mem::take(&mut self.chunk);
         let outer_loops = core::mem::take(&mut self.loops);
         // A function in a labelled loop's head must not steal its label.
         let outer_label = self.pending_label.take();
         let outer_slots = self.slot_count;
         let outer_env_layers = self.env_layers;
+        let outer_async_generator = core::mem::replace(
+            &mut self.async_generator,
+            function.is_async && function.is_generator,
+        );
         let outer_lets = core::mem::take(&mut self.let_slots);
         let outer_finalizers = core::mem::take(&mut self.finalizers);
         let outer_handler_depth = self.handler_depth;
@@ -2321,39 +2623,76 @@ impl Compiler {
         if !function.is_arrow {
             self.declare("this");
             self.declare("arguments");
+            self.declare("new.target");
         }
         // Every parameter owns exactly one slot, in order, because the caller
         // places the arguments at `base + index`. A destructuring parameter
         // keeps the argument in its slot and unpacks it in the prologue below.
-        let mut patterns: Vec<(u16, Pattern)> = Vec::new();
-        for parameter in &function.params {
-            match parameter {
-                Pattern::Ident(name) => {
-                    self.declare(name);
+        let mut patterns: Vec<(u16, &Pattern)> = Vec::new();
+        let mut rest = None;
+        let mut length = None;
+        for (index, parameter) in function.params.iter().enumerate() {
+            let (name, unpacks) = match parameter {
+                Pattern::Ident(name) => (Some(name), false),
+                Pattern::Default { target, .. } => match &**target {
+                    Pattern::Ident(name) => (Some(name), true),
+                    _ => (None, true),
+                },
+                Pattern::Rest(inner) => match &**inner {
+                    Pattern::Ident(name) => (Some(name), false),
+                    _ => (None, true),
+                },
+                _ => (None, true),
+            };
+            if matches!(parameter, Pattern::Rest(_)) {
+                rest = Some(index as u16);
+            }
+            if matches!(parameter, Pattern::Rest(_) | Pattern::Default { .. }) {
+                length.get_or_insert(index as u16);
+            }
+            let slot = match name {
+                Some(name) => {
+                    // `(a, a)`, or a parameter called `arguments`: the last one
+                    // takes the name.
+                    if let Some(scope) = self.scopes.last_mut()
+                        && let Some(entry) = scope.names.iter_mut().find(|(own, _)| own == name)
+                    {
+                        entry.0 = String::from(" hidden");
+                    }
+                    self.declare(name)
                 }
-                pattern => {
-                    let slot = self.temporary();
-                    patterns.push((slot, pattern.clone()));
-                }
+                None => self.temporary(),
+            };
+            if unpacks {
+                patterns.push((slot, parameter));
             }
         }
-        if let Some(name) = &function.name {
-            self.declare(name);
+        for (_, pattern) in &patterns {
+            self.declare_var_pattern(pattern);
+        }
+        let mut itself = None;
+        if sees_itself
+            && let Some(name) = &function.name
+            && self.resolve_here(name).is_none()
+        {
+            itself = Some(self.declare(name));
+        }
+        if fields_first {
+            self.create_fields()?;
         }
         // Parameters own their slots first; hoisted `var`s come after them.
         if let FunctionBody::Block(body) = &function.body {
             self.hoist_vars(body);
         }
-        for (slot, pattern) in &patterns {
-            self.destructure(pattern, *slot)?;
+        for (slot, pattern) in patterns {
+            self.destructure(pattern, slot)?;
         }
 
+        let outer_strict = self.strict;
         match &function.body {
             FunctionBody::Block(body) => {
-                let outer_strict = self.strict;
                 self.strict = outer_strict || has_use_strict(body);
                 self.statements(body)?;
-                self.strict = outer_strict;
                 self.chunk.push(Op::Undefined);
                 self.chunk.push(Op::Return);
             }
@@ -2363,12 +2702,15 @@ impl Compiler {
             }
         }
 
+        let strict = core::mem::replace(&mut self.strict, outer_strict);
+        let uses_arguments = self.scopes.last().is_some_and(|scope| scope.uses_arguments);
         let mut chunk = core::mem::replace(&mut self.chunk, outer_chunk);
         self.loops = outer_loops;
         self.pending_label = outer_label;
         self.finalizers = outer_finalizers;
         self.handler_depth = outer_handler_depth;
         self.env_layers = outer_env_layers;
+        self.async_generator = outer_async_generator;
         let locals = self.slot_count;
         self.slot_count = outer_slots;
         self.pop_scope();
@@ -2377,12 +2719,19 @@ impl Compiler {
         chunk.let_slots = core::mem::take(&mut self.let_slots);
         self.let_slots = outer_lets;
         chunk.n_params = function.params.len() as u16;
-        chunk.name = function.name.clone();
+        chunk.name = name;
         Ok(FunctionProto {
-            chunk,
+            chunk: Rc::new(chunk),
             is_arrow: function.is_arrow,
             is_generator: function.is_generator,
             is_async: function.is_async,
+            is_class: false,
+            is_derived: false,
+            strict,
+            uses_arguments,
+            length: length.unwrap_or(function.params.len() as u16),
+            rest,
+            itself,
         })
     }
 }
@@ -2390,6 +2739,15 @@ impl Compiler {
 impl Default for Compiler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The instructions that read and write a member of `object`; `None` for the
+/// ordinary write of the current mode.
+fn member_ops(object: &Expr) -> (Op, Option<Op>) {
+    match object {
+        Expr::Super => (Op::SuperGet, Some(Op::SuperSet)),
+        _ => (Op::GetProp, None),
     }
 }
 
