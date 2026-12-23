@@ -313,7 +313,7 @@ pub enum TokenKind {
     Keyword(Keyword),
     /// Numeric literal, already converted to `f64`.
     Number(f64),
-    BigInt(i128),
+    BigInt(crate::bigint::Big),
     /// String literal with its escapes resolved.
     Str(String),
     /// Regular expression literal; `pattern` keeps its original source text.

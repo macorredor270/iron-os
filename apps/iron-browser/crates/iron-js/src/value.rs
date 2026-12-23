@@ -31,7 +31,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(f64),
-    BigInt(Rc<i128>),
+    BigInt(Rc<crate::bigint::Big>),
     Str(Rc<str>),
     Object(ObjId),
 }
@@ -258,7 +258,7 @@ enum Key {
     Null,
     Bool(bool),
     Number(u64),
-    BigInt(i128),
+    BigInt(Rc<crate::bigint::Big>),
     Str(Rc<str>),
     Object(ObjId),
 }
@@ -272,7 +272,7 @@ impl Key {
             // One `NaN` and one zero.
             Value::Number(value) if value.is_nan() => Key::Number(f64::NAN.to_bits()),
             Value::Number(value) => Key::Number((value + 0.0).to_bits()),
-            Value::BigInt(value) => Key::BigInt(**value),
+            Value::BigInt(value) => Key::BigInt(value.clone()),
             Value::Str(value) => Key::Str(value.clone()),
             Value::Object(id) => Key::Object(*id),
         }
@@ -1147,7 +1147,7 @@ impl Value {
             Value::Undefined | Value::Null | Value::Tdz => false,
             Value::Bool(value) => *value,
             Value::Number(value) => *value != 0.0 && !value.is_nan(),
-            Value::BigInt(value) => **value != 0,
+            Value::BigInt(value) => !value.is_zero(),
             Value::Str(value) => !value.is_empty(),
             Value::Object(_) => true,
         }
@@ -1205,7 +1205,7 @@ impl Value {
             Value::Null => String::from("null"),
             Value::Bool(value) => String::from(if *value { "true" } else { "false" }),
             Value::Number(value) => number_to_string(*value),
-            Value::BigInt(value) => value.to_string(),
+            Value::BigInt(value) => crate::bigint::to_radix(value, 10),
             Value::Str(value) => value.to_string(),
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Symbol { description, .. }) => {
@@ -1393,7 +1393,7 @@ pub(crate) fn big_order(
         (Value::BigInt(a), Value::Str(_) | Value::Object(_)) => {
             parse(&right.to_js_string(heap)).map(|b| (**a).cmp(&b))
         }
-        (Value::BigInt(a), _) => compare_number(**a, right.to_number(heap)?),
+        (Value::BigInt(a), _) => compare_number(a, right.to_number(heap)?),
         (_, Value::BigInt(_)) => big_order(right, left, heap)?.map(|order| order.reverse()),
         _ => None,
     })

@@ -81,7 +81,7 @@ impl Kind {
             let Value::BigInt(big) = value else {
                 return Err(JsError::new("TypeError: a BigInt is required", 0, 0));
             };
-            return Ok((**big as u64).to_le_bytes());
+            return Ok(big.low_u64().to_le_bytes());
         }
         let number = value.to_number(heap)?;
         match self {

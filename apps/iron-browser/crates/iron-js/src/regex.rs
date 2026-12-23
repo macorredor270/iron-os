@@ -79,7 +79,7 @@ enum Class {
     Ranges(Vec<(u32, u32)>),
     /// Bit mask of General_Category indexes.
     Category(u32),
-    Table(&'static [(u32, u32)]),
+    Table(data::Ranges),
     Core(fn(char) -> bool),
     Union(Vec<Class>),
     Not(Box<Class>),
@@ -359,8 +359,9 @@ impl Class {
                 mask & (1 << (runs[index - 1] & 31)) != 0
             }
             Class::Table(table) => {
-                let index = table.partition_point(|range| range.0 <= code);
-                index > 0 && code <= table[index - 1].1
+                // Odd: between a first and its last code point.
+                let index = table.partition_point(|bound| *bound <= code);
+                index % 2 == 1 || (index > 0 && table[index - 1] == code)
             }
             Class::Core(test) => char::from_u32(code).is_some_and(test),
             Class::Union(parts) => parts.iter().any(|part| part.contains(code)),
@@ -581,23 +582,24 @@ fn category(name: &str) -> Option<Class> {
     (mask != 0).then_some(Class::Category(mask))
 }
 
+fn script(name: &str, extensions: bool) -> Option<Class> {
+    let (_, _, own, extended) = data::SCRIPTS
+        .iter()
+        .find(|(long, short, ..)| *long == name || *short == name)?;
+    Some(Class::Table(if extensions && !extended.is_empty() {
+        extended
+    } else {
+        own
+    }))
+}
+
 /// The class named inside `\p{…}`.
 fn property(text: &str) -> Option<Class> {
     if let Some((key, value)) = text.split_once('=') {
         return match key {
             "General_Category" | "gc" => category(value),
-            "Script" | "sc" => Some(Class::Table(match value {
-                "Latin" | "Latn" => data::LATIN,
-                "Greek" | "Grek" => data::GREEK,
-                "Cyrillic" | "Cyrl" => data::CYRILLIC,
-                "Han" | "Hani" => data::HAN,
-                "Hiragana" | "Hira" => data::HIRAGANA,
-                "Katakana" | "Kana" => data::KATAKANA,
-                "Hangul" | "Hang" => data::HANGUL,
-                "Arabic" | "Arab" => data::ARABIC,
-                "Hebrew" | "Hebr" => data::HEBREW,
-                _ => return None,
-            })),
+            "Script" | "sc" => script(value, false),
+            "Script_Extensions" | "scx" => script(value, true),
             _ => None,
         };
     }
@@ -609,9 +611,15 @@ fn property(text: &str) -> Option<Class> {
         "ASCII" => Class::Ranges(vec![(0, 0x7f)]),
         "Any" => Class::Ranges(vec![(0, 0x10ffff)]),
         "Assigned" => Class::Not(Box::new(category("Cn")?)),
-        "Emoji" => Class::Table(data::EMOJI),
-        "Extended_Pictographic" | "ExtPict" => Class::Table(data::EXTENDED_PICTOGRAPHIC),
-        _ => return category(text),
+        _ => {
+            let found = data::PROPERTIES
+                .iter()
+                .find(|(long, short, _)| *long == text || *short == text);
+            return match found {
+                Some((_, _, ranges)) => Some(Class::Table(ranges)),
+                None => category(text),
+            };
+        }
     })
 }
 

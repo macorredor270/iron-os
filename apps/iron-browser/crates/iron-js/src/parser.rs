@@ -185,13 +185,7 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Stmt, JsError> {
         if self.at_punct(Punct::LBrace) {
-            let before = self.functions;
-            let body = self.parse_block()?;
-            return Ok(if self.loops > 0 && self.functions > before {
-                fresh_block(body)
-            } else {
-                Stmt::Block(body)
-            });
+            return self.parse_nested_block();
         }
         if self.at_punct(Punct::Semicolon) {
             self.bump();
@@ -355,6 +349,18 @@ impl Parser {
         let result = parse(self);
         self.no_in = saved;
         result
+    }
+
+    /// A block whose variables are new in each pass of a loop around it, which
+    /// only matters if functions keep them.
+    fn parse_nested_block(&mut self) -> Result<Stmt, JsError> {
+        let before = self.functions;
+        let body = self.parse_block()?;
+        Ok(if self.loops > 0 && self.functions > before {
+            fresh_block(body)
+        } else {
+            Stmt::Block(body)
+        })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, JsError> {
@@ -661,7 +667,7 @@ impl Parser {
 
     fn parse_try(&mut self) -> Result<Stmt, JsError> {
         self.bump();
-        let block = self.parse_block()?;
+        let block = vec![self.parse_nested_block()?];
         let before = self.functions;
         let handler = if self.eat_kw(Keyword::Catch) {
             let param = if self.eat_punct(Punct::LParen) {
@@ -687,13 +693,17 @@ impl Parser {
                         body: vec![Stmt::FreshBlock(vec![bind, Stmt::Block(body)])],
                     }
                 }
+                None if self.loops > 0 && self.functions > before => CatchHandler {
+                    param: None,
+                    body: vec![fresh_block(body)],
+                },
                 param => CatchHandler { param, body },
             })
         } else {
             None
         };
         let finalizer = if self.eat_kw(Keyword::Finally) {
-            Some(self.parse_block()?)
+            Some(vec![self.parse_nested_block()?])
         } else {
             None
         };
@@ -713,6 +723,7 @@ impl Parser {
         let discriminant = self.parse_expression()?;
         self.expect_punct(Punct::RParen)?;
         self.expect_punct(Punct::LBrace)?;
+        let before = self.functions;
         let mut cases = Vec::new();
         while !self.at_punct(Punct::RBrace) {
             let test = if self.eat_kw(Keyword::Case) {
@@ -736,9 +747,17 @@ impl Parser {
             cases.push(SwitchCase { test, body });
         }
         self.expect_punct(Punct::RBrace)?;
-        Ok(Stmt::Switch {
+        let fresh = self.loops > 0
+            && self.functions > before
+            && cases.iter().any(|case| case.body.iter().any(is_lexical));
+        let switch = Stmt::Switch {
             discriminant,
             cases,
+        };
+        Ok(if fresh {
+            Stmt::FreshBlock(vec![switch])
+        } else {
+            switch
         })
     }
 
@@ -1744,15 +1763,16 @@ impl Parser {
 
 /// A block of a loop that contains functions.
 fn fresh_block(body: Vec<Stmt>) -> Stmt {
-    let lexical = body.iter().any(|statement| {
-        matches!(statement, Stmt::Class(_))
-            || matches!(statement, Stmt::Var(declaration) if declaration.kind != VarKind::Var)
-    });
-    if lexical {
+    if body.iter().any(is_lexical) {
         Stmt::FreshBlock(body)
     } else {
         Stmt::Block(body)
     }
+}
+
+fn is_lexical(statement: &Stmt) -> bool {
+    matches!(statement, Stmt::Class(_))
+        || matches!(statement, Stmt::Var(declaration) if declaration.kind != VarKind::Var)
 }
 
 /// A field or static block, kept as a function so that `this` binds.

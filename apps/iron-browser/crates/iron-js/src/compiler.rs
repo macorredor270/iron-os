@@ -1848,7 +1848,7 @@ impl Compiler {
     fn expression(&mut self, expr: &Expr) -> Result<(), JsError> {
         match expr {
             Expr::BigInt(value) => {
-                let index = self.chunk.big_int(*value);
+                let index = self.chunk.big_int(value.clone());
                 self.chunk.push(Op::Const(index));
             }
             Expr::Number(value) => {

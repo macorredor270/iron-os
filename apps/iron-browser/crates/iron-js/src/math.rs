@@ -192,7 +192,7 @@ impl Wide {
 }
 
 /// `value * 2^exponent`; two steps, so that tiny results round once.
-fn scale(value: f64, exponent: i32) -> f64 {
+pub(crate) fn scale(value: f64, exponent: i32) -> f64 {
     let half = exponent / 2;
     value * pow2(half) * pow2(exponent - half)
 }

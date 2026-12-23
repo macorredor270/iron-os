@@ -1078,7 +1078,7 @@ impl Engine {
                 Op::Const(index) => frame.push(match chunk.constants.get(index as usize) {
                     Some(Constant::Number(number)) => Value::Number(*number),
                     Some(Constant::Str(text)) => Value::Str(text.clone()),
-                    Some(Constant::BigInt(number)) => crate::bigint::value(*number),
+                    Some(Constant::BigInt(number)) => crate::bigint::value(number.clone()),
                     _ => return Err(broken("invalid constant")),
                 }),
                 Op::Undefined => frame.push(Value::Undefined),
@@ -1585,9 +1585,11 @@ impl Engine {
                     let step = if op == Op::Inc { 1 } else { -1 };
                     let value = frame.pop();
                     let value = match self.numeric(value)? {
-                        Value::BigInt(number) => {
-                            crate::bigint::value(crate::bigint::binary(&Op::Add, *number, step)?)
-                        }
+                        Value::BigInt(number) => crate::bigint::value(crate::bigint::binary(
+                            &Op::Add,
+                            &number,
+                            &step.into(),
+                        )?),
                         Value::Number(number) => Value::Number(number + step as f64),
                         other => other,
                     };
@@ -1604,10 +1606,14 @@ impl Engine {
                         (Op::BitNot, Value::Number(number)) => {
                             Value::Number(f64::from(!int32(number)))
                         }
-                        (Op::Neg, Value::BigInt(number)) => {
-                            crate::bigint::value(crate::bigint::binary(&Op::Sub, 0, *number)?)
+                        (Op::Neg, Value::BigInt(number)) => crate::bigint::value(
+                            crate::bigint::binary(&Op::Sub, &0.into(), &number)?,
+                        ),
+                        (Op::BitNot, Value::BigInt(number)) => {
+                            // -1 - n
+                            let not = crate::bigint::binary(&Op::Sub, &(-1).into(), &number)?;
+                            crate::bigint::value(not)
                         }
-                        (Op::BitNot, Value::BigInt(number)) => crate::bigint::value(!*number),
                         (_, value) => value,
                     };
                     frame.push(value);
@@ -3003,7 +3009,7 @@ impl Engine {
         match (&left, &right) {
             (Value::Number(a), Value::Number(b)) => Ok(Value::Number(arithmetic(op, *a, *b))),
             (Value::BigInt(a), Value::BigInt(b)) => {
-                Ok(crate::bigint::value(crate::bigint::binary(&op, **a, **b)?))
+                Ok(crate::bigint::value(crate::bigint::binary(&op, a, b)?))
             }
             _ => Err(type_error("cannot mix BigInt and other types")),
         }

@@ -138,7 +138,11 @@ impl Protection {
     }
 
     pub(super) fn v12_open(&mut self, kind: u8, body: &[u8]) -> Result<Vec<u8>, TlsError> {
-        let explicit = if matches!(self.aead, Aead::Gcm(_)) { 8 } else { 0 };
+        let explicit = if matches!(self.aead, Aead::Gcm(_)) {
+            8
+        } else {
+            0
+        };
         let len = body
             .len()
             .checked_sub(explicit + 16)
@@ -270,9 +274,19 @@ impl<T: Transport> TlsStream<T> {
             prf(h, &shared, "master secret", &randoms, 48)
         };
         let key_len = suite.key_len();
-        let iv_len = if suite == Suite::ChaCha20Poly1305 { 12 } else { 4 };
+        let iv_len = if suite == Suite::ChaCha20Poly1305 {
+            12
+        } else {
+            4
+        };
         let randoms = [server_random, &client_random[..]].concat();
-        let block = prf(h, &master, "key expansion", &randoms, 2 * (key_len + iv_len));
+        let block = prf(
+            h,
+            &master,
+            "key expansion",
+            &randoms,
+            2 * (key_len + iv_len),
+        );
         let (client_key, rest) = block.split_at(key_len);
         let (server_key, ivs) = rest.split_at(key_len);
         let (client_iv, server_iv) = ivs.split_at(iv_len);
@@ -292,9 +306,7 @@ impl<T: Transport> TlsStream<T> {
 
         let msg = self.next_handshake().await?;
         let expected = prf(h, &master, "server finished", &h.digest(&transcript), 12);
-        if msg[0] != HS_FINISHED
-            || self.read_prot.is_none()
-            || !crate::ct_eq(&expected, &msg[4..])
+        if msg[0] != HS_FINISHED || self.read_prot.is_none() || !crate::ct_eq(&expected, &msg[4..])
         {
             return Err(TlsError::Protocol("Finished del servidor incorrecto"));
         }

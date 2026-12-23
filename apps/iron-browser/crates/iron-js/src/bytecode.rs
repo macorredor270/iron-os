@@ -207,7 +207,7 @@ pub enum Op {
 /// A constant of a chunk.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Constant {
-    BigInt(i128),
+    BigInt(crate::bigint::Big),
     Number(f64),
     Str(Rc<str>),
     Function(Rc<FunctionProto>),
@@ -289,7 +289,7 @@ impl Chunk {
     }
 
     /// Add a numeric constant, reusing an existing one.
-    pub fn big_int(&mut self, value: i128) -> u32 {
+    pub fn big_int(&mut self, value: crate::bigint::Big) -> u32 {
         self.constants.push(Constant::BigInt(value));
         (self.constants.len() - 1) as u32
     }

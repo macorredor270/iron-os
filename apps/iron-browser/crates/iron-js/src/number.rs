@@ -277,7 +277,7 @@ fn make_number(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         None => 0.0,
         Some(value) => match engine.primitive_of(value)? {
             // The one explicit BigInt to Number conversion.
-            Value::BigInt(big) => *big as f64,
+            Value::BigInt(big) => big.to_f64(),
             value => engine.number_of(&value)?,
         },
     };
