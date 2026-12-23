@@ -9,6 +9,7 @@ All notable changes to IRON OS. Dates are UTC.
 - H9: `socketpair(AF_UNIX, SOCK_STREAM)` on the three architectures, for child process stdio (not yet run in QEMU).
 - H9: `sendmsg`/`recvmsg` with `SCM_RIGHTS` on `AF_UNIX` socket pairs (not yet run).
 - H9: per-open snapshots of `/proc/{meminfo,uptime,cpuinfo,stat}` and `/proc/self/{stat,statm,status}`, plus `/proc/self/fd/N` links (not yet run; no `maps`).
+- H9: `/etc/passwd` and `/etc/group` with the only account, root (not yet run).
 - H9: `sysinfo` (RAM and uptime) on the three architectures (not yet run in QEMU).
 
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
