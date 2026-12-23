@@ -371,7 +371,7 @@ const MAX_IDLE: usize = 6;
 /// in all.
 const CONNECT_SECONDS: i64 = 30;
 const TLS_SECONDS: i64 = 30;
-const RESPONSE_SECONDS: i64 = 60;
+const RESPONSE_SECONDS: i64 = 30;
 const BODY_IDLE_SECONDS: i64 = 30;
 const TOTAL_SECONDS: i64 = 600;
 

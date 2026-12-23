@@ -31,6 +31,16 @@ impl Tcp {
     }
 }
 
+/// What the offline page says: a socket's own timeout reads as "try again".
+fn explain(e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            String::from("tiempo de espera agotado")
+        }
+        _ => e.to_string(),
+    }
+}
+
 impl std::os::fd::AsRawFd for Tcp {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         match (&self.stream, &self.dialing) {
@@ -71,10 +81,10 @@ impl Transport for Tcp {
         }
     }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
-        self.io()?.read(buf).map_err(|e| e.to_string())
+        self.io()?.read(buf).map_err(explain)
     }
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        self.io()?.write_all(data).map_err(|e| e.to_string())
+        self.io()?.write_all(data).map_err(explain)
     }
     fn write_some(&mut self, data: &[u8]) -> Result<usize, String> {
         let s = self.io()?;
@@ -184,6 +194,20 @@ pub fn client() -> Client<LinuxNet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_server_times_out_with_words() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut tcp = Tcp {
+            stream: Some(stream),
+            dialing: None,
+        };
+        assert_eq!(tcp.read(&mut [0]).unwrap_err(), "tiempo de espera agotado");
+    }
 
     #[test]
     fn connects_on_its_own_thread() {
