@@ -409,7 +409,11 @@ impl Run<'_, '_> {
             21 if n >= 2 => self.move_by(s[n - 2], s[n - 1]),
             22 if n >= 1 => self.move_by(s[n - 1], 0.0),
             4 if n >= 1 => self.move_by(0.0, s[n - 1]),
-            5 => s.chunks_exact(2).for_each(|p| self.line_by(p[0], p[1])),
+            5 => s
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .for_each(|p| self.line_by(p[0], p[1])),
             6 | 7 => {
                 for (i, &v) in s.iter().enumerate() {
                     if (i % 2 == 0) == (op == 6) {
