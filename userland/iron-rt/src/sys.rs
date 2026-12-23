@@ -148,6 +148,8 @@ mod nr {
     pub const IOCTL: usize = 16;
     pub const DUP: usize = 32;
     pub const GETPID: usize = 39;
+    pub const SETUID: usize = 105;
+    pub const GETEUID: usize = 107;
     pub const GETTID: usize = 186;
     pub const EXIT: usize = 60;
     pub const SCHED_YIELD: usize = 24;
@@ -216,6 +218,8 @@ mod nr {
     pub const EXECVE: usize = 11;
     pub const LSEEK: usize = 19;
     pub const GETPID: usize = 20;
+    pub const SETUID: usize = 213;
+    pub const GETEUID: usize = 201;
     pub const GETTID: usize = 224;
     pub const EXIT: usize = 1;
     pub const SCHED_YIELD: usize = 158;
@@ -309,6 +313,8 @@ mod nr {
     pub const UNAME: usize = 160;
     pub const REBOOT: usize = 142;
     pub const GETPID: usize = 172;
+    pub const SETUID: usize = 146;
+    pub const GETEUID: usize = 175;
     pub const GETTID: usize = 178;
     pub const EXIT: usize = 93;
     pub const SCHED_YIELD: usize = 124;
@@ -349,6 +355,16 @@ mod nr {
     pub const RT_SIGACTION: usize = 134;
     pub const RT_SIGPROCMASK: usize = 135;
     pub const SIGALTSTACK: usize = 132;
+}
+
+pub fn setuid(uid: u32) -> isize {
+    // SAFETY: integer argument only.
+    unsafe { syscall1(nr::SETUID, uid as usize) }
+}
+
+pub fn geteuid() -> u32 {
+    // SAFETY: takes no arguments and cannot fail.
+    unsafe { syscall1(nr::GETEUID, 0) as u32 }
 }
 
 /// reboot(2) with the Linux magic numbers: restart, halt or power off.

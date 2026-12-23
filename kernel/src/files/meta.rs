@@ -94,10 +94,10 @@ pub(super) fn stat_open(
     address: u64,
     file: &OpenFile,
 ) -> Result<i64, i64> {
-    if file.pipe.is_some() {
+    if file.pipe.is_some() || file.unix.is_some() {
         let stat = Stat {
             ino: 0,
-            mode: if file.duplex.is_some() {
+            mode: if file.unix.is_some() {
                 0o140_600
             } else {
                 0o010_600

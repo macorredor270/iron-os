@@ -79,6 +79,8 @@ pub enum Node {
     File(Vec<u8>),
     Symlink(String),
     Device(Device),
+    /// The name of a bound `AF_UNIX` socket, by its registry number.
+    Socket(u64),
 }
 
 #[derive(Debug)]
@@ -116,6 +118,7 @@ pub enum EntryType {
     File = 8,
     Symlink = 10,
     CharDevice = 2,
+    Socket = 12,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -666,6 +669,7 @@ impl FileSystem {
             Node::File(data) => (S_IFREG, data.len() as u64, 0),
             Node::Symlink(target) => (S_IFLNK, target.len() as u64, 0),
             Node::Device(device) => (S_IFCHR, 0, device.rdev()),
+            Node::Socket(_) => (0o140000, 0, 0),
         };
         Ok(Stat {
             ino,
@@ -725,6 +729,7 @@ impl FileSystem {
                 Node::File(_) => EntryType::File,
                 Node::Symlink(_) => EntryType::Symlink,
                 Node::Device(_) => EntryType::CharDevice,
+                Node::Socket(_) => EntryType::Socket,
             };
             list.push(DirEntry {
                 name: name.clone(),

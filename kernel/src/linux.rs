@@ -1277,6 +1277,18 @@ pub fn dispatch(
                         }
                     }
                     TCSETS | TCSETSW | TCSETSF if !master => {
+                        // A background job may not reconfigure its own terminal.
+                        if process.controlling_tty == Some(pty.id())
+                            && let Err(error) = crate::process::check_pty_write_foreground(
+                                process.pid,
+                                pty.foreground_group(),
+                                process.signals.blocked,
+                                process.signals.ignored_mask(),
+                                true,
+                            )
+                        {
+                            return Outcome::Return(-error);
+                        }
                         let mut bytes = [0u8; 36];
                         if !user.copy_from_user(args[2], &mut bytes) {
                             return Outcome::Return(-EFAULT);
@@ -1354,6 +1366,15 @@ pub fn dispatch(
                         }
                     }
                     TCSETS | TCSETSW | TCSETSF => {
+                        if let Err(error) = crate::process::check_pty_write_foreground(
+                            process.pid,
+                            crate::tty::foreground_group(),
+                            process.signals.blocked,
+                            process.signals.ignored_mask(),
+                            true,
+                        ) {
+                            return Outcome::Return(-error);
+                        }
                         let mut bytes = [0u8; 36];
                         if !user.copy_from_user(args[2], &mut bytes) {
                             return Outcome::Return(-EFAULT);
