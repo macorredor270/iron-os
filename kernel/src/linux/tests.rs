@@ -2096,3 +2096,28 @@ fn pipes_poll_ioctl_stat_and_cleanup() {
         assert_eq!(u16::from_le_bytes([pfds[6], pfds[7]]), 0x0008); // POLLERR
     }
 }
+
+#[test]
+fn reboot_is_refused_without_privilege_before_the_arguments() {
+    let (mut p, mut user) = (process(), Fake::new(8));
+    assert_eq!(call(&mut p, &mut user, Sys::Reboot, [0; 6]), -EINVAL);
+    alloc::sync::Arc::make_mut(&mut p.cred).euid = 1000;
+    assert_eq!(call(&mut p, &mut user, Sys::Reboot, [0; 6]), -EPERM);
+}
+
+#[test]
+fn sandbox_covers_chown_and_the_16_bit_forms() {
+    let (mut p, mut user) = (process(), Fake::new(4));
+    p.sandbox = crate::sandbox::Sandbox::parse("[/bin/test]\nwrite = /tmp\n", "/bin/test");
+    // An unreadable path fails closed or faults, but never reaches the tree.
+    for sys in [Sys::Chown, Sys::Id16(182), Sys::Reboot] {
+        assert!(call(&mut p, &mut user, sys, [0; 6]) < 0);
+    }
+    assert_eq!(
+        crate::cred::widen16(164, [0xffff, 7, 0xffff, 0, 0, 0]),
+        (
+            Sys::Setresuid,
+            [u32::MAX.into(), 7, u32::MAX.into(), 0, 0, 0]
+        )
+    );
+}
