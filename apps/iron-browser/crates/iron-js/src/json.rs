@@ -12,6 +12,8 @@ use crate::vm::{Engine, NativeFn};
 type Res = Result<Value, JsError>;
 
 /// Deeper data would exhaust the native stack.
+/// A proxy may claim any length.
+const MAX_PROXY_LENGTH: usize = 1_000_000;
 const MAX_DEPTH: usize = 200;
 
 pub const STATICS: &[(&str, NativeFn)] = &[("parse", parse), ("stringify", stringify)];
@@ -116,6 +118,7 @@ impl Writer {
             Some(Object::Function { .. } | Object::Native { .. } | Object::Symbol { .. }) => {
                 return Ok(false);
             }
+            Some(Object::Proxy { .. }) => engine.heap().is_array_or_proxy(id),
             _ => false,
         };
         if self.path.contains(&id) {
@@ -132,10 +135,15 @@ impl Writer {
         let mut first = true;
         if is_array {
             self.out.push('[');
-            let length = engine
-                .heap()
-                .array_elements(id)
-                .map_or(0, |list| list.len());
+            let length = match engine.heap().array_elements(id) {
+                Some(list) => list.len(),
+                // A proxy answers through its traps.
+                None => {
+                    let length = engine.read(&value, "length")?;
+                    let length = engine.number_of(&length)? as usize;
+                    length.min(MAX_PROXY_LENGTH)
+                }
+            };
             for index in 0..length {
                 if !first {
                     self.out.push(',');

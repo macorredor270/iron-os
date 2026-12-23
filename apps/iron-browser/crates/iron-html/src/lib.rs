@@ -15,8 +15,10 @@ extern crate alloc;
 mod foreign;
 mod tokenizer;
 mod tree;
+mod xml;
 
 pub use tokenizer::{Token, Tokenizer, decode_entities};
+pub use xml::parse_xml;
 
 use alloc::string::String;
 use iron_dom::{Document, Namespace};

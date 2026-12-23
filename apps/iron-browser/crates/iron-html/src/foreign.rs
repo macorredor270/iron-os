@@ -167,7 +167,7 @@ pub(crate) fn fix_attribute(name: &mut String, ns: Ns) {
     let names: &[&str] = match ns {
         Ns::Svg => SVG_ATTRIBUTES,
         Ns::MathMl => &["definitionURL"],
-        Ns::Html => &[],
+        Ns::Html | Ns::Xml => &[],
     };
     if let Some(right) = names.iter().find(|n| n.eq_ignore_ascii_case(name)) {
         *name = String::from(*right);

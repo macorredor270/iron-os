@@ -8,7 +8,7 @@ use alloc::{format, vec};
 use crate::JsError;
 use crate::object::write;
 use crate::stdlib::{argument, constructor, fail, is_callable, list_of, make_array};
-use crate::value::{IterState, ObjId, Object, Proto, Value, same_value_zero, strict_equals};
+use crate::value::{IterState, Object, Proto, Value, same_value_zero, strict_equals};
 use crate::vm::{Engine, NativeFn};
 
 type Res = Result<Value, JsError>;
@@ -364,18 +364,10 @@ fn spreads(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
     }
     Ok(match engine.read(value, "@@isConcatSpreadable")? {
         Value::Undefined => {
-            matches!(value, Value::Object(id) if is_array_or_proxy_of_one(engine, *id))
+            matches!(value, Value::Object(id) if engine.heap().is_array_or_proxy(*id))
         }
         chosen => chosen.truthy(),
     })
-}
-
-/// `IsArray`: a proxy is what its target is (reactive lists are proxies).
-fn is_array_or_proxy_of_one(engine: &Engine, mut id: ObjId) -> bool {
-    while let Some(Object::Proxy { target, .. }) = engine.heap().get(id) {
-        id = *target;
-    }
-    engine.heap().is_array(id)
 }
 
 fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -391,7 +383,7 @@ fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn flatten(
-    engine: &Engine,
+    engine: &mut Engine,
     value: &Value,
     depth: f64,
     out: &mut Vec<Value>,
@@ -399,12 +391,14 @@ fn flatten(
     if out.len() > MAX_LENGTH {
         return fail("RangeError: Invalid array length");
     }
-    if let Value::Object(id) = value
-        && let Some(Object::Array(items)) = engine.heap().get(*id)
-        && depth >= 1.0
+    if depth >= 1.0
+        && let Value::Object(id) = value
+        && engine.heap().is_array_or_proxy(*id)
     {
-        for value in items.iter().filter(|value| **value != Value::Tdz) {
-            flatten(engine, value, depth - 1.0, out)?;
+        for value in raw_list(engine, value)? {
+            if value != Value::Tdz {
+                flatten(engine, &value, depth - 1.0, out)?;
+            }
         }
     } else {
         out.push(value.clone());
@@ -686,13 +680,8 @@ fn make(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 }
 
 fn array_check(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
-    let mut value = argument(args, 0);
-    while let Value::Object(id) = value
-        && let Some((target, _)) = engine.proxy(id)
-    {
-        value = Value::Object(target);
-    }
-    let found = matches!(value, Value::Object(id) if engine.heap().is_array(id));
+    let value = argument(args, 0);
+    let found = matches!(value, Value::Object(id) if engine.heap().is_array_or_proxy(id));
     Ok(Value::Bool(found))
 }
 
