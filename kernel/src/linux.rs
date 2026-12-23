@@ -53,6 +53,10 @@ pub enum Sys {
     Futex,
     SchedYield,
     Eventfd2,
+    InotifyInit,
+    InotifyInit1,
+    InotifyAddWatch,
+    InotifyRmWatch,
     EpollCreate1,
     EpollCtl,
     EpollWait,
@@ -1319,6 +1323,10 @@ pub fn dispatch(
                 Err(error) => error,
             }
         }
+        Sys::InotifyInit => files::inotify_init(process, 0),
+        Sys::InotifyInit1 => files::inotify_init(process, args[0]),
+        Sys::InotifyAddWatch => files::inotify_add_watch(process, user, args[0], args[1], args[2]),
+        Sys::InotifyRmWatch => files::inotify_rm_watch(process, args[0], args[1]),
         Sys::Eventfd2 => {
             const EFD_SEMAPHORE: u64 = 1;
             const EFD_NONBLOCK: u64 = 0x800;

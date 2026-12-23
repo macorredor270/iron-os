@@ -115,6 +115,7 @@ fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool
         eventfd: None,
         timerfd: None,
         epoll: None,
+        inotify: None,
         directory: false,
         offset: SpinLock::new(0),
         flags: SpinLock::new(O_RDWR | if nonblocking { O_NONBLOCK } else { 0 }),

@@ -10,6 +10,7 @@ All notable changes to IRON OS. Dates are UTC.
 - H9: `sendmsg`/`recvmsg` with `SCM_RIGHTS` on `AF_UNIX` socket pairs (not yet run).
 - H9: per-open snapshots of `/proc/{meminfo,uptime,cpuinfo,stat}` and `/proc/self/{stat,statm,status}`, plus `/proc/self/fd/N` links (not yet run).
 - H9: real CPU times in `/proc/stat`, `/proc/self/stat` and `getrusage`; `send`/`recv` on `AF_UNIX` pairs, also inside a no-network sandbox (not yet run).
+- H9: `inotify` with a bounded queue, for `fs.watch` (not yet run).
 - H9: `stat`, `access` and `open` agree on `/proc`; `/proc/self/fd` is listable and `fd/N` of a file resolves to a current name (not yet run).
 - H9: `/proc/self/maps` for the caller only; eager reservations are undone on failure and `PROT_NONE` pages leave `resident_pages` on `munmap` (not yet run).
 - H9: `/etc/passwd` and `/etc/group` with the only account, root (not yet run).

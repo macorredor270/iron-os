@@ -127,6 +127,7 @@ run_case() {
         "SYSINFO-OK" \
         "SCM-RIGHTS-OK" \
         "PROC-OK" \
+        "INOTIFY-OK" \
         "iron-check h7 ok" \
         "JOB-CONTROL-SHELL-RESUMED" \
         "SHELL-EXPAND-word" \

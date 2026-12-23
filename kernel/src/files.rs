@@ -89,6 +89,7 @@ pub struct OpenFile {
     duplex: Option<SpinLock<Option<PipeEnd>>>,
     /// Contents of a `/proc` file, taken when it was opened.
     snapshot: Option<String>,
+    inotify: Option<Arc<crate::inotify::Inotify>>,
     /// A network socket (H10); closed when the last descriptor goes away.
     socket: Option<Arc<SocketHandle>>,
     /// Holds the display in graphics mode while `/dev/fb0` is open (B7).
@@ -175,6 +176,7 @@ impl Files {
             eventfd: None,
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
@@ -355,6 +357,7 @@ pub fn openat(
                 eventfd: None,
                 timerfd: None,
                 epoll: None,
+                inotify: None,
                 directory,
                 offset: SpinLock::new(0),
                 flags: SpinLock::new(flags & O_NONBLOCK),
@@ -427,6 +430,7 @@ pub fn openat(
             eventfd: None,
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory,
             offset: SpinLock::new(0),
             flags: SpinLock::new(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
@@ -471,6 +475,7 @@ pub fn socketpair(
                 eventfd: None,
                 timerfd: None,
                 epoll: None,
+                inotify: None,
                 directory: false,
                 offset: SpinLock::new(0),
                 flags: SpinLock::new(O_RDWR | (kind & O_NONBLOCK)),
@@ -521,6 +526,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             eventfd: None,
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(nonblock),
@@ -538,6 +544,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             eventfd: None,
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_WRONLY | nonblock),
@@ -648,6 +655,24 @@ fn read_file(
         let count = pipe.read(&mut buffer, file.nonblocking())?;
         buffer.truncate(count);
         return Ok(buffer);
+    }
+    if let Some(watcher) = &file.inotify {
+        loop {
+            let events = watcher.take(length)?;
+            if !events.is_empty() {
+                return Ok(events);
+            }
+            if file.nonblocking() {
+                return Err(EAGAIN);
+            }
+            if !sched::wait_until_interruptible(
+                watcher.channel(),
+                || watcher.readable(),
+                crate::process::current_has_unblocked_signal,
+            ) {
+                return Err(EINTR);
+            }
+        }
     }
     if let Some(snapshot) = &file.snapshot {
         let mut offset = file.offset.lock();
@@ -1078,6 +1103,13 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
     if let Some(epoll) = &file.epoll {
         return if epoll_has_ready(epoll) {
             requested & POLLIN
+        } else {
+            0
+        };
+    }
+    if let Some(watcher) = &file.inotify {
+        return if watcher.readable() {
+            POLLIN & requested
         } else {
             0
         };

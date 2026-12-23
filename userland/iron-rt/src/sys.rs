@@ -156,6 +156,8 @@ mod nr {
     pub const SYSINFO: usize = 99;
     pub const SENDMSG: usize = 46;
     pub const RECVMSG: usize = 47;
+    pub const INOTIFY_INIT1: usize = 294;
+    pub const INOTIFY_ADD_WATCH: usize = 254;
     pub const CLONE: usize = 56;
     pub const VFORK: usize = 58;
     pub const EXECVE: usize = 59;
@@ -221,6 +223,8 @@ mod nr {
     pub const SYSINFO: usize = 116;
     pub const SENDMSG: usize = 370;
     pub const RECVMSG: usize = 372;
+    pub const INOTIFY_INIT1: usize = 332;
+    pub const INOTIFY_ADD_WATCH: usize = 292;
     pub const DUP: usize = 41;
     pub const BRK: usize = 45;
     pub const IOCTL: usize = 54;
@@ -310,6 +314,8 @@ mod nr {
     pub const SYSINFO: usize = 179;
     pub const SENDMSG: usize = 211;
     pub const RECVMSG: usize = 212;
+    pub const INOTIFY_INIT1: usize = 26;
+    pub const INOTIFY_ADD_WATCH: usize = 27;
     pub const GETPPID: usize = 173;
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
@@ -1216,6 +1222,24 @@ pub fn sendmsg(fd: usize, msg: &[usize; 7], flags: usize) -> isize {
 pub fn recvmsg(fd: usize, msg: &mut [usize; 7], flags: usize) -> isize {
     // SAFETY: the pointers inside `msg` are the caller's live writable buffers.
     unsafe { syscall3(nr::RECVMSG, fd, msg.as_mut_ptr() as usize, flags) }
+}
+
+pub fn inotify_init() -> isize {
+    // SAFETY: no pointers.
+    unsafe { syscall1(nr::INOTIFY_INIT1, 0) }
+}
+
+/// `path` must end in a NUL byte.
+pub fn inotify_add_watch(fd: usize, path: &[u8], mask: u32) -> isize {
+    // SAFETY: `path` is a live NUL-terminated buffer.
+    unsafe {
+        syscall3(
+            nr::INOTIFY_ADD_WATCH,
+            fd,
+            path.as_ptr() as usize,
+            mask as usize,
+        )
+    }
 }
 
 pub fn sched_yield() {

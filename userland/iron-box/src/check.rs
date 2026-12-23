@@ -1245,6 +1245,23 @@ fn check_proc() {
     let _ = sys::write_all(1, b"PROC-OK\n");
 }
 
+/// Creating a file in a watched directory queues `IN_CREATE` with its name.
+fn check_inotify() {
+    let fd = sys::inotify_init();
+    if fd < 0 || sys::inotify_add_watch(fd as usize, b"/tmp\0", 0x100) < 0 {
+        fail("inotify watch");
+    }
+    let file = sys::openat(AT_FDCWD, "/tmp/inotify-check", O_CREAT | O_WRONLY, 0o600)
+        .unwrap_or_else(|_| fail("inotify create"));
+    let _ = sys::close(file);
+    let mut event = [0u8; 64];
+    if !matches!(sys::read(fd as usize, &mut event), Ok(32)) || &event[16..23] != b"inotify" {
+        fail("inotify read");
+    }
+    let _ = sys::close(fd as usize);
+    let _ = sys::write_all(1, b"INOTIFY-OK\n");
+}
+
 fn main() -> i32 {
     let _ = sys::write_all(1, b"[check] clock_getres\n");
     check_clock_getres();
@@ -1307,6 +1324,7 @@ fn main() -> i32 {
     let _ = sys::write_all(1, b"SYSINFO-OK\n");
     check_scm_rights(&ends);
     check_proc();
+    check_inotify();
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }
