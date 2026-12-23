@@ -41,6 +41,8 @@ pub struct Terminal {
     utf8: Vec<u8>,
     /// The program has finished.
     pub exited: bool,
+    /// The program asked for bracketed paste (`ESC [?2004h`).
+    pub bracketed: bool,
 }
 
 impl Terminal {
@@ -57,6 +59,7 @@ impl Terminal {
             params: Vec::new(),
             utf8: Vec::new(),
             exited: false,
+            bracketed: false,
         }
     }
 
@@ -152,6 +155,9 @@ impl Terminal {
             .and_then(|p| p.split(';').next())
             .and_then(|n| n.parse().ok())
             .unwrap_or(0);
+        if self.params == b"?2004" && matches!(last, b'h' | b'l') {
+            self.bracketed = last == b'h';
+        }
         match last {
             // Erase display: 2 (all) or 3 (all + scrollback) clears.
             b'J' if first >= 2 => {

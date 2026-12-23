@@ -11,8 +11,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use iron_browser_core::browser::{KeyDecoder, Loader};
-use iron_desktop::config::Config;
+use iron_browser_core::browser::{DirEntry, KeyDecoder, Loader};
 use iron_desktop::files::Request;
 use iron_desktop::keys::{Chords, SUPER};
 use iron_desktop::stats;
@@ -236,8 +235,68 @@ fn change_files(request: &Request) -> Result<(), String> {
             done(sys::renameat(cwd, from, cwd, to))
         }
         Request::Remove(path, dir) => done(sys::unlinkat(cwd, path, *dir)),
-        Request::Open(_) => Ok(()),
+        Request::Open(_) | Request::List(_) => Ok(()),
     }
+}
+
+const CONFIG_NEW: &str = "/etc/iron/desktop.conf.new";
+
+/// Writes the file beside the old one and renames it over it.
+fn save_config(text: &str) -> Result<(), String> {
+    let fail = |e: i64| String::from(sys::strerror(e));
+    let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC;
+    let fd = sys::openat(sys::AT_FDCWD, CONFIG_NEW, flags, 0o644).map_err(fail)?;
+    let written = sys::write_all(fd, text.as_bytes());
+    close_fd(fd);
+    written.map_err(fail)?;
+    sync();
+    sys::renameat(sys::AT_FDCWD, CONFIG_NEW, sys::AT_FDCWD, CONFIG).map_err(fail)
+}
+
+/// A regular file someone may run.
+fn executable(path: &str) -> bool {
+    sys::fstatat(sys::AT_FDCWD, path, true)
+        .is_ok_and(|s| s.mode & 0o170_000 == 0o100_000 && s.mode & 0o111 != 0)
+}
+
+/// A folder being read for a file window, a piece per turn of the loop.
+struct Listing {
+    window: u32,
+    path: String,
+    fd: usize,
+}
+
+/// Sends the next entries; `false` when the listing is over.
+fn list_step(l: &Listing, desktop: &mut Desktop) -> bool {
+    let mut entries = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut done = false;
+    for _ in 0..8 {
+        let n = match sys::getdents64(l.fd, &mut buf) {
+            Ok(n) if n > 0 => n,
+            _ => {
+                done = true;
+                break;
+            }
+        };
+        let mut at = 0;
+        while at + 19 <= n {
+            let reclen = u16::from_le_bytes([buf[at + 16], buf[at + 17]]) as usize;
+            if reclen < 19 || at + reclen > n {
+                break;
+            }
+            let raw = &buf[at + 19..at + reclen];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            if let Ok(name) = core::str::from_utf8(&raw[..end]) {
+                entries.push(DirEntry {
+                    name: String::from(name),
+                    dir: buf[at + 18] == 4,
+                });
+            }
+            at += reclen;
+        }
+    }
+    desktop.files_chunk(l.window, &l.path, Some(entries), done) && !done
 }
 
 /// "HH:MM UTC" from the kernel wall clock (empty without an RTC).
@@ -267,8 +326,10 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     desktop.set_power(reboot((0, 0), 0) == -EINVAL);
     // Without the file, or with bad values in it, the defaults apply.
     if let Ok(bytes) = loader.load(CONFIG) {
-        desktop.set_config(Config::parse(&String::from_utf8_lossy(&bytes)));
+        desktop.load_config(String::from_utf8_lossy(&bytes).into_owned());
     }
+    desktop.set_executable(executable);
+    let mut listings: Vec<Listing> = Vec::new();
     desktop.set_clock(&clock());
     let mut shells: Vec<Shell> = Vec::new();
     // Hung-up shells still to be reaped.
@@ -311,13 +372,20 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
             });
         }
         // Sleep until the clock changes, or a second when meters are shown.
-        let wait = if desktop.wants_meters() || !zombies.is_empty() {
+        let mut wait = if desktop.wants_meters() || !zombies.is_empty() {
             1000
         } else {
             sys::clock_gettime(CLOCK_REALTIME).map_or(60_000, |t| {
                 (60 - (t.sec as i64).rem_euclid(60)) as u64 * 1000
             })
         };
+        if let Some(ms) = desktop.pending_ms() {
+            wait = wait.min(ms);
+        }
+        // Do not sleep while a folder is still being read.
+        if !listings.is_empty() {
+            wait = 0;
+        }
         let _ = sys::ppoll(&mut fds, Some(wait));
         if let Ok(t) = sys::clock_gettime(CLOCK_MONOTONIC) {
             desktop.tick(t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000);
@@ -454,11 +522,36 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     };
                     sync();
                     let code = reboot(REBOOT_MAGIC, command);
-                    crate::err(&format!("iron-desktop: reboot: error {code}\n"));
+                    desktop.notify(&format!("No se pudo reiniciar o apagar ({code})"));
+                }
+                Action::Files(id, Request::List(path)) => {
+                    // A newer listing replaces the one still running.
+                    listings.retain(|l| {
+                        if l.window == id {
+                            close_fd(l.fd);
+                        }
+                        l.window != id
+                    });
+                    let flags = sys::O_RDONLY | sys::O_DIRECTORY;
+                    match sys::openat(sys::AT_FDCWD, &path, flags, 0) {
+                        Ok(fd) => listings.push(Listing {
+                            window: id,
+                            path,
+                            fd,
+                        }),
+                        Err(_) => {
+                            desktop.files_chunk(id, &path, None, true);
+                        }
+                    }
                 }
                 Action::Files(id, request) => {
                     let result = change_files(&request);
-                    desktop.files_done(id, result.err().as_deref(), loader);
+                    desktop.files_done(id, result.err().as_deref());
+                }
+                Action::SaveConfig(text) => {
+                    if let Err(e) = save_config(&text) {
+                        desktop.notify(&format!("No se guardó la configuración: {e}"));
+                    }
                 }
             }
         }
@@ -488,6 +581,13 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         zombies.retain(
             |&pid| !matches!(sys::waitpid(pid, sys::WNOHANG), Ok((p, _)) if p as isize == pid),
         );
+        listings.retain(|l| {
+            let more = list_step(l, &mut desktop);
+            if !more {
+                close_fd(l.fd);
+            }
+            more
+        });
         desktop.set_clock(&clock());
         // At most once a second; `ppoll` wakes at least that often.
         let second = sys::clock_gettime(CLOCK_MONOTONIC).map(|t| t.sec).ok();

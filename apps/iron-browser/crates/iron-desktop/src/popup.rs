@@ -13,6 +13,7 @@ pub enum Choice {
     Terminal,
     Files,
     Images,
+    Settings,
     /// A program, by path.
     Run(String),
     Exit,

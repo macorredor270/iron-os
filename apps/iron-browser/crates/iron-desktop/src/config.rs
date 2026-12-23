@@ -30,6 +30,9 @@ pub enum Command {
     Images,
     Launcher,
     Files,
+    Settings,
+    Copy,
+    Paste,
     Close,
     Next,
     Previous,
@@ -104,6 +107,9 @@ impl Default for Config {
             (Command::Images, 'i'),
             (Command::Launcher, 'd'),
             (Command::Files, 'e'),
+            (Command::Settings, ','),
+            (Command::Copy, 'c'),
+            (Command::Paste, 'v'),
             (Command::Close, 'q'),
             (Command::Next, 'j'),
             (Command::Previous, 'k'),
@@ -246,6 +252,91 @@ fn chord(value: &str) -> Option<Chord> {
     }
 }
 
+/// A comma separated list; the comma itself can be a key.
+fn chords(value: &str) -> Option<Vec<Chord>> {
+    let mut list = Vec::new();
+    let mut rest = value.trim();
+    loop {
+        let comma = rest
+            .char_indices()
+            .find(|&(i, c)| c == ',' && i > 0 && !rest[..i].ends_with('+'));
+        let (one, more) = match comma {
+            Some((i, _)) => (&rest[..i], Some(rest[i + 1..].trim())),
+            None => (rest, None),
+        };
+        list.push(chord(one.trim())?);
+        match more {
+            Some(more) => rest = more,
+            None => return Some(list),
+        }
+    }
+}
+
+/// The value of `key` in `section`, as written.
+pub fn get<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
+    let mut at = "";
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            at = name.trim();
+        } else if let Some((k, v)) = line.split_once('=')
+            && at == section
+            && k.trim() == key
+        {
+            found = Some(v.trim());
+        }
+    }
+    found
+}
+
+/// `text` with `key` set in `section`; every other line is kept.
+pub fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let new = alloc::format!("{key} = {value}");
+    let mut at = String::new();
+    let (mut end, mut replaced) = (None, false);
+    for (i, line) in lines.iter_mut().enumerate() {
+        let t = line.trim();
+        if let Some(name) = t.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            at = String::from(name.trim());
+        } else if at == section
+            && !t.starts_with(['#', ';'])
+            && t.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+        {
+            *line = new.clone();
+            replaced = true;
+        }
+        if at == section {
+            end = Some(i + 1);
+        }
+    }
+    if !replaced {
+        match end {
+            Some(i) => lines.insert(i, new),
+            None => lines.extend([alloc::format!("[{section}]"), new]),
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Whether the parser would take `value` for one of the editable keys.
+pub fn valid(section: &str, key: &str, value: &str) -> bool {
+    match section {
+        "tema" => {
+            (key == "degradado" && value == "no")
+                || value.len() == 7
+                    && value.starts_with('#')
+                    && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        "atajos" => command(key).is_some() && chords(value).is_some(),
+        _ => !value.is_empty() && !value.contains(['\n', '[']),
+    }
+}
+
 fn command(name: &str) -> Option<Command> {
     let index = |n: &str| {
         n.parse::<usize>()
@@ -259,6 +350,9 @@ fn command(name: &str) -> Option<Command> {
         "imagenes" => Command::Images,
         "lanzador" => Command::Launcher,
         "archivos" => Command::Files,
+        "ajustes" => Command::Settings,
+        "copiar" => Command::Copy,
+        "pegar" => Command::Paste,
         "cerrar" => Command::Close,
         "siguiente" => Command::Next,
         "anterior" => Command::Previous,
@@ -354,7 +448,7 @@ impl Config {
             }
             ("atajos", _) => {
                 // A comma separated list; it replaces the command's keys.
-                let list: Option<Vec<Chord>> = value.split(',').map(|v| chord(v.trim())).collect();
+                let list: Option<Vec<Chord>> = chords(value);
                 if let (Some(cmd), Some(list)) = (command(key), list) {
                     self.keys.retain(|(c, _)| *c != cmd);
                     self.keys.extend(list.into_iter().map(|k| (cmd, k)));
@@ -379,6 +473,22 @@ mod tests {
             c.keys.sort_by_key(|k| alloc::format!("{k:?}"));
         }
         assert_eq!(parsed, default);
+    }
+
+    #[test]
+    fn editing_keeps_comments_and_unknown_keys() {
+        let text = "# nota\n[tema]\nfondo = #000000\nraro = 1\n[otra]\nx=2\n";
+        let new = set_value(text, "tema", "fondo", "#111111");
+        let new = set_value(&new, "tema", "acento", "#222222");
+        assert_eq!(
+            new,
+            "# nota\n[tema]\nfondo = #111111\nraro = 1\nacento = #222222\n[otra]\nx=2\n"
+        );
+        assert_eq!(get(&new, "tema", "fondo"), Some("#111111"));
+        assert_eq!(
+            chords("super+,, ,"),
+            Some(alloc::vec![Chord::Mod(SUPER, ','), Chord::After(',')])
+        );
     }
 
     #[test]

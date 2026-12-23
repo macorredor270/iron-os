@@ -4,6 +4,19 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+### Desktop: settings, notifications, clipboard (compiled only, never run)
+
+- Settings window (Super+,): bar type, gap, corner radius, theme colours,
+  wallpaper gradient and shortcuts; applied live and saved by rename, keeping
+  comments and unknown keys.
+- Stacked notifications for failed file operations, saves and power requests.
+- Super+C / Super+V between terminals (mouse selection), the file window and
+  the browser (copies the address; pastes into a focused text field). 16 KiB
+  limit; bracketed paste when the program asks for it.
+- One Escape press cancels; Alt chords no longer pass through an open launcher;
+  a resize redraws when the mouse rests; the launcher lists only executable
+  files; large folders are read in chunks; title and bar icons, hover outline.
+
 - **Las ventanas del navegador reutilizan su lienzo** (`frame_into`) y conservan la caché de glifos, tanto en el escritorio como en el navegador gráfico (compila; sin ejecutar).
 - **Escritorio: lanzador, archivos, energía y fondo (compila en las tres arquitecturas; sin ejecutar).** Lanzador con filtro en Super+D; gestor de archivos en Super+E (abrir, crear carpeta, renombrar sin sobrescribir y borrar con confirmación; las carpetas se borran solo vacías); menú de salida con reiniciar y apagar cuando el kernel admite `reboot`; fondo liso o degradado; Super+arrastrar mueve y Super+botón derecho redimensiona; al redimensionar, el navegador se maqueta como mucho 10 veces por segundo; sin medidores, el escritorio solo despierta al cambiar el minuto.
 
