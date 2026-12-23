@@ -10,7 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_dom::NodeId;
-use iron_layout::{Color, Face, Layout, Rect};
+use iron_layout::{Color, Layout, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
 use crate::browser::{Browser, Key, Loader, classify_input};
@@ -167,18 +167,10 @@ impl Gui {
         let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
         // The toolbar has the logo; the one in block characters is for text mode.
         let own = iron_css::parse_stylesheet("#iron-text-logo { display: none }");
-        let styles =
-            iron_css::cascade_with(&dom, &ua, &[author, own], self.width, self.view_height());
         let browser = &self.browser;
         let sizes = |id| browser.image(id).map(|i| (i.width as i32, i.height as i32));
-        let layout = iron_layout::layout_with(
-            &dom,
-            &styles,
-            self.width,
-            self.view_height(),
-            &sizes,
-            Face::Sans,
-        );
+        let view = (self.width, self.view_height());
+        let (styles, layout) = crate::lay_out(&dom, &ua, &[author, own], view, &sizes);
         self.background = iron_paint::canvas_background(&layout);
         self.layout = Some(layout);
         self.styles = Some(styles);
@@ -493,7 +485,10 @@ impl Gui {
             let (iy, ih) = item_span(item);
             // Clip markers are painted even when their rectangle is out of
             // view: the items below them still need the clip.
-            let marker = matches!(item, DisplayItem::Clip { .. } | DisplayItem::ClipEnd);
+            let marker = matches!(
+                item,
+                DisplayItem::Clip { .. } | DisplayItem::Mask { .. } | DisplayItem::ClipEnd
+            );
             if !marker && (iy + ih + top < CHROME_HEIGHT || iy + top > bottom) {
                 continue;
             }
@@ -706,7 +701,7 @@ fn item_span(item: &DisplayItem) -> (i32, i32) {
         ),
         DisplayItem::Logo { y, .. } => (*y, iron_paint::logo::HEIGHT as i32),
         DisplayItem::Image { rect, .. } => (rect.y, rect.h),
-        DisplayItem::Clip { rect, .. } => (rect.y, rect.h),
+        DisplayItem::Clip { rect, .. } | DisplayItem::Mask { rect, .. } => (rect.y, rect.h),
         DisplayItem::ClipEnd => (0, 0),
     }
 }

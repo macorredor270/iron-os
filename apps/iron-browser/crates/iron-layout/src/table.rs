@@ -86,7 +86,7 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
     if lb.style.display == Display::Table {
         return lb.content.w;
     }
-    if lb.style.flex_container && !lb.style.flex.column {
+    if lb.style.grid_container || (lb.style.flex_container && !lb.style.flex.column) {
         // Measured rows are packed at the start: the last right edge.
         return lb
             .children

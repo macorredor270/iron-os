@@ -1,0 +1,1158 @@
+//! What each declaration does to a computed style.
+
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::animation;
+use crate::background::{apply_layers, parse_position};
+use crate::color::{Color, parse_color};
+use crate::grid::{
+    MAX_TRACKS, area_name, parse_grid_area, parse_grid_areas, parse_grid_placement,
+    parse_grid_tracks,
+};
+use crate::style::{
+    Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, SvgPaint,
+    ObjectFit, Position, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+};
+use crate::syntax::{bracketed, call, find_top, split_outside, words};
+use crate::values::{Length, parse_length, parse_number, parse_size, round_milli};
+
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
+
+/// `padding-inline` → (`padding`, right and left, ``); `border-top-color` →
+/// (`border`, top, `color`).
+fn box_sides(name: &str) -> Option<(&'static str, &'static [usize], &str)> {
+    let (group, rest) = ["margin", "padding", "inset", "border"]
+        .into_iter()
+        .find_map(|group| Some((group, name.strip_prefix(group)?)))?;
+    let (sides, part): (&[usize], &str) = if let Some(rest) = rest.strip_prefix("-inline") {
+        (&[3, 1], rest)
+    } else if let Some(rest) = rest.strip_prefix("-block") {
+        (&[0, 2], rest)
+    } else {
+        let found = SIDES.iter().enumerate().find_map(|(i, side)| {
+            let rest = rest.strip_prefix('-')?.strip_prefix(side)?;
+            Some((&[[0], [1], [2], [3]][i][..], rest))
+        });
+        found.unwrap_or((&[0, 1, 2, 3], rest))
+    };
+    let known = match (group, part) {
+        (_, "") => true,
+        ("border", part) => matches!(part, "-width" | "-style" | "-color"),
+        _ => false,
+    };
+    known.then(|| (group, sides, part.trim_start_matches('-')))
+}
+
+/// Gives each side its value: `a`, `a b`, `a b c` or `a b c d`.
+fn spread<T: Copy>(values: Option<Vec<T>>, sides: &[usize]) -> Option<Vec<T>> {
+    Some(match (values?.as_slice(), sides.len()) {
+        (&[a], n) => alloc::vec![a; n],
+        (&[a, b], 2) => alloc::vec![a, b],
+        (&[a, b], 4) => alloc::vec![a, b, a, b],
+        (&[a, b, c], 4) => alloc::vec![a, b, c, b],
+        (&[a, b, c, d], 4) => alloc::vec![a, b, c, d],
+        _ => return None,
+    })
+}
+
+fn border_width(word: &str, em: i32) -> Option<i32> {
+    match word.to_ascii_lowercase().as_str() {
+        "thin" => Some(1),
+        "medium" => Some(3),
+        "thick" => Some(5),
+        _ => match parse_length(word, em, false)? {
+            Length::Px(px) => Some(px.max(0)),
+            _ => None,
+        },
+    }
+}
+
+fn border_style(word: &str) -> Option<bool> {
+    match word.to_ascii_lowercase().as_str() {
+        "none" | "hidden" => Some(false),
+        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn apply_sides(style: &mut ComputedStyle, name: &str, value: &str, em: i32) -> Option<()> {
+    let (group, sides, part) = box_sides(name)?;
+    let words = words(value);
+    if group != "border" {
+        let auto = group != "padding";
+        let lengths = words.iter().map(|w| parse_length(w, em, auto)).collect();
+        let field = match group {
+            "margin" => &mut style.margin,
+            "padding" => &mut style.padding,
+            _ => &mut style.offsets,
+        };
+        for (&side, length) in sides.iter().zip(spread(lengths, sides)?) {
+            field[side] = length;
+        }
+        return Some(());
+    }
+    match part {
+        "width" => {
+            let widths = words.iter().map(|w| border_width(w, em)).collect();
+            for (&side, width) in sides.iter().zip(spread(widths, sides)?) {
+                style.border[side].width = width;
+            }
+        }
+        "style" => {
+            let styles = words.iter().map(|w| border_style(w)).collect();
+            for (&side, visible) in sides.iter().zip(spread(styles, sides)?) {
+                style.border[side].visible = visible;
+            }
+        }
+        "color" => {
+            let colors = words.iter().map(|w| border_color(w)).collect();
+            for (&side, color) in sides.iter().zip(spread(colors, sides)?) {
+                style.border[side].color = color;
+            }
+        }
+        _ => {
+            let mut own = BorderSide {
+                width: 3,
+                visible: false,
+                color: None,
+            };
+            for w in words {
+                if let Some(visible) = border_style(w) {
+                    own.visible = visible;
+                } else if let Some(width) = border_width(w, em) {
+                    own.width = width;
+                } else {
+                    own.color = border_color(w)?;
+                }
+            }
+            for &side in sides {
+                style.border[side] = own;
+            }
+        }
+    }
+    Some(())
+}
+
+fn border_color(word: &str) -> Option<Option<Color>> {
+    if word.eq_ignore_ascii_case("currentcolor") {
+        return Some(None);
+    }
+    parse_color(word).map(Some)
+}
+
+/// The box a `display` value makes, and whether it is a flex or grid container.
+pub(crate) fn parse_display(lower: &str) -> Option<(Display, bool, bool)> {
+    let words = words(lower);
+    let inline = words.contains(&"inline");
+    let outer = if inline {
+        Display::InlineBlock
+    } else {
+        Display::Block
+    };
+    Some(match words[..] {
+        ["none"] => (Display::None, false, false),
+        ["contents"] => (Display::Contents, false, false),
+        ["inline" | "ruby" | "ruby-text" | "math"] | ["inline", "flow"] => {
+            (Display::Inline, false, false)
+        }
+        ["block" | "flow-root" | "table-caption" | "-webkit-box" | "flow"] => {
+            (Display::Block, false, false)
+        }
+        ["inline-block" | "-webkit-inline-box"] => (Display::InlineBlock, false, false),
+        ["flex" | "-webkit-flex" | "-ms-flexbox"] => (Display::Block, true, false),
+        ["inline-flex" | "-webkit-inline-flex"] => (Display::InlineBlock, true, false),
+        ["grid"] => (Display::Block, false, true),
+        ["inline-grid"] => (Display::InlineBlock, false, true),
+        ["list-item"] => (Display::ListItem, false, false),
+        ["table" | "inline-table"] => (Display::Table, false, false),
+        ["table-row-group" | "table-header-group" | "table-footer-group"] => {
+            (Display::TableRowGroup, false, false)
+        }
+        ["table-row"] => (Display::TableRow, false, false),
+        ["table-cell"] => (Display::TableCell, false, false),
+        ["block" | "inline", inside] => match inside {
+            "flow-root" | "flow" => (outer, false, false),
+            "flex" => (outer, true, false),
+            "grid" => (outer, false, true),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+fn flex_direction(style: &mut ComputedStyle, word: &str) {
+    if matches!(word, "row" | "row-reverse" | "column" | "column-reverse") {
+        style.flex.column = word.starts_with("column");
+        style.flex.reverse = word.ends_with("reverse");
+    }
+}
+
+fn align(word: &str) -> Option<Align> {
+    Some(match word {
+        "stretch" | "normal" | "legacy" => Align::Stretch,
+        "flex-start" | "start" | "self-start" | "baseline" | "left" => Align::Start,
+        "flex-end" | "end" | "self-end" | "right" => Align::End,
+        "center" | "anchor-center" => Align::Center,
+        _ => return None,
+    })
+}
+
+/// `None` for `auto`, the container's choice.
+fn align_self(word: &str) -> Option<Option<Align>> {
+    if word == "auto" {
+        Some(None)
+    } else {
+        align(word).map(Some)
+    }
+}
+
+/// `None` for `normal` and `stretch`.
+fn justify(word: &str) -> Option<Option<Justify>> {
+    Some(Some(match word {
+        "normal" | "stretch" => return Some(None),
+        "flex-start" | "start" | "left" | "baseline" => Justify::Start,
+        "flex-end" | "end" | "right" => Justify::End,
+        "center" => Justify::Center,
+        "space-between" => Justify::SpaceBetween,
+        "space-around" => Justify::SpaceAround,
+        "space-evenly" => Justify::SpaceEvenly,
+        _ => return None,
+    }))
+}
+
+/// The parts of a `font` shorthand: bold, size and line height.
+pub(crate) fn font_parts(value: &str) -> Option<(bool, &str, Option<&str>)> {
+    let mut bold = false;
+    for word in words(value) {
+        let (size, line) = match find_top(word, 0, b"/") {
+            Some(i) => (&word[..i], Some(&word[i + 1..])),
+            None => (word, None),
+        };
+        let lower = size.to_ascii_lowercase();
+        if matches!(lower.as_str(), "bold" | "bolder") {
+            bold = true;
+        } else if let Some((weight, "")) = parse_number(size) {
+            bold = weight >= 600_000;
+        } else if font_size(size, 16).is_some() {
+            return Some((bold, size, line));
+        }
+    }
+    None
+}
+
+fn font_size(value: &str, parent: i32) -> Option<i32> {
+    Some(match value.to_ascii_lowercase().as_str() {
+        "xx-small" => 9,
+        "x-small" => 10,
+        "small" => 13,
+        "medium" => 16,
+        "large" => 18,
+        "x-large" => 24,
+        "xx-large" => 32,
+        "xxx-large" => 48,
+        "smaller" => parent * 5 / 6,
+        "larger" => parent * 6 / 5,
+        _ => match parse_length(value, parent, false)? {
+            Length::Percent(p) => round_milli(i64::from(parent) * i64::from(p) / 100),
+            length => length.resolve(parent)?,
+        },
+    })
+}
+
+fn line_height(style: &mut ComputedStyle, value: &str, em: i32) {
+    if value.eq_ignore_ascii_case("normal") {
+        (style.line_height, style.line_factor) = (Length::Auto, None);
+    } else if let Some((n, "")) = parse_number(value) {
+        style.line_factor = Some(n.max(0));
+        style.line_height = Length::Px(scaled(em, n.max(0)));
+    } else if let Some(px) = parse_length(value, em, false).and_then(|l| l.resolve(em)) {
+        (style.line_height, style.line_factor) = (Length::Px(px.max(0)), None);
+    }
+}
+
+/// `size` times a factor in thousandths.
+pub(crate) fn scaled(size: i32, factor: i32) -> i32 {
+    round_milli(i64::from(size) * i64::from(factor))
+}
+
+/// The first shadow outside the box that can be seen.
+// shortcut: one shadow is kept; `inset` ones are not painted.
+fn parse_shadow(value: &str, em: i32) -> Option<BoxShadow> {
+    split_outside(value, |c| c == ',').into_iter().find_map(|item| {
+        let mut color = Color::BLACK;
+        let mut lengths = Vec::new();
+        for word in words(item) {
+            if let Some(Length::Px(px)) = parse_length(word, em, false) {
+                lengths.push(px);
+            } else {
+                color = parse_color(word)?;
+            }
+        }
+        let at = |i: usize| lengths.get(i).copied().unwrap_or(0);
+        let shadow = BoxShadow {
+            dx: at(0),
+            dy: at(1),
+            blur: at(2).max(0),
+            spread: at(3),
+            color,
+        };
+        (color.a > 0 && lengths.len() >= 2 && lengths.iter().any(|&l| l != 0)).then_some(shadow)
+    })
+}
+
+/// The translation and scale of a `transform`; `None` when it is invalid.
+// shortcut: rotations and skews are not painted.
+fn parse_transform(value: &str, em: i32) -> Option<([Length; 2], [i32; 2])> {
+    let mut translate = [Length::Px(0); 2];
+    let mut scale = [1000; 2];
+    if value.eq_ignore_ascii_case("none") {
+        return Some((translate, scale));
+    }
+    for function in words(value) {
+        let open = function.find('(')?;
+        let args = split_outside(bracketed(&function[open..])?.0, |c| c == ',');
+        let length = |i: usize| match args.get(i) {
+            Some(text) => parse_length(text, em, false),
+            None => Some(Length::Px(0)),
+        };
+        let number = |i: usize| match parse_number(args.get(i)?)? {
+            (n, "") => Some(n),
+            (n, "%") => Some(n / 100),
+            _ => None,
+        };
+        match function[..open].to_ascii_lowercase().as_str() {
+            "translate" | "translate3d" => translate = [length(0)?, length(1)?],
+            "translatex" => translate[0] = length(0)?,
+            "translatey" => translate[1] = length(0)?,
+            "scale" | "scale3d" => {
+                let x = number(0)?;
+                scale = [x, number(1).unwrap_or(x)];
+            }
+            "scalex" => scale[0] = number(0)?,
+            "scaley" => scale[1] = number(0)?,
+            "matrix" => {
+                scale = [number(0)?, number(3)?];
+                translate = [
+                    Length::Px(round_milli(number(4)?.into())),
+                    Length::Px(round_milli(number(5)?.into())),
+                ];
+            }
+            _ => {}
+        }
+    }
+    Some((translate, scale))
+}
+
+/// Whether a `clip` or `clip-path` leaves nothing of the box.
+// shortcut: other shapes are not cut.
+fn clips_everything(lower: &str) -> bool {
+    if let Some(sides) = call(lower, "rect") {
+        let sides: Vec<i32> = split_outside(sides, |c| c == ',' || c.is_ascii_whitespace())
+            .iter()
+            .filter_map(|s| parse_number(s))
+            .map(|(n, _)| n)
+            .collect();
+        return matches!(sides[..], [t, r, b, l] if b - t <= 1000 && r - l <= 1000);
+    }
+    let first = call(lower, "inset")
+        .map(words)
+        .and_then(|w| parse_number(w.first()?));
+    matches!(first, Some((n, "%")) if n >= 50_000)
+        || matches!(call(lower, "circle"), Some("0" | "0px" | "0%"))
+}
+
+fn set_rows(style: &mut ComputedStyle, value: &str, em: i32) {
+    let (tracks, _) = parse_grid_tracks(value, em);
+    let count = tracks.len().min(MAX_TRACKS);
+    let grid = style.grid_mut();
+    grid.rows = [GridTrack::AUTO; MAX_TRACKS];
+    grid.rows[..count].copy_from_slice(&tracks[..count]);
+    grid.row_count = (count as u8).max(grid.area_rows);
+}
+
+fn set_columns(style: &mut ComputedStyle, value: &str, em: i32) {
+    let (tracks, auto) = parse_grid_tracks(value, em);
+    let count = tracks.len().min(MAX_TRACKS);
+    let grid = style.grid_mut();
+    grid.auto_repeat = auto;
+    grid.columns = [GridTrack::AUTO; MAX_TRACKS];
+    grid.columns[..count].copy_from_slice(&tracks[..count]);
+    grid.column_count = (count as u8).max(grid.area_cols);
+}
+
+fn set_areas(style: &mut ComputedStyle, value: &str) {
+    let grid = style.grid_mut();
+    match parse_grid_areas(value) {
+        Some(areas) => {
+            grid.area_names = areas.names;
+            grid.area_name_count = areas.count;
+            grid.area_cells = areas.cells;
+            (grid.area_rows, grid.area_cols) = (areas.rows, areas.cols);
+            // The named rows and columns are part of the explicit grid.
+            grid.row_count = grid.row_count.max(areas.rows);
+            grid.column_count = grid.column_count.max(areas.cols);
+        }
+        None => (grid.area_name_count, grid.area_rows, grid.area_cols) = (0, 0, 0),
+    }
+}
+
+/// `grid-template`: rows, with the areas among them, `/` columns.
+fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
+    let slash = find_top(value, 0, b"/");
+    let (rows, columns) = match slash {
+        Some(i) => (&value[..i], &value[i + 1..]),
+        None => (value, ""),
+    };
+    let (areas, sizes): (Vec<&str>, Vec<&str>) =
+        words(rows).into_iter().partition(|w| w.starts_with(['"', '\'']));
+    set_areas(style, &areas.join(" "));
+    set_rows(style, &sizes.join(" "), em);
+    set_columns(style, columns, em);
+}
+
+/// Properties by their exact name, besides those [`box_sides`] knows.
+const KNOWN: &[&str] = &[
+    "align-content",
+    "align-items",
+    "align-self",
+    "all",
+    "animation",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-timing-function",
+    "aspect-ratio",
+    "background",
+    "background-clip",
+    "background-color",
+    "background-image",
+    "background-position",
+    "background-position-x",
+    "background-position-y",
+    "background-repeat",
+    "background-size",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
+    "border-collapse",
+    "border-radius",
+    "border-spacing",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "bottom",
+    "box-shadow",
+    "box-sizing",
+    "clear",
+    "clip",
+    "clip-path",
+    "color",
+    "color-scheme",
+    "column-gap",
+    "container",
+    "container-name",
+    "container-type",
+    "content",
+    "display",
+    "fill",
+    "flex",
+    "flex-basis",
+    "flex-direction",
+    "flex-flow",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "float",
+    "font",
+    "font-size",
+    "font-weight",
+    "gap",
+    "grid",
+    "grid-area",
+    "grid-auto-flow",
+    "grid-column",
+    "grid-column-end",
+    "grid-column-gap",
+    "grid-column-start",
+    "grid-gap",
+    "grid-row",
+    "grid-row-end",
+    "grid-row-gap",
+    "grid-row-start",
+    "grid-template",
+    "grid-template-areas",
+    "grid-template-columns",
+    "grid-template-rows",
+    "height",
+    "justify-content",
+    "justify-items",
+    "justify-self",
+    "left",
+    "line-height",
+    "list-style",
+    "list-style-type",
+    "mask",
+    "mask-image",
+    "mask-position",
+    "mask-repeat",
+    "mask-size",
+    "max-height",
+    "max-width",
+    "min-height",
+    "min-width",
+    "object-fit",
+    "object-position",
+    "opacity",
+    "order",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "place-content",
+    "place-items",
+    "place-self",
+    "position",
+    "right",
+    "row-gap",
+    "scale",
+    "stroke",
+    "text-align",
+    "text-decoration",
+    "text-decoration-line",
+    "text-overflow",
+    "text-transform",
+    "top",
+    "transform",
+    "transition",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing-function",
+    "translate",
+    "vertical-align",
+    "visibility",
+    "white-space",
+    "width",
+    "z-index",
+];
+
+/// Whether the cascade does something with the property.
+pub(crate) fn is_known(name: &str) -> bool {
+    KNOWN.binary_search(&name).is_ok() || box_sides(name).is_some()
+}
+
+/// Properties that a child takes from its parent.
+pub(crate) fn is_inherited(name: &str) -> bool {
+    matches!(
+        name,
+        "color"
+            | "color-scheme"
+            | "font"
+            | "font-size"
+            | "font-weight"
+            | "line-height"
+            | "list-style"
+            | "list-style-type"
+            | "text-align"
+            | "text-transform"
+            | "fill"
+            | "stroke"
+            | "white-space"
+            | "visibility"
+            | "border-collapse"
+            | "border-spacing"
+    )
+}
+
+/// Applies one declaration whose variables, units and `calc()` are already
+/// worked out. `parent` provides `inherit` and `em` for `font-size`. An
+/// invalid value changes nothing.
+pub(crate) fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
+    let lower = value.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "inherit" => return copy_property(style, parent, name),
+        "initial" => return copy_property(style, &ComputedStyle::INITIAL, name),
+        "unset" | "revert" | "revert-layer" if is_inherited(name) => {
+            return copy_property(style, parent, name);
+        }
+        "unset" | "revert" | "revert-layer" => {
+            return copy_property(style, &ComputedStyle::INITIAL, name);
+        }
+        _ => {}
+    }
+    set(style, parent, name, value.trim(), &lower);
+}
+
+/// [`apply`] for anything but the keywords every property has. `None` when
+/// the value is invalid, which nothing needs to know.
+fn set(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    name: &str,
+    value: &str,
+    lower: &str,
+) -> Option<()> {
+    let em = style.font_size;
+    let list = words(lower);
+    let first = *list.first()?;
+    // `first baseline`, `safe center`: the last word decides.
+    let last = *list.last()?;
+    match name {
+        "display" => {
+            (style.display, style.flex_container, style.grid_container) = parse_display(lower)?;
+        }
+        "grid-template-columns" => set_columns(style, value, em),
+        "grid-template-rows" => set_rows(style, value, em),
+        "grid-template-areas" => set_areas(style, value),
+        "grid-template" | "grid" => set_template(style, value, em),
+        "grid-column" => {
+            (style.grid_column_start, style.grid_column_span) = parse_grid_placement(lower)?;
+        }
+        "grid-row" => (style.grid_row_start, style.grid_row_span) = parse_grid_placement(lower)?,
+        "grid-column-start" | "grid-row-start" => {
+            let (start, span) = parse_grid_placement(lower)?;
+            let (at, length) = if name == "grid-row-start" {
+                (&mut style.grid_row_start, &mut style.grid_row_span)
+            } else {
+                (&mut style.grid_column_start, &mut style.grid_column_span)
+            };
+            *at = start;
+            if start == 0 {
+                *length = span;
+            }
+        }
+        "grid-column-end" | "grid-row-end" => {
+            let (at, length) = if name == "grid-row-end" {
+                (&mut style.grid_row_start, &mut style.grid_row_span)
+            } else {
+                (&mut style.grid_column_start, &mut style.grid_column_span)
+            };
+            *length = match (lower, parse_grid_placement(lower)) {
+                ("-1", _) => MAX_TRACKS as u8,
+                (_, Some((0, span))) => span,
+                // Without a start, one track before that line.
+                (_, Some((end, _))) if *at == 0 => {
+                    *at = end.saturating_sub(1);
+                    1
+                }
+                (_, Some((end, _))) => end.saturating_sub(*at).max(1),
+                (_, None) => return None,
+            };
+        }
+        "grid-auto-flow" => style.grid_flow_column = list.contains(&"column"),
+        "grid-area" => {
+            if let Some(hash) = area_name(value) {
+                style.grid_area_name = hash;
+            } else {
+                let (row, column) = parse_grid_area(lower)?;
+                (style.grid_row_start, style.grid_row_span) = row;
+                (style.grid_column_start, style.grid_column_span) = column;
+                style.grid_area_name = 0;
+            }
+        }
+        "color" => style.color = parse_color(value)?,
+        "color-scheme" => {
+            // The page is light unless it only offers the dark one.
+            style.dark = list.contains(&"dark") && !list.contains(&"light");
+        }
+        "transform" => (style.translate, style.scale) = parse_transform(value, em)?,
+        // shortcut: these share their fields with `transform`, which matters
+        // only to a box that sets both.
+        "translate" => {
+            let length = |i: usize| match list.get(i) {
+                Some(&"none") | None => Some(Length::Px(0)),
+                Some(word) => parse_length(word, em, false),
+            };
+            style.translate = [length(0)?, length(1)?];
+        }
+        "scale" => {
+            let factor = |word: &str| match parse_number(word) {
+                Some((n, "")) => Some(n),
+                Some((n, "%")) => Some(n / 100),
+                _ => (word == "none").then_some(1000),
+            };
+            let x = factor(first)?;
+            style.scale = [x, list.get(1).map_or(Some(x), |w| factor(w))?];
+        }
+        "background-color" => style.background = parse_color(value)?,
+        "background-clip" => style.clip_text = lower == "text",
+        _ if name.starts_with("background") || name.starts_with("mask") => {
+            apply_layers(style, name, value, em);
+        }
+        "font-size" => {
+            style.font_size = font_size(value, parent.font_size)?.clamp(0, 512);
+            if let Some(factor) = style.line_factor {
+                style.line_height = Length::Px(scaled(style.font_size, factor));
+            }
+        }
+        "font" => {
+            let (bold, _, line) = font_parts(value)?;
+            style.bold = bold;
+            line_height(style, line.unwrap_or("normal"), em);
+        }
+        "line-height" => line_height(style, value, em),
+        "font-weight" => {
+            style.bold = match lower {
+                "bold" | "bolder" => true,
+                "normal" | "lighter" => false,
+                _ => parse_number(lower)?.0 >= 600_000,
+            }
+        }
+        "box-shadow" => style.shadow = parse_shadow(value, em),
+        "object-fit" => {
+            style.object_fit = match lower {
+                "fill" => ObjectFit::Fill,
+                "contain" => ObjectFit::Contain,
+                "cover" => ObjectFit::Cover,
+                "none" => ObjectFit::None,
+                "scale-down" => ObjectFit::ScaleDown,
+                _ => return None,
+            }
+        }
+        "object-position" => style.object_position = parse_position(lower, em)?,
+        "aspect-ratio" => {
+            let ratio = lower.replace("auto", " ").replace('/', " ");
+            let mut numbers = ratio.split_ascii_whitespace().map(parse_number);
+            style.aspect_ratio = match (numbers.next(), numbers.next()) {
+                (None, _) => None,
+                (Some(Some((w, ""))), None) => Some(w).filter(|&r| r > 0),
+                (Some(Some((w, ""))), Some(Some((h, "")))) if h > 0 => {
+                    i32::try_from(i64::from(w) * 1000 / i64::from(h))
+                        .ok()
+                        .filter(|&r| r > 0)
+                }
+                _ => return None,
+            };
+        }
+        "text-align" => {
+            style.text_align = match lower {
+                "left" | "start" | "justify" | "-webkit-auto" => TextAlign::Left,
+                "center" | "-webkit-center" => TextAlign::Center,
+                "right" | "end" | "-webkit-right" => TextAlign::Right,
+                _ => return None,
+            }
+        }
+        "text-decoration" | "text-decoration-line" => {
+            style.underline = list.contains(&"underline");
+            style.strike = list.contains(&"line-through");
+        }
+        "fill" | "stroke" => {
+            let paint = match lower {
+                "none" | "transparent" => SvgPaint::None,
+                _ => parse_color(value).map_or(SvgPaint::Unset, SvgPaint::Color),
+            };
+            if name == "fill" {
+                style.fill = paint;
+            } else {
+                style.stroke = paint;
+            }
+        }
+        "text-transform" => {
+            style.text_transform = match lower {
+                "none" => TextTransform::None,
+                "uppercase" => TextTransform::Uppercase,
+                "lowercase" => TextTransform::Lowercase,
+                "capitalize" => TextTransform::Capitalize,
+                _ => return None,
+            }
+        }
+        "vertical-align" => {
+            style.vertical_align = match lower {
+                "top" | "text-top" => VerticalAlign::Top,
+                "middle" => VerticalAlign::Middle,
+                "bottom" | "text-bottom" => VerticalAlign::Bottom,
+                _ => VerticalAlign::Baseline,
+            }
+        }
+        "position" => {
+            style.position = match lower {
+                "static" => Position::Static,
+                "relative" => Position::Relative,
+                "sticky" | "-webkit-sticky" => Position::Sticky,
+                "absolute" => Position::Absolute,
+                "fixed" => Position::Fixed,
+                _ => return None,
+            }
+        }
+        "z-index" => {
+            style.z_index = match parse_number(lower) {
+                None if lower == "auto" => None,
+                Some((n, "")) if n % 1000 == 0 => Some((n / 1000).clamp(-10_000, 10_000)),
+                _ => return None,
+            }
+        }
+        "top" | "right" | "bottom" | "left" => {
+            let side = SIDES.iter().position(|s| *s == name)?;
+            style.offsets[side] = parse_length(value, em, true)?;
+        }
+        "visibility" => {
+            style.visible = match lower {
+                "visible" => true,
+                "hidden" | "collapse" => false,
+                _ => return None,
+            }
+        }
+        "opacity" => {
+            let (n, unit) = match parse_number(lower)? {
+                (n, "") => (n, 1000),
+                (n, "%") => (n, 100_000),
+                _ => return None,
+            };
+            style.opacity = (i64::from(n.clamp(0, unit)) * 255 / i64::from(unit)) as u8;
+        }
+        "float" => {
+            style.float = match lower {
+                "left" | "inline-start" => Some(TextAlign::Left),
+                "right" | "inline-end" => Some(TextAlign::Right),
+                "none" => None,
+                _ => return None,
+            }
+        }
+        "flex-direction" => flex_direction(style, lower),
+        "flex-wrap" => style.flex.wrap = lower.starts_with("wrap"),
+        "flex-flow" => {
+            for w in list {
+                if w.starts_with("wrap") || w == "nowrap" {
+                    style.flex.wrap = w != "nowrap";
+                } else {
+                    flex_direction(style, w);
+                }
+            }
+        }
+        "justify-content" => style.flex.justify = justify(last)?.unwrap_or(Justify::Start),
+        "align-content" => style.flex.lines = justify(last)?,
+        "place-content" => {
+            style.flex.lines = justify(first)?;
+            style.flex.justify = justify(last)?.unwrap_or(Justify::Start);
+        }
+        "align-items" => style.flex.align = align(last)?,
+        "justify-items" => style.flex.justify_items = align(last)?,
+        "place-items" => (style.flex.align, style.flex.justify_items) = (align(first)?, align(last)?),
+        "align-self" => style.align_self = align_self(last)?,
+        "justify-self" => style.justify_self = align_self(last)?,
+        "place-self" => {
+            (style.align_self, style.justify_self) = (align_self(first)?, align_self(last)?);
+        }
+        "gap" | "grid-gap" | "row-gap" | "column-gap" | "grid-row-gap" | "grid-column-gap" => {
+            let gap = |word: &str| {
+                if word == "normal" {
+                    Some(Length::Px(0))
+                } else {
+                    parse_length(word, em, false)
+                }
+            };
+            if !name.contains("row") {
+                style.flex.gap[1] = gap(last)?;
+            }
+            if !name.contains("column") {
+                style.flex.gap[0] = gap(first)?;
+            }
+        }
+        "flex-grow" => style.grow = parse_number(lower)?.0.max(0),
+        "flex-shrink" => style.shrink = parse_number(lower)?.0.max(0),
+        "flex-basis" => {
+            style.basis = if lower == "content" {
+                Length::Auto
+            } else {
+                parse_size(lower, em)?
+            }
+        }
+        "flex" => {
+            let (mut numbers, mut basis) = (Vec::new(), None);
+            match lower {
+                "none" => numbers.extend([0, 0]),
+                "auto" => numbers.push(1000),
+                _ => {
+                    basis = Some(Length::Px(0));
+                    for w in list {
+                        match parse_number(w) {
+                            Some((n, "")) if numbers.len() < 2 => numbers.push(n.max(0)),
+                            _ => basis = Some(parse_size(w, em)?),
+                        }
+                    }
+                }
+            }
+            style.grow = numbers.first().copied().unwrap_or(1000);
+            style.shrink = numbers.get(1).copied().unwrap_or(1000);
+            style.basis = basis.unwrap_or(Length::Auto);
+        }
+        "overflow" | "overflow-x" | "overflow-y" => {
+            // shortcut: what scrolls inside a box is laid out in full, so a
+            // box that scrolls downwards is not cut.
+            if name != "overflow-x" {
+                style.clips = matches!(last, "hidden" | "clip");
+            }
+            if name != "overflow-y" {
+                style.clips_x = first != "visible";
+            }
+        }
+        "clip" | "clip-path" => style.clipped_away = clips_everything(lower),
+        "list-style" | "list-style-type" => style.no_marker = list.contains(&"none"),
+        "border-collapse" => style.border_collapse = lower == "collapse",
+        "clear" => {
+            style.clear = match lower {
+                "left" | "inline-start" => 1,
+                "right" | "inline-end" => 2,
+                "both" => 3,
+                _ => 0,
+            }
+        }
+        "border-spacing" => {
+            if let Length::Px(px) = parse_length(first, em, false)? {
+                style.border_spacing = px.clamp(0, 100);
+            }
+        }
+        "white-space" => {
+            style.white_space = match lower {
+                "normal" => WhiteSpace::Normal,
+                "nowrap" => WhiteSpace::NoWrap,
+                "pre" => WhiteSpace::Pre,
+                "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
+                "pre-line" => WhiteSpace::PreLine,
+                _ => return None,
+            }
+        }
+        "border-radius" => {
+            let across = find_top(lower, 0, b"/").map_or(lower, |i| &lower[..i]);
+            let values = words(across).iter().map(|w| corner(w, em)).collect();
+            style.radius = spread(values, &[0, 1, 2, 3])?.try_into().ok()?;
+        }
+        "min-width" | "min-height" | "max-width" | "max-height" | "width" | "height" => {
+            let length = match lower {
+                "none" if name.starts_with("max") => Length::Auto,
+                _ => parse_size(lower, em)?,
+            };
+            if matches!(length, Length::Px(px) if px < 0) {
+                return None;
+            }
+            let axis = usize::from(name.ends_with("height"));
+            match (&name[..3], axis) {
+                ("min", _) => style.min_size[axis] = length,
+                ("max", _) => style.max_size[axis] = length,
+                (_, 0) => style.width = length,
+                _ => style.height = length,
+            }
+        }
+        "box-sizing" => style.border_box = lower == "border-box",
+        _ if name.starts_with("animation") => {
+            let [b, c] = style.more_animations;
+            let mut list = [style.animation, b, c];
+            animation::parse_timing(&mut list, name, value);
+            let [a, b, c] = list;
+            (style.animation, style.more_animations) = (a, [b, c]);
+        }
+        _ if name.starts_with("transition") => {
+            let [b, c] = style.more_transitions;
+            let mut list = [style.transition, b, c];
+            animation::parse_timing(&mut list, name, value);
+            let [a, b, c] = list;
+            (style.transition, style.more_transitions) = (a, [b, c]);
+        }
+        "text-overflow" => style.ellipsis = lower.contains("ellipsis"),
+        "order" => style.order = lower.parse().ok()?,
+        "container-type" => style.container = container_type(lower)?,
+        "container-name" => style.container_names = container_names(value),
+        "container" => {
+            let slash = find_top(value, 0, b"/");
+            style.container_names = container_names(&value[..slash.unwrap_or(value.len())]);
+            style.container = match slash {
+                Some(i) => container_type(lower[i + 1..].trim())?,
+                None => Container::None,
+            };
+        }
+        _ => {
+            if let Some(at) = name
+                .strip_prefix("border-")
+                .and_then(|n| n.strip_suffix("-radius"))
+                .and_then(|n| CORNERS.iter().position(|c| *c == n))
+            {
+                style.radius[at] = corner(first, em)?;
+            } else {
+                apply_sides(style, name, value, em)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn corner(word: &str, em: i32) -> Option<Length> {
+    match parse_length(word, em, false)? {
+        Length::Px(px) => Some(Length::Px(px.max(0))),
+        length => Some(length),
+    }
+}
+
+fn container_type(lower: &str) -> Option<Container> {
+    Some(match words(lower).first()? {
+        &"size" => Container::Size,
+        &"inline-size" => Container::InlineSize,
+        &"normal" | &"scroll-state" => Container::None,
+        _ => return None,
+    })
+}
+
+fn container_names(value: &str) -> Option<Rc<Vec<String>>> {
+    let names: Vec<String> = words(value).into_iter().map(String::from).collect();
+    (!names.is_empty() && names[0] != "none").then(|| Rc::new(names))
+}
+
+/// Copies what `name` sets from `source`: `inherit`, `initial` and the rest.
+pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) {
+    macro_rules! copy {
+        ($($field:ident),+) => {{ $(style.$field = source.$field.clone();)+ }};
+    }
+    match name {
+        "all" => *style = source.clone(),
+        "display" => copy!(display, flex_container, grid_container),
+        "color" => copy!(color),
+        "color-scheme" => copy!(dark),
+        "background" => copy!(background, layers, clip_text),
+        "background-color" => copy!(background),
+        "background-clip" => copy!(clip_text),
+        "transform" => copy!(translate, scale),
+        "translate" => copy!(translate),
+        "scale" => copy!(scale),
+        "font-size" => copy!(font_size),
+        "font" => copy!(bold, line_height, line_factor),
+        "line-height" => copy!(line_height, line_factor),
+        "font-weight" => copy!(bold),
+        "text-align" => copy!(text_align),
+        "text-decoration" | "text-decoration-line" => copy!(underline, strike),
+        "text-transform" => copy!(text_transform),
+        "fill" => copy!(fill),
+        "stroke" => copy!(stroke),
+        "white-space" => copy!(white_space),
+        "vertical-align" => copy!(vertical_align),
+        "border-spacing" => copy!(border_spacing),
+        "border-collapse" => copy!(border_collapse),
+        "list-style" | "list-style-type" => copy!(no_marker),
+        "position" => copy!(position),
+        "top" => style.offsets[0] = source.offsets[0],
+        "right" => style.offsets[1] = source.offsets[1],
+        "bottom" => style.offsets[2] = source.offsets[2],
+        "left" => style.offsets[3] = source.offsets[3],
+        "z-index" => copy!(z_index),
+        "grid-auto-flow" => copy!(grid_flow_column),
+        "grid-area" => copy!(
+            grid_row_start,
+            grid_row_span,
+            grid_column_start,
+            grid_column_span,
+            grid_area_name
+        ),
+        "grid-row" | "grid-row-start" | "grid-row-end" => copy!(grid_row_start, grid_row_span),
+        "grid-column" | "grid-column-start" | "grid-column-end" => {
+            copy!(grid_column_start, grid_column_span)
+        }
+        "grid-template" | "grid" => copy!(grid_template),
+        "grid-template-columns" => {
+            let from = source.grid();
+            let grid = style.grid_mut();
+            grid.columns = from.columns;
+            grid.column_count = from.column_count;
+            grid.auto_repeat = from.auto_repeat;
+        }
+        "grid-template-rows" => {
+            let from = source.grid();
+            let grid = style.grid_mut();
+            (grid.rows, grid.row_count) = (from.rows, from.row_count);
+        }
+        "grid-template-areas" => {
+            let from = source.grid();
+            let grid = style.grid_mut();
+            grid.area_names = from.area_names;
+            grid.area_name_count = from.area_name_count;
+            grid.area_cells = from.area_cells;
+            (grid.area_rows, grid.area_cols) = (from.area_rows, from.area_cols);
+        }
+        "float" => copy!(float),
+        "clear" => copy!(clear),
+        "visibility" => copy!(visible),
+        "opacity" => copy!(opacity),
+        "flex-direction" => {
+            style.flex.column = source.flex.column;
+            style.flex.reverse = source.flex.reverse;
+        }
+        "flex-wrap" => style.flex.wrap = source.flex.wrap,
+        "flex-flow" => {
+            style.flex.column = source.flex.column;
+            style.flex.reverse = source.flex.reverse;
+            style.flex.wrap = source.flex.wrap;
+        }
+        "justify-content" => style.flex.justify = source.flex.justify,
+        "align-content" => style.flex.lines = source.flex.lines,
+        "place-content" => {
+            style.flex.lines = source.flex.lines;
+            style.flex.justify = source.flex.justify;
+        }
+        "align-items" => style.flex.align = source.flex.align,
+        "justify-items" => style.flex.justify_items = source.flex.justify_items,
+        "place-items" => {
+            style.flex.align = source.flex.align;
+            style.flex.justify_items = source.flex.justify_items;
+        }
+        "gap" | "grid-gap" => style.flex.gap = source.flex.gap,
+        "row-gap" | "grid-row-gap" => style.flex.gap[0] = source.flex.gap[0],
+        "column-gap" | "grid-column-gap" => style.flex.gap[1] = source.flex.gap[1],
+        "flex" => copy!(grow, shrink, basis),
+        "flex-grow" => copy!(grow),
+        "flex-shrink" => copy!(shrink),
+        "flex-basis" => copy!(basis),
+        "align-self" => copy!(align_self),
+        "justify-self" => copy!(justify_self),
+        "place-self" => copy!(align_self, justify_self),
+        "overflow" => copy!(clips, clips_x),
+        "overflow-x" => copy!(clips_x),
+        "overflow-y" => copy!(clips),
+        "clip" | "clip-path" => copy!(clipped_away),
+        "width" => copy!(width),
+        "height" => copy!(height),
+        "min-width" => style.min_size[0] = source.min_size[0],
+        "min-height" => style.min_size[1] = source.min_size[1],
+        "max-width" => style.max_size[0] = source.max_size[0],
+        "max-height" => style.max_size[1] = source.max_size[1],
+        "aspect-ratio" => copy!(aspect_ratio),
+        "border-radius" => copy!(radius),
+        "object-fit" => copy!(object_fit),
+        "object-position" => copy!(object_position),
+        "order" => copy!(order),
+        "box-sizing" => copy!(border_box),
+        "box-shadow" => copy!(shadow),
+        "text-overflow" => copy!(ellipsis),
+        "container" => copy!(container, container_names),
+        "container-type" => copy!(container),
+        "container-name" => copy!(container_names),
+        // shortcut: one part of these taken from elsewhere takes them all.
+        _ if name.starts_with("background") => copy!(layers),
+        _ if name.starts_with("mask") => copy!(mask),
+        _ if name.starts_with("animation") => copy!(animation, more_animations),
+        _ if name.starts_with("transition") => copy!(transition, more_transitions),
+        _ => {
+            if let Some(at) = name
+                .strip_prefix("border-")
+                .and_then(|n| n.strip_suffix("-radius"))
+                .and_then(|n| CORNERS.iter().position(|c| *c == n))
+            {
+                style.radius[at] = source.radius[at];
+            } else if let Some((group, sides, part)) = box_sides(name) {
+                for &i in sides {
+                    let (own, from) = (&mut style.border[i], source.border[i]);
+                    match (group, part) {
+                        ("margin", _) => style.margin[i] = source.margin[i],
+                        ("padding", _) => style.padding[i] = source.padding[i],
+                        ("inset", _) => style.offsets[i] = source.offsets[i],
+                        (_, "width") => own.width = from.width,
+                        (_, "style") => own.visible = from.visible,
+                        (_, "color") => own.color = from.color,
+                        _ => *own = from,
+                    }
+                }
+            }
+        }
+    }
+}

@@ -4,13 +4,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{
-    ComputedStyle, Declaration, Length, Stylesheet, apply, area_hash, block_body, block_end,
-    parse_declarations,
-};
+use crate::apply::apply;
+use crate::color::Color;
+use crate::sheet::{Declaration, Stylesheet, parse_declarations};
+use crate::style::ComputedStyle;
+use crate::syntax::{block_body, block_end, find_top, hash, split_outside, words};
+use crate::values::{Length, parse_number};
 
-/// Most `@keyframes` rules per sheet and frames per rule.
-const MAX_ANIMATIONS: usize = 256;
+/// Most frames kept per `@keyframes` rule.
 const MAX_FRAMES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,44 +72,36 @@ impl Timing {
     };
 }
 
-pub(crate) fn parse_keyframes(text: &str) -> Vec<Keyframes> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while out.len() < MAX_ANIMATIONS
-        && let Some(at) = rest.find("@keyframes")
+/// One `@keyframes` rule.
+pub(crate) fn parse_keyframes(name: &str, body: &str) -> Keyframes {
+    let mut frames = Vec::new();
+    let mut rest = body;
+    while frames.len() < MAX_FRAMES
+        && let Some(open) = find_top(rest, 0, b"{")
     {
-        rest = &rest[at + "@keyframes".len()..];
-        let Some(open) = rest.find('{') else { break };
         let end = block_end(rest, open);
-        let name = area_hash(rest[..open].trim().trim_matches(['"', '\'']));
-        let mut body = block_body(rest, open, end);
-        let mut frames = Vec::new();
-        while frames.len() < MAX_FRAMES
-            && let Some(open) = body.find('{')
-        {
-            let end = block_end(body, open);
-            let declarations = parse_declarations(block_body(body, open, end));
-            for stop in body[..open].split(',') {
-                let stop = stop.trim();
-                let position = match stop {
-                    "from" => Some(0),
-                    "to" => Some(1000),
-                    _ => stop
-                        .strip_suffix('%')
-                        .and_then(|n| n.trim().parse::<f32>().ok())
-                        .map(|n| (n.clamp(0.0, 100.0) * 10.0) as i32),
-                };
-                if let Some(position) = position {
-                    frames.push((position, declarations.clone()));
-                }
+        let declarations = parse_declarations(block_body(rest, open, end));
+        for stop in rest[..open].split(',') {
+            let stop = stop.trim().to_ascii_lowercase();
+            let position = match stop.as_str() {
+                "from" => Some(0),
+                "to" => Some(1000),
+                _ => match parse_number(&stop) {
+                    Some((n, "%")) => Some(n.clamp(0, 100_000) / 100),
+                    _ => None,
+                },
+            };
+            if let Some(position) = position {
+                frames.push((position, declarations.clone()));
             }
-            body = &body[end..];
         }
-        frames.sort_by_key(|f| f.0);
-        out.push(Keyframes { name, frames });
         rest = &rest[end..];
     }
-    out
+    frames.sort_by_key(|f| f.0);
+    Keyframes {
+        name: hash(name),
+        frames,
+    }
 }
 
 /// `300ms` / `0.3s` in milliseconds.
@@ -177,7 +170,9 @@ fn parse_item(timing: &mut Timing, property: &str, item: &str) {
     let longhand = property.split_once('-').map(|p| p.1);
     let transition = property.starts_with("transition");
     let mut times = 0;
-    for word in crate::split_outside(item, |c| c.is_ascii_whitespace()) {
+    for name in words(item) {
+        // Only the names of `@keyframes` tell capitals apart.
+        let word = &*name.to_ascii_lowercase();
         if let Some(t) = time(word) {
             if longhand == Some("delay") || (longhand.is_none() && times > 0) {
                 timing.delay = t;
@@ -211,16 +206,16 @@ fn parse_item(timing: &mut Timing, property: &str, item: &str) {
                 if let Ok(n) = word.parse() {
                     timing.iterations = Some(n);
                 } else if property == "animation" || longhand == Some("name") {
-                    timing.name = area_hash(word);
+                    timing.name = hash(name);
                 }
             }
         }
     }
 }
 
-/// Applies one `animation*` / `transition*` value (lower-cased) to `list`.
+/// Applies one `animation*` / `transition*` value to `list`.
 pub(crate) fn parse_timing(list: &mut [Timing; MAX_TIMINGS], property: &str, value: &str) {
-    let items = crate::split_outside(value, |c| c == ',');
+    let items = split_outside(value, |c| c == ',');
     if items.is_empty() {
         return;
     }
@@ -276,7 +271,7 @@ fn ease(timing: &Timing, t: i64) -> i64 {
 fn mix(a: &ComputedStyle, b: &ComputedStyle, t: i64) -> ComputedStyle {
     let number = |a: i32, b: i32| (i64::from(a) + (i64::from(b) - i64::from(a)) * t / 1000) as i32;
     let byte = |a: u8, b: u8| number(a.into(), b.into()).clamp(0, 255) as u8;
-    let color = |a: crate::Color, b: crate::Color| crate::Color {
+    let color = |a: Color, b: Color| Color {
         r: byte(a.r, b.r),
         g: byte(a.g, b.g),
         b: byte(a.b, b.b),
@@ -453,7 +448,7 @@ mod tests {
     #[test]
     fn keyframes_and_transitions_interpolate() {
         let sheet =
-            crate::parse_stylesheet("@keyframes fade { from { opacity: 0 } to { opacity: 1 } }");
+            crate::sheet::parse_stylesheet("@keyframes fade { from { opacity: 0 } to { opacity: 1 } }");
         let mut style = ComputedStyle::INITIAL;
         let mut list = [Timing::NONE; MAX_TIMINGS];
         parse_timing(&mut list, "animation", "fade 1s linear forwards");

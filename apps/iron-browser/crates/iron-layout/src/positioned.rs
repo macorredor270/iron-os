@@ -139,6 +139,7 @@ pub(super) fn layout_positioned(
     let s = definite(s, Some(cb.h));
     // Generated boxes have no element of their own.
     let own = p.pseudo.is_none().then_some(node);
+    let picture = own.is_some_and(|n| natural_size(ctx, n).is_some());
     let o = s.offsets;
     let (l, r) = (o[3].resolve(cb.w), o[1].resolve(cb.w));
     let (t, b) = (o[0].resolve(cb.h), o[2].resolve(cb.h));
@@ -149,29 +150,14 @@ pub(super) fn layout_positioned(
         new.margin = m.map(Length::Px);
     });
     let (eh, ev) = edges_of(&s, cb.w);
-    // A loaded image is its own content.
-    let image: Vec<Inline> = match (
-        own.and_then(|n| ctx.doc.element(n)),
-        own.and_then(ctx.images),
-    ) {
-        (Some(e), Some(natural)) if e.tag == "img" => alloc::vec![Inline::Image {
-            node,
-            natural,
-            style: restyle(&s, |new| {
-                new.position = Position::Static;
-            }),
-            paint: InlinePaint::NONE,
-        }],
-        _ => Vec::new(),
-    };
     let content = if p.pseudo.is_some() {
         BlockContent::Inline(&text)
-    } else if image.is_empty() {
-        BlockContent::Element(node)
     } else {
-        BlockContent::Inline(&image)
+        BlockContent::Element(node)
     };
-    if s.width.resolve(cb.w).is_none() {
+    st = settle(ctx, own, st, content, cb.w, depth);
+    let s = &st.clone();
+    if s.width.resolve(cb.w).is_none() && !picture {
         let w = match (l, r) {
             (Some(l), Some(r)) => cb.w - l - r - m[1] - m[3] - eh,
             _ => {
@@ -183,6 +169,8 @@ pub(super) fn layout_positioned(
         Rc::make_mut(&mut st).width = Length::Px(w.max(0) + outset(&s, 0, cb.w));
     }
     if s.height == Length::Auto
+        && !picture
+        && s.aspect_ratio.is_none()
         && let (Some(t), Some(b)) = (t, b)
     {
         let h = (cb.h - t - b - m[0] - m[2] - ev).max(0);
@@ -230,7 +218,8 @@ pub(super) fn layout_floats(
             continue;
         };
         let m = resolve4(s.margin, width).map(|v| v.unwrap_or(0));
-        let mut st = restyle(&s, |new| {
+        let content = BlockContent::Element(*id);
+        let st = restyle(&s, |new| {
             new.display = if matches!(s.display, Display::Inline | Display::InlineBlock) {
                 Display::Block
             } else {
@@ -238,7 +227,11 @@ pub(super) fn layout_floats(
             };
             new.margin = m.map(Length::Px);
         });
-        if s.width.resolve(width).is_none() && s.display != Display::Table {
+        let mut st = settle(ctx, Some(*id), st, content, width, *d);
+        if st.width.resolve(width).is_none()
+            && s.display != Display::Table
+            && natural_size(ctx, *id).is_none()
+        {
             let (eh, _) = edges_of(&s, width);
             let (_, max) =
                 content_widths(ctx, Some(*id), st.clone(), BlockContent::Element(*id), *d);

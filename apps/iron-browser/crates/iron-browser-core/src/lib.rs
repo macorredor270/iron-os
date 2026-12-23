@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -174,6 +175,48 @@ pub fn render_browser(browser: &browser::Browser, options: &Options) -> Result<P
     compose(browser.presented_graphical(), Some(browser), options)
 }
 
+/// Styles and layout of `dom`. Where `@container` asks for the size of a box
+/// both are made again with the sizes found, until they agree.
+pub(crate) fn lay_out(
+    dom: &iron_dom::Document,
+    ua: &iron_css::Stylesheet,
+    author: &[iron_css::Stylesheet],
+    (width, height): (i32, i32),
+    images: iron_layout::ImageSizes<'_>,
+) -> (iron_css::StyleMap, Layout) {
+    fn measure(b: &iron_layout::LayoutBox, out: &mut BTreeMap<usize, (i32, i32)>) {
+        if let Some(node) = b.node
+            && b.style.container != iron_css::Container::None
+        {
+            out.insert(node.0, (b.content.w, b.content.h));
+        }
+        b.children.iter().for_each(|c| measure(c, out));
+    }
+    let env = iron_css::Environment {
+        width,
+        height,
+        reduced_motion: false,
+    };
+    let mut sizes = BTreeMap::new();
+    let mut passes = 0;
+    loop {
+        let styles = iron_css::cascade_sized(dom, ua, author, &env, &sizes);
+        let face = iron_layout::Face::Sans;
+        let layout = iron_layout::layout_with(dom, &styles, width, height, images, face);
+        let mut found = BTreeMap::new();
+        if styles.uses_containers()
+            && let Some(root) = &layout.root
+        {
+            measure(root, &mut found);
+        }
+        passes += 1;
+        if found == sizes || passes == 3 {
+            return (styles, layout);
+        }
+        sizes = found;
+    }
+}
+
 fn compose(
     dom: iron_dom::Document,
     browser: Option<&browser::Browser>,
@@ -182,10 +225,9 @@ fn compose(
     let (w, h) = (options.width, options.height);
     let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
     let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
-    let styles = iron_css::cascade_with(&dom, &ua, &[author], w, h);
     let image = |id| browser.and_then(|b| b.image(id));
     let sizes = |id| image(id).map(|i| (i.width as i32, i.height as i32));
-    let layout = iron_layout::layout_with(&dom, &styles, w, h, &sizes, iron_layout::Face::Sans);
+    let (styles, layout) = lay_out(&dom, &ua, &[author], (w, h), &sizes);
     let background = |key| {
         let (_, url) = styles.image_urls().find(|(own, _)| *own == key)?;
         browser?.background(url)
@@ -219,7 +261,7 @@ pub fn display_counts(list: &[DisplayItem]) -> (usize, usize, usize) {
         DisplayItem::Text { .. } => (r, t + 1, l),
         DisplayItem::Logo { .. } => (r, t, l + 1),
         DisplayItem::Image { .. } => (r, t, l),
-        DisplayItem::Clip { .. } | DisplayItem::ClipEnd => (r, t, l),
+        DisplayItem::Clip { .. } | DisplayItem::Mask { .. } | DisplayItem::ClipEnd => (r, t, l),
     })
 }
 

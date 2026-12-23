@@ -1,0 +1,676 @@
+//! The cascade: which declarations win on each element, and the style they
+//! leave it with.
+
+use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use iron_dom::{Document, ElementData, NodeId, NodeKind};
+
+use crate::apply::{apply, copy_property, font_parts, is_known};
+use crate::background::{BackgroundImage, collect_urls};
+use crate::color::Color;
+use crate::hints::presentational_hints;
+use crate::media::Environment;
+use crate::selector::{Compound, PseudoClass, PseudoElement, Selector, Specificity};
+use crate::sheet::{Declaration, Rule, SHEET_END, Stylesheet, parse_declarations};
+use crate::style::{ComputedStyle, Container, Style};
+use crate::syntax::{call, find_top, is_ident_char, split_outside, step, string};
+use crate::values::{Units, expand_calc, expand_units, find_math};
+use crate::vars::{Vars, VarsCache, Winners};
+
+/// Computed styles for every element; `None` for non-elements.
+#[derive(Debug, Clone)]
+pub struct StyleMap {
+    styles: Vec<Option<Style>>,
+    /// Generated `::before` / `::after` boxes by (node, is after).
+    pseudo: BTreeMap<(usize, bool), (Style, String)>,
+    urls: BTreeMap<u32, String>,
+    /// Custom properties in force at each node.
+    custom: Vec<Rc<Vars>>,
+    uses_containers: bool,
+}
+
+impl StyleMap {
+    /// The value of the custom property `name` (`--x`) at `node`.
+    pub fn custom_property(&self, node: NodeId, name: &str) -> Option<&str> {
+        self.custom.get(node.0)?.get(name)
+    }
+
+    /// Background images to load: the key that styles carry, and the address.
+    pub fn image_urls(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.urls.iter().map(|(&key, url)| (key, url.as_str()))
+    }
+
+    /// The result depends on the size of some box, which only layout knows:
+    /// see [`cascade_sized`].
+    pub fn uses_containers(&self) -> bool {
+        self.uses_containers
+    }
+
+    /// The elements that `@container` can ask about.
+    pub fn containers(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let contains = |s: &Option<Style>| {
+            s.as_ref().is_some_and(|s| s.container != Container::None)
+        };
+        self.styles
+            .iter()
+            .enumerate()
+            .filter(move |(_, s)| contains(s))
+            .map(|(i, _)| NodeId(i))
+    }
+
+    /// One node's style, for applying an animation frame.
+    pub fn get_mut(&mut self, node: NodeId) -> Option<&mut ComputedStyle> {
+        self.styles
+            .get_mut(node.0)
+            .and_then(Option::as_mut)
+            .map(Rc::make_mut)
+    }
+
+    /// Style and text of `node`'s `::after` (`after`) or `::before`.
+    pub fn pseudo(&self, node: NodeId, after: bool) -> Option<(&Style, &str)> {
+        let (style, text) = self.pseudo.get(&(node.0, after))?;
+        Some((style, text))
+    }
+
+    pub fn get(&self, node: NodeId) -> Option<&Style> {
+        self.styles.get(node.0).and_then(Option::as_ref)
+    }
+
+    /// Mutable access to every computed style (used by presentation modes
+    /// such as the text-mode browser, which uses one uniform font size).
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut ComputedStyle> {
+        self.styles
+            .iter_mut()
+            .flatten()
+            .chain(self.pseudo.values_mut().map(|(style, _)| style))
+            .map(Rc::make_mut)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    UserAgent,
+    /// Presentational HTML attributes (`bgcolor`, `width`, `align`…).
+    Hint,
+    Author,
+    Inline,
+    AuthorImportant,
+    InlineImportant,
+    UserAgentImportant,
+}
+
+/// Level, layer, specificity and position: later ones win.
+type Rank = (Level, u32, Specificity, usize);
+type Matched<'a> = Vec<(Rank, &'a Declaration)>;
+
+/// Text of every `<style>` element, in document order, and of `<link>`, where
+/// the browser puts the sheet it downloaded.
+pub fn collect_author_css(doc: &Document) -> String {
+    let mut css = String::new();
+    for node in doc.descendants(Document::ROOT) {
+        if !doc
+            .element(node)
+            .is_some_and(|e| matches!(e.tag.as_str(), "style" | "link"))
+        {
+            continue;
+        }
+        for &child in doc.children(node) {
+            if let NodeKind::Text(t) = &doc.node(child).kind {
+                css.push_str(t);
+            }
+        }
+        css.push(SHEET_END);
+    }
+    css
+}
+
+/// The text of a `content` value. `None` when no box is generated.
+// shortcut: images, counters and quotes leave an empty text.
+fn parse_content(value: &str, element: &ElementData) -> Option<String> {
+    // What follows `/` is for screen readers.
+    let value = &value[..find_top(value, 0, b"/").unwrap_or(value.len())];
+    let mut out = String::new();
+    for word in split_outside(value, |c| c.is_ascii_whitespace()) {
+        if matches!(
+            word.to_ascii_lowercase().as_str(),
+            "none" | "normal" | "initial" | "unset" | "revert" | "inherit"
+        ) {
+            return None;
+        }
+        // Strings may follow each other without a space.
+        let mut rest = word;
+        while let Some((text, tail)) = string(rest) {
+            out.push_str(&text);
+            rest = tail;
+        }
+        if let Some(inner) = call(rest, "attr") {
+            let name = inner.split([',', ' ']).next().unwrap_or("");
+            out.push_str(element.attr(name).unwrap_or(""));
+        }
+    }
+    Some(out)
+}
+
+/// (0, id), (1, class), (2, tag) or (3, attribute name).
+type Key<'a> = (u8, &'a str);
+
+/// Finds what an element must have for `compound` to match it: at least one
+/// of `out`. False when anything may match.
+fn keys<'a>(compound: &'a Compound, out: &mut Vec<Key<'a>>) -> bool {
+    if let Some(id) = compound.ids.first() {
+        out.push((0, id));
+    } else if let Some(class) = compound.classes.first() {
+        out.push((1, class));
+    } else if let Some(tag) = &compound.tag {
+        out.push((2, tag));
+    } else if compound.root {
+        out.push((2, "html"));
+    } else if let Some(attribute) = compound.attributes.first() {
+        out.push((3, attribute.name()));
+    } else {
+        return compound.pseudos.iter().any(|pseudo| {
+            let PseudoClass::Is { any, .. } = pseudo else {
+                return false;
+            };
+            let start = out.len();
+            let all = any
+                .iter()
+                .all(|s| s.parts.first().is_some_and(|(_, c)| keys(c, out)));
+            if !all {
+                out.truncate(start);
+            }
+            all
+        });
+    }
+    true
+}
+
+/// Rules that apply to the page, bucketed by what their rightmost compound
+/// requires, so that a node only tries the selectors it could match.
+struct RuleIndex<'a> {
+    /// In cascade order: the position is the rule's order.
+    rules: Vec<(Level, &'a Rule)>,
+    /// Rules and the position of each selector in them.
+    buckets: BTreeMap<Key<'a>, Vec<(u32, u32)>>,
+    anything: Vec<(u32, u32)>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn new(sheets: impl Iterator<Item = (Level, &'a Stylesheet)>, env: &Environment) -> Self {
+        let mut index = RuleIndex {
+            rules: Vec::new(),
+            buckets: BTreeMap::new(),
+            anything: Vec::new(),
+        };
+        let mut found = Vec::new();
+        for (level, sheet) in sheets {
+            for rule in &sheet.rules {
+                // `@container` is asked for each element.
+                let applies = rule
+                    .conditions
+                    .iter()
+                    .all(|c| c.needs_container() || c.eval(env, &|_, _| None) == Some(true));
+                if !applies {
+                    continue;
+                }
+                let at = index.rules.len() as u32;
+                index.rules.push((level, rule));
+                for (i, selector) in rule.selectors.iter().enumerate() {
+                    let entry = (at, i as u32);
+                    found.clear();
+                    let keyed = selector
+                        .parts
+                        .first()
+                        .is_some_and(|(_, c)| keys(c, &mut found));
+                    if keyed {
+                        for key in &found {
+                            index.buckets.entry(*key).or_default().push(entry);
+                        }
+                    } else {
+                        index.anything.push(entry);
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// The selectors `element` could match, in rule order.
+    fn candidates(&self, element: &ElementData) -> Vec<(u32, u32)> {
+        let mut out = self.anything.clone();
+        // SVG names have capitals; the index is in lower case.
+        let tag = element.tag.to_ascii_lowercase();
+        let keys = (element.id().map(|id| (0, id)).into_iter())
+            .chain(element.classes().map(|class| (1, class)))
+            .chain(core::iter::once((2, tag.as_str())))
+            .chain(element.attributes.iter().map(|a| (3, a.name.as_str())));
+        for key in keys {
+            if let Some(bucket) = self.buckets.get(&key) {
+                out.extend_from_slice(bucket);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// What the values of one element are worked out against.
+struct Context<'a> {
+    parent: &'a ComputedStyle,
+    vars: &'a Vars,
+    units: Units,
+}
+
+/// Replaces the word `name` in `value`, outside strings.
+fn replace_word(value: &str, name: &str, by: &str) -> String {
+    let b = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        let end = i + name.len();
+        let found = b
+            .get(i..end)
+            .is_some_and(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+            && (i == 0 || !is_ident_char(char::from(b[i - 1])))
+            && b.get(end).is_none_or(|&c| !is_ident_char(char::from(c)));
+        if found {
+            out.push_str(&value[from..i]);
+            out.push_str(by);
+            (i, from) = (end, end);
+        } else {
+            i = step(b, i);
+        }
+    }
+    out.push_str(&value[from..]);
+    out
+}
+
+/// Every `light-dark(a, b)` as the side in use.
+fn pick_scheme(value: &str, dark: bool) -> Option<String> {
+    let mut out = String::from(value);
+    while let Some(start) = out.to_ascii_lowercase().find("light-dark(") {
+        let open = start + "light-dark".len();
+        let end = crate::syntax::block_end(&out, open);
+        let sides = split_outside(out[open + 1..end].strip_suffix(')')?, |c| c == ',');
+        let side = String::from(*sides.get(usize::from(dark))?);
+        out.replace_range(start..end, &side);
+    }
+    Some(out)
+}
+
+impl Context<'_> {
+    /// The value with nothing left that depends on the element: variables,
+    /// `currentcolor`, units and `calc()`. `None` when it is invalid.
+    fn compute<'v>(
+        &self,
+        style: &ComputedStyle,
+        name: &str,
+        value: &'v str,
+        first_pass: bool,
+    ) -> Option<Cow<'v, str>> {
+        let mut value = Cow::Borrowed(value);
+        if value.contains('(') && ["var(", "env("].iter().any(|f| value.contains(f)) {
+            // A missing variable makes the declaration `unset`, not absent.
+            value = match self.vars.substitute(&value) {
+                Some(text) if !text.trim().is_empty() => Cow::Owned(text),
+                _ => return Some(Cow::Borrowed("unset")),
+            };
+        }
+        let lower = value.to_ascii_lowercase();
+        if lower.contains("light-dark(") {
+            value = Cow::Owned(pick_scheme(&value, style.dark)?);
+        }
+        if lower.contains("currentcolor") {
+            let Color { r, g, b, a } = match name {
+                "color" => self.parent.color,
+                _ => style.color,
+            };
+            let color = format!("#{r:02x}{g:02x}{b:02x}{a:02x}");
+            value = Cow::Owned(replace_word(&value, "currentcolor", &color));
+        }
+        if ["vw", "vh", "vi", "vb", "vm", "rem", "cq"]
+            .iter()
+            .any(|unit| lower.contains(unit))
+        {
+            value = Cow::Owned(expand_units(&value, &self.units));
+        }
+        // Relative colours do their own arithmetic.
+        if find_math(&lower, 0).is_some() && !lower.contains("(from ") {
+            // In `font-size`, `em` is the parent's.
+            let em = if first_pass {
+                self.parent.font_size
+            } else {
+                style.font_size
+            };
+            value = Cow::Owned(expand_calc(&value, em)?);
+        }
+        Some(value)
+    }
+
+    /// Applies `matched`, which is in cascade order.
+    fn style(
+        &self,
+        matched: &[(Rank, &Declaration)],
+        urls: &mut BTreeMap<u32, String>,
+    ) -> ComputedStyle {
+        let mut style = ComputedStyle::inherit_from(self.parent);
+        // Font size and colour first: the rest is worked out from them.
+        for first_pass in [true, false] {
+            for (at, (_, d)) in matched.iter().enumerate() {
+                let name = d.name.as_str();
+                let early = matches!(name, "color-scheme" | "font-size" | "color");
+                let both = matches!(name, "font" | "all");
+                if (early != first_pass && !both) || name.starts_with("--") || !is_known(name) {
+                    continue;
+                }
+                let Some(value) = self.compute(&style, name, &d.value, first_pass) else {
+                    continue;
+                };
+                let first = (style.font_size, style.color, style.dark);
+                if value.eq_ignore_ascii_case("revert")
+                    || value.eq_ignore_ascii_case("revert-layer")
+                {
+                    let lower = self.rolled_back(&matched[..at], matched[at].0, value.len() == 6);
+                    let base = self.style(&lower, urls);
+                    if name == "font" && first_pass {
+                        style.font_size = base.font_size;
+                    } else {
+                        copy_property(&mut style, &base, name);
+                    }
+                } else if name == "all" {
+                    style = if value.eq_ignore_ascii_case("inherit") {
+                        self.parent.clone()
+                    } else if value.eq_ignore_ascii_case("initial") {
+                        ComputedStyle::INITIAL
+                    } else {
+                        ComputedStyle::inherit_from(self.parent)
+                    };
+                } else if name == "font" && first_pass {
+                    // The size of the shorthand; the second pass does the rest.
+                    let size = font_parts(&value).map_or(&*value, |(_, size, _)| size);
+                    apply(&mut style, self.parent, "font-size", size);
+                } else {
+                    if (name.starts_with("background") || name.starts_with("mask"))
+                        && value.contains('(')
+                    {
+                        collect_urls(&value, urls);
+                    }
+                    apply(&mut style, self.parent, name, &value);
+                }
+                if both && !first_pass {
+                    (style.font_size, style.color, style.dark) = first;
+                }
+            }
+        }
+        self.finish(&mut style);
+        style
+    }
+
+    /// What `revert` (`origin`) or `revert-layer` at `rank` goes back to.
+    fn rolled_back<'d>(
+        &self,
+        before: &[(Rank, &'d Declaration)],
+        rank: Rank,
+        origin: bool,
+    ) -> Matched<'d> {
+        before
+            .iter()
+            .filter(|(r, _)| match origin {
+                true => r.0 == Level::UserAgent,
+                false => (r.0, r.1) < (rank.0, rank.1),
+            })
+            .copied()
+            .collect()
+    }
+
+    fn finish(&self, style: &mut ComputedStyle) {
+        for side in &mut style.border {
+            side.color.get_or_insert(style.color);
+        }
+        if style.clip_text && style.layers.is_some() {
+            // shortcut: text filled with a gradient takes its first colour.
+            let first = style.layers.take().and_then(|layers| {
+                layers.iter().find_map(|layer| match layer.image {
+                    BackgroundImage::Gradient(g) => {
+                        g.stops.iter().map(|s| s.0).find(|c| !c.is_transparent())
+                    }
+                    _ => None,
+                })
+            });
+            if style.color.is_transparent() {
+                style.color = first.unwrap_or(self.parent.color);
+            }
+            style.background = Color::TRANSPARENT;
+        }
+    }
+}
+
+/// Runs the cascade over `doc` with the user-agent sheet and `author` sheets.
+///
+/// `@media` queries are evaluated for a 1024×768 viewport; callers that know
+/// their real viewport should use [`cascade_with`].
+pub fn cascade(doc: &Document, user_agent: &Stylesheet, author: &[Stylesheet]) -> StyleMap {
+    cascade_with(doc, user_agent, author, 1024, 768)
+}
+
+/// [`cascade`] with `width`×`height` as the viewport for `@media` queries.
+pub fn cascade_with(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    width: i32,
+    height: i32,
+) -> StyleMap {
+    let env = Environment {
+        width,
+        height,
+        reduced_motion: false,
+    };
+    cascade_sized(doc, user_agent, author, &env, &BTreeMap::new())
+}
+
+/// [`cascade`] in a given environment, with the content sizes that the
+/// containers of `@container` had in the last layout, by node. One that is
+/// not there yet counts as large as the viewport.
+pub fn cascade_sized(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    env: &Environment,
+    sizes: &BTreeMap<usize, (i32, i32)>,
+) -> StyleMap {
+    let sheets = core::iter::once((Level::UserAgent, user_agent))
+        .chain(author.iter().map(|s| (Level::Author, s)));
+    let index = RuleIndex::new(sheets, env);
+    let viewport = (env.width, env.height);
+    let base = Vars::root(author.iter());
+    let mut root_font = ComputedStyle::INITIAL.font_size;
+    let mut cache = VarsCache::new();
+    let mut seen = BTreeMap::new();
+    let mut out = StyleMap {
+        styles: alloc::vec![None; doc.len()],
+        pseudo: BTreeMap::new(),
+        urls: BTreeMap::new(),
+        custom: alloc::vec![Rc::clone(&base); doc.len()],
+        uses_containers: false,
+    };
+    let default = Style::default();
+    for node in doc.descendants(Document::ROOT) {
+        let Some(element) = doc.element(node) else {
+            continue;
+        };
+        let above = doc.parent(node);
+        let parent = above
+            .and_then(|p| out.styles[p.0].clone())
+            .unwrap_or_else(|| Rc::clone(&default));
+        let styles = &out.styles;
+        let container = |name: Option<&str>, tall: bool| {
+            let mut at = above;
+            while let Some(node) = at {
+                let style = styles[node.0].as_ref()?;
+                let named = name.is_none_or(|name| {
+                    let names = style.container_names.as_ref();
+                    names.is_some_and(|names| names.iter().any(|n| n == name))
+                });
+                if named && (style.container == Container::Size
+                    || (style.container == Container::InlineSize && !tall))
+                {
+                    return Some(sizes.get(&node.0).copied().unwrap_or(viewport));
+                }
+                at = doc.parent(node);
+            }
+            None
+        };
+
+        let mut lists: [Matched; 3] = Default::default();
+        let mut current = (u32::MAX, true);
+        let mut best = [None::<Specificity>; 3];
+        let candidates = index.candidates(element);
+        // One more, past the end, to hand over the last rule.
+        for (at, i) in candidates.into_iter().chain([(u32::MAX, 0)]) {
+            if at != current.0 {
+                for (list, found) in lists.iter_mut().zip(core::mem::take(&mut best)) {
+                    if let Some(specificity) = found {
+                        add_rule(list, &index, current.0 as usize, specificity);
+                    }
+                }
+                let Some((_, rule)) = index.rules.get(at as usize) else {
+                    break;
+                };
+                let mut holds = true;
+                for condition in rule.conditions.iter().filter(|c| c.needs_container()) {
+                    out.uses_containers = true;
+                    holds &= condition.eval(env, &container) == Some(true);
+                }
+                current = (at, holds);
+            }
+            if !current.1 {
+                continue;
+            }
+            let selector: &Selector = &index.rules[at as usize].1.selectors[i as usize];
+            let target = match selector.pseudo {
+                None => 0,
+                Some(PseudoElement::Before) => 1,
+                Some(PseudoElement::After) => 2,
+                Some(PseudoElement::Other) => continue,
+            };
+            let specificity = selector.specificity();
+            if best[target] < Some(specificity) && selector.matches(doc, node) {
+                best[target] = Some(specificity);
+            }
+        }
+
+        let hints = presentational_hints(doc, node);
+        let inline = element.attr("style").map(parse_declarations);
+        let inline = inline.unwrap_or_default();
+        let [matched, generated @ ..] = &mut lists;
+        let own = hints.iter().map(|d| (Level::Hint, d));
+        let own = own.chain(inline.iter().map(|d| match d.important {
+            true => (Level::InlineImportant, d),
+            false => (Level::Inline, d),
+        }));
+        for (i, (level, d)) in own.enumerate() {
+            matched.push(((level, u32::MAX, (0, 0, 0), index.rules.len() + i), d));
+        }
+        matched.sort_by_key(|(rank, _)| *rank);
+
+        let inherited = above.map_or(&base, |p| &out.custom[p.0]);
+        let shared = !inline.iter().any(|d| d.name.starts_with("--"));
+        let vars = Vars::child(inherited, &winners(matched), shared.then_some(&mut cache));
+        let mut units = Units {
+            viewport,
+            root: root_font,
+            container: viewport,
+        };
+        if matched.iter().any(|(_, d)| d.value.contains("cq")) {
+            out.uses_containers = true;
+            let width = container(None, false).unwrap_or(viewport).0;
+            units.container = (width, container(None, true).unwrap_or(viewport).1);
+        }
+        let context = Context {
+            parent: &parent,
+            vars: &vars,
+            units,
+        };
+        let style = context.style(matched, &mut seen);
+        if element.tag == "html" {
+            root_font = style.font_size;
+        }
+        note_images(&style, &seen, &mut out.urls);
+
+        for (after, list) in [false, true].into_iter().zip(generated) {
+            list.sort_by_key(|(rank, _)| *rank);
+            let Some((_, content)) = list.iter().rev().find(|(_, d)| d.name == "content") else {
+                continue;
+            };
+            let context = Context {
+                parent: &style,
+                vars: &Vars::child(&vars, &winners(list), Some(&mut cache)),
+                units: Units {
+                    root: root_font,
+                    ..units
+                },
+            };
+            let value = context.vars.substitute(&content.value);
+            let Some(text) = value.and_then(|v| parse_content(&v, element)) else {
+                continue;
+            };
+            let own = context.style(list, &mut seen);
+            note_images(&own, &seen, &mut out.urls);
+            out.pseudo.insert((node.0, after), (Rc::new(own), text));
+        }
+        out.styles[node.0] = Some(Rc::new(style));
+        out.custom[node.0] = vars;
+    }
+    out
+}
+
+fn add_rule<'a>(
+    list: &mut Matched<'a>,
+    index: &RuleIndex<'a>,
+    at: usize,
+    specificity: Specificity,
+) {
+    let (level, rule) = index.rules[at];
+    for d in &rule.declarations {
+        // Important declarations reverse the order of origins and layers.
+        let (level, layer) = match (level, d.important) {
+            (Level::UserAgent, true) => (Level::UserAgentImportant, 0),
+            (_, true) => (Level::AuthorImportant, u32::MAX - rule.layer),
+            (level, false) => (level, rule.layer),
+        };
+        list.push(((level, layer, specificity, at), d));
+    }
+}
+
+/// The custom properties that win; `matched` is in cascade order.
+fn winners<'a>(matched: &[(Rank, &'a Declaration)]) -> Winners<'a> {
+    matched
+        .iter()
+        .filter(|(_, d)| d.name.starts_with("--"))
+        .map(|(_, d)| (d.name.as_str(), d.value.as_str()))
+        .collect()
+}
+
+/// Notes the addresses that `style` ended up with.
+fn note_images(
+    style: &ComputedStyle,
+    seen: &BTreeMap<u32, String>,
+    used: &mut BTreeMap<u32, String>,
+) {
+    for layers in [&style.layers, &style.mask].into_iter().flatten() {
+        for layer in layers.iter() {
+            if let BackgroundImage::Url(key) = layer.image
+                && let Some(url) = seen.get(&key)
+            {
+                used.entry(key).or_insert_with(|| url.clone());
+            }
+        }
+    }
+}

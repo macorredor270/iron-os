@@ -1,0 +1,55 @@
+html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, dl, dt, dd, header, footer,
+main, nav, section, article, aside, address, blockquote, figure, figcaption,
+form, fieldset, hr, pre, center, details, summary, caption { display: block }
+table { display: table; border-spacing: 2px }
+thead, tbody, tfoot { display: table-row-group }
+tr { display: table-row }
+td, th { display: table-cell; padding: 1px; vertical-align: middle }
+th { text-align: center }
+caption { text-align: center }
+li { display: list-item }
+head, style, script, title, meta, link, base, template,
+noscript, noembed, noframes, datalist, rp { display: none }
+body { margin: 8px }
+h1 { font-size: 32px; font-weight: bold; margin: 21px 0 }
+h2 { font-size: 24px; font-weight: bold; margin: 20px 0 }
+h3 { font-size: 18px; font-weight: bold; margin: 18px 0 }
+h4 { font-weight: bold; margin: 21px 0 }
+h5 { font-size: 13px; font-weight: bold; margin: 22px 0 }
+h6 { font-size: 11px; font-weight: bold; margin: 25px 0 }
+p, ul, ol, dl, pre, figure { margin: 16px 0 }
+blockquote { margin: 16px 40px }
+ul, ol { padding-left: 40px }
+ul ul, ul ol, ol ul, ol ol { margin: 0 }
+dd { margin-left: 40px }
+b, strong, th { font-weight: bold }
+a { color: #0000ee; text-decoration: underline }
+u, ins { text-decoration: underline }
+pre { white-space: pre }
+hr { border: 1px solid #808080; margin: 8px 0 }
+center { text-align: center }
+iron-field, iron-button, iron-check, iron-radio { display: inline-block;
+  font-size: 13px; font-weight: normal; text-decoration: none; color: #1f1f1f;
+  border: 1px solid #767676; background: #ffffff; white-space: pre }
+iron-field { padding: 2px 4px; border-radius: 3px; overflow: hidden; text-align: left }
+iron-button { padding: 2px 8px; border-radius: 4px; background: #efefef; text-align: center }
+iron-check, iron-radio { width: 13px; height: 13px; margin: 3px 4px; font-size: 11px;
+  border-radius: 3px; text-align: center; color: #1a73e8; font-weight: bold }
+iron-radio { border-radius: 50% }
+iron-placeholder { color: #757575 }
+iron-caret { color: #1a73e8 }
+[hidden]:not([hidden="until-found"]), dialog:not([open]), audio:not([controls]),
+area, param, source, track, col, colgroup { display: none }
+hgroup, menu, search, legend, optgroup, option, dialog { display: block }
+slot { display: contents }
+menu { margin: 16px 0; padding-left: 40px; list-style: none }
+dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content;
+  margin: auto; padding: 16px; border: 3px solid #000000; background: #ffffff; color: #000000 }
+s, strike, del { text-decoration: line-through }
+small, sub, sup { font-size: smaller }
+big { font-size: larger }
+sub, sup { line-height: 0 }
+mark { background: #ffff00; color: #000000 }
+textarea { white-space: pre-wrap }
+td[nowrap], th[nowrap] { white-space: nowrap }
+img, svg, video, canvas { overflow: clip }

@@ -1060,6 +1060,8 @@ struct Renderer<'a> {
     servers: Servers,
     img: Image,
     depth: usize,
+    /// Size of the innermost viewport, in its own units.
+    view: (f64, f64),
 }
 
 fn find_by_id<'a>(e: &'a Element, id: &str) -> Option<&'a Element> {
@@ -1140,7 +1142,8 @@ impl Renderer<'_> {
         }
     }
 
-    fn element(&mut self, e: &Element, m: Matrix, parent: &Style) {
+    /// Draws `e`; `used` is the `<use>` that asked for it.
+    fn element(&mut self, e: &Element, m: Matrix, parent: &Style, used: Option<&Element>) {
         self.depth += 1;
         if self.depth > 64 {
             self.depth -= 1;
@@ -1157,19 +1160,38 @@ impl Renderer<'_> {
             .map_or(m, |t| parse_transform(t).then(m));
         if st.visible {
             match e.name.as_str() {
-                "svg" | "g" | "a" | "switch" => {
+                "g" | "a" | "switch" => {
                     for c in &e.children {
                         if let Node::Element(c) = c {
-                            self.element(c, m, &st);
+                            self.element(c, m, &st, None);
                         }
                     }
+                }
+                "symbol" if used.is_none() => {}
+                "svg" | "symbol" => {
+                    let size = |name: &str, whole: f64| {
+                        let own = used.and_then(|u| length(u.attr(name)));
+                        own.or_else(|| length(e.attr(name))).unwrap_or(whole)
+                    };
+                    let (w, h) = (size("width", self.view.0), size("height", self.view.1));
+                    let origin = Matrix([1.0, 0.0, 0.0, 1.0, num("x"), num("y")]);
+                    let view = view_box(e);
+                    let outside = self.view;
+                    self.view = view.map_or((w, h), |v| (v.2, v.3));
+                    let m = fit_view(e, view, w, h).then(origin).then(m);
+                    for c in &e.children {
+                        if let Node::Element(c) = c {
+                            self.element(c, m, &st, None);
+                        }
+                    }
+                    self.view = outside;
                 }
                 "use" => {
                     let target = e.attr("href").and_then(|h| h.strip_prefix('#'));
                     if let Some(t) = target.and_then(|id| find_by_id(self.root, id)) {
                         let t = t.clone();
                         let m = Matrix([1.0, 0.0, 0.0, 1.0, num("x"), num("y")]).then(m);
-                        self.element(&t, m, &st);
+                        self.element(&t, m, &st, Some(e));
                     }
                 }
                 "path" => {
@@ -1205,7 +1227,7 @@ impl Renderer<'_> {
                         n.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
                     self.draw(alloc::vec![(pts, e.name == "polygon")], m, &st);
                 }
-                // defs, symbol, gradients, style, title, text, …: not drawn.
+                // defs, gradients, style, title, text, …: not drawn.
                 _ => {}
             }
             // An HTML parser does not close `<circle/>` and friends in inline
@@ -1216,7 +1238,7 @@ impl Renderer<'_> {
             ) {
                 for c in &e.children {
                     if let Node::Element(c) = c {
-                        self.element(c, m, parent);
+                        self.element(c, m, parent, None);
                     }
                 }
             }
@@ -1246,12 +1268,35 @@ fn length(v: Option<&str>) -> Option<f64> {
     (px > 0.0).then_some(px)
 }
 
+/// `viewBox`: left, top, width and height.
+fn view_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
+    let v = e.attr("viewBox").map(numbers)?;
+    (v.len() == 4 && v[2] > 0.0 && v[3] > 0.0).then(|| (v[0], v[1], v[2], v[3]))
+}
+
+/// Takes `view` to a `w`×`h` viewport, keeping its proportions (xMidYMid
+/// meet) unless told not to.
+fn fit_view(e: &Element, view: Option<(f64, f64, f64, f64)>, w: f64, h: f64) -> Matrix {
+    let Some((vx, vy, vw, vh)) = view else {
+        return Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    };
+    let (mut sx, mut sy) = (w / vw, h / vh);
+    let stretched = e
+        .attr("preserveAspectRatio")
+        .is_some_and(|p| p.trim() == "none");
+    if !stretched {
+        sx = sx.min(sy);
+        sy = sx;
+    }
+    let (tx, ty) = ((w - vw * sx) / 2.0, (h - vh * sy) / 2.0);
+    Matrix([sx, 0.0, 0.0, sy, tx - vx * sx, ty - vy * sy])
+}
+
 /// Renders an SVG document at its own size (or `size` if given).
 pub fn render(data: &[u8], size: Option<(usize, usize)>) -> Result<Image, ImageError> {
     let src = core::str::from_utf8(data).map_err(|_| ImageError::Corrupt)?;
     let root = parse_xml(src).ok_or(ImageError::Corrupt)?;
-    let vb: Vec<f64> = root.attr("viewBox").map(numbers).unwrap_or_default();
-    let vb = (vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0).then(|| (vb[0], vb[1], vb[2], vb[3]));
+    let vb = view_box(&root);
     let (aw, ah) = (length(root.attr("width")), length(root.attr("height")));
     let (w, h) = match (aw, ah, vb) {
         (Some(w), Some(h), _) => (w, h),
@@ -1268,28 +1313,8 @@ pub fn render(data: &[u8], size: Option<(usize, usize)>) -> Result<Image, ImageE
     };
     let k = (MAX_SIDE / w.max(h)).min(1.0);
     let (w, h) = (round(w * k).max(1.0), round(h * k).max(1.0));
-    // viewBox → viewport, preserving the aspect ratio (xMidYMid meet).
     let m = match vb {
-        Some((vx, vy, vw, vh)) => {
-            let none = root
-                .attr("preserveAspectRatio")
-                .is_some_and(|p| p.trim() == "none");
-            let (sx, sy) = if none {
-                (w / vw, h / vh)
-            } else {
-                let s = (w / vw).min(h / vh);
-                (s, s)
-            };
-            let (tx, ty) = ((w - vw * sx) / 2.0 - vx * sx, (h - vh * sy) / 2.0 - vy * sy);
-            Matrix([
-                sx,
-                0.0,
-                0.0,
-                sy,
-                if none { -vx * sx } else { tx },
-                if none { -vy * sy } else { ty },
-            ])
-        }
+        Some(_) => fit_view(&root, vb, w, h),
         None => Matrix([k, 0.0, 0.0, k, 0.0, 0.0]),
     };
     let mut rules = Vec::new();
@@ -1301,13 +1326,14 @@ pub fn render(data: &[u8], size: Option<(usize, usize)>) -> Result<Image, ImageE
         servers,
         img: Image::new(w as usize, h as usize),
         depth: 0,
+        view: vb.map_or((w / k, h / k), |v| (v.2, v.3)),
     };
     let initial = Style::initial();
     // The root's own attributes apply; its transform does not exist in SVG 1.1.
     for c in &root.children {
         if let Node::Element(c) = c {
             let st = element_style(&root, &initial, &r.rules, &r.servers);
-            r.element(c, m, &st);
+            r.element(c, m, &st, None);
         }
     }
     Ok(r.img)

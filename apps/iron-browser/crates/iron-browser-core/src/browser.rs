@@ -4,11 +4,13 @@
 //! provide a [`Loader`] (files and, where the platform has networking,
 //! HTTP/HTTPS through `iron-net`) and feed terminal bytes to [`KeyDecoder`].
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use iron_dom::{Document, NodeId, NodeKind};
+use iron_css::{Display, Length, StyleMap, SvgPaint};
+use iron_dom::{Document, Namespace, NodeId, NodeKind};
 use iron_image::Image;
 use iron_net::url::{self, Url};
 
@@ -459,39 +461,156 @@ fn inside_svg(dom: &Document, id: NodeId) -> bool {
     false
 }
 
-/// The subtree of an inline `<svg>` as SVG markup.
-fn svg_markup(dom: &Document, id: NodeId) -> String {
+/// The subtree of an inline `<svg>` as SVG markup, painted as the page's
+/// styles say. `named` are the page's drawings by `id`, for `<use>`.
+fn svg_markup(
+    dom: &Document,
+    styles: &StyleMap,
+    named: &BTreeMap<&str, NodeId>,
+    root: NodeId,
+) -> String {
     fn escape(s: &str) -> String {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('"', "&quot;")
     }
-    fn walk(dom: &Document, id: NodeId, out: &mut String, depth: usize) {
-        if depth > 64 || out.len() > 1 << 20 {
-            return;
-        }
-        match &dom.node(id).kind {
-            NodeKind::Text(t) => out.push_str(&escape(t)),
-            NodeKind::Element(e) => {
-                out.push('<');
-                out.push_str(&e.tag);
-                for a in &e.attributes {
-                    out.push_str(&format!(" {}=\"{}\"", a.name, escape(&a.value)));
+    struct Writer<'a> {
+        dom: &'a Document,
+        styles: &'a StyleMap,
+        /// What `<use>` elements ask for.
+        wanted: Vec<&'a str>,
+        out: String,
+    }
+    impl<'a> Writer<'a> {
+        fn style(&self, id: NodeId, root: bool) -> String {
+            let Some(style) = self.styles.get(id) else {
+                return String::new();
+            };
+            let parent = self.dom.parent(id).and_then(|p| self.styles.get(p));
+            let parent = parent.filter(|_| !root);
+            let e = self.dom.element(id);
+            let has = |name| e.is_some_and(|e| e.attr(name).is_some());
+            let mut css = String::new();
+            for (name, paint, above) in [
+                ("fill", style.fill, parent.map(|p| p.fill)),
+                ("stroke", style.stroke, parent.map(|p| p.stroke)),
+            ] {
+                if above == Some(paint) && !has(name) {
+                    continue;
                 }
-                out.push('>');
-                for &c in dom.children(id) {
-                    walk(dom, c, out, depth + 1);
+                match paint {
+                    SvgPaint::Unset => {}
+                    SvgPaint::None => css.push_str(&format!(";{name}:none")),
+                    SvgPaint::Color(c) => {
+                        css.push_str(&format!(";{name}:rgb({},{},{})", c.r, c.g, c.b));
+                        if c.a < 255 {
+                            let alpha = u32::from(c.a) * 1000 / 255;
+                            css.push_str(&format!(";{name}-opacity:0.{alpha:03}"));
+                        }
+                    }
                 }
-                out.push_str("</");
-                out.push_str(&e.tag);
-                out.push('>');
             }
-            _ => {}
+            if root || parent.is_some_and(|p| p.color != style.color) {
+                let c = style.color;
+                css.push_str(&format!(";color:rgb({},{},{})", c.r, c.g, c.b));
+            }
+            if parent.is_some_and(|p| p.visible != style.visible) {
+                let value = if style.visible { "visible" } else { "hidden" };
+                css.push_str(&format!(";visibility:{value}"));
+            }
+            css
+        }
+
+        fn walk(&mut self, id: NodeId, root: bool, depth: usize) {
+            if depth > 64 || self.out.len() > 1 << 20 {
+                return;
+            }
+            let e = match &self.dom.node(id).kind {
+                NodeKind::Text(t) => return self.out.push_str(&escape(t)),
+                NodeKind::Element(e) => e,
+                _ => return,
+            };
+            let style = self.styles.get(id);
+            if !root && style.is_some_and(|s| s.display == Display::None) {
+                return;
+            }
+            if e.tag == "use" {
+                let to = e.attributes.iter().filter(|a| a.name.ends_with("href"));
+                self.wanted
+                    .extend(to.filter_map(|a| a.value.strip_prefix('#')));
+            }
+            // The box of the drawing itself is the page's to size and fade.
+            let size = style.filter(|_| root).map(|s| {
+                [s.width, s.height].map(|l| match l {
+                    Length::Px(px) => Some(px.max(1)),
+                    _ => None,
+                })
+            });
+            self.out.push('<');
+            self.out.push_str(&e.tag);
+            for a in &e.attributes {
+                let boxed = matches!(
+                    a.name.as_str(),
+                    "width" | "height" | "opacity" | "transform"
+                );
+                if a.name != "style" && !(root && boxed) {
+                    let value = escape(&a.value);
+                    self.out.push_str(&format!(" {}=\"{value}\"", a.name));
+                }
+            }
+            for (name, px) in ["width", "height"]
+                .into_iter()
+                .zip(size.unwrap_or_default())
+            {
+                if let Some(px) = px {
+                    self.out.push_str(&format!(" {name}=\"{px}\""));
+                }
+            }
+            let own = e.attr("style").unwrap_or("").split(';');
+            let own: Vec<&str> = own
+                .filter(|d| !root || ["fill", "stroke"].iter().any(|n| d.trim().starts_with(n)))
+                .collect();
+            let css = format!("{}{}", own.join(";"), self.style(id, root));
+            if !css.is_empty() {
+                self.out.push_str(&format!(" style=\"{}\"", escape(&css)));
+            }
+            self.out.push('>');
+            for &c in self.dom.children(id) {
+                self.walk(c, false, depth + 1);
+            }
+            if !root {
+                self.close(id);
+            }
+        }
+
+        fn close(&mut self, id: NodeId) {
+            if let Some(e) = self.dom.element(id) {
+                self.out.push_str(&format!("</{}>", e.tag));
+            }
         }
     }
-    let mut out = String::new();
-    walk(dom, id, &mut out, 0);
-    out
+    let mut w = Writer {
+        dom,
+        styles,
+        wanted: Vec::new(),
+        out: String::new(),
+    };
+    w.walk(root, true, 0);
+    // Shapes that live in another drawing of the page come along.
+    let mut brought = Vec::new();
+    while let Some(name) = w.wanted.pop() {
+        let Some(&id) = named.get(name) else { continue };
+        let inside = core::iter::successors(Some(id), |&n| dom.parent(n)).any(|n| n == root);
+        if inside || brought.contains(&id) {
+            continue;
+        }
+        brought.push(id);
+        w.out.push_str("<defs>");
+        w.walk(id, false, 1);
+        w.out.push_str("</defs>");
+    }
+    w.close(root);
+    w.out
 }
 
 /// The address of an `<img>`: `src`, else the first `srcset` candidate.
@@ -747,15 +866,32 @@ pub(crate) fn document_base(dom: &Document, page: &str) -> String {
 }
 
 /// The pictures of `dom`: the address of each `<img>`, the markup of each
-/// inline `<svg>` (outermost only).
-fn pictures(dom: &Document) -> Vec<(NodeId, String)> {
-    dom.descendants(Document::ROOT)
+/// inline `<svg>` (outermost only) that is shown.
+fn pictures(dom: &Document, styles: &StyleMap) -> Vec<(NodeId, String)> {
+    let nodes = dom.descendants(Document::ROOT);
+    let named: BTreeMap<&str, NodeId> = nodes
+        .iter()
+        .rev()
+        .filter_map(|&id| {
+            let e = dom.element(id).filter(|e| e.namespace == Namespace::Svg)?;
+            Some((e.attr("id")?, id))
+        })
+        .collect();
+    let mut hidden = BTreeMap::new();
+    nodes
         .into_iter()
         .filter_map(|id| {
+            // Parents come first.
+            let above = dom.parent(id).is_some_and(|p| hidden.contains_key(&p));
+            if above || styles.get(id).is_some_and(|s| s.display == Display::None) {
+                hidden.insert(id, ());
+            }
             let e = dom.element(id)?;
             match e.tag.as_str() {
                 "img" => Some((id, image_source(e)?)),
-                "svg" if !inside_svg(dom, id) => Some((id, svg_markup(dom, id))),
+                "svg" if !hidden.contains_key(&id) && !inside_svg(dom, id) => {
+                    Some((id, svg_markup(dom, styles, &named, id)))
+                }
                 _ => None,
             }
         })
@@ -1079,23 +1215,19 @@ impl Browser {
             .map(|(_, image)| image.clone())
     }
 
-    /// The `url()`s that backgrounds of `dom` name.
-    fn background_urls(dom: &Document, view: View) -> Vec<String> {
-        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
-        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
-        let styles = iron_css::cascade_with(dom, &ua, &[author], view.width, view.height);
-        styles
-            .image_urls()
-            .map(|(_, url)| String::from(url))
-            .take(MAX_IMAGES)
-            .collect()
-    }
-
     /// Downloads and decodes the pictures of `dom` (a `data:` URL counts too),
     /// within the page limits. Those that fail keep their `alt` text.
     fn fetch_images(&mut self, dom: &Document, loader: &mut dyn Loader) {
-        let wanted = pictures(dom);
-        let css = Self::background_urls(dom, self.view);
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
+        let view = self.view;
+        let styles = iron_css::cascade_with(dom, &ua, &[author], view.width, view.height);
+        let wanted = pictures(dom, &styles);
+        let css: Vec<String> = styles
+            .image_urls()
+            .map(|(_, url)| String::from(url))
+            .take(MAX_IMAGES)
+            .collect();
         if self.pictured.0 == wanted && self.pictured.1 == css {
             return;
         }
@@ -1242,7 +1374,13 @@ impl Browser {
                     .is_some_and(|e| e.tag == "link" && is_screen_stylesheet(e))
             })
             .partition(|&id| !dom.children(id).is_empty());
-        if links.is_empty() {
+        let importing: Vec<NodeId> = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .filter(|&id| dom.element(id).is_some_and(|e| e.tag == "style"))
+            .filter(|&id| dom.text_content(id).contains("@import"))
+            .collect();
+        if links.is_empty() && importing.is_empty() {
             return;
         }
         let ahead = links
@@ -1269,40 +1407,13 @@ impl Browser {
                 break;
             }
             count += 1;
-            let target = resolve_href(&base, href);
-            let key = match &target {
-                Target::Network(u) => u.clone(),
+            let key = match resolve_href(&base, href) {
+                Target::Network(u) => u,
                 Target::File(p) => format!("file://{p}"),
                 _ => continue,
             };
-            let slot = partitioned(page, &key);
-            let css = if let Some((_, css)) = self.css_cache.iter().find(|(u, _)| *u == slot) {
-                css.clone()
-            } else {
-                let css = match target {
-                    Target::Network(u) => {
-                        loader.progress(&format!("Cargando estilos {u} …"));
-                        match ahead.fetch(loader, &u) {
-                            Ok(f) if f.status < 400 && !f.content_type.contains("html") => {
-                                String::from_utf8_lossy(&f.body).into_owned()
-                            }
-                            _ => String::new(),
-                        }
-                    }
-                    Target::File(p) => loader
-                        .load(&p)
-                        .map(|d| String::from_utf8_lossy(&d).into_owned())
-                        .unwrap_or_default(),
-                    _ => String::new(),
-                };
-                if css.len() > MAX_CSS_SHEET {
-                    continue;
-                }
-                if self.css_cache.len() == CSS_CACHE {
-                    self.css_cache.remove(0);
-                }
-                self.css_cache.push((slot, css.clone()));
-                css
+            let Some(css) = self.sheet(page, &key, &mut ahead, loader, 0) else {
+                continue;
             };
             total += css.len();
             // Also a sheet that failed: it is not asked for again.
@@ -1314,6 +1425,98 @@ impl Browser {
             };
             dom.append(id, NodeKind::Text(css));
         }
+        // shortcut: scripts see the imported sheets in the text of `<style>`;
+        // keep them beside the document when a page trips on it.
+        for id in importing {
+            let own = dom.text_content(id);
+            let css = self.imported(
+                &own,
+                &|href| String::from(href),
+                &base,
+                page,
+                &mut ahead,
+                loader,
+                0,
+            );
+            for child in dom.children(id).to_vec() {
+                dom.detach(child);
+            }
+            dom.append(id, NodeKind::Text(css));
+        }
+    }
+
+    /// The sheet at `address`, with the ones it imports in their place and
+    /// its addresses made absolute; empty if it failed, `None` if too large.
+    fn sheet(
+        &mut self,
+        page: &str,
+        address: &str,
+        ahead: &mut Prefetched,
+        loader: &mut dyn Loader,
+        depth: u8,
+    ) -> Option<String> {
+        let slot = partitioned(page, address);
+        if let Some((_, css)) = self.css_cache.iter().find(|(own, _)| *own == slot) {
+            return Some(css.clone());
+        }
+        let css = match address.strip_prefix("file://") {
+            Some(path) => loader.load(path).unwrap_or_default(),
+            None => {
+                loader.progress(&format!("Cargando estilos {address} …"));
+                match ahead.fetch(loader, address) {
+                    Ok(f) if f.status < 400 && !f.content_type.contains("html") => f.body,
+                    _ => Vec::new(),
+                }
+            }
+        };
+        if css.len() > MAX_CSS_SHEET {
+            return None;
+        }
+        let css = String::from_utf8_lossy(&css);
+        let resolve = |href: &str| resolve_href_display(address, href);
+        // Empty while its imports load, so that one that leads back here ends.
+        if self.css_cache.len() == CSS_CACHE {
+            self.css_cache.remove(0);
+        }
+        self.css_cache.push((slot.clone(), String::new()));
+        let css = self.imported(&css, &resolve, address, page, ahead, loader, depth);
+        if let Some(kept) = self.css_cache.iter_mut().find(|(own, _)| *own == slot) {
+            kept.1 = css.clone();
+        }
+        Some(css)
+    }
+
+    /// `css` with the sheets it imports in their place.
+    #[allow(clippy::too_many_arguments)]
+    fn imported(
+        &mut self,
+        css: &str,
+        resolve: &dyn Fn(&str) -> String,
+        base: &str,
+        page: &str,
+        ahead: &mut Prefetched,
+        loader: &mut dyn Loader,
+        depth: u8,
+    ) -> String {
+        const MAX_IMPORT_DEPTH: u8 = 4;
+        let (mut css, imports) = iron_css::relocate(css, resolve);
+        if depth == MAX_IMPORT_DEPTH {
+            return css;
+        }
+        for import in imports.into_iter().take(MAX_STYLESHEETS).rev() {
+            let address = match resolve_href(base, &import.url) {
+                Target::Network(u) => u,
+                Target::File(p) => format!("file://{p}"),
+                _ => continue,
+            };
+            let inner = self.sheet(page, &address, ahead, loader, depth + 1);
+            let inner = inner.unwrap_or_default();
+            if css.len() + inner.len() < MAX_CSS_TOTAL {
+                let text = format!("{}{inner}{}", import.open, import.close);
+                css.insert_str(import.at, &text);
+            }
+        }
+        css
     }
 
     /// Base for resolving links: `<base href>` or the page URL.

@@ -16,6 +16,8 @@ pub(super) struct LineBuilder {
     pending_space: bool,
     /// Metrics for an empty line produced by `<br>`.
     empty: TextStyle,
+    /// The text before this point does not wrap, nor does a break fit here.
+    joined: bool,
     face: Face,
     /// Ascent of each inline-block placeholder, by box index.
     box_ascent: Vec<i32>,
@@ -54,6 +56,7 @@ impl LineBuilder {
             fragments: Vec::new(),
             x: 0,
             pending_space: false,
+            joined: false,
             face: empty.face,
             empty,
             box_ascent: Vec::new(),
@@ -271,13 +274,33 @@ impl LineBuilder {
         self.pending_space = false;
     }
 
+    /// Runs `put` without breaking the line if neither the text before it nor
+    /// its own (`wraps`) allows a break.
+    fn unbroken(&mut self, wraps: bool, put: impl FnOnce(&mut Self)) {
+        let held = (!wraps && self.joined).then(|| core::mem::replace(&mut self.hi, i32::MAX / 2));
+        put(self);
+        if let Some(hi) = held {
+            self.hi = hi;
+        }
+        self.joined = !wraps;
+    }
+
     fn push_word(&mut self, word: &str, style: TextStyle) {
         let space = style.space();
         let w = style.width(word);
         let lead = self.lead_width();
         self.make_room(w + lead);
         let need_space = self.pending_space && !self.fragments.is_empty();
-        if !self.fragments.is_empty() && self.x + if need_space { space } else { 0 } + w > self.hi {
+        // A closing mark stays with the word before it.
+        let glued = !self.pending_space
+            && word
+                .chars()
+                .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'))
+            && self.fragments.last().is_some_and(|f| !f.text.is_empty());
+        if !self.fragments.is_empty()
+            && !glued
+            && self.x + if need_space { space } else { 0 } + w > self.hi
+        {
             self.finish_line();
         }
         let need_space = self.pending_space && !self.fragments.is_empty();
@@ -344,6 +367,7 @@ impl LineBuilder {
             text: String::new(),
             style: TextStyle {
                 underline: false,
+                strike: false,
                 ..style
             },
             image: Some(node),
@@ -380,6 +404,7 @@ impl LineBuilder {
             text: String::new(),
             style: TextStyle {
                 underline: false,
+                strike: false,
                 background: Color::TRANSPARENT,
                 ..style
             },
@@ -391,40 +416,96 @@ impl LineBuilder {
 
     fn push_text(&mut self, text: &str, style: &ComputedStyle, paint: InlinePaint) {
         let ts = text_style(style, paint, self.face);
-        if style.white_space == WhiteSpace::Pre {
-            let mut first = true;
-            for segment in text.split('\n') {
-                if !first {
-                    self.empty = ts;
-                    self.finish_line();
-                }
-                first = false;
-                let expanded = segment.replace('\t', "    ").replace('\r', "");
-                if !expanded.is_empty() {
-                    // Preserved spaces are part of the word: no wrapping in `pre`.
-                    self.pending_space = false;
-                    let saved = self.hi;
-                    self.hi = i32::MAX;
-                    self.push_word(&expanded, ts);
-                    self.hi = saved;
+        let space = style.white_space;
+        let cased = transform(text, style.text_transform);
+        let text = cased.as_deref().unwrap_or(text);
+        if !space.keeps_breaks() {
+            return self.push_words(text, ts, space.wraps());
+        }
+        for (index, segment) in text.split('\n').enumerate() {
+            if index > 0 {
+                self.empty = ts;
+                self.finish_line();
+                self.joined = false;
+            }
+            if space.collapses() {
+                self.push_words(segment, ts, true);
+                continue;
+            }
+            let kept = segment.replace('\t', "    ").replace('\r', "");
+            if kept.is_empty() {
+                continue;
+            }
+            // Preserved spaces are part of the words.
+            self.pending_space = false;
+            if !space.wraps() {
+                self.joined = true;
+                self.unbroken(false, |line| line.push_word(&kept, ts));
+                continue;
+            }
+            for word in kept.split_inclusive(' ') {
+                self.push_word(word, ts);
+            }
+            self.joined = false;
+        }
+    }
+
+    /// Text whose runs of white space count as one space.
+    fn push_words(&mut self, text: &str, ts: TextStyle, wraps: bool) {
+        let blank = |c: char| c.is_ascii_whitespace();
+        let shown = |c: char| match c {
+            '\u{a0}' | '\u{202f}' => Some(' '),
+            // Soft hyphens and joiners have no width.
+            '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => None,
+            c => Some(c),
+        };
+        self.pending_space |= text.starts_with(blank);
+        let words = text.split(blank).filter(|w| !w.is_empty());
+        if wraps {
+            for (index, word) in words.enumerate() {
+                self.pending_space |= index > 0;
+                for part in word.split('\u{200b}') {
+                    let part: String = part.chars().filter_map(shown).collect();
+                    if !part.is_empty() {
+                        self.push_word(&part, ts);
+                        self.joined = false;
+                    }
                 }
             }
-            return;
-        }
-        let mut word = String::new();
-        for c in text.chars() {
-            if c.is_ascii_whitespace() {
-                if !word.is_empty() {
-                    self.push_word(&word, ts);
-                    word.clear();
+        } else {
+            let mut run = String::new();
+            for word in words {
+                if !run.is_empty() {
+                    run.push(' ');
                 }
-                self.pending_space = true;
-            } else {
-                word.push(if c == '\u{a0}' { ' ' } else { c });
+                run.extend(word.chars().filter_map(shown));
+            }
+            if !run.is_empty() {
+                self.unbroken(false, |line| line.push_word(&run, ts));
             }
         }
-        if !word.is_empty() {
-            self.push_word(&word, ts);
+        self.pending_space |= text.ends_with(blank);
+    }
+}
+
+/// `text` as `text-transform` shows it, if that changes it.
+fn transform(text: &str, how: TextTransform) -> Option<String> {
+    match how {
+        TextTransform::None => None,
+        TextTransform::Uppercase => Some(text.to_uppercase()),
+        TextTransform::Lowercase => Some(text.to_lowercase()),
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut inside = false;
+            for c in text.chars() {
+                if inside {
+                    out.push(c);
+                } else {
+                    out.extend(c.to_uppercase());
+                }
+                inside = c.is_alphanumeric() || (inside && c == '\'');
+            }
+            Some(out)
         }
     }
 }
@@ -437,6 +518,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, face: Face) 
         face,
         bold: style.bold,
         underline: style.underline,
+        strike: style.strike,
         object_fit: style.object_fit,
         object_position: style.object_position,
         background: paint.background,
@@ -449,27 +531,46 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, face: Face) 
     }
 }
 
-/// Used size of an image: CSS `width`/`height` (keeping the aspect ratio
-/// when only one is given), else its natural size; wider than the line
-/// it shrinks to fit (as `max-width: 100%`, which most sites set).
-pub(super) fn image_size(natural: (i32, i32), style: &ComputedStyle, line: i32) -> (i32, i32) {
+/// Used content size of an image: CSS `width`/`height` and their limits,
+/// keeping the proportions when only one is given, else its natural size.
+pub(super) fn image_size(natural: (i32, i32), style: &ComputedStyle, cb: i32) -> (i32, i32) {
     let (nw, nh) = (natural.0.max(1), natural.1.max(1));
-    let content = |l: Length, axis| {
-        l.resolve(line)
-            .map(|v| (v - outset(&style, axis, line)).max(0))
+    let (rw, rh) = match style.aspect_ratio {
+        Some(ratio) if ratio > 0 => (ratio, 1000),
+        _ => (nw, nh),
     };
-    let (w, h) = match (content(style.width, 0), content(style.height, 1)) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, w * nh / nw),
-        (None, Some(h)) => (h * nw / nh, h),
-        (None, None) => (nw, nh),
+    let scaled = |v: i32, by: i32, of: i32| {
+        (i64::from(v) * i64::from(by) / i64::from(of)).clamp(0, 1 << 14) as i32
     };
-    let (w, h) = (w.clamp(0, 1 << 14), h.clamp(0, 1 << 14));
-    // Table measurement passes a 1-pixel line: keep the full width there.
-    if w > line && line >= 64 {
-        (line, h * line / w.max(1))
-    } else {
-        (w, h)
+    let (high, wide) = (|w| scaled(w, rh, rw), |h| scaled(h, rw, rh));
+    // Without a limit there is nothing to take a percentage of.
+    let width = match style.width {
+        Length::Px(_) => style.width.resolve(cb),
+        _ if cb >= UNBOUNDED => None,
+        l => l.resolve(cb),
+    };
+    let width = width.map(|w| (w - outset(style, 0, cb)).max(0));
+    let limit = |axis, v| limit(style, axis, v, cb).clamp(0, 1 << 14);
+    match (width, definite_height(style, cb)) {
+        (Some(w), Some(h)) => (limit(0, w), limit(1, h)),
+        (Some(w), None) => {
+            let w = limit(0, w);
+            (w, limit(1, high(w)))
+        }
+        (None, Some(h)) => {
+            let h = limit(1, h);
+            (limit(0, wide(h)), h)
+        }
+        (None, None) => {
+            let w = limit(0, nw);
+            let free = if style.aspect_ratio.is_none() && w == nw {
+                nh
+            } else {
+                high(w)
+            };
+            let h = limit(1, free);
+            (if h == free { w } else { limit(0, wide(h)) }, h)
+        }
     }
 }
 
@@ -528,7 +629,9 @@ pub(super) fn layout_inline(
                 paint,
             } => {
                 let (w, h) = image_size(*natural, style, width);
-                b.push_image(*node, w, h, text_style(style, *paint, face));
+                b.unbroken(style.white_space.wraps(), |line| {
+                    line.push_image(*node, w, h, text_style(style, *paint, face));
+                });
             }
             Inline::Atomic { node, style } => {
                 if depth >= MAX_BLOCK_DEPTH {
@@ -539,7 +642,9 @@ pub(super) fn layout_inline(
                 // Baseline: its first line's, else the bottom margin edge.
                 let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
                 let ts = text_style(style, InlinePaint::NONE, face);
-                b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h.max(0)), ts);
+                b.unbroken(style.white_space.wraps(), |line| {
+                    line.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h.max(0)), ts);
+                });
                 boxes.push(bx);
             }
             Inline::Box { style, items } => {
@@ -550,7 +655,8 @@ pub(super) fn layout_inline(
                 let mut st = restyle(style, |new| {
                     new.margin = margin.map(Length::Px);
                 });
-                if style.width.resolve(width).is_none() {
+                st = settle(ctx, None, st, BlockContent::Inline(items), width, depth + 1);
+                if st.width.resolve(width).is_none() {
                     let content = BlockContent::Inline(items);
                     let (_, max) = content_widths(ctx, None, st.clone(), content, depth + 1);
                     let (eh, _) = edges_of(style, width);
@@ -563,7 +669,9 @@ pub(super) fn layout_inline(
                 let mb = bx.margin_box();
                 let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
                 let ts = text_style(style, InlinePaint::NONE, face);
-                b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h.max(0)), ts);
+                b.unbroken(style.white_space.wraps(), |line| {
+                    line.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h.max(0)), ts);
+                });
                 boxes.push(bx);
             }
             Inline::Space {
@@ -629,6 +737,8 @@ fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usi
         new.display = Display::Block;
         new.margin = m.map(Length::Px);
     });
+    let content = BlockContent::Element(node);
+    st = settle(ctx, Some(node), st, content, line, depth + 1);
     // A text field (`<input size>`, `<textarea cols>`) is as wide as its
     // character count, like the replaced element it stands for.
     let field = ctx
@@ -640,12 +750,13 @@ fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usi
                 .and_then(|v| v.parse::<i32>().ok())
                 .unwrap_or(20)
         });
-    if let (Some(chars), None) = (field, style.width.resolve(line)) {
+    let sized = st.width.resolve(line).is_some() || natural_size(ctx, node).is_some();
+    if let (Some(chars), false) = (field, sized) {
         let (eh, _) = edges_of(&style, line);
         let w = chars.clamp(1, 200) * style.font_size * 55 / 100;
         let w = w.min((line - m[1] - m[3] - eh).max(0));
         Rc::make_mut(&mut st).width = Length::Px(w + outset(&st, 0, line));
-    } else if style.width.resolve(line).is_none() {
+    } else if !sized {
         let (eh, _) = edges_of(&style, line);
         let (min, max) = content_widths(
             ctx,

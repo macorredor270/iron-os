@@ -1,0 +1,520 @@
+//! The computed style of an element.
+
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::animation::Timing;
+use crate::background::Layers;
+use crate::color::Color;
+use crate::grid::{MAX_AREA_NAMES, MAX_AREAS, MAX_TRACKS};
+use crate::values::Length;
+
+/// One `grid-template-columns` track: a fixed length or a flex factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridTrack {
+    pub length: Length,
+    /// `1fr` → 1000; zero for `auto` and fixed tracks.
+    pub fr: i32,
+    /// Smallest size in pixels, from `minmax()`; negative for what the
+    /// contents need, `i32::MAX` for a track of one size.
+    pub min: i32,
+}
+
+impl GridTrack {
+    pub const AUTO: GridTrack = GridTrack {
+        length: Length::Auto,
+        fr: 0,
+        min: -1,
+    };
+}
+
+/// `box-shadow`: one outer shadow, all lengths in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxShadow {
+    pub dx: i32,
+    pub dy: i32,
+    pub blur: i32,
+    pub spread: i32,
+    pub color: Color,
+}
+
+/// `object-fit`: how a replaced element fills its content box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectFit {
+    /// Stretch to the box (the initial value).
+    #[default]
+    Fill,
+    /// Keep the aspect ratio and fit inside the box.
+    Contain,
+    /// Keep the aspect ratio and cover the box (the overflow is cropped).
+    Cover,
+    /// Natural size, centred (cropped when it does not fit).
+    None,
+    /// `contain`, but never scaled above the natural size.
+    ScaleDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    Block,
+    Inline,
+    /// `inline-block` (and `inline-flex`/`inline-grid`): a block box placed
+    /// in the line like a word.
+    InlineBlock,
+    ListItem,
+    None,
+    Table,
+    /// `thead`, `tbody`, `tfoot`.
+    TableRowGroup,
+    TableRow,
+    TableCell,
+    /// No box of its own: the children take its place.
+    Contents,
+}
+
+/// `vertical-align`, as far as table cells use it (`baseline` is laid out
+/// as `top`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    NoWrap,
+    Pre,
+    PreWrap,
+    PreLine,
+}
+
+impl WhiteSpace {
+    /// Runs of spaces become one.
+    pub fn collapses(self) -> bool {
+        matches!(
+            self,
+            WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
+        )
+    }
+
+    /// Line breaks in the text are kept.
+    pub fn keeps_breaks(self) -> bool {
+        !matches!(self, WhiteSpace::Normal | WhiteSpace::NoWrap)
+    }
+
+    /// Lines break where they are full.
+    pub fn wraps(self) -> bool {
+        !matches!(self, WhiteSpace::NoWrap | WhiteSpace::Pre)
+    }
+}
+
+/// `text-transform`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+/// `fill` / `stroke` of a drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgPaint {
+    /// The page says nothing, or names a gradient of the drawing.
+    Unset,
+    None,
+    Color(Color),
+}
+
+/// `container-type`: what `@container` can ask of the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Container {
+    None,
+    InlineSize,
+    Size,
+}
+
+/// `position`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    /// Stays in the flow; its offsets only matter while scrolling.
+    Sticky,
+}
+
+/// `justify-content` along the main axis of a flex container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    End,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// `align-items` / `align-self` across the main axis (`baseline` is laid
+/// out as `start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Stretch,
+    Start,
+    End,
+    Center,
+}
+
+/// Flex container properties (`display: flex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flex {
+    /// `flex-direction: column | column-reverse`.
+    pub column: bool,
+    /// `row-reverse` / `column-reverse`.
+    pub reverse: bool,
+    /// `flex-wrap: wrap | wrap-reverse`.
+    pub wrap: bool,
+    pub justify: Justify,
+    pub align: Align,
+    /// `align-content`; `None` shares the free space out (`stretch`).
+    pub lines: Option<Justify>,
+    /// `justify-items` (grid only).
+    pub justify_items: Align,
+    /// `row-gap`, `column-gap`.
+    pub gap: [Length; 2],
+}
+
+impl Flex {
+    pub const INITIAL: Flex = Flex {
+        column: false,
+        reverse: false,
+        wrap: false,
+        justify: Justify::Start,
+        align: Align::Stretch,
+        lines: None,
+        justify_items: Align::Stretch,
+        gap: [Length::Px(0); 2],
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorderSide {
+    pub width: i32,
+    pub visible: bool,
+    /// `None` = `currentColor`, resolved at the end of the cascade.
+    pub color: Option<Color>,
+}
+
+impl BorderSide {
+    /// Width used for layout and painting (0 unless a visible style is set).
+    pub fn used_width(&self) -> i32 {
+        if self.visible { self.width } else { 0 }
+    }
+}
+
+const BORDER_NONE: BorderSide = BorderSide {
+    width: 3,
+    visible: false,
+    color: None,
+};
+
+/// The explicit grid of a container: `grid-template-columns`, `-rows` and
+/// `-areas`. Shared, because few elements have one and it is large.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridTemplate {
+    /// `grid-template-columns` (up to six tracks).
+    pub columns: [GridTrack; MAX_TRACKS],
+    pub column_count: u8,
+    /// `repeat(auto-fill | auto-fit, …)` columns: minimum width, `auto-fit`.
+    pub auto_repeat: Option<(i32, bool)>,
+    /// `grid-template-rows` (up to six tracks).
+    pub rows: [GridTrack; MAX_TRACKS],
+    pub row_count: u8,
+    /// `grid-template-areas`: up to eight area names (32-bit FNV hashes,
+    /// 0 means no name) and a 6×6 map of cells (index + 1 into the names,
+    /// 0 means empty).
+    pub area_names: [u32; MAX_AREA_NAMES],
+    pub area_name_count: u8,
+    pub area_cells: [[u8; MAX_AREAS]; MAX_AREAS],
+    pub area_rows: u8,
+    pub area_cols: u8,
+}
+
+impl GridTemplate {
+    const NONE: GridTemplate = GridTemplate {
+        columns: [GridTrack::AUTO; MAX_TRACKS],
+        column_count: 0,
+        auto_repeat: None,
+        rows: [GridTrack::AUTO; MAX_TRACKS],
+        row_count: 0,
+        area_names: [0; MAX_AREA_NAMES],
+        area_name_count: 0,
+        area_cells: [[0; MAX_AREAS]; MAX_AREAS],
+        area_rows: 0,
+        area_cols: 0,
+    };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputedStyle {
+    pub display: Display,
+    pub color: Color,
+    pub background: Color,
+    pub font_size: i32,
+    /// `line-height` in pixels, or `auto` for `normal` (font metrics).
+    pub line_height: Length,
+    /// A `line-height` without a unit, in thousandths: what is inherited
+    /// instead of the length.
+    pub line_factor: Option<i32>,
+    pub bold: bool,
+    pub underline: bool,
+    /// `text-decoration: line-through`.
+    pub strike: bool,
+    pub text_transform: TextTransform,
+    pub fill: SvgPaint,
+    pub stroke: SvgPaint,
+    pub text_align: TextAlign,
+    pub white_space: WhiteSpace,
+    /// top, right, bottom, left.
+    pub margin: [Length; 4],
+    pub padding: [Length; 4],
+    pub border: [BorderSide; 4],
+    pub width: Length,
+    pub height: Length,
+    /// `object-fit` for replaced elements (`<img>`).
+    pub object_fit: ObjectFit,
+    /// `box-shadow` (one outer shadow; `None` when there is none).
+    pub shadow: Option<BoxShadow>,
+    /// `min-width`, `min-height`; `auto` when unset.
+    pub min_size: [Length; 2],
+    /// `max-width`, `max-height`; `auto` means `none`.
+    pub max_size: [Length; 2],
+    /// `aspect-ratio`: width over height in thousandths.
+    pub aspect_ratio: Option<i32>,
+    /// Flex `order`.
+    pub order: i32,
+    /// `box-sizing: border-box`: sizes include padding and border.
+    pub border_box: bool,
+    /// `text-overflow: ellipsis`.
+    pub ellipsis: bool,
+    /// Background images.
+    pub layers: Option<Rc<Layers>>,
+    /// `mask`: the box shows only through these images.
+    pub mask: Option<Rc<Layers>>,
+    /// `background-clip: text`: the background paints the glyphs.
+    pub clip_text: bool,
+    /// `list-style: none` (inherited).
+    pub no_marker: bool,
+    /// `clear`: 1 left, 2 right, 3 both.
+    pub clear: u8,
+    /// `border-collapse: collapse` (inherited).
+    pub border_collapse: bool,
+    /// Further items of comma-separated `animation` / `transition` lists.
+    pub more_animations: [Timing; 2],
+    pub more_transitions: [Timing; 2],
+    pub animation: Timing,
+    pub transition: Timing,
+    /// `transform: translate()`; percentages are of the box itself.
+    pub translate: [Length; 2],
+    /// `transform: scale()` in thousandths.
+    pub scale: [i32; 2],
+    /// `display: grid`: children are placed in the columns below.
+    pub grid_container: bool,
+    /// Explicit grid; `None` until a `grid-template-*` property sets it.
+    pub grid_template: Option<Rc<GridTemplate>>,
+    /// `grid-column`/`grid-row`: 1-based start line (0: auto) and span.
+    pub grid_column_start: u8,
+    pub grid_column_span: u8,
+    pub grid_row_start: u8,
+    pub grid_row_span: u8,
+    /// `grid-auto-flow: column` (items fill columns before rows).
+    pub grid_flow_column: bool,
+    /// `grid-area: <name>`: hash of the requested area (0: none).
+    pub grid_area_name: u32,
+    pub vertical_align: VerticalAlign,
+    /// `border-spacing` in px (inherited; one value for both axes).
+    pub border_spacing: i32,
+    pub position: Position,
+    /// `top`, `right`, `bottom`, `left` (for positioned boxes).
+    pub offsets: [Length; 4],
+    /// `z-index`: paint order for positioned boxes (`None`: auto).
+    pub z_index: Option<i32>,
+    /// `display: flex`: the box lays its children out as flex items.
+    pub flex_container: bool,
+    pub flex: Flex,
+    /// `flex-grow` and `flex-shrink` in thousandths (`1` → 1000).
+    pub grow: i32,
+    pub shrink: i32,
+    /// `flex-basis` (`auto` → use `width`/`height`).
+    pub basis: Length,
+    pub align_self: Option<Align>,
+    pub justify_self: Option<Align>,
+    /// `float: left | right` (laid out as a shrink-to-fit block).
+    pub float: Option<TextAlign>,
+    /// `visibility: visible` (inherited): hidden boxes keep their space
+    /// but are not painted.
+    pub visible: bool,
+    /// `opacity` from 0 to 255 (0: the box and its contents are not painted).
+    pub opacity: u8,
+    /// `overflow: hidden | clip` (content past a fixed height is dropped).
+    pub clips: bool,
+    /// The same across: `overflow-x` other than `visible`.
+    pub clips_x: bool,
+    /// `clip` or `clip-path` leaves nothing to see (text for screen readers).
+    pub clipped_away: bool,
+    pub container: Container,
+    /// `container-name`.
+    pub container_names: Option<Rc<Vec<String>>>,
+    /// `color-scheme: dark` (inherited): which side `light-dark()` takes.
+    pub dark: bool,
+    /// `border-radius`: top-left, top-right, bottom-right, bottom-left.
+    // shortcut: corners are circular; the values after `/` are ignored.
+    pub radius: [Length; 4],
+    /// `object-position`; also how `object-fit` centres by default.
+    pub object_position: [Length; 2],
+}
+
+/// A computed style shared between the cascade, the boxes and their text runs:
+/// it is large, and layout passes it down at every nesting level.
+pub type Style = Rc<ComputedStyle>;
+
+/// `style` with some properties changed.
+pub fn restyle(style: &Style, change: impl FnOnce(&mut ComputedStyle)) -> Style {
+    let mut style = Rc::clone(style);
+    change(Rc::make_mut(&mut style));
+    style
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+impl ComputedStyle {
+    pub fn grid(&self) -> &GridTemplate {
+        static NONE: GridTemplate = GridTemplate::NONE;
+        self.grid_template.as_deref().unwrap_or(&NONE)
+    }
+
+    pub fn grid_mut(&mut self) -> &mut GridTemplate {
+        Rc::make_mut(
+            self.grid_template
+                .get_or_insert_with(|| Rc::new(GridTemplate::NONE)),
+        )
+    }
+
+    pub const INITIAL: ComputedStyle = ComputedStyle {
+        display: Display::Inline,
+        color: Color::BLACK,
+        background: Color::TRANSPARENT,
+        font_size: 16,
+        line_height: Length::Auto,
+        line_factor: None,
+        bold: false,
+        underline: false,
+        strike: false,
+        text_transform: TextTransform::None,
+        fill: SvgPaint::Unset,
+        stroke: SvgPaint::Unset,
+        text_align: TextAlign::Left,
+        white_space: WhiteSpace::Normal,
+        margin: [Length::Px(0); 4],
+        padding: [Length::Px(0); 4],
+        border: [BORDER_NONE; 4],
+        width: Length::Auto,
+        height: Length::Auto,
+        object_fit: ObjectFit::Fill,
+        shadow: None,
+        min_size: [Length::Auto; 2],
+        max_size: [Length::Auto; 2],
+        aspect_ratio: None,
+        order: 0,
+        border_box: false,
+        ellipsis: false,
+        layers: None,
+        mask: None,
+        clip_text: false,
+        no_marker: false,
+        clear: 0,
+        border_collapse: false,
+        more_animations: [Timing::NONE; 2],
+        more_transitions: [Timing::NONE; 2],
+        animation: Timing::NONE,
+        transition: Timing::NONE,
+        translate: [Length::Px(0); 2],
+        scale: [1000; 2],
+        grid_container: false,
+        grid_template: None,
+        grid_column_start: 0,
+        grid_column_span: 1,
+        grid_row_start: 0,
+        grid_row_span: 1,
+        grid_flow_column: false,
+        grid_area_name: 0,
+        vertical_align: VerticalAlign::Baseline,
+        border_spacing: 0,
+        position: Position::Static,
+        offsets: [Length::Auto; 4],
+        z_index: None,
+        flex_container: false,
+        flex: Flex::INITIAL,
+        grow: 0,
+        shrink: 1000,
+        basis: Length::Auto,
+        align_self: None,
+        justify_self: None,
+        float: None,
+        visible: true,
+        opacity: 255,
+        clips: false,
+        clips_x: false,
+        clipped_away: false,
+        container: Container::None,
+        container_names: None,
+        dark: false,
+        radius: [Length::Px(0); 4],
+        object_position: [Length::Percent(50_000); 2],
+    };
+
+    /// `position: absolute | fixed`: taken out of the normal flow.
+    pub fn out_of_flow(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+    }
+
+    /// Initial values with inherited properties taken from `parent`.
+    pub fn inherit_from(parent: &ComputedStyle) -> Self {
+        Self {
+            color: parent.color,
+            font_size: parent.font_size,
+            line_height: parent.line_height,
+            line_factor: parent.line_factor,
+            bold: parent.bold,
+            underline: parent.underline,
+            strike: parent.strike,
+            text_transform: parent.text_transform,
+            fill: parent.fill,
+            stroke: parent.stroke,
+            text_align: parent.text_align,
+            white_space: parent.white_space,
+            no_marker: parent.no_marker,
+            border_collapse: parent.border_collapse,
+            border_spacing: parent.border_spacing,
+            visible: parent.visible,
+            dark: parent.dark,
+            ..Self::INITIAL
+        }
+    }
+}

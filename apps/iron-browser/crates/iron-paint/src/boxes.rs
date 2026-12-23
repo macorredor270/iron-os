@@ -1,0 +1,460 @@
+//! From laid out boxes to the display list.
+
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+
+use iron_layout::{
+    BackgroundImage, BackgroundLayer, BackgroundSize, Color, Face, Layers, Layout, LayoutBox,
+    Length, Marker, ObjectFit, Rect, TextFragment,
+};
+
+use crate::{Backgrounds, DisplayItem, Images, no_images};
+
+/// Most tiles one background layer paints.
+const MAX_TILES: i64 = 1024;
+/// Farther than any document reaches, for clipping on one axis only.
+const FAR: i32 = 1 << 21;
+
+struct Painter<'a> {
+    images: Images<'a>,
+    backgrounds: Backgrounds<'a>,
+    /// The box whose background covers the whole canvas.
+    canvas: Option<&'a LayoutBox>,
+}
+
+fn push_rect(list: &mut Vec<DisplayItem>, rect: Rect, color: Color) {
+    if !color.is_transparent() && rect.w > 0 && rect.h > 0 {
+        list.push(DisplayItem::Rect { rect, color });
+    }
+}
+
+impl Painter<'_> {
+    fn fragment(&self, list: &mut Vec<DisplayItem>, f: &TextFragment) {
+        push_rect(list, f.rect, f.style.background);
+        if let Some(node) = f.image {
+            if let Some(image) = (self.images)(node) {
+                list.push(DisplayItem::Image {
+                    rect: f.rect,
+                    image,
+                    fit: f.style.object_fit,
+                    position: f.style.object_position,
+                });
+            }
+            return;
+        }
+        if f.inline_box.is_some() {
+            // The inline-block paints itself as a child box.
+            return;
+        }
+        list.push(DisplayItem::Text {
+            x: f.rect.x,
+            y: f.rect.y,
+            text: f.text.clone(),
+            color: f.style.color,
+            scale: f.style.scale,
+            bold: f.style.bold,
+            px: match f.style.face {
+                Face::Mono => 0,
+                Face::Sans => f.style.px.max(1),
+            },
+        });
+        let stroke = f.style.stroke();
+        let gap = match f.style.face {
+            Face::Mono => 0,
+            Face::Sans => stroke,
+        };
+        let lines = [
+            f.style.underline.then_some(f.style.ascent() + gap),
+            // About half the height of the small letters.
+            f.style.strike.then_some(f.style.ascent() * 2 / 3),
+        ];
+        for y in lines.into_iter().flatten() {
+            let line = Rect {
+                y: f.rect.y + y,
+                h: stroke,
+                ..f.rect
+            };
+            push_rect(list, line, f.style.color);
+        }
+    }
+
+    fn tree(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+        // Fully transparent boxes vanish.
+        let alpha = b.style.opacity;
+        if alpha == 0 || b.style.clipped_away {
+            return;
+        }
+        if alpha < 255 {
+            list.push(DisplayItem::Clip {
+                rect: ink(b),
+                alpha,
+                radius: [0; 4],
+            });
+        }
+        if let Some(mask) = &b.style.mask {
+            let rect = b.border_box();
+            let mut items = Vec::new();
+            self.layers(&mut items, mask, rect, [0; 4]);
+            list.push(DisplayItem::Mask { rect, items });
+        }
+        if b.style.visible {
+            self.own(list, b);
+        }
+        let clip = push_clip(list, b);
+        for child in b.paint_order() {
+            self.tree(list, child);
+        }
+        let open = usize::from(clip) + usize::from(b.style.mask.is_some());
+        for _ in 0..open + usize::from(alpha < 255) {
+            list.push(DisplayItem::ClipEnd);
+        }
+    }
+
+    /// Images and gradients behind a box, from the lowest one up.
+    fn layers(&self, list: &mut Vec<DisplayItem>, layers: &Layers, area: Rect, radius: [i32; 4]) {
+        if area.w <= 0 || area.h <= 0 {
+            return;
+        }
+        for layer in layers.iter().rev() {
+            let (natural, image) = match layer.image {
+                BackgroundImage::None => continue,
+                BackgroundImage::Gradient(_) => (None, None),
+                BackgroundImage::Url(key) => {
+                    let found = (self.backgrounds)(key);
+                    let Some(image) = found.filter(|i| i.width > 0 && i.height > 0) else {
+                        continue;
+                    };
+                    (Some((image.width as i64, image.height as i64)), Some(image))
+                }
+            };
+            let (w, h) = tile_size(layer.size, area, natural);
+            if w > 0 && h > 0 {
+                let tile = |rect: Rect, radius: [i32; 4]| match (&image, layer.image) {
+                    (Some(image), _) => DisplayItem::Image {
+                        rect,
+                        image: Rc::clone(image),
+                        fit: ObjectFit::Fill,
+                        position: [Length::Px(0); 2],
+                    },
+                    (None, BackgroundImage::Gradient(gradient)) => DisplayItem::RoundRect {
+                        rect,
+                        radius,
+                        fill: Color::TRANSPARENT,
+                        border: 0,
+                        border_color: Color::TRANSPARENT,
+                        gradient: Some(gradient),
+                    },
+                    (None, _) => DisplayItem::ClipEnd,
+                };
+                push_tiles(list, &layer, area, (w, h), radius, tile);
+            }
+        }
+    }
+
+    /// Background, borders, marker and text of one box.
+    fn own(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+        let bb = b.border_box();
+        let half = (bb.w.min(bb.h) / 2).max(0);
+        let resolved = |r: Length| r.resolve(bb.w.min(bb.h)).unwrap_or(0);
+        let radius = b.style.radius.map(|r| resolved(r).clamp(0, half));
+        // shortcut: a shadow uses the largest corner for all four.
+        let widest = radius.into_iter().max().unwrap_or(0);
+        if bb.w <= 0 || bb.h <= 0 {
+            self.content(list, b);
+            return;
+        }
+        if let Some(shadow) = b.style.shadow
+            && shadow.color.a > 0
+        {
+            list.push(DisplayItem::Shadow {
+                hole: (bb, radius),
+                rect: Rect {
+                    x: bb.x + shadow.dx - shadow.spread,
+                    y: bb.y + shadow.dy - shadow.spread,
+                    w: bb.w + shadow.spread * 2,
+                    h: bb.h + shadow.spread * 2,
+                },
+                radius: (widest + shadow.spread).max(0),
+                blur: shadow.blur,
+                color: shadow.color,
+            });
+        }
+        let shape = |fill, border, border_color| DisplayItem::RoundRect {
+            rect: bb,
+            radius,
+            fill,
+            border,
+            border_color,
+            gradient: None,
+        };
+        let layers = b.style.layers.as_ref();
+        let layers = layers.filter(|_| !self.canvas.is_some_and(|c| core::ptr::eq(c, b)));
+        let fill = b.style.background;
+        let e = b.border;
+        let widths = [e.top, e.right, e.bottom, e.left];
+        let color = |i: usize| b.style.border[i].color.unwrap_or(b.style.color);
+        if widest > 0 {
+            // One ring width and colour for all sides (the widest side's).
+            let side = (0..4).max_by_key(|&i| widths[i]).unwrap_or(0);
+            let ring = widths[side] > 0 && !color(side).is_transparent();
+            let border = if ring { widths[side] } else { 0 };
+            if let Some(layers) = layers {
+                if !fill.is_transparent() {
+                    list.push(shape(fill, 0, fill));
+                }
+                self.layers(list, layers, bb, radius);
+                if ring {
+                    list.push(shape(Color::TRANSPARENT, border, color(side)));
+                }
+            } else if ring || !fill.is_transparent() {
+                list.push(shape(fill, border, color(side)));
+            }
+        } else {
+            push_rect(list, bb, fill);
+            if let Some(layers) = layers {
+                self.layers(list, layers, bb, radius);
+            }
+            let right = bb.x + bb.w - e.right;
+            let bottom = bb.y + bb.h - e.bottom;
+            let sides = [
+                Rect { h: e.top, ..bb },
+                Rect {
+                    x: right,
+                    w: e.right,
+                    ..bb
+                },
+                Rect {
+                    y: bottom,
+                    h: e.bottom,
+                    ..bb
+                },
+                Rect { w: e.left, ..bb },
+            ];
+            for (i, side) in sides.into_iter().enumerate() {
+                push_rect(list, side, color(i));
+            }
+        }
+        self.content(list, b);
+    }
+
+    fn content(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+        match &b.marker {
+            Some(Marker::Square { rect, color }) => push_rect(list, *rect, *color),
+            Some(Marker::Text(f)) => self.fragment(list, f),
+            None => {}
+        }
+        if b.lines.is_empty() {
+            return;
+        }
+        let clip = push_clip(list, b);
+        for f in b.lines.iter().flat_map(|line| &line.fragments) {
+            self.fragment(list, f);
+        }
+        if clip {
+            list.push(DisplayItem::ClipEnd);
+        }
+    }
+}
+
+/// Starts the clip of `overflow`, if `b` has one.
+fn push_clip(list: &mut Vec<DisplayItem>, b: &LayoutBox) -> bool {
+    let (across, down) = (b.style.clips_x, b.style.clips);
+    if !across && !down {
+        return false;
+    }
+    let mut rect = b.padding_box();
+    let bb = b.border_box();
+    let e = b.border;
+    let edges = [e.top.max(e.left), e.top.max(e.right), e.bottom.max(e.right)];
+    let edges = [edges[0], edges[1], edges[2], e.bottom.max(e.left)];
+    let mut radius = b.style.radius.map(|r| {
+        let r = r.resolve(bb.w.min(bb.h)).unwrap_or(0);
+        r.min(bb.w.min(bb.h) / 2)
+    });
+    for (r, edge) in radius.iter_mut().zip(edges) {
+        *r = (*r - edge).max(0);
+    }
+    if !across {
+        (rect.x, rect.w, radius) = (-FAR, 2 * FAR, [0; 4]);
+    }
+    if !down {
+        (rect.y, rect.h, radius) = (-FAR, 2 * FAR, [0; 4]);
+    }
+    list.push(DisplayItem::Clip {
+        rect,
+        alpha: 255,
+        radius,
+    });
+    true
+}
+
+/// The smallest rectangle holding everything the subtree of `b` paints.
+fn ink(b: &LayoutBox) -> Rect {
+    let union = |a: Rect, c: Rect| {
+        let (x, y) = (a.x.min(c.x), a.y.min(c.y));
+        Rect {
+            x,
+            y,
+            w: (a.x + a.w).max(c.x + c.w) - x,
+            h: (a.y + a.h).max(c.y + c.h) - y,
+        }
+    };
+    let own = b.border_box();
+    // Room for shadows and for glyphs that overhang their fragment.
+    let spread = b.style.shadow.map_or(2, |s| {
+        2 + s.blur.abs() + s.spread.abs() + s.dx.abs() + s.dy.abs()
+    });
+    let mut all = Rect {
+        x: own.x - spread,
+        y: own.y - spread,
+        w: own.w + 2 * spread,
+        h: own.h + 2 * spread,
+    };
+    for line in &b.lines {
+        for f in &line.fragments {
+            all = union(all, f.rect);
+        }
+    }
+    if let Some(Marker::Text(f)) = &b.marker {
+        all = union(all, f.rect);
+    }
+    b.children.iter().map(ink).fold(all, union)
+}
+
+/// Repeats `tile` over `area` as the layer says.
+fn push_tiles(
+    list: &mut Vec<DisplayItem>,
+    layer: &BackgroundLayer,
+    area: Rect,
+    (mut w, mut h): (i32, i32),
+    radius: [i32; 4],
+    tile: impl Fn(Rect, [i32; 4]) -> DisplayItem,
+) {
+    // Where tiles start and how many reach across one axis.
+    let axis = |start: i32, length: i32, tile: i32, position: Length, repeat: bool| {
+        let at = i64::from(start)
+            + i64::from(position.resolve(length.saturating_sub(tile)).unwrap_or(0));
+        if !repeat {
+            return (at, 1);
+        }
+        let tile = i64::from(tile);
+        let first = at - (at - i64::from(start) + tile - 1).div_euclid(tile) * tile;
+        let count = (i64::from(start) + i64::from(length) - first + tile - 1) / tile;
+        (first, count.clamp(0, MAX_TILES))
+    };
+    let (mut x, mut columns) = axis(area.x, area.w, w, layer.position[0], layer.repeat[0]);
+    let (mut y, mut rows) = axis(area.y, area.h, h, layer.position[1], layer.repeat[1]);
+    if columns * rows > MAX_TILES {
+        // A tiny pattern over a huge box: stretch one instead.
+        (x, y, columns, rows, w, h) = (area.x.into(), area.y.into(), 1, 1, area.w, area.h);
+    }
+    let whole = Rect {
+        x: x as i32,
+        y: y as i32,
+        w,
+        h,
+    };
+    if whole == area && radius == [0; 4] {
+        list.push(tile(area, radius));
+        return;
+    }
+    list.push(DisplayItem::Clip {
+        rect: area,
+        alpha: 255,
+        radius,
+    });
+    for row in 0..rows {
+        for column in 0..columns {
+            let rect = Rect {
+                x: (x + column * i64::from(w)) as i32,
+                y: (y + row * i64::from(h)) as i32,
+                w,
+                h,
+            };
+            list.push(tile(rect, [0; 4]));
+        }
+    }
+    list.push(DisplayItem::ClipEnd);
+}
+
+/// Size of one tile; a gradient has no `natural` size and fills the area.
+fn tile_size(size: BackgroundSize, area: Rect, natural: Option<(i64, i64)>) -> (i32, i32) {
+    let (bw, bh) = (i64::from(area.w), i64::from(area.h));
+    let (iw, ih) = natural.unwrap_or((bw, bh));
+    match size {
+        BackgroundSize::Cover | BackgroundSize::Contain => {
+            // By width when that is the larger (cover) or smaller (contain).
+            let wider = bw * ih > bh * iw;
+            if wider == (size == BackgroundSize::Cover) {
+                (area.w, (ih * bw / iw) as i32)
+            } else {
+                ((iw * bh / ih) as i32, area.h)
+            }
+        }
+        BackgroundSize::Lengths([w, h]) => match (w.resolve(area.w), h.resolve(area.h)) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) if natural.is_none() => (w, area.h),
+            (Some(w), None) => (w, (i64::from(w) * ih / iw) as i32),
+            (None, Some(h)) if natural.is_none() => (area.w, h),
+            (None, Some(h)) => ((i64::from(h) * iw / ih) as i32, h),
+            (None, None) => (iw as i32, ih as i32),
+        },
+    }
+}
+
+/// The box whose background covers the canvas: the root, or else the body.
+fn canvas_box(layout: &Layout) -> Option<&LayoutBox> {
+    let root = layout.root.as_ref()?;
+    let painted = |b: &&LayoutBox| !b.style.background.is_transparent() || b.style.layers.is_some();
+    Some(root).filter(painted).or_else(|| {
+        let mut children = root.children.iter();
+        let body = children.find(|c| c.label.starts_with("<body"));
+        body.filter(painted)
+    })
+}
+
+/// Background colour of the whole page; white when it sets none.
+pub fn canvas_background(layout: &Layout) -> Color {
+    canvas_box(layout)
+        .map(|b| b.style.background)
+        .filter(|c| !c.is_transparent())
+        .unwrap_or(Color::WHITE)
+}
+
+/// Builds the display list for a layout, in painting order.
+pub fn build_display_list(layout: &Layout) -> Vec<DisplayItem> {
+    build_display_list_with_images(layout, &no_images)
+}
+
+/// Like [`build_display_list`], drawing the loaded `<img>` elements.
+pub fn build_display_list_with_images(layout: &Layout, images: Images<'_>) -> Vec<DisplayItem> {
+    build_display_list_with_backgrounds(layout, images, &|_| None)
+}
+
+/// [`build_display_list_with_images`] with `url()` backgrounds too.
+pub fn build_display_list_with_backgrounds(
+    layout: &Layout,
+    images: Images<'_>,
+    backgrounds: Backgrounds<'_>,
+) -> Vec<DisplayItem> {
+    let mut list = Vec::new();
+    let painter = Painter {
+        images,
+        backgrounds,
+        canvas: canvas_box(layout),
+    };
+    let page = Rect {
+        x: 0,
+        y: 0,
+        w: layout.viewport.0,
+        h: layout.height,
+    };
+    push_rect(&mut list, page, canvas_background(layout));
+    if let Some(layers) = painter.canvas.and_then(|b| b.style.layers.as_ref()) {
+        painter.layers(&mut list, layers, page, [0; 4]);
+    }
+    if let Some(root) = &layout.root {
+        painter.tree(&mut list, root);
+    }
+    list
+}

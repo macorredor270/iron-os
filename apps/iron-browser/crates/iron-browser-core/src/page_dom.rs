@@ -6,7 +6,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use iron_css::{Length, StyleMap, Stylesheet};
+use iron_css::{Color, Length, StyleMap, Stylesheet, SvgPaint, TextTransform};
 use iron_dom::{
     Attribute, Document, ElementData, Namespace, NodeId, NodeKind, SHADOW,
     TEMPLATE_CONTENT as FRAGMENT,
@@ -437,11 +437,9 @@ const NATIVES: &[(&str, Native)] = &[
         ))
     }),
     ("media", |e, _, args| {
-        let queries = iron_css::parse_media_list(&text_arg(e, args, 0));
+        let query = iron_css::parse_media_list(&text_arg(e, args, 0));
         let view = view_of(e);
-        Ok(Value::Bool(
-            queries.is_empty() || queries.iter().any(|q| q.matches(view.width, view.height)),
-        ))
+        Ok(Value::Bool(query.matches(view.width, view.height)))
     }),
     ("view", |e, _, _| {
         let view = view_of(e);
@@ -1147,17 +1145,10 @@ fn geometry(engine: &mut Engine) -> Option<&Geometry> {
     let (_, [agent, author]) = host.sheets.as_ref()?;
     let author = core::slice::from_ref(author);
     let (width, height) = (host.view.width, host.view.height);
-    let styles = iron_css::cascade_with(&dom, agent, author, width, height);
     // shortcut: images are not loaded yet when scripts run, so one without
     // `width` and `height` measures nothing.
-    let layout = iron_layout::layout_with(
-        &dom,
-        &styles,
-        width,
-        height,
-        &iron_layout::no_images,
-        iron_layout::Face::Sans,
-    );
+    let images = &iron_layout::no_images;
+    let (styles, layout) = crate::lay_out(&dom, agent, author, (width, height), images);
     let mut boxes = BTreeMap::new();
     if let Some(root) = &layout.root {
         collect_boxes(root, &mut boxes);
@@ -1356,6 +1347,7 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
             Display::InlineBlock if style.flex_container => "inline-flex",
             Display::InlineBlock if style.grid_container => "inline-grid",
             Display::InlineBlock => "inline-block",
+            Display::Contents => "contents",
             Display::ListItem => "list-item",
             Display::Table => "table",
             Display::TableRowGroup => "table-row-group",
@@ -1404,7 +1396,11 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
             Some(format!("{}", f64::from(hundredths) / 100.0))
         }
         "overflow" | "overflow-x" | "overflow-y" => {
-            text(if style.clips { "hidden" } else { "visible" })
+            let clips = match name {
+                "overflow-x" => style.clips_x,
+                _ => style.clips,
+            };
+            text(if clips { "hidden" } else { "visible" })
         }
         "text-align" => text(match style.text_align {
             TextAlign::Left => "start",
@@ -1413,11 +1409,32 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
         }),
         "white-space" => text(match style.white_space {
             WhiteSpace::Normal => "normal",
+            WhiteSpace::NoWrap => "nowrap",
             WhiteSpace::Pre => "pre",
+            WhiteSpace::PreWrap => "pre-wrap",
+            WhiteSpace::PreLine => "pre-line",
         }),
-        "text-decoration" | "text-decoration-line" => {
-            text(if style.underline { "underline" } else { "none" })
-        }
+        "text-decoration" | "text-decoration-line" => text(match (style.underline, style.strike) {
+            (true, true) => "underline line-through",
+            (true, false) => "underline",
+            (false, true) => "line-through",
+            (false, false) => "none",
+        }),
+        "text-transform" => text(match style.text_transform {
+            TextTransform::None => "none",
+            TextTransform::Uppercase => "uppercase",
+            TextTransform::Lowercase => "lowercase",
+            TextTransform::Capitalize => "capitalize",
+        }),
+        "fill" => Some(match style.fill {
+            SvgPaint::Unset => color(Color::BLACK),
+            SvgPaint::None => String::from("none"),
+            SvgPaint::Color(c) => color(c),
+        }),
+        "stroke" => Some(match style.stroke {
+            SvgPaint::Color(c) => color(c),
+            _ => String::from("none"),
+        }),
         "float" | "css-float" => text(match style.float {
             Some(TextAlign::Left) => "left",
             Some(TextAlign::Right) => "right",

@@ -18,13 +18,8 @@
 //!   and `vertical-align` of cells are honoured (`rowspan` is not yet);
 //! - text uses the IRON bitmap font metrics below (monospaced, integer scale).
 //!
-//! Positioned boxes (`position: absolute | fixed`) are left out; with
-//! `overflow: hidden` and a fixed height, lines and children starting below
-//! the box are dropped (no pixel clipping yet).
-//!
 //! Limits: block nesting deeper than [`MAX_BLOCK_DEPTH`] is laid out as inline
-//! content; percentage heights are treated as `auto`; floats, positioning
-//! and replaced elements (images) are not implemented.
+//! content.
 
 #![no_std]
 
@@ -37,9 +32,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 pub use iron_css::{
-    Align, BackgroundLayer, BackgroundSize, Color, ComputedStyle, Display, Gradient, GridTrack,
-    Justify, Length, MAX_TRACKS, ObjectFit, Position, Style, StyleMap, TextAlign, VerticalAlign,
-    WhiteSpace, restyle,
+    Align, BackgroundImage, BackgroundLayer, BackgroundSize, Color, ComputedStyle, Display,
+    Gradient, GridTrack, Justify, Layers, Length, MAX_TRACKS, ObjectFit, Position, Shape, Style,
+    StyleMap, TextAlign, TextTransform, VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 
@@ -137,6 +132,7 @@ pub struct TextStyle {
     pub face: Face,
     pub bold: bool,
     pub underline: bool,
+    pub strike: bool,
     /// `object-fit` of the image fragment this style belongs to.
     pub object_fit: ObjectFit,
     pub object_position: [Length; 2],
@@ -388,8 +384,94 @@ fn label(doc: &Document, node: NodeId) -> String {
 fn is_block(style: &ComputedStyle) -> bool {
     !matches!(
         style.display,
-        Display::Inline | Display::InlineBlock | Display::None
+        Display::Inline | Display::InlineBlock | Display::Contents | Display::None
     ) || style.float.is_some()
+}
+
+/// Whether `node` takes lines of its own: a block, or an inline element
+/// around one (`<a><div>…</div></a>`).
+// shortcut: text next to the block inside such an element does not share a
+// line with what is outside it.
+fn takes_lines(ctx: &Ctx<'_>, node: NodeId, style: &ComputedStyle) -> bool {
+    is_block(style) || (style.display == Display::Inline && holds_block(ctx, node, 0))
+}
+
+fn holds_block(ctx: &Ctx<'_>, node: NodeId, level: usize) -> bool {
+    if level > MAX_BLOCK_DEPTH || natural_size(ctx, node).is_some() {
+        return false;
+    }
+    if let Some(&known) = ctx.holders.borrow().get(&node.0) {
+        return known;
+    }
+    let found = ctx.doc.children(node).iter().any(|&child| {
+        ctx.styles.get(child).is_some_and(|s| {
+            !s.out_of_flow()
+                && s.float.is_none()
+                && match s.display {
+                    Display::None | Display::InlineBlock => false,
+                    Display::Inline | Display::Contents => holds_block(ctx, child, level + 1),
+                    _ => true,
+                }
+        })
+    });
+    ctx.holders.borrow_mut().insert(node.0, found);
+    found
+}
+
+/// The style a block is laid out with; an inline element around blocks keeps
+/// only what applies to inline boxes.
+fn block_style(ctx: &Ctx<'_>, node: NodeId) -> Style {
+    let style = ctx.styles.get(node).cloned().unwrap_or_default();
+    if style.display != Display::Inline || style.float.is_some() {
+        return style;
+    }
+    restyle(&style, |new| {
+        new.display = Display::Block;
+        if natural_size(ctx, node).is_none() {
+            (new.width, new.height) = (Length::Auto, Length::Auto);
+            (new.min_size, new.max_size) = ([Length::Auto; 2], [Length::Auto; 2]);
+            for side in [0, 2] {
+                new.margin[side] = Length::Px(0);
+                new.padding[side] = Length::Px(0);
+            }
+        }
+    })
+}
+
+/// The pixels of the picture `node` shows, if it is a loaded one.
+fn natural_size(ctx: &Ctx<'_>, node: NodeId) -> Option<(i32, i32)> {
+    ctx.doc.element(node).filter(|e| e.tag == "img")?;
+    (ctx.images)(node)
+}
+
+/// A child as layout sees it: an element with `display: contents` gives way
+/// to its own children and generated boxes.
+enum Flat {
+    /// The node, and the element whose style its text takes.
+    Node(NodeId, NodeId),
+    /// `::before` (`false`) or `::after` of an element.
+    Pseudo(NodeId, bool),
+}
+
+fn flat_children(ctx: &Ctx<'_>, node: NodeId) -> Vec<Flat> {
+    fn walk(ctx: &Ctx<'_>, owner: NodeId, level: usize, out: &mut Vec<Flat>) {
+        out.push(Flat::Pseudo(owner, false));
+        for &child in ctx.doc.children(owner) {
+            let style = ctx.styles.get(child);
+            if style.is_some_and(|s| s.display == Display::Contents) && level < MAX_BLOCK_DEPTH {
+                walk(ctx, child, level + 1, out);
+            } else {
+                out.push(Flat::Node(child, owner));
+            }
+        }
+        out.push(Flat::Pseudo(owner, true));
+    }
+    let mut out = Vec::new();
+    // Drawings are not text: one that did not load shows nothing.
+    if ctx.doc.element(node).is_none_or(|e| e.tag != "svg") {
+        walk(ctx, node, 0, &mut out);
+    }
+    out
 }
 
 /// The `<a href>` element `node` is inside of (or is), if any.
@@ -442,7 +524,15 @@ fn collect_inline(
             let Some(style) = styles.get(node) else {
                 return;
             };
-            if style.display == Display::None {
+            if style.display == Display::None || e.tag == "svg" {
+                return;
+            }
+            if style.display == Display::Contents {
+                push_generated(ctx, node, false, paint, out);
+                for &child in doc.children(node) {
+                    collect_inline(ctx, child, style, paint, out);
+                }
+                push_generated(ctx, node, true, paint, out);
                 return;
             }
             if style.out_of_flow() {
@@ -457,7 +547,9 @@ fn collect_inline(
                 out.push(Inline::Break(Rc::clone(style)));
                 return;
             }
+            // In pixels a picture is a box, with its margins and borders.
             if e.tag == "img"
+                && ctx.face == Face::Mono
                 && let Some(natural) = (ctx.images)(node)
             {
                 out.push(Inline::Image {
@@ -469,7 +561,9 @@ fn collect_inline(
                 return;
             }
             // In the monospace grid (text mode) inline blocks stay inline.
-            if style.display == Display::InlineBlock && ctx.face == Face::Sans {
+            if (style.display == Display::InlineBlock || natural_size(ctx, node).is_some())
+                && ctx.face == Face::Sans
+            {
                 out.push(Inline::Atomic {
                     node,
                     style: Rc::clone(style),
@@ -620,7 +714,10 @@ fn push_generated(
 fn is_collapsible_whitespace(items: &[Inline]) -> bool {
     items.iter().all(|i| match i {
         Inline::Text { text, style, .. } => {
-            style.white_space == WhiteSpace::Normal && text.chars().all(|c| c.is_ascii_whitespace())
+            style.white_space.collapses()
+                && text.chars().all(|c| {
+                    c.is_ascii_whitespace() && (c != '\n' || !style.white_space.keeps_breaks())
+                })
         }
         Inline::Break(_)
         | Inline::Space { .. }
@@ -648,22 +745,23 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         background: Color::TRANSPARENT,
         link: link_of(ctx, node),
     };
-    let container = style.flex_container || style.grid_container;
-    let pseudo = |after: bool, run: &mut Vec<Inline>, out: &mut Vec<Child>| match generated(
-        ctx, node, after,
-    ) {
-        Some((s, items)) if !s.out_of_flow() && (container || is_block(&s)) => {
-            flush(run, out);
-            out.push(Child::Generated(s, items));
-        }
-        _ => push_generated(ctx, node, after, paint, run),
-    };
-    pseudo(false, &mut run, &mut out);
-    for &child in doc.children(node) {
-        if styles
-            .get(child)
-            .is_some_and(|s| s.out_of_flow() && s.display != Display::None)
-        {
+    let grid = style.grid_container;
+    for flat in flat_children(ctx, node) {
+        let (child, owner) = match flat {
+            Flat::Node(child, owner) => (child, owner),
+            Flat::Pseudo(owner, after) => {
+                match generated(ctx, owner, after) {
+                    Some((s, items)) if !s.out_of_flow() && (grid || is_block(&s)) => {
+                        flush(&mut run, &mut out);
+                        out.push(Child::Generated(s, items));
+                    }
+                    _ => push_generated(ctx, owner, after, paint, &mut run),
+                }
+                continue;
+            }
+        };
+        let own = styles.get(child).filter(|s| s.display != Display::None);
+        if own.is_some_and(|s| s.out_of_flow()) {
             if run.is_empty() || is_collapsible_whitespace(&run) {
                 flush(&mut run, &mut out);
                 out.push(Child::Abs(child));
@@ -672,34 +770,32 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
             }
             continue;
         }
-        if styles
-            .get(child)
-            .is_some_and(|s| s.float.is_some() && s.display != Display::None)
+        if own.is_some_and(|s| s.float.is_some())
+            && !grid
             && !run.is_empty()
             && !is_collapsible_whitespace(&run)
         {
             run.push(Inline::Float(child, depth + 1));
             continue;
         }
-        let block = styles
-            .get(child)
-            .is_some_and(|s| is_block(s) && depth < MAX_BLOCK_DEPTH);
-        if block {
+        let block = own
+            .is_some_and(|s| takes_lines(ctx, child, s) || (grid && doc.element(child).is_some()));
+        if block && depth < MAX_BLOCK_DEPTH {
             flush(&mut run, &mut out);
             out.push(Child::Block(child, depth + 1));
-        } else if depth >= MAX_BLOCK_DEPTH && styles.get(child).is_some_and(|s| is_block(s)) {
+        } else if block {
             // Too deep: lay the subtree out as inline text.
             let mut flat = Vec::new();
-            let s = styles.get(child).unwrap_or(&style);
+            let s = own.unwrap_or(&style);
             for &c in doc.children(child) {
                 collect_inline(ctx, c, s, paint, &mut flat);
             }
             run.extend(flat);
         } else {
-            collect_inline(ctx, child, &style, paint, &mut run);
+            let s = styles.get(owner).unwrap_or(&style);
+            collect_inline(ctx, child, s, paint, &mut run);
         }
     }
-    pseudo(true, &mut run, &mut out);
     flush(&mut run, &mut out);
     out
 }
@@ -725,6 +821,8 @@ struct Ctx<'a> {
     ordinals: RefCell<BTreeMap<usize, usize>>,
     /// The `<a href>` around each node already asked about.
     links: RefCell<BTreeMap<usize, Option<NodeId>>>,
+    /// Whether each inline element already asked about holds a block.
+    holders: RefCell<BTreeMap<usize, bool>>,
     /// Laid-out flex and grid containers, and how many are held.
     boxes: RefCell<(BTreeMap<usize, Vec<Cached>>, usize)>,
     /// Margin boxes of the floats of the current block formatting context,
@@ -790,6 +888,63 @@ fn outset(style: &ComputedStyle, axis: usize, cb: i32) -> i32 {
     if axis == 0 { horizontal } else { vertical }
 }
 
+/// Widths from here on stand for "no limit" in a measurement.
+const UNBOUNDED: i32 = 1 << 15;
+
+/// `style` with the widths that follow the contents (`max-content`,
+/// `fit-content`…) or the height (`aspect-ratio`) in pixels.
+fn settle(
+    ctx: &Ctx<'_>,
+    node: Option<NodeId>,
+    style: Style,
+    content: BlockContent<'_>,
+    cb: i32,
+    depth: usize,
+) -> Style {
+    let by_content = |l: Length| {
+        matches!(
+            l,
+            Length::MinContent | Length::MaxContent | Length::FitContent
+        )
+    };
+    let sizes = [style.width, style.min_size[0], style.max_size[0]];
+    let heights = [style.height, style.min_size[1], style.max_size[1]];
+    let picture = node.is_some_and(|n| natural_size(ctx, n).is_some());
+    let ratio = style
+        .aspect_ratio
+        .filter(|_| !picture && style.width == Length::Auto);
+    if let (Some(ratio), Length::Px(height)) = (ratio, style.height) {
+        let width = (i64::from(height) * i64::from(ratio) / 1000).clamp(0, 1 << 20) as i32;
+        return restyle(&style, |new| new.width = Length::Px(width));
+    }
+    if !sizes.into_iter().chain(heights).any(by_content) {
+        return style;
+    }
+    let plain = restyle(&style, |new| {
+        let auto = |l: Length| if by_content(l) { Length::Auto } else { l };
+        (new.width, new.height) = (auto(new.width), auto(new.height));
+        (new.min_size, new.max_size) = (new.min_size.map(auto), new.max_size.map(auto));
+    });
+    if picture || style.display == Display::Table || !sizes.into_iter().any(by_content) {
+        return plain;
+    }
+    let (min, max) = content_widths(ctx, node, plain.clone(), content, depth);
+    let margin = resolve4(style.margin, cb).map(|m| m.unwrap_or(0));
+    let room = (cb - margin[1] - margin[3]).max(min);
+    let extra = outset(&style, 0, cb) - edges_of(&style, cb).0;
+    let size = |l: Length, plain: Length| match l {
+        Length::MinContent => Length::Px(min + extra),
+        Length::MaxContent => Length::Px(max + extra),
+        Length::FitContent => Length::Px(max.min(room) + extra),
+        _ => plain,
+    };
+    restyle(&plain, |new| {
+        new.width = size(style.width, new.width);
+        new.min_size[0] = size(style.min_size[0], new.min_size[0]);
+        new.max_size[0] = size(style.max_size[0], new.max_size[0]);
+    })
+}
+
 /// Min-content and max-content border-box widths of a box.
 fn content_widths(
     ctx: &Ctx<'_>,
@@ -818,7 +973,7 @@ fn content_widths(
             extent(&lb) + eh
         };
         let min = run(1);
-        (min, run(1 << 16).max(min))
+        (min, run(2 * UNBOUNDED).max(min))
     });
     if let Some(k) = key {
         ctx.widths.borrow_mut().insert(k, v);
@@ -993,6 +1148,7 @@ struct Cached {
 fn contains_floats(ctx: &Ctx<'_>, node: Option<NodeId>, style: &ComputedStyle) -> bool {
     style.float.is_some()
         || style.clips
+        || style.clips_x
         || style.flex_container
         || style.grid_container
         || matches!(style.position, Position::Absolute | Position::Fixed)
@@ -1127,16 +1283,24 @@ fn layout_fresh(
     cb: i32,
     depth: usize,
 ) -> LayoutBox {
+    let style = settle(ctx, node, style, content, cb, depth);
+    let picture = match content {
+        BlockContent::Element(el) => natural_size(ctx, el).map(|n| (el, image_size(n, &style, cb))),
+        BlockContent::Inline(_) => None,
+    };
     let margin = resolve4(style.margin, cb);
     let padding = Edges::from(resolve4(style.padding, cb).map(|v| v.unwrap_or(0).max(0)));
     let border = Edges::from(style.border.map(|b| b.used_width()));
     let mut ml = margin[3];
     let mut mr = margin[1];
     let edges = padding.left + padding.right + border.left + border.right;
-    let specified = style
-        .width
-        .resolve(cb)
-        .map(|w| (w - outset(&style, 0, cb)).max(0));
+    let specified = match picture {
+        Some((_, (w, _))) => Some(w),
+        None => style
+            .width
+            .resolve(cb)
+            .map(|w| (w - outset(&style, 0, cb)).max(0)),
+    };
     let stretched = (cb - ml.unwrap_or(0) - mr.unwrap_or(0) - edges).max(0);
     let wanted = specified.unwrap_or(stretched);
     let limited = limit(&style, 0, wanted, cb);
@@ -1156,6 +1320,18 @@ fn layout_fresh(
             w
         }
         None => stretched,
+    };
+    // `aspect-ratio`: the height follows the width, but not below the content.
+    let ratio = style
+        .aspect_ratio
+        .filter(|&r| r > 0 && picture.is_none() && !matches!(style.height, Length::Px(_)));
+    let style = match ratio {
+        Some(ratio) => restyle(&style, |new| {
+            let outer = i64::from(width + outset(&style, 0, cb));
+            let height = (outer * 1000 / i64::from(ratio)).clamp(0, i64::from(MAX_HEIGHT));
+            new.height = Length::Px(height as i32);
+        }),
+        None => style,
     };
     let margin = Edges {
         top: margin[0].unwrap_or(0),
@@ -1183,6 +1359,29 @@ fn layout_fresh(
         lines: Vec::new(),
         marker: None,
     };
+    if let Some((el, (_, h))) = picture {
+        lb.content.h = h;
+        let paint = InlinePaint {
+            owner: el.0 as u32 + 1,
+            background: Color::TRANSPARENT,
+            link: link_of(ctx, el),
+        };
+        lb.lines.push(LineBox {
+            rect: lb.content,
+            fragments: alloc::vec![TextFragment {
+                rect: lb.content,
+                text: String::new(),
+                style: TextStyle {
+                    underline: false,
+                    strike: false,
+                    ..text_style(&style, paint, ctx.face)
+                },
+                image: Some(el),
+                inline_box: None,
+            }],
+        });
+        return lb;
+    }
     if let (Display::Table, BlockContent::Element(table)) = (style.display, &content)
         && depth < MAX_BLOCK_DEPTH
     {
@@ -1239,7 +1438,7 @@ fn layout_fresh(
                 }
             }
         }
-        if style.ellipsis && style.clips {
+        if style.ellipsis && style.clips_x {
             for line in &mut lines {
                 ellipsize(line, cx.saturating_add(width));
             }
@@ -1305,7 +1504,11 @@ fn layout_fresh(
                 {
                     (cursor, prev_margin, top) = (bottom.min(MAX_HEIGHT), 0, bottom);
                 }
-                if (s.flex_container || s.grid_container || s.clips || s.display == Display::Table)
+                if (s.flex_container
+                    || s.grid_container
+                    || s.clips
+                    || s.clips_x
+                    || s.display == Display::Table)
                     && let Some(bottom) = floats_bottom(ctx, 3)
                     && bottom > top
                 {
@@ -1341,7 +1544,7 @@ fn layout_fresh(
                     )
                 }
                 Child::Block(id, d) => {
-                    let s = ctx.styles.get(*id).cloned().unwrap_or_default();
+                    let s = block_style(ctx, *id);
                     let s = definite(s, definite_height(&style, cb));
                     let mt = s.margin[0].resolve(width).unwrap_or(0);
                     let gap = collapse(prev_margin, mt);
@@ -1387,14 +1590,13 @@ fn layout_fresh(
         _ => auto_height,
     };
     let height = match style.height {
+        Length::Px(h) if ratio.is_some() && !style.clips => {
+            (h - outset(&style, 1, cb)).max(auto_height)
+        }
         Length::Px(h) => (h - outset(&style, 1, cb)).max(0),
         _ => auto_height.max(0),
     };
     lb.content.h = limit(&style, 1, height, cb);
-    if style.clips && auto_height > lb.content.h {
-        // Hidden overflow: the content keeps its layout (links, scroll) and
-        // the painter clips it to the padding box.
-    }
     if style.display == Display::ListItem && !style.no_marker {
         lb.marker = Some(marker(ctx, &lb));
     }
@@ -1421,7 +1623,7 @@ enum BlockContent<'a> {
 
 fn first_baseline(lb: &LayoutBox) -> Option<(i32, i32)> {
     if let Some(line) = lb.lines.first() {
-        let f = line.fragments.first()?;
+        let f = line.fragments.first().filter(|f| f.image.is_none())?;
         return Some((f.rect.y + f.style.ascent(), f.style.scale));
     }
     lb.children.iter().find_map(first_baseline)
@@ -1436,6 +1638,7 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
         face: ctx.face,
         bold: lb.style.bold,
         underline: false,
+        strike: false,
         object_fit: ObjectFit::Fill,
         object_position: [Length::Percent(50_000); 2],
         background: Color::TRANSPARENT,
@@ -1596,6 +1799,7 @@ pub fn layout_with(
         cell_widths: RefCell::new(BTreeMap::new()),
         ordinals: RefCell::new(BTreeMap::new()),
         links: RefCell::new(BTreeMap::new()),
+        holders: RefCell::new(BTreeMap::new()),
         boxes: RefCell::new((BTreeMap::new(), 0)),
         floats: RefCell::new(Vec::new()),
         face,
