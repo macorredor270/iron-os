@@ -15,7 +15,7 @@ use crate::background::{BackgroundImage, collect_urls};
 use crate::color::Color;
 use crate::hints::presentational_hints;
 use crate::media::Environment;
-use crate::selector::{Compound, PseudoClass, PseudoElement, Selector, Specificity};
+use crate::selector::{Compound, Names, PseudoClass, PseudoElement, Selector, Specificity};
 use crate::sheet::{Declaration, Rule, SHEET_END, SHEET_TREES, Stylesheet, parse_declarations};
 use crate::style::{ComputedStyle, Container, Display, Style};
 use crate::syntax::{call, find_top, is_ident_char, split_outside, step, string};
@@ -580,6 +580,8 @@ pub fn cascade_sized(
         custom: alloc::vec![Rc::clone(&base); doc.len()],
         uses_containers: false,
     };
+    // Of each element, with its own.
+    let mut names = alloc::vec![Names::default(); doc.len()];
     let mut default = Style::default();
     Rc::make_mut(&mut default).dark = meta_dark(doc);
     for node in doc.descendants(Document::ROOT) {
@@ -610,6 +612,8 @@ pub fn cascade_sized(
             None
         };
 
+        let names_above = above.map_or_else(Names::default, |p| names[p.0]);
+        names[node.0] = names_above.with(element);
         let mut lists: [Matched; 3] = Default::default();
         let mut current = (None, true);
         let mut best = [None::<(u8, Specificity)>; 3];
@@ -637,6 +641,9 @@ pub fn cascade_sized(
             }
             let (level, rule) = index.rules[at as usize];
             let selector: &Selector = &rule.selectors[i as usize];
+            if !selector.fits(&names_above) {
+                continue;
+            }
             let target = match selector.pseudo {
                 None => 0,
                 Some(PseudoElement::Before) => 1,

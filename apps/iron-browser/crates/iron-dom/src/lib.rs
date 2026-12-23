@@ -64,14 +64,12 @@ impl ElementData {
 
     /// Whitespace-separated class names.
     pub fn classes(&self) -> impl Iterator<Item = &str> {
-        self.attr("class")
-            .unwrap_or("")
-            .split(|c: char| c.is_ascii_whitespace())
-            .filter(|c| !c.is_empty())
+        self.attr("class").unwrap_or("").split_ascii_whitespace()
     }
 
     pub fn has_class(&self, class: &str) -> bool {
-        self.classes().any(|c| c == class)
+        self.attr("class")
+            .is_some_and(|all| all.split_ascii_whitespace().any(|c| c == class))
     }
 }
 
