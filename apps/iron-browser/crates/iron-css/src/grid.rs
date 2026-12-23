@@ -14,7 +14,9 @@ fn parse_grid_track(token: &str, em: i32) -> Option<GridTrack> {
         "auto" => Some(Length::Auto),
         "min-content" => Some(Length::MinContent),
         "max-content" => Some(Length::MaxContent),
-        _ => token.starts_with("fit-content").then_some(Length::FitContent),
+        _ => token
+            .starts_with("fit-content")
+            .then_some(Length::FitContent),
     };
     if let Some(length) = by_content {
         return Some(GridTrack {
@@ -92,9 +94,13 @@ pub(crate) fn parse_grid_tracks(value: &str, em: i32) -> (Vec<GridTrack>, Option
             // `min(100%, 20rem)` is 20rem wherever that fits.
             if let Some(px) = minimum
                 .filter(|l| !matches!(l, Length::Percent(_)))
-                .and_then(|l| l.resolve(10_000)) {
+                .and_then(|l| l.resolve(10_000))
+            {
                 let track = list.first().and_then(|first| track(first));
-                return (track.into_iter().collect(), Some((px.max(1), times == "auto-fit")));
+                return (
+                    track.into_iter().collect(),
+                    Some((px.max(1), times == "auto-fit")),
+                );
             }
             continue;
         }

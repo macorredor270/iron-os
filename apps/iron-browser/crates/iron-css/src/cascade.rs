@@ -53,9 +53,8 @@ impl StyleMap {
 
     /// The elements that `@container` can ask about.
     pub fn containers(&self) -> impl Iterator<Item = NodeId> + '_ {
-        let contains = |s: &Option<Style>| {
-            s.as_ref().is_some_and(|s| s.container != Container::None)
-        };
+        let contains =
+            |s: &Option<Style>| s.as_ref().is_some_and(|s| s.container != Container::None);
         self.styles
             .iter()
             .enumerate()
@@ -543,8 +542,9 @@ pub fn cascade_sized(
                     let names = style.container_names.as_ref();
                     names.is_some_and(|names| names.iter().any(|n| n == name))
                 });
-                if named && (style.container == Container::Size
-                    || (style.container == Container::InlineSize && !tall))
+                if named
+                    && (style.container == Container::Size
+                        || (style.container == Container::InlineSize && !tall))
                 {
                     return Some(sizes.get(&node.0).copied().unwrap_or(viewport));
                 }
@@ -708,9 +708,9 @@ mod scheme_tests {
     fn color_scheme_applies_before_color() {
         let doc = iron_html::parse("<p style='color: light-dark(#000, #fff); color-scheme: dark'>");
         let styles = cascade(&doc, &Stylesheet::default(), &[]);
-        let p = doc.descendants(Document::ROOT).find(|&n| {
-            doc.element(n).is_some_and(|e| e.tag == "p")
-        });
+        let p = doc
+            .descendants(Document::ROOT)
+            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "p"));
         assert_eq!(styles.get(p.unwrap()).unwrap().color.r, 255);
     }
 }

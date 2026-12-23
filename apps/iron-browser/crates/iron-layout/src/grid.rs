@@ -157,7 +157,11 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     };
     let extend = |tracks: &mut Vec<GridTrack>, auto: &[GridTrack], count: usize| {
         let more = count.saturating_sub(tracks.len());
-        let auto = if auto.is_empty() { &[GridTrack::AUTO] } else { auto };
+        let auto = if auto.is_empty() {
+            &[GridTrack::AUTO]
+        } else {
+            auto
+        };
         tracks.extend(auto.iter().cycle().take(more));
     };
     let (below, right) = (reach(0), reach(1).max(1));
@@ -561,7 +565,11 @@ fn named_area(style: &ComputedStyle, hash: u32) -> Option<(usize, usize, usize, 
 /// `start` and `span` with the line names that exist in `lines` applied.
 fn by_name(lines: &[(u32, u8, u8)], names: [u32; 2], numbers: (u8, u8)) -> (u8, u8) {
     let find = |name: u32, side: u8| {
-        let found = |side| lines.iter().find(|l| name != 0 && l.0 == name && l.2 == side);
+        let found = |side| {
+            lines
+                .iter()
+                .find(|l| name != 0 && l.0 == name && l.2 == side)
+        };
         found(side).or_else(|| found(0)).map(|l| l.1)
     };
     let start = find(names[0], 1).or((numbers.0 > 0).then_some(numbers.0));

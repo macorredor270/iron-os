@@ -29,7 +29,7 @@ impl GridTrack {
     };
 }
 
-/// `box-shadow`: one outer shadow, all lengths in pixels.
+/// One layer of `box-shadow`, all lengths in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoxShadow {
     pub dx: i32,
@@ -37,6 +37,7 @@ pub struct BoxShadow {
     pub blur: i32,
     pub spread: i32,
     pub color: Color,
+    pub inset: bool,
 }
 
 /// `object-fit`: how a replaced element fills its content box.
@@ -215,6 +216,8 @@ pub struct BorderSide {
     pub visible: bool,
     /// `None` = `currentColor`, resolved at the end of the cascade.
     pub color: Option<Color>,
+    /// `dashed` (3) or `dotted` (1) as dash length in widths; 0 is solid.
+    pub dash: u8,
 }
 
 impl BorderSide {
@@ -228,6 +231,7 @@ const BORDER_NONE: BorderSide = BorderSide {
     width: 3,
     visible: false,
     color: None,
+    dash: 0,
 };
 
 /// The explicit grid of a container: `grid-template-columns`, `-rows` and
@@ -305,8 +309,8 @@ pub struct ComputedStyle {
     pub height: Length,
     /// `object-fit` for replaced elements (`<img>`).
     pub object_fit: ObjectFit,
-    /// `box-shadow` (one outer shadow; `None` when there is none).
-    pub shadow: Option<BoxShadow>,
+    /// `box-shadow`, topmost first; `None` when there is none.
+    pub shadows: Option<Rc<Vec<BoxShadow>>>,
     /// `min-width`, `min-height`; `auto` when unset.
     pub min_size: [Length; 2],
     /// `max-width`, `max-height`; `auto` means `none`.
@@ -450,7 +454,7 @@ impl ComputedStyle {
         width: Length::Auto,
         height: Length::Auto,
         object_fit: ObjectFit::Fill,
-        shadow: None,
+        shadows: None,
         min_size: [Length::Auto; 2],
         max_size: [Length::Auto; 2],
         aspect_ratio: None,

@@ -4,8 +4,8 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use iron_layout::{
-    BackgroundImage, BackgroundLayer, BackgroundSize, Color, Face, Layers, Layout, LayoutBox,
-    Length, Marker, ObjectFit, Rect, TextFragment,
+    BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, Face, Layers, Layout,
+    LayoutBox, Length, Marker, ObjectFit, Rect, TextFragment,
 };
 
 use crate::{Backgrounds, DisplayItem, Images, no_images};
@@ -163,9 +163,9 @@ impl Painter<'_> {
             self.content(list, b);
             return;
         }
-        if let Some(shadow) = b.style.shadow
-            && shadow.color.a > 0
-        {
+        let shadows = b.style.shadows.as_deref().map_or(&[][..], |s| &s[..]);
+        // The first shadow is the topmost, so it is painted last.
+        for shadow in shadows.iter().rev().filter(|s| !s.inset) {
             list.push(DisplayItem::Shadow {
                 hole: (bb, radius),
                 rect: Rect {
@@ -231,8 +231,11 @@ impl Painter<'_> {
                 Rect { w: e.left, ..bb },
             ];
             for (i, side) in sides.into_iter().enumerate() {
-                push_rect(list, side, color(i));
+                push_side(list, side, color(i), b.style.border[i].dash, i % 2 == 0);
             }
+        }
+        for shadow in shadows.iter().rev().filter(|s| s.inset) {
+            push_inset(list, b.padding_box(), radius, widths, shadow);
         }
         self.content(list, b);
     }
@@ -253,6 +256,103 @@ impl Painter<'_> {
         if clip {
             list.push(DisplayItem::ClipEnd);
         }
+    }
+}
+
+/// One border side, broken into dashes of `dash` widths when not solid.
+fn push_side(list: &mut Vec<DisplayItem>, side: Rect, color: Color, dash: u8, across: bool) {
+    let (length, width) = if across {
+        (side.w, side.h)
+    } else {
+        (side.h, side.w)
+    };
+    if dash == 0 || width <= 0 {
+        return push_rect(list, side, color);
+    }
+    let on = width.saturating_mul(i32::from(dash));
+    // Past this many dashes the rest of the side is left out.
+    for at in (0..length)
+        .step_by(on.saturating_mul(2).max(1) as usize)
+        .take(2000)
+    {
+        let run = on.min(length - at);
+        let dash = if across {
+            Rect {
+                x: side.x + at,
+                w: run,
+                ..side
+            }
+        } else {
+            Rect {
+                y: side.y + at,
+                h: run,
+                ..side
+            }
+        };
+        push_rect(list, dash, color);
+    }
+}
+
+/// An `inset` shadow: the part of the padding box `inside` that the box moved
+/// and shrunk by the shadow leaves uncovered. A blur is a stack of frames.
+// shortcut: a blurred or moved one ignores the rounded corners.
+fn push_inset(
+    list: &mut Vec<DisplayItem>,
+    inside: Rect,
+    radius: [i32; 4],
+    border: [i32; 4],
+    shadow: &BoxShadow,
+) {
+    let widest = border.into_iter().max().unwrap_or(0);
+    let radius = radius.map(|r| (r - widest).max(0));
+    if shadow.blur == 0 && shadow.dx == 0 && shadow.dy == 0 && shadow.spread > 0 {
+        list.push(DisplayItem::RoundRect {
+            rect: inside,
+            radius,
+            fill: Color::TRANSPARENT,
+            border: shadow.spread,
+            border_color: shadow.color,
+            gradient: None,
+        });
+        return;
+    }
+    let steps = shadow.blur.clamp(1, 8);
+    let color = Color {
+        a: (i32::from(shadow.color.a) / steps).max(1) as u8,
+        ..shadow.color
+    };
+    for step in 0..steps {
+        let depth = shadow.spread + shadow.blur * step / steps - shadow.blur / 2;
+        let edge = |by: i32, most: i32| (depth + by).clamp(0, most);
+        let top = edge(shadow.dy, inside.h);
+        let bottom = edge(-shadow.dy, inside.h - top);
+        let left = edge(shadow.dx, inside.w);
+        let right = edge(-shadow.dx, inside.w - left);
+        let middle = Rect {
+            y: inside.y + top,
+            h: inside.h - top - bottom,
+            ..inside
+        };
+        push_rect(list, Rect { h: top, ..inside }, color);
+        push_rect(
+            list,
+            Rect {
+                y: inside.y + inside.h - bottom,
+                h: bottom,
+                ..inside
+            },
+            color,
+        );
+        push_rect(list, Rect { w: left, ..middle }, color);
+        push_rect(
+            list,
+            Rect {
+                x: inside.x + inside.w - right,
+                w: right,
+                ..middle
+            },
+            color,
+        );
     }
 }
 
@@ -301,9 +401,14 @@ fn ink(b: &LayoutBox) -> Rect {
     };
     let own = b.border_box();
     // Room for shadows and for glyphs that overhang their fragment.
-    let spread = b.style.shadow.map_or(2, |s| {
-        2 + s.blur.abs() + s.spread.abs() + s.dx.abs() + s.dy.abs()
-    });
+    let spread = b
+        .style
+        .shadows
+        .as_deref()
+        .and_then(|s| s.first())
+        .map_or(2, |s| {
+            2 + s.blur.abs() + s.spread.abs() + s.dx.abs() + s.dy.abs()
+        });
     let mut all = Rect {
         x: own.x - spread,
         y: own.y - spread,
