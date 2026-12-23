@@ -1801,6 +1801,7 @@ h6 { font-size: 11px; font-weight: bold; margin: 25px 0 }
 p, ul, ol, dl, pre, figure { margin: 16px 0 }
 blockquote { margin: 16px 40px }
 ul, ol { padding-left: 40px }
+ul ul, ul ol, ol ul, ol ol { margin: 0 }
 dd { margin-left: 40px }
 b, strong, th { font-weight: bold }
 a { color: #0000ee; text-decoration: underline }
@@ -2021,6 +2022,8 @@ pub struct ComputedStyle {
     pub ellipsis: bool,
     /// `url()` backgrounds, topmost first.
     pub layers: [BackgroundLayer; MAX_LAYERS],
+    /// `list-style: none` (inherited).
+    pub no_marker: bool,
     /// Further items of comma-separated `animation` / `transition` lists.
     pub more_animations: [Timing; 2],
     pub more_transitions: [Timing; 2],
@@ -2117,6 +2120,7 @@ impl ComputedStyle {
         border_box: false,
         ellipsis: false,
         layers: [BackgroundLayer::NONE; MAX_LAYERS],
+        no_marker: false,
         more_animations: [Timing::NONE; 2],
         more_transitions: [Timing::NONE; 2],
         gradient_on_top: false,
@@ -2175,6 +2179,7 @@ impl ComputedStyle {
             underline: parent.underline,
             text_align: parent.text_align,
             white_space: parent.white_space,
+            no_marker: parent.no_marker,
             border_spacing: parent.border_spacing,
             visible: parent.visible,
             ..Self::INITIAL
@@ -2632,6 +2637,11 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 Some("hidden" | "clip")
             )
         }
+        "list-style" | "list-style-type" => {
+            style.no_marker = lower.split_ascii_whitespace().any(|w| w == "none");
+        }
+        // shortcut: only the gap goes; adjacent borders are not merged.
+        "border-collapse" if lower == "collapse" => style.border_spacing = 0,
         "border-spacing" => {
             if let Some(Length::Px(px)) = words.first().and_then(|w| parse_length(w, em, false)) {
                 style.border_spacing = px.clamp(0, 100);

@@ -1171,7 +1171,7 @@ fn layout_fresh(
         // Hidden overflow: the content keeps its layout (links, scroll) and
         // the painter clips it to the padding box.
     }
-    if style.display == Display::ListItem {
+    if style.display == Display::ListItem && !style.no_marker {
         lb.marker = Some(marker(ctx, &lb));
     }
     if style.position != Position::Static {

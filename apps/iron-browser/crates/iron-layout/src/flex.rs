@@ -122,7 +122,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         Source::Element(_, s) | Source::Inline(_, s, _) => s.order,
     });
 
-    let main_avail = if column {
+    let mut main_avail = if column {
         match style.height {
             Length::Px(h) => Some((h - outset(&style, 1, width)).max(0)),
             _ => None,
@@ -183,16 +183,15 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             };
             let out = outset(&s, 1, width);
             let basis = basis.map(|b| (b - out).max(0));
+            // `min-height: auto`: an item is never shorter than its content,
+            // so `flex: 1` in a container of no set height keeps it.
+            let content_height = (s.height == Length::Auto && !s.clips).then(natural);
             it.base = match (basis, s.height) {
                 (Some(b), _) => b,
                 (None, Length::Px(h)) => (h - out).max(0),
-                _ => natural(),
+                _ => content_height.unwrap_or_else(natural),
             };
-            it.min = if s.height == Length::Auto && basis.is_none() {
-                it.base
-            } else {
-                0
-            };
+            it.min = content_height.unwrap_or(0);
         } else {
             let measured = || content_widths(ctx, node, s, content, depth + 1);
             let out = outset(&s, 0, width);
@@ -237,6 +236,19 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     // Lines.
     let mut lines: Vec<core::ops::Range<usize>> = Vec::new();
     let mut start = 0;
+    // `min-height` alone still gives a column room to grow into or centre in.
+    if column
+        && main_avail.is_none()
+        && let Length::Px(min) = style.min_size[1]
+    {
+        let content: i32 = items
+            .iter()
+            .map(|it| it.size + it.main_edges(column))
+            .sum::<i32>()
+            + gap_main * (items.len() as i32 - 1).max(0);
+        main_avail = Some(content.max(min - outset(&style, 1, width)));
+    }
+
     let mut used = 0;
     for (i, it) in items.iter().enumerate() {
         let outer = it.size + it.main_edges(column);
@@ -363,6 +375,11 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         {
             let h = (outer - outset(&style, 1, width)).max(0);
             line_cross = h;
+        } else if !column
+            && single
+            && let Length::Px(min) = style.min_size[1]
+        {
+            line_cross = line_cross.max(min - outset(&style, 1, width));
         }
         for (idx, b) in &mut line_boxes {
             let it = &items[*idx];

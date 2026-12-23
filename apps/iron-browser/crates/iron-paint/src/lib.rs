@@ -88,6 +88,8 @@ pub enum DisplayItem {
         radius: i32,
         blur: i32,
         color: Color,
+        /// The box casting it: an outer shadow never paints under it.
+        hole: (Rect, [i32; 4]),
     },
 }
 
@@ -106,7 +108,6 @@ impl DisplayItem {
         match self {
             DisplayItem::Rect { rect, .. }
             | DisplayItem::Image { rect, .. }
-            | DisplayItem::Shadow { rect, .. }
             | DisplayItem::RoundRect { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
@@ -118,6 +119,12 @@ impl DisplayItem {
             DisplayItem::Clip { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
+            }
+            DisplayItem::Shadow { rect, hole, .. } => {
+                for r in [rect, &mut hole.0] {
+                    r.x += dx;
+                    r.y += dy;
+                }
             }
             DisplayItem::ClipEnd => {}
         }
@@ -445,6 +452,7 @@ fn paint_own(
         let color = shadow.color;
         if color.a > 0 && bb.w > 0 && bb.h > 0 {
             list.push(DisplayItem::Shadow {
+                hole: (bb, b.style.radius.map(|r| r.resolve(bb.w).unwrap_or(0))),
                 rect: Rect {
                     x: bb.x + shadow.dx - shadow.spread,
                     y: bb.y + shadow.dy - shadow.spread,
@@ -676,6 +684,7 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 radius,
                 blur,
                 color,
+                ..
             } => out.push_str(&format!(
                 "shadow x={} y={} w={} h={} radius={radius} blur={blur} {color}\n",
                 rect.x, rect.y, rect.w, rect.h
@@ -1051,11 +1060,35 @@ impl Canvas {
     /// Draws a `box-shadow`: a rounded rect, blurred by stacking softer and
     /// wider rounded rects behind the solid core.
     pub fn draw_shadow(&mut self, rect: Rect, radius: i32, blur: i32, color: Color) {
+        self.shadow(rect, radius, blur, color, None);
+    }
+
+    fn shadow(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        blur: i32,
+        color: Color,
+        hole: Option<(Rect, [i32; 4])>,
+    ) {
+        // `color` outside the box that casts the shadow.
+        let outside = |color: Color, x: f32, y: f32| match hole {
+            Some((r, radii))
+                if (r.x..r.x + r.w).contains(&(x as i32))
+                    && (r.y..r.y + r.h).contains(&(y as i32))
+                    && coverage(r, radii, x as i32, y as i32) >= 0.5 =>
+            {
+                Color::TRANSPARENT
+            }
+            _ => color,
+        };
         if color.a == 0 || rect.w <= 0 || rect.h <= 0 {
             return;
         }
         if blur <= 0 {
-            self.fill_round_rect(rect, radius.max(0), color, 0, color);
+            self.fill_shape(rect, [radius.max(0); 4], 0, color, |x, y| {
+                outside(color, x, y)
+            });
             return;
         }
         let steps = blur.clamp(1, 12);
@@ -1070,7 +1103,8 @@ impl Canvas {
             let alpha = (u32::from(color.a) * (steps as u32 - step as u32) / (steps as u32 * 2))
                 .min(255) as u8;
             let layer_color = Color { a: alpha, ..color };
-            self.fill_round_rect(layer, radius.max(0) + grow, layer_color, 0, layer_color);
+            let corners = [radius.max(0) + grow; 4];
+            self.fill_shape(layer, corners, 0, color, |x, y| outside(layer_color, x, y));
         }
     }
 
@@ -1259,7 +1293,8 @@ impl Canvas {
                     radius,
                     blur,
                     color,
-                } => self.draw_shadow(*rect, *radius, *blur, *color),
+                    hole,
+                } => self.shadow(*rect, *radius, *blur, *color, Some(*hole)),
             }
         }
     }
