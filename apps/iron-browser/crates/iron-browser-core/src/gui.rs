@@ -222,9 +222,16 @@ impl Gui {
             },
         );
         let dom = &self.dom;
+        // A control answers over its whole box, not only over its text.
+        let controls = view.box_areas().into_iter().filter(|&(node, _)| {
+            dom.element(node)
+                .and_then(|e| e.attr("href"))
+                .is_some_and(|href| href.starts_with(crate::forms::SCHEME))
+        });
         self.links = view
             .link_areas()
             .into_iter()
+            .chain(controls)
             .filter_map(|(node, rect)| {
                 let href = String::from(dom.element(node)?.attr("href")?);
                 Some(LinkArea { rect, href, node })
