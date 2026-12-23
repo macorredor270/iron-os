@@ -71,6 +71,10 @@ fn sockaddr(ip: IpAddr, port: u16) -> ([u8; 28], usize) {
     }
 }
 
+const NONBLOCK: usize = 0o4000;
+/// Longest a send may make no progress.
+const SEND_STALL_MS: u64 = 30_000;
+
 /// A connected kernel TCP socket.
 pub struct Sock(usize);
 
@@ -104,7 +108,36 @@ impl Transport for Sock {
         sys::read(self.0, buf).map_err(|e| String::from(sys::strerror(e)))
     }
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        sys::write_all(self.0, data).map_err(|e| String::from(sys::strerror(e)))
+        // Non-blocking while sending, so a peer that stops reading cannot
+        // hang the browser.
+        const F_SETFL: usize = 4;
+        const EAGAIN: i64 = 11;
+        let text = |e| String::from(sys::strerror(e));
+        sys::fcntl(self.0, F_SETFL, NONBLOCK).map_err(text)?;
+        let mut rest = data;
+        let result = loop {
+            if rest.is_empty() {
+                break Ok(());
+            }
+            let mut fds = [sys::PollFd {
+                fd: self.0 as i32,
+                events: sys::POLLOUT,
+                revents: 0,
+            }];
+            match sys::ppoll(&mut fds, Some(SEND_STALL_MS)) {
+                Ok(0) => break Err(String::from("tiempo de envío agotado")),
+                Err(e) => break Err(text(e)),
+                Ok(_) => {}
+            }
+            match sys::write(self.0, rest) {
+                Ok(0) => break Err(String::from("conexión cerrada al enviar")),
+                Ok(n) => rest = &rest[n..],
+                Err(EAGAIN) => {}
+                Err(e) => break Err(text(e)),
+            }
+        };
+        sys::fcntl(self.0, F_SETFL, 0).map_err(text)?;
+        result
     }
 }
 
@@ -279,7 +312,6 @@ const CONNECT_MS: u64 = 5000;
 
 /// Opens a TCP connection to `ip`, giving up after `CONNECT_MS`.
 fn open(ip: IpAddr, port: u16) -> Result<Sock, String> {
-    const NONBLOCK: usize = 0o4000;
     const EINPROGRESS: isize = 115;
     let (addr, len) = sockaddr(ip, port);
     let family = if ip.is_ipv6() { 10 } else { 2 };

@@ -144,7 +144,10 @@ impl<C: Transport> WebSocket<C> {
         }
         let mut mask = [0u8; 4];
         p.random(&mut mask);
-        self.stream.write_all(&frame(opcode, data, mask))
+        let sent = self.stream.write_all(&frame(opcode, data, mask));
+        // A frame cut halfway leaves the stream unusable.
+        self.closed |= sent.is_err();
+        sent
     }
 
     pub fn send_text<P: Platform>(&mut self, p: &mut P, text: &str) -> Result<(), String> {

@@ -54,6 +54,7 @@ impl Platform for LinuxNet {
             let s = TcpStream::connect_timeout(&(ip, port).into(), Duration::from_secs(5))
                 .map_err(|e| e.to_string())?;
             let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
             let _ = s.set_nodelay(true);
             Ok(Tcp(s))
         })
