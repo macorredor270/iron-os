@@ -2377,20 +2377,11 @@ impl Ext2 {
         if target.is_empty() || target.len() > 1024 {
             return Err("ext2 symlink target length is invalid");
         }
-        let mut inode = self.lookup(path)?;
+        let inode = self.lookup(path)?;
         if inode.mode & EXT2_S_IFMT != EXT2_S_IFLNK {
             return Err("ext2 path is not a symbolic link");
         }
-        self.free_inode_blocks(&mut inode)?;
-        inode.size = target.len() as u64;
-        put_u32(&mut inode.raw, 4, target.len() as u32)?;
-        if target.len() <= 60 {
-            inode.raw[40..100].fill(0);
-            inode.raw[40..40 + target.len()].copy_from_slice(target.as_bytes());
-        } else {
-            self.write_inode_data(&mut inode, target.as_bytes())?;
-        }
-        self.write_inode(&inode)
+        self.replace_inode_data(&inode, target.as_bytes(), target.len() <= 60)
     }
 
     pub fn create_directory(&self, path: &str, permissions: u16) -> Result<u32, &'static str> {
@@ -2855,17 +2846,48 @@ impl Ext2 {
         self.apply_live_changes(&changes)
     }
 
-    /// Writes a regular file, allocating any missing direct/indirect data and
-    /// pointer blocks before updating its size. Existing trailing blocks are
-    /// retained on shrink; no allocator bitmap is silently cleared.
+    /// Replaces the content of a regular file. A crash or a full disk leaves
+    /// either the old or the new content, never neither.
     pub fn write_existing_file(&self, path: &str, data: &[u8]) -> Result<(), &'static str> {
-        let mut inode = self.lookup(path)?;
+        let inode = self.lookup(path)?;
         if inode.mode & EXT2_S_IFMT != EXT2_S_IFREG {
             return Err("ext2 path is not a regular file");
         }
-        self.free_inode_blocks(&mut inode)?;
-        self.write_inode_data(&mut inode, data)?;
-        self.write_inode(&inode)
+        self.replace_inode_data(&inode, data, false)
+    }
+
+    /// Writes `data` to new blocks, switches the inode to them and only then
+    /// frees the old ones. `inline` stores a fast symlink inside the inode.
+    fn replace_inode_data(
+        &self,
+        old: &Inode,
+        data: &[u8],
+        inline: bool,
+    ) -> Result<(), &'static str> {
+        let mut new = old.clone();
+        new.blocks = [0; 15];
+        new.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + 60].fill(0);
+        put_u32(&mut new.raw, 28, 0)?;
+        if new.raw.len() >= 118 {
+            put_u16(&mut new.raw, 116, 0)?;
+        }
+        if inline {
+            new.raw[INODE_BLOCKS_OFFSET..INODE_BLOCKS_OFFSET + data.len()].copy_from_slice(data);
+            new.size = data.len() as u64;
+            put_u32(&mut new.raw, 4, data.len() as u32)?;
+        } else {
+            if self.inode_uses_extents(old) {
+                self.init_inode_blocks(&mut new.raw)?;
+            }
+            if let Err(error) = self.write_inode_data(&mut new, data) {
+                self.free_inode_blocks(&mut new)?;
+                return Err(error);
+            }
+        }
+        self.flush()?;
+        self.write_inode(&new)?;
+        self.flush()?;
+        self.free_inode_blocks(&mut old.clone())
     }
 
     pub fn flush(&self) -> Result<(), &'static str> {
