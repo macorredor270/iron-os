@@ -208,7 +208,17 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             let out = outset(&s, 0, width);
             // The width a container wants does not depend on `flex-basis`.
             let basis = (width < UNBOUNDED).then(|| s.basis.resolve(width));
-            it.base = match basis.flatten().or_else(|| s.width.resolve(width)) {
+            // While the content is being measured a percentage has nothing
+            // to be of.
+            let relative = matches!(
+                s.width,
+                Length::Percent(_) | Length::Calc(..) | Length::Math(_)
+            );
+            let own = match s.width {
+                _ if relative && (width <= 1 || width >= UNBOUNDED) => Length::Auto,
+                length => length,
+            };
+            it.base = match basis.flatten().or_else(|| own.resolve(width)) {
                 Some(b) => (b - out).max(0),
                 None => measured().1 - edges.0,
             };
@@ -218,9 +228,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 0
             } else {
                 let content = measured().0 - edges.0;
-                s.width
-                    .resolve(width)
-                    .map_or(content, |w| content.min(w - out))
+                own.resolve(width).map_or(content, |w| content.min(w - out))
             };
         }
         let axis = usize::from(column);

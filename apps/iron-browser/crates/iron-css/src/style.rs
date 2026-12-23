@@ -345,6 +345,9 @@ pub struct ComputedStyle {
     /// Set by layout on a block in block flow that lets its children's
     /// margins out.
     pub margin_through: bool,
+    /// Which of `width`, `min-width`, `max-width` (bits 0 to 2) were given
+    /// in `ch`: layout corrects them with the font's own `0`.
+    pub ch: u8,
     /// Transforms that turn or skew, `clip-path`, filters and blending.
     pub effects: Option<Rc<crate::Effects>>,
     /// `list-style: none` (inherited).
@@ -498,6 +501,7 @@ impl ComputedStyle {
         mask: None,
         clip_text: false,
         margin_through: false,
+        ch: 0,
         effects: None,
         no_marker: false,
         no_appearance: false,
