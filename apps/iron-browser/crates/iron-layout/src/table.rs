@@ -9,7 +9,7 @@ use super::*;
 pub(super) struct TableRow {
     node: NodeId,
     /// Cells with their `colspan` and `rowspan`.
-    cells: Vec<TableCell>,
+    pub(super) cells: Vec<TableCell>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,8 +34,23 @@ pub(super) fn table_rows(ctx: &Ctx<'_>, table: NodeId) -> (Vec<NodeId>, Vec<Tabl
         caps: &mut Vec<NodeId>,
         rows: &mut Vec<TableRow>,
     ) {
+        // Whether the last row is one made up for cells that have none.
+        let mut loose = false;
         for &child in ctx.doc.children(node) {
-            match display_of(ctx, child) {
+            let display = display_of(ctx, child);
+            if display == Some(Display::TableCell) {
+                if !loose {
+                    let cells = Vec::new();
+                    rows.push(TableRow { node: child, cells });
+                    loose = true;
+                }
+                if let Some(row) = rows.last_mut() {
+                    row.cells.push(cell(ctx, child));
+                }
+                continue;
+            }
+            loose &= display.is_none_or(|d| d == Display::None);
+            match display {
                 Some(Display::TableRow) => {
                     let mut cells = Vec::new();
                     cells_of(ctx, child, 0, &mut cells);
@@ -51,24 +66,25 @@ pub(super) fn table_rows(ctx: &Ctx<'_>, table: NodeId) -> (Vec<NodeId>, Vec<Tabl
             }
         }
     }
+    fn cell(ctx: &Ctx<'_>, node: NodeId) -> TableCell {
+        let element = ctx.doc.element(node);
+        let attr = |name: &str| {
+            element
+                .and_then(|e| e.attr(name))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 64)
+        };
+        TableCell {
+            node,
+            colspan: attr("colspan"),
+            rowspan: attr("rowspan"),
+        }
+    }
     fn cells_of(ctx: &Ctx<'_>, row: NodeId, level: usize, out: &mut Vec<TableCell>) {
         for &child in ctx.doc.children(row) {
             match display_of(ctx, child) {
-                Some(Display::TableCell) => {
-                    let element = ctx.doc.element(child);
-                    let attr = |name: &str| {
-                        element
-                            .and_then(|e| e.attr(name))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(1)
-                            .clamp(1, 64)
-                    };
-                    out.push(TableCell {
-                        node: child,
-                        colspan: attr("colspan"),
-                        rowspan: attr("rowspan"),
-                    });
-                }
+                Some(Display::TableCell) => out.push(cell(ctx, child)),
                 Some(Display::None) | Some(Display::Table) | None => {}
                 Some(_) if level < 2 => cells_of(ctx, child, level + 1, out),
                 Some(_) => {}
