@@ -2,6 +2,7 @@
 name = "iron-font"
 version.workspace = true
 edition.workspace = true
-description = "IRON Sans: IRON Browser's own proportional typeface and antialiased rasterizer (no_std + alloc)"
+description = "IRON Browser fonts: web font decoding and rasterizing, and the IRON Sans typeface (no_std + alloc)"
 
 [dependencies]
+iron-image = { path = "../iron-image" }

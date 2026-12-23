@@ -60,6 +60,9 @@ version = "0.1.0"
 [[package]]
 name = "iron-font"
 version = "0.1.0"
+dependencies = [
+ "iron-image",
+]
 
 [[package]]
 name = "iron-html"
