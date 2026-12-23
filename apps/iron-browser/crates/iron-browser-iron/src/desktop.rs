@@ -191,8 +191,15 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     let mut running = true;
     while running {
         let (frame, damage) = desktop.frame();
-        if let Some((y0, y1)) = damage {
-            screen.put(frame, y0, y1);
+        for r in damage {
+            // Damage is already clipped to the screen.
+            screen.put_rect(
+                frame,
+                r.x as usize,
+                r.y as usize,
+                r.w as usize,
+                r.h as usize,
+            );
         }
         let mut fds = Vec::with_capacity(2 + shells.len());
         fds.push(sys::PollFd {

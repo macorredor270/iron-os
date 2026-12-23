@@ -200,32 +200,32 @@ impl Terminal {
     /// The visible rows, the last one followed by the edit line, and the
     /// cursor position (column, row) when the bottom is visible.
     pub fn view(&self) -> (Vec<String>, Option<(usize, usize)>) {
-        let mut all: Vec<String> = self.lines.iter().map(|l| l.iter().collect()).collect();
         // The edit line continues the program's current line (the prompt).
-        let last = all.len() - 1;
-        let mut tail = all[last].clone();
-        let pad = self.col.saturating_sub(tail.chars().count());
-        tail.extend(core::iter::repeat_n(' ', pad));
-        let prefix: String = tail.chars().take(self.col).collect();
-        let mut current = prefix;
-        current.push_str(&self.input);
-        all.truncate(last);
+        let last = self.lines.len() - 1;
+        let mut chars = self.lines[last].clone();
+        chars.resize(self.col, ' ');
+        chars.extend(self.input.chars());
         // Wrap the current line to the width.
-        let chars: Vec<char> = current.chars().collect();
-        if chars.is_empty() {
-            all.push(String::new());
-        }
-        for chunk in chars.chunks(self.cols) {
-            all.push(chunk.iter().collect());
-        }
         let cursor_col = chars.len() % self.cols;
-        if !chars.is_empty() && cursor_col == 0 {
-            all.push(String::new());
+        let mut current: Vec<String> = chars
+            .chunks(self.cols)
+            .map(|c| c.iter().collect())
+            .collect();
+        if cursor_col == 0 {
+            current.push(String::new());
         }
-        let bottom = all.len() - self.scroll.min(all.len().saturating_sub(1));
+        let total = last + current.len();
+        let bottom = total - self.scroll.min(total - 1);
         let top = bottom.saturating_sub(self.rows);
         let cursor = (self.scroll == 0 && !self.exited).then(|| (cursor_col, bottom - 1 - top));
-        (all[top..bottom].to_vec(), cursor)
+        // Only the visible rows are built, not the whole scrollback.
+        let rows = (top..bottom)
+            .map(|i| match i.checked_sub(last) {
+                Some(j) => core::mem::take(&mut current[j]),
+                None => self.lines[i].iter().collect(),
+            })
+            .collect();
+        (rows, cursor)
     }
 }
 

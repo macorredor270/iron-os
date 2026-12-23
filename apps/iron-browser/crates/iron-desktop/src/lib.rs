@@ -6,12 +6,13 @@
 //! The crate is platform independent (`#![no_std]` + `alloc`): a host turns
 //! keyboard and mouse into [`Input`]s, runs the [`Action`]s the desktop asks
 //! for (start a shell for a terminal window, send it a line, exit) and
-//! copies the rows reported by [`Desktop::frame`] to the screen.
+//! copies the rectangles reported by [`Desktop::frame`] to the screen.
 
 #![no_std]
 
 extern crate alloc;
 
+mod damage;
 pub mod terminal;
 
 use alloc::boxed::Box;
@@ -20,9 +21,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use iron_browser_core::browser::{HOME, Key, Loader};
 use iron_browser_core::gui::{self, Event, Gui, Hover};
-use iron_layout::{Color, Rect};
-use iron_paint::{Canvas, logo};
+use iron_layout::Color;
+use iron_paint::{Canvas, DisplayItem, logo};
 
+pub use iron_layout::Rect;
 pub use terminal::Terminal;
 
 /// Height of the top bar.
@@ -34,6 +36,9 @@ pub const CELL_W: i32 = 12;
 pub const CELL_H: i32 = 20;
 const TERM_PAD: i32 = 4;
 const TEXT_SCALE: i32 = 2;
+/// Size of the pointer drawn by `gui::draw_pointer`.
+const POINTER_W: i32 = 12;
+const POINTER_H: i32 = 16;
 
 const BLACK: Color = Color::rgb(0, 0, 0);
 const WHITE: Color = Color::rgb(255, 255, 255);
@@ -82,20 +87,28 @@ struct Window {
     /// Outer rectangle (border, title bar and content).
     rect: Rect,
     content: Content,
+    /// Browser content. Terminals are drawn straight into the screen.
     canvas: Option<Canvas>,
+    /// Terminal rows and cursor as they are on screen.
+    rows: Vec<String>,
+    cursor: Option<(usize, usize)>,
     dirty: bool,
     /// Browser state last drawn (hover and status line).
     shown: Option<(Hover, String)>,
 }
 
+fn content_rect(window: Rect) -> Rect {
+    Rect {
+        x: window.x + 1,
+        y: window.y + 1 + TITLE_H,
+        w: window.w - 2,
+        h: window.h - 2 - TITLE_H,
+    }
+}
+
 impl Window {
     fn content_rect(&self) -> Rect {
-        Rect {
-            x: self.rect.x + 1,
-            y: self.rect.y + 1 + TITLE_H,
-            w: self.rect.w - 2,
-            h: self.rect.h - 2 - TITLE_H,
-        }
+        content_rect(self.rect)
     }
 
     fn close_rect(&self) -> Rect {
@@ -116,41 +129,130 @@ impl Window {
         }
     }
 
-    fn render(&mut self) {
+    /// Brings the content up to date and adds what changed to `damage`.
+    fn update(&mut self, screen: Rect, damage: &mut Vec<Rect>) {
+        self.dirty = false;
         let r = self.content_rect();
+        let title_bar = self.title_rect();
         match &mut self.content {
             Content::Browser(gui) => {
-                self.title = if gui.browser.page.title.is_empty() {
-                    gui.browser.url.clone()
+                let title = if gui.browser.page.title.is_empty() {
+                    &gui.browser.url
                 } else {
-                    gui.browser.page.title.clone()
+                    &gui.browser.page.title
                 };
-                self.canvas = Some(gui.frame());
-            }
-            Content::Terminal(t) => {
-                let mut c = Canvas::new(r.w.max(1), r.h.max(1), BLACK).ok();
-                if let Some(c) = &mut c {
-                    let (rows, cursor) = t.view();
-                    for (i, row) in rows.iter().enumerate() {
-                        let y = TERM_PAD + i as i32 * CELL_H;
-                        c.draw_text(TERM_PAD, y, row, TERM_TEXT, TEXT_SCALE, false);
-                    }
-                    if let Some((col, row)) = cursor {
-                        c.fill_rect(
-                            Rect {
-                                x: TERM_PAD + col as i32 * CELL_W,
-                                y: TERM_PAD + row as i32 * CELL_H + CELL_H - 4,
-                                w: CELL_W - 2,
-                                h: 3,
-                            },
-                            WHITE,
-                        );
+                if self.title != *title {
+                    self.title = title.clone();
+                    let bar = Rect { h: BAR_H, ..screen };
+                    damage::add(damage, screen, bar);
+                    damage::add(damage, screen, title_bar);
+                }
+                let new = gui.frame();
+                let changed = match &self.canvas {
+                    Some(old) => damage::changes(old, &new),
+                    None => alloc::vec![Rect {
+                        x: 0,
+                        y: 0,
+                        w: r.w,
+                        h: r.h
+                    }],
+                };
+                for d in changed {
+                    let d = Rect {
+                        x: r.x + d.x,
+                        y: r.y + d.y,
+                        ..d
+                    };
+                    if let Some(d) = damage::intersect(d, r) {
+                        damage::add(damage, screen, d);
                     }
                 }
-                self.canvas = c;
+                self.canvas = Some(new);
+            }
+            Content::Terminal(t) => {
+                let (rows, cursor) = t.view();
+                let cell = |col: usize, row: usize, cols: usize| Rect {
+                    x: r.x + TERM_PAD + col as i32 * CELL_W,
+                    y: r.y + TERM_PAD + row as i32 * CELL_H,
+                    w: cols as i32 * CELL_W,
+                    h: CELL_H,
+                };
+                let mut add = |d| {
+                    if let Some(d) = damage::intersect(d, r) {
+                        damage::add(damage, screen, d);
+                    }
+                };
+                for i in 0..rows.len().max(self.rows.len()) {
+                    let old = self.rows.get(i).map_or("", String::as_str);
+                    let new = rows.get(i).map_or("", String::as_str);
+                    if old != new {
+                        let same = old
+                            .chars()
+                            .zip(new.chars())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let len = old.chars().count().max(new.chars().count());
+                        add(cell(same, i, len - same));
+                    }
+                }
+                if self.cursor != cursor {
+                    for (col, row) in [self.cursor, cursor].into_iter().flatten() {
+                        add(cell(col, row, 1));
+                    }
+                }
+                self.rows = rows;
+                self.cursor = cursor;
             }
         }
-        self.dirty = false;
+    }
+
+    /// Draws the window into `c`, touching only `clip`.
+    fn draw(&self, c: &mut Canvas, clip: Rect, focused: bool) {
+        let r = self.rect;
+        outline(c, clip, r, if focused { WHITE } else { DIM });
+        let title_bg = if focused { WHITE } else { DIM };
+        let title_fg = if focused { BLACK } else { WHITE };
+        let bar = Rect {
+            x: r.x + 1,
+            y: r.y + 1,
+            w: r.w - 2,
+            h: TITLE_H,
+        };
+        damage::fill(c, clip, bar, title_bg);
+        if damage::intersect(bar, clip).is_some() {
+            let max = ((r.w - TITLE_H - 16) / CELL_W).max(1) as usize;
+            c.draw_text(
+                r.x + 8,
+                r.y + 3,
+                &shorten(&self.title, max),
+                title_fg,
+                TEXT_SCALE,
+                focused,
+            );
+            let close = self.close_rect();
+            c.draw_text(close.x + 6, close.y + 3, "x", title_fg, TEXT_SCALE, true);
+        }
+        let cr = self.content_rect();
+        if let Some(canvas) = &self.canvas {
+            damage::blit(c, clip, canvas, cr.x, cr.y);
+        } else {
+            damage::fill(c, clip, cr, BLACK);
+            for (i, row) in self.rows.iter().enumerate() {
+                let y = cr.y + TERM_PAD + i as i32 * CELL_H;
+                if y < clip.y + clip.h && y + CELL_H > clip.y {
+                    c.draw_text(cr.x + TERM_PAD, y, row, TERM_TEXT, TEXT_SCALE, false);
+                }
+            }
+            if let Some((col, row)) = self.cursor {
+                let cursor = Rect {
+                    x: cr.x + TERM_PAD + col as i32 * CELL_W,
+                    y: cr.y + TERM_PAD + row as i32 * CELL_H + CELL_H - 4,
+                    w: CELL_W - 2,
+                    h: 3,
+                };
+                damage::fill(c, clip, cursor, WHITE);
+            }
+        }
     }
 }
 
@@ -182,11 +284,13 @@ pub struct Desktop {
     pointer: (i32, i32),
     drag: Option<Drag>,
     clock: String,
-    base: Canvas,
     frame: Canvas,
-    base_dirty: bool,
-    /// Pointer position in `frame`, if drawn.
-    drawn: Option<(i32, i32)>,
+    /// Screen rectangles to draw again.
+    damage: Vec<Rect>,
+    /// Pointer in `frame` (position and link shape), if drawn.
+    drawn: Option<(i32, i32, bool)>,
+    /// Pixels of `frame` hidden by the pointer.
+    under: Vec<u8>,
     actions: Vec<Action>,
     opened: u32,
 }
@@ -195,28 +299,14 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
-/// Copies `src` to `dst` at (`x`, `y`), clipped.
-fn blit(dst: &mut Canvas, src: &Canvas, x: i32, y: i32) {
-    let (dw, dh) = (dst.width as i32, dst.height as i32);
-    let x0 = x.max(0);
-    let x1 = (x + src.width as i32).min(dw);
-    if x0 >= x1 {
-        return;
-    }
-    for sy in 0..src.height as i32 {
-        let ty = y + sy;
-        if ty < 0 || ty >= dh {
-            continue;
-        }
-        let s = ((sy * src.width as i32 + (x0 - x)) * 3) as usize;
-        let d = ((ty * dw + x0) * 3) as usize;
-        let n = ((x1 - x0) * 3) as usize;
-        dst.pixels[d..d + n].copy_from_slice(&src.pixels[s..s + n]);
+fn outline(c: &mut Canvas, clip: Rect, r: Rect, color: Color) {
+    for e in edges(r) {
+        damage::fill(c, clip, e, color);
     }
 }
 
-fn outline(c: &mut Canvas, r: Rect, color: Color) {
-    let edges = [
+fn edges(r: Rect) -> [Rect; 4] {
+    [
         Rect { h: 1, ..r },
         Rect {
             y: r.y + r.h - 1,
@@ -229,10 +319,7 @@ fn outline(c: &mut Canvas, r: Rect, color: Color) {
             w: 1,
             ..r
         },
-    ];
-    for e in edges {
-        c.fill_rect(e, color);
-    }
+    ]
 }
 
 fn text_width(text: &str) -> i32 {
@@ -251,8 +338,8 @@ fn shorten(text: &str, max: usize) -> String {
 
 impl Desktop {
     pub fn new(width: i32, height: i32) -> Self {
-        let blank = || Canvas::new(width.max(1), height.max(1), BACKGROUND).expect("screen size");
-        Self {
+        let frame = Canvas::new(width.max(1), height.max(1), BACKGROUND).expect("screen size");
+        let mut desktop = Self {
             width,
             height,
             windows: Vec::new(),
@@ -260,12 +347,50 @@ impl Desktop {
             pointer: (width / 2, height / 2),
             drag: None,
             clock: String::new(),
-            base: blank(),
-            frame: blank(),
-            base_dirty: true,
+            frame,
+            damage: Vec::new(),
             drawn: None,
+            under: Vec::new(),
             actions: Vec::new(),
             opened: 0,
+        };
+        desktop.damage_all();
+        desktop
+    }
+
+    fn screen(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        }
+    }
+
+    fn damage(&mut self, r: Rect) {
+        let screen = self.screen();
+        damage::add(&mut self.damage, screen, r);
+    }
+
+    fn damage_all(&mut self) {
+        self.damage(self.screen());
+    }
+
+    fn damage_bar(&mut self) {
+        self.damage(Rect {
+            h: BAR_H,
+            ..self.screen()
+        });
+    }
+
+    /// The focus colours of window `index` changed: title bar and border.
+    fn restyle(&mut self, index: usize) {
+        if let Some(w) = self.windows.get(index) {
+            let (title, rect) = (w.title_rect(), w.rect);
+            self.damage(title);
+            for e in edges(rect) {
+                self.damage(e);
+            }
         }
     }
 
@@ -286,8 +411,19 @@ impl Desktop {
     /// Shows `text` (e.g. "12:34") at the right of the bar.
     pub fn set_clock(&mut self, text: &str) {
         if self.clock != text {
+            // A new length also moves the room left for window buttons.
+            if text_width(text) == text_width(&self.clock) {
+                let x = self.width - text_width("Salir") - 40 - text_width(text);
+                self.damage(Rect {
+                    x,
+                    y: 0,
+                    w: text_width(text),
+                    h: BAR_H,
+                });
+            } else {
+                self.damage_bar();
+            }
             self.clock = String::from(text);
-            self.base_dirty = true;
         }
     }
 
@@ -312,32 +448,31 @@ impl Desktop {
     fn add(&mut self, title: &str, rect: Rect, content: Content) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
+        // The first window also removes the hint on the background.
+        match self.windows.len() {
+            0 => self.damage_all(),
+            n => self.restyle(n - 1),
+        }
+        self.damage(rect);
+        self.damage_bar();
         self.windows.push(Window {
             id,
             title: String::from(title),
             rect,
             content,
             canvas: None,
+            rows: Vec::new(),
+            cursor: None,
             dirty: true,
             shown: None,
         });
-        self.base_dirty = true;
         id
     }
 
     /// Opens a browser window on `address`.
     pub fn open_browser(&mut self, address: &str, loader: &mut dyn Loader) -> u32 {
         let rect = self.cascade(900, 620);
-        let w = Window {
-            id: 0,
-            title: String::new(),
-            rect,
-            content: Content::Terminal(Terminal::new(1, 1)),
-            canvas: None,
-            dirty: false,
-            shown: None,
-        };
-        let c = w.content_rect();
+        let c = content_rect(rect);
         let gui = Gui::new(c.w, c.h, address, loader);
         self.add("Navegador", rect, Content::Browser(Box::new(gui)))
     }
@@ -368,7 +503,6 @@ impl Desktop {
         {
             t.feed(bytes);
             w.dirty = true;
-            self.base_dirty = true;
         }
     }
 
@@ -380,7 +514,6 @@ impl Desktop {
             t.feed(format!("\r\n[{message}]\r\n").as_bytes());
             t.exited = true;
             w.dirty = true;
-            self.base_dirty = true;
         }
     }
 
@@ -392,14 +525,23 @@ impl Desktop {
             self.actions.push(Action::Hangup(w.id));
         }
         self.drag = None;
-        self.base_dirty = true;
+        match self.windows.len() {
+            0 => self.damage_all(),
+            n => {
+                self.restyle(n - 1);
+                self.damage(w.rect);
+                self.damage_bar();
+            }
+        }
     }
 
     fn focus(&mut self, index: usize) {
         if index + 1 != self.windows.len() {
+            self.restyle(self.windows.len() - 1);
             let w = self.windows.remove(index);
+            self.damage(w.rect);
+            self.damage_bar();
             self.windows.push(w);
-            self.base_dirty = true;
         }
     }
 
@@ -497,7 +639,6 @@ impl Desktop {
         if changed {
             w.shown = Some(state);
             w.dirty = true;
-            self.base_dirty = true;
         }
     }
 
@@ -510,10 +651,15 @@ impl Desktop {
                     let (id, dx, dy) = (d.id, d.dx, d.dy);
                     let (sw, sh) = (self.width, self.height);
                     if let Some(w) = self.window_mut(id) {
+                        let old = w.rect;
                         w.rect.x = (x - dx).clamp(-w.rect.w + 60, sw - 60);
                         w.rect.y = (y - dy).clamp(BAR_H, sh - TITLE_H);
+                        let new = w.rect;
+                        if new != old {
+                            self.damage(old);
+                            self.damage(new);
+                        }
                     }
-                    self.base_dirty = true;
                     return;
                 }
                 if let Some(i) = self.window_at(x, y) {
@@ -559,7 +705,6 @@ impl Desktop {
                 if let Content::Terminal(t) = &mut self.windows[i].content {
                     t.scroll_by(-(n as isize) * 3);
                     self.windows[i].dirty = true;
-                    self.base_dirty = true;
                 } else {
                     self.browser_event(i, Event::Wheel(n), loader);
                 }
@@ -608,110 +753,96 @@ impl Desktop {
                     _ => return,
                 }
                 w.dirty = true;
-                self.base_dirty = true;
             }
         }
     }
 
-    fn compose(&mut self) {
+    /// Draws again everything inside `clip`.
+    fn compose(&mut self, clip: Rect) {
         let (sw, sh) = (self.width, self.height);
-        let items = self.bar_items();
-        let focused = self.windows.last().map(|w| w.id);
-        let clock = self.clock.clone();
-        let c = &mut self.base;
-        c.fill_rect(
-            Rect {
-                x: 0,
-                y: 0,
-                w: sw,
-                h: sh,
-            },
-            BACKGROUND,
-        );
-        // Large IRON logo in the middle of the screen.
-        let scale = 4;
-        let (lw, lh) = (logo::WIDTH as i32 * scale, logo::HEIGHT as i32 * scale);
-        let (lx, ly) = ((sw - lw) / 2, (sh - lh) / 2 + BAR_H / 2);
-        for y in 0..logo::HEIGHT {
-            for x in 0..logo::WIDTH {
-                if logo::pixel(x, y) {
-                    c.fill_rect(
-                        Rect {
+        // Text is clipped by the canvas, fills by `damage::fill`.
+        self.frame.paint(&[DisplayItem::Clip { rect: clip }]);
+        let c = &mut self.frame;
+        // Nothing below a window that covers the whole rectangle shows.
+        let cover = self
+            .windows
+            .iter()
+            .rposition(|w| damage::intersect(w.rect, clip) == Some(clip));
+        if cover.is_none() {
+            damage::fill(
+                c,
+                clip,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: sw,
+                    h: sh,
+                },
+                BACKGROUND,
+            );
+            // Large IRON logo in the middle of the screen.
+            let scale = 4;
+            let (lw, lh) = (logo::WIDTH as i32 * scale, logo::HEIGHT as i32 * scale);
+            let (lx, ly) = ((sw - lw) / 2, (sh - lh) / 2 + BAR_H / 2);
+            for y in 0..logo::HEIGHT {
+                for x in 0..logo::WIDTH {
+                    if logo::pixel(x, y) {
+                        let dot = Rect {
                             x: lx + x as i32 * scale,
                             y: ly + y as i32 * scale,
                             w: scale,
                             h: scale,
-                        },
-                        WATERMARK,
-                    );
+                        };
+                        damage::fill(c, clip, dot, WATERMARK);
+                    }
                 }
             }
-        }
-        if self.windows.is_empty() {
-            let hint = "Navegador (n) · Imágenes (i) · Terminal (t) · Salir vuelve a la consola";
-            c.draw_text(
-                (sw - text_width(hint)) / 2,
-                ly + lh + 24,
-                hint,
-                GREY,
-                TEXT_SCALE,
-                false,
-            );
+            if self.windows.is_empty() {
+                let hint =
+                    "Navegador (n) · Imágenes (i) · Terminal (t) · Salir vuelve a la consola";
+                c.draw_text(
+                    (sw - text_width(hint)) / 2,
+                    ly + lh + 24,
+                    hint,
+                    GREY,
+                    TEXT_SCALE,
+                    false,
+                );
+            }
         }
         let top = self.windows.len().saturating_sub(1);
-        for (i, w) in self.windows.iter_mut().enumerate() {
-            if w.dirty || w.canvas.is_none() {
-                w.render();
-            }
-            let focused = i == top;
-            let r = w.rect;
-            let frame_color = if focused { WHITE } else { DIM };
-            outline(c, r, frame_color);
-            let title_bg = if focused { WHITE } else { DIM };
-            let title_fg = if focused { BLACK } else { WHITE };
-            c.fill_rect(
-                Rect {
-                    x: r.x + 1,
-                    y: r.y + 1,
-                    w: r.w - 2,
-                    h: TITLE_H,
-                },
-                title_bg,
-            );
-            let max = ((r.w - TITLE_H - 16) / CELL_W).max(1) as usize;
-            c.draw_text(
-                r.x + 8,
-                r.y + 3,
-                &shorten(&w.title, max),
-                title_fg,
-                TEXT_SCALE,
-                focused,
-            );
-            let close = w.close_rect();
-            c.draw_text(close.x + 6, close.y + 3, "x", title_fg, TEXT_SCALE, true);
-            if let Some(canvas) = &w.canvas {
-                let cr = w.content_rect();
-                blit(c, canvas, cr.x, cr.y);
+        for (i, w) in self.windows.iter().enumerate().skip(cover.unwrap_or(0)) {
+            if damage::intersect(w.rect, clip).is_some() {
+                w.draw(c, clip, i == top);
             }
         }
-        // Top bar.
-        c.fill_rect(
-            Rect {
-                x: 0,
-                y: 0,
-                w: sw,
-                h: BAR_H,
-            },
-            BLACK,
-        );
+        if clip.y < BAR_H {
+            self.compose_bar(clip);
+        }
+        self.frame.paint(&[DisplayItem::ClipEnd]);
+    }
+
+    fn compose_bar(&mut self, clip: Rect) {
+        let items = self.bar_items();
+        let focused = self.windows.last().map(|w| w.id);
+        let sw = self.width;
+        let c = &mut self.frame;
+        let bar = Rect {
+            x: 0,
+            y: 0,
+            w: sw,
+            h: BAR_H,
+        };
+        damage::fill(c, clip, bar, BLACK);
         c.draw_logo(12, (BAR_H - logo::HEIGHT as i32) / 2, WHITE);
         for (r, item, label) in items {
             let active = matches!(item, BarItem::Window(id) if Some(id) == focused);
             if active {
-                c.fill_rect(r, WHITE);
+                damage::fill(c, clip, r, WHITE);
             } else {
                 outline(
                     c,
+                    clip,
                     r,
                     if matches!(item, BarItem::Window(_)) {
                         DIM
@@ -725,9 +856,9 @@ impl Desktop {
         }
         let exit_x = sw - text_width("Salir") - 16 - 8;
         c.draw_text(
-            exit_x - 16 - text_width(&clock),
+            exit_x - 16 - text_width(&self.clock),
             6,
-            &clock,
+            &self.clock,
             WHITE,
             TEXT_SCALE,
             false,
@@ -744,43 +875,47 @@ impl Desktop {
         })
     }
 
-    /// The screen, and the rows that changed since the last call
-    /// (`None`: nothing to copy).
-    pub fn frame(&mut self) -> (&Canvas, Option<(usize, usize)>) {
-        let stride = self.width as usize * 3;
-        let height = self.height;
-        let rows = move |y: i32| -> (usize, usize) {
-            let y0 = y.clamp(0, height) as usize;
-            let y1 = (y + 18).clamp(0, height) as usize;
-            (y0, y1)
-        };
-        let damage = if self.base_dirty {
-            self.compose();
-            self.base_dirty = false;
-            self.frame.pixels.copy_from_slice(&self.base.pixels);
-            Some((0, self.height as usize))
-        } else if self.drawn != Some(self.pointer) {
-            let mut d = rows(self.pointer.1);
-            if let Some((_, oy)) = self.drawn {
-                let (a, b) = rows(oy);
-                // Restore the rows under the old pointer.
-                self.frame.pixels[a * stride..b * stride]
-                    .copy_from_slice(&self.base.pixels[a * stride..b * stride]);
-                d = (d.0.min(a), d.1.max(b));
+    /// The screen, and the rectangles that changed since the last call
+    /// (empty: nothing to copy).
+    pub fn frame(&mut self) -> (&Canvas, Vec<Rect>) {
+        let screen = self.screen();
+        for w in &mut self.windows {
+            if w.dirty {
+                w.update(screen, &mut self.damage);
             }
-            Some(d)
-        } else {
-            None
-        };
-        if damage.is_some() {
-            let (a, b) = rows(self.pointer.1);
-            self.frame.pixels[a * stride..b * stride]
-                .copy_from_slice(&self.base.pixels[a * stride..b * stride]);
-            let link = self.pointer_on_link();
-            gui::draw_pointer(&mut self.frame, self.pointer.0, self.pointer.1, link);
-            self.drawn = Some(self.pointer);
         }
-        (&self.frame, damage)
+        let pointer = (self.pointer.0, self.pointer.1, self.pointer_on_link());
+        if self.damage.is_empty() && self.drawn == Some(pointer) {
+            return (&self.frame, Vec::new());
+        }
+        let dirty = core::mem::take(&mut self.damage);
+        let mut out = dirty.clone();
+        let under = |x, y| {
+            let r = Rect {
+                x,
+                y,
+                w: POINTER_W,
+                h: POINTER_H,
+            };
+            damage::intersect(r, screen)
+        };
+        // Take the old pointer off before drawing below it.
+        if let Some((x, y, _)) = self.drawn
+            && let Some(r) = under(x, y)
+        {
+            damage::restore(&mut self.frame, r, &self.under);
+            damage::add(&mut out, screen, r);
+        }
+        for r in dirty {
+            self.compose(r);
+        }
+        if let Some(r) = under(pointer.0, pointer.1) {
+            damage::save(&self.frame, r, &mut self.under);
+            gui::draw_pointer(&mut self.frame, pointer.0, pointer.1, pointer.2);
+            damage::add(&mut out, screen, r);
+        }
+        self.drawn = Some(pointer);
+        (&self.frame, out)
     }
 }
 
@@ -818,7 +953,15 @@ mod tests {
     fn launchers_open_windows_and_exit() {
         let mut d = Desktop::new(1024, 768);
         let (_, damage) = d.frame();
-        assert_eq!(damage, Some((0, 768)));
+        assert_eq!(
+            damage,
+            [Rect {
+                x: 0,
+                y: 0,
+                w: 1024,
+                h: 768
+            }]
+        );
         let b = item(&d, BarItem::Browser);
         click(&mut d, b.x + 4, b.y + 4);
         assert_eq!(d.window_count(), 1);
@@ -909,15 +1052,102 @@ mod tests {
     }
 
     #[test]
-    fn pointer_moves_redraw_only_their_rows() {
+    fn pointer_moves_redraw_only_under_the_pointer() {
         let mut d = Desktop::new(640, 480);
         d.frame();
         d.handle(Input::Move(100, 200), &mut Pages);
         let (_, damage) = d.frame();
-        // Rows of the old pointer (240) and of the new one (200).
-        assert_eq!(damage, Some((200, 258)));
-        let (_, damage) = d.frame();
-        assert_eq!(damage, None);
+        let at = |x, y| Rect {
+            x,
+            y,
+            w: POINTER_W,
+            h: POINTER_H,
+        };
+        assert_eq!(damage, [at(320, 240), at(100, 200)]);
+        assert!(d.frame().1.is_empty());
+    }
+
+    #[test]
+    fn typing_damages_one_cell_and_the_cursor() {
+        let mut d = Desktop::new(1024, 768);
+        let id = d.open_terminal();
+        d.terminal_output(id, b"iron / $ ");
+        d.frame();
+        d.handle(Input::Key(Key::Char('a')), &mut Pages);
+        let pixels: i32 = d.frame().1.iter().map(|r| r.w * r.h).sum();
+        // Two cells plus the pointer, restored and drawn again.
+        assert!(
+            pixels <= 2 * CELL_W * CELL_H + POINTER_W * POINTER_H,
+            "{pixels}"
+        );
+    }
+
+    /// The partial redraws must leave the same screen as a full one.
+    #[test]
+    fn damage_matches_a_full_redraw() {
+        fn check(d: &mut Desktop, shadow: &mut Vec<u8>, step: &str) {
+            let (frame, damage) = d.frame();
+            // What a host that copies only the damage has on screen.
+            for r in damage {
+                for y in r.y..r.y + r.h {
+                    let a = (y as usize * frame.width + r.x as usize) * 3;
+                    let b = a + r.w as usize * 3;
+                    shadow[a..b].copy_from_slice(&frame.pixels[a..b]);
+                }
+            }
+            let partial = d.frame.pixels.clone();
+            assert!(*shadow == partial, "host copy after {step}");
+            d.damage_all();
+            assert!(d.frame().0.pixels == partial, "frame after {step}");
+        }
+        let mut d = Desktop::new(1024, 768);
+        let mut s = alloc::vec![0; 1024 * 768 * 3];
+        check(&mut d, &mut s, "start");
+        d.open_browser(HOME, &mut Pages);
+        check(&mut d, &mut s, "browser");
+        let a = d.open_terminal();
+        check(&mut d, &mut s, "first terminal");
+        let b = d.open_terminal();
+        check(&mut d, &mut s, "second terminal");
+        for i in 0..30 {
+            d.terminal_output(a, format!("oculta {i}\r\n").as_bytes());
+            d.terminal_output(b, format!("línea {i}\r\n").as_bytes());
+            check(&mut d, &mut s, "output");
+        }
+        d.handle(Input::Key(Key::Char('x')), &mut Pages);
+        check(&mut d, &mut s, "type");
+        d.handle(Input::Key(Key::Backspace), &mut Pages);
+        check(&mut d, &mut s, "backspace");
+        d.handle(Input::Key(Key::PageUp), &mut Pages);
+        check(&mut d, &mut s, "scrollback");
+        d.set_clock("12:00");
+        check(&mut d, &mut s, "clock");
+        d.set_clock("12:01");
+        check(&mut d, &mut s, "clock tick");
+        let r = d.windows.last().unwrap().rect;
+        d.handle(Input::Move(r.x + 40, r.y + 10), &mut Pages);
+        d.handle(Input::Press(r.x + 40, r.y + 10), &mut Pages);
+        for (x, y) in [(400, 300), (1023, 767), (0, 0)] {
+            d.handle(Input::Move(x, y), &mut Pages);
+            check(&mut d, &mut s, "drag");
+        }
+        d.handle(Input::Release(0, 0), &mut Pages);
+        let below = d.windows[0].rect;
+        click(&mut d, below.x + 2, below.y + 200);
+        check(&mut d, &mut s, "focus");
+        for key in "g iron://demo".chars().filter(|c| *c != ' ') {
+            d.handle(Input::Key(Key::Char(key)), &mut Pages);
+        }
+        check(&mut d, &mut s, "address");
+        d.handle(Input::Key(Key::Enter), &mut Pages);
+        check(&mut d, &mut s, "page");
+        d.handle(Input::Key(Key::Char('q')), &mut Pages);
+        check(&mut d, &mut s, "close");
+        while let Some(w) = d.windows.last() {
+            let c = w.close_rect();
+            click(&mut d, c.x + 4, c.y + 4);
+            check(&mut d, &mut s, "close all");
+        }
     }
 
     #[test]

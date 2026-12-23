@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **Escritorio más ligero (mismo aspecto).** `iron-desktop` solo repinta y copia al framebuffer los rectángulos que cambian, dibuja las terminales directamente en el único lienzo de pantalla y rellena por filas. En 1024×768, escribir un carácter pasa de 55 KB escritos y ~3 ms a 2,7 KB y ~5 µs (medido en el host), y los búferes con navegador y terminal abiertos bajan de unos 14 MB a unos 4 MB.
+
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
 
 - **Correcciones.** Las llamadas del kernel cargan las páginas reservadas de `mmap` antes de rechazarlas (arregla `clone` de hilos y `read` sobre memoria sin tocar); AVX/XSAVE se activa en x86-64 y el cambio de contexto ya no falla; la consola de AArch64 no duplica el retorno de carro.
