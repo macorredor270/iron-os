@@ -199,6 +199,7 @@ fn to_string(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
     let heap = engine.heap();
     let class = match heap.get(id) {
         _ if this.typeof_str(heap) == "function" => "Function",
+        Some(Object::Array(_)) if heap.is_arguments(id) => "Arguments",
         Some(Object::Array(_)) => "Array",
         Some(Object::Date { .. }) => "Date",
         Some(Object::RegExp { .. }) => "RegExp",

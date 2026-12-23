@@ -32,6 +32,7 @@ mod regex_data;
 pub mod stdlib;
 mod strings;
 pub mod typed;
+pub mod units;
 pub mod value;
 pub mod vm;
 

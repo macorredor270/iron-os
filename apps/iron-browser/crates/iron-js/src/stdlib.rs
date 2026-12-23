@@ -10,6 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::JsError;
+use crate::units;
 use crate::value::{Attr, ObjId, Object, Proto, Value};
 use crate::vm::{Engine, NativeFn};
 
@@ -140,6 +141,12 @@ fn eval(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         Some(Value::Str(source)) => engine.eval_nested(source),
         other => Ok(other.cloned().unwrap_or(Value::Undefined)),
     }
+}
+
+/// What the compiler makes of `eval(…)`, once the prelude has built the scope.
+fn eval_in(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    let source = text_argument(engine, args, 0)?;
+    engine.eval_in(&source, argument(args, 1))
 }
 
 /// `Function('a', 'b', 'return a + b')`: compiled in the global scope.
@@ -503,6 +510,9 @@ fn encode_uri<const COMPONENT: bool>(engine: &mut Engine, _: Value, args: &[Valu
         if kept {
             out.push(c);
         } else {
+            if units::code_of(c) != u32::from(c) {
+                return fail("URIError: URI malformed");
+            }
             for byte in c.encode_utf8(&mut [0; 4]).bytes() {
                 push_encoded(&mut out, byte);
             }
@@ -838,7 +848,7 @@ pub fn install_stdlib(engine: &mut Engine) {
     ] {
         engine.set_global_value(name, value);
     }
-    let globals: [(&str, NativeFn); 14] = [
+    let globals: [(&str, NativeFn); 15] = [
         ("atob", atob),
         ("btoa", btoa),
         ("clearInterval", clear_timer),
@@ -849,6 +859,7 @@ pub fn install_stdlib(engine: &mut Engine) {
         ("encodeURIComponent", encode_uri::<true>),
         ("escape", escape),
         ("eval", eval),
+        ("$iron_eval_in", eval_in),
         ("queueMicrotask", queue_microtask),
         // They wait for the host to call `Engine::run_timers`.
         ("setInterval", set_timer::<true>),

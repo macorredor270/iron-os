@@ -337,7 +337,7 @@ fn spreads(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
         return Ok(false);
     }
     Ok(match engine.read(value, "@@isConcatSpreadable")? {
-        Value::Undefined => is_array(engine, value),
+        Value::Undefined => matches!(value, Value::Object(id) if engine.heap().is_array(*id)),
         chosen => chosen.truthy(),
     })
 }
@@ -641,7 +641,8 @@ fn array_check(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     {
         value = Value::Object(target);
     }
-    Ok(Value::Bool(is_array(engine, &value)))
+    let found = matches!(value, Value::Object(id) if engine.heap().is_array(id));
+    Ok(Value::Bool(found))
 }
 
 /// `items` as an object of class `this`, when it is not plain `Array`.

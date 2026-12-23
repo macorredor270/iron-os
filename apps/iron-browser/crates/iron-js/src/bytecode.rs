@@ -121,6 +121,8 @@ pub enum Op {
     /// `[object, key, function] -> [object]`: a method, enumerable in object
     /// literals and not in classes.
     DefineMethod(bool),
+    /// Name the function on top after the computed key below it, with a prefix.
+    NameFunction(&'static str),
     /// `[iterable] -> [array]`: at most `n` items, for `[a, b] = …`.
     IterTake(u16),
     /// Ends the iterator of a loop left early: `hops` environments up.

@@ -367,10 +367,30 @@
     FinalizationRegistry,
     Iterator,
     WeakRef,
-    // What `for await` asks for an iterator.
-    $iron_async_iterator(source) {
+  });
+  // What `for await` asks for an iterator. `$` names stay out of listings.
+  Object.defineProperty(global, '$iron_async_iterator', {
+    value: function (source) {
       var make = source[Symbol.asyncIterator] || source[Symbol.iterator];
       return make.call(source);
+    },
+  });
+  // And what it does with one it leaves before the end.
+  Object.defineProperty(global, '$iron_async_close', {
+    value: function (iterator) {
+      var end = iterator.return;
+      if (end != null) return end.call(iterator);
+    },
+  });
+  // Direct `eval`: `table` has a getter and a setter for each name around it.
+  Object.defineProperty(global, '$iron_eval', {
+    value: function (table, source) {
+      if (typeof source !== 'string') return source;
+      var scope = Object.create(null);
+      Object.keys(table).forEach(function (name) {
+        Object.defineProperty(scope, name, { get: table[name][0], set: table[name][1] });
+      });
+      return $iron_eval_in(source, scope);
     },
   });
 })(globalThis);

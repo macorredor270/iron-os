@@ -480,62 +480,6 @@ fn sign(x: f64) -> f64 {
     }
 }
 
-fn log1p(x: f64) -> f64 {
-    if math::abs(x) < 1e-4 {
-        return x - x * x / 2.0 + x * x * x / 3.0 - x * x * x * x / 4.0;
-    }
-    math::ln(1.0 + x)
-}
-
-fn expm1(x: f64) -> f64 {
-    if math::abs(x) < 1e-4 {
-        return x + x * x / 2.0 + x * x * x / 6.0 + x * x * x * x / 24.0;
-    }
-    math::exp(x) - 1.0
-}
-
-fn sinh(x: f64) -> f64 {
-    if math::abs(x) < 1e-4 {
-        return x + x * x * x / 6.0;
-    }
-    (math::exp(x) - math::exp(-x)) / 2.0
-}
-
-fn tanh(x: f64) -> f64 {
-    if math::abs(x) > 20.0 {
-        return sign(x);
-    }
-    let e = expm1(2.0 * x);
-    if e == 0.0 { x } else { e / (e + 2.0) }
-}
-
-fn asinh(x: f64) -> f64 {
-    if !x.is_finite() || x == 0.0 {
-        return x;
-    }
-    let size = math::abs(x);
-    let value = if size > 1e8 {
-        math::ln(size) + core::f64::consts::LN_2
-    } else {
-        log1p(size + size * size / (1.0 + math::sqrt(size * size + 1.0)))
-    };
-    value.copysign(x)
-}
-
-fn acosh(x: f64) -> f64 {
-    if x > 1e8 {
-        return math::ln(x) + core::f64::consts::LN_2;
-    }
-    math::ln(x + math::sqrt(x * x - 1.0))
-}
-
-fn atanh(x: f64) -> f64 {
-    if x == 0.0 {
-        return x;
-    }
-    0.5 * log1p(2.0 * x / (1.0 - x))
-}
-
 /// Rounded to a half-precision float, ties to even.
 fn f16round(x: f64) -> f64 {
     let size = math::abs(x);
@@ -573,31 +517,31 @@ macro_rules! unary {
 const UNARY: &[(&str, NativeFn)] = unary! {
     "abs" => math::abs,
     "acos" => math::acos,
-    "acosh" => acosh,
+    "acosh" => math::acosh,
     "asin" => math::asin,
-    "asinh" => asinh,
+    "asinh" => math::asinh,
     "atan" => math::atan,
-    "atanh" => atanh,
+    "atanh" => math::atanh,
     "cbrt" => math::cbrt,
     "ceil" => math::ceil,
     "cos" => math::cos,
-    "cosh" => |x| (math::exp(x) + math::exp(-x)) / 2.0,
+    "cosh" => math::cosh,
     "exp" => math::exp,
-    "expm1" => expm1,
+    "expm1" => math::expm1,
     "f16round" => f16round,
     "floor" => math::floor,
     "fround" => |x| f64::from(x as f32),
     "log" => math::ln,
-    "log10" => |x| math::log_base(x, 10.0),
-    "log1p" => log1p,
-    "log2" => |x| math::log_base(x, 2.0),
+    "log10" => math::log10,
+    "log1p" => math::log1p,
+    "log2" => math::log2,
     "round" => math::round,
     "sign" => sign,
     "sin" => math::sin,
-    "sinh" => sinh,
+    "sinh" => math::sinh,
     "sqrt" => math::sqrt,
     "tan" => math::tan,
-    "tanh" => tanh,
+    "tanh" => math::tanh,
     "trunc" => math::trunc,
 };
 

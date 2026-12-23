@@ -3,8 +3,8 @@
 //! The pattern is parsed into a tree, compiled into a small instruction program
 //! and run by a backtracking matcher with an explicit stack, so matching never
 //! recurses. A step budget ends catastrophic patterns (the result is `None`).
-//! Positions are offsets in `char`s. Strings hold no lone surrogates, so text
-//! is matched by code point with or without the `u` flag.
+//! Text is a list of UTF-16 units (see [`crate::units`]) and positions are
+//! offsets in it. With the `u` or `v` flag a pair counts as one character.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::regex_data as data;
+use crate::units::{code_of, from_code, pair, units};
 
 /// Instructions one search may execute, on top of an allowance per character.
 const MATCH_BUDGET: u64 = 20_000_000;
@@ -182,10 +183,15 @@ impl Regex {
                 "SyntaxError: Invalid flags supplied to RegExp constructor '{flags}'"
             ));
         }
+        let whole = flags.contains(['u', 'v']);
         let mut parser = Parser {
-            chars: source.chars().map(u32::from).collect(),
+            chars: if whole {
+                source.chars().map(code_of).collect()
+            } else {
+                units(source).map(code_of).collect()
+            },
             at: 0,
-            unicode: flags.contains(['u', 'v']),
+            unicode: whole,
             sets_mode: flags.contains('v'),
             fold: flags.contains('i'),
             multiline: flags.contains('m'),
@@ -215,7 +221,7 @@ impl Regex {
             node => matches!(node, Node::Assert(Assert::Start)),
         };
         Ok(Regex {
-            source: String::from(source),
+            source: escaped(source),
             flags: String::from(flags),
             program,
             first: first_units(&root),
@@ -255,7 +261,7 @@ impl Regex {
 
     /// First match at or after `from` (character offset).
     pub fn find(&self, text: &str, from: usize) -> Option<Match> {
-        let chars: Vec<char> = text.chars().collect();
+        let chars: Vec<char> = units(text).collect();
         self.find_in(&chars, from)
     }
 
@@ -269,11 +275,19 @@ impl Regex {
             steps: MATCH_BUDGET + 64 * chars.len() as u64,
         };
         let mut start = from;
+        // A search never starts inside a pair.
+        if self.unicode
+            && start > 0
+            && let (Some(high), Some(low)) = (chars.get(start - 1), chars.get(start))
+            && pair(*high, *low).is_some()
+        {
+            start += 1;
+        }
         while start <= chars.len() {
             let possible = match &self.first {
-                Some(units) => chars
-                    .get(start)
-                    .is_some_and(|c| units.iter().any(|unit| self.accepts(*unit, *c))),
+                Some(units) => vm
+                    .next_to(start, false)
+                    .is_some_and(|(code, _)| units.iter().any(|unit| self.accepts(*unit, code))),
                 None => true,
             };
             if possible {
@@ -293,7 +307,7 @@ impl Regex {
             if sticky || self.anchored {
                 return None;
             }
-            start += 1;
+            start = vm.next_to(start, false).map_or(start + 1, |(_, next)| next);
         }
         None
     }
@@ -303,7 +317,7 @@ impl Regex {
     }
 
     pub fn find_all(&self, text: &str) -> Vec<Match> {
-        let chars: Vec<char> = text.chars().collect();
+        let chars: Vec<char> = units(text).collect();
         let mut out = Vec::new();
         let mut at = 0;
         while let Some(found) = self.find_in(&chars, at) {
@@ -314,8 +328,7 @@ impl Regex {
         out
     }
 
-    fn accepts(&self, unit: Unit, actual: char) -> bool {
-        let code = u32::from(actual);
+    fn accepts(&self, unit: Unit, code: u32) -> bool {
         match unit {
             Unit::Char(expected) => code == expected,
             Unit::Fold(expected) => same_letter(code, expected, self.unicode),
@@ -438,6 +451,40 @@ fn same_letter(a: u32, b: u32, unicode: bool) -> bool {
         )
     };
     a == b || ((unicode || !(unicode_only(a) || unicode_only(b))) && case_variants(a).contains(&b))
+}
+
+/// `source` as it can stand between two slashes.
+fn escaped(source: &str) -> String {
+    if source.is_empty() {
+        return String::from("(?:)");
+    }
+    let mut out = String::with_capacity(source.len());
+    let (mut in_class, mut quoted) = (false, false);
+    for c in source.chars() {
+        let line_end = match c {
+            '\n' => "n",
+            '\r' => "r",
+            '\u{2028}' => "u2028",
+            '\u{2029}' => "u2029",
+            _ => "",
+        };
+        if !quoted && (!line_end.is_empty() || (c == '/' && !in_class)) {
+            out.push('\\');
+        }
+        match line_end {
+            "" => out.push(c),
+            name => out.push_str(name),
+        }
+        if !quoted {
+            match c {
+                '[' => in_class = true,
+                ']' => in_class = false,
+                _ => {}
+            }
+        }
+        quoted = c == '\\' && !quoted;
+    }
+    out
 }
 
 fn is_line_end(code: u32) -> bool {
@@ -613,7 +660,7 @@ struct Parser {
 impl Parser {
     fn peek_at(&self, ahead: usize) -> Option<char> {
         let code = *self.chars.get(self.at + ahead)?;
-        Some(char::from_u32(code).unwrap_or('\u{fffd}'))
+        Some(from_code(code))
     }
 
     fn peek(&self) -> Option<char> {
@@ -854,7 +901,7 @@ impl Parser {
                     },
                 }
             }
-            other => atom(self.literal(u32::from(other))),
+            other => atom(self.literal(code_of(other))),
         }
     }
 
@@ -991,7 +1038,7 @@ impl Parser {
         }
         let high = self.hex(4)?;
         let after = self.at;
-        if (0xd800..0xdc00).contains(&high) && self.eat("\\u") {
+        if unicode && (0xd800..0xdc00).contains(&high) && self.eat("\\u") {
             match self.hex(4) {
                 Some(low @ 0xdc00..0xe000) => {
                     return Some(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00));
@@ -1089,7 +1136,7 @@ impl Parser {
                 return Err("Invalid escape");
             }
             'k' if self.has_names => return Err("Invalid escape"),
-            other => u32::from(other),
+            other => code_of(other),
         })
     }
 
@@ -1099,7 +1146,7 @@ impl Parser {
                 Some(class) => Ok(Member::Class(class)),
                 None => Ok(Member::Char(self.character_escape(true)?)),
             },
-            other => Ok(Member::Char(u32::from(other))),
+            other => Ok(Member::Char(code_of(other))),
         }
     }
 
@@ -1272,7 +1319,7 @@ impl Parser {
                 } else if c == '\\' {
                     string.push(self.set_escape()?);
                 } else {
-                    string.push(u32::from(c));
+                    string.push(code_of(c));
                 }
             }
             return Ok(Operand {
@@ -1295,7 +1342,7 @@ impl Parser {
             return Err(BAD);
         }
         self.at += 1;
-        Ok(simple(Member::Char(u32::from(c))))
+        Ok(simple(Member::Char(code_of(c))))
     }
 
     /// An escaped character in a `v` class, which may also escape punctuators.
@@ -1479,15 +1526,38 @@ struct Vm<'a> {
 }
 
 impl Vm<'_> {
-    /// Position after the unit, if it matches next to `pos`.
-    fn step(&self, unit: Unit, pos: usize, back: bool) -> Option<usize> {
+    /// The character next to `pos` and the position after it.
+    fn next_to(&self, pos: usize, back: bool) -> Option<(u32, usize)> {
         let (index, next) = if back {
             (pos.checked_sub(1)?, pos - 1)
         } else {
             (pos, pos + 1)
         };
         let c = *self.chars.get(index)?;
-        self.regex.accepts(unit, c).then_some(next)
+        let code = u32::from(c);
+        if code < 0x10000 {
+            return Some((code, next));
+        }
+        if self.regex.unicode {
+            let (high, low, past) = if back {
+                (next.checked_sub(1), Some(next), next.wrapping_sub(1))
+            } else {
+                (Some(pos), Some(next), next + 1)
+            };
+            let at = |place: Option<usize>| place.and_then(|place| self.chars.get(place));
+            if let (Some(high), Some(low)) = (at(high), at(low))
+                && let Some(whole) = pair(*high, *low)
+            {
+                return Some((whole.into(), past));
+            }
+        }
+        Some((code_of(c), next))
+    }
+
+    /// Position after the unit, if it matches next to `pos`.
+    fn step(&self, unit: Unit, pos: usize, back: bool) -> Option<usize> {
+        let (code, next) = self.next_to(pos, back)?;
+        self.regex.accepts(unit, code).then_some(next)
     }
 
     fn set_slot(&mut self, slot: usize, value: usize) {
@@ -1702,7 +1772,8 @@ impl Vm<'_> {
                     limit,
                     back,
                 } => {
-                    let pos = if back { pos + 1 } else { pos - 1 };
+                    let shorter = if back { pos + 1 } else { pos - 1 };
+                    let pos = self.next_to(pos, !back).map_or(shorter, |(_, next)| next);
                     if pos != limit {
                         self.stack.push(Frame::Shorter {
                             pc,

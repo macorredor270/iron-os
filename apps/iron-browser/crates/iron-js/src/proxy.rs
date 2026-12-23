@@ -588,7 +588,7 @@ pub(crate) fn names_of(engine: &mut Engine, value: &Value, hidden: bool) -> Res<
             .collect(),
         Value::Object(id) => engine.enumerable_keys(*id)?,
         Value::Undefined | Value::Null => return Err(type_error("expected an object")),
-        Value::Str(text) => (0..text.chars().count())
+        Value::Str(text) => (0..crate::units::count(text))
             .map(|index| alloc::format!("{index}"))
             .chain(hidden.then(|| String::from("length")))
             .collect(),

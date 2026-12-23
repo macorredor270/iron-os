@@ -1,11 +1,9 @@
 //! Floating-point maths written from scratch: `core` has no `sqrt`, `exp` or
 //! `ln`, and the engine may not depend on `std` or `libm`.
 //!
-//! Accuracy target is a few units in the last place, which is what a browser
-//! needs to lay out a page and run ordinary scripts. It is not a correctly
-//! rounded library and does not claim to be.
+//! The functions work with about 100 bits and round once, so nearly every
+//! answer is the closest `f64`; pages compare such numbers digit by digit.
 
-const LN2: f64 = core::f64::consts::LN_2;
 const PI: f64 = core::f64::consts::PI;
 
 /// Largest integer that an `f64` represents exactly.
@@ -114,143 +112,432 @@ fn pow2(exponent: i32) -> f64 {
     }
 }
 
+// ---------------------------------------------------------- double-double
+
+/// A sum of two numbers that do not overlap: about 106 bits. The functions
+/// below work in it and round once at the end.
+#[derive(Clone, Copy)]
+struct Wide(f64, f64);
+
+const LN2: Wide = Wide(core::f64::consts::LN_2, 2.3190468138462996e-17);
+const LN10: Wide = Wide(core::f64::consts::LN_10, -2.1707562233822494e-16);
+/// Half of pi, in four parts.
+const HALF_PI: [f64; 4] = [
+    core::f64::consts::FRAC_PI_2,
+    6.123233995736766e-17,
+    -1.4973849048591698e-33,
+    5.562271104316826e-50,
+];
+
+/// `a + b` exactly.
+fn sum(a: f64, b: f64) -> Wide {
+    let total = a + b;
+    let part = total - a;
+    Wide(total, (a - (total - part)) + (b - part))
+}
+
+/// `a * b` exactly (Dekker), for factors below about 1e150.
+fn product(a: f64, b: f64) -> Wide {
+    let halves = |x: f64| {
+        let scaled = 134_217_729.0 * x;
+        let high = scaled - (scaled - x);
+        (high, x - high)
+    };
+    let ((a1, a2), (b1, b2)) = (halves(a), halves(b));
+    let total = a * b;
+    Wide(total, ((a1 * b1 - total) + a1 * b2 + a2 * b1) + a2 * b2)
+}
+
+impl Wide {
+    fn round(self) -> f64 {
+        self.0 + self.1
+    }
+
+    fn plus(self, other: Wide) -> Wide {
+        let high = sum(self.0, other.0);
+        let low = sum(self.1, other.1);
+        let high = sum(high.0, high.1 + low.0);
+        sum(high.0, high.1 + low.1)
+    }
+
+    fn times(self, other: Wide) -> Wide {
+        let high = product(self.0, other.0);
+        sum(high.0, high.1 + (self.0 * other.1 + self.1 * other.0))
+    }
+
+    fn scaled(self, factor: f64) -> Wide {
+        self.times(Wide(factor, 0.0))
+    }
+
+    fn negated(self) -> Wide {
+        Wide(-self.0, -self.1)
+    }
+
+    fn over(self, other: Wide) -> Wide {
+        let first = self.0 / other.0;
+        let rest = self.plus(other.scaled(-first));
+        let second = rest.0 / other.0;
+        let rest = rest.plus(other.scaled(-second));
+        sum(first, second).plus(Wide(rest.0 / other.0, 0.0))
+    }
+
+    fn sqrt(self) -> Wide {
+        let root = sqrt(self.0);
+        if root == 0.0 {
+            return Wide(0.0, 0.0);
+        }
+        let rest = self.plus(product(root, root).negated());
+        sum(root, rest.0 / (2.0 * root))
+    }
+}
+
+/// `value * 2^exponent`; two steps, so that tiny results round once.
+fn scale(value: f64, exponent: i32) -> f64 {
+    let half = exponent / 2;
+    value * pow2(half) * pow2(exponent - half)
+}
+
+/// `e^x` as a number near 1 and a power of two, for `|x|` below 800.
+fn exp_wide(x: Wide) -> (Wide, i32) {
+    let k = round(x.0 / LN2.0);
+    let r = x
+        .plus(product(-k, LN2.0))
+        .plus(Wide(-k * LN2.1, -k * 5.707708438416212e-34));
+    // 1 + r (1 + r/2 (1 + r/3 (…))): the inner terms need no extra bits.
+    let mut inner = 1.0;
+    for n in (12..26).rev() {
+        inner = 1.0 + inner * r.0 / f64::from(n);
+    }
+    let mut total = Wide(inner, 0.0);
+    for n in (1..12).rev() {
+        total = Wide(1.0, 0.0).plus(total.times(r).over(Wide(f64::from(n), 0.0)));
+    }
+    (total, k as i32)
+}
+
+/// The whole of [`exp_wide`], for small `|x|`.
+fn small_exp(x: f64) -> Wide {
+    let (value, k) = exp_wide(Wide(x, 0.0));
+    Wide(scale(value.0, k), scale(value.1, k))
+}
+
+/// The logarithm of a positive finite number.
+fn ln_wide(x: Wide) -> Wide {
+    // x = m * 2^e with m around 1.
+    let (tiny, first) = if x.0 < f64::MIN_POSITIVE {
+        (54, x.0 * pow2(54))
+    } else {
+        (0, x.0)
+    };
+    let mut e = ((first.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    if scale(first, -e) > core::f64::consts::SQRT_2 {
+        e += 1;
+    }
+    let m = Wide(scale(first, -e), scale(x.1, tiny - e));
+    e -= tiny;
+    let z = m.plus(Wide(-1.0, 0.0));
+    let log = if abs(z.0) < 1.0e-6 {
+        let square = z.times(z);
+        let low = square.0 * z.0 / 3.0 - square.0 * square.0 / 4.0;
+        z.plus(square.scaled(-0.5)).plus(Wide(low, 0.0))
+    } else {
+        // A first answer from the series of atanh, then one Newton step.
+        let ratio = z.0 / (m.0 + 1.0);
+        let square = ratio * ratio;
+        let mut series = 0.0;
+        for n in (0..12).rev() {
+            series = series * square + 1.0 / f64::from(2 * n + 1);
+        }
+        let guess = 2.0 * ratio * series;
+        let error = m.times(small_exp(-guess)).plus(Wide(-1.0, 0.0));
+        let square = error.0 * error.0 / 2.0;
+        Wide(guess, 0.0).plus(error).plus(Wide(-square, 0.0))
+    };
+    if e == 0 {
+        return log;
+    }
+    LN2.scaled(f64::from(e)).plus(log)
+}
+
+/// Sine and cosine of a finite number.
+fn sin_cos_wide(x: Wide) -> (Wide, Wide) {
+    let mut turns = 0i64;
+    let mut r = x;
+    // A second round is needed only when the first quotient is huge.
+    // shortcut: past 2^53 the angle keeps no digits; it needs 1200 bits of pi.
+    for _ in 0..3 {
+        let k = round(r.0 / HALF_PI[0]);
+        if k == 0.0 {
+            break;
+        }
+        turns = turns.wrapping_add(k as i64);
+        for part in HALF_PI {
+            r = r.plus(product(-k, part));
+        }
+    }
+    let square = r.times(r);
+    // 1 - z/(a(a+1)) (1 - z/((a+2)(a+3)) (…))
+    let series = |start: i32| {
+        let mut inner = 1.0;
+        for n in (6..12).rev() {
+            let a = start + 2 * n;
+            inner = 1.0 - inner * square.0 / f64::from(a * (a + 1));
+        }
+        let mut total = Wide(inner, 0.0);
+        for n in (0..6).rev() {
+            let a = start + 2 * n;
+            let term = total.times(square).over(Wide(f64::from(a * (a + 1)), 0.0));
+            total = Wide(1.0, 0.0).plus(term.negated());
+        }
+        total
+    };
+    let (sin, cos) = (series(2).times(r), series(1));
+    match turns & 3 {
+        0 => (sin, cos),
+        1 => (cos, sin.negated()),
+        2 => (sin.negated(), cos.negated()),
+        _ => (cos.negated(), sin),
+    }
+}
+
+// -------------------------------------------------------------- functions
+
 /// `e^value`.
 pub fn exp(value: f64) -> f64 {
     if value.is_nan() {
-        return f64::NAN;
+        return value;
     }
-    if value == f64::INFINITY {
+    if value > 710.0 {
         return f64::INFINITY;
     }
-    if value == f64::NEG_INFINITY {
+    if value < -746.0 {
         return 0.0;
     }
-    if value > 709.0 {
-        return f64::INFINITY;
+    let (result, k) = exp_wide(Wide(value, 0.0));
+    scale(result.round(), k)
+}
+
+pub fn expm1(value: f64) -> f64 {
+    if value.is_nan() || abs(value) < 1.0e-9 {
+        return value + value * value / 2.0;
     }
-    if value < -745.0 {
-        return 0.0;
+    if value > 40.0 {
+        return exp(value);
     }
-    let scaled = value / LN2;
-    let k = round(scaled);
-    let remainder = value - k * LN2;
-    // Taylor series for the small remainder.
-    let mut term = 1.0f64;
-    let mut sum = 1.0f64;
-    for n in 1..24 {
-        term *= remainder / n as f64;
-        sum += term;
+    if value < -40.0 {
+        return -1.0;
     }
-    sum * pow2(k as i32)
+    small_exp(value).plus(Wide(-1.0, 0.0)).round()
+}
+
+/// `e^x` and `e^-x`, for `|x|` up to 40.
+fn both_exps(value: f64) -> (Wide, Wide) {
+    let up = small_exp(value);
+    (up, Wide(1.0, 0.0).over(up))
+}
+
+pub fn sinh(value: f64) -> f64 {
+    let size = abs(value);
+    if value.is_nan() || size < 1.0e-9 {
+        return value;
+    }
+    if size > 40.0 {
+        return (half_exp(size)).copysign(value);
+    }
+    let (up, down) = both_exps(value);
+    up.plus(down.negated()).round() / 2.0
+}
+
+pub fn cosh(value: f64) -> f64 {
+    let size = abs(value);
+    if value.is_nan() || size > 40.0 {
+        return half_exp(size);
+    }
+    let (up, down) = both_exps(value);
+    up.plus(down).round() / 2.0
+}
+
+/// `e^x / 2`, which may fit where `e^x` does not.
+fn half_exp(value: f64) -> f64 {
+    if value.is_nan() || value > 711.0 {
+        return value * f64::INFINITY;
+    }
+    let (result, k) = exp_wide(Wide(value, 0.0));
+    scale(result.round(), k - 1)
+}
+
+pub fn tanh(value: f64) -> f64 {
+    let size = abs(value);
+    if value.is_nan() || size < 1.0e-9 {
+        return value;
+    }
+    if size > 40.0 {
+        return 1.0f64.copysign(value);
+    }
+    let (up, down) = both_exps(value);
+    up.plus(down.negated()).over(up.plus(down)).round()
+}
+
+/// The answer of every logarithm at the ends of its domain.
+fn ln_edge(value: f64) -> Option<f64> {
+    if value.is_nan() || value < 0.0 {
+        Some(f64::NAN)
+    } else if value == 0.0 {
+        Some(f64::NEG_INFINITY)
+    } else {
+        value.is_infinite().then_some(value)
+    }
 }
 
 /// Natural logarithm.
 pub fn ln(value: f64) -> f64 {
-    if value.is_nan() || value < 0.0 {
+    ln_edge(value).unwrap_or_else(|| ln_wide(Wide(value, 0.0)).round())
+}
+
+pub fn log2(value: f64) -> f64 {
+    ln_edge(value).unwrap_or_else(|| ln_wide(Wide(value, 0.0)).over(LN2).round())
+}
+
+pub fn log10(value: f64) -> f64 {
+    ln_edge(value).unwrap_or_else(|| ln_wide(Wide(value, 0.0)).over(LN10).round())
+}
+
+pub fn log1p(value: f64) -> f64 {
+    if abs(value) < 1.0e-9 {
+        return value - value * value / 2.0;
+    }
+    ln_edge(1.0 + value).unwrap_or_else(|| ln_wide(sum(1.0, value)).round())
+}
+
+pub fn asinh(value: f64) -> f64 {
+    let size = abs(value);
+    if !value.is_finite() || size < 1.0e-9 {
+        return value;
+    }
+    let wide = Wide(size, 0.0);
+    let log = if size > 1.0e18 {
+        ln_wide(wide).plus(LN2)
+    } else {
+        ln_wide(wide.plus(product(size, size).plus(Wide(1.0, 0.0)).sqrt()))
+    };
+    log.round().copysign(value)
+}
+
+pub fn acosh(value: f64) -> f64 {
+    if value.is_nan() || value < 1.0 {
         return f64::NAN;
     }
-    if value == 0.0 {
-        return f64::NEG_INFINITY;
+    if value > 1.0e18 {
+        return ln_edge(value).unwrap_or_else(|| ln_wide(Wide(value, 0.0)).plus(LN2).round());
     }
-    if value == f64::INFINITY {
-        return f64::INFINITY;
+    let root = product(value, value).plus(Wide(-1.0, 0.0)).sqrt();
+    ln_wide(root.plus(Wide(value, 0.0))).round()
+}
+
+pub fn atanh(value: f64) -> f64 {
+    let size = abs(value);
+    if value.is_nan() || size > 1.0 {
+        return f64::NAN;
     }
-    let mut mantissa = value;
-    let mut exponent = 0i32;
-    while mantissa >= 2.0 {
-        mantissa *= 0.5;
-        exponent += 1;
+    if size == 1.0 {
+        return value * f64::INFINITY;
     }
-    while mantissa < 1.0 {
-        mantissa *= 2.0;
-        exponent -= 1;
+    if size < 1.0e-9 {
+        return value;
     }
-    // ln(m) = 2 * atanh((m - 1) / (m + 1))
-    let z = (mantissa - 1.0) / (mantissa + 1.0);
-    let z2 = z * z;
-    let mut term = z;
-    let mut sum = z;
-    for n in 1..20 {
-        term *= z2;
-        sum += term / (2 * n + 1) as f64;
-    }
-    2.0 * sum + exponent as f64 * LN2
+    ln_wide(sum(1.0, value).over(sum(1.0, -value))).round() / 2.0
 }
 
 /// `base^exponent`, with the special cases the language defines.
 pub fn pow(base: f64, exponent: f64) -> f64 {
-    if exponent.is_nan() {
-        return f64::NAN;
-    }
     if exponent == 0.0 {
         return 1.0;
     }
-    if base.is_nan() {
+    if exponent.is_nan() || base.is_nan() {
         return f64::NAN;
     }
     if exponent == 1.0 {
         return base;
     }
-    if exponent == f64::INFINITY {
-        let magnitude = abs(base);
-        return if magnitude > 1.0 {
-            f64::INFINITY
-        } else if magnitude < 1.0 {
-            0.0
-        } else {
-            f64::NAN
-        };
-    }
-    if exponent == f64::NEG_INFINITY {
-        let magnitude = abs(base);
-        return if magnitude > 1.0 {
-            0.0
-        } else if magnitude < 1.0 {
-            f64::INFINITY
-        } else {
-            f64::NAN
-        };
-    }
-    if base == 0.0 {
-        return if exponent > 0.0 { 0.0 } else { f64::INFINITY };
-    }
-    let integral_exponent = trunc(exponent) == exponent && abs(exponent) <= 1024.0;
-    if integral_exponent {
-        let mut result = 1.0f64;
-        let mut factor = base;
-        let mut remaining = abs(exponent) as i64;
-        while remaining > 0 {
-            if remaining & 1 == 1 {
-                result *= factor;
-            }
-            factor *= factor;
-            remaining >>= 1;
+    let size = abs(base);
+    if exponent.is_infinite() {
+        if size == 1.0 {
+            return f64::NAN;
         }
-        return if exponent < 0.0 { 1.0 / result } else { result };
+        return if (size > 1.0) == (exponent > 0.0) {
+            f64::INFINITY
+        } else {
+            0.0
+        };
     }
-    if base < 0.0 {
+    if exponent == 2.0 {
+        return base * base;
+    }
+    let integral = trunc(exponent) == exponent;
+    let odd = integral && abs(exponent) < EXACT_INTEGER_LIMIT && exponent as i64 & 1 == 1;
+    let sign = if odd { 1.0f64.copysign(base) } else { 1.0 };
+    if size == 0.0 || size.is_infinite() {
+        let huge = (size == 0.0) == (exponent < 0.0);
+        return sign * if huge { f64::INFINITY } else { 0.0 };
+    }
+    if base < 0.0 && !integral {
         return f64::NAN;
     }
-    exp(exponent * ln(base))
+    // Small whole powers of whole numbers are exact.
+    if integral && exponent > 0.0 && exponent <= 53.0 && trunc(size) == size {
+        let mut result = 1.0;
+        for _ in 0..exponent as u32 {
+            result *= size;
+            if result > EXACT_INTEGER_LIMIT {
+                break;
+            }
+        }
+        if result <= EXACT_INTEGER_LIMIT {
+            return sign * result;
+        }
+    }
+    let log = ln_wide(Wide(size, 0.0));
+    let rough = log.0 * exponent;
+    if rough > 710.0 {
+        return sign * f64::INFINITY;
+    }
+    if rough < -746.0 {
+        return sign * 0.0;
+    }
+    let (result, k) = exp_wide(log.scaled(exponent));
+    sign * scale(result.round(), k)
 }
 
-/// `a % b` with the sign of the dividend.
+/// `a % b` with the sign of the dividend, exactly.
 pub fn modulo(left: f64, right: f64) -> f64 {
-    if right == 0.0 || left.is_nan() || right.is_nan() || left.is_infinite() {
+    if right == 0.0 || right.is_nan() || !left.is_finite() {
         return f64::NAN;
     }
-    if right.is_infinite() {
+    let (a, b) = (abs(left), abs(right));
+    if a < b {
         return left;
     }
-    left - trunc(left / right) * right
+    let parts = |value: f64| {
+        let bits = value.to_bits();
+        let fraction = bits & ((1 << 52) - 1);
+        match (bits >> 52) as i32 {
+            0 => (fraction, 1),
+            exponent => (fraction | (1 << 52), exponent),
+        }
+    };
+    let ((mut rest, high), (divisor, low)) = (parts(a), parts(b));
+    let mut shift = high - low;
+    rest %= divisor;
+    while shift > 0 && rest != 0 {
+        let step = shift.min(11);
+        rest = (rest << step) % divisor;
+        shift -= step;
+    }
+    scale(rest as f64, low - 1075).copysign(left)
 }
 
 pub fn hypot(left: f64, right: f64) -> f64 {
-    let largest = if abs(left) > abs(right) {
-        abs(left)
-    } else {
-        abs(right)
-    };
+    let largest = abs(left).max(abs(right));
     if largest == 0.0 {
         return 0.0;
     }
@@ -259,59 +546,76 @@ pub fn hypot(left: f64, right: f64) -> f64 {
     largest * sqrt(a * a + b * b)
 }
 
+/// Whether an angle is its own sine: too small, or not a number at all.
+fn is_tiny(value: f64) -> bool {
+    abs(value) < 1.0e-9
+}
+
 pub fn sin(value: f64) -> f64 {
-    if value.is_nan() || value.is_infinite() {
+    if !value.is_finite() {
         return f64::NAN;
     }
-    let turns = round(value / (2.0 * PI));
-    let x = value - turns * 2.0 * PI;
-    let mut term = x;
-    let mut sum = x;
-    let mut n = 1;
-    while n < 18 {
-        term *= -x * x / (((2 * n) * (2 * n + 1)) as f64);
-        sum += term;
-        n += 1;
+    if is_tiny(value) {
+        return value;
     }
-    sum
+    sin_cos_wide(Wide(value, 0.0)).0.round()
 }
 
 pub fn cos(value: f64) -> f64 {
-    sin(value + PI / 2.0)
+    if !value.is_finite() {
+        return f64::NAN;
+    }
+    sin_cos_wide(Wide(value, 0.0)).1.round()
 }
 
 /// `cos` is never exactly zero for a finite `f64`, so this never divides by
 /// zero: `tan(PI / 2)` is a huge finite number, as in other engines.
 pub fn tan(value: f64) -> f64 {
-    sin(value) / cos(value)
-}
-
-/// Arc tangent: reflection to [0, 1], two half-angle reductions to
-/// |x| <= tan(PI / 16), then the alternating Taylor series.
-pub fn atan(value: f64) -> f64 {
-    if value.is_nan() {
+    if !value.is_finite() {
         return f64::NAN;
     }
-    if value < 0.0 {
-        return -atan(-value);
+    if is_tiny(value) {
+        return value;
     }
-    if value > 1.0 {
-        return PI / 2.0 - atan(1.0 / value);
-    }
-    let mut x = value;
+    let (sin, cos) = sin_cos_wide(Wide(value, 0.0));
+    sin.over(cos).round()
+}
+
+/// The angle of the point (x, y) with `x >= 0`, `y > 0` and sizes near 1.
+fn angle(y: Wide, x: Wide) -> Wide {
+    // A first answer: two half angles, then the series; then a Newton step.
+    let (small, large) = if y.0 > x.0 { (x.0, y.0) } else { (y.0, x.0) };
+    let mut t = small / large;
     for _ in 0..2 {
-        x /= 1.0 + sqrt(1.0 + x * x);
+        t /= 1.0 + sqrt(1.0 + t * t);
     }
-    let square = x * x;
-    let mut power = x;
-    let mut sum = x;
-    let mut n = 1;
-    while n < 30 {
-        power *= -square;
-        sum += power / (2 * n + 1) as f64;
-        n += 1;
+    let square = t * t;
+    let mut series = 0.0;
+    for n in (0..14).rev() {
+        series = 1.0 / f64::from(2 * n + 1) - series * square;
     }
-    4.0 * sum
+    let mut guess = 4.0 * t * series;
+    if y.0 > x.0 {
+        guess = HALF_PI[0] - guess;
+    }
+    let (sin, cos) = sin_cos_wide(Wide(guess, 0.0));
+    let across = y.times(cos).plus(x.times(sin).negated());
+    let along = x.times(cos).plus(y.times(sin));
+    Wide(guess, 0.0).plus(across.over(along))
+}
+
+/// Arc tangent.
+pub fn atan(value: f64) -> f64 {
+    let size = abs(value);
+    if value.is_nan() || size < 1.0e-9 {
+        return value;
+    }
+    if size > 1.0e18 {
+        return HALF_PI[0].copysign(value);
+    }
+    angle(Wide(size, 0.0), Wide(1.0, 0.0))
+        .round()
+        .copysign(value)
 }
 
 /// `Math.atan2(y, x)`, quadrant by quadrant (ECMAScript 21.3.2.9).
@@ -319,67 +623,77 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     if y.is_nan() || x.is_nan() {
         return f64::NAN;
     }
-    let sign = if y.is_sign_negative() { -1.0 } else { 1.0 };
-    if y == 0.0 {
-        return if x > 0.0 || (x == 0.0 && x.is_sign_positive()) {
-            y
+    let left = x.is_sign_negative();
+    let result = if y == 0.0 {
+        if left { PI } else { 0.0 }
+    } else if x == 0.0 {
+        HALF_PI[0]
+    } else if y.is_infinite() && x.is_infinite() {
+        if left { 0.75 * PI } else { 0.25 * PI }
+    } else {
+        let ratio = abs(y) / abs(x);
+        if ratio > 1.0e18 {
+            HALF_PI[0]
+        } else if ratio < 1.0e-18 {
+            if left { PI } else { ratio }
         } else {
-            sign * PI
-        };
-    }
-    if x == 0.0 {
-        return sign * PI / 2.0;
-    }
-    if y.is_infinite() {
-        return sign
-            * if x.is_infinite() {
-                if x > 0.0 { PI / 4.0 } else { 3.0 * PI / 4.0 }
+            // The same power of two for both keeps the products in range.
+            let e = ((abs(x).to_bits() >> 52) & 0x7ff) as i32 - 1023;
+            let near = angle(Wide(scale(abs(y), -e), 0.0), Wide(scale(abs(x), -e), 0.0));
+            if left {
+                let half = Wide(2.0 * HALF_PI[0], 2.0 * HALF_PI[1]);
+                half.plus(near.negated()).round()
             } else {
-                PI / 2.0
-            };
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { sign * 0.0 } else { sign * PI };
-    }
-    let angle = atan(y / x);
-    if x > 0.0 { angle } else { angle + sign * PI }
+                near.round()
+            }
+        }
+    };
+    result.copysign(y)
+}
+
+/// The other side of a right triangle with hypotenuse 1.
+fn other_side(value: f64) -> Wide {
+    sum(1.0, -value).times(sum(1.0, value)).sqrt()
 }
 
 pub fn asin(value: f64) -> f64 {
-    if !(-1.0..=1.0).contains(&value) {
+    let size = abs(value);
+    if value.is_nan() || size > 1.0 {
         return f64::NAN;
     }
-    atan2(value, sqrt(1.0 - value * value))
+    if size < 1.0e-9 {
+        return value;
+    }
+    angle(Wide(size, 0.0), other_side(size))
+        .round()
+        .copysign(value)
 }
 
 pub fn acos(value: f64) -> f64 {
-    if !(-1.0..=1.0).contains(&value) {
+    if value.is_nan() || abs(value) > 1.0 {
         return f64::NAN;
     }
-    atan2(sqrt(1.0 - value * value), value)
+    let side = other_side(value);
+    if side.0 == 0.0 {
+        return if value > 0.0 { 0.0 } else { PI };
+    }
+    let near = angle(side, Wide(abs(value), 0.0));
+    if value < 0.0 {
+        let half = Wide(2.0 * HALF_PI[0], 2.0 * HALF_PI[1]);
+        half.plus(near.negated()).round()
+    } else {
+        near.round()
+    }
 }
 
-/// Cube root, exact sign, refined with one Newton step.
+/// Cube root.
 pub fn cbrt(value: f64) -> f64 {
-    if value == 0.0 || value.is_nan() || value.is_infinite() {
+    if value == 0.0 || !value.is_finite() {
         return value;
     }
-    let a = abs(value);
-    let mut root = pow(a, 1.0 / 3.0);
-    root -= (root * root * root - a) / (3.0 * root * root);
-    if value < 0.0 { -root } else { root }
-}
-
-/// Logarithm in `base`, snapped to the integer when `base^n` is exact
-/// (`log2(8)` is 3, not 2.9999999999999996).
-pub fn log_base(value: f64, base: f64) -> f64 {
-    let result = ln(value) / ln(base);
-    let nearest = round(result);
-    if result.is_finite() && abs(result - nearest) < 1.0e-9 && pow(base, nearest) == value {
-        nearest
-    } else {
-        result
-    }
+    let third = ln_wide(Wide(abs(value), 0.0)).over(Wide(3.0, 0.0));
+    let (result, k) = exp_wide(third);
+    scale(result.round(), k).copysign(value)
 }
 
 #[cfg(test)]

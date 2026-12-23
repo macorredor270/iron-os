@@ -32,6 +32,17 @@ struct Scope {
     is_env: bool,
     /// Something in this function reads its `arguments`.
     uses_arguments: bool,
+    /// The object of a `with` whose properties are names here.
+    with: Option<With>,
+}
+
+#[derive(Clone)]
+struct With {
+    /// The variable that holds the object.
+    variable: String,
+    /// The object stands for the names around a direct `eval`, not for a
+    /// `with` of the page: functions found in it get no `this`.
+    is_eval: bool,
 }
 
 struct LoopContext {
@@ -138,10 +149,26 @@ impl Compiler {
         Compiler::compile_with(program, BTreeMap::new(), has_use_strict(&program.body))
     }
 
+    /// The code of a direct `eval`. The global `scope` holds an object with
+    /// the names it sees.
+    pub fn compile_eval(program: &Program, scope: &str) -> Result<Chunk, JsError> {
+        let strict = has_use_strict(&program.body);
+        Compiler::compile_in(program, BTreeMap::new(), strict, Some(scope))
+    }
+
     fn compile_with(
         program: &Program,
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
+    ) -> Result<Chunk, JsError> {
+        Compiler::compile_in(program, imports, strict, None)
+    }
+
+    fn compile_in(
+        program: &Program,
+        imports: BTreeMap<String, (usize, Option<String>)>,
+        strict: bool,
+        scope: Option<&str>,
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
         compiler.imports = imports;
@@ -154,6 +181,7 @@ impl Compiler {
             is_function: true,
             is_env: false,
             uses_arguments: false,
+            with: None,
         });
         // Slot 0 is `this`, as in a function: at the top level of a classic
         // script it is the page's `window` (set by the host through
@@ -165,6 +193,11 @@ impl Compiler {
             compiler.chunk.push(Op::DeclareGlobal(index));
         }
         compiler.slot_count = 1;
+        if let Some(scope) = scope {
+            let index = compiler.chunk.string(scope);
+            compiler.chunk.push(Op::GetGlobal(index));
+            compiler.enter_with(true);
+        }
         compiler.statements(&program.body)?;
         if let Some(slot) = compiler.program_result {
             compiler.chunk.push(Op::GetLocal(slot));
@@ -187,6 +220,7 @@ impl Compiler {
             is_function: false,
             is_env: false,
             uses_arguments: false,
+            with: None,
         });
     }
 
@@ -357,6 +391,7 @@ impl Compiler {
             is_function: false,
             is_env: true,
             uses_arguments: false,
+            with: None,
         });
     }
 
@@ -368,6 +403,7 @@ impl Compiler {
             is_function: true,
             is_env: false,
             uses_arguments: false,
+            with: None,
         });
     }
 
@@ -431,6 +467,120 @@ impl Compiler {
             }
         }
         Resolved::Global
+    }
+
+    /// Makes the object on the stack the `with` object of the current scope.
+    fn enter_with(&mut self, is_eval: bool) {
+        let variable = alloc::format!(" with{}", self.scopes.len());
+        let slot = self.declare(&variable);
+        self.chunk.push(Op::SetLocal(slot));
+        self.chunk.push(Op::Pop);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.with = Some(With { variable, is_eval });
+        }
+    }
+
+    /// The `with` objects that may have `name`, before its own declaration.
+    fn withs(&self, name: &str) -> Vec<With> {
+        let mut found = Vec::new();
+        if name.starts_with([' ', '@']) {
+            return found;
+        }
+        let hidden = matches!(name, "this" | "new.target");
+        for scope in self.scopes.iter().rev() {
+            if let Some(with) = &scope.with
+                && (with.is_eval || !hidden)
+            {
+                found.push(with.clone());
+                if hidden {
+                    break;
+                }
+            }
+            if scope.names.iter().any(|(own, _)| own == name) {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Emits `hit` for the first `with` object that has `name`, or else `miss`.
+    /// Both leave one value more or the same on the stack.
+    // shortcut: no `Symbol.unscopables`; add it if a page uses `with` on arrays.
+    fn through_withs(
+        &mut self,
+        name: &str,
+        mut hit: impl FnMut(&mut Compiler, &With, u32),
+        miss: impl FnOnce(&mut Compiler),
+    ) {
+        let mut ends = Vec::new();
+        for with in self.withs(name) {
+            let key = self.chunk.string(name);
+            self.chunk.push(Op::Const(key));
+            self.load_with(&with);
+            self.chunk.push(Op::In);
+            let next = self.chunk.emit_jump(Op::JumpIfFalse(0));
+            self.chunk.push(Op::Pop);
+            hit(self, &with, key);
+            ends.push(self.chunk.emit_jump(Op::Jump(0)));
+            self.chunk.patch_jump(next);
+            self.chunk.push(Op::Pop);
+        }
+        miss(self);
+        for end in ends {
+            self.chunk.patch_jump(end);
+        }
+    }
+
+    fn load_with(&mut self, with: &With) {
+        let resolved = self.resolve(&with.variable);
+        self.load_plain(&resolved, &with.variable);
+    }
+
+    /// Reads a property of a `with` object; with `method`, over its `this`.
+    fn read_with(&mut self, with: &With, key: u32, method: bool) {
+        if method && with.is_eval {
+            self.chunk.push(Op::Undefined);
+        }
+        self.load_with(with);
+        if method && !with.is_eval {
+            self.chunk.push(Op::Dup);
+        }
+        self.chunk.push(Op::Const(key));
+        self.chunk.push(Op::GetProp);
+    }
+
+    /// `eval(…)`, whose code sees the names around the call: each one goes with
+    /// a pair of functions that read and write it.
+    fn direct_eval(&mut self, args: &[Argument]) -> Result<(), JsError> {
+        let mut names: Vec<&str> = Vec::new();
+        for scope in &self.scopes[usize::from(self.scopes[0].with.is_none())..] {
+            for (name, _) in &scope.names {
+                if !name.starts_with([' ', '@']) && !names.contains(&name.as_str()) {
+                    names.push(name);
+                }
+            }
+        }
+        names.extend(self.imports.keys().map(String::as_str));
+        let mut source = String::from("({'this':[()=>this],");
+        for name in names {
+            match name {
+                "this" | "new.target" => {}
+                "arguments" => source.push_str("arguments:[()=>arguments],"),
+                name => source.push_str(&alloc::format!(
+                    "{name}:[()=>{name},$iron_v=>{name}=$iron_v],"
+                )),
+            }
+        }
+        source.push_str("})");
+        let table = crate::parser::parse(&source)?;
+        let index = self.chunk.string("$iron_eval");
+        self.chunk.push(Op::GetGlobal(index));
+        if let Some(Stmt::Expr(table)) = table.body.first() {
+            self.expression(table)?;
+        }
+        let count = self.arguments(args)?.unwrap_or(1);
+        self.chunk.push(Op::Call(count + 1));
+        Ok(())
     }
 
     // -------------------------------------------------------------- statements
@@ -535,21 +685,24 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Expr(expr) => {
-                if self.scopes.len() > 1 {
+                // The value of a script, which `eval` returns.
+                // shortcut: a statement inside a loop does not count.
+                let completes = self.env_layers == 0
+                    && self.loops.is_empty()
+                    && !self.scopes[1..].iter().any(|scope| scope.is_function);
+                if !completes {
                     return self.effect(expr);
                 }
                 self.expression(expr)?;
-                if self.scopes.len() == 1 {
-                    let slot = match self.program_result {
-                        Some(slot) => slot,
-                        None => {
-                            let slot = self.temporary();
-                            self.program_result = Some(slot);
-                            slot
-                        }
-                    };
-                    self.chunk.push(Op::SetLocal(slot));
-                }
+                let slot = match self.program_result {
+                    Some(slot) => slot,
+                    None => {
+                        let slot = self.temporary();
+                        self.program_result = Some(slot);
+                        slot
+                    }
+                };
+                self.chunk.push(Op::SetLocal(slot));
                 self.chunk.push(Op::Pop);
                 Ok(())
             }
@@ -827,11 +980,12 @@ impl Compiler {
                 Ok(())
             }
             Stmt::With { object, body } => {
-                // The body sees the globals of the object through the ordinary
-                // global lookup; a full `with` scope is out of scope here.
                 self.expression(object)?;
-                self.chunk.push(Op::Pop);
-                self.statement(body)
+                self.push_block();
+                self.enter_with(false);
+                self.statement(body)?;
+                self.pop_scope();
+                Ok(())
             }
         }
     }
@@ -1060,6 +1214,21 @@ impl Compiler {
     /// Store the value on top of the stack into `name`, leaving it there. At
     /// script level the binding is a global, so it outlives the script.
     fn store_binding(&mut self, name: &str) {
+        self.through_withs(name, Compiler::write_with, |this| this.bind(name));
+    }
+
+    /// Writes the value on the stack to a `with` object, leaving it there.
+    fn write_with(&mut self, with: &With, key: u32) {
+        let value = self.temporary();
+        self.chunk.push(Op::SetLocal(value));
+        self.chunk.push(Op::Pop);
+        self.load_with(with);
+        self.chunk.push(Op::Const(key));
+        self.chunk.push(Op::GetLocal(value));
+        self.chunk.push(self.set_prop_op());
+    }
+
+    fn bind(&mut self, name: &str) {
         if let Some(resolved) = self.resolve_here(name) {
             self.store_slot(&resolved, name);
             for scope in self.scopes.iter_mut().rev() {
@@ -1105,12 +1274,7 @@ impl Compiler {
 
     /// An expression whose value, when it is a nameless function, takes `name`.
     fn named(&mut self, value: &Expr, name: &str) -> Result<(), JsError> {
-        let nameless = match value {
-            Expr::Function(function) => function.name.is_none(),
-            Expr::Class(class) => class.name.is_none(),
-            _ => false,
-        };
-        self.pending_name = nameless.then(|| String::from(name));
+        self.pending_name = nameless(value).then(|| String::from(name));
         self.expression(value)
     }
 
@@ -1804,7 +1968,12 @@ impl Compiler {
                             self.push_prop_key(key)?;
                             match name {
                                 Some(name) => self.named(value, name)?,
-                                None => self.expression(value)?,
+                                None => {
+                                    self.expression(value)?;
+                                    if matches!(key, PropKey::Computed(_)) && nameless(value) {
+                                        self.chunk.push(Op::NameFunction(""));
+                                    }
+                                }
                             }
                             self.chunk.push(Op::ObjectSet);
                         }
@@ -1869,8 +2038,14 @@ impl Compiler {
                     && matches!(self.resolve(name), Resolved::Global)) =>
             {
                 if let Expr::Ident(name) = &**arg {
-                    let index = self.chunk.string(name);
-                    self.chunk.push(Op::GetGlobalOrUndefined(index));
+                    self.through_withs(
+                        name,
+                        |this, with, key| this.read_with(with, key, false),
+                        |this| {
+                            let index = this.chunk.string(name);
+                            this.chunk.push(Op::GetGlobalOrUndefined(index));
+                        },
+                    );
                 }
                 self.chunk.push(Op::Typeof);
             }
@@ -1930,6 +2105,15 @@ impl Compiler {
                 self.chunk.push(Op::Pop);
                 self.expression(alternate)?;
                 self.chunk.patch_jump(to_end);
+            }
+            Expr::Call { callee, args, .. }
+                if matches!(&**callee, Expr::Ident(name) if name == "eval")
+                    && (self.scopes.len() > 1 || self.scopes[0].with.is_some())
+                    && !args.is_empty()
+                    && !args.iter().any(|arg| matches!(arg, Argument::Spread(_)))
+                    && matches!(self.resolve("eval"), Resolved::Global) =>
+            {
+                self.direct_eval(args)?;
             }
             Expr::Call {
                 callee,
@@ -2138,6 +2322,20 @@ impl Compiler {
             optional,
         } = callee
         else {
+            if let Expr::Ident(name) = callee
+                && !self.withs(name).is_empty()
+            {
+                let resolved = self.resolve(name);
+                self.through_withs(
+                    name,
+                    |this, with, key| this.read_with(with, key, true),
+                    |this| {
+                        this.chunk.push(Op::Undefined);
+                        this.load_plain(&resolved, name);
+                    },
+                );
+                return Ok(true);
+            }
             self.expression(callee)?;
             return Ok(false);
         };
@@ -2220,6 +2418,13 @@ impl Compiler {
             });
         }
         self.closure(function)?;
+        if matches!(key, PropKey::Computed(_)) {
+            self.chunk.push(Op::NameFunction(match kind {
+                MethodKind::Get => "get ",
+                MethodKind::Set => "set ",
+                _ => "",
+            }));
+        }
         self.chunk.push(match kind {
             MethodKind::Get => Op::DefineGetter(enumerable),
             MethodKind::Set => Op::DefineSetter(enumerable),
@@ -2425,6 +2630,14 @@ impl Compiler {
     }
 
     fn load_resolved(&mut self, resolved: &Resolved, name: &str) {
+        self.through_withs(
+            name,
+            |this, with, key| this.read_with(with, key, false),
+            |this| this.load_plain(resolved, name),
+        );
+    }
+
+    fn load_plain(&mut self, resolved: &Resolved, name: &str) {
         match resolved {
             Resolved::Local(slot) => {
                 self.chunk.push(Op::GetLocal(*slot));
@@ -2448,6 +2661,12 @@ impl Compiler {
     /// Assigns to a variable, unless it is constant.
     // shortcut: a script's constants are only known to that script.
     fn store_resolved(&mut self, resolved: &Resolved, name: &str) {
+        self.through_withs(name, Compiler::write_with, |this| {
+            this.store_plain(resolved, name);
+        });
+    }
+
+    fn store_plain(&mut self, resolved: &Resolved, name: &str) {
         let owner = self
             .scopes
             .iter()
@@ -2825,6 +3044,15 @@ fn binary_op(op: BinaryOp) -> Op {
 fn has_use_strict(body: &[Stmt]) -> bool {
     match body.first() {
         Some(Stmt::Expr(Expr::Str(text))) => text == "use strict",
+        _ => false,
+    }
+}
+
+/// Whether `value` is a function or class without a name of its own.
+fn nameless(value: &Expr) -> bool {
+    match value {
+        Expr::Function(function) => function.name.is_none(),
+        Expr::Class(class) => class.name.is_none(),
         _ => false,
     }
 }

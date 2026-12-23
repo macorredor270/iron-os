@@ -12,6 +12,7 @@ use crate::JsError;
 use crate::array::{integer, position};
 use crate::regex::{Match, Regex};
 use crate::stdlib::{argument, constructor, fail, is_callable, make_array, text_argument};
+use crate::units;
 use crate::value::{ObjId, Object, Proto, Value, is_space};
 use crate::vm::{Engine, NativeFn};
 
@@ -59,7 +60,7 @@ fn needle(engine: &mut Engine, args: &[Value]) -> Result<Vec<char>, JsError> {
     {
         return fail("TypeError: First argument must not be a regular expression");
     }
-    Ok(text_argument(engine, args, 0)?.chars().collect())
+    Ok(units::units(&text_argument(engine, args, 0)?).collect())
 }
 
 // ------------------------------------------------------------------- reading
@@ -79,7 +80,13 @@ fn code_at<const POINT: bool>(engine: &mut Engine, this: Value, args: &[Value]) 
     let at = integer(engine, args, 0, 0.0)?;
     let found = (at >= 0.0).then(|| engine.char_at(&text, at as usize));
     Ok(match found.flatten() {
-        Some(c) => Value::Number(f64::from(u32::from(c))),
+        Some(c) => {
+            let whole = POINT
+                .then(|| engine.char_at(&text, at as usize + 1))
+                .flatten()
+                .and_then(|next| units::pair(c, next));
+            Value::Number(f64::from(units::code_of(whole.unwrap_or(c))))
+        }
         None if POINT => Value::Undefined,
         None => Value::Number(f64::NAN),
     })
@@ -121,13 +128,13 @@ fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     }
     let chars = engine.chars_of(&text);
     let from = clamped(engine, args, 1, chars.len(), 0)?;
-    let needle: Vec<char> = needle.chars().collect();
+    let needle: Vec<char> = units::units(&needle).collect();
     found(seek(&chars, &needle, from))
 }
 
 fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let chars = this_chars(engine, &this)?;
-    let needle: Vec<char> = text_argument(engine, args, 0)?.chars().collect();
+    let needle: Vec<char> = units::units(&text_argument(engine, args, 0)?).collect();
     let last = match engine.number_of(&argument(args, 1))? {
         from if from.is_nan() => chars.len(),
         from => from.max(0.0) as usize,
@@ -196,7 +203,7 @@ fn split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         vec![Value::Str(text)]
     } else if separator.is_empty() {
         let mut buffer = [0; 4];
-        text.chars()
+        units::units(&text)
             .take(limit)
             .map(|c| Value::str(c.encode_utf8(&mut buffer)))
             .collect()
@@ -242,14 +249,15 @@ fn pad<const START: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> R
         Value::Undefined => String::from(" "),
         value => engine.text_of(&value)?,
     };
-    let missing = wanted - text.chars().count() as f64;
+    let missing = wanted - units::count(&text) as f64;
     if missing <= 0.0 || filler.is_empty() {
         return Ok(Value::Str(text));
     }
     if missing > MAX_TEXT as f64 {
         return fail("RangeError: Invalid string length");
     }
-    let filler: String = filler.chars().cycle().take(missing as usize).collect();
+    let filler: Vec<char> = units::units(&filler).collect();
+    let filler: String = filler.iter().cycle().take(missing as usize).collect();
     Ok(Value::str(&if START {
         filler + &text
     } else {
@@ -299,12 +307,13 @@ fn iterate(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
 }
 
 fn is_well_formed(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
-    this_text(engine, &this)?;
-    Ok(Value::Bool(true))
+    let text = this_text(engine, &this)?;
+    Ok(Value::Bool(units::is_well_formed(&text)))
 }
 
 fn to_well_formed(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
-    this_text(engine, &this).map(Value::Str)
+    let text = this_text(engine, &this)?;
+    Ok(Value::str(&units::well_formed(&text)))
 }
 
 // ------------------------------------------------------ accents and collation
@@ -556,7 +565,7 @@ fn replace<const ALL: bool>(engine: &mut Engine, this: Value, args: &[Value]) ->
         return Ok(result);
     }
     let text = this_text(engine, &this)?;
-    let needle: Vec<char> = text_argument(engine, args, 0)?.chars().collect();
+    let needle: Vec<char> = units::units(&text_argument(engine, args, 0)?).collect();
     let replacement = Replacement::of(engine, args)?;
     let chars = engine.chars_of(&text);
     let mut matches = Vec::new();
@@ -588,7 +597,7 @@ impl Replacement {
             return Ok(Replacement::Function(value));
         }
         let template = engine.text_of(&value)?;
-        Ok(Replacement::Template(template.chars().collect()))
+        Ok(Replacement::Template(units::units(&template).collect()))
     }
 }
 
@@ -956,18 +965,12 @@ fn make(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     Ok(text)
 }
 
-/// Takes UTF-16 units; a pair of surrogates makes one character.
 fn from_char_code(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
-    let mut units: Vec<u16> = Vec::with_capacity(args.len());
+    let mut codes = Vec::with_capacity(args.len());
     for value in args {
-        let code = Value::Number(engine.number_of(value)?).to_uint32(engine.heap());
-        match char::from_u32(code) {
-            // `charCodeAt` gives whole characters here, so they come back.
-            Some(c) => units.extend_from_slice(c.encode_utf16(&mut [0; 2])),
-            None => units.push(code as u16),
-        }
+        codes.push(Value::Number(engine.number_of(value)?).to_uint32(engine.heap()) & 0xffff);
     }
-    Ok(Value::str(&String::from_utf16_lossy(&units)))
+    Ok(Value::str(&units::from_codes(codes)))
 }
 
 fn from_code_point(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
@@ -980,7 +983,7 @@ fn from_code_point(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
                 engine.text_of(value)?
             ));
         }
-        text.push(char::from_u32(code as u32).unwrap_or('\u{fffd}'));
+        text.push(units::from_code(code as u32));
     }
     Ok(Value::str(&text))
 }

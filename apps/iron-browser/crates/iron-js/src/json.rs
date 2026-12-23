@@ -32,6 +32,9 @@ pub fn write_string(text: &str, out: &mut String) {
             control if (control as u32) < 0x20 => {
                 out.push_str(&format!("\\u{:04x}", control as u32));
             }
+            half if crate::units::code_of(half) != u32::from(half) => {
+                out.push_str(&format!("\\u{:04x}", crate::units::code_of(half)));
+            }
             other => out.push(other),
         }
     }
@@ -109,7 +112,7 @@ impl Writer {
             return Ok(true);
         }
         let is_array = match engine.heap().get(id) {
-            Some(Object::Array(_)) => true,
+            Some(Object::Array(_)) => !engine.heap().is_arguments(id),
             Some(Object::Function { .. } | Object::Native { .. } | Object::Symbol { .. }) => {
                 return Ok(false);
             }
@@ -339,8 +342,7 @@ impl Parser<'_> {
                             self.at = mark;
                         }
                     }
-                    // Strings are UTF-8 here: half a pair has no form.
-                    char::from_u32(code).unwrap_or('\u{fffd}')
+                    crate::units::from_code(code)
                 }
                 _ => {
                     self.at -= 1;

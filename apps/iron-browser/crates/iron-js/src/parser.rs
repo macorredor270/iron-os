@@ -426,7 +426,7 @@ impl Parser {
     }
 
     /// `for await (x of y)`, rewritten as a loop over `await iterator.next()`.
-    // shortcut: leaving early does not call the iterator's `return`.
+    /// Leaving early closes the iterator, which `@@open` tells.
     fn parse_for_await(&mut self) -> Result<Stmt, JsError> {
         self.bump();
         let before = self.functions;
@@ -454,6 +454,12 @@ impl Parser {
 
         let iterator = || Expr::Ident(String::from("@@it"));
         let step = || Expr::Ident(String::from("@@step"));
+        let open = || Expr::Ident(String::from("@@open"));
+        let set = |target, value| Expr::Assign {
+            op: AssignOp::Assign,
+            target: Box::new(target),
+            value: Box::new(value),
+        };
         let declare = |kind, name: &str, init| {
             Stmt::Var(VarDecl {
                 kind,
@@ -468,11 +474,10 @@ impl Parser {
             args: Vec::new(),
             optional: false,
         };
-        let advance = Expr::Assign {
-            op: AssignOp::Assign,
-            target: Box::new(step()),
-            value: Box::new(Expr::Await(Box::new(next))),
-        };
+        let advance = Expr::Sequence(vec![
+            set(open(), Expr::Bool(false)),
+            set(step(), Expr::Await(Box::new(next))),
+        ]);
         let value = Expr::Await(Box::new(property(step(), "value")));
         let bind = match (kind, pattern, target) {
             (Some(kind), Some(pattern), _) => Stmt::Var(VarDecl {
@@ -485,6 +490,7 @@ impl Parser {
             (_, _, Some(target)) => assign(target, value),
             _ => return Err(self.error("expected a binding")),
         };
+        let started = Stmt::Expr(set(open(), Expr::Bool(true)));
         Ok(Stmt::Block(vec![
             declare(
                 VarKind::Const,
@@ -492,16 +498,28 @@ impl Parser {
                 Some(call("$iron_async_iterator", vec![source])),
             ),
             declare(VarKind::Let, "@@step", None),
-            Stmt::While {
-                test: Expr::Unary {
-                    op: UnaryOp::Not,
-                    arg: Box::new(property(advance, "done")),
-                },
-                body: Box::new(if self.functions > before {
-                    fresh_block(vec![bind, body])
-                } else {
-                    Stmt::Block(vec![bind, body])
-                }),
+            declare(VarKind::Let, "@@open", None),
+            Stmt::Try {
+                block: vec![Stmt::While {
+                    test: Expr::Unary {
+                        op: UnaryOp::Not,
+                        arg: Box::new(property(advance, "done")),
+                    },
+                    body: Box::new(if self.functions > before {
+                        fresh_block(vec![started, bind, body])
+                    } else {
+                        Stmt::Block(vec![started, bind, body])
+                    }),
+                }],
+                handler: None,
+                finalizer: Some(vec![Stmt::If {
+                    test: open(),
+                    consequent: Box::new(Stmt::Expr(Expr::Await(Box::new(call(
+                        "$iron_async_close",
+                        vec![iterator()],
+                    ))))),
+                    alternate: None,
+                }]),
             },
         ]))
     }

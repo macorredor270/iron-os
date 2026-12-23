@@ -20,6 +20,7 @@ use core::any::Any;
 use crate::JsError;
 use crate::bytecode::{Chunk, Constant, LoopEnv, Op};
 use crate::math;
+use crate::units;
 use crate::value::{
     Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value,
     loose_equals, strict_equals,
@@ -447,7 +448,18 @@ impl Engine {
             return;
         };
         let object = *object;
-        for name in self.heap.own_names(self.global_object, true) {
+        let mut names = self.heap.own_names(self.global_object, true);
+        // Hidden from listings, but compiled code looks them up by name.
+        names.extend(
+            [
+                "$iron_async_iterator",
+                "$iron_async_close",
+                "$iron_eval",
+                "$iron_eval_in",
+            ]
+            .map(String::from),
+        );
+        for name in names {
             if self.heap.attributes(object, &name).is_none() {
                 let value = self.heap.get_property(self.global_object, &name);
                 self.heap.define(object, &name, value, Attr::hidden());
@@ -601,12 +613,21 @@ impl Engine {
         }
     }
 
-    /// The `eval` builtin: global scope, inside the running script, so no
+    /// An indirect `eval`: global scope, inside the running script, so no
     /// step reset, microtasks or sweep.
-    // shortcut: always an indirect eval (no access to the caller's locals);
-    // needs compiler support if a page depends on direct eval.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
         self.run_global(source)
+            .map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// A direct `eval`, which sees the names of the object `scope` first.
+    // shortcut: its own top-level declarations become globals.
+    pub(crate) fn eval_in(&mut self, source: &str, scope: Value) -> Result<Value, JsError> {
+        const SCOPE: &str = "$iron_scope";
+        let program = crate::parser::parse(source)?;
+        let chunk = crate::compiler::Compiler::compile_eval(&program, SCOPE)?;
+        self.set_global_value(SCOPE, scope);
+        self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
     }
 
@@ -1231,6 +1252,28 @@ impl Engine {
                     let object = frame.top_object()?;
                     self.copy_properties(object, &source)?;
                 }
+                Op::NameFunction(prefix) => {
+                    let (function, key) = (frame.pop(), frame.pop());
+                    let key = self.to_primitive(&key, Hint::Text)?;
+                    let symbol = match &key {
+                        Value::Object(id) => match self.heap.get(*id) {
+                            Some(Object::Symbol { description, .. }) => Some(description.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let name = match symbol {
+                        Some(text) if text.is_empty() => String::from(prefix),
+                        Some(text) => alloc::format!("{prefix}[{text}]"),
+                        None => alloc::format!("{prefix}{}", key.to_property_key(&self.heap)),
+                    };
+                    if let Value::Object(id) = function {
+                        self.heap
+                            .define(id, "name", Value::str(&name), Attr::hidden());
+                    }
+                    frame.push(key);
+                    frame.push(function);
+                }
                 Op::DefineMethod(enumerable)
                 | Op::DefineGetter(enumerable)
                 | Op::DefineSetter(enumerable) => {
@@ -1723,7 +1766,7 @@ impl Engine {
                 if key == "length" {
                     let count = match &self.last_text {
                         Some((last, chars)) if Rc::ptr_eq(last, text) => chars.len(),
-                        _ => text.chars().count(),
+                        _ => units::count(text),
                     };
                     return Ok(Value::Number(count as f64));
                 }
@@ -1748,7 +1791,7 @@ impl Engine {
         {
             return chars.clone();
         }
-        let chars: Rc<[char]> = text.chars().collect();
+        let chars: Rc<[char]> = units::units(text).collect();
         if text.len() > 64 {
             self.last_text = Some((text.clone(), chars.clone()));
         }
@@ -1757,7 +1800,7 @@ impl Engine {
 
     pub(crate) fn char_at(&mut self, text: &Rc<str>, index: usize) -> Option<char> {
         if text.len() <= 64 {
-            return text.chars().nth(index);
+            return units::units(text).nth(index);
         }
         self.chars_of(text).get(index).copied()
     }
@@ -1908,7 +1951,7 @@ impl Engine {
                 keys.extend(self.heap.own_symbols(*id, false));
                 keys
             }
-            Value::Str(text) => (0..text.chars().count()).map(|i| i.to_string()).collect(),
+            Value::Str(text) => (0..units::count(text)).map(|i| i.to_string()).collect(),
             _ => return Ok(()),
         };
         for key in keys {
@@ -1929,7 +1972,7 @@ impl Engine {
         let id = match source {
             Value::Object(id) => *id,
             Value::Str(text) => {
-                return Ok((0..text.chars().count()).map(|i| i.to_string()).collect());
+                return Ok((0..units::count(text)).map(|i| i.to_string()).collect());
             }
             _ => return Ok(Vec::new()),
         };
@@ -2129,8 +2172,12 @@ impl Engine {
             };
             env.set(0, this);
             if proto.uses_arguments {
-                // shortcut: a real array, not linked to the parameters.
-                let list = self.heap.alloc_array(args.clone());
+                // shortcut: not linked to the parameters.
+                let list = self.heap.alloc_arguments(args.clone());
+                if !proto.strict {
+                    self.heap
+                        .set_hidden_property(list, "callee", Value::Object(id));
+                }
                 env.set(1, Value::Object(list));
             }
             env.set(2, new_target.map_or(Value::Undefined, Value::Object));
@@ -2689,7 +2736,7 @@ impl Engine {
         }
         if let Value::Object(id) = source
             && matches!(self.heap.get(*id), Some(Object::Array(_)))
-            && self.heap.prototype(*id) == Some(Proto::Array.id())
+            && (self.heap.prototype(*id) == Some(Proto::Array.id()) || self.heap.is_arguments(*id))
         {
             let state = IterState::Array(*id, 0);
             return Ok(self.heap.alloc(Object::Iterator(state)));
@@ -2945,7 +2992,7 @@ impl Engine {
                     Value::Str(text) => joined.push_str(text),
                     _ => joined.push_str(&self.text_of(&right)?),
                 }
-                return Ok(Value::Str(Rc::from(joined)));
+                return Ok(Value::str(&joined));
             }
             (left, right)
         } else {
@@ -3199,12 +3246,22 @@ fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsErr
         .heap
         .alloc_array(args.get(1..).unwrap_or(&[]).to_vec());
     let receiver = args.first().cloned().unwrap_or(Value::Undefined);
+    let target = this.clone();
     for (key, value) in [
         ("$target", this),
         ("$this", receiver),
         ("$args", Value::Object(rest)),
     ] {
         engine.heap.set_hidden_property(bound, key, value);
+    }
+    let Value::Object(target) = &target else {
+        return Ok(Value::Object(bound));
+    };
+    let length = engine.heap.get_property(*target, "length");
+    if let Value::Number(length) = length {
+        let given = args.len().saturating_sub(1) as f64;
+        let left = Value::Number((length - given).max(0.0));
+        engine.heap.set_hidden_property(bound, "$length", left);
     }
     Ok(Value::Object(bound))
 }

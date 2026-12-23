@@ -799,7 +799,7 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        Ok(codepoints_to_string(codepoints))
+        Ok(crate::units::from_codes(codepoints))
     }
 
     /// Read the part after a backslash. Line continuations add nothing.
@@ -961,7 +961,7 @@ impl<'a> Lexer<'a> {
                 '`' => {
                     self.bump();
                     return Ok(TokenKind::Template {
-                        cooked: codepoints_to_string(codepoints),
+                        cooked: crate::units::from_codes(codepoints),
                         raw: self.src[start..end].replace("\r\n", "\n"),
                         tail: true,
                     });
@@ -971,7 +971,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     self.brace_stack.push(b'$');
                     return Ok(TokenKind::Template {
-                        cooked: codepoints_to_string(codepoints),
+                        cooked: crate::units::from_codes(codepoints),
                         raw: self.src[start..end].replace("\r\n", "\n"),
                         tail: false,
                     });
@@ -1298,28 +1298,6 @@ fn hex_value(c: char) -> Option<u32> {
         'A'..='F' => Some(c as u32 - 'A' as u32 + 10),
         _ => None,
     }
-}
-
-/// Turn UTF-16 code units (as produced by `\uXXXX` escapes) into a string,
-/// joining surrogate pairs and replacing unpaired surrogates.
-fn codepoints_to_string(codepoints: Vec<u32>) -> String {
-    let mut out = String::with_capacity(codepoints.len());
-    let mut i = 0;
-    while i < codepoints.len() {
-        let cp = codepoints[i];
-        if (0xD800..0xDC00).contains(&cp)
-            && i + 1 < codepoints.len()
-            && (0xDC00..0xE000).contains(&codepoints[i + 1])
-        {
-            let combined = 0x10000 + ((cp - 0xD800) << 10) + (codepoints[i + 1] - 0xDC00);
-            out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
-            i += 2;
-        } else {
-            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-            i += 1;
-        }
-    }
-    out
 }
 
 #[cfg(test)]

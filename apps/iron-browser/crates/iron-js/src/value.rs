@@ -730,10 +730,10 @@ impl Heap {
                 };
                 match index {
                     Some(index) => {
-                        let found = text.chars().nth(index)?;
+                        let found = crate::units::units(text).nth(index)?;
                         (Value::str(found.encode_utf8(&mut [0; 4])), Attr::frozen())
                     }
-                    None => (count(text.chars().count()), FIXED),
+                    None => (count(crate::units::count(text)), FIXED),
                 }
             }
             Object::Buffer { data, .. } if key == "byteLength" => {
@@ -756,8 +756,14 @@ impl Heap {
                 _ => return None,
             },
             // shortcut: natives do not know how many parameters they take.
-            Object::Native { name, .. } => match key {
-                "length" => (count(0), NAME),
+            Object::Native { name, props, .. } => match key {
+                "length" => {
+                    let bound = props
+                        .props
+                        .get("$length")
+                        .map(|(_, value, _)| value.clone());
+                    (bound.unwrap_or(count(0)), NAME)
+                }
                 "name" => (Value::str(name), NAME),
                 _ => return None,
             },
@@ -943,6 +949,26 @@ impl Heap {
         }
     }
 
+    /// The `arguments` of a call: the storage of an array, but not one.
+    pub(crate) fn alloc_arguments(&mut self, values: Vec<Value>) -> ObjId {
+        let id = self.alloc_array(values);
+        self.set_prototype(id, Proto::Object.id());
+        self.set_hidden_property(id, "$arguments", Value::Bool(true));
+        let iterate = self.get_property(Proto::Array.id(), "values");
+        self.set_hidden_property(id, "@@iterator", iterate);
+        id
+    }
+
+    pub(crate) fn is_arguments(&self, id: ObjId) -> bool {
+        self.extras
+            .get(&id)
+            .is_some_and(|fields| fields.props.get("$arguments").is_some())
+    }
+
+    pub(crate) fn is_array(&self, id: ObjId) -> bool {
+        matches!(self.get(id), Some(Object::Array(_))) && !self.is_arguments(id)
+    }
+
     /// Arrays freeze as a whole: their elements have no attributes.
     pub fn is_frozen_array(&self, id: ObjId) -> bool {
         self.sealed.contains(&id)
@@ -1017,9 +1043,9 @@ impl Heap {
                 (0..view.len).map(|i| i.to_string()).collect()
             }
             Some(Object::Plain(_)) => match self.primitive_of(id) {
-                Some(Value::Str(text)) => {
-                    (0..text.chars().count()).map(|i| i.to_string()).collect()
-                }
+                Some(Value::Str(text)) => (0..crate::units::count(&text))
+                    .map(|i| i.to_string())
+                    .collect(),
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -1106,7 +1132,10 @@ pub fn array_index(key: &str) -> Option<usize> {
 
 impl Value {
     pub fn str(value: &str) -> Value {
-        Value::Str(Rc::from(value))
+        match crate::units::joined(value) {
+            Some(text) => Value::Str(Rc::from(text)),
+            None => Value::Str(Rc::from(value)),
+        }
     }
 
     pub fn is_nullish(&self) -> bool {
