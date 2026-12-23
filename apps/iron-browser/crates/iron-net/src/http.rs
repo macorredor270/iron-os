@@ -229,9 +229,9 @@ pub struct Client<P: Platform> {
     pub roots: RootStore,
     pub cookies: CookieJar,
     pub cache: HttpCache,
-    /// Top-level site of the page making requests. Cache entries are only
-    /// shared within it; empty means each URL's own origin.
-    pub partition: String,
+    /// Origin of the top-level page making requests. Cache entries are only
+    /// shared within it; while unknown (`None`) the cache is not used.
+    pub partition: Option<String>,
     /// Keep-alive connections, oldest first; at most `MAX_IDLE`.
     idle: Vec<Idle<P::Conn>>,
 }
@@ -274,9 +274,14 @@ impl<P: Platform> Client<P> {
             roots,
             cookies: CookieJar::default(),
             cache: HttpCache::default(),
-            partition: String::new(),
+            partition: None,
             idle: Vec::new(),
         }
+    }
+
+    /// Call before loading a page, with its URL; `None` for local pages.
+    pub fn set_top_level(&mut self, url: Option<&Url>) {
+        self.partition = url.map(Url::origin);
     }
 
     /// GET (or POST with `body`) following redirects.
@@ -391,10 +396,8 @@ impl<P: Platform> Client<P> {
     ) -> Result<Response, String> {
         let method = body.map(|(m, ..)| m).unwrap_or("GET");
         let mut headers = body.map(|(.., h)| h.to_vec()).unwrap_or_default();
-        let partition = if self.partition.is_empty() {
-            url.origin()
-        } else {
-            self.partition.clone()
+        let Some(partition) = self.partition.clone() else {
+            return self.transfer(url, body, "");
         };
         let key = format!("{}://{}{}", url.scheme, url.authority(), url.path);
         if method != "GET" || cache::bypass(&headers) {

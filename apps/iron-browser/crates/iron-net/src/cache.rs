@@ -2,6 +2,7 @@
 //! by `max-age`, revalidation by `ETag` / `Last-Modified`, `Vary`, and least
 //! recently used eviction under a byte limit.
 
+use crate::der;
 use crate::http::Response;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -21,6 +22,9 @@ struct Entry {
     stored: Option<i64>,
     size: usize,
 }
+
+/// Longest a response without explicit lifetime is assumed fresh.
+const HEURISTIC_MAX: i64 = 300;
 
 /// What the cache holds for a request.
 pub enum Lookup {
@@ -43,6 +47,39 @@ fn directive<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
         let (k, v) = d.trim().split_once('=').unwrap_or((d.trim(), ""));
         k.eq_ignore_ascii_case(name).then(|| v.trim_matches('"'))
     })
+}
+
+/// Seconds since 1970 of an HTTP date ("Sun, 06 Nov 1994 08:49:37 GMT").
+fn http_date(value: &str) -> Option<i64> {
+    let mut p = value.split_ascii_whitespace().skip(1);
+    let (day, month, year, time) = (p.next()?, p.next()?, p.next()?, p.next()?);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.iter().position(|m| *m == month)? + 1;
+    let day: u8 = day.parse().ok()?;
+    let text = alloc::format!("{year}{month:02}{day:02}{}Z", time.replace(':', ""));
+    der::parse_time(der::GENERALIZED_TIME, text.as_bytes()).ok()
+}
+
+/// How long `response`, received at `stored`, stays fresh: `max-age`, else
+/// `Expires`, else a tenth of its age since `Last-Modified`, capped.
+fn lifetime(response: &Response, stored: i64) -> i64 {
+    if let Some(v) = directive(response, "max-age") {
+        return v.parse().unwrap_or(0);
+    }
+    let date = response
+        .header("date")
+        .and_then(http_date)
+        .unwrap_or(stored);
+    if let Some(v) = response.header("expires") {
+        // An unreadable date means already expired.
+        return http_date(v).map_or(0, |e| e.saturating_sub(date));
+    }
+    response
+        .header("last-modified")
+        .and_then(http_date)
+        .map_or(0, |m| (date.saturating_sub(m) / 10).clamp(0, HEURISTIC_MAX))
 }
 
 fn request_value(headers: &[(String, String)], name: &str) -> Option<String> {
@@ -97,7 +134,6 @@ impl HttpCache {
             return Lookup::Miss;
         }
         let entry = self.entries.remove(i);
-        let max_age = directive(&entry.response, "max-age").and_then(|v| v.parse::<i64>().ok());
         let age: i64 = entry
             .response
             .header("age")
@@ -105,10 +141,9 @@ impl HttpCache {
             .unwrap_or(0);
         // Without a clock nothing is fresh.
         let fresh = directive(&entry.response, "no-cache").is_none()
-            && now
-                .zip(entry.stored)
-                .zip(max_age)
-                .is_some_and(|((n, s), max)| n >= s && (n - s).saturating_add(age) < max);
+            && now.zip(entry.stored).is_some_and(|(n, s)| {
+                n >= s && (n - s).saturating_add(age) < lifetime(&entry.response, s)
+            });
         let result = if fresh {
             Lookup::Fresh(entry.response.clone())
         } else {
@@ -150,7 +185,8 @@ impl HttpCache {
             .collect();
         let reusable = response.header("etag").is_some()
             || response.header("last-modified").is_some()
-            || directive(response, "max-age").is_some();
+            || directive(response, "max-age").is_some()
+            || response.header("expires").is_some();
         if response.status != 200
             || !reusable
             || directive(response, "no-store").is_some()
@@ -235,6 +271,20 @@ mod tests {
             body: b"x".to_vec(),
             security: String::new(),
         }
+    }
+
+    #[test]
+    fn expires_and_heuristic_lifetimes() {
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        assert_eq!(http_date(date), Some(784111777));
+        let r = response(&[("Date", date), ("Expires", "Sun, 06 Nov 1994 08:50:37 GMT")]);
+        assert_eq!(lifetime(&r, 0), 60);
+        assert_eq!(lifetime(&response(&[("Expires", "0")]), 0), 0);
+        let old = response(&[
+            ("Date", date),
+            ("Last-Modified", "Sat, 01 Jan 1994 00:00:00 GMT"),
+        ]);
+        assert_eq!(lifetime(&old, 0), HEURISTIC_MAX);
     }
 
     #[test]
