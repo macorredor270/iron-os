@@ -31,6 +31,8 @@ pub enum Namespace {
     Html,
     Svg,
     MathMl,
+    /// Any other XML element.
+    Xml,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

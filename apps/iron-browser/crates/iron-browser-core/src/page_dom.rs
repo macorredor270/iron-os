@@ -254,6 +254,18 @@ const NATIVES: &[(&str, Native)] = &[
         });
         Ok(holder.map_or(Value::Null, |id| element_object(e, id)))
     }),
+    ("parseXml", |e, _, args| {
+        // Like `parseDocument`, with XML's rules.
+        let xml = text_arg(e, args, 0);
+        let holder = document_mut(e).map(|dom| {
+            let holder = new_element(dom, FRAGMENT);
+            if let Ok(source) = iron_html::parse_xml(&xml) {
+                import_children(dom, &source, Document::ROOT, holder);
+            }
+            holder
+        });
+        Ok(holder.map_or(Value::Null, |id| element_object(e, id)))
+    }),
     ("create", |e, _, args| {
         // `create(tag, language)`: `svg`, `math` or nothing for HTML.
         let kind = NodeKind::Element(ElementData {
@@ -546,6 +558,7 @@ pub(crate) fn element_object(engine: &mut Engine, id: NodeId) -> Value {
                 Namespace::Html => element.tag.clone(),
                 Namespace::Svg => format!("svg:{}", element.tag),
                 Namespace::MathMl => String::from("math:*"),
+                Namespace::Xml => String::from("xml:*"),
             },
         },
         _ => return Value::Null,
