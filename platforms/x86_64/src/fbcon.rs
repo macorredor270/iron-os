@@ -146,6 +146,8 @@ fn set_graphics(on: bool) {
     }
 }
 
+// i386 takes the answer from `register` itself.
+#[cfg(target_arch = "x86_64")]
 pub fn registered() -> bool {
     REGISTERED.load(Ordering::Relaxed)
 }

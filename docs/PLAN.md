@@ -376,6 +376,15 @@ La política de escritura sobre la región Guardian (LBA 2048–34815) vive en e
 
 **Dependencia de H10:** el runtime y los frameworks locales se validan primero sin red; la instalación npm y el acceso externo se certifican después de TCP/IP, DNS y TLS. H9 no se cierra hasta completar la matriz anterior en la arquitectura objetivo x86-64.
 
+#### Lo que falta para cerrar H9
+- Ejecutar en QEMU lo escrito solo compilado: `socketpair`, `SCM_RIGHTS`, inotify, `/proc`, CPU por proceso (`tools/tests/test-job-control.sh`).
+- `FUTEX_WAKE_OP` y futex PI; `CLONE_FS` y disposiciones de señal compartidas entre hilos; `robust_list`/`rseq` reales.
+- `mmap` `MAP_SHARED` de fichero y copy-on-write; transiciones W^X y caché de instrucciones para el JIT de V8.
+- `signalfd4`, máscara temporal en `epoll_pwait`, epoll anidado; `getrandom` que bloquee hasta tener semilla.
+- `dlopen` y cadenas `DT_NEEDED` más allá de `libc.so.6`.
+- `node --version` y las pruebas de H9.5.1 dentro de IRON OS, con `node` y sus bibliotecas en la imagen; después npm (H9.6) y los frameworks (H9.7).
+- SMP (H9.4).
+
 ### H10 — Red y TLS 🔄
 - ✅ **H10.1 VirtIO común y virtio-net:** transporte legacy PCI (x86) y MMIO (AArch64), virtqueues con DMA y driver de red por sondeo desde un hilo del kernel (`kernel/src/virtio.rs`, `net.rs`).
 - ✅ **H10.2 Pila IPv4 propia:** Ethernet, ARP, IPv4, ICMP echo, UDP y TCP cliente (retransmisión con RTO exponencial, ventana, FIN/RST, cierre en segundo plano), DHCP con respaldo estático de QEMU y `/etc/resolv.conf`.
@@ -403,6 +412,7 @@ Plan original:
 
 ### H11 — SSH ⏳
 - Base de usuarios escrita y solo compilada (sin ejecutar): credenciales, permisos del árbol en RAM, `setuid` en `exec`, señales, puertos < 1024 y `/proc/<pid>/exe`. Faltan las pruebas en QEMU y los huecos de `docs/THREAT-MODEL.md`.
+- Falta para cerrar H11: login y sesiones sin root (pendiente de decisión); `/etc/shadow` y hash de contraseñas propio; `sshd` necesita `chroot` para la separación de privilegios (no existe), `AF_UNIX` y pty (escritos, sin probar), y `TCP` en escucha (H10); después, el cliente y el servidor OpenSSH sin modificar en QEMU.
 - Cliente OpenSSH sin modificar: `ssh usuario@host`.
 - Servidor `sshd`: usuarios, `/etc/passwd`, pty y `setuid`.
 - Opcional a largo plazo: SSH propio a partir del framing RFC 4253 existente.

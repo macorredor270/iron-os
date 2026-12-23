@@ -482,6 +482,14 @@ impl ProcTable {
         }
     }
 
+    /// The session of a process group that still has a live member.
+    pub(super) fn group_session(&self, pgid: u32) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|entry| entry.pgid == pgid && !matches!(entry.state, ProcState::Zombie { .. }))
+            .map(|entry| entry.sid)
+    }
+
     pub(super) fn foreground_group_allowed(&self, caller_pid: u32, pgid: u32) -> Result<(), i64> {
         if pgid == 0 {
             return Err(EINVAL);
@@ -835,6 +843,13 @@ impl ProcTable {
                 && matches!(entry.state, ProcState::Zombie { .. })
         })?;
         Some(self.entries.swap_remove(index).thread_id)
+    }
+
+    pub(super) fn wait_status(&self, pid: u32) -> Option<i32> {
+        self.entries.iter().find_map(|entry| match entry.state {
+            ProcState::Zombie { wait_status, .. } if entry.pid == pid => Some(wait_status),
+            _ => None,
+        })
     }
 
     pub(super) fn take_run_exit(&mut self, pid: u32) -> Option<(i32, ThreadId)> {

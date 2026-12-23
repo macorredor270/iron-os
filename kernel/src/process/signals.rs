@@ -5,9 +5,17 @@ use super::*;
 /// Changes the console's foreground process group. The requested group must
 /// exist in the caller's session, matching the important `tcsetpgrp` rule.
 pub fn set_terminal_foreground_group(caller_pid: u32, pgid: u32) -> Result<(), i64> {
-    PROC_TABLE
-        .lock()
-        .foreground_group_allowed(caller_pid, pgid)?;
+    let table = PROC_TABLE.lock();
+    table.foreground_group_allowed(caller_pid, pgid)?;
+    // The console has no owning session: while another session's job holds it,
+    // taking it (and so its keystrokes) is refused.
+    let (_, _, sid) = table.ids(caller_pid);
+    if table
+        .group_session(crate::tty::foreground_group())
+        .is_some_and(|holder| holder != sid)
+    {
+        return Err(EPERM);
+    }
     crate::tty::set_foreground_group(pgid);
     Ok(())
 }

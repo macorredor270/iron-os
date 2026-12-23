@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- `AF_UNIX` stream and datagram sockets by path (permissions, `SO_PEERCRED`, poll, `SCM_RIGHTS` of ordinary files); background `tcsetattr` raises `SIGTTOU`; another session can no longer take the console foreground; a desktop that crashes is reported with its status or signal (none of it run).
+
 ### Added
 
 - Browser: name lookup and TCP connect no longer block (addresses tried 250 ms apart); fixed the clock read on x86-32, which broke certificate dates.
