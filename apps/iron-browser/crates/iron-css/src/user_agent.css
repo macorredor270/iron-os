@@ -55,6 +55,8 @@ select > iron-mark { margin-left: 8px }
 iron-placeholder { color: #767b84 }
 iron-caret { color: #1a73e8 }
 input[type=hidden] { display: none !important }
+/* Scripts always run here; page styles must not bring this back. */
+noscript { display: none !important }
 [hidden]:not([hidden="until-found"]), dialog:not([open]), audio:not([controls]),
 area, param, source, track, col, colgroup { display: none }
 hgroup, menu, search, legend, optgroup, option, dialog { display: block }
