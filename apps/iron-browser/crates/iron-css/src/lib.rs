@@ -167,8 +167,8 @@ fn split_outside(text: &str, separator: impl Fn(char) -> bool) -> Vec<&str> {
     let mut depth = 0usize;
     text.split(|c| {
         match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
             _ => {}
         }
         depth == 0 && separator(c)
@@ -812,12 +812,47 @@ pub struct Compound {
     pub classes: Vec<String>,
     /// The `:root` pseudo-class (the document's `<html>` element).
     pub root: bool,
+    /// `[name]`, `[name^=value]`…
+    pub attributes: Vec<AttributeSelector>,
+    pub pseudos: Vec<PseudoClass>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeSelector {
+    name: String,
+    /// The operator's first character (`=` for plain equality) and value.
+    test: Option<(u8, String)>,
+    ignore_case: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PseudoClass {
+    /// `:is()` and, when `weightless`, `:where()`.
+    Is {
+        any: Vec<Selector>,
+        weightless: bool,
+    },
+    Not(Vec<Selector>),
+    /// Relative selectors: how the match relates to this element.
+    Has(Vec<(Combinator, Selector)>),
+    /// `an+b`, counted from the end, only among the same tag.
+    Nth {
+        a: i32,
+        b: i32,
+        from_end: bool,
+        of_type: bool,
+    },
+    Empty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Combinator {
     Descendant,
     Child,
+    /// `a + b`: the element right after.
+    Next,
+    /// `a ~ b`: any later sibling.
+    Later,
 }
 
 /// A complex selector: `parts[0]` is the rightmost compound; `parts[i]`
@@ -837,8 +872,23 @@ impl Selector {
         let mut s = (0, 0, 0);
         for (_, c) in &self.parts {
             s.0 += u32::from(c.id.is_some());
-            s.1 += c.classes.len() as u32 + u32::from(c.root);
+            s.1 += (c.classes.len() + c.attributes.len()) as u32 + u32::from(c.root);
             s.2 += u32::from(c.tag.is_some());
+            for pseudo in &c.pseudos {
+                // `:is()`, `:not()` and `:has()` weigh as their heaviest argument.
+                let inner = match pseudo {
+                    PseudoClass::Is {
+                        weightless: true, ..
+                    } => Some((0, 0, 0)),
+                    PseudoClass::Is { any: list, .. } | PseudoClass::Not(list) => {
+                        list.iter().map(Selector::specificity).max()
+                    }
+                    PseudoClass::Has(list) => list.iter().map(|(_, s)| s.specificity()).max(),
+                    PseudoClass::Nth { .. } | PseudoClass::Empty => Some((0, 1, 0)),
+                };
+                let (i, c, t) = inner.unwrap_or_default();
+                s = (s.0 + i, s.1 + c, s.2 + t);
+            }
         }
         s
     }
@@ -854,70 +904,341 @@ impl Selector {
         let Some(element) = doc.element(node) else {
             return false;
         };
-        if !compound_matches(compound, element) {
+        if !compound_matches(compound, doc, node, element) {
             return false;
         }
         let Some((combinator, _)) = self.parts.get(index + 1) else {
             return true;
         };
-        let mut ancestor = doc.parent(node);
-        while let Some(a) = ancestor {
+        let combinator = *combinator;
+        let step = |n: NodeId| match combinator {
+            Combinator::Descendant | Combinator::Child => doc.parent(n),
+            Combinator::Next | Combinator::Later => previous_element(doc, n),
+        };
+        let mut other = step(node);
+        while let Some(a) = other {
             if doc.element(a).is_none() {
                 return false;
             }
             if self.match_from(doc, a, index + 1) {
                 return true;
             }
-            if *combinator == Combinator::Child {
+            if matches!(combinator, Combinator::Child | Combinator::Next) {
                 return false;
             }
-            ancestor = doc.parent(a);
+            other = step(a);
         }
         false
     }
 }
 
-fn compound_matches(c: &Compound, e: &ElementData) -> bool {
+fn previous_element(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let siblings = doc.children(doc.parent(node)?);
+    let at = siblings.iter().position(|&s| s == node)?;
+    siblings[..at]
+        .iter()
+        .rev()
+        .copied()
+        .find(|&s| doc.element(s).is_some())
+}
+
+/// Most elements one `:has()` looks at.
+const MAX_HAS_VISITS: usize = 256;
+
+fn has_matches(doc: &Document, anchor: NodeId, how: Combinator, selector: &Selector) -> bool {
+    let siblings = || {
+        let all = doc.parent(anchor).map_or(&[][..], |p| doc.children(p));
+        let at = all
+            .iter()
+            .position(|&s| s == anchor)
+            .map_or(all.len(), |i| i + 1);
+        all[at..]
+            .iter()
+            .copied()
+            .filter(|&s| doc.element(s).is_some())
+    };
+    // shortcut: the argument's own combinators may reach above `anchor`.
+    match how {
+        Combinator::Child => doc
+            .children(anchor)
+            .iter()
+            .take(MAX_HAS_VISITS)
+            .any(|&c| selector.matches(doc, c)),
+        Combinator::Next => siblings().take(1).any(|c| selector.matches(doc, c)),
+        Combinator::Later => siblings()
+            .take(MAX_HAS_VISITS)
+            .any(|c| selector.matches(doc, c)),
+        Combinator::Descendant => {
+            let mut stack = doc.children(anchor).to_vec();
+            for _ in 0..MAX_HAS_VISITS {
+                let Some(c) = stack.pop() else { break };
+                if selector.matches(doc, c) {
+                    return true;
+                }
+                stack.extend_from_slice(doc.children(c));
+            }
+            false
+        }
+    }
+}
+
+fn compound_matches(c: &Compound, doc: &Document, node: NodeId, e: &ElementData) -> bool {
     c.tag.as_ref().is_none_or(|t| *t == e.tag)
         && c.id.as_ref().is_none_or(|id| e.id() == Some(id.as_str()))
         && c.classes.iter().all(|class| e.has_class(class))
         && (!c.root || e.tag == "html")
+        && c.attributes.iter().all(|a| attribute_matches(a, e))
+        && c.pseudos.iter().all(|p| match p {
+            PseudoClass::Is { any, .. } => any.iter().any(|s| s.matches(doc, node)),
+            PseudoClass::Not(list) => !list.iter().any(|s| s.matches(doc, node)),
+            PseudoClass::Has(list) => list.iter().any(|(how, s)| has_matches(doc, node, *how, s)),
+            PseudoClass::Empty => doc.children(node).iter().all(|&c| {
+                doc.element(c).is_none()
+                    && !matches!(&doc.node(c).kind, iron_dom::NodeKind::Text(t) if !t.is_empty())
+            }),
+            &PseudoClass::Nth {
+                a,
+                b,
+                from_end,
+                of_type,
+            } => {
+                let all = doc.parent(node).map_or(&[][..], |p| doc.children(p));
+                let counted = |&&s: &&NodeId| {
+                    doc.element(s)
+                        .is_some_and(|other| !of_type || other.tag == e.tag)
+                };
+                let index = if from_end {
+                    all.iter().rev().filter(counted).position(|&s| s == node)
+                } else {
+                    all.iter().filter(counted).position(|&s| s == node)
+                };
+                index.is_some_and(|i| {
+                    let delta = i64::from(i as u32) + 1 - i64::from(b);
+                    if a == 0 {
+                        delta == 0
+                    } else {
+                        delta % i64::from(a) == 0 && delta / i64::from(a) >= 0
+                    }
+                })
+            }
+        })
+}
+
+fn attribute_matches(a: &AttributeSelector, e: &ElementData) -> bool {
+    let Some(actual) = e.attr(&a.name) else {
+        return false;
+    };
+    let Some((operator, wanted)) = &a.test else {
+        return true;
+    };
+    let fold = |s: &str| {
+        if a.ignore_case {
+            s.to_ascii_lowercase()
+        } else {
+            String::from(s)
+        }
+    };
+    let (actual, wanted) = (fold(actual), fold(wanted));
+    let w = wanted.as_str();
+    match operator {
+        b'=' => actual == w,
+        b'~' => actual.split_ascii_whitespace().any(|word| word == w),
+        b'|' => actual
+            .strip_prefix(w)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
+        _ if w.is_empty() => false,
+        b'^' => actual.starts_with(w),
+        b'$' => actual.ends_with(w),
+        _ => actual.contains(w),
+    }
 }
 
 fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii()
 }
 
-fn parse_compound(text: &str) -> Option<Compound> {
+/// Selector arguments nested deeper than this are rejected.
+const MAX_SELECTOR_DEPTH: u8 = 4;
+
+/// The inside of the bracket that `text` starts with, and what follows.
+fn bracketed(text: &str) -> Option<(&str, &str)> {
+    let (mut depth, mut quote) = (0usize, None);
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((&text[1..i], &text[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_attribute(text: &str) -> Option<AttributeSelector> {
+    let (name, rest) = match text.split_once('=') {
+        Some((name, value)) => (name, Some(value.trim())),
+        None => (text, None),
+    };
+    let mut name = name.trim();
+    let mut operator = b'=';
+    if rest.is_some()
+        && let Some(last @ (b'~' | b'|' | b'^' | b'$' | b'*')) = name.bytes().last()
+    {
+        operator = last;
+        name = name[..name.len() - 1].trim_end();
+    }
+    let mut ignore_case = false;
+    let test = rest.map(|mut value| {
+        if value.ends_with(" i") || value.ends_with(" I") {
+            ignore_case = true;
+            value = value[..value.len() - 2].trim_end();
+        }
+        (
+            operator,
+            String::from(value.trim_matches(|c| c == '"' || c == '\'')),
+        )
+    });
+    (!name.is_empty()).then(|| AttributeSelector {
+        name: name.to_ascii_lowercase(),
+        test,
+        ignore_case,
+    })
+}
+
+/// `odd`, `even`, `5`, `-n+3`, `2n + 1`.
+fn parse_nth(text: &str) -> Option<(i32, i32)> {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match text.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    let Some((a, b)) = text.split_once('n') else {
+        return Some((0, text.parse().ok()?));
+    };
+    let a = match a {
+        "" | "+" => 1,
+        "-" => -1,
+        a => a.parse().ok()?,
+    };
+    let b = if b.is_empty() { 0 } else { b.parse().ok()? };
+    Some((a, b))
+}
+
+fn parse_pseudo(name: &str, argument: Option<&str>, depth: u8) -> Option<PseudoClass> {
+    let nth = |a, b, from_end, of_type| PseudoClass::Nth {
+        a,
+        b,
+        from_end,
+        of_type,
+    };
+    let name = name.to_ascii_lowercase();
+    let Some(argument) = argument else {
+        return Some(match name.as_str() {
+            "first-child" => nth(0, 1, false, false),
+            "last-child" => nth(0, 1, true, false),
+            "first-of-type" => nth(0, 1, false, true),
+            "last-of-type" => nth(0, 1, true, true),
+            "empty" => PseudoClass::Empty,
+            _ => return None,
+        });
+    };
+    if let Some(kind) = name.strip_prefix("nth-") {
+        let (a, b) = parse_nth(argument)?;
+        return Some(match kind {
+            "child" => nth(a, b, false, false),
+            "last-child" => nth(a, b, true, false),
+            "of-type" => nth(a, b, false, true),
+            "last-of-type" => nth(a, b, true, true),
+            _ => return None,
+        });
+    }
+    if depth >= MAX_SELECTOR_DEPTH {
+        return None;
+    }
+    let list = split_outside(argument, |c| c == ',');
+    if list.is_empty() || list.len() > 32 {
+        return None;
+    }
+    let parse = |text: &str| parse_complex(text, depth + 1);
+    Some(match name.as_str() {
+        "is" | "where" => PseudoClass::Is {
+            // Forgiving: unsupported entries are dropped, not fatal.
+            any: list.iter().filter_map(|s| parse(s)).collect(),
+            weightless: name == "where",
+        },
+        "not" => PseudoClass::Not(list.iter().map(|s| parse(s)).collect::<Option<_>>()?),
+        "has" if !argument.contains(":has(") => PseudoClass::Has(
+            list.iter()
+                .map(|text| {
+                    let (how, rest) = match text.chars().next()? {
+                        '>' => (Combinator::Child, &text[1..]),
+                        '+' => (Combinator::Next, &text[1..]),
+                        '~' => (Combinator::Later, &text[1..]),
+                        _ => (Combinator::Descendant, *text),
+                    };
+                    Some((how, parse(rest)?))
+                })
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    })
+}
+
+fn parse_compound(text: &str, depth: u8) -> Option<Compound> {
     let mut c = Compound::default();
     let mut rest = text;
+    let ident = |t: &str| t.find(|ch: char| !is_ident_char(ch)).unwrap_or(t.len());
     if let Some(r) = rest.strip_prefix('*') {
         rest = r;
     } else {
-        let end = rest
-            .find(|ch: char| !is_ident_char(ch))
-            .unwrap_or(rest.len());
+        let end = ident(rest);
         if end > 0 {
             c.tag = Some(rest[..end].to_ascii_lowercase());
             rest = &rest[end..];
         }
     }
     while let Some(kind) = rest.chars().next() {
-        let body = &rest[1..];
-        let end = body
-            .find(|ch: char| !is_ident_char(ch))
-            .unwrap_or(body.len());
+        if kind == '[' {
+            let (inside, tail) = bracketed(rest)?;
+            c.attributes.push(parse_attribute(inside)?);
+            rest = tail;
+            continue;
+        }
+        let body = &rest[kind.len_utf8()..];
+        let end = ident(body);
         if end == 0 {
             return None;
         }
         let name = String::from(&body[..end]);
+        rest = &body[end..];
         match kind {
             '.' => c.classes.push(name),
             '#' if c.id.is_none() => c.id = Some(name),
             ':' if name.eq_ignore_ascii_case("root") => c.root = true,
+            ':' => {
+                let argument = if rest.starts_with('(') {
+                    let (inside, tail) = bracketed(rest)?;
+                    rest = tail;
+                    Some(inside)
+                } else {
+                    None
+                };
+                c.pseudos.push(parse_pseudo(&name, argument, depth)?);
+            }
             _ => return None,
         }
-        rest = &body[end..];
     }
     Some(c)
 }
@@ -943,21 +1264,47 @@ pub fn parse_selector(text: &str) -> Option<Selector> {
             break;
         }
     }
-    let spaced = text.replace('>', " > ");
+    let mut selector = parse_complex(&text, 0)?;
+    selector.pseudo = pseudo;
+    Some(selector)
+}
+
+fn parse_complex(text: &str, depth: u8) -> Option<Selector> {
+    // Set the combinators apart, leaving brackets and parentheses alone.
+    let mut spaced = String::with_capacity(text.len());
+    let mut nested = 0usize;
+    for c in text.chars() {
+        match c {
+            '(' | '[' => nested += 1,
+            ')' | ']' => nested = nested.saturating_sub(1),
+            _ => {}
+        }
+        if nested == 0 && matches!(c, '>' | '+' | '~') {
+            spaced.extend([' ', c, ' ']);
+        } else {
+            spaced.push(c);
+        }
+    }
     let mut parts: Vec<(Combinator, Compound)> = Vec::new();
     let mut pending = Combinator::Descendant;
-    for word in spaced.split_ascii_whitespace() {
-        if word == ">" {
-            if parts.is_empty() || pending == Combinator::Child {
+    for word in split_outside(&spaced, |c| c.is_ascii_whitespace()) {
+        let combinator = match word {
+            ">" => Some(Combinator::Child),
+            "+" => Some(Combinator::Next),
+            "~" => Some(Combinator::Later),
+            _ => None,
+        };
+        if let Some(combinator) = combinator {
+            if parts.is_empty() || pending != Combinator::Descendant {
                 return None;
             }
-            pending = Combinator::Child;
+            pending = combinator;
             continue;
         }
-        parts.push((pending, parse_compound(word)?));
+        parts.push((pending, parse_compound(word, depth)?));
         pending = Combinator::Descendant;
     }
-    if parts.is_empty() || pending == Combinator::Child {
+    if parts.is_empty() || pending != Combinator::Descendant {
         return None;
     }
     // Stored rightmost first. `parts[i]` (left to right) carries the
@@ -974,7 +1321,10 @@ pub fn parse_selector(text: &str) -> Option<Selector> {
             (combinator, parts[n - 1 - k].1.clone())
         })
         .collect();
-    Some(Selector { parts: out, pseudo })
+    Some(Selector {
+        parts: out,
+        pseudo: None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -989,6 +1339,8 @@ pub struct Declaration {
 pub struct Rule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
+    /// Position of its `@layer`; `u32::MAX` outside any layer.
+    pub layer: u32,
     /// `@media` conditions: a rule applies when any query matches (empty
     /// means unconditional).
     pub media: Vec<MediaQuery>,
@@ -1230,15 +1582,77 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
     }
     let text = strip_comments(&text[..cut]);
     let mut rules = Vec::new();
-    parse_rules_into(&text, Vec::new(), 0, &mut rules);
+    let mut layers = Vec::new();
+    parse_rules_into(&text, Vec::new(), 0, (&mut layers, u32::MAX), &mut rules);
     Stylesheet { rules }
 }
 
 const MAX_MEDIA_DEPTH: u8 = 8;
 const MAX_MEDIA_QUERIES: usize = 64;
 
+fn layer_index(layers: &mut Vec<String>, name: &str) -> u32 {
+    let found = layers.iter().position(|l| !name.is_empty() && l == name);
+    found.unwrap_or_else(|| {
+        if layers.len() < 256 {
+            layers.push(String::from(name));
+        }
+        layers.len() - 1
+    }) as u32
+}
+
+/// Properties `@supports` answers yes to.
+const SUPPORTED: &str = " display position width height min-width max-width \
+min-height max-height margin padding border border-radius color background \
+background-color background-image transform flex flex-wrap flex-direction \
+grid grid-template-columns grid-template-areas gap box-shadow opacity \
+z-index overflow order align-items justify-content font-size font-weight ";
+
+fn supports(condition: &str, depth: u8) -> bool {
+    let condition = condition.trim();
+    if depth > 8 {
+        return false;
+    }
+    let lower = condition.to_ascii_lowercase();
+    if let Some(inner) = lower.strip_prefix("not ") {
+        return !supports(inner, depth + 1);
+    }
+    if let Some(selector) = call(condition, "selector") {
+        return parse_selector(selector).is_some();
+    }
+    let words = split_outside(&lower, |c| c.is_ascii_whitespace());
+    for (joiner, all) in [("or", false), ("and", true)] {
+        if words.contains(&joiner) {
+            let mut terms = words
+                .iter()
+                .filter(|w| **w != joiner)
+                .map(|w| supports(w, depth + 1));
+            return if all {
+                terms.all(|t| t)
+            } else {
+                terms.any(|t| t)
+            };
+        }
+    }
+    let Some((inside, "")) = bracketed(condition) else {
+        return false;
+    };
+    match inside.split_once(':') {
+        Some((name, _)) if !inside.trim_start().starts_with('(') => {
+            let name = name.trim().to_ascii_lowercase();
+            name.starts_with("--") || SUPPORTED.split(' ').any(|p| p == name)
+        }
+        _ => supports(inside, depth + 1),
+    }
+}
+
 /// Parses rules, descending into `@media` blocks. Other at-rules are skipped.
-fn parse_rules_into(text: &str, media: Vec<MediaQuery>, depth: u8, rules: &mut Vec<Rule>) {
+fn parse_rules_into(
+    text: &str,
+    media: Vec<MediaQuery>,
+    depth: u8,
+    (layers, layer): (&mut Vec<String>, u32),
+    rules: &mut Vec<Rule>,
+) {
     let mut pos = 0;
     while pos < text.len() && rules.len() < MAX_RULES {
         let rest = &text[pos..];
@@ -1267,9 +1681,41 @@ fn parse_rules_into(text: &str, media: Vec<MediaQuery>, depth: u8, rules: &mut V
                 if depth < MAX_MEDIA_DEPTH
                     && media.len().max(1).saturating_mul(inner.len()) <= MAX_MEDIA_QUERIES
                 {
-                    parse_rules_into(body, merge_media(&media, &inner), depth + 1, rules);
+                    let nested = merge_media(&media, &inner);
+                    parse_rules_into(body, nested, depth + 1, (layers, layer), rules);
                 }
                 continue;
+            }
+            let head = trimmed[..brace.unwrap_or(0).min(semi.unwrap_or(trimmed.len()))].trim();
+            if let Some(b) = brace
+                && semi.is_none_or(|s| b < s)
+            {
+                let (word, rest) = head.split_once([' ', '(']).unwrap_or((head, ""));
+                let target = if word.eq_ignore_ascii_case("@supports") {
+                    supports(head["@supports".len()..].trim(), 0).then_some(layer)
+                } else if word.eq_ignore_ascii_case("@layer") {
+                    Some(layer_index(layers, rest.trim()))
+                } else {
+                    None
+                };
+                if let Some(target) = target
+                    && depth < MAX_MEDIA_DEPTH
+                {
+                    let end = block_end(trimmed, b);
+                    let body = block_body(trimmed, b, end);
+                    pos += end;
+                    parse_rules_into(body, media.clone(), depth + 1, (layers, target), rules);
+                    continue;
+                }
+            }
+            // `@layer a, b;` fixes the order up front.
+            if let Some(s) = semi
+                && brace.is_none_or(|b| s < b)
+                && let Some(names) = trimmed[..s].strip_prefix("@layer ")
+            {
+                for name in names.split(',') {
+                    layer_index(layers, name.trim());
+                }
             }
             pos += match (brace, semi) {
                 (Some(b), Some(s)) if s < b => s + 1,
@@ -1284,12 +1730,16 @@ fn parse_rules_into(text: &str, media: Vec<MediaQuery>, depth: u8, rules: &mut V
         let prelude = &trimmed[..b];
         let body = block_body(trimmed, b, end);
         pos += end;
-        let selectors: Option<Vec<Selector>> = prelude.split(',').map(parse_selector).collect();
+        let selectors: Option<Vec<Selector>> = split_outside(prelude, |c| c == ',')
+            .into_iter()
+            .map(parse_selector)
+            .collect();
         if let Some(selectors) = selectors {
             rules.push(Rule {
                 selectors,
                 declarations: parse_declarations(body),
                 media: media.clone(),
+                layer,
             });
         }
     }
@@ -2872,8 +3322,8 @@ pub fn cascade_with(
             .and_then(|p| styles[p.0])
             .unwrap_or(ComputedStyle::INITIAL);
         // (level, specificity, order) → declaration.
-        let mut matched: Vec<((Level, Specificity, usize), &Declaration)> = Vec::new();
-        let mut generated: [Vec<((Level, Specificity, usize), &Declaration)>; 2] =
+        let mut matched: Vec<((Level, u32, Specificity, usize), &Declaration)> = Vec::new();
+        let mut generated: [Vec<((Level, u32, Specificity, usize), &Declaration)>; 2] =
             [Vec::new(), Vec::new()];
         let mut order = 0usize;
         let sheets = core::iter::once((Level::UserAgent, user_agent))
@@ -2899,12 +3349,13 @@ pub fn cascade_with(
                         Some(after) => &mut generated[usize::from(after)],
                     };
                     for d in &rule.declarations {
-                        let lvl = if d.important && level == Level::Author {
-                            Level::AuthorImportant
+                        // Important declarations reverse the layer order.
+                        let (lvl, layer) = if d.important && level == Level::Author {
+                            (Level::AuthorImportant, u32::MAX - rule.layer)
                         } else {
-                            level
+                            (level, rule.layer)
                         };
-                        list.push(((lvl, spec, order), d));
+                        list.push(((lvl, layer, spec, order), d));
                     }
                 }
             }
@@ -2912,7 +3363,7 @@ pub fn cascade_with(
         let hints = presentational_hints(doc, node);
         for d in &hints {
             order += 1;
-            matched.push(((Level::Hint, (0, 0, 0), order), d));
+            matched.push(((Level::Hint, u32::MAX, (0, 0, 0), order), d));
         }
         let inline = element
             .attr("style")
@@ -2925,7 +3376,7 @@ pub fn cascade_with(
             } else {
                 Level::Inline
             };
-            matched.push(((lvl, (0, 0, 0), order), d));
+            matched.push(((lvl, u32::MAX, (0, 0, 0), order), d));
         }
         matched.sort_by_key(|(key, _)| *key);
         let mut vars = doc
@@ -3478,6 +3929,22 @@ mod tests {
 
 #[cfg(test)]
 mod unterminated_tests {
+    #[test]
+    fn modern_selectors_supports_and_layers() {
+        let weight = |s: &str| super::parse_selector(s).unwrap().specificity();
+        assert_eq!(
+            weight(":where(#a) :is(.b, #c) p:nth-child(2n+1)"),
+            (1, 1, 1)
+        );
+        assert!(super::parse_selector("a[href^='http'] + li:not(.x, .y):has(> img)").is_some());
+        assert_eq!(super::parse_nth("-n + 3"), Some((-1, 3)));
+        assert!(super::supports("(display: grid) and (not (foo: bar))", 0));
+        let sheet =
+            super::parse_stylesheet("@layer a, b; @layer b { p {} } @layer a { p {} } p {}");
+        let layers: alloc::vec::Vec<u32> = sheet.rules.iter().map(|r| r.layer).collect();
+        assert_eq!(layers, [1, 0, u32::MAX]);
+    }
+
     #[test]
     fn grid_tracks_repeat_minmax_and_auto_fill() {
         let (tracks, auto) = super::parse_grid_tracks("80px repeat(2, minmax(0, 1fr))", 16);
