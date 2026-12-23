@@ -1240,6 +1240,8 @@ fn check_proc() {
         }
         let _ = sys::close(fd);
     }
+    let fd = sys::openat(AT_FDCWD, "/proc/self/fd", 0, 0).unwrap_or_else(|_| fail("list fd"));
+    let _ = sys::close(fd);
     let _ = sys::write_all(1, b"PROC-OK\n");
 }
 

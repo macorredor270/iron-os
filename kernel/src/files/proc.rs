@@ -115,9 +115,8 @@ pub(super) fn link(process: &Process, path: &str) -> Option<Result<String, i64>>
     if path == "/proc/self/exe" {
         return Some(Ok(process.executable.clone()));
     }
-    let number = path.strip_prefix("/proc/self/fd/")?;
+    let fd = fd_of(path)?;
     Some((|| {
-        let fd: u64 = number.parse().map_err(|_| ENOENT)?;
         let file = process.files.lock().get(fd).map_err(|_| ENOENT)?;
         if file.duplex.is_some() || file.socket.is_some() {
             Ok(String::from("socket:[0]"))
@@ -126,8 +125,115 @@ pub(super) fn link(process: &Process, path: &str) -> Option<Result<String, i64>>
         } else if file.directory {
             with_fs(|fs| fs.path_of(file.ino))
         } else {
-            // Regular files do not keep the name they were opened with.
-            Err(ENOENT)
+            // A current name of the inode; a deleted file has none.
+            with_fs(|fs| name_of(fs, ROOT, "", file.ino, 0).ok_or(ENOENT))
         }
     })())
+}
+
+fn fd_of(path: &str) -> Option<u64> {
+    path.strip_prefix("/proc/self/fd/")?.parse().ok()
+}
+
+fn name_of(
+    fs: &mut vfs::FileSystem,
+    directory: Ino,
+    prefix: &str,
+    wanted: Ino,
+    depth: u32,
+) -> Option<String> {
+    for entry in fs.entries(directory).ok()? {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        let path = format!("{prefix}/{}", entry.name);
+        if entry.ino as u64 == wanted as u64 {
+            return Some(path);
+        }
+        if depth < 32 && fs.is_directory(entry.ino) {
+            if let Some(found) = name_of(fs, entry.ino, &path, wanted, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// What a `/proc` path is; `stat`, `access` and `open` all go through here.
+pub(super) enum Entry {
+    File,
+    Link,
+    /// `(d_type, name)` of each child.
+    Directory(Vec<(u8, String)>),
+}
+
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+
+pub(super) fn entry(process: &Process, user: &dyn UserSpace, path: &str) -> Option<Entry> {
+    let list = |items: &[(u8, &str)]| {
+        Entry::Directory(
+            items
+                .iter()
+                .map(|&(kind, name)| (kind, String::from(name)))
+                .collect(),
+        )
+    };
+    Some(match path.strip_suffix('/').unwrap_or(path) {
+        "/proc" => list(&[
+            (DT_REG, "cpuinfo"),
+            (DT_REG, "meminfo"),
+            (DT_DIR, "self"),
+            (DT_REG, "stat"),
+            (DT_REG, "uptime"),
+        ]),
+        "/proc/self" => list(&[
+            (DT_LNK, "exe"),
+            (DT_DIR, "fd"),
+            (DT_REG, "maps"),
+            (DT_REG, "stat"),
+            (DT_REG, "statm"),
+            (DT_REG, "status"),
+        ]),
+        "/proc/self/fd" => {
+            let files = process.files.lock();
+            Entry::Directory(
+                files
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| slot.is_some())
+                    .map(|(fd, _)| (DT_LNK, format!("{fd}")))
+                    .collect(),
+            )
+        }
+        "/proc/self/exe" => Entry::Link,
+        other => match fd_of(other) {
+            Some(fd) => {
+                process.files.lock().get(fd).ok()?;
+                Entry::Link
+            }
+            // shortcut: builds the content to learn that it exists.
+            None => content(process, user, other).map(|_| Entry::File)?,
+        },
+    })
+}
+
+/// `stat` of a `/proc` entry itself (links are not followed).
+pub(super) fn stat(kind: &Entry) -> Stat {
+    Stat {
+        ino: 0,
+        mode: match kind {
+            Entry::File => 0o100_444,
+            Entry::Link => 0o120_777,
+            Entry::Directory(_) => 0o040_555,
+        },
+        links: 1,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        rdev: 0,
+        modified: 0,
+    }
 }

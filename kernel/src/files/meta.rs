@@ -119,7 +119,7 @@ pub(super) fn stat_open(
         // As on Linux, `/proc` files report size 0.
         let stat = Stat {
             ino: 0,
-            mode: 0o100_444,
+            mode: if file.directory { 0o040_555 } else { 0o100_444 },
             links: 1,
             uid: 0,
             gid: 0,
@@ -170,6 +170,24 @@ pub fn fstatat(
             let file = process.files.lock().get(dirfd)?;
             return stat_open(user, address, &file);
         }
+        if let Some(kind) = super::proc::entry(process, user, &path) {
+            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+            if follow && matches!(kind, super::proc::Entry::Link) {
+                if path == "/proc/self/exe" {
+                    let ino = with_fs(|fs| fs.lookup(ROOT, &process.executable, true))?;
+                    return copy_stat(user, address, ino);
+                }
+                let number = path.rsplit('/').next().and_then(|n| n.parse().ok());
+                let file = process.files.lock().get(number.ok_or(ENOENT)?)?;
+                return stat_open(user, address, &file);
+            }
+            let bytes = stat_bytes(user.stat_layout(), &super::proc::stat(&kind));
+            return if user.copy_to_user(address, &bytes) {
+                Ok(0)
+            } else {
+                Err(EFAULT)
+            };
+        }
         let start = base(process, dirfd, &path)?;
         let ino = with_fs(|fs| fs.lookup(start, &path, flags & AT_SYMLINK_NOFOLLOW == 0))?;
         copy_stat(user, address, ino)
@@ -190,24 +208,41 @@ pub fn getdents64(
         if !file.directory {
             return Err(ENOTDIR);
         }
-        let entries = with_fs(|fs| fs.entries(file.ino))?;
+        // A `/proc` directory carries its children as "type name" lines.
+        let entries = match &file.snapshot {
+            Some(listing) => listing
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .map(|(kind, name)| (0, kind.parse().unwrap_or(0), String::from(name)))
+                .collect::<Vec<(u64, u8, String)>>(),
+            None => with_fs(|fs| fs.entries(file.ino))?
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.ino as u64,
+                        entry.kind as u8,
+                        String::from(&*entry.name),
+                    )
+                })
+                .collect(),
+        };
         let mut offset = file.offset.lock();
         let mut out = Vec::new();
         let mut index = *offset as usize;
-        while let Some(entry) = entries.get(index) {
-            let record = (19 + entry.name.len() + 1).next_multiple_of(8);
+        while let Some((ino, kind, name)) = entries.get(index) {
+            let record = (19 + name.len() + 1).next_multiple_of(8);
             if out.len() + record > length as usize {
                 if out.is_empty() {
                     return Err(EINVAL);
                 }
                 break;
             }
-            out.extend_from_slice(&entry.ino.to_le_bytes());
+            out.extend_from_slice(&ino.to_le_bytes());
             out.extend_from_slice(&((index + 1) as u64).to_le_bytes());
             out.extend_from_slice(&(record as u16).to_le_bytes());
-            out.push(entry.kind as u8);
-            out.extend_from_slice(entry.name.as_bytes());
-            out.resize(out.len() + record - 19 - entry.name.len(), 0);
+            out.push(*kind);
+            out.extend_from_slice(name.as_bytes());
+            out.resize(out.len() + record - 19 - name.len(), 0);
             index += 1;
         }
         if !user.copy_to_user(address, &out) {
@@ -413,6 +448,9 @@ pub fn truncate(process: &mut Process, user: &mut dyn UserSpace, path: u64, leng
 pub fn faccessat(process: &mut Process, user: &mut dyn UserSpace, dirfd: u64, path: u64) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        if super::proc::entry(process, user, &path).is_some() {
+            return Ok(0);
+        }
         let start = base(process, dirfd, &path)?;
         with_fs(|fs| fs.lookup(start, &path, true)).map(|_| 0)
     })())

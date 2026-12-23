@@ -296,6 +296,10 @@ fn base(process: &Process, dirfd: u64, path: &str) -> Result<Ino, i64> {
     if !file.directory {
         return Err(ENOTDIR);
     }
+    // `/proc` directories have no inode to resolve against.
+    if file.snapshot.is_some() {
+        return Err(ENOENT);
+    }
     Ok(file.ino)
 }
 
@@ -317,7 +321,24 @@ pub fn openat(
         let (o_directory, o_nofollow) = arch_flags(user.stat_layout());
         let start = base(process, dirfd, &path)?;
         let umask = process.umask;
-        if let Some(snapshot) = proc::content(process, user, &path) {
+        let listing = match proc::entry(process, user, &path) {
+            Some(proc::Entry::Directory(children)) => Some(
+                children
+                    .iter()
+                    .map(|(kind, name)| alloc::format!("{kind} {name}\n"))
+                    .collect::<String>(),
+            ),
+            // Reopening `/proc/self/fd/N` shares the open description.
+            Some(proc::Entry::Link) if path != "/proc/self/exe" => {
+                let number = path.rsplit('/').next().and_then(|n| n.parse().ok());
+                let mut files = process.files.lock();
+                let file = files.get(number.ok_or(ENOENT)?)?;
+                return files.insert(file, flags & O_CLOEXEC != 0, 0);
+            }
+            _ => None,
+        };
+        let directory = listing.is_some();
+        if let Some(snapshot) = listing.or_else(|| proc::content(process, user, &path)) {
             if flags & (O_ACCMODE | O_TRUNC) != 0 {
                 return Err(EACCES);
             }
@@ -334,7 +355,7 @@ pub fn openat(
                 eventfd: None,
                 timerfd: None,
                 epoll: None,
-                directory: false,
+                directory,
                 offset: SpinLock::new(0),
                 flags: SpinLock::new(flags & O_NONBLOCK),
             });
