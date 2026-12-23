@@ -62,6 +62,26 @@ pub trait Loader {
     /// The page now being loaded or shown; network caches are partitioned
     /// by its origin.
     fn top_level(&mut self, _url: &str) {}
+    /// `new WebSocket(url, protocols)` on `page`. The front end keeps the
+    /// sockets (`websocket::JsSocket`) by the script's `id`.
+    fn websocket(
+        &mut self,
+        _id: u32,
+        _page: &str,
+        _url: &str,
+        _protocols: &[&str],
+    ) -> Result<(), String> {
+        Err(String::from("WebSocket no disponible"))
+    }
+    fn websocket_send(&mut self, _id: u32, _text: &str) {}
+    fn websocket_close(&mut self, _id: u32, _code: u16) {}
+    /// `readyState`, `protocol` and the events since the last call, without
+    /// blocking.
+    fn websocket_poll(&mut self, _id: u32) -> (u8, String, Vec<crate::websocket::Event>) {
+        (crate::websocket::CLOSED, String::new(), Vec::new())
+    }
+    /// The page is going away: close every socket.
+    fn websocket_close_all(&mut self) {}
     /// Lists a local folder (`None`: not a folder, or not supported).
     fn list(&mut self, _path: &str) -> Option<Vec<DirEntry>> {
         None
@@ -821,6 +841,7 @@ impl Browser {
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
         // Scripts run once, after parsing and before subresources.
+        loader.websocket_close_all();
         let (script_report, js) = crate::scripts::run_live(&mut dom, &url, loader);
         self.js = js;
         self.script_report = script_report.clone();
@@ -907,7 +928,8 @@ impl Browser {
                     Target::File(p) => format!("file://{p}"),
                     _ => continue,
                 };
-                if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == key) {
+                let slot = partitioned(&self.url, &key);
+                if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == slot) {
                     cached.clone()
                 } else {
                     let data = if let Some(path) = key.strip_prefix("file://") {
@@ -926,7 +948,7 @@ impl Browser {
                     if self.image_cache.len() == IMAGE_CACHE {
                         self.image_cache.remove(0);
                     }
-                    self.image_cache.push((key, image.clone()));
+                    self.image_cache.push((slot, image.clone()));
                     image
                 }
             };
@@ -956,11 +978,12 @@ impl Browser {
             image.width,
             image.height
         );
-        self.image_cache.retain(|(u, _)| u != url);
+        let slot = partitioned(url, url);
+        self.image_cache.retain(|(u, _)| *u != slot);
         if self.image_cache.len() == IMAGE_CACHE {
             self.image_cache.remove(0);
         }
-        self.image_cache.push((String::from(url), Some(image)));
+        self.image_cache.push((slot, Some(image)));
         Some(format!(
             "<title>{t}</title><body style='margin: 8px'><img src=\"{u}\" alt=\"{t}\"></body>",
             t = escape_html(&title),
@@ -993,7 +1016,8 @@ impl Browser {
                 Target::File(p) => format!("file://{p}"),
                 _ => continue,
             };
-            let css = if let Some((_, css)) = self.css_cache.iter().find(|(u, _)| *u == key) {
+            let slot = partitioned(page, &key);
+            let css = if let Some((_, css)) = self.css_cache.iter().find(|(u, _)| *u == slot) {
                 css.clone()
             } else {
                 let css = match target {
@@ -1018,7 +1042,7 @@ impl Browser {
                 if self.css_cache.len() == CSS_CACHE {
                     self.css_cache.remove(0);
                 }
-                self.css_cache.push((key, css.clone()));
+                self.css_cache.push((slot, css.clone()));
                 css
             };
             total += css.len();
@@ -1285,6 +1309,20 @@ impl Browser {
         {
             edit.value.clone_from(&control.value);
         }
+    }
+
+    /// One turn of the page's event loop while nothing is typed or clicked:
+    /// WebSocket messages and due timers. `true` if the page was redrawn.
+    pub fn tick(&mut self, loader: &mut dyn Loader) -> bool {
+        let Some(engine) = self.js.as_mut() else {
+            return false;
+        };
+        if !crate::scripts::poll_sockets(engine, &mut self.dom, &self.url, loader) {
+            return false;
+        }
+        self.forms = forms::extract(&self.dom);
+        self.render();
+        true
     }
 
     /// A click on any other element; only the page's scripts care.
@@ -1618,6 +1656,13 @@ fn resolve_href_display(base: &str, href: &str) -> String {
         Target::File(p) => format!("file://{p}"),
         _ => String::from(href),
     }
+}
+
+/// The cache key of `resource` as used by `page`: one site cannot tell what
+/// another has already loaded.
+fn partitioned(page: &str, resource: &str) -> String {
+    let site = Url::parse(page).map_or_else(String::new, |u| u.origin());
+    format!("{site} {resource}")
 }
 
 #[cfg(test)]
@@ -2102,5 +2147,18 @@ mod tests {
         assert!(b.screen().contains("Ir a / buscar: x_"));
         keys(&mut b, &mut l, &[Key::Escape]);
         assert!(b.input.is_none());
+    }
+
+    #[test]
+    fn caches_are_partitioned_by_site() {
+        let resource = "https://cdn.test/a.css";
+        assert_ne!(
+            partitioned("https://one.test/x", resource),
+            partitioned("https://two.test/", resource)
+        );
+        assert_eq!(
+            partitioned("https://one.test/x", resource),
+            partitioned("https://one.test/y", resource)
+        );
     }
 }

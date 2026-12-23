@@ -1,0 +1,590 @@
+//! `ArrayBuffer`, the typed arrays and `DataView`, over shared bytes.
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use crate::value::{ObjId, Object, Value};
+use crate::{Engine, JsError};
+
+pub type Bytes = Rc<RefCell<Vec<u8>>>;
+
+/// shortcut: a flat cap per buffer and per page (never given back when a
+/// buffer is collected), upgrade when a page streams more than this.
+const MAX_BUFFER: usize = 16 << 20;
+const MAX_TOTAL: usize = 128 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    U8,
+    U8Clamped,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    F32,
+    F64,
+    I64,
+    U64,
+    /// A `DataView`: a window of bytes with no element type.
+    View,
+}
+
+pub const KINDS: [(Kind, &str, &str); 11] = [
+    (Kind::U8, "Uint8Array", "Uint8"),
+    (Kind::U8Clamped, "Uint8ClampedArray", "Uint8Clamped"),
+    (Kind::I8, "Int8Array", "Int8"),
+    (Kind::U16, "Uint16Array", "Uint16"),
+    (Kind::I16, "Int16Array", "Int16"),
+    (Kind::U32, "Uint32Array", "Uint32"),
+    (Kind::I32, "Int32Array", "Int32"),
+    (Kind::F32, "Float32Array", "Float32"),
+    (Kind::F64, "Float64Array", "Float64"),
+    (Kind::I64, "BigInt64Array", "BigInt64"),
+    (Kind::U64, "BigUint64Array", "BigUint64"),
+];
+
+impl Kind {
+    pub fn size(self) -> usize {
+        match self {
+            Kind::U8 | Kind::U8Clamped | Kind::I8 | Kind::View => 1,
+            Kind::U16 | Kind::I16 => 2,
+            Kind::U32 | Kind::I32 | Kind::F32 => 4,
+            Kind::F64 | Kind::I64 | Kind::U64 => 8,
+        }
+    }
+
+    /// The value in `size()` little-endian bytes.
+    fn decode(self, raw: [u8; 8]) -> Value {
+        let two = [raw[0], raw[1]];
+        let four = [raw[0], raw[1], raw[2], raw[3]];
+        Value::Number(match self {
+            Kind::U8 | Kind::U8Clamped | Kind::View => f64::from(raw[0]),
+            Kind::I8 => f64::from(raw[0] as i8),
+            Kind::U16 => f64::from(u16::from_le_bytes(two)),
+            Kind::I16 => f64::from(i16::from_le_bytes(two)),
+            Kind::U32 => f64::from(u32::from_le_bytes(four)),
+            Kind::I32 => f64::from(i32::from_le_bytes(four)),
+            Kind::F32 => f64::from(f32::from_le_bytes(four)),
+            Kind::F64 => f64::from_le_bytes(raw),
+            Kind::I64 => return crate::bigint::value(i128::from(i64::from_le_bytes(raw))),
+            Kind::U64 => return crate::bigint::value(i128::from(u64::from_le_bytes(raw))),
+        })
+    }
+
+    fn encode(self, value: &Value, heap: &crate::value::Heap) -> Result<[u8; 8], JsError> {
+        let mut raw = [0; 8];
+        if matches!(self, Kind::I64 | Kind::U64) {
+            let Value::BigInt(big) = value else {
+                return Err(JsError::new("TypeError: a BigInt is required", 0, 0));
+            };
+            return Ok((**big as u64).to_le_bytes());
+        }
+        let number = value.to_number(heap)?;
+        match self {
+            Kind::F32 => raw[..4].copy_from_slice(&(number as f32).to_le_bytes()),
+            Kind::F64 => raw = number.to_le_bytes(),
+            Kind::U8Clamped => {
+                // Round half to even; `NaN` casts to zero.
+                let clamped = number.clamp(0.0, 255.0);
+                let low = crate::math::trunc(clamped);
+                let up = clamped - low > 0.5 || (clamped - low == 0.5 && low % 2.0 != 0.0);
+                raw[0] = low as u8 + u8::from(up);
+            }
+            _ => {
+                // The integer kinds wrap modulo their width.
+                let wrapped = if number.is_finite() {
+                    (crate::math::trunc(number) % 4294967296.0) as i64
+                } else {
+                    0
+                };
+                raw = wrapped.to_le_bytes();
+            }
+        }
+        Ok(raw)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Typed {
+    pub data: Bytes,
+    pub kind: Kind,
+    /// In bytes.
+    pub offset: usize,
+    /// In elements.
+    pub len: usize,
+    pub buffer: ObjId,
+    pub proto: ObjId,
+    pub props: Vec<(String, Value)>,
+}
+
+impl Typed {
+    pub fn get(&self, index: usize) -> Option<Value> {
+        if index >= self.len {
+            return None;
+        }
+        let size = self.kind.size();
+        let start = self.offset + index * size;
+        let data = self.data.borrow();
+        let mut raw = [0; 8];
+        raw[..size].copy_from_slice(data.get(start..start + size)?);
+        Some(self.kind.decode(raw))
+    }
+
+    /// Writes outside the array are dropped, as the language does.
+    pub fn set(
+        &self,
+        index: usize,
+        value: &Value,
+        heap: &crate::value::Heap,
+    ) -> Result<(), JsError> {
+        let raw = self.kind.encode(value, heap)?;
+        let size = self.kind.size();
+        if index < self.len {
+            let start = self.offset + index * size;
+            if let Some(slot) = self.data.borrow_mut().get_mut(start..start + size) {
+                slot.copy_from_slice(&raw[..size]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn values(&self) -> Vec<Value> {
+        (0..self.len).filter_map(|i| self.get(i)).collect()
+    }
+}
+
+fn type_error(message: &str) -> JsError {
+    JsError::new(format!("TypeError: {message}"), 0, 0)
+}
+
+fn range_error(message: &str) -> JsError {
+    JsError::new(format!("RangeError: {message}"), 0, 0)
+}
+
+fn argument(args: &[Value], index: usize) -> Value {
+    args.get(index).cloned().unwrap_or(Value::Undefined)
+}
+
+/// A non-negative integer argument (`ToIndex`).
+fn index_of(engine: &Engine, value: &Value) -> Result<usize, JsError> {
+    if matches!(value, Value::Undefined) {
+        return Ok(0);
+    }
+    let number = value.to_number(engine.heap())?;
+    let number = if number.is_nan() { 0.0 } else { number };
+    if !(0.0..=4294967295.0).contains(&number) {
+        return Err(range_error("invalid index"));
+    }
+    Ok(number as usize)
+}
+
+/// A `slice` bound: negative counts from the end, always within `0..=len`.
+fn bound(engine: &Engine, value: &Value, len: usize, default: usize) -> Result<usize, JsError> {
+    if matches!(value, Value::Undefined) {
+        return Ok(default);
+    }
+    let number = value.to_number(engine.heap())?;
+    let number = if number < 0.0 {
+        (len as f64 + number).max(0.0)
+    } else {
+        number.min(len as f64)
+    };
+    Ok(if number.is_nan() { 0 } else { number as usize })
+}
+
+fn typed(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
+    match this {
+        Value::Object(id) => match engine.heap().get(*id) {
+            Some(Object::Typed(typed)) => Ok((**typed).clone()),
+            _ => Err(type_error("not a typed array or DataView")),
+        },
+        _ => Err(type_error("not a typed array or DataView")),
+    }
+}
+
+fn prototype(engine: &mut Engine, name: &str) -> Result<ObjId, JsError> {
+    if let Value::Object(constructor) = engine.global_value(name)
+        && let Value::Object(prototype) = engine.heap().get_property(constructor, "prototype")
+    {
+        return Ok(prototype);
+    }
+    Err(type_error("missing prototype"))
+}
+
+fn new_buffer(engine: &mut Engine, bytes: Vec<u8>) -> Result<(ObjId, Bytes), JsError> {
+    let total = engine.heap().buffer_bytes.saturating_add(bytes.len());
+    if bytes.len() > MAX_BUFFER || total > MAX_TOTAL {
+        return Err(range_error("array buffer too large"));
+    }
+    engine.heap_mut().buffer_bytes = total;
+    let proto = prototype(engine, "ArrayBuffer")?;
+    let data = Rc::new(RefCell::new(bytes));
+    let id = engine.heap_mut().alloc(Object::Buffer {
+        data: data.clone(),
+        proto,
+    });
+    Ok((id, data))
+}
+
+fn zeros(len: usize) -> Result<Vec<u8>, JsError> {
+    if len > MAX_BUFFER {
+        return Err(range_error("array buffer too large"));
+    }
+    Ok(alloc::vec![0; len])
+}
+
+fn alloc_view(
+    engine: &mut Engine,
+    kind: Kind,
+    buffer: ObjId,
+    data: Bytes,
+    offset: usize,
+    len: usize,
+) -> Result<Value, JsError> {
+    let name = KINDS
+        .iter()
+        .find(|k| k.0 == kind)
+        .map_or("DataView", |k| k.1);
+    let proto = prototype(engine, name)?;
+    let id = engine
+        .heap_mut()
+        .alloc(Object::Typed(alloc::boxed::Box::new(Typed {
+            data,
+            kind,
+            offset,
+            len,
+            buffer,
+            proto,
+            props: Vec::new(),
+        })));
+    Ok(Value::Object(id))
+}
+
+/// A new array of `kind` holding `values`.
+pub(crate) fn from_values(
+    engine: &mut Engine,
+    kind: Kind,
+    values: &[Value],
+) -> Result<Value, JsError> {
+    let bytes = zeros(values.len().saturating_mul(kind.size()))?;
+    let (buffer, data) = new_buffer(engine, bytes)?;
+    let array = alloc_view(engine, kind, buffer, data, 0, values.len())?;
+    let view = typed(engine, &array)?;
+    for (index, value) in values.iter().enumerate() {
+        view.set(index, value, engine.heap())?;
+    }
+    Ok(array)
+}
+
+/// The buffer argument of a view: its bytes, and the window asked for.
+fn window(
+    engine: &mut Engine,
+    buffer: ObjId,
+    data: Bytes,
+    kind: Kind,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let offset = index_of(engine, &argument(args, 1))?;
+    let total = data.borrow().len();
+    let rest = total
+        .checked_sub(offset)
+        .filter(|_| offset % kind.size() == 0)
+        .ok_or_else(|| range_error("invalid byte offset"))?;
+    let len = match argument(args, 2) {
+        Value::Undefined if rest % kind.size() == 0 => rest / kind.size(),
+        Value::Undefined => return Err(range_error("invalid buffer length")),
+        value => index_of(engine, &value)?,
+    };
+    if len.checked_mul(kind.size()).is_none_or(|n| n > rest) {
+        return Err(range_error("invalid length"));
+    }
+    alloc_view(engine, kind, buffer, data, offset, len)
+}
+
+fn construct(engine: &mut Engine, kind: Kind, args: &[Value]) -> Result<Value, JsError> {
+    let source = argument(args, 0);
+    let Value::Object(id) = source else {
+        let len = index_of(engine, &source)?;
+        let bytes = zeros(len.saturating_mul(kind.size()))?;
+        let (buffer, data) = new_buffer(engine, bytes)?;
+        return alloc_view(engine, kind, buffer, data, 0, len);
+    };
+    match engine.heap().get(id) {
+        Some(Object::Buffer { data, .. }) => {
+            let data = data.clone();
+            window(engine, id, data, kind, args)
+        }
+        Some(Object::Array(_) | Object::Typed(_)) => {
+            let values = engine.heap().array_elements(id).unwrap_or_default();
+            from_values(engine, kind, &values)
+        }
+        _ => {
+            let values = if matches!(
+                engine.heap().get_property(id, "@@iterator"),
+                Value::Undefined
+            ) {
+                crate::stdlib::list_of(engine, &source)
+            } else {
+                engine.iterate_values(&source)?
+            };
+            from_values(engine, kind, &values)
+        }
+    }
+}
+
+macro_rules! constructors {
+    ($($name:ident $kind:ident),*) => {
+        $(fn $name(e: &mut Engine, _: Value, a: &[Value]) -> Result<Value, JsError> {
+            construct(e, Kind::$kind, a)
+        })*
+        pub(crate) const CONSTRUCTORS: [crate::vm::NativeFn; 11] = [$($name),*];
+    };
+}
+// In the order of `KINDS`.
+constructors!(c0 U8, c1 U8Clamped, c2 I8, c3 U16, c4 I16, c5 U32, c6 I32, c7 F32, c8 F64,
+    c9 I64, c10 U64);
+
+pub(crate) fn array_buffer(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
+    let len = index_of(e, &argument(args, 0))?;
+    let bytes = zeros(len)?;
+    new_buffer(e, bytes).map(|(id, _)| Value::Object(id))
+}
+
+pub(crate) fn is_view(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
+    Ok(Value::Bool(typed(e, &argument(args, 0)).is_ok()))
+}
+
+pub(crate) fn buffer_slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let Value::Object(id) = this else {
+        return Err(type_error("not an ArrayBuffer"));
+    };
+    let Some(Object::Buffer { data, .. }) = e.heap().get(id) else {
+        return Err(type_error("not an ArrayBuffer"));
+    };
+    let data = data.clone();
+    let len = data.borrow().len();
+    let start = bound(e, &argument(args, 0), len, 0)?;
+    let end = bound(e, &argument(args, 1), len, len)?;
+    let copy = data.borrow()[start..end.max(start)].to_vec();
+    new_buffer(e, copy).map(|(id, _)| Value::Object(id))
+}
+
+pub(crate) fn data_view(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
+    let Value::Object(id) = argument(args, 0) else {
+        return Err(type_error("DataView needs an ArrayBuffer"));
+    };
+    let Some(Object::Buffer { data, .. }) = e.heap().get(id) else {
+        return Err(type_error("DataView needs an ArrayBuffer"));
+    };
+    let data = data.clone();
+    window(e, id, data, Kind::View, args)
+}
+
+/// The bytes a `DataView` access of `size` covers, if all inside the view.
+fn view_range(
+    e: &Engine,
+    view: &Typed,
+    offset: &Value,
+    size: usize,
+) -> Result<core::ops::Range<usize>, JsError> {
+    let at = index_of(e, offset)?;
+    if view.kind != Kind::View {
+        return Err(type_error("not a DataView"));
+    }
+    if at.checked_add(size).is_none_or(|end| end > view.len) {
+        return Err(range_error("offset is outside the DataView"));
+    }
+    Ok(view.offset + at..view.offset + at + size)
+}
+
+fn view_get(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    let range = view_range(e, &view, &argument(args, 0), kind.size())?;
+    let mut raw = [0; 8];
+    raw[..kind.size()].copy_from_slice(&view.data.borrow()[range]);
+    if !argument(args, 1).truthy() {
+        raw[..kind.size()].reverse();
+    }
+    Ok(kind.decode(raw))
+}
+
+fn view_set(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    let range = view_range(e, &view, &argument(args, 0), kind.size())?;
+    let mut raw = kind.encode(&argument(args, 1), e.heap())?;
+    if !argument(args, 2).truthy() {
+        raw[..kind.size()].reverse();
+    }
+    view.data.borrow_mut()[range].copy_from_slice(&raw[..kind.size()]);
+    Ok(Value::Undefined)
+}
+
+macro_rules! accessors {
+    ($($get:ident $set:ident $kind:ident),*) => {
+        $(
+            fn $get(e: &mut Engine, t: Value, a: &[Value]) -> Result<Value, JsError> {
+                view_get(e, t, a, Kind::$kind)
+            }
+            fn $set(e: &mut Engine, t: Value, a: &[Value]) -> Result<Value, JsError> {
+                view_set(e, t, a, Kind::$kind)
+            }
+        )*
+        /// Getter and setter per element type, named after `KINDS`.
+        pub(crate) const ACCESSORS: [(Kind, crate::vm::NativeFn, crate::vm::NativeFn); 10] =
+            [$((Kind::$kind, $get, $set)),*];
+    };
+}
+accessors!(g0 s0 U8, g2 s2 I8, g3 s3 U16, g4 s4 I16, g5 s5 U32, g6 s6 I32, g7 s7 F32,
+    g8 s8 F64, g9 s9 I64, g10 s10 U64);
+
+/// `set(array, offset)`.
+fn set(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let target = typed(e, &this)?;
+    let offset = index_of(e, &argument(args, 1))?;
+    // Read first: source and target may share bytes.
+    let values = crate::stdlib::list_of(e, &argument(args, 0));
+    if offset
+        .checked_add(values.len())
+        .is_none_or(|n| n > target.len)
+    {
+        return Err(range_error("source does not fit"));
+    }
+    for (index, value) in values.iter().enumerate() {
+        target.set(offset + index, value, e.heap())?;
+    }
+    Ok(Value::Undefined)
+}
+
+fn subarray(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    let start = bound(e, &argument(args, 0), view.len, 0)?;
+    let end = bound(e, &argument(args, 1), view.len, view.len)?;
+    let offset = view.offset + start * view.kind.size();
+    let len = end.saturating_sub(start);
+    alloc_view(e, view.kind, view.buffer, view.data, offset, len)
+}
+
+fn slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    let start = bound(e, &argument(args, 0), view.len, 0)?;
+    let end = bound(e, &argument(args, 1), view.len, view.len)?;
+    let values: Vec<Value> = (start..end).filter_map(|i| view.get(i)).collect();
+    from_values(e, view.kind, &values)
+}
+
+fn fill(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    let start = bound(e, &argument(args, 1), view.len, 0)?;
+    let end = bound(e, &argument(args, 2), view.len, view.len)?;
+    let value = argument(args, 0);
+    for index in start..end {
+        view.set(index, &value, e.heap())?;
+    }
+    Ok(this)
+}
+
+fn reverse(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    for (index, value) in view.values().iter().rev().enumerate() {
+        view.set(index, value, e.heap())?;
+    }
+    Ok(this)
+}
+
+fn sort(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    let mut values = view.values();
+    let compare = argument(args, 0);
+    if matches!(compare, Value::Object(_)) {
+        // shortcut: insertion sort, so that the callback may fail; quadratic.
+        for i in 1..values.len() {
+            let mut j = i;
+            while j > 0 {
+                let pair = alloc::vec![values[j - 1].clone(), values[j].clone()];
+                let order = e.call_function(compare.clone(), Value::Undefined, pair)?;
+                if order.to_number(e.heap())? <= 0.0 || order.to_number(e.heap())?.is_nan() {
+                    break;
+                }
+                values.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    } else {
+        values.sort_by(|a, b| match (a, b) {
+            (Value::BigInt(a), Value::BigInt(b)) => a.cmp(b),
+            (Value::Number(a), Value::Number(b)) => a.total_cmp(b),
+            _ => core::cmp::Ordering::Equal,
+        });
+    }
+    for (index, value) in values.iter().enumerate() {
+        view.set(index, value, e.heap())?;
+    }
+    Ok(this)
+}
+
+fn map(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    let callback = argument(args, 0);
+    let mut out = Vec::new();
+    for (index, value) in view.values().into_iter().enumerate() {
+        let call = alloc::vec![value, Value::Number(index as f64), this.clone()];
+        out.push(e.call_function(callback.clone(), argument(args, 1), call)?);
+    }
+    from_values(e, view.kind, &out)
+}
+
+fn filter(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let view = typed(e, &this)?;
+    let callback = argument(args, 0);
+    let mut out = Vec::new();
+    for (index, value) in view.values().into_iter().enumerate() {
+        let call = alloc::vec![value.clone(), Value::Number(index as f64), this.clone()];
+        if e.call_function(callback.clone(), argument(args, 1), call)?
+            .truthy()
+        {
+            out.push(value);
+        }
+    }
+    from_values(e, view.kind, &out)
+}
+
+pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
+    ("set", set),
+    ("subarray", subarray),
+    ("slice", slice),
+    ("fill", fill),
+    ("reverse", reverse),
+    ("sort", sort),
+    ("map", map),
+    ("filter", filter),
+];
+
+/// The array methods that only read, which typed arrays share.
+pub(crate) const SHARED: [&str; 16] = [
+    "join",
+    "indexOf",
+    "lastIndexOf",
+    "includes",
+    "forEach",
+    "reduce",
+    "reduceRight",
+    "find",
+    "findIndex",
+    "some",
+    "every",
+    "at",
+    "keys",
+    "values",
+    "entries",
+    "toString",
+];
+
+/// Display form: the elements joined, like an array.
+pub(crate) fn to_text(view: &Typed, heap: &crate::value::Heap) -> String {
+    let parts: Vec<String> = view.values().iter().map(|v| v.to_js_string(heap)).collect();
+    parts.join(&','.to_string())
+}

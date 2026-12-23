@@ -174,6 +174,14 @@ impl Engine {
             last_caught: None,
         };
         crate::stdlib::install_stdlib(&mut engine);
+        // Runs under a budget of its own, whatever the page's limits are.
+        let limits = engine.limits;
+        engine.limits = Limits {
+            max_steps: 10_000,
+            max_memory: usize::MAX,
+        };
+        let _ = engine.eval(include_str!("prelude.js"));
+        engine.limits = limits;
         engine
     }
 
@@ -2438,6 +2446,19 @@ impl Engine {
             Value::Object(id) => *id,
             _ => return false,
         };
+        // Binary objects keep their prototype outside a plain object.
+        if let Value::Object(left) = left
+            && let Some(Object::Typed(view)) = self.heap.get(*left)
+        {
+            let wanted = self.heap.get_property(id, "prototype");
+            return matches!(wanted, Value::Object(p) if p == view.proto);
+        }
+        if let Value::Object(left) = left
+            && let Some(Object::Buffer { proto, .. }) = self.heap.get(*left)
+        {
+            let wanted = self.heap.get_property(id, "prototype");
+            return matches!(wanted, Value::Object(p) if p == *proto);
+        }
         if let Some(Object::Native { name, .. }) = self.heap.get(id) {
             if name == "Array" {
                 if let Value::Object(left) = left {

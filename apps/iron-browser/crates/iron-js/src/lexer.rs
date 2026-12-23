@@ -16,6 +16,7 @@
 //!   tokenizer keeps a brace stack so `}` closing a nested object literal does
 //!   not resume the template too early.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -400,6 +401,13 @@ impl<'a> Lexer<'a> {
                 '/' if self.allow_regex && !matches!(self.peek_at(1), Some('/') | Some('*')) => {
                     let (pattern, flags) = self.read_regex()?;
                     TokenKind::Regex { pattern, flags }
+                }
+                // shortcut: `#name` is an ordinary property under a hidden
+                // key, so it is not private and `#name in x` does not work.
+                '#' if self.peek_at(1).is_some_and(is_ident_start) => {
+                    self.bump();
+                    let name = self.read_ident()?;
+                    TokenKind::Ident(format!("@@#{name}"))
                 }
                 c if is_ident_start(c) || c == '\\' => {
                     let name = self.read_ident()?;
