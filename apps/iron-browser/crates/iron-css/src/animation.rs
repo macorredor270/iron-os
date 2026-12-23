@@ -427,12 +427,14 @@ pub fn transition(
     (out, running)
 }
 
-/// Whether going from `a` to `b` moves or resizes anything; if not, only
-/// opacity and background differ and the boxes can be repainted in place.
+/// Whether going from `a` to `b` resizes anything; if not, only opacity,
+/// colours and `translate` differ and the boxes can be patched in place.
 pub fn needs_layout(a: &ComputedStyle, b: &ComputedStyle) -> bool {
     let painted = ComputedStyle {
         opacity: a.opacity,
         background: a.background,
+        color: a.color,
+        translate: a.translate,
         ..*b
     };
     painted != *a
