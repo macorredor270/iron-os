@@ -19,6 +19,7 @@ const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03
 const OID_ECDSA_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +46,11 @@ pub struct Certificate {
     pub sig_alg: Option<SigAlg>,
     pub signature: Vec<u8>,
     pub is_ca: bool,
+    /// pathLenConstraint: how many intermediates may sit below this CA.
+    pub path_len: Option<usize>,
     pub dns_names: Vec<String>,
+    /// iPAddress SANs: 4 or 16 raw bytes.
+    pub ip_addresses: Vec<Vec<u8>>,
     pub common_name: Option<String>,
 }
 
@@ -163,7 +168,10 @@ impl Certificate {
         let (_, _, spki) = tbs.any()?;
         let key = parse_spki(spki)?;
         let mut is_ca = false;
+        let mut path_len = None;
+        let mut may_sign_certs = true;
         let mut dns_names = Vec::new();
+        let mut ip_addresses = Vec::new();
         while !tbs.is_empty() {
             let (tag, body, _) = tbs.any()?;
             if tag != 0xa3 {
@@ -183,6 +191,17 @@ impl Certificate {
                         if bc.peek_tag() == Some(der::BOOLEAN) {
                             is_ca = bc.expect(der::BOOLEAN)? == [0xff];
                         }
+                        if bc.peek_tag() == Some(der::INTEGER) {
+                            let n = bc.expect(der::INTEGER)?;
+                            path_len = Some(n.iter().fold(0usize, |a, &b| {
+                                a.saturating_mul(256).saturating_add(b as usize)
+                            }));
+                        }
+                    }
+                    OID_KEY_USAGE => {
+                        // BIT STRING: unused-bit count, then keyCertSign is bit 5.
+                        let bits = Reader::new(value).expect(der::BIT_STRING)?;
+                        may_sign_certs = bits.get(1).is_some_and(|b| b & 0x04 != 0);
                     }
                     OID_SAN => {
                         let mut names = Reader::new(value).sequence()?;
@@ -192,6 +211,9 @@ impl Certificate {
                                 && let Ok(s) = core::str::from_utf8(v)
                             {
                                 dns_names.push(s.to_ascii_lowercase());
+                            }
+                            if tag == 0x87 && matches!(v.len(), 4 | 16) {
+                                ip_addresses.push(v.to_vec());
                             }
                         }
                     }
@@ -210,9 +232,16 @@ impl Certificate {
             key,
             sig_alg,
             signature,
-            is_ca,
+            is_ca: is_ca && may_sign_certs,
+            path_len,
             dns_names,
+            ip_addresses,
         })
+    }
+
+    /// Whether this CA may sit above `below` intermediate certificates.
+    fn may_issue(&self, below: usize) -> bool {
+        self.is_ca && self.path_len.is_none_or(|max| below <= max)
     }
 
     pub fn tbs(&self) -> &[u8] {
@@ -232,6 +261,14 @@ impl Certificate {
 
     /// Host name check against the DNS names (one-label `*.` wildcards).
     pub fn matches_host(&self, host: &str) -> bool {
+        // An IP literal only matches an identical iPAddress SAN.
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<core::net::IpAddr>() {
+            let bytes = match ip {
+                core::net::IpAddr::V4(a) => a.octets().to_vec(),
+                core::net::IpAddr::V6(a) => a.octets().to_vec(),
+            };
+            return self.ip_addresses.contains(&bytes);
+        }
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let check = |pattern: &str| {
             if let Some(suffix) = pattern.strip_prefix("*.") {
@@ -329,7 +366,9 @@ pub fn verify_chain(
                 return Err(CertError::Expired);
             }
         }
-        if depth > 0 && !current.is_ca {
+        // shortcut: self-issued intermediates count against pathLen, and name
+        // constraints are not enforced; revisit if a real chain fails or uses them.
+        if depth > 0 && !current.may_issue(depth - 1) {
             return Err(CertError::NotACa);
         }
         // A trust anchor that issued the current certificate ends the chain.
@@ -416,6 +455,50 @@ mod tests {
         assert!(rsa > 20 && ecdsa > 5);
     }
 
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = alloc::vec![tag, 0x82, (body.len() >> 8) as u8, body.len() as u8];
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// Unsigned certificate carrying only the given extensions.
+    fn with_extensions(exts: &[(&[u8], Vec<u8>)]) -> Certificate {
+        let seq = |parts: &[Vec<u8>]| tlv(der::SEQUENCE, &parts.concat());
+        let time = tlv(der::UTC_TIME, b"260101000000Z");
+        let list: Vec<Vec<u8>> = exts
+            .iter()
+            .map(|(oid, val)| seq(&[tlv(der::OID, oid), tlv(der::OCTET_STRING, val)]))
+            .collect();
+        let alg = seq(&[tlv(der::OID, &[0x2a])]);
+        let tbs = seq(&[
+            tlv(der::INTEGER, &[1]),
+            alg.clone(),
+            seq(&[]),
+            seq(&[time.clone(), time]),
+            seq(&[]),
+            seq(&[alg.clone(), tlv(der::BIT_STRING, &[0, 0])]),
+            tlv(0xa3, &seq(&list)),
+        ]);
+        let cert = seq(&[tbs, alg, tlv(der::BIT_STRING, &[0, 0])]);
+        Certificate::parse(&cert).unwrap()
+    }
+
+    #[test]
+    fn ca_constraints() {
+        let bc = tlv(
+            der::SEQUENCE,
+            &[tlv(der::BOOLEAN, &[0xff]), tlv(der::INTEGER, &[0])].concat(),
+        );
+        let ca = with_extensions(&[(OID_BASIC_CONSTRAINTS, bc.clone())]);
+        assert!(ca.may_issue(0));
+        assert!(!ca.may_issue(1));
+        // digitalSignature only: cA is set but keyCertSign is not.
+        let ku = tlv(der::BIT_STRING, &[7, 0x80]);
+        let no_sign = with_extensions(&[(OID_KEY_USAGE, ku), (OID_BASIC_CONSTRAINTS, bc)]);
+        assert!(!no_sign.may_issue(0));
+        assert!(!with_extensions(&[]).may_issue(0));
+    }
+
     #[test]
     fn host_names() {
         let mut c = Certificate {
@@ -429,6 +512,8 @@ mod tests {
             sig_alg: None,
             signature: Vec::new(),
             is_ca: false,
+            path_len: None,
+            ip_addresses: alloc::vec![alloc::vec![10, 0, 0, 1]],
             dns_names: alloc::vec![String::from("*.example.com"), String::from("example.com")],
             common_name: None,
         };
@@ -436,6 +521,9 @@ mod tests {
         assert!(c.matches_host("EXAMPLE.com."));
         assert!(!c.matches_host("a.b.example.com"));
         assert!(!c.matches_host("example.org"));
+        assert!(c.matches_host("10.0.0.1"));
+        assert!(!c.matches_host("10.0.0.2"));
+        assert!(!c.matches_host("[::1]"));
         c.dns_names.clear();
         c.common_name = Some(String::from("example.org"));
         assert!(c.matches_host("example.org"));

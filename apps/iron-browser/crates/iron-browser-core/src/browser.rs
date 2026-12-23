@@ -59,6 +59,9 @@ pub trait Loader {
     fn set_cookie(&mut self, _url: &str, _cookie: &str) {}
     /// Shows a progress message while a slow operation runs.
     fn progress(&mut self, _message: &str) {}
+    /// The page now being loaded or shown; network caches are partitioned
+    /// by its origin.
+    fn top_level(&mut self, _url: &str) {}
     /// Lists a local folder (`None`: not a folder, or not supported).
     fn list(&mut self, _path: &str) -> Option<Vec<DirEntry>> {
         None
@@ -812,6 +815,7 @@ impl Browser {
         loader: &mut dyn Loader,
         hops: usize,
     ) {
+        loader.top_level(&url); // the final URL, after redirects
         let mut dom = match iron_html::parse(&html) {
             Ok(dom) => dom,
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
@@ -1118,6 +1122,7 @@ impl Browser {
             }
             Target::Network(url) => {
                 loader.progress(&format!("Cargando {url} …"));
+                loader.top_level(&url);
                 match loader.fetch(&url, post.as_ref()) {
                     Ok(f) => {
                         let ct = f.content_type.to_ascii_lowercase();
