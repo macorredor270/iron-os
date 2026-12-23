@@ -754,35 +754,56 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+/// One of the browser's own pages, in its own style.
+fn internal_page(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><title>{title}</title><style>{}</style>{body}",
+        include_str!("internal.css")
+    )
+}
+
 fn home_page() -> String {
     let mut logo = String::new();
     for row in text::logo_text() {
         logo.push_str(&row);
         logo.push('\n');
     }
-    format!(
-        "<title>Inicio</title><body style='margin: 1px 16px'>\
-         <pre id=iron-text-logo>{logo}</pre>\
-         <h1>IRON Browser {version}</h1>\
-         <p>Navegador propio de IRON OS, escrito desde cero en Rust: HTML, CSS, \
-         TLS 1.3 y HTTP sin código de terceros.</p>\
-         <form action='iron://buscar'><svg width=24 height=24 viewBox='0 0 24 24'>\
-         <circle cx=10 cy=10 r=7 fill=none stroke='#575757' stroke-width=3/>\
-         <path d='M15 15 L22 22' stroke='#575757' stroke-width=4/></svg> <input name=q size=40> <input type=submit value=Buscar></form>\
-         <p>Pulsa <b>g</b> para escribir una dirección o una búsqueda. \
-         <b>Tab</b> recorre los enlaces y <b>Enter</b> los abre.</p>\
-         <ul><li><a href='https://es.wikipedia.org/'>Wikipedia</a></li>\
-         <li><a href='https://search.brave.com/'>Brave Search</a></li>\
-         <li><a href='https://lite.duckduckgo.com/lite/'>DuckDuckGo Lite</a></li>\
-         <li><a href='https://www.google.com/'>Google</a></li>\
-         <li><a href='iron://demo'>Página de demostración</a> · <a href='iron://ayuda'>Ayuda y teclas</a></li></ul></body>",
-        version = crate::VERSION
+    let sites = [
+        ("Wikipedia", "https://es.wikipedia.org/", "#4b5563"),
+        ("Brave Search", "https://search.brave.com/", "#e2571a"),
+        ("DuckDuckGo", "https://lite.duckduckgo.com/lite/", "#c2410c"),
+        ("Google", "https://www.google.com/", "#2563eb"),
+    ];
+    let mut tiles = String::new();
+    for (name, href, color) in sites {
+        tiles.push_str(&format!(
+            "<a href='{href}'><span style='background:{color}'>{}</span>{name}</a> ",
+            &name[..1]
+        ));
+    }
+    internal_page(
+        "Inicio",
+        &format!(
+            "<body class=home><pre id=iron-text-logo>{logo}</pre>\
+             <div class=brand><svg width=36 height=44 viewBox='0 0 36 44'>\
+             <path d='M22 0 L2 25 H15 L11 44 L34 17 H20 Z' fill='#ff7a1a'/></svg>\
+             <h1>IRON Browser</h1></div>\
+             <form class=search action='iron://buscar'><svg width=22 height=22 viewBox='0 0 24 24'>\
+             <circle cx=10 cy=10 r=7 fill=none stroke='#8b909a' stroke-width=2.5/>\
+             <path d='M15 15 L22 22' stroke='#8b909a' stroke-width=3/></svg>\
+             <input name=q size=40 placeholder='Busca en la web'> <input type=submit value=Buscar></form>\
+             <div class=sites>{tiles}</div>\
+             <p class=foot><a href='iron://demo'>Página de demostración</a> · \
+             <a href='iron://ayuda'>Ayuda y teclas</a> · versión {}</p></body>",
+            crate::VERSION
+        ),
     )
 }
 
 fn help_page() -> String {
-    String::from(
-        "<title>Ayuda</title><body style='margin: 1px 16px'><h1>Teclas</h1><ul>\
+    internal_page(
+        "Ayuda",
+        "<body><h1>Teclas</h1><ul>\
          <li><b>j</b> / <b>k</b> o flechas: bajar / subir una línea</li>\
          <li><b>Espacio</b> / <b>u</b>: bajar / subir una página</li>\
          <li><b>Tab</b> / <b>Mayús+Tab</b>: siguiente / anterior enlace o campo</li>\
@@ -802,8 +823,8 @@ fn help_page() -> String {
 }
 
 fn offline_page(what: &str) -> String {
-    format!(
-        "<title>Sin conexión</title><body style='margin: 1px 16px'><h1>Sin conexión a Internet</h1>\
+    let body = format!(
+        "<body><h1>Sin conexión a Internet</h1>\
          <p>Dirección: <b>{}</b></p>\
          <p>Este sistema todavía no da red a IRON Browser. El navegador ya tiene \
          TLS 1.3 y HTTP propios (funcionan en Linux); en IRON OS falta la pila \
@@ -811,16 +832,18 @@ fn offline_page(what: &str) -> String {
          <p>Mientras tanto puedes abrir archivos locales y las páginas internas.</p>\
          <p><a href='iron://inicio'>Volver al inicio</a></p></body>",
         escape_html(what)
-    )
+    );
+    internal_page("Sin conexión", &body)
 }
 
 fn error_page(what: &str, error: &str) -> String {
-    format!(
-        "<title>Error</title><body style='margin: 1px 16px'><h1>No se puede abrir</h1>\
+    let body = format!(
+        "<body><h1>No se puede abrir</h1>\
          <p><b>{}</b></p><p>{}</p><p><a href='iron://inicio'>Volver al inicio</a></p></body>",
         escape_html(what),
         escape_html(error)
-    )
+    );
+    internal_page("Error", &body)
 }
 
 fn plain_text_page(path: &str, data: &[u8]) -> String {
@@ -1167,6 +1190,10 @@ impl Browser {
     pub fn follow(&mut self, href: &str, loader: &mut dyn Loader) {
         let target = resolve_href(&self.link_base(), href);
         self.open(target, loader, true);
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.history.is_empty()
     }
 
     /// Goes back in the history.

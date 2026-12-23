@@ -1,35 +1,27 @@
 //! Graphical browser (B2/B7), shared by the Linux X11 window and the IRON OS
-//! framebuffer: the monochrome IRON chrome (logo, back button, address
-//! field), the laid-out page painted by `iron-paint`, a status bar, a mouse
-//! pointer, clickable links and form controls, wheel and keyboard scrolling.
+//! framebuffer: the bar (buttons and address field), the laid-out page painted
+//! by `iron-paint`, a status bubble, a mouse pointer, clickable links and form controls, wheel and keyboard scrolling.
 //!
 //! Front ends only translate their events into [`Event`]s and copy the
 //! [`Canvas`] returned by [`Gui::frame`] to the screen.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_dom::NodeId;
 use iron_layout::{Color, Layout, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
+use crate::View;
 use crate::browser::{Browser, Key, Loader, classify_input};
-use crate::{CHROME_HEIGHT, View};
+use crate::chrome::{self, Bar, CHROME_HEIGHT, chrome_items};
 
-/// Height of the status bar at the bottom, in pixels.
-pub const STATUS_HEIGHT: i32 = 28;
-const BACK_W: i32 = 36;
-const LOGO_X: i32 = 12 + BACK_W;
 const WHEEL_STEP: i32 = 60;
-/// Text sizes of the address field and the status bar, in pixels.
-const ADDRESS_PX: i32 = 15;
-const STATUS_PX: i32 = 15;
+/// Text size of the status bubble, in pixels.
+const STATUS_PX: i32 = 14;
 
 const BLACK: Color = Color::rgb(0, 0, 0);
 const WHITE: Color = Color::rgb(255, 255, 255);
-const DARK: Color = Color::rgb(24, 24, 24);
-const GREY: Color = Color::rgb(150, 150, 150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
@@ -50,6 +42,8 @@ pub enum Hover {
     Link,
     Address,
     Back,
+    Reload,
+    Home,
 }
 
 struct LinkArea {
@@ -93,7 +87,7 @@ fn grid(width: i32, height: i32) -> (usize, usize) {
 
 /// Pixels of page in a window `height` high.
 fn view_height(height: i32) -> i32 {
-    (height - CHROME_HEIGHT - STATUS_HEIGHT).max(1)
+    (height - CHROME_HEIGHT).max(1)
 }
 
 impl Gui {
@@ -169,7 +163,7 @@ impl Gui {
         let dom = self.browser.presented_graphical();
         let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
         let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
-        // The toolbar has the logo; the one in block characters is for text mode.
+        // The logo in block characters is for text mode.
         let own = iron_css::parse_stylesheet("#iron-text-logo { display: none }");
         let browser = &self.browser;
         let sizes = |id| {
@@ -258,7 +252,7 @@ impl Gui {
 
     /// The topmost element under a point of the window.
     fn node_at(&self, x: i32, y: i32) -> Option<NodeId> {
-        if y < CHROME_HEIGHT || y >= self.height - STATUS_HEIGHT {
+        if y < CHROME_HEIGHT || y >= self.height {
             return None;
         }
         let dy = y - CHROME_HEIGHT + self.scroll;
@@ -274,43 +268,29 @@ impl Gui {
     }
 
     fn link_at(&self, x: i32, y: i32) -> Option<&LinkArea> {
-        if y < CHROME_HEIGHT || y >= self.height - STATUS_HEIGHT {
+        if y < CHROME_HEIGHT || y >= self.height {
             return None;
         }
         let dy = y - CHROME_HEIGHT + self.scroll;
         self.links.iter().find(|l| contains(l.rect, x, dy))
     }
 
-    fn address_rect(&self) -> Rect {
-        let x = LOGO_X + iron_paint::logo::WIDTH as i32 + 16;
-        Rect {
-            x,
-            y: 8,
-            w: (self.width - x - 12).max(0),
-            h: CHROME_HEIGHT - 16,
-        }
-    }
-
     pub fn hover(&self) -> Hover {
         let (x, y) = self.mouse;
-        if contains(
-            Rect {
-                x: 6,
-                y: 8,
-                w: BACK_W - 4,
-                h: CHROME_HEIGHT - 16,
-            },
-            x,
-            y,
-        ) {
-            Hover::Back
-        } else if contains(self.address_rect(), x, y) {
+        if let Some((button, _)) = chrome::BUTTONS.iter().find(|(_, r)| contains(*r, x, y)) {
+            *button
+        } else if contains(chrome::address_rect(self.width), x, y) {
             Hover::Address
         } else if self.link_at(x, y).is_some() {
             Hover::Link
         } else {
             Hover::Nothing
         }
+    }
+
+    fn go_home(&mut self, loader: &mut dyn Loader) {
+        self.browser
+            .open(classify_input(crate::browser::HOME), loader, true);
     }
 
     /// Handles one event. Returns `false` when the user quits.
@@ -326,10 +306,14 @@ impl Gui {
             Event::Click(x, y) => {
                 self.mouse = (x, y);
                 match self.hover() {
-                    Hover::Back => {
+                    button @ (Hover::Back | Hover::Reload | Hover::Home) => {
                         self.browser.input = None;
                         self.browser.editing = None;
-                        self.browser.back(loader);
+                        match button {
+                            Hover::Back => self.browser.back(loader),
+                            Hover::Reload => self.browser.reload(loader),
+                            _ => self.go_home(loader),
+                        }
                     }
                     Hover::Address => {
                         self.browser.editing = None;
@@ -375,10 +359,7 @@ impl Gui {
                         Key::Char('g') | Key::Char('/') => self.browser.input = Some(String::new()),
                         Key::Backspace | Key::Char('b') => self.browser.back(loader),
                         Key::Char('r') => self.browser.reload(loader),
-                        Key::Char('h') => {
-                            self.browser
-                                .open(classify_input(crate::browser::HOME), loader, true)
-                        }
+                        Key::Char('h') => self.go_home(loader),
                         _ => {}
                     }
                 }
@@ -483,24 +464,17 @@ impl Gui {
         out
     }
 
-    /// Text of the status bar.
+    /// Text of the status bubble: where a link goes, or what went wrong.
     pub fn status(&self) -> String {
-        if let Some(e) = &self.browser.editing {
-            return format!("Escribe: {}_   (Intro envía · Esc cancela)", e.value);
-        }
-        if self.browser.input.is_some() {
-            return String::from(
-                "Escribe una dirección o búsqueda (!d DuckDuckGo, !g Google, !w Wikipedia) e Intro",
-            );
-        }
-        if let Some(link) = self.link_at(self.mouse.0, self.mouse.1) {
+        let link = self.link_at(self.mouse.0, self.mouse.1);
+        if let Some(link) = link.filter(|l| !l.href.starts_with(crate::forms::SCHEME)) {
             return link.href.clone();
         }
-        if self.browser.message.is_empty() {
-            String::from("Clic: abrir · rueda: desplazar · barra: dirección · < atrás · q: salir")
-        } else {
-            self.browser.message.clone()
+        // The padlock already says that the connection is safe.
+        if self.browser.message == self.browser.security {
+            return String::new();
         }
+        self.browser.message.clone()
     }
 
     /// Paints the whole window.
@@ -520,7 +494,7 @@ impl Gui {
         canvas.fill_rect(Rect { x: 0, y: 0, w, h }, self.background);
         // Page, translated by the scroll and clipped to the viewport.
         let top = CHROME_HEIGHT - self.scroll;
-        let bottom = h - STATUS_HEIGHT;
+        let bottom = h;
         for item in &self.items {
             let (iy, ih) = item_span(item);
             // Clip markers are painted even when their rectangle is out of
@@ -536,175 +510,54 @@ impl Gui {
             item.translate(0, top);
             canvas.paint(core::slice::from_ref(&item));
         }
-        // shortcut: the selection is underlined; shade it once the canvas blends.
         for ((_, width), x, y, height) in self.selected() {
-            let bar = Rect {
+            let shade = Color {
+                a: 90,
+                ..Color::rgb(0x3b, 0x82, 0xf6)
+            };
+            let rect = Rect {
                 x,
-                y: y + top + height - 2,
+                y: y + top,
                 w: width,
-                h: 2,
+                h: height,
             };
-            if bar.y >= CHROME_HEIGHT && bar.y < bottom {
-                canvas.fill_rect(bar, GREY);
-            }
+            canvas.fill_rect(rect, shade);
         }
-        // Hovered link: underline bar in black/white inverse.
-        if let Some(link) = self.link_at(self.mouse.0, self.mouse.1) {
-            let r = link.rect;
-            canvas.fill_rect(
-                Rect {
-                    x: r.x,
-                    y: r.y + top + r.h - 2,
-                    w: r.w,
-                    h: 2,
-                },
-                BLACK,
-            );
-        }
-        // Chrome.
-        let address = match &self.browser.input {
-            Some(typed) => format!("{typed}_"),
-            None => self.browser.url.clone(),
-        };
-        let mut chrome = crate::chrome_items(w, &address);
-        for item in chrome.iter_mut() {
-            if let DisplayItem::Logo { x, .. } = item {
-                *x = LOGO_X;
-            }
-        }
-        // chrome_items places the field after the default logo position:
-        // repaint it after the back button.
-        canvas.paint(&chrome[..1]);
-        canvas.fill_rect(
-            Rect {
-                x: 6,
-                y: 8,
-                w: BACK_W - 4,
-                h: CHROME_HEIGHT - 16,
-            },
-            WHITE,
-        );
-        canvas.fill_rect(
-            Rect {
-                x: 7,
-                y: 9,
-                w: BACK_W - 6,
-                h: CHROME_HEIGHT - 18,
-            },
-            if self.hover() == Hover::Back {
-                GREY
-            } else {
-                DARK
-            },
-        );
-        let arrow = iron_font::text_width("<", 18, true);
-        canvas.draw_sans(
-            6 + (BACK_W - 4 - arrow) / 2,
-            8 + (CHROME_HEIGHT - 16 - line_height(18)) / 2,
-            "<",
-            WHITE,
-            18,
-            true,
-        );
-        canvas.draw_logo(
-            LOGO_X,
-            (CHROME_HEIGHT - iron_paint::logo::HEIGHT as i32) / 2,
-            WHITE,
-        );
-        let field = self.address_rect();
-        if field.w > 24 {
-            canvas.fill_rect(field, WHITE);
-            let inner = Rect {
-                x: field.x + 1,
-                y: field.y + 1,
-                w: field.w - 2,
-                h: field.h - 2,
-            };
-            canvas.fill_rect(
-                inner,
-                if self.browser.input.is_some() {
-                    BLACK
-                } else {
-                    DARK
-                },
-            );
-            // Keep the end of a long address visible (where the caret is).
-            let mut shown = address.as_str();
-            while iron_font::text_width(shown, ADDRESS_PX, false) > field.w - 20 {
-                let mut chars = shown.chars();
-                if chars.next().is_none() {
-                    break;
-                }
-                shown = chars.as_str();
-            }
-            canvas.draw_sans(
-                field.x + 10,
-                field.y + (field.h - line_height(ADDRESS_PX)) / 2,
-                shown,
-                WHITE,
-                ADDRESS_PX,
-                false,
-            );
-        }
-        canvas.fill_rect(
-            Rect {
-                x: 0,
-                y: CHROME_HEIGHT - 1,
-                w,
-                h: 1,
-            },
-            WHITE,
-        );
-        // Status bar and scroll position.
-        let sy = h - STATUS_HEIGHT;
-        canvas.fill_rect(
-            Rect {
-                x: 0,
-                y: sy,
-                w,
-                h: STATUS_HEIGHT,
-            },
-            BLACK,
-        );
-        canvas.fill_rect(
-            Rect {
-                x: 0,
-                y: sy,
-                w,
-                h: 1,
-            },
-            WHITE,
-        );
-        let status = self.status();
-        let mut shown = String::new();
-        for c in status.chars() {
-            shown.push(c);
-            if iron_font::text_width(&shown, STATUS_PX, false) > w - 16 {
-                shown.pop();
-                break;
-            }
-        }
-        canvas.draw_sans(
-            8,
-            sy + (STATUS_HEIGHT - line_height(STATUS_PX)) / 2,
-            &shown,
-            WHITE,
-            STATUS_PX,
-            false,
-        );
         if self.max_scroll() > 0 {
             let view = self.view_height();
-            let thumb = (view * view / self.doc_height().max(1)).max(16);
-            let y = CHROME_HEIGHT + (view - thumb) * self.scroll / self.max_scroll();
-            canvas.fill_rect(
-                Rect {
-                    x: w - 5,
-                    y,
-                    w: 4,
-                    h: thumb,
-                },
-                GREY,
-            );
+            let thumb = (view * view / self.doc_height().max(1)).max(32);
+            let thumb = Rect {
+                x: w - 9,
+                y: CHROME_HEIGHT + 2 + (view - thumb - 4) * self.scroll / self.max_scroll(),
+                w: 6,
+                h: thumb,
+            };
+            let color = Color {
+                a: 150,
+                ..Color::rgb(0x80, 0x84, 0x8e)
+            };
+            canvas.fill_round_rect(thumb, 3, color, 0, color);
+        }
+        let bar = Bar {
+            address: self.browser.input.as_ref().unwrap_or(&self.browser.url),
+            typing: self.browser.input.is_some(),
+            can_go_back: self.browser.can_go_back(),
+            hover: self.hover(),
+        };
+        canvas.paint(&chrome_items(w, &bar));
+        let status = self.status();
+        if !status.is_empty() {
+            let shown = chrome::fit(&status, w * 2 / 3);
+            let line = line_height(STATUS_PX);
+            let bubble = Rect {
+                x: 8,
+                y: h - line - 18,
+                w: iron_font::text_width(&shown, STATUS_PX, false) + 20,
+                h: line + 10,
+            };
+            canvas.fill_round_rect(bubble, 8, chrome::SURFACE, 1, chrome::EDGE);
+            let (x, y) = (bubble.x + 10, bubble.y + 5);
+            canvas.draw_sans(x, y, &shown, chrome::TEXT, STATUS_PX, false);
         }
         if self.draw_pointer {
             draw_pointer(
@@ -833,7 +686,9 @@ mod tests {
         assert_eq!(gui.status(), "b.html");
         let frame = gui.frame();
         assert_eq!((frame.width, frame.height), (640, 400));
-        assert_eq!(frame.pixel(0, 0), [0, 0, 0]);
+        assert_eq!(frame.pixel(0, 0), [0x17, 0x1a, 0x21]);
+        // The bubble with the address of the link, over the page.
+        assert_eq!(frame.pixel(14, 380), [0x17, 0x1a, 0x21]);
         gui.handle(Event::Click(x, y), &mut Pages);
         assert!(gui.browser.url.ends_with("/b.html"), "{}", gui.browser.url);
         gui.handle(Event::Click(10, 20), &mut Pages);
@@ -846,6 +701,8 @@ mod tests {
         }
         gui.handle(Event::Key(Key::Enter), &mut Pages);
         assert!(gui.browser.url.ends_with("/b.html"));
+        gui.handle(Event::Click(96, 20), &mut Pages);
+        assert_eq!(gui.browser.url, crate::browser::HOME);
         assert!(!gui.handle(Event::Key(Key::Char('q')), &mut Pages));
     }
 

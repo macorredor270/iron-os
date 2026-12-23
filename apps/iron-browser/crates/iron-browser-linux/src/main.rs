@@ -122,7 +122,7 @@ fn main() -> ExitCode {
         println!(
             "{} · {} · {} ms",
             gui.browser.url,
-            gui.status(),
+            gui.browser.message,
             start.elapsed().as_millis()
         );
         if args.iter().any(|a| a == "--dump-dom") {

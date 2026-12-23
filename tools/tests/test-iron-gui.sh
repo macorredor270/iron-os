@@ -57,7 +57,7 @@ run_case() {
         printf 'iron-browser --window\r'
         sleep 12
         monitor "$sock" "screendump $dir/start.ppm"
-        for _ in 1 2 3 4 5 6 7 8; do monitor "$sock" "mouse_move -20 6"; done
+        for _ in 1 2 3 4 5 6 7 8; do monitor "$sock" "mouse_move -12 9"; done
         sleep 2
         monitor "$sock" "screendump $dir/hover.ppm"
         monitor "$sock" "mouse_button 1"
@@ -81,10 +81,10 @@ run_case() {
     for shot in start hover clicked back; do
         [[ "$(size_of "$dir/$shot.ppm")" == 1024x768 ]] || { echo "FAIL [$arch]: $shot frame is $(size_of "$dir/$shot.ppm")"; ok=0; }
     done
-    # The home page's search icon is an inline SVG drawn in #575757: its
+    # The home page's search icon is an inline SVG drawn in #8b909a: its
     # pixels prove images are decoded and painted inside IRON OS.
     local icon
-    icon="$(magick "$dir/start.ppm" -fill black +opaque '#575757' -fill white -opaque '#575757' -format '%[fx:round(mean*w*h)]' info: 2>/dev/null || echo 0)"
+    icon="$(magick "$dir/start.ppm" -fill black +opaque '#8b909a' -fill white -opaque '#8b909a' -format '%[fx:round(mean*w*h)]' info: 2>/dev/null || echo 0)"
     if (( icon < 60 )); then
         echo "FAIL [$arch]: the SVG search icon is not on the home page ($icon pixels)"
         ok=0

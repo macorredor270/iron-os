@@ -2,8 +2,8 @@
 //! bytes → HTML parser → DOM → CSS cascade → layout → display list → pixels.
 //! `#![no_std]` + `alloc`; no host types, paths or system calls.
 //!
-//! The browser chrome (monochrome bar with the IRON logo and the address)
-//! is painted by the same display list and rasterizer as the page.
+//! The browser chrome (the bar with the buttons and the address) is painted
+//! by the same display list and rasterizer as the page.
 
 #![no_std]
 
@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 
 pub mod browser;
 mod bytes;
+mod chrome;
 pub mod forms;
 pub mod gui;
 mod page_dom;
@@ -23,6 +24,7 @@ pub mod scripts;
 pub mod text;
 pub mod websocket;
 
+pub use chrome::{Bar, CHROME_HEIGHT, chrome_items};
 pub use iron_css as css;
 pub use iron_dom as dom;
 pub use iron_html as html;
@@ -30,13 +32,10 @@ pub use iron_layout as layout;
 pub use iron_paint as paint;
 pub use page_dom::View;
 
-use iron_layout::{Color, Layout, Rect};
+use iron_layout::{Color, Layout};
 use iron_paint::{Canvas, DisplayItem, PaintError};
 
 pub const VERSION: &str = "0.1.0";
-
-/// Height of the browser chrome bar, in pixels.
-pub const CHROME_HEIGHT: i32 = 44;
 
 /// The B1 fixture: identical bytes in the Linux binary and the IRON OS ELF.
 pub const SELF_TEST_HTML: &str = include_str!("../../../fixtures/basic.html");
@@ -91,55 +90,6 @@ pub struct Page {
     pub layout: Layout,
     pub display_list: Vec<DisplayItem>,
     pub canvas: Canvas,
-}
-
-const CHROME_BG: Color = Color::rgb(0, 0, 0);
-const CHROME_FG: Color = Color::rgb(255, 255, 255);
-const CHROME_FIELD: Color = Color::rgb(24, 24, 24);
-
-/// Display items for the chrome bar of `width` pixels.
-pub fn chrome_items(width: i32, address: &str) -> Vec<DisplayItem> {
-    let mut items = Vec::new();
-    let rect = |x, y, w, h, color| DisplayItem::Rect {
-        rect: Rect { x, y, w, h },
-        color,
-    };
-    items.push(rect(0, 0, width, CHROME_HEIGHT, CHROME_BG));
-    let logo_y = (CHROME_HEIGHT - iron_paint::logo::HEIGHT as i32) / 2;
-    items.push(DisplayItem::Logo {
-        x: 12,
-        y: logo_y,
-        color: CHROME_FG,
-    });
-    let fx = 12 + iron_paint::logo::WIDTH as i32 + 16;
-    let fw = width - fx - 12;
-    if fw > 24 {
-        let (fy, fh) = (8, CHROME_HEIGHT - 16);
-        items.push(rect(fx, fy, fw, fh, CHROME_FG));
-        items.push(rect(fx + 1, fy + 1, fw - 2, fh - 2, CHROME_FIELD));
-        let scale = 2;
-        let advance = iron_layout::ADVANCE * scale;
-        let room = ((fw - 20) / advance).max(0) as usize;
-        let mut text: String = address.chars().take(room).collect();
-        if address.chars().count() > room && room > 3 {
-            text = address.chars().take(room - 3).collect();
-            text.push_str("...");
-        }
-        let line = iron_layout::LINE * scale;
-        items.push(DisplayItem::Text {
-            x: fx + 10,
-            y: fy + (fh - line) / 2,
-            text,
-            color: CHROME_FG,
-            scale,
-            bold: false,
-            px: 0,
-            font: None,
-            spacing: 0,
-        });
-    }
-    items.push(rect(0, CHROME_HEIGHT - 1, width, 1, CHROME_FG));
-    items
 }
 
 /// Runs the whole pipeline on a document.
@@ -258,7 +208,13 @@ fn compose(
     let mut display_list = Vec::new();
     let top = if options.chrome { CHROME_HEIGHT } else { 0 };
     if options.chrome {
-        display_list.extend(chrome_items(w, &options.address));
+        let bar = Bar {
+            address: &options.address,
+            typing: false,
+            can_go_back: false,
+            hover: gui::Hover::Nothing,
+        };
+        display_list.extend(chrome_items(w, &bar));
     }
     for mut item in iron_paint::build_display_list_with_backgrounds(&layout, &image, &background) {
         item.translate(0, top);
@@ -420,23 +376,27 @@ mod tests {
     }
 
     #[test]
-    fn chrome_is_monochrome_with_logo_and_address() {
-        let items = chrome_items(400, "iron://una-direccion-muy-larga-que-no-cabe-entera");
-        assert!(items.iter().any(|i| matches!(i, DisplayItem::Logo { .. })));
-        for item in &items {
-            if let DisplayItem::Rect { color, .. } | DisplayItem::Text { color, .. } = item {
-                assert!(
-                    color.r == color.g && color.g == color.b,
-                    "not grey: {color}"
-                );
-            }
-            if let DisplayItem::Text { text, .. } = item {
-                assert!(text.ends_with("..."));
-            }
-        }
+    fn chrome_shows_the_site_and_cuts_a_long_address() {
+        let shown = |address| {
+            let bar = Bar {
+                address,
+                typing: false,
+                can_go_back: false,
+                hover: gui::Hover::Nothing,
+            };
+            let texts = chrome_items(400, &bar).into_iter().filter_map(|i| match i {
+                DisplayItem::Text { text, .. } => Some(text),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        assert_eq!(shown("https://example.test/"), ["example.test"]);
+        assert_eq!(shown("https://example.test/a?b"), ["example.test", "/a?b"]);
+        let long = shown("iron://una-direccion-muy-larga-que-no-cabe-entera-en-la-barra");
+        assert!(long[0].starts_with("iron://una") && long[0].ends_with('…'));
         let page = render(b"<p>x</p>", &Options::new(400, 100, "iron://x")).unwrap();
         assert_eq!(page.canvas.height, 144);
-        assert_eq!(page.canvas.pixel(0, 0), [0, 0, 0]);
+        assert_eq!(page.canvas.pixel(0, 0), [0x17, 0x1a, 0x21]);
     }
 
     #[test]

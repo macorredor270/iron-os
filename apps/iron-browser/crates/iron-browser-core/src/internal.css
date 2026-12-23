@@ -1,0 +1,24 @@
+html { background: #0f1115; color: #d7dae0; color-scheme: dark }
+body { max-width: 720px; margin: 0 auto; padding: 48px 24px; line-height: 1.6 }
+h1 { font-size: 30px; line-height: 1.2; margin: 0 0 20px }
+h2 { font-size: 19px; margin: 32px 0 8px }
+a { color: #ff9a4d; text-decoration: none }
+a:hover { text-decoration: underline }
+b { color: #fff }
+li { margin: 6px 0 }
+.home { padding-top: 96px; text-align: center }
+.brand { display: flex; justify-content: center; align-items: center; gap: 14px; margin-bottom: 32px }
+.brand h1 { font-size: 40px; margin: 0; color: #fff }
+.search { display: flex; align-items: center; gap: 12px; height: 52px; box-sizing: border-box;
+  padding: 0 8px 0 20px; background: #1d2129; border: 1px solid #2f3542; border-radius: 26px }
+.search input[name=q] { flex: 1; min-width: 0; border: 0; background: transparent; color: #fff; font-size: 17px }
+.search input[type=submit] { height: 36px; padding: 0 20px; border: 0; border-radius: 18px;
+  background: #ff7a1a; color: #14161b; font-weight: 700; font-size: 15px }
+.sites { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 32px 0 }
+.sites a { display: block; padding: 18px 8px; background: #171a21; border: 1px solid #262b36;
+  border-radius: 14px; color: #d7dae0; font-size: 15px }
+.sites a:hover { background: #1f242e; text-decoration: none }
+.sites span { display: block; width: 40px; height: 40px; margin: 0 auto 10px; border-radius: 20px;
+  line-height: 40px; font-size: 18px; font-weight: 700; color: #fff }
+.foot { color: #8b909a; font-size: 14px }
+@media (max-width: 520px) { .sites { grid-template-columns: repeat(2, 1fr) } .home { padding-top: 40px } }
