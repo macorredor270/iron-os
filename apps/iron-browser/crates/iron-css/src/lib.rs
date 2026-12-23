@@ -506,7 +506,9 @@ pub fn parse_color(text: &str) -> Option<Color> {
 }
 
 mod animation;
+mod background;
 pub use animation::{Keyframes, Timing, animate, transition};
+pub use background::{BackgroundLayer, BackgroundSize, MAX_LAYERS};
 
 /// A specified length before layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2008,6 +2010,10 @@ pub struct ComputedStyle {
     pub border_box: bool,
     /// `text-overflow: ellipsis`.
     pub ellipsis: bool,
+    /// `url()` backgrounds, topmost first.
+    pub layers: [BackgroundLayer; MAX_LAYERS],
+    /// The gradient is listed before the images, so it covers them.
+    pub gradient_on_top: bool,
     pub animation: Timing,
     pub transition: Timing,
     /// `transform: translate()`; percentages are of the box itself.
@@ -2098,6 +2104,8 @@ impl ComputedStyle {
         order: 0,
         border_box: false,
         ellipsis: false,
+        layers: [BackgroundLayer::NONE; MAX_LAYERS],
+        gradient_on_top: false,
         animation: Timing::NONE,
         transition: Timing::NONE,
         translate: [Length::Px(0); 2],
@@ -2312,13 +2320,17 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             }
         }
         "transform" => (style.translate, style.scale) = parse_transform(value, em),
-        "background-image" => style.gradient = parse_gradient(value),
+        "background-image" | "background-size" | "background-position" | "background-repeat" => {
+            background::apply_layers(style, name, value, em);
+        }
         "background" if lower.contains("linear-gradient(") => {
-            style.gradient = parse_gradient(value);
+            style.gradient = None;
+            background::apply_layers(style, name, value, em);
         }
         "background" | "background-color" => {
             if name == "background" {
                 style.gradient = None;
+                background::apply_layers(style, name, value, em);
             }
             // Colour functions contain spaces: try them whole first.
             let function = lower
@@ -2824,9 +2836,11 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
             style.background = source.background;
             if name == "background" {
                 style.gradient = source.gradient;
+                style.layers = source.layers;
+                style.gradient_on_top = source.gradient_on_top;
             }
         }
-        "background-image" => style.gradient = source.gradient,
+        "background-image" => (style.gradient, style.layers) = (source.gradient, source.layers),
         "transform" => (style.translate, style.scale) = (source.translate, source.scale),
         "font-size" => style.font_size = source.font_size,
         "line-height" => style.line_height = source.line_height,
@@ -2893,9 +2907,20 @@ pub struct StyleMap {
     styles: Vec<Option<ComputedStyle>>,
     /// Generated `::before` / `::after` boxes by (node, is after).
     pseudo: BTreeMap<(usize, bool), (ComputedStyle, String)>,
+    urls: BTreeMap<u32, String>,
 }
 
 impl StyleMap {
+    /// Background images to load: the key that styles carry, and the address.
+    pub fn image_urls(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.urls.iter().map(|(&key, url)| (key, url.as_str()))
+    }
+
+    /// One node's style, for applying an animation frame.
+    pub fn get_mut(&mut self, node: NodeId) -> Option<&mut ComputedStyle> {
+        self.styles.get_mut(node.0).and_then(Option::as_mut)
+    }
+
     /// Style and text of `node`'s `::after` (`after`) or `::before`.
     pub fn pseudo(&self, node: NodeId, after: bool) -> Option<(&ComputedStyle, &str)> {
         let (style, text) = self.pseudo.get(&(node.0, after))?;
@@ -3439,6 +3464,7 @@ fn apply_declaration(
     vars: &[(String, String)],
     declaration: &Declaration,
     viewport: (i32, i32),
+    urls: &mut BTreeMap<u32, String>,
 ) {
     let mut value = Cow::Borrowed(declaration.value.as_str());
     if value.contains("var(") {
@@ -3467,6 +3493,9 @@ fn apply_declaration(
             None => return,
         }
     }
+    if declaration.name.starts_with("background") && value.contains('(') {
+        background::collect_urls(&value, urls);
+    }
     apply(style, parent, &declaration.name, &value);
 }
 
@@ -3494,6 +3523,7 @@ pub fn cascade_with(
         .chain(author.iter().map(|s| (Level::Author, s)));
     let index = RuleIndex::new(sheets, (width, height));
     let mut pseudo = BTreeMap::new();
+    let mut urls = BTreeMap::new();
     for node in doc.descendants(Document::ROOT) {
         let Some(element) = doc.element(node) else {
             continue;
@@ -3575,13 +3605,13 @@ pub fn cascade_with(
             .iter()
             .filter(|(_, d)| !d.name.starts_with("--") && d.name == "font-size")
         {
-            apply_declaration(&mut style, &parent, &vars, d, (width, height));
+            apply_declaration(&mut style, &parent, &vars, d, (width, height), &mut urls);
         }
         for (_, d) in matched
             .iter()
             .filter(|(_, d)| !d.name.starts_with("--") && d.name != "font-size")
         {
-            apply_declaration(&mut style, &parent, &vars, d, (width, height));
+            apply_declaration(&mut style, &parent, &vars, d, (width, height), &mut urls);
         }
         for side in &mut style.border {
             if side.color.is_none() {
@@ -3601,14 +3631,18 @@ pub fn cascade_with(
             let mut own = ComputedStyle::inherit_from(&style);
             list.sort_by_key(|(key, d)| (d.name != "font-size", *key));
             for (_, d) in list.iter().filter(|(_, d)| !d.name.starts_with("--")) {
-                apply_declaration(&mut own, &style, &vars, d, (width, height));
+                apply_declaration(&mut own, &style, &vars, d, (width, height), &mut urls);
             }
             pseudo.insert((node.0, after), (own, text));
         }
         styles[node.0] = Some(style);
         custom[node.0] = vars;
     }
-    StyleMap { styles, pseudo }
+    StyleMap {
+        styles,
+        pseudo,
+        urls,
+    }
 }
 
 #[cfg(test)]

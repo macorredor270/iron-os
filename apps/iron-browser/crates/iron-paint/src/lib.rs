@@ -19,8 +19,8 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
 use iron_layout::{
-    ADVANCE, ASCENT_PAD, Color, Face, Gradient, Layout, LayoutBox, Length, Marker, ObjectFit, Rect,
-    TextFragment,
+    ADVANCE, ASCENT_PAD, BackgroundSize, Color, Face, Gradient, Layout, LayoutBox, Length, Marker,
+    ObjectFit, Rect, TextFragment,
 };
 
 /// Largest canvas accepted by the rasterizer, in pixels.
@@ -91,6 +91,9 @@ pub enum DisplayItem {
 
 /// The decoded image of an `<img>` element, if loaded.
 pub type Images<'a> = &'a dyn Fn(NodeId) -> Option<Rc<Image>>;
+
+/// The decoded image of a background `url()`, by its `StyleMap` key.
+pub type Backgrounds<'a> = &'a dyn Fn(u32) -> Option<Rc<Image>>;
 
 fn no_images(_: NodeId) -> Option<Rc<Image>> {
     None
@@ -173,7 +176,12 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'
     }
 }
 
-fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
+fn paint_box(
+    list: &mut Vec<DisplayItem>,
+    b: &LayoutBox,
+    images: Images<'_>,
+    backgrounds: Backgrounds<'_>,
+) {
     // Fully transparent boxes vanish.
     let alpha = b.style.opacity;
     if alpha == 0 {
@@ -186,7 +194,7 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
         });
     }
     if b.style.visible {
-        paint_own(list, b, images);
+        paint_own(list, b, images, backgrounds);
     }
     let clip = b.style.clips;
     if clip {
@@ -196,7 +204,7 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
         });
     }
     for child in b.paint_order() {
-        paint_box(list, child, images);
+        paint_box(list, child, images, backgrounds);
     }
     if clip {
         list.push(DisplayItem::ClipEnd);
@@ -237,6 +245,117 @@ fn ink(b: &LayoutBox) -> Rect {
         all = union(all, f.rect);
     }
     b.children.iter().map(ink).fold(all, union)
+}
+
+fn push_gradient(
+    list: &mut Vec<DisplayItem>,
+    rect: Rect,
+    radius: [i32; 4],
+    gradient: Option<Gradient>,
+) {
+    if gradient.is_some() {
+        list.push(DisplayItem::RoundRect {
+            rect,
+            radius,
+            fill: Color::TRANSPARENT,
+            border: 0,
+            border_color: Color::TRANSPARENT,
+            gradient,
+        });
+    }
+}
+
+/// Most tiles one background layer paints.
+const MAX_TILES: i64 = 1024;
+
+/// The `url()` layers of `b`, bottom first, and a gradient listed above them.
+// shortcut: images are clipped to the box, not to its rounded corners.
+fn push_layers(
+    list: &mut Vec<DisplayItem>,
+    b: &LayoutBox,
+    radius: [i32; 4],
+    backgrounds: Backgrounds<'_>,
+) {
+    let bb = b.border_box();
+    for layer in b.style.layers.iter().rev() {
+        let Some(image) = (layer.image != 0)
+            .then(|| backgrounds(layer.image))
+            .flatten()
+        else {
+            continue;
+        };
+        if bb.w <= 0 || bb.h <= 0 || image.width == 0 || image.height == 0 {
+            continue;
+        }
+        let (w, h) = tile_size(layer.size, bb, (image.width as i64, image.height as i64));
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        // Where tiles start and how many reach across one axis.
+        let axis = |start: i32, length: i32, tile: i32, position: Length, repeat: bool| {
+            let at = i64::from(start)
+                + i64::from(position.resolve(length.saturating_sub(tile)).unwrap_or(0));
+            if !repeat {
+                return (at, 1);
+            }
+            let tile = i64::from(tile);
+            let first = at - (at - i64::from(start) + tile - 1).div_euclid(tile) * tile;
+            let count = (i64::from(start) + i64::from(length) - first + tile - 1) / tile;
+            (first, count.clamp(0, MAX_TILES))
+        };
+        let (mut x, mut columns) = axis(bb.x, bb.w, w, layer.position[0], layer.repeat[0]);
+        let (mut y, mut rows) = axis(bb.y, bb.h, h, layer.position[1], layer.repeat[1]);
+        let (mut w, mut h) = (w, h);
+        if columns * rows > MAX_TILES {
+            // A tiny pattern over a huge box: stretch one instead.
+            (x, y, columns, rows, w, h) = (bb.x.into(), bb.y.into(), 1, 1, bb.w, bb.h);
+        }
+        list.push(DisplayItem::Clip {
+            rect: bb,
+            alpha: 255,
+        });
+        for row in 0..rows {
+            for column in 0..columns {
+                list.push(DisplayItem::Image {
+                    rect: Rect {
+                        x: (x + column * i64::from(w)) as i32,
+                        y: (y + row * i64::from(h)) as i32,
+                        w,
+                        h,
+                    },
+                    image: image.clone(),
+                    fit: ObjectFit::Fill,
+                    position: [Length::Px(0); 2],
+                });
+            }
+        }
+        list.push(DisplayItem::ClipEnd);
+    }
+    if b.style.gradient_on_top {
+        push_gradient(list, bb, radius, b.style.gradient);
+    }
+}
+
+fn tile_size(size: BackgroundSize, bb: Rect, (iw, ih): (i64, i64)) -> (i32, i32) {
+    let (bw, bh) = (i64::from(bb.w), i64::from(bb.h));
+    let scaled = |w: i64, h: i64| (w as i32, h as i32);
+    match size {
+        BackgroundSize::Cover | BackgroundSize::Contain => {
+            // By width when that is the larger (cover) or smaller (contain).
+            let wider = bw * ih > bh * iw;
+            if wider == (size == BackgroundSize::Cover) {
+                scaled(bw, ih * bw / iw)
+            } else {
+                scaled(iw * bh / ih, bh)
+            }
+        }
+        BackgroundSize::Lengths([w, h]) => match (w.resolve(bb.w), h.resolve(bb.h)) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, (i64::from(w) * ih / iw) as i32),
+            (None, Some(h)) => ((i64::from(h) * iw / ih) as i32, h),
+            (None, None) => scaled(iw, ih),
+        },
+    }
 }
 
 /// Color of `g` at pixel (`x`, `y`) of `rect`.
@@ -286,7 +405,12 @@ fn mix(a: (Color, i32), b: (Color, i32), at: i32) -> Color {
 }
 
 /// Background, borders, marker and text of one box.
-fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
+fn paint_own(
+    list: &mut Vec<DisplayItem>,
+    b: &LayoutBox,
+    images: Images<'_>,
+    backgrounds: Backgrounds<'_>,
+) {
     let bb = b.border_box();
     let half = bb.w.min(bb.h) / 2;
     let radius = b
@@ -320,7 +444,7 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
         let border = widths[side];
         let border_color = b.style.border[side].color.unwrap_or(b.style.color);
         let fill = b.style.background;
-        let gradient = b.style.gradient;
+        let gradient = b.style.gradient.filter(|_| !b.style.gradient_on_top);
         if !fill.is_transparent()
             || gradient.is_some()
             || (border > 0 && !border_color.is_transparent())
@@ -334,20 +458,15 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
                 gradient,
             });
         }
+        push_layers(list, b, radius, backgrounds);
         paint_content(list, b, images);
         return;
     }
     push_rect(list, bb, b.style.background);
-    if let Some(gradient) = b.style.gradient {
-        list.push(DisplayItem::RoundRect {
-            rect: bb,
-            radius: [0; 4],
-            fill: Color::TRANSPARENT,
-            border: 0,
-            border_color: Color::TRANSPARENT,
-            gradient: Some(gradient),
-        });
+    if !b.style.gradient_on_top {
+        push_gradient(list, bb, [0; 4], b.style.gradient);
     }
+    push_layers(list, b, [0; 4], backgrounds);
     let e = b.border;
     let c = |i: usize| b.style.border[i].color.unwrap_or(b.style.color);
     push_rect(
@@ -439,6 +558,15 @@ pub fn build_display_list(layout: &Layout) -> Vec<DisplayItem> {
 
 /// Like [`build_display_list`], drawing the loaded `<img>` elements.
 pub fn build_display_list_with_images(layout: &Layout, images: Images<'_>) -> Vec<DisplayItem> {
+    build_display_list_with_backgrounds(layout, images, &|_| None)
+}
+
+/// [`build_display_list_with_images`] with `url()` backgrounds too.
+pub fn build_display_list_with_backgrounds(
+    layout: &Layout,
+    images: Images<'_>,
+    backgrounds: Backgrounds<'_>,
+) -> Vec<DisplayItem> {
     let mut list = Vec::new();
     let (w, _) = layout.viewport;
     push_rect(
@@ -452,7 +580,7 @@ pub fn build_display_list_with_images(layout: &Layout, images: Images<'_>) -> Ve
         canvas_background(layout),
     );
     if let Some(root) = &layout.root {
-        paint_box(&mut list, root, images);
+        paint_box(&mut list, root, images, backgrounds);
     }
     list
 }
