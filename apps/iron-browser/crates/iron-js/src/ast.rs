@@ -6,13 +6,17 @@
 //! `Pattern` type instead of two diverging ones.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// A whole script.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     pub body: Vec<Stmt>,
+    /// What it was parsed from, for the text of its functions.
+    pub source: Rc<str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +125,8 @@ pub struct SwitchCase {
 /// type for all four keeps the compiler from having four near-identical paths.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
+    /// Where it is in the source, in bytes; empty for those nobody wrote.
+    pub span: Range<usize>,
     pub name: Option<String>,
     pub params: Vec<Pattern>,
     pub body: FunctionBody,
@@ -139,6 +145,7 @@ pub enum FunctionBody {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Class {
+    pub span: Range<usize>,
     pub name: Option<String>,
     pub super_class: Option<Box<Expr>>,
     pub members: Vec<ClassMember>,

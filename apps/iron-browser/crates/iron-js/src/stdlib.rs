@@ -155,10 +155,16 @@ fn make_function(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     ))
 }
 
-// shortcut: compiled functions do not keep their source, so all look native.
 fn function_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
     if !is_callable(engine, &this) {
         return fail("TypeError: Function.prototype.toString requires that 'this' be a Function");
+    }
+    if let Value::Object(id) = &this
+        && let Some(Object::Function { proto, .. }) = engine.heap().get(*id)
+        && let Some(text) = proto.source.get(proto.span.clone())
+        && !text.is_empty()
+    {
+        return Ok(Value::str(text));
     }
     let name = match engine.read(&this, "name")? {
         Value::Str(name) => String::from(&*name),
@@ -172,8 +178,10 @@ fn function_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
 // ------------------------------------------------------------------- symbols
 
 /// Symbols the language itself looks for, as `@@name` keys.
-const WELL_KNOWN: [&str; 13] = [
+const WELL_KNOWN: [&str; 15] = [
+    "asyncDispose",
     "asyncIterator",
+    "dispose",
     "hasInstance",
     "isConcatSpreadable",
     "iterator",

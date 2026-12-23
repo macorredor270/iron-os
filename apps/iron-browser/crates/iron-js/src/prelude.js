@@ -98,10 +98,28 @@
   add(Map, {
     groupBy(items, callback) {
       var groups = new Map(), index = 0;
+      for (var item of items) groups.getOrInsert(callback(item, index++), []).push(item);
+      return groups;
+    },
+  });
+  [Map, WeakMap].forEach(function (kind) {
+    add(kind.prototype, {
+      getOrInsert(key, value) {
+        if (!this.has(key)) this.set(key, value);
+        return this.get(key);
+      },
+      getOrInsertComputed(key, callback) {
+        if (!this.has(key)) this.set(key, callback(key));
+        return this.get(key);
+      },
+    });
+  });
+  add(Object, {
+    groupBy(items, callback) {
+      var groups = Object.create(null), index = 0;
       for (var item of items) {
         var key = callback(item, index++);
-        if (groups.has(key)) groups.get(key).push(item);
-        else groups.set(key, [item]);
+        (groups[key] || (groups[key] = [])).push(item);
       }
       return groups;
     },
@@ -302,6 +320,46 @@
         })
         .replace(/^[0-9A-Za-z]/, hex);
     },
+  });
+
+
+  // ------------------------------------------------------------------ legacy
+  add(Date.prototype, {
+    getYear() { return this.getFullYear() - 1900 },
+    setYear(year) {
+      year = Math.trunc(year);
+      return this.setFullYear(year >= 0 && year <= 99 ? year + 1900 : year);
+    },
+  });
+  [['anchor', 'a', 'name'], ['big', 'big'], ['blink', 'blink'], ['bold', 'b'], ['fixed', 'tt'],
+    ['fontcolor', 'font', 'color'], ['fontsize', 'font', 'size'], ['italics', 'i'],
+    ['link', 'a', 'href'], ['small', 'small'], ['strike', 'strike'], ['sub', 'sub'],
+    ['sup', 'sup']].forEach(function ([name, element, attribute]) {
+    add(String.prototype, {
+      [name](value) {
+        var extra = attribute
+          ? ' ' + attribute + '="' + String(value).replace(/"/g, '&quot;') + '"' : '';
+        return '<' + element + extra + '>' + this + '</' + element + '>';
+      },
+    });
+  });
+
+  // The engine answers these for the objects themselves; the accessors are
+  // for those who look at the prototypes.
+  [[RegExp, 'source', 'flags', 'global', 'ignoreCase', 'multiline', 'sticky', 'unicode',
+    'dotAll', 'hasIndices', 'unicodeSets'],
+  [Symbol, 'description'],
+  [ArrayBuffer, 'byteLength'],
+  [DataView, 'buffer', 'byteLength', 'byteOffset'],
+  [Object.getPrototypeOf(Uint8Array), 'buffer', 'byteLength', 'byteOffset', 'length'],
+  ].forEach(function ([kind, ...names]) {
+    names.forEach(function (name) {
+      if (Object.hasOwn(kind.prototype, name)) return;
+      Object.defineProperty(kind.prototype, name, {
+        configurable: true,
+        get() { return this === kind.prototype ? undefined : this[name] },
+      });
+    });
   });
 
   add(global, {

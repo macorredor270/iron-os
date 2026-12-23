@@ -9,6 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// One instruction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,6 +85,8 @@ pub enum Op {
     /// Throw a `ReferenceError` if the value on top is an uninitialised
     /// `let`/`const` slot; the operand is the name for the message.
     TdzCheck(u32),
+    /// An assignment to a `const`: throws.
+    ConstAssign,
     /// Suspend the running generator, yielding the value on top.
     Yield,
     /// `await`: unwrap a promise (its value, or its rejection as a throw).
@@ -212,6 +215,9 @@ pub enum Constant {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunctionProto {
     pub chunk: Rc<Chunk>,
+    /// The script it comes from, and where in it.
+    pub source: Rc<str>,
+    pub span: Range<usize>,
     pub is_arrow: bool,
     pub is_generator: bool,
     pub is_async: bool,

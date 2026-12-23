@@ -1096,6 +1096,7 @@ impl Engine {
                         return Err(uninitialised(&text(&chunk, index)?));
                     }
                 }
+                Op::ConstAssign => return Err(type_error("Assignment to constant variable.")),
                 Op::GetGlobal(index) => {
                     let name = text(&chunk, index)?;
                     let Some(value) = self.global(&name)? else {
@@ -3276,12 +3277,12 @@ fn reference_error(message: &str) -> Unwind {
 
 fn uninitialised(name: &str) -> Unwind {
     reference_error(&alloc::format!(
-        "cannot access `{name}` before initialization"
+        "Cannot access '{name}' before initialization"
     ))
 }
 
 fn stack_overflow() -> Unwind {
-    broken("RangeError: maximum call stack size exceeded")
+    broken("RangeError: Maximum call stack size exceeded")
 }
 
 fn character(c: char) -> Value {

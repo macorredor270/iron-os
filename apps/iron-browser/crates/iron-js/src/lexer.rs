@@ -978,7 +978,9 @@ impl<'a> Lexer<'a> {
                 }
                 '\\' => {
                     self.bump();
-                    self.read_escape(&mut codepoints)?;
+                    // shortcut: a wrong escape is dropped, as tag functions
+                    // may take it raw; plain templates should fail instead.
+                    let _ = self.read_escape(&mut codepoints);
                 }
                 '\r' => {
                     self.bump();

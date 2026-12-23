@@ -13,9 +13,11 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::JsError;
 use crate::ast::*;
@@ -23,20 +25,11 @@ use crate::lexer::{Keyword, Punct, Token, TokenKind};
 
 /// Parse a whole script.
 pub fn parse(src: &str) -> Result<Program, JsError> {
-    let tokens = crate::lexer::tokenize(src)?;
-    let mut parser = Parser {
-        tokens,
-        pos: 0,
-        no_in: false,
-        in_template: false,
-        saw_await: false,
-        functions: 0,
-        loops: 0,
-    };
-    parser.parse_program()
+    Parser::new(src)?.parse_program()
 }
 
 pub struct Parser {
+    source: Rc<str>,
     tokens: Vec<Token>,
     pos: usize,
     /// Set while parsing the init of a `for` head, where `in` is not an
@@ -53,12 +46,15 @@ pub struct Parser {
     functions: usize,
     /// Loops around the current position.
     loops: usize,
+    /// The first token of the class or object member being parsed.
+    member: usize,
 }
 
 impl Parser {
     pub fn new(src: &str) -> Result<Parser, JsError> {
         let tokens = crate::lexer::tokenize(src)?;
         Ok(Parser {
+            source: Rc::from(src),
             tokens,
             pos: 0,
             no_in: false,
@@ -66,6 +62,7 @@ impl Parser {
             saw_await: false,
             functions: 0,
             loops: 0,
+            member: 0,
         })
     }
 
@@ -74,7 +71,10 @@ impl Parser {
         while !self.peek().is_eof() {
             body.push(self.parse_statement()?);
         }
-        Ok(Program { body })
+        Ok(Program {
+            body,
+            source: self.source.clone(),
+        })
     }
 
     // ---------------------------------------------------------------- helpers
@@ -648,6 +648,7 @@ impl Parser {
     fn parse_try(&mut self) -> Result<Stmt, JsError> {
         self.bump();
         let block = self.parse_block()?;
+        let before = self.functions;
         let handler = if self.eat_kw(Keyword::Catch) {
             let param = if self.eat_punct(Punct::LParen) {
                 let pattern = self.parse_binding_target()?;
@@ -656,9 +657,23 @@ impl Parser {
             } else {
                 None
             };
-            Some(CatchHandler {
-                param,
-                body: self.parse_block()?,
+            let body = self.parse_block()?;
+            Some(match param {
+                // Each pass of a loop needs its own variable.
+                Some(pattern) if self.loops > 0 && self.functions > before => {
+                    let bind = Stmt::Var(VarDecl {
+                        kind: VarKind::Let,
+                        decls: vec![Declarator {
+                            pattern,
+                            init: Some(ident("@@caught")),
+                        }],
+                    });
+                    CatchHandler {
+                        param: Some(Pattern::Ident(String::from("@@caught"))),
+                        body: vec![Stmt::FreshBlock(vec![bind, Stmt::Block(body)])],
+                    }
+                }
+                param => CatchHandler { param, body },
             })
         } else {
             None
@@ -716,6 +731,7 @@ impl Parser {
     // ------------------------------------------------------------------ classes
 
     fn parse_class(&mut self, is_declaration: bool) -> Result<Class, JsError> {
+        let start = self.pos;
         self.bump();
         self.functions += 1;
         let name = if let TokenKind::Ident(n) = self.current_kind() {
@@ -757,6 +773,7 @@ impl Parser {
                 continue;
             }
             let mut is_static = false;
+            self.member = self.pos;
             if self.at_ident("static")
                 && !self.at(1).nl_before
                 && (self.starts_property_key(1)
@@ -764,6 +781,7 @@ impl Parser {
             {
                 self.bump();
                 is_static = true;
+                self.member = self.pos;
             }
             let is_async = self.at_ident("async")
                 && !self.at(1).nl_before
@@ -828,6 +846,7 @@ impl Parser {
         }
         self.expect_punct(Punct::RBrace)?;
         Ok(Class {
+            span: self.span_from(start),
             name,
             super_class,
             members,
@@ -876,7 +895,14 @@ impl Parser {
 
     // ---------------------------------------------------------------- functions
 
+    /// The source from token `start` up to here.
+    fn span_from(&self, start: usize) -> Range<usize> {
+        let end = self.pos.saturating_sub(1).max(start);
+        self.tokens[start].span.start..self.tokens[end].span.end
+    }
+
     fn parse_function_decl(&mut self, is_async: bool) -> Result<Function, JsError> {
+        let start = self.pos - usize::from(is_async);
         self.expect_kw(Keyword::Function)?;
         self.functions += 1;
         let is_generator = self.eat_punct(Punct::Star);
@@ -889,6 +915,7 @@ impl Parser {
         let params = self.parse_params()?;
         let body = self.parse_block()?;
         Ok(Function {
+            span: self.span_from(start),
             name: Some(name),
             params,
             body: FunctionBody::Block(body),
@@ -899,6 +926,7 @@ impl Parser {
     }
 
     fn parse_function_expr(&mut self, is_async: bool) -> Result<Function, JsError> {
+        let start = self.pos - usize::from(is_async);
         self.expect_kw(Keyword::Function)?;
         self.functions += 1;
         let is_generator = self.eat_punct(Punct::Star);
@@ -911,6 +939,7 @@ impl Parser {
         let params = self.parse_params()?;
         let body = self.parse_block()?;
         Ok(Function {
+            span: self.span_from(start),
             name,
             params,
             body: FunctionBody::Block(body),
@@ -925,10 +954,12 @@ impl Parser {
         is_async: bool,
         is_generator: bool,
     ) -> Result<Function, JsError> {
+        let start = self.member;
         self.functions += 1;
         let params = self.parse_params()?;
         let body = self.parse_block()?;
         Ok(Function {
+            span: self.span_from(start),
             name: None,
             params,
             body: FunctionBody::Block(body),
@@ -975,6 +1006,7 @@ impl Parser {
                 self.pos += 2;
                 let body = self.parse_arrow_body()?;
                 return Ok(Some(Expr::Function(Box::new(Function {
+                    span: self.span_from(start),
                     name: None,
                     params: vec![Pattern::Ident(name)],
                     body,
@@ -993,6 +1025,7 @@ impl Parser {
                 self.pos += 3;
                 let body = self.parse_arrow_body()?;
                 return Ok(Some(Expr::Function(Box::new(Function {
+                    span: self.span_from(start),
                     name: None,
                     params: vec![Pattern::Ident(param)],
                     body,
@@ -1021,6 +1054,7 @@ impl Parser {
                 self.bump();
                 let body = self.parse_arrow_body()?;
                 return Ok(Some(Expr::Function(Box::new(Function {
+                    span: self.span_from(start),
                     name: None,
                     params,
                     body,
@@ -1605,6 +1639,7 @@ impl Parser {
             if self.eat_punct(Punct::Ellipsis) {
                 props.push(ObjectProp::Spread(self.parse_assignment()?));
             } else {
+                self.member = self.pos;
                 let is_generator = self.eat_punct(Punct::Star);
                 let mut kind = MethodKind::Method;
                 let mut is_async = false;
@@ -1719,6 +1754,7 @@ fn class_initialiser(is_static: bool, key: PropKey, body: Vec<Stmt>) -> ClassMem
         },
         key,
         function: Box::new(Function {
+            span: 0..0,
             name: None,
             params: Vec::new(),
             body: FunctionBody::Block(body),
@@ -1733,6 +1769,7 @@ fn class_initialiser(is_static: bool, key: PropKey, body: Vec<Stmt>) -> ClassMem
 
 /// A module, as the function that evaluates it.
 pub struct Module {
+    pub source: Rc<str>,
     /// `async (__export, __require, __star, @@meta, @@import, @@m) => …`
     pub function: Function,
     /// Specifiers, in the order they are imported.
@@ -1822,6 +1859,7 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
     let mut prologue = Vec::new();
     for (name, value) in links.exports {
         let getter = Function {
+            span: 0..0,
             name: None,
             params: Vec::new(),
             body: FunctionBody::Expr(Box::new(value)),
@@ -1854,7 +1892,9 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
         "@@m",
     ];
     Ok(Module {
+        source: parser.source,
         function: Function {
+            span: 0..0,
             name: None,
             params: params
                 .iter()
@@ -2051,7 +2091,7 @@ impl Parser {
 }
 
 /// Names an `export <declaration>` introduces.
-fn declared_names(statement: &Stmt) -> Vec<String> {
+pub(crate) fn declared_names(statement: &Stmt) -> Vec<String> {
     fn pattern(p: &Pattern, out: &mut Vec<String>) {
         match p {
             Pattern::Ident(name) => out.push(name.clone()),

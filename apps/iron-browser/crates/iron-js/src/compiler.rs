@@ -25,6 +25,8 @@ struct Scope {
     /// `let`/`const` names whose declaration has not been compiled yet: reading
     /// one may find it in the TDZ. After it, no check is needed.
     lets: Vec<String>,
+    /// Names nobody may assign after their declaration.
+    consts: Vec<String>,
     is_function: bool,
     /// This scope is backed by a real environment at run time.
     is_env: bool,
@@ -93,12 +95,14 @@ pub struct Compiler {
     fields_first: bool,
     /// A module's imported bindings, read from their exporter at each use.
     imports: BTreeMap<String, (usize, Option<String>)>,
+    source: Rc<str>,
 }
 
 impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
             imports: BTreeMap::new(),
+            source: Rc::from(""),
             scopes: Vec::new(),
             loops: Vec::new(),
             finalizers: Vec::new(),
@@ -125,6 +129,7 @@ impl Compiler {
     pub fn compile_module(module: crate::parser::Module) -> Result<Chunk, JsError> {
         let program = Program {
             body: alloc::vec![Stmt::Expr(Expr::Function(Box::new(module.function)))],
+            source: module.source,
         };
         Compiler::compile_with(&program, module.imports, true)
     }
@@ -140,10 +145,12 @@ impl Compiler {
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
         compiler.imports = imports;
+        compiler.source = program.source.clone();
         compiler.strict = strict;
         compiler.scopes.push(Scope {
             names: Vec::new(),
             lets: Vec::new(),
+            consts: Vec::new(),
             is_function: true,
             is_env: false,
             uses_arguments: false,
@@ -176,6 +183,7 @@ impl Compiler {
         self.scopes.push(Scope {
             names: Vec::new(),
             lets: Vec::new(),
+            consts: Vec::new(),
             is_function: false,
             is_env: false,
             uses_arguments: false,
@@ -345,6 +353,7 @@ impl Compiler {
         self.scopes.push(Scope {
             names: Vec::new(),
             lets: Vec::new(),
+            consts: Vec::new(),
             is_function: false,
             is_env: true,
             uses_arguments: false,
@@ -355,6 +364,7 @@ impl Compiler {
         self.scopes.push(Scope {
             names: Vec::new(),
             lets: Vec::new(),
+            consts: Vec::new(),
             is_function: true,
             is_env: false,
             uses_arguments: false,
@@ -434,10 +444,22 @@ impl Compiler {
         }
     }
 
+    fn declare_consts(&mut self, statement: &Stmt) {
+        if let Stmt::Var(declaration) = statement
+            && declaration.kind == VarKind::Const
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope
+                .consts
+                .extend(crate::parser::declared_names(statement));
+        }
+    }
+
     fn statements(&mut self, body: &[Stmt]) -> Result<(), JsError> {
         // Declarations exist before the first statement: `var` initialised,
         // `let`, `const` and `class` in the TDZ.
         for statement in body {
+            self.declare_consts(statement);
             if let Stmt::Class(class) = statement
                 && let Some(name) = &class.name
             {
@@ -1039,7 +1061,7 @@ impl Compiler {
     /// script level the binding is a global, so it outlives the script.
     fn store_binding(&mut self, name: &str) {
         if let Some(resolved) = self.resolve_here(name) {
-            self.store_resolved(&resolved, name);
+            self.store_slot(&resolved, name);
             for scope in self.scopes.iter_mut().rev() {
                 if scope.names.iter().any(|(own, _)| own == name) {
                     scope.lets.retain(|own| own != name);
@@ -1059,7 +1081,7 @@ impl Compiler {
         } else {
             self.declare_var(name);
             let resolved = self.resolve(name);
-            self.store_resolved(&resolved, name);
+            self.store_slot(&resolved, name);
         }
     }
 
@@ -2220,6 +2242,7 @@ impl Compiler {
         let name = self.pending_name.take().or_else(|| class.name.clone());
         let outer_strict = core::mem::replace(&mut self.strict, true);
         let function = |params, body| Function {
+            span: 0..0,
             name: None,
             params,
             body: FunctionBody::Block(body),
@@ -2267,6 +2290,7 @@ impl Compiler {
         self.is_declaration = true;
         let mut proto = self.compile_function(constructor)?;
         proto.is_class = true;
+        proto.span = class.span.clone();
         proto.is_derived = is_derived;
         let index = self.chunk.function(proto);
         self.chunk.push(Op::MakeClosure(index));
@@ -2421,7 +2445,22 @@ impl Compiler {
         }
     }
 
+    /// Assigns to a variable, unless it is constant.
+    // shortcut: a script's constants are only known to that script.
     fn store_resolved(&mut self, resolved: &Resolved, name: &str) {
+        let owner = self
+            .scopes
+            .iter()
+            .rfind(|scope| scope.names.iter().any(|(own, _)| own == name))
+            .or(self.scopes.first());
+        if owner.is_some_and(|scope| scope.consts.iter().any(|own| own == name)) {
+            self.chunk.push(Op::ConstAssign);
+        } else {
+            self.store_slot(resolved, name);
+        }
+    }
+
+    fn store_slot(&mut self, resolved: &Resolved, name: &str) {
         match resolved {
             Resolved::Local(slot) => {
                 self.chunk.push(Op::SetLocal(*slot));
@@ -2722,6 +2761,8 @@ impl Compiler {
         chunk.name = name;
         Ok(FunctionProto {
             chunk: Rc::new(chunk),
+            source: self.source.clone(),
+            span: function.span.clone(),
             is_arrow: function.is_arrow,
             is_generator: function.is_generator,
             is_async: function.is_async,
