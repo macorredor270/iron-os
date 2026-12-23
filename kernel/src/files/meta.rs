@@ -1,6 +1,7 @@
 //! File metadata, directory and path system calls.
 
 use super::*;
+use crate::cred::{R, W, X};
 
 /// Encodes `struct stat` for the user ABI.
 pub fn stat_bytes(layout: StatLayout, stat: &Stat) -> Vec<u8> {
@@ -71,7 +72,7 @@ pub fn stat_bytes(layout: StatLayout, stat: &Stat) -> Vec<u8> {
 }
 
 pub(super) fn copy_stat(user: &mut dyn UserSpace, address: u64, ino: Ino) -> Result<i64, i64> {
-    let stat = with_fs(|fs| fs.stat(ino))?;
+    let stat = vfs::with(|fs| fs.stat(ino)).unwrap_or(Err(ENOSYS))?;
     let bytes = stat_bytes(user.stat_layout(), &stat);
     if user.copy_to_user(address, &bytes) {
         Ok(0)
@@ -175,7 +176,9 @@ pub fn fstatat(
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             if follow && matches!(kind, super::proc::Entry::Link) {
                 if path == "/proc/self/exe" {
-                    let ino = with_fs(|fs| fs.lookup(ROOT, &process.executable, true))?;
+                    let ino = with_fs(&process.cred, |fs| {
+                        fs.lookup(ROOT, &process.executable, true)
+                    })?;
                     return copy_stat(user, address, ino);
                 }
                 let number = path.rsplit('/').next().and_then(|n| n.parse().ok());
@@ -190,7 +193,9 @@ pub fn fstatat(
             };
         }
         let start = base(process, dirfd, &path)?;
-        let ino = with_fs(|fs| fs.lookup(start, &path, flags & AT_SYMLINK_NOFOLLOW == 0))?;
+        let ino = with_fs(&process.cred, |fs| {
+            fs.lookup(start, &path, flags & AT_SYMLINK_NOFOLLOW == 0)
+        })?;
         copy_stat(user, address, ino)
     })())
 }
@@ -217,7 +222,7 @@ pub fn getdents64(
                 .filter_map(|line| line.split_once(' '))
                 .map(|(kind, name)| (0, kind.parse().unwrap_or(0), String::from(name)))
                 .collect::<Vec<(u64, u8, String)>>(),
-            None => with_fs(|fs| fs.entries(file.ino))?
+            None => with_fs(&process.cred, |fs| fs.entries(file.ino))?
                 .into_iter()
                 .map(|entry| {
                     (
@@ -266,7 +271,10 @@ pub fn mkdirat(
         let path = read_path(user, path)?;
         let start = base(process, dirfd, &path)?;
         let umask = process.umask;
-        with_fs(|fs| fs.mkdir(start, &path, mode as u32 & !umask & 0o7777)).map(|_| 0)
+        with_fs(&process.cred, |fs| {
+            fs.mkdir(start, &path, mode as u32 & !umask & 0o7777)
+        })
+        .map(|_| 0)
     })())
 }
 
@@ -280,7 +288,7 @@ pub fn unlinkat(
     result((|| {
         let path = read_path(user, path)?;
         let start = base(process, dirfd, &path)?;
-        with_fs(|fs| {
+        with_fs(&process.cred, |fs| {
             if flags & AT_REMOVEDIR != 0 {
                 fs.rmdir(start, &path)
             } else {
@@ -305,7 +313,7 @@ pub fn renameat(
         let old_start = base(process, old_dirfd, &old)?;
         let new_start = base(process, new_dirfd, &new)?;
         // Resolve both names to absolute paths in one tree.
-        with_fs(|fs| {
+        with_fs(&process.cred, |fs| {
             let old = absolute(fs, old_start, &old)?;
             let new = absolute(fs, new_start, &new)?;
             fs.rename(ROOT, &old, &new)
@@ -337,7 +345,7 @@ pub fn symlinkat(
         let target = read_path(user, target)?;
         let path = read_path(user, path)?;
         let start = base(process, dirfd, &path)?;
-        with_fs(|fs| fs.symlink(start, &target, &path)).map(|_| 0)
+        with_fs(&process.cred, |fs| fs.symlink(start, &target, &path)).map(|_| 0)
     })())
 }
 
@@ -365,7 +373,7 @@ pub fn readlinkat(
             };
         }
         let start = base(process, dirfd, &path)?;
-        let target = with_fs(|fs| {
+        let target = with_fs(&process.cred, |fs| {
             let ino = fs.lookup(start, &path, false)?;
             Ok(String::from(fs.readlink(ino)?))
         })?;
@@ -382,7 +390,7 @@ pub fn getcwd(process: &mut Process, user: &mut dyn UserSpace, address: u64, siz
     result((|| {
         let path = match &process.proc_cwd {
             Some(path) => path.clone(),
-            None => with_fs(|fs| fs.path_of(cwd(process)))?,
+            None => with_fs(&process.cred, |fs| fs.path_of(cwd(process)))?,
         };
         if (size as usize) < path.len() + 1 {
             return Err(ERANGE);
@@ -406,15 +414,16 @@ pub fn chdir(process: &mut Process, user: &mut dyn UserSpace, path: u64) -> i64 
             Some(super::proc::Entry::Directory(_))
         ) {
             // The real `/proc` directory stands in wherever an inode is needed.
-            process.cwd = with_fs(|fs| fs.lookup(ROOT, "/proc", true))?;
+            process.cwd = with_fs(&process.cred, |fs| fs.lookup(ROOT, "/proc", true))?;
             process.proc_cwd = Some(path);
             return Ok(0);
         }
         process.proc_cwd = None;
         let start = cwd(process);
-        let ino = with_fs(|fs| {
+        let ino = with_fs(&process.cred, |fs| {
             let ino = fs.lookup(start, &path, true)?;
             if fs.is_directory(ino) {
+                fs.access(ino, X)?;
                 Ok(ino)
             } else {
                 Err(ENOTDIR)
@@ -431,6 +440,7 @@ pub fn fchdir(process: &mut Process, fd: u64) -> i64 {
         if !file.directory {
             return Err(ENOTDIR);
         }
+        with_fs(&process.cred, |fs| fs.access(file.ino, X))?;
         process.cwd = file.ino;
         Ok(0)
     })())
@@ -445,7 +455,7 @@ pub fn ftruncate(process: &mut Process, fd: u64, length: u64) -> i64 {
         if file.device.is_some() || file.pipe.is_some() || file.directory {
             return Err(EINVAL);
         }
-        with_fs(|fs| fs.truncate(file.ino, length)).map(|_| 0)
+        with_fs(&process.cred, |fs| fs.truncate(file.ino, length)).map(|_| 0)
     })())
 }
 
@@ -453,16 +463,23 @@ pub fn truncate(process: &mut Process, user: &mut dyn UserSpace, path: u64, leng
     result((|| {
         let path = read_path(user, path)?;
         let start = cwd(process);
-        with_fs(|fs| {
+        with_fs(&process.cred, |fs| {
             let ino = fs.lookup(start, &path, true)?;
+            fs.access(ino, W)?;
             fs.truncate(ino, length)
         })
         .map(|_| 0)
     })())
 }
 
-/// `faccessat`: the caller is root, so existence is what matters.
-pub fn faccessat(process: &mut Process, user: &mut dyn UserSpace, dirfd: u64, path: u64) -> i64 {
+/// `faccessat`: asks about the real ids, not the effective ones.
+pub fn faccessat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    mode: u64,
+) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
         let path = super::proc::absolute(process, dirfd, path);
@@ -470,7 +487,50 @@ pub fn faccessat(process: &mut Process, user: &mut dyn UserSpace, dirfd: u64, pa
             return Ok(0);
         }
         let start = base(process, dirfd, &path)?;
-        with_fs(|fs| fs.lookup(start, &path, true)).map(|_| 0)
+        let real = Arc::new(process.cred.real());
+        with_fs(&real, |fs| {
+            let ino = fs.lookup(start, &path, true)?;
+            fs.access(ino, mode as u32 & (R | W | X))
+        })
+        .map(|_| 0)
+    })())
+}
+
+pub fn fchownat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    uid: u64,
+    gid: u64,
+    flags: u64,
+) -> i64 {
+    result((|| {
+        let path = read_path(user, path)?;
+        // AT_EMPTY_PATH: the descriptor itself.
+        if path.is_empty() && flags & 0x1000 != 0 {
+            return Ok(fchown(process, dirfd, uid, gid))
+                .and_then(|r| if r < 0 { Err(-r) } else { Ok(r) });
+        }
+        let start = base(process, dirfd, &path)?;
+        with_fs(&process.cred, |fs| {
+            let ino = fs.lookup(start, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+            fs.chown(ino, uid as u32, gid as u32)
+        })
+        .map(|_| 0)
+    })())
+}
+
+pub fn fchown(process: &mut Process, fd: u64, uid: u64, gid: u64) -> i64 {
+    result((|| {
+        let file = process.files.lock().get(fd)?;
+        if file.pipe.is_some() || file.ino == 0 {
+            return Ok(0);
+        }
+        with_fs(&process.cred, |fs| {
+            fs.chown(file.ino, uid as u32, gid as u32)
+        })
+        .map(|_| 0)
     })())
 }
 
@@ -484,7 +544,7 @@ pub fn fchmodat(
     result((|| {
         let path = read_path(user, path)?;
         let start = base(process, dirfd, &path)?;
-        with_fs(|fs| {
+        with_fs(&process.cred, |fs| {
             let ino = fs.lookup(start, &path, true)?;
             fs.chmod(ino, mode as u32)
         })
@@ -498,7 +558,7 @@ pub fn fchmod(process: &mut Process, fd: u64, mode: u64) -> i64 {
         if file.pipe.is_some() || file.ino == 0 {
             return Ok(0);
         }
-        with_fs(|fs| fs.chmod(file.ino, mode as u32)).map(|_| 0)
+        with_fs(&process.cred, |fs| fs.chmod(file.ino, mode as u32)).map(|_| 0)
     })())
 }
 
@@ -520,8 +580,8 @@ pub fn utimensat(
         } else {
             let path = read_path(user, path)?;
             let start = base(process, dirfd, &path)?;
-            with_fs(|fs| fs.lookup(start, &path, follow))?
+            with_fs(&process.cred, |fs| fs.lookup(start, &path, follow))?
         };
-        with_fs(|fs| fs.touch(ino)).map(|_| 0)
+        with_fs(&process.cred, |fs| fs.touch(ino)).map(|_| 0)
     })())
 }

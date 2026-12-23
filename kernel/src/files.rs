@@ -19,6 +19,7 @@ pub use events::*;
 pub use meta::*;
 pub use sockets::*;
 
+use crate::cred::{Cred, R, W};
 use crate::errno::*;
 use crate::linux::{Process, StatLayout, UserSpace};
 use crate::pipe::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, Pipe, PipeEnd};
@@ -114,7 +115,7 @@ impl Drop for OpenFile {
             }
             if pty.fully_closed() {
                 let path = alloc::format!("/dev/pts/{}", pty.id());
-                let _ = with_fs(|fs| fs.unlink(ROOT, &path));
+                let _ = vfs::with(|fs| fs.unlink(ROOT, &path));
             }
         }
     }
@@ -259,8 +260,18 @@ impl Files {
     }
 }
 
-fn with_fs<R>(body: impl FnOnce(&mut vfs::FileSystem) -> Result<R, i64>) -> Result<R, i64> {
-    vfs::with(body).unwrap_or(Err(ENOSYS))
+/// The file tree on behalf of `cred`, whose permissions it enforces.
+fn with_fs<R>(
+    cred: &Arc<Cred>,
+    body: impl FnOnce(&mut vfs::FileSystem) -> Result<R, i64>,
+) -> Result<R, i64> {
+    vfs::with(|fs| {
+        fs.actor = (cred.fsuid != 0).then(|| cred.clone());
+        let result = body(fs);
+        fs.actor = None;
+        result
+    })
+    .unwrap_or(Err(ENOSYS))
 }
 
 /// Reads a NUL-terminated path from user memory.
@@ -375,17 +386,21 @@ pub fn openat(
         } else {
             path
         };
-        let ino = with_fs(|fs| {
+        let ino = with_fs(&process.cred, |fs| {
+            let mut created = false;
             let ino = if flags & O_CREAT != 0 {
                 match fs.lookup(start, &path, flags & o_nofollow == 0) {
                     Ok(_) if flags & O_EXCL != 0 => return Err(EEXIST),
                     Ok(ino) => ino,
-                    Err(ENOENT) => fs.create(
-                        start,
-                        &path,
-                        Node::File(Vec::new()),
-                        mode as u32 & !umask & 0o7777,
-                    )?,
+                    Err(ENOENT) => {
+                        created = true;
+                        fs.create(
+                            start,
+                            &path,
+                            Node::File(Vec::new()),
+                            mode as u32 & !umask & 0o7777,
+                        )?
+                    }
                     Err(error) => return Err(error),
                 }
             } else {
@@ -393,6 +408,14 @@ pub fn openat(
             };
             let inode = fs.inode(ino)?;
             let writing = matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR);
+            // O_PATH (0o10000000) opens the name, not the contents.
+            if !created && flags & 0o10000000 == 0 {
+                let mut mask = if flags & O_ACCMODE == O_WRONLY { 0 } else { R };
+                if writing || flags & O_TRUNC != 0 {
+                    mask |= W;
+                }
+                fs.access(ino, mask)?;
+            }
             match &inode.node {
                 Node::Symlink(_) => return Err(ELOOP),
                 Node::Directory(_) if writing => return Err(EISDIR),
@@ -404,7 +427,7 @@ pub fn openat(
             }
             Ok(ino)
         })?;
-        let (device, directory) = with_fs(|fs| {
+        let (device, directory) = with_fs(&process.cred, |fs| {
             Ok(match &fs.inode(ino)?.node {
                 Node::Device(device) => (Some(*device), false),
                 Node::Directory(_) => (None, true),
@@ -732,7 +755,7 @@ fn read_file(
             let mut offset = file.offset.lock();
             let position = at.unwrap_or(*offset);
             let mut buffer = vec![0u8; length];
-            let count = with_fs(|fs| fs.read(file.ino, position, &mut buffer))?;
+            let count = with_fs(&process.cred, |fs| fs.read(file.ino, position, &mut buffer))?;
             buffer.truncate(count);
             if at.is_none() {
                 *offset = position + count as u64;
@@ -842,7 +865,7 @@ fn write_file(
         None => {
             let append = *file.flags.lock() & O_APPEND != 0;
             let mut offset = file.offset.lock();
-            let count = with_fs(|fs| {
+            let count = with_fs(&process.cred, |fs| {
                 let position = match at {
                     Some(position) => position,
                     None if append => fs.stat(file.ino)?.size,
@@ -966,7 +989,7 @@ pub fn lseek(process: &mut Process, fd: u64, offset: i64, whence: u64) -> i64 {
         if file.device.is_some() || file.pipe.is_some() {
             return Err(ESPIPE);
         }
-        let size = with_fs(|fs| Ok(fs.stat(file.ino)?.size))?;
+        let size = with_fs(&process.cred, |fs| Ok(fs.stat(file.ino)?.size))?;
         let mut position = file.offset.lock();
         let base = match whence {
             0 => 0i64,
@@ -1068,7 +1091,7 @@ pub fn ioctl_fionread(process: &Process, user: &mut dyn UserSpace, fd: u64, out_
         } else if file.device == Some(Device::Console) {
             if crate::tty::poll_readable() { 1 } else { 0 }
         } else if !file.directory && file.device.is_none() {
-            let size = with_fs(|fs| Ok(fs.stat(file.ino)?.size))?;
+            let size = with_fs(&process.cred, |fs| Ok(fs.stat(file.ino)?.size))?;
             let pos = *file.offset.lock();
             size.saturating_sub(pos).min(i32::MAX as u64) as i32
         } else {

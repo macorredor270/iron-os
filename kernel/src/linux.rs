@@ -44,6 +44,22 @@ pub enum Sys {
     Getpid,
     Gettid,
     Getuid,
+    Setuid,
+    Setgid,
+    Setreuid,
+    Setregid,
+    Setresuid,
+    Setresgid,
+    Getresuid,
+    Getresgid,
+    Setfsuid,
+    Setfsgid,
+    Getgroups,
+    Setgroups,
+    Chown,
+    Lchown,
+    Fchown,
+    Fchownat,
     Geteuid,
     Getgid,
     Getegid,
@@ -412,6 +428,8 @@ pub struct Process {
     /// Set while the working directory is inside `/proc`.
     pub proc_cwd: Option<String>,
     pub umask: u32,
+    /// Who this thread is; shared until one side changes it.
+    pub cred: alloc::sync::Arc<crate::cred::Cred>,
     /// Path reported by `/proc/self/exe`.
     pub executable: String,
     /// Controlling Unix98 PTY number, if this process has acquired one.
@@ -960,8 +978,8 @@ pub fn dispatch(
         Sys::Ftruncate => files::ftruncate(process, args[0], args[1]),
         Sys::Truncate64 => files::truncate(process, user, args[0], args[1] | (args[2] << 32)),
         Sys::Ftruncate64 => files::ftruncate(process, args[0], args[1] | (args[2] << 32)),
-        Sys::Access => files::faccessat(process, user, CWD, args[0]),
-        Sys::Faccessat => files::faccessat(process, user, args[0], args[1]),
+        Sys::Access => files::faccessat(process, user, CWD, args[0], args[1]),
+        Sys::Faccessat => files::faccessat(process, user, args[0], args[1], args[2]),
         Sys::Chmod => files::fchmodat(process, user, CWD, args[0], args[1]),
         Sys::Fchmod => files::fchmod(process, args[0], args[1]),
         Sys::Fchmodat => files::fchmodat(process, user, args[0], args[1], args[2]),
@@ -1110,15 +1128,18 @@ pub fn dispatch(
                             0 => {
                                 pty.set_locked(false);
                                 let path = alloc::format!("/dev/pts/{}", pty.id());
+                                let cred = &process.cred;
                                 let _ = crate::vfs::with(|fs| {
-                                    fs.create(
+                                    let node = fs.create(
                                         crate::vfs::ROOT,
                                         &path,
                                         crate::vfs::Node::Device(crate::vfs::Device::PtySlave(
                                             pty.id(),
                                         )),
                                         0o620,
-                                    )
+                                    )?;
+                                    // The slave belongs to whoever opened the pair.
+                                    fs.chown(node, cred.fsuid, cred.fsgid)
                                 });
                                 0
                             }
@@ -1528,7 +1549,29 @@ pub fn dispatch(
         }
         Sys::Getpid => process.tgid as i64,
         Sys::Gettid => process.pid as i64,
-        Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
+        Sys::Getuid
+        | Sys::Geteuid
+        | Sys::Getgid
+        | Sys::Getegid
+        | Sys::Setuid
+        | Sys::Setgid
+        | Sys::Setreuid
+        | Sys::Setregid
+        | Sys::Setresuid
+        | Sys::Setresgid
+        | Sys::Getresuid
+        | Sys::Getresgid
+        | Sys::Setfsuid
+        | Sys::Setfsgid
+        | Sys::Getgroups
+        | Sys::Setgroups => crate::cred::syscall(&mut process.cred, user, sys, args),
+        Sys::Chown => files::fchownat(process, user, CWD, args[0], args[1], args[2], 0),
+        // 0x100 is AT_SYMLINK_NOFOLLOW.
+        Sys::Lchown => files::fchownat(process, user, CWD, args[0], args[1], args[2], 0x100),
+        Sys::Fchown => files::fchown(process, args[0], args[1], args[2]),
+        Sys::Fchownat => {
+            files::fchownat(process, user, args[0], args[1], args[2], args[3], args[4])
+        }
         Sys::Uname => uname(user, args[0]),
         Sys::Sysinfo => sysinfo(user, args[0]),
         Sys::SetTidAddress => {

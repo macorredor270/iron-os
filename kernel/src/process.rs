@@ -854,6 +854,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     let (ppid, pgid, sid) = PROC_TABLE.lock().ids(parent_pid);
     let child_tgid = if is_thread { parent_tgid } else { child_pid };
     let child_process = Process {
+        cred: context.process.cred.clone(),
         pid: child_pid,
         tgid: child_tgid,
         brk_start: context.process.brk_start,

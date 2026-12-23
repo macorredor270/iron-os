@@ -212,10 +212,12 @@ pub(super) fn link(process: &Process, path: &str) -> Option<Result<String, i64>>
         } else if file.pipe.is_some() {
             Ok(String::from("pipe:[0]"))
         } else if file.directory {
-            with_fs(|fs| fs.path_of(file.ino))
+            with_fs(&process.cred, |fs| fs.path_of(file.ino))
         } else {
             // A current name of the inode; a deleted file has none.
-            with_fs(|fs| name_of(fs, ROOT, "", file.ino, 0).ok_or(ENOENT))
+            with_fs(&process.cred, |fs| {
+                name_of(fs, ROOT, "", file.ino, 0).ok_or(ENOENT)
+            })
         }
     })())
 }

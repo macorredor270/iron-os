@@ -627,11 +627,12 @@ pub fn inotify_add_watch(
         }
         let path = read_path(user, path)?;
         let start = cwd(process);
-        let ino = with_fs(|fs| {
+        let ino = with_fs(&process.cred, |fs| {
             let ino = fs.lookup(start, &path, mask & IN_DONT_FOLLOW == 0)?;
             if mask & IN_ONLYDIR != 0 && !fs.is_directory(ino) {
                 return Err(ENOTDIR);
             }
+            fs.access(ino, crate::cred::R)?;
             Ok(ino)
         })?;
         watcher.add_watch(ino, mask).map(i64::from)

@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+use crate::cred::{Cred, KEEP, W, X};
 use crate::errno::*;
 use crate::inotify::{
     self, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM,
@@ -128,6 +129,16 @@ pub struct FileSystem {
     inodes: BTreeMap<Ino, Inode>,
     next: Ino,
     clock: fn() -> u64,
+    /// Who the current operation is for. `None` is root and the kernel itself.
+    pub actor: Option<alloc::sync::Arc<Cred>>,
+}
+
+/// Clears set-user-id, and set-group-id where it means execution.
+fn drop_set_id(permissions: &mut u32) {
+    *permissions &= !0o4000;
+    if *permissions & 0o010 != 0 {
+        *permissions &= !0o2000;
+    }
 }
 
 impl FileSystem {
@@ -150,11 +161,76 @@ impl FileSystem {
             inodes,
             next: ROOT + 1,
             clock,
+            actor: None,
         }
     }
 
     pub fn inode(&self, ino: Ino) -> Result<&Inode> {
         self.inodes.get(&ino).ok_or(ENOENT)
+    }
+
+    /// The one permission check: may the actor use `ino` in the `mask` ways?
+    pub fn access(&self, ino: Ino, mask: u32) -> Result<()> {
+        let Some(cred) = &self.actor else {
+            return Ok(());
+        };
+        let inode = self.inode(ino)?;
+        if cred.permits(inode.permissions, inode.uid, inode.gid, mask) {
+            Ok(())
+        } else {
+            Err(EACCES)
+        }
+    }
+
+    /// Changing what a directory holds: write and search on it, and in a
+    /// sticky one only the owner of the entry or of the directory.
+    fn may_remove(&self, parent: Ino, ino: Ino) -> Result<()> {
+        self.access(parent, W | X)?;
+        if let Some(cred) = &self.actor {
+            let directory = self.inode(parent)?;
+            if directory.permissions & 0o1000 != 0
+                && cred.fsuid != directory.uid
+                && cred.fsuid != self.inode(ino)?.uid
+            {
+                return Err(EPERM);
+            }
+        }
+        Ok(())
+    }
+
+    fn owns(&self, ino: Ino) -> Result<()> {
+        match &self.actor {
+            Some(cred) if cred.fsuid != self.inode(ino)?.uid => Err(EPERM),
+            _ => Ok(()),
+        }
+    }
+
+    /// `chown`; `KEEP` leaves an id as it is. Only root gives files away, the
+    /// owner may move one to a group of theirs.
+    pub fn chown(&mut self, ino: Ino, uid: u32, gid: u32) -> Result<()> {
+        let inode = self.inode(ino)?;
+        if let Some(cred) = &self.actor {
+            let owner = cred.fsuid == inode.uid;
+            if (uid != KEEP && !(owner && uid == inode.uid))
+                || (gid != KEEP && !(owner && cred.in_group(gid)))
+            {
+                return Err(EPERM);
+            }
+        }
+        let now = (self.clock)();
+        let inode = self.inode_mut(ino)?;
+        if uid != KEEP {
+            inode.uid = uid;
+        }
+        if gid != KEEP {
+            inode.gid = gid;
+        }
+        if matches!(inode.node, Node::File(_)) && (uid != KEEP || gid != KEEP) {
+            drop_set_id(&mut inode.permissions);
+        }
+        inode.modified = now;
+        inotify::inode_changed(self, ino, IN_ATTRIB);
+        Ok(())
     }
 
     fn inode_mut(&mut self, ino: Ino) -> Result<&mut Inode> {
@@ -212,9 +288,11 @@ impl FileSystem {
                 return Err(ENAMETOOLONG);
             }
             if name == ".." {
+                self.access(current, X)?;
                 current = self.inode(current)?.parent;
                 continue;
             }
+            self.access(current, X)?;
             let next = *self.children(current)?.get(name).ok_or(ENOENT)?;
             if let Node::Symlink(target) = &self.inode(next)?.node
                 && (!last || follow)
@@ -264,7 +342,21 @@ impl FileSystem {
         if self.children(parent)?.contains_key(name) {
             return Err(EEXIST);
         }
+        self.access(parent, W | X)?;
         let directory = matches!(node, Node::Directory(_));
+        let mut permissions = permissions & 0o7777;
+        let (uid, mut gid) = self
+            .actor
+            .as_ref()
+            .map_or((0, 0), |cred| (cred.fsuid, cred.fsgid));
+        // A set-group-id directory hands its group down.
+        let above = self.inode(parent)?;
+        if above.permissions & 0o2000 != 0 {
+            gid = above.gid;
+            if directory {
+                permissions |= 0o2000;
+            }
+        }
         let ino = self.next;
         self.next += 1;
         let now = (self.clock)();
@@ -272,9 +364,9 @@ impl FileSystem {
             ino,
             Inode {
                 node,
-                permissions: permissions & 0o7777,
-                uid: 0,
-                gid: 0,
+                permissions,
+                uid,
+                gid,
                 links: if directory { 2 } else { 1 },
                 modified: now,
                 parent: if directory { parent } else { 0 },
@@ -361,6 +453,7 @@ impl FileSystem {
         if self.is_directory(ino) {
             return Err(EISDIR);
         }
+        self.may_remove(parent, ino)?;
         self.children_mut(parent)?.remove(name);
         self.inode_mut(parent)?.modified = (self.clock)();
         self.release(ino);
@@ -387,6 +480,7 @@ impl FileSystem {
         if ino == ROOT {
             return Err(EBUSY);
         }
+        self.may_remove(parent, ino)?;
         if !self.children(ino)?.is_empty() {
             return Err(ENOTEMPTY);
         }
@@ -431,10 +525,13 @@ impl FileSystem {
         if directory && self.is_ancestor(ino, new_parent) {
             return Err(EINVAL); // moving a directory inside itself
         }
+        self.may_remove(old_parent, ino)?;
+        self.access(new_parent, W | X)?;
         if let Some(&existing) = self.children(new_parent)?.get(new_name) {
             if existing == ino {
                 return Ok(());
             }
+            self.may_remove(new_parent, existing)?;
             match (directory, self.is_directory(existing)) {
                 (true, false) => return Err(ENOTDIR),
                 (false, true) => return Err(EISDIR),
@@ -503,7 +600,12 @@ impl FileSystem {
     /// Writes a regular file at `offset`, growing it (holes read as zeros).
     pub fn write(&mut self, ino: Ino, offset: u64, bytes: &[u8]) -> Result<usize> {
         let now = (self.clock)();
+        // Rewriting a program takes its set-id bits away (not for root).
+        let unprivileged = self.actor.is_some();
         let inode = self.inode_mut(ino)?;
+        if unprivileged {
+            drop_set_id(&mut inode.permissions);
+        }
         match &mut inode.node {
             Node::File(data) => {
                 let end = (offset as usize)
@@ -562,7 +664,14 @@ impl FileSystem {
         })
     }
 
-    pub fn chmod(&mut self, ino: Ino, permissions: u32) -> Result<()> {
+    pub fn chmod(&mut self, ino: Ino, mut permissions: u32) -> Result<()> {
+        self.owns(ino)?;
+        // Set-group-id is only for members of the file's group.
+        if let Some(cred) = &self.actor
+            && !cred.in_group(self.inode(ino)?.gid)
+        {
+            permissions &= !0o2000;
+        }
         let now = (self.clock)();
         let inode = self.inode_mut(ino)?;
         inode.permissions = permissions & 0o7777;
@@ -572,6 +681,9 @@ impl FileSystem {
     }
 
     pub fn touch(&mut self, ino: Ino) -> Result<()> {
+        if self.owns(ino).is_err() {
+            self.access(ino, W)?;
+        }
         let now = (self.clock)();
         self.inode_mut(ino)?.modified = now;
         Ok(())
@@ -689,10 +801,11 @@ pub fn init(clock: fn() -> u64) {
         ("ptmx", Device::Ptmx),
     ] {
         let path = alloc::format!("/dev/{name}");
-        let permissions = if device == Device::Console {
-            0o620
-        } else {
-            0o666
+        let permissions = match device {
+            Device::Console => 0o620,
+            // The screen and raw input are root's.
+            Device::Framebuffer | Device::Mouse => 0o660,
+            _ => 0o666,
         };
         let _ = fs.create(ROOT, &path, Node::Device(device), permissions);
     }
