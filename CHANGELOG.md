@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **IRON Browser: sintaxis de google.com y duckduckgo.com.** `iron-js` acepta `in` en inicializadores de `var`, expresiones `async function`, métodos `async` de clase, `do … while` sin `;`, asignación por desestructuración, `new.target` (aproximado como `this.constructor`) y etiquetas en bucles (`break`/`continue`). `iron-css` ya no entra en pánico con un bloque sin cerrar que acaba en un carácter multibyte. Siguen fallando APIs del navegador que faltan (`URLSearchParams`, `eval`, partes de `document`/`window`), así que la búsqueda todavía no es usable.
+
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
 
 - **Correcciones.** Las llamadas del kernel cargan las páginas reservadas de `mmap` antes de rechazarlas (arregla `clone` de hilos y `read` sobre memoria sin tocar); AVX/XSAVE se activa en x86-64 y el cambio de contexto ya no falla; la consola de AArch64 no duplica el retorno de carro.
