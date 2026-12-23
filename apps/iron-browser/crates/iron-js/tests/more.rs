@@ -98,7 +98,10 @@ fn extra_array_methods() {
 #[test]
 fn object_statics_extra() {
     let mut engine = new_engine();
-    assert!(boolean(&mut engine, "Object.getPrototypeOf({}) === null"));
+    assert!(boolean(
+        &mut engine,
+        "Object.getPrototypeOf({}) === Object.prototype"
+    ));
     assert!(boolean(&mut engine, "Object.hasOwn({ a: 1 }, 'a')"));
     assert!(!boolean(&mut engine, "Object.hasOwn({ a: 1 }, 'b')"));
     assert_eq!(
