@@ -836,14 +836,15 @@ pub fn init(clock: fn() -> u64) {
     *guard = Some(fs);
 }
 
-/// Unpacks an additional cpio archive (such as the architecture's `/bin`
-/// programs) into the already-initialized file tree and folds its counts into
+/// Unpacks an additional compressed cpio archive (such as the architecture's
+/// `/bin` programs; format in `tools/user_build.rs`) into the already-initialized file tree and folds its counts into
 /// [`initramfs_summary`].
-pub fn unpack_initramfs(archive: &[u8]) -> Result<crate::initramfs::Summary> {
-    if archive.is_empty() {
+pub fn unpack_initramfs(packed: &[u8]) -> Result<crate::initramfs::Summary> {
+    if packed.is_empty() {
         return Ok(crate::initramfs::Summary::default());
     }
-    let extra = with(|fs| crate::initramfs::unpack(fs, archive)).ok_or(ENOENT)??;
+    let archive = crate::pack::unpack(packed).ok_or(EINVAL)?;
+    let extra = with(|fs| crate::initramfs::unpack(fs, &archive)).ok_or(ENOENT)??;
     let mut summary = INITRAMFS.lock();
     match summary.as_mut() {
         Some(total) => total.add(extra),

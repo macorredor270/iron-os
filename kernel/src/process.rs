@@ -80,7 +80,8 @@ pub trait Platform: Sync {
     /// Calls `visit(page, PAGE_* flags)` for the user pages in `start..end`.
     fn user_pages(&self, _root: u64, _start: u64, _end: u64, _visit: &mut dyn FnMut(u64, u8)) {}
     fn abi(&self) -> Abi;
-    /// Architecture-specific cpio archive unpacked over the common initramfs (`/bin`).
+    /// Architecture-specific cpio archive unpacked over the common initramfs
+    /// (`/bin`), packed by `tools/user_build.rs`.
     fn initramfs(&self) -> &'static [u8] {
         &[]
     }

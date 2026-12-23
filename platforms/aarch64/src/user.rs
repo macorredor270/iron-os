@@ -8,7 +8,7 @@ use core::arch::global_asm;
 use iron_core::linux::{self, StatLayout, Sys};
 use iron_core::process::{self, Abi, Platform, UserRegs};
 
-pub static ARCH_INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.cpio"));
+pub static ARCH_INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.pack"));
 
 global_asm!(
     r#"

@@ -14,5 +14,9 @@ lto = true
 codegen-units = 1
 strip = false
 
+# The build script packs several MiB (tools/pack.rs).
+[profile.release.build-override]
+opt-level = 3
+
 [dependencies]
 iron-core = { path = "../../kernel", features = ["alloc"] }

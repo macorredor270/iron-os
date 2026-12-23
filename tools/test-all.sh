@@ -43,6 +43,8 @@ python3 "$ROOT/tools/tests/test-guardian.py"
 python3 "$ROOT/tools/tests/test-guardian-snapshot.py"
 python3 "$ROOT/tools/tests/test-guardian-protection.py"
 rustc --edition 2024 --test "$ROOT/guardian/src/lz.rs" -o "$ROOT/build/lz-test"
+rustc --edition 2024 -O --test "$ROOT/tools/pack.rs" -o "$ROOT/build/pack-test"
+"$ROOT/build/pack-test"
 "$ROOT/build/lz-test"
 # Own UEFI loader and Limine (each skips itself when its tools are missing).
 "$ROOT/tools/tests/test-uefi-boot.sh"

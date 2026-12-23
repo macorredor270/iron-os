@@ -8,6 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "pack.rs"]
+mod pack;
+
 const APPLETS: &[&str] = &[
     "ls", "cat", "echo", "pwd", "mkdir", "rmdir", "rm", "mv", "ln", "touch", "stat", "uname",
     "poweroff", "reboot", "true", "false",
@@ -79,6 +82,9 @@ pub fn emit_rerun(repo_root: &Path) {
     for rel in ["userland/iron-rt/src", "userland/iron-box/src"] {
         emit_rerun_tree(&repo_root.join(rel));
     }
+    for rel in ["tools/pack.rs", "kernel/src/pack.rs"] {
+        println!("cargo:rerun-if-changed={}", repo_root.join(rel).display());
+    }
     println!(
         "cargo:rerun-if-changed={}",
         repo_root.join("apps/iron-browser/Cargo.toml").display()
@@ -111,7 +117,7 @@ fn build_browser(repo_root: &Path, out_dir: &Path, target: &str, rustflags: &str
 
 /// Builds `userland/iron-box` for `target` with explicit `rustflags` (avoiding
 /// ancestor `.cargo/config.toml` inheritance) and packs `/bin` into
-/// `out_dir/initramfs-arch.cpio`.
+/// `out_dir/initramfs-arch.pack`, compressed with `tools/pack.rs`.
 pub fn pack_arch_initramfs(
     repo_root: &Path,
     out_dir: &Path,
@@ -278,5 +284,6 @@ pub fn pack_arch_initramfs(
     }
     cpio_entry(&mut archive, 0, 0, "TRAILER!!!", &[]);
 
-    fs::write(out_dir.join("initramfs-arch.cpio"), archive).expect("write initramfs-arch.cpio");
+    fs::write(out_dir.join("initramfs-arch.pack"), pack::pack(&archive))
+        .expect("write initramfs-arch.pack");
 }

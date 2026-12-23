@@ -292,7 +292,7 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
      - ⏳ **Refuerzo del cargador:** escrito y ensamblado, sin probar en QEMU (reintentos, A20, E820, CRC-32 de la imagen, códigos de error, comprobaciones de la entrada x86-64, encadenado desde GRUB/Limine). Guardian y la entrada x86-32 ya comprueban A20 y la firma de arranque. El CRC no es arranque seguro.
   1. **`iron-rt` (`userland/iron-rt`):** runtime mínimo propio `#![no_std]` sin libc (`_start`, asignador sobre `brk`, syscalls en x86-64, x86-32 `int 0x80` y AArch64, salida limpia en pánico).
   2. **Binario multiorden `ironbox` (`userland/iron-box`):** `ls`, `cat`, `echo`, `pwd`, `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`, `true`, `false` en un único binario; `/bin/<orden>` y `/bin/busybox` son enlaces a `/bin/ironbox`.
-  3. **Initramfs por arquitectura:** el común (`userland/rootfs/`) concatenado con el `initramfs-arch.cpio` generado para cada arquitectura en `/bin`.
+  3. **Initramfs por arquitectura:** el común (`userland/rootfs/`) concatenado con el `initramfs-arch.pack` generado para cada arquitectura en `/bin`.
   4. **Ejecutar desde archivos:** `run` y la terminal buscan en `/bin` (o la ruta indicada) pasando `argv` y respetando el directorio de trabajo.
   5. **Pruebas:** tests unitarios en PC (`iron-core` e `iron-box`) y pruebas reales en QEMU en x86-64, x86-32 y AArch64 creando, listando, moviendo y borrando archivos.
   - **Fuera de H6, a H7:** `/proc`, montajes, redirecciones y tuberías, porque necesitan `fork`/`exec` y la IRON Shell.

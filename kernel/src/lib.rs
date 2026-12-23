@@ -22,6 +22,8 @@ pub mod memory;
 pub mod memtest;
 #[cfg(feature = "alloc")]
 pub mod net;
+#[cfg(feature = "alloc")]
+pub mod pack;
 pub mod pc;
 #[cfg(all(feature = "alloc", any(target_arch = "x86", target_arch = "x86_64")))]
 pub mod pic;
