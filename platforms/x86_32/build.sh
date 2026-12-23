@@ -39,11 +39,13 @@ if (( SECTORS < 1 || 16#$IMAGE_END > 0x400000 )); then
     echo "x86_32 image ends at 0x$IMAGE_END ($SECTORS sectors); kernel window limit is 0x400000." >&2
     exit 1
 fi
+CRC="$(python3 -I -c 'import sys,zlib; print(zlib.crc32(open(sys.argv[1],"rb").read()))' "$OUT/iron-x86-32.bin")"
 nasm -f bin -Wall -w-reloc-abs-word -w-reloc-abs-dword -w-reloc-rel-dword \
-    -D KERNEL_SECTORS="$SECTORS" "$ROOT/../x86_64/boot/mbr.asm" -o "$OUT/iron-x86-32-boot.bin"
+    -D KERNEL_SECTORS="$SECTORS" -D KERNEL_BYTES="$BYTES" -D KERNEL_CRC="$CRC" "$ROOT/../x86_64/boot/mbr.asm" -o "$OUT/iron-x86-32-boot.bin"
 rm -f "$OUT/iron-x86-32.img"
 truncate -s 16M "$OUT/iron-x86-32.img"
-dd if="$OUT/iron-x86-32-boot.bin" of="$OUT/iron-x86-32.img" conv=notrunc status=none
+dd if="$OUT/iron-x86-32-boot.bin" of="$OUT/iron-x86-32.img" count=1 conv=notrunc status=none
+dd if="$OUT/iron-x86-32-boot.bin" of="$OUT/iron-x86-32.img" skip=1 seek=$((1 + SECTORS)) conv=notrunc status=none
 dd if="$OUT/iron-x86-32.bin" of="$OUT/iron-x86-32.img" bs=512 seek=1 conv=notrunc status=none
 OUTPUTS=("$OUT/iron-x86-32.elf" "$OUT/iron-x86-32.bin" "$OUT/iron-x86-32.img")
 
