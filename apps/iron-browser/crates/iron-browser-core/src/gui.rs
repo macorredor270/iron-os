@@ -6,6 +6,7 @@
 //! Front ends only translate their events into [`Event`]s and copy the
 //! [`Canvas`] returned by [`Gui::frame`] to the screen.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -73,6 +74,8 @@ pub struct Gui {
     viewed: Option<i32>,
     /// The styles of `layout`, for the addresses of its backgrounds.
     styles: Option<iron_css::StyleMap>,
+    /// Sizes of the boxes that `@container` asks for.
+    containers: BTreeMap<usize, (i32, i32)>,
     /// Selected page text: start and end points in document coordinates.
     selection: Option<((i32, i32), (i32, i32))>,
     items: Vec<DisplayItem>,
@@ -115,6 +118,7 @@ impl Gui {
             view: None,
             viewed: None,
             styles: None,
+            containers: BTreeMap::new(),
             selection: None,
             items: Vec::new(),
             background: WHITE,
@@ -175,8 +179,16 @@ impl Gui {
                 .map(|(w, h)| (w as i32, h as i32))
         };
         let view = (self.width, self.view_height());
-        let (styles, layout) =
-            crate::lay_out(&dom, &ua, &[author, own], view, &sizes, &browser.fonts());
+        let (styles, layout) = crate::lay_out(
+            &dom,
+            &ua,
+            &[author, own],
+            view,
+            &sizes,
+            &browser.fonts(),
+            &mut self.containers,
+            None,
+        );
         self.background = iron_paint::canvas_background(&layout);
         self.layout = Some(layout);
         self.styles = Some(styles);

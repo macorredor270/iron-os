@@ -46,6 +46,8 @@ pub(crate) struct Host {
     fonts: Rc<iron_font::FontBook>,
     /// The page's sheets, parsed, with the text they came from.
     sheets: Option<(String, [Stylesheet; 2])>,
+    /// Sizes of the boxes that `@container` asks for, in the last layout.
+    containers: BTreeMap<usize, (i32, i32)>,
     /// Layouts done since the host last handed over control.
     layouts: usize,
 }
@@ -1211,15 +1213,21 @@ fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
     }
     let (_, [agent, author]) = host.sheets.as_ref()?;
     let author = core::slice::from_ref(author);
-    let styles = iron_css::cascade_with(&dom, agent, author, of.1, of.2);
+    let env = iron_css::Environment {
+        width: of.1,
+        height: of.2,
+        reduced_motion: false,
+    };
+    let styles = iron_css::cascade_sized(&dom, agent, author, &env, &host.containers);
     host.geometry = Some(Geometry {
         of,
         dom,
         styles,
         laid: None,
     });
-    // `@container` asks for the sizes of boxes.
-    if host.geometry.as_ref()?.styles.uses_containers() {
+    // shortcut: later styles go by the container sizes of the last layout, as
+    // scripts mostly read what does not depend on them.
+    if host.containers.is_empty() && host.geometry.as_ref()?.styles.uses_containers() {
         lay_out(host);
     }
     host.geometry.as_mut()
@@ -1236,8 +1244,17 @@ fn lay_out(host: &mut Host) -> Option<()> {
     let layout = if geometry.styles.uses_containers() {
         let (_, [agent, author]) = host.sheets.as_ref()?;
         let author = core::slice::from_ref(author);
-        let (styles, layout) =
-            crate::lay_out(dom, agent, author, (width, height), images, &host.fonts);
+        let made = core::mem::take(&mut geometry.styles);
+        let (styles, layout) = crate::lay_out(
+            dom,
+            agent,
+            author,
+            (width, height),
+            images,
+            &host.fonts,
+            &mut host.containers,
+            Some(made),
+        );
         geometry.styles = styles;
         layout
     } else {

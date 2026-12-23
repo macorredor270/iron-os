@@ -23,7 +23,7 @@ use crate::values::{Units, expand_calc, expand_units, find_math};
 use crate::vars::{Vars, VarsCache, Winners};
 
 /// Computed styles for every element; `None` for non-elements.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StyleMap {
     styles: Vec<Option<Style>>,
     /// Generated `::before` / `::after` boxes by (node, is after).
@@ -572,6 +572,7 @@ pub fn cascade_sized(
     let base = Vars::root(author.iter());
     let mut root_font = ComputedStyle::INITIAL.font_size;
     let mut cache = VarsCache::new();
+    let mut twins = BTreeMap::new();
     let mut seen = BTreeMap::new();
     let mut out = StyleMap {
         styles: alloc::vec![None; doc.len()],
@@ -693,7 +694,8 @@ pub fn cascade_sized(
             root: root_font,
             container: viewport,
         };
-        if matched.iter().any(|(_, d)| d.value.contains("cq")) {
+        let by_container = matched.iter().any(|(_, d)| d.value.contains("cq"));
+        if by_container {
             out.uses_containers = true;
             let width = container(None, false).unwrap_or(viewport).0;
             units.container = (width, container(None, true).unwrap_or(viewport).1);
@@ -703,19 +705,37 @@ pub fn cascade_sized(
             vars: &vars,
             units,
         };
-        let mut style = context.style(matched, &mut seen);
-        // A dark page writes in white unless told otherwise.
         let is_root = above.is_none_or(|p| doc.element(p).is_none());
-        if is_root && style.dark && style.color == Color::BLACK {
-            style.color = Color::WHITE;
-        }
-        if let Some(accent) = style.accent {
-            paint_accent(&mut style, element, accent);
-        }
+        // Elements with the same parent style and rules look the same. Hints
+        // and inline declarations live no longer than this element.
+        let own = !hints.is_empty() || !inline.is_empty();
+        let alike = (!own && !by_container && !is_root).then(|| {
+            let rules = matched.iter().map(|&(_, d)| core::ptr::from_ref(d));
+            let rules: Vec<_> = rules.collect();
+            (Rc::as_ptr(&parent), Rc::as_ptr(&vars), rules)
+        });
+        let twin = alike.as_ref().and_then(|key| twins.get(key)).cloned();
+        let style: Style = twin.unwrap_or_else(|| {
+            let mut style = context.style(matched, &mut seen);
+            // A dark page writes in white unless told otherwise.
+            if is_root && style.dark && style.color == Color::BLACK {
+                style.color = Color::WHITE;
+            }
+            if let Some(accent) = style.accent {
+                paint_accent(&mut style, element, accent);
+            }
+            note_images(&style, &seen, &mut out.urls);
+            let style = Rc::new(style);
+            if let Some(key) = alike
+                && style.accent.is_none()
+            {
+                twins.insert(key, Rc::clone(&style));
+            }
+            style
+        });
         if element.tag == "html" {
             root_font = style.font_size;
         }
-        note_images(&style, &seen, &mut out.urls);
 
         for (after, list) in [false, true].into_iter().zip(generated) {
             list.sort_by_key(|(rank, _)| *rank);
@@ -738,7 +758,7 @@ pub fn cascade_sized(
             note_images(&own, &seen, &mut out.urls);
             out.pseudo.insert((node.0, after), (Rc::new(own), text));
         }
-        out.styles[node.0] = Some(Rc::new(style));
+        out.styles[node.0] = Some(style);
         out.custom[node.0] = vars;
     }
     out
@@ -751,7 +771,10 @@ fn paint_accent(style: &mut ComputedStyle, element: &ElementData, accent: Color)
     if element.tag == "iron-thumb" {
         style.background = accent;
     } else if checked && !style.no_appearance && matches!(kind, "checkbox" | "radio") {
-        style.border.iter_mut().for_each(|side| side.color = Some(accent));
+        style
+            .border
+            .iter_mut()
+            .for_each(|side| side.color = Some(accent));
         match kind {
             "checkbox" => style.background = accent,
             _ => style.color = accent,

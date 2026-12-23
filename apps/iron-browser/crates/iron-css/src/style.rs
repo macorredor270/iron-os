@@ -501,7 +501,7 @@ impl ComputedStyle {
         effects: None,
         no_marker: false,
         no_appearance: false,
-            accent: None,
+        accent: None,
         clear: 0,
         border_collapse: false,
         more_animations: [Timing::NONE; 2],

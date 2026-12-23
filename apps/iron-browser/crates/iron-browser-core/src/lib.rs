@@ -178,7 +178,9 @@ pub fn render_browser(browser: &browser::Browser, options: &Options) -> Result<P
 }
 
 /// Styles and layout of `dom`. Where `@container` asks for the size of a box
-/// both are made again with the sizes found, until they agree.
+/// both are made again with the sizes found, until they agree; `known` starts
+/// with those of the last time and `first` with the styles they gave, if made.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out(
     dom: &iron_dom::Document,
     ua: &iron_css::Stylesheet,
@@ -186,6 +188,8 @@ pub(crate) fn lay_out(
     (width, height): (i32, i32),
     images: iron_layout::ImageSizes<'_>,
     fonts: &iron_font::FontBook,
+    known: &mut BTreeMap<usize, (i32, i32)>,
+    mut first: Option<iron_css::StyleMap>,
 ) -> (iron_css::StyleMap, Layout) {
     fn measure(b: &iron_layout::LayoutBox, out: &mut BTreeMap<usize, (i32, i32)>) {
         if let Some(node) = b.node
@@ -200,10 +204,11 @@ pub(crate) fn lay_out(
         height,
         reduced_motion: false,
     };
-    let mut sizes = BTreeMap::new();
     let mut passes = 0;
     loop {
-        let styles = iron_css::cascade_sized(dom, ua, author, &env, &sizes);
+        let styles = first
+            .take()
+            .unwrap_or_else(|| iron_css::cascade_sized(dom, ua, author, &env, known));
         let face = iron_layout::Face::Sans;
         let layout = iron_layout::layout_fonts(dom, &styles, (width, height), images, face, fonts);
         let mut found = BTreeMap::new();
@@ -213,10 +218,11 @@ pub(crate) fn lay_out(
             measure(root, &mut found);
         }
         passes += 1;
-        if found == sizes || passes == 3 {
+        let settled = found == *known || passes == 3;
+        *known = found;
+        if settled {
             return (styles, layout);
         }
-        sizes = found;
     }
 }
 
@@ -235,7 +241,16 @@ fn compose(
             .map(|(w, h)| (w as i32, h as i32))
     };
     let fonts = browser.map(browser::Browser::fonts).unwrap_or_default();
-    let (styles, layout) = lay_out(&dom, &ua, &[author], (w, h), &sizes, &fonts);
+    let (styles, layout) = lay_out(
+        &dom,
+        &ua,
+        &[author],
+        (w, h),
+        &sizes,
+        &fonts,
+        &mut BTreeMap::new(),
+        None,
+    );
     let background = |key| {
         let (_, url) = styles.image_urls().find(|(own, _)| *own == key)?;
         browser?.background(url)

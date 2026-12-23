@@ -1295,6 +1295,10 @@ impl Browser {
             .map(|(_, i)| i.clone())
     }
 
+    pub fn dom(&self) -> &Document {
+        &self.dom
+    }
+
     pub fn background(&self, url: &str) -> Option<Rc<Image>> {
         self.backgrounds
             .iter()
