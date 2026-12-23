@@ -1,0 +1,85 @@
+//! The few `/proc` files Node and libuv read. Each `open` takes a snapshot of
+//! the caller's own data; no other process is visible, so there is no
+//! `/proc/<pid>`.
+
+use super::*;
+use alloc::format;
+
+/// Contents of a `/proc` file, or `None` when the path is not one.
+// shortcut: no `maps` (needs a region list from the memory manager), no
+// listing of `/proc/self/fd`, and `stat`/`access` answer `ENOENT`; add them
+// with a real procfs when a program needs one.
+pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Option<String> {
+    let page_kib = PAGE / 1024;
+    let rss = process.resident_pages;
+    Some(match path {
+        "/proc/meminfo" => {
+            let (total, free) = user.memory_bytes();
+            format!(
+                "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\n\
+                 Buffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+                total / 1024,
+                free / 1024,
+                free / 1024
+            )
+        }
+        "/proc/uptime" => {
+            let ns = user.uptime_ns();
+            format!("{}.{:02} 0.00\n", ns / 1_000_000_000, ns / 10_000_000 % 100)
+        }
+        // One CPU is scheduled; model and times are not measured.
+        "/proc/cpuinfo" => String::from("processor\t: 0\n\n"),
+        "/proc/stat" => String::from("cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\n"),
+        "/proc/self/statm" => format!("{rss} {rss} 0 0 0 0 0\n"),
+        "/proc/self/stat" => {
+            let name = process.executable.rsplit('/').next().unwrap_or("");
+            // Fields 4 to 52; only the fault counts (10, 12) and rss (24) are
+            // known, plus vsize (23) as at least the resident size.
+            let mut fields = [0u64; 49];
+            fields[10 - 4] = process.minflt;
+            fields[12 - 4] = process.majflt;
+            fields[23 - 4] = rss * PAGE;
+            fields[24 - 4] = rss;
+            let mut line = format!("{} ({name}) R", process.tgid);
+            for value in fields {
+                line.push_str(&format!(" {value}"));
+            }
+            line.push('\n');
+            line
+        }
+        "/proc/self/status" => {
+            let name = process.executable.rsplit('/').next().unwrap_or("");
+            format!(
+                "Name:\t{name}\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\n\
+                 Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmHWM:\t{} kB\nVmRSS:\t{} kB\n",
+                process.tgid,
+                process.pid,
+                process.peak_pages * page_kib,
+                rss * page_kib
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// Target of the `/proc/self` symbolic links.
+pub(super) fn link(process: &Process, path: &str) -> Option<Result<String, i64>> {
+    if path == "/proc/self/exe" {
+        return Some(Ok(process.executable.clone()));
+    }
+    let number = path.strip_prefix("/proc/self/fd/")?;
+    Some((|| {
+        let fd: u64 = number.parse().map_err(|_| ENOENT)?;
+        let file = process.files.lock().get(fd).map_err(|_| ENOENT)?;
+        if file.duplex.is_some() || file.socket.is_some() {
+            Ok(String::from("socket:[0]"))
+        } else if file.pipe.is_some() {
+            Ok(String::from("pipe:[0]"))
+        } else if file.directory {
+            with_fs(|fs| fs.path_of(file.ino))
+        } else {
+            // Regular files do not keep the name they were opened with.
+            Err(ENOENT)
+        }
+    })())
+}

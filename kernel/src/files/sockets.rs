@@ -109,6 +109,7 @@ fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool
         pty: None,
         pty_master: false,
         duplex: None,
+        snapshot: None,
         socket: Some(Arc::new(SocketHandle { id })),
         fb: None,
         eventfd: None,

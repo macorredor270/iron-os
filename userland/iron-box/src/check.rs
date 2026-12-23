@@ -1226,6 +1226,18 @@ fn check_scm_rights(ends: &[i32; 2]) {
     let _ = sys::write_all(1, b"SCM-RIGHTS-OK\n");
 }
 
+fn check_proc() {
+    for path in ["/proc/meminfo", "/proc/self/stat", "/proc/uptime"] {
+        let fd = sys::openat(AT_FDCWD, path, 0, 0).unwrap_or_else(|_| fail("open /proc"));
+        let mut head = [0u8; 16];
+        if !matches!(sys::read(fd, &mut head), Ok(n) if n > 0) {
+            fail("read /proc");
+        }
+        let _ = sys::close(fd);
+    }
+    let _ = sys::write_all(1, b"PROC-OK\n");
+}
+
 fn main() -> i32 {
     let _ = sys::write_all(1, b"[check] clock_getres\n");
     check_clock_getres();
@@ -1287,6 +1299,7 @@ fn main() -> i32 {
     }
     let _ = sys::write_all(1, b"SYSINFO-OK\n");
     check_scm_rights(&ends);
+    check_proc();
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }

@@ -115,6 +115,25 @@ pub(super) fn stat_open(
             Err(EFAULT)
         };
     }
+    if file.snapshot.is_some() {
+        // As on Linux, `/proc` files report size 0.
+        let stat = Stat {
+            ino: 0,
+            mode: 0o100_444,
+            links: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            rdev: 0,
+            modified: 0,
+        };
+        let bytes = stat_bytes(user.stat_layout(), &stat);
+        return if user.copy_to_user(address, &bytes) {
+            Ok(0)
+        } else {
+            Err(EFAULT)
+        };
+    }
     if file.device == Some(Device::Console) {
         let console = vfs::with(|fs| fs.lookup(ROOT, "/dev/console", true).ok()).flatten();
         if let Some(ino) = console {
@@ -298,10 +317,9 @@ pub fn readlinkat(
         if size == 0 || size as i64 > i32::MAX as i64 {
             return Err(EINVAL);
         }
-        // /proc/self/exe: the running program's path.
-        if path == "/proc/self/exe" {
-            let name = process.executable.clone();
-            let bytes = &name.as_bytes()[..name.len().min(size as usize)];
+        if let Some(target) = super::proc::link(process, &path) {
+            let target = target?;
+            let bytes = &target.as_bytes()[..target.len().min(size as usize)];
             return if user.copy_to_user(address, bytes) {
                 Ok(bytes.len() as i64)
             } else {

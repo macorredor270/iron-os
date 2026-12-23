@@ -123,6 +123,7 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
             pty: None,
             pty_master: false,
             duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: Some(Arc::new(EventCounter {
@@ -296,6 +297,7 @@ pub fn timerfd_create(process: &mut Process, clock: u64, flags: u64) -> i64 {
             pty: None,
             pty_master: false,
             duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
@@ -330,6 +332,7 @@ pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
             pty: None,
             pty_master: false,
             duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,

@@ -12,6 +12,7 @@ extern crate alloc;
 
 mod events;
 mod meta;
+mod proc;
 mod sockets;
 
 pub use events::*;
@@ -86,6 +87,8 @@ pub struct OpenFile {
     /// `Some` for an end of an `AF_UNIX` `socketpair`: `pipe` is the receiving
     /// half and this the sending half, emptied by `shutdown(SHUT_WR)`.
     duplex: Option<SpinLock<Option<PipeEnd>>>,
+    /// Contents of a `/proc` file, taken when it was opened.
+    snapshot: Option<String>,
     /// A network socket (H10); closed when the last descriptor goes away.
     socket: Option<Arc<SocketHandle>>,
     /// Holds the display in graphics mode while `/dev/fb0` is open (B7).
@@ -162,6 +165,7 @@ impl Files {
             pty: None,
             pty_master: false,
             duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
@@ -309,6 +313,35 @@ pub fn openat(
         let (o_directory, o_nofollow) = arch_flags(user.stat_layout());
         let start = base(process, dirfd, &path)?;
         let umask = process.umask;
+        if let Some(snapshot) = proc::content(process, user, &path) {
+            if flags & (O_ACCMODE | O_TRUNC) != 0 {
+                return Err(EACCES);
+            }
+            let file = Arc::new(OpenFile {
+                ino: 0,
+                device: None,
+                pipe: None,
+                pty: None,
+                pty_master: false,
+                duplex: None,
+                snapshot: Some(snapshot),
+                socket: None,
+                fb: None,
+                eventfd: None,
+                timerfd: None,
+                epoll: None,
+                directory: false,
+                offset: SpinLock::new(0),
+                flags: SpinLock::new(flags & O_NONBLOCK),
+            });
+            return process.files.lock().insert(file, flags & O_CLOEXEC != 0, 0);
+        }
+        // Opening the running program goes through its real path.
+        let path = if path == "/proc/self/exe" {
+            process.executable.clone()
+        } else {
+            path
+        };
         let ino = with_fs(|fs| {
             let ino = if flags & O_CREAT != 0 {
                 match fs.lookup(start, &path, flags & o_nofollow == 0) {
@@ -363,6 +396,7 @@ pub fn openat(
             pty,
             pty_master,
             duplex: None,
+            snapshot: None,
             socket: None,
             fb,
             eventfd: None,
@@ -406,6 +440,7 @@ pub fn socketpair(
                 pty: None,
                 pty_master: false,
                 duplex: Some(SpinLock::new(Some(send))),
+                snapshot: None,
                 socket: None,
                 fb: None,
                 eventfd: None,
@@ -455,6 +490,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             pty: None,
             pty_master: false,
             duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
@@ -471,6 +507,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             pty: None,
             pty_master: false,
             duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
@@ -586,6 +623,15 @@ fn read_file(
         let count = pipe.read(&mut buffer, file.nonblocking())?;
         buffer.truncate(count);
         return Ok(buffer);
+    }
+    if let Some(snapshot) = &file.snapshot {
+        let mut offset = file.offset.lock();
+        let start = (at.unwrap_or(*offset) as usize).min(snapshot.len());
+        let end = start + length.min(snapshot.len() - start);
+        if at.is_none() {
+            *offset = end as u64;
+        }
+        return Ok(snapshot.as_bytes()[start..end].to_vec());
     }
     match file.device {
         Some(Device::Console) => {
