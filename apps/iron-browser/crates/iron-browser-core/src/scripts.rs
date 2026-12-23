@@ -19,6 +19,7 @@
 use crate::websocket;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use iron_dom::{Attribute, Document, NodeId, NodeKind};
 use iron_js::{Engine, JsError, Limits, Value};
@@ -287,6 +288,111 @@ const MAX_FETCH_BODY: usize = 1024 * 1024;
 /// and third-party binaries, so every request for them rejects with
 /// `NotSupportedError` — the same answer a browser without those CDMs gives.
 const PRELUDE_JS: &str = r##"
+var $iron_modules = {}, $iron_module_errors = [], $iron_imports = [],
+    $iron_import_id = 0, $iron_importing = {};
+function $iron_has(key) { return Object.prototype.hasOwnProperty.call($iron_modules, key); }
+function $iron_define(key, url, factory, deps, tla) {
+  // `state`: 0 new, 1 on the stack of the linking walk, 2 in a finished cycle group.
+  $iron_modules[key] = { url: url, factory: factory, deps: deps, tla: tla,
+    async: false, state: 0, ns: null, done: null, root: null, stars: [] };
+}
+// Links the graph under `key` and schedules its evaluation, as the spec does
+// (Tarjan's strongly connected components): a module waits for what it imports,
+// except along the edge that closes a cycle, and an importer from outside a
+// cycle waits for the whole of it. Synchronous modules run in import order.
+function $iron_require(key) {
+  var index = 0, stack = [], linked = [], previous = null;
+  function visit(key) {
+    if (!$iron_has(key)) throw new TypeError('no se pudo cargar ' + key);
+    var m = $iron_modules[key];
+    if (m.state) return m;
+    m.state = 1; m.index = m.low = index++; m.ns = {}; m.done = null; m.stars = [];
+    m.async = m.tla;
+    stack.push(m);
+    var waits = [];
+    Object.keys(m.deps).forEach(function (spec) {
+      var d = visit(m.deps[spec]);
+      if (d.state === 1) {
+        m.low = Math.min(m.low, d.low);
+        if (d.done) waits.push(d.done);
+      } else {
+        waits.push(d.root.done);
+      }
+      if (d.async) m.async = true;
+    });
+    var open, fail, gate = new Promise(function (resolve, reject) { open = resolve; fail = reject; });
+    m.done = m.factory(
+      function (name, get) {
+        Object.defineProperty(m.ns, name, { get: get, enumerable: true, configurable: true });
+      },
+      function (spec) { return spec === undefined ? gate : $iron_modules[m.deps[spec]].ns; },
+      function (from) { m.stars.push(from); },
+      { url: m.url },
+      function (spec, options) { return $iron_import(m.url, spec, options); },
+      []
+    );
+    linked.push(m);
+    if (previous) waits.push(previous);
+    if (!m.async) previous = m.done;
+    Promise.all(waits).then(open, fail);
+    if (m.low === m.index) {
+      var member;
+      do { member = stack.pop(); member.state = 2; member.root = m; } while (member !== m);
+    }
+    return m;
+  }
+  try {
+    var top = visit(key);
+  } catch (error) {
+    stack.forEach(function (m) { m.state = 0; });
+    return Promise.reject(error);
+  }
+  // `export * from`, once every name exists; repeated because stars chain.
+  var more = true;
+  while (more) {
+    more = false;
+    linked.forEach(function (m) {
+      m.stars.forEach(function (from) {
+        Object.keys(from).forEach(function (name) {
+          if (name === 'default' || Object.prototype.hasOwnProperty.call(m.ns, name)) return;
+          Object.defineProperty(m.ns, name,
+            { get: function () { return from[name]; }, enumerable: true, configurable: true });
+          more = true;
+        });
+      });
+    });
+  }
+  return top.root.done.then(function () { return top.ns; });
+}
+function $iron_module_start(key) {
+  $iron_require(key).catch(function (e) { $iron_module_errors.push(String(e)); });
+}
+function $iron_import(referrer, spec, options) {
+  return new Promise(function (resolve, reject) {
+    var attributes = (options && options.with) || {};
+    spec = String(spec);
+    Object.keys(attributes).forEach(function (name) {
+      if (name !== 'type' || attributes[name] !== 'json') {
+        throw new TypeError('unsupported import attribute');
+      }
+      spec += '\0json';
+    });
+    $iron_imports.push([++$iron_import_id, referrer, spec, resolve, reject]);
+  });
+}
+function $iron_import_next() {
+  var request = $iron_imports.shift();
+  if (request) $iron_importing[request[0]] = request;
+  return request;
+}
+function $iron_import_settle(id, key, error) {
+  var request = $iron_importing[id];
+  delete $iron_importing[id];
+  if (error) request[4](new TypeError(error));
+  else $iron_require(key).then(request[3], request[4]);
+}
+// `import()` in a classic script resolves against the page.
+function $iron_import_classic(spec, options) { return $iron_import('', spec, options); }
 (function () {
   var sockets = {}, ops = [], next = 1;
   function WebSocket(url, protocols) {
@@ -1115,6 +1221,7 @@ pub fn poll_sockets(
 
 fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
     for _ in 0..4 {
+        pump_imports(engine, page_url, loader);
         let Ok(Value::Object(list)) = engine.eval("$iron_fetch_take()") else {
             return;
         };
@@ -1292,562 +1399,176 @@ fn load_script(
     Ok((code, base))
 }
 
-/// Runs a module: builds a registry of its dependency graph, linking named
-/// imports/exports, and executes the entry once.
-fn run_module(
+/// Compiles `code` as a module, registers it under `key` and does the same for
+/// everything it imports. The registry is the page's module cache.
+fn load_module(
     engine: &mut Engine,
+    page_url: &str,
+    loader: &mut Option<&mut dyn Loader>,
+    key: &str,
     code: &str,
     base: &str,
-    key: &str,
-    loader: &mut Option<&mut dyn Loader>,
-    seen: &mut Vec<String>,
 ) -> Result<(), String> {
-    let mut defs = String::new();
-    build_module(code, key, base, loader, seen, &mut defs, 0)?;
-    let script = format!(
-        "var __iron_modules = {{}};\nvar __iron_cache = {{}};\nfunction __iron_require(key) {{\n  if (__iron_cache[key]) return __iron_cache[key];\n  var exports = {{}};\n  __iron_cache[key] = exports;\n  var factory = __iron_modules[key];\n  factory(exports, __iron_require);\n  return exports;\n}}\nfunction __iron_import(key) {{ return Promise.resolve(__iron_require(key)); }}\n{defs}__iron_require({});",
-        js_string(key)
-    );
+    let (factory, requests, is_async) = engine
+        .compile_module(code)
+        .map_err(|error| format!("{base}: {}", error.message))?;
+    // Nothing else holds the factory until the registry does.
+    engine.pin(factory.clone());
+    let mut targets = Vec::new();
+    for spec in &requests {
+        targets.push(module_target(base, spec)?);
+    }
+    let deps = engine.create_object();
+    engine.pin(deps.clone());
+    for (spec, (dep_key, _)) in requests.iter().zip(&targets) {
+        engine.set_property_value(&deps, spec, Value::str(dep_key));
+    }
+    let define = engine.global_value("$iron_define");
+    let args = vec![
+        Value::str(key),
+        Value::str(base),
+        factory,
+        deps,
+        Value::Bool(is_async),
+    ];
     engine
-        .eval(&script)
-        .map(|_| ())
-        .map_err(|error| error.message)
-}
-
-fn build_module(
-    code: &str,
-    key: &str,
-    base: &str,
-    loader: &mut Option<&mut dyn Loader>,
-    seen: &mut Vec<String>,
-    defs: &mut String,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > 8 {
-        return Err(String::from("grafo de módulos demasiado profundo"));
+        .call_function(define, Value::Undefined, args)
+        .map_err(|error| error.message)?;
+    for (dep_key, target) in targets {
+        ensure_module(engine, page_url, loader, &dep_key, &target)?;
     }
-    if seen.iter().any(|seen| seen == key) {
-        return Ok(());
-    }
-    seen.push(String::from(key));
-    let mut body = String::new();
-    let joined = join_export_lines(code);
-    for line in joined.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("import ") || trimmed.starts_with("import{") {
-            let rest = trimmed[6..].trim();
-            let (bindings, spec) = match rest.chars().next() {
-                Some(quote @ ('\'' | '"')) => {
-                    let end = rest[1..].find(quote).ok_or("import sin ruta")? + 1;
-                    (String::new(), String::from(&rest[1..end]))
-                }
-                _ => {
-                    let index = rest.find(" from ").ok_or("import sin 'from'")?;
-                    let spec_part = rest[index + 6..].trim();
-                    let quote = spec_part.chars().next().ok_or("import sin ruta")?;
-                    let end = spec_part[1..].find(quote).ok_or("import sin ruta")? + 1;
-                    (
-                        String::from(rest[..index].trim()),
-                        String::from(&spec_part[1..end]),
-                    )
-                }
-            };
-            let target = resolve_source(base, &spec)
-                .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
-            let (dep_key, dep_base) = match &target {
-                Resolved::Network(url) => (url.clone(), url.clone()),
-                Resolved::File(path) => (path.clone(), format!("file://{path}")),
-            };
-            let dep_code = loader
-                .as_mut()
-                .and_then(|loader| fetch_script(&mut **loader, &target))
-                .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
-            build_module(
-                &dep_code,
-                &dep_key,
-                &dep_base,
-                loader,
-                seen,
-                defs,
-                depth + 1,
-            )?;
-            body.push_str(&import_bindings(&bindings, &dep_key)?);
-            continue;
-        }
-        if trimmed.starts_with("export *") {
-            let spec = trimmed
-                .split_once(" from ")
-                .map(|(_, spec)| spec.trim())
-                .ok_or_else(|| format!("re-export no soportado: {trimmed}"))?;
-            let quote = spec.chars().next().ok_or("re-export sin ruta")?;
-            let end = spec[1..].find(quote).ok_or("re-export sin ruta")? + 1;
-            let spec = &spec[1..end];
-            let target = resolve_source(base, spec)
-                .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
-            let (dep_key, dep_base) = match &target {
-                Resolved::Network(url) => (url.clone(), url.clone()),
-                Resolved::File(path) => (path.clone(), format!("file://{path}")),
-            };
-            let dep_code = loader
-                .as_mut()
-                .and_then(|loader| fetch_script(&mut **loader, &target))
-                .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
-            build_module(
-                &dep_code,
-                &dep_key,
-                &dep_base,
-                loader,
-                seen,
-                defs,
-                depth + 1,
-            )?;
-            let source = js_string(&dep_key);
-            for name in exported_names(&dep_code) {
-                if name != "default" {
-                    body.push_str(&format!("__exports.{name} = __require({source}).{name};\n"));
-                }
-            }
-            continue;
-        }
-        if trimmed.starts_with("export ") && trimmed.contains(" from ") {
-            let rest = trimmed[7..].trim();
-            let open = rest
-                .find('{')
-                .ok_or_else(|| format!("re-export no soportado: {trimmed}"))?;
-            let close = rest[open..]
-                .find('}')
-                .ok_or_else(|| format!("re-export sin cerrar: {trimmed}"))?
-                + open;
-            let spec_part = rest[close + 1..]
-                .trim()
-                .strip_prefix("from")
-                .unwrap_or(rest[close + 1..].trim())
-                .trim();
-            let quote = spec_part.chars().next().ok_or("re-export sin ruta")?;
-            let end = spec_part[1..].find(quote).ok_or("re-export sin ruta")? + 1;
-            let spec = &spec_part[1..end];
-            let target = resolve_source(base, spec)
-                .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
-            let (dep_key, dep_base) = match &target {
-                Resolved::Network(url) => (url.clone(), url.clone()),
-                Resolved::File(path) => (path.clone(), format!("file://{path}")),
-            };
-            let dep_code = loader
-                .as_mut()
-                .and_then(|loader| fetch_script(&mut **loader, &target))
-                .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
-            build_module(
-                &dep_code,
-                &dep_key,
-                &dep_base,
-                loader,
-                seen,
-                defs,
-                depth + 1,
-            )?;
-            let source = js_string(&dep_key);
-            for part in rest[open + 1..close].split(',') {
-                let part = part.trim();
-                if part.is_empty() {
-                    continue;
-                }
-                let (name, alias) = match part.split_once(" as ") {
-                    Some((name, alias)) => (name.trim(), alias.trim()),
-                    None => (part, part),
-                };
-                body.push_str(&format!(
-                    "__exports.{alias} = __require({source}).{name};\n"
-                ));
-            }
-            continue;
-        }
-        if trimmed.starts_with("export ") {
-            body.push_str(&transform_export(line)?);
-            body.push('\n');
-            continue;
-        }
-        if line.contains("import(") {
-            body.push_str(&dynamic_import_line(line, base, loader, seen, defs, depth)?);
-            body.push('\n');
-            continue;
-        }
-        body.push_str(line);
-        body.push('\n');
-    }
-    let top_level_await = has_top_level_await(code);
-    if top_level_await && depth > 0 {
-        return Err(String::from(
-            "top-level await solo se admite en el módulo de entrada",
-        ));
-    }
-    let factory = if top_level_await {
-        format!("async (__exports, __require) => {{\n{body}}};\n")
-    } else {
-        format!("function __iron_module (__exports, __require) {{\n{body}}};\n")
-    };
-    defs.push_str(&format!("__iron_modules[{}] = {factory}", js_string(key)));
     Ok(())
 }
 
-/// Joins an exported `const`/`let`/`var` whose initializer spans lines
-/// (objects, arrays, calls) into one line, so the line-based export transform
-/// sees the whole declaration. Braces inside strings are ignored.
-fn join_export_lines(code: &str) -> String {
-    let mut out = String::new();
-    let mut pending: Option<(String, i32)> = None;
-    for line in code.lines() {
-        if let Some((mut joined, mut depth)) = pending.take() {
-            joined.push(' ');
-            joined.push_str(line.trim());
-            depth += balance(line);
-            if depth <= 0 {
-                out.push_str(&joined);
-                out.push('\n');
-            } else {
-                pending = Some((joined, depth));
-            }
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let declaration = trimmed.starts_with("import ")
-            || trimmed.starts_with("import{")
-            || ["export const ", "export let ", "export var "]
-                .iter()
-                .any(|prefix| trimmed.starts_with(prefix));
-        let depth = balance(line);
-        if declaration && depth > 0 {
-            pending = Some((String::from(line), depth));
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    if let Some((joined, _)) = pending {
-        out.push_str(&joined);
-        out.push('\n');
-    }
-    out
-}
+/// The suffix the parser puts on a `type: "json"` request.
+const JSON_TYPE: &str = "\0json";
 
-fn balance(line: &str) -> i32 {
-    let mut depth = 0;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for character in line.chars() {
-        if let Some(open) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == open {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' | '`' => quote = Some(character),
-            '{' | '[' | '(' => depth += 1,
-            '}' | ']' | ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    depth
-}
-
-/// Rewrites `import('./x.js')` into `__iron_import("key")` after registering
-/// the module in the graph, so the promise resolves from the registry.
-/// Only literal specifiers are supported.
-fn dynamic_import_line(
-    line: &str,
-    base: &str,
+fn ensure_module(
+    engine: &mut Engine,
+    page_url: &str,
     loader: &mut Option<&mut dyn Loader>,
-    seen: &mut Vec<String>,
-    defs: &mut String,
-    depth: usize,
-) -> Result<String, String> {
-    let mut out = String::new();
-    let mut rest = line;
-    while let Some(index) = rest.find("import(") {
-        out.push_str(&rest[..index]);
-        let after = &rest[index + 7..];
-        let quote = after.chars().next().ok_or("import() sin ruta")?;
-        if quote != '\'' && quote != '"' {
-            return Err(String::from("solo import() con ruta literal"));
-        }
-        let end = after[1..].find(quote).ok_or("import() sin ruta")? + 1;
-        let spec = &after[1..end];
-        let target = resolve_source(base, spec)
-            .ok_or_else(|| format!("no se puede resolver el módulo {spec}"))?;
-        let (dep_key, dep_base) = match &target {
-            Resolved::Network(url) => (url.clone(), url.clone()),
-            Resolved::File(path) => (path.clone(), format!("file://{path}")),
-        };
-        let dep_code = loader
-            .as_mut()
-            .and_then(|loader| fetch_script(&mut **loader, &target))
-            .ok_or_else(|| format!("no se pudo cargar el módulo {spec}"))?;
-        build_module(
-            &dep_code,
-            &dep_key,
-            &dep_base,
-            loader,
-            seen,
-            defs,
-            depth + 1,
-        )?;
-        out.push_str(&format!("__iron_import({})", js_string(&dep_key)));
-        let tail = &after[end + 1..];
-        let tail = tail.strip_prefix(quote).unwrap_or(tail);
-        rest = tail.strip_prefix(')').unwrap_or(tail);
+    key: &str,
+    target: &Resolved,
+) -> Result<(), String> {
+    let has = engine.global_value("$iron_has");
+    let known = engine.call_function(has, Value::Undefined, vec![Value::str(key)]);
+    if matches!(known, Ok(Value::Bool(true))) {
+        return Ok(());
     }
-    out.push_str(rest);
-    Ok(out)
+    let json = key.ends_with(JSON_TYPE);
+    let name = key.strip_suffix(JSON_TYPE).unwrap_or(key);
+    let mut code = loader
+        .as_mut()
+        .and_then(|loader| fetch_module(&mut **loader, page_url, target, json))
+        .ok_or_else(|| format!("no se pudo cargar {name}"))?;
+    if json {
+        code = format!("export default JSON.parse({})", js_string(&code));
+    }
+    let base = match target {
+        Resolved::Network(url) => url.clone(),
+        Resolved::File(path) => format!("file://{path}"),
+    };
+    load_module(engine, page_url, loader, key, &code, &base)
 }
 
-/// Export names declared by a module, used by `export *`. Only the forms the
-/// linker understands are returned; `default` is filtered by the caller.
-fn exported_names(code: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in join_export_lines(code).lines() {
-        let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("export ") else {
-            continue;
-        };
-        // Re-exports are resolved where they appear, not copied from this source.
-        if trimmed.contains(" from ") {
-            continue;
-        }
-        if rest.starts_with("default") {
-            names.push(String::from("default"));
-        } else if let Some(rest) = rest.strip_prefix("async function ") {
-            names.push(name_before(rest, '('));
-        } else if let Some(rest) = rest.strip_prefix("function ") {
-            names.push(name_before(rest, '('));
-        } else if let Some(rest) = rest.strip_prefix("class ") {
-            names.push(name_before(rest, '{'));
-        } else if let Some(inner) = rest
-            .strip_prefix('{')
-            .and_then(|rest| rest.split_once('}'))
-            .map(|(inner, _)| inner)
-        {
-            for part in inner.split(',') {
-                let part = part.trim();
-                if let Some((name, _)) = part.split_once(" as ") {
-                    names.push(String::from(name.trim()));
-                } else if !part.is_empty() {
-                    names.push(String::from(part));
-                }
+/// Like [`fetch_script`], but a module from another origin needs CORS, and JSON
+/// must be served as JSON.
+fn fetch_module(
+    loader: &mut dyn Loader,
+    page_url: &str,
+    target: &Resolved,
+    json: bool,
+) -> Option<String> {
+    let Resolved::Network(url) = target else {
+        return fetch_script(loader, target);
+    };
+    let response = loader.fetch(url, None).ok()?;
+    let typed = !json || response.content_type.to_ascii_lowercase().contains("json");
+    (response.status < 400 && typed && cors_allows(page_url, url, &response.headers))
+        .then(|| String::from_utf8_lossy(&response.body).into_owned())
+}
+
+/// The cache key and location of `spec` as imported from `base`.
+fn module_target(base: &str, spec: &str) -> Result<(String, Resolved), String> {
+    let (spec, kind) = match spec.strip_suffix(JSON_TYPE) {
+        Some(spec) => (spec, JSON_TYPE),
+        None => (spec, ""),
+    };
+    let target =
+        resolve_source(base, spec).ok_or_else(|| format!("no se puede resolver {spec}"))?;
+    let key = match &target {
+        Resolved::Network(url) => url.clone(),
+        Resolved::File(path) => {
+            if base.starts_with("http:") || base.starts_with("https:") {
+                return Err(format!("una página remota no puede importar {spec}"));
             }
+            path.clone()
+        }
+    };
+    Ok((key + kind, target))
+}
+
+/// Runs an entry module and reports what failed by the time the microtask queue
+/// drained. A top-level await still pending then finishes later.
+fn run_module(
+    engine: &mut Engine,
+    page_url: &str,
+    code: &str,
+    base: &str,
+    key: &str,
+    loader: &mut Option<&mut dyn Loader>,
+) -> Result<(), String> {
+    load_module(engine, page_url, loader, key, code, base)?;
+    let start = engine.global_value("$iron_module_start");
+    engine
+        .call_function(start, Value::Undefined, vec![Value::str(key)])
+        .and_then(|_| engine.run_microtasks())
+        .map_err(|error| error.message)?;
+    match engine.eval("$iron_module_errors.splice(0).join('; ')") {
+        Ok(Value::Str(errors)) if !errors.is_empty() => Err(errors.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Loads what `import()` asked for and settles its promise.
+fn pump_imports(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
+    for _ in 0..256 {
+        // One at a time: the callbacks stay in the page until settled.
+        let Ok(Value::Object(request)) = engine.eval("$iron_import_next()") else {
+            return;
+        };
+        let Value::Number(id) = engine.heap().get_property(request, "0") else {
+            return;
+        };
+        let Value::Str(referrer) = engine.heap().get_property(request, "1") else {
+            return;
+        };
+        let Value::Str(spec) = engine.heap().get_property(request, "2") else {
+            return;
+        };
+        let (referrer, spec) = (referrer.to_string(), spec.to_string());
+        let referrer = if referrer.is_empty() {
+            String::from(page_url)
         } else {
-            for keyword in ["const ", "let ", "var "] {
-                if let Some(value) = rest.strip_prefix(keyword) {
-                    if value.starts_with('{') {
-                        if let Some((inner, _)) = value[1..].split_once('}') {
-                            for part in inner.split(',') {
-                                let part = part.trim();
-                                let local = part
-                                    .split_once(':')
-                                    .map(|(_, local)| local.trim())
-                                    .unwrap_or(part);
-                                let local = local.split(" = ").next().unwrap_or(local).trim();
-                                names.push(String::from(local));
-                            }
-                        }
-                    } else {
-                        names.push(name_before(value, '='));
-                    }
-                }
-            }
-        }
-    }
-    names
-}
-
-fn has_top_level_await(code: &str) -> bool {
-    code.lines().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("await ")
-            || trimmed.starts_with("await(")
-            || trimmed.contains("= await ")
-            || trimmed.contains("= await(")
-    })
-}
-
-fn name_before(text: &str, stop: char) -> String {
-    String::from(
-        text.split(|c: char| c == stop || c.is_whitespace())
-            .next()
-            .unwrap_or("")
-            .trim(),
-    )
-}
-
-fn import_bindings(bindings: &str, key: &str) -> Result<String, String> {
-    let key = js_string(key);
-    if bindings.is_empty() {
-        return Ok(format!("__require({key});\n"));
-    }
-    if let Some(namespace) = bindings.strip_prefix("* as ") {
-        return Ok(format!("const {} = __require({key});\n", namespace.trim()));
-    }
-    let mut out = String::new();
-    let mut bindings = bindings;
-    if let Some((default, rest)) = bindings.split_once(',') {
-        let default = default.trim();
-        if default.starts_with('{') || default.starts_with('*') {
-            return Err(format!("import con enlaces no soportado: {bindings}"));
-        }
-        out.push_str(&format!("const {default} = __require({key}).default;\n"));
-        bindings = rest.trim();
-        if bindings.is_empty() {
-            return Ok(out);
-        }
-        if let Some(inner) = bindings
-            .strip_prefix('{')
-            .and_then(|rest| rest.strip_suffix('}'))
+            referrer
+        };
+        let loaded = module_target(&referrer, &spec).and_then(|(key, target)| {
+            ensure_module(engine, page_url, loader, &key, &target).map(|()| key)
+        });
+        let (key, error) = match loaded {
+            Ok(key) => (key, String::new()),
+            Err(error) => (String::new(), error),
+        };
+        let settle = engine.global_value("$iron_import_settle");
+        let args = vec![Value::Number(id), Value::str(&key), Value::str(&error)];
+        if engine
+            .call_function(settle, Value::Undefined, args)
+            .and_then(|_| engine.run_microtasks())
+            .is_err()
         {
-            for part in inner.split(',') {
-                let part = part.trim();
-                if part.is_empty() {
-                    continue;
-                }
-                match part.split_once(" as ") {
-                    Some((name, alias)) => out.push_str(&format!(
-                        "const {} = __require({key}).{};\n",
-                        alias.trim(),
-                        name.trim()
-                    )),
-                    None => out.push_str(&format!("const {part} = __require({key}).{part};\n")),
-                }
-            }
-            return Ok(out);
-        }
-        if let Some(namespace) = bindings.strip_prefix("* as ") {
-            out.push_str(&format!("const {} = __require({key});\n", namespace.trim()));
-            return Ok(out);
-        }
-        return Err(format!("import con enlaces no soportado: {bindings}"));
-    }
-    if let Some(inner) = bindings
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-    {
-        for part in inner.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            match part.split_once(" as ") {
-                Some((name, alias)) => out.push_str(&format!(
-                    "const {} = __require({key}).{};\n",
-                    alias.trim(),
-                    name.trim()
-                )),
-                None => out.push_str(&format!("const {part} = __require({key}).{part};\n")),
-            }
-        }
-        return Ok(out);
-    }
-    if bindings.contains('{') || bindings.contains('*') || bindings.contains(',') {
-        return Err(format!("import con enlaces no soportado: {bindings}"));
-    }
-    Ok(format!(
-        "const {} = __require({key}).default;\n",
-        bindings.trim()
-    ))
-}
-
-fn transform_export(line: &str) -> Result<String, String> {
-    let trimmed = line.trim_start();
-    let indent = &line[..line.len() - trimmed.len()];
-    let rest = trimmed
-        .strip_prefix("export ")
-        .ok_or_else(|| format!("export no soportado: {trimmed}"))?
-        .trim_start();
-    if let Some(value) = rest.strip_prefix("default ") {
-        return Ok(format!("{indent}__exports.default = {value}"));
-    }
-    for keyword in ["const ", "let ", "var "] {
-        if let Some(value) = rest.strip_prefix(keyword) {
-            if value.starts_with('{') {
-                let end = value
-                    .find('}')
-                    .ok_or_else(|| format!("export sin cerrar: {trimmed}"))?;
-                let mut out = format!("{indent}{}{value}\n", keyword.trim_end());
-                for part in value[1..end].split(',') {
-                    let part = part.trim();
-                    if part.is_empty() {
-                        continue;
-                    }
-                    let (local, exported) = match part.split_once(':') {
-                        Some((exported, local)) => (local.trim(), exported.trim()),
-                        None => (part, part),
-                    };
-                    let local = local.split(" = ").next().unwrap_or(local).trim();
-                    let exported = exported.split(" = ").next().unwrap_or(exported).trim();
-                    out.push_str(&format!("{indent}__exports.{exported} = {local};\n"));
-                }
-                return Ok(out);
-            }
-            let name = value
-                .split(|c: char| c == '=' || c.is_whitespace())
-                .next()
-                .unwrap_or("");
-            if name.is_empty() {
-                return Err(format!("export sin nombre: {trimmed}"));
-            }
-            let keyword = keyword.trim_end();
-            return Ok(format!(
-                "{indent}{keyword} {value}\n{indent}__exports.{name} = {name};"
-            ));
+            return;
         }
     }
-    if let Some(value) = rest.strip_prefix("function ") {
-        let name = value
-            .split(|c: char| c == '(' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        return Ok(format!("{indent}__exports.{name} = function {value}"));
-    }
-    if let Some(value) = rest.strip_prefix("class ") {
-        let name = value
-            .split(|c: char| c == '{' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        return Ok(format!("{indent}__exports.{name} = class {value}"));
-    }
-    if let Some(value) = rest.strip_prefix("async function ") {
-        let name = value
-            .split(|c: char| c == '(' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        return Ok(format!("{indent}__exports.{name} = async function {value}"));
-    }
-    if let Some(inner) = rest
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix("};").or(Some(rest)))
-    {
-        let end = inner
-            .find('}')
-            .ok_or_else(|| format!("export no soportado: {trimmed}"))?;
-        let mut out = String::new();
-        for part in inner[..end].split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            match part.split_once(" as ") {
-                Some((name, alias)) => out.push_str(&format!(
-                    "{indent}__exports.{} = {};\n",
-                    alias.trim(),
-                    name.trim()
-                )),
-                None => out.push_str(&format!("{indent}__exports.{part} = {part};\n")),
-            }
-        }
-        return Ok(out);
-    }
-    Err(format!("export no soportado: {trimmed}"))
 }
 
 fn execute(
@@ -1869,6 +1590,8 @@ fn execute(
     engine.set_host(core::mem::take(dom));
     // Host APIs (EME feature detection…) before the page gets a chance to run.
     let _ = engine.eval(PRELUDE_JS);
+    let import = engine.global_value("$iron_import_classic");
+    engine.set_global_value("@@import", import);
     let initial_cookies = loader
         .as_mut()
         .map(|loader| loader.cookies(page_url))
@@ -1908,14 +1631,13 @@ fn execute(
             break;
         }
         if module {
-            let mut seen = Vec::new();
             match run_module(
                 &mut engine,
+                page_url,
                 &code,
                 &base,
                 &format!("{base}#{index}"),
                 &mut loader,
-                &mut seen,
             ) {
                 Ok(()) => report.ran += 1,
                 Err(error) => report.errors.push(format!("{}: {error}", index + 1)),
@@ -2155,6 +1877,78 @@ mod tests {
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
         assert_eq!(dom.text_content(a), "error:bloqueado por CORS");
+    }
+
+    #[test]
+    fn minified_modules_link_live_bindings_and_import() {
+        let source = "<body><p id='a'></p><script type='module'>\
+            export let n=1;export function bump(){n++}\
+            const x=await 2;let m='';try{await import('./no'+x+'.js')}catch(e){m='x'}\
+            bump();document.getElementById('a').textContent=n+m+(import.meta.url.length>0);\
+            </script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://m");
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(a), "2xtrue", "{:?}", report.errors);
+    }
+
+    /// Same-origin modules by file name; `j` is JSON.
+    struct ModuleLoader(&'static [(&'static str, &'static str)]);
+
+    impl Loader for ModuleLoader {
+        fn load(&mut self, _path: &str) -> Result<Vec<u8>, String> {
+            Err(String::from("no files"))
+        }
+        fn fetch(
+            &mut self,
+            url: &str,
+            _post: Option<&crate::browser::Post>,
+        ) -> Result<crate::browser::Fetched, String> {
+            let name = url.rsplit('/').next().unwrap_or_default();
+            let (name, body) = self.0.iter().find(|m| m.0 == name).ok_or("404")?;
+            Ok(crate::browser::Fetched {
+                url: String::from(url),
+                status: 200,
+                content_type: String::from(if *name == "j" {
+                    "application/json"
+                } else {
+                    "text/javascript"
+                }),
+                body: Vec::from(body.as_bytes()),
+                security: String::new(),
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn cyclic_module_branches_do_not_hang() {
+        let source = "<body><p id='a'></p><script type='module'>\
+            import {a} from './a.js';import {b} from './b.js';import j from './j' with{type:'json'};\
+            document.getElementById('a').textContent=a()+b()+j.n;</script></body>";
+        let mut loader = ModuleLoader(&[
+            (
+                "a.js",
+                "import{b}from'./b.js';await 0;export function a(){return'a'}",
+            ),
+            (
+                "b.js",
+                "import{a}from'./a.js';export function b(){return'b'}",
+            ),
+            ("j", "{\"n\":1}"),
+        ]);
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_page(&mut dom, "https://m.test/", &mut loader);
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(a), "ab1", "{:?}", report.errors);
     }
 
     #[test]
@@ -3430,7 +3224,7 @@ mod external_tests {
             fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
                 if path.ends_with("main.js") {
                     Ok(Vec::from(
-                        &b"import d, {\n  value as v,\n  Box,\n  config,\n  name,\n  size,\n  twice,\n  star\n} from './dep.js';\ndocument.getElementById('a').textContent = v + new Box().answer() + config.name + name + size + twice(3) + d + star;\nimport('./extra.js').then(function (m) { document.getElementById('b').textContent = m.doubled(5); });"[..],
+                        &b"import d, {\n  value as v,\n  Box,\n  config,\n  name,\n  n,\n  twice,\n  star\n} from './dep.js';\ndocument.getElementById('a').textContent = v + new Box().answer() + config.name + name + n + twice(3) + d + star;\nimport('./extra.js').then(function (m) { document.getElementById('b').textContent = m.doubled(5); });"[..],
                     ))
                 } else if path.ends_with("star.js") {
                     Ok(Vec::from(&b"export const star = 'S';"[..]))

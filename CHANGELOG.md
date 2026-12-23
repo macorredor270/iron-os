@@ -6,6 +6,10 @@ All notable changes to IRON OS. Dates are UTC.
 
 ### Added
 
+- **IRON Browser: `await` detiene de verdad.** Las funciones `async` se pausan hasta que la promesa se resuelve (antes devolvían la promesa pendiente), con lo que la puerta de evaluación de los módulos funciona; `for await`, `async function*`, `Symbol.asyncIterator` y `#nombre in obj`.
+- **IRON Browser: `Proxy` y `Reflect`.** `Proxy` con todas las trampas, `revocable` y las invariantes habituales; `Reflect` completo; `Object.preventExtensions` e `isExtensible` dejan de ser falsos.
+- **IRON Browser: módulos ES de verdad.** `iron-js` analiza `import` y `export` (todas las formas estáticas, `import.meta.url`, `import()` con cualquier expresión), sustituyendo la reescritura de texto línea a línea: también los módulos minificados, con enlaces vivos, ciclos, `await` de nivel superior y una caché por página (máximo 64 módulos, contados fuera de la página). Los módulos de otro origen exigen CORS, los ciclos siguen los estados de evaluación de la especificación y `with { type: "json" }` funciona; otros atributos se rechazan.
+- **IRON Browser: campos de clase.** `iron-js` no admitía campos de clase (`x = 1`, `#x`, `static x`) ni bloques `static {}`; ya sí. `in` ve los accesores, `then(ok, error)` llama al segundo callback (antes se ignoraba), `Promise.resolve(promesa)` devuelve la misma promesa y un fallo del preludio deja de ser silencioso.
 - Networking: HTTP requests can run without blocking and in parallel (16 in all, 6 per host), cancelled on navigation; binary WebSocket send.
 - Desktop chrome: bars, titles, launcher, menus, file and settings windows use IRON Sans;
   the terminal keeps the monospace font.

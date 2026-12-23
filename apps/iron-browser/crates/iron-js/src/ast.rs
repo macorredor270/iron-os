@@ -144,6 +144,10 @@ pub enum MethodKind {
     Get,
     Set,
     Constructor,
+    /// An instance field: the body assigns it to `this`.
+    Field,
+    /// A static field or `static {}` block, run once with the class as `this`.
+    Static,
 }
 
 #[derive(Clone, Debug, PartialEq)]

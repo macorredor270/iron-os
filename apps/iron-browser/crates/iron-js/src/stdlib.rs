@@ -3421,10 +3421,16 @@ fn register_continuation(
     callback: Value,
     child: ObjId,
     catching: bool,
+    on_rejected: Value,
 ) {
     let pair = make_array(
         engine,
-        alloc::vec![callback, Value::Object(child), Value::Bool(catching)],
+        alloc::vec![
+            callback,
+            Value::Object(child),
+            Value::Bool(catching),
+            on_rejected,
+        ],
     );
     let list = match engine.heap().get_property(id, "$cb") {
         Value::Object(list) if matches!(engine.heap().get(list), Some(Object::Array(_))) => list,
@@ -3446,16 +3452,24 @@ fn register_continuation(
     }
 }
 
-fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+pub(crate) fn promise_then(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
     let id = promise_this(engine, &this)?;
     let child = make_promise(engine)?;
     let callback = argument(args, 0);
     let state = promise_state(engine, id);
     let value = engine.heap().get_property(id, "$value");
-    if state != 0.0 {
+    // `then(ok, failed)`: the second callback handles a rejection.
+    let failed = argument(args, 1);
+    if state == 2.0 && matches!(failed, Value::Object(_)) {
+        engine.queue_microtask(failed, value, Some(child), state, true);
+    } else if state != 0.0 {
         engine.queue_microtask(callback, value, Some(child), state, false);
     } else {
-        register_continuation(engine, id, callback, child, false);
+        register_continuation(engine, id, callback, child, false, failed);
     }
     Ok(Value::Object(child))
 }
@@ -3470,7 +3484,7 @@ fn promise_catch(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
     if state != 0.0 {
         engine.queue_microtask(callback, value, Some(child), state, true);
     } else {
-        register_continuation(engine, id, callback, child, true);
+        register_continuation(engine, id, callback, child, true, Value::Undefined);
     }
     Ok(Value::Object(child))
 }
@@ -3480,6 +3494,12 @@ fn promise_static_resolve(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    // A promise comes back as it is, rejection included.
+    if let value @ Value::Object(id) = argument(args, 0)
+        && !matches!(engine.heap().get_property(id, "$state"), Value::Undefined)
+    {
+        return Ok(value);
+    }
     let id = make_promise(engine)?;
     engine.settle_promise(id, 1.0, argument(args, 0));
     Ok(Value::Object(id))
@@ -4071,6 +4091,7 @@ pub fn install_stdlib(engine: &mut Engine) {
         .heap_mut()
         .set_property(object_object, "name", Value::str("Object"));
     engine.set_global_value("Object", Value::Object(object_object));
+    crate::proxy::install(engine, &Value::Object(object_object));
 
     // Array: callable, with its statics.
     let array_constructor_object = native_object(engine, "Array", array_constructor);
@@ -4144,6 +4165,15 @@ pub fn install_stdlib(engine: &mut Engine) {
         engine
             .heap_mut()
             .set_property(id, "iterator", Value::Object(iterator_symbol));
+    }
+    if let Value::Object(id) = engine.global_value("Symbol") {
+        let symbol = engine.heap_mut().alloc(Object::Symbol {
+            key: String::from("@@asyncIterator"),
+            description: String::from("Symbol.asyncIterator"),
+        });
+        engine
+            .heap_mut()
+            .set_property(id, "asyncIterator", Value::Object(symbol));
     }
     engine.set_global_value("Symbol", symbol_function);
     let map_object = native_object(engine, "Map", map_constructor);
