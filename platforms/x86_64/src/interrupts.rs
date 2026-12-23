@@ -328,7 +328,19 @@ pub fn init() -> Result<(), &'static str> {
     if core::arch::x86_64::__cpuid(1).edx & (1 << 9) == 0 {
         return Err("CPU without a Local APIC");
     }
-    let base = rdmsr(0x1b) & 0x000f_ffff_ffff_f000;
+    // UEFI may hand over in x2APIC mode, where the MMIO registers do not work:
+    // disable the APIC and re-enable it as xAPIC.
+    let apic = rdmsr(0x1b);
+    if apic & (1 << 10) != 0 {
+        for value in [apic & !(3 << 10), (apic & !(1 << 10)) | (1 << 11)] {
+            // SAFETY: documented x2APIC to xAPIC transition, interrupts off.
+            unsafe {
+                asm!("wrmsr", in("ecx") 0x1bu32, in("eax") value as u32,
+                    in("edx") (value >> 32) as u32, options(nostack));
+            }
+        }
+    }
+    let base = apic & 0x000f_ffff_ffff_f000;
     let virtual_base = mm::HHDM_BASE + base;
     const PWT: u64 = 1 << 3;
     const PCD: u64 = 1 << 4;

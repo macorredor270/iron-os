@@ -10,6 +10,14 @@ All notable changes to IRON OS. Dates are UTC.
 
 - **G3 (primera etapa): instantáneas desde IRON Guardian.** `snapshot create`, `snapshot` y `snapshot restore N confirm` guardan y recuperan el área del sistema y las particiones MBR (primarias y lógicas) del disco de arranque dentro de la zona protegida: dos ranuras, verificación SHA-256 antes de escribir y la copia anterior intacta si se interrumpe. Los datos van comprimidos (LZ propio, `guardian/src/lz.rs`). Límite: unos 6 MiB comprimidos; En un disco con Guardian el kernel rechaza también las escrituras en LBA 0–2047 (MBR y Guardian). Prueba: `tools/tests/test-guardian-snapshot.py`.
 
+- **Pantalla bajo UEFI (escrita, sin probar).** Los kernels x86-64 y x86-32 usan el framebuffer del cargador (Multiboot2, 32 bpp RGB o BGR) como `/dev/fb0` y como consola de texto 80x25 con la fuente propia de IRON Browser; el escritorio la toma y la devuelve. El registro inicial aparece en pantalla al mapear el framebuffer (hasta entonces solo por serie). Además, x2APIC se devuelve a xAPIC y el teclado PS/2 se configura sin dar por hecho los valores de la BIOS. Sin teclado USB ni ratón USB.
+
+- **Cargador UEFI propio (escrito, sin probar).** `bootloader/uefi/` genera `BOOTX64.EFI`: lee `\iron\iron.elf`, lo valida, pide el framebuffer GOP y el mapa de memoria, sale de los servicios de arranque y entra por Multiboot2; variante AArch64 con DTB. Compila, pero no se ha arrancado en ningún firmware. Sin Secure Boot y, por ahora, sin consola de texto en pantalla. Prueba: `tools/tests/test-uefi-boot.sh`.
+
+- **ext2/ext4: integridad y datos corruptos.** Sobrescribir un fichero escribe primero los datos nuevos y solo después libera los antiguos; se validan los tamaños de inodo, la geometría del superbloque, las tablas de inodos, las cabeceras y extents de ext4 y los límites del journal jbd2 (además se interpretan el UUID de las etiquetas, los bloques escapados y varios descriptores por transacción). Regresiones en `tools/tests/test-ext2-corrupt.sh`, todavía sin ejecutar.
+
+- **Memoria de usuario (x86-64, x86-32, AArch64).** Las páginas `PROT_NONE` ya no pierden su marco al desmapear o destruir el proceso y `fork` conserva su contenido; en AArch64 `PROT_NONE` invalida además la TLB. En x86-64 una reserva `mmap` fallida a medias se deshace. Sin probar en QEMU.
+
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
 
 - **Correcciones.** Las llamadas del kernel cargan las páginas reservadas de `mmap` antes de rechazarlas (arregla `clone` de hilos y `read` sobre memoria sin tocar); AVX/XSAVE se activa en x86-64 y el cambio de contexto ya no falla; la consola de AArch64 no duplica el retorno de carro.

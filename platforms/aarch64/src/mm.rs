@@ -517,7 +517,13 @@ pub fn destroy_address_space(root: u64) {
             }
             // SAFETY: walking a table owned by this address space.
             let value = unsafe { entries.add(slot).read() };
-            if value & VALID == 0 || (level < 3 && value & TABLE == 0) {
+            // A PROT_NONE leaf is not VALID but still owns its frame.
+            let owned = if level < 3 {
+                value & VALID != 0 && value & TABLE != 0
+            } else {
+                value & ADDRESS_MASK != 0
+            };
+            if !owned {
                 continue;
             }
             let next = value & ADDRESS_MASK;
@@ -612,7 +618,7 @@ pub fn unmap_user(root: u64, address: u64) {
     // SAFETY: valid leaf of a user address space.
     unsafe {
         let value = entry.read_volatile();
-        if value & VALID == 0 {
+        if value & ADDRESS_MASK == 0 {
             return;
         }
         entry.write_volatile(0);
@@ -674,7 +680,7 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                 // SAFETY: walking valid page tables reached through present entries and mapped
                 // via phys_to_virt; indices are < the table size.
                 let pte = unsafe { l3.add(i3).read() };
-                if pte & VALID == 0 || pte & AP_EL0 == 0 {
+                if pte & ADDRESS_MASK == 0 || pte & AP_EL0 == 0 {
                     continue;
                 }
                 let va = ((i1 as u64) << 30) | ((i2 as u64) << 21) | ((i3 as u64) << 12);
@@ -701,6 +707,13 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                     destroy_address_space(dst);
                     return None;
                 }
+                // PROT_NONE: the child keeps the contents and the same protection.
+                if pte & VALID == 0
+                    && let Some(entry) = user_leaf(dst, va)
+                {
+                    // SAFETY: leaf just mapped in the not yet active child.
+                    unsafe { entry.write_volatile((pte & !ADDRESS_MASK) | frame) };
+                }
             }
         }
     }
@@ -724,6 +737,7 @@ pub fn protect_user(root: u64, address: u64, readable: bool, writable: bool, exe
         if !readable {
             // Clear VALID so the page faults on any access (PROT_NONE).
             entry.write_volatile(value & !(VALID | TABLE));
+            flush_user(root, address);
             return;
         }
         let mut attributes =

@@ -79,7 +79,7 @@ pub unsafe fn add_multiboot2<const N: usize>(
                 ptr::read_unaligned(base.add(offset + 4).cast::<u32>()) as usize,
             )
         };
-        if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
+        if tag_type == 0 || tag_size < 8 || tag_size > total - offset {
             break;
         }
         if tag_type == 3 && tag_size >= 16 {
@@ -145,7 +145,7 @@ pub unsafe fn multiboot2_loader(base: *const u8) -> &'static str {
         while offset + 8 <= total {
             let tag_type = ptr::read_unaligned(base.add(offset).cast::<u32>());
             let tag_size = ptr::read_unaligned(base.add(offset + 4).cast::<u32>()) as usize;
-            if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
+            if tag_type == 0 || tag_size < 8 || tag_size > total - offset {
                 break;
             }
             if tag_type == 2 {
@@ -181,7 +181,7 @@ pub unsafe fn for_each_module(base: *const u8, mut visit: impl FnMut(u64, u64, &
         while offset + 8 <= total {
             let tag_type = ptr::read_unaligned(base.add(offset).cast::<u32>());
             let tag_size = ptr::read_unaligned(base.add(offset + 4).cast::<u32>()) as usize;
-            if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
+            if tag_type == 0 || tag_size < 8 || tag_size > total - offset {
                 return;
             }
             if tag_type == 3 && tag_size >= 17 {
@@ -292,5 +292,108 @@ mod tests {
         bare.extend_from_slice(&8u32.to_le_bytes());
         let mut builder = MemoryMapBuilder::<16>::new();
         assert!(unsafe { add_multiboot2(bare.as_ptr(), 0x1000, &mut builder) }.is_err());
+    }
+}
+
+/// Linear RGB framebuffer handed over by the loader (Multiboot2 tag 8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootFramebuffer {
+    pub address: u64,
+    pub pitch: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_pixel: u8,
+    /// Lowest bit of each 8-bit channel inside a pixel.
+    pub red_position: u8,
+    pub green_position: u8,
+    pub blue_position: u8,
+}
+
+/// The direct-RGB framebuffer tag of a Multiboot2 structure, if there is one.
+///
+/// # Safety
+/// `base` must point to a Multiboot2 information structure written by a loader.
+pub unsafe fn multiboot2_framebuffer(base: *const u8) -> Option<BootFramebuffer> {
+    // SAFETY: caller contract; every read stays below the validated total size.
+    unsafe {
+        let word = |at: usize| ptr::read_unaligned(base.add(at).cast::<u32>());
+        let total = word(0) as usize;
+        if !(16..=1024 * 1024).contains(&total) {
+            return None;
+        }
+        let mut offset = 8usize;
+        while offset + 8 <= total {
+            let (kind, size) = (word(offset), word(offset + 4) as usize);
+            if kind == 0 || size < 8 || size > total - offset {
+                break;
+            }
+            // Type 1 is direct RGB; 2 would be VGA text.
+            if kind == 8 && size >= 38 && *base.add(offset + 29) == 1 {
+                return Some(BootFramebuffer {
+                    address: ptr::read_unaligned(base.add(offset + 8).cast::<u64>()),
+                    pitch: word(offset + 16),
+                    width: word(offset + 20),
+                    height: word(offset + 24),
+                    bits_per_pixel: *base.add(offset + 28),
+                    red_position: *base.add(offset + 32),
+                    green_position: *base.add(offset + 34),
+                    blue_position: *base.add(offset + 36),
+                });
+            }
+            offset += size.next_multiple_of(8);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod framebuffer_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_framebuffer_tag() {
+        let mut info = [0u8; 56];
+        for (at, value) in [
+            (0, 56),
+            (8, 8),
+            (12, 38),
+            (16, 0x8000_0000u32),
+            (24, 4096),
+            (28, 1024),
+            (32, 768),
+        ] {
+            info[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        (info[36], info[37], info[48 + 4]) = (32, 1, 8);
+        (info[40], info[42], info[44]) = (16, 8, 0);
+        // SAFETY: a complete structure built above.
+        let fb = unsafe { multiboot2_framebuffer(info.as_ptr()) }.unwrap();
+        assert_eq!(
+            (fb.address, fb.pitch, fb.width, fb.height),
+            (0x8000_0000, 4096, 1024, 768)
+        );
+    }
+}
+
+#[cfg(test)]
+mod giant_tag_tests {
+    use super::*;
+
+    /// A size that wraps `offset + size` on 32-bit targets must end the walk.
+    #[test]
+    fn rejects_a_tag_larger_than_the_structure() {
+        for kind in [2u32, 3, 6] {
+            let mut info = [0u8; 40];
+            for (at, value) in [(0, 40), (8, kind), (12, u32::MAX - 3)] {
+                info[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let mut builder = MemoryMapBuilder::<8>::new();
+            // SAFETY: a complete 40-byte structure.
+            unsafe {
+                assert!(add_multiboot2(info.as_ptr(), 0x1000, &mut builder).is_err());
+                for_each_module(info.as_ptr(), |_, _, _| panic!("giant module accepted"));
+                multiboot2_loader(info.as_ptr());
+            }
+        }
     }
 }
