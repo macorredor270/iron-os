@@ -97,6 +97,21 @@ struct Cookie {
     http_only: bool,
 }
 
+/// Whether a cookie `Domain` is too broad to share between sites.
+// shortcut: not the Public Suffix List. It covers bare TLDs, IPv4 addresses and
+// "com.xx"-style suffixes, but not e.g. github.io; embed the list if that matters.
+fn public_suffix(d: &str) -> bool {
+    let Some((second, tld)) = d.split_once('.') else {
+        return true;
+    };
+    d.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || (tld.len() == 2
+            && matches!(
+                second,
+                "com" | "net" | "org" | "co" | "edu" | "gov" | "ac" | "or" | "ne"
+            ))
+}
+
 #[derive(Default)]
 pub struct CookieJar {
     cookies: Vec<Cookie>,
@@ -124,10 +139,11 @@ impl CookieJar {
                 "domain" => {
                     let d = v.trim().trim_start_matches('.').to_ascii_lowercase();
                     // Only the host itself or a parent domain of it.
-                    if url.host == d || url.host.ends_with(&format!(".{d}")) {
+                    let parent = url.host.ends_with(&format!(".{d}"));
+                    if (parent || url.host == d) && !public_suffix(&d) {
                         cookie.domain = d;
                         cookie.host_only = false;
-                    } else {
+                    } else if url.host != d {
                         return;
                     }
                 }
@@ -502,6 +518,17 @@ mod tests {
         for data in [&b"5\r\nho"[..], b"2\r\nho\r\n"] {
             assert!(read_chunked(&mut Stream::Plain(Closed), data.to_vec()).is_err());
         }
+    }
+
+    #[test]
+    fn cookie_public_suffix() {
+        let mut jar = CookieJar::default();
+        let u = Url::parse("https://www.shop.co.uk/").unwrap();
+        jar.store(&u, "A=1; Domain=co.uk");
+        jar.store(&u, "B=1; Domain=uk");
+        assert_eq!(jar.len(), 0);
+        jar.store(&u, "C=1; Domain=shop.co.uk");
+        assert_eq!(jar.len(), 1);
     }
 
     #[test]
