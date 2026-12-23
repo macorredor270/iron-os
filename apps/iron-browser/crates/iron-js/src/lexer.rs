@@ -312,13 +312,20 @@ pub enum TokenKind {
     Keyword(Keyword),
     /// Numeric literal, already converted to `f64`.
     Number(f64),
+    BigInt(i128),
     /// String literal with its escapes resolved.
     Str(String),
     /// Regular expression literal; `pattern` keeps its original source text.
-    Regex { pattern: String, flags: String },
+    Regex {
+        pattern: String,
+        flags: String,
+    },
     /// Piece of a template literal. `tail` is true for the chunk that ends with
     /// a backtick and false for the one that ends with `${`.
-    Template { cooked: String, tail: bool },
+    Template {
+        cooked: String,
+        tail: bool,
+    },
     /// Operator or punctuation.
     Punct(Punct),
 }
@@ -386,7 +393,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     self.lex_template_chunk()?
                 }
-                '0'..='9' => TokenKind::Number(self.read_number()?),
+                '0'..='9' => self.number_token()?,
                 '.' if matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) => {
                     TokenKind::Number(self.read_number()?)
                 }
@@ -449,6 +456,24 @@ impl<'a> Lexer<'a> {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// A number, or the BigInt literal it turns into with an `n` suffix.
+    fn number_token(&mut self) -> Result<TokenKind, JsError> {
+        let start = self.pos;
+        let number = self.read_number()?;
+        if self.peek() != Some('n') {
+            return Ok(TokenKind::Number(number));
+        }
+        let text = self.src[start..self.pos].replace('_', "");
+        self.bump();
+        let legacy = text.len() > 1 && text.starts_with('0') && text.as_bytes()[1].is_ascii_digit();
+        match crate::bigint::parse(&text) {
+            Some(big) if !legacy && !self.peek().is_some_and(is_ident_start) => {
+                Ok(TokenKind::BigInt(big))
+            }
+            _ => Err(self.error("invalid or too large BigInt literal")),
+        }
+    }
 
     fn peek(&self) -> Option<char> {
         self.src[self.pos..].chars().next()
@@ -542,6 +567,7 @@ impl<'a> Lexer<'a> {
         self.allow_regex = match kind {
             TokenKind::Ident(_)
             | TokenKind::Number(_)
+            | TokenKind::BigInt(_)
             | TokenKind::Str(_)
             | TokenKind::Regex { .. } => false,
             TokenKind::Template { tail, .. } => !*tail,
@@ -640,11 +666,9 @@ impl<'a> Lexer<'a> {
             if digits == 0 || last_sep {
                 return Err(self.error("invalid numeric literal"));
             }
-            if self.peek() == Some('n') {
-                return Err(self.error("BigInt literals are not supported"));
-            }
             if let Some(c) = self.peek()
                 && is_ident_start(c)
+                && c != 'n'
             {
                 return Err(self.error("identifier starts immediately after numeric literal"));
             }
@@ -784,11 +808,9 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        if self.peek() == Some('n') {
-            return Err(self.error("BigInt literals are not supported"));
-        }
         if let Some(c) = self.peek()
             && is_ident_start(c)
+            && c != 'n'
         {
             return Err(self.error("identifier starts immediately after numeric literal"));
         }

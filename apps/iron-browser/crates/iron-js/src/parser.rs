@@ -1243,6 +1243,10 @@ impl Parser {
                 self.bump();
                 Ok(Expr::Number(value))
             }
+            TokenKind::BigInt(value) => {
+                self.bump();
+                Ok(Expr::BigInt(value))
+            }
             TokenKind::Str(value) => {
                 self.bump();
                 Ok(Expr::Str(value))

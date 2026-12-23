@@ -1507,6 +1507,10 @@ impl Compiler {
 
     fn expression(&mut self, expr: &Expr) -> Result<(), JsError> {
         match expr {
+            Expr::BigInt(value) => {
+                let index = self.chunk.big_int(*value);
+                self.chunk.push(Op::Const(index));
+            }
             Expr::Number(value) => {
                 let index = self.chunk.number(*value);
                 self.chunk.push(Op::Const(index));
@@ -1972,10 +1976,9 @@ impl Compiler {
 
     fn update(&mut self, op: UpdateOp, prefix: bool, arg: &Expr) -> Result<(), JsError> {
         let step = match op {
-            UpdateOp::Inc => Op::Add,
-            UpdateOp::Dec => Op::Sub,
+            UpdateOp::Inc => Op::Inc,
+            UpdateOp::Dec => Op::Dec,
         };
-        let one = self.chunk.number(1.0);
         let old_slot = self.temporary();
         let new_slot = self.temporary();
 
@@ -1983,7 +1986,6 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(old_slot));
         self.chunk.push(Op::Pop);
         self.chunk.push(Op::GetLocal(old_slot));
-        self.chunk.push(Op::Const(one));
         self.chunk.push(step);
         self.chunk.push(Op::SetLocal(new_slot));
         self.chunk.push(Op::Pop);

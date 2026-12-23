@@ -369,6 +369,27 @@ fn array_likes_and_iterables() {
 }
 
 #[test]
+fn big_ints_are_their_own_type() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    let value = engine
+        .eval(
+            "var h = 0xcbf29ce484222325n; h = BigInt.asUintN(64, (h ^ 97n) * 0x100000001b3n);\
+             var i = 1n; i++; var bad; try { 1n + 1 } catch (e) { bad = 'mixed' }\
+             var big; try { 2n ** 200n } catch (e) { big = 'large' }\
+             [h.toString(16), typeof i, i, -7n / 2n, -7n % 2n, 1n == 1, 1n === 1, 2n > 1.5,\
+              '10' == 10n, BigInt.asIntN(8, 255n), Number(5n), `${1n << 4n}`, !0n, bad, big].join()",
+        )
+        .unwrap();
+    assert_eq!(
+        value.to_js_string(engine.heap()),
+        "af63dc4c8601ec8c,bigint,2,-3,-1,true,false,true,true,-1,5,16,true,mixed,large"
+    );
+}
+
+#[test]
 fn array_iterators_and_to_string_tags() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,

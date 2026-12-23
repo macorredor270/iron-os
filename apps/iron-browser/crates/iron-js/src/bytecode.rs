@@ -12,6 +12,9 @@ use alloc::vec::Vec;
 /// One instruction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
+    /// `++` and `--`, which keep a BigInt a BigInt.
+    Inc,
+    Dec,
     // ---- constants and stack
     Const(u32),
     Undefined,
@@ -171,6 +174,7 @@ pub enum Op {
 /// A constant of a chunk.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Constant {
+    BigInt(i128),
     Number(f64),
     Str(String),
     Function(Box<FunctionProto>),
@@ -231,6 +235,11 @@ impl Chunk {
     }
 
     /// Add a numeric constant, reusing an existing one.
+    pub fn big_int(&mut self, value: i128) -> u32 {
+        self.constants.push(Constant::BigInt(value));
+        (self.constants.len() - 1) as u32
+    }
+
     pub fn number(&mut self, value: f64) -> u32 {
         for (index, constant) in self.constants.iter().enumerate() {
             if let Constant::Number(existing) = constant

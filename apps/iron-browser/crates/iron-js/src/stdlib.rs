@@ -531,6 +531,7 @@ fn object_to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Result
         Value::Undefined | Value::Tdz => "Undefined",
         Value::Null => "Null",
         Value::Number(_) => "Number",
+        Value::BigInt(_) => "BigInt",
         Value::Str(_) => "String",
         Value::Bool(_) => "Boolean",
         Value::Object(id) => match engine.heap().get(*id) {
@@ -1094,6 +1095,7 @@ fn write_json(
 ) -> Result<bool, JsError> {
     match value {
         Value::Undefined | Value::Tdz => Ok(false),
+        Value::BigInt(_) => Err(JsError::new("TypeError: BigInt has no JSON form", 0, 0)),
         Value::Null => {
             out.push_str("null");
             Ok(true)
@@ -2824,6 +2826,8 @@ fn string_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Resul
 fn number_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let number = match args.first() {
         None => 0.0,
+        // The one explicit BigInt to Number conversion.
+        Some(Value::BigInt(big)) => **big as f64,
         Some(value) => value.to_number(engine.heap())?,
     };
     wrap_primitive(engine, &this, Value::Number(number));
@@ -3909,11 +3913,6 @@ fn atob(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsEr
     Ok(Value::str(String::from_utf8_lossy(&bytes).as_ref()))
 }
 
-fn big_int(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let number = argument(args, 0).to_number(engine.heap())?;
-    Ok(Value::Number(number))
-}
-
 // --------------------------------------------------------------- typed arrays
 
 #[derive(Clone, Copy)]
@@ -4402,10 +4401,31 @@ pub fn install_stdlib(engine: &mut Engine) {
     for (name, function) in [
         ("btoa", btoa as NativeFn),
         ("atob", atob),
-        ("BigInt", big_int),
+        ("BigInt", crate::bigint::constructor),
     ] {
         let object = native_object(engine, name, function);
         engine.set_global_value(name, object);
+    }
+    if let Value::Object(id) = engine.global_value("BigInt") {
+        use crate::bigint;
+        install(
+            engine,
+            id,
+            &[("asIntN", bigint::as_int_n), ("asUintN", bigint::as_uint_n)],
+        );
+        let prototype = engine.heap_mut().alloc_plain();
+        install(
+            engine,
+            prototype,
+            &[
+                ("toString", bigint::to_string),
+                ("toLocaleString", bigint::to_string),
+                ("valueOf", bigint::value_of),
+            ],
+        );
+        engine
+            .heap_mut()
+            .set_property(id, "prototype", Value::Object(prototype));
     }
     let boolean_constructor_object = native_object(engine, "Boolean", boolean_constructor);
     engine.set_global_value("Boolean", boolean_constructor_object);
