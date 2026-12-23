@@ -201,6 +201,8 @@ fn fmt_ip6(ip: Ipv6) -> alloc::string::String {
     text
 }
 
+const NEIGHBOR_MS: u64 = 300_000;
+
 /// NDP/SLAAC state of the interface.
 struct V6 {
     /// fe80::/64 address derived from the MAC; always present.
@@ -213,7 +215,8 @@ struct V6 {
     prefix: Option<(Ipv6, u8)>,
     /// Link-local address of the router that advertised the prefix.
     router: Option<Ipv6>,
-    neighbors: Vec<(Ipv6, Mac)>,
+    /// (address, MAC, last heard)
+    neighbors: Vec<(Ipv6, Mac, u64)>,
     /// Frames waiting for a neighbour advertisement: (next hop, frame, since).
     pending: Vec<(Ipv6, Vec<u8>, u64)>,
     rs_next: u64,
@@ -266,16 +269,22 @@ impl V6 {
     fn neighbor(&self, addr: Ipv6) -> Option<Mac> {
         self.neighbors
             .iter()
-            .find(|(a, _)| *a == addr)
-            .map(|(_, mac)| *mac)
+            .find(|(a, ..)| *a == addr)
+            .map(|(_, mac, _)| *mac)
     }
 
-    fn learn(&mut self, addr: Ipv6, mac: Mac) {
-        self.neighbors.retain(|(a, _)| *a != addr);
+    fn learn(&mut self, addr: Ipv6, mac: Mac, now: u64) {
+        self.neighbors.retain(|(a, ..)| *a != addr);
         if self.neighbors.len() >= 16 {
             self.neighbors.remove(0);
         }
-        self.neighbors.push((addr, mac));
+        self.neighbors.push((addr, mac, now));
+    }
+
+    /// Forgets quiet neighbours; the next packet to one solicits it again.
+    fn expire(&mut self, now: u64) {
+        self.neighbors
+            .retain(|&(.., heard)| now.saturating_sub(heard) < NEIGHBOR_MS);
     }
 
     /// Whether a received IPv6 packet is addressed to this interface.
@@ -1257,7 +1266,8 @@ impl Stack {
                 }
                 let src: Ipv6 = p[8..24].try_into().unwrap();
                 if src != ANY6 && (is_link_local6(src) || self.v6.on_link(src)) {
-                    self.v6.learn(src, f[6..12].try_into().unwrap());
+                    self.v6
+                        .learn(src, f[6..12].try_into().unwrap(), (self.now)());
                 }
                 let mut next = p[6];
                 let mut body = &p[40..total];
@@ -1353,6 +1363,7 @@ impl Stack {
     /// Router solicitations, duplicate address detection and stale NDP queues.
     fn v6_timers(&mut self) {
         let now = (self.now)();
+        self.v6.expire(now);
         if let Some(global) = self.v6.global
             && !self.v6.global_ready
             && now >= self.v6.dad_until
@@ -1401,7 +1412,8 @@ impl Stack {
                 };
                 self.v6.router = Some(src);
                 if let Some(option) = ndp_option(b, 16, 1).filter(|o| o.len() >= 8) {
-                    self.v6.learn(src, option[2..8].try_into().unwrap());
+                    self.v6
+                        .learn(src, option[2..8].try_into().unwrap(), (self.now)());
                 }
                 self.v6.prefix = Some((prefix, len));
                 let iid = self.v6.link_local;
@@ -1446,7 +1458,7 @@ impl Stack {
                     return;
                 };
                 let mac: Mac = option[2..8].try_into().unwrap();
-                self.v6.learn(target, mac);
+                self.v6.learn(target, mac, (self.now)());
                 let waiting: Vec<Vec<u8>> = {
                     let mut out = Vec::new();
                     self.v6.pending.retain(|(hop, frame, _)| {
@@ -3218,9 +3230,11 @@ mod tests {
         let mut v6 = V6::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         let peer = solicited_node(v6.link_local);
         assert_eq!(v6.neighbor(peer), None);
-        v6.learn(peer, [2, 0, 0, 0, 0, 1]);
-        v6.learn(peer, [2, 0, 0, 0, 0, 2]);
+        v6.learn(peer, [2, 0, 0, 0, 0, 1], 0);
+        v6.learn(peer, [2, 0, 0, 0, 0, 2], 0);
         assert_eq!(v6.neighbor(peer), Some([2, 0, 0, 0, 0, 2]));
         assert_eq!(v6.neighbors.len(), 1);
+        v6.expire(NEIGHBOR_MS);
+        assert_eq!(v6.neighbor(peer), None);
     }
 }
