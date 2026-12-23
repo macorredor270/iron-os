@@ -47,7 +47,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     };
     let paint = InlinePaint {
         background: Color::TRANSPARENT,
-        link: link_of(doc, node),
+        link: link_of(ctx, node),
     };
 
     // Items: element children, and runs of text in anonymous items.

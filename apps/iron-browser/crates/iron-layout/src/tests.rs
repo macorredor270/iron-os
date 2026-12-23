@@ -935,3 +935,20 @@ fn deeply_nested_tables_and_lists_finish() {
     let styles = cascade(&doc, &parse_stylesheet(USER_AGENT_CSS), &[]);
     let _ = layout(&doc, &styles, 800, 600);
 }
+
+#[test]
+fn thirty_nested_flex_boxes_finish() {
+    for direction in ["column", "row"] {
+        let mut html = String::new();
+        for _ in 0..30 {
+            html.push_str("<div class=\"f\">");
+        }
+        html.push('a');
+        html.push_str(&"</div>".repeat(30));
+        let doc = iron_html_like(&html);
+        let css = format!(".f {{ display: flex; flex-direction: {direction} }}");
+        let sheets = [parse_stylesheet(&css)];
+        let styles = cascade(&doc, &parse_stylesheet(USER_AGENT_CSS), &sheets);
+        let _ = layout(&doc, &styles, 800, 600);
+    }
+}

@@ -411,7 +411,11 @@ pub(super) fn layout_table(
         .collect();
     // Measure every cell at its column width; the boxes move to their row
     // once the row heights are known.
-    let x_of = |col: usize| cx + sp + cols[..col].iter().sum::<i32>() + sp * col as i32;
+    let mut starts = alloc::vec![cx + sp];
+    for &w in cols.iter() {
+        starts.push(starts[starts.len() - 1] + w + sp);
+    }
+    let x_of = |col: usize| starts[col];
     let width_of = |col: usize, span: usize| {
         cols[col..col + span].iter().sum::<i32>() + sp * (span as i32 - 1)
     };
