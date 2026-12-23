@@ -3053,7 +3053,15 @@ impl Engine {
             let left = self.to_primitive(&left, Hint::Default)?;
             let right = self.to_primitive(&right, Hint::Default)?;
             if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
-                let mut joined = self.text_of(&left)?;
+                // Sized once: growing a long `s += x` would copy it again.
+                let mut joined = match (&left, &right) {
+                    (Value::Str(a), Value::Str(b)) => {
+                        let mut joined = String::with_capacity(a.len() + b.len());
+                        joined.push_str(a);
+                        joined
+                    }
+                    _ => self.text_of(&left)?,
+                };
                 match &right {
                     Value::Str(text) => joined.push_str(text),
                     _ => joined.push_str(&self.text_of(&right)?),

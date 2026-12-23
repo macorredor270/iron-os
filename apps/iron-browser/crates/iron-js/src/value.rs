@@ -46,6 +46,8 @@ pub struct ScopeEnv {
     pub parent: Option<Rc<ScopeEnv>>,
     /// Set in the frame of a method: the object `super` starts from.
     pub home: Cell<Option<ObjId>>,
+    /// The last collection that walked this environment.
+    seen: Cell<u32>,
 }
 
 impl ScopeEnv {
@@ -65,6 +67,7 @@ impl ScopeEnv {
             values: RefCell::new(values),
             parent,
             home: Cell::new(None),
+            seen: Cell::new(0),
         })
     }
 
@@ -496,6 +499,10 @@ pub struct Heap {
     pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
     free: Vec<ObjId>,
+    /// Where each symbol key was last found, so it is not searched for again.
+    pub(crate) symbols: BTreeMap<String, ObjId>,
+    /// Numbers the collections, for `ScopeEnv::seen`.
+    collections: u32,
 }
 
 impl Default for Heap {
@@ -512,6 +519,8 @@ impl Heap {
             extras: BTreeMap::new(),
             free: Vec::new(),
             sealed: Default::default(),
+            symbols: BTreeMap::new(),
+            collections: 0,
         };
         for id in 0..Proto::COUNT {
             heap.alloc(Object::Plain(PlainObject {
@@ -580,6 +589,7 @@ impl Heap {
                 work.push(*id);
             }
         }
+        self.collections = self.collections.wrapping_add(1).max(1);
         let mut marks = alloc::vec![false; self.objects.len()];
         let mut work: Vec<ObjId> = (0..Proto::COUNT).collect();
         let mut envs: Vec<Rc<ScopeEnv>> = Vec::new();
@@ -654,6 +664,8 @@ impl Heap {
                 }
             }
             match envs.pop() {
+                // Closures share their scopes: each is walked once.
+                Some(env) if env.seen.replace(self.collections) == self.collections => {}
                 Some(env) => {
                     for value in env.values.borrow().iter() {
                         push(&mut work, value);
