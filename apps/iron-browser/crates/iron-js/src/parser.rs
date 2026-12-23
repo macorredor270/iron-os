@@ -12,6 +12,7 @@
 //! break.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -269,8 +270,17 @@ impl Parser {
                 self.expect_semicolon()?;
                 Ok(Stmt::Debugger)
             }
-            TokenKind::Keyword(Keyword::Import) | TokenKind::Keyword(Keyword::Export) => {
-                Err(self.error("modules are not supported"))
+            // `import(x)` and `import.meta` are expressions, below.
+            TokenKind::Keyword(Keyword::Import)
+                if !matches!(
+                    self.at(1).kind,
+                    TokenKind::Punct(Punct::LParen | Punct::Dot)
+                ) =>
+            {
+                Err(self.error("`import` declarations only work in modules"))
+            }
+            TokenKind::Keyword(Keyword::Export) => {
+                Err(self.error("`export` only works in modules"))
             }
             TokenKind::Ident(name) => {
                 // `async function` declaration.
@@ -1350,7 +1360,25 @@ impl Parser {
                 };
                 Ok(Expr::Yield(argument))
             }
-            TokenKind::Keyword(Keyword::Import) => Err(self.error("modules are not supported")),
+            TokenKind::Keyword(Keyword::Import) => {
+                self.bump();
+                if self.eat_punct(Punct::Dot) {
+                    if !self.at_ident("meta") {
+                        return Err(self.error("expected `import.meta`"));
+                    }
+                    self.bump();
+                    return Ok(Expr::Ident(String::from("@@meta")));
+                }
+                self.expect_punct(Punct::LParen)?;
+                let specifier = self.parse_assignment()?;
+                if self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
+                    // Import attributes: parsed and ignored.
+                    self.parse_assignment()?;
+                    self.eat_punct(Punct::Comma);
+                }
+                self.expect_punct(Punct::RParen)?;
+                Ok(call("@@import", alloc::vec![specifier]))
+            }
             TokenKind::Keyword(k) => {
                 Err(self.error(&alloc::format!("unexpected keyword `{}`", k.as_str())))
             }
@@ -1539,6 +1567,326 @@ fn class_initialiser(is_static: bool, key: PropKey, body: Vec<Stmt>) -> ClassMem
             is_generator: false,
         }),
     }
+}
+
+// ------------------------------------------------------------------- modules
+
+/// A module, as the function that evaluates it.
+pub struct Module {
+    /// `async (__export, __require, __star, @@meta, @@import, @@m) => …`
+    pub function: Function,
+    /// Specifiers, in the order they are imported.
+    pub requests: Vec<String>,
+    /// Imported binding to (request, export name; `None` is the namespace).
+    /// The compiler reads the exporter at every use, so bindings are live.
+    pub imports: BTreeMap<String, (usize, Option<String>)>,
+}
+
+#[derive(Default)]
+struct Links {
+    requests: Vec<String>,
+    imports: BTreeMap<String, (usize, Option<String>)>,
+    exports: Vec<(String, Expr)>,
+    stars: Vec<usize>,
+}
+
+impl Links {
+    fn request(&mut self, specifier: String) -> usize {
+        match self.requests.iter().position(|r| *r == specifier) {
+            Some(index) => index,
+            None => {
+                self.requests.push(specifier);
+                self.requests.len() - 1
+            }
+        }
+    }
+}
+
+fn ident(name: &str) -> Expr {
+    Expr::Ident(String::from(name))
+}
+
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Call {
+        callee: Box::new(ident(name)),
+        args: args.into_iter().map(Argument::Expr).collect(),
+        optional: false,
+    }
+}
+
+/// `@@m[index]`, where the factory keeps the namespace of each request.
+pub(crate) fn namespace(index: usize) -> Expr {
+    Expr::Member {
+        object: Box::new(ident("@@m")),
+        property: MemberProperty::Computed(Box::new(Expr::Number(index as f64))),
+        optional: false,
+    }
+}
+
+pub(crate) fn property(object: Expr, name: &str) -> Expr {
+    Expr::Member {
+        object: Box::new(object),
+        property: MemberProperty::Named(String::from(name)),
+        optional: false,
+    }
+}
+
+fn assign(target: Expr, value: Expr) -> Stmt {
+    Stmt::Expr(Expr::Assign {
+        op: AssignOp::Assign,
+        target: Box::new(target),
+        value: Box::new(value),
+    })
+}
+
+pub fn parse_module(src: &str) -> Result<Module, JsError> {
+    let mut parser = Parser::new(src)?;
+    let mut links = Links::default();
+    let mut body = Vec::new();
+    while !parser.peek().is_eof() {
+        let next = &parser.at(1).kind;
+        match parser.current_kind() {
+            TokenKind::Keyword(Keyword::Import)
+                if !matches!(next, TokenKind::Punct(Punct::LParen | Punct::Dot)) =>
+            {
+                parser.parse_import(&mut links)?;
+            }
+            TokenKind::Keyword(Keyword::Export) => parser.parse_export(&mut links, &mut body)?,
+            _ => body.push(parser.parse_statement()?),
+        }
+    }
+    // Exports first, so that a module in a cycle already sees them; then the
+    // dependencies, in order.
+    let mut prologue = Vec::new();
+    for (name, value) in links.exports {
+        let getter = Function {
+            name: None,
+            params: Vec::new(),
+            body: FunctionBody::Expr(Box::new(value)),
+            is_arrow: true,
+            is_async: false,
+            is_generator: false,
+        };
+        prologue.push(Stmt::Expr(call(
+            "__export",
+            alloc::vec![Expr::Str(name), Expr::Function(Box::new(getter))],
+        )));
+    }
+    for (index, specifier) in links.requests.iter().enumerate() {
+        let required = call("__require", alloc::vec![Expr::Str(specifier.clone())]);
+        prologue.push(assign(namespace(index), Expr::Await(Box::new(required))));
+    }
+    for index in links.stars {
+        prologue.push(Stmt::Expr(call("__star", alloc::vec![namespace(index)])));
+    }
+    prologue.append(&mut body);
+    let params = [
+        "__export",
+        "__require",
+        "__star",
+        "@@meta",
+        "@@import",
+        "@@m",
+    ];
+    Ok(Module {
+        function: Function {
+            name: None,
+            params: params
+                .iter()
+                .map(|p| Pattern::Ident(String::from(*p)))
+                .collect(),
+            body: FunctionBody::Block(prologue),
+            is_arrow: false,
+            is_async: true,
+            is_generator: false,
+        },
+        requests: links.requests,
+        imports: links.imports,
+    })
+}
+
+impl Parser {
+    /// An import or export name: an identifier, keyword or string.
+    fn module_name(&mut self) -> Result<String, JsError> {
+        let name = match self.current_kind() {
+            TokenKind::Ident(name) | TokenKind::Str(name) => name,
+            TokenKind::Keyword(keyword) => String::from(keyword.as_str()),
+            _ => return Err(self.error("expected a name")),
+        };
+        self.bump();
+        Ok(name)
+    }
+
+    fn module_specifier(&mut self) -> Result<String, JsError> {
+        let TokenKind::Str(specifier) = self.current_kind() else {
+            return Err(self.error("expected a module specifier"));
+        };
+        self.bump();
+        // `with { type: "json" }` is accepted and ignored.
+        if self.at_ident("with") && !self.at(1).nl_before {
+            self.bump();
+            self.parse_primary()?;
+        }
+        Ok(specifier)
+    }
+
+    fn expect_from(&mut self) -> Result<String, JsError> {
+        if !self.at_ident("from") {
+            return Err(self.error("expected `from`"));
+        }
+        self.bump();
+        self.module_specifier()
+    }
+
+    /// `{ a, b as c }` as (first name, second name).
+    fn module_list(&mut self) -> Result<Vec<(String, String)>, JsError> {
+        self.expect_punct(Punct::LBrace)?;
+        let mut list = Vec::new();
+        while !self.eat_punct(Punct::RBrace) {
+            let first = self.module_name()?;
+            let second = if self.at_ident("as") {
+                self.bump();
+                self.module_name()?
+            } else {
+                first.clone()
+            };
+            list.push((first, second));
+            if !self.eat_punct(Punct::Comma) {
+                self.expect_punct(Punct::RBrace)?;
+                break;
+            }
+        }
+        Ok(list)
+    }
+
+    fn parse_import(&mut self, links: &mut Links) -> Result<(), JsError> {
+        self.bump();
+        if matches!(self.current_kind(), TokenKind::Str(_)) {
+            let specifier = self.module_specifier()?;
+            links.request(specifier);
+            return self.expect_semicolon();
+        }
+        let mut bindings = Vec::new();
+        if matches!(self.current_kind(), TokenKind::Ident(_)) {
+            bindings.push((self.module_name()?, Some(String::from("default"))));
+            self.eat_punct(Punct::Comma);
+        }
+        if self.eat_punct(Punct::Star) {
+            if !self.at_ident("as") {
+                return Err(self.error("expected `as`"));
+            }
+            self.bump();
+            bindings.push((self.module_name()?, None));
+        } else if self.at_punct(Punct::LBrace) {
+            for (imported, local) in self.module_list()? {
+                bindings.push((local, Some(imported)));
+            }
+        }
+        let specifier = self.expect_from()?;
+        let index = links.request(specifier);
+        for (local, imported) in bindings {
+            links.imports.insert(local, (index, imported));
+        }
+        self.expect_semicolon()
+    }
+
+    fn parse_export(&mut self, links: &mut Links, body: &mut Vec<Stmt>) -> Result<(), JsError> {
+        self.bump();
+        if self.eat_punct(Punct::Star) {
+            let alias = if self.at_ident("as") {
+                self.bump();
+                Some(self.module_name()?)
+            } else {
+                None
+            };
+            let specifier = self.expect_from()?;
+            let index = links.request(specifier);
+            match alias {
+                Some(alias) => links.exports.push((alias, namespace(index))),
+                None => links.stars.push(index),
+            }
+            return self.expect_semicolon();
+        }
+        if self.at_punct(Punct::LBrace) {
+            let list = self.module_list()?;
+            let from = if self.at_ident("from") {
+                let specifier = self.expect_from()?;
+                Some(links.request(specifier))
+            } else {
+                None
+            };
+            for (local, exported) in list {
+                let value = match from {
+                    Some(index) => property(namespace(index), &local),
+                    None => Expr::Ident(local),
+                };
+                links.exports.push((exported, value));
+            }
+            return self.expect_semicolon();
+        }
+        if self.eat_kw(Keyword::Default) {
+            // A named function or class stays a declaration (hoisted, and
+            // visible by name); anything else is a value.
+            let named = (0..4).any(|i| {
+                matches!(
+                    &self.at(i).kind,
+                    TokenKind::Keyword(Keyword::Function | Keyword::Class)
+                ) && matches!(
+                    (&self.at(i + 1).kind, &self.at(i + 2).kind),
+                    (TokenKind::Ident(_), _) | (TokenKind::Punct(Punct::Star), TokenKind::Ident(_))
+                ) && (i == 0 || (i == 1 && self.at_ident("async")))
+            });
+            if named {
+                let statement = self.parse_statement()?;
+                let name = declared_names(&statement).pop().unwrap_or_default();
+                links
+                    .exports
+                    .push((String::from("default"), Expr::Ident(name)));
+                body.push(statement);
+                return Ok(());
+            }
+            let value = self.parse_assignment()?;
+            let slot = property(ident("@@m"), "default");
+            links.exports.push((String::from("default"), slot.clone()));
+            body.push(assign(slot, value));
+            return self.expect_semicolon();
+        }
+        let statement = self.parse_statement()?;
+        for name in declared_names(&statement) {
+            links.exports.push((name.clone(), Expr::Ident(name)));
+        }
+        body.push(statement);
+        Ok(())
+    }
+}
+
+/// Names an `export <declaration>` introduces.
+fn declared_names(statement: &Stmt) -> Vec<String> {
+    fn pattern(p: &Pattern, out: &mut Vec<String>) {
+        match p {
+            Pattern::Ident(name) => out.push(name.clone()),
+            Pattern::Array(items) => items.iter().flatten().for_each(|p| pattern(p, out)),
+            Pattern::Object(props) => props.iter().for_each(|prop| match prop {
+                ObjectPatternProp::Key { value, .. } => pattern(value, out),
+                ObjectPatternProp::Rest(name) | ObjectPatternProp::Shorthand { name, .. } => {
+                    out.push(name.clone())
+                }
+            }),
+            Pattern::Rest(inner) => pattern(inner, out),
+            Pattern::Default { target, .. } => pattern(target, out),
+        }
+    }
+    let mut out = Vec::new();
+    match statement {
+        Stmt::Var(decl) => decl
+            .decls
+            .iter()
+            .for_each(|d| pattern(&d.pattern, &mut out)),
+        Stmt::Function(f) => out.extend(f.name.clone()),
+        Stmt::Class(c) => out.extend(c.name.clone()),
+        _ => {}
+    }
+    out
 }
 
 #[cfg(test)]

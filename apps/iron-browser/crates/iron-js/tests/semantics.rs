@@ -451,3 +451,12 @@ fn array_iterators_and_to_string_tags() {
         "0,a|false|0,1|5|[object Null]|[object Undefined]|[object Number]|[object String]"
     );
 }
+
+#[test]
+fn module_records_its_requests() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let source = "import d,{a as b}from'x';import*as n from'y';export*from'z';\
+                  export{b as c,d};export default class{}export const{p,q:r}={}";
+    let (_, requests) = engine.compile_module(source).unwrap();
+    assert_eq!(requests, ["x", "y", "z"]);
+}

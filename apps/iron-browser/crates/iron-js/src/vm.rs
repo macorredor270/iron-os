@@ -373,9 +373,28 @@ impl Engine {
         })
     }
 
+    /// Compile an ES module to its factory function (see
+    /// [`crate::parser::Module`]) and list what it imports. The factory is not
+    /// rooted: store it before the next `eval`.
+    pub fn compile_module(&mut self, source: &str) -> Result<(Value, Vec<String>), JsError> {
+        let module = crate::parser::parse_module(source)?;
+        let requests = module.requests.clone();
+        let chunk = crate::compiler::Compiler::compile_module(module)?;
+        self.steps = 0;
+        match self.run_chunk(chunk) {
+            Ok(factory) => Ok((factory, requests)),
+            Err(Unwind::Throw(value)) => Err(JsError::new(value.to_js_string(&self.heap), 0, 0)),
+            Err(Unwind::Error(error)) => Err(error),
+        }
+    }
+
     fn run_global(&mut self, source: &str) -> Result<Value, Unwind> {
         let program = crate::parser::parse(source).map_err(Unwind::Error)?;
         let chunk = crate::compiler::Compiler::compile_program(&program).map_err(Unwind::Error)?;
+        self.run_chunk(chunk)
+    }
+
+    fn run_chunk(&mut self, chunk: crate::bytecode::Chunk) -> Result<Value, Unwind> {
         let env = ScopeEnv::with_tdz(chunk.n_locals as usize, None, &chunk.let_slots);
         {
             let mut values = env.values.borrow_mut();

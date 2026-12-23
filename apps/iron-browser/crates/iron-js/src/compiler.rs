@@ -10,6 +10,7 @@
 //! truthy, and the value of the expression stays on the stack.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 use alloc::vec::Vec;
@@ -72,11 +73,14 @@ pub struct Compiler {
     let_slots: Vec<u16>,
     /// Script-level `let`/`const` names (they live as globals, in the TDZ).
     program_lets: Vec<String>,
+    /// A module's imported bindings, read from their exporter at each use.
+    imports: BTreeMap<String, (usize, Option<String>)>,
 }
 
 impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
+            imports: BTreeMap::new(),
             scopes: Vec::new(),
             loops: Vec::new(),
             finalizers: Vec::new(),
@@ -94,8 +98,24 @@ impl Compiler {
     }
 
     /// Compile a whole script. The script body is a function of its own.
+    /// A script whose value is the module's factory function.
+    pub fn compile_module(module: crate::parser::Module) -> Result<Chunk, JsError> {
+        let program = Program {
+            body: alloc::vec![Stmt::Expr(Expr::Function(Box::new(module.function)))],
+        };
+        Compiler::compile_with(&program, module.imports)
+    }
+
     pub fn compile_program(program: &Program) -> Result<Chunk, JsError> {
+        Compiler::compile_with(program, BTreeMap::new())
+    }
+
+    fn compile_with(
+        program: &Program,
+        imports: BTreeMap<String, (usize, Option<String>)>,
+    ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
+        compiler.imports = imports;
         compiler.scopes.push(Scope {
             names: Vec::new(),
             lets: Vec::new(),
@@ -1533,7 +1553,16 @@ impl Compiler {
                     self.chunk.push(Op::Undefined);
                 } else {
                     let resolved = self.resolve(name);
-                    self.load_resolved(&resolved, name);
+                    match self.imports.get(name) {
+                        Some((index, export)) if matches!(resolved, Resolved::Global) => {
+                            let mut value = crate::parser::namespace(*index);
+                            if let Some(export) = export {
+                                value = crate::parser::property(value, export);
+                            }
+                            self.expression(&value)?;
+                        }
+                        _ => self.load_resolved(&resolved, name),
+                    }
                 }
             }
             Expr::This => {

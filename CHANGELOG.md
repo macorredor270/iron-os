@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **IRON Browser: módulos ES de verdad.** `iron-js` analiza `import` y `export` (todas las formas estáticas, `import.meta.url`, `import()` con cualquier expresión), sustituyendo la reescritura de texto línea a línea: también los módulos minificados, con enlaces vivos, ciclos, `await` de nivel superior y una caché por página (máximo 64 módulos).
+
 - **IRON Browser: campos de clase.** `iron-js` no admitía campos de clase (`x = 1`, `#x`, `static x`) ni bloques `static {}`; ya sí. `in` ve los accesores, `then(ok, error)` llama al segundo callback (antes se ignoraba), `Promise.resolve(promesa)` devuelve la misma promesa y un fallo del preludio deja de ser silencioso.
 
 - **IRON Browser: WebSocket y lenguaje.** Los scripts tienen `WebSocket` (cada interfaz debe aportar la conexión en `Loader`); las cachés de imágenes y CSS se separan por sitio; `iron-js` admite campos y métodos `#privados` (sin privacidad real) y añade `WeakMap`, `WeakSet`, `WeakRef`, `Reflect`, `Promise.allSettled` y `finally`.
