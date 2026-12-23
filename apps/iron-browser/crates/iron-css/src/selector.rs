@@ -74,6 +74,7 @@ pub enum State {
     ReadOnly,
     ReadWrite,
     PlaceholderShown,
+    Focus,
     Open,
     /// Holds for every element (`:defined`, `:valid`).
     Always,
@@ -268,6 +269,8 @@ fn state_matches(state: State, e: &ElementData) -> bool {
         State::ReadWrite => writable,
         State::ReadOnly => !writable,
         State::PlaceholderShown => has("placeholder") && e.attr("value").is_none_or(str::is_empty),
+        // Set by the browser on the control being typed into.
+        State::Focus => has("iron-focus"),
         State::Open => matches!(tag, "details" | "dialog" | "select") && has("open"),
         State::Always => true,
         State::Never => false,
@@ -487,7 +490,8 @@ fn parse_pseudo(name: &str, argument: Option<&str>, cx: &Context) -> Option<Vec<
             "placeholder-shown" => state(State::PlaceholderShown),
             "open" => state(State::Open),
             "defined" | "valid" => state(State::Always),
-            "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited"
+            "focus" | "focus-visible" => state(State::Focus),
+            "hover" | "active" | "focus-within" | "visited"
             | "target" | "target-within" | "autofill" | "-webkit-autofill" | "fullscreen"
             | "-webkit-full-screen" | "-webkit-any-link" | "invalid" | "user-invalid"
             | "user-valid" | "in-range" | "out-of-range" | "indeterminate" | "default"
@@ -718,8 +722,14 @@ fn parse_complex(text: &str, cx: &Context) -> Option<Selector> {
     let mut parts = Vec::new();
     let mut link = Combinator::Descendant;
     loop {
-        let (compound, pseudo, tail) = parse_compound(rest, cx)?;
+        let (compound, mut pseudo, tail) = parse_compound(rest, cx)?;
         parts.push((link, compound));
+        // The browser draws a placeholder as a child of its control.
+        if rest[..rest.len() - tail.len()].ends_with("::placeholder") {
+            let tag = Some(String::from("iron-placeholder"));
+            parts.push((Combinator::Child, Compound { tag, ..Compound::default() }));
+            pseudo = None;
+        }
         let (next, after) = leading_combinator(tail);
         if after.is_empty() {
             next.is_none().then_some(())?;

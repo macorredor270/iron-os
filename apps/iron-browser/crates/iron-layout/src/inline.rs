@@ -739,24 +739,8 @@ fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usi
     });
     let content = BlockContent::Element(node);
     st = settle(ctx, Some(node), st, content, line, depth + 1);
-    // A text field (`<input size>`, `<textarea cols>`) is as wide as its
-    // character count, like the replaced element it stands for.
-    let field = ctx
-        .doc
-        .element(node)
-        .filter(|e| e.tag == "iron-field")
-        .map(|e| {
-            e.attr("size")
-                .and_then(|v| v.parse::<i32>().ok())
-                .unwrap_or(20)
-        });
     let sized = st.width.resolve(line).is_some() || natural_size(ctx, node).is_some();
-    if let (Some(chars), false) = (field, sized) {
-        let (eh, _) = edges_of(&style, line);
-        let w = chars.clamp(1, 200) * style.font_size * 55 / 100;
-        let w = w.min((line - m[1] - m[3] - eh).max(0));
-        Rc::make_mut(&mut st).width = Length::Px(w + outset(&st, 0, line));
-    } else if !sized {
+    if !sized {
         let (eh, _) = edges_of(&style, line);
         let (min, max) = content_widths(
             ctx,
@@ -769,7 +753,7 @@ fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usi
         let w = (max.min(avail) - eh).max(0);
         Rc::make_mut(&mut st).width = Length::Px(w + outset(&st, 0, line));
     }
-    let mut bx = layout_block(
+    let bx = layout_block(
         ctx,
         Some(node),
         st,
@@ -779,18 +763,5 @@ fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usi
         line,
         depth + 1,
     );
-    // Form widgets centre their text vertically, like browsers do.
-    if field.is_some()
-        || ctx
-            .doc
-            .element(node)
-            .is_some_and(|e| e.tag == "iron-button")
-    {
-        let used: i32 = bx.lines.iter().map(|l| l.rect.h).sum();
-        let shift = (bx.content.h - used) / 2;
-        if shift > 0 {
-            translate_inside(&mut bx, 0, shift);
-        }
-    }
     bx
 }

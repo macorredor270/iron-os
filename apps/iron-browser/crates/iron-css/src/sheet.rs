@@ -161,6 +161,7 @@ fn unprefixed(name: &str) -> bool {
     [
         "align-",
         "animation",
+        "appearance",
         "background-size",
         "border-radius",
         "box-shadow",

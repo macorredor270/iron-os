@@ -534,7 +534,8 @@ pub fn cascade_sized(
         let candidates = index.candidates(element);
         // One more, past the end, to hand over the last rule.
         for (at, i) in candidates.into_iter().chain([(u32::MAX, 0)]) {
-            if at != current.0 {
+            // The sentinel also ends a list with no candidates at all.
+            if at != current.0 || at == u32::MAX {
                 for (list, found) in lists.iter_mut().zip(core::mem::take(&mut best)) {
                     if let Some(specificity) = found {
                         add_rule(list, &index, current.0 as usize, specificity);
@@ -598,7 +599,11 @@ pub fn cascade_sized(
             vars: &vars,
             units,
         };
-        let style = context.style(matched, &mut seen);
+        let mut style = context.style(matched, &mut seen);
+        // The tick of a box or the arrow of a list is the control's own.
+        if element.tag == "iron-mark" && parent.no_appearance {
+            style.display = crate::Display::None;
+        }
         if element.tag == "html" {
             root_font = style.font_size;
         }

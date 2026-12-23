@@ -474,7 +474,33 @@ fn flat_children(ctx: &Ctx<'_>, node: NodeId) -> Vec<Flat> {
     out
 }
 
-/// The `<a href>` element `node` is inside of (or is), if any.
+/// Whether clicking `e` follows an address: a link, or a form control that the
+/// browser gave one.
+fn is_link(e: &iron_dom::ElementData) -> bool {
+    e.attr("href")
+        .is_some_and(|h| e.tag == "a" || h.starts_with("iron-form:"))
+}
+
+/// Width in characters of a text field, which stands for a replaced element.
+fn field_chars(e: &iron_dom::ElementData) -> Option<i32> {
+    let number = |name, fallback| {
+        e.attr(name)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(fallback)
+    };
+    match e.tag.as_str() {
+        "textarea" => Some(number("cols", 30)),
+        "input" => match e.attr("type").unwrap_or("text") {
+            "checkbox" | "radio" | "range" | "submit" | "button" | "reset" | "image" | "file"
+            | "hidden" => None,
+            _ => Some(number("size", 20)),
+        },
+        _ => None,
+    }
+    .map(|n: i32| n.clamp(1, 200))
+}
+
+/// The link element `node` is inside of (or is), if any.
 fn link_of(ctx: &Ctx<'_>, node: NodeId) -> Option<NodeId> {
     let mut walked = Vec::new();
     let mut at = Some(node);
@@ -485,11 +511,7 @@ fn link_of(ctx: &Ctx<'_>, node: NodeId) -> Option<NodeId> {
             break;
         }
         walked.push(n);
-        if ctx
-            .doc
-            .element(n)
-            .is_some_and(|e| e.tag == "a" && e.attr("href").is_some())
-        {
+        if ctx.doc.element(n).is_some_and(is_link) {
             found = Some(n);
             break;
         }
@@ -576,11 +598,7 @@ fn collect_inline(
                 } else {
                     style.background
                 },
-                link: if e.tag == "a" && e.attr("href").is_some() {
-                    Some(node)
-                } else {
-                    paint.link
-                },
+                link: if is_link(e) { Some(node) } else { paint.link },
                 owner: node.0 as u32 + 1,
             };
             let anchor = (style.position != Position::Static).then_some(node);
@@ -967,6 +985,10 @@ fn content_widths(
         new.float = None;
     });
     let (eh, _) = edges_of(&style, 0);
+    if let Some(chars) = node.and_then(|n| ctx.doc.element(n)).and_then(field_chars) {
+        let w = chars * style.font_size * 55 / 100 + eh;
+        return (w, w);
+    }
     let v = measuring(ctx, || {
         let run = |cb: i32| {
             let lb = layout_block(ctx, node, style.clone(), content, 0, 0, cb, depth);
@@ -1589,6 +1611,19 @@ fn layout_fresh(
         Some(bottom) if contains_floats(ctx, node, &style) => auto_height.max(bottom - cy),
         _ => auto_height,
     };
+    let control = node.and_then(|n| ctx.doc.element(n));
+    let rows = control.filter(|e| e.tag == "textarea").map(|e| {
+        let rows = e.attr("rows").and_then(|v| v.parse::<i32>().ok());
+        rows.unwrap_or(2).clamp(1, 200)
+    });
+    let text_height = auto_height;
+    let auto_height = match rows {
+        Some(rows) => {
+            let line = style.line_height.resolve(0);
+            auto_height.max(rows * line.unwrap_or(style.font_size * 6 / 5))
+        }
+        None => auto_height,
+    };
     let height = match style.height {
         Length::Px(h) if ratio.is_some() && !style.clips => {
             (h - outset(&style, 1, cb)).max(auto_height)
@@ -1597,6 +1632,15 @@ fn layout_fresh(
         _ => auto_height.max(0),
     };
     lb.content.h = limit(&style, 1, height, cb);
+    // Single-line controls centre their content, like browsers do.
+    if control.is_some_and(|e| matches!(e.tag.as_str(), "input" | "button" | "select"))
+        && !style.flex_container
+        && !style.grid_container
+        && lb.content.h > text_height
+    {
+        let shift = (lb.content.h - text_height) / 2;
+        table::translate_inside(&mut lb, 0, shift);
+    }
     if style.display == Display::ListItem && !style.no_marker {
         lb.marker = Some(marker(ctx, &lb));
     }
