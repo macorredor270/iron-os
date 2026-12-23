@@ -542,7 +542,8 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
 /// Used content size of an image: CSS `width`/`height` and their limits,
 /// keeping the proportions when only one is given, else its natural size.
 pub(super) fn image_size(natural: (i32, i32), style: &ComputedStyle, cb: i32) -> (i32, i32) {
-    let (nw, nh) = (natural.0.max(1), natural.1.max(1));
+    let fluid = natural.0 < 0;
+    let (nw, nh) = (natural.0.abs().max(1), natural.1.abs().max(1));
     let (rw, rh) = match style.aspect_ratio {
         Some(ratio) if ratio > 0 => (ratio, 1000),
         _ => (nw, nh),
@@ -570,8 +571,14 @@ pub(super) fn image_size(natural: (i32, i32), style: &ComputedStyle, cb: i32) ->
             (limit(0, wide(h)), h)
         }
         (None, None) => {
-            let w = limit(0, nw);
-            let free = if style.aspect_ratio.is_none() && w == nw {
+            // A ratio without a size fills the width it is offered.
+            let w = if fluid && cb < UNBOUNDED {
+                (cb - outset(style, 0, cb)).max(0)
+            } else {
+                nw
+            };
+            let w = limit(0, w);
+            let free = if style.aspect_ratio.is_none() && w == nw && !fluid {
                 nh
             } else {
                 high(w)

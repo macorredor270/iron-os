@@ -481,12 +481,19 @@ fn block_style(ctx: &Ctx<'_>, node: NodeId) -> Style {
     })
 }
 
-/// The pixels of the picture `node` shows, if it is a loaded one.
+/// The pixels of the picture `node` shows, if it is a loaded one. Both are
+/// negative for an `<svg>` that only has a ratio: a viewBox and no size.
 fn natural_size(ctx: &Ctx<'_>, node: NodeId) -> Option<(i32, i32)> {
-    ctx.doc
+    let e = ctx
+        .doc
         .element(node)
         .filter(|e| matches!(e.tag.as_str(), "img" | "svg"))?;
-    (ctx.images)(node)
+    let (w, h) = (ctx.images)(node)?;
+    let fluid = e.tag == "svg"
+        && e.attr("viewBox").is_some()
+        && e.attr("width").is_none()
+        && e.attr("height").is_none();
+    Some(if fluid { (-w, -h) } else { (w, h) })
 }
 
 /// A child as layout sees it: an element with `display: contents` gives way
@@ -618,7 +625,7 @@ fn collect_inline(
             // In pixels a picture is a box, with its margins and borders.
             if matches!(e.tag.as_str(), "img" | "svg")
                 && ctx.face == Face::Mono
-                && let Some(natural) = (ctx.images)(node)
+                && let Some(natural) = natural_size(ctx, node)
             {
                 out.push(Inline::Image {
                     node,
