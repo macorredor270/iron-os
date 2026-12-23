@@ -896,3 +896,15 @@ fn flex_shares_again_after_clamping() {
     let dump = layout(&doc, &styles, 800, 600).dump();
     assert!(dump.contains("347"), "{dump}");
 }
+
+#[test]
+fn inline_block_pseudo_has_a_box() {
+    let doc = iron_html_like("<div class=\"a\">x</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } \
+         .a::before { content: ''; display: inline-block; width: 43px; height: 29px }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("43") && dump.contains("29"), "{dump}");
+}

@@ -328,6 +328,11 @@ enum Inline {
         node: NodeId,
         style: ComputedStyle,
     },
+    /// An `inline-block` `::before` / `::after`: a box without an element.
+    Box {
+        style: ComputedStyle,
+        items: Vec<Inline>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -470,8 +475,7 @@ fn generated(ctx: &Ctx<'_>, node: NodeId, after: bool) -> Option<(ComputedStyle,
 }
 
 /// Adds the text of `node`'s `::before` or `::after` to an inline run.
-// shortcut: an inline or inline-block pseudo-element is its text only; give it
-// a box when a page needs a sized inline icon.
+// An `inline` pseudo-element is its text only, as CSS sizes do not apply to it.
 fn push_generated(
     ctx: &Ctx<'_>,
     node: NodeId,
@@ -484,6 +488,11 @@ fn push_generated(
     };
     if style.out_of_flow() {
         push_pseudo(ctx, node, after, None);
+        return;
+    }
+    // In the monospace grid (text mode) it stays plain text.
+    if style.display == Display::InlineBlock && ctx.face == Face::Sans {
+        out.push(Inline::Box { style, items });
         return;
     }
     let block = is_block(&style);
@@ -507,7 +516,9 @@ fn is_collapsible_whitespace(items: &[Inline]) -> bool {
         Inline::Text { text, style, .. } => {
             style.white_space == WhiteSpace::Normal && text.chars().all(|c| c.is_ascii_whitespace())
         }
-        Inline::Break(_) | Inline::Image { .. } | Inline::Atomic { .. } => false,
+        Inline::Break(_) | Inline::Image { .. } | Inline::Atomic { .. } | Inline::Box { .. } => {
+            false
+        }
     })
 }
 
@@ -689,7 +700,7 @@ fn content_widths(
 /// `position: relative`: moves the laid-out box by its offsets.
 /// Shifts a placed box by its `position: relative` offsets and its
 /// `transform`.
-// shortcut: not applied to inline-blocks or table parts.
+// shortcut: not applied to table rows or cells.
 fn relative(lb: &mut LayoutBox, cb: i32) {
     let own = lb.border_box();
     let t = lb.style.translate;
@@ -912,6 +923,8 @@ fn layout_block(
                 f.rect.y += line.rect.y;
                 if let Some(bx) = f.inline_box.and_then(|i| boxes.get_mut(i)) {
                     translate(bx, f.rect.x, f.rect.y);
+                    // Offsets and `transform`.
+                    relative(bx, width);
                 }
             }
         }

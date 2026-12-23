@@ -314,6 +314,31 @@ pub(super) fn layout_inline(
                 b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h), ts);
                 boxes.push(bx);
             }
+            Inline::Box { style, items } => {
+                if depth >= MAX_BLOCK_DEPTH {
+                    continue;
+                }
+                let margin = resolve4(style.margin, width).map(|v| v.unwrap_or(0));
+                let mut st = ComputedStyle {
+                    margin: margin.map(Length::Px),
+                    ..*style
+                };
+                if style.width.resolve(width).is_none() {
+                    let content = BlockContent::Inline(items);
+                    let (_, max) = content_widths(ctx, None, st, content, depth + 1);
+                    let (eh, _) = edges_of(style, width);
+                    let room = (width - margin[1] - margin[3] - eh).max(0);
+                    let w = (max - eh).clamp(0, room);
+                    st.width = Length::Px(w + outset(style, 0, width));
+                }
+                let content = BlockContent::Inline(items);
+                let bx = layout_block(ctx, None, st, content, 0, 0, width, depth + 1);
+                let mb = bx.margin_box();
+                let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
+                let ts = text_style(style, InlinePaint::NONE, face);
+                b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h), ts);
+                boxes.push(bx);
+            }
             Inline::Break(s) => {
                 b.empty = text_style(s, InlinePaint::NONE, face);
                 b.finish_line();
