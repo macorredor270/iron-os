@@ -86,6 +86,19 @@ pub(crate) fn presentational_hints(doc: &Document, node: NodeId) -> Vec<Declarat
     {
         push("height", h);
     }
+    if matches!(tag, "ol" | "ul" | "li")
+        && let Some(kind) = e.attr("type")
+    {
+        let kind = match kind {
+            "1" => "decimal",
+            "a" => "lower-alpha",
+            "A" => "upper-alpha",
+            "i" => "lower-roman",
+            "I" => "upper-roman",
+            other => other,
+        };
+        push("list-style-type", kind.to_ascii_lowercase());
+    }
     match (tag, e.attr("align").map(str::to_ascii_lowercase).as_deref()) {
         ("table", Some("center")) => {
             push("margin-left", String::from("auto"));

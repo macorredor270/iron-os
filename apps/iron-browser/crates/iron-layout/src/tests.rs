@@ -473,8 +473,36 @@ fn list_markers() {
     }
     assert!(matches!(
         b.children[1].children[0].marker,
-        Some(Marker::Square { .. })
+        Some(Marker::Bullet { .. })
     ));
+}
+
+#[test]
+fn list_markers_count_as_told() {
+    let l = run(
+        "<html><body><ol type=I start=3><li>a</li><li value=9>b</li></ol>\
+         <ol reversed><li>a</li><li>b</li></ol>\
+         <ul style='list-style: lower-alpha' start=26><li>a</li><li>b</li></ul></body></html>",
+        300,
+    );
+    let found: Vec<String> = (body(&l).children.iter())
+        .flat_map(|list| &list.children)
+        .map(|item| match &item.marker {
+            Some(Marker::Text(f)) => f.text.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(found, ["III.", "IX.", "2.", "1.", "a.", "b."]);
+}
+
+#[test]
+fn positioned_boxes_do_not_widen_their_parent() {
+    let l = run(
+        "<html><body><div style='display: flex'><div style='position: relative'>a\
+         <div style='position: absolute; width: 200px'>menu</div></div></div></body></html>",
+        300,
+    );
+    assert!(body(&l).children[0].children[0].border_box().w < 100);
 }
 
 #[test]

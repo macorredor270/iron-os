@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use iron_layout::{
     BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, Face, Layers, Layout,
-    LayoutBox, Length, Marker, ObjectFit, Rect, TextFragment,
+    LayoutBox, Length, ListStyle, Marker, ObjectFit, Rect, TextFragment,
 };
 
 use crate::{Backgrounds, DisplayItem, Images, no_images};
@@ -349,7 +349,20 @@ impl Painter<'_> {
 
     fn content(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
         match &b.marker {
-            Some(Marker::Square { rect, color }) => push_rect(list, *rect, *color),
+            Some(Marker::Bullet { rect, color, kind }) if *kind == ListStyle::Square => {
+                push_rect(list, *rect, *color);
+            }
+            Some(Marker::Bullet { rect, color, kind }) => {
+                let hollow = *kind == ListStyle::Circle;
+                list.push(DisplayItem::RoundRect {
+                    rect: *rect,
+                    radius: [rect.w / 2; 4],
+                    fill: if hollow { Color::TRANSPARENT } else { *color },
+                    border: i32::from(hollow),
+                    border_color: *color,
+                    gradient: None,
+                });
+            }
             Some(Marker::Text(f)) => self.fragment(list, f),
             None => {}
         }

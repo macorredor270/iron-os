@@ -13,8 +13,8 @@ use crate::grid::{
     parse_grid_tracks, parse_named_placement,
 };
 use crate::style::{
-    Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, ObjectFit,
-    Position, SvgPaint, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, ListStyle,
+    ObjectFit, Position, SvgPaint, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 use crate::syntax::{bracketed, call, find_top, split_outside, string, words};
 use crate::values::{Length, parse_length, parse_number, parse_size, round_milli};
@@ -435,6 +435,22 @@ fn parse_transform(value: &str, em: i32) -> Option<([Length; 2], [i32; 2])> {
         }
     }
     Some((translate, scale))
+}
+
+fn parse_list_style(word: &str) -> Option<ListStyle> {
+    Some(match word {
+        "none" => ListStyle::None,
+        "disc" => ListStyle::Disc,
+        "circle" => ListStyle::Circle,
+        "square" => ListStyle::Square,
+        "decimal" => ListStyle::Decimal,
+        "decimal-leading-zero" => ListStyle::LeadingZero,
+        "lower-alpha" | "lower-latin" => ListStyle::Alpha { upper: false },
+        "upper-alpha" | "upper-latin" => ListStyle::Alpha { upper: true },
+        "lower-roman" => ListStyle::Roman { upper: false },
+        "upper-roman" => ListStyle::Roman { upper: true },
+        _ => return None,
+    })
 }
 
 /// Whether a `clip` or `clip-path` leaves nothing of the box.
@@ -1061,7 +1077,12 @@ fn set(
                 style.effects_mut().clip = shape;
             }
         }
-        "list-style" | "list-style-type" => style.no_marker = list.contains(&"none"),
+        "list-style" | "list-style-type" => {
+            let found = list.iter().find_map(|word| parse_list_style(word));
+            if let Some(found) = found.or((name == "list-style").then_some(ListStyle::Disc)) {
+                style.list_style = found;
+            }
+        }
         "border-collapse" => style.border_collapse = lower == "collapse",
         "accent-color" => style.accent = parse_color(lower),
         "appearance" => style.no_appearance = lower == "none",
@@ -1212,7 +1233,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "vertical-align" => copy!(vertical_align),
         "border-spacing" => copy!(border_spacing),
         "border-collapse" => copy!(border_collapse),
-        "list-style" | "list-style-type" => copy!(no_marker),
+        "list-style" | "list-style-type" => copy!(list_style),
         "position" => copy!(position),
         "top" => style.offsets[0] = source.offsets[0],
         "right" => style.offsets[1] = source.offsets[1],

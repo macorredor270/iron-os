@@ -34,7 +34,7 @@ use core::cell::{Cell, RefCell};
 pub use iron_css::{
     Align, BackgroundImage, BackgroundLayer, BackgroundSize, Blend, BoxShadow, ClipPath, Color,
     ComputedStyle, Display, Effects, Filter, Gradient, GridTrack, Justify, Layers, Length,
-    MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign, TextTransform,
+    ListStyle, MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign, TextTransform,
     VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
@@ -269,7 +269,12 @@ pub struct LineBox {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Marker {
-    Square { rect: Rect, color: Color },
+    /// The drawn kinds: disc, circle and square.
+    Bullet {
+        rect: Rect,
+        color: Color,
+        kind: ListStyle,
+    },
     Text(TextFragment),
 }
 
@@ -909,7 +914,7 @@ struct Ctx<'a> {
     /// The same for table cells, which honour an explicit width.
     cell_widths: RefCell<BTreeMap<usize, (i32, i32)>>,
     /// `<ol>` numbers by item, filled a whole list at a time.
-    ordinals: RefCell<BTreeMap<usize, usize>>,
+    ordinals: RefCell<BTreeMap<usize, i32>>,
     /// The `<a href>` around each node already asked about.
     links: RefCell<BTreeMap<usize, Option<NodeId>>>,
     /// Whether each inline element already asked about holds a block.
@@ -1199,7 +1204,7 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
         line.fragments.iter_mut().for_each(fragment);
     }
     match &mut lb.marker {
-        Some(Marker::Square { rect: r, .. }) => rect(r),
+        Some(Marker::Bullet { rect: r, .. }) => rect(r),
         Some(Marker::Text(f)) => fragment(f),
         None => {}
     }
@@ -1795,7 +1800,7 @@ fn layout_fresh(
         let shift = (lb.content.h - text_height) / 2;
         table::translate_inside(&mut lb, 0, shift);
     }
-    if style.display == Display::ListItem && !style.no_marker {
+    if style.display == Display::ListItem && style.list_style != ListStyle::None {
         lb.marker = Some(marker(ctx, &lb));
     }
     if let Some(node) = node.filter(|_| style.flex_container || style.grid_container) {
@@ -1953,61 +1958,127 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
         ..text_style(&lb.style, InlinePaint::NONE, ctx.fonts)
     };
     let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));
-    let ordinal = lb.node.and_then(|n| {
-        if let Some(&number) = ctx.ordinals.borrow().get(&n.0) {
-            return Some(number);
-        }
-        let parent = ctx.doc.parent(n)?;
-        if ctx.doc.element(parent)?.tag != "ol" {
-            return None;
-        }
-        let mut ordinals = ctx.ordinals.borrow_mut();
-        let items = ctx.doc.children(parent).iter().filter(|&&c| {
-            ctx.styles
-                .get(c)
-                .is_some_and(|s| s.display == Display::ListItem)
+    let text = match lb.style.list_style {
+        ListStyle::None | ListStyle::Disc | ListStyle::Circle | ListStyle::Square => None,
+        kind => lb
+            .node
+            .map(|n| format!("{}.", counted(ordinal(ctx, n), kind))),
+    };
+    if let Some(text) = text {
+        let w = style.width(&text);
+        return Marker::Text(TextFragment {
+            rect: Rect {
+                x: lb.border_box().x - w - style.space(),
+                y: baseline - style.ascent(),
+                w,
+                h: style.line_height(),
+            },
+            text,
+            style,
+            image: None,
+            inline_box: None,
         });
-        for (index, item) in items.enumerate() {
-            ordinals.insert(item.0, index + 1);
+    }
+    let (size, gap, up) = match ctx.face {
+        Face::Mono => (2 * scale, 3 * style.space() / 2 - 2 * scale, 4 * scale),
+        // Its middle is at half the height of an `x`.
+        Face::Sans => {
+            let size = (style.px * 5 / 16).max(3);
+            (size, style.px / 2, style.px * 27 / 100 + size / 2)
         }
-        ordinals.get(&n.0).copied()
-    });
-    match ordinal {
-        Some(n) => {
-            let text = format!("{n}.");
-            let w = style.width(&text);
-            Marker::Text(TextFragment {
-                rect: Rect {
-                    x: lb.border_box().x - w - style.space(),
-                    y: baseline - style.ascent(),
-                    w,
-                    h: style.line_height(),
-                },
-                text,
-                style,
-                image: None,
-                inline_box: None,
-            })
-        }
-        None => {
-            let unit = match ctx.face {
-                Face::Mono => scale,
-                Face::Sans => (style.px + 4) / 8,
-            }
-            .max(1);
-            let size = 2 * unit;
-            Marker::Square {
-                rect: Rect {
-                    x: lb.border_box().x - 3 * style.space() / 2,
-                    y: baseline - 4 * unit,
-                    w: size,
-                    h: size,
-                },
-                color: lb.style.color,
-            }
-        }
+    };
+    Marker::Bullet {
+        rect: Rect {
+            x: lb.border_box().x - gap - size,
+            y: baseline - up,
+            w: size,
+            h: size,
+        },
+        color: lb.style.color,
+        kind: lb.style.list_style,
     }
 }
+
+/// The number of a list item among those of its list, by `start`, `reversed`
+/// and `value`.
+fn ordinal(ctx: &Ctx<'_>, item: NodeId) -> i32 {
+    if let Some(&number) = ctx.ordinals.borrow().get(&item.0) {
+        return number;
+    }
+    let Some(list) = ctx.doc.parent(item) else {
+        return 1;
+    };
+    let number = |node: NodeId, name: &str| {
+        let value = ctx.doc.element(node)?.attr(name)?;
+        value.trim().parse::<i32>().ok()
+    };
+    let is_item = |c: &&NodeId| {
+        let style = ctx.styles.get(**c);
+        style.is_some_and(|s| s.display == Display::ListItem)
+    };
+    let items = || ctx.doc.children(list).iter().filter(is_item);
+    let ol = ctx.doc.element(list).filter(|e| e.tag == "ol");
+    let ordered = ol.is_some();
+    let reversed = ol.is_some_and(|e| e.attr("reversed").is_some());
+    let (step, first) = match reversed {
+        true => (-1, items().count() as i32),
+        false => (1, 1),
+    };
+    let mut next = number(list, "start").filter(|_| ordered).unwrap_or(first);
+    let mut ordinals = ctx.ordinals.borrow_mut();
+    for &c in items() {
+        next = number(c, "value").unwrap_or(next);
+        ordinals.insert(c.0, next);
+        next = next.saturating_add(step);
+    }
+    ordinals.get(&item.0).copied().unwrap_or(1)
+}
+
+/// `n` written as `kind` counts, or in digits when it cannot.
+fn counted(n: i32, kind: ListStyle) -> String {
+    let cased = |text: String, upper: bool| match upper {
+        true => text.to_ascii_uppercase(),
+        false => text,
+    };
+    match kind {
+        ListStyle::LeadingZero => format!("{n:02}"),
+        ListStyle::Alpha { upper } if n > 0 => {
+            let (mut n, mut letters) = (n as u32, Vec::new());
+            while n > 0 {
+                letters.push(char::from(b'a' + ((n - 1) % 26) as u8));
+                n = (n - 1) / 26;
+            }
+            cased(letters.into_iter().rev().collect(), upper)
+        }
+        ListStyle::Roman { upper } if (1..4000).contains(&n) => {
+            let (mut n, mut text) = (n, String::new());
+            for (value, digits) in ROMAN {
+                while n >= value {
+                    text.push_str(digits);
+                    n -= value;
+                }
+            }
+            cased(text, upper)
+        }
+        _ => format!("{n}"),
+    }
+}
+
+const ROMAN: [(i32, &str); 13] = [
+    (1000, "m"),
+    (900, "cm"),
+    (500, "d"),
+    (400, "cd"),
+    (100, "c"),
+    (90, "xc"),
+    (50, "l"),
+    (40, "xl"),
+    (10, "x"),
+    (9, "ix"),
+    (5, "v"),
+    (4, "iv"),
+    (1, "i"),
+];
 
 /// Lays out the document's root element in a `width`×`height` viewport.
 pub fn layout(doc: &Document, styles: &StyleMap, width: i32, height: i32) -> Layout {
@@ -2205,7 +2276,7 @@ fn dump_box(b: &LayoutBox, depth: usize, out: &mut String) {
     if let Some(m) = &b.marker {
         out.push_str(&indent);
         match m {
-            Marker::Square { rect, .. } => {
+            Marker::Bullet { rect, .. } => {
                 out.push_str("  marker square ");
                 push_rect(out, *rect);
             }

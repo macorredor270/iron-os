@@ -106,7 +106,7 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
             w = w.max(last.rect.x + last.rect.w - first.rect.x);
         }
     }
-    for c in &lb.children {
+    for c in lb.children.iter().filter(|c| !c.style.out_of_flow()) {
         let inner = match c.style.width {
             Length::Px(px) => (px - outset(&c.style, 0, 0)).max(0),
             _ => extent(c),
@@ -203,7 +203,7 @@ pub(super) fn translate_inside(lb: &mut LayoutBox, dx: i32, dy: i32) {
         }
     }
     match &mut lb.marker {
-        Some(Marker::Square { rect, .. }) => {
+        Some(Marker::Bullet { rect, .. }) => {
             rect.x += dx;
             rect.y += dy;
         }

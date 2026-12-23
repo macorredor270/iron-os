@@ -141,6 +141,20 @@ pub enum SvgPaint {
     Color(Color),
 }
 
+/// `list-style-type`: the marker of a list item.
+// shortcut: strings and `@counter-style` names keep the marker there was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStyle {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    LeadingZero,
+    Alpha { upper: bool },
+    Roman { upper: bool },
+}
+
 /// `container-type`: what `@container` can ask of the box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
@@ -350,8 +364,8 @@ pub struct ComputedStyle {
     pub ch: u8,
     /// Transforms that turn or skew, `clip-path`, filters and blending.
     pub effects: Option<Rc<crate::Effects>>,
-    /// `list-style: none` (inherited).
-    pub no_marker: bool,
+    /// `list-style-type` (inherited).
+    pub list_style: ListStyle,
     /// `appearance: none`: a control shows none of its own glyphs.
     pub no_appearance: bool,
     /// `accent-color` (inherited; `None` is `auto`).
@@ -503,7 +517,7 @@ impl ComputedStyle {
         margin_through: false,
         ch: 0,
         effects: None,
-        no_marker: false,
+        list_style: ListStyle::Disc,
         no_appearance: false,
         accent: None,
         clear: 0,
@@ -573,7 +587,7 @@ impl ComputedStyle {
             stroke: parent.stroke,
             text_align: parent.text_align,
             white_space: parent.white_space,
-            no_marker: parent.no_marker,
+            list_style: parent.list_style,
             accent: parent.accent,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,

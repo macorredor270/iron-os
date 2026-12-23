@@ -174,7 +174,7 @@ impl Builder<'_> {
 
     fn text(&mut self, b: &LayoutBox) {
         match &b.marker {
-            Some(Marker::Square { rect, .. }) => {
+            Some(Marker::Bullet { rect, .. }) => {
                 // Same row as the item's first line of text.
                 // Two cells before the text, on the row of its first line.
                 let y = first_line_y(b).unwrap_or(rect.y);
