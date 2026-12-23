@@ -78,7 +78,12 @@ pub(super) fn layout_positioned(
     depth: usize,
 ) -> Option<LayoutBox> {
     let node = p.node;
-    let s = *ctx.styles.get(node)?;
+    let (s, text) = match p.pseudo {
+        Some(after) => generated(ctx, node, after)?,
+        None => (*ctx.styles.get(node)?, Vec::new()),
+    };
+    // Generated boxes have no element of their own.
+    let own = p.pseudo.is_none().then_some(node);
     let o = s.offsets;
     let (l, r) = (o[3].resolve(cb.w), o[1].resolve(cb.w));
     let (t, b) = (o[0].resolve(cb.h), o[2].resolve(cb.h));
@@ -91,7 +96,10 @@ pub(super) fn layout_positioned(
     };
     let (eh, ev) = edges_of(&s, cb.w);
     // A loaded image is its own content.
-    let image: Vec<Inline> = match (ctx.doc.element(node), (ctx.images)(node)) {
+    let image: Vec<Inline> = match (
+        own.and_then(|n| ctx.doc.element(n)),
+        own.and_then(ctx.images),
+    ) {
         (Some(e), Some(natural)) if e.tag == "img" => alloc::vec![Inline::Image {
             node,
             natural,
@@ -103,7 +111,9 @@ pub(super) fn layout_positioned(
         }],
         _ => Vec::new(),
     };
-    let content = if image.is_empty() {
+    let content = if p.pseudo.is_some() {
+        BlockContent::Inline(&text)
+    } else if image.is_empty() {
         BlockContent::Element(node)
     } else {
         BlockContent::Inline(&image)
@@ -112,19 +122,20 @@ pub(super) fn layout_positioned(
         let w = match (l, r) {
             (Some(l), Some(r)) => cb.w - l - r - m[1] - m[3] - eh,
             _ => {
-                let (_, max) = content_widths(ctx, Some(node), st, content, depth);
+                let (_, max) = content_widths(ctx, own, st, content, depth);
                 let avail = cb.w - l.unwrap_or(0) - r.unwrap_or(0) - m[1] - m[3];
                 max.min(avail.max(0)) - eh
             }
         };
-        st.width = Length::Px(w.max(0));
+        st.width = Length::Px(w.max(0) + outset(&s, 0, cb.w));
     }
     if s.height == Length::Auto
         && let (Some(t), Some(b)) = (t, b)
     {
-        st.height = Length::Px((cb.h - t - b - m[0] - m[2] - ev).max(0));
+        let h = (cb.h - t - b - m[0] - m[2] - ev).max(0);
+        st.height = Length::Px(h + outset(&s, 1, cb.w));
     }
-    let mut bx = layout_block(ctx, Some(node), st, content, 0, 0, cb.w, depth);
+    let mut bx = layout_block(ctx, own, st, content, 0, 0, cb.w, depth);
     let mb = bx.margin_box();
     let (sx, sy) = p.at.unwrap_or((cb.x, cb.y));
     let x = match (l, r) {
@@ -138,6 +149,8 @@ pub(super) fn layout_positioned(
         _ => sy,
     };
     translate(&mut bx, x - mb.x, y - mb.y);
+    // Only the transform: offsets are already applied.
+    relative(&mut bx, cb.w);
     Some(bx)
 }
 
@@ -176,7 +189,8 @@ pub(super) fn layout_floats(
         if s.width.resolve(width).is_none() && s.display != Display::Table {
             let (eh, _) = edges_of(&s, width);
             let (_, max) = content_widths(ctx, Some(*id), st, BlockContent::Element(*id), *d);
-            st.width = Length::Px((max.min(width - m[1] - m[3]) - eh).max(0));
+            let w = (max.min(width - m[1] - m[3]) - eh).max(0);
+            st.width = Length::Px(w + outset(&s, 0, width));
         }
         let mut b = layout_block(
             ctx,

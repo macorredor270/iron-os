@@ -5,6 +5,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use iron_net::dns;
 use iron_net::http::{Client, Platform};
 use iron_net::tls::Transport;
@@ -15,6 +16,7 @@ use iron_rt::sys;
 mod nr {
     pub const SOCKET: usize = 41;
     pub const CONNECT: usize = 42;
+    pub const GETSOCKOPT: usize = 55;
     pub const SENDTO: usize = 44;
     pub const RECVFROM: usize = 45;
     pub const GETRANDOM: usize = 318;
@@ -24,6 +26,7 @@ mod nr {
 mod nr {
     pub const SOCKET: usize = 359;
     pub const CONNECT: usize = 362;
+    pub const GETSOCKOPT: usize = 365;
     pub const SENDTO: usize = 369;
     pub const RECVFROM: usize = 371;
     pub const GETRANDOM: usize = 355;
@@ -33,6 +36,7 @@ mod nr {
 mod nr {
     pub const SOCKET: usize = 198;
     pub const CONNECT: usize = 203;
+    pub const GETSOCKOPT: usize = 209;
     pub const SENDTO: usize = 206;
     pub const RECVFROM: usize = 207;
     pub const GETRANDOM: usize = 278;
@@ -49,13 +53,27 @@ fn check(r: isize) -> Result<usize, String> {
     }
 }
 
-fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
-    let mut a = [0u8; 16];
-    a[0..2].copy_from_slice(&2u16.to_le_bytes());
+/// `sockaddr_in` or `sockaddr_in6` and its length.
+fn sockaddr(ip: IpAddr, port: u16) -> ([u8; 28], usize) {
+    let mut a = [0u8; 28];
     a[2..4].copy_from_slice(&port.to_be_bytes());
-    a[4..8].copy_from_slice(&ip);
-    a
+    match ip {
+        IpAddr::V4(ip) => {
+            a[0] = 2;
+            a[4..8].copy_from_slice(&ip.octets());
+            (a, 16)
+        }
+        IpAddr::V6(ip) => {
+            a[0] = 10;
+            a[8..24].copy_from_slice(&ip.octets());
+            (a, 28)
+        }
+    }
 }
+
+const NONBLOCK: usize = 0o4000;
+/// Longest a send may make no progress.
+const SEND_STALL_MS: u64 = 30_000;
 
 /// A connected kernel TCP socket.
 pub struct Sock(usize);
@@ -66,12 +84,60 @@ impl Drop for Sock {
     }
 }
 
+impl Sock {
+    /// The descriptor, for `ppoll`.
+    #[allow(dead_code)] // for the page event loop
+    pub fn fd(&self) -> usize {
+        self.0
+    }
+}
+
 impl Transport for Sock {
+    fn ready(&mut self) -> Result<bool, String> {
+        let mut fds = [sys::PollFd {
+            fd: self.0 as i32,
+            events: sys::POLLIN,
+            revents: 0,
+        }];
+        match sys::ppoll(&mut fds, Some(0)) {
+            Ok(n) => Ok(n > 0),
+            Err(e) => Err(String::from(sys::strerror(e))),
+        }
+    }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         sys::read(self.0, buf).map_err(|e| String::from(sys::strerror(e)))
     }
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        sys::write_all(self.0, data).map_err(|e| String::from(sys::strerror(e)))
+        // Non-blocking while sending, so a peer that stops reading cannot
+        // hang the browser.
+        const F_SETFL: usize = 4;
+        const EAGAIN: i64 = 11;
+        let text = |e| String::from(sys::strerror(e));
+        sys::fcntl(self.0, F_SETFL, NONBLOCK).map_err(text)?;
+        let mut rest = data;
+        let result = loop {
+            if rest.is_empty() {
+                break Ok(());
+            }
+            let mut fds = [sys::PollFd {
+                fd: self.0 as i32,
+                events: sys::POLLOUT,
+                revents: 0,
+            }];
+            match sys::ppoll(&mut fds, Some(SEND_STALL_MS)) {
+                Ok(0) => break Err(String::from("tiempo de envío agotado")),
+                Err(e) => break Err(text(e)),
+                Ok(_) => {}
+            }
+            match sys::write(self.0, rest) {
+                Ok(0) => break Err(String::from("conexión cerrada al enviar")),
+                Ok(n) => rest = &rest[n..],
+                Err(EAGAIN) => {}
+                Err(e) => break Err(text(e)),
+            }
+        };
+        sys::fcntl(self.0, F_SETFL, 0).map_err(text)?;
+        result
     }
 }
 
@@ -97,10 +163,30 @@ fn read_text(path: &str) -> Option<String> {
     String::from_utf8(data).ok()
 }
 
-/// Resolves `host` to an IPv4 address with one UDP query (3 tries).
-pub fn resolve(host: &str) -> Result<[u8; 4], String> {
+/// Resolves `host`: one A and one AAAA query sent together (3 tries). Once
+/// the A answer is in, AAAA gets only a short extra wait.
+/// Names looked up over DNS are cached for their TTL.
+pub fn resolve(cache: &mut dns::Cache, host: &str) -> Result<Vec<IpAddr>, String> {
     if let Some(ip) = dns::parse_ipv4(host) {
-        return Ok(ip);
+        return Ok(Vec::from([IpAddr::from(ip)]));
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
+        return Ok(Vec::from([IpAddr::V6(ip)]));
+    }
+    if host == "localhost" {
+        return Ok(Vec::from([
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]));
+    }
+    let missing = || format!("no se encuentra {host} (DNS)");
+    let now = wall_clock();
+    if let Some(addrs) = now.and_then(|n| cache.get(host, n)) {
+        return if addrs.is_empty() {
+            Err(missing())
+        } else {
+            Ok(addrs.to_vec())
+        };
     }
     let server = read_text("/etc/resolv.conf")
         .and_then(|t| dns::nameserver(&t))
@@ -112,54 +198,159 @@ pub fn resolve(host: &str) -> Result<[u8; 4], String> {
     let mut id_bytes = [0u8; 2];
     random_fill(&mut id_bytes);
     let id = u16::from_le_bytes(id_bytes);
-    let q = dns::query(id, host).ok_or_else(|| format!("nombre no válido: {host}"))?;
-    let addr = sockaddr(server, 53);
+    let id6 = id.wrapping_add(1);
+    let invalid = || format!("nombre no válido: {host}");
+    let queries = [
+        (id, dns::query(id, host).ok_or_else(invalid)?),
+        (id6, dns::query_aaaa(id6, host).ok_or_else(invalid)?),
+    ];
+    let addr = sockaddr(IpAddr::from(server), 53).0;
+    // Answers for A and AAAA, as they arrive.
+    let mut answers: [Option<Result<Vec<IpAddr>, dns::DnsError>>; 2] = [None, None];
+    let mut ttl = u32::MAX;
     for _ in 0..3 {
-        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
-        // to live buffers sized as the syscall expects.
-        check(unsafe {
-            sys::syscall6(
-                nr::SENDTO,
-                guard.0,
-                q.as_ptr() as usize,
-                q.len(),
-                0,
-                addr.as_ptr() as usize,
-                16,
-            )
-        })?;
+        for (i, (_, q)) in queries.iter().enumerate() {
+            if answers[i].is_some() {
+                continue;
+            }
+            // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments
+            // refer to live buffers sized as the syscall expects.
+            check(unsafe {
+                sys::syscall6(
+                    nr::SENDTO,
+                    guard.0,
+                    q.as_ptr() as usize,
+                    q.len(),
+                    0,
+                    addr.as_ptr() as usize,
+                    16,
+                )
+            })?;
+        }
+        while answers.iter().any(Option::is_none) {
+            let mut fds = [sys::PollFd {
+                fd: guard.0 as i32,
+                events: sys::POLLIN,
+                revents: 0,
+            }];
+            let has_a = matches!(answers[0], Some(Ok(_)));
+            let wait = if has_a { 200 } else { 2000 };
+            if sys::ppoll(&mut fds, Some(wait)).unwrap_or(0) == 0 {
+                break;
+            }
+            let mut buf = [0u8; 1500];
+            // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments
+            // refer to live buffers sized as the syscall expects.
+            let n = check(unsafe {
+                sys::syscall6(
+                    nr::RECVFROM,
+                    guard.0,
+                    buf.as_mut_ptr() as usize,
+                    buf.len(),
+                    0,
+                    0,
+                    0,
+                )
+            })?;
+            for (i, (id, _)) in queries.iter().enumerate() {
+                match dns::parse_addresses(&buf[..n], *id) {
+                    Err(dns::DnsError::WrongId) => {}
+                    r => {
+                        if r.is_ok() {
+                            ttl = ttl.min(dns::min_ttl(&buf[..n]).unwrap_or(0));
+                        }
+                        answers[i] = Some(r);
+                    }
+                }
+            }
+        }
+        // Any address is enough; otherwise wait for both verdicts.
+        if answers.iter().any(|a| matches!(a, Some(Ok(_)))) || answers.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    let [a, aaaa] = answers;
+    let v6 = match &aaaa {
+        Some(Ok(v)) => v.as_slice(),
+        _ => &[],
+    };
+    let v4 = match &a {
+        Some(Ok(v)) => v.as_slice(),
+        _ => &[],
+    };
+    let order = dns::connect_order(v6, v4);
+    if !order.is_empty() {
+        if let Some(n) = now {
+            // A missing answer means a short life, so it is asked again soon.
+            let both = a.is_some() && aaaa.is_some();
+            let ttl = if both {
+                ttl
+            } else {
+                ttl.min(dns::NEGATIVE_TTL)
+            };
+            cache.put(host, &order, ttl, n);
+        }
+        return Ok(order);
+    }
+    match a {
+        Some(Err(dns::DnsError::NotFound)) => {
+            if let (Some(n), Some(Err(dns::DnsError::NotFound))) = (now, &aaaa) {
+                cache.put(host, &[], dns::NEGATIVE_TTL, n);
+            }
+            Err(missing())
+        }
+        Some(Err(e)) => Err(format!("respuesta DNS no válida para {host}: {e:?}")),
+        _ => Err(format!(
+            "el servidor DNS no responde ({}.{}.{}.{})",
+            server[0], server[1], server[2], server[3]
+        )),
+    }
+}
+
+/// Longest wait for one address before trying the next.
+const CONNECT_MS: u64 = 5000;
+
+/// Opens a TCP connection to `ip`, giving up after `CONNECT_MS`.
+fn open(ip: IpAddr, port: u16) -> Result<Sock, String> {
+    const EINPROGRESS: isize = 115;
+    let (addr, len) = sockaddr(ip, port);
+    let family = if ip.is_ipv6() { 10 } else { 2 };
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
+    let fd = check(unsafe { sys::syscall3(nr::SOCKET, family, 1 | NONBLOCK, 0) })?;
+    let sock = Sock(fd);
+    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
+    // to live buffers sized as the syscall expects.
+    let r = unsafe { sys::syscall3(nr::CONNECT, sock.0, addr.as_ptr() as usize, len) };
+    if r == -EINPROGRESS {
         let mut fds = [sys::PollFd {
-            fd: guard.0 as i32,
-            events: sys::POLLIN,
+            fd: sock.0 as i32,
+            events: sys::POLLOUT,
             revents: 0,
         }];
-        if sys::ppoll(&mut fds, Some(2000)).unwrap_or(0) == 0 {
-            continue;
+        if sys::ppoll(&mut fds, Some(CONNECT_MS)).unwrap_or(0) == 0 {
+            return Err(String::from("tiempo de espera agotado"));
         }
-        let mut buf = [0u8; 1500];
-        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
-        // to live buffers sized as the syscall expects.
-        let n = check(unsafe {
+        let (mut error, mut size) = (0i32, 4u32);
+        // SAFETY: SOL_SOCKET/SO_ERROR writes one int; both pointers are live locals.
+        check(unsafe {
             sys::syscall6(
-                nr::RECVFROM,
-                guard.0,
-                buf.as_mut_ptr() as usize,
-                buf.len(),
-                0,
-                0,
+                nr::GETSOCKOPT,
+                sock.0,
+                1,
+                4,
+                &mut error as *mut i32 as usize,
+                &mut size as *mut u32 as usize,
                 0,
             )
         })?;
-        return match dns::parse_answer(&buf[..n], id) {
-            Ok(ips) => Ok(ips[0]),
-            Err(dns::DnsError::NotFound) => Err(format!("no se encuentra {host} (DNS)")),
-            Err(e) => Err(format!("respuesta DNS no válida para {host}: {e:?}")),
-        };
+        check(-(error as isize))?;
+    } else {
+        check(r)?;
     }
-    Err(format!(
-        "el servidor DNS no responde ({}.{}.{}.{})",
-        server[0], server[1], server[2], server[3]
-    ))
+    // F_SETFL: back to blocking reads and writes.
+    sys::fcntl(sock.0, 4, 0).map_err(|e| String::from(sys::strerror(e)))?;
+    Ok(sock)
 }
 
 fn random_fill(buf: &mut [u8]) -> bool {
@@ -183,30 +374,18 @@ fn random_fill(buf: &mut [u8]) -> bool {
     true
 }
 
-pub struct IronNet;
+#[derive(Default)]
+pub struct IronNet {
+    dns: dns::Cache,
+}
 
 impl Platform for IronNet {
     type Conn = Sock;
 
     fn connect(&mut self, host: &str, port: u16) -> Result<Sock, String> {
-        let ip = resolve(host)?;
-        // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
-        // integers.
-        let fd = check(unsafe { sys::syscall3(nr::SOCKET, 2, 1, 0) })
-            .map_err(|e| format!("socket: {e}"))?;
-        let sock = Sock(fd);
-        let addr = sockaddr(ip, port);
-        // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
-        // to live buffers sized as the syscall expects.
-        check(unsafe { sys::syscall3(nr::CONNECT, sock.0, addr.as_ptr() as usize, 16) }).map_err(
-            |e| {
-                format!(
-                    "no se puede conectar con {host} ({}.{}.{}.{}:{port}): {e}",
-                    ip[0], ip[1], ip[2], ip[3]
-                )
-            },
-        )?;
-        Ok(sock)
+        let addrs = resolve(&mut self.dns, host)?;
+        dns::first_connected(&addrs, |ip| open(ip, port))
+            .map_err(|e| format!("no se puede conectar con {host} (puerto {port}): {e}"))
     }
 
     fn random(&mut self, buf: &mut [u8]) {
@@ -232,7 +411,7 @@ pub fn wall_clock() -> Option<i64> {
 
 pub fn client() -> Client<IronNet> {
     let pem = read_text(ROOTS_PATH).unwrap_or_default();
-    Client::new(IronNet, RootStore::from_pem(&pem))
+    Client::new(IronNet::default(), RootStore::from_pem(&pem))
 }
 
 /// Short reason why networking cannot work, if any.

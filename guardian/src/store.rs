@@ -21,8 +21,8 @@ use iron_core::crypto::{constant_time_eq, hmac, sha256::Sha256};
 pub const ZONE_LBA: u64 = 2048;
 pub const ZONE_SECTORS: u64 = 32768;
 pub const SYSTEM_LBA: u64 = ZONE_LBA + ZONE_SECTORS;
-/// Each kernel slot in the system area: 2 MiB.
-pub const SLOT_SECTORS: u64 = 4096;
+/// Each kernel slot in the system area: 3 MiB.
+pub const SLOT_SECTORS: u64 = 6144;
 const FIRST_SLOT: u64 = 8;
 pub const ZONE_MAGIC: &[u8; 8] = b"IRONGRD1";
 pub const SYSTEM_MAGIC: &[u8; 8] = b"IRONSYS1";

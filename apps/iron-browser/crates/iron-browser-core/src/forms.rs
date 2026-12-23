@@ -38,6 +38,13 @@ pub struct Control {
     node: NodeId,
 }
 
+impl Control {
+    /// The element this control came from.
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Form {
     pub action: String,

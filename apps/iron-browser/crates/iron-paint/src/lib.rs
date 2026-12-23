@@ -19,7 +19,8 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
 use iron_layout::{
-    ADVANCE, ASCENT_PAD, Color, Face, Layout, LayoutBox, Marker, ObjectFit, Rect, TextFragment,
+    ADVANCE, ASCENT_PAD, Color, Face, Gradient, Layout, LayoutBox, Marker, ObjectFit, Rect,
+    TextFragment,
 };
 
 /// Largest canvas accepted by the rasterizer, in pixels.
@@ -59,6 +60,8 @@ pub enum DisplayItem {
         fill: Color,
         border: i32,
         border_color: Color,
+        /// A `linear-gradient()` painted over `fill`.
+        gradient: Option<Gradient>,
     },
     /// The 1-bit IRON logo with its top-left corner at (`x`, `y`).
     Logo {
@@ -179,12 +182,67 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
             rect: b.padding_box(),
         });
     }
-    for child in &b.children {
+    for child in b.paint_order() {
         paint_box(list, child, images, alpha);
     }
     if clip {
         list.push(DisplayItem::ClipEnd);
     }
+}
+
+/// Color of `g` at pixel (`x`, `y`) of `rect`.
+fn gradient_at(g: &Gradient, rect: Rect, x: f32, y: f32) -> Color {
+    let (dx, dy) = (g.direction.0 as f32 / 1000.0, g.direction.1 as f32 / 1000.0);
+    let (w, h) = (rect.w as f32, rect.h as f32);
+    // The gradient line spans the box's projection on its direction.
+    let length = (w * dx.abs() + h * dy.abs()).max(1.0);
+    let along = (x - rect.x as f32 - w / 2.0) * dx + (y - rect.y as f32 - h / 2.0) * dy;
+    let at = ((along / length + 0.5).clamp(0.0, 1.0) * 100_000.0) as i32;
+    let stops = &g.stops[..usize::from(g.len)];
+    match stops.iter().position(|s| s.1 >= at) {
+        Some(0) => stops[0].0,
+        None => stops[stops.len() - 1].0,
+        Some(n) => mix(stops[n - 1], stops[n], at),
+    }
+}
+
+/// `top` composited over `below`.
+fn over(top: Color, below: Color) -> Color {
+    let (ta, ba) = (u32::from(top.a), u32::from(below.a));
+    let under = ba * (255 - ta) / 255;
+    let a = ta + under;
+    if a == 0 {
+        return Color::TRANSPARENT;
+    }
+    let channel = |t: u8, b: u8| ((u32::from(t) * ta + u32::from(b) * under) / a) as u8;
+    Color {
+        r: channel(top.r, below.r),
+        g: channel(top.g, below.g),
+        b: channel(top.b, below.b),
+        a: a as u8,
+    }
+}
+
+fn mix(a: (Color, i32), b: (Color, i32), at: i32) -> Color {
+    let span = i64::from(b.1 - a.1).max(1);
+    let channel = |x: u8, y: u8| {
+        (i64::from(x) + (i64::from(y) - i64::from(x)) * i64::from(at - a.1) / span) as u8
+    };
+    Color {
+        r: channel(a.0.r, b.0.r),
+        g: channel(a.0.g, b.0.g),
+        b: channel(a.0.b, b.0.b),
+        a: channel(a.0.a, b.0.a),
+    }
+}
+
+fn faded(gradient: Option<Gradient>, alpha: u8) -> Option<Gradient> {
+    gradient.map(|mut g| {
+        for stop in &mut g.stops {
+            stop.0 = fade(stop.0, alpha);
+        }
+        g
+    })
 }
 
 fn fade(c: Color, alpha: u8) -> Color {
@@ -227,19 +285,34 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         let border = widths[side];
         let border_color = fade(b.style.border[side].color.unwrap_or(b.style.color), alpha);
         let fill = fade(b.style.background, alpha);
-        if !fill.is_transparent() || (border > 0 && !border_color.is_transparent()) {
+        let gradient = faded(b.style.gradient, alpha);
+        if !fill.is_transparent()
+            || gradient.is_some()
+            || (border > 0 && !border_color.is_transparent())
+        {
             list.push(DisplayItem::RoundRect {
                 rect: bb,
                 radius,
                 fill,
                 border,
                 border_color,
+                gradient,
             });
         }
         paint_content(list, b, images);
         return;
     }
     push_rect(list, bb, fade(b.style.background, alpha));
+    if let Some(gradient) = faded(b.style.gradient, alpha) {
+        list.push(DisplayItem::RoundRect {
+            rect: bb,
+            radius: 0,
+            fill: Color::TRANSPARENT,
+            border: 0,
+            border_color: Color::TRANSPARENT,
+            gradient: Some(gradient),
+        });
+    }
     let e = b.border;
     let c = |i: usize| fade(b.style.border[i].color.unwrap_or(b.style.color), alpha);
     push_rect(
@@ -368,6 +441,7 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 fill,
                 border,
                 border_color,
+                ..
             } => out.push_str(&format!(
                 "round x={} y={} w={} h={} r={radius} {fill} border={border} {border_color}\n",
                 rect.x, rect.y, rect.w, rect.h
@@ -519,10 +593,7 @@ impl Canvas {
         if w.checked_mul(h).is_none_or(|n| n > MAX_PIXELS) {
             return Err(too_large);
         }
-        let mut pixels = Vec::with_capacity(w * h * 3);
-        for _ in 0..w * h {
-            pixels.extend_from_slice(&[fill.r, fill.g, fill.b]);
-        }
+        let pixels = [fill.r, fill.g, fill.b].repeat(w * h);
         Ok(Self {
             width: w,
             height: h,
@@ -557,18 +628,25 @@ impl Canvas {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        for y in (y0 as usize)..(y1 as usize) {
-            for x in (x0 as usize)..(x1 as usize) {
-                let i = (y * self.width + x) * 3;
-                if a == 255 {
-                    self.pixels[i] = color.r;
-                    self.pixels[i + 1] = color.g;
-                    self.pixels[i + 2] = color.b;
-                } else {
-                    for (k, v) in [color.r, color.g, color.b].into_iter().enumerate() {
-                        let below = u32::from(self.pixels[i + k]);
-                        self.pixels[i + k] = ((u32::from(v) * a + below * (255 - a)) / 255) as u8;
-                    }
+        let stride = self.width * 3;
+        let (from, to) = (x0 as usize * 3, x1 as usize * 3);
+        let rows = &mut self.pixels[y0 as usize * stride..y1 as usize * stride];
+        if a == 255 {
+            // Build the first row once and copy it over the others.
+            let (first, rest) = rows.split_at_mut(stride);
+            let first = &mut first[from..to];
+            for pixel in first.chunks_exact_mut(3) {
+                pixel.copy_from_slice(&[color.r, color.g, color.b]);
+            }
+            for row in rest.chunks_exact_mut(stride) {
+                row[from..to].copy_from_slice(first);
+            }
+            return;
+        }
+        for row in rows.chunks_exact_mut(stride) {
+            for pixel in row[from..to].chunks_exact_mut(3) {
+                for (below, v) in pixel.iter_mut().zip([color.r, color.g, color.b]) {
+                    *below = ((u32::from(v) * a + u32::from(*below) * (255 - a)) / 255) as u8;
                 }
             }
         }
@@ -670,6 +748,18 @@ impl Canvas {
         border: i32,
         border_color: Color,
     ) {
+        self.fill_shape(rect, radius, border, border_color, |_, _| fill);
+    }
+
+    /// [`Canvas::fill_round_rect`] with the inside color chosen per pixel.
+    fn fill_shape(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        border: i32,
+        border_color: Color,
+        fill_at: impl Fn(f32, f32) -> Color,
+    ) {
         let (cw, ch) = (self.width as i32, self.height as i32);
         let (mut x0, mut x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
         let (mut y0, mut y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
@@ -705,6 +795,7 @@ impl Canvas {
                     outer
                 };
                 let i = (y as usize * self.width + x as usize) * 3;
+                let fill = fill_at(px, py);
                 for (layer, coverage) in [(border_color, outer - inner), (fill, inner)] {
                     let a = (coverage * f32::from(layer.a) + 0.5) as u32;
                     if a == 0 {
@@ -868,7 +959,13 @@ impl Canvas {
                     fill,
                     border,
                     border_color,
-                } => self.fill_round_rect(*rect, *radius, *fill, *border, *border_color),
+                    gradient,
+                } => match gradient {
+                    Some(g) => self.fill_shape(*rect, *radius, *border, *border_color, |x, y| {
+                        over(gradient_at(g, *rect, x, y), *fill)
+                    }),
+                    None => self.fill_round_rect(*rect, *radius, *fill, *border, *border_color),
+                },
                 DisplayItem::Logo { x, y, color } => self.draw_logo(*x, *y, *color),
                 DisplayItem::Image { rect, image, fit } => {
                     self.draw_image_fitted(*rect, image, *fit)
@@ -1011,6 +1108,41 @@ mod tests {
     use super::*;
 
     const RED: Color = Color::rgb(255, 0, 0);
+
+    #[test]
+    fn gradients_follow_their_direction() {
+        let mut stops = [(Color::TRANSPARENT, 0); 8];
+        stops[0] = (RED, 0);
+        stops[1] = (Color::WHITE, 100_000);
+        let g = Gradient {
+            direction: (-1000, 0),
+            stops,
+            len: 2,
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 4,
+        };
+        assert!(gradient_at(&g, rect, 99.5, 2.0).g < 8);
+        assert!(gradient_at(&g, rect, 0.5, 2.0).g > 247);
+    }
+
+    #[test]
+    fn row_fill_touches_only_the_rect() {
+        let mut c = Canvas::new(4, 3, Color::WHITE).unwrap();
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 5,
+        };
+        c.fill_rect(rect, RED);
+        assert_eq!(c.pixel(1, 2), [255, 0, 0]);
+        assert_eq!(c.pixel(3, 2), [255, 255, 255]);
+        assert_eq!(c.pixel(1, 0), [255, 255, 255]);
+    }
 
     #[test]
     fn rounded_rectangles_are_antialiased() {

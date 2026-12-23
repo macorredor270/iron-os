@@ -372,6 +372,12 @@ impl Loader for LinuxLoader {
         client.cookies.store(&parsed, cookie);
     }
 
+    fn top_level(&mut self, url: &str) {
+        let parsed = iron_net::url::Url::parse(url);
+        let client = self.client.get_or_insert_with(net::client);
+        client.set_top_level(parsed.as_ref());
+    }
+
     fn progress(&mut self, message: &str) {
         if let Some(row) = self.status_row {
             let mut out = std::io::stdout();
