@@ -60,6 +60,8 @@ pub enum Op {
     NewArray,
     /// `[array, value] -> [array]`
     ArrayPush,
+    /// Lengthen the array at the top with a hole.
+    ArrayHole,
     /// `[array, source] -> [array]`: append every element of `source`.
     ArrayPushSpread,
     /// Push a new empty object.
@@ -261,6 +263,8 @@ pub struct Chunk {
     pub n_locals: u16,
     pub n_params: u16,
     pub name: Option<String>,
+    /// Where the function starts in its script, in bytes.
+    pub at: usize,
     /// Slots that hold `let`/`const` bindings, which start in the TDZ.
     pub let_slots: Vec<u16>,
     /// Where each string constant is.

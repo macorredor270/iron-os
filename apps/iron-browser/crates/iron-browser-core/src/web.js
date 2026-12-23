@@ -270,6 +270,12 @@
   // What the page failed to catch, for the host to show.
   var errors = [], reporting = false;
   w.$iron_errors = function () { return errors.splice(0); };
+  // The innermost calls of an error's `stack`, on one line.
+  function calls(error) {
+    var stack = error instanceof Error && error.stack;
+    return typeof stack !== 'string' ? '' : stack.split('\n').filter(function (line) { return /^ +at /.test(line); })
+      .slice(0, 5).map(function (line) { return ' <' + line.replace(/^ +at|\(<anonymous>:1:|\)$/g, ''); }).join('');
+  }
   // As a browser does: the window hears of it, and may say it is dealt with.
   function report(error, where) {
     if (!reporting) {
@@ -277,7 +283,7 @@
       var event = new ErrorEvent('error', { message: 'Uncaught ' + error, error: error, cancelable: true });
       try { if (!dispatch(w, event)) return; } finally { reporting = false; }
     }
-    errors.push((where ? where + ': ' : '') + error);
+    errors.push((where ? where + ': ' : '') + error + calls(error));
   }
   function isCapture(options) { return typeof options === 'object' && options ? !!options.capture : !!options; }
   // `$ears`: what listens on a target, by event type.

@@ -686,10 +686,10 @@ pub(crate) fn init_error(engine: &mut Engine, id: ObjId, message: Option<&str>) 
     set_stack(engine, id);
 }
 
-// shortcut: no call trace, only what failed; needs frames that keep lines.
 fn set_stack(engine: &mut Engine, id: ObjId) {
+    let trace = engine.call_trace();
     let heap = engine.heap_mut();
-    let stack = Value::str(&heap.error_text(id));
+    let stack = Value::str(&(heap.error_text(id) + &trace));
     heap.set_hidden_property(id, "stack", stack);
 }
 

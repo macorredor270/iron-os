@@ -320,7 +320,8 @@ pub struct Engine {
     modules: (usize, usize),
     /// Nesting in Rust, and calls in progress.
     depth: usize,
-    frames: usize,
+    /// Their code, for `Error.stack`.
+    trace: Vec<Rc<Chunk>>,
     /// `call` and `apply`, which run without nesting.
     call_id: ObjId,
     apply_id: ObjId,
@@ -372,7 +373,7 @@ impl Engine {
             collect_at: 0,
             modules: (0, 0),
             depth: 0,
-            frames: 0,
+            trace: Vec::new(),
             call_id: ObjId::MAX,
             apply_id: ObjId::MAX,
             new_target: None,
@@ -1005,9 +1006,10 @@ impl Engine {
     /// Runs `base` until it stops, with the calls it makes.
     fn run(&mut self, base: &mut Frame) -> Result<Exit, Unwind> {
         self.nest(3)?;
-        let frames = self.frames;
+        let frames = self.trace.len();
+        self.trace.push(base.chunk.clone());
         let exit = self.run_frames(base);
-        self.frames = frames;
+        self.trace.truncate(frames);
         self.depth -= 3;
         exit
     }
@@ -1019,15 +1021,15 @@ impl Engine {
             let frame = calls.last_mut().map_or(&mut *base, |frame| &mut **frame);
             let unwind = match self.dispatch(frame) {
                 Ok(Exit::Call(next)) => {
-                    if self.frames < MAX_FRAMES {
-                        self.frames += 1;
+                    if self.trace.len() < MAX_FRAMES {
+                        self.trace.push(next.chunk.clone());
                         calls.push(next);
                         continue;
                     }
                     stack_overflow()
                 }
                 Ok(Exit::Return(value)) if !calls.is_empty() => {
-                    self.frames -= 1;
+                    self.trace.pop();
                     let result = calls
                         .pop()
                         .map_or(Ok(Value::Undefined), |f| f.finish(value));
@@ -1060,7 +1062,7 @@ impl Engine {
                     self.last_caught = None;
                     return Err(Unwind::Throw(value));
                 }
-                self.frames -= 1;
+                self.trace.pop();
             }
         }
     }
@@ -1223,6 +1225,7 @@ impl Engine {
                     let value = frame.pop();
                     self.extend_array(frame, vec![value])?;
                 }
+                Op::ArrayHole => self.extend_array(frame, vec![Value::Tdz])?,
                 Op::ArrayPushSpread => {
                     let source = frame.pop();
                     let items = self.iterate(&source)?;
@@ -1718,7 +1721,7 @@ impl Engine {
             && let Some(value) = elements.get(*number as usize)
             && *number as usize as f64 == *number
         {
-            return Ok(value.clone());
+            return Ok(value.filled());
         }
         let name = match key {
             Value::Str(name) => name.clone(),
@@ -2787,7 +2790,7 @@ impl Engine {
                 let (array, position) = (*array, *index);
                 *index += 1;
                 match self.heap.get(array) {
-                    Some(Object::Array(elements)) => elements.get(position).cloned(),
+                    Some(Object::Array(elements)) => elements.get(position).map(Value::filled),
                     Some(Object::Typed(view)) => view.get(position),
                     _ => None,
                 }
@@ -3140,6 +3143,21 @@ impl Engine {
             "Error"
         };
         self.error_object(name, &error.message)
+    }
+
+    /// The calls being run, newest first, as `Error.stack` lists them.
+    // shortcut: positions are byte offsets of where each function starts, not
+    // of the call; needs a table from instructions to source.
+    pub(crate) fn call_trace(&self) -> String {
+        let mut out = String::new();
+        for chunk in self.trace.iter().rev().take(10) {
+            let name = chunk.name.as_deref().unwrap_or("<anonymous>");
+            out.push_str(&alloc::format!(
+                "\n    at {name} (<anonymous>:1:{})",
+                chunk.at + 1
+            ));
+        }
+        out
     }
 
     pub(crate) fn error_object(&mut self, name: &str, message: &str) -> Value {

@@ -1947,8 +1947,7 @@ impl Compiler {
                             self.chunk.push(Op::ArrayPush);
                         }
                         None => {
-                            self.chunk.push(Op::Undefined);
-                            self.chunk.push(Op::ArrayPush);
+                            self.chunk.push(Op::ArrayHole);
                         }
                     }
                 }
@@ -2980,6 +2979,7 @@ impl Compiler {
         self.let_slots = outer_lets;
         chunk.n_params = function.params.len() as u16;
         chunk.name = name;
+        chunk.at = function.span.start;
         Ok(FunctionProto {
             chunk: Rc::new(chunk),
             source: self.source.clone(),

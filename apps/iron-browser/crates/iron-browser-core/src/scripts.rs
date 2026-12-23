@@ -120,6 +120,13 @@ fn call(engine: &mut Engine, name: &str, args: Vec<Value>, errors: &mut Vec<Stri
 /// `error` with what helps to find its cause.
 fn describe(engine: &mut Engine, error: &JsError) -> String {
     let mut message = error.to_string();
+    if let Some(Value::Object(thrown)) = error.thrown
+        && let Value::Str(stack) = engine.heap().get_property(thrown, "stack")
+    {
+        for line in stack.lines().filter(|line| line.starts_with("    at ")).take(5) {
+            message.push_str(&line.replacen("   at", "<", 1));
+        }
+    }
     if let Some(caught) = engine.take_last_caught() {
         message.push_str(&format!(" (caught: {caught})"));
     }

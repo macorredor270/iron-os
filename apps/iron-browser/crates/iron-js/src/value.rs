@@ -26,7 +26,8 @@ pub type ObjId = u32;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Undefined,
-    /// Slot of a `let`/`const` that has not been initialised yet (TDZ).
+    /// Slot of a `let`/`const` that has not been initialised yet (TDZ). Among
+    /// the elements of an array, a hole; only this file and `array.rs` see it.
     Tdz,
     Null,
     Bool(bool),
@@ -485,7 +486,7 @@ impl Heap {
         }
     }
 
-    /// The raw elements of an array, for the standard library.
+    /// The raw elements of an array, holes included, for the standard library.
     pub fn array_mut(&mut self, id: ObjId) -> Option<&mut Vec<Value>> {
         match self.get_mut(id) {
             Some(Object::Array(elements)) => Some(elements),
@@ -715,7 +716,10 @@ impl Heap {
         let count = |count: usize| Value::Number(count as f64);
         Some(match self.get(id)? {
             Object::Array(elements) => match array_index(key) {
-                Some(index) => (elements.get(index)?.clone(), Attr::data()),
+                Some(index) => match elements.get(index)? {
+                    Value::Tdz => return None,
+                    value => (value.clone(), Attr::data()),
+                },
                 None if key == "length" => (count(elements.len()), LENGTH),
                 None => return None,
             },
@@ -900,11 +904,11 @@ impl Heap {
             Some(Object::Array(elements)) => match array_index(key) {
                 Some(index) if index < elements.len() => elements[index] = value.clone(),
                 Some(index) if index < MAX_ARRAY => {
-                    elements.resize(index, Value::Undefined);
+                    elements.resize(index, Value::Tdz);
                     elements.push(value.clone());
                 }
                 None if key == "length" => {
-                    elements.resize(number.min(MAX_ARRAY), Value::Undefined);
+                    elements.resize(number.min(MAX_ARRAY), Value::Tdz);
                 }
                 _ => return false,
             },
@@ -1025,7 +1029,7 @@ impl Heap {
             && let Some(index) = array_index(key)
             && let Some(slot) = elements.get_mut(index)
         {
-            *slot = Value::Undefined;
+            *slot = Value::Tdz;
         } else if let Some(fields) = self.fields_mut(id) {
             fields.props.remove(key);
             fields.getters.retain(|(name, _)| name != key);
@@ -1038,7 +1042,10 @@ impl Heap {
     /// as they were added.
     pub fn own_names(&self, id: ObjId, hidden: bool) -> Vec<String> {
         let mut names: Vec<String> = match self.get(id) {
-            Some(Object::Array(elements)) => (0..elements.len()).map(|i| i.to_string()).collect(),
+            Some(Object::Array(elements)) => (0..elements.len())
+                .filter(|i| elements[*i] != Value::Tdz)
+                .map(|i| i.to_string())
+                .collect(),
             Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
                 (0..view.len).map(|i| i.to_string()).collect()
             }
@@ -1103,7 +1110,7 @@ impl Heap {
     /// Elements of an array, for spread and iteration.
     pub fn array_elements(&self, id: ObjId) -> Option<Vec<Value>> {
         match self.get(id) {
-            Some(Object::Array(elements)) => Some(elements.clone()),
+            Some(Object::Array(elements)) => Some(elements.iter().map(Value::filled).collect()),
             Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
                 Some(view.values())
             }
@@ -1199,6 +1206,14 @@ impl Value {
         }
     }
 
+    /// An element as a program reads it: a hole is `undefined`.
+    pub fn filled(&self) -> Value {
+        match self {
+            Value::Tdz => Value::Undefined,
+            value => value.clone(),
+        }
+    }
+
     pub fn to_js_string(&self, heap: &Heap) -> String {
         match self {
             Value::Undefined | Value::Tdz => String::from("undefined"),
@@ -1229,7 +1244,7 @@ impl Value {
                         }
                         if matches!(element, Value::Object(_)) {
                             out.push_str("[object]");
-                        } else if !element.is_nullish() {
+                        } else if !element.filled().is_nullish() {
                             out.push_str(&element.to_js_string(heap));
                         }
                     }

@@ -74,9 +74,27 @@ fn item(engine: &mut Engine, this: &Value, index: usize) -> Res {
     if let Value::Object(id) = this
         && let Some(Object::Array(items)) = engine.heap().get(*id)
     {
-        return Ok(items.get(index).cloned().unwrap_or(Value::Undefined));
+        return Ok(items.get(index).map_or(Value::Undefined, Value::filled));
     }
     engine.read(this, &format!("{index}"))
+}
+
+/// Whether nothing was ever stored at `index`, which most methods skip.
+// shortcut: only arrays have holes here; array-likes read as `undefined`.
+fn is_hole(engine: &Engine, this: &Value, index: usize) -> bool {
+    matches!(this, Value::Object(id)
+        if matches!(engine.heap().get(*id), Some(Object::Array(items))
+            if items.get(index).is_none_or(|value| *value == Value::Tdz)))
+}
+
+/// Like [`list_of`], with the holes of an array.
+fn raw_list(engine: &mut Engine, value: &Value) -> Result<Vec<Value>, JsError> {
+    if let Value::Object(id) = value
+        && let Some(Object::Array(items)) = engine.heap().get(*id)
+    {
+        return Ok(items.clone());
+    }
+    list_of(engine, value)
 }
 
 /// A whole-number argument, truncated; infinities stay at the ends.
@@ -116,12 +134,14 @@ fn callback(engine: &Engine, args: &[Value]) -> Res {
     crate::stdlib::callback(engine, args, 0)
 }
 
-/// Calls `callback(item, index, array)` for each index until `step` says stop.
+/// Calls `callback(item, index, array)` for each index until `step` says stop,
+/// holes only with `holes`.
 fn walk(
     engine: &mut Engine,
     this: &Value,
     args: &[Value],
     backwards: bool,
+    holes: bool,
     mut step: impl FnMut(&Engine, usize, &Value, Value) -> bool,
 ) -> Result<(), JsError> {
     let function = callback(engine, args)?;
@@ -129,6 +149,9 @@ fn walk(
     let length = length_of(engine, this)?;
     for count in 0..length {
         let index = if backwards { length - 1 - count } else { count };
+        if !holes && is_hole(engine, this, index) {
+            continue;
+        }
         let value = item(engine, this, index)?;
         let result = engine.call_function(
             function.clone(),
@@ -153,7 +176,7 @@ fn push(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn pop(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
-    Ok(resize(engine, &this, Vec::pop)?.unwrap_or(Value::Undefined))
+    Ok(resize(engine, &this, Vec::pop)?.map_or(Value::Undefined, |value| value.filled()))
 }
 
 fn shift(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
@@ -161,7 +184,7 @@ fn shift(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
         if items.is_empty() {
             Value::Undefined
         } else {
-            items.remove(0)
+            items.remove(0).filled()
         }
     })
 }
@@ -281,8 +304,11 @@ fn sorted(engine: &mut Engine, values: Vec<Value>, args: &[Value]) -> Result<Vec
 }
 
 fn sort(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let values = list_of(engine, &this)?;
-    let values = sorted(engine, values, args)?;
+    let mut values = raw_list(engine, &this)?;
+    let total = values.len();
+    values.retain(|value| *value != Value::Tdz);
+    let mut values = sorted(engine, values, args)?;
+    values.resize(total, Value::Tdz);
     resize(engine, &this, |items| *items = values)?;
     Ok(this)
 }
@@ -324,7 +350,7 @@ fn with(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn slice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let values = list_of(engine, &this)?;
+    let values = raw_list(engine, &this)?;
     let start = position(engine, args, 0, values.len(), 0)?;
     let end = position(engine, args, 1, values.len(), values.len())?;
     let part = values.get(start..end.max(start)).unwrap_or(&[]).to_vec();
@@ -343,10 +369,10 @@ fn spreads(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
 }
 
 fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let mut values = list_of(engine, &this)?;
-    for value in args {
+    let mut values = Vec::new();
+    for value in core::iter::once(&this).chain(args) {
         if spreads(engine, value)? {
-            values.extend(list_of(engine, value)?);
+            values.extend(raw_list(engine, value)?);
         } else {
             values.push(value.clone());
         }
@@ -367,7 +393,7 @@ fn flatten(
         && let Some(Object::Array(items)) = engine.heap().get(*id)
         && depth >= 1.0
     {
-        for value in items {
+        for value in items.iter().filter(|value| **value != Value::Tdz) {
             flatten(engine, value, depth - 1.0, out)?;
         }
     } else {
@@ -380,7 +406,10 @@ fn flat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     // An array that contains itself never ends; no real data nests this much.
     let depth = integer(engine, args, 0, 1.0)?.min(1_000.0);
     let mut out = Vec::new();
-    for value in list_of(engine, &this)? {
+    for value in raw_list(engine, &this)? {
+        if value == Value::Tdz {
+            continue;
+        }
         flatten(engine, &value, depth, &mut out)?;
     }
     Ok(make_array(engine, out))
@@ -388,7 +417,7 @@ fn flat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn flat_map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let mut mapped = Vec::new();
-    walk(engine, &this, args, false, |_, _, _, result| {
+    walk(engine, &this, args, false, false, |_, _, _, result| {
         mapped.push(result);
         true
     })?;
@@ -400,9 +429,12 @@ fn flat_map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let mut out = Vec::new();
-    walk(engine, &this, args, false, |_, _, _, result| {
-        out.push(result);
+    let length = length_of(engine, &this)?;
+    let mut out = vec![Value::Tdz; length];
+    walk(engine, &this, args, false, false, |_, index, _, result| {
+        if let Some(slot) = out.get_mut(index) {
+            *slot = result;
+        }
         true
     })?;
     Ok(make_array(engine, out))
@@ -410,7 +442,7 @@ fn map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn filter(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let mut out = Vec::new();
-    walk(engine, &this, args, false, |_, _, value, result| {
+    walk(engine, &this, args, false, false, |_, _, value, result| {
         if result.truthy() {
             out.push(value.clone());
         }
@@ -422,13 +454,13 @@ fn filter(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 // -------------------------------------------------------------------- reading
 
 fn for_each(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    walk(engine, &this, args, false, |_, _, _, _| true)?;
+    walk(engine, &this, args, false, false, |_, _, _, _| true)?;
     Ok(Value::Undefined)
 }
 
 fn some(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let mut found = false;
-    walk(engine, &this, args, false, |_, _, _, result| {
+    walk(engine, &this, args, false, false, |_, _, _, result| {
         found = result.truthy();
         !found
     })?;
@@ -437,7 +469,7 @@ fn some(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn every(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let mut all = true;
-    walk(engine, &this, args, false, |_, _, _, result| {
+    walk(engine, &this, args, false, false, |_, _, _, result| {
         all = result.truthy();
         all
     })?;
@@ -451,12 +483,19 @@ fn search(
     backwards: bool,
 ) -> Result<Option<(usize, Value)>, JsError> {
     let mut found = None;
-    walk(engine, this, args, backwards, |_, index, value, result| {
-        if result.truthy() {
-            found = Some((index, value.clone()));
-        }
-        found.is_none()
-    })?;
+    walk(
+        engine,
+        this,
+        args,
+        backwards,
+        true,
+        |_, index, value, result| {
+            if result.truthy() {
+                found = Some((index, value.clone()));
+            }
+            found.is_none()
+        },
+    )?;
     Ok(found)
 }
 
@@ -477,19 +516,21 @@ fn find<const LAST: bool, const INDEX: bool>(
 fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let function = callback(engine, args)?;
     let length = length_of(engine, &this)?;
-    let mut order = 0..length;
     let place = |count: usize| if RIGHT { length - 1 - count } else { count };
+    let mut order = (0..length).map(place);
     let mut total = match args.get(1) {
         Some(value) => value.clone(),
-        None => match order.next() {
-            Some(first) => item(engine, &this, place(first))?,
+        None => match order.find(|index| !is_hole(engine, &this, *index)) {
+            Some(first) => item(engine, &this, first)?,
             None => {
                 return fail("TypeError: Reduce of empty array with no initial value");
             }
         },
     };
-    for count in order {
-        let index = place(count);
+    for index in order {
+        if is_hole(engine, &this, index) {
+            continue;
+        }
         let value = item(engine, &this, index)?;
         total = engine.call_function(
             function.clone(),
@@ -505,7 +546,7 @@ fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let start = position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
     for index in start..length {
-        if strict_equals(&item(engine, &this, index)?, &needle) {
+        if !is_hole(engine, &this, index) && strict_equals(&item(engine, &this, index)?, &needle) {
             return Ok(Value::Number(index as f64));
         }
     }
@@ -526,7 +567,7 @@ fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let end = end.clamp(0.0, length as f64) as usize;
     let needle = argument(args, 0);
     for index in (0..end).rev() {
-        if strict_equals(&item(engine, &this, index)?, &needle) {
+        if !is_hole(engine, &this, index) && strict_equals(&item(engine, &this, index)?, &needle) {
             return Ok(Value::Number(index as f64));
         }
     }
@@ -631,7 +672,7 @@ fn make(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     if *length < 0.0 || *length > MAX_LENGTH as f64 || crate::math::trunc(*length) != *length {
         return fail("RangeError: Invalid array length");
     }
-    Ok(make_array(engine, vec![Value::Undefined; *length as usize]))
+    Ok(make_array(engine, vec![Value::Tdz; *length as usize]))
 }
 
 fn array_check(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
