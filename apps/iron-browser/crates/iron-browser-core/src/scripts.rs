@@ -36,6 +36,8 @@ pub struct ScriptReport {
     pub errors: Vec<String>,
     /// `console.log` output, in order.
     pub logs: Vec<String>,
+    /// Where a script sent the page (`location.href =`, `replace`…).
+    pub navigate: Option<String>,
 }
 
 impl ScriptReport {
@@ -1510,6 +1512,11 @@ fn execute(
         }
         pump_fetches(&mut engine, page_url, &mut loader);
     }
+    // A timer may have set a cookie just before navigating.
+    sync_cookies(&mut engine, page_url, &mut loader, &mut last_cookies);
+    if let Ok(Value::Str(target)) = engine.eval("$iron_navigate") {
+        report.navigate = Some(target.to_string());
+    }
     report.logs = engine.take_logs();
 
     let restored = engine.take_host::<Document>().unwrap_or_default();
@@ -1773,7 +1780,7 @@ fn install_globals(engine: &mut Engine, dom: &Document, page_url: &str) {
     let (path, hash) = path.split_once('#').map_or((path, ""), |(p, h)| (p, h));
     let hostname = host.split(':').next().unwrap_or(host);
     let location = engine.object(&[
-        ("href", Value::str(page_url)),
+        ("$href", Value::str(page_url)),
         ("protocol", Value::str(&format!("{scheme}:"))),
         ("host", Value::str(host)),
         ("hostname", Value::str(hostname)),
@@ -1782,6 +1789,12 @@ fn install_globals(engine: &mut Engine, dom: &Document, page_url: &str) {
         ("hash", Value::str(&format!("#{hash}"))),
         ("origin", Value::str(&format!("{scheme}://{host}"))),
     ]);
+    engine.define_getter(&location, "href", get_href);
+    engine.define_setter(&location, "href", navigate_to);
+    engine.define_method(&location, "assign", navigate_to);
+    engine.define_method(&location, "replace", navigate_to);
+    engine.define_method(&location, "reload", reload);
+    engine.set_global_value("$iron_navigate", Value::Undefined);
     let navigator = engine.object(&[("userAgent", Value::str(iron_net::http::USER_AGENT))]);
     engine.define_method(&navigator, "sendBeacon", beacon);
     engine.set_property_value(&document, "location", location.clone());
@@ -1825,6 +1838,25 @@ fn install_globals(engine: &mut Engine, dom: &Document, page_url: &str) {
     engine.set_global_value("location", location);
     engine.link_global_object(&window);
     engine.set_global_this(window);
+}
+
+fn get_href(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let Value::Object(id) = this else {
+        return Ok(Value::Undefined);
+    };
+    Ok(engine.heap().get_property(id, "$href"))
+}
+
+fn navigate_to(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let target = text_arg(engine, args, 0);
+    engine.set_global_value("$iron_navigate", Value::str(&target));
+    Ok(Value::Undefined)
+}
+
+fn reload(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let url = get_href(engine, this, &[])?;
+    engine.set_global_value("$iron_navigate", url);
+    Ok(Value::Undefined)
 }
 
 fn no_op(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
@@ -2663,5 +2695,20 @@ mod external_tests {
             .find(|id| dom.element(*id).is_some_and(|e| e.tag == "p"))
             .unwrap();
         assert_eq!(dom.text_content(a), "a b&c|q=a%20b%26c&x=1");
+    }
+
+    #[test]
+    fn scripts_can_navigate() {
+        for (script, target) in [
+            ("location.replace('/a')", "/a"),
+            ("window.location.assign('/b')", "/b"),
+            ("setTimeout(function () { location.href = '/c' }, 100)", "/c"),
+            ("location.reload()", "https://example.test/p"),
+            ("if (location.href !== 'https://example.test/p') location.href = '/bad'", ""),
+        ] {
+            let mut dom = iron_html::parse(&format!("<script>{script}</script>")).unwrap();
+            let report = run_inline(&mut dom, "https://example.test/p");
+            assert_eq!(report.navigate.unwrap_or_default(), target, "{script}");
+        }
     }
 }

@@ -795,7 +795,8 @@ impl Browser {
         self.navigate(classify_input(&url), None, loader, 0);
     }
 
-    /// Displays `html` as the page at `url`; follows a short meta refresh.
+    /// Displays `html` as the page at `url`; follows a script navigation or
+    /// a short meta refresh.
     fn show(
         &mut self,
         url: String,
@@ -812,7 +813,7 @@ impl Browser {
         let script_report = crate::scripts::run_page(&mut dom, &url, loader);
         self.script_report = script_report.clone();
         if hops < 3
-            && let Some(target) = meta_refresh(&dom)
+            && let Some(target) = script_report.navigate.clone().or_else(|| meta_refresh(&dom))
         {
             let next = resolve_href(&url, &target);
             if matches!(next, Target::Network(_) | Target::File(_)) {
