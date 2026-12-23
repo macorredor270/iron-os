@@ -775,6 +775,7 @@ impl Engine {
                     Op::Const(index) => {
                         let value = match chunk.constants.get(index as usize) {
                             Some(Constant::Number(number)) => Value::Number(*number),
+                            Some(Constant::BigInt(number)) => crate::bigint::value(*number),
                             Some(Constant::Str(text)) => Value::Str(Rc::from(text.as_str())),
                             Some(Constant::Function(_)) => {
                                 return Err(Unwind::Error(JsError::new(
@@ -1132,6 +1133,72 @@ impl Engine {
                         match self.iterator_next(&state) {
                             Some(value) => stack.push(value),
                             None => ip = jump_target(ip, offset)?,
+                        }
+                    }
+                    Op::Inc | Op::Dec => {
+                        let by = if matches!(op, Op::Inc) {
+                            Op::Add
+                        } else {
+                            Op::Sub
+                        };
+                        let value = pop!();
+                        stack.push(match value {
+                            Value::BigInt(n) => {
+                                crate::bigint::value(crate::bigint::binary(&by, *n, 1)?)
+                            }
+                            other => {
+                                let n = other.to_number(&self.heap)?;
+                                let one = if matches!(by, Op::Add) { 1.0 } else { -1.0 };
+                                Value::Number(n + one)
+                            }
+                        });
+                    }
+                    Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Mod
+                    | Op::Pow
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Shl
+                    | Op::Shr
+                    | Op::UShr
+                        if stack
+                            .iter()
+                            .rev()
+                            .take(2)
+                            .any(|v| matches!(v, Value::BigInt(_))) =>
+                    {
+                        let right = pop!();
+                        let left = pop!();
+                        let value = match (&left, &right) {
+                            (Value::BigInt(a), Value::BigInt(b)) => {
+                                crate::bigint::value(crate::bigint::binary(&op, **a, **b)?)
+                            }
+                            // `1n + "a"` concatenates.
+                            (Value::Str(_) | Value::Object(_), _)
+                            | (_, Value::Str(_) | Value::Object(_))
+                                if matches!(op, Op::Add) =>
+                            {
+                                self.add(left, right)?
+                            }
+                            _ => return Err(type_error("cannot mix BigInt and other types")),
+                        };
+                        stack.push(value);
+                    }
+                    Op::Neg | Op::BitNot if matches!(stack.last(), Some(Value::BigInt(_))) => {
+                        if let Value::BigInt(n) = pop!() {
+                            let result = if matches!(op, Op::Neg) {
+                                n.checked_neg()
+                            } else {
+                                Some(!*n)
+                            };
+                            let Some(result) = result else {
+                                return Err(type_error("BigInt too large"));
+                            };
+                            stack.push(crate::bigint::value(result));
                         }
                     }
                     Op::Add => {
@@ -1923,6 +1990,15 @@ impl Engine {
                 Ok(Value::Undefined)
             }
             Value::Number(_) => Ok(self.heap.number_method(key).unwrap_or(Value::Undefined)),
+            Value::BigInt(_) => {
+                let Value::Object(function) = self.global_value("BigInt") else {
+                    return Ok(Value::Undefined);
+                };
+                Ok(match self.heap.get_property(function, "prototype") {
+                    Value::Object(prototype) => self.heap.get_property(prototype, key),
+                    _ => Value::Undefined,
+                })
+            }
             Value::Object(id) => {
                 // Accessors live on the object or anywhere up its chain.
                 let mut current = Some(*id);
@@ -2036,6 +2112,15 @@ impl Engine {
                 CompareKind::Le => a <= b,
                 CompareKind::Ge => a >= b,
             },
+            (Value::BigInt(_), _) | (_, Value::BigInt(_)) => {
+                let order = crate::value::big_order(&left, &right, &self.heap)?;
+                order.is_some_and(|order| match kind {
+                    CompareKind::Lt => order.is_lt(),
+                    CompareKind::Gt => order.is_gt(),
+                    CompareKind::Le => order.is_le(),
+                    CompareKind::Ge => order.is_ge(),
+                })
+            }
             _ => {
                 let a = left.to_number(&self.heap)?;
                 let b = right.to_number(&self.heap)?;
@@ -2097,6 +2182,14 @@ impl Engine {
             Value::Str(text) => Ok(text.chars().map(|c| Value::str(&c.to_string())).collect()),
             _ => Err(type_error("value is not iterable")),
         }
+    }
+
+    /// `iterate` for built-ins, which report a `JsError`.
+    pub(crate) fn iterate_values(&mut self, source: &Value) -> Result<Vec<Value>, JsError> {
+        self.iterate(source).map_err(|unwind| match unwind {
+            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
+            Unwind::Error(error) => error,
+        })
     }
 
     fn drain_generator(&mut self, index: usize) -> Result<Vec<Value>, Unwind> {
@@ -2235,11 +2328,15 @@ impl Engine {
             }
         };
         match self.heap.get(id) {
-            Some(Object::Native { function, .. }) => {
+            Some(Object::Native {
+                function, props, ..
+            }) => {
                 let function = *function;
+                // With no state to carry, `toString.call(null)` must see null.
+                let stateful = !props.is_empty();
                 // A native called on its own receives itself as `this`, so a
                 // built-in like `resolve` can carry state in its own props.
-                let this = if this.is_nullish() {
+                let this = if this.is_nullish() && stateful {
                     Value::Object(id)
                 } else {
                     this
@@ -2488,16 +2585,15 @@ fn function_method(key: &str) -> Option<NativeFn> {
 fn function_call(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
     let rest = args.get(1..).unwrap_or(&[]).to_vec();
-    engine.call_function(this, this_arg, rest)
+    crate::stdlib::call_on(engine, this, this_arg, rest)
 }
 
 fn function_apply(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
-    let rest = match args.get(1) {
-        Some(Value::Object(id)) => engine.heap().array_elements(*id).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    engine.call_function(this, this_arg, rest)
+    let rest = args
+        .get(1)
+        .map_or_else(Vec::new, |list| crate::stdlib::list_of(engine, list));
+    crate::stdlib::call_on(engine, this, this_arg, rest)
 }
 
 fn function_bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {

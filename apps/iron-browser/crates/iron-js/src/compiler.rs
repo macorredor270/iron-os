@@ -159,6 +159,18 @@ impl Compiler {
                     self.declare_var_pattern(&declarator.pattern);
                 }
             }
+            // Function and class names too, also inside blocks: a function
+            // compiled earlier must not resolve them as globals.
+            Stmt::Function(function) => {
+                if let Some(name) = &function.name {
+                    self.declare_var(name);
+                }
+            }
+            Stmt::Class(class) => {
+                if let Some(name) = &class.name {
+                    self.declare_var(name);
+                }
+            }
             Stmt::Block(body) => self.hoist_vars(body),
             Stmt::If {
                 consequent,
@@ -1032,6 +1044,14 @@ impl Compiler {
                 self.chunk.patch_jump(end);
             }
             Pattern::Array(elements) => {
+                // Any iterable (a `Set`, `map.entries()`) is spread first.
+                let list = self.temporary();
+                self.chunk.push(Op::NewArray);
+                self.chunk.push(Op::GetLocal(source));
+                self.chunk.push(Op::ArrayPushSpread);
+                self.chunk.push(Op::SetLocal(list));
+                self.chunk.push(Op::Pop);
+                let source = list;
                 for (index, element) in elements.iter().enumerate() {
                     let element = match element {
                         Some(element) => element,
@@ -1099,12 +1119,29 @@ impl Compiler {
                                 }
                             }
                         }
-                        ObjectPatternProp::Rest(_) => {
-                            return Err(JsError::new(
-                                "object rest in destructuring is not supported yet",
-                                0,
-                                0,
-                            ));
+                        ObjectPatternProp::Rest(name) => {
+                            // A copy of the source without the keys taken before.
+                            self.chunk.push(Op::NewObject);
+                            self.chunk.push(Op::GetLocal(source));
+                            self.chunk.push(Op::ObjectAssign);
+                            for taken in props {
+                                match taken {
+                                    ObjectPatternProp::Key { key, .. } => {
+                                        self.chunk.push(Op::Dup);
+                                        self.push_prop_key(key)?;
+                                    }
+                                    ObjectPatternProp::Shorthand { name, .. } => {
+                                        self.chunk.push(Op::Dup);
+                                        let key = self.chunk.string(name);
+                                        self.chunk.push(Op::Const(key));
+                                    }
+                                    ObjectPatternProp::Rest(_) => continue,
+                                }
+                                self.chunk.push(Op::Delete);
+                                self.chunk.push(Op::Pop);
+                            }
+                            self.store_binding(name);
+                            self.chunk.push(Op::Pop);
                         }
                     }
                 }
@@ -1470,6 +1507,10 @@ impl Compiler {
 
     fn expression(&mut self, expr: &Expr) -> Result<(), JsError> {
         match expr {
+            Expr::BigInt(value) => {
+                let index = self.chunk.big_int(*value);
+                self.chunk.push(Op::Const(index));
+            }
             Expr::Number(value) => {
                 let index = self.chunk.number(*value);
                 self.chunk.push(Op::Const(index));
@@ -1824,6 +1865,22 @@ impl Compiler {
             let key = self.chunk.string("constructor");
             self.chunk.push(Op::Const(key));
             self.chunk.push(Op::GetProp);
+            if args.iter().any(|a| matches!(a, Argument::Spread(_))) {
+                // `[this, constructor, …]` is the layout of a method call.
+                let mut spread = 0u8;
+                for argument in args {
+                    match argument {
+                        Argument::Expr(argument) => self.expression(argument)?,
+                        Argument::Spread(argument) => {
+                            self.expression(argument)?;
+                            spread += 1;
+                        }
+                    }
+                }
+                let plain = (args.len() - spread as usize) as u8;
+                self.chunk.push(Op::CallMethodSpread(plain, spread));
+                return Ok(());
+            }
             for argument in args {
                 match argument {
                     Argument::Expr(argument) => self.expression(argument)?,
@@ -1919,10 +1976,9 @@ impl Compiler {
 
     fn update(&mut self, op: UpdateOp, prefix: bool, arg: &Expr) -> Result<(), JsError> {
         let step = match op {
-            UpdateOp::Inc => Op::Add,
-            UpdateOp::Dec => Op::Sub,
+            UpdateOp::Inc => Op::Inc,
+            UpdateOp::Dec => Op::Dec,
         };
-        let one = self.chunk.number(1.0);
         let old_slot = self.temporary();
         let new_slot = self.temporary();
 
@@ -1930,7 +1986,6 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(old_slot));
         self.chunk.push(Op::Pop);
         self.chunk.push(Op::GetLocal(old_slot));
-        self.chunk.push(Op::Const(one));
         self.chunk.push(step);
         self.chunk.push(Op::SetLocal(new_slot));
         self.chunk.push(Op::Pop);

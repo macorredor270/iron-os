@@ -29,6 +29,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(Rc<i128>),
     Str(Rc<str>),
     Object(ObjId),
 }
@@ -886,6 +887,7 @@ impl Value {
             Value::Undefined | Value::Null | Value::Tdz => false,
             Value::Bool(value) => *value,
             Value::Number(value) => *value != 0.0 && !value.is_nan(),
+            Value::BigInt(value) => **value != 0,
             Value::Str(value) => !value.is_empty(),
             Value::Object(_) => true,
         }
@@ -898,6 +900,7 @@ impl Value {
             Value::Null => "object",
             Value::Bool(_) => "boolean",
             Value::Number(_) => "number",
+            Value::BigInt(_) => "bigint",
             Value::Str(_) => "string",
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Function { .. }) | Some(Object::Native { .. }) => "function",
@@ -913,6 +916,11 @@ impl Value {
             Value::Null => Ok(0.0),
             Value::Bool(value) => Ok(if *value { 1.0 } else { 0.0 }),
             Value::Number(value) => Ok(*value),
+            Value::BigInt(_) => Err(JsError::new(
+                "TypeError: cannot convert a BigInt to a number",
+                0,
+                0,
+            )),
             Value::Str(value) => Ok(string_to_number(value)),
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Date { time }) => Ok(*time),
@@ -936,6 +944,7 @@ impl Value {
             Value::Null => String::from("null"),
             Value::Bool(value) => String::from(if *value { "true" } else { "false" }),
             Value::Number(value) => number_to_string(*value),
+            Value::BigInt(value) => value.to_string(),
             Value::Str(value) => value.to_string(),
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Symbol { description, .. }) => {
@@ -1178,6 +1187,25 @@ fn scale_by_power_of_ten(value: f64, exponent: i32) -> f64 {
     }
 }
 
+/// How two values order when at least one is a BigInt; `None` if they do not
+/// (`NaN`, or text that is not an integer).
+pub(crate) fn big_order(
+    left: &Value,
+    right: &Value,
+    heap: &Heap,
+) -> Result<Option<core::cmp::Ordering>, JsError> {
+    use crate::bigint::{compare_number, parse};
+    Ok(match (left, right) {
+        (Value::BigInt(a), Value::BigInt(b)) => Some(a.cmp(b)),
+        (Value::BigInt(a), Value::Str(_) | Value::Object(_)) => {
+            parse(&right.to_js_string(heap)).map(|b| (**a).cmp(&b))
+        }
+        (Value::BigInt(a), _) => compare_number(**a, right.to_number(heap)?),
+        (_, Value::BigInt(_)) => big_order(right, left, heap)?.map(|order| order.reverse()),
+        _ => None,
+    })
+}
+
 /// `a === b`.
 pub fn strict_equals(left: &Value, right: &Value) -> bool {
     match (left, right) {
@@ -1185,6 +1213,7 @@ pub fn strict_equals(left: &Value, right: &Value) -> bool {
         (Value::Null, Value::Null) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Number(a), Value::Number(b)) => a == b,
+        (Value::BigInt(a), Value::BigInt(b)) => a == b,
         (Value::Str(a), Value::Str(b)) => a == b,
         (Value::Object(a), Value::Object(b)) => a == b,
         _ => false,
@@ -1194,6 +1223,11 @@ pub fn strict_equals(left: &Value, right: &Value) -> bool {
 /// `a == b`, with the coercions the language performs.
 pub fn loose_equals(left: &Value, right: &Value, heap: &Heap) -> Result<bool, JsError> {
     match (left, right) {
+        (Value::BigInt(_), Value::Undefined | Value::Null)
+        | (Value::Undefined | Value::Null, Value::BigInt(_)) => Ok(false),
+        (Value::BigInt(_), _) | (_, Value::BigInt(_)) => {
+            Ok(big_order(left, right, heap)?.is_some_and(|order| order.is_eq()))
+        }
         (Value::Undefined, Value::Undefined) => Ok(true),
         (Value::Null, Value::Null) => Ok(true),
         (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => Ok(true),

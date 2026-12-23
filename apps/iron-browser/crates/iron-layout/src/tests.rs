@@ -807,3 +807,116 @@ fn rowspan_keeps_later_cells_in_their_columns() {
         "the second row continues after the spanned cell"
     );
 }
+
+#[test]
+fn generated_content_and_translate_reach_layout() {
+    let doc = iron_html_like("<div class=\"a\">mid</div><div class=\"b\">side</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block; width: 100px } .a::before { content: 'pre ' } \
+         .b { transform: translateX(-100%) }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("pre"), "{dump}");
+    assert!(dump.contains("-100"), "{dump}");
+}
+
+#[test]
+fn generated_boxes_have_size_without_content() {
+    let doc = iron_html_like("<div class=\"a\">x</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } .a::after { content: ''; display: block; height: 37px }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("37"), "{dump}");
+}
+
+#[test]
+fn transform_moves_and_scales_positioned_boxes() {
+    let doc = iron_html_like("<div class=\"a\">x</div>");
+    let sheet = parse_stylesheet(
+        ".a { position: absolute; left: 0; top: 0; width: 100px; height: 40px; \
+         transform: translateX(-100%) scale(0.5) }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("-75") && dump.contains("50"), "{dump}");
+}
+
+#[test]
+fn max_width_order_and_flex_limits() {
+    let doc =
+        iron_html_like("<div class=\"f\"><div class=\"a\">a</div><div class=\"b\">b</div></div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } .f { display: flex; max-width: 300px } \
+         .a { flex: 1; max-width: 73px; order: 2 } .b { flex: 1 }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("300") && dump.contains("73"), "{dump}");
+    assert!(dump.find(".b>") < dump.find(".a>"), "{dump}");
+}
+
+#[test]
+fn border_box_sizes_include_padding_and_border() {
+    let doc = iron_html_like("<div class=\"a\">x</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block; box-sizing: border-box; width: 200px; padding: 13px; \
+         border: 2px solid red; height: 70px }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("200") && !dump.contains("230"), "{dump}");
+}
+
+#[test]
+fn sticky_and_fixed_follow_the_scroll() {
+    let doc =
+        iron_html_like("<div class=\"p\"><div class=\"s\">s</div><div class=\"t\">t</div></div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } .t { height: 500px } .s { position: sticky; top: 0 }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let page = layout(&doc, &styles, 800, 100);
+    assert!(page.follows_scroll());
+    let top = |l: &Layout| l.box_areas().iter().map(|a| a.1.y).max();
+    assert!(top(&page.scrolled(200)) >= Some(200));
+}
+
+#[test]
+fn flex_shares_again_after_clamping() {
+    let doc =
+        iron_html_like("<div class=\"f\"><div class=\"a\">a</div><div class=\"b\">b</div></div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } .f { display: flex; width: 400px; height: 90% } \
+         .a { flex: 1 1 0; max-width: 53px } .b { flex: 1 1 0 }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("347"), "{dump}");
+}
+
+#[test]
+fn inline_block_pseudo_has_a_box() {
+    let doc = iron_html_like("<div class=\"a\">x</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } \
+         .a::before { content: ''; display: inline-block; width: 43px; height: 29px }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("43") && dump.contains("29"), "{dump}");
+}
+
+#[test]
+fn overflowing_text_ends_in_an_ellipsis() {
+    let doc = iron_html_like("<div>abcdefghijklmnopqrstuvwxyz</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block; width: 80px; overflow: hidden; white-space: nowrap; \
+         text-overflow: ellipsis }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("...") && !dump.contains("xyz"), "{dump}");
+}

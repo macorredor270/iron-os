@@ -307,3 +307,104 @@ fn function_constructor_and_prototype() {
         )
         .unwrap();
 }
+
+#[test]
+fn functions_see_siblings_declared_later() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "(function () { function a() { return b() } if (a() !== 1) throw 'a';\
+             function b() { return 1 } })();\
+             (function () { function f() { return new K().v + g() }\
+             class K { constructor() { this.v = 1 } } { function g() { return 1 } }\
+             if (f() !== 2) throw 'block'; })();",
+        )
+        .unwrap();
+}
+
+#[test]
+fn super_spread_and_object_rest() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "class A { constructor(a, b) { this.s = a + b } }\
+             class B extends A { constructor(...x) { super(...x) } }\
+             if (new B(1, 2).s !== 3) throw 'super';\
+             var {a, ...r} = {a: 1, b: 2}; if (r.b !== 2 || 'a' in r) throw 'rest';",
+        )
+        .unwrap();
+}
+
+#[test]
+fn object_is() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval("if (!Object.is(NaN, NaN) || Object.is(0, -0) || !Object.is('a', 'a')) throw 1;")
+        .unwrap();
+}
+
+#[test]
+fn array_likes_and_iterables() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "var o = {length: 0}; [].push.call(o, 5); if (o.length !== 1 || o[0] !== 5) throw 1;\
+             var r = []; r.push.apply(r, {0: 1, length: 1}); if (r.length !== 1) throw 2;\
+             if (Object.prototype.toString.call([]) !== '[object Array]') throw 3;\
+             var [p, q] = new Set([1, 2]); if (q !== 2) throw 4;",
+        )
+        .unwrap();
+}
+
+#[test]
+fn big_ints_are_their_own_type() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    let value = engine
+        .eval(
+            "var h = 0xcbf29ce484222325n; h = BigInt.asUintN(64, (h ^ 97n) * 0x100000001b3n);\
+             var i = 1n; i++; var bad; try { 1n + 1 } catch (e) { bad = 'mixed' }\
+             var big; try { 2n ** 200n } catch (e) { big = 'large' }\
+             [h.toString(16), typeof i, i, -7n / 2n, -7n % 2n, 1n == 1, 1n === 1, 2n > 1.5,\
+              '10' == 10n, BigInt.asIntN(8, 255n), Number(5n), `${1n << 4n}`, !0n, bad, big].join()",
+        )
+        .unwrap();
+    assert_eq!(
+        value.to_js_string(engine.heap()),
+        "af63dc4c8601ec8c,bigint,2,-3,-1,true,false,true,true,-1,5,16,true,mixed,large"
+    );
+}
+
+#[test]
+fn array_iterators_and_to_string_tags() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    let value = engine
+        .eval(
+            "var it = ['a', 'b'].entries(); var first = it.next().value.join();\
+             var t = Object.prototype.toString;\
+             [first, it.next().done, Array.from([7, 8].keys()).join(), [...[5].values()][0],\
+              t.call(null), t.call(undefined), t.call(1), t.call('s')].join('|')",
+        )
+        .unwrap();
+    assert_eq!(
+        value.to_js_string(engine.heap()),
+        "0,a|false|0,1|5|[object Null]|[object Undefined]|[object Number]|[object String]"
+    );
+}
