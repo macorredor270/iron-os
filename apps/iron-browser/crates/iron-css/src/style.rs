@@ -338,6 +338,8 @@ pub struct ComputedStyle {
     pub clip_text: bool,
     /// `list-style: none` (inherited).
     pub no_marker: bool,
+    /// `appearance: none`: a control shows none of its own glyphs.
+    pub no_appearance: bool,
     /// `clear`: 1 left, 2 right, 3 both.
     pub clear: u8,
     /// `border-collapse: collapse` (inherited).
@@ -476,6 +478,7 @@ impl ComputedStyle {
         mask: None,
         clip_text: false,
         no_marker: false,
+        no_appearance: false,
         clear: 0,
         border_collapse: false,
         more_animations: [Timing::NONE; 2],

@@ -308,11 +308,10 @@ pub fn present(dom: &mut Document, forms: &[Form], loaded: &dyn Fn(NodeId) -> bo
     present_images(dom, loaded);
 }
 
-/// Like [`present`], for the graphical view: each control becomes
-/// `<a href="iron-form:F:C">` around an `<iron-field>`, `<iron-button>`,
-/// `<iron-check>` or `<iron-radio>` element that keeps the control's `id`,
-/// `class` and `style` (so the page's CSS sizes it) and is drawn by the
-/// user-agent style as a real widget. `editing` is the control being typed
+/// Like [`present`], for the graphical view: each control keeps its element,
+/// so the page's selectors style it, and gets `href="iron-form:F:C"` to be
+/// clicked and focused like a link. What a widget draws (value, placeholder,
+/// tick, arrow) becomes its children. `editing` is the control being typed
 /// into, with its current text.
 pub fn present_widgets(
     dom: &mut Document,
@@ -320,6 +319,18 @@ pub fn present_widgets(
     loaded: &dyn Fn(NodeId) -> bool,
     editing: Option<(usize, usize, &str)>,
 ) {
+    // Selectors compare `type` in lower case.
+    for id in dom.descendants(Document::ROOT) {
+        let Some(e) = dom.element(id).filter(|e| e.tag == "input") else {
+            continue;
+        };
+        if let Some(kind) = e.attr("type").map(str::to_ascii_lowercase) {
+            if kind == "file" {
+                dom.append_text(id, "Seleccionar archivo");
+            }
+            set_attr(dom, id, "type", Some(&kind));
+        }
+    }
     for (f, form) in forms.iter().enumerate() {
         for (c, control) in form.controls.iter().enumerate() {
             if control.kind == Kind::Hidden {
@@ -329,84 +340,29 @@ pub fn present_widgets(
             let typed = editing
                 .filter(|&(ef, ec, _)| (ef, ec) == (f, c))
                 .map(|(_, _, text)| text);
-            widget(dom, control, format!("{SCHEME}{f}:{c}"), typed);
+            widget(dom, control, &format!("{SCHEME}{f}:{c}"), typed);
         }
     }
     present_images(dom, loaded);
 }
 
-fn widget(dom: &mut Document, control: &Control, href: String, typed: Option<&str>) {
-    let id = control.node;
-    let original = dom.element(id).cloned();
-    let keep = |name: &str| {
-        original
-            .as_ref()
-            .and_then(|e| e.attr(name))
-            .map(|v| Attribute {
-                name: String::from(name),
-                value: String::from(v),
-            })
-    };
-    let mut attributes: Vec<Attribute> = ["id", "class", "style"]
+/// Appends a `tag` element holding `text` to `parent`.
+fn part(
+    dom: &mut Document,
+    parent: NodeId,
+    tag: &str,
+    style: Option<String>,
+    text: &str,
+) -> NodeId {
+    let attributes = style
+        .map(|value| Attribute {
+            name: String::from("style"),
+            value,
+        })
         .into_iter()
-        .filter_map(&keep)
         .collect();
-    let placeholder = original
-        .as_ref()
-        .and_then(|e| e.attr("placeholder"))
-        .unwrap_or("")
-        .to_string();
-    let (tag, text) = match &control.kind {
-        Kind::Text | Kind::Password | Kind::TextArea => {
-            attributes.push(Attribute {
-                name: String::from("size"),
-                value: control.size.to_string(),
-            });
-            let value = typed.unwrap_or(&control.value);
-            let shown: String = if control.kind == Kind::Password {
-                value.chars().map(|_| '•').collect()
-            } else {
-                value
-                    .chars()
-                    .map(|c| if c == '\n' { ' ' } else { c })
-                    .collect()
-            };
-            ("iron-field", shown)
-        }
-        Kind::Submit | Kind::Button => {
-            let v = control.caption.as_deref().unwrap_or(&control.value).trim();
-            (
-                "iron-button",
-                String::from(if v.is_empty() { "Enviar" } else { v }),
-            )
-        }
-        Kind::Checkbox => (
-            "iron-check",
-            String::from(if control.checked { "✓" } else { "" }),
-        ),
-        Kind::Radio => (
-            "iron-radio",
-            String::from(if control.checked { "•" } else { "" }),
-        ),
-        Kind::Select(_) => {
-            let label = control.label();
-            let label = label.trim_start_matches('[').trim_end_matches(" v]");
-            ("iron-button", format!("{label}  ▾"))
-        }
-        Kind::Hidden => return,
-    };
-    let node = dom.node_mut(id);
-    node.children.clear();
-    node.kind = NodeKind::Element(ElementData {
-        tag: String::from("a"),
-        attributes: alloc::vec![Attribute {
-            name: String::from("href"),
-            value: href,
-        }],
-        ..ElementData::default()
-    });
-    let w = dom.append(
-        id,
+    let id = dom.append(
+        parent,
         NodeKind::Element(ElementData {
             tag: String::from(tag),
             attributes,
@@ -414,31 +370,92 @@ fn widget(dom: &mut Document, control: &Control, href: String, typed: Option<&st
         }),
     );
     if !text.is_empty() {
-        dom.append(w, NodeKind::Text(text));
-    } else if typed.is_none() && !placeholder.is_empty() {
-        let p = dom.append(
-            w,
-            NodeKind::Element(ElementData {
-                tag: String::from("iron-placeholder"),
-                attributes: Vec::new(),
-                ..ElementData::default()
-            }),
-        );
-        dom.append(p, NodeKind::Text(placeholder));
-    } else if typed.is_none() {
-        // Keeps one line of height in an empty field or box.
-        dom.append(w, NodeKind::Text(String::from("\u{a0}")));
+        dom.append(id, NodeKind::Text(String::from(text)));
     }
-    if typed.is_some() {
-        let caret = dom.append(
-            w,
-            NodeKind::Element(ElementData {
-                tag: String::from("iron-caret"),
-                attributes: Vec::new(),
-                ..ElementData::default()
-            }),
-        );
-        dom.append(caret, NodeKind::Text(String::from("│")));
+    id
+}
+
+fn widget(dom: &mut Document, control: &Control, href: &str, typed: Option<&str>) {
+    let id = control.node;
+    set_attr(dom, id, "href", Some(href));
+    let Some(e) = dom.element(id) else { return };
+    // A `<button>` draws its own children.
+    if e.tag == "button" {
+        return;
+    }
+    let (tag, input) = (e.tag.clone(), attr(e, "type"));
+    let placeholder = attr(e, "placeholder");
+    let number = |name, fallback: f64| {
+        let n = e.attr(name).and_then(|v| v.trim().parse::<f64>().ok());
+        n.filter(|n| n.is_finite()).unwrap_or(fallback)
+    };
+    let (min, max) = (number("min", 0.0), number("max", 100.0));
+    let alt = attr(e, "alt");
+    dom.node_mut(id).children.clear();
+    match &control.kind {
+        Kind::Text if input == "range" => {
+            let at = control.value.trim().parse::<f64>().ok();
+            let at = at.filter(|n| n.is_finite()).unwrap_or((min + max) / 2.0);
+            let share = if max > min {
+                ((at - min) / (max - min)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (percent, back) = ((share * 100.0) as i32, (share * 14.0) as i32);
+            part(dom, id, "iron-track", None, "");
+            let style = format!("margin-left:calc({percent}% - {back}px)");
+            part(dom, id, "iron-thumb", Some(style), "");
+        }
+        Kind::Text | Kind::Password | Kind::TextArea => {
+            let value = typed.unwrap_or(&control.value);
+            set_attr(dom, id, "value", Some(value));
+            let shown: String = match control.kind {
+                Kind::Password => value.chars().map(|_| '•').collect(),
+                Kind::TextArea => String::from(value),
+                _ => value.chars().filter(|&c| c != '\n').collect(),
+            };
+            if !shown.is_empty() {
+                dom.append_text(id, &shown);
+            } else if typed.is_none() && !placeholder.is_empty() {
+                part(dom, id, "iron-placeholder", None, &placeholder);
+            } else if typed.is_none() && tag == "input" {
+                // Keeps one line of height in an empty field.
+                dom.append_text(id, "\u{a0}");
+            }
+            if typed.is_some() {
+                set_attr(dom, id, "iron-focus", Some(""));
+                part(dom, id, "iron-caret", None, "│");
+            }
+        }
+        Kind::Submit | Kind::Button => {
+            let text = match control.value.as_str() {
+                "" if input == "submit" => "Enviar",
+                "" if input == "image" => &alt,
+                value => value,
+            };
+            if !text.is_empty() {
+                dom.append_text(id, text);
+            }
+        }
+        Kind::Checkbox | Kind::Radio => {
+            set_attr(dom, id, "checked", control.checked.then_some(""));
+            if control.checked {
+                let mark = if control.kind == Kind::Radio {
+                    "•"
+                } else {
+                    "✓"
+                };
+                part(dom, id, "iron-mark", None, mark);
+            }
+        }
+        Kind::Select(options) => {
+            let chosen = options.iter().find(|(v, _)| *v == control.value);
+            if let Some((_, label)) = chosen.or(options.first()) {
+                dom.append_text(id, label);
+            }
+            part(dom, id, "iron-mark", None, "▾");
+        }
+        Kind::Hidden => {}
     }
 }
 
@@ -564,53 +581,26 @@ mod tests {
     }
 
     #[test]
-    fn graphical_presentation_draws_widgets() {
-        let html = "<form><input name=q class=lst placeholder='Busca'><input type=password \
-            name=p value=abc><input type=checkbox name=c checked><input type=submit value=Ir>\
-            </form>";
+    fn graphical_presentation_keeps_the_page_elements() {
+        let html = "<form><input name=q class=lst placeholder='Busca'><input type=PASSWORD \
+            name=p value=abc><input type=checkbox name=c checked><input type=submit>\
+            <button><svg></svg></button></form>";
         let dom = iron_html::parse(html).unwrap();
         let forms = extract(&dom);
         let widgets = |editing| {
             let mut d = dom.clone();
             present_widgets(&mut d, &forms, &|_| false, editing);
-            let mut found = Vec::new();
-            for id in d.descendants(Document::ROOT) {
-                if let Some(e) = d.element(id)
-                    && e.tag.starts_with("iron-")
-                {
-                    found.push((String::from(e.tag.as_str()), d.text_content(id)));
-                }
-            }
-            (d, found)
+            forms[0]
+                .controls
+                .iter()
+                .map(|c| {
+                    let e = d.element(c.node()).unwrap();
+                    assert!(e.attr("href").is_some_and(|h| h.starts_with(SCHEME)));
+                    d.text_content(c.node())
+                })
+                .collect::<Vec<_>>()
         };
-        let (d, found) = widgets(None);
-        let tags: Vec<&str> = found.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(
-            tags,
-            [
-                "iron-field",
-                "iron-placeholder",
-                "iron-field",
-                "iron-check",
-                "iron-button"
-            ]
-        );
-        assert_eq!(found[0].1, "Busca");
-        assert_eq!(found[2].1, "•••");
-        assert_eq!(found[3].1, "✓");
-        assert_eq!(found[4].1, "Ir");
-        // The page's class stays on the widget, inside the control link.
-        let field = d
-            .descendants(Document::ROOT)
-            .into_iter()
-            .find(|&id| d.element(id).is_some_and(|e| e.tag == "iron-field"))
-            .unwrap();
-        assert_eq!(d.element(field).unwrap().attr("class"), Some("lst"));
-        let link = d.element(d.parent(field).unwrap()).unwrap();
-        assert_eq!(link.attr("href"), Some("iron-form:0:0"));
-        // While typing, the text and a caret replace the placeholder.
-        let (_, found) = widgets(Some((0, 0, "pan")));
-        assert_eq!(found[0].1, "pan│");
-        assert_eq!(found[1].0, "iron-caret");
+        assert_eq!(widgets(None), ["Busca", "•••", "✓", "Enviar", ""]);
+        assert_eq!(widgets(Some((0, 0, "pan")))[0], "pan│");
     }
 }

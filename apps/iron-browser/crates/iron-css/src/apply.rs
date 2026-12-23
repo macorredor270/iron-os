@@ -520,6 +520,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "animation-iteration-count",
     "animation-name",
     "animation-timing-function",
+    "appearance",
     "aspect-ratio",
     "background",
     "background-clip",
@@ -1026,6 +1027,7 @@ fn set(
         "clip" | "clip-path" => style.clipped_away = clips_everything(lower),
         "list-style" | "list-style-type" => style.no_marker = list.contains(&"none"),
         "border-collapse" => style.border_collapse = lower == "collapse",
+        "appearance" => style.no_appearance = lower == "none",
         "clear" => {
             style.clear = match lower {
                 "left" | "inline-start" => 1,
@@ -1218,6 +1220,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         }
         "float" => copy!(float),
         "clear" => copy!(clear),
+        "appearance" => copy!(no_appearance),
         "visibility" => copy!(visible),
         "opacity" => copy!(opacity),
         "flex-direction" => {
