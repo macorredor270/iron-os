@@ -5,6 +5,7 @@ All notable changes to IRON OS. Dates are UTC.
 ## [Unreleased]
 
 ### Security
+- Networking: constant-time ECDHE over P-256/P-384 via HelloRetryRequest; non-blocking WebSocket answer, binary send and bufferedAmount; TCP congestion control and patient zero-window probing; DHCP lease renewal and expiry.
 
 - Networking: the HTTP cache and TLS tickets are partitioned by the top-level page, TLS 1.3 HelloRetryRequest, send timeouts, and the state behind a JavaScript `WebSocket` (not yet bound to scripts).
 - Networking: TLS 1.3 session resumption (PSK with ECDHE, no early data), iPAddress certificate names, DNS cache, `Expires` in the HTTP cache (now used only when the page's origin is set) and non-blocking WebSocket receive.

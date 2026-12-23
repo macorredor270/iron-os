@@ -670,6 +670,11 @@ struct Tcp {
     retries: u32,
     /// Consecutive duplicate ACKs; the third one triggers a fast retransmit.
     dup_acks: u32,
+    /// Congestion window and slow-start threshold, in bytes (RFC 5681).
+    // shortcut: no NewReno partial-ACK recovery or fast-recovery inflation;
+    // add them if lossy links show one timeout per lost segment.
+    cwnd: usize,
+    ssthresh: usize,
     /// The peer advertised SACK and we may send SACK blocks.
     sack_permitted: bool,
     /// Ranges the peer reports as received, absolute sequence numbers.
@@ -908,6 +913,17 @@ pub enum Kind {
 
 const ARP_MAX: usize = 64;
 
+/// Renews at half the lease; an infinite lease (all ones) never does.
+fn dhcp_bound(xid: u32, now: u64, lease: u32) -> Dhcp {
+    let ms = u64::from(lease) * 1000;
+    let (renew, expire) = if lease == u32::MAX {
+        (u64::MAX, u64::MAX)
+    } else {
+        (now + (ms / 2).max(1000), now + ms.max(2000))
+    };
+    Dhcp::Bound { xid, renew, expire }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dhcp {
     Idle,
@@ -916,6 +932,11 @@ enum Dhcp {
         next: u64,
         tries: u32,
     },
+    Bound {
+        xid: u32,
+        renew: u64,
+        expire: u64,
+    },
     Requesting {
         xid: u32,
         offered: Ip,
@@ -923,7 +944,6 @@ enum Dhcp {
         next: u64,
         tries: u32,
     },
-    Bound,
 }
 
 struct Stack {
@@ -1761,6 +1781,8 @@ impl Stack {
                     retransmit_at: now + 1000,
                     retries: 0,
                     dup_acks: 0,
+                    cwnd: 10 * MSS,
+                    ssthresh: usize::MAX,
                     sack_permitted: peer_sack,
                     sacked: Vec::new(),
                     syn_acked: false,
@@ -1857,6 +1879,12 @@ impl Stack {
                         t.snd_una = ack;
                         t.retries = 0;
                         t.dup_acks = 0;
+                        let grow = if t.cwnd < t.ssthresh {
+                            (acked as usize).min(MSS)
+                        } else {
+                            (MSS * MSS / t.cwnd).max(1)
+                        };
+                        t.cwnd = (t.cwnd + grow).min(1 << 20);
                         t.sacked
                             .retain(|(_, right)| (right.wrapping_sub(ack) as i32) > 0);
                         t.retransmit_at = now + t.rto_ms;
@@ -1867,10 +1895,17 @@ impl Stack {
                         && t.note_duplicate_ack()
                     {
                         fast_retransmit = true;
+                        t.ssthresh = (in_flight as usize / 2).max(2 * MSS);
+                        t.cwnd = t.ssthresh;
                     } else {
                         t.dup_acks = 0;
                     }
                     t.snd_wnd = wnd;
+                    // A peer that answers zero-window probes is alive: keep
+                    // probing instead of timing the connection out.
+                    if wnd == 0 {
+                        t.retries = 0;
+                    }
                 }
                 // In-order data is delivered; future segments wait in the
                 // out-of-order buffer until the missing gap arrives.
@@ -1937,7 +1972,7 @@ impl Stack {
                 return;
             }
             let in_flight = t.unacked.len();
-            let window = (t.snd_wnd as usize).max(1);
+            let window = (t.snd_wnd as usize).max(1).min(t.cwnd);
             if !t.pending.is_empty() && in_flight < window {
                 let n = t.pending.len().min(MSS).min(window - in_flight);
                 let chunk: Vec<u8> = t.pending.drain(..n).collect();
@@ -2009,6 +2044,8 @@ impl Stack {
             t.rto_ms = (t.rto_ms * 2).min(16_000);
             t.retransmit_at = now + t.rto_ms;
             let una = t.snd_una;
+            t.ssthresh = (t.unacked.len() / 2).max(2 * MSS);
+            t.cwnd = MSS;
             if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
                 let flags = if t.state == TcpState::SynSent {
                     0x02
@@ -2038,6 +2075,9 @@ impl Stack {
         p[4..8].copy_from_slice(&xid.to_be_bytes());
         p[10] = 0x80; // broadcast reply
         p[28..34].copy_from_slice(&self.mac());
+        if kind == 3 && requested.is_none() {
+            p[12..16].copy_from_slice(&self.ip); // renewing: ciaddr
+        }
         p[236..240].copy_from_slice(&[99, 130, 83, 99]);
         p.extend_from_slice(&[53, 1, kind]);
         if let Some((ip, server)) = requested {
@@ -2057,6 +2097,7 @@ impl Stack {
         let xid = be32(d, 4);
         let yiaddr: Ip = d[16..20].try_into().unwrap();
         let (mut kind, mut mask, mut router, mut dns, mut server) = (0u8, None, None, None, None);
+        let mut lease = u32::MAX;
         let mut i = 240;
         while i + 1 < d.len() && d[i] != 255 {
             if d[i] == 0 {
@@ -2072,6 +2113,7 @@ impl Stack {
                 3 => router = ip(v),
                 6 => dns = ip(v),
                 54 => server = ip(v),
+                51 => lease = ip(v).map_or(u32::MAX, u32::from_be_bytes),
                 _ => {}
             }
             i += 2 + len;
@@ -2091,14 +2133,27 @@ impl Stack {
             }
             Dhcp::Requesting { xid: x, .. } if x == xid && kind == 5 => {
                 self.configure(yiaddr, mask.unwrap_or([255, 255, 255, 0]), router, dns);
-                self.dhcp = Dhcp::Bound;
+                self.dhcp = dhcp_bound(xid, now, lease);
             }
+            Dhcp::Bound { xid: x, .. } if x == xid && kind == 5 => {
+                self.dhcp = dhcp_bound(xid, now, lease);
+            }
+            Dhcp::Bound { xid: x, .. } if x == xid && kind == 6 => self.dhcp_expire(now),
             _ => {}
         }
     }
 
     fn dhcp_timer(&mut self, now: u64) {
         match self.dhcp {
+            Dhcp::Bound { expire, .. } if now >= expire => self.dhcp_expire(now),
+            Dhcp::Bound { xid, renew, expire } if now >= renew => {
+                self.dhcp = Dhcp::Bound {
+                    xid,
+                    renew: now + 60_000,
+                    expire,
+                };
+                self.dhcp_packet(3, xid, None);
+            }
             Dhcp::Discovering { xid, next, tries } if now >= next => {
                 if tries >= 4 {
                     // QEMU user networking defaults.
@@ -2144,6 +2199,17 @@ impl Stack {
             }
             _ => {}
         }
+    }
+
+    /// The lease is gone: drop the address and start over.
+    fn dhcp_expire(&mut self, now: u64) {
+        self.ip = [0; 4];
+        self.configured = false;
+        self.dhcp = Dhcp::Discovering {
+            xid: (now as u32) | 1,
+            next: now,
+            tries: 0,
+        };
     }
 
     fn configure(&mut self, ip: Ip, mask: Ip, router: Option<Ip>, dns: Option<Ip>) {
@@ -2569,6 +2635,8 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
             retransmit_at: now + 1000,
             retries: 0,
             dup_acks: 0,
+            cwnd: 10 * MSS,
+            ssthresh: usize::MAX,
             sack_permitted: false,
             sacked: Vec::new(),
             syn_acked: false,
@@ -3028,6 +3096,8 @@ mod tests {
             retransmit_at: 0,
             retries: 0,
             dup_acks: 0,
+            cwnd: 10 * MSS,
+            ssthresh: usize::MAX,
             sack_permitted: false,
             sacked: Vec::new(),
             syn_acked: true,
@@ -3060,6 +3130,24 @@ mod tests {
         assert_eq!(received(&t), b"helloworld");
         assert_eq!(t.rcv_nxt, 110);
         assert!(t.out_of_order.is_empty());
+    }
+
+    #[test]
+    fn dhcp_lease_times() {
+        assert!(
+            dhcp_bound(1, 5, 100)
+                == Dhcp::Bound {
+                    xid: 1,
+                    renew: 50_005,
+                    expire: 100_005
+                }
+        );
+        let forever = Dhcp::Bound {
+            xid: 1,
+            renew: u64::MAX,
+            expire: u64::MAX,
+        };
+        assert!(dhcp_bound(1, 5, u32::MAX) == forever);
     }
 
     #[test]
