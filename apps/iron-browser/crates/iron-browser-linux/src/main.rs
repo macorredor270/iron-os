@@ -313,6 +313,8 @@ impl LinuxLoader {
         fds.extend(waits.map(|(fd, write)| watch(fd, write)));
         let timeout = if busy || self.fetches.waits().any(|w| w.0 < 0) {
             0
+        } else if self.fetches.connecting() {
+            50 // connect deadlines do not wait for the socket
         } else if self.fetches.waits().next().is_some() {
             1000 // fetches have deadlines
         } else {
@@ -413,7 +415,28 @@ impl Loader for LinuxLoader {
             Err(e) => return Some(Err(e)),
         };
         let client = self.client.get_or_insert_with(net::client);
-        self.fetches.start(client, id, parsed);
+        self.fetches.start(client, id, parsed, None);
+        None
+    }
+
+    fn start_post(
+        &mut self,
+        id: u32,
+        url: &str,
+        post: &browser::Post,
+    ) -> Option<Result<browser::Fetched, String>> {
+        let parsed = match self.prepare(url) {
+            Ok(parsed) => parsed,
+            Err(e) => return Some(Err(e)),
+        };
+        let client = self.client.get_or_insert_with(net::client);
+        let post = (
+            post.method.clone(),
+            post.content_type.clone(),
+            post.body.clone(),
+            post.headers.clone(),
+        );
+        self.fetches.start(client, id, parsed, Some(post));
         None
     }
 
