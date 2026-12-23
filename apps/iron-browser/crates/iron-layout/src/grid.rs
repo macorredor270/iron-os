@@ -128,22 +128,41 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                         span: breadth,
                     },
                 ],
-                None => [
-                    lines(s.grid_row_start, s.grid_row_span, rows.len()),
-                    lines(s.grid_column_start, s.grid_column_span, columns.len()),
-                ],
+                None => {
+                    let [rs, re, cs, ce] = s.grid_named;
+                    let row = (s.grid_row_start, s.grid_row_span);
+                    let column = (s.grid_column_start, s.grid_column_span);
+                    let row = by_name(&grid.row_lines, [rs, re], row);
+                    let column = by_name(&grid.column_lines, [cs, ce], column);
+                    [
+                        lines(row.0, row.1, rows.len()),
+                        lines(column.0, column.1, columns.len()),
+                    ]
+                }
             }
         })
         .collect();
-    let slots = place(&places, style.grid_flow_column, rows.len(), columns.len());
+    let slots = place(
+        &places,
+        style.grid_flow_column,
+        style.grid_flow_dense,
+        rows.len(),
+        columns.len(),
+    );
     let reach = |axis: usize| {
         let ends = slots.iter().zip(&places);
         ends.map(|(slot, place)| slot[axis] + place[axis].span)
             .max()
             .unwrap_or(0)
     };
-    rows.resize(rows.len().max(reach(0)), GridTrack::AUTO);
-    columns.resize(columns.len().max(reach(1)).max(1), GridTrack::AUTO);
+    let extend = |tracks: &mut Vec<GridTrack>, auto: &[GridTrack], count: usize| {
+        let more = count.saturating_sub(tracks.len());
+        let auto = if auto.is_empty() { &[GridTrack::AUTO] } else { auto };
+        tracks.extend(auto.iter().cycle().take(more));
+    };
+    let (below, right) = (reach(0), reach(1).max(1));
+    extend(&mut rows, &grid.auto_rows, below);
+    extend(&mut columns, &grid.auto_columns, right);
 
     // Columns.
     let by_content = columns
@@ -539,10 +558,29 @@ fn named_area(style: &ComputedStyle, hash: u32) -> Option<(usize, usize, usize, 
     found.map(|(top, left, bottom, right)| (top, left, bottom - top + 1, right - left + 1))
 }
 
+/// `start` and `span` with the line names that exist in `lines` applied.
+fn by_name(lines: &[(u32, u8, u8)], names: [u32; 2], numbers: (u8, u8)) -> (u8, u8) {
+    let find = |name: u32, side: u8| {
+        let found = |side| lines.iter().find(|l| name != 0 && l.0 == name && l.2 == side);
+        found(side).or_else(|| found(0)).map(|l| l.1)
+    };
+    let start = find(names[0], 1).or((numbers.0 > 0).then_some(numbers.0));
+    match (start, find(names[1], 2)) {
+        (Some(start), Some(end)) => (start, end.saturating_sub(start).max(1)),
+        (None, Some(end)) => (end.saturating_sub(numbers.1).max(1), numbers.1),
+        (start, None) => (start.unwrap_or(0), numbers.1),
+    }
+}
+
 /// The first row and column of each item. Items that asked for a cell get it;
 /// the rest follow one another along the flow, skipping what is taken.
-// shortcut: `dense` is not honoured; keep a second cursor per item size for it.
-fn place(places: &[[Lines; 2]], by_column: bool, rows: usize, columns: usize) -> Vec<[usize; 2]> {
+fn place(
+    places: &[[Lines; 2]],
+    by_column: bool,
+    dense: bool,
+    rows: usize,
+    columns: usize,
+) -> Vec<[usize; 2]> {
     // `major` is the axis the grid grows along, `minor` the one that wraps.
     let (major, minor) = if by_column { (1, 0) } else { (0, 1) };
     let most = if by_column { MAX_TRACKS } else { MAX_ROWS };
@@ -591,7 +629,8 @@ fn place(places: &[[Lines; 2]], by_column: bool, rows: usize, columns: usize) ->
             continue;
         }
         let last = most - place[major].span.min(most);
-        let mut at = cursor;
+        // `dense` looks again from the start for a hole.
+        let mut at = if dense { [0, 0] } else { cursor };
         if let Some(b) = place[minor].start {
             at[0] += usize::from(b < at[1]);
             at[1] = b;
@@ -616,4 +655,16 @@ fn place(places: &[[Lines; 2]], by_column: bool, rows: usize, columns: usize) ->
             if by_column { [at[1], at[0]] } else { at }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::by_name;
+
+    #[test]
+    fn a_name_spans_from_its_start_to_its_end_line() {
+        let lines = [(7, 2, 1), (7, 5, 2)];
+        assert_eq!(by_name(&lines, [7, 7], (0, 1)), (2, 3));
+        assert_eq!(by_name(&lines, [0, 0], (4, 2)), (4, 2));
+    }
 }

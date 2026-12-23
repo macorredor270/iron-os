@@ -250,6 +250,12 @@ pub struct GridTemplate {
     pub area_cells: [[u8; MAX_AREAS]; MAX_AREAS],
     pub area_rows: u8,
     pub area_cols: u8,
+    /// Named lines as (hash, line, side), see `line_names`.
+    pub column_lines: Vec<(u32, u8, u8)>,
+    pub row_lines: Vec<(u32, u8, u8)>,
+    /// `grid-auto-columns` / `-rows`: the sizes of implicit tracks.
+    pub auto_columns: Vec<GridTrack>,
+    pub auto_rows: Vec<GridTrack>,
 }
 
 impl GridTemplate {
@@ -264,6 +270,10 @@ impl GridTemplate {
         area_cells: [[0; MAX_AREAS]; MAX_AREAS],
         area_rows: 0,
         area_cols: 0,
+        column_lines: Vec::new(),
+        row_lines: Vec::new(),
+        auto_columns: Vec::new(),
+        auto_rows: Vec::new(),
     };
 }
 
@@ -343,6 +353,9 @@ pub struct ComputedStyle {
     pub grid_flow_column: bool,
     /// `grid-area: <name>`: hash of the requested area (0: none).
     pub grid_area_name: u32,
+    /// Line names asked for: row start and end, column start and end.
+    pub grid_named: [u32; 4],
+    pub grid_flow_dense: bool,
     pub vertical_align: VerticalAlign,
     /// `border-spacing` in px (inherited; one value for both axes).
     pub border_spacing: i32,
@@ -464,6 +477,8 @@ impl ComputedStyle {
         grid_row_span: 1,
         grid_flow_column: false,
         grid_area_name: 0,
+        grid_named: [0; 4],
+        grid_flow_dense: false,
         vertical_align: VerticalAlign::Baseline,
         border_spacing: 0,
         position: Position::Static,

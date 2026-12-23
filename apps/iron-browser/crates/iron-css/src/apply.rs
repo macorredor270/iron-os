@@ -9,6 +9,7 @@ use crate::background::{apply_layers, parse_position};
 use crate::color::{Color, parse_color};
 use crate::grid::{
     MAX_TRACKS, area_name, parse_grid_area, parse_grid_areas, parse_grid_placement,
+    line_names, parse_named_placement,
     parse_grid_tracks,
 };
 use crate::style::{
@@ -370,6 +371,7 @@ fn set_rows(style: &mut ComputedStyle, value: &str, em: i32) {
     let (tracks, _) = parse_grid_tracks(value, em);
     let count = tracks.len().min(MAX_TRACKS);
     let grid = style.grid_mut();
+    grid.row_lines = line_names(value, em);
     grid.rows = [GridTrack::AUTO; MAX_TRACKS];
     grid.rows[..count].copy_from_slice(&tracks[..count]);
     grid.row_count = (count as u8).max(grid.area_rows);
@@ -380,6 +382,7 @@ fn set_columns(style: &mut ComputedStyle, value: &str, em: i32) {
     let count = tracks.len().min(MAX_TRACKS);
     let grid = style.grid_mut();
     grid.auto_repeat = auto;
+    grid.column_lines = line_names(value, em);
     grid.columns = [GridTrack::AUTO; MAX_TRACKS];
     grid.columns[..count].copy_from_slice(&tracks[..count]);
     grid.column_count = (count as u8).max(grid.area_cols);
@@ -475,7 +478,9 @@ const KNOWN: &[&str] = &[
     "gap",
     "grid",
     "grid-area",
+    "grid-auto-columns",
     "grid-auto-flow",
+    "grid-auto-rows",
     "grid-column",
     "grid-column-end",
     "grid-column-gap",
@@ -611,9 +616,22 @@ fn set(
         "grid-template-areas" => set_areas(style, value),
         "grid-template" | "grid" => set_template(style, value, em),
         "grid-column" => {
-            (style.grid_column_start, style.grid_column_span) = parse_grid_placement(lower)?;
+            let ((start, span), names) = parse_named_placement(lower)?;
+            (style.grid_column_start, style.grid_column_span) = (start, span);
+            style.grid_named[2..].copy_from_slice(&names);
         }
-        "grid-row" => (style.grid_row_start, style.grid_row_span) = parse_grid_placement(lower)?,
+        "grid-row" => {
+            let ((start, span), names) = parse_named_placement(lower)?;
+            (style.grid_row_start, style.grid_row_span) = (start, span);
+            style.grid_named[..2].copy_from_slice(&names);
+        }
+        "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end"
+            if area_name(lower).is_some() =>
+        {
+            let axis = if name.starts_with("grid-row") { 0 } else { 2 };
+            let side = usize::from(name.ends_with("-end"));
+            style.grid_named[axis + side] = area_name(lower)?;
+        }
         "grid-column-start" | "grid-row-start" => {
             let (start, span) = parse_grid_placement(lower)?;
             let (at, length) = if name == "grid-row-start" {
@@ -644,15 +662,22 @@ fn set(
                 (_, None) => return None,
             };
         }
-        "grid-auto-flow" => style.grid_flow_column = list.contains(&"column"),
+        "grid-auto-flow" => {
+            style.grid_flow_column = list.contains(&"column");
+            style.grid_flow_dense = list.contains(&"dense");
+        }
+        "grid-auto-columns" => style.grid_mut().auto_columns = parse_grid_tracks(value, em).0,
+        "grid-auto-rows" => style.grid_mut().auto_rows = parse_grid_tracks(value, em).0,
         "grid-area" => {
             if let Some(hash) = area_name(value) {
                 style.grid_area_name = hash;
+                style.grid_named = [hash; 4];
             } else {
                 let (row, column) = parse_grid_area(lower)?;
                 (style.grid_row_start, style.grid_row_span) = row;
                 (style.grid_column_start, style.grid_column_span) = column;
                 style.grid_area_name = 0;
+                style.grid_named = [0; 4];
             }
         }
         "color" => style.color = parse_color(value)?,
@@ -1037,17 +1062,26 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "bottom" => style.offsets[2] = source.offsets[2],
         "left" => style.offsets[3] = source.offsets[3],
         "z-index" => copy!(z_index),
-        "grid-auto-flow" => copy!(grid_flow_column),
+        "grid-auto-flow" => copy!(grid_flow_column, grid_flow_dense),
+        "grid-auto-columns" => {
+            let tracks = source.grid().auto_columns.clone();
+            style.grid_mut().auto_columns = tracks;
+        }
+        "grid-auto-rows" => {
+            let tracks = source.grid().auto_rows.clone();
+            style.grid_mut().auto_rows = tracks;
+        }
         "grid-area" => copy!(
             grid_row_start,
             grid_row_span,
             grid_column_start,
             grid_column_span,
-            grid_area_name
+            grid_area_name,
+            grid_named
         ),
-        "grid-row" | "grid-row-start" | "grid-row-end" => copy!(grid_row_start, grid_row_span),
+        "grid-row" | "grid-row-start" | "grid-row-end" => copy!(grid_row_start, grid_row_span, grid_named),
         "grid-column" | "grid-column-start" | "grid-column-end" => {
-            copy!(grid_column_start, grid_column_span)
+            copy!(grid_column_start, grid_column_span, grid_named)
         }
         "grid-template" | "grid" => copy!(grid_template),
         "grid-template-columns" => {
