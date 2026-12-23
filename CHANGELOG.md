@@ -136,6 +136,24 @@ All notable changes to IRON OS. Dates are UTC.
 
 ### Changed
 
+- `cargo run --example shots -p iron-desktop` draws the desktop at 1920x1080
+  and 1024x768 into `build/desktop-shots/` with made-up data.
+- Fixed from those pictures: text against window borders, clipped
+  notifications and missing ellipsis glyph, window buttons dropping off a
+  narrow bar, faint list selection, oversized power menu, unfocused borders
+  competing with the focused one.
+- One spacing scale (4, 8, 16). Default palette text contrast is 5.4:1 or more;
+  custom themes are not checked.
+- Settings window (Super+,): bar type, gap, corner radius, theme colours,
+  wallpaper gradient and shortcuts; applied live and saved by rename, keeping
+  comments and unknown keys.
+- Stacked notifications for failed file operations, saves and power requests.
+- Super+C / Super+V between terminals (mouse selection), the file window and
+  the browser (copies the address; pastes into a focused text field). 16 KiB
+  limit; bracketed paste when the program asks for it.
+- One Escape press cancels; Alt chords no longer pass through an open launcher;
+  a resize redraws when the mouse rests; the launcher lists only executable
+  files; large folders are read in chunks; title and bar icons, hover outline.
 - **Guardian: huecos de kernel de 3 MiB** (antes 2 MiB; el kernel x86-64 ya no cabía). El almacén de instantáneas pasa al sector 12360 de la zona (unos 5 MiB por instantánea). Un disco instalado con el formato anterior no admite `snapshot create` ni `restore` con este Guardian: hay que reinstalarlo, lo que borra sus instantáneas (sin probar).
 - Unsupported shared-process clone modes (`CLONE_VM` alone, `CLONE_THREAD`, `CLONE_FILES`, `CLONE_CHILD_CLEARTID` and other unimplemented combinations) return `ENOSYS`; only the `CLONE_VM|CLONE_VFORK` combination has the blocking shared-address-space semantics. `set_robust_list` also returns `ENOSYS` until robust futexes exist.
 - Signal-handler, signal-mask and alternate-stack installation calls return `ENOSYS` until signal delivery is implemented; querying the default/empty state remains supported. Console `termios` now supports canonical/raw toggling, `ECHO`/`ECHOE`, `VMIN=1`/`VTIME=0` and input flushing on `TCSETSF`; unsupported signals, timers, transformations and ptys are not accepted.

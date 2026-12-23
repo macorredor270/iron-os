@@ -234,6 +234,10 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
                         if let Some((mods, c)) = chords.feed(b, &mut plain)
                             && mods & SUPER == 0
                         {
+                            // The decoder reads two ESC as the Escape key.
+                            if c == '\x1b' {
+                                plain.push(0x1b);
+                            }
                             plain.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                         }
                         for &b in &plain {

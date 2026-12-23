@@ -14,8 +14,10 @@ extern crate alloc;
 pub mod config;
 mod damage;
 pub mod files;
+mod icons;
 pub mod keys;
 pub mod popup;
+pub mod settings;
 pub mod stats;
 pub mod terminal;
 pub mod tiling;
@@ -26,11 +28,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use config::{Bar, Chord, Command, Config, Module, WORKSPACES};
 use files::{Files, Request};
-use iron_browser_core::browser::{Fetched, HOME, Key, Loader, Post};
+use iron_browser_core::browser::{DirEntry, Fetched, HOME, Key, Loader, Post};
 use iron_browser_core::gui::{self, Event, Gui, Hover};
 use iron_layout::Color;
 use iron_paint::{Canvas, DisplayItem, logo};
 use popup::{Choice, Popup};
+use settings::Settings;
 
 pub use iron_layout::Rect;
 pub use terminal::Terminal;
@@ -40,7 +43,7 @@ pub const TITLE_H: i32 = 24;
 /// Terminal character cell (IRON font at scale 2).
 pub const CELL_W: i32 = 12;
 pub const CELL_H: i32 = 20;
-const TERM_PAD: i32 = 4;
+const TERM_PAD: i32 = GAP_M;
 const TEXT_SCALE: i32 = 2;
 /// Size of the pointer drawn by `gui::draw_pointer`.
 const POINTER_W: i32 = 12;
@@ -56,6 +59,17 @@ const MENU: [(&str, Command); 4] = [
 const POPUP_W: i32 = 360;
 /// Browser windows are laid out at most this often while resizing.
 const RELAYOUT_MS: u64 = 100;
+/// Bytes the clipboard keeps.
+const CLIPBOARD_MAX: usize = 16 * 1024;
+/// How long a notification stays, and how many show.
+const NOTICE_MS: u64 = 5000;
+const NOTICES: usize = 4;
+const NOTICE_W: i32 = 640;
+const NOTICE_H: i32 = 32;
+/// The spacing scale: every pad and gap is one of these.
+const GAP_S: i32 = 4;
+const GAP_M: i32 = 8;
+const GAP_L: i32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -92,6 +106,8 @@ pub enum Action {
     Exit,
     Reboot,
     PowerOff,
+    /// Write `desktop.conf`.
+    SaveConfig(String),
     /// A change asked for in file window `id`; answer with
     /// [`Desktop::files_done`].
     Files(u32, Request),
@@ -102,6 +118,7 @@ enum Content {
     Browser(Box<Gui>),
     Terminal(Terminal),
     Files(Files),
+    Settings(Settings),
 }
 
 struct Window {
@@ -168,7 +185,7 @@ impl Window {
     fn resize(&mut self, border: i32, relayout: bool) {
         let r = content_rect(self.rect, border);
         match &mut self.content {
-            Content::Files(_) => self.dirty = true,
+            Content::Files(_) | Content::Settings(_) => self.dirty = true,
             Content::Browser(gui) if relayout => {
                 // The browser has a minimum size of its own.
                 let want = (r.w.clamp(200, 4096), r.h.clamp(150, 4096));
@@ -190,7 +207,14 @@ impl Window {
     }
 
     /// Brings the content up to date and adds what changed to `damage`.
-    fn update(&mut self, border: i32, screen: Rect, damage: &mut Vec<Rect>, old: &mut Vec<u8>) {
+    fn update(
+        &mut self,
+        border: i32,
+        screen: Rect,
+        damage: &mut Vec<Rect>,
+        old: &mut Vec<u8>,
+        conf: &str,
+    ) {
         self.dirty = false;
         let r = content_rect(self.rect, border);
         let title_bar = title_rect(self.rect, border);
@@ -247,6 +271,15 @@ impl Window {
                 }
                 (self.rows, self.cursor) = (rows, cursor);
             }
+            Content::Settings(settings) => {
+                let lines = ((r.h - 2 * TERM_PAD) / CELL_H).max(3) as usize;
+                let (rows, selected) = settings.view(lines, conf);
+                let cursor = selected.map(|row| (0, row));
+                if rows != self.rows || cursor != self.cursor {
+                    damage::add(damage, screen, r);
+                }
+                (self.rows, self.cursor) = (rows, cursor);
+            }
             Content::Terminal(t) => {
                 let (rows, cursor) = t.view();
                 let cell = |col: usize, row: usize, cols: usize| Rect {
@@ -285,9 +318,21 @@ impl Window {
     }
 
     /// Draws the window into `c`, touching only `clip`.
-    fn draw(&self, c: &mut Canvas, clip: Rect, cfg: &Config, focused: bool) {
+    fn draw(
+        &self,
+        c: &mut Canvas,
+        clip: Rect,
+        cfg: &Config,
+        focused: bool,
+        selection: Option<((usize, usize), (usize, usize))>,
+    ) {
         let (r, b, theme) = (self.rect, cfg.border, &cfg.theme);
-        let edge = if focused { theme.accent } else { theme.muted };
+        // Unfocused borders fade so that the focused one stands out.
+        let edge = if focused {
+            theme.accent
+        } else {
+            mix(theme.muted, theme.background)
+        };
         for e in edges(r, b) {
             damage::fill(c, clip, e, edge);
         }
@@ -300,19 +345,20 @@ impl Window {
         damage::fill(c, clip, bar, theme.surface);
         let fg = if focused { theme.text } else { theme.muted };
         if damage::intersect(bar, clip).is_some() {
-            let max = ((r.w - 2 * TITLE_H - 16) / CELL_W).max(1) as usize;
+            let max = ((r.w - 2 * TITLE_H - GAP_L) / CELL_W).max(1) as usize;
             let y = r.y + b + 2;
             c.draw_text(
-                r.x + b + 8,
+                r.x + b + GAP_M,
                 y,
                 &shorten(&self.title, max),
                 fg,
                 TEXT_SCALE,
                 focused,
             );
-            for (i, mark) in ["x", "_"].into_iter().enumerate() {
+            for (i, icon) in [&icons::CLOSE, &icons::MINIMIZE].into_iter().enumerate() {
                 let at = title_box(r, b, i as i32);
-                c.draw_text(at.x + 6, y, mark, fg, TEXT_SCALE, true);
+                let pad = (TITLE_H - icons::SIZE) / 2;
+                icons::draw(c, clip, icon, at.x + pad, at.y + pad, fg);
             }
         }
         let cr = content_rect(r, b);
@@ -328,15 +374,22 @@ impl Window {
             return;
         }
         damage::fill(c, inside, cr, theme.background);
-        let files = matches!(self.content, Content::Files(_));
+        let files = matches!(self.content, Content::Files(_) | Content::Settings(_));
         if let Some((_, row)) = self.cursor.filter(|_| files) {
             let line = Rect {
                 y: cr.y + TERM_PAD + row as i32 * CELL_H,
                 h: CELL_H,
                 ..cr
             };
-            damage::fill(c, inside, line, theme.surface);
+            damage::fill(c, inside, line, theme.accent);
         }
+        // Lines above a list: where it is, then what the keys do.
+        let header = match self.content {
+            Content::Files(_) => files::HEADER,
+            Content::Settings(_) => settings::HEADER,
+            _ => 0,
+        };
+        let cols = ((cr.w - 2 * TERM_PAD) / CELL_W).max(1) as usize;
         c.paint(&[DisplayItem::Clip {
             rect: inside,
             alpha: 255,
@@ -345,7 +398,40 @@ impl Window {
         for (i, row) in self.rows.iter().enumerate() {
             let y = cr.y + TERM_PAD + i as i32 * CELL_H;
             if y < inside.y + inside.h && y + CELL_H > inside.y {
-                c.draw_text(cr.x + TERM_PAD, y, row, theme.text, TEXT_SCALE, false);
+                let chosen = files && self.cursor.is_some_and(|(_, at)| at == i);
+                let fg = if chosen {
+                    theme.background
+                } else if header > 0 && i == header - 1 {
+                    theme.muted
+                } else {
+                    theme.text
+                };
+                let x = cr.x + TERM_PAD;
+                if files {
+                    c.draw_text(x, y, &shorten(row, cols), fg, TEXT_SCALE, false);
+                } else {
+                    c.draw_text(x, y, row, fg, TEXT_SCALE, false);
+                }
+            }
+        }
+        if let Some((from, to)) = selection {
+            for row in from.0..=to.0.min(self.rows.len().saturating_sub(1)) {
+                let line = self.rows.get(row).map_or("", String::as_str);
+                let first = if row == from.0 { from.1 } else { 0 };
+                let last = if row == to.0 {
+                    to.1 + 1
+                } else {
+                    line.chars().count()
+                };
+                let part: String = line.chars().take(last).skip(first).collect();
+                let at = Rect {
+                    x: cr.x + TERM_PAD + first as i32 * CELL_W,
+                    y: cr.y + TERM_PAD + row as i32 * CELL_H,
+                    w: text_width(&part),
+                    h: CELL_H,
+                };
+                damage::fill(c, inside, at, theme.accent);
+                c.draw_text(at.x, at.y, &part, theme.background, TEXT_SCALE, false);
             }
         }
         if let Some((col, row)) = self.cursor.filter(|_| !files) {
@@ -382,6 +468,8 @@ type Item = (Rect, BarItem, String);
 
 /// What the held button is doing.
 enum Drag {
+    /// Selecting terminal text.
+    Select,
     /// Moving a floating window, grabbed at (`dx`, `dy`) from its corner.
     Move { id: u32, dx: i32, dy: i32 },
     /// Resizing a floating window from its bottom right.
@@ -434,10 +522,31 @@ pub struct Desktop {
     hold: bool,
     /// Wallpaper colour of every screen row, rendered once.
     wallpaper: Vec<Color>,
+    /// Text of `desktop.conf`, edited by the settings window.
+    config_text: String,
+    executable: fn(&str) -> bool,
+    /// Messages and when they go away.
+    notices: Vec<(String, u64)>,
+    clipboard: String,
+    /// Selected terminal text: window and two (row, column) ends.
+    selection: Option<(u32, (usize, usize), (usize, usize))>,
+    /// The bar or menu item under the pointer.
+    hover: Option<Rect>,
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+/// Halfway between two colors.
+fn mix(a: Color, b: Color) -> Color {
+    let half = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) / 2) as u8;
+    Color {
+        r: half(a.r, b.r),
+        g: half(a.g, b.g),
+        b: half(a.b, b.b),
+        ..a
+    }
 }
 
 fn edges(r: Rect, t: i32) -> [Rect; 4] {
@@ -466,8 +575,8 @@ fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return String::from(text);
     }
-    let mut s: String = text.chars().take(max.saturating_sub(1)).collect();
-    s.push('…');
+    let mut s: String = text.chars().take(max.saturating_sub(2)).collect();
+    s.push_str("..");
     s
 }
 
@@ -507,6 +616,12 @@ impl Desktop {
             relaid: 0,
             hold: false,
             wallpaper: Vec::new(),
+            config_text: String::new(),
+            executable: |_| true,
+            notices: Vec::new(),
+            clipboard: String::new(),
+            selection: None,
+            hover: None,
         };
         desktop.render_wallpaper();
         desktop.damage_all();
@@ -537,9 +652,219 @@ impl Desktop {
             .collect();
     }
 
-    /// The host's monotonic clock, used to pace layouts while resizing.
+    /// The host's monotonic clock: paces layouts while resizing and expires
+    /// notifications.
     pub fn tick(&mut self, ms: u64) {
         self.now = ms;
+        if self.hold && ms.saturating_sub(self.relaid) >= RELAYOUT_MS {
+            (self.hold, self.relaid) = (false, ms);
+            for i in self.stack() {
+                self.windows[i].resize(self.config.border, true);
+            }
+        }
+        if self.notices.iter().any(|n| n.1 <= ms) {
+            self.damage(self.notices_rect());
+            self.notices.retain(|n| n.1 > ms);
+        }
+    }
+
+    /// Milliseconds until [`Desktop::tick`] has something to do.
+    pub fn pending_ms(&self) -> Option<u64> {
+        let layout = self.hold.then(|| self.relaid + RELAYOUT_MS);
+        let notice = self.notices.iter().map(|n| n.1).min();
+        let next = layout.into_iter().chain(notice).min()?;
+        Some(next.saturating_sub(self.now).max(1))
+    }
+
+    /// Shows a short message for a few seconds.
+    pub fn notify(&mut self, text: &str) {
+        if self.notices.len() == NOTICES {
+            self.notices.remove(0);
+        }
+        let text = text.chars().filter(|c| !c.is_control()).collect();
+        self.notices.push((text, self.now + NOTICE_MS));
+        self.damage(self.notices_rect());
+    }
+
+    fn notices_rect(&self) -> Rect {
+        let w = NOTICE_W.min(self.width - 2 * GAP_L);
+        Rect {
+            x: self.width - w - GAP_L,
+            // Below the title bar of a tiled window.
+            y: self.area().y + TITLE_H + GAP_L,
+            w,
+            h: NOTICES as i32 * (NOTICE_H + GAP_S),
+        }
+    }
+
+    /// Takes the text of `desktop.conf` and applies it.
+    pub fn load_config(&mut self, text: String) {
+        let config = Config::parse(&text);
+        self.config_text = text;
+        self.set_config(config);
+    }
+
+    /// Applies and saves what the settings window changed.
+    fn save_config(&mut self, text: Option<String>) {
+        if let Some(text) = text {
+            self.actions.push(Action::SaveConfig(text.clone()));
+            self.load_config(text);
+        }
+    }
+
+    /// How the launcher tells programs from other files.
+    pub fn set_executable(&mut self, check: fn(&str) -> bool) {
+        self.executable = check;
+    }
+
+    /// Entries of the folder a file window asked for ([`Request::List`]).
+    /// `false` when no more are wanted.
+    pub fn files_chunk(
+        &mut self,
+        id: u32,
+        path: &str,
+        entries: Option<Vec<DirEntry>>,
+        done: bool,
+    ) -> bool {
+        let Some(w) = self.window_mut(id) else {
+            return false;
+        };
+        let Content::Files(files) = &mut w.content else {
+            return false;
+        };
+        w.dirty = true;
+        files.chunk(path, entries, done)
+    }
+
+    fn copy(&mut self) {
+        let Some(i) = self.focused() else {
+            return;
+        };
+        let w = &self.windows[i];
+        let text = match &w.content {
+            Content::Browser(gui) => Some(gui.browser.url.clone()),
+            Content::Files(f) => f.selection(),
+            Content::Terminal(_) => self.selection.filter(|s| s.0 == w.id).map(|(_, a, b)| {
+                let (from, to) = (a.min(b), a.max(b));
+                let mut out = String::new();
+                for row in from.0..=to.0 {
+                    let line = w.rows.get(row).map_or("", String::as_str);
+                    let first = if row == from.0 { from.1 } else { 0 };
+                    let last = if row == to.0 { to.1 + 1 } else { usize::MAX };
+                    out.extend(line.chars().take(last).skip(first));
+                    if row != to.0 {
+                        out.push('\n');
+                    }
+                }
+                out
+            }),
+            Content::Settings(_) => None,
+        };
+        let Some(mut text) = text.filter(|t| !t.is_empty()) else {
+            return;
+        };
+        if text.len() > CLIPBOARD_MAX {
+            let mut end = CLIPBOARD_MAX;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            self.notify("Copiado solo el principio: texto demasiado largo");
+        }
+        self.clipboard = text;
+    }
+
+    fn paste(&mut self, loader: &mut dyn Loader) {
+        let Some(i) = self.focused() else {
+            return;
+        };
+        if self.clipboard.is_empty() {
+            return;
+        }
+        let text = self.clipboard.clone();
+        let id = self.windows[i].id;
+        let w = &mut self.windows[i];
+        match &mut w.content {
+            Content::Terminal(t) if !t.exited => {
+                if t.bracketed {
+                    // No escapes: the text cannot end the bracket itself.
+                    let clean: String = text
+                        .chars()
+                        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+                        .collect();
+                    let bytes = format!("\x1b[200~{clean}\x1b[201~").into_bytes();
+                    self.actions.push(Action::Write(id, bytes));
+                } else {
+                    // Line breaks become spaces: nothing runs by itself.
+                    for c in text.chars() {
+                        let c = if c == '\n' || c == '\t' { ' ' } else { c };
+                        if !c.is_control() {
+                            t.type_char(c);
+                        }
+                    }
+                    w.dirty = true;
+                }
+            }
+            Content::Files(f) => {
+                f.paste(&text);
+                w.dirty = true;
+            }
+            Content::Settings(s) => {
+                s.paste(&text);
+                w.dirty = true;
+            }
+            // Outside a text field the letters would be commands.
+            Content::Browser(gui)
+                if gui.browser.input.is_some() || gui.browser.editing.is_some() =>
+            {
+                for c in text.chars().filter(|c| !c.is_control()).take(512) {
+                    self.browser_event(i, Event::Key(Key::Char(c)), loader);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn unselect(&mut self) {
+        if let Some((id, ..)) = self.selection.take()
+            && let Some(w) = self.windows.iter().find(|w| w.id == id)
+        {
+            self.damage(content_rect(w.rect, self.config.border));
+        }
+    }
+
+    /// The terminal cell of window rectangle `rect` under (x, y).
+    fn cell_at(&self, rect: Rect, x: i32, y: i32) -> (usize, usize) {
+        let c = content_rect(rect, self.config.border);
+        (
+            ((y - c.y - TERM_PAD) / CELL_H).max(0) as usize,
+            ((x - c.x - TERM_PAD) / CELL_W).max(0) as usize,
+        )
+    }
+
+    fn hover_at(&mut self, x: i32, y: i32) {
+        let item = if let Some(menu) = self.menu_rect().filter(|r| contains(*r, x, y)) {
+            let row = (y - menu.y - 4) / MENU_ROW;
+            (0..MENU.len() as i32).contains(&row).then(|| Rect {
+                x: menu.x + GAP_S,
+                y: menu.y + 4 + row * MENU_ROW,
+                w: menu.w - 2 * GAP_S,
+                h: MENU_ROW,
+            })
+        } else if self.bars().iter().any(|b| contains(b.0, x, y)) {
+            self.bar_items()
+                .into_iter()
+                .find(|i| contains(i.0, x, y))
+                .map(|i| i.0)
+        } else {
+            None
+        };
+        if item != self.hover {
+            for r in [self.hover, item].into_iter().flatten() {
+                self.damage(r);
+            }
+            self.hover = item;
+        }
     }
 
     /// Whether the host can reboot and power off.
@@ -558,15 +883,16 @@ impl Desktop {
     }
 
     /// The result of an [`Action::Files`] request.
-    pub fn files_done(&mut self, id: u32, error: Option<&str>, loader: &mut dyn Loader) {
+    pub fn files_done(&mut self, id: u32, error: Option<&str>) {
+        if let Some(error) = error {
+            self.notify(&format!("No se pudo: {error}"));
+        }
         if let Some(w) = self.window_mut(id)
             && let Content::Files(files) = &mut w.content
         {
-            files.reload(loader);
-            if let Some(error) = error {
-                files.report(error);
-            }
+            let list = files.reload();
             w.dirty = true;
+            self.actions.push(Action::Files(id, list));
         }
     }
 
@@ -580,10 +906,12 @@ impl Desktop {
         }
     }
 
-    pub fn open_files(&mut self, path: &str, loader: &mut dyn Loader) {
-        let files = Files::new(path, loader);
+    pub fn open_files(&mut self, path: &str) {
+        let mut files = Files::new(path);
+        let list = files.reload();
         let rect = self.cascade(640, 480);
-        self.add("Archivos", rect, Content::Files(files));
+        let id = self.add("Archivos", rect, Content::Files(files));
+        self.actions.push(Action::Files(id, list));
     }
 
     fn open_launcher(&mut self, loader: &mut dyn Loader) {
@@ -592,6 +920,7 @@ impl Desktop {
             ("Terminal", Choice::Terminal),
             ("Archivos", Choice::Files),
             ("Imágenes", Choice::Images),
+            ("Ajustes", Choice::Settings),
         ]
         .into_iter()
         .map(|(name, c)| (String::from(name), c))
@@ -606,7 +935,7 @@ impl Desktop {
                     .all(|c| c.is_alphanumeric() || "._-+[".contains(c))
         };
         for p in programs {
-            if !p.dir && plain(&p.name) {
+            if !p.dir && plain(&p.name) && (self.executable)(&format!("{dir}/{}", p.name)) {
                 let path = format!("{dir}/{}", p.name);
                 entries.push((p.name, Choice::Run(path)));
             }
@@ -624,7 +953,8 @@ impl Desktop {
     }
 
     fn popup_rect(&self) -> Rect {
-        let h = (popup::ROWS as i32 + 1) * MENU_ROW + 16;
+        let rows = self.popup.as_ref().map_or(popup::ROWS, Popup::rows);
+        let h = (rows as i32 + 1) * MENU_ROW + GAP_L;
         Rect {
             x: (self.width - POPUP_W) / 2,
             y: (self.height - h) / 2,
@@ -655,6 +985,7 @@ impl Desktop {
             Choice::Terminal => self.run(Command::Terminal, loader),
             Choice::Files => self.run(Command::Files, loader),
             Choice::Images => self.run(Command::Images, loader),
+            Choice::Settings => self.run(Command::Settings, loader),
             Choice::Run(path) => {
                 let id = self.open_terminal();
                 let line = format!("{path}\n").into_bytes();
@@ -791,6 +1122,8 @@ impl Desktop {
             self.windows[i].resize(self.config.border, !self.hold);
         }
         self.drag = None;
+        self.selection = None;
+        self.hover = None;
         self.damage_all();
     }
 
@@ -931,6 +1264,9 @@ impl Desktop {
         {
             t.feed(bytes);
             w.dirty = true;
+            if self.selection.is_some_and(|s| s.0 == id) {
+                self.unselect();
+            }
         }
     }
 
@@ -1032,7 +1368,14 @@ impl Desktop {
             Command::Images => {
                 self.open_browser(IMAGES, loader);
             }
-            Command::Files => self.open_files("/", loader),
+            Command::Files => self.open_files("/"),
+            Command::Settings => {
+                let rect = self.cascade(640, 480);
+                let content = Content::Settings(Settings::default());
+                self.add("Ajustes", rect, content);
+            }
+            Command::Copy => self.copy(),
+            Command::Paste => self.paste(loader),
             Command::Launcher => {
                 if self.popup.is_some() {
                     self.close_popup();
@@ -1125,7 +1468,7 @@ impl Desktop {
         if relayout && matches!(self.drag, Some(Drag::Size { .. } | Drag::Split)) {
             self.relaid = self.now;
         }
-        self.hold = !relayout;
+        self.hold = !relayout && matches!(self.drag, Some(Drag::Size { .. } | Drag::Split));
         match self.drag {
             Some(Drag::Move { id, dx, dy }) => self.reshape(id, |r| Rect {
                 x: (x - dx).clamp(-r.w + 60, sw - 60),
@@ -1151,6 +1494,16 @@ impl Desktop {
                     self.arrange();
                     // `arrange` ends drags: this one goes on.
                     self.drag = Some(Drag::Split);
+                }
+            }
+            Some(Drag::Select) => {
+                let Some((id, from, _)) = self.selection else {
+                    return;
+                };
+                if let Some(rect) = self.window_mut(id).map(|w| w.rect) {
+                    let to = self.cell_at(rect, x, y);
+                    self.selection = Some((id, from, to));
+                    self.damage(content_rect(rect, border));
                 }
             }
             None => {}
@@ -1233,22 +1586,22 @@ impl Desktop {
             items.push((rect, item, label));
             *x += w + gap;
         };
-        let button = |label: &str| text_width(label) + 16;
+        let button = |label: &str| text_width(label) + GAP_L;
         for module in modules {
             match module {
                 Module::Menu => push(
                     &mut x,
-                    logo::WIDTH as i32 + 16,
+                    logo::WIDTH as i32 + GAP_L,
                     BarItem::Menu,
                     String::new(),
-                    6,
+                    GAP_S,
                 ),
                 Module::Workspaces => {
                     for n in 0..WORKSPACES {
                         let label = format!("{}", n + 1);
-                        push(&mut x, button(&label), BarItem::Workspace(n), label, 2);
+                        push(&mut x, button(&label), BarItem::Workspace(n), label, 0);
                     }
-                    x += 4;
+                    x += GAP_S;
                 }
                 Module::Windows => {
                     let mut list: Vec<&Window> = self
@@ -1258,36 +1611,41 @@ impl Desktop {
                         .collect();
                     list.sort_by_key(|w| w.id);
                     let end = x + room;
+                    let boxes = if taskbar { 2 * 22 } else { 0 };
+                    // Shorter titles before a window drops off the bar.
+                    let each = room / (list.len() as i32).max(1);
+                    let fit = (each - boxes - GAP_L - GAP_S) / text_width("x");
+                    let chars = fit.clamp(4, 12) as usize;
                     for w in list {
-                        let label = shorten(&w.title, 12);
-                        let boxes = if taskbar { 2 * 22 } else { 0 };
+                        let label = shorten(&w.title, chars);
                         if x + button(&label) + boxes > end {
                             break;
                         }
-                        let gap = if taskbar { 0 } else { 6 };
+                        let gap = if taskbar { 0 } else { GAP_S };
                         push(&mut x, button(&label), BarItem::Window(w.id), label, gap);
                         if taskbar {
                             let mark = String::from("_");
                             push(&mut x, 22, BarItem::Minimize(w.id), mark, 0);
-                            push(&mut x, 22, BarItem::Close(w.id), String::from("x"), 6);
+                            push(&mut x, 22, BarItem::Close(w.id), String::from("x"), GAP_S);
                         }
                     }
                 }
                 Module::Clock if !self.clock.is_empty() => {
                     let label = self.clock.clone();
-                    push(&mut x, button(&label), BarItem::Clock, label, 6);
+                    push(&mut x, button(&label), BarItem::Clock, label, GAP_S);
                 }
                 Module::Power => {
                     let label = String::from("Salir");
-                    push(&mut x, button(&label), BarItem::Exit, label, 6);
+                    push(&mut x, button(&label), BarItem::Exit, label, GAP_S);
                 }
                 Module::Cpu if self.cpu.is_some() => {
-                    let label = format!("CPU {:>3}%", self.cpu.unwrap_or(0));
-                    push(&mut x, button(&label), BarItem::Cpu, label, 6);
+                    // Fixed width: the bar does not move with the value.
+                    let label = format!("CPU {}%", self.cpu.unwrap_or(0));
+                    push(&mut x, button("CPU 100%"), BarItem::Cpu, label, GAP_S);
                 }
                 Module::Memory if self.memory.is_some() => {
-                    let label = format!("RAM {:>3}%", self.memory.unwrap_or(0));
-                    push(&mut x, button(&label), BarItem::Memory, label, 6);
+                    let label = format!("RAM {}%", self.memory.unwrap_or(0));
+                    push(&mut x, button("RAM 100%"), BarItem::Memory, label, GAP_S);
                 }
                 // No data to show (see `Module`).
                 Module::Clock | Module::Cpu | Module::Memory | Module::Network => {}
@@ -1305,7 +1663,7 @@ impl Desktop {
                 .iter()
                 .map(|g| self.group(g, rect, taskbar, 0).1)
                 .sum();
-            let mut room = (rect.w - fixed - 32).max(0);
+            let mut room = (rect.w - fixed - 2 * GAP_L).max(0);
             let mut placed = groups.map(|g| {
                 let group = self.group(g, rect, taskbar, room);
                 if g.contains(&Module::Windows) {
@@ -1315,9 +1673,9 @@ impl Desktop {
             });
             let [left, center, right] = &placed;
             let starts = [
-                8,
-                ((rect.w - center.1) / 2).max(left.1 + 16),
-                rect.w - right.1 - 2,
+                GAP_M,
+                ((rect.w - center.1) / 2).max(left.1 + GAP_L),
+                rect.w - right.1 - GAP_S,
             ];
             for ((items, _), start) in placed.iter_mut().zip(starts) {
                 for item in items.iter_mut() {
@@ -1424,6 +1782,7 @@ impl Desktop {
                 if self.drag.is_some() {
                     return self.dragged(x, y);
                 }
+                self.hover_at(x, y);
                 if let Some(i) = self.window_at(x, y) {
                     let c = content_rect(self.windows[i].rect, border);
                     if contains(c, x, y) {
@@ -1433,6 +1792,7 @@ impl Desktop {
             }
             Input::Press(x, y) => {
                 self.pointer = (x, y);
+                self.unselect();
                 let r = self.popup_rect();
                 if let Some(popup) = &mut self.popup {
                     if !contains(r, x, y) {
@@ -1501,9 +1861,21 @@ impl Desktop {
                     let w = &mut self.windows[i];
                     if let Content::Files(files) = &mut w.content {
                         let line = usize::try_from((y - c.y - TERM_PAD) / CELL_H);
-                        let request = line.ok().and_then(|n| files.click(n, loader));
+                        let request = line.ok().and_then(|n| files.click(n));
                         w.dirty = true;
                         return self.files_request(id, request, loader);
+                    }
+                    if let Content::Settings(s) = &mut w.content {
+                        let line = usize::try_from((y - c.y - TERM_PAD) / CELL_H);
+                        let text = line.ok().and_then(|n| s.click(n, &self.config_text));
+                        w.dirty = true;
+                        return self.save_config(text);
+                    }
+                    if matches!(w.content, Content::Terminal(_)) {
+                        let at = self.cell_at(rect, x, y);
+                        self.selection = Some((id, at, at));
+                        self.drag = Some(Drag::Select);
+                        return;
                     }
                     self.browser_event(i, Event::Click(x - c.x, y - c.y), loader);
                 }
@@ -1533,6 +1905,7 @@ impl Desktop {
                 match &mut self.windows[i].content {
                     Content::Terminal(t) => t.scroll_by(-(n as isize) * 3),
                     Content::Files(f) => f.scroll(n as isize * 3),
+                    Content::Settings(s) => s.scroll(n as isize),
                     Content::Browser(_) => {
                         return self.browser_event(i, Event::Wheel(n), loader);
                     }
@@ -1551,8 +1924,13 @@ impl Desktop {
                     } else {
                         c
                     };
-                    let key = if c == '\r' { Key::Enter } else { Key::Char(c) };
-                    self.key(key, loader);
+                    let key = match c {
+                        '\r' => Key::Enter,
+                        '\x1b' => Key::Escape,
+                        c => Key::Char(c),
+                    };
+                    // Through the launcher or menu, if one is open.
+                    self.handle(Input::Key(key), loader);
                 }
             }
             Input::Ctrl(byte) => {
@@ -1601,8 +1979,13 @@ impl Desktop {
         let w = &mut self.windows[i];
         match &mut w.content {
             Content::Browser(_) => self.browser_event(i, Event::Key(key), loader),
+            Content::Settings(settings) => {
+                let text = settings.key(key, &self.config_text);
+                w.dirty = true;
+                self.save_config(text);
+            }
             Content::Files(files) => {
-                let request = files.key(key, loader);
+                let request = files.key(key);
                 w.dirty = true;
                 self.files_request(id, request, loader);
             }
@@ -1703,7 +2086,11 @@ impl Desktop {
                 continue;
             }
             damage::save_corners(c, clip, w.rect, self.config.radius, &mut self.corners);
-            w.draw(c, clip, &self.config, focused == Some(i));
+            let selection = self
+                .selection
+                .filter(|s| s.0 == w.id)
+                .map(|(_, a, b)| (a.min(b), a.max(b)));
+            w.draw(c, clip, &self.config, focused == Some(i), selection);
             let edge = if focused == Some(i) {
                 theme.accent
             } else {
@@ -1714,6 +2101,7 @@ impl Desktop {
         self.compose_bars(clip);
         self.compose_menu(clip);
         self.compose_popup(clip);
+        self.compose_notices(clip);
         self.frame.paint(&[DisplayItem::ClipEnd]);
     }
 
@@ -1755,6 +2143,21 @@ impl Desktop {
             } else {
                 theme.text
             };
+            if self.hover == Some(r) {
+                for e in edges(r, 1) {
+                    damage::fill(c, clip, e, theme.text);
+                }
+            }
+            let icon = match item {
+                BarItem::Minimize(_) => Some(&icons::MINIMIZE),
+                BarItem::Close(_) => Some(&icons::CLOSE),
+                _ => None,
+            };
+            if let Some(icon) = icon {
+                let x = r.x + (r.w - icons::SIZE) / 2;
+                icons::draw(c, clip, icon, x, r.y + (r.h - icons::SIZE) / 2, fg);
+                continue;
+            }
             let x = r.x + (r.w - text_width(&label)) / 2;
             c.draw_text(x, r.y + (r.h - CELL_H) / 2, &label, fg, TEXT_SCALE, false);
         }
@@ -1770,12 +2173,34 @@ impl Desktop {
         let theme = &self.config.theme;
         let c = &mut self.frame;
         damage::fill(c, clip, r, theme.surface);
-        for e in edges(r, 1) {
+        for e in edges(r, 2) {
             damage::fill(c, clip, e, theme.accent);
         }
-        for (row, (label, _)) in MENU.iter().enumerate() {
+        let marks = [
+            &icons::BROWSER,
+            &icons::TERMINAL,
+            &icons::IMAGE,
+            &icons::FOLDER,
+        ];
+        for (row, ((label, _), icon)) in MENU.iter().zip(marks).enumerate() {
             let y = r.y + 8 + row as i32 * MENU_ROW;
-            c.draw_text(r.x + 12, y, label, theme.text, TEXT_SCALE, false);
+            if self
+                .hover
+                .is_some_and(|h| h.x == r.x + GAP_S && h.y == y - 4)
+            {
+                for e in edges(self.hover.unwrap_or(r), 1) {
+                    damage::fill(c, clip, e, theme.text);
+                }
+            }
+            icons::draw(c, clip, icon, r.x + GAP_L, y + GAP_S, theme.accent);
+            c.draw_text(
+                r.x + 2 * GAP_L + GAP_S,
+                y,
+                label,
+                theme.text,
+                TEXT_SCALE,
+                false,
+            );
         }
     }
 
@@ -1794,22 +2219,66 @@ impl Desktop {
         for e in edges(r, 2) {
             damage::fill(c, clip, e, theme.accent);
         }
-        let max = ((r.w - 32) / CELL_W) as usize;
-        c.draw_text(r.x + 16, r.y + 12, &title, theme.text, TEXT_SCALE, true);
+        let max = ((r.w - 2 * GAP_L) / CELL_W) as usize;
+        c.draw_text(
+            r.x + GAP_L,
+            r.y + GAP_M + GAP_S,
+            &title,
+            theme.text,
+            TEXT_SCALE,
+            true,
+        );
         for (i, label) in rows.iter().enumerate() {
             let y = r.y + 8 + (i as i32 + 1) * MENU_ROW;
             let mut fg = theme.text;
             if i == selected {
                 let line = Rect {
-                    x: r.x + 8,
+                    x: r.x + GAP_M,
                     y,
-                    w: r.w - 16,
+                    w: r.w - GAP_L,
                     h: MENU_ROW,
                 };
                 damage::fill(c, clip, line, theme.accent);
                 fg = theme.background;
             }
-            c.draw_text(r.x + 16, y + 4, &shorten(label, max), fg, TEXT_SCALE, false);
+            c.draw_text(
+                r.x + GAP_L,
+                y + GAP_S,
+                &shorten(label, max),
+                fg,
+                TEXT_SCALE,
+                false,
+            );
+        }
+    }
+
+    fn compose_notices(&mut self, clip: Rect) {
+        let at = self.notices_rect();
+        if damage::intersect(at, clip).is_none() {
+            return;
+        }
+        let theme = &self.config.theme;
+        let c = &mut self.frame;
+        for (i, (text, _)) in self.notices.iter().enumerate() {
+            let r = Rect {
+                y: at.y + i as i32 * (NOTICE_H + GAP_S),
+                h: NOTICE_H,
+                ..at
+            };
+            damage::fill(c, clip, r, theme.surface);
+            for e in edges(r, 2) {
+                damage::fill(c, clip, e, theme.accent);
+            }
+            let max = ((r.w - 2 * GAP_M) / CELL_W) as usize;
+            let y = r.y + (r.h - CELL_H) / 2;
+            c.draw_text(
+                r.x + GAP_M,
+                y,
+                &shorten(text, max),
+                theme.text,
+                TEXT_SCALE,
+                false,
+            );
         }
     }
 
@@ -1837,6 +2306,7 @@ impl Desktop {
                     screen,
                     &mut self.damage,
                     &mut self.scratch,
+                    &self.config_text,
                 );
                 titled |= title != w.title;
             }

@@ -13,6 +13,7 @@ pub enum Choice {
     Terminal,
     Files,
     Images,
+    Settings,
     /// A program, by path.
     Run(String),
     Exit,
@@ -52,6 +53,16 @@ impl Popup {
     }
 
     /// The title line, the visible entries and the selected row.
+    /// Lines the box holds: a menu that asks to confirm has no filter, so it
+    /// is as tall as its entries.
+    pub fn rows(&self) -> usize {
+        if self.confirm {
+            self.entries.len()
+        } else {
+            ROWS
+        }
+    }
+
     pub fn view(&self) -> (String, Vec<String>, usize) {
         let title = if self.asking {
             String::from("¿Seguro? Intro otra vez")
