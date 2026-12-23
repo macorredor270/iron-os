@@ -396,7 +396,8 @@ pub fn destroy_address_space(directory: u64) {
         for index in 0..1024 {
             // SAFETY: valid page table of the address space.
             let page = unsafe { table.add(index).read() };
-            if page & PRESENT != 0 {
+            // PROT_NONE pages are not present but still own their frame.
+            if page & ADDRESS_MASK != 0 {
                 free_frame((page & ADDRESS_MASK) as u64);
             }
         }
@@ -437,7 +438,7 @@ pub fn map_user(
         let page = phys_to_virt((entry & ADDRESS_MASK) as u64)
             .cast::<u32>()
             .add(((address >> 12) & 0x3ff) as usize);
-        if page.read_volatile() & PRESENT != 0 {
+        if page.read_volatile() & (PRESENT | ADDRESS_MASK) != 0 {
             return false;
         }
         let mut flags = PRESENT | USER;
@@ -481,7 +482,7 @@ pub fn unmap_user(directory: u64, virtual_address: u64) {
     // SAFETY: valid page entry of a user address space.
     unsafe {
         let value = entry.read_volatile();
-        if value & PRESENT == 0 {
+        if value & ADDRESS_MASK == 0 {
             return;
         }
         entry.write_volatile(0);
@@ -527,7 +528,7 @@ pub fn clone_address_space(directory: u64) -> Option<u64> {
             // SAFETY: walking valid page tables reached through present entries and mapped via
             // phys_to_virt; indices are < the table size.
             let page = unsafe { table.add(index).read() };
-            if page & PRESENT == 0 || page & USER == 0 {
+            if page & ADDRESS_MASK == 0 || page & USER == 0 {
                 continue;
             }
             let va = ((slot as u64) << 22) | ((index as u64) << 12);
@@ -551,6 +552,13 @@ pub fn clone_address_space(directory: u64) -> Option<u64> {
                 free_frame(frame);
                 destroy_address_space(dst);
                 return None;
+            }
+            // PROT_NONE: the child keeps the contents and the same protection.
+            if page & PRESENT == 0
+                && let Some(entry) = user_entry(dst, va)
+            {
+                // SAFETY: leaf just mapped in the not yet active child.
+                unsafe { entry.write_volatile((page & !ADDRESS_MASK) | frame as u32) };
             }
         }
     }

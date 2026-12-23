@@ -14,6 +14,9 @@ All notable changes to IRON OS. Dates are UTC.
 - H9: `/proc/self/maps` for the caller only; eager reservations are undone on failure and `PROT_NONE` pages leave `resident_pages` on `munmap` (not yet run).
 - H9: `/etc/passwd` and `/etc/group` with the only account, root (not yet run).
 - H9: `sysinfo` (RAM and uptime) on the three architectures (not yet run in QEMU).
+- **ext2/ext4: integridad y datos corruptos.** Sobrescribir un fichero escribe primero los datos nuevos y solo después libera los antiguos; se validan los tamaños de inodo, la geometría del superbloque, las tablas de inodos, las cabeceras y extents de ext4 y los límites del journal jbd2 (además se interpretan el UUID de las etiquetas, los bloques escapados y varios descriptores por transacción). Regresiones en `tools/tests/test-ext2-corrupt.sh`, todavía sin ejecutar.
+
+- **Memoria de usuario (x86-64, x86-32, AArch64).** Las páginas `PROT_NONE` ya no pierden su marco al desmapear o destruir el proceso y `fork` conserva su contenido; en AArch64 `PROT_NONE` invalida además la TLB. En x86-64 una reserva `mmap` fallida a medias se deshace. Sin probar en QEMU.
 
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
 

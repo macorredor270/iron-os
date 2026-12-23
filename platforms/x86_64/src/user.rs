@@ -505,10 +505,15 @@ impl Platform for X86_64Platform {
         writable: bool,
         executable: bool,
     ) -> bool {
-        let mut page = address & !4095;
+        let start = address & !4095;
+        let mut page = start;
         let end = address.saturating_add(length);
         while page < end {
             if !mm::reserve_user(root, page, readable, writable, executable) {
+                // Every page before this one was reserved by this call.
+                for reserved in (start..page).step_by(4096) {
+                    mm::unmap_user(root, reserved);
+                }
                 return false;
             }
             page += 4096;
