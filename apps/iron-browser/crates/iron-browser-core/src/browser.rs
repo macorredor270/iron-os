@@ -197,8 +197,8 @@ fn looks_like_domain(s: &str) -> bool {
 }
 
 /// Search URL for a query. Prefixes choose the engine: `!g` Google,
-/// `!b` Bing, `!w` Wikipedia (es); the default is DuckDuckGo Lite, which
-/// works without JavaScript.
+/// `!b` Bing, `!w` Wikipedia (es), `!d` DuckDuckGo Lite; the default is Brave
+/// Search, which serves its results as plain HTML.
 pub fn search_url(query: &str) -> String {
     let query = query.trim();
     let (base, q) = if let Some(q) = query.strip_prefix("!g ") {
@@ -207,8 +207,10 @@ pub fn search_url(query: &str) -> String {
         ("https://www.bing.com/search?q=", q)
     } else if let Some(q) = query.strip_prefix("!w ") {
         ("https://es.wikipedia.org/w/index.php?search=", q)
+    } else if let Some(q) = query.strip_prefix("!d ") {
+        ("https://lite.duckduckgo.com/lite/?q=", q)
     } else {
-        ("https://lite.duckduckgo.com/lite/?q=", query)
+        ("https://search.brave.com/search?q=", query)
     };
     format!("{base}{}", url::form_encode(q.trim()))
 }
@@ -515,6 +517,7 @@ fn home_page() -> String {
          <p>Pulsa <b>g</b> para escribir una dirección o una búsqueda. \
          <b>Tab</b> recorre los enlaces y <b>Enter</b> los abre.</p>\
          <ul><li><a href='https://es.wikipedia.org/'>Wikipedia</a></li>\
+         <li><a href='https://search.brave.com/'>Brave Search</a></li>\
          <li><a href='https://lite.duckduckgo.com/lite/'>DuckDuckGo Lite</a></li>\
          <li><a href='https://www.google.com/'>Google</a></li>\
          <li><a href='iron://demo'>Página de demostración</a> · <a href='iron://ayuda'>Ayuda y teclas</a></li></ul>\
@@ -535,7 +538,8 @@ fn help_page() -> String {
          <li><b>q</b> o <b>Ctrl-C</b>: salir</li></ul>\
          <h2>Direcciones y búsquedas</h2><ul>\
          <li><b>https://…</b>, <b>http://…</b> o un dominio (<b>wikipedia.org</b>)</li>\
-         <li>Cualquier otro texto busca en DuckDuckGo Lite; <b>!g texto</b> en Google, \
+         <li>Cualquier otro texto busca en Brave Search; <b>!d texto</b> en DuckDuckGo Lite, \
+         <b>!g texto</b> en Google, \
          <b>!b texto</b> en Bing, <b>!w texto</b> en Wikipedia</li>\
          <li><b>/ruta/archivo.html</b>: archivo local (.html como página, el resto como texto)</li>\
          <li><b>iron://inicio</b>, <b>iron://demo</b>, <b>iron://ayuda</b>: páginas internas</li></ul>\
@@ -1804,10 +1808,7 @@ mod tests {
             .chain([Key::Enter])
             .collect();
         keys(&mut b, &mut l, &typed);
-        assert_eq!(
-            b.url,
-            "https://lite.duckduckgo.com/lite/?q=pan+de+masa+madre"
-        );
+        assert_eq!(b.url, "https://search.brave.com/search?q=pan+de+masa+madre");
         assert!(b.page.plain().contains("Sin conexión a Internet"));
         let typed: Vec<Key> = "ggoogle.com"
             .chars()
@@ -1901,7 +1902,7 @@ mod tests {
             assert!(b.handle(k, &mut w));
         }
         assert_eq!(b.url, "https://www.example/search?q=pan+%C3%B1&btn=Buscar");
-        // The home page search box goes through iron://buscar to DuckDuckGo.
+        // The home page search box goes through iron://buscar to Brave Search.
         let mut b = Browser::new(80, 25, HOME, &mut w);
         let first_field = b
             .page
@@ -1917,7 +1918,7 @@ mod tests {
         {
             assert!(b.handle(k, &mut w));
         }
-        assert_eq!(b.url, "https://lite.duckduckgo.com/lite/?q=rust");
+        assert_eq!(b.url, "https://search.brave.com/search?q=rust");
     }
 
     #[test]

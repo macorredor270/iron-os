@@ -280,7 +280,7 @@ impl Gui {
         }
         if self.browser.input.is_some() {
             return String::from(
-                "Escribe una dirección o búsqueda (!g Google, !w Wikipedia) e Intro",
+                "Escribe una dirección o búsqueda (!d DuckDuckGo, !g Google, !w Wikipedia) e Intro",
             );
         }
         if let Some(link) = self.link_at(self.mouse.0, self.mouse.1) {
