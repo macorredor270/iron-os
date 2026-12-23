@@ -40,6 +40,8 @@ pub struct Layers {
     sizes: Vec<BackgroundSize>,
     positions: Vec<[Length; 2]>,
     repeats: Vec<[bool; 2]>,
+    /// Which layers stop at the padding box (`padding-box` in the shorthand).
+    padded: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,7 @@ pub struct BackgroundLayer {
     pub size: BackgroundSize,
     pub position: [Length; 2],
     pub repeat: [bool; 2],
+    pub padded: bool,
 }
 
 impl Layers {
@@ -57,6 +60,7 @@ impl Layers {
             sizes: alloc::vec![AUTO_SIZE],
             positions: alloc::vec![[Length::Percent(0); 2]],
             repeats: alloc::vec![[true; 2]],
+            padded: Vec::new(),
         })
     }
 
@@ -71,6 +75,7 @@ impl Layers {
                 size: self.sizes[i % self.sizes.len()],
                 position: self.positions[i % self.positions.len()],
                 repeat: self.repeats[i % self.repeats.len()],
+                padded: self.padded.get(i).copied().unwrap_or(false),
             })
     }
 }
@@ -215,6 +220,11 @@ fn parse_shorthand(value: &str, em: i32) -> Option<(Color, Rc<Layers>)> {
             }
         }
         out.images.push(image);
+        // A single box keyword here sets both the origin and the clip.
+        let padded = words(item)
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("padding-box"));
+        out.padded.push(padded);
         out.sizes.push(size);
         out.positions
             .push(parse_position(&place, em).unwrap_or([Length::Percent(0); 2]));
@@ -269,7 +279,12 @@ pub(crate) fn apply_layers(style: &mut ComputedStyle, name: &str, value: &str, e
     if part.is_empty() {
         if let Some((color, layers)) = parse_shorthand(value, em) {
             // `none` keeps its size, place and repeat for a later `-image`.
-            let layers = (layers != Layers::initial()).then_some(layers);
+            let plain = Layers::initial();
+            let kept = layers.iter().next().is_some()
+                || layers.sizes.first() != plain.sizes.first()
+                || layers.positions.first() != plain.positions.first()
+                || layers.repeats.first() != plain.repeats.first();
+            let layers = kept.then_some(layers);
             if mask {
                 style.mask = layers;
             } else {

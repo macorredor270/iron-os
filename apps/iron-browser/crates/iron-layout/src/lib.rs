@@ -324,6 +324,9 @@ impl LayoutBox {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     pub viewport: (i32, i32),
+    /// The background of each inline element that fills its text with it, by
+    /// the `owner` of its fragments.
+    pub fills: Vec<(u32, Rc<Layers>)>,
     /// `None` if the root element has `display: none`.
     pub root: Option<LayoutBox>,
     /// Height of the laid-out document (at least the viewport height).
@@ -644,6 +647,12 @@ fn collect_inline(
                 link: if is_link(e) { Some(node) } else { paint.link },
                 owner: node.0 as u32 + 1,
             };
+            if let Some(layers) = style.layers.as_ref().filter(|_| style.clip_text) {
+                let mut fills = ctx.fills.borrow_mut();
+                if !fills.iter().any(|f| f.0 == paint.owner) {
+                    fills.push((paint.owner, Rc::clone(layers)));
+                }
+            }
             let anchor = (style.position != Position::Static).then_some(node);
             // Outermost first: margin, border, padding.
             let edges = |side: usize| {
@@ -872,6 +881,7 @@ struct Ctx<'a> {
     viewport: (i32, i32),
     /// Out-of-flow boxes waiting for their containing block to be laid out.
     pending: RefCell<Vec<Pending>>,
+    fills: RefCell<Vec<(u32, Rc<Layers>)>>,
     /// Inside a min/max-content measurement (no flexing or justifying).
     measuring: Cell<u32>,
     /// Min/max-content border-box widths by element.
@@ -2038,6 +2048,7 @@ pub fn layout_fonts(
         images,
         viewport: (width, height.max(1)),
         pending: RefCell::new(Vec::new()),
+        fills: RefCell::new(Vec::new()),
         measuring: Cell::new(0),
         widths: RefCell::new(BTreeMap::new()),
         cell_widths: RefCell::new(BTreeMap::new()),
@@ -2094,6 +2105,7 @@ pub fn layout_fonts(
     });
     Layout {
         viewport: (width, height),
+        fills: ctx.fills.take(),
         height: doc_height.clamp(height, MAX_HEIGHT),
         root,
     }
