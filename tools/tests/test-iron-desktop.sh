@@ -87,7 +87,7 @@ run_case() {
         pointer_to "$sock" 20 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 40 680
+        pointer_to "$sock" 40 660
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 6
         monitor "$sock" "screendump $dir/terminal.ppm"
@@ -106,7 +106,7 @@ run_case() {
         pointer_to "$sock" 20 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 40 660
+        pointer_to "$sock" 40 620
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 8
         monitor "$sock" "screendump $dir/browser.ppm"
@@ -115,13 +115,16 @@ run_case() {
         pointer_to "$sock" 20 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 40 700
+        pointer_to "$sock" 40 680
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 10
         monitor "$sock" "screendump $dir/images.ppm"
         # "Salir" (x 940..1016, taskbar).
         pointer_to "$sock" 980 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
+        sleep 2
+        # Power menu: "Salir a la consola", then confirm.
+        monitor "$sock" "sendkey ret" "sendkey ret"
         sleep 4
         monitor "$sock" "screendump $dir/after.ppm"
         monitor "$sock" "quit"
