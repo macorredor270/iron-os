@@ -1037,7 +1037,9 @@ fn settle(
 ) -> Style {
     let style = in_font_ch(ctx, style);
     let style = match (style.display, content) {
-        (Display::Table, BlockContent::Element(table)) if boxless_table(ctx, table) => {
+        // A `::before` or `::after` has no rows either.
+        (Display::Table, content) if !matches!(content, BlockContent::Element(t) if !boxless_table(ctx, t)) =>
+        {
             let block = restyle(&style, |new| new.display = Display::Block);
             if block.width != Length::Auto {
                 block
