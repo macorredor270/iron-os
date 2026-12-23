@@ -1282,6 +1282,26 @@ pub fn layout(doc: &Document, styles: &StyleMap, width: i32, height: i32) -> Lay
 
 /// Like [`layout`], with the natural sizes of the loaded `<img>` elements
 /// (the others are laid out as their `alt` text by the caller's DOM).
+impl Layout {
+    /// Gives `node`'s box a style that only repaints (see
+    /// [`iron_css::needs_layout`]); false means the page must be laid out again.
+    pub fn repaint(&mut self, node: NodeId, style: &ComputedStyle) -> bool {
+        fn find(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
+            if b.node == Some(node) {
+                return Some(b);
+            }
+            b.children.iter_mut().find_map(|c| find(c, node))
+        }
+        match self.root.as_mut().and_then(|root| find(root, node)) {
+            Some(b) if !iron_css::needs_layout(&b.style, style) => {
+                b.style = *style;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 pub fn layout_with_images(
     doc: &Document,
     styles: &StyleMap,

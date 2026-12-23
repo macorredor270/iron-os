@@ -507,7 +507,7 @@ pub fn parse_color(text: &str) -> Option<Color> {
 
 mod animation;
 mod background;
-pub use animation::{Keyframes, Timing, animate, transition};
+pub use animation::{Easing, Keyframes, Timing, animate, needs_layout, transition};
 pub use background::{BackgroundLayer, BackgroundSize, MAX_LAYERS};
 
 /// A specified length before layout.
@@ -1400,7 +1400,16 @@ pub enum MediaPart {
 impl MediaQuery {
     /// `width`/`height` are the viewport in CSS pixels.
     pub fn matches(&self, width: i32, height: i32) -> bool {
-        let all = self.parts.iter().all(|part| part.matches(width, height));
+        self.matches_with(width, height, false)
+    }
+
+    /// [`MediaQuery::matches`] with the user's `prefers-reduced-motion`.
+    pub fn matches_with(&self, width: i32, height: i32, reduced_motion: bool) -> bool {
+        let all = self.parts.iter().all(|part| match part {
+            MediaPart::ReducedMotion => reduced_motion,
+            MediaPart::NoReducedMotion => !reduced_motion,
+            _ => part.matches(width, height),
+        });
         if self.negated { !all } else { all }
     }
 }
@@ -2012,6 +2021,9 @@ pub struct ComputedStyle {
     pub ellipsis: bool,
     /// `url()` backgrounds, topmost first.
     pub layers: [BackgroundLayer; MAX_LAYERS],
+    /// Further items of comma-separated `animation` / `transition` lists.
+    pub more_animations: [Timing; 2],
+    pub more_transitions: [Timing; 2],
     /// The gradient is listed before the images, so it covers them.
     pub gradient_on_top: bool,
     pub animation: Timing,
@@ -2105,6 +2117,8 @@ impl ComputedStyle {
         border_box: false,
         ellipsis: false,
         layers: [BackgroundLayer::NONE; MAX_LAYERS],
+        more_animations: [Timing::NONE; 2],
+        more_transitions: [Timing::NONE; 2],
         gradient_on_top: false,
         animation: Timing::NONE,
         transition: Timing::NONE,
@@ -2690,10 +2704,28 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
         | "animation-direction"
         | "animation-fill-mode"
         | "animation-timing-function" => {
-            animation::parse_timing(&mut style.animation, name, &lower)
+            let [b, c] = style.more_animations;
+            let mut list = [style.animation, b, c];
+            animation::parse_timing(&mut list, name, &lower);
+            [
+                style.animation,
+                style.more_animations[0],
+                style.more_animations[1],
+            ] = list;
         }
-        "transition" | "transition-duration" | "transition-delay" => {
-            animation::parse_timing(&mut style.transition, name, &lower)
+        "transition"
+        | "transition-duration"
+        | "transition-delay"
+        | "transition-property"
+        | "transition-timing-function" => {
+            let [b, c] = style.more_transitions;
+            let mut list = [style.transition, b, c];
+            animation::parse_timing(&mut list, name, &lower);
+            [
+                style.transition,
+                style.more_transitions[0],
+                style.more_transitions[1],
+            ] = list;
         }
         "text-overflow" => style.ellipsis = lower.starts_with("ellipsis"),
         "order" => {
@@ -3372,7 +3404,11 @@ struct RuleIndex<'a> {
 }
 
 impl<'a> RuleIndex<'a> {
-    fn new(sheets: impl Iterator<Item = (Level, &'a Stylesheet)>, viewport: (i32, i32)) -> Self {
+    fn new(
+        sheets: impl Iterator<Item = (Level, &'a Stylesheet)>,
+        viewport: (i32, i32),
+        reduced: bool,
+    ) -> Self {
         let mut index = RuleIndex {
             rules: Vec::new(),
             buckets: BTreeMap::new(),
@@ -3384,7 +3420,7 @@ impl<'a> RuleIndex<'a> {
                     && !rule
                         .media
                         .iter()
-                        .any(|query| query.matches(viewport.0, viewport.1))
+                        .any(|query| query.matches_with(viewport.0, viewport.1, reduced))
                 {
                     continue;
                 }
@@ -3515,13 +3551,26 @@ pub fn cascade_with(
     width: i32,
     height: i32,
 ) -> StyleMap {
+    cascade_motion(doc, user_agent, author, width, height, false)
+}
+
+/// [`cascade_with`], telling `@media (prefers-reduced-motion)` the same flag
+/// that [`animate`] takes.
+pub fn cascade_motion(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    width: i32,
+    height: i32,
+    reduced_motion: bool,
+) -> StyleMap {
     let mut styles: Vec<Option<ComputedStyle>> = alloc::vec![None; doc.len()];
     // Inherited custom properties per node, in cascade order (later wins).
     // Shared with the parent unless a node defines properties of its own.
     let mut custom: Vec<Rc<Vec<(String, String)>>> = alloc::vec![Rc::default(); doc.len()];
     let sheets = core::iter::once((Level::UserAgent, user_agent))
         .chain(author.iter().map(|s| (Level::Author, s)));
-    let index = RuleIndex::new(sheets, (width, height));
+    let index = RuleIndex::new(sheets, (width, height), reduced_motion);
     let mut pseudo = BTreeMap::new();
     let mut urls = BTreeMap::new();
     for node in doc.descendants(Document::ROOT) {
