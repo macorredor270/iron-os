@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **Escritorio: Super/Alt, ratón, terminales y medidores (compila en x86-64, x86-32 y AArch64; sin ejecutar).** El driver de teclado entrega Super y Alt solo mientras hay un programa con `/dev/fb0` abierto, así que la consola de texto recibe lo mismo que antes. Atajos por defecto Super+tecla (Ctrl-A sigue como líder). Las ventanas flotantes se redimensionan por sus bordes y la división del mosaico se arrastra; las terminales reajustan sus líneas y avisan su tamaño al PTY. Módulos de CPU y memoria cuando existen `/proc/stat` y `/proc/meminfo`; red sigue oculta.
+
 - **Nuevo aspecto del escritorio (sin probar en ejecución).** Mosaico principal + pila con huecos, esquinas redondeadas y borde de color en la ventana enfocada, 4 escritorios, ventanas flotantes y pantalla completa, barra de tareas y/o barra superior, menú y atajos con tecla líder (Ctrl-A). Todo se configura en `/etc/iron/desktop.conf`. No hay módulos de CPU, memoria, red ni apagado real: el kernel no da esos datos.
 
 - **Escritorio más ligero (mismo aspecto).** `iron-desktop` solo repinta y copia al framebuffer los rectángulos que cambian, dibuja las terminales directamente en el único lienzo de pantalla y rellena por filas. En 1024×768, escribir un carácter pasa de 55 KB escritos y ~3 ms a 2,7 KB y ~5 µs (medido en el host), y los búferes con navegador y terminal abiertos bajan de unos 14 MB a unos 4 MB.
