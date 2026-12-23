@@ -351,6 +351,8 @@ pub struct ComputedStyle {
     pub no_marker: bool,
     /// `appearance: none`: a control shows none of its own glyphs.
     pub no_appearance: bool,
+    /// `accent-color` (inherited; `None` is `auto`).
+    pub accent: Option<Color>,
     /// `clear`: 1 left, 2 right, 3 both.
     pub clear: u8,
     /// `border-collapse: collapse` (inherited).
@@ -499,6 +501,7 @@ impl ComputedStyle {
         effects: None,
         no_marker: false,
         no_appearance: false,
+            accent: None,
         clear: 0,
         border_collapse: false,
         more_animations: [Timing::NONE; 2],
@@ -567,6 +570,7 @@ impl ComputedStyle {
             text_align: parent.text_align,
             white_space: parent.white_space,
             no_marker: parent.no_marker,
+            accent: parent.accent,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
             visible: parent.visible,

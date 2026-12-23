@@ -1044,6 +1044,14 @@ impl Heap {
         matches!(self.get(id), Some(Object::Array(_))) && !self.is_arguments(id)
     }
 
+    /// `IsArray`: a proxy is what its target is (reactive lists are proxies).
+    pub(crate) fn is_array_or_proxy(&self, mut id: ObjId) -> bool {
+        while let Some(Object::Proxy { target, .. }) = self.get(id) {
+            id = *target;
+        }
+        self.is_array(id)
+    }
+
     /// Arrays freeze as a whole: their elements have no attributes.
     pub fn is_frozen_array(&self, id: ObjId) -> bool {
         self.sealed.contains(&id)

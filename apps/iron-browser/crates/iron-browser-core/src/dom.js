@@ -2090,6 +2090,19 @@
   mix(MathMLElement, shared);
   handlers(MathMLElement);
   prototypes['math:*'] = MathMLElement.prototype;
+  // XML names keep their case.
+  class XMLElement extends Element {
+    get localName() { var tag = dom.tag.call(this); return tag.slice(tag.indexOf(':') + 1); }
+    get tagName() { return dom.tag.call(this); }
+    get namespaceURI() {
+      for (var e = this; e && e.nodeType === 1; e = e.parentNode) {
+        var ns = e.getAttribute('xmlns');
+        if (ns !== null) return ns || null;
+      }
+      return null;
+    }
+  }
+  prototypes['xml:*'] = XMLElement.prototype;
   prototypes['svg:*'] = SVGElement.prototype;
   prototypes['svg:svg'] = SVGSVGElement.prototype;
   prototypes['svg:path'] = SVGPathElement.prototype;
@@ -2435,9 +2448,8 @@
   class DOMParser {
     parseFromString(text, type) {
       if (type === 'text/html') return newDocument(null, dom.parseDocument(String(text)));
-      // shortcut: XML goes through the HTML parser: names become lower case.
-      var fragment = dom.parse(String(text).replace(/^\s*<\?xml[^>]*\?>/, ''));
-      return newDocument(dom.firstElementChild.call(fragment));
+      var parsed = dom.parseXml(String(text));
+      return newDocument(dom.firstElementChild.call(parsed));
     }
   }
   class XMLSerializer {

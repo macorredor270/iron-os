@@ -123,6 +123,54 @@ pub struct Selector {
     pub parts: Vec<(Combinator, Compound)>,
     pub pseudo: Option<PseudoElement>,
     specificity: Specificity,
+    /// The names it asks of the elements above.
+    above: Names,
+}
+
+/// A set of tags, ids and classes that may answer yes for one it lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Names([u64; 4]);
+
+impl Names {
+    fn add(&mut self, kind: u8, name: &str) {
+        let hash = name
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325 ^ u64::from(kind), |h, b| {
+                (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x100_0000_01b3)
+            });
+        for bit in [hash >> 56, (hash >> 48) & 255] {
+            self.0[bit as usize / 64] |= 1 << (bit % 64);
+        }
+    }
+
+    /// These and those of `e`.
+    pub(crate) fn with(mut self, e: &ElementData) -> Self {
+        self.add(0, &e.tag);
+        e.id().into_iter().for_each(|id| self.add(1, id));
+        e.classes().for_each(|class| self.add(2, class));
+        self
+    }
+
+    fn holds(&self, all: &Names) -> bool {
+        self.0
+            .iter()
+            .zip(all.0)
+            .all(|(own, asked)| own & asked == asked)
+    }
+
+    /// What `parts` ask of the elements above the subject; those beside it
+    /// have the same ones above.
+    fn asked(parts: &[(Combinator, Compound)]) -> Self {
+        let mut names = Names::default();
+        for (combinator, c) in parts.iter().skip(1) {
+            if matches!(combinator, Combinator::Descendant | Combinator::Child) {
+                c.tag.iter().for_each(|tag| names.add(0, tag));
+                c.ids.iter().for_each(|id| names.add(1, id));
+                c.classes.iter().for_each(|class| names.add(2, class));
+            }
+        }
+        names
+    }
 }
 
 fn heaviest<'a>(list: impl Iterator<Item = &'a Selector>) -> Specificity {
@@ -164,10 +212,16 @@ impl Selector {
             }
         }
         Self {
+            above: Names::asked(&parts),
             parts,
             pseudo,
             specificity: s,
         }
+    }
+
+    /// Whether elements with these names above leave it a chance.
+    pub(crate) fn fits(&self, above: &Names) -> bool {
+        above.holds(&self.above)
     }
 
     pub fn specificity(&self) -> Specificity {
@@ -396,6 +450,12 @@ fn state_matches(state: State, e: &ElementData) -> bool {
     }
 }
 
+/// `<html>`, or the outermost element of an XML document.
+fn is_root(doc: &Document, node: NodeId, e: &ElementData) -> bool {
+    let xml = |e: &ElementData| e.namespace == iron_dom::Namespace::Xml;
+    e.tag == "html" || xml(e) && !doc.parent(node).and_then(|p| doc.element(p)).is_some_and(xml)
+}
+
 fn compound_matches(
     c: &Compound,
     doc: &Document,
@@ -408,7 +468,7 @@ fn compound_matches(
         .is_none_or(|t| t.eq_ignore_ascii_case(&e.tag))
         && c.ids.iter().all(|id| e.id() == Some(id.as_str()))
         && c.classes.iter().all(|class| e.has_class(class))
-        && (!c.root || e.tag == "html")
+        && (!c.root || is_root(doc, node, e))
         && c.attributes.iter().all(|a| attribute_matches(a, e))
         && c.pseudos
             .iter()

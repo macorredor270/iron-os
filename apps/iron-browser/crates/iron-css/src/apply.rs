@@ -510,6 +510,7 @@ fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
 /// Properties by their exact name, besides those [`box_sides`] knows.
 pub(crate) const KNOWN: &[&str] = &[
     "-webkit-backdrop-filter",
+    "accent-color",
     "align-content",
     "align-items",
     "align-self",
@@ -1062,6 +1063,7 @@ fn set(
         }
         "list-style" | "list-style-type" => style.no_marker = list.contains(&"none"),
         "border-collapse" => style.border_collapse = lower == "collapse",
+        "accent-color" => style.accent = parse_color(lower),
         "appearance" => style.no_appearance = lower == "none",
         "clear" => {
             style.clear = match lower {
@@ -1256,6 +1258,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "float" => copy!(float),
         "clear" => copy!(clear),
         "appearance" => copy!(no_appearance),
+        "accent-color" => copy!(accent),
         "visibility" => copy!(visible),
         "opacity" => copy!(opacity),
         "flex-direction" => {
