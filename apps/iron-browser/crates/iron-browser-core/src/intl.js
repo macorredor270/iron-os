@@ -33,6 +33,7 @@
     self._comma = self._es && !/-(MX|US|PR|GT|HN|NI|PA|PE|SV|DO|419)\b/.test(tag);
     self._dayFirst = self._es || /-(GB|AU|NZ|IE|IN|ZA)\b/.test(tag);
     self._pads = !self._es && self._dayFirst;
+    self._british = /-GB\b/.test(tag);
   }
   const joined = (parts) => parts.map((part) => part.value).join('');
   // As in every browser: callable without `new`, and `format` keeps its object.
@@ -144,6 +145,8 @@
         min = Math.max(0, least - zeros);
       }
       const [whole, fraction] = roundTo(digits, max);
+      if (r.maximumFractionDigits === undefined && whole !== '0') min = Math.max(0, (r.minimumSignificantDigits || 1) - whole.length);
+      else if (!/[1-9]/.test(fraction) && r.maximumFractionDigits === undefined) min = (r.minimumSignificantDigits || 1) - 1;
       return [whole, fraction.replace(/0+$/, '').padEnd(min, '0')];
     }
     formatToParts(value) {
@@ -164,7 +167,8 @@
           if (exponent) {
             scale = scales[es ? 'es' : 'en'][exponent / 3 - 1][r.compactDisplay === 'long' ? 1 : 0];
             // Spanish counts a thousand millions, not a billion.
-            if (es && exponent === 9) { shift(3); scale = r.compactDisplay === 'long' ? 'millones' : 'M'; }
+            if (es && exponent === 9 && r.compactDisplay === 'short') { shift(3); scale = 'M'; }
+            if (this._british && r.compactDisplay === 'short') scale = { K: 'k', M: 'm', B: 'bn', T: 'tn' }[scale];
           }
         } else if (r.notation !== 'standard' && number) {
           exponent = digits[0] === '0' ? -/^0*/.exec(digits[1])[0].length - 1 : digits[0].length - 1;
@@ -184,7 +188,8 @@
       let sign = null;
       if (r.style === 'currency') {
         const own = home[this._locale.slice(-2)] === r.currency && (es || r.currency !== 'EUR');
-        const symbol = signs[es ? 'es' : 'en'][r.currency];
+        const symbol = this._british && /^(USD|JPY)$/.test(r.currency) ? r.currency.slice(0, 2) + signs.en[r.currency]
+          : signs[es ? 'es' : 'en'][r.currency];
         if (r.currencyDisplay === 'name') sign = [(moneyNames[es ? 'es' : 'en'][r.currency] || [r.currency, r.currency])[plural], true];
         else if (r.currencyDisplay === 'code') sign = [r.currency, false];
         else if (r.currencyDisplay === 'narrowSymbol') sign = [(signs.en[r.currency] || (own ? '$' : r.currency)).replace(/^[A-Z]+(?=[$¥])/, ''), false];
@@ -274,6 +279,9 @@
     const [from, to] = summer === 'E' ? [sunday(2, 0, 1), sunday(9, 0, 1)] : [sunday(2, 2, hour), sunday(10, 1, hour - 1)];
     return base + (date.getTime() >= from && date.getTime() < to ? 60 : 0);
   }
+  const zoneNames = { 0: ['W'], 60: ['C', 'Central European', 'de Europa central'], 120: ['E', 'Eastern European', 'de Europa oriental'],
+    '-300': ['E', 'Eastern', 'oriental'], '-360': ['C', 'Central', 'central'], '-420': ['M', 'Mountain', 'de las Montañas'],
+    '-480': ['P', 'Pacific', 'del Pacífico'], '-540': ['AK', 'Alaska', 'de Alaska'] };
   const styles = { full: { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' },
     long: { year: 'numeric', month: 'long', day: 'numeric' }, medium: { year: 'numeric', month: 'short', day: 'numeric' },
     short: { year: '2-digit', month: 'numeric', day: 'numeric' } };
@@ -298,7 +306,6 @@
       if (dateStyle || timeStyle) {
         if (dateFields.concat(timeFields).some((name) => o[name] !== undefined)) throw new TypeError("Can't set a field with dateStyle or timeStyle");
         Object.assign(o, dateStyle && styles[dateStyle], timeStyle && clocks[timeStyle]);
-        this._long = dateStyle === 'full' || dateStyle === 'long';
         if (dateStyle === 'short' && this._pads) o.day = o.month = '2-digit', o.year = 'numeric';
       } else {
         const asked = (names) => names.some((name) => o[name] !== undefined);
@@ -327,13 +334,13 @@
         day: o.day && sized(o.day, at.getUTCDate()),
         month: o.month && (!worded ? sized(o.month, month + 1) : o.month === 'long' ? months[lang][month]
           : o.month === 'narrow' ? months[lang][month][0].toUpperCase()
-            : es && month === 8 ? 'sept' : months[lang][month].slice(0, 3))
+            : month === 8 && (this._british || (es && this._comma)) ? (es ? 'sept' : 'Sept') : months[lang][month].slice(0, 3))
       };
       const dated = fields.year || fields.month || fields.day;
       if (o.weekday) {
         const name = days[lang][at.getUTCDay()];
         add('weekday', o.weekday === 'long' ? name : o.weekday === 'narrow' ? name[0].toUpperCase() : name.slice(0, 3));
-        if (dated) add('literal', this._pads && worded && o.weekday === 'long' ? ' ' : ', ');
+        if (dated) add('literal', this._pads && worded && !fields.year ? ' ' : ', ');
       }
       const between = worded ? (es && o.month === 'long' ? ' de ' : ' ') : '/';
       let first = true;
@@ -344,7 +351,8 @@
         first = false;
       });
       if (o.hour || o.minute || o.second || o.fractionalSecondDigits) {
-        if (parts.length) add('literal', this._long && !es ? ' at ' : ', ');
+        if (parts.length) add('literal', o.month !== 'long' || (es && o.weekday && o.year) ? ', '
+          : !es ? ' at ' : (this._twelve ? at.getUTCHours() % 12 : at.getUTCHours()) === 1 ? ' a la ' : ' a las ');
         const hour = at.getUTCHours(), begun = parts.length, colon = () => { if (parts.length > begun) add('literal', ':'); };
         if (o.hour) {
           const n = this._twelve ? (o.hourCycle === 'h11' ? hour % 12 : hour % 12 || 12) : hour;
@@ -363,11 +371,25 @@
       }
       if (o.timeZoneName) {
         if (parts.length) add('literal', o.hour ? ' ' : ', ');
-        const minutes = Math.abs(shift), named = !shift && !/^(Europe|Atlantic)/.test(o.timeZone || '');
-        add('timeZoneName', named ? (o.timeZoneName === 'long' ? (es ? 'tiempo universal coordinado' : 'Coordinated Universal Time') : 'UTC')
-          : 'GMT' + (shift ? (shift < 0 ? '-' : '+') + Math.floor(minutes / 60) + (minutes % 60 ? ':' + two(minutes % 60) : '') : ''));
+        const minutes = Math.abs(shift);
+        const name = shift || /^(Europe|Atlantic)/.test(o.timeZone || '') ? this._zoneName(shift)
+          : o.timeZoneName === 'long' ? (es ? 'tiempo universal coordinado' : 'Coordinated Universal Time') : 'UTC';
+        add('timeZoneName', name
+          || 'GMT' + (shift ? (shift < 0 ? '-' : '+') + Math.floor(minutes / 60) + (minutes % 60 ? ':' + two(minutes % 60) : '') : ''));
       }
       return parts;
+    }
+    // The name of a zone with summer time, `undefined` where people read its
+    // offset instead.
+    _zoneName(shift) {
+      const o = this._o, [base, rules] = zones[o.timeZone] || [0], summer = shift !== base;
+      const long = o.timeZoneName === 'long';
+      if (!rules) return undefined;
+      const [letter, en, es] = zoneNames[base];
+      if (long && base) return this._es ? 'hora ' + (summer ? 'de verano' : 'estándar') + ' ' + es : en + (!summer ? ' Standard' : rules === 'U' ? ' Daylight' : ' Summer') + ' Time';
+      if (long || (rules === 'U' ? this._locale !== 'en-US' : !(this._british || (this._es && base && this._comma)))) return undefined;
+      if (!base) return summer ? (o.timeZone === 'Europe/London' ? 'BST' : undefined) : 'GMT';
+      return letter + (rules === 'U' ? (summer ? 'DT' : 'ST') : summer ? 'EST' : 'ET');
     }
     _format(value) { return joined(this.formatToParts(value)); }
     formatRange(from, to) {

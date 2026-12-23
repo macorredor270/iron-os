@@ -363,6 +363,13 @@ pub struct Lexer<'a> {
     brace_stack: Vec<u8>,
     /// Whether a `/` at the current position starts a regular expression.
     allow_regex: bool,
+    /// One entry per open `(`: whether it belongs to `if`, `while`, `for` or
+    /// `with`, after which a statement (and so a regular expression) starts.
+    paren_stack: Vec<bool>,
+    /// Whether the last token was one of those keywords.
+    after_control: bool,
+    /// Whether the last token was `.` or `?.`, which makes a keyword a name.
+    after_dot: bool,
     /// Line terminator seen since the last token, used for `nl_before`.
     nl_pending: bool,
 }
@@ -376,6 +383,9 @@ impl<'a> Lexer<'a> {
             column: 1,
             brace_stack: Vec::new(),
             allow_regex: true,
+            paren_stack: Vec::new(),
+            after_control: false,
+            after_dot: false,
             nl_pending: false,
         }
     }
@@ -576,7 +586,26 @@ impl<'a> Lexer<'a> {
 
     /// Decide whether the next `/` may start a regular expression.
     fn update_allow_regex(&mut self, kind: &TokenKind) {
+        let named = core::mem::replace(
+            &mut self.after_dot,
+            matches!(kind, TokenKind::Punct(Punct::Dot | Punct::OptChain)),
+        );
+        let controlled = self.after_control;
+        self.after_control = match kind {
+            TokenKind::Keyword(Keyword::If | Keyword::While | Keyword::For | Keyword::With) => {
+                !named
+            }
+            // `for await (`
+            TokenKind::Keyword(Keyword::Await) => controlled,
+            _ => false,
+        };
         self.allow_regex = match kind {
+            TokenKind::Keyword(_) if named => false,
+            TokenKind::Punct(Punct::LParen) => {
+                self.paren_stack.push(controlled);
+                true
+            }
+            TokenKind::Punct(Punct::RParen) => self.paren_stack.pop().unwrap_or(false),
             TokenKind::Ident(_)
             | TokenKind::Number(_)
             | TokenKind::BigInt(_)
@@ -587,7 +616,7 @@ impl<'a> Lexer<'a> {
                 k,
                 Keyword::This | Keyword::True | Keyword::False | Keyword::Null | Keyword::Super
             ),
-            TokenKind::Punct(p) => !matches!(p, Punct::RParen | Punct::RBracket),
+            TokenKind::Punct(p) => !matches!(p, Punct::RBracket | Punct::Inc | Punct::Dec),
             TokenKind::Eof => self.allow_regex,
         };
     }

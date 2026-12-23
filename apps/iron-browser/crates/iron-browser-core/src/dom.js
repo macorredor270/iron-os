@@ -381,6 +381,10 @@
     get publicId() { return ''; }
     get systemId() { return ''; }
   }
+  // The parser makes comments of these, so the classes only exist for pages
+  // that extend them.
+  class CDATASection extends Text {}
+  class ProcessingInstruction extends CharacterData {}
   class Attr extends Node {
     get nodeType() { return 2; }
     get nodeName() { return this.name; }
@@ -1380,7 +1384,21 @@
   reflect(html('HTMLMapElement', 'map', { get areas() { return this.getElementsByTagName('area'); } }), 'text', 'name');
   reflect(html('HTMLSourceElement', 'source'), 'text', 'type srcset sizes media');
   reflect(classes.HTMLSourceElement, 'url', 'src');
-  reflect(html('HTMLTrackElement', 'track'), 'text', 'kind label srclang');
+  // shortcut: captions never load, so a track has no cues, until media plays.
+  class TextTrack extends EventTarget {
+    constructor(kind, label, language) { super(); Object.assign(this, { kind: kind, label: label, language: language, mode: 'disabled', id: '' }); }
+    get cues() { return null; }
+    get activeCues() { return null; }
+    addCue() {}
+    removeCue() {}
+  }
+  reflect(html('HTMLTrackElement', 'track', {
+    get track() {
+      if (!this.$track) hidden(this, '$track', new TextTrack(this.kind || 'subtitles', this.label, this.srclang));
+      return this.$track;
+    },
+    get readyState() { return 0; }
+  }), 'text', 'kind label srclang');
   reflect(html('HTMLEmbedElement', 'embed'), 'text', 'type width height');
   reflect(html('HTMLObjectElement', 'object'), 'text', 'type data width height');
   reflect(html('HTMLDetailsElement', 'details'), 'flag', 'open');
@@ -1575,8 +1593,8 @@
     get duration() { return NaN; }, get readyState() { return 0; }, get networkState() { return 3; },
     get error() { return null; }, get currentSrc() { return this.src; },
     get buffered() { return ranges; }, get played() { return ranges; }, get seekable() { return ranges; },
-    get textTracks() { return []; },
-    addTextTrack: function addTextTrack() { return { cues: [], addCue: function () {} }; },
+    get textTracks() { return Array.prototype.map.call(this.querySelectorAll('track'), function (each) { return each.track; }); },
+    addTextTrack: function addTextTrack(kind, label, language) { return new TextTrack(kind, label || '', language || ''); },
     setMediaKeys: function setMediaKeys(keys) { this.$keys = keys; return Promise.resolve(); },
     get mediaKeys() { return this.$keys || null; }
   });
@@ -2999,13 +3017,13 @@
   };
 
   Object.assign(classes, { Node: Node, NodeList: NodeList, HTMLCollection: HTMLCollection, NamedNodeMap: NamedNodeMap,
-    CharacterData: CharacterData, Text: Text, Comment: Comment, DocumentType: DocumentType, Attr: Attr,
+    CharacterData: CharacterData, Text: Text, Comment: Comment, CDATASection: CDATASection, ProcessingInstruction: ProcessingInstruction, DocumentType: DocumentType, Attr: Attr,
     DOMTokenList: DOMTokenList, DOMStringMap: DOMStringMap, CSSStyleDeclaration: CSSStyleDeclaration, CSSRule: CSSRule,
     CSSStyleRule: CSSRule, CSSStyleSheet: CSSStyleSheet, StyleSheet: CSSStyleSheet, DOMRect: DOMRect,
     DOMRectReadOnly: DOMRectReadOnly, DOMPoint: DOMPoint, Element: Element, Animation: Animation, HTMLElement: HTMLElement,
     CustomElementRegistry: CustomElementRegistry, DocumentFragment: DocumentFragment, ShadowRoot: ShadowRoot,
     FileList: FileList, HTMLOptionsCollection: HTMLOptionsCollection, RadioNodeList: RadioNodeList,
-    HTMLFormControlsCollection: HTMLFormControlsCollection, SVGElement: SVGElement, SVGAnimatedString: SVGAnimatedString, SVGGraphicsElement: SVGGraphicsElement,
+    HTMLFormControlsCollection: HTMLFormControlsCollection, TextTrack: TextTrack, SVGElement: SVGElement, SVGAnimatedString: SVGAnimatedString, SVGGraphicsElement: SVGGraphicsElement,
     SVGSVGElement: SVGSVGElement, SVGGeometryElement: SVGGeometryElement, SVGPathElement: SVGPathElement,
     Location: Location, History: History, Document: Document, HTMLDocument: HTMLDocument, XMLDocument: XMLDocument,
     DOMParser: DOMParser, XMLSerializer: XMLSerializer, FontFace: FontFace, NodeFilter: NodeFilter, TreeWalker: TreeWalker,

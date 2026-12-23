@@ -1289,6 +1289,8 @@ impl Compiler {
                 Pattern::Ident(name) => {
                     match &declarator.init {
                         Some(init) => self.named(init, name)?,
+                        // `var x;` exists since the start and keeps its value.
+                        None if declaration.kind == VarKind::Var => continue,
                         None => {
                             self.chunk.push(Op::Undefined);
                         }
