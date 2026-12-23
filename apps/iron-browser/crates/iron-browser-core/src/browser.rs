@@ -459,37 +459,6 @@ fn inside_svg(dom: &Document, id: NodeId) -> bool {
     false
 }
 
-/// SVG names the HTML parser lower-cased, back in their real case.
-fn svg_name(name: &str) -> &str {
-    const NAMES: [&str; 20] = [
-        "viewBox",
-        "preserveAspectRatio",
-        "linearGradient",
-        "radialGradient",
-        "gradientUnits",
-        "gradientTransform",
-        "clipPath",
-        "clipPathUnits",
-        "textPath",
-        "foreignObject",
-        "patternUnits",
-        "patternTransform",
-        "stdDeviation",
-        "markerWidth",
-        "markerHeight",
-        "refX",
-        "refY",
-        "spreadMethod",
-        "maskUnits",
-        "feGaussianBlur",
-    ];
-    NAMES
-        .iter()
-        .find(|n| n.eq_ignore_ascii_case(name))
-        .copied()
-        .unwrap_or(name)
-}
-
 /// The subtree of an inline `<svg>` as SVG markup.
 fn svg_markup(dom: &Document, id: NodeId) -> String {
     fn escape(s: &str) -> String {
@@ -505,16 +474,16 @@ fn svg_markup(dom: &Document, id: NodeId) -> String {
             NodeKind::Text(t) => out.push_str(&escape(t)),
             NodeKind::Element(e) => {
                 out.push('<');
-                out.push_str(svg_name(&e.tag));
+                out.push_str(&e.tag);
                 for a in &e.attributes {
-                    out.push_str(&format!(" {}=\"{}\"", svg_name(&a.name), escape(&a.value)));
+                    out.push_str(&format!(" {}=\"{}\"", a.name, escape(&a.value)));
                 }
                 out.push('>');
                 for &c in dom.children(id) {
                     walk(dom, c, out, depth + 1);
                 }
                 out.push_str("</");
-                out.push_str(svg_name(&e.tag));
+                out.push_str(&e.tag);
                 out.push('>');
             }
             _ => {}
@@ -2228,7 +2197,7 @@ mod tests {
         let b = Browser::with_images(60, 10, "/www/v.html", &mut f, true);
         assert_eq!(b.images.len(), 1);
         let img = &b.images[0].1;
-        // viewBox and linearGradient survived the HTML parser's lower-casing.
+        // viewBox and linearGradient keep their capitals.
         assert_eq!((img.width, img.height), (40, 20));
         assert_eq!(img.get(20, 10), [255, 0, 0, 255]);
         let dom = b.presented();

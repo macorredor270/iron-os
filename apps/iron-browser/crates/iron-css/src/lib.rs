@@ -1102,7 +1102,9 @@ fn state_matches(state: State, e: &ElementData) -> bool {
 }
 
 fn compound_matches(c: &Compound, doc: &Document, node: NodeId, e: &ElementData) -> bool {
-    c.tag.as_ref().is_none_or(|t| *t == e.tag)
+    c.tag
+        .as_ref()
+        .is_none_or(|t| t.eq_ignore_ascii_case(&e.tag))
         && c.id.as_ref().is_none_or(|id| e.id() == Some(id.as_str()))
         && c.classes.iter().all(|class| e.has_class(class))
         && (!c.root || e.tag == "html")
@@ -1145,7 +1147,10 @@ fn compound_matches(c: &Compound, doc: &Document, node: NodeId, e: &ElementData)
 }
 
 fn attribute_matches(a: &AttributeSelector, e: &ElementData) -> bool {
-    let Some(actual) = e.attr(&a.name) else {
+    // SVG names have capitals and selectors came in lower case.
+    let mut named = e.attributes.iter();
+    let named = named.find(|other| other.name.eq_ignore_ascii_case(&a.name));
+    let Some(actual) = named.map(|other| other.value.as_str()) else {
         return false;
     };
     let Some((operator, wanted)) = &a.test else {
@@ -1936,7 +1941,8 @@ td, th { display: table-cell; padding: 1px; vertical-align: middle }
 th { text-align: center }
 caption { text-align: center }
 li { display: list-item }
-head, style, script, title, meta, link, base, template { display: none }
+head, style, script, title, meta, link, base, template,
+noscript, noembed, noframes, datalist, rp { display: none }
 body { margin: 8px }
 h1 { font-size: 32px; font-weight: bold; margin: 21px 0 }
 h2 { font-size: 24px; font-weight: bold; margin: 20px 0 }
@@ -3675,10 +3681,12 @@ impl<'a> RuleIndex<'a> {
     fn candidates(&self, element: &ElementData) -> Vec<usize> {
         let mut out = self.anything.clone();
         let id = element.id().map(|id| (0, id));
+        // SVG names have capitals; the index is in lower case.
+        let tag = element.tag.to_ascii_lowercase();
         let keys = id
             .into_iter()
             .chain(element.classes().map(|class| (1, class)))
-            .chain(core::iter::once((2, element.tag.as_str())));
+            .chain(core::iter::once((2, tag.as_str())));
         for key in keys {
             if let Some(bucket) = self.buckets.get(&key) {
                 out.extend_from_slice(bucket);

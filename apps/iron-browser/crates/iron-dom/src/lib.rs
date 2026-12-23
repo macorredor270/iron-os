@@ -8,6 +8,12 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// The tag of a `DocumentFragment`. A `<template>` keeps one as its only
+/// child: its content, which is not part of the page.
+pub const TEMPLATE_CONTENT: &str = "#fragment";
+/// The tag of a `ShadowRoot`, kept as a child of its host.
+pub const SHADOW: &str = "#shadow-root";
+
 /// Index of a node inside a [`Document`] arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
@@ -18,11 +24,21 @@ pub struct Attribute {
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The language an element belongs to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Namespace {
+    #[default]
+    Html,
+    Svg,
+    MathMl,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ElementData {
-    /// Lower-case tag name.
+    /// Lower-case tag name; SVG ones keep their capitals (`linearGradient`).
     pub tag: String,
     pub attributes: Vec<Attribute>,
+    pub namespace: Namespace,
 }
 
 impl ElementData {
@@ -62,6 +78,11 @@ impl ElementData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeKind {
     Document,
+    Doctype {
+        name: String,
+        public: String,
+        system: String,
+    },
     Element(ElementData),
     Text(String),
     Comment(String),
@@ -207,6 +228,7 @@ impl Document {
             NodeKind::Element(ElementData {
                 tag: String::from(tag),
                 attributes,
+                ..ElementData::default()
             }),
         )
     }
@@ -239,12 +261,16 @@ impl Document {
             .find(|&c| self.element(c).is_some_and(|e| e.tag == tag))
     }
 
-    /// All nodes in document (pre-)order.
+    /// All nodes in document (pre-)order. What templates hold is not in the
+    /// document, unless `root` is inside one.
     pub fn descendants(&self, root: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut stack = alloc::vec![root];
         while let Some(id) = stack.pop() {
             out.push(id);
+            if id != root && self.element(id).is_some_and(|e| e.tag == TEMPLATE_CONTENT) {
+                continue;
+            }
             for &child in self.children(id).iter().rev() {
                 stack.push(child);
             }
@@ -276,6 +302,10 @@ impl Document {
         }
         match &self.node(id).kind {
             NodeKind::Document => out.push_str("#document"),
+            NodeKind::Doctype { name, .. } => {
+                out.push_str("#doctype ");
+                out.push_str(name);
+            }
             NodeKind::Element(e) => {
                 out.push('<');
                 out.push_str(&e.tag);

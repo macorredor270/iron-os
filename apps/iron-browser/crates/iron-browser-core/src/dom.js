@@ -217,7 +217,8 @@
     DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 }).forEach(function (pair) {
     Node[pair[0]] = Node.prototype[pair[0]] = pair[1];
   });
-  var HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg';
+  var HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
+    MATH_NS = 'http://www.w3.org/1998/Math/MathML';
   // Whether there is any document besides the page's.
   var others = false;
 
@@ -250,9 +251,21 @@
     if (node.nodeType === 1) visit(node);
     dom.byTag.call(node, '*').forEach(function (element) {
       visit(element);
-      if (element.$shadow) eachElement(element.$shadow, visit);
+      if (shadowOf(element)) eachElement(element.$shadow, visit);
     });
-    if (node.$shadow) eachElement(node.$shadow, visit);
+    if (shadowOf(node)) eachElement(node.$shadow, visit);
+  }
+  // The shadow root of an element; `<template shadowrootmode>` makes one too.
+  function shadowOf(element) {
+    if (element.$shadow || element.nodeType !== 1) return element.$shadow;
+    var root = dom.shadow.call(element, false);
+    if (!root) return undefined;
+    element.$shadow = root;
+    root.$declared = true;
+    hidden(root, 'mode', getAttr.call(root, 'shadowrootmode') === 'closed' ? 'closed' : 'open');
+    hidden(root, 'delegatesFocus', hasAttr.call(root, 'shadowrootdelegatesfocus'));
+    hidden(root, 'slotAssignment', 'named');
+    return root;
   }
   function arrived(node) {
     if (node.nodeType !== 1) return;
@@ -278,9 +291,10 @@
     nodes.forEach(function (node) { place(fragment, node, null); });
     return fragment;
   }
-  function parse(html) {
+  // What `html` makes inside `context`: a row only in a table, and so on.
+  function parse(html, context) {
     html = String(html);
-    var fragment = dom.parse(html);
+    var fragment = dom.parse(html, context);
     // Scripts that come from markup do not run.
     if (/<script/i.test(html)) dom.byTag.call(fragment, 'script').forEach(function (s) { s.$ran = true; });
     return fragment;
@@ -375,11 +389,13 @@
     constructor(text) { return dom.createComment(text === undefined ? '' : String(text)); }
   }
   class DocumentType extends Node {
-    get name() { return 'html'; }
-    get nodeName() { return 'html'; }
-    get nodeType() { return 10; }
-    get publicId() { return ''; }
-    get systemId() { return ''; }
+    get name() { return dom.doctype.call(this, 'name'); }
+    get nodeName() { return this.name; }
+    get publicId() { return dom.doctype.call(this, 'public'); }
+    get systemId() { return dom.doctype.call(this, 'system'); }
+    get textContent() { return null; }
+    set textContent(_) {}
+    remove() { take(this); }
   }
   // The parser makes comments of these, so the classes only exist for pages
   // that extend them.
@@ -792,11 +808,13 @@
   }
 
   // ---- Element ----
+  // Names keep their capitals in SVG (`viewBox`) and MathML.
+  function attrName(element, name) { return element.namespaceURI === HTML_NS ? lower(name) : String(name); }
   // Each attribute write of a page comes through here.
   function setAttr(element, name, value) {
     name = String(name);
     if (!name || /[\s\/>=]/.test(name)) throw domError('InvalidCharacterError', "'" + name + "' is not a valid name");
-    changeAttr(element, name.toLowerCase(), String(value));
+    changeAttr(element, attrName(element, name), String(value));
   }
   function changeAttr(element, name, value) {
     var def = element.$def, watched = def && def.watched.indexOf(name) >= 0;
@@ -831,7 +849,7 @@
     hasAttribute(name) { return hasAttr.call(this, String(name)); }
     hasAttributeNS(_, name) { return hasAttr.call(this, String(name)); }
     hasAttributes() { return dom.attributes.call(this).length > 0; }
-    removeAttribute(name) { if (hasAttr.call(this, String(name))) changeAttr(this, lower(name), null); }
+    removeAttribute(name) { if (hasAttr.call(this, String(name))) changeAttr(this, attrName(this, name), null); }
     removeAttributeNS(_, name) { this.removeAttribute(name); }
     toggleAttribute(name, force) {
       var there = hasAttr.call(this, String(name));
@@ -840,7 +858,7 @@
       return !there;
     }
     getAttributeNames() { return dom.attributes.call(this).map(function (pair) { return pair[0]; }); }
-    getAttributeNode(name) { var value = this.getAttribute(name); return value === null ? null : attr(lower(name), value, this); }
+    getAttributeNode(name) { var value = this.getAttribute(name); return value === null ? null : attr(attrName(this, name), value, this); }
     getAttributeNodeNS(_, name) { return this.getAttributeNode(name); }
     setAttributeNode(node) {
       var old = this.getAttributeNode(node.name), value = node.value;
@@ -858,7 +876,7 @@
     get innerHTML() { return dom.getHtml.call(this, false); }
     set innerHTML(html) {
       var target = this instanceof HTMLTemplateElement ? this.content : this;
-      var fragment = parse(html === null ? '' : html);
+      var fragment = parse(html === null ? '' : html, this);
       clear(target);
       dom.setText.call(target, '');
       place(target, fragment, null);
@@ -869,10 +887,13 @@
     set outerHTML(html) {
       var parent = this.parentNode;
       if (!parent) return;
-      place(parent, parse(html), this);
+      place(parent, parse(html, parent), this);
       take(this);
     }
-    insertAdjacentHTML(where, html) { adjacent(this, where, parse(html)); }
+    insertAdjacentHTML(where, html) {
+      var context = /^(afterbegin|beforeend)$/i.test(where) ? this : this.parentNode;
+      adjacent(this, where, parse(html, context === document.documentElement ? document.body : context));
+    }
     insertAdjacentText(where, text) { adjacent(this, where, dom.createText(String(text))); }
     insertAdjacentElement(where, element) { return adjacent(this, where, element); }
     matches(selector) {
@@ -888,11 +909,18 @@
     get slot() { return getAttr.call(this, 'slot') || ''; }
     set slot(value) { setAttr(this, 'slot', value); }
     get assignedSlot() { return slotOf(this); }
-    get shadowRoot() { return this.$shadow && this.$shadow.mode === 'open' ? this.$shadow : null; }
+    get shadowRoot() { var root = shadowOf(this); return root && root.mode === 'open' ? root : null; }
     attachShadow(init) {
       if (!init || (init.mode !== 'open' && init.mode !== 'closed')) throw new TypeError('a mode is required');
-      if (this.$shadow) throw domError('NotSupportedError', 'the element already has a shadow root');
-      var root = this.$shadow = dom.shadow.call(this, true);
+      var root = shadowOf(this);
+      if (root && !root.$declared) throw domError('NotSupportedError', 'the element already has a shadow root');
+      if (root) {
+        // One from the markup is given once, empty.
+        root.$declared = false;
+        root.innerHTML = '';
+        return root;
+      }
+      root = this.$shadow = dom.shadow.call(this, true);
       hidden(root, 'mode', init.mode);
       hidden(root, 'delegatesFocus', !!init.delegatesFocus);
       hidden(root, 'slotAssignment', init.slotAssignment || 'named');
@@ -1183,7 +1211,7 @@
       clicked(this, new w.PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: w, detail: 1 }));
     }
     attachInternals() {
-      return { shadowRoot: this.$shadow || null, form: closestForm(this), states: new Set(), willValidate: true,
+      return { shadowRoot: shadowOf(this) || null, form: closestForm(this), states: new Set(), willValidate: true,
         validity: validityOf(''), validationMessage: '', labels: fixed([]),
         setFormValue: function () {}, setValidity: function () {},
         checkValidity: function () { return true; }, reportValidity: function () { return true; } };
@@ -1309,7 +1337,7 @@
     get host() { return dom.inside.call(this); }
     get innerHTML() { return dom.getHtml.call(this, false); }
     set innerHTML(html) {
-      var fragment = parse(html);
+      var fragment = parse(html, this.host);
       clear(this);
       dom.setText.call(this, '');
       place(this, fragment, null);
@@ -1324,7 +1352,7 @@
   Object.defineProperty(ShadowRoot.prototype, '$opaque', { value: true });
   mix(ShadowRoot, adopting);
   function slotOf(node) {
-    var shadow = node.parentNode && node.parentNode.$shadow;
+    var shadow = node.parentNode && shadowOf(node.parentNode);
     if (!shadow) return null;
     var name = node.nodeType === 1 ? node.slot : '';
     return dom.byTag.call(shadow, 'slot').filter(function (slot) { return slot.name === name; })[0] || null;
@@ -1545,7 +1573,7 @@
   html('HTMLIFrameElement', 'iframe frame', {
     get contentDocument() {
       if (!this.isConnected) return null;
-      return this.$document || (this.$document = newDocument(dom.parseDocument('')));
+      return this.$document || (this.$document = newDocument(null, dom.parseDocument('')));
     },
     // shortcut: a frame shows nothing; scripts get an empty document in it.
     get contentWindow() {
@@ -2058,14 +2086,18 @@
     getPointAtLength() { return new DOMPoint(); }
   }
   class SVGPathElement extends SVGGeometryElement {}
-  prototypes.svg = SVGSVGElement.prototype;
-  prototypes.path = SVGPathElement.prototype;
-  words('circle ellipse line polygon polyline rect').forEach(function (t) { prototypes[t] = SVGGeometryElement.prototype; });
-  words('g defs use symbol text tspan textpath foreignobject switch').forEach(function (t) { prototypes[t] = SVGGraphicsElement.prototype; });
-  words('lineargradient radialgradient stop clippath mask pattern marker filter animate animatetransform desc metadata ' +
-    'femerge femergenode fegaussianblur feoffset feblend feflood fecomposite fecolormatrix').forEach(function (t) {
-    prototypes[t] = SVGElement.prototype;
-  });
+  class MathMLElement extends Element {
+    get tagName() { return dom.tag.call(this); }
+    get namespaceURI() { return MATH_NS; }
+  }
+  mix(MathMLElement, shared);
+  handlers(MathMLElement);
+  prototypes['math:*'] = MathMLElement.prototype;
+  prototypes['svg:*'] = SVGElement.prototype;
+  prototypes['svg:svg'] = SVGSVGElement.prototype;
+  prototypes['svg:path'] = SVGPathElement.prototype;
+  words('circle ellipse line polygon polyline rect').forEach(function (t) { prototypes['svg:' + t] = SVGGeometryElement.prototype; });
+  words('a g defs image use symbol text tspan textPath foreignObject switch').forEach(function (t) { prototypes['svg:' + t] = SVGGraphicsElement.prototype; });
 
   // ---- scripts and what else loads ----
   // Scripts the page adds: those the host must bring wait in `wanted`.
@@ -2232,7 +2264,6 @@
     }
     return null;
   }
-  var doctype = make(DocumentType);
   class Document extends Node {
     constructor() { return newDocument(null); }
     get documentElement() { return dom.firstElementChild.call(this); }
@@ -2248,7 +2279,7 @@
       if (!title && this.head) title = place(this.head, dom.create('title'), null);
       if (title) title.textContent = value;
     }
-    get doctype() { return doctype; }
+    get doctype() { return dom.childNodes.call(this).filter(function (node) { return node.nodeType === 10; })[0] || null; }
     get location() { return this === document ? location : null; }
     set location(url) { navigate(url); }
     get defaultView() { return this === document ? w : null; }
@@ -2280,7 +2311,7 @@
     get hidden() { return false; }
     get characterSet() { return 'UTF-8'; }
     get contentType() { return 'text/html'; }
-    get compatMode() { return 'CSS1Compat'; }
+    get compatMode() { return this === document && dom.quirks() ? 'BackCompat' : 'CSS1Compat'; }
     get lastModified() { return new Date(performance.timeOrigin).toLocaleString('en-US'); }
     get dir() { return this.documentElement.dir; }
     set dir(value) { this.documentElement.dir = value; }
@@ -2305,7 +2336,10 @@
     createElement(tag, options) { return createElement(tag, options); }
     createElementNS(ns, tag, options) {
       tag = String(tag);
-      return createElement(tag.slice(tag.indexOf(':') + 1), options);
+      tag = tag.slice(tag.indexOf(':') + 1);
+      if (ns === SVG_NS) return dom.create(tag, 'svg');
+      if (ns === MATH_NS) return dom.create(tag, 'math');
+      return createElement(tag, options);
     }
     createTextNode(text) { return dom.createText(String(text)); }
     createCDATASection(text) { return dom.createText(String(text)); }
@@ -2346,7 +2380,7 @@
     close() {}
     // Written after the running script, or at the end of the page.
     write() {
-      var fragment = dom.parse(list.join.call(arguments, '')), last = dom.lastChild.call(fragment);
+      var fragment = dom.parse(list.join.call(arguments, ''), this.body), last = dom.lastChild.call(fragment);
       if (!last) return;
       if (currentScript && currentScript.isConnected) {
         var after = currentScript.$wrote && currentScript.$wrote.isConnected ? currentScript.$wrote : currentScript;
@@ -2378,8 +2412,8 @@
   class HTMLDocument extends Document {}
   class XMLDocument extends Document {}
   // Another document: a detached tree that says it is one.
-  function newDocument(root) {
-    var other = dom.create('#fragment');
+  function newDocument(root, holder) {
+    var other = holder || dom.create('#fragment');
     others = true;
     Object.setPrototypeOf(other, HTMLDocument.prototype);
     Object.defineProperty(other, 'nodeType', { value: 9 });
@@ -2393,17 +2427,17 @@
   }
   var implementation = {
     createHTMLDocument: function (title) {
-      var other = newDocument(dom.parseDocument(''));
+      var other = newDocument(null, dom.parseDocument('<!DOCTYPE html>'));
       if (title !== undefined) other.title = title;
       return other;
     },
     createDocument: function (_, name) { return newDocument(name ? dom.create(lower(name)) : null); },
-    createDocumentType: function () { return doctype; },
+    createDocumentType: function (name, id, system) { return dom.createDoctype(String(name), String(id), String(system)); },
     hasFeature: function () { return true; }
   };
   class DOMParser {
     parseFromString(text, type) {
-      if (type === 'text/html') return newDocument(dom.parseDocument(String(text)));
+      if (type === 'text/html') return newDocument(null, dom.parseDocument(String(text)));
       // shortcut: XML goes through the HTML parser: names become lower case.
       var fragment = dom.parse(String(text).replace(/^\s*<\?xml[^>]*\?>/, ''));
       return newDocument(dom.firstElementChild.call(fragment));
@@ -2651,7 +2685,11 @@
       if (this.collapsed && node.parentNode) this.setEndAfter(node);
     }
     surroundContents(parent) { place(parent, this.extractContents(), null); this.insertNode(parent); this.selectNode(parent); }
-    createContextualFragment(html) { return dom.parse(String(html)); }
+    createContextualFragment(html) {
+      var at = this.startContainer;
+      if (at.nodeType !== 1) at = at.parentElement;
+      return dom.parse(String(html), !at || at === document.documentElement ? document.body : at);
+    }
     getBoundingClientRect() {
       var node = this.commonAncestorContainer;
       if (node.nodeType === 3) node = node.parentNode;
@@ -2976,6 +3014,7 @@
   prototypes['#document'] = HTMLDocument.prototype;
   prototypes['#text'] = Text.prototype;
   prototypes['#comment'] = Comment.prototype;
+  prototypes['#doctype'] = DocumentType.prototype;
   prototypes['#fragment'] = DocumentFragment.prototype;
   prototypes['#shadow-root'] = ShadowRoot.prototype;
   w.$iron_classes = prototypes;

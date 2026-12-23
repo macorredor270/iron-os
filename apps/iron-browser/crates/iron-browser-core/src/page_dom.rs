@@ -7,7 +7,10 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use iron_css::{Length, StyleMap, Stylesheet};
-use iron_dom::{Attribute, Document, ElementData, NodeId, NodeKind};
+use iron_dom::{
+    Attribute, Document, ElementData, Namespace, NodeId, NodeKind, SHADOW,
+    TEMPLATE_CONTENT as FRAGMENT,
+};
 use iron_js::{Engine, JsError, Value};
 use iron_layout::{LayoutBox, Rect};
 
@@ -57,12 +60,6 @@ struct Geometry {
 // shortcut: a page that alternates writes and reads sees old sizes past
 // this; lay out incrementally to lift it.
 const MAX_LAYOUTS: usize = 200;
-
-/// The tag of a `DocumentFragment`. A `<template>` keeps one as its only
-/// child: its `content`.
-pub(crate) const FRAGMENT: &str = "#fragment";
-/// The tag of a `ShadowRoot`, kept as a child of its host.
-pub(crate) const SHADOW: &str = "#shadow-root";
 
 pub(crate) fn document(engine: &Engine) -> Option<&Document> {
     engine.host::<Host>().map(|host| &host.dom)
@@ -204,29 +201,87 @@ const NATIVES: &[(&str, Native)] = &[
         Ok(Value::str(&out))
     }),
     ("parse", |e, _, args| {
-        // A fragment with what `html` holds.
+        // A fragment with what `html` holds, as the content of an element.
         let html = text_arg(e, args, 0);
+        let context = args.get(1).and_then(|value| node_of(e, value));
         let fragment = document_mut(e).map(|dom| {
+            let mut around = context;
+            while let Some(id) =
+                around.filter(|&id| dom.element(id).is_none_or(|e| e.tag != "form"))
+            {
+                around = dom.parent(id);
+            }
+            // Without an element, or in a fragment, any tag may come.
+            let context = context.and_then(|id| dom.element(id));
+            let (tag, namespace) = context
+                .filter(|e| e.tag != FRAGMENT)
+                .map_or(("template", Namespace::Html), |e| {
+                    (e.tag.as_str(), e.namespace)
+                });
+            let source = iron_html::parse_fragment(&html, tag, namespace, around.is_some());
             let fragment = new_element(dom, FRAGMENT);
-            append_html(dom, fragment, &html);
+            if let Ok(source) = source
+                && let Some(root) = source.child_element(Document::ROOT, "html")
+            {
+                import_children(dom, &source, root, fragment);
+            }
             fragment
         });
         Ok(fragment.map_or(Value::Null, |id| element_object(e, id)))
     }),
     ("parseDocument", |e, _, args| {
-        // `<html>` of another document, detached from this one.
+        // The nodes of another document, detached from this one.
         let html = text_arg(e, args, 0);
-        let root = document_mut(e).and_then(|dom| {
-            let source = iron_html::parse(&html).ok()?;
-            let from = source.child_element(Document::ROOT, "html")?;
-            Some(import(dom, &source, from))
+        let holder = document_mut(e).map(|dom| {
+            let holder = new_element(dom, FRAGMENT);
+            if let Ok(source) = iron_html::parse_inert(&html) {
+                import_children(dom, &source, Document::ROOT, holder);
+            }
+            holder
         });
-        Ok(root.map_or(Value::Null, |id| element_object(e, id)))
+        Ok(holder.map_or(Value::Null, |id| element_object(e, id)))
     }),
     ("create", |e, _, args| {
-        let tag = text_arg(e, args, 0);
-        let id = document_mut(e).map(|dom| new_element(dom, &tag));
+        // `create(tag, language)`: `svg`, `math` or nothing for HTML.
+        let kind = NodeKind::Element(ElementData {
+            tag: text_arg(e, args, 0),
+            attributes: Vec::new(),
+            namespace: match text_arg(e, args, 1).as_str() {
+                "svg" => Namespace::Svg,
+                "math" => Namespace::MathMl,
+                _ => Namespace::Html,
+            },
+        });
+        let id = document_mut(e).map(|dom| dom.create_detached(kind));
         Ok(id.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("createDoctype", |e, _, args| {
+        let kind = NodeKind::Doctype {
+            name: text_arg(e, args, 0),
+            public: text_arg(e, args, 1),
+            system: text_arg(e, args, 2),
+        };
+        let id = document_mut(e).map(|dom| dom.create_detached(kind));
+        Ok(id.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("doctype", |e, this, args| {
+        // Its name, public or system identifier.
+        let part = node_of(e, &this).and_then(|id| match &document(e)?.node(id).kind {
+            NodeKind::Doctype {
+                name,
+                public,
+                system,
+            } => Some(match text_arg(e, args, 0).as_str() {
+                "public" => public.clone(),
+                "system" => system.clone(),
+                _ => name.clone(),
+            }),
+            _ => None,
+        });
+        Ok(part.map_or(Value::Null, |part| Value::str(&part)))
+    }),
+    ("quirks", |e, _, _| {
+        Ok(Value::Bool(document(e).is_some_and(|dom| dom.quirks)))
     }),
     ("createText", |e, _, args| {
         let kind = NodeKind::Text(text_arg(e, args, 0));
@@ -281,19 +336,19 @@ const NATIVES: &[(&str, Native)] = &[
         }))
     }),
     ("getAttribute", |e, this, args| {
-        let name = text_arg(e, args, 0).to_ascii_lowercase();
+        let name = attribute_name(e, &this, args);
         let found = node_of(e, &this)
             .and_then(|id| document(e)?.element(id)?.attr(&name))
             .map(Value::str);
         Ok(found.unwrap_or(Value::Null))
     }),
     ("hasAttribute", |e, this, args| {
-        let name = text_arg(e, args, 0).to_ascii_lowercase();
+        let name = attribute_name(e, &this, args);
         let found = node_of(e, &this).and_then(|id| document(e)?.element(id)?.attr(&name));
         Ok(Value::Bool(found.is_some()))
     }),
     ("setAttribute", |e, this, args| {
-        let name = text_arg(e, args, 0).to_ascii_lowercase();
+        let name = attribute_name(e, &this, args);
         let value = text_arg(e, args, 1);
         if let Some(id) = node_of(e, &this) {
             write_attribute(e, id, &name, Some(&value));
@@ -301,7 +356,7 @@ const NATIVES: &[(&str, Native)] = &[
         Ok(Value::Undefined)
     }),
     ("removeAttribute", |e, this, args| {
-        let name = text_arg(e, args, 0).to_ascii_lowercase();
+        let name = attribute_name(e, &this, args);
         if let Some(id) = node_of(e, &this) {
             write_attribute(e, id, &name, None);
         }
@@ -330,7 +385,9 @@ const NATIVES: &[(&str, Native)] = &[
     }),
     ("byTag", |e, this, args| {
         let tag = text_arg(e, args, 0).to_ascii_lowercase();
-        find(e, this, true, |_, element| tag == "*" || element.tag == tag)
+        find(e, this, true, |_, element| {
+            tag == "*" || element.tag.eq_ignore_ascii_case(&tag)
+        })
     }),
     ("byClass", |e, this, args| {
         let names = text_arg(e, args, 0);
@@ -473,7 +530,12 @@ pub(crate) fn element_object(engine: &mut Engine, id: NodeId) -> Value {
             NodeKind::Document => String::from("#document"),
             NodeKind::Text(_) => String::from("#text"),
             NodeKind::Comment(_) => String::from("#comment"),
-            NodeKind::Element(element) => element.tag.clone(),
+            NodeKind::Doctype { .. } => String::from("#doctype"),
+            NodeKind::Element(element) => match element.namespace {
+                Namespace::Html => element.tag.clone(),
+                Namespace::Svg => format!("svg:{}", element.tag),
+                Namespace::MathMl => String::from("math:*"),
+            },
         },
         _ => return Value::Null,
     };
@@ -484,7 +546,13 @@ pub(crate) fn element_object(engine: &mut Engine, id: NodeId) -> Value {
         let mut prototype = engine.heap().get_property(classes, &class);
         if !matches!(prototype, Value::Object(_)) {
             // An unknown name: `<my-element>` before it is defined, or none.
-            let other = if class.contains('-') { "*" } else { "?" };
+            let other = if class.starts_with("svg:") {
+                "svg:*"
+            } else if class.contains('-') {
+                "*"
+            } else {
+                "?"
+            };
             prototype = engine.heap().get_property(classes, other);
         }
         if let Value::Object(prototype) = prototype {
@@ -501,6 +569,19 @@ pub(crate) fn node_of(engine: &Engine, value: &Value) -> Option<NodeId> {
     // A handle must point into the live arena: page code cannot forge one,
     // but a stale object could outlive a load.
     (id.0 < document(engine)?.len()).then_some(id)
+}
+
+/// The attribute the first argument names: HTML ones are in lower case.
+fn attribute_name(engine: &Engine, element: &Value, args: &[Value]) -> String {
+    let name = text_arg(engine, args, 0);
+    let foreign = node_of(engine, element)
+        .and_then(|id| document(engine)?.element(id))
+        .is_some_and(|e| e.namespace != Namespace::Html);
+    if foreign {
+        name
+    } else {
+        name.to_ascii_lowercase()
+    }
 }
 
 pub(crate) fn text_arg(engine: &Engine, args: &[Value], index: usize) -> String {
@@ -643,6 +724,7 @@ fn node_type(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsE
             NodeKind::Document => 9,
             NodeKind::Text(_) => 3,
             NodeKind::Comment(_) => 8,
+            NodeKind::Doctype { .. } => 10,
             NodeKind::Element(_) if is_internal(dom, id) => 11,
             NodeKind::Element(_) => 1,
         })
@@ -653,7 +735,7 @@ fn node_type(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsE
 fn new_element(dom: &mut Document, tag: &str) -> NodeId {
     dom.create_detached(NodeKind::Element(ElementData {
         tag: String::from(tag),
-        attributes: Vec::new(),
+        ..ElementData::default()
     }))
 }
 
@@ -734,7 +816,7 @@ fn insert(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsE
     };
     if matches!(
         dom.node(parent).kind,
-        NodeKind::Text(_) | NodeKind::Comment(_)
+        NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::Doctype { .. }
     ) || child == Document::ROOT
         || is_ancestor(dom, child, parent)
     {
@@ -876,22 +958,11 @@ fn import(dom: &mut Document, source: &Document, node: NodeId) -> NodeId {
     copy
 }
 
-/// Copies the parsed `html` under `parent`.
-fn append_html(dom: &mut Document, parent: NodeId, html: &str) {
-    let Ok(source) = iron_html::parse(&format!("<body>{html}")) else {
-        return;
-    };
-    let Some(root) = source.child_element(Document::ROOT, "html") else {
-        return;
-    };
-    for tag in ["head", "body"] {
-        let Some(part) = source.child_element(root, tag) else {
-            continue;
-        };
-        for &child in source.children(part) {
-            let child = import(dom, &source, child);
-            dom.insert(parent, child);
-        }
+/// Copies what is under `from` in another document to `parent`.
+fn import_children(dom: &mut Document, source: &Document, from: NodeId, parent: NodeId) {
+    for &child in source.children(from) {
+        let child = import(dom, source, child);
+        dom.insert(parent, child);
     }
 }
 
@@ -901,8 +972,8 @@ fn escape(out: &mut String, text: &str, attribute: bool) {
             '&' => out.push_str("&amp;"),
             '\u{a0}' => out.push_str("&nbsp;"),
             '"' if attribute => out.push_str("&quot;"),
-            '<' if !attribute => out.push_str("&lt;"),
-            '>' if !attribute => out.push_str("&gt;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             _ => out.push(c),
         }
     }
@@ -911,6 +982,11 @@ fn escape(out: &mut String, text: &str, attribute: bool) {
 fn write_node(out: &mut String, dom: &Document, id: NodeId, raw: bool) {
     match &dom.node(id).kind {
         NodeKind::Document => write_children(out, dom, id),
+        NodeKind::Doctype { name, .. } => {
+            out.push_str("<!DOCTYPE ");
+            out.push_str(name);
+            out.push('>');
+        }
         NodeKind::Text(text) if raw => out.push_str(text),
         NodeKind::Text(text) => escape(out, text, false),
         NodeKind::Comment(text) => {
@@ -931,7 +1007,14 @@ fn write_node(out: &mut String, dom: &Document, id: NodeId, raw: bool) {
                 out.push('"');
             }
             out.push('>');
-            if iron_html::is_void(&element.tag) {
+            // The old empty elements too.
+            if element.namespace == Namespace::Html
+                && (iron_html::is_void(&element.tag)
+                    || matches!(
+                        element.tag.as_str(),
+                        "basefont" | "bgsound" | "frame" | "keygen"
+                    ))
+            {
                 return;
             }
             write_children(out, dom, id);
@@ -943,9 +1026,20 @@ fn write_node(out: &mut String, dom: &Document, id: NodeId, raw: bool) {
 }
 
 fn write_children(out: &mut String, dom: &Document, id: NodeId) {
-    let raw = dom
-        .element(id)
-        .is_some_and(|e| matches!(e.tag.as_str(), "script" | "style"));
+    let raw = dom.element(id).is_some_and(|e| {
+        e.namespace == Namespace::Html
+            && matches!(
+                e.tag.as_str(),
+                "script"
+                    | "style"
+                    | "xmp"
+                    | "iframe"
+                    | "noembed"
+                    | "noframes"
+                    | "noscript"
+                    | "plaintext"
+            )
+    });
     for &child in dom.children(id) {
         write_node(out, dom, child, raw);
     }

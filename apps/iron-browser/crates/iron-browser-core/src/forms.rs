@@ -295,6 +295,7 @@ fn replace_with_link(dom: &mut Document, id: NodeId, href: String, label: String
             name: String::from("href"),
             value: href
         }],
+        ..ElementData::default()
     });
     node.children = alloc::vec![text];
 }
@@ -402,12 +403,14 @@ fn widget(dom: &mut Document, control: &Control, href: String, typed: Option<&st
             name: String::from("href"),
             value: href,
         }],
+        ..ElementData::default()
     });
     let w = dom.append(
         id,
         NodeKind::Element(ElementData {
             tag: String::from(tag),
             attributes,
+            ..ElementData::default()
         }),
     );
     if !text.is_empty() {
@@ -418,6 +421,7 @@ fn widget(dom: &mut Document, control: &Control, href: String, typed: Option<&st
             NodeKind::Element(ElementData {
                 tag: String::from("iron-placeholder"),
                 attributes: Vec::new(),
+                ..ElementData::default()
             }),
         );
         dom.append(p, NodeKind::Text(placeholder));
@@ -431,6 +435,7 @@ fn widget(dom: &mut Document, control: &Control, href: String, typed: Option<&st
             NodeKind::Element(ElementData {
                 tag: String::from("iron-caret"),
                 attributes: Vec::new(),
+                ..ElementData::default()
             }),
         );
         dom.append(caret, NodeKind::Text(String::from("│")));
@@ -471,6 +476,7 @@ fn present_images(dom: &mut Document, loaded: &dyn Fn(NodeId) -> bool) {
             node.kind = NodeKind::Element(ElementData {
                 tag: String::from("span"),
                 attributes: Vec::new(),
+                ..ElementData::default()
             });
             node.children = alloc::vec![text];
         }

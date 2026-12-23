@@ -684,23 +684,6 @@ fn has_handlers(dom: &Document) -> bool {
         })
 }
 
-/// With scripting enabled the content of `<noscript>` is not in the DOM.
-/// Google puts a `meta refresh` to its basic version inside it, so parsing
-/// that content sends the browser to a page nobody with JavaScript sees.
-fn strip_noscript(dom: &mut Document) {
-    let doomed: Vec<NodeId> = dom
-        .descendants(Document::ROOT)
-        .into_iter()
-        .filter(|id| {
-            dom.element(*id)
-                .is_some_and(|element| element.tag == "noscript")
-        })
-        .collect();
-    for id in doomed {
-        dom.detach(id);
-    }
-}
-
 /// Runs the document's inline scripts, without a network.
 pub fn run_inline(dom: &mut Document, page_url: &str, view: View) -> ScriptReport {
     run(dom, page_url, view, None).0
@@ -728,7 +711,6 @@ fn run(
     view: View,
     loader: Option<&mut dyn Loader>,
 ) -> (ScriptReport, Option<Engine>) {
-    strip_noscript(dom);
     let (scripts, external) = collect(dom, loader.is_some());
     if scripts.is_empty() && !has_handlers(dom) {
         let report = ScriptReport {
