@@ -7,7 +7,7 @@
 
 use super::*;
 
-use iron_css::MAX_TRACKS;
+use iron_css::{MAX_AREAS, MAX_TRACKS};
 
 /// Rows the auto-placement scan may create before giving up; a runaway
 /// document would otherwise allocate without bound.
@@ -57,6 +57,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         style.grid_columns = [GridTrack {
             length: Length::Auto,
             fr: 1000,
+            min: 0,
         }; MAX_TRACKS];
         style.grid_column_count = columns as u8;
     }
@@ -79,6 +80,29 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         }
     }
     let free = (i64::from(width) - column_gap as i64 * (count as i64 - 1) - fixed).max(0);
+    // An `fr` track whose share is below its minimum keeps the minimum and
+    // leaves the sharing; each pass freezes at least one.
+    let mut free = free;
+    let mut frozen = [false; MAX_TRACKS];
+    for _ in 0..count {
+        let mut changed = false;
+        for index in 0..count {
+            let track = column(style, index);
+            if track.fr > 0
+                && !frozen[index]
+                && fr_total > 0
+                && free * i64::from(track.fr) / fr_total < i64::from(track.min)
+            {
+                frozen[index] = true;
+                fr_total -= i64::from(track.fr);
+                free = (free - i64::from(track.min)).max(0);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     // `fr` factors are thousandths, so one unit is "px per 1000fr".
     let unit = if fr_total > 0 {
         free * 1000 / fr_total
@@ -92,12 +116,14 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     let mut x = cx;
     for index in 0..count {
         let track = column(style, index);
-        widths[index] = if track.fr > 0 {
+        widths[index] = if frozen[index] {
+            track.min
+        } else if track.fr > 0 {
             (i64::from(track.fr) * unit / 1000) as i32
         } else if track.length == Length::Auto {
             unit as i32
         } else {
-            track.length.resolve(width).unwrap_or(0).max(0)
+            track.length.resolve(width).unwrap_or(0).max(track.min)
         };
         starts[index] = x;
         x += widths[index] + column_gap;
@@ -334,8 +360,8 @@ fn named_area(style: &ComputedStyle, hash: u32) -> Option<(usize, usize, usize, 
     if hash == 0 {
         return None;
     }
-    let rows = usize::from(style.grid_area_rows).min(6);
-    let cols = usize::from(style.grid_area_cols).min(6);
+    let rows = usize::from(style.grid_area_rows).min(MAX_AREAS);
+    let cols = usize::from(style.grid_area_cols).min(MAX_AREAS);
     let names = usize::from(style.grid_area_name_count);
     let mut found: Option<(usize, usize, usize, usize)> = None;
     for row in 0..rows {

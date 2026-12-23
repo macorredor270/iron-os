@@ -151,16 +151,26 @@ fn parse_grid_track(token: &str, em: i32) -> Option<GridTrack> {
         return (n > 0).then_some(GridTrack {
             length: Length::Auto,
             fr: n.max(1),
+            min: 0,
         });
     }
     match parse_length(token, em, false) {
-        Some(l @ (Length::Px(_) | Length::Percent(_))) => Some(GridTrack { length: l, fr: 0 }),
+        Some(l @ (Length::Px(_) | Length::Percent(_))) => Some(GridTrack {
+            length: l,
+            fr: 0,
+            min: 0,
+        }),
         _ => None,
     }
 }
 
 /// Most tracks an explicit grid keeps.
-pub const MAX_TRACKS: usize = 12;
+// shortcut: fixed arrays keep `ComputedStyle` `Copy`; box the grid fields if
+// a page ever needs more than these.
+pub const MAX_TRACKS: usize = 24;
+/// Rows and columns of `grid-template-areas`, and how many names it keeps.
+pub const MAX_AREAS: usize = 12;
+pub const MAX_AREA_NAMES: usize = 24;
 
 /// Splits `text` at `separator`s that are outside parentheses.
 fn split_outside(text: &str, separator: impl Fn(char) -> bool) -> Vec<&str> {
@@ -186,15 +196,19 @@ fn call<'a>(token: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// `grid-template-columns` / `-rows`: tracks, `repeat(n, …)` and `minmax()`.
+/// A `minmax()` minimum counts when it is in pixels.
 /// The second value is the minimum track width of `repeat(auto-fill|auto-fit,
 /// …)` and whether it is `auto-fit`; layout then decides the count.
-// shortcut: of `minmax()` only the maximum is used, or the minimum when the
-// maximum is not a length; auto repetition counts its first track only.
+// shortcut: auto repetition counts its first track only.
 fn parse_grid_tracks(value: &str, em: i32) -> (Vec<GridTrack>, Option<(i32, bool)>) {
     let track = |token: &str| match call(token, "minmax") {
         Some(args) => {
             let (low, high) = args.split_once(',')?;
-            parse_grid_track(high, em).or_else(|| parse_grid_track(low, em))
+            let mut track = parse_grid_track(high, em).or_else(|| parse_grid_track(low, em))?;
+            if let Some(Length::Px(low)) = parse_length(low.trim(), em, false) {
+                track.min = low.max(0);
+            }
+            Some(track)
         }
         None => parse_grid_track(token, em),
     };
@@ -329,18 +343,18 @@ fn area_name(value: &str) -> Option<u32> {
 }
 
 struct GridAreas {
-    names: [u32; 8],
+    names: [u32; MAX_AREA_NAMES],
     count: u8,
-    cells: [[u8; 6]; 6],
+    cells: [[u8; MAX_AREAS]; MAX_AREAS],
     rows: u8,
     cols: u8,
 }
 
 /// `grid-template-areas`: quoted rows of area names; `.` is an empty cell.
 fn parse_grid_areas(value: &str) -> Option<GridAreas> {
-    let mut names = [0u32; 8];
+    let mut names = [0u32; MAX_AREA_NAMES];
     let mut count = 0u8;
-    let mut cells = [[0u8; 6]; 6];
+    let mut cells = [[0u8; MAX_AREAS]; MAX_AREAS];
     let (mut rows, mut cols) = (0usize, 0usize);
     let bytes = value.as_bytes();
     let mut index = 0usize;
@@ -360,12 +374,12 @@ fn parse_grid_areas(value: &str) -> Option<GridAreas> {
         }
         let row = &value[start..index];
         index += 1;
-        if rows >= 6 {
+        if rows >= MAX_AREAS {
             continue;
         }
         let mut column = 0usize;
         for token in row.split_ascii_whitespace() {
-            if column >= 6 {
+            if column >= MAX_AREAS {
                 break;
             }
             if token != "." {
@@ -374,7 +388,7 @@ fn parse_grid_areas(value: &str) -> Option<GridAreas> {
                     let mut slot = names[..usize::from(count)]
                         .iter()
                         .position(|&name| name == hash);
-                    if slot.is_none() && count < 8 {
+                    if slot.is_none() && usize::from(count) < MAX_AREA_NAMES {
                         names[usize::from(count)] = hash;
                         slot = Some(usize::from(count));
                         count += 1;
@@ -1797,12 +1811,15 @@ pub struct GridTrack {
     pub length: Length,
     /// `1fr` → 1000; zero for `auto` and fixed tracks.
     pub fr: i32,
+    /// Smallest width in pixels, from `minmax()`.
+    pub min: i32,
 }
 
 impl GridTrack {
     pub const AUTO: GridTrack = GridTrack {
         length: Length::Auto,
         fr: 0,
+        min: 0,
     };
 }
 
@@ -2005,9 +2022,9 @@ pub struct ComputedStyle {
     /// `grid-template-areas`: up to eight area names (32-bit FNV hashes,
     /// 0 means no name) and a 6×6 map of cells (index + 1 into the names,
     /// 0 means empty).
-    pub grid_area_names: [u32; 8],
+    pub grid_area_names: [u32; MAX_AREA_NAMES],
     pub grid_area_name_count: u8,
-    pub grid_area_cells: [[u8; 6]; 6],
+    pub grid_area_cells: [[u8; MAX_AREAS]; MAX_AREAS],
     pub grid_area_rows: u8,
     pub grid_area_cols: u8,
     /// `grid-area: <name>`: hash of the requested area (0: none).
@@ -2078,9 +2095,9 @@ impl ComputedStyle {
         grid_row_start: 0,
         grid_row_span: 1,
         grid_flow_column: false,
-        grid_area_names: [0; 8],
+        grid_area_names: [0; MAX_AREA_NAMES],
         grid_area_name_count: 0,
-        grid_area_cells: [[0; 6]; 6],
+        grid_area_cells: [[0; MAX_AREAS]; MAX_AREAS],
         grid_area_rows: 0,
         grid_area_cols: 0,
         grid_area_name: 0,
@@ -3734,7 +3751,8 @@ mod tests {
             style.grid_columns[0],
             GridTrack {
                 length: Length::Px(100),
-                fr: 0
+                fr: 0,
+                min: 0,
             }
         );
         assert_eq!(style.grid_columns[1].fr, 1000);
