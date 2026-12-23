@@ -685,6 +685,8 @@ pub struct Browser {
     image_cache: Vec<(String, Option<Rc<Image>>)>,
     /// What the page's scripts did during the last load (diagnostics).
     pub script_report: crate::scripts::ScriptReport,
+    /// The page's scripts, alive to receive events.
+    js: Option<iron_js::Engine>,
 }
 
 impl Browser {
@@ -728,6 +730,7 @@ impl Browser {
             images: Vec::new(),
             image_cache: Vec::new(),
             script_report: crate::scripts::ScriptReport::default(),
+            js: None,
         };
         b.open(classify_input(start), loader, false);
         b
@@ -814,7 +817,8 @@ impl Browser {
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
         // Scripts run once, after parsing and before subresources.
-        let script_report = crate::scripts::run_page(&mut dom, &url, loader);
+        let (script_report, js) = crate::scripts::run_live(&mut dom, &url, loader);
+        self.js = js;
         self.script_report = script_report.clone();
         if hops < 3
             && let Some(target) = script_report
@@ -834,6 +838,9 @@ impl Browser {
             Vec::new()
         };
         self.url = url;
+        if let Some(pushed) = &script_report.pushed {
+            self.push_url(pushed);
+        }
         self.forms = forms::extract(&dom);
         self.dom = dom;
         self.html = html;
@@ -1159,7 +1166,83 @@ impl Browser {
     }
 
     /// Activates form control `c` of form `f`.
+    /// `history.pushState`: the address changes without a load, and only
+    /// within the same origin so a page cannot pose as another.
+    fn push_url(&mut self, pushed: &str) {
+        if let Target::Network(url) = resolve_href(&self.url, pushed)
+            && url.split('/').take(3).eq(self.url.split('/').take(3))
+        {
+            self.url = url;
+        }
+    }
+
+    /// Sends a user event on a form control to the page. `true` when the page
+    /// took it over (`preventDefault` or a navigation of its own).
+    fn page_event(
+        &mut self,
+        f: usize,
+        c: usize,
+        event: &str,
+        key: &str,
+        loader: &mut dyn Loader,
+    ) -> bool {
+        if self.js.is_none() {
+            return false;
+        }
+        let control = self.forms.get(f).and_then(|form| form.controls.get(c));
+        let Some(mut node) = control.map(|control| control.node()) else {
+            return false;
+        };
+        // What the user typed must be visible to `element.value`.
+        for control in self.forms.iter().flat_map(|form| &form.controls) {
+            if let iron_dom::NodeKind::Element(element) =
+                &mut self.dom.node_mut(control.node()).kind
+            {
+                element.remove_attr("value");
+                element.attributes.push(iron_dom::Attribute {
+                    name: "value".into(),
+                    value: control.value.clone(),
+                });
+            }
+        }
+        if event == "submit" {
+            let mut current = Some(node);
+            while let Some(id) = current {
+                if self.dom.element(id).is_some_and(|e| e.tag == "form") {
+                    node = id;
+                    break;
+                }
+                current = self.dom.parent(id);
+            }
+        }
+        let Some(engine) = self.js.as_mut() else {
+            return false;
+        };
+        let fired = crate::scripts::fire(engine, &mut self.dom, node, event, key);
+        if let Some(error) = fired.errors.first() {
+            self.message = error.chars().take(120).collect();
+        }
+        if let Some(pushed) = &fired.pushed {
+            self.push_url(pushed);
+        }
+        if let Some(target) = fired.navigate {
+            let next = resolve_href(&self.url, &target);
+            if matches!(next, Target::Network(_) | Target::File(_)) {
+                self.navigate(next, None, loader, 0);
+                return true;
+            }
+        }
+        // shortcut: form state is rebuilt from the DOM, so a script that adds
+        // or removes controls can move the focus.
+        self.forms = forms::extract(&self.dom);
+        self.render();
+        fired.prevented
+    }
+
     fn activate(&mut self, f: usize, c: usize, loader: &mut dyn Loader) {
+        if self.page_event(f, c, "click", "", loader) {
+            return;
+        }
         let Some(control) = self.forms.get(f).and_then(|form| form.controls.get(c)) else {
             return;
         };
@@ -1198,6 +1281,9 @@ impl Browser {
 
     /// Submits form `f` (GET query or POST body).
     pub fn submit(&mut self, f: usize, submitter: Option<usize>, loader: &mut dyn Loader) {
+        if self.page_event(f, submitter.unwrap_or(0), "submit", "", loader) {
+            return;
+        }
         let Some(form) = self.forms.get(f) else {
             return;
         };
@@ -1281,6 +1367,15 @@ impl Browser {
                     self.editing = None;
                     self.forms[f].controls[c].value = value;
                     self.render();
+                    let name = if key == Key::Enter { "Enter" } else { "Tab" };
+                    // `|`: all three events fire even if one is prevented.
+                    if self.page_event(f, c, "input", "", loader)
+                        | self.page_event(f, c, "change", "", loader)
+                        | self.page_event(f, c, "keydown", name, loader)
+                        || self.forms.get(f).and_then(|f| f.controls.get(c)).is_none()
+                    {
+                        return true;
+                    }
                     if key == Key::Enter && self.forms[f].controls[c].kind != Kind::TextArea {
                         let button = self.forms[f].default_button();
                         self.submit(f, button, loader);

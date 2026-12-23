@@ -38,6 +38,105 @@ pub struct ScriptReport {
     pub logs: Vec<String>,
     /// Where a script sent the page (`location.href =`, `replace`…).
     pub navigate: Option<String>,
+    /// The last URL given to `history.pushState`/`replaceState`.
+    pub pushed: Option<String>,
+}
+
+/// What the page did with a user event.
+#[derive(Debug, Default)]
+pub struct Fired {
+    /// A listener called `preventDefault`.
+    pub prevented: bool,
+    pub navigate: Option<String>,
+    pub pushed: Option<String>,
+    pub errors: Vec<String>,
+}
+
+/// Fires `event` on `target` and lets it bubble to the document and window.
+pub fn fire(
+    engine: &mut Engine,
+    dom: &mut Document,
+    target: NodeId,
+    event: &str,
+    key: &str,
+) -> Fired {
+    let mut fired = Fired::default();
+    engine.set_host(core::mem::take(dom));
+    // Also restarts the step budget.
+    let _ = engine.eval("$iron_navigate = undefined; $iron_pushed = undefined;");
+    let element = element_object(engine, target);
+    let object = engine.object(&[
+        ("type", Value::str(event)),
+        ("key", Value::str(key)),
+        ("target", element),
+        ("defaultPrevented", Value::Bool(false)),
+    ]);
+    engine.define_method(&object, "preventDefault", prevent_default);
+    engine.define_method(&object, "stopPropagation", no_op);
+    engine.set_global_value("$iron_event", object.clone());
+
+    // The path to the root, then the window (-1).
+    let mut path = Vec::new();
+    let mut current = Some(target);
+    while let Some(node) = current {
+        current = engine.host::<Document>().and_then(|dom| dom.parent(node));
+        path.push(node.0 as f64);
+    }
+    path.push(-1.0);
+    for node in path {
+        let mut callbacks = Vec::new();
+        if node >= 0.0 {
+            let code = engine.host::<Document>().and_then(|dom| {
+                let element = dom.element(NodeId(node as usize))?;
+                element.attr(&format!("on{event}")).map(String::from)
+            });
+            if let Some(code) = code {
+                let source = format!(
+                    "(function (event) {{
+{code}
+}})"
+                );
+                match engine.eval(&source) {
+                    Ok(callback) => callbacks.push(callback),
+                    Err(error) => fired.errors.push(format!("on{event}: {error}")),
+                }
+            }
+        }
+        if let Value::Object(list) = engine.global_value("$iron_ready") {
+            for entry in engine.heap().array_elements(list).unwrap_or_default() {
+                let Value::Object(pair) = entry else { continue };
+                let items = engine.heap().array_elements(pair).unwrap_or_default();
+                if matches!(items.first(), Some(Value::Str(name)) if &**name == event)
+                    && matches!(items.get(2), Some(Value::Number(at)) if *at == node)
+                    && let Some(callback) = items.get(1)
+                {
+                    callbacks.push(callback.clone());
+                }
+            }
+        }
+        for callback in callbacks {
+            let args = alloc::vec![object.clone()];
+            if let Err(error) = engine.call_function(callback, Value::Undefined, args) {
+                fired.errors.push(format!("{event}: {error}"));
+            }
+        }
+    }
+    if let Ok(value) = engine.eval("$iron_event.defaultPrevented") {
+        fired.prevented = matches!(value, Value::Bool(true));
+    }
+    if let Ok(Value::Str(url)) = engine.eval("$iron_navigate") {
+        fired.navigate = Some(url.to_string());
+    }
+    if let Ok(Value::Str(url)) = engine.eval("$iron_pushed") {
+        fired.pushed = Some(url.to_string());
+    }
+    *dom = engine.take_host::<Document>().unwrap_or_default();
+    fired
+}
+
+fn prevent_default(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    engine.set_property_value(&this, "defaultPrevented", Value::Bool(true));
+    Ok(Value::Undefined)
 }
 
 impl ScriptReport {
@@ -131,6 +230,16 @@ const PRELUDE_JS: &str = r##"
   for (var n = 0; n < names.length; n++) {
     if (!window[names[n]]) window[names[n]] = function () {};
   }
+  // The page keeps the document; only the address changes.
+  window.history = {
+    state: null, length: 1,
+    pushState: function (state, title, url) {
+      this.state = state;
+      if (url !== undefined && url !== null) $iron_pushed = String(url);
+    },
+    back: function () {}, forward: function () {}, go: function () {}
+  };
+  window.history.replaceState = window.history.pushState;
   window.queueMicrotask = function (f) { Promise.resolve().then(f); };
 })();
 (function () {
@@ -588,21 +697,34 @@ pub fn run_inline(dom: &mut Document, page_url: &str) -> ScriptReport {
             ..ScriptReport::default()
         };
     }
-    execute(dom, page_url, sources, external, None)
+    execute(dom, page_url, sources, external, None).0
 }
 
 /// Runs inline and external scripts in document order. `loader` supplies the
 /// network or file system; without it external scripts are only counted.
 pub fn run_page(dom: &mut Document, page_url: &str, loader: &mut dyn Loader) -> ScriptReport {
+    run_live(dom, page_url, loader).0
+}
+
+/// Like [`run_page`], keeping the engine so that user events reach the page.
+pub fn run_live(
+    dom: &mut Document,
+    page_url: &str,
+    loader: &mut dyn Loader,
+) -> (ScriptReport, Option<Engine>) {
     strip_noscript(dom);
     let (sources, external) = collect(dom, true);
     if sources.is_empty() {
-        return ScriptReport {
-            external,
-            ..ScriptReport::default()
-        };
+        return (
+            ScriptReport {
+                external,
+                ..ScriptReport::default()
+            },
+            None,
+        );
     }
-    execute(dom, page_url, sources, external, Some(loader))
+    let (report, engine) = execute(dom, page_url, sources, external, Some(loader));
+    (report, Some(engine))
 }
 
 /// Answers the fetch requests scripts queued, round after round (a `.then`
@@ -1402,7 +1524,7 @@ fn execute(
     sources: Vec<Source>,
     external: usize,
     mut loader: Option<&mut dyn Loader>,
-) -> ScriptReport {
+) -> (ScriptReport, Engine) {
     let mut report = ScriptReport {
         external,
         ..ScriptReport::default()
@@ -1520,11 +1642,14 @@ fn execute(
     if let Ok(Value::Str(target)) = engine.eval("$iron_navigate") {
         report.navigate = Some(target.to_string());
     }
+    if let Ok(Value::Str(url)) = engine.eval("$iron_pushed") {
+        report.pushed = Some(url.to_string());
+    }
     report.logs = engine.take_logs();
 
     let restored = engine.take_host::<Document>().unwrap_or_default();
     *dom = restored;
-    report
+    (report, engine)
 }
 
 fn fetch_script(loader: &mut dyn Loader, target: &Resolved) -> Option<String> {
@@ -1802,6 +1927,7 @@ fn install_globals(engine: &mut Engine, dom: &Document, page_url: &str) {
     engine.define_method(&location, "replace", navigate_to);
     engine.define_method(&location, "reload", reload);
     engine.set_global_value("$iron_navigate", Value::Undefined);
+    engine.set_global_value("$iron_pushed", Value::Undefined);
     let navigator = engine.object(&[("userAgent", Value::str(iron_net::http::USER_AGENT))]);
     engine.define_method(&navigator, "sendBeacon", beacon);
     engine.set_property_value(&document, "location", location.clone());
@@ -1936,6 +2062,8 @@ fn element_object(engine: &mut Engine, id: NodeId) -> Value {
     engine.define_getter(&object, "parentNode", get_parent);
     engine.define_getter(&object, "parentElement", get_parent);
     engine.define_getter(&object, "src", get_src);
+    engine.define_getter(&object, "value", get_value);
+    engine.define_setter(&object, "value", set_value);
     engine.define_setter(&object, "src", set_src);
     engine.define_getter(&object, "innerHTML", get_inner_html);
     engine.define_setter(&object, "innerHTML", set_inner_html);
@@ -2166,6 +2294,18 @@ fn has_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
     )))
 }
 
+fn get_value(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    Ok(match get_attribute(engine, this, &[Value::str("value")])? {
+        Value::Null | Value::Undefined => Value::str(""),
+        value => value,
+    })
+}
+
+fn set_value(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let value = args.first().cloned().unwrap_or(Value::Undefined);
+    set_attribute(engine, this, &[Value::str("value"), value])
+}
+
 fn set_src(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let value = args.first().cloned().unwrap_or(Value::Undefined);
     set_attribute(engine, this, &[Value::str("src"), value])
@@ -2306,15 +2446,18 @@ fn create_text_node(engine: &mut Engine, _this: Value, args: &[Value]) -> Result
     Ok(element_object(engine, id))
 }
 
-fn add_event_listener(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+fn add_event_listener(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    // The node listened on; -1 is the window.
+    let at = node_of(engine, &this).map_or(-1.0, |id| id.0 as f64);
     let event = text_arg(engine, args, 0);
     let callback = args.get(1).cloned().unwrap_or(Value::Undefined);
     if !matches!(callback, Value::Object(_)) {
         return Ok(Value::Undefined);
     }
-    let pair = engine
-        .heap_mut()
-        .alloc_array(alloc::vec![Value::str(&event), callback]);
+    let pair =
+        engine
+            .heap_mut()
+            .alloc_array(alloc::vec![Value::str(&event), callback, Value::Number(at)]);
     if let Value::Object(list) = engine.global_value("$iron_ready") {
         let length = match engine.heap().get_property(list, "length") {
             Value::Number(length) if length > 0.0 => length as usize,
@@ -2936,5 +3079,32 @@ mod external_tests {
         let report = run_inline(&mut dom, "https://example.test/");
         assert_eq!(report.errors, Vec::<String>::new());
         assert!(dom.text_content(Document::ROOT).contains("done"));
+    }
+
+    #[test]
+    fn user_events_bubble_to_page_listeners() {
+        struct Nothing;
+        impl Loader for Nothing {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<form><input id='q' value='hi'></form><p id='out'></p><script>\
+             var out = document.getElementById('out');\
+             document.querySelector('form').addEventListener('submit', function (e) {\
+             e.preventDefault(); out.textContent = document.getElementById('q').value;\
+             history.pushState(null, '', '/r') })</script>",
+        )
+        .unwrap();
+        let (report, engine) = run_live(&mut dom, "https://example.test/", &mut Nothing);
+        assert_eq!(report.errors, Vec::<String>::new());
+        let mut engine = engine.unwrap();
+        let input = first_element(&dom, Document::ROOT, "input").unwrap();
+        let fired = fire(&mut engine, &mut dom, input, "submit", "");
+        assert!(fired.prevented, "{:?}", fired.errors);
+        assert_eq!(fired.pushed.as_deref(), Some("/r"));
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        assert_eq!(dom.text_content(out), "hi");
     }
 }
