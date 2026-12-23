@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **IRON Browser: campos de clase.** `iron-js` no admitía campos de clase (`x = 1`, `#x`, `static x`) ni bloques `static {}`; ya sí. `in` ve los accesores, `then(ok, error)` llama al segundo callback (antes se ignoraba), `Promise.resolve(promesa)` devuelve la misma promesa y un fallo del preludio deja de ser silencioso.
+
 - **IRON Browser: WebSocket y lenguaje.** Los scripts tienen `WebSocket` (cada interfaz debe aportar la conexión en `Loader`); las cachés de imágenes y CSS se separan por sitio; `iron-js` admite campos y métodos `#privados` (sin privacidad real) y añade `WeakMap`, `WeakSet`, `WeakRef`, `Reflect`, `Promise.allSettled` y `finally`.
 
 - **IRON Browser: datos binarios, eventos y observadores.** `ArrayBuffer`, los arrays tipados (incluidos `BigInt64Array`/`BigUint64Array`) y `DataView` comparten bytes y comprueban los límites; `addEventListener` admite captura, `once`, `passive` y `AbortSignal`, y funcionan `stopPropagation`/`stopImmediatePropagation`; `MutationObserver` entrega los cambios como microtareas.

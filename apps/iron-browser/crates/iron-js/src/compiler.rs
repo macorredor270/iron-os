@@ -1629,7 +1629,43 @@ impl Compiler {
                     .find(|member| member.kind == MethodKind::Constructor)
                     .map(|member| member.function.as_ref())
                     .unwrap_or(&default);
-                let proto = self.compile_function(constructor)?;
+                let fields: Vec<Stmt> = class
+                    .members
+                    .iter()
+                    .filter(|member| member.kind == MethodKind::Field)
+                    .filter_map(|member| match &member.function.body {
+                        FunctionBody::Block(body) => body.first().cloned(),
+                        FunctionBody::Expr(_) => None,
+                    })
+                    .collect();
+                let mut constructor = constructor.clone();
+                if !fields.is_empty()
+                    && let FunctionBody::Block(body) = &mut constructor.body
+                {
+                    let is_super = |statement: &Stmt| {
+                        matches!(statement, Stmt::Expr(Expr::Call { callee, .. })
+                            if matches!(**callee, Expr::Super))
+                    };
+                    // A derived class with no constructor passes its arguments up.
+                    if class.super_class.is_some()
+                        && !class
+                            .members
+                            .iter()
+                            .any(|member| member.kind == MethodKind::Constructor)
+                    {
+                        constructor.params =
+                            alloc::vec![Pattern::Rest(Box::new(Pattern::Ident("@@args".into())))];
+                        body.push(Stmt::Expr(Expr::Call {
+                            callee: Box::new(Expr::Super),
+                            args: alloc::vec![Argument::Spread(Expr::Ident("@@args".into()))],
+                            optional: false,
+                        }));
+                    }
+                    // Fields exist once `super()` has returned.
+                    let at = body.iter().position(is_super).map_or(0, |i| i + 1);
+                    body.splice(at..at, fields);
+                }
+                let proto = self.compile_function(&constructor)?;
                 let index = self.chunk.function(proto);
                 self.chunk.push(Op::MakeClosure(index));
 
@@ -1639,7 +1675,17 @@ impl Compiler {
                 }
 
                 for member in &class.members {
-                    if member.kind == MethodKind::Constructor {
+                    if matches!(member.kind, MethodKind::Constructor | MethodKind::Field) {
+                        continue;
+                    }
+                    if member.kind == MethodKind::Static {
+                        // `SuperCall` calls with the value below as `this`.
+                        self.chunk.push(Op::Dup);
+                        let proto = self.compile_function(&member.function)?;
+                        let index = self.chunk.function(proto);
+                        self.chunk.push(Op::MakeClosure(index));
+                        self.chunk.push(Op::SuperCall(0));
+                        self.chunk.push(Op::Pop);
                         continue;
                     }
                     if member.is_static {

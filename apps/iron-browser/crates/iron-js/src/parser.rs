@@ -614,6 +614,21 @@ impl Parser {
             if self.peek().is_eof() {
                 return Err(self.error("unterminated class body"));
             }
+            if self.at_ident("static")
+                && matches!(&self.at(1).kind, TokenKind::Punct(Punct::LBrace))
+            {
+                self.bump();
+                self.expect_punct(Punct::LBrace)?;
+                let mut body = Vec::new();
+                while !self.eat_punct(Punct::RBrace) {
+                    if self.peek().is_eof() {
+                        return Err(self.error("unterminated static block"));
+                    }
+                    body.push(self.parse_statement()?);
+                }
+                members.push(class_initialiser(true, PropKey::Ident(String::new()), body));
+                continue;
+            }
             let mut is_static = false;
             if self.at_ident("static") && self.starts_property_key(1) && !self.at(1).nl_before {
                 self.bump();
@@ -637,6 +652,35 @@ impl Parser {
                 self.bump();
             }
             let key = self.parse_property_key()?;
+            if kind == MethodKind::Method
+                && !is_async
+                && !is_generator
+                && !self.at_punct(Punct::LParen)
+            {
+                let value = if self.eat_punct(Punct::Assign) {
+                    self.parse_assignment()?
+                } else {
+                    Expr::Ident(String::from("undefined"))
+                };
+                let property = match key.clone() {
+                    PropKey::Ident(name) => MemberProperty::Named(name),
+                    PropKey::Str(text) => MemberProperty::Computed(Box::new(Expr::Str(text))),
+                    PropKey::Number(n) => MemberProperty::Computed(Box::new(Expr::Number(n))),
+                    // shortcut: a computed field name is evaluated per object.
+                    PropKey::Computed(expr) => MemberProperty::Computed(expr),
+                };
+                let assign = Stmt::Expr(Expr::Assign {
+                    op: AssignOp::Assign,
+                    target: Box::new(Expr::Member {
+                        object: Box::new(Expr::This),
+                        property,
+                        optional: false,
+                    }),
+                    value: Box::new(value),
+                });
+                members.push(class_initialiser(is_static, key, alloc::vec![assign]));
+                continue;
+            }
             let function = self.parse_method_function(is_async, is_generator)?;
             if !is_static
                 && let PropKey::Ident(ref n) = key
@@ -1476,6 +1520,27 @@ impl Parser {
         })
     }
 }
+/// A field or static block, kept as a function so that `this` binds.
+fn class_initialiser(is_static: bool, key: PropKey, body: Vec<Stmt>) -> ClassMember {
+    ClassMember {
+        is_static,
+        kind: if is_static {
+            MethodKind::Static
+        } else {
+            MethodKind::Field
+        },
+        key,
+        function: Box::new(Function {
+            name: None,
+            params: Vec::new(),
+            body: FunctionBody::Block(body),
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

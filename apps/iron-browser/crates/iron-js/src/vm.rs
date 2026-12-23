@@ -180,7 +180,10 @@ impl Engine {
             max_steps: 10_000,
             max_memory: usize::MAX,
         };
-        let _ = engine.eval(include_str!("prelude.js"));
+        if let Err(error) = engine.eval(include_str!("prelude.js")) {
+            debug_assert!(false, "prelude.js: {error}");
+            engine.push_log(alloc::format!("error: prelude.js: {error}"));
+        }
         engine.limits = limits;
         engine
     }
@@ -561,6 +564,11 @@ impl Engine {
                         _ => None,
                     };
                     let catching = self.heap().get_property(pair, "2").truthy();
+                    let failed = self.heap().get_property(pair, "3");
+                    if state == 2.0 && matches!(failed, Value::Object(_)) {
+                        self.queue_microtask(failed, value.clone(), child, state, true);
+                        continue;
+                    }
                     self.queue_microtask(callback, value.clone(), child, state, catching);
                 }
             }
@@ -1325,6 +1333,7 @@ impl Engine {
                             Value::Object(id) => {
                                 !matches!(self.heap.get_property(id, &key), Value::Undefined)
                                     || self.heap.own_keys(id).iter().any(|name| name == &key)
+                                    || self.has_accessor(id, &key)
                             }
                             _ => false,
                         };
@@ -2198,6 +2207,21 @@ impl Engine {
             Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
             Unwind::Error(error) => error,
         })
+    }
+
+    /// A getter on the object or up its chain, without calling it.
+    fn has_accessor(&self, id: ObjId, key: &str) -> bool {
+        let mut current = Some(id);
+        while let Some(id) = current {
+            if self.heap.getter(id, key).is_some() {
+                return true;
+            }
+            current = match self.heap.get(id) {
+                Some(crate::value::Object::Plain(plain)) => plain.prototype,
+                _ => None,
+            };
+        }
+        false
     }
 
     fn drain_generator(&mut self, index: usize) -> Result<Vec<Value>, Unwind> {
