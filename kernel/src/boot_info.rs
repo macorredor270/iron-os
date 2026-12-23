@@ -303,6 +303,10 @@ pub struct BootFramebuffer {
     pub width: u32,
     pub height: u32,
     pub bits_per_pixel: u8,
+    /// Lowest bit of each 8-bit channel inside a pixel.
+    pub red_position: u8,
+    pub green_position: u8,
+    pub blue_position: u8,
 }
 
 /// The direct-RGB framebuffer tag of a Multiboot2 structure, if there is one.
@@ -324,13 +328,16 @@ pub unsafe fn multiboot2_framebuffer(base: *const u8) -> Option<BootFramebuffer>
                 break;
             }
             // Type 1 is direct RGB; 2 would be VGA text.
-            if kind == 8 && size >= 31 && *base.add(offset + 29) == 1 {
+            if kind == 8 && size >= 38 && *base.add(offset + 29) == 1 {
                 return Some(BootFramebuffer {
                     address: ptr::read_unaligned(base.add(offset + 8).cast::<u64>()),
                     pitch: word(offset + 16),
                     width: word(offset + 20),
                     height: word(offset + 24),
                     bits_per_pixel: *base.add(offset + 28),
+                    red_position: *base.add(offset + 32),
+                    green_position: *base.add(offset + 34),
+                    blue_position: *base.add(offset + 36),
                 });
             }
             offset += size.next_multiple_of(8);
@@ -358,6 +365,7 @@ mod framebuffer_tests {
             info[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         (info[36], info[37], info[48 + 4]) = (32, 1, 8);
+        (info[40], info[42], info[44]) = (16, 8, 0);
         // SAFETY: a complete structure built above.
         let fb = unsafe { multiboot2_framebuffer(info.as_ptr()) }.unwrap();
         assert_eq!(

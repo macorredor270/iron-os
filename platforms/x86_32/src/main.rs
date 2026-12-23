@@ -6,6 +6,8 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iron_core::MemoryInfo;
 
+#[path = "../../x86_64/src/fbcon.rs"]
+mod fbcon;
 mod interrupts;
 mod mm;
 mod threads;
@@ -142,6 +144,7 @@ fn serial_init() {
 
 pub fn put(byte: u8) {
     iron_core::pc::x86::write_byte(byte);
+    fbcon::feed(byte);
 }
 
 /// Writes text as is (`\n` becomes `\r\n`).
@@ -487,19 +490,39 @@ extern "C" fn _Unwind_Resume() -> ! {
 /// B7: QEMU/Bochs display adapter as /dev/fb0 and the PS/2 mouse as
 /// /dev/input/mice.
 fn start_graphics() {
-    match iron_core::fb::x86::bga_find() {
-        Some((physical, size, offset)) => match mm::map_device(physical, size) {
-            Some(base) => {
-                iron_core::fb::register(iron_core::fb::Adapter {
-                    base: (base + offset) as usize,
-                    info: iron_core::fb::x86::info(),
-                    set_graphics: iron_core::fb::x86::bga_set_graphics,
-                });
-                puts("[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n");
-            }
-            None => puts("[FAIL] Framebuffer: cannot map video memory\n"),
-        },
-        None => puts("[INFO] No QEMU/Bochs display adapter: /dev/fb0 unavailable\n"),
+    // The loader's framebuffer wins: with it there is no VGA text to return to.
+    let info = mm::multiboot2_info();
+    let loader = if info == 0 {
+        Ok(false)
+    } else {
+        // SAFETY: the information structure stays reserved and mapped.
+        unsafe { fbcon::register(mm::phys_to_virt(info), mm::map_device) }
+    };
+    if let Err(message) = loader {
+        puts("[FAIL] Loader framebuffer: ");
+        puts(message);
+        puts("\n");
+    }
+    if loader == Ok(true) {
+        puts("[OK] Framebuffer: loader mode as /dev/fb0 and text console\n");
+        // Unmasked again by `enable_mouse`.
+        iron_core::pic::mask_line(1);
+        fbcon::keyboard_defaults();
+    } else {
+        match iron_core::fb::x86::bga_find() {
+            Some((physical, size, offset)) => match mm::map_device(physical, size) {
+                Some(base) => {
+                    iron_core::fb::register(iron_core::fb::Adapter {
+                        base: (base + offset) as usize,
+                        info: iron_core::fb::x86::info(),
+                        set_graphics: iron_core::fb::x86::bga_set_graphics,
+                    });
+                    puts("[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n");
+                }
+                None => puts("[FAIL] Framebuffer: cannot map video memory\n"),
+            },
+            None => puts("[INFO] No QEMU/Bochs display adapter: /dev/fb0 unavailable\n"),
+        }
     }
     if interrupts::enable_mouse() {
         puts("[OK] PS/2 mouse on IRQ 12 as /dev/input/mice\n");

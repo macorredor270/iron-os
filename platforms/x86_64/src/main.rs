@@ -11,6 +11,7 @@ mod ahci;
 mod block;
 mod block_cache;
 mod ext2;
+mod fbcon;
 mod interrupts;
 mod mm;
 mod nvme;
@@ -628,19 +629,43 @@ fn start_wall_clock() {
 /// B7: QEMU/Bochs display adapter as /dev/fb0 and the PS/2 mouse as
 /// /dev/input/mice.
 fn start_graphics() {
-    match iron_core::fb::x86::bga_find() {
-        Some((physical, size, offset)) => match mm::map_device(physical, size) {
-            Some(base) => {
-                iron_core::fb::register(iron_core::fb::Adapter {
-                    base: (base + offset) as usize,
-                    info: iron_core::fb::x86::info(),
-                    set_graphics: iron_core::fb::x86::bga_set_graphics,
-                });
-                serial::write_str("[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n");
+    // The loader's framebuffer wins: with it there is no VGA text to return to.
+    let info = mm::multiboot2_info();
+    let loader = if info == 0 {
+        Ok(false)
+    } else {
+        // SAFETY: the information structure stays reserved and mapped.
+        unsafe { fbcon::register(mm::phys_to_virt(info), mm::map_device) }
+    };
+    if let Err(message) = loader {
+        serial::write_str("[FAIL] Loader framebuffer: ");
+        serial::write_str(message);
+        serial::write_str("\n");
+    }
+    if loader == Ok(true) {
+        serial::write_str("[OK] Framebuffer: loader mode as /dev/fb0 and text console\n");
+        // Unmasked again by `enable_mouse`.
+        iron_core::pic::mask_line(1);
+        fbcon::keyboard_defaults();
+    } else {
+        match iron_core::fb::x86::bga_find() {
+            Some((physical, size, offset)) => match mm::map_device(physical, size) {
+                Some(base) => {
+                    iron_core::fb::register(iron_core::fb::Adapter {
+                        base: (base + offset) as usize,
+                        info: iron_core::fb::x86::info(),
+                        set_graphics: iron_core::fb::x86::bga_set_graphics,
+                    });
+                    serial::write_str(
+                        "[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n",
+                    );
+                }
+                None => serial::write_str("[FAIL] Framebuffer: cannot map video memory\n"),
+            },
+            None => {
+                serial::write_str("[INFO] No QEMU/Bochs display adapter: /dev/fb0 unavailable\n")
             }
-            None => serial::write_str("[FAIL] Framebuffer: cannot map video memory\n"),
-        },
-        None => serial::write_str("[INFO] No QEMU/Bochs display adapter: /dev/fb0 unavailable\n"),
+        }
     }
     if interrupts::enable_mouse() {
         serial::write_str("[OK] PS/2 mouse on IRQ 12 as /dev/input/mice\n");

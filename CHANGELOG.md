@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **Pantalla bajo UEFI (escrita, sin probar).** Los kernels x86-64 y x86-32 usan el framebuffer del cargador (Multiboot2, 32 bpp RGB o BGR) como `/dev/fb0` y como consola de texto 80x25 con la fuente propia de IRON Browser; el escritorio la toma y la devuelve. El registro inicial aparece en pantalla al mapear el framebuffer (hasta entonces solo por serie). Además, x2APIC se devuelve a xAPIC y el teclado PS/2 se configura sin dar por hecho los valores de la BIOS. Sin teclado USB ni ratón USB.
+
 - **Cargador UEFI propio (escrito, sin probar).** `bootloader/uefi/` genera `BOOTX64.EFI`: lee `\iron\iron.elf`, lo valida, pide el framebuffer GOP y el mapa de memoria, sale de los servicios de arranque y entra por Multiboot2; variante AArch64 con DTB. Compila, pero no se ha arrancado en ningún firmware. Sin Secure Boot y, por ahora, sin consola de texto en pantalla. Prueba: `tools/tests/test-uefi-boot.sh`.
 
 - **ext2/ext4: integridad y datos corruptos.** Sobrescribir un fichero escribe primero los datos nuevos y solo después libera los antiguos; se validan los tamaños de inodo, la geometría del superbloque, las tablas de inodos, las cabeceras y extents de ext4 y los límites del journal jbd2 (además se interpretan el UUID de las etiquetas, los bloques escapados y varios descriptores por transacción). Regresiones en `tools/tests/test-ext2-corrupt.sh`, todavía sin ejecutar.

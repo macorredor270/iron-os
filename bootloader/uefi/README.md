@@ -20,8 +20,8 @@ x86-64 enters the Multiboot2 32-bit entry; AArch64 passes the device tree in x0.
 ## Limits
 
 - No Secure Boot: the image is unsigned.
-- No screen output from the kernel yet: its console is serial plus VGA text,
-  which does not exist under GOP. The framebuffer is passed in Multiboot2 tag 8.
+- x86 kernels draw their console on the GOP framebuffer (untested). Before it is
+  mapped, output is serial only. Keyboard is PS/2 only: USB keyboards do not work.
 - The kernel's fixed load range must be free in the firmware's memory map.
 - No boot modules, command line, menu or configuration file.
 - AArch64 needs a device tree from the firmware (QEMU: `-machine virt,acpi=off`).
