@@ -299,11 +299,28 @@ impl<'a> LineBuilder<'a> {
                 .chars()
                 .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'))
             && self.fragments.last().is_some_and(|f| !f.text.is_empty());
-        if !self.fragments.is_empty()
-            && !glued
-            && self.x + if need_space { space } else { 0 } + w > self.hi
-        {
+        // A run is painted as one string, so it is measured as one: rounding
+        // word by word would eat the space before the next run.
+        let mut joined = self
+            .fragments
+            .last()
+            .filter(|f| self.lead.is_empty() && !f.text.is_empty())
+            .filter(|f| f.style == *style && f.image.is_none())
+            .map(|f| {
+                let mut text = f.text.clone();
+                if need_space {
+                    text.push(' ');
+                }
+                text.push_str(word);
+                (style.width(&text), f.rect.w, text)
+            });
+        let step = match &joined {
+            Some((all, before, _)) => all - before,
+            None => w + if need_space { space } else { 0 },
+        };
+        if !self.fragments.is_empty() && !glued && self.x + step > self.hi {
             self.finish_line();
+            joined = None;
         }
         let need_space = self.pending_space && !self.fragments.is_empty();
         self.pending_space = false;
@@ -313,19 +330,10 @@ impl<'a> LineBuilder<'a> {
                 self.x += space;
             }
             self.put_lead();
-        } else if let Some(last) = self.fragments.last_mut()
-            && !last.text.is_empty()
-            && last.style == *style
-            && last.image.is_none()
+        } else if let (Some((all, before, text)), Some(last)) = (joined, self.fragments.last_mut())
         {
-            if need_space {
-                last.text.push(' ');
-                last.rect.w += space;
-                self.x += space;
-            }
-            last.text.push_str(word);
-            last.rect.w += w;
-            self.x += w;
+            (last.text, last.rect.w) = (text, all);
+            self.x += all - before;
             return;
         }
         if need_space && !edged {
