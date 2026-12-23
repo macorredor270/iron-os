@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::JsError;
-use crate::value::{Attr, ObjId, Object, Value};
+use crate::value::{Attr, Heap, ObjId, Object, Value};
 use crate::vm::{Engine, NativeFn, Unwind, type_error};
 
 /// Longest chain of proxies of proxies, so forwarding cannot exhaust the stack.
@@ -69,15 +69,21 @@ impl Engine {
         if !key.starts_with("@@") {
             return Value::str(key);
         }
-        // shortcut: a scan; a table by key if a page uses many symbols.
+        let is = |id: ObjId, heap: &Heap| matches!(heap.get(id), Some(Object::Symbol { key: own, .. }) if **own == *key);
+        // A collected symbol's slot may hold something else by now: check.
+        if let Some(&id) = self.heap().symbols.get(key)
+            && is(id, self.heap())
+        {
+            return Value::Object(id);
+        }
         let count = self.heap().len() as ObjId;
-        let known = (0..count).find(|id| {
-            matches!(self.heap().get(*id), Some(Object::Symbol { key: own, .. }) if **own == *key)
-        });
-        Value::Object(known.unwrap_or_else(|| {
+        let id = (0..count).find(|&id| is(id, self.heap()));
+        let id = id.unwrap_or_else(|| {
             let (key, description) = (key.into(), "".into());
             self.heap_mut().alloc(Object::Symbol { key, description })
-        }))
+        });
+        self.heap_mut().symbols.insert(key.into(), id);
+        Value::Object(id)
     }
 
     /// Defines a plain value on a proxy, as an assignment through it does.

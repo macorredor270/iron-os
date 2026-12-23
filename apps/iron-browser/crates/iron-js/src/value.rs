@@ -499,6 +499,8 @@ pub struct Heap {
     pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
     free: Vec<ObjId>,
+    /// Where each symbol key was last found, so it is not searched for again.
+    pub(crate) symbols: BTreeMap<String, ObjId>,
     /// Numbers the collections, for `ScopeEnv::seen`.
     collections: u32,
 }
@@ -517,6 +519,7 @@ impl Heap {
             extras: BTreeMap::new(),
             free: Vec::new(),
             sealed: Default::default(),
+            symbols: BTreeMap::new(),
             collections: 0,
         };
         for id in 0..Proto::COUNT {
