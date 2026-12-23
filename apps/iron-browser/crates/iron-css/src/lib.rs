@@ -518,8 +518,8 @@ impl Term {
 }
 
 /// `min()` / `max()` / `clamp()` after the `(`.
-// shortcut: at most one argument may depend on the containing block (a `%`);
-// `min(50%, 80%)` mixed with pixels is rejected.
+// shortcut: arguments mixing `%` and `px` (`calc(50% - 8px)`) may appear only
+// once; comparing two of them needs an expression tree.
 fn calc_function(name: &str, text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
     let mut args = Vec::new();
     loop {
@@ -537,6 +537,21 @@ fn calc_function(name: &str, text: &mut &str, em_px: i32, depth: u8) -> Option<T
     }
     if args.iter().any(|a| a.number.is_some() || a.bounded()) {
         return None;
+    }
+    // Arguments that are pure percentages compare among themselves.
+    if name != "clamp" && args.iter().filter(|a| a.percent != 0).all(|a| a.px == 0) {
+        let smallest = name == "min";
+        let folded = args
+            .iter()
+            .filter(|a| a.percent != 0)
+            .map(|a| a.percent)
+            .reduce(|a, b| if smallest { a.min(b) } else { a.max(b) });
+        if let Some(percent) = folded {
+            args.retain(|a| a.percent == 0 || a.percent == percent);
+            args.dedup_by(|a, b| a.percent != 0 && a.percent == b.percent);
+            let mut seen = false;
+            args.retain(|a| a.percent == 0 || !core::mem::replace(&mut seen, true));
+        }
     }
     let constant = |a: &Term| (a.percent == 0).then_some(a.px);
     let mut relative = args.iter().filter(|a| a.percent != 0);
@@ -2656,12 +2671,56 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     })
 }
 
+/// Rewrites viewport units (`vw`, `vmax`, `dvh`…) as pixels, so they work
+/// wherever a length does, `calc()` included. The dynamic, small and large
+/// viewports are the same here.
+fn expand_viewport(value: &str, viewport: (i32, i32)) -> String {
+    let (w, h) = viewport;
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    let mut previous = ' ';
+    while let Some(c) = rest.chars().next() {
+        let starts_number = (c.is_ascii_digit() || c == '.' || c == '-' || c == '+')
+            && !(previous.is_alphanumeric() || previous == '#' || previous == '_');
+        if starts_number && let Some((n, tail)) = parse_number(rest) {
+            let unit_len = tail
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(tail.len());
+            let unit = tail[..unit_len].to_ascii_lowercase();
+            let unit = unit.strip_prefix(['d', 's', 'l']).unwrap_or(&unit);
+            let base = match unit {
+                "vw" => Some(w),
+                "vh" => Some(h),
+                "vmin" => Some(w.min(h)),
+                "vmax" => Some(w.max(h)),
+                _ => None,
+            };
+            let used = rest.len() - tail.len() + unit_len;
+            match base {
+                Some(base) => {
+                    let px = round_milli(i64::from(n) * i64::from(base) / 100);
+                    out.push_str(&format!("{px}px"));
+                }
+                None => out.push_str(&rest[..used]),
+            }
+            previous = rest[..used].chars().next_back().unwrap_or(' ');
+            rest = &rest[used..];
+            continue;
+        }
+        out.push(c);
+        previous = c;
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
 /// Applies one declaration, substituting CSS custom properties first.
 fn apply_declaration(
     style: &mut ComputedStyle,
     parent: &ComputedStyle,
     vars: &[(String, String)],
     declaration: &Declaration,
+    viewport: (i32, i32),
 ) {
     let mut value = Cow::Borrowed(declaration.value.as_str());
     if value.contains("var(") {
@@ -2670,7 +2729,15 @@ fn apply_declaration(
             None => return,
         }
     }
-    if find_math(&value.to_ascii_lowercase(), 0).is_some() {
+    let lower = value.to_ascii_lowercase();
+    if ["vw", "vh", "vmin", "vmax"]
+        .iter()
+        .any(|u| lower.contains(u))
+        && !lower.contains("url(")
+    {
+        value = Cow::Owned(expand_viewport(&value, viewport));
+    }
+    if find_math(&lower, 0).is_some() {
         // In `font-size`, `em` is the parent's.
         let em = if declaration.name == "font-size" {
             parent.font_size
@@ -2793,13 +2860,13 @@ pub fn cascade_with(
             .iter()
             .filter(|(_, d)| !d.name.starts_with("--") && d.name == "font-size")
         {
-            apply_declaration(&mut style, &parent, &vars, d);
+            apply_declaration(&mut style, &parent, &vars, d, (width, height));
         }
         for (_, d) in matched
             .iter()
             .filter(|(_, d)| !d.name.starts_with("--") && d.name != "font-size")
         {
-            apply_declaration(&mut style, &parent, &vars, d);
+            apply_declaration(&mut style, &parent, &vars, d, (width, height));
         }
         for side in &mut style.border {
             if side.color.is_none() {
@@ -2819,7 +2886,7 @@ pub fn cascade_with(
             let mut own = ComputedStyle::inherit_from(&style);
             list.sort_by_key(|(key, d)| (d.name != "font-size", *key));
             for (_, d) in list.iter().filter(|(_, d)| !d.name.starts_with("--")) {
-                apply_declaration(&mut own, &style, &vars, d);
+                apply_declaration(&mut own, &style, &vars, d, (width, height));
             }
             pseudo.insert((node.0, after), (own, text));
         }
@@ -3325,5 +3392,17 @@ mod unterminated_tests {
         for sheet in ["a { content: 'é", "@media screen { a { b: ñ", "p{}a{€"] {
             let _ = super::parse_stylesheet(sheet);
         }
+    }
+    #[test]
+    fn viewport_units_and_percent_folding() {
+        use super::{expand_calc, expand_viewport, parse_length};
+        assert_eq!(
+            expand_viewport("calc(50vw - 1dvh) #1vh", (800, 600)),
+            "calc(400px - 6px) #1vh"
+        );
+        let both = expand_calc("min(50%, 80%, 300px)", 16).unwrap();
+        let both = parse_length(&both, 16, false).unwrap();
+        assert_eq!(both.resolve(1000), Some(300));
+        assert_eq!(both.resolve(400), Some(200));
     }
 }
