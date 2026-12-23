@@ -1763,7 +1763,10 @@ impl Ext2 {
             // The parent has to accept the new leaf before either leaf is rewritten.
             let split_block = self.allocate_block()?;
             let parents = &path[..path.len() - 1];
-            self.insert_index_entry(inode, parents, first, split_block)?;
+            if let Err(error) = self.insert_index_entry(inode, parents, first, split_block) {
+                self.free_block(split_block)?;
+                return Err(error);
+            }
             self.seal_extent_block(inode, &mut new_leaf)?;
             self.write_block(split_block, &new_leaf)?;
             let leaf_block = path[path.len() - 1].1;
@@ -1852,11 +1855,21 @@ impl Ext2 {
             return Ok(block);
         }
         let physical = self.allocate_block()?;
-        if logical > 0 && self.extend_extent(inode, logical - 1, physical)? {
-            self.add_inode_sectors(inode, 1)?;
-            return Ok(physical);
+        let linked = match logical.checked_sub(1) {
+            Some(previous) => self.extend_extent(inode, previous, physical),
+            None => Ok(false),
         }
-        self.insert_extent(inode, logical, 1, physical)?;
+        .and_then(|extended| {
+            if extended {
+                Ok(())
+            } else {
+                self.insert_extent(inode, logical, 1, physical)
+            }
+        });
+        if let Err(error) = linked {
+            self.free_block(physical)?;
+            return Err(error);
+        }
         self.add_inode_sectors(inode, 1)?;
         Ok(physical)
     }
