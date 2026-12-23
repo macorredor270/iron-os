@@ -505,6 +505,9 @@ pub fn parse_color(text: &str) -> Option<Color> {
         .map(|&(_, c)| c)
 }
 
+mod animation;
+pub use animation::{Keyframes, Timing, animate, transition};
+
 /// A specified length before layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Length {
@@ -1364,6 +1367,7 @@ pub struct Rule {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
+    pub keyframes: Vec<Keyframes>,
 }
 
 /// One `@media` query: its features, joined by `and` (all must hold).
@@ -1599,7 +1603,10 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
     let mut rules = Vec::new();
     let mut layers = Vec::new();
     parse_rules_into(&text, Vec::new(), 0, (&mut layers, u32::MAX), &mut rules);
-    Stylesheet { rules }
+    Stylesheet {
+        rules,
+        keyframes: animation::parse_keyframes(&text),
+    }
 }
 
 const MAX_MEDIA_DEPTH: u8 = 8;
@@ -2001,6 +2008,8 @@ pub struct ComputedStyle {
     pub border_box: bool,
     /// `text-overflow: ellipsis`.
     pub ellipsis: bool,
+    pub animation: Timing,
+    pub transition: Timing,
     /// `transform: translate()`; percentages are of the box itself.
     pub translate: [Length; 2],
     /// `transform: scale()` in thousandths.
@@ -2086,6 +2095,8 @@ impl ComputedStyle {
         order: 0,
         border_box: false,
         ellipsis: false,
+        animation: Timing::NONE,
+        transition: Timing::NONE,
         translate: [Length::Px(0); 2],
         scale: [1000; 2],
         grid_container: false,
@@ -2635,6 +2646,19 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             "content-box" => style.border_box = false,
             _ => {}
         },
+        "animation"
+        | "animation-name"
+        | "animation-duration"
+        | "animation-delay"
+        | "animation-iteration-count"
+        | "animation-direction"
+        | "animation-fill-mode"
+        | "animation-timing-function" => {
+            animation::parse_timing(&mut style.animation, name, &lower)
+        }
+        "transition" | "transition-duration" | "transition-delay" => {
+            animation::parse_timing(&mut style.transition, name, &lower)
+        }
         "text-overflow" => style.ellipsis = lower.starts_with("ellipsis"),
         "order" => {
             if let Ok(n) = lower.trim().parse() {
