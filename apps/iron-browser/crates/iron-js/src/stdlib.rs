@@ -552,12 +552,12 @@ fn object_value_of(_engine: &mut Engine, this: Value, _args: &[Value]) -> Result
 fn array_keys(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let count = list_of(engine, &this).len();
     let keys = (0..count).map(|i| Value::Number(i as f64)).collect();
-    Ok(make_array(engine, keys))
+    Ok(make_list_iterator(engine, keys))
 }
 
 fn array_values(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let values = list_of(engine, &this);
-    Ok(make_array(engine, values))
+    Ok(make_list_iterator(engine, values))
 }
 
 fn array_entries(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
@@ -566,7 +566,8 @@ fn array_entries(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Va
         .enumerate()
         .map(|(i, v)| make_array(engine, vec![Value::Number(i as f64), v]))
         .collect();
-    Ok(make_array(engine, pairs))
+    // shortcut: the iterator walks a snapshot, not the live array.
+    Ok(make_list_iterator(engine, pairs))
 }
 
 pub fn array_methods() -> &'static [(&'static str, NativeFn)] {
@@ -2679,6 +2680,14 @@ fn number_is_safe_integer(
 fn array_from(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let source = argument(args, 0);
     let mut values = match &source {
+        Value::Object(id)
+            if !matches!(
+                engine.heap().get_property(*id, "@@iterator"),
+                Value::Undefined
+            ) =>
+        {
+            engine.iterate_values(&source)?
+        }
         Value::Object(id) => match engine.heap().get(*id) {
             Some(Object::Array(_)) => engine.heap().array_elements(*id).unwrap_or_default(),
             _ => {

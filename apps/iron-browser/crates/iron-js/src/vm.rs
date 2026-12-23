@@ -2099,6 +2099,14 @@ impl Engine {
         }
     }
 
+    /// `iterate` for built-ins, which report a `JsError`.
+    pub(crate) fn iterate_values(&mut self, source: &Value) -> Result<Vec<Value>, JsError> {
+        self.iterate(source).map_err(|unwind| match unwind {
+            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
+            Unwind::Error(error) => error,
+        })
+    }
+
     fn drain_generator(&mut self, index: usize) -> Result<Vec<Value>, Unwind> {
         let mut items = Vec::new();
         loop {
@@ -2235,11 +2243,15 @@ impl Engine {
             }
         };
         match self.heap.get(id) {
-            Some(Object::Native { function, .. }) => {
+            Some(Object::Native {
+                function, props, ..
+            }) => {
                 let function = *function;
+                // With no state to carry, `toString.call(null)` must see null.
+                let stateful = !props.is_empty();
                 // A native called on its own receives itself as `this`, so a
                 // built-in like `resolve` can carry state in its own props.
-                let this = if this.is_nullish() {
+                let this = if this.is_nullish() && stateful {
                     Value::Object(id)
                 } else {
                     this

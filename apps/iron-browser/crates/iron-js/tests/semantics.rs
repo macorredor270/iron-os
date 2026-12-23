@@ -367,3 +367,23 @@ fn array_likes_and_iterables() {
         )
         .unwrap();
 }
+
+#[test]
+fn array_iterators_and_to_string_tags() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    let value = engine
+        .eval(
+            "var it = ['a', 'b'].entries(); var first = it.next().value.join();\
+             var t = Object.prototype.toString;\
+             [first, it.next().done, Array.from([7, 8].keys()).join(), [...[5].values()][0],\
+              t.call(null), t.call(undefined), t.call(1), t.call('s')].join('|')",
+        )
+        .unwrap();
+    assert_eq!(
+        value.to_js_string(engine.heap()),
+        "0,a|false|0,1|5|[object Null]|[object Undefined]|[object Number]|[object String]"
+    );
+}
