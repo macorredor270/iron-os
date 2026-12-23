@@ -970,11 +970,15 @@ fn set(
             }
         }
         "flex-direction" => flex_direction(style, lower),
-        "flex-wrap" => style.flex.wrap = lower.starts_with("wrap"),
+        "flex-wrap" => {
+            style.flex.wrap = lower.starts_with("wrap");
+            style.flex.wrap_reverse = lower == "wrap-reverse";
+        }
         "flex-flow" => {
             for w in list {
                 if w.starts_with("wrap") || w == "nowrap" {
                     style.flex.wrap = w != "nowrap";
+                    style.flex.wrap_reverse = w == "wrap-reverse";
                 } else {
                     flex_direction(style, w);
                 }
@@ -1258,7 +1262,10 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
             style.flex.column = source.flex.column;
             style.flex.reverse = source.flex.reverse;
         }
-        "flex-wrap" => style.flex.wrap = source.flex.wrap,
+        "flex-wrap" => {
+            style.flex.wrap = source.flex.wrap;
+            style.flex.wrap_reverse = source.flex.wrap_reverse;
+        }
         "flex-flow" => {
             style.flex.column = source.flex.column;
             style.flex.reverse = source.flex.reverse;

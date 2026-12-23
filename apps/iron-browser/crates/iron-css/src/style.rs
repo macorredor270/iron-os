@@ -19,6 +19,8 @@ pub struct GridTrack {
     /// Smallest size in pixels, from `minmax()`; negative for what the
     /// contents need, `i32::MAX` for a track of one size.
     pub min: i32,
+    /// The limit of `fit-content()`; `i32::MAX` for none.
+    pub cap: i32,
 }
 
 impl GridTrack {
@@ -26,6 +28,7 @@ impl GridTrack {
         length: Length::Auto,
         fr: 0,
         min: -1,
+        cap: i32::MAX,
     };
 }
 
@@ -187,6 +190,8 @@ pub struct Flex {
     pub reverse: bool,
     /// `flex-wrap: wrap | wrap-reverse`.
     pub wrap: bool,
+    /// `wrap-reverse`: the lines stack from the other side.
+    pub wrap_reverse: bool,
     pub justify: Justify,
     pub align: Align,
     /// `align-content`; `None` shares the free space out (`stretch`).
@@ -202,6 +207,7 @@ impl Flex {
         column: false,
         reverse: false,
         wrap: false,
+            wrap_reverse: false,
         justify: Justify::Start,
         align: Align::Stretch,
         lines: None,
@@ -336,6 +342,9 @@ pub struct ComputedStyle {
     pub mask: Option<Rc<Layers>>,
     /// `background-clip: text`: the background paints the glyphs.
     pub clip_text: bool,
+    /// Set by layout on a block in block flow that lets its children's
+    /// margins out.
+    pub margin_through: bool,
     /// Transforms that turn or skew, `clip-path`, filters and blending.
     pub effects: Option<Rc<crate::Effects>>,
     /// `list-style: none` (inherited).
@@ -486,6 +495,7 @@ impl ComputedStyle {
         layers: None,
         mask: None,
         clip_text: false,
+        margin_through: false,
         effects: None,
         no_marker: false,
         no_appearance: false,

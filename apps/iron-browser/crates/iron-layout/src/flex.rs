@@ -361,6 +361,9 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         }
         _ => None,
     };
+    if flex.wrap_reverse {
+        laid.reverse();
+    }
     let (mut cross_pos, mut cross_between) = (0, gap_cross);
     if let Some(across) = across.filter(|_| !(sizing && column)) {
         let count = laid.len() as i32;
