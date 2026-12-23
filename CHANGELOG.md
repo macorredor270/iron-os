@@ -16,6 +16,12 @@ All notable changes to IRON OS. Dates are UTC.
 - **IRON Browser: módulos ES de verdad.** `iron-js` analiza `import` y `export` (todas las formas estáticas, `import.meta.url`, `import()` con cualquier expresión), sustituyendo la reescritura de texto línea a línea: también los módulos minificados, con enlaces vivos, ciclos, `await` de nivel superior y una caché por página (máximo 64 módulos, contados fuera de la página). Los módulos de otro origen exigen CORS, los ciclos siguen los estados de evaluación de la especificación y `with { type: "json" }` funciona; otros atributos se rechazan.
 - **IRON Browser: campos de clase.** `iron-js` no admitía campos de clase (`x = 1`, `#x`, `static x`) ni bloques `static {}`; ya sí. `in` ve los accesores, `then(ok, error)` llama al segundo callback (antes se ignoraba), `Promise.resolve(promesa)` devuelve la misma promesa y un fallo del preludio deja de ser silencioso.
 - Networking: HTTP requests can run without blocking and in parallel (16 in all, 6 per host), cancelled on navigation; binary WebSocket send.
+- Desktop, second look round (host renders only): dithered wallpaper gradient
+  with the large logo drawn from antialiased outlines on empty workspaces, 16 px
+  icons, readable shortcut names, a notice when reboot or power off is refused,
+  and a fix for stale pixels left around hovered taskbar items.
+- IRON Browser: the graphical window runs page timers and WebSocket messages
+  while idle.
 - Desktop chrome: bars, titles, launcher, menus, file and settings windows use IRON Sans;
   the terminal keeps the monospace font.
 - Rounded items, popups and list selection; minimize and close sit inside the

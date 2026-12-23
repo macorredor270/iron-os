@@ -78,6 +78,9 @@ const ROWS: &[(&str, &str, Kind, &str, &str)] = &[
     ),
 ];
 
+/// Number of groups.
+pub const HEADINGS: usize = GROUPS.len();
+
 /// First row of each group.
 const GROUPS: [(usize, &str); 4] = [(0, "Barra"), (1, "Ventanas"), (3, "Colores"), (9, "Atajos")];
 
@@ -87,6 +90,40 @@ fn layout() -> impl Iterator<Item = Result<usize, &'static str>> {
         let heading = GROUPS.iter().find(|g| g.0 == row).map(|g| Err(g.1));
         heading.into_iter().chain([Ok(row)])
     })
+}
+
+/// The bindings of `value` as a person reads them. A bare key only works
+/// after the leader, so it is shown only when there is nothing else.
+fn shortcut(value: &str) -> String {
+    let all = config::split_list(value);
+    let chords = all
+        .iter()
+        .filter(|c| c.contains('+') || c.starts_with("ctrl-"));
+    let mut shown: Vec<&str> = chords.copied().collect();
+    if shown.is_empty() {
+        shown.extend(all.first());
+    }
+    let names: Vec<String> = shown
+        .iter()
+        .map(|chord| {
+            let parts: Vec<String> = chord
+                .split(['+', '-'])
+                .map(|key| match key {
+                    "enter" => String::from("Intro"),
+                    "," => String::from("coma"),
+                    "." => String::from("punto"),
+                    "shift" => String::from("Mayús"),
+                    key => {
+                        let mut c = key.chars();
+                        let first = c.next().map(|f| f.to_uppercase());
+                        first.into_iter().flatten().chain(c).collect()
+                    }
+                })
+                .collect();
+            parts.join(" + ")
+        })
+        .collect();
+    names.join(" o ")
 }
 
 /// Lines above the list.
@@ -196,6 +233,7 @@ impl Settings {
                 let saved = Self::value(text, row);
                 let value = match &self.typed {
                     Some(typed) if row == self.selected => format!("{typed}_"),
+                    _ if ROWS[row].0 == "atajos" => shortcut(&saved),
                     _ => saved.clone(),
                 };
                 let mark = match ROWS[row].0 {

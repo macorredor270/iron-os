@@ -2,7 +2,7 @@
 //! `cargo run --example shots -p iron-desktop` writes `build/desktop-shots/`.
 //! Clock, meters, files and pages here are made up.
 
-use iron_browser_core::browser::{DirEntry, Loader};
+use iron_browser_core::browser::{DirEntry, Key, Loader};
 use iron_desktop::{Desktop, Input, config, keys::SUPER};
 
 const SHIPPED: &str = include_str!("../../../../../userland/rootfs/etc/iron/desktop.conf");
@@ -88,8 +88,109 @@ fn save(d: &mut Desktop, name: &str) {
     std::fs::write(format!("{dir}/{name}-{w}.png"), png).unwrap();
 }
 
+/// Copies only the damaged rectangles, then checks them against a full
+/// repaint.
+fn step(d: &mut Desktop, shadow: &mut [u8], name: &str) -> bool {
+    let (frame, damage) = d.frame();
+    let width = frame.width;
+    for r in damage {
+        for y in r.y..r.y + r.h {
+            let a = (y as usize * width + r.x as usize) * 3;
+            let b = a + r.w as usize * 3;
+            shadow[a..b].copy_from_slice(&frame.pixels[a..b]);
+        }
+    }
+    d.invalidate();
+    let full = &d.frame().0.pixels;
+    let (mut x0, mut y0, mut x1, mut y1) = (width, usize::MAX, 0, 0);
+    for (i, (a, b)) in shadow.chunks(3).zip(full.chunks(3)).enumerate() {
+        if a != b {
+            let (x, y) = (i % width, i / width);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if y0 == usize::MAX {
+        return true;
+    }
+    println!("{name}: differs in x {x0}..={x1}, y {y0}..={y1}");
+    shadow.copy_from_slice(full);
+    false
+}
+
+/// A session of small changes repainted by damage only.
+fn partial_repaints(w: i32, h: i32) {
+    let mut d = desktop(w, h, "ambas");
+    let mut shadow = vec![0; (w * h) as usize * 3];
+    let (mut ok, mut steps) = (0, 0);
+    let mut check = |d: &mut Desktop, name: &str| {
+        steps += 1;
+        ok += usize::from(step(d, &mut shadow, name));
+    };
+    d.invalidate();
+    check(&mut d, "empty desktop");
+    terminal(&mut d);
+    check(&mut d, "first window");
+    d.open_browser("/inicio.html", &mut Fake);
+    check(&mut d, "second window");
+    for x in (10..w).step_by(61) {
+        d.handle(Input::Move(x, 16), &mut Fake);
+        check(&mut d, "hover top bar");
+        d.handle(Input::Move(x, h - 18), &mut Fake);
+        check(&mut d, "hover taskbar");
+    }
+    for c in ['j', 'j', 'j'] {
+        chord(&mut d, c);
+        check(&mut d, "focus change");
+    }
+    chord(&mut d, ' ');
+    check(&mut d, "float");
+    d.handle(Input::Super(true), &mut Fake);
+    d.handle(Input::Press(200, 200), &mut Fake);
+    for i in 0..12 {
+        d.handle(Input::Move(200 + i * 37, 200 + i * 19), &mut Fake);
+        d.tick(i as u64 * 200);
+        check(&mut d, "move window");
+    }
+    d.handle(Input::Release(600, 400), &mut Fake);
+    d.handle(Input::Super(false), &mut Fake);
+    check(&mut d, "drop window");
+    chord(&mut d, 'd');
+    check(&mut d, "open launcher");
+    for c in ['t', 'e'] {
+        d.handle(Input::Key(Key::Char(c)), &mut Fake);
+        check(&mut d, "filter launcher");
+    }
+    d.handle(Input::Key(Key::Escape), &mut Fake);
+    check(&mut d, "close launcher");
+    d.handle(Input::Press(20, 16), &mut Fake);
+    d.handle(Input::Release(20, 16), &mut Fake);
+    check(&mut d, "open menu");
+    for y in (40..180).step_by(17) {
+        d.handle(Input::Move(60, y), &mut Fake);
+        check(&mut d, "hover menu");
+    }
+    d.handle(Input::Key(Key::Escape), &mut Fake);
+    check(&mut d, "close menu");
+    d.notify("aviso de prueba");
+    check(&mut d, "notice");
+    d.tick(60_000);
+    check(&mut d, "notice expires");
+    chord(&mut d, ',');
+    check(&mut d, "settings");
+    for _ in 0..20 {
+        d.handle(Input::Key(Key::Down), &mut Fake);
+        check(&mut d, "settings selection");
+    }
+    for _ in 0..4 {
+        chord(&mut d, 'q');
+        check(&mut d, "close window");
+    }
+    println!("partial repaint {w}x{h}: {ok} of {steps} steps match");
+}
+
 fn main() {
     for (w, h) in [(1920, 1080), (1024, 768)] {
+        partial_repaints(w, h);
         let mut d = desktop(w, h, "tareas");
         terminal(&mut d);
         d.open_browser("/inicio.html", &mut Fake);

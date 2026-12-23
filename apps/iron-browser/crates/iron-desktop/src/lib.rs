@@ -16,6 +16,7 @@ mod damage;
 pub mod files;
 mod icons;
 pub mod keys;
+mod logo_shape;
 pub mod popup;
 pub mod settings;
 pub mod stats;
@@ -72,8 +73,10 @@ const NOTICE_H: i32 = 40;
 const POPUP_ROW: i32 = 32;
 /// The minimize and close boxes inside a taskbar item.
 const TASK_BOX: i32 = 22;
-/// Column of the values in the settings list.
-const VALUE_X: i32 = 240;
+/// Distance of the colour swatches from the right edge of the list.
+const SWATCH_X: i32 = 112;
+/// Extra space above a settings heading.
+const HEADING_GAP: i32 = GAP_M;
 /// The spacing scale: every pad and gap is one of these.
 const GAP_S: i32 = 4;
 const GAP_M: i32 = 8;
@@ -272,7 +275,12 @@ impl Window {
                 }
             }
             Content::Files(_) | Content::Settings(_) => {
-                let lines = ((r.h - 2 * TERM_PAD) / LIST_ROW).max(3) as usize;
+                // Room for the taller settings headings.
+                let extra = match self.content {
+                    Content::Settings(_) => settings::HEADINGS as i32 * HEADING_GAP,
+                    _ => 0,
+                };
+                let lines = ((r.h - 2 * TERM_PAD - extra) / LIST_ROW).max(3) as usize;
                 let (list, selected) = match &mut self.content {
                     Content::Files(f) => f.view(lines),
                     Content::Settings(s) => s.view(lines, conf),
@@ -321,15 +329,40 @@ impl Window {
         }
     }
 
+    /// Where line `i` of a list starts, below the top of the content, and
+    /// how tall it is.
+    fn line_box(&self, i: usize) -> (i32, i32) {
+        let tall = |l: &Line| {
+            LIST_ROW
+                + if l.mark == Mark::Heading {
+                    HEADING_GAP
+                } else {
+                    0
+                }
+        };
+        let top: i32 = self.list.iter().take(i).map(tall).sum();
+        (TERM_PAD + top, self.list.get(i).map_or(LIST_ROW, tall))
+    }
+
+    /// The list line `y` pixels below the top of the content.
+    fn line_at(&self, y: i32) -> Option<usize> {
+        (0..self.list.len()).find(|&i| {
+            let (top, h) = self.line_box(i);
+            y >= top && y < top + h
+        })
+    }
+
     /// The lines of a file or settings window, inside `cr`.
     fn draw_list(&self, c: &mut Canvas, inside: Rect, cr: Rect, cfg: &Config) {
         let theme = &cfg.theme;
         let left = cr.x + GAP_L;
         let right = cr.x + cr.w - GAP_L;
         for (i, line) in self.list.iter().enumerate() {
+            let (top, height) = self.line_box(i);
+            // A heading sits at the bottom of its taller box.
             let row = Rect {
                 x: cr.x + GAP_M,
-                y: cr.y + TERM_PAD + i as i32 * LIST_ROW,
+                y: cr.y + top + height - LIST_ROW,
                 w: cr.w - GAP_L,
                 h: LIST_ROW,
             };
@@ -354,30 +387,31 @@ impl Window {
                 icons::draw(c, inside, icon, x, y, tint);
                 x += icons::SIZE + GAP_M;
             }
-            let room = if line.value.is_empty() {
-                right - x
-            } else {
-                VALUE_X - GAP_M
+            // Values end at the right edge; labels get the rest.
+            let value = ui::fit(&line.value, (right - left) / 2, false);
+            let value_w = ui::width(&value, false);
+            let swatch_x = right - SWATCH_X;
+            let room = match line.mark {
+                _ if line.value.is_empty() => right - x,
+                Mark::Swatch(_) => swatch_x - GAP_M - x,
+                _ => right - value_w - GAP_L - x,
             };
             let text = ui::fit(&line.text, room, bold);
             ui::text(c, x, row.y, LIST_ROW, &text, color, bold);
             if line.value.is_empty() {
                 continue;
             }
-            let mut x = left + VALUE_X;
             if let Mark::Swatch(swatch) = line.mark {
                 let at = Rect {
-                    x,
+                    x: swatch_x,
                     y: row.y + (LIST_ROW - GAP_L) / 2,
                     w: GAP_L,
                     h: GAP_L,
                 };
                 let ring = if chosen { color } else { theme.muted };
                 ui::round(c, at, GAP_S, swatch, ring);
-                x += GAP_L + GAP_M;
             }
-            let value = ui::fit(&line.value, right - x, false);
-            ui::text(c, x, row.y, LIST_ROW, &value, color, false);
+            ui::text(c, right - value_w, row.y, LIST_ROW, &value, color, false);
         }
     }
 
@@ -555,6 +589,8 @@ pub struct Desktop {
     hold: bool,
     /// Wallpaper colour of every screen row, rendered once.
     wallpaper: Canvas,
+    /// Coverage of the large logo, shown on an empty desktop.
+    mark: (i32, i32, Vec<u8>),
     /// Text of `desktop.conf`, edited by the settings window.
     config_text: String,
     executable: fn(&str) -> bool,
@@ -574,6 +610,15 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
 /// The border of a window without focus: faded, so the focused one stands out.
 fn idle_edge(theme: &config::Theme) -> Color {
     ui::blend(theme.muted, theme.background, 8)
+}
+
+/// How far drawing a bar item can reach: a taskbar window item also paints
+/// behind its two boxes.
+fn item_reach(r: Rect) -> Rect {
+    Rect {
+        w: r.w + 2 * TASK_BOX,
+        ..r
+    }
 }
 
 fn edges(r: Rect, t: i32) -> [Rect; 4] {
@@ -632,6 +677,7 @@ impl Desktop {
             now: 0,
             relaid: 0,
             hold: false,
+            mark: logo_shape::coverage(4),
             wallpaper: Canvas::new(1, 1, Color::rgb(0, 0, 0)).unwrap_or_else(|_| unreachable!()),
             config_text: String::new(),
             executable: |_| true,
@@ -652,9 +698,8 @@ impl Desktop {
         self.arrange();
     }
 
-    /// The whole background, drawn once per configuration: a gradient, a
-    /// soft accent glow and the logo.
-    /// shortcut: one screen of memory; drop the glow if that ever matters.
+    /// The background gradient, drawn once per configuration.
+    /// shortcut: one screen of memory.
     fn render_wallpaper(&mut self) {
         let theme = &self.config.theme;
         let (w, h) = (self.width.max(1), self.height.max(1));
@@ -662,50 +707,64 @@ impl Desktop {
             return;
         };
         let (from, to) = (theme.background, theme.gradient.unwrap_or(theme.background));
-        let glow = theme.accent;
-        let (cx, cy, radius) = (i64::from(w) * 4 / 5, i64::from(h), i64::from(w) * 2 / 3);
-        let r2 = (radius * radius).max(1);
-        // Ordered dithering hides the bands of dark gradients.
-        const DITHER: [[i64; 4]; 4] =
-            [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+        // Ordered dithering hides the bands of a gradient between dark colours.
+        const BAYER: [[i64; 8]; 8] = [
+            [0, 32, 8, 40, 2, 34, 10, 42],
+            [48, 16, 56, 24, 50, 18, 58, 26],
+            [12, 44, 4, 36, 14, 46, 6, 38],
+            [60, 28, 52, 20, 62, 30, 54, 22],
+            [3, 35, 11, 43, 1, 33, 9, 41],
+            [51, 19, 59, 27, 49, 17, 57, 25],
+            [15, 47, 7, 39, 13, 45, 5, 37],
+            [63, 31, 55, 23, 61, 29, 53, 21],
+        ];
+        const ONE: i64 = 1 << 16;
         for y in 0..h {
+            // Mostly downwards, slightly to the right.
+            let down = i64::from(y) * ONE * 3 / i64::from(h) / 4;
             for x in 0..w {
-                let (dx, dy) = (i64::from(x) - cx, i64::from(y) - cy);
-                // 0..=1024, falling off smoothly from the centre.
-                let near = (r2 - (dx * dx + dy * dy)).max(0) * 1024 / r2;
-                let light = near * near / 1024 / 7;
-                let noise = DITHER[y as usize % 4][x as usize % 4] * 64;
-                let channel = |a: u8, b: u8, g: u8| {
-                    let base = i64::from(a) * 1024
-                        + (i64::from(b) - i64::from(a)) * 1024 * i64::from(y) / i64::from(h);
-                    let lit = base + (i64::from(g) * 1024 - base) * light / 1024;
-                    ((lit + noise) / 1024).clamp(0, 255) as u8
+                let t = down + i64::from(x) * ONE / i64::from(w) / 4;
+                let noise = BAYER[y as usize % 8][x as usize % 8] * ONE / 64;
+                let channel = |a: u8, b: u8| {
+                    let exact = i64::from(a) * ONE + (i64::from(b) - i64::from(a)) * t;
+                    ((exact + noise) / ONE).clamp(0, 255) as u8
                 };
                 let i = (y as usize * wall.width + x as usize) * 3;
-                wall.pixels[i] = channel(from.r, to.r, glow.r);
-                wall.pixels[i + 1] = channel(from.g, to.g, glow.g);
-                wall.pixels[i + 2] = channel(from.b, to.b, glow.b);
-            }
-        }
-        let scale = 4;
-        let (lw, lh) = (logo::WIDTH as i32 * scale, logo::HEIGHT as i32 * scale);
-        let (lx, ly) = ((w - lw) / 2, (h - lh) / 2);
-        let screen = Rect { x: 0, y: 0, w, h };
-        let mark = ui::blend(to, theme.text, 1);
-        for y in 0..logo::HEIGHT {
-            for x in 0..logo::WIDTH {
-                if logo::pixel(x, y) {
-                    let dot = Rect {
-                        x: lx + x as i32 * scale,
-                        y: ly + y as i32 * scale,
-                        w: scale,
-                        h: scale,
-                    };
-                    damage::fill(&mut wall, screen, dot, mark);
-                }
+                wall.pixels[i] = channel(from.r, to.r);
+                wall.pixels[i + 1] = channel(from.g, to.g);
+                wall.pixels[i + 2] = channel(from.b, to.b);
             }
         }
         self.wallpaper = wall;
+    }
+
+    /// The large logo, over the wallpaper, inside `clip`.
+    fn compose_mark(frame: &mut Canvas, mark: &(i32, i32, Vec<u8>), color: Color, clip: Rect) {
+        let &(w, h, ref coverage) = mark;
+        let at = Rect {
+            x: (frame.width as i32 - w) / 2,
+            y: (frame.height as i32 - h) / 2,
+            w,
+            h,
+        };
+        let Some(seen) = damage::intersect(at, clip) else {
+            return;
+        };
+        for y in seen.y..seen.y + seen.h {
+            for x in seen.x..seen.x + seen.w {
+                let a = u32::from(coverage[((y - at.y) * w + x - at.x) as usize]);
+                if a == 0 || x < 0 || y < 0 || x >= frame.width as i32 || y >= frame.height as i32 {
+                    continue;
+                }
+                let i = (y as usize * frame.width + x as usize) * 3;
+                for (p, c) in frame.pixels[i..i + 3]
+                    .iter_mut()
+                    .zip([color.r, color.g, color.b])
+                {
+                    *p = ((u32::from(*p) * (255 - a) + u32::from(c) * a) / 255) as u8;
+                }
+            }
+        }
     }
 
     /// The host's monotonic clock: paces layouts while resizing and expires
@@ -751,6 +810,11 @@ impl Desktop {
             w,
             h: NOTICES as i32 * (NOTICE_H + GAP_S),
         }
+    }
+
+    /// Repaints everything on the next [`Desktop::frame`].
+    pub fn invalidate(&mut self) {
+        self.damage_all();
     }
 
     /// Takes the text of `desktop.conf` and applies it.
@@ -917,7 +981,7 @@ impl Desktop {
         };
         if item != self.hover {
             for r in [self.hover, item].into_iter().flatten() {
-                self.damage(r);
+                self.damage(item_reach(r));
             }
             self.hover = item;
         }
@@ -1921,15 +1985,14 @@ impl Desktop {
                 let c = content_rect(rect, border);
                 if contains(c, x, y) {
                     let w = &mut self.windows[i];
+                    let line = w.line_at(y - c.y);
                     if let Content::Files(files) = &mut w.content {
-                        let line = usize::try_from((y - c.y - TERM_PAD) / LIST_ROW);
-                        let request = line.ok().and_then(|n| files.click(n));
+                        let request = line.and_then(|n| files.click(n));
                         w.dirty = true;
                         return self.files_request(id, request, loader);
                     }
                     if let Content::Settings(s) = &mut w.content {
-                        let line = usize::try_from((y - c.y - TERM_PAD) / LIST_ROW);
-                        let text = line.ok().and_then(|n| s.click(n, &self.config_text));
+                        let text = line.and_then(|n| s.click(n, &self.config_text));
                         w.dirty = true;
                         return self.save_config(text);
                     }
@@ -2102,9 +2165,11 @@ impl Desktop {
         let c = &mut self.frame;
         if cover.is_none() {
             damage::blit(c, clip, &self.wallpaper, 0, 0);
-            let lh = logo::HEIGHT as i32 * 4;
-            let ly = (sh - lh) / 2;
             if stack.is_empty() {
+                let color = ui::blend(theme.surface, theme.text, 2);
+                Self::compose_mark(c, &self.mark, color, clip);
+                let ly = (sh - self.mark.1) / 2;
+                let lh = self.mark.1;
                 let hint = "Terminal (Super+Intro) · Navegador (Super+N) · Imágenes (Super+I)";
                 let x = (sw - ui::width(hint, false)) / 2;
                 ui::text(c, x, ly + lh + GAP_L, CELL_H, hint, theme.muted, false);
@@ -2149,7 +2214,7 @@ impl Desktop {
             damage::fill(c, clip, r, theme.surface);
         }
         for (r, item, label) in items {
-            if damage::intersect(r, clip).is_none() {
+            if damage::intersect(item_reach(r), clip).is_none() {
                 continue;
             }
             let (active, task) = match item {
@@ -2239,8 +2304,9 @@ impl Desktop {
                 let fill = ui::blend(theme.surface, theme.text, 2);
                 ui::round(c, over, self.config.radius, fill, fill);
             }
-            icons::draw(c, clip, icon, r.x + GAP_L, y + GAP_S, theme.accent);
-            let x = r.x + 2 * GAP_L + GAP_S;
+            let top = y - GAP_S + (MENU_ROW - icons::SIZE) / 2;
+            icons::draw(c, clip, icon, r.x + GAP_L, top, theme.accent);
+            let x = r.x + GAP_L + icons::SIZE + GAP_M;
             ui::text(c, x, y - GAP_S, MENU_ROW, label, theme.text, false);
         }
     }
