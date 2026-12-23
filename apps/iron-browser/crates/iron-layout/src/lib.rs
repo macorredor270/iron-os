@@ -37,6 +37,7 @@ pub use iron_css::{
     StyleMap, TextAlign, TextTransform, VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
+pub use iron_font::{FontBook, FontSet};
 
 mod areas;
 mod flex;
@@ -90,6 +91,23 @@ pub enum Face {
     Sans,
 }
 
+/// The face to measure with, and the fonts that the page brings.
+#[derive(Clone, Copy)]
+struct Fonts<'a> {
+    face: Face,
+    book: &'a FontBook,
+}
+
+impl Fonts<'_> {
+    fn choose(&self, style: &ComputedStyle) -> Option<Rc<FontSet>> {
+        if self.face == Face::Mono {
+            return None;
+        }
+        let families = style.families.clone().unwrap_or_default();
+        self.book.choose(&families, style.weight, style.italic)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Geometry and results
 // ---------------------------------------------------------------------------
@@ -122,7 +140,7 @@ impl Edges {
 }
 
 /// Text style relevant to painting a fragment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextStyle {
     pub color: Color,
     /// Integer scale of the monospace face.
@@ -130,6 +148,10 @@ pub struct TextStyle {
     /// CSS font size in pixels (used by [`Face::Sans`]).
     pub px: i32,
     pub face: Face,
+    /// The fonts of the page, instead of IRON Sans.
+    pub font: Option<Rc<FontSet>>,
+    /// `letter-spacing`, in thousandths of a pixel.
+    pub spacing: i32,
     pub bold: bool,
     pub underline: bool,
     pub strike: bool,
@@ -151,7 +173,10 @@ impl TextStyle {
         match self.face {
             Face::Mono => (BASELINE * self.scale, (LINE - BASELINE) * self.scale),
             Face::Sans => {
-                let m = iron_font::line_metrics(self.px);
+                let m = match &self.font {
+                    Some(font) => font.line_metrics(self.px),
+                    None => iron_font::line_metrics(self.px),
+                };
                 (m.ascent, m.descent)
             }
         }
@@ -176,10 +201,20 @@ impl TextStyle {
         self.ascent() + self.descent()
     }
 
+    /// How the text is set in [`Face::Sans`].
+    pub fn run(&self) -> iron_font::Run<'_> {
+        iron_font::Run {
+            font: self.font.as_deref(),
+            px: self.px,
+            bold: self.bold,
+            spacing: self.spacing,
+        }
+    }
+
     pub fn width(&self, text: &str) -> i32 {
         match self.face {
             Face::Mono => text_width(text, self.scale),
-            Face::Sans => iron_font::text_width(text, self.px, self.bold),
+            Face::Sans => self.run().width(text),
         }
     }
 
@@ -611,7 +646,7 @@ fn collect_inline(
             // In the monospace grid a side takes whole character cells, so
             // that text mode keeps its columns.
             let snap = |side: [(i32, Color); 3]| {
-                let cell = text_style(style, paint, ctx.face).space().max(1);
+                let cell = text_style(style, paint, ctx.fonts).space().max(1);
                 let total: i32 = side.iter().map(|e| e.0).sum();
                 match ctx.face {
                     Face::Mono => (total + cell / 2).div_euclid(cell) * cell - total,
@@ -829,6 +864,7 @@ struct Ctx<'a> {
     /// and whether each is a right float.
     floats: RefCell<Vec<(Rect, bool)>>,
     face: Face,
+    fonts: Fonts<'a>,
 }
 
 /// An absolutely or fixed positioned element and its static position.
@@ -1374,7 +1410,7 @@ fn layout_fresh(
                 style: TextStyle {
                     underline: false,
                     strike: false,
-                    ..text_style(&style, paint, ctx.face)
+                    ..text_style(&style, paint, ctx.fonts)
                 },
                 image: Some(el),
                 inline_box: None,
@@ -1632,19 +1668,10 @@ fn first_baseline(lb: &LayoutBox) -> Option<(i32, i32)> {
 fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
     let scale = font_scale(lb.style.font_size);
     let style = TextStyle {
-        color: lb.style.color,
-        scale,
-        px: lb.style.font_size,
-        face: ctx.face,
-        bold: lb.style.bold,
         underline: false,
         strike: false,
-        object_fit: ObjectFit::Fill,
-        object_position: [Length::Percent(50_000); 2],
-        background: Color::TRANSPARENT,
         line_height: 0,
-        link: None,
-        owner: 0,
+        ..text_style(&lb.style, InlinePaint::NONE, ctx.fonts)
     };
     let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));
     let ordinal = lb.node.and_then(|n| {
@@ -1787,6 +1814,19 @@ pub fn layout_with(
     images: ImageSizes<'_>,
     face: Face,
 ) -> Layout {
+    let book = FontBook::default();
+    layout_fonts(doc, styles, (width, height), images, face, &book)
+}
+
+/// Like [`layout_with`], with the fonts that the page brings.
+pub fn layout_fonts(
+    doc: &Document,
+    styles: &StyleMap,
+    (width, height): (i32, i32),
+    images: ImageSizes<'_>,
+    face: Face,
+    book: &FontBook,
+) -> Layout {
     let width = width.max(1);
     let ctx = Ctx {
         doc,
@@ -1803,6 +1843,7 @@ pub fn layout_with(
         boxes: RefCell::new((BTreeMap::new(), 0)),
         floats: RefCell::new(Vec::new()),
         face,
+        fonts: Fonts { face, book },
     };
     let root = doc
         .children(Document::ROOT)

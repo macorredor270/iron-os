@@ -134,6 +134,8 @@ pub fn chrome_items(width: i32, address: &str) -> Vec<DisplayItem> {
             scale,
             bold: false,
             px: 0,
+            font: None,
+            spacing: 0,
         });
     }
     items.push(rect(0, CHROME_HEIGHT - 1, width, 1, CHROME_FG));
@@ -183,6 +185,7 @@ pub(crate) fn lay_out(
     author: &[iron_css::Stylesheet],
     (width, height): (i32, i32),
     images: iron_layout::ImageSizes<'_>,
+    fonts: &iron_font::FontBook,
 ) -> (iron_css::StyleMap, Layout) {
     fn measure(b: &iron_layout::LayoutBox, out: &mut BTreeMap<usize, (i32, i32)>) {
         if let Some(node) = b.node
@@ -202,7 +205,7 @@ pub(crate) fn lay_out(
     loop {
         let styles = iron_css::cascade_sized(dom, ua, author, &env, &sizes);
         let face = iron_layout::Face::Sans;
-        let layout = iron_layout::layout_with(dom, &styles, width, height, images, face);
+        let layout = iron_layout::layout_fonts(dom, &styles, (width, height), images, face, fonts);
         let mut found = BTreeMap::new();
         if styles.uses_containers()
             && let Some(root) = &layout.root
@@ -227,7 +230,8 @@ fn compose(
     let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
     let image = |id| browser.and_then(|b| b.image(id));
     let sizes = |id| image(id).map(|i| (i.width as i32, i.height as i32));
-    let (styles, layout) = lay_out(&dom, &ua, &[author], (w, h), &sizes);
+    let fonts = browser.map(browser::Browser::fonts).unwrap_or_default();
+    let (styles, layout) = lay_out(&dom, &ua, &[author], (w, h), &sizes, &fonts);
     let background = |key| {
         let (_, url) = styles.image_urls().find(|(own, _)| *own == key)?;
         browser?.background(url)

@@ -57,6 +57,8 @@ impl Painter<'_> {
                 Face::Mono => 0,
                 Face::Sans => f.style.px.max(1),
             },
+            font: f.style.font.clone(),
+            spacing: f.style.spacing,
         });
         let stroke = f.style.stroke();
         let gap = match f.style.face {

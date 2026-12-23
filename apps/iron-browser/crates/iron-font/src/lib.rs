@@ -11,9 +11,14 @@
 
 extern crate alloc;
 
+mod book;
 mod glyphs;
 pub mod math;
 pub mod truetype;
+mod webfont;
+
+pub use book::{Face as FontFace, FontBook, FontSet, Run};
+pub use webfont::Font;
 
 use alloc::vec::Vec;
 

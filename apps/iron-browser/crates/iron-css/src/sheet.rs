@@ -5,13 +5,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::animation::{self, Keyframes};
-use crate::apply::{is_known, parse_display};
+use crate::apply::{font_weight, is_known, parse_display};
 use crate::color::parse_color;
 use crate::media::{Condition, condition, parse_container, parse_media_list};
 use crate::selector::{Selector, parse_nested_list, parse_selector};
 use crate::syntax::{
     block_body, block_end, bracketed, call, find_top, ident, split_outside, string, strip_comments,
-    words,
+    url, words,
 };
 use crate::values::{Units, expand_calc, expand_units, parse_size};
 
@@ -52,11 +52,25 @@ pub struct Property {
     pub initial: Option<String>,
 }
 
+/// An `@font-face` with something to download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFace {
+    /// In lower case, like [`crate::ComputedStyle::families`].
+    pub family: String,
+    /// The addresses in formats that can be read, best first.
+    pub sources: Vec<String>,
+    pub weights: (u16, u16),
+    pub italic: bool,
+    /// `unicode-range`; empty for every character.
+    pub ranges: Vec<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
     pub keyframes: Vec<Keyframes>,
     pub properties: Vec<Property>,
+    pub fonts: Vec<FontFace>,
 }
 
 /// `margin-inline-start` → `margin-left`: only left-to-right horizontal text
@@ -420,6 +434,7 @@ impl Parser {
                         .push(animation::parse_keyframes(&name, body));
                 }
             }
+            "font-face" => self.sheet.fonts.extend(font_face(body)),
             "property" => {
                 let list = parse_declarations(body);
                 let find = |name: &str| {
@@ -436,6 +451,58 @@ impl Parser {
             _ => {}
         }
     }
+}
+
+fn font_face(body: &str) -> Option<FontFace> {
+    let list = parse_declarations(body);
+    let find = |name: &str| {
+        let found = list.iter().rev().find(|d| d.name == name);
+        found.map(|d| d.value.trim())
+    };
+    let family = find("font-family")?;
+    let family = string(family).map_or_else(|| String::from(family), |(name, _)| name);
+    let sources: Vec<String> = split_outside(find("src")?, |c| c == ',')
+        .into_iter()
+        .filter(|source| {
+            let format = source
+                .rfind(')')
+                .and_then(|_| source.split("format(").nth(1));
+            !format.is_some_and(|f| f.contains("svg") || f.contains("embedded"))
+        })
+        .filter_map(url)
+        .collect();
+    if sources.is_empty() {
+        return None;
+    }
+    let weights = find("font-weight").unwrap_or("normal");
+    let mut weights = words(weights)
+        .into_iter()
+        .filter_map(|w| font_weight(w, 400));
+    let low = weights.next().unwrap_or(400);
+    let high = weights.next().unwrap_or(low);
+    let ranges = find("unicode-range").unwrap_or("").split(',');
+    let ranges = ranges.filter_map(|range| {
+        let range = range.trim();
+        let range = range
+            .strip_prefix("U+")
+            .or_else(|| range.strip_prefix("u+"))?;
+        let hex = |text: &str| u32::from_str_radix(text.trim(), 16).ok();
+        Some(match range.split_once('-') {
+            Some((from, to)) => (hex(from)?, hex(to)?),
+            // `4??` is every code from 400 to 4ff.
+            None => (
+                hex(&range.replace('?', "0"))?,
+                hex(&range.replace('?', "f"))?,
+            ),
+        })
+    });
+    Some(FontFace {
+        family: family.to_lowercase(),
+        sources,
+        weights: (low.min(high), low.max(high)),
+        italic: find("font-style").is_some_and(|s| s != "normal"),
+        ranges: ranges.collect(),
+    })
 }
 
 /// Whether an `@supports` condition (or `CSS.supports()`) holds.
@@ -493,9 +560,9 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
                 || expand_calc(&expand_units(&lower, &units), 16)
                     .is_some_and(|v| parse_size(&v, 16).is_some())
         }
-        "grid-template-rows" | "grid-template-columns" => {
-            !words(&lower).iter().any(|w| matches!(*w, "subgrid" | "masonry"))
-        }
+        "grid-template-rows" | "grid-template-columns" => !words(&lower)
+            .iter()
+            .any(|w| matches!(*w, "subgrid" | "masonry")),
         name => is_known(name),
     }
 }

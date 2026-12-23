@@ -6,7 +6,7 @@ use super::*;
 // Inline layout
 // ---------------------------------------------------------------------------
 
-pub(super) struct LineBuilder {
+pub(super) struct LineBuilder<'a> {
     width: i32,
     align: TextAlign,
     lines: Vec<LineBox>,
@@ -18,7 +18,7 @@ pub(super) struct LineBuilder {
     empty: TextStyle,
     /// The text before this point does not wrap, nor does a break fit here.
     joined: bool,
-    face: Face,
+    fonts: Fonts<'a>,
     /// Ascent of each inline-block placeholder, by box index.
     box_ascent: Vec<i32>,
     /// Floats to wrap around, relative to the content box.
@@ -47,8 +47,8 @@ struct Edge {
     style: TextStyle,
 }
 
-impl LineBuilder {
-    fn new(width: i32, align: TextAlign, empty: TextStyle) -> Self {
+impl<'a> LineBuilder<'a> {
+    fn new(width: i32, align: TextAlign, empty: TextStyle, fonts: Fonts<'a>) -> Self {
         Self {
             width,
             align,
@@ -57,7 +57,7 @@ impl LineBuilder {
             x: 0,
             pending_space: false,
             joined: false,
-            face: empty.face,
+            fonts,
             empty,
             box_ascent: Vec::new(),
             floats: Vec::new(),
@@ -170,7 +170,7 @@ impl LineBuilder {
                 self.anchors.push((node, at));
             }
             if let Some(rules) = edge.rules {
-                self.ruled.push((self.x, rules, edge.style));
+                self.ruled.push((self.x, rules, edge.style.clone()));
             }
             self.put_edge(edge.width, edge.style);
         }
@@ -178,6 +178,7 @@ impl LineBuilder {
 
     fn close_edge(&mut self, edge: Edge) {
         self.put_lead();
+        let height = edge.style.line_height();
         self.put_edge(edge.width, edge.style);
         if edge.rules.is_some()
             && let Some((start, rules, style)) = self.ruled.pop()
@@ -188,7 +189,7 @@ impl LineBuilder {
             && let Some((_, r)) = self.anchors.iter_mut().rev().find(|a| a.0 == node)
         {
             r.w = (self.x - r.x).max(0);
-            r.h = self.y + edge.style.line_height() - r.y;
+            r.h = self.y + height - r.y;
         }
     }
 
@@ -220,8 +221,8 @@ impl LineBuilder {
         for (_, r) in self.anchors.iter_mut().filter(|a| a.1.y == self.y) {
             r.x += shift;
         }
-        for &(start, rules, style) in &self.ruled {
-            self.segments.push((start, used, rules, style));
+        for (start, rules, style) in &self.ruled {
+            self.segments.push((*start, used, *rules, style.clone()));
         }
         for f in &mut fragments {
             f.rect.x += shift;
@@ -250,7 +251,7 @@ impl LineBuilder {
                             h,
                         },
                         text: String::new(),
-                        style,
+                        style: style.clone(),
                         image: None,
                         inline_box: None,
                     });
@@ -285,7 +286,7 @@ impl LineBuilder {
         self.joined = !wraps;
     }
 
-    fn push_word(&mut self, word: &str, style: TextStyle) {
+    fn push_word(&mut self, word: &str, style: &TextStyle) {
         let space = style.space();
         let w = style.width(word);
         let lead = self.lead_width();
@@ -313,7 +314,7 @@ impl LineBuilder {
             self.put_lead();
         } else if let Some(last) = self.fragments.last_mut()
             && !last.text.is_empty()
-            && last.style == style
+            && last.style == *style
             && last.image.is_none()
         {
             if need_space {
@@ -337,7 +338,7 @@ impl LineBuilder {
                 h: style.line_height(),
             },
             text: String::from(word),
-            style,
+            style: style.clone(),
             image: None,
             inline_box: None,
         });
@@ -415,21 +416,21 @@ impl LineBuilder {
     }
 
     fn push_text(&mut self, text: &str, style: &ComputedStyle, paint: InlinePaint) {
-        let ts = text_style(style, paint, self.face);
+        let ts = text_style(style, paint, self.fonts);
         let space = style.white_space;
         let cased = transform(text, style.text_transform);
         let text = cased.as_deref().unwrap_or(text);
         if !space.keeps_breaks() {
-            return self.push_words(text, ts, space.wraps());
+            return self.push_words(text, &ts, space.wraps());
         }
         for (index, segment) in text.split('\n').enumerate() {
             if index > 0 {
-                self.empty = ts;
+                self.empty = ts.clone();
                 self.finish_line();
                 self.joined = false;
             }
             if space.collapses() {
-                self.push_words(segment, ts, true);
+                self.push_words(segment, &ts, true);
                 continue;
             }
             let kept = segment.replace('\t', "    ").replace('\r', "");
@@ -440,18 +441,18 @@ impl LineBuilder {
             self.pending_space = false;
             if !space.wraps() {
                 self.joined = true;
-                self.unbroken(false, |line| line.push_word(&kept, ts));
+                self.unbroken(false, |line| line.push_word(&kept, &ts));
                 continue;
             }
             for word in kept.split_inclusive(' ') {
-                self.push_word(word, ts);
+                self.push_word(word, &ts);
             }
             self.joined = false;
         }
     }
 
     /// Text whose runs of white space count as one space.
-    fn push_words(&mut self, text: &str, ts: TextStyle, wraps: bool) {
+    fn push_words(&mut self, text: &str, ts: &TextStyle, wraps: bool) {
         let blank = |c: char| c.is_ascii_whitespace();
         let shown = |c: char| match c {
             '\u{a0}' | '\u{202f}' => Some(' '),
@@ -510,12 +511,14 @@ fn transform(text: &str, how: TextTransform) -> Option<String> {
     }
 }
 
-pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, face: Face) -> TextStyle {
+pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts<'_>) -> TextStyle {
     TextStyle {
         color: style.color,
         scale: font_scale(style.font_size),
         px: style.font_size,
-        face,
+        face: fonts.face,
+        font: fonts.choose(style),
+        spacing: style.letter_spacing,
         bold: style.bold,
         underline: style.underline,
         strike: style.strike,
@@ -591,12 +594,13 @@ pub(super) fn layout_inline(
     width: i32,
     depth: usize,
 ) -> Inlined {
-    let face = ctx.face;
+    let fonts = ctx.fonts;
     let mut boxes = Vec::new();
     let mut b = LineBuilder::new(
         width,
         style.text_align,
-        text_style(style, InlinePaint::NONE, face),
+        text_style(style, InlinePaint::NONE, fonts),
+        fonts,
     );
     b.floats = ctx
         .floats
@@ -630,7 +634,7 @@ pub(super) fn layout_inline(
             } => {
                 let (w, h) = image_size(*natural, style, width);
                 b.unbroken(style.white_space.wraps(), |line| {
-                    line.push_image(*node, w, h, text_style(style, *paint, face));
+                    line.push_image(*node, w, h, text_style(style, *paint, fonts));
                 });
             }
             Inline::Atomic { node, style } => {
@@ -641,7 +645,7 @@ pub(super) fn layout_inline(
                 let mb = bx.margin_box();
                 // Baseline: its first line's, else the bottom margin edge.
                 let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
-                let ts = text_style(style, InlinePaint::NONE, face);
+                let ts = text_style(style, InlinePaint::NONE, fonts);
                 b.unbroken(style.white_space.wraps(), |line| {
                     line.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h.max(0)), ts);
                 });
@@ -668,7 +672,7 @@ pub(super) fn layout_inline(
                 let bx = layout_block(ctx, None, st, content, 0, 0, width, depth + 1);
                 let mb = bx.margin_box();
                 let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
-                let ts = text_style(style, InlinePaint::NONE, face);
+                let ts = text_style(style, InlinePaint::NONE, fonts);
                 b.unbroken(style.white_space.wraps(), |line| {
                     line.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h.max(0)), ts);
                 });
@@ -683,7 +687,7 @@ pub(super) fn layout_inline(
                 style,
                 paint,
             } => {
-                let mut ts = text_style(style, *paint, face);
+                let mut ts = text_style(style, *paint, fonts);
                 ts.background = *fill;
                 let edge = Edge {
                     width: *width,
@@ -711,7 +715,7 @@ pub(super) fn layout_inline(
                 }
             }
             Inline::Break(s) => {
-                b.empty = text_style(s, InlinePaint::NONE, face);
+                b.empty = text_style(s, InlinePaint::NONE, fonts);
                 b.finish_line();
             }
         }
