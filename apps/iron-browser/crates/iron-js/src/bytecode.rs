@@ -15,6 +15,10 @@ pub enum Op {
     /// `++` and `--`, which keep a BigInt a BigInt.
     Inc,
     Dec,
+    /// A template literal's `ToString`.
+    ToText,
+    /// The old value of `x++`: a number, or a BigInt as it is.
+    ToNumeric,
     // ---- constants and stack
     Const(u32),
     Undefined,

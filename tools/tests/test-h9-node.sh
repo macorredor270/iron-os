@@ -79,7 +79,7 @@ set +e
 (sleep 12; printf 'run provision-libs\r'; sleep 4; \
     printf 'run node --version\r'; sleep 12; \
     printf 'run node /bin/hello-node.js\r'; sleep 25) | timeout 90s \
-    qemu-system-x86_64 -machine pc,accel=tcg -m 1536M -cdrom "$OUT/test.iso" -boot d \
+    qemu-system-x86_64 -machine pc,accel=tcg -cpu max -m 1536M -cdrom "$OUT/test.iso" -boot d \
     -device virtio-rng-pci -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
 
@@ -87,7 +87,7 @@ expect "x86_64 loader tree for Node (ld-linux, libc and dependencies)" "$log" \
     "PROVISION: " \
     "PROVISION-FIN"
 expect "x86_64 Node.js starts (V8 isolate, libuv, event loop)" "$log" \
-    "v26.13.1" \
+    "$(node --version)" \
     "[exit code 0]"
 expect "x86_64 Node.js runs JavaScript (fs, os, timers, console)" "$log" \
     "NODE-JS-OK" \

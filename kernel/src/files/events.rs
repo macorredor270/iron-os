@@ -117,11 +117,15 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
             return Err(EINVAL);
         }
         let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: None,
             pty: None,
             pty_master: false,
+            duplex: None,
+            unix: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: Some(Arc::new(EventCounter {
@@ -130,6 +134,7 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
             })),
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK)),
@@ -289,11 +294,15 @@ pub fn timerfd_create(process: &mut Process, clock: u64, flags: u64) -> i64 {
             return Err(EINVAL);
         }
         let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: None,
             pty: None,
             pty_master: false,
+            duplex: None,
+            unix: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
@@ -304,6 +313,7 @@ pub fn timerfd_create(process: &mut Process, clock: u64, flags: u64) -> i64 {
                 expirations: SpinLock::new(0),
             })),
             epoll: None,
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR | (flags & O_NONBLOCK as u64) as u32),
@@ -322,11 +332,15 @@ pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
             return Err(EINVAL);
         }
         let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: None,
             pty: None,
             pty_master: false,
+            duplex: None,
+            unix: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
@@ -334,6 +348,7 @@ pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
             epoll: Some(Arc::new(Epoll {
                 interests: SpinLock::new(Vec::new()),
             })),
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
@@ -566,4 +581,74 @@ pub fn epoll_wait(
         };
         let _ = sched::wait_until_timeout(poll_channel(), remaining_ms, || poll_epoch() != epoch);
     }
+}
+
+/// `inotify_init1`.
+pub fn inotify_init(process: &mut Process, flags: u64) -> i64 {
+    result((|| {
+        let flags = flags as u32;
+        if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
+            ino: 0,
+            device: None,
+            pipe: None,
+            pty: None,
+            pty_master: false,
+            duplex: None,
+            unix: None,
+            snapshot: None,
+            socket: None,
+            fb: None,
+            eventfd: None,
+            timerfd: None,
+            epoll: None,
+            inotify: Some(crate::inotify::Inotify::new()),
+            directory: false,
+            offset: SpinLock::new(0),
+            flags: SpinLock::new(flags & O_NONBLOCK),
+        });
+        process.files.lock().insert(file, flags & O_CLOEXEC != 0, 0)
+    })())
+}
+
+fn inotify_of(process: &Process, fd: u64) -> Result<Arc<crate::inotify::Inotify>, i64> {
+    let file = process.files.lock().get(fd)?;
+    file.inotify.clone().ok_or(EINVAL)
+}
+
+pub fn inotify_add_watch(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    path: u64,
+    mask: u64,
+) -> i64 {
+    use crate::inotify::{ALL_EVENTS, IN_DONT_FOLLOW, IN_ONLYDIR};
+    result((|| {
+        let watcher = inotify_of(process, fd)?;
+        let mask = mask as u32;
+        if mask & ALL_EVENTS == 0 {
+            return Err(EINVAL);
+        }
+        let path = read_path(user, path)?;
+        let start = cwd(process);
+        let ino = with_fs(&process.cred, |fs| {
+            let ino = fs.lookup(start, &path, mask & IN_DONT_FOLLOW == 0)?;
+            if mask & IN_ONLYDIR != 0 && !fs.is_directory(ino) {
+                return Err(ENOTDIR);
+            }
+            fs.access(ino, crate::cred::R)?;
+            Ok(ino)
+        })?;
+        watcher.add_watch(ino, mask).map(i64::from)
+    })())
+}
+
+pub fn inotify_rm_watch(process: &mut Process, fd: u64, wd: u64) -> i64 {
+    result((|| {
+        inotify_of(process, fd)?.remove_watch(wd as i32).map(|()| 0)
+    })())
 }

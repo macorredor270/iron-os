@@ -8,5 +8,6 @@ edition.workspace = true
 # `iron-browser-iron` (`/bin/iron-desktop`).
 [dependencies]
 iron-browser-core = { path = "../iron-browser-core" }
+iron-font = { path = "../iron-font" }
 iron-layout = { path = "../iron-layout" }
 iron-paint = { path = "../iron-paint" }

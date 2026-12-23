@@ -20,7 +20,8 @@ BYTES=$(stat -c %s "$OUT/guardian.bin")
 # real-mode stack lives below 0x7000.
 (( 0x10000 + BYTES <= 0x60000 )) || { echo "Guardian image too large ($BYTES bytes)" >&2; exit 1; }
 SECTORS=$(( (BYTES + 511) / 512 ))
-nasm -f bin -Wall -w-reloc-abs-word -D LOAD_LOW=1 -D KERNEL_SECTORS="$SECTORS" "$ROOT/platforms/x86_64/boot/mbr.asm" -o "$OUT/mbr.bin"
+CRC="$(python3 -I -c 'import sys,zlib; print(zlib.crc32(open(sys.argv[1],"rb").read()))' "$OUT/guardian.bin")"
+nasm -f bin -Wall -w-reloc-abs-word -D LOAD_LOW=1 -D KERNEL_SECTORS="$SECTORS" -D KERNEL_BYTES="$BYTES" -D KERNEL_CRC="$CRC" "$ROOT/platforms/x86_64/boot/mbr.asm" -o "$OUT/mbr.bin"
 
 # Kernels are stored stripped; the Guardian loads them by their ELF headers.
 llvm-objcopy --strip-all "$ROOT/build/iron.elf" "$OUT/kernel-x86_64.elf"
@@ -29,4 +30,6 @@ python3 -I "$ROOT/tools/make-disk.py" --mbr "$OUT/mbr.bin" --guardian "$OUT/guar
     --kernel kernel-x86_64 "$OUT/kernel-x86_64.elf" \
     --kernel kernel-x86_32 "$OUT/kernel-x86_32.elf" \
     --out "$ROOT/build/iron-disk.img"
+# The MBR checks a CRC of exactly BYTES from LBA 1: the disk must hold them.
+cmp -n "$BYTES" "$OUT/guardian.bin" "$ROOT/build/iron-disk.img" 0 512 || { echo "Disk image and checksum disagree" >&2; exit 1; }
 echo "Disk image: $ROOT/build/iron-disk.img"

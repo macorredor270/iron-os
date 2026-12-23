@@ -8,7 +8,7 @@ use super::*;
 
 pub(super) struct FlexItem<'a> {
     node: Option<NodeId>,
-    style: ComputedStyle,
+    style: Style,
     content: BlockContent<'a>,
     /// Used margins (top, right, bottom, left) and which were `auto`.
     margin: [i32; 4],
@@ -36,30 +36,31 @@ impl FlexItem<'_> {
 /// content height.
 pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth: usize) -> i32 {
     let (doc, styles) = (ctx.doc, ctx.styles);
-    let style = lb.style;
+    let style = lb.style.clone();
     let flex = style.flex;
     let column = flex.column;
     let (cx, cy, width) = (lb.content.x, lb.content.y, lb.content.w);
     let sizing = ctx.measuring.get() > 0;
-    let anon = ComputedStyle {
+    let anon = Rc::new(ComputedStyle {
         display: Display::Block,
         ..ComputedStyle::inherit_from(&style)
-    };
+    });
     let paint = InlinePaint {
+        owner: 0,
         background: Color::TRANSPARENT,
-        link: link_of(doc, node),
+        link: link_of(ctx, node),
     };
 
     // Items: element children, and runs of text in anonymous items.
     enum Source {
-        Element(NodeId, ComputedStyle),
-        Inline(Option<NodeId>, ComputedStyle, Vec<Inline>),
+        Element(NodeId, Style),
+        Inline(Option<NodeId>, Style, Vec<Inline>),
     }
     let mut sources: Vec<Source> = Vec::new();
     let mut text: Vec<Inline> = Vec::new();
     let flush = |text: &mut Vec<Inline>, sources: &mut Vec<Source>| {
         if !text.is_empty() && !is_collapsible_whitespace(text) {
-            sources.push(Source::Inline(None, anon, core::mem::take(text)));
+            sources.push(Source::Inline(None, anon.clone(), core::mem::take(text)));
         }
         text.clear();
     };
@@ -71,11 +72,10 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             push_pseudo(ctx, node, after, Some((cx, cy)));
             return;
         }
-        let s = ComputedStyle {
-            display: Display::Block,
-            float: None,
-            ..s
-        };
+        let s = restyle(&s, |new| {
+            new.display = Display::Block;
+            new.float = None;
+        });
         sources.push(Source::Inline(None, s, items));
     };
     pseudo(false, &mut sources);
@@ -83,7 +83,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         match &doc.node(child).kind {
             NodeKind::Text(_) => collect_inline(ctx, child, &style, paint, &mut text),
             NodeKind::Element(e) => {
-                let Some(s) = styles.get(child).copied() else {
+                let Some(s) = styles.get(child).cloned() else {
                     continue;
                 };
                 if s.display == Display::None {
@@ -94,14 +94,13 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                     push_pending(ctx, child, Some((cx, cy)));
                     continue;
                 }
-                let s = ComputedStyle {
-                    display: match s.display {
+                let s = restyle(&s, |new| {
+                    new.display = match s.display {
                         Display::Table | Display::ListItem => s.display,
                         _ => Display::Block,
-                    },
-                    float: None,
-                    ..s
-                };
+                    };
+                    new.float = None;
+                });
                 if e.tag == "img" || e.tag == "br" {
                     let mut items = Vec::new();
                     collect_inline(ctx, child, &style, paint, &mut items);
@@ -122,7 +121,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         Source::Element(_, s) | Source::Inline(_, s, _) => s.order,
     });
 
-    let main_avail = if column {
+    let mut main_avail = if column {
         match style.height {
             Length::Px(h) => Some((h - outset(&style, 1, width)).max(0)),
             _ => None,
@@ -142,8 +141,8 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     let mut items: Vec<FlexItem<'_>> = Vec::with_capacity(sources.len());
     for src in &sources {
         let (node, s, content) = match src {
-            Source::Element(n, s) => (Some(*n), *s, BlockContent::Element(*n)),
-            Source::Inline(n, s, items) => (*n, *s, BlockContent::Inline(items)),
+            Source::Element(n, s) => (Some(*n), s.clone(), BlockContent::Element(*n)),
+            Source::Inline(n, s, items) => (*n, s.clone(), BlockContent::Inline(items)),
         };
         let s = definite(s, definite_height(&style, width));
         let mr = resolve4(s.margin, width);
@@ -152,7 +151,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         let edges = edges_of(&s, width);
         let mut it = FlexItem {
             node,
-            style: s,
+            style: s.clone(),
             content,
             margin,
             auto,
@@ -165,11 +164,10 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         if column {
             let cross = column_cross(ctx, &it, &style, width, depth);
             let natural = || {
-                let st = ComputedStyle {
-                    width: Length::Px(cross + outset(&s, 0, width)),
-                    margin: [Length::Px(0); 4],
-                    ..s
-                };
+                let st = restyle(&s, |new| {
+                    new.width = Length::Px(cross + outset(&s, 0, width));
+                    new.margin = [Length::Px(0); 4];
+                });
                 measuring(ctx, || {
                     layout_block(ctx, node, st, content, 0, 0, width, depth + 1)
                         .content
@@ -183,18 +181,17 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             };
             let out = outset(&s, 1, width);
             let basis = basis.map(|b| (b - out).max(0));
+            // `min-height: auto`: an item is never shorter than its content,
+            // so `flex: 1` in a container of no set height keeps it.
+            let content_height = (s.height == Length::Auto && !s.clips).then(natural);
             it.base = match (basis, s.height) {
                 (Some(b), _) => b,
                 (None, Length::Px(h)) => (h - out).max(0),
-                _ => natural(),
+                _ => content_height.unwrap_or_else(natural),
             };
-            it.min = if s.height == Length::Auto && basis.is_none() {
-                it.base
-            } else {
-                0
-            };
+            it.min = content_height.unwrap_or(0);
         } else {
-            let measured = || content_widths(ctx, node, s, content, depth + 1);
+            let measured = || content_widths(ctx, node, s.clone(), content, depth + 1);
             let out = outset(&s, 0, width);
             it.base = match s.basis.resolve(width).or_else(|| s.width.resolve(width)) {
                 Some(b) => (b - out).max(0),
@@ -237,6 +234,19 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     // Lines.
     let mut lines: Vec<core::ops::Range<usize>> = Vec::new();
     let mut start = 0;
+    // `min-height` alone still gives a column room to grow into or centre in.
+    if column
+        && main_avail.is_none()
+        && let Length::Px(min) = style.min_size[1]
+    {
+        let content: i32 = items
+            .iter()
+            .map(|it| it.size + it.main_edges(column))
+            .sum::<i32>()
+            + gap_main * (items.len() as i32 - 1).max(0);
+        main_avail = Some(content.max(min - outset(&style, 1, width)));
+    }
+
     let mut used = 0;
     for (i, it) in items.iter().enumerate() {
         let outer = it.size + it.main_edges(column);
@@ -309,27 +319,24 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         let mut line_boxes: Vec<(usize, LayoutBox)> = Vec::new();
         for (k, it) in its.iter().enumerate() {
             let idx = line.start + k;
-            let st = ComputedStyle {
-                margin: it.margin.map(Length::Px),
-                ..it.style
-            };
+            let st = restyle(&it.style, |new| {
+                new.margin = it.margin.map(Length::Px);
+            });
             let st = if column {
-                ComputedStyle {
-                    width: Length::Px(
+                restyle(&st, |new| {
+                    new.width = Length::Px(
                         column_cross(ctx, it, &style, width, depth) + outset(&it.style, 0, width),
-                    ),
-                    height: if it.size != it.base || it.style.basis != Length::Auto {
+                    );
+                    new.height = if it.size != it.base || it.style.basis != Length::Auto {
                         Length::Px(it.size + outset(&it.style, 1, width))
                     } else {
                         it.style.height
-                    },
-                    ..st
-                }
+                    };
+                })
             } else {
-                ComputedStyle {
-                    width: Length::Px(it.size + outset(&it.style, 0, width)),
-                    ..st
-                }
+                restyle(&st, |new| {
+                    new.width = Length::Px(it.size + outset(&it.style, 0, width));
+                })
             };
             let outer = it.size + it.main_edges(column);
             let main_at = if flex.reverse {
@@ -363,6 +370,11 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         {
             let h = (outer - outset(&style, 1, width)).max(0);
             line_cross = h;
+        } else if !column
+            && single
+            && let Length::Px(min) = style.min_size[1]
+        {
+            line_cross = line_cross.max(min - outset(&style, 1, width));
         }
         for (idx, b) in &mut line_boxes {
             let it = &items[*idx];
@@ -374,7 +386,10 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 b.margin_box().h
             };
             let mut free = line_cross - size;
+            // Heights do not change widths, so a measurement skips the
+            // second layout.
             if !column
+                && ctx.measuring.get() == 0
                 && align == Align::Stretch
                 && it.style.height == Length::Auto
                 && !it.auto[cs]
@@ -382,10 +397,9 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 && free != 0
             {
                 let target = (line_cross - it.margin[0] - it.margin[2] - it.edges.1).max(0);
-                let st = ComputedStyle {
-                    height: Length::Px(target + outset(&it.style, 1, width)),
-                    ..b.style
-                };
+                let st = restyle(&b.style, |new| {
+                    new.height = Length::Px(target + outset(&it.style, 1, width));
+                });
                 let bb = b.margin_box();
                 *b = layout_block(ctx, it.node, st, it.content, bb.x, bb.y, width, depth + 1);
                 free = 0;
@@ -504,6 +518,6 @@ pub(super) fn column_cross(
     if align == Align::Stretch && !it.auto[1] && !it.auto[3] {
         return room.max(0);
     }
-    let (_, max) = content_widths(ctx, it.node, *s, it.content, depth + 1);
+    let (_, max) = content_widths(ctx, it.node, s.clone(), it.content, depth + 1);
     (max - it.edges.0).min(room).max(0)
 }

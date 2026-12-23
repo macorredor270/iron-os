@@ -83,8 +83,11 @@ run_case() {
         done
         sleep 8
         monitor "$sock" "screendump $dir/desktop.ppm"
-        # "Terminal" launcher in the top bar (x 255..367, y 4..28).
-        pointer_to "$sock" 300 20
+        # Menu button of the taskbar (bottom, y 736..764), then "Terminal".
+        pointer_to "$sock" 20 740
+        monitor "$sock" "mouse_button 1" "mouse_button 0"
+        sleep 2
+        pointer_to "$sock" 40 660
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 6
         monitor "$sock" "screendump $dir/terminal.ppm"
@@ -99,20 +102,29 @@ run_case() {
         sleep 3
         type_text "$sock" "exit"
         sleep 4
-        # "Navegador" launcher (x 125..249).
-        pointer_to "$sock" 180 20
+        # Menu, "Navegador".
+        pointer_to "$sock" 20 740
+        monitor "$sock" "mouse_button 1" "mouse_button 0"
+        sleep 2
+        pointer_to "$sock" 40 620
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 8
         monitor "$sock" "screendump $dir/browser.ppm"
-        # "Imágenes" launcher (x 373..485): the picture folder, with
+        # Menu, "Imágenes": the picture folder, with
         # thumbnails of the sample images (PNG, JPEG, GIF, WebP and SVG).
-        pointer_to "$sock" 420 20
+        pointer_to "$sock" 20 740
+        monitor "$sock" "mouse_button 1" "mouse_button 0"
+        sleep 2
+        pointer_to "$sock" 40 680
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 10
         monitor "$sock" "screendump $dir/images.ppm"
-        # "Salir" (x 940..1016).
-        pointer_to "$sock" 980 20
+        # "Salir" (x 940..1016, taskbar).
+        pointer_to "$sock" 980 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
+        sleep 2
+        # Power menu: "Salir a la consola", then confirm.
+        monitor "$sock" "sendkey ret" "sendkey ret"
         sleep 4
         monitor "$sock" "screendump $dir/after.ppm"
         monitor "$sock" "quit"

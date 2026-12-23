@@ -144,6 +144,25 @@ fn map_number(number: u32) -> Sys {
         20 => Sys::Getpid,
         37 => Sys::Kill,
         24 | 199 => Sys::Getuid,
+        16 | 23 | 46 | 70 | 71 | 80 | 81 | 95 | 138 | 139 | 164 | 165 | 170 | 171 | 182 => {
+            Sys::Id16(number as u16)
+        }
+        213 => Sys::Setuid,
+        214 => Sys::Setgid,
+        203 => Sys::Setreuid,
+        204 => Sys::Setregid,
+        205 => Sys::Getgroups,
+        206 => Sys::Setgroups,
+        208 => Sys::Setresuid,
+        209 => Sys::Getresuid,
+        210 => Sys::Setresgid,
+        211 => Sys::Getresgid,
+        215 => Sys::Setfsuid,
+        216 => Sys::Setfsgid,
+        212 => Sys::Chown,
+        207 => Sys::Fchown,
+        198 => Sys::Lchown,
+        298 => Sys::Fchownat,
         45 => Sys::Brk,
         47 | 200 => Sys::Getgid,
         49 | 201 => Sys::Geteuid,
@@ -155,10 +174,12 @@ fn map_number(number: u32) -> Sys {
         78 => Sys::Gettimeofday,
         66 => Sys::Setsid,
         91 => Sys::Munmap,
+        77 => Sys::Getrusage,
         114 => Sys::Wait4,
         120 => Sys::Clone,
         158 => Sys::SchedYield,
         122 => Sys::Uname,
+        116 => Sys::Sysinfo,
         125 => Sys::Mprotect,
         132 => Sys::Getpgid,
         146 => Sys::Writev,
@@ -179,6 +200,10 @@ fn map_number(number: u32) -> Sys {
         256 => Sys::EpollWait,
         319 => Sys::EpollPwait,
         328 => Sys::Eventfd2,
+        291 => Sys::InotifyInit,
+        332 => Sys::InotifyInit1,
+        292 => Sys::InotifyAddWatch,
+        293 => Sys::InotifyRmWatch,
         329 => Sys::EpollCreate1,
         243 => Sys::Arch(243),
         244 => Sys::Arch(244),
@@ -241,12 +266,14 @@ fn map_number(number: u32) -> Sys {
         296 => Sys::Mkdirat,
         301 => Sys::Unlinkat,
         302 => Sys::Renameat,
+        88 => Sys::Reboot,
         304 => Sys::Symlinkat,
         306 => Sys::Fchmodat,
         307 => Sys::Faccessat,
         320 => Sys::Utimensat,
         330 => Sys::Dup3,
         359 => Sys::Socket,
+        360 => Sys::Socketpair,
         361 => Sys::Bind,
         362 => Sys::Connect,
         363 => Sys::Listen,
@@ -361,7 +388,8 @@ impl Platform for X86_32Platform {
             user_start: mm::USER_START,
             user_end: mm::USER_END,
             stack_top: mm::USER_END - 0x2000,
-            stack_size: 256 * 1024,
+            // shortcut: reserved eagerly and copied by fork, raise it with demand-zero pages.
+            stack_size: 1 << 20,
             mmap_top: 0x7000_0000,
             pie_base: 0x5655_5000,
             hwcap: core::arch::x86::__cpuid(1).edx as u64,
@@ -369,6 +397,12 @@ impl Platform for X86_32Platform {
     }
     fn initramfs(&self) -> &'static [u8] {
         ARCH_INITRAMFS
+    }
+    fn user_pages(&self, root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+        mm::user_pages(root, start, end, visit);
+    }
+    fn memory_bytes(&self) -> (u64, u64) {
+        (mm::usable_bytes(), mm::free_frame_bytes())
     }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()

@@ -424,6 +424,37 @@ fn read_all(fd: usize) -> Vec<u8> {
     }
 }
 
+/// Touches one page per frame, so the stack grows by at least `pages` pages.
+#[inline(never)]
+fn use_stack(pages: usize) -> usize {
+    let mut page = [0u8; 4096];
+    page[0] = pages as u8;
+    let page = core::hint::black_box(&mut page);
+    if pages == 0 {
+        return 0;
+    }
+    use_stack(pages - 1) + usize::from(page[0] == pages as u8)
+}
+
+/// The stack must hold 700 KiB, and running past its end must kill only the
+/// process that did it.
+fn check_deep_stack() {
+    if use_stack(175) != 175 {
+        fail("deep stack lost data");
+    }
+    let child = sys::fork().unwrap_or_else(|_| fail("deep stack fork failed"));
+    if child == 0 {
+        use_stack(4096);
+        sys::exit_group(0);
+    }
+    let (reaped, status) =
+        sys::waitpid(child, 0).unwrap_or_else(|_| fail("deep stack waitpid failed"));
+    const SIGSEGV: i32 = 11;
+    if reaped != child as usize || status & 0x7f != SIGSEGV {
+        fail("stack overflow did not kill the child");
+    }
+}
+
 fn check_vfork() {
     // The child writes into the parent's address space, then execs. The
     // parent must not resume until the execve switch has completed.
@@ -1171,6 +1202,154 @@ fn check_threads() {
     let _ = sys::write_all(1, b"THREAD-CLONE-OK\n");
 }
 
+/// Passes a pipe's write end over a socket pair and writes through the copy.
+fn check_scm_rights(ends: &[i32; 2]) {
+    let (read_end, write_end) = sys::pipe2(0).unwrap_or_else(|_| fail("scm pipe2"));
+    let word = core::mem::size_of::<usize>();
+    let mut data = *b"m";
+    let mut iov = [data.as_mut_ptr() as usize, 1usize];
+    // cmsghdr (length, SOL_SOCKET, SCM_RIGHTS) and one descriptor.
+    let mut control = [0usize; 4];
+    let bytes = control.as_mut_ptr().cast::<u8>();
+    let length = word + 12;
+    // SAFETY: `control` holds more than `length` bytes.
+    unsafe {
+        bytes.cast::<usize>().write(length);
+        bytes.add(word).cast::<i32>().write(1);
+        bytes.add(word + 4).cast::<i32>().write(1);
+        bytes.add(word + 8).cast::<i32>().write(write_end as i32);
+    }
+    // struct msghdr as native words.
+    let mut msg = [
+        0usize,
+        0,
+        iov.as_mut_ptr() as usize,
+        1,
+        bytes as usize,
+        length,
+        0,
+    ];
+    if sys::sendmsg(ends[0] as usize, &msg, 0) != 1 {
+        fail("sendmsg SCM_RIGHTS");
+    }
+    control = [0; 4];
+    msg[5] = core::mem::size_of_val(&control);
+    if sys::recvmsg(ends[1] as usize, &mut msg, 0) != 1 || msg[5] == 0 {
+        fail("recvmsg SCM_RIGHTS");
+    }
+    // SAFETY: the kernel wrote a control message with one descriptor.
+    let passed = unsafe {
+        control
+            .as_ptr()
+            .cast::<u8>()
+            .add(word + 8)
+            .cast::<i32>()
+            .read()
+    };
+    let mut byte = [0u8; 1];
+    if sys::write_all(passed as usize, b"z").is_err()
+        || !matches!(sys::read(read_end, &mut byte), Ok(1))
+        || byte != *b"z"
+    {
+        fail("passed descriptor");
+    }
+    let _ = write_end;
+    let _ = sys::write_all(1, b"SCM-RIGHTS-OK\n");
+    check_exec_rollback();
+}
+
+/// A set-id `exec` that fails must leave the credentials as they were.
+fn check_exec_rollback() {
+    let path = "/tmp/bad-setuid";
+    // O_WRONLY | O_CREAT, mode set-user-id and owned by root.
+    match sys::openat(-100, path, 0o101, 0o4755) {
+        Ok(fd) => {
+            let _ = sys::write_all(fd, b"\x7fELF, but not one");
+            let _ = sys::close(fd);
+        }
+        Err(_) => fail("rollback file"),
+    }
+    match sys::fork() {
+        Ok(0) => {
+            let failed = sys::setuid(1000) == 0 && sys::execve(path, &[path], &[]) < 0;
+            sys::exit_group(if failed && sys::geteuid() == 1000 {
+                0
+            } else {
+                1
+            });
+        }
+        Ok(child) => {
+            if !matches!(sys::waitpid(child, 0), Ok((_, 0))) {
+                fail("credentials after a failed exec");
+            }
+        }
+        Err(_) => fail("rollback fork"),
+    }
+    let _ = sys::write_all(1, b"CRED-ROLLBACK-OK\n");
+}
+
+fn check_proc() {
+    for path in [
+        "/proc/meminfo",
+        "/proc/self/stat",
+        "/proc/uptime",
+        "/proc/self/maps",
+    ] {
+        let fd = sys::openat(AT_FDCWD, path, 0, 0).unwrap_or_else(|_| fail("open /proc"));
+        let mut head = [0u8; 16];
+        if !matches!(sys::read(fd, &mut head), Ok(n) if n > 0) {
+            fail("read /proc");
+        }
+        let _ = sys::close(fd);
+    }
+    let fd = sys::openat(AT_FDCWD, "/proc/self/fd", 0, 0).unwrap_or_else(|_| fail("list fd"));
+    let _ = sys::close(fd);
+    let _ = sys::write_all(1, b"PROC-OK\n");
+}
+
+/// Creating a file in a watched directory queues `IN_CREATE` with its name.
+fn check_inotify() {
+    let fd = sys::inotify_init();
+    if fd < 0 || sys::inotify_add_watch(fd as usize, b"/tmp\0", 0x100) < 0 {
+        fail("inotify watch");
+    }
+    let file = sys::openat(AT_FDCWD, "/tmp/inotify-check", O_CREAT | O_WRONLY, 0o600)
+        .unwrap_or_else(|_| fail("inotify create"));
+    let _ = sys::close(file);
+    let mut event = [0u8; 64];
+    if !matches!(sys::read(fd as usize, &mut event), Ok(32)) || &event[16..23] != b"inotify" {
+        fail("inotify read");
+    }
+    let _ = sys::close(fd as usize);
+    let _ = sys::write_all(1, b"INOTIFY-OK\n");
+}
+
+/// `send`/`recv` on the pair, CPU accounting queries and `/proc/<pid>`.
+fn check_local_ipc_and_accounting(ends: &[i32; 2]) {
+    let mut byte = [0u8; 1];
+    // A null address makes `sendto` a plain `send`.
+    let data = *b"s";
+    let mut msg_iov = [data.as_ptr() as usize, 1usize];
+    let msg = [0usize, 0, msg_iov.as_mut_ptr() as usize, 1, 0, 0, 0];
+    if sys::sendmsg(ends[0] as usize, &msg, 0) != 1
+        || !matches!(sys::read(ends[1] as usize, &mut byte), Ok(1))
+    {
+        fail("send on a pair");
+    }
+    let mut usage = [0usize; 18];
+    if sys::getrusage(-1, &mut usage) != 0 {
+        fail("getrusage children");
+    }
+    for path in ["/proc/stat", "/proc/self/cmdline"] {
+        let fd = sys::openat(AT_FDCWD, path, 0, 0).unwrap_or_else(|_| fail("open /proc/<pid>"));
+        if !matches!(sys::read(fd, &mut byte), Ok(1)) {
+            fail("read /proc/<pid>");
+        }
+        let _ = sys::close(fd);
+    }
+    let _ = sys::write_all(1, b"LOCAL-IPC-OK\n");
+}
+
 fn main() -> i32 {
     let _ = sys::write_all(1, b"[check] clock_getres\n");
     check_clock_getres();
@@ -1195,6 +1374,8 @@ fn main() -> i32 {
     check_termios_raw();
     let _ = sys::write_all(1, b"[check] tty signals\n");
     check_tty_signals();
+    let _ = sys::write_all(1, b"[check] deep stack\n");
+    check_deep_stack();
     let _ = sys::write_all(1, b"[check] vfork\n");
     check_vfork();
     let _ = sys::write_all(1, b"[check] process groups\n");
@@ -1207,6 +1388,34 @@ fn main() -> i32 {
     check_fork_exec_wait();
     let _ = sys::write_all(1, b"[check] posix threads\n");
     check_threads();
+    let mut usage = [0usize; 18];
+    // Word 4 is ru_maxrss; an invalid `who` must be rejected.
+    if sys::getrusage(0, &mut usage) != 0 || usage[4] == 0 || sys::getrusage(7, &mut usage) >= 0 {
+        fail("getrusage");
+    }
+    let _ = sys::write_all(1, b"RUSAGE-OK\n");
+    let mut ends = [0i32; 2];
+    let mut byte = [0u8; 1];
+    if sys::socketpair(&mut ends) != 0
+        || sys::write_all(ends[0] as usize, b"a").is_err()
+        || !matches!(sys::read(ends[1] as usize, &mut byte), Ok(1))
+        || sys::write_all(ends[1] as usize, b"b").is_err()
+        || !matches!(sys::read(ends[0] as usize, &mut byte), Ok(1))
+        || byte != *b"b"
+    {
+        fail("socketpair");
+    }
+    let _ = sys::write_all(1, b"SOCKETPAIR-OK\n");
+    let mut info = [0usize; 14];
+    // Words 4 and 5 are totalram and freeram.
+    if sys::sysinfo(&mut info) != 0 || info[5] == 0 || info[4] < info[5] {
+        fail("sysinfo");
+    }
+    let _ = sys::write_all(1, b"SYSINFO-OK\n");
+    check_scm_rights(&ends);
+    check_proc();
+    check_inotify();
+    check_local_ipc_and_accounting(&ends);
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }

@@ -148,9 +148,18 @@ mod nr {
     pub const IOCTL: usize = 16;
     pub const DUP: usize = 32;
     pub const GETPID: usize = 39;
+    pub const SETUID: usize = 105;
+    pub const GETEUID: usize = 107;
     pub const GETTID: usize = 186;
     pub const EXIT: usize = 60;
     pub const SCHED_YIELD: usize = 24;
+    pub const GETRUSAGE: usize = 98;
+    pub const SOCKETPAIR: usize = 53;
+    pub const SYSINFO: usize = 99;
+    pub const SENDMSG: usize = 46;
+    pub const RECVMSG: usize = 47;
+    pub const INOTIFY_INIT1: usize = 294;
+    pub const INOTIFY_ADD_WATCH: usize = 254;
     pub const CLONE: usize = 56;
     pub const VFORK: usize = 58;
     pub const EXECVE: usize = 59;
@@ -175,6 +184,7 @@ mod nr {
     pub const GETTIMEOFDAY: usize = 96;
     pub const TGKILL: usize = 234;
     pub const UNAME: usize = 63;
+    pub const REBOOT: usize = 169;
     pub const FCNTL: usize = 72;
     pub const GETCWD: usize = 79;
     pub const CHDIR: usize = 80;
@@ -208,9 +218,18 @@ mod nr {
     pub const EXECVE: usize = 11;
     pub const LSEEK: usize = 19;
     pub const GETPID: usize = 20;
+    pub const SETUID: usize = 213;
+    pub const GETEUID: usize = 201;
     pub const GETTID: usize = 224;
     pub const EXIT: usize = 1;
     pub const SCHED_YIELD: usize = 158;
+    pub const GETRUSAGE: usize = 77;
+    pub const SOCKETPAIR: usize = 360;
+    pub const SYSINFO: usize = 116;
+    pub const SENDMSG: usize = 370;
+    pub const RECVMSG: usize = 372;
+    pub const INOTIFY_INIT1: usize = 332;
+    pub const INOTIFY_ADD_WATCH: usize = 292;
     pub const DUP: usize = 41;
     pub const BRK: usize = 45;
     pub const IOCTL: usize = 54;
@@ -243,6 +262,7 @@ mod nr {
     pub const CLONE: usize = 120;
     pub const VFORK: usize = 190;
     pub const UNAME: usize = 122;
+    pub const REBOOT: usize = 88;
     pub const MPROTECT: usize = 125;
     pub const GETCWD: usize = 183;
     pub const MMAP2: usize = 192;
@@ -291,10 +311,20 @@ mod nr {
     pub const UTIMENSAT: usize = 88;
     pub const EXIT_GROUP: usize = 94;
     pub const UNAME: usize = 160;
+    pub const REBOOT: usize = 142;
     pub const GETPID: usize = 172;
+    pub const SETUID: usize = 146;
+    pub const GETEUID: usize = 175;
     pub const GETTID: usize = 178;
     pub const EXIT: usize = 93;
     pub const SCHED_YIELD: usize = 124;
+    pub const GETRUSAGE: usize = 165;
+    pub const SOCKETPAIR: usize = 199;
+    pub const SYSINFO: usize = 179;
+    pub const SENDMSG: usize = 211;
+    pub const RECVMSG: usize = 212;
+    pub const INOTIFY_INIT1: usize = 26;
+    pub const INOTIFY_ADD_WATCH: usize = 27;
     pub const GETPPID: usize = 173;
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
@@ -325,6 +355,22 @@ mod nr {
     pub const RT_SIGACTION: usize = 134;
     pub const RT_SIGPROCMASK: usize = 135;
     pub const SIGALTSTACK: usize = 132;
+}
+
+pub fn setuid(uid: u32) -> isize {
+    // SAFETY: integer argument only.
+    unsafe { syscall1(nr::SETUID, uid as usize) }
+}
+
+pub fn geteuid() -> u32 {
+    // SAFETY: takes no arguments and cannot fail.
+    unsafe { syscall1(nr::GETEUID, 0) as u32 }
+}
+
+/// reboot(2) with the Linux magic numbers: restart, halt or power off.
+pub fn reboot(command: u32) -> isize {
+    // SAFETY: integer arguments only.
+    unsafe { syscall4(nr::REBOOT, 0xfee1_dead, 672_274_793, command as usize, 0) }
 }
 
 /// # Safety
@@ -1172,6 +1218,53 @@ pub fn gettid() -> usize {
     // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
     // integers.
     unsafe { syscall1(nr::GETTID, 0) as usize }
+}
+
+pub fn getrusage(who: isize, usage: &mut [usize; 18]) -> isize {
+    // SAFETY: `struct rusage` is 18 native words and `usage` is writable.
+    unsafe { syscall2(nr::GETRUSAGE, who as usize, usage.as_mut_ptr() as usize) }
+}
+
+/// `socketpair(AF_UNIX, SOCK_STREAM)`.
+pub fn socketpair(fds: &mut [i32; 2]) -> isize {
+    // SAFETY: the kernel writes two `int`s into `fds`.
+    unsafe { syscall4(nr::SOCKETPAIR, 1, 1, 0, fds.as_mut_ptr() as usize) }
+}
+
+/// `struct sysinfo`, as native words (14 cover it on every ABI).
+pub fn sysinfo(info: &mut [usize; 14]) -> isize {
+    // SAFETY: the kernel writes at most `size_of_val(info)` bytes (112 or 64).
+    unsafe { syscall1(nr::SYSINFO, info.as_mut_ptr() as usize) }
+}
+
+/// `sendmsg`; `msg` is `struct msghdr` as seven native words.
+pub fn sendmsg(fd: usize, msg: &[usize; 7], flags: usize) -> isize {
+    // SAFETY: the pointers inside `msg` are the caller's live buffers.
+    unsafe { syscall3(nr::SENDMSG, fd, msg.as_ptr() as usize, flags) }
+}
+
+/// `recvmsg`; see [`sendmsg`].
+pub fn recvmsg(fd: usize, msg: &mut [usize; 7], flags: usize) -> isize {
+    // SAFETY: the pointers inside `msg` are the caller's live writable buffers.
+    unsafe { syscall3(nr::RECVMSG, fd, msg.as_mut_ptr() as usize, flags) }
+}
+
+pub fn inotify_init() -> isize {
+    // SAFETY: no pointers.
+    unsafe { syscall1(nr::INOTIFY_INIT1, 0) }
+}
+
+/// `path` must end in a NUL byte.
+pub fn inotify_add_watch(fd: usize, path: &[u8], mask: u32) -> isize {
+    // SAFETY: `path` is a live NUL-terminated buffer.
+    unsafe {
+        syscall3(
+            nr::INOTIFY_ADD_WATCH,
+            fd,
+            path.as_ptr() as usize,
+            mask as usize,
+        )
+    }
 }
 
 pub fn sched_yield() {

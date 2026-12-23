@@ -44,6 +44,13 @@ static FB: SpinLock<State> = SpinLock::new(State {
     users: 0,
 });
 
+static SWAP_RED_BLUE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// For RGBx adapters: `/dev/fb0` stays XRGB8888 and `write` converts.
+pub fn set_red_blue_swapped() {
+    SWAP_RED_BLUE.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn register(adapter: Adapter) {
     FB.lock().adapter = Some(adapter);
 }
@@ -61,6 +68,7 @@ pub fn acquire() -> bool {
     st.users += 1;
     if st.users == 1 {
         (adapter.set_graphics)(true);
+        crate::pc::CHORDS.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     true
 }
@@ -73,6 +81,7 @@ pub fn release() {
         && let Some(adapter) = st.adapter
     {
         (adapter.set_graphics)(false);
+        crate::pc::CHORDS.store(false, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -85,6 +94,18 @@ pub fn write(offset: u64, data: &[u8]) -> usize {
         return 0;
     }
     let n = (data.len() as u64).min(size - offset) as usize;
+    if SWAP_RED_BLUE.load(core::sync::atomic::Ordering::Relaxed) {
+        for (i, &byte) in data[..n].iter().enumerate() {
+            let at = offset as usize + i;
+            // Bytes 0 and 2 of each pixel trade places.
+            let at = at ^ (2 * (!at & 1));
+            if at < size as usize {
+                // SAFETY: inside the mapped framebuffer.
+                unsafe { ((a.base + at) as *mut u8).write_volatile(byte) };
+            }
+        }
+        return n;
+    }
     // SAFETY: the adapter maps `size` bytes at `base`; the range is clipped.
     unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), (a.base + offset as usize) as *mut u8, n)
@@ -801,6 +822,8 @@ pub mod virtio_input {
             108 => (true, 0x50), // Down
             109 => (true, 0x51), // Page Down
             111 => (true, 0x53), // Delete
+            125 => (true, 0x5b), // left Super
+            126 => (true, 0x5c), // right Super
             _ => return None,
         })
     }

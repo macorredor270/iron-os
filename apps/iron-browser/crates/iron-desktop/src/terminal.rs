@@ -29,6 +29,8 @@ pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
     lines: Vec<Vec<char>>,
+    /// Lines that go on in the next one because they reached the width.
+    soft: Vec<bool>,
     col: usize,
     /// Line being typed (not yet sent).
     pub input: String,
@@ -39,6 +41,8 @@ pub struct Terminal {
     utf8: Vec<u8>,
     /// The program has finished.
     pub exited: bool,
+    /// The program asked for bracketed paste (`ESC [?2004h`).
+    pub bracketed: bool,
 }
 
 impl Terminal {
@@ -47,6 +51,7 @@ impl Terminal {
             cols: cols.max(10),
             rows: rows.max(3),
             lines: alloc::vec![Vec::new()],
+            soft: alloc::vec![false],
             col: 0,
             input: String::new(),
             scroll: 0,
@@ -54,19 +59,84 @@ impl Terminal {
             params: Vec::new(),
             utf8: Vec::new(),
             exited: false,
+            bracketed: false,
         }
     }
 
     fn new_line(&mut self) {
         self.lines.push(Vec::new());
+        self.soft.push(false);
         if self.lines.len() > SCROLLBACK {
             self.lines.remove(0);
+            self.soft.remove(0);
         }
         self.col = 0;
     }
 
+    /// Changes the size, wrapping the lines again at the new width.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.max(10), rows.max(3));
+        self.rows = rows;
+        self.scroll = 0;
+        if cols == self.cols {
+            return;
+        }
+        self.cols = cols;
+        let mut joined: Vec<Vec<char>> = Vec::new();
+        let mut open = false;
+        let mut cursor = 0;
+        let count = self.lines.len();
+        for (i, (mut line, soft)) in core::mem::take(&mut self.lines)
+            .into_iter()
+            .zip(core::mem::take(&mut self.soft))
+            .enumerate()
+        {
+            if i + 1 == count {
+                cursor = self.col
+                    + if open {
+                        joined.last().map_or(0, Vec::len)
+                    } else {
+                        0
+                    };
+            }
+            match joined.last_mut() {
+                Some(last) if open => last.append(&mut line),
+                _ => joined.push(line),
+            }
+            open = soft;
+        }
+        let logical = joined.len();
+        for (i, line) in joined.into_iter().enumerate() {
+            let start = self.lines.len();
+            if line.is_empty() {
+                self.lines.push(Vec::new());
+            }
+            self.lines.extend(line.chunks(cols).map(<[char]>::to_vec));
+            self.soft.resize(self.lines.len(), true);
+            if let Some(last) = self.soft.last_mut() {
+                *last = false;
+            }
+            if i + 1 == logical {
+                // The cursor stays on the same character of the last line.
+                let row = (cursor / cols).min(self.lines.len() - 1 - start);
+                self.col = (cursor - row * cols).min(cols);
+                for soft in &mut self.soft[start + row..] {
+                    *soft = false;
+                }
+                self.lines.truncate(start + row + 1);
+                self.soft.truncate(start + row + 1);
+            }
+        }
+        let extra = self.lines.len().saturating_sub(SCROLLBACK);
+        self.lines.drain(..extra);
+        self.soft.drain(..extra);
+    }
+
     fn put(&mut self, c: char) {
         if self.col >= self.cols {
+            if let Some(soft) = self.soft.last_mut() {
+                *soft = true;
+            }
             self.new_line();
         }
         let line = self.lines.last_mut().expect("at least one line");
@@ -85,11 +155,16 @@ impl Terminal {
             .and_then(|p| p.split(';').next())
             .and_then(|n| n.parse().ok())
             .unwrap_or(0);
+        if self.params == b"?2004" && matches!(last, b'h' | b'l') {
+            self.bracketed = last == b'h';
+        }
         match last {
             // Erase display: 2 (all) or 3 (all + scrollback) clears.
             b'J' if first >= 2 => {
                 self.lines.clear();
                 self.lines.push(Vec::new());
+                self.soft.clear();
+                self.soft.push(false);
                 self.col = 0;
             }
             // Erase to the end of the line.
@@ -200,32 +275,32 @@ impl Terminal {
     /// The visible rows, the last one followed by the edit line, and the
     /// cursor position (column, row) when the bottom is visible.
     pub fn view(&self) -> (Vec<String>, Option<(usize, usize)>) {
-        let mut all: Vec<String> = self.lines.iter().map(|l| l.iter().collect()).collect();
         // The edit line continues the program's current line (the prompt).
-        let last = all.len() - 1;
-        let mut tail = all[last].clone();
-        let pad = self.col.saturating_sub(tail.chars().count());
-        tail.extend(core::iter::repeat_n(' ', pad));
-        let prefix: String = tail.chars().take(self.col).collect();
-        let mut current = prefix;
-        current.push_str(&self.input);
-        all.truncate(last);
+        let last = self.lines.len() - 1;
+        let mut chars = self.lines[last].clone();
+        chars.resize(self.col, ' ');
+        chars.extend(self.input.chars());
         // Wrap the current line to the width.
-        let chars: Vec<char> = current.chars().collect();
-        if chars.is_empty() {
-            all.push(String::new());
-        }
-        for chunk in chars.chunks(self.cols) {
-            all.push(chunk.iter().collect());
-        }
         let cursor_col = chars.len() % self.cols;
-        if !chars.is_empty() && cursor_col == 0 {
-            all.push(String::new());
+        let mut current: Vec<String> = chars
+            .chunks(self.cols)
+            .map(|c| c.iter().collect())
+            .collect();
+        if cursor_col == 0 {
+            current.push(String::new());
         }
-        let bottom = all.len() - self.scroll.min(all.len().saturating_sub(1));
+        let total = last + current.len();
+        let bottom = total - self.scroll.min(total - 1);
         let top = bottom.saturating_sub(self.rows);
         let cursor = (self.scroll == 0 && !self.exited).then(|| (cursor_col, bottom - 1 - top));
-        (all[top..bottom].to_vec(), cursor)
+        // Only the visible rows are built, not the whole scrollback.
+        let rows = (top..bottom)
+            .map(|i| match i.checked_sub(last) {
+                Some(j) => core::mem::take(&mut current[j]),
+                None => self.lines[i].iter().collect(),
+            })
+            .collect();
+        (rows, cursor)
     }
 }
 
@@ -248,6 +323,22 @@ mod tests {
         let (rows, cursor) = t.view();
         assert_eq!(rows, ["iron / $ ls", "a       b", "ñandú", ""]);
         assert_eq!(cursor, Some((0, 3)));
+    }
+
+    #[test]
+    fn resizing_wraps_the_lines_again() {
+        let mut t = Terminal::new(20, 4);
+        t.feed(b"0123456789abcde\nfin$ ");
+        t.resize(10, 4);
+        assert_eq!(t.view().0, ["0123456789", "abcde", "fin$ "]);
+        t.resize(20, 4);
+        assert_eq!(
+            t.view(),
+            (
+                alloc::vec!["0123456789abcde".into(), "fin$ ".into()],
+                Some((5, 1))
+            )
+        );
     }
 
     #[test]

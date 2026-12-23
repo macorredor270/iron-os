@@ -149,10 +149,6 @@ pub enum Object {
         /// Own properties: `prototype`, or a bound function's target.
         props: Vec<(String, Value, Attr)>,
     },
-    Error {
-        name: String,
-        message: String,
-    },
     /// A `Date`, holding milliseconds since the epoch.
     Date {
         time: f64,
@@ -168,6 +164,12 @@ pub enum Object {
         key: String,
         description: String,
     },
+    /// `new Proxy(target, handler)`; a revoked one has no handler.
+    Proxy {
+        target: ObjId,
+        handler: Option<ObjId>,
+        depth: u8,
+    },
     Native {
         name: String,
         function: crate::vm::NativeFn,
@@ -182,6 +184,8 @@ pub struct Heap {
     /// Bytes ever given to array buffers.
     pub(crate) buffer_bytes: usize,
     pub(crate) objects: Vec<Option<Object>>,
+    /// Objects that take no new properties.
+    pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
     free: Vec<ObjId>,
     /// Natives handed out as array methods, kept alive by the collector.
@@ -206,6 +210,7 @@ impl Heap {
             buffer_bytes: 0,
             objects: Vec::new(),
             free: Vec::new(),
+            sealed: Default::default(),
             array_methods: Vec::new(),
             string_methods: Vec::new(),
             number_methods: Vec::new(),
@@ -214,7 +219,7 @@ impl Heap {
             date_methods: Vec::new(),
             wrapper_methods: Vec::new(),
         };
-        for (name, function) in crate::stdlib::date_methods() {
+        for (name, function) in crate::date::METHODS {
             let id = heap.alloc(Object::Native {
                 name: String::from(*name),
                 function: *function,
@@ -300,6 +305,26 @@ impl Heap {
         }
     }
 
+    /// Whether `id` was made by `Error` or a class derived from it.
+    pub fn is_error(&self, id: ObjId) -> bool {
+        matches!(self.get(id), Some(Object::Plain(plain))
+            if plain.props.iter().any(|(name, ..)| name == "$error"))
+    }
+
+    /// `name: message` of an error.
+    pub fn error_text(&self, id: ObjId) -> String {
+        let part = |key| match self.get_property(id, key) {
+            Value::Undefined => String::new(),
+            value => value.to_js_string(self),
+        };
+        let (name, message) = (part("name"), part("message"));
+        match (name.is_empty(), message.is_empty()) {
+            (_, true) => name,
+            (true, false) => message,
+            (false, false) => alloc::format!("{name}: {message}"),
+        }
+    }
+
     /// Install an internal property that never shows up in enumerations.
     pub fn set_hidden_property(&mut self, id: ObjId, key: &str, value: Value) {
         if let Some(Object::Plain(plain)) = self.get_mut(id) {
@@ -372,6 +397,7 @@ impl Heap {
 
     pub fn alloc(&mut self, object: Object) -> ObjId {
         if let Some(id) = self.free.pop() {
+            self.sealed.remove(&id);
             self.objects[id as usize] = Some(object);
             return id;
         }
@@ -461,6 +487,9 @@ impl Heap {
                         }
                     }
                     Some(Object::Buffer { proto, .. }) => work.push(*proto),
+                    Some(Object::Proxy {
+                        target, handler, ..
+                    }) => work.extend([Some(*target), *handler].into_iter().flatten()),
                     Some(Object::Typed(view)) => {
                         work.extend([view.buffer, view.proto]);
                         for (_, value) in &view.props {
@@ -718,18 +747,8 @@ impl Heap {
                         _ => Value::Undefined,
                     };
                 }
-                Some(Object::Date { time }) => {
-                    return match key {
-                        "getTime" | "valueOf" | "getUTCFullYear" | "getFullYear"
-                        | "getUTCMonth" | "getMonth" | "getUTCDate" | "getDate" | "getUTCDay"
-                        | "getDay" | "getUTCHours" | "getHours" | "getUTCMinutes"
-                        | "getMinutes" | "getUTCSeconds" | "getSeconds" | "getUTCMilliseconds"
-                        | "getMilliseconds" | "toISOString" | "toJSON" | "toString" => {
-                            let _ = time;
-                            self.date_method(key).unwrap_or(Value::Undefined)
-                        }
-                        _ => Value::Undefined,
-                    };
+                Some(Object::Date { .. }) => {
+                    return self.date_method(key).unwrap_or(Value::Undefined);
                 }
                 Some(Object::RegExp { regex, last_index }) => {
                     return match key {
@@ -742,13 +761,6 @@ impl Heap {
                         other => self.regex_method(other).unwrap_or(Value::Undefined),
                     };
                 }
-                Some(Object::Error { name, message }) => {
-                    return match key {
-                        "name" => Value::Str(Rc::from(name.as_str())),
-                        "message" => Value::Str(Rc::from(message.as_str())),
-                        _ => Value::Undefined,
-                    };
-                }
                 Some(Object::Native { name, props, .. }) => {
                     if let Some((_, value, _)) = props.iter().find(|(own, ..)| own == key) {
                         return value.clone();
@@ -758,6 +770,8 @@ impl Heap {
                         _ => Value::Undefined,
                     };
                 }
+                // Traps need the engine; see `Engine::get_property`.
+                Some(Object::Proxy { .. }) => return Value::Undefined,
                 None => return Value::Undefined,
             }
         }
@@ -766,12 +780,15 @@ impl Heap {
 
     /// Write `object[key] = value`.
     pub fn set_property(&mut self, id: ObjId, key: &str, value: Value) {
+        if self.sealed.contains(&id) && self.attributes(id, key).is_none() {
+            return;
+        }
         if matches!(self.get(id), Some(Object::Typed(_))) {
             self.set_typed(id, key, value);
             return;
         }
         match self.get_mut(id) {
-            Some(Object::Symbol { .. }) => {}
+            Some(Object::Symbol { .. } | Object::Proxy { .. }) => {}
             Some(Object::Date { .. } | Object::Buffer { .. } | Object::Typed(_)) => {}
             Some(Object::RegExp { last_index, .. }) => {
                 if key == "lastIndex"
@@ -827,14 +844,6 @@ impl Heap {
                     props.push((String::from(key), value, Attr::data()));
                 }
             }
-            // `Error#name` and `Error#message` are ordinary writable own
-            // properties in JavaScript, and pages rely on that (a host can
-            // report a `NotSupportedError` by renaming an `Error`).
-            Some(Object::Error { name, message }) => match (key, value) {
-                ("name", Value::Str(text)) => *name = String::from(&*text),
-                ("message", Value::Str(text)) => *message = String::from(&*text),
-                _ => {}
-            },
             None => {}
         }
     }
@@ -977,6 +986,7 @@ impl Value {
             Value::Str(_) => "string",
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Function { .. }) | Some(Object::Native { .. }) => "function",
+                Some(Object::Proxy { target, .. }) => Value::Object(*target).typeof_str(heap),
                 Some(Object::Symbol { .. }) => "symbol",
                 _ => "object",
             },
@@ -1026,7 +1036,8 @@ impl Value {
                 Some(Object::RegExp { regex, .. }) => {
                     crate::regex::describe(regex.source(), regex.flags())
                 }
-                Some(Object::Date { time }) => crate::stdlib::date_iso(*time),
+                Some(Object::Date { time }) => crate::date::to_text(*time),
+                Some(Object::Plain(_)) if heap.is_error(*id) => heap.error_text(*id),
                 Some(Object::Plain(plain)) => {
                     match plain.props.iter().find(|(name, ..)| name == "$prim") {
                         Some((_, primitive, _)) => primitive.to_js_string(heap),
@@ -1051,13 +1062,6 @@ impl Value {
                 Some(Object::Function { proto, .. }) => {
                     let name = proto.chunk.name.clone().unwrap_or_default();
                     alloc::format!("function {}() {{ [native code] }}", name)
-                }
-                Some(Object::Error { name, message }) => {
-                    if message.is_empty() {
-                        name.clone()
-                    } else {
-                        alloc::format!("{}: {}", name, message)
-                    }
                 }
                 Some(Object::Native { name, .. }) => {
                     alloc::format!("function {}() {{ [native code] }}", name)

@@ -20,7 +20,7 @@ enum Cell {
         depth: usize,
     },
     Run {
-        own: Option<ComputedStyle>,
+        own: Option<Style>,
         items: Vec<Inline>,
     },
 }
@@ -41,10 +41,10 @@ struct Slot {
 /// content height. Every item is a block inside its cells; rows are as tall
 /// as their tallest item (or their `grid-template-rows` track).
 pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth: usize) -> i32 {
-    let mut style = lb.style;
+    let mut style = lb.style.clone();
     let (cx, cy, width) = (lb.content.x, lb.content.y, lb.content.w);
     let column_gap = style.flex.gap[1].resolve(width).unwrap_or(0).max(0);
-    if let Some((minimum, fit)) = style.grid_auto_repeat {
+    if let Some((minimum, fit)) = style.grid().auto_repeat {
         let room = (width.saturating_add(column_gap)) / minimum.saturating_add(column_gap);
         let mut columns = (room.max(1) as usize).min(MAX_TRACKS);
         if fit {
@@ -54,14 +54,15 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 .count();
             columns = columns.min(items.max(1));
         }
-        style.grid_columns = [GridTrack {
+        let grid = Rc::make_mut(&mut style).grid_mut();
+        grid.columns = [GridTrack {
             length: Length::Auto,
             fr: 1000,
             min: 0,
         }; MAX_TRACKS];
-        style.grid_column_count = columns as u8;
+        grid.column_count = columns as u8;
     }
-    let count = style.grid_column_count.max(1) as usize;
+    let count = style.grid().column_count.max(1) as usize;
     let row_gap = style.flex.gap[0].resolve(width).unwrap_or(0).max(0);
 
     // Track widths: fixed lengths first, the rest shared by `fr` factors
@@ -70,7 +71,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     let mut fr_total = 0i64;
     let mut auto = 0i64;
     for index in 0..count {
-        let track = column(style, index);
+        let track = column(&style, index);
         if track.fr > 0 {
             fr_total += i64::from(track.fr);
         } else if track.length == Length::Auto {
@@ -87,7 +88,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     for _ in 0..count {
         let mut changed = false;
         for index in 0..count {
-            let track = column(style, index);
+            let track = column(&style, index);
             if track.fr > 0
                 && !frozen[index]
                 && fr_total > 0
@@ -115,7 +116,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     let mut starts = [0i32; MAX_TRACKS];
     let mut x = cx;
     for index in 0..count {
-        let track = column(style, index);
+        let track = column(&style, index);
         widths[index] = if frozen[index] {
             track.min
         } else if track.fr > 0 {
@@ -153,7 +154,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 });
             }
             Child::Block(id, child_depth) => {
-                let Some(child_style) = ctx.styles.get(id).copied() else {
+                let Some(child_style) = ctx.styles.get(id).cloned() else {
                     continue;
                 };
                 if child_style.display == Display::None {
@@ -206,7 +207,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 slot,
                 count,
                 style.grid_flow_column,
-                usize::from(style.grid_row_count).max(1),
+                usize::from(style.grid().row_count).max(1),
             );
         }
     }
@@ -220,7 +221,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 node,
                 depth: child_depth,
             } => {
-                let Some(child_style) = ctx.styles.get(*node).copied() else {
+                let Some(child_style) = ctx.styles.get(*node).cloned() else {
                     continue;
                 };
                 layout_block(
@@ -235,10 +236,12 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 )
             }
             Cell::Run { own, items } => {
-                let anon = ComputedStyle {
+                let anon = Rc::new(ComputedStyle {
                     display: Display::Block,
-                    ..own.unwrap_or_else(|| ComputedStyle::inherit_from(&style))
-                };
+                    ..own
+                        .as_deref()
+                        .map_or_else(|| ComputedStyle::inherit_from(&style), Clone::clone)
+                });
                 layout_block(
                     ctx,
                     None,
@@ -262,12 +265,12 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         .map(|(_, row, span)| row + span)
         .max()
         .unwrap_or(0)
-        .max(usize::from(style.grid_row_count))
+        .max(usize::from(style.grid().row_count))
         .min(MAX_GRID_ROWS);
     let mut heights = alloc::vec![0i32; rows];
     for (index, height) in heights.iter_mut().enumerate() {
-        if index < usize::from(style.grid_row_count)
-            && let Length::Px(px) = row_track(style, index).length
+        if index < usize::from(style.grid().row_count)
+            && let Length::Px(px) = row_track(&style, index).length
         {
             *height = px.max(0);
         }
@@ -302,18 +305,18 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
 }
 
 /// `grid-template-columns` track `index` (or `auto` past the list).
-fn column(style: ComputedStyle, index: usize) -> GridTrack {
-    if index < usize::from(style.grid_column_count) {
-        style.grid_columns[index]
+fn column(style: &ComputedStyle, index: usize) -> GridTrack {
+    if index < usize::from(style.grid().column_count) {
+        style.grid().columns[index]
     } else {
         GridTrack::AUTO
     }
 }
 
 /// `grid-template-rows` track `index` (or `auto` past the list).
-fn row_track(style: ComputedStyle, index: usize) -> GridTrack {
-    if index < usize::from(style.grid_row_count) {
-        style.grid_rows[index]
+fn row_track(style: &ComputedStyle, index: usize) -> GridTrack {
+    if index < usize::from(style.grid().row_count) {
+        style.grid().rows[index]
     } else {
         GridTrack::AUTO
     }
@@ -360,14 +363,14 @@ fn named_area(style: &ComputedStyle, hash: u32) -> Option<(usize, usize, usize, 
     if hash == 0 {
         return None;
     }
-    let rows = usize::from(style.grid_area_rows).min(MAX_AREAS);
-    let cols = usize::from(style.grid_area_cols).min(MAX_AREAS);
-    let names = usize::from(style.grid_area_name_count);
+    let rows = usize::from(style.grid().area_rows).min(MAX_AREAS);
+    let cols = usize::from(style.grid().area_cols).min(MAX_AREAS);
+    let names = usize::from(style.grid().area_name_count);
     let mut found: Option<(usize, usize, usize, usize)> = None;
     for row in 0..rows {
         for col in 0..cols {
-            let index = usize::from(style.grid_area_cells[row][col]);
-            if index == 0 || index > names || style.grid_area_names[index - 1] != hash {
+            let index = usize::from(style.grid().area_cells[row][col]);
+            if index == 0 || index > names || style.grid().area_names[index - 1] != hash {
                 continue;
             }
             found = Some(match found {

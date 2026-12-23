@@ -11,7 +11,10 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use iron_browser_core::browser::KeyDecoder;
+use iron_browser_core::browser::{DirEntry, KeyDecoder, Loader};
+use iron_desktop::files::Request;
+use iron_desktop::keys::{Chords, SUPER};
+use iron_desktop::stats;
 use iron_desktop::{Action, Desktop, Input};
 use iron_rt::sys;
 
@@ -21,10 +24,12 @@ use crate::window::Screen;
 const SIGINT: usize = 2;
 const SIGHUP: usize = 1;
 const CLOCK_REALTIME: usize = 0;
+const CLOCK_MONOTONIC: usize = 1;
 /// termios local flags the window replaces with its own edit line.
 const ECHO_FLAGS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0040; // ECHO ECHOE ECHOK ECHONL
 /// Interrupt character (VINTR) written to the master for Ctrl-C.
 const CTRL_C: u8 = 0x03;
+const CONFIG: &str = "/etc/iron/desktop.conf";
 
 /// The shell of one terminal window.
 struct Shell {
@@ -37,6 +42,8 @@ struct Shell {
     output: usize,
     /// Runs on a PTY (Ctrl-C goes through the line discipline).
     pty: bool,
+    /// Columns and rows the PTY was told.
+    size: (u16, u16),
 }
 
 impl Shell {
@@ -108,6 +115,7 @@ fn spawn_on_pty(window: u32) -> Result<Shell, String> {
         input: Some(master),
         output: master,
         pty: true,
+        size: (0, 0),
     })
 }
 
@@ -155,7 +163,140 @@ fn spawn_on_pipes(window: u32) -> Result<Shell, String> {
         input: Some(in_w),
         output: out_r,
         pty: false,
+        size: (0, 0),
     })
+}
+
+/// Tells the PTY the size of its window; the kernel then sends SIGWINCH.
+fn set_size(s: &mut Shell, size: (u16, u16)) {
+    if s.pty && s.size != size {
+        let winsize = [size.1, size.0, 0, 0];
+        if sys::ioctl(s.output, sys::TIOCSWINSZ, winsize.as_ptr() as usize).is_ok() {
+            s.size = size;
+        }
+    }
+}
+
+/// CPU and memory percentages; `None` when the file is missing or odd.
+fn sample(loader: &mut VfsLoader, ticks: &mut Option<(u64, u64)>) -> (Option<u8>, Option<u8>) {
+    let mut read = |path| {
+        let bytes = loader.load(path).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let now = read("/proc/stat").and_then(|t| stats::cpu_ticks(&t));
+    let cpu = now.map(|n| stats::cpu_percent(ticks.unwrap_or((0, 0)), n));
+    *ticks = now;
+    let memory = read("/proc/meminfo").and_then(|t| stats::memory_percent(&t));
+    (cpu, memory)
+}
+
+/// The `reboot` system call.
+fn reboot(magic: (usize, usize), command: usize) -> isize {
+    #[cfg(target_arch = "x86_64")]
+    const REBOOT: usize = 169;
+    #[cfg(target_arch = "x86")]
+    const REBOOT: usize = 88;
+    #[cfg(target_arch = "aarch64")]
+    const REBOOT: usize = 142;
+    // SAFETY: the arguments are plain numbers; no memory is passed.
+    unsafe { sys::syscall4(REBOOT, magic.0, magic.1, command, 0) as isize }
+}
+
+/// Writes cached data out before the machine stops.
+fn sync() {
+    #[cfg(target_arch = "x86_64")]
+    const SYNC: usize = 162;
+    #[cfg(target_arch = "x86")]
+    const SYNC: usize = 36;
+    #[cfg(target_arch = "aarch64")]
+    const SYNC: usize = 81;
+    // SAFETY: takes no arguments.
+    unsafe { sys::syscall4(SYNC, 0, 0, 0, 0) };
+}
+
+const REBOOT_MAGIC: (usize, usize) = (0xfee1_dead, 672_274_793);
+const RESTART: usize = 0x0123_4567;
+const POWER_OFF: usize = 0x4321_fedc;
+const EINVAL: isize = 22;
+
+/// Makes a change asked for in a file window.
+fn change_files(request: &Request) -> Result<(), String> {
+    let cwd = sys::AT_FDCWD;
+    // Never write over something that exists.
+    let free = |path: &str| match sys::fstatat(cwd, path, false) {
+        Ok(_) => Err(String::from("ya existe")),
+        Err(_) => Ok(()),
+    };
+    let done = |r: Result<(), i64>| r.map_err(|e| String::from(sys::strerror(e)));
+    match request {
+        Request::MakeDir(path) => done(sys::mkdirat(cwd, path, 0o755)),
+        Request::Rename(from, to) => {
+            free(to)?;
+            done(sys::renameat(cwd, from, cwd, to))
+        }
+        Request::Remove(path, dir) => done(sys::unlinkat(cwd, path, *dir)),
+        Request::Open(_) | Request::List(_) => Ok(()),
+    }
+}
+
+const CONFIG_NEW: &str = "/etc/iron/desktop.conf.new";
+
+/// Writes the file beside the old one and renames it over it.
+fn save_config(text: &str) -> Result<(), String> {
+    let fail = |e: i64| String::from(sys::strerror(e));
+    let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC;
+    let fd = sys::openat(sys::AT_FDCWD, CONFIG_NEW, flags, 0o644).map_err(fail)?;
+    let written = sys::write_all(fd, text.as_bytes());
+    close_fd(fd);
+    written.map_err(fail)?;
+    sync();
+    sys::renameat(sys::AT_FDCWD, CONFIG_NEW, sys::AT_FDCWD, CONFIG).map_err(fail)
+}
+
+/// A regular file someone may run.
+fn executable(path: &str) -> bool {
+    sys::fstatat(sys::AT_FDCWD, path, true)
+        .is_ok_and(|s| s.mode & 0o170_000 == 0o100_000 && s.mode & 0o111 != 0)
+}
+
+/// A folder being read for a file window, a piece per turn of the loop.
+struct Listing {
+    window: u32,
+    path: String,
+    fd: usize,
+}
+
+/// Sends the next entries; `false` when the listing is over.
+fn list_step(l: &Listing, desktop: &mut Desktop) -> bool {
+    let mut entries = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut done = false;
+    for _ in 0..8 {
+        let n = match sys::getdents64(l.fd, &mut buf) {
+            Ok(n) if n > 0 => n,
+            _ => {
+                done = true;
+                break;
+            }
+        };
+        let mut at = 0;
+        while at + 19 <= n {
+            let reclen = u16::from_le_bytes([buf[at + 16], buf[at + 17]]) as usize;
+            if reclen < 19 || at + reclen > n {
+                break;
+            }
+            let raw = &buf[at + 19..at + reclen];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            if let Ok(name) = core::str::from_utf8(&raw[..end]) {
+                entries.push(DirEntry {
+                    name: String::from(name),
+                    dir: buf[at + 18] == 4,
+                });
+            }
+            at += reclen;
+        }
+    }
+    desktop.files_chunk(l.window, &l.path, Some(entries), done) && !done
 }
 
 /// "HH:MM UTC" from the kernel wall clock (empty without an RTC).
@@ -181,18 +322,36 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     .ok();
     let (w, h) = (screen.width as i32, screen.height as i32);
     let mut desktop = Desktop::new(w, h);
+    // Bad magic changes nothing: EINVAL says the call exists and we may use it.
+    desktop.set_power(reboot((0, 0), 0) == -EINVAL);
+    // Without the file, or with bad values in it, the defaults apply.
+    if let Ok(bytes) = loader.load(CONFIG) {
+        desktop.load_config(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    desktop.set_executable(executable);
+    let mut listings: Vec<Listing> = Vec::new();
     desktop.set_clock(&clock());
     let mut shells: Vec<Shell> = Vec::new();
     // Hung-up shells still to be reaped.
     let mut zombies: Vec<isize> = Vec::new();
     let mut decoder = KeyDecoder::new();
+    let mut chords = Chords::default();
+    let mut ticks = None;
+    let mut sampled = None;
     let (mut px, mut py) = (w / 2, h / 2);
     let mut buttons = 0u8;
     let mut running = true;
     while running {
         let (frame, damage) = desktop.frame();
-        if let Some((y0, y1)) = damage {
-            screen.put(frame, y0, y1);
+        for r in damage {
+            // Damage is already clipped to the screen.
+            screen.put_rect(
+                frame,
+                r.x as usize,
+                r.y as usize,
+                r.w as usize,
+                r.h as usize,
+            );
         }
         let mut fds = Vec::with_capacity(2 + shells.len());
         fds.push(sys::PollFd {
@@ -212,16 +371,57 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                 revents: 0,
             });
         }
-        let _ = sys::ppoll(&mut fds, Some(1000));
+        // Sleep until the clock changes, or a second when meters are shown.
+        let mut wait = if desktop.wants_meters() || !zombies.is_empty() {
+            1000
+        } else {
+            sys::clock_gettime(CLOCK_REALTIME).map_or(60_000, |t| {
+                (60 - (t.sec as i64).rem_euclid(60)) as u64 * 1000
+            })
+        };
+        if let Some(ms) = desktop.pending_ms() {
+            wait = wait.min(ms);
+        }
+        // Do not sleep while a folder is still being read.
+        if !listings.is_empty() {
+            wait = 0;
+        }
+        let _ = sys::ppoll(&mut fds, Some(wait));
+        if let Ok(t) = sys::clock_gettime(CLOCK_MONOTONIC) {
+            desktop.tick(t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000);
+        }
         let mut inputs = Vec::new();
         if fds[0].revents != 0 {
             let mut buf = [0u8; 64];
             if let Ok(n) = sys::read(0, &mut buf) {
-                for &b in &buf[..n] {
-                    if let Some(key) = decoder.feed(b) {
+                let mut plain = Vec::new();
+                let mut after = Vec::new();
+                for &raw in &buf[..n] {
+                    if let Some((mods, c)) = chords.feed(raw, &mut plain) {
+                        // Code 0 reports the Super key itself.
+                        let input = if c == '\0' {
+                            Input::Super(mods & SUPER != 0)
+                        } else {
+                            Input::Chord(mods, c)
+                        };
+                        after.push((plain.len(), input));
+                    }
+                }
+                // Chords keep their place among the other keys.
+                let mut after = after.into_iter().peekable();
+                for (at, &b) in plain.iter().enumerate() {
+                    while let Some((_, chord)) = after.next_if(|c| c.0 <= at) {
+                        inputs.push(chord);
+                    }
+                    // Ctrl plus a letter is a shortcut. The bytes of Ctrl-C,
+                    // Backspace, Tab and Enter stay keys.
+                    if matches!(b, 1..=26 if !matches!(b, 3 | 8 | 9 | 10 | 13)) {
+                        inputs.push(Input::Ctrl(b));
+                    } else if let Some(key) = decoder.feed(b) {
                         inputs.push(Input::Key(key));
                     }
                 }
+                inputs.extend(after.map(|c| c.1));
             }
         }
         if let Some(m) = mice.filter(|_| fds[1].revents != 0) {
@@ -236,6 +436,8 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     inputs.push(Input::Wheel(wheel));
                 }
                 let left = p[0] & 1;
+                let right = p[0] & 2 != 0 && buttons & 2 == 0;
+                let right_up = p[0] & 2 == 0 && buttons & 2 != 0;
                 if left != buttons & 1 || dx != 0 || dy != 0 {
                     // Button changes happen where the pointer is now.
                     // 1:1 so the pointer follows a VNC viewer's cursor.
@@ -250,6 +452,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     } else {
                         Input::Release(px, py)
                     });
+                }
+                if right {
+                    inputs.push(Input::RightPress(px, py));
+                } else if right_up {
+                    inputs.push(Input::Release(px, py));
                 }
                 buttons = p[0] & 7;
             }
@@ -307,6 +514,45 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                 }
                 Action::Hangup(id) => ended.push(id),
                 Action::Exit => running = false,
+                Action::Reboot | Action::PowerOff => {
+                    let command = if action == Action::Reboot {
+                        RESTART
+                    } else {
+                        POWER_OFF
+                    };
+                    sync();
+                    let code = reboot(REBOOT_MAGIC, command);
+                    desktop.notify(&format!("No se pudo reiniciar o apagar ({code})"));
+                }
+                Action::Files(id, Request::List(path)) => {
+                    // A newer listing replaces the one still running.
+                    listings.retain(|l| {
+                        if l.window == id {
+                            close_fd(l.fd);
+                        }
+                        l.window != id
+                    });
+                    let flags = sys::O_RDONLY | sys::O_DIRECTORY;
+                    match sys::openat(sys::AT_FDCWD, &path, flags, 0) {
+                        Ok(fd) => listings.push(Listing {
+                            window: id,
+                            path,
+                            fd,
+                        }),
+                        Err(_) => {
+                            desktop.files_chunk(id, &path, None, true);
+                        }
+                    }
+                }
+                Action::Files(id, request) => {
+                    let result = change_files(&request);
+                    desktop.files_done(id, result.err().as_deref());
+                }
+                Action::SaveConfig(text) => {
+                    if let Err(e) = save_config(&text) {
+                        desktop.notify(&format!("No se guardó la configuración: {e}"));
+                    }
+                }
             }
         }
         // Finished or closed shells: close their pipes and reap them.
@@ -335,7 +581,26 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         zombies.retain(
             |&pid| !matches!(sys::waitpid(pid, sys::WNOHANG), Ok((p, _)) if p as isize == pid),
         );
+        listings.retain(|l| {
+            let more = list_step(l, &mut desktop);
+            if !more {
+                close_fd(l.fd);
+            }
+            more
+        });
         desktop.set_clock(&clock());
+        // At most once a second; `ppoll` wakes at least that often.
+        let second = sys::clock_gettime(CLOCK_MONOTONIC).map(|t| t.sec).ok();
+        if second != sampled && desktop.wants_meters() {
+            sampled = second;
+            let (cpu, memory) = sample(loader, &mut ticks);
+            desktop.set_stats(cpu, memory);
+        }
+        for s in &mut shells {
+            if let Some(size) = desktop.terminal_size(s.window) {
+                set_size(s, size);
+            }
+        }
     }
     for mut s in shells {
         s.close();

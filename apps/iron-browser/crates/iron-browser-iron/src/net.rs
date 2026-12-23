@@ -470,11 +470,7 @@ fn finish(sock: &Sock, ms: u64) -> Result<bool, String> {
 
 /// Milliseconds of CLOCK_MONOTONIC.
 fn millis() -> u64 {
-    let mut ts = [0i64; 2];
-    // SAFETY: raw Linux syscall with the ABI number for this arch; the pointer refers to a
-    // live 64-bit timespec.
-    unsafe { sys::syscall2(nr::CLOCK_GETTIME, 1, ts.as_mut_ptr() as usize) };
-    ts[0] as u64 * 1000 + ts[1] as u64 / 1_000_000
+    sys::clock_gettime(1).map_or(0, |t| t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000)
 }
 
 /// Head start of one address over the next (RFC 8305).
@@ -615,11 +611,8 @@ impl Platform for IronNet {
 /// Unix seconds from CLOCK_REALTIME (the kernel reads the hardware RTC at
 /// boot); None when the kernel has no wall clock.
 pub fn wall_clock() -> Option<i64> {
-    let mut ts = [0i64; 2]; // 64-bit timespec on every target used here
-    // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
-    // live buffers sized as the syscall expects.
-    let r = unsafe { sys::syscall2(nr::CLOCK_GETTIME, 0, ts.as_mut_ptr() as usize) };
-    (r == 0 && ts[0] > 0).then_some(ts[0])
+    let now = sys::clock_gettime(0).ok()?.sec as i64;
+    (now > 0).then_some(now)
 }
 
 pub fn client() -> Client<IronNet> {

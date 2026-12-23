@@ -10,6 +10,7 @@ mod exec;
 mod signals;
 mod table;
 
+use crate::cred::Cred;
 use exec::*;
 pub use signals::*;
 use table::*;
@@ -76,10 +77,16 @@ pub struct Abi {
 
 /// What each architecture provides for user processes.
 pub trait Platform: Sync {
+    /// Calls `visit(page, PAGE_* flags)` for the user pages in `start..end`.
+    fn user_pages(&self, _root: u64, _start: u64, _end: u64, _visit: &mut dyn FnMut(u64, u8)) {}
     fn abi(&self) -> Abi;
     /// Architecture-specific cpio archive unpacked over the common initramfs (`/bin`).
     fn initramfs(&self) -> &'static [u8] {
         &[]
+    }
+    /// Usable and free physical memory in bytes, for `sysinfo`.
+    fn memory_bytes(&self) -> (u64, u64) {
+        (0, 0)
     }
     fn create_address_space(&self) -> Option<u64>;
     /// Deep-copies mapped user pages into a fresh address space (`fork`).
@@ -296,6 +303,34 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static WAIT_EVENT: AtomicU64 = AtomicU64::new(0);
 static PROCESS_STATE_EVENT: AtomicU64 = AtomicU64::new(0);
 static VFORK_EVENT: AtomicU64 = AtomicU64::new(0);
+/// What `/proc/<pid>` shows of a process.
+pub struct ProcInfo {
+    pub cred: Arc<Cred>,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    pub zombie: bool,
+    pub thread_id: ThreadId,
+    pub exe: String,
+    pub cmdline: String,
+    pub dead: (u64, u64),
+    pub children: (u64, u64),
+}
+
+/// Records a thread's new credentials where other processes look them up.
+pub fn set_cred(pid: u32, cred: &Arc<Cred>) {
+    PROC_TABLE.lock().set_cred(pid, cred);
+}
+
+pub fn info(pid: u32) -> Option<ProcInfo> {
+    PROC_TABLE.lock().info(pid)
+}
+
+/// Thread-group leaders, for the `/proc` listing.
+pub fn pids() -> Vec<u32> {
+    PROC_TABLE.lock().leaders()
+}
+
 static PROC_TABLE: SpinLock<ProcTable> = SpinLock::new(ProcTable::new());
 
 fn wait_channel() -> usize {
@@ -342,23 +377,53 @@ pub fn handle_user_fault(address: u64, write: bool, execute: bool) -> bool {
     true
 }
 
+pub const PAGE_READ: u8 = 1;
+pub const PAGE_WRITE: u8 = 2;
+pub const PAGE_EXEC: u8 = 4;
+/// The page has a physical frame.
+pub const PAGE_RESIDENT: u8 = 8;
+
+/// Pages of `start..start + length` that hold a frame.
+fn resident_in(root: u64, start: u64, length: u64) -> u64 {
+    let mut count = 0;
+    let end = start.saturating_add(length);
+    platform().user_pages(root, start & !(PAGE - 1), end, &mut |_, flags| {
+        count += u64::from(flags & PAGE_RESIDENT != 0);
+    });
+    count
+}
+
+/// Maps the missing pages of a range with zeroed frames; on failure the pages
+/// it mapped are released again.
 fn map_zeroed_in(root: u64, address: u64, length: u64, writable: bool, executable: bool) -> bool {
     let arch = platform();
     let mut page = address & !(PAGE - 1);
     let Some(end) = address.checked_add(length) else {
         return false;
     };
+    let mut mapped: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     while page < end {
         if arch.user_translate(root, page, false).is_none() {
-            let Some(frame) = arch.allocate_frame() else {
-                return false;
-            };
-            // SAFETY: fresh frame reached through the direct map.
-            unsafe { core::ptr::write_bytes(arch.phys_to_virt(frame), 0, PAGE as usize) };
-            if !arch.map_user(root, page, frame, writable, executable) {
-                arch.free_frame(frame);
+            let frame = mapped
+                .try_reserve(1)
+                .ok()
+                .and_then(|()| arch.allocate_frame());
+            let ok = frame.is_some_and(|frame| {
+                // SAFETY: fresh frame reached through the direct map.
+                unsafe { core::ptr::write_bytes(arch.phys_to_virt(frame), 0, PAGE as usize) };
+                let ok = arch.map_user(root, page, frame, writable, executable);
+                if !ok {
+                    arch.free_frame(frame);
+                }
+                ok
+            });
+            if !ok {
+                for page in mapped {
+                    arch.unmap_user(root, page);
+                }
                 return false;
             }
+            mapped.push(page);
         }
         page += PAGE;
     }
@@ -475,17 +540,23 @@ impl UserSpace for Context {
         writable: bool,
         executable: bool,
     ) -> bool {
-        platform().reserve_user(self.root, address, length, readable, writable, executable)
+        let before = resident_in(self.root, address, length);
+        if !platform().reserve_user(self.root, address, length, readable, writable, executable) {
+            return false;
+        }
+        // Eager architectures give the range frames here; x86-64 does not.
+        let fresh = resident_in(self.root, address, length).saturating_sub(before);
+        self.process.resident_pages = self.process.resident_pages.saturating_add(fresh);
+        self.process.peak_pages = self.process.peak_pages.max(self.process.resident_pages);
+        true
     }
 
     fn unmap(&mut self, address: u64, length: u64) {
         let arch = platform();
         let mut page = address & !(PAGE - 1);
-        let mut removed = 0u64;
+        // Counted by frame, so PROT_NONE pages are subtracted too.
+        let removed = resident_in(self.root, address, length);
         while page < address.saturating_add(length) {
-            if arch.user_translate(self.root, page, false).is_some() {
-                removed += 1;
-            }
             arch.unmap_user(self.root, page);
             page += PAGE;
         }
@@ -567,6 +638,12 @@ impl UserSpace for Context {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
+    fn memory_bytes(&self) -> (u64, u64) {
+        platform().memory_bytes()
+    }
+    fn user_pages(&self, visit: &mut dyn FnMut(u64, u8)) {
+        platform().user_pages(self.root, 0, u64::MAX, visit);
+    }
     fn machine(&self) -> &'static str {
         platform().abi().machine
     }
@@ -578,6 +655,10 @@ impl UserSpace for Context {
     fn user_range(&self) -> (u64, u64) {
         let abi = platform().abi();
         (abi.user_start, abi.user_end)
+    }
+
+    fn stack_size(&self) -> u64 {
+        platform().abi().stack_size
     }
 
     fn stat_layout(&self) -> StatLayout {
@@ -784,6 +865,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     let (ppid, pgid, sid) = PROC_TABLE.lock().ids(parent_pid);
     let child_tgid = if is_thread { parent_tgid } else { child_pid };
     let child_process = Process {
+        cred: context.process.cred.clone(),
         pid: child_pid,
         tgid: child_tgid,
         brk_start: context.process.brk_start,
@@ -797,6 +879,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         },
         cwd: context.process.cwd,
         umask: context.process.umask,
+        proc_cwd: context.process.proc_cwd.clone(),
         executable: context.process.executable.clone(),
         controlling_tty: context.process.controlling_tty,
         signals: {
@@ -1079,6 +1162,37 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
             let value = sys_wait(context, args[0] as i32, args[1], args[2], args[3]);
             return complete_syscall(context, regs, sys, args, value);
         }
+        Sys::Getrusage => {
+            let value = match args[0] as i32 {
+                who @ -1..=1 => {
+                    let mut usage = RUsage::default();
+                    let finished = PROC_TABLE.lock().info(context.process.tgid);
+                    if who == -1 {
+                        (usage.user_ticks, usage.system_ticks) =
+                            finished.map_or((0, 0), |info| info.children);
+                    } else {
+                        (usage.user_ticks, usage.system_ticks) = if who == 1 {
+                            sched::thread_usage(sched::current_id())
+                        } else {
+                            let live = sched::process_usage();
+                            let dead = finished.map_or((0, 0), |info| info.dead);
+                            (live.0 + dead.0, live.1 + dead.1)
+                        };
+                        usage.max_rss_kb = context.process.peak_pages.saturating_mul(4);
+                        usage.minflt = context.process.minflt;
+                        usage.majflt = context.process.majflt;
+                    }
+                    let bytes = encode_rusage(usage, context.word(), sched::ticks_per_second());
+                    if context.copy_to_user(args[1], &bytes) {
+                        0
+                    } else {
+                        -EFAULT
+                    }
+                }
+                _ => -EINVAL,
+            };
+            return complete_syscall(context, regs, sys, args, value);
+        }
         Sys::Waitpid => {
             let value = sys_wait(context, args[0] as i32, args[1], args[2], 0);
             return complete_syscall(context, regs, sys, args, value);
@@ -1200,7 +1314,9 @@ fn finish(code: i32, wait_status: i32) -> ! {
         } else {
             // A non-leader thread leaves the group; the leader's zombie entry
             // stays waitable until every thread has gone.
-            PROC_TABLE.lock().exit_thread(pid);
+            let mut table = PROC_TABLE.lock();
+            table.add_dead_time(tgid, usage.user_ticks, usage.system_ticks);
+            table.exit_thread(pid);
         }
     }
     sched::wake(vfork_channel());
@@ -1297,6 +1413,8 @@ fn start(argument: usize) {
         &["PATH=/bin", "LANG=C.UTF-8", "TERM=vt100", "HOME=/"],
         &mut seed,
         launch.cwd,
+        &Default::default(),
+        &Default::default(),
     ) {
         Ok(loaded) => loaded,
         Err(ENOEXEC) => {
@@ -1345,6 +1463,14 @@ fn spawn_process(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> (
     let launch_ptr = Box::into_raw(launch);
     let tid = sched::without_interrupts(|| {
         PROC_TABLE.lock().register(pid, 0, pid, pid, 0, true, true);
+        // SAFETY: the thread that owns `launch_ptr` has not been spawned yet.
+        let args: Vec<&str> = unsafe { &*launch_ptr }
+            .args
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let exe = args.first().copied().unwrap_or(short);
+        PROC_TABLE.lock().set_image(pid, exe, &args);
         crate::tty::set_foreground_group(pid);
         let tid = sched::spawn(short, start, launch_ptr as usize);
         PROC_TABLE.lock().set_thread_id(pid, tid);
@@ -1374,9 +1500,16 @@ pub fn run(name: &str, image: &[u8]) -> i32 {
 }
 
 /// Reads an executable from VFS (resolving symlinks and checking `+x`).
-fn load_executable(path: &str, cwd: Ino) -> Result<(String, Vec<u8>), i64> {
+fn load_executable(path: &str, cwd: Ino, who: &Arc<Cred>) -> Result<(String, Vec<u8>), i64> {
     vfs::with(|fs| {
-        let ino = fs.lookup(cwd, path, true)?;
+        // Only the search and execute checks act as the caller.
+        fs.actor = (who.fsuid != 0).then(|| who.clone());
+        let found = fs.lookup(cwd, path, true).and_then(|ino| {
+            fs.access(ino, crate::cred::X)?;
+            Ok(ino)
+        });
+        fs.actor = None;
+        let ino = found?;
         let stat = fs.stat(ino)?;
         match &fs.inode(ino)?.node {
             Node::Directory(_) => Err(EISDIR),
@@ -1405,7 +1538,7 @@ fn load_executable(path: &str, cwd: Ino) -> Result<(String, Vec<u8>), i64> {
 /// Resolves and runs an executable at `path` (or `/bin/<name>`) with `args`.
 pub fn run_path(path: &str, args: &[&str], cwd: Ino) -> Result<i32, i64> {
     let initial: Vec<String> = args.iter().map(|&s| String::from(s)).collect();
-    let (resolved, final_args, image) = resolve_program(cwd, path, &initial)?;
+    let (resolved, final_args, image) = resolve_program(cwd, path, &initial, &Default::default())?;
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     Ok(run_with_args(&resolved, image, &arg_refs, cwd))
 }
@@ -1484,20 +1617,21 @@ pub fn try_exec(command: &str, arguments: &str) -> Option<i32> {
     let mut args = Vec::with_capacity(1 + extra.len());
     args.push(String::from(command));
     args.extend(extra);
-    let (resolved, final_args, image) = match resolve_program(cwd, &lookup_path, &args) {
-        Ok(loaded) => loaded,
-        Err(ENOENT) => return None,
-        Err(EISDIR) => {
-            log(command);
-            log(": Is a directory\n");
-            return Some(126);
-        }
-        Err(_) => {
-            log(command);
-            log(": Permission denied\n");
-            return Some(126);
-        }
-    };
+    let (resolved, final_args, image) =
+        match resolve_program(cwd, &lookup_path, &args, &Default::default()) {
+            Ok(loaded) => loaded,
+            Err(ENOENT) => return None,
+            Err(EISDIR) => {
+                log(command);
+                log(": Is a directory\n");
+                return Some(126);
+            }
+            Err(_) => {
+                log(command);
+                log(": Permission denied\n");
+                return Some(126);
+            }
+        };
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     Some(run_with_args(&resolved, image, &arg_refs, cwd))
 }
@@ -1515,23 +1649,24 @@ pub fn command(command: &str, arguments: &str) -> bool {
     };
     let cwd = crate::fileshell::cwd();
     let lookup_path = resolve_command_path(program);
-    let (resolved, final_args, image) = match resolve_program(cwd, &lookup_path, &words) {
-        Ok(loaded) => loaded,
-        Err(ENOENT) => {
-            log("run: ");
-            log(program);
-            log(": No such file or directory\n");
-            list_bin_programs();
-            log("Usage: run <program> [args...]\n");
-            return true;
-        }
-        Err(_) => {
-            log("run: ");
-            log(program);
-            log(": not executable\n");
-            return true;
-        }
-    };
+    let (resolved, final_args, image) =
+        match resolve_program(cwd, &lookup_path, &words, &Default::default()) {
+            Ok(loaded) => loaded,
+            Err(ENOENT) => {
+                log("run: ");
+                log(program);
+                log(": No such file or directory\n");
+                list_bin_programs();
+                log("Usage: run <program> [args...]\n");
+                return true;
+            }
+            Err(_) => {
+                log("run: ");
+                log(program);
+                log(": not executable\n");
+                return true;
+            }
+        };
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     let code = run_with_args(&resolved, image, &arg_refs, cwd);
     log("[exit code ");

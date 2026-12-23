@@ -1,0 +1,213 @@
+//! The settings window: a list of the common keys of `desktop.conf`. Each
+//! change edits the text of the file, so comments and unknown keys stay.
+
+use crate::config;
+use crate::ui::{Line, Mark};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use iron_browser_core::browser::Key;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Enter goes to the next of these.
+    Choice(&'static [&'static str]),
+    /// `+` and `-`.
+    Number(i32, i32),
+    /// Typed.
+    Text,
+}
+
+const BARS: Kind = Kind::Choice(&["tareas", "waybar", "ambas"]);
+
+/// Section, key, kind, default and label.
+const ROWS: &[(&str, &str, Kind, &str, &str)] = &[
+    ("escritorio", "barra", BARS, "tareas", "Tipo de barra"),
+    (
+        "escritorio",
+        "hueco",
+        Kind::Number(0, 64),
+        "8",
+        "Hueco entre ventanas",
+    ),
+    (
+        "escritorio",
+        "radio",
+        Kind::Number(0, 24),
+        "8",
+        "Radio de las esquinas",
+    ),
+    ("tema", "fondo", Kind::Text, "#0F1115", "Fondo"),
+    ("tema", "degradado", Kind::Text, "#1D2233", "Degradado"),
+    ("tema", "superficie", Kind::Text, "#171A21", "Superficie"),
+    ("tema", "acento", Kind::Text, "#FF7A1A", "Acento"),
+    ("tema", "texto", Kind::Text, "#d7dae0", "Texto"),
+    ("tema", "apagado", Kind::Text, "#8b909a", "Texto atenuado"),
+    (
+        "atajos",
+        "terminal",
+        Kind::Text,
+        "super+enter, enter",
+        "Abrir terminal",
+    ),
+    (
+        "atajos",
+        "cerrar",
+        Kind::Text,
+        "super+q, q",
+        "Cerrar ventana",
+    ),
+    ("atajos", "lanzador", Kind::Text, "super+d, d", "Lanzador"),
+    ("atajos", "archivos", Kind::Text, "super+e, e", "Archivos"),
+    ("atajos", "ajustes", Kind::Text, "super+,, ,", "Ajustes"),
+    ("atajos", "copiar", Kind::Text, "super+c, c", "Copiar"),
+    ("atajos", "pegar", Kind::Text, "super+v, v", "Pegar"),
+    (
+        "atajos",
+        "pantalla_completa",
+        Kind::Text,
+        "super+f, f",
+        "Pantalla completa",
+    ),
+    (
+        "atajos",
+        "flotante",
+        Kind::Text,
+        "super+espacio, espacio",
+        "Ventana flotante",
+    ),
+];
+
+/// First row of each group.
+const GROUPS: [(usize, &str); 4] = [(0, "Barra"), (1, "Ventanas"), (3, "Colores"), (9, "Atajos")];
+
+/// What the list shows: a heading or the row with that index.
+fn layout() -> impl Iterator<Item = Result<usize, &'static str>> {
+    (0..ROWS.len()).flat_map(|row| {
+        let heading = GROUPS.iter().find(|g| g.0 == row).map(|g| Err(g.1));
+        heading.into_iter().chain([Ok(row)])
+    })
+}
+
+/// Lines above the list.
+pub const HEADER: usize = 1;
+
+#[derive(Default)]
+pub struct Settings {
+    selected: usize,
+    first: usize,
+    typed: Option<String>,
+    message: String,
+}
+
+impl Settings {
+    fn value(text: &str, row: usize) -> String {
+        let (section, key, _, default, _) = ROWS[row];
+        String::from(config::get(text, section, key).unwrap_or(default))
+    }
+
+    /// The new file text, if the key changed something.
+    fn change(&mut self, text: &str, value: &str) -> Option<String> {
+        let (section, key, ..) = ROWS[self.selected];
+        if !config::valid(section, key, value) {
+            self.message = String::from("Valor no válido");
+            return None;
+        }
+        self.message.clear();
+        Some(config::set_value(text, section, key, value))
+    }
+
+    pub fn key(&mut self, key: Key, text: &str) -> Option<String> {
+        if let Some(typed) = &mut self.typed {
+            match key {
+                Key::Char(c) if typed.len() < 100 => typed.push(c),
+                Key::Backspace => {
+                    typed.pop();
+                }
+                Key::Escape => self.typed = None,
+                Key::Enter => {
+                    let value = self.typed.take()?;
+                    return self.change(text, value.trim());
+                }
+                _ => {}
+            }
+            return None;
+        }
+        let kind = ROWS[self.selected].2;
+        let value = Self::value(text, self.selected);
+        match (key, kind) {
+            (Key::Up, _) => self.scroll(-1),
+            (Key::Down, _) => self.scroll(1),
+            (Key::Enter, Kind::Choice(all)) => {
+                let at = all.iter().position(|v| *v == value);
+                let next = all[at.map_or(0, |i| (i + 1) % all.len())];
+                return self.change(text, next);
+            }
+            (Key::Char(c @ ('+' | '-')), Kind::Number(min, max)) => {
+                let step = if c == '+' { 1 } else { -1 };
+                let n = value.parse().unwrap_or(min).saturating_add(step);
+                return self.change(text, &format!("{}", n.clamp(min, max)));
+            }
+            (Key::Enter, Kind::Text) => self.typed = Some(value),
+            _ => {}
+        }
+        None
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if let Some(typed) = &mut self.typed {
+            let room = 100usize.saturating_sub(typed.len());
+            typed.extend(text.chars().filter(|c| !c.is_control()).take(room));
+        }
+    }
+
+    pub fn scroll(&mut self, by: isize) {
+        let last = ROWS.len() as isize - 1;
+        self.selected = (self.selected as isize + by).clamp(0, last) as usize;
+        self.typed = None;
+    }
+
+    /// A click selects; on the selected line it acts like Enter.
+    pub fn click(&mut self, line: usize, text: &str) -> Option<String> {
+        let at = self.first + line.checked_sub(HEADER)?;
+        let index = layout().nth(at)?.ok()?;
+        if index == self.selected {
+            return self.key(Key::Enter, text);
+        }
+        (self.selected, self.typed) = (index, None);
+        None
+    }
+
+    pub fn view(&mut self, rows: usize, text: &str) -> (Vec<Line>, Option<usize>) {
+        let visible = rows.saturating_sub(HEADER).max(1);
+        let at = layout().position(|l| l == Ok(self.selected)).unwrap_or(0);
+        // Keeps the heading of the first row in sight when it can.
+        self.first = self.first.min(at.saturating_sub(1));
+        self.first = self.first.max((at + 1).saturating_sub(visible));
+        let help = if self.message.is_empty() {
+            "Intro cambia · + y - en los números"
+        } else {
+            &self.message
+        };
+        let mut out = alloc::vec![Line::new(help, Mark::Help)];
+        out.extend(layout().skip(self.first).take(visible).map(|l| match l {
+            Err(heading) => Line::new(heading, Mark::Heading),
+            Ok(row) => {
+                let saved = Self::value(text, row);
+                let value = match &self.typed {
+                    Some(typed) if row == self.selected => format!("{typed}_"),
+                    _ => saved.clone(),
+                };
+                let mark = match ROWS[row].0 {
+                    "tema" => config::parse_color(&saved).map_or(Mark::Row(None), Mark::Swatch),
+                    _ => Mark::Row(None),
+                };
+                Line {
+                    value,
+                    ..Line::new(ROWS[row].4, mark)
+                }
+            }
+        }));
+        (out, Some(at - self.first + HEADER))
+    }
+}

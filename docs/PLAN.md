@@ -29,7 +29,7 @@ La red se construye en paralelo con el runtime: Node puede arrancar sin Internet
 | 5 | H10 — Red | VirtIO-net, TCP/IP, sockets, DHCP, DNS y TLS para aplicaciones | 4–10 (restante) | 🔄 VirtIO-net, Ethernet/ARP/IPv4/ICMP/UDP/TCP cliente, DHCP, `/etc/resolv.conf`, sockets cliente, CSPRNG (virtio-rng) y reloj RTC funcionando en QEMU x86-64, x86-32 y AArch64 (el navegador abre HTTPS reales); servidor TCP y UDP con `bind`/`listen`/`accept4`, `sendmsg`/`recvmsg`, loopback 127.0.0.1 e IPv6 loopback `::1` probados con glibc en x86-64 y x86-32; interrupciones de red (PIC legacy en x86, GIC SPI en AArch64) con el hilo de red despertado por IRQ y sondeo de respaldo; 🔄 IPv6 global en curso (NDP/SLAAC y direcciones globales implementados; faltan AAAA en el navegador y la prueba con un router real); ⏳ faltan las pruebas con Node/npm |
 | 6 | H12 — Claude Code | Entorno de desarrollo con Node, Git, herramientas, PTY y HTTPS | 10–20 | ⏳ Pendiente |
 | 7 | H11 — SSH | OpenSSH cliente y servidor | 5–10 | ⏳ Pendiente |
-| 8 | G3 — Instantáneas | Recuperación de sistema y datos desde Guardian | 5–10 | ⏳ Pendiente |
+| 8 | G3 — Instantáneas | Recuperación de sistema y datos desde Guardian | 2–5 | ⏳ falta: más capacidad y ejecutar las pruebas |
 | 9 | H13 — Docker | Namespaces, cgroups, overlayfs y red de contenedores | 30–60 | ⏳ Pendiente |
 | 10 | H14 — Servidores y VPS | UEFI, ACPI, drivers y despliegue físico/cloud | 15–25 | ⏳ Pendiente |
 | 11 | H15 — Raspberry Pi 4/5 | Arranque y periféricos en hardware real | 15–30 | ⏳ Pendiente |
@@ -123,6 +123,9 @@ IRON OS se orienta primero a **desarrollo y servidores sin pantalla**, no a uso 
 
 - **Prioridad actual: H7 → H9/H10 → H12.** El resultado prioritario es una plataforma real de desarrollo web; Docker y escritorio vienen después.
 - **El cargador UEFI puede esperar hasta H14.** QEMU arranca por BIOS y no bloquea ningún hito. Pero es **obligatorio para la nube**: las VPS modernas (por ejemplo las AArch64 de Oracle Cloud) sólo arrancan por UEFI. Se hará antes de desplegar en una VPS real.
+- ⏳ **Cargador UEFI propio (`bootloader/uefi/`):** escrito para x86-64 y AArch64, sin arrancar nunca. Falta probarlo en OVMF/AAVMF, una Secure Boot (no soportado). La consola de texto sobre el framebuffer está escrita en x86 (sin probar); falta la consola en AArch64 vía GOP.
+- ⏳ **USB propio (x86-64):** xHCI con teclado y ratón HID de arranque escrito, nunca ejecutado (`tools/tests/test-usb-input.sh`). Un nivel de hubs USB 2. Faltan varios controladores, hubs encadenados, MSI, USB en x86-32/AArch64 y hardware real.
+- ⏳ **Ethernet Intel gigabit (x86-64):** `kernel/src/e1000.rs` escrito, nunca ejecutado. Faltan 82574L, I219 (la de la mayoría de PC actuales) y otras marcas.
 - **El TLS propio e `iron-curl` dejan de ser urgentes.** Node trae OpenSSL y OpenSSH trae su criptografía, así que para HTTPS y SSH basta con que el kernel dé sockets TCP. Quedan como objetivo opcional a largo plazo, igual que el SSH propio.
 - **Orden de hardware real:** servidores y VPS (H14) → Raspberry Pi (H15) → escritorio (H16).
 
@@ -260,6 +263,9 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
     - El mismo disco en un Atom N270 arranca x86-32.
 - **G2. Zona intocable (VirtIO-blk).** El driver reconoce el formato Guardian validando las tablas `IRONGRD1` y `IRONSYS1`; desde ese momento rechaza escrituras por sector y rangos de bytes que intersecten LBA 2048–34815, también desde root y antes de emitir E/S. La protección cubre escrituras directas, read-modify-write y write-back de la caché. `tools/tests/test-guardian-protection.py` arranca el kernel desde Guardian con una copia del mismo disco como VirtIO, intenta escribir dentro y cruzando el límite, y comprueba por hash que los 16 MiB no cambian. Prueba QEMU superada. Los futuros drivers ATA/AHCI/NVMe/USB deberán aplicar la misma política.
 - **G3. Instantáneas.** Copias del sistema y de los datos que IRON OS no puede borrar; se restauran desde el Guardián. Prueba: se cifra o borra todo y se recupera.
+  - ✅ **G3.1 Instantáneas en la zona protegida.** `snapshot create` / `snapshot` (lista) / `snapshot restore N` (verifica y lista lo que se sobrescribirá; con `confirm`, escribe) en el terminal de rescate. Guarda el área del sistema y las particiones MBR primarias y lógicas (desde LBA 63496) del disco de arranque. Cada una con su fecha. Dos ranuras: se sustituye la dañada o la más antigua, la cabecera se escribe al final y todo se verifica con SHA-256 antes de restaurar. Prueba QEMU: `tools/tests/test-guardian-snapshot.py`.
+  - ⏳ **G3.2** En un disco con Guardian el kernel rechaza también las escrituras en LBA 0–2047 (MBR y Guardian). Escrito y compilado; falta ejecutar `test-guardian-protection.py`.
+  - ⏳ **G3.3** Capacidad: unos 5 MiB comprimidos (LZ propio) por instantánea. Falta una región mayor protegida por el kernel; también otros discos.
 - **G4. Guardián en ARM y desde USB protegido.** Raspberry Pi y Oracle (AArch64); medio con protección física de escritura.
 - **Límite conocido:** un disco robado se puede leer; el cifrado llega más adelante.
 
@@ -278,6 +284,9 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 - ✅ **H6.3 Initramfs:** cpio newc propio (empaquetado en `build.rs` desde `userland/rootfs/`, lector en `initramfs.rs`) dentro de cada kernel. Terminal con `ls [-a] [-l]`, `cat`, `cd` y `pwd`; el prompt muestra el directorio.
 - ✅ **H6.4 Programas propios en Rust** en `/bin`:
   0. **Cargador nativo sin el límite de 512 KiB:** el MBR copia el kernel por encima de 1 MiB (`0x100000`), tanto en x86-64 como en x86-32 (el modo Guardian conserva la carga baja con `-D LOAD_LOW=1`).
+     - ⏳ **Apagado y reinicio:** `reboot(2)`, `poweroff`/`reboot`, ACPI propio y PSCI. Compila; sin probar en QEMU ni en hardware. Límites: registros de apagado solo por E/S, `\_S5` literal; todos los procesos son uid 0; un fichero escrito en varias llamadas puede quedar a medias.
+     - ⏳ **Máquinas UEFI reales:** framebuffer temprano, PAT, IOAPIC enmascarado y calibración sin PIT escritos y compilados, sin probar. Falta HPET, y write-combining en el mapeo de `/dev/fb0` de usuario.
+     - ⏳ **Refuerzo del cargador:** escrito y ensamblado, sin probar en QEMU (reintentos, A20, E820, CRC-32 de la imagen, códigos de error, comprobaciones de la entrada x86-64, encadenado desde GRUB/Limine). Guardian y la entrada x86-32 ya comprueban A20 y la firma de arranque. El CRC no es arranque seguro.
   1. **`iron-rt` (`userland/iron-rt`):** runtime mínimo propio `#![no_std]` sin libc (`_start`, asignador sobre `brk`, syscalls en x86-64, x86-32 `int 0x80` y AArch64, salida limpia en pánico).
   2. **Binario multiorden `ironbox` (`userland/iron-box`):** `ls`, `cat`, `echo`, `pwd`, `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `touch`, `stat`, `uname`, `true`, `false` en un único binario; `/bin/<orden>` y `/bin/busybox` son enlaces a `/bin/ironbox`.
   3. **Initramfs por arquitectura:** el común (`userland/rootfs/`) concatenado con el `initramfs-arch.cpio` generado para cada arquitectura en `/bin`.
@@ -345,6 +354,7 @@ La política de escritura sobre la región Guardian (LBA 2048–34815) vive en e
 
 #### H9.5 — Node.js + V8
 - 🔄 **H9.5.1 — Runtime Node/V8:** primer contacto 2026-12-08 con el `node` v26.13.1 del host (57 MB) y sus 42 bibliotecas pasadas como módulos junto a `ld-linux`: el binario arranca y responde `node --version` (`v26.13.1`, salida 0) con `getrandom` sembrado por virtio-rng, que es lo que V8 exige antes de crear su `Isolate` (`uv_random`). `tests/linux/provision-libs.c` crea el árbol `/lib64`, `/lib`, `/lib/x86_64-linux-gnu` y `/usr/lib` enlazando todo `/bin/*.so*` (41 bibliotecas en la prueba). La inicialización de V8 (`Isolate::Initialize`) todavía falla: con JIT, `#GP` con código de error 0x1A en el `int3/ud2` de aborto; con `--jitless`, `#PF` de escritura no presente dentro de su code range. Siguiente: identificar esa transición de permisos/retorno a usuario y validar `node -e`. x86-32 no es objetivo para Node moderno salvo soporte viable upstream; AArch64 después.
+- **Avance 2026-12-23 (x86-64):** con `-cpu max` (el glibc del host usa AVX) `tools/tests/test-h9-node.sh` pasa: V8 inicializa con JIT y ejecuta JavaScript, fs, timers, crypto, streams/zlib, WebAssembly y `worker_threads` en QEMU; el fallo anterior de `Isolate::Initialize` ya no se reproduce. Bloqueos medidos, en orden: `socketpair` (`child_process` da `ENOSYS`), sockets de loopback sin tarjeta de red (`ENETDOWN`), `getrusage`/`sysinfo`, `/proc` (`process.memoryUsage`, `os.cpus`), `/etc/passwd` (`os.userInfo`) e `inotify` (`fs.watch`). i386 sin Node moderno; AArch64 sin binario `node` local. Después: `getrusage` (probado en QEMU en las tres arquitecturas), `socketpair` y `sysinfo` (compilan en las tres; sin ejecutar). También, compilado en las tres y sin ejecutar: `SCM_RIGHTS` en `socketpair`, `/proc` (`meminfo`, `uptime`, `cpuinfo`, `stat`, `self/{stat,statm,status,fd/N}`) y `/etc/passwd`/`group`. Falta `inotify`. Después, compilado en las tres y sin ejecutar: contabilidad real de CPU, `/proc/self/maps`, `stat`/`access`/`open` coherentes en `/proc`, `send`/`recv` en `socketpair` (también en el sandbox sin red) y arreglo de la reserva anticipada en x86-32/AArch64. Más tarde, en el mismo estado: `inotify` sobre el árbol en RAM, `/proc/<pid>`, `chdir` en `/proc`, tiempos de hijos e hilos terminados y `btime`.
 - ⏳ Pruebas: `node --version`, `node -e "console.log('hola ñ😀')"`, timers, fs, child_process, worker_threads, streams, HTTP y HTTPS cuando H10 esté disponible.
 
 #### H9.6 — npm y herramientas de desarrollo
@@ -392,6 +402,7 @@ Plan original:
 **Pruebas:** DHCP, ping, DNS, `curl`/`fetch` HTTPS desde Node, `npm ping` y `npm install` desde el registro público. Esta fase habilita H9.6/H9.7 online.
 
 ### H11 — SSH ⏳
+- Base de usuarios escrita y solo compilada (sin ejecutar): credenciales, permisos del árbol en RAM, `setuid` en `exec`, señales, puertos < 1024 y `/proc/<pid>/exe`. Faltan las pruebas en QEMU y los huecos de `docs/THREAT-MODEL.md`.
 - Cliente OpenSSH sin modificar: `ssh usuario@host`.
 - Servidor `sshd`: usuarios, `/etc/passwd`, pty y `setuid`.
 - Opcional a largo plazo: SSH propio a partir del framing RFC 4253 existente.
@@ -426,6 +437,9 @@ Plan original:
 - Consola gráfica con fuente propia (UTF-8 completo en pantalla), teclado PS/2 y USB (xHCI), ratón y audio. Más adelante, entorno gráfico.
 - 🔄 Adelanto (para el navegador): `/dev/fb0` (tarjeta Bochs/std-VGA de QEMU en x86 con vuelta a la consola de texto; ramfb en AArch64) y `/dev/input/mice` (ratón PS/2 por IRQ 12 en x86, ratón VirtIO en AArch64). Sin probar todavía en un PC físico.
   - ✅ **H16.1 Escritorio gráfico propio** (`/bin/iron-desktop`, crate `iron-desktop`): pantalla monocroma con el logo, barra superior (Navegador, Terminal, ventanas abiertas, reloj y Salir), ventanas que se mueven, se enfocan y se cierran, IRON Browser como ventana y ventanas de terminal con `/bin/sh` conectada por tuberías. IRON OS arranca en él con la opción de QEMU `-fw_cfg name=opt/iron/desktop,string=1`; "Salir" vuelve a la consola de texto. `tools/tests/test-iron-desktop.sh` lo prueba con el ratón y el teclado de QEMU en x86-64, x86-32 y AArch64.
+  - 🔄 Ajustes, avisos, portapapeles, iconos propios y pulido del escritorio: escritos y compilan en las tres arquitecturas; sin ejecutar en pruebas ni en QEMU. Aspecto revisado solo con imágenes generadas en el equipo anfitrión (1920×1080 y 1024×768). ⏳ copiar texto seleccionado de una página.
+  - ✅ Rendimiento del escritorio en framebuffer por software: repintado por rectángulos dañados y unos 4 MB de búferes (antes unos 14 MB).
+  - ⏳ Aspecto nuevo (mosaico, escritorios, barras, `desktop.conf`): con atajos Super, ratón, redimensionado de terminales, medidores, lanzador, gestor de archivos, menú de energía y fondo; compila en las tres arquitecturas y `test-iron-desktop.sh` está adaptado, pero falta ejecutar todas las pruebas.
   - ⏳ **H16.2 Terminal completa** (pseudo-terminales para programas interactivos), USB, audio y hardware físico.
 
 

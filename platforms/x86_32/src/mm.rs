@@ -396,7 +396,8 @@ pub fn destroy_address_space(directory: u64) {
         for index in 0..1024 {
             // SAFETY: valid page table of the address space.
             let page = unsafe { table.add(index).read() };
-            if page & PRESENT != 0 {
+            // PROT_NONE pages are not present but still own their frame.
+            if page & ADDRESS_MASK != 0 {
                 free_frame((page & ADDRESS_MASK) as u64);
             }
         }
@@ -437,7 +438,7 @@ pub fn map_user(
         let page = phys_to_virt((entry & ADDRESS_MASK) as u64)
             .cast::<u32>()
             .add(((address >> 12) & 0x3ff) as usize);
-        if page.read_volatile() & PRESENT != 0 {
+        if page.read_volatile() & (PRESENT | ADDRESS_MASK) != 0 {
             return false;
         }
         let mut flags = PRESENT | USER;
@@ -481,7 +482,7 @@ pub fn unmap_user(directory: u64, virtual_address: u64) {
     // SAFETY: valid page entry of a user address space.
     unsafe {
         let value = entry.read_volatile();
-        if value & PRESENT == 0 {
+        if value & ADDRESS_MASK == 0 {
             return;
         }
         entry.write_volatile(0);
@@ -527,7 +528,7 @@ pub fn clone_address_space(directory: u64) -> Option<u64> {
             // SAFETY: walking valid page tables reached through present entries and mapped via
             // phys_to_virt; indices are < the table size.
             let page = unsafe { table.add(index).read() };
-            if page & PRESENT == 0 || page & USER == 0 {
+            if page & ADDRESS_MASK == 0 || page & USER == 0 {
                 continue;
             }
             let va = ((slot as u64) << 22) | ((index as u64) << 12);
@@ -551,6 +552,13 @@ pub fn clone_address_space(directory: u64) -> Option<u64> {
                 free_frame(frame);
                 destroy_address_space(dst);
                 return None;
+            }
+            // PROT_NONE: the child keeps the contents and the same protection.
+            if page & PRESENT == 0
+                && let Some(entry) = user_entry(dst, va)
+            {
+                // SAFETY: leaf just mapped in the not yet active child.
+                unsafe { entry.write_volatile((page & !ADDRESS_MASK) | frame as u32) };
             }
         }
     }
@@ -644,4 +652,39 @@ pub fn map_device(physical: u64, size: u64) -> Option<u64> {
         map_4k(base + i * 0x1000, start + i * 0x1000, WRITABLE).ok()?;
     }
     Some(base as u64 + (physical & 0xfff))
+}
+
+/// Read-only walk of the user pages in `start..end`, for `/proc/self/maps` and
+/// resident accounting. `flags` are `iron_core::process::PAGE_*`.
+pub fn user_pages(root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+    use iron_core::process::{PAGE_EXEC, PAGE_READ, PAGE_RESIDENT, PAGE_WRITE};
+    for slot in 1..KERNEL_SLOT {
+        let base = (slot as u64) << 22;
+        if base >= end || base + LARGE_PAGE <= start {
+            continue;
+        }
+        // SAFETY: walking a directory of the address space.
+        let entry = unsafe { directory_entries(root as u32).add(slot).read_volatile() };
+        if entry & PRESENT == 0 || entry & USER == 0 || entry & LARGE != 0 {
+            continue;
+        }
+        let table = phys_to_virt((entry & ADDRESS_MASK) as u64).cast::<u32>();
+        for index in 0..1024u64 {
+            let address = base + (index << 12);
+            // SAFETY: valid page table of the address space.
+            let value = unsafe { table.add(index as usize).read_volatile() };
+            if address < start || address >= end || value & USER == 0 || value & ADDRESS_MASK == 0 {
+                continue;
+            }
+            let mut flags = PAGE_RESIDENT;
+            if value & PRESENT != 0 {
+                // Without PAE there is no execute-disable bit.
+                flags |= PAGE_READ | PAGE_EXEC;
+                if value & WRITABLE != 0 {
+                    flags |= PAGE_WRITE;
+                }
+            }
+            visit(address, flags);
+        }
+    }
 }

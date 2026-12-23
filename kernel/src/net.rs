@@ -509,7 +509,18 @@ fn is_loopback(ip: Ip) -> bool {
     ip[0] == 127
 }
 
+/// A network card: whole Ethernet frames, without the FCS.
+pub trait Nic: Send {
+    fn send(&mut self, frame: &[u8]) -> bool;
+    fn receive(&mut self, out: &mut Vec<Vec<u8>>);
+}
+
 struct Device {
+    mac: Mac,
+    nic: alloc::boxed::Box<dyn Nic>,
+}
+
+struct Virtio {
     t: Transport,
     mac: Mac,
     rx: Queue,
@@ -519,7 +530,7 @@ struct Device {
 }
 
 // SAFETY: only reached through the NET lock.
-unsafe impl Send for Device {}
+unsafe impl Send for Virtio {}
 
 fn buffers(hal: DmaHal, n: usize) -> Option<Vec<(u64, *mut u8)>> {
     let mut v = Vec::with_capacity(n);
@@ -534,8 +545,8 @@ fn buffers(hal: DmaHal, n: usize) -> Option<Vec<(u64, *mut u8)>> {
     Some(v)
 }
 
-impl Device {
-    fn new(t: Transport, hal: DmaHal) -> Result<Device, &'static str> {
+impl Virtio {
+    fn new(t: Transport, hal: DmaHal) -> Result<Virtio, &'static str> {
         t.set_status(0);
         t.set_status(virtio::STATUS_ACKNOWLEDGE);
         t.set_status(virtio::STATUS_ACKNOWLEDGE | virtio::STATUS_DRIVER);
@@ -563,7 +574,7 @@ impl Device {
         if t.status() & virtio::STATUS_FAILED != 0 {
             return Err("device refused the driver");
         }
-        Ok(Device {
+        Ok(Virtio {
             t,
             mac,
             rx,
@@ -572,7 +583,9 @@ impl Device {
             tx_bufs,
         })
     }
+}
 
+impl Nic for Virtio {
     fn send(&mut self, frame: &[u8]) -> bool {
         while self.tx.pop_used().is_some() {}
         let Some(id) = self.tx.next_free() else {
@@ -1106,7 +1119,7 @@ impl Stack {
             f.push(0);
         }
         if let Some(dev) = &mut self.dev {
-            dev.send(&f);
+            dev.nic.send(&f);
         }
     }
 
@@ -2391,13 +2404,33 @@ pub fn init(
         Transport::Mmio { base } => base | 1,
         Transport::Pci { io } => io as usize,
     };
-    let dev = Device::new(transport, hal)?;
-    let mac = dev.mac;
-    let mut stack = Stack::new(Some(dev), now_ms);
-    stack.dhcp_timer(now_ms());
-    *NET.lock() = Some(stack);
+    let nic = Virtio::new(transport, hal)?;
+    let mac = nic.mac;
+    start_stack(mac, alloc::boxed::Box::new(nic), now_ms);
     IRQ_DEVICE.store(irq_device, Ordering::Release);
     Ok(mac)
+}
+
+fn start_stack(mac: Mac, nic: alloc::boxed::Box<dyn Nic>, now_ms: fn() -> u64) {
+    let mut stack = Stack::new(Some(Device { mac, nic }), now_ms);
+    stack.dhcp_timer(now_ms());
+    *NET.lock() = Some(stack);
+}
+
+/// Runs the stack, polled, on a card other than VirtIO.
+pub fn register(mac: Mac, nic: alloc::boxed::Box<dyn Nic>, now_ms: fn() -> u64, log: fn(&str)) {
+    // A loopback-only stack, if installed, already has its thread.
+    let running = NET.lock().is_some();
+    start_stack(mac, nic, now_ms);
+    set_logger(log);
+    if !running {
+        crate::sched::spawn("net", thread_main, 0);
+    }
+}
+
+/// Whether a network card drives the stack (loopback alone does not count).
+pub fn is_present() -> bool {
+    NET.lock().as_ref().is_some_and(|stack| stack.dev.is_some())
 }
 
 /// Installs a loopback-only stack when no network card came up.
@@ -2432,7 +2465,7 @@ pub fn poll() {
         let Some(stack) = guard.as_mut() else { return };
         let was = stack.configured;
         if let Some(dev) = &mut stack.dev {
-            dev.receive(&mut frames);
+            dev.nic.receive(&mut frames);
         }
         looped = core::mem::take(&mut stack.looped);
         for f in frames.iter().filter(|f| !martian(f)) {

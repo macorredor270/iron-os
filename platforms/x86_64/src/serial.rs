@@ -8,6 +8,7 @@ pub fn init() {
 
 pub fn write_byte(byte: u8) {
     iron_core::pc::x86::write_byte(byte);
+    crate::fbcon::feed(byte);
 }
 
 pub fn read_byte() -> Option<u8> {

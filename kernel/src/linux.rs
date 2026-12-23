@@ -44,14 +44,35 @@ pub enum Sys {
     Getpid,
     Gettid,
     Getuid,
+    Setuid,
+    Setgid,
+    Setreuid,
+    Setregid,
+    Setresuid,
+    Setresgid,
+    Getresuid,
+    Getresgid,
+    Setfsuid,
+    Setfsgid,
+    Getgroups,
+    Setgroups,
+    Chown,
+    Lchown,
+    Fchown,
+    Fchownat,
     Geteuid,
     Getgid,
     Getegid,
     Uname,
+    Sysinfo,
     SetTidAddress,
     Futex,
     SchedYield,
     Eventfd2,
+    InotifyInit,
+    InotifyInit1,
+    InotifyAddWatch,
+    InotifyRmWatch,
     EpollCreate1,
     EpollCtl,
     EpollWait,
@@ -141,6 +162,7 @@ pub enum Sys {
     Execve,
     Wait4,
     Waitpid,
+    Getrusage,
     Getppid,
     Getpgrp,
     Getpgid,
@@ -153,8 +175,12 @@ pub enum Sys {
     RtSigreturn,
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
+    Reboot,
+    /// An i386 call with 16-bit ids, by its number.
+    Id16(u16),
     // Sockets (H10).
     Socket,
+    Socketpair,
     Bind,
     Listen,
     Accept,
@@ -222,10 +248,18 @@ pub trait UserSpace {
     fn random(&mut self) -> u64;
     /// `uname` machine string ("x86_64", "aarch64", "i686").
     fn machine(&self) -> &'static str;
+    /// The caller's own mapped pages with their `process::PAGE_*` flags.
+    fn user_pages(&self, _visit: &mut dyn FnMut(u64, u8)) {}
+    /// Usable and free physical memory in bytes, for `sysinfo`.
+    fn memory_bytes(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// Pointer size of the user ABI (8 or 4).
     fn word(&self) -> usize;
     /// Lowest address that user mappings may use and the exclusive limit.
     fn user_range(&self) -> (u64, u64);
+    /// Bytes reserved for the initial stack of a program.
+    fn stack_size(&self) -> u64;
     /// Layout of `struct stat` for this ABI.
     fn stat_layout(&self) -> StatLayout;
     /// Physical address behind a user address, used as the key of shared
@@ -396,7 +430,11 @@ pub struct Process {
     pub files: Arc<SpinLock<Files>>,
     /// Working directory (0 means the root).
     pub cwd: crate::vfs::Ino,
+    /// Set while the working directory is inside `/proc`.
+    pub proc_cwd: Option<String>,
     pub umask: u32,
+    /// Who this thread is; shared until one side changes it.
+    pub cred: alloc::sync::Arc<crate::cred::Cred>,
     /// Path reported by `/proc/self/exe`.
     pub executable: String,
     /// Controlling Unix98 PTY number, if this process has acquired one.
@@ -545,6 +583,29 @@ fn read_timespec_ms(
         .saturating_mul(1000)
         .saturating_add((nanoseconds + 999_999) / 1_000_000);
     Ok(Some(ms))
+}
+
+/// `sysinfo`: uptime and RAM (libuv's `os.totalmem`/`freemem`/`uptime`); load,
+/// swap and process count are zero.
+fn sysinfo(user: &mut dyn UserSpace, address: u64) -> i64 {
+    const UNIT: u64 = 4096;
+    let word = user.word();
+    let (total, free) = user.memory_bytes();
+    let mut data = [0u8; 112];
+    let mut put = |offset: usize, value: u64, size: usize| {
+        data[offset..offset + size].copy_from_slice(&value.to_le_bytes()[..size]);
+    };
+    put(0, user.uptime_ns() / 1_000_000_000, word);
+    // Counted in pages, so 32-bit fields do not overflow.
+    put(4 * word, total / UNIT, word);
+    put(5 * word, free / UNIT, word);
+    put(13 * word, UNIT, 4);
+    let size = if word == 8 { 112 } else { 64 };
+    if user.copy_to_user(address, &data[..size]) {
+        0
+    } else {
+        -EFAULT
+    }
 }
 
 fn uname(user: &mut dyn UserSpace, address: u64) -> i64 {
@@ -835,6 +896,34 @@ fn brk(process: &mut Process, user: &mut dyn UserSpace, requested: u64) -> i64 {
     requested as i64
 }
 
+/// reboot(2), for root outside a sandbox. As on Linux, privilege is checked
+/// before the arguments, so an unprivileged probe sees `EPERM`, not `EINVAL`.
+fn reboot(process: &Process, args: [u64; 6]) -> i64 {
+    use crate::power::{self, Action};
+    if !process.cred.is_root() || process.sandbox.is_active() {
+        return -EPERM;
+    }
+    if args[0] as u32 != 0xfee1_dead
+        || !matches!(
+            args[1] as u32,
+            672_274_793 | 85_072_278 | 369_367_448 | 537_993_216
+        )
+    {
+        return -EINVAL;
+    }
+    let action = match args[2] as u32 {
+        0x0123_4567 => Action::Restart,
+        0x4321_fedc => Action::PowerOff,
+        0xcdef_0123 => Action::Halt,
+        // Ctrl-Alt-Del on/off: nothing to configure.
+        0x89ab_cdef | 0 => return 0,
+        _ => return -EINVAL,
+    };
+    // Comes back only when the disks could not be saved.
+    power::execute(action);
+    -crate::errno::EIO
+}
+
 /// Executes one generic system call.
 pub fn dispatch(
     process: &mut Process,
@@ -842,12 +931,21 @@ pub fn dispatch(
     sys: Sys,
     args: [u64; 6],
 ) -> Outcome {
+    // Widened first, so the sandbox sees the same calls as for 32-bit ids.
+    let (sys, args, id_size) = match sys {
+        Sys::Id16(number) => {
+            let (sys, args) = crate::cred::widen16(number, args);
+            (sys, args, 2)
+        }
+        _ => (sys, args, 4),
+    };
     // H7.6: a program with a declared policy is refused before any generic
     // handler touches user memory or the file tree.
     if let Some(error) = process.sandbox.check(process, user, sys, args) {
         return Outcome::Return(error);
     }
     let result = match sys {
+        Sys::Reboot => reboot(process, args),
         Sys::Read => files::read(process, user, args[0], args[1], args[2], None),
         Sys::Write => files::write(process, user, args[0], args[1], args[2], None),
         Sys::Readv => files::vectored(process, user, args[0], args[1], args[2], false),
@@ -922,8 +1020,8 @@ pub fn dispatch(
         Sys::Ftruncate => files::ftruncate(process, args[0], args[1]),
         Sys::Truncate64 => files::truncate(process, user, args[0], args[1] | (args[2] << 32)),
         Sys::Ftruncate64 => files::ftruncate(process, args[0], args[1] | (args[2] << 32)),
-        Sys::Access => files::faccessat(process, user, CWD, args[0]),
-        Sys::Faccessat => files::faccessat(process, user, args[0], args[1]),
+        Sys::Access => files::faccessat(process, user, CWD, args[0], args[1]),
+        Sys::Faccessat => files::faccessat(process, user, args[0], args[1], args[2]),
         Sys::Chmod => files::fchmodat(process, user, CWD, args[0], args[1]),
         Sys::Fchmod => files::fchmod(process, args[0], args[1]),
         Sys::Fchmodat => files::fchmodat(process, user, args[0], args[1], args[2]),
@@ -962,15 +1060,18 @@ pub fn dispatch(
         Sys::Pipe => files::pipe(process, user, args[0], 0),
         Sys::Pipe2 => files::pipe(process, user, args[0], args[1]),
         Sys::Socket => files::socket(process, args[0], args[1], args[2]),
+        Sys::Socketpair => files::socketpair(process, user, args[0], args[1], args[3]),
         Sys::Bind => files::bind(process, user, args[0], args[1], args[2]),
         Sys::Listen => files::listen(process, args[0], args[1]),
         Sys::Accept => files::accept(process, user, args[0], args[1], args[2], 0),
         Sys::Accept4 => files::accept(process, user, args[0], args[1], args[2], args[3]),
         Sys::Connect => files::connect(process, user, args[0], args[1], args[2]),
-        Sys::Sendto => files::sendto(process, user, args[0], args[1], args[2], args[4], args[5]),
-        Sys::Recvfrom => {
-            files::recvfrom(process, user, args[0], args[1], args[2], args[4], args[5])
-        }
+        Sys::Sendto => files::sendto(
+            process, user, args[0], args[1], args[2], args[4], args[5], args[3],
+        ),
+        Sys::Recvfrom => files::recvfrom(
+            process, user, args[0], args[1], args[2], args[4], args[5], args[3],
+        ),
         Sys::Sendmsg => files::sendmsg(process, user, args[0], args[1], args[2]),
         Sys::Recvmsg => files::recvmsg(process, user, args[0], args[1], args[2]),
         Sys::Shutdown => files::shutdown(process, args[0], args[1]),
@@ -1069,15 +1170,18 @@ pub fn dispatch(
                             0 => {
                                 pty.set_locked(false);
                                 let path = alloc::format!("/dev/pts/{}", pty.id());
+                                let cred = &process.cred;
                                 let _ = crate::vfs::with(|fs| {
-                                    fs.create(
+                                    let node = fs.create(
                                         crate::vfs::ROOT,
                                         &path,
                                         crate::vfs::Node::Device(crate::vfs::Device::PtySlave(
                                             pty.id(),
                                         )),
                                         0o620,
-                                    )
+                                    )?;
+                                    // The slave belongs to whoever opened the pair.
+                                    fs.chown(node, cred.fsuid, cred.fsgid)
                                 });
                                 0
                             }
@@ -1173,6 +1277,18 @@ pub fn dispatch(
                         }
                     }
                     TCSETS | TCSETSW | TCSETSF if !master => {
+                        // A background job may not reconfigure its own terminal.
+                        if process.controlling_tty == Some(pty.id())
+                            && let Err(error) = crate::process::check_pty_write_foreground(
+                                process.pid,
+                                pty.foreground_group(),
+                                process.signals.blocked,
+                                process.signals.ignored_mask(),
+                                true,
+                            )
+                        {
+                            return Outcome::Return(-error);
+                        }
                         let mut bytes = [0u8; 36];
                         if !user.copy_from_user(args[2], &mut bytes) {
                             return Outcome::Return(-EFAULT);
@@ -1250,6 +1366,15 @@ pub fn dispatch(
                         }
                     }
                     TCSETS | TCSETSW | TCSETSF => {
+                        if let Err(error) = crate::process::check_pty_write_foreground(
+                            process.pid,
+                            crate::tty::foreground_group(),
+                            process.signals.blocked,
+                            process.signals.ignored_mask(),
+                            true,
+                        ) {
+                            return Outcome::Return(-error);
+                        }
                         let mut bytes = [0u8; 36];
                         if !user.copy_from_user(args[2], &mut bytes) {
                             return Outcome::Return(-EFAULT);
@@ -1284,6 +1409,10 @@ pub fn dispatch(
                 Err(error) => error,
             }
         }
+        Sys::InotifyInit => files::inotify_init(process, 0),
+        Sys::InotifyInit1 => files::inotify_init(process, args[0]),
+        Sys::InotifyAddWatch => files::inotify_add_watch(process, user, args[0], args[1], args[2]),
+        Sys::InotifyRmWatch => files::inotify_rm_watch(process, args[0], args[1]),
         Sys::Eventfd2 => {
             const EFD_SEMAPHORE: u64 = 1;
             const EFD_NONBLOCK: u64 = 0x800;
@@ -1483,8 +1612,35 @@ pub fn dispatch(
         }
         Sys::Getpid => process.tgid as i64,
         Sys::Gettid => process.pid as i64,
-        Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
+        Sys::Getuid
+        | Sys::Geteuid
+        | Sys::Getgid
+        | Sys::Getegid
+        | Sys::Setuid
+        | Sys::Setgid
+        | Sys::Setreuid
+        | Sys::Setregid
+        | Sys::Setresuid
+        | Sys::Setresgid
+        | Sys::Getresuid
+        | Sys::Getresgid
+        | Sys::Setfsuid
+        | Sys::Setfsgid
+        | Sys::Getgroups
+        | Sys::Setgroups => {
+            let result = crate::cred::syscall(&mut process.cred, user, sys, args, id_size);
+            crate::process::set_cred(process.pid, &process.cred);
+            result
+        }
+        Sys::Chown => files::fchownat(process, user, CWD, args[0], args[1], args[2], 0),
+        // 0x100 is AT_SYMLINK_NOFOLLOW.
+        Sys::Lchown => files::fchownat(process, user, CWD, args[0], args[1], args[2], 0x100),
+        Sys::Fchown => files::fchown(process, args[0], args[1], args[2]),
+        Sys::Fchownat => {
+            files::fchownat(process, user, args[0], args[1], args[2], args[3], args[4])
+        }
         Sys::Uname => uname(user, args[0]),
+        Sys::Sysinfo => sysinfo(user, args[0]),
         Sys::SetTidAddress => {
             // The address is cleared and its futex woken when the process
             // exits (`process::finish`).
@@ -1879,6 +2035,7 @@ pub fn dispatch(
             const PR_SET_SECCOMP: u64 = 22;
             const PR_SET_CHILD_SUBREAPER: u64 = 36;
             const PR_SET_NO_NEW_PRIVS: u64 = 38;
+            const PR_GET_NO_NEW_PRIVS: u64 = 39;
             const PR_SET_THP_DISABLE: u64 = 41;
             const PR_SET_VMA: u64 = 0x5356_4d41;
             match args[0] {
@@ -1909,9 +2066,17 @@ pub fn dispatch(
                 PR_SET_PDEATHSIG
                 | PR_SET_DUMPABLE
                 | PR_SET_CHILD_SUBREAPER
-                | PR_SET_NO_NEW_PRIVS
                 | PR_SET_THP_DISABLE
                 | PR_SET_VMA => 0,
+                PR_SET_NO_NEW_PRIVS => {
+                    if args[1] != 1 || args[2..5] != [0; 3] {
+                        -EINVAL
+                    } else {
+                        alloc::sync::Arc::make_mut(&mut process.cred).no_new_privs = true;
+                        0
+                    }
+                }
+                PR_GET_NO_NEW_PRIVS => process.cred.no_new_privs.into(),
                 PR_GET_DUMPABLE => 1,
                 PR_SET_SECCOMP => -EINVAL,
                 _ => -EINVAL,
@@ -1995,7 +2160,7 @@ pub fn dispatch(
                 0
             } else {
                 let mut bytes = Vec::new();
-                bytes.extend_from_slice(&(8u64 << 20).to_le_bytes());
+                bytes.extend_from_slice(&user.stack_size().to_le_bytes());
                 bytes.extend_from_slice(&RLIM_INFINITY.to_le_bytes());
                 if user.copy_to_user(old, &bytes) {
                     0
@@ -2012,9 +2177,11 @@ pub fn dispatch(
         | Sys::Execve
         | Sys::Wait4
         | Sys::Waitpid
+        | Sys::Getrusage
         | Sys::Getppid
         | Sys::Getpgrp
         | Sys::Getpgid
+        | Sys::Id16(_) // widened on entry
         | Sys::Setpgid
         | Sys::Getsid
         | Sys::Setsid

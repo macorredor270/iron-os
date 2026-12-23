@@ -35,10 +35,24 @@ fn loads_executables_from_vfs() {
         fs.write_file("/bin/plain", b"txt", 0o644).unwrap();
         fs.symlink(ROOT, "real", "/bin/alias").unwrap();
     });
-    assert_eq!(load_executable("/bin/alias", ROOT).unwrap().0, "/bin/alias");
-    assert_eq!(load_executable("/bin/plain", ROOT).err(), Some(EACCES));
-    assert_eq!(load_executable("/bin", ROOT).err(), Some(EISDIR));
-    assert_eq!(load_executable("/bin/nope", ROOT).err(), Some(ENOENT));
+    assert_eq!(
+        load_executable("/bin/alias", ROOT, &Default::default())
+            .unwrap()
+            .0,
+        "/bin/alias"
+    );
+    assert_eq!(
+        load_executable("/bin/plain", ROOT, &Default::default()).err(),
+        Some(EACCES)
+    );
+    assert_eq!(
+        load_executable("/bin", ROOT, &Default::default()).err(),
+        Some(EISDIR)
+    );
+    assert_eq!(
+        load_executable("/bin/nope", ROOT, &Default::default()).err(),
+        Some(ENOENT)
+    );
 }
 
 #[test]
@@ -64,6 +78,7 @@ fn parses_shebangs_and_resolves_scripts() {
         ROOT,
         "/tmp/run.sh",
         &[String::from("s"), String::from("a1")],
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(path, "/bin/interp");
@@ -366,4 +381,30 @@ fn thread_group_entries_share_the_leader_and_are_not_waitable() {
     assert_eq!(table.find_waitable(0, 10, -1), Ok(None));
     table.mark_exit(10, 0, 0, RUsage::default());
     assert_eq!(table.take_run_exit(10), Some((0, 1)));
+}
+
+#[test]
+fn signals_do_not_cross_users_and_carry_the_real_uid() {
+    let user = |id| {
+        Arc::new(crate::cred::Cred {
+            ruid: id,
+            euid: id,
+            suid: id,
+            ..Default::default()
+        })
+    };
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    table.register(11, 0, 11, 11, 2, true, true);
+    table.set_cred(10, &user(1000));
+    table.set_cred(11, &user(1001));
+    let info = linux::SignalInfo {
+        signal: 15,
+        code: 0,
+        pid: 10,
+        uid: 0,
+    };
+    assert_eq!(table.signal_targets(10, 11, 15, info), Err(EPERM));
+    assert_eq!(table.signal_thread(11, None, 15, info), Err(EPERM));
+    assert!(table.signal_thread(10, None, 15, info).is_ok());
 }
