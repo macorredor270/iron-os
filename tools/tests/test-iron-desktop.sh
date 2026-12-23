@@ -72,6 +72,15 @@ type_text() {
     monitor "$sock" "${cmds[@]}"
 }
 
+# Records the first step after which the desktop was no longer running. The
+# kernel logs "Desktop closed" for any exit, so before "Salir" it means death.
+alive() {
+    local dir="$1" step="$2"
+    if [[ ! -f "$dir/died" ]] && grep -aqE "Desktop closed|panic at " "$dir/serial.log"; then
+        echo "$step" >"$dir/died"
+    fi
+}
+
 run_case() {
     local arch="$1"; shift
     local dir="$WORK/$arch" sock="$WORK/$arch/mon.sock"
@@ -83,6 +92,7 @@ run_case() {
         done
         sleep 8
         monitor "$sock" "screendump $dir/desktop.ppm"
+        alive "$dir" "boot"
         # Menu button of the taskbar (bottom, y 736..764), then "Terminal".
         pointer_to "$sock" 20 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
@@ -91,9 +101,11 @@ run_case() {
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 6
         monitor "$sock" "screendump $dir/terminal.ppm"
+        alive "$dir" "opening the terminal"
         type_text "$sock" "echo hola"
         sleep 4
         monitor "$sock" "screendump $dir/echo.ppm"
+        alive "$dir" "typing in the terminal"
         # Ctrl-C must stop the foreground job (cat), not the shell: the
         # shell runs on a PTY, so `exit` afterwards ends it with status 0.
         type_text "$sock" "cat"
@@ -102,6 +114,7 @@ run_case() {
         sleep 3
         type_text "$sock" "exit"
         sleep 4
+        alive "$dir" "Ctrl-C and exit in the shell"
         # Menu, "Navegador".
         pointer_to "$sock" 20 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
@@ -110,6 +123,7 @@ run_case() {
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 8
         monitor "$sock" "screendump $dir/browser.ppm"
+        alive "$dir" "opening the browser"
         # Menu, "Imágenes": the picture folder, with
         # thumbnails of the sample images (PNG, JPEG, GIF, WebP and SVG).
         pointer_to "$sock" 20 740
@@ -119,6 +133,7 @@ run_case() {
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 10
         monitor "$sock" "screendump $dir/images.ppm"
+        alive "$dir" "opening the images"
         # "Salir" (x 958..1016, taskbar).
         pointer_to "$sock" 980 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
@@ -132,6 +147,11 @@ run_case() {
         -fw_cfg name=opt/iron/desktop,string=1 \
         -monitor "unix:$sock,server,nowait" >"$dir/serial.log" 2>&1 || true
     local ok=1 marker
+    if [[ -f "$dir/died" ]]; then
+        echo "FAIL [$arch]: the desktop process died (first seen after: $(<"$dir/died"))"
+        grep -a "panic at " "$dir/serial.log" | sed "s/^/[$arch] /" || true
+        ok=0
+    fi
     for marker in "starting /bin/iron-desktop" "iron-desktop: terminal 1: /bin/sh (pid" ", pty)" \
         "iron-desktop: terminal 1: la shell ha terminado (código 0)" "Desktop closed: text console"; do
         grep -aqF "$marker" "$dir/serial.log" || { echo "FAIL [$arch]: missing '$marker'"; ok=0; }

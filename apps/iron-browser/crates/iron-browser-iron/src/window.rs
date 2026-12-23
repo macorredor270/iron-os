@@ -206,7 +206,12 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
     let mut chords = Chords::default();
     let mut buttons = 0u8;
     loop {
-        let mut fds = [
+        // Timers and sockets of the page, as in the text browser.
+        let busy = gui.browser.tick(loader);
+        if busy {
+            screen.show(&mut gui, &mut canvas);
+        }
+        let mut fds = Vec::from([
             sys::PollFd {
                 fd: 0,
                 events: sys::POLLIN,
@@ -217,8 +222,13 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
                 events: sys::POLLIN,
                 revents: 0,
             },
-        ];
-        if sys::ppoll(&mut fds, None).is_err() {
+        ]);
+        fds.extend(loader.socket_fds().map(|(fd, write)| sys::PollFd {
+            fd: fd as i32,
+            events: if write { sys::POLLOUT } else { sys::POLLIN },
+            revents: 0,
+        }));
+        if sys::ppoll(&mut fds, loader.wait_limit(busy)).is_err() {
             continue;
         }
         let mut events = Vec::new();
@@ -276,12 +286,16 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
                 events.push(Event::Move(px, py));
             }
         }
+        // A wake-up for the page alone draws nothing here.
+        let input = !events.is_empty();
         for ev in events {
             if !gui.handle(ev, loader) {
                 return Ok(0);
             }
         }
-        screen.show(&mut gui, &mut canvas);
+        if input {
+            screen.show(&mut gui, &mut canvas);
+        }
     }
     Ok(0)
 }
