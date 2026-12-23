@@ -49,6 +49,9 @@ pub enum DisplayItem {
     /// `ClipEnd` (`overflow: hidden`).
     Clip {
         rect: Rect,
+        /// Below 255 the items up to the matching `ClipEnd` are an `opacity`
+        /// group, blended as a whole.
+        alpha: u8,
     },
     /// Ends the innermost `Clip`.
     ClipEnd,
@@ -105,7 +108,7 @@ impl DisplayItem {
                 *x += dx;
                 *y += dy;
             }
-            DisplayItem::Clip { rect } => {
+            DisplayItem::Clip { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
             }
@@ -167,27 +170,70 @@ fn push_fragment(list: &mut Vec<DisplayItem>, f: &TextFragment, images: Images<'
     }
 }
 
-fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alpha: u8) {
-    // `opacity` multiplies down the tree; fully transparent boxes vanish.
-    let alpha = (u16::from(alpha) * u16::from(b.style.opacity) / 255) as u8;
+fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
+    // Fully transparent boxes vanish.
+    let alpha = b.style.opacity;
     if alpha == 0 {
         return;
     }
+    if alpha < 255 {
+        list.push(DisplayItem::Clip {
+            rect: ink(b),
+            alpha,
+        });
+    }
     if b.style.visible {
-        paint_own(list, b, images, alpha);
+        paint_own(list, b, images);
     }
     let clip = b.style.clips;
     if clip {
         list.push(DisplayItem::Clip {
             rect: b.padding_box(),
+            alpha: 255,
         });
     }
     for child in b.paint_order() {
-        paint_box(list, child, images, alpha);
+        paint_box(list, child, images);
     }
     if clip {
         list.push(DisplayItem::ClipEnd);
     }
+    if alpha < 255 {
+        list.push(DisplayItem::ClipEnd);
+    }
+}
+
+/// The smallest rectangle holding everything the subtree of `b` paints.
+fn ink(b: &LayoutBox) -> Rect {
+    let union = |a: Rect, c: Rect| {
+        let (x, y) = (a.x.min(c.x), a.y.min(c.y));
+        Rect {
+            x,
+            y,
+            w: (a.x + a.w).max(c.x + c.w) - x,
+            h: (a.y + a.h).max(c.y + c.h) - y,
+        }
+    };
+    let own = b.border_box();
+    // Room for shadows and for glyphs that overhang their fragment.
+    let spread = b.style.shadow.map_or(2, |s| {
+        2 + s.blur.abs() + s.spread.abs() + s.dx.abs() + s.dy.abs()
+    });
+    let mut all = Rect {
+        x: own.x - spread,
+        y: own.y - spread,
+        w: own.w + 2 * spread,
+        h: own.h + 2 * spread,
+    };
+    for line in &b.lines {
+        for f in &line.fragments {
+            all = union(all, f.rect);
+        }
+    }
+    if let Some(Marker::Text(f)) = &b.marker {
+        all = union(all, f.rect);
+    }
+    b.children.iter().map(ink).fold(all, union)
 }
 
 /// Color of `g` at pixel (`x`, `y`) of `rect`.
@@ -236,24 +282,8 @@ fn mix(a: (Color, i32), b: (Color, i32), at: i32) -> Color {
     }
 }
 
-fn faded(gradient: Option<Gradient>, alpha: u8) -> Option<Gradient> {
-    gradient.map(|mut g| {
-        for stop in &mut g.stops {
-            stop.0 = fade(stop.0, alpha);
-        }
-        g
-    })
-}
-
-fn fade(c: Color, alpha: u8) -> Color {
-    Color {
-        a: (u16::from(c.a) * u16::from(alpha) / 255) as u8,
-        ..c
-    }
-}
-
 /// Background, borders, marker and text of one box.
-fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alpha: u8) {
+fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>) {
     let bb = b.border_box();
     let radius = b
         .style
@@ -262,7 +292,7 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         .unwrap_or(0)
         .min(bb.w.min(bb.h) / 2);
     if let Some(shadow) = b.style.shadow {
-        let color = fade(shadow.color, alpha);
+        let color = shadow.color;
         if color.a > 0 && bb.w > 0 && bb.h > 0 {
             list.push(DisplayItem::Shadow {
                 rect: Rect {
@@ -283,9 +313,9 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         let widths = [e.top, e.right, e.bottom, e.left];
         let side = (0..4).max_by_key(|&i| widths[i]).unwrap_or(0);
         let border = widths[side];
-        let border_color = fade(b.style.border[side].color.unwrap_or(b.style.color), alpha);
-        let fill = fade(b.style.background, alpha);
-        let gradient = faded(b.style.gradient, alpha);
+        let border_color = b.style.border[side].color.unwrap_or(b.style.color);
+        let fill = b.style.background;
+        let gradient = b.style.gradient;
         if !fill.is_transparent()
             || gradient.is_some()
             || (border > 0 && !border_color.is_transparent())
@@ -302,8 +332,8 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         paint_content(list, b, images);
         return;
     }
-    push_rect(list, bb, fade(b.style.background, alpha));
-    if let Some(gradient) = faded(b.style.gradient, alpha) {
+    push_rect(list, bb, b.style.background);
+    if let Some(gradient) = b.style.gradient {
         list.push(DisplayItem::RoundRect {
             rect: bb,
             radius: 0,
@@ -314,7 +344,7 @@ fn paint_own(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
         });
     }
     let e = b.border;
-    let c = |i: usize| fade(b.style.border[i].color.unwrap_or(b.style.color), alpha);
+    let c = |i: usize| b.style.border[i].color.unwrap_or(b.style.color);
     push_rect(
         list,
         Rect {
@@ -363,6 +393,7 @@ fn paint_content(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>)
     if clip {
         list.push(DisplayItem::Clip {
             rect: b.padding_box(),
+            alpha: 255,
         });
     }
     match &b.marker {
@@ -416,7 +447,7 @@ pub fn build_display_list_with_images(layout: &Layout, images: Images<'_>) -> Ve
         canvas_background(layout),
     );
     if let Some(root) = &layout.root {
-        paint_box(&mut list, root, images, 255);
+        paint_box(&mut list, root, images);
     }
     list
 }
@@ -426,7 +457,7 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
     let mut out = String::new();
     for item in list {
         match item {
-            DisplayItem::Clip { rect } => out.push_str(&format!(
+            DisplayItem::Clip { rect, .. } => out.push_str(&format!(
                 "clip x={} y={} w={} h={}\n",
                 rect.x, rect.y, rect.w, rect.h
             )),
@@ -572,6 +603,8 @@ pub struct Canvas {
     /// Open clips, so `Clip`/`ClipEnd` work even when each item is painted
     /// with its own `paint` call (the graphical interfaces do that).
     clips: Vec<Rect>,
+    /// Open opacity groups: the pixels underneath, to blend with at the end.
+    groups: Vec<Option<(Rect, Vec<u8>, u8)>>,
 }
 
 /// Canvases are equal when their pixels are (the glyph cache does not count).
@@ -601,6 +634,7 @@ impl Canvas {
             glyphs: BTreeMap::new(),
             clip: None,
             clips: Vec::new(),
+            groups: Vec::new(),
         })
     }
 
@@ -922,10 +956,52 @@ impl Canvas {
         }
     }
 
+    /// Keeps the visible pixels under an opacity group. Painting then goes to
+    /// the canvas as usual and [`Canvas::end_group`] mixes the two, which is
+    /// the same as compositing an offscreen layer.
+    fn begin_group(&mut self, rect: Rect, alpha: u8) {
+        let canvas = Rect {
+            x: 0,
+            y: 0,
+            w: self.width as i32,
+            h: self.height as i32,
+        };
+        let mut visible = intersect(canvas, rect);
+        if let Some(clip) = self.clip {
+            visible = intersect(visible, clip);
+        }
+        // Nesting is bounded so memory is at most 8 canvases.
+        let open = self.groups.iter().flatten().count();
+        let saved = (alpha < 255 && open < 8 && visible.w > 0 && visible.h > 0).then(|| {
+            let mut under = Vec::with_capacity(visible.w as usize * visible.h as usize * 3);
+            for y in visible.y..visible.y + visible.h {
+                let from = (y as usize * self.width + visible.x as usize) * 3;
+                under.extend_from_slice(&self.pixels[from..from + visible.w as usize * 3]);
+            }
+            (visible, under, alpha)
+        });
+        self.groups.push(saved);
+    }
+
+    fn end_group(&mut self) {
+        let Some(Some((rect, under, alpha))) = self.groups.pop() else {
+            return;
+        };
+        let a = u32::from(alpha);
+        let row = rect.w as usize * 3;
+        for (y, saved) in (rect.y..).zip(under.chunks_exact(row)) {
+            let from = (y as usize * self.width + rect.x as usize) * 3;
+            for (now, &below) in self.pixels[from..from + row].iter_mut().zip(saved) {
+                *now = ((u32::from(*now) * a + u32::from(below) * (255 - a)) / 255) as u8;
+            }
+        }
+    }
+
     pub fn paint(&mut self, list: &[DisplayItem]) {
         for item in list {
             match item {
-                DisplayItem::Clip { rect } => {
+                DisplayItem::Clip { rect, alpha } => {
+                    self.begin_group(*rect, *alpha);
                     let clipped = match self.clip {
                         Some(current) => intersect(current, *rect),
                         None => *rect,
@@ -934,6 +1010,7 @@ impl Canvas {
                     self.clip = Some(clipped);
                 }
                 DisplayItem::ClipEnd => {
+                    self.end_group();
                     self.clips.pop();
                     self.clip = self.clips.last().copied();
                 }
@@ -1142,6 +1219,24 @@ mod tests {
         assert_eq!(c.pixel(1, 2), [255, 0, 0]);
         assert_eq!(c.pixel(3, 2), [255, 255, 255]);
         assert_eq!(c.pixel(1, 0), [255, 255, 255]);
+    }
+
+    #[test]
+    fn a_group_blends_once_where_its_items_overlap() {
+        let mut c = Canvas::new(4, 4, Color::WHITE).unwrap();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+        };
+        c.paint(&[
+            DisplayItem::Clip { rect, alpha: 128 },
+            DisplayItem::Rect { rect, color: RED },
+            DisplayItem::Rect { rect, color: RED },
+            DisplayItem::ClipEnd,
+        ]);
+        assert_eq!(c.pixel(1, 1), [255, 127, 127]);
     }
 
     #[test]
@@ -1379,6 +1474,7 @@ mod tests {
                     w: 5,
                     h: 5,
                 },
+                alpha: 255,
             },
             DisplayItem::Rect {
                 rect: Rect {
@@ -1407,6 +1503,7 @@ mod tests {
                 w: 5,
                 h: 5,
             },
+            alpha: 255,
         }]);
         c.paint(&[DisplayItem::Rect {
             rect: Rect {
@@ -1427,6 +1524,7 @@ mod tests {
         let mut c = Canvas::new(20, 20, Color::WHITE).unwrap();
         let clip = |x, y, w, h| DisplayItem::Clip {
             rect: Rect { x, y, w, h },
+            alpha: 255,
         };
         c.paint(&[
             clip(0, 0, 10, 10),
