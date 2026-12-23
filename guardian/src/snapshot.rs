@@ -9,15 +9,16 @@
 //! header   magic "IRONSNP1", version u32, sequence u32, payload sectors u32,
 //!          @32 sha256(payload), @64 sha256(header bytes 0..64)
 //! payload  one sector with the MBR partition table, then records: a sector
-//!          {lba u64, sectors u32} followed by that many sectors. Zero blocks
-//!          of a partition are not stored.
+//!          {lba u64, sectors u32, packed bytes u32} followed by the data, LZ
+//!          compressed unless packed is 0. Zero blocks are not stored.
 //! ```
 //!
-//! shortcut: about 6 MiB of non-zero data per snapshot (what is free in the
-//! zone); larger data needs compression or a bigger kernel-protected area.
+//! shortcut: about 6 MiB of compressed data per snapshot (what is free in the
+//! zone); more needs a bigger kernel-protected area.
 
 use crate::console::{put_dec, puts};
 use crate::disk::{self, SECTOR};
+use crate::lz;
 use crate::store::{self, SLOT_SECTORS, SYSTEM_LBA, SYSTEM_MAGIC, ZONE_LBA, ZONE_MAGIC};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -68,12 +69,24 @@ fn regions(table: &[u8]) -> Result<Vec<(u64, u64)>> {
     Ok(regions)
 }
 
-fn record(emit: &mut Sink, lba: u64, data: &[u8]) -> Result<()> {
-    let mut head = [0u8; SECTOR];
-    head[..8].copy_from_slice(&lba.to_le_bytes());
-    head[8..12].copy_from_slice(&((data.len() / SECTOR) as u32).to_le_bytes());
-    emit(&head)?;
-    emit(data)
+fn record(emit: &mut Sink, mut lba: u64, data: &[u8]) -> Result<()> {
+    for chunk in data.chunks(CHUNK as usize * SECTOR) {
+        let count = chunk.len() / SECTOR;
+        let mut packed = lz::compress(chunk);
+        let length = packed.len();
+        packed.resize(length.div_ceil(SECTOR) * SECTOR, 0);
+        let smaller = packed.len() < chunk.len();
+        let mut head = [0u8; SECTOR];
+        head[..8].copy_from_slice(&lba.to_le_bytes());
+        head[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+        if smaller {
+            head[12..16].copy_from_slice(&(length as u32).to_le_bytes());
+        }
+        emit(&head)?;
+        emit(if smaller { &packed } else { chunk })?;
+        lba += count as u64;
+    }
+    Ok(())
 }
 
 /// Produces the payload of a snapshot of the current disk.
@@ -282,29 +295,45 @@ pub fn restore(sequence: u32) -> Result<()> {
     }
 
     let mut table = [0u8; SECTOR];
+    let mut stored = vec![0u8; CHUNK as usize * SECTOR];
     let mut at = 1;
     while at < found.sectors {
         let mut head = [0u8; SECTOR];
         disk::read(base + at, &mut head)?;
         let lba = u64::from_le_bytes(head[..8].try_into().unwrap());
         let count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as u64;
+        let packed = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
         at += 1;
-        if lba < SYSTEM_LBA || lba + count > disk::sectors() || at + count > found.sectors {
+        let size = if packed == 0 {
+            count
+        } else {
+            (packed as u64).div_ceil(SECTOR as u64)
+        };
+        if lba < SYSTEM_LBA
+            || count > CHUNK
+            || size > CHUNK
+            || lba + count > disk::sectors()
+            || at + size > found.sectors
+        {
             return Err("invalid record in the snapshot");
+        }
+        let data = &mut buffer[..count as usize * SECTOR];
+        let input = &mut stored[..size as usize * SECTOR];
+        disk::read(base + at, input)?;
+        if packed == 0 {
+            data.copy_from_slice(input);
+        } else if !lz::decompress(&input[..packed], data) {
+            return Err("invalid compressed data in the snapshot");
         }
         if lba == SYSTEM_LBA {
             // The system table goes last, once its kernels are in place.
-            disk::read(base + at, &mut table)?;
+            table.copy_from_slice(&data[..SECTOR]);
         } else {
-            for done in (0..count).step_by(CHUNK as usize) {
-                let length = CHUNK.min(count - done) as usize * SECTOR;
-                disk::read(base + at + done, &mut buffer[..length])?;
-                disk::write(lba + done, &buffer[..length])?;
-            }
+            disk::write(lba, data)?;
         }
-        at += count;
+        at += size;
     }
-    drop(buffer);
+    drop((buffer, stored));
 
     let zone = store::read_table(ZONE_LBA, ZONE_MAGIC)?;
     for entry in store::parse_table(&table, SYSTEM_MAGIC)? {

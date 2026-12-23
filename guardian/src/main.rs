@@ -13,6 +13,7 @@ extern crate alloc;
 mod console;
 mod disk;
 mod launch;
+mod lz;
 mod rescue;
 mod snapshot;
 mod store;
