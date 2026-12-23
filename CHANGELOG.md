@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **Hardware real sin BIOS clásica (sin probar).** ACPI se lee tras `mm::init` (tablas sobre 4 GiB y registro de reinicio en memoria); la consola del framebuffer del cargador arranca antes para ver fallos sin puerto serie; framebuffer con write-combining (PAT); las entradas del IOAPIC que deje el firmware se enmascaran; si el PIT no avanza, el temporizador se calibra con el temporizador ACPI; al apagar el VFS rechaza cambios antes del guardado final; entrada GRUB-EFI gráfica aparte (`tools/multiboot2-gfx.py`).
+
 - **Apagado y reinicio (sin probar en QEMU).** `reboot(2)` con los números mágicos de Linux (denegado en el sandbox) y los comandos `poweroff` y `reboot`. x86: lector ACPI propio (`kernel/src/power.rs`), reinicio por registro FADT, controlador de teclado o triple fallo; AArch64: PSCI. En x86-64 antes se guarda `/mnt`, se vacía la caché y se bloquean las escrituras; si falla, no se apaga. Además, Guardian verifica A20, la entrada x86-32 comprueba la firma de arranque y los build fallan si el disco no coincide con el CRC.
 
 - **Cargador BIOS reforzado.** Reintentos con reinicio de disco, CS normalizado, A20 comprobada con alternativas, mapa E820 validado, códigos de error `IRON En` y CRC-32 de la imagen antes del salto (detecta corrupción; no es arranque seguro). El kernel sigue en LBA 1; la segunda etapa (2 sectores) va justo después. La entrada x86-64 comprueba la firma de arranque, CPUID y modo largo. Configuración `limine.conf` y pruebas de encadenado con GRUB y Limine (escritas, sin ejecutar). Guardian puede arrancar un ELF Multiboot2 desde sectores del disco (`boot lba S N`, sin verificación).
