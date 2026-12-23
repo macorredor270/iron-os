@@ -110,7 +110,7 @@ pub struct VfsLoader {
 
 impl VfsLoader {
     /// Descriptors to wait on for WebSocket data.
-    fn socket_fds(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn socket_fds(&self) -> impl Iterator<Item = usize> + '_ {
         self.sockets
             .iter()
             .filter_map(|(_, s)| s.connection().map(net::Sock::fd))

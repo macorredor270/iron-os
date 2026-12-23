@@ -9,6 +9,7 @@ All notable changes to IRON OS. Dates are UTC.
 - **IRON Browser: datos binarios, eventos y observadores.** `ArrayBuffer`, los arrays tipados (incluidos `BigInt64Array`/`BigUint64Array`) y `DataView` comparten bytes y comprueban los límites; `addEventListener` admite captura, `once`, `passive` y `AbortSignal`, y funcionan `stopPropagation`/`stopImmediatePropagation`; `MutationObserver` entrega los cambios como microtareas.
 
 ### Security
+- Networking: TCP connections and their unread data are capped; TIME_WAIT kept up to 30 s and 128 entries; delayed ACK.
 - Networking: WebSocket wired into both browser front ends; X25519 secret erased; TCP window scaling (RFC 7323, 256 KiB) and NewReno partial-ACK recovery.
 - Networking: constant-time ECDHE over P-256/P-384 via HelloRetryRequest; non-blocking WebSocket answer, binary send and bufferedAmount; TCP congestion control and patient zero-window probing; DHCP lease renewal and expiry.
 
