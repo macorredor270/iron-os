@@ -107,6 +107,24 @@ enum Level {
 type Rank = (Level, u32, Specificity, usize);
 type Matched<'a> = Vec<(Rank, &'a Declaration)>;
 
+/// Whether `<meta name="color-scheme">` offers only the dark scheme; the CSS
+/// property of the root still has the last word.
+fn meta_dark(doc: &Document) -> bool {
+    doc.descendants(Document::ROOT)
+        .into_iter()
+        .filter_map(|node| doc.element(node))
+        .find(|e| {
+            e.tag == "meta"
+                && e.attr("name")
+                    .is_some_and(|n| n.eq_ignore_ascii_case("color-scheme"))
+        })
+        .and_then(|e| e.attr("content"))
+        .is_some_and(|c| {
+            let offers = |s| c.split_whitespace().any(|w| w.eq_ignore_ascii_case(s));
+            offers("dark") && !offers("light")
+        })
+}
+
 /// Text of every `<style>` element, in document order, and of `<link>`, where
 /// the browser puts the sheet it downloaded.
 pub fn collect_author_css(doc: &Document) -> String {
@@ -359,13 +377,19 @@ impl Context<'_> {
         urls: &mut BTreeMap<u32, String>,
     ) -> ComputedStyle {
         let mut style = ComputedStyle::inherit_from(self.parent);
-        // Font size and colour first: the rest is worked out from them.
-        for first_pass in [true, false] {
+        // The scheme, then font size and colour: the rest is worked out from them.
+        for pass in 0..3 {
+            let first_pass = pass < 2;
             for (at, (_, d)) in matched.iter().enumerate() {
                 let name = d.name.as_str();
-                let early = matches!(name, "color-scheme" | "font-size" | "color");
-                let both = matches!(name, "font" | "all");
-                if (early != first_pass && !both) || name.starts_with("--") || !is_known(name) {
+                let due = match name {
+                    "color-scheme" => pass == 0,
+                    "font-size" | "color" => pass == 1,
+                    "font" => pass > 0,
+                    "all" => true,
+                    _ => pass == 2,
+                };
+                if !due || name.starts_with("--") || !is_known(name) {
                     continue;
                 }
                 let Some(value) = self.compute(&style, name, &d.value, first_pass) else {
@@ -402,7 +426,7 @@ impl Context<'_> {
                     }
                     apply(&mut style, self.parent, name, &value);
                 }
-                if both && !first_pass {
+                if pass == 2 && matches!(name, "font" | "all") {
                     (style.font_size, style.color, style.dark) = first;
                 }
             }
@@ -499,7 +523,8 @@ pub fn cascade_sized(
         custom: alloc::vec![Rc::clone(&base); doc.len()],
         uses_containers: false,
     };
-    let default = Style::default();
+    let mut default = Style::default();
+    Rc::make_mut(&mut default).dark = meta_dark(doc);
     for node in doc.descendants(Document::ROOT) {
         let Some(element) = doc.element(node) else {
             continue;
@@ -672,5 +697,20 @@ fn note_images(
                 used.entry(key).or_insert_with(|| url.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scheme_tests {
+    use super::*;
+
+    #[test]
+    fn color_scheme_applies_before_color() {
+        let doc = iron_html::parse("<p style='color: light-dark(#000, #fff); color-scheme: dark'>");
+        let styles = cascade(&doc, &Stylesheet::default(), &[]);
+        let p = doc
+            .descendants(Document::ROOT)
+            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "p"));
+        assert_eq!(styles.get(p.unwrap()).unwrap().color.r, 255);
     }
 }

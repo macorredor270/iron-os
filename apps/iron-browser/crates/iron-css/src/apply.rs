@@ -8,8 +8,8 @@ use crate::animation;
 use crate::background::{apply_layers, parse_position};
 use crate::color::{Color, parse_color};
 use crate::grid::{
-    MAX_TRACKS, area_name, parse_grid_area, parse_grid_areas, parse_grid_placement,
-    parse_grid_tracks,
+    MAX_TRACKS, area_name, line_names, parse_grid_area, parse_grid_areas, parse_grid_placement,
+    parse_grid_tracks, parse_named_placement,
 };
 use crate::style::{
     Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, ObjectFit,
@@ -80,6 +80,14 @@ fn border_style(word: &str) -> Option<bool> {
     }
 }
 
+fn border_dash(word: &str) -> u8 {
+    match word.to_ascii_lowercase().as_str() {
+        "dashed" => 3,
+        "dotted" => 1,
+        _ => 0,
+    }
+}
+
 fn apply_sides(style: &mut ComputedStyle, name: &str, value: &str, em: i32) -> Option<()> {
     let (group, sides, part) = box_sides(name)?;
     let words = words(value);
@@ -104,9 +112,13 @@ fn apply_sides(style: &mut ComputedStyle, name: &str, value: &str, em: i32) -> O
             }
         }
         "style" => {
-            let styles = words.iter().map(|w| border_style(w)).collect();
-            for (&side, visible) in sides.iter().zip(spread(styles, sides)?) {
+            let styles = words
+                .iter()
+                .map(|w| border_style(w).map(|v| (v, border_dash(w))))
+                .collect();
+            for (&side, (visible, dash)) in sides.iter().zip(spread(styles, sides)?) {
                 style.border[side].visible = visible;
+                style.border[side].dash = dash;
             }
         }
         "color" => {
@@ -120,10 +132,12 @@ fn apply_sides(style: &mut ComputedStyle, name: &str, value: &str, em: i32) -> O
                 width: 3,
                 visible: false,
                 color: None,
+                dash: 0,
             };
             for w in words {
                 if let Some(visible) = border_style(w) {
                     own.visible = visible;
+                    own.dash = border_dash(w);
                 } else if let Some(width) = border_width(w, em) {
                     own.width = width;
                 } else {
@@ -344,31 +358,39 @@ pub(crate) fn scaled(size: i32, factor: i32) -> i32 {
     round_milli(i64::from(size) * i64::from(factor))
 }
 
-/// The first shadow outside the box that can be seen.
-// shortcut: one shadow is kept; `inset` ones are not painted.
-fn parse_shadow(value: &str, em: i32) -> Option<BoxShadow> {
-    split_outside(value, |c| c == ',')
+/// The shadows that can be seen, topmost first.
+fn parse_shadows(value: &str, em: i32) -> Option<Rc<Vec<BoxShadow>>> {
+    let shadows: Vec<BoxShadow> = split_outside(value, |c| c == ',')
         .into_iter()
-        .find_map(|item| {
+        // A page cannot ask for more paint than this per box.
+        .take(8)
+        .filter_map(|item| {
             let mut color = Color::BLACK;
+            let mut inset = false;
             let mut lengths = Vec::new();
             for word in words(item) {
-                if let Some(Length::Px(px)) = parse_length(word, em, false) {
+                if word.eq_ignore_ascii_case("inset") {
+                    inset = true;
+                } else if let Some(Length::Px(px)) = parse_length(word, em, false) {
                     lengths.push(px);
                 } else {
                     color = parse_color(word)?;
                 }
             }
-            let at = |i: usize| lengths.get(i).copied().unwrap_or(0);
+            let at = |i: usize| lengths.get(i).copied().unwrap_or(0).clamp(-10_000, 10_000);
             let shadow = BoxShadow {
                 dx: at(0),
                 dy: at(1),
                 blur: at(2).max(0),
                 spread: at(3),
                 color,
+                inset,
             };
-            (color.a > 0 && lengths.len() >= 2 && lengths.iter().any(|&l| l != 0)).then_some(shadow)
+            let seen = color.a > 0 && lengths.len() >= 2 && lengths.iter().any(|&l| l != 0);
+            seen.then_some(shadow)
         })
+        .collect();
+    (!shadows.is_empty()).then(|| Rc::new(shadows))
 }
 
 /// The translation and scale of a `transform`; `None` when it is invalid.
@@ -436,6 +458,7 @@ fn set_rows(style: &mut ComputedStyle, value: &str, em: i32) {
     let (tracks, _) = parse_grid_tracks(value, em);
     let count = tracks.len().min(MAX_TRACKS);
     let grid = style.grid_mut();
+    grid.row_lines = line_names(value, em);
     grid.rows = [GridTrack::AUTO; MAX_TRACKS];
     grid.rows[..count].copy_from_slice(&tracks[..count]);
     grid.row_count = (count as u8).max(grid.area_rows);
@@ -446,6 +469,7 @@ fn set_columns(style: &mut ComputedStyle, value: &str, em: i32) {
     let count = tracks.len().min(MAX_TRACKS);
     let grid = style.grid_mut();
     grid.auto_repeat = auto;
+    grid.column_lines = line_names(value, em);
     grid.columns = [GridTrack::AUTO; MAX_TRACKS];
     grid.columns[..count].copy_from_slice(&tracks[..count]);
     grid.column_count = (count as u8).max(grid.area_cols);
@@ -544,7 +568,9 @@ pub(crate) const KNOWN: &[&str] = &[
     "gap",
     "grid",
     "grid-area",
+    "grid-auto-columns",
     "grid-auto-flow",
+    "grid-auto-rows",
     "grid-column",
     "grid-column-end",
     "grid-column-gap",
@@ -684,9 +710,22 @@ fn set(
         "grid-template-areas" => set_areas(style, value),
         "grid-template" | "grid" => set_template(style, value, em),
         "grid-column" => {
-            (style.grid_column_start, style.grid_column_span) = parse_grid_placement(lower)?;
+            let ((start, span), names) = parse_named_placement(lower)?;
+            (style.grid_column_start, style.grid_column_span) = (start, span);
+            style.grid_named[2..].copy_from_slice(&names);
         }
-        "grid-row" => (style.grid_row_start, style.grid_row_span) = parse_grid_placement(lower)?,
+        "grid-row" => {
+            let ((start, span), names) = parse_named_placement(lower)?;
+            (style.grid_row_start, style.grid_row_span) = (start, span);
+            style.grid_named[..2].copy_from_slice(&names);
+        }
+        "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end"
+            if area_name(lower).is_some() =>
+        {
+            let axis = if name.starts_with("grid-row") { 0 } else { 2 };
+            let side = usize::from(name.ends_with("-end"));
+            style.grid_named[axis + side] = area_name(lower)?;
+        }
         "grid-column-start" | "grid-row-start" => {
             let (start, span) = parse_grid_placement(lower)?;
             let (at, length) = if name == "grid-row-start" {
@@ -717,15 +756,22 @@ fn set(
                 (_, None) => return None,
             };
         }
-        "grid-auto-flow" => style.grid_flow_column = list.contains(&"column"),
+        "grid-auto-flow" => {
+            style.grid_flow_column = list.contains(&"column");
+            style.grid_flow_dense = list.contains(&"dense");
+        }
+        "grid-auto-columns" => style.grid_mut().auto_columns = parse_grid_tracks(value, em).0,
+        "grid-auto-rows" => style.grid_mut().auto_rows = parse_grid_tracks(value, em).0,
         "grid-area" => {
             if let Some(hash) = area_name(value) {
                 style.grid_area_name = hash;
+                style.grid_named = [hash; 4];
             } else {
                 let (row, column) = parse_grid_area(lower)?;
                 (style.grid_row_start, style.grid_row_span) = row;
                 (style.grid_column_start, style.grid_column_span) = column;
                 style.grid_area_name = 0;
+                style.grid_named = [0; 4];
             }
         }
         "color" => style.color = parse_color(value)?,
@@ -787,7 +833,7 @@ fn set(
             style.weight = font_weight(value, parent.weight)?;
             style.bold = style.weight >= 600;
         }
-        "box-shadow" => style.shadow = parse_shadow(value, em),
+        "box-shadow" => style.shadows = parse_shadows(value, em),
         "object-fit" => {
             style.object_fit = match lower {
                 "fill" => ObjectFit::Fill,
@@ -1126,17 +1172,28 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "bottom" => style.offsets[2] = source.offsets[2],
         "left" => style.offsets[3] = source.offsets[3],
         "z-index" => copy!(z_index),
-        "grid-auto-flow" => copy!(grid_flow_column),
+        "grid-auto-flow" => copy!(grid_flow_column, grid_flow_dense),
+        "grid-auto-columns" => {
+            let tracks = source.grid().auto_columns.clone();
+            style.grid_mut().auto_columns = tracks;
+        }
+        "grid-auto-rows" => {
+            let tracks = source.grid().auto_rows.clone();
+            style.grid_mut().auto_rows = tracks;
+        }
         "grid-area" => copy!(
             grid_row_start,
             grid_row_span,
             grid_column_start,
             grid_column_span,
-            grid_area_name
+            grid_area_name,
+            grid_named
         ),
-        "grid-row" | "grid-row-start" | "grid-row-end" => copy!(grid_row_start, grid_row_span),
+        "grid-row" | "grid-row-start" | "grid-row-end" => {
+            copy!(grid_row_start, grid_row_span, grid_named)
+        }
         "grid-column" | "grid-column-start" | "grid-column-end" => {
-            copy!(grid_column_start, grid_column_span)
+            copy!(grid_column_start, grid_column_span, grid_named)
         }
         "grid-template" | "grid" => copy!(grid_template),
         "grid-template-columns" => {
@@ -1211,7 +1268,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "object-position" => copy!(object_position),
         "order" => copy!(order),
         "box-sizing" => copy!(border_box),
-        "box-shadow" => copy!(shadow),
+        "box-shadow" => style.shadows = source.shadows.clone(),
         "text-overflow" => copy!(ellipsis),
         "container" => copy!(container, container_names),
         "container-type" => copy!(container),

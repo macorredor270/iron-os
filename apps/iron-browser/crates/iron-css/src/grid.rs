@@ -116,6 +116,53 @@ pub(crate) fn parse_grid_tracks(value: &str, em: i32) -> (Vec<GridTrack>, Option
     (tracks, None)
 }
 
+/// `[name]` line names as (hash, 1-based line, side): 0 is the name as written,
+/// 1 and 2 are `name` for a line written `name-start` or `name-end`.
+// shortcut: names inside `repeat()` are dropped.
+pub(crate) fn line_names(value: &str, em: i32) -> Vec<(u32, u8, u8)> {
+    let mut names = Vec::new();
+    let mut at = 0;
+    while let Some(open) = value[at..].find('[').map(|i| at + i) {
+        let Some(close) = value[open..].find(']').map(|i| open + i) else {
+            break;
+        };
+        let before = &value[..open];
+        if before.matches('(').count() == before.matches(')').count() {
+            let line = parse_grid_tracks(before, em).0.len().min(MAX_TRACKS) as u8 + 1;
+            for name in value[open + 1..close].split_ascii_whitespace() {
+                if names.len() >= 4 * MAX_TRACKS {
+                    return names;
+                }
+                let name = name.to_ascii_lowercase();
+                names.push((hash(&name), line, 0));
+                for (side, suffix) in [(1, "-start"), (2, "-end")] {
+                    if let Some(base) = name.strip_suffix(suffix) {
+                        names.push((hash(base), line, side));
+                    }
+                }
+            }
+        }
+        at = close + 1;
+    }
+    names
+}
+
+/// `grid-column` / `grid-row` that may name lines: the numeric placement and
+/// the hashes of the start and end names (0 for none).
+pub(crate) fn parse_named_placement(value: &str) -> Option<((u8, u8), [u32; 2])> {
+    let (first, second) = match value.split_once('/') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (value.trim(), None),
+    };
+    let start = area_name(first);
+    // A lone name stands for both of its lines.
+    let end = second.map_or(start, area_name);
+    let first = if start.is_some() { "auto" } else { first };
+    let second = second.filter(|_| end.is_none());
+    let numbers = grid_pair(first, second)?;
+    Some((numbers, [start.unwrap_or(0), end.unwrap_or(0)]))
+}
+
 /// One side of `grid-column`/`grid-row`: a line, a span or `auto`.
 enum GridLine {
     Auto,

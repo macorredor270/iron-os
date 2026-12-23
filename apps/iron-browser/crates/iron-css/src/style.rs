@@ -29,7 +29,7 @@ impl GridTrack {
     };
 }
 
-/// `box-shadow`: one outer shadow, all lengths in pixels.
+/// One layer of `box-shadow`, all lengths in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoxShadow {
     pub dx: i32,
@@ -37,6 +37,7 @@ pub struct BoxShadow {
     pub blur: i32,
     pub spread: i32,
     pub color: Color,
+    pub inset: bool,
 }
 
 /// `object-fit`: how a replaced element fills its content box.
@@ -215,6 +216,8 @@ pub struct BorderSide {
     pub visible: bool,
     /// `None` = `currentColor`, resolved at the end of the cascade.
     pub color: Option<Color>,
+    /// `dashed` (3) or `dotted` (1) as dash length in widths; 0 is solid.
+    pub dash: u8,
 }
 
 impl BorderSide {
@@ -228,6 +231,7 @@ const BORDER_NONE: BorderSide = BorderSide {
     width: 3,
     visible: false,
     color: None,
+    dash: 0,
 };
 
 /// The explicit grid of a container: `grid-template-columns`, `-rows` and
@@ -250,6 +254,12 @@ pub struct GridTemplate {
     pub area_cells: [[u8; MAX_AREAS]; MAX_AREAS],
     pub area_rows: u8,
     pub area_cols: u8,
+    /// Named lines as (hash, line, side), see `line_names`.
+    pub column_lines: Vec<(u32, u8, u8)>,
+    pub row_lines: Vec<(u32, u8, u8)>,
+    /// `grid-auto-columns` / `-rows`: the sizes of implicit tracks.
+    pub auto_columns: Vec<GridTrack>,
+    pub auto_rows: Vec<GridTrack>,
 }
 
 impl GridTemplate {
@@ -264,6 +274,10 @@ impl GridTemplate {
         area_cells: [[0; MAX_AREAS]; MAX_AREAS],
         area_rows: 0,
         area_cols: 0,
+        column_lines: Vec::new(),
+        row_lines: Vec::new(),
+        auto_columns: Vec::new(),
+        auto_rows: Vec::new(),
     };
 }
 
@@ -302,8 +316,8 @@ pub struct ComputedStyle {
     pub height: Length,
     /// `object-fit` for replaced elements (`<img>`).
     pub object_fit: ObjectFit,
-    /// `box-shadow` (one outer shadow; `None` when there is none).
-    pub shadow: Option<BoxShadow>,
+    /// `box-shadow`, topmost first; `None` when there is none.
+    pub shadows: Option<Rc<Vec<BoxShadow>>>,
     /// `min-width`, `min-height`; `auto` when unset.
     pub min_size: [Length; 2],
     /// `max-width`, `max-height`; `auto` means `none`.
@@ -350,6 +364,9 @@ pub struct ComputedStyle {
     pub grid_flow_column: bool,
     /// `grid-area: <name>`: hash of the requested area (0: none).
     pub grid_area_name: u32,
+    /// Line names asked for: row start and end, column start and end.
+    pub grid_named: [u32; 4],
+    pub grid_flow_dense: bool,
     pub vertical_align: VerticalAlign,
     /// `border-spacing` in px (inherited; one value for both axes).
     pub border_spacing: i32,
@@ -448,7 +465,7 @@ impl ComputedStyle {
         width: Length::Auto,
         height: Length::Auto,
         object_fit: ObjectFit::Fill,
-        shadow: None,
+        shadows: None,
         min_size: [Length::Auto; 2],
         max_size: [Length::Auto; 2],
         aspect_ratio: None,
@@ -475,6 +492,8 @@ impl ComputedStyle {
         grid_row_span: 1,
         grid_flow_column: false,
         grid_area_name: 0,
+        grid_named: [0; 4],
+        grid_flow_dense: false,
         vertical_align: VerticalAlign::Baseline,
         border_spacing: 0,
         position: Position::Static,
