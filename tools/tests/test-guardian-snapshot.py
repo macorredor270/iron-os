@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import os
 import random
+import re
 import shutil
 import struct
 import sys
@@ -84,6 +85,8 @@ def main():
         try:
             run(machine, "snapshot create", "snapshot 1 created and verified")
             run(machine, "snapshot", "OK")
+            if not re.search(r"snapshot 1  20\d\d-\d\d-\d\d \d\d:\d\d", machine.text()):
+                raise AssertionError("snapshot listed without its date")
         finally:
             machine.close()
         print("PASS: snapshot created and verified")

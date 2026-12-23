@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! header   magic "IRONSNP1", version u32, sequence u32, payload sectors u32,
-//!          @32 sha256(payload), @64 sha256(header bytes 0..64)
+//!          @20 creation time, @32 sha256(payload), @64 sha256(header bytes 0..64)
 //! payload  one sector with the MBR partition table, then records: a sector
 //!          {lba u64, sectors u32, packed bytes u32} followed by the data, LZ
 //!          compressed unless packed is 0. Zero blocks are not stored.
@@ -16,7 +16,7 @@
 //! shortcut: about 6 MiB of compressed data per snapshot (what is free in the
 //! zone); more needs a bigger kernel-protected area.
 
-use crate::console::{put_dec, puts};
+use crate::console::{self, put_dec, put_hex_bytes, puts};
 use crate::disk::{self, SECTOR};
 use crate::lz;
 use crate::store::{self, SLOT_SECTORS, SYSTEM_LBA, SYSTEM_MAGIC, ZONE_LBA, ZONE_MAGIC};
@@ -43,6 +43,8 @@ type Sink<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
 struct Header {
     sequence: u32,
     sectors: u64,
+    /// Century, year, month, day, hour, minute in BCD.
+    time: [u8; 6],
     sha256: [u8; 32],
 }
 
@@ -151,6 +153,7 @@ fn header(slot: u64) -> Result<Header> {
     Ok(Header {
         sequence: u32::from_le_bytes(sector[12..16].try_into().unwrap()),
         sectors,
+        time: sector[20..26].try_into().unwrap(),
         sha256: sector[32..64].try_into().unwrap(),
     })
 }
@@ -195,6 +198,11 @@ pub fn list() {
             Ok(found) => {
                 puts("snapshot ");
                 put_dec(found.sequence as u64);
+                puts("  ");
+                for (index, byte) in found.time.iter().enumerate() {
+                    put_hex_bytes(&[*byte]);
+                    puts(["", "-", "-", " ", ":", ""][index]);
+                }
                 puts("  ");
                 put_dec(found.sectors / 2);
                 puts(" KiB  ");
@@ -266,6 +274,7 @@ pub fn create() -> Result<u32> {
     sector[8..12].copy_from_slice(&1u32.to_le_bytes());
     sector[12..16].copy_from_slice(&sequence.to_le_bytes());
     sector[16..20].copy_from_slice(&(written as u32).to_le_bytes());
+    sector[20..26].copy_from_slice(&console::clock());
     sector[32..64].copy_from_slice(&digest);
     let check = store::sha256(&sector[..64]);
     sector[64..96].copy_from_slice(&check);
