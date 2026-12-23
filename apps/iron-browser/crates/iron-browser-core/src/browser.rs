@@ -863,7 +863,7 @@ fn meta_refresh(dom: &Document) -> Option<String> {
 /// At most this many external sheets per page, each and all together under
 /// these sizes; the last `CSS_CACHE` sheets are kept for back/reload.
 const MAX_STYLESHEETS: usize = 64;
-const MAX_CSS_SHEET: usize = 1024 * 1024;
+const MAX_CSS_SHEET: usize = 4 << 20;
 const MAX_CSS_TOTAL: usize = 8 << 20;
 const CSS_CACHE: usize = 64;
 
@@ -1004,7 +1004,7 @@ pub struct Browser {
     pub url: String,
     pub page: TextPage,
     /// Parsed document and form state of the current page.
-    dom: Document,
+    pub dom: Document,
     pub forms: Vec<Form>,
     html: String,
     pub security: String,

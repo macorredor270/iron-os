@@ -282,12 +282,16 @@ pub(super) fn layout_table(
     let mut min = alloc::vec![0i32; ncols];
     let mut max = alloc::vec![0i32; ncols];
     let mut spanning = Vec::new();
+    // Columns whose cells give a length do not grow while others can.
+    let mut fixed = alloc::vec![false; ncols];
     for cells in &placed {
         for &(col, cell) in cells {
             let (lo, hi) = cell_widths(ctx, cell.node, depth + 2);
             if cell.colspan == 1 {
                 min[col] = min[col].max(lo);
                 max[col] = max[col].max(hi);
+                let style = ctx.styles.get(cell.node);
+                fixed[col] |= style.is_some_and(|s| matches!(s.width, Length::Px(_)));
             } else {
                 spanning.push((col, cell.colspan, lo, hi));
             }
@@ -324,16 +328,21 @@ pub(super) fn layout_table(
     if width >= total_max {
         cols.clone_from(&max);
         let extra = width - total_max;
-        let weight: i64 = max.iter().map(|&m| i64::from(m.max(1))).sum();
+        let all = fixed.iter().all(|&f| f);
+        let grows = |i: usize| all || !fixed[i];
+        let weight: i64 = (0..ncols)
+            .filter(|&i| grows(i))
+            .map(|i| i64::from(max[i].max(1)))
+            .sum();
         if extra > 0 && weight > 0 {
             let mut given = 0;
-            for i in 0..ncols {
+            for i in (0..ncols).filter(|&i| grows(i)) {
                 let share = (i64::from(extra) * i64::from(max[i].max(1)) / weight) as i32;
                 cols[i] += share;
                 given += share;
             }
-            if let Some(last) = cols.last_mut() {
-                *last += extra - given;
+            if let Some(last) = (0..ncols).rev().find(|&i| grows(i)) {
+                cols[last] += extra - given;
             }
         }
     } else if total_max > total_min {
