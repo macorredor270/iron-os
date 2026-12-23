@@ -754,6 +754,8 @@ pub enum Kind {
 
 // --- Stack state ---------------------------------------------------------------
 
+const ARP_MAX: usize = 64;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dhcp {
     Idle,
@@ -1085,8 +1087,7 @@ impl Stack {
                 let sip: Ip = p[14..18].try_into().unwrap();
                 let tip: Ip = p[24..28].try_into().unwrap();
                 if sip != [0; 4] {
-                    self.arp.retain(|(ip, _)| *ip != sip);
-                    self.arp.push((sip, smac));
+                    learn_arp(&mut self.arp, self.gateway, sip, smac);
                     // Flush packets waiting for this address.
                     let waiting: Vec<Vec<u8>> = {
                         let mut out = Vec::new();
@@ -2709,6 +2710,18 @@ pub fn start_mmio(slots: &[usize], hal: DmaHal, now_ms: fn() -> u64, log: fn(&st
     }
 }
 
+/// Inserts or refreshes an ARP entry; a full table drops its stalest one, but
+/// never the gateway, so a flood of claimed addresses cannot push it out.
+fn learn_arp(table: &mut Vec<(Ip, Mac)>, gateway: Ip, ip: Ip, mac: Mac) {
+    table.retain(|(a, _)| *a != ip);
+    if table.len() >= ARP_MAX
+        && let Some(i) = table.iter().position(|(a, _)| *a != gateway)
+    {
+        table.remove(i);
+    }
+    table.push((ip, mac));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2903,6 +2916,18 @@ mod tests {
         assert!(t.note_duplicate_ack());
         assert_eq!(t.dup_acks, 0);
         assert!(!t.note_duplicate_ack());
+    }
+
+    #[test]
+    fn arp_table_is_bounded_and_keeps_the_gateway() {
+        let gateway = [10, 0, 2, 2];
+        let mut table = Vec::new();
+        learn_arp(&mut table, gateway, gateway, [1; 6]);
+        for i in 0..=255 {
+            learn_arp(&mut table, gateway, [10, 0, 3, i], [2; 6]);
+        }
+        assert_eq!(table.len(), ARP_MAX);
+        assert!(table.contains(&(gateway, [1; 6])));
     }
 
     #[test]
