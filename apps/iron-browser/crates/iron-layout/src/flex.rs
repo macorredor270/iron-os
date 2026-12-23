@@ -46,6 +46,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         ..ComputedStyle::inherit_from(&style)
     };
     let paint = InlinePaint {
+        owner: 0,
         background: Color::TRANSPARENT,
         link: link_of(ctx, node),
     };

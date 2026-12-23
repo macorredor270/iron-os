@@ -29,11 +29,19 @@ pub(super) struct LineBuilder {
     lead: Vec<Edge>,
     /// The area covered by each positioned inline.
     anchors: Vec<(NodeId, Rect)>,
+    /// Inline elements with top or bottom borders still open: where each
+    /// starts on this line.
+    ruled: Vec<(i32, Rules, TextStyle)>,
+    /// Their finished pieces on this line.
+    segments: Vec<(i32, i32, Rules, TextStyle)>,
 }
+
+type Rules = [(i32, Color); 2];
 
 struct Edge {
     width: i32,
     anchor: Option<NodeId>,
+    rules: Option<Rules>,
     style: TextStyle,
 }
 
@@ -55,6 +63,8 @@ impl LineBuilder {
             hi: width,
             lead: Vec::new(),
             anchors: Vec::new(),
+            ruled: Vec::new(),
+            segments: Vec::new(),
         }
     }
 
@@ -91,12 +101,43 @@ impl LineBuilder {
         }
     }
 
+    /// Puts a laid out float beside the current line, or hands it back.
+    fn place_float(
+        &mut self,
+        mut bx: LayoutBox,
+        origin: (i32, i32),
+    ) -> Result<LayoutBox, LayoutBox> {
+        let mb = bx.margin_box();
+        self.make_room(mb.w);
+        if !self.fragments.is_empty() && self.x + mb.w > self.hi {
+            return Err(bx);
+        }
+        let right = bx.style.float == Some(TextAlign::Right);
+        let x = if right {
+            self.hi -= mb.w;
+            self.hi
+        } else {
+            for f in &mut self.fragments {
+                f.rect.x += mb.w;
+            }
+            self.lo += mb.w;
+            self.x += mb.w;
+            self.lo - mb.w
+        };
+        translate(&mut bx, origin.0 + x - mb.x, origin.1 + self.y - mb.y);
+        let at = Rect { x, y: self.y, ..mb };
+        self.floats.push((at, right));
+        Ok(bx)
+    }
+
     fn lead_width(&self) -> i32 {
         self.lead.iter().map(|e| e.width).sum()
     }
 
     fn put_edge(&mut self, width: i32, style: TextStyle) {
-        if width != 0 {
+        if width < 0 {
+            self.x += width;
+        } else if width > 0 {
             self.fragments.push(TextFragment {
                 rect: Rect {
                     x: self.x,
@@ -125,6 +166,9 @@ impl LineBuilder {
                 };
                 self.anchors.push((node, at));
             }
+            if let Some(rules) = edge.rules {
+                self.ruled.push((self.x, rules, edge.style));
+            }
             self.put_edge(edge.width, edge.style);
         }
     }
@@ -132,6 +176,11 @@ impl LineBuilder {
     fn close_edge(&mut self, edge: Edge) {
         self.put_lead();
         self.put_edge(edge.width, edge.style);
+        if edge.rules.is_some()
+            && let Some((start, rules, style)) = self.ruled.pop()
+        {
+            self.segments.push((start, self.x, rules, style));
+        }
         if let Some(node) = edge.anchor
             && let Some((_, r)) = self.anchors.iter_mut().rev().find(|a| a.0 == node)
         {
@@ -168,6 +217,30 @@ impl LineBuilder {
         for (_, r) in self.anchors.iter_mut().filter(|a| a.1.y == self.y) {
             r.x += shift;
         }
+        for &(start, rules, style) in &self.ruled {
+            self.segments.push((start, used, rules, style));
+        }
+        for (start, end, rules, mut style) in core::mem::take(&mut self.segments) {
+            let top = ascent - style.ascent();
+            let bottom = top + style.line_height() - rules[1].0;
+            for ((h, color), y) in rules.into_iter().zip([top, bottom]) {
+                if h > 0 && end > start {
+                    style.background = color;
+                    fragments.push(TextFragment {
+                        rect: Rect {
+                            x: start + shift,
+                            y,
+                            w: end - start,
+                            h,
+                        },
+                        text: String::new(),
+                        style,
+                        image: None,
+                        inline_box: None,
+                    });
+                }
+            }
+        }
         for f in &mut fragments {
             f.rect.x += shift;
             f.rect.y = if let Some(i) = f.inline_box {
@@ -189,6 +262,9 @@ impl LineBuilder {
         });
         self.y += ascent + descent;
         self.start_line();
+        for open in &mut self.ruled {
+            open.0 = self.lo;
+        }
         self.pending_space = false;
     }
 
@@ -366,6 +442,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, face: Face) 
             _ => 0,
         },
         link: paint.link,
+        owner: paint.owner,
     }
 }
 
@@ -393,6 +470,15 @@ pub(super) fn image_size(natural: (i32, i32), style: &ComputedStyle, line: i32) 
     }
 }
 
+/// Lines, their height, inline-block boxes, positioned inlines, floats.
+type Inlined = (
+    Vec<LineBox>,
+    i32,
+    Vec<LayoutBox>,
+    Vec<(NodeId, Rect)>,
+    Vec<LayoutBox>,
+);
+
 pub(super) fn layout_inline(
     ctx: &Ctx<'_>,
     items: &[Inline],
@@ -400,7 +486,7 @@ pub(super) fn layout_inline(
     origin: (i32, i32),
     width: i32,
     depth: usize,
-) -> (Vec<LineBox>, i32, Vec<LayoutBox>, Vec<(NodeId, Rect)>) {
+) -> Inlined {
     let face = ctx.face;
     let mut boxes = Vec::new();
     let mut b = LineBuilder::new(
@@ -422,7 +508,14 @@ pub(super) fn layout_inline(
         })
         .collect();
     b.start_line();
+    let (mut floats, mut waiting) = (Vec::new(), Vec::new());
     for item in items {
+        for bx in core::mem::take(&mut waiting) {
+            match b.place_float(bx, origin) {
+                Ok(bx) => floats.push(bx),
+                Err(bx) => waiting.push(bx),
+            }
+        }
         match item {
             Inline::Text { text, style, paint } => b.push_text(text, style, *paint),
             Inline::Image {
@@ -476,6 +569,7 @@ pub(super) fn layout_inline(
                 fill,
                 open,
                 anchor,
+                rules,
                 style,
                 paint,
             } => {
@@ -484,12 +578,26 @@ pub(super) fn layout_inline(
                 let edge = Edge {
                     width: *width,
                     anchor: *anchor,
+                    rules: *rules,
                     style: ts,
                 };
                 if *open {
                     b.lead.push(edge);
                 } else {
                     b.close_edge(edge);
+                }
+            }
+            Inline::Float(node, d) => {
+                if depth >= MAX_BLOCK_DEPTH {
+                    continue;
+                }
+                let one = [Child::Block(*node, *d)];
+                let (laid, _) = layout_floats(ctx, &one, origin.0, origin.1, width);
+                for bx in laid {
+                    match b.place_float(bx, origin) {
+                        Ok(bx) => floats.push(bx),
+                        Err(bx) => waiting.push(bx),
+                    }
                 }
             }
             Inline::Break(s) => {
@@ -502,7 +610,13 @@ pub(super) fn layout_inline(
     if !b.fragments.is_empty() {
         b.finish_line();
     }
-    (b.lines, b.y, boxes, b.anchors)
+    for bx in waiting {
+        // The last line is closed, so there is nothing left to share it with.
+        if let Ok(bx) = b.place_float(bx, origin) {
+            floats.push(bx);
+        }
+    }
+    (b.lines, b.y, boxes, b.anchors, floats)
 }
 
 /// Lays out an `inline-block` at the origin, shrink-to-fit when its width
