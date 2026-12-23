@@ -154,6 +154,8 @@ mod nr {
     pub const GETRUSAGE: usize = 98;
     pub const SOCKETPAIR: usize = 53;
     pub const SYSINFO: usize = 99;
+    pub const SENDMSG: usize = 46;
+    pub const RECVMSG: usize = 47;
     pub const CLONE: usize = 56;
     pub const VFORK: usize = 58;
     pub const EXECVE: usize = 59;
@@ -217,6 +219,8 @@ mod nr {
     pub const GETRUSAGE: usize = 77;
     pub const SOCKETPAIR: usize = 360;
     pub const SYSINFO: usize = 116;
+    pub const SENDMSG: usize = 370;
+    pub const RECVMSG: usize = 372;
     pub const DUP: usize = 41;
     pub const BRK: usize = 45;
     pub const IOCTL: usize = 54;
@@ -304,6 +308,8 @@ mod nr {
     pub const GETRUSAGE: usize = 165;
     pub const SOCKETPAIR: usize = 199;
     pub const SYSINFO: usize = 179;
+    pub const SENDMSG: usize = 211;
+    pub const RECVMSG: usize = 212;
     pub const GETPPID: usize = 173;
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
@@ -1198,6 +1204,18 @@ pub fn socketpair(fds: &mut [i32; 2]) -> isize {
 pub fn sysinfo(info: &mut [usize; 14]) -> isize {
     // SAFETY: the kernel writes at most `size_of_val(info)` bytes (112 or 64).
     unsafe { syscall1(nr::SYSINFO, info.as_mut_ptr() as usize) }
+}
+
+/// `sendmsg`; `msg` is `struct msghdr` as seven native words.
+pub fn sendmsg(fd: usize, msg: &[usize; 7], flags: usize) -> isize {
+    // SAFETY: the pointers inside `msg` are the caller's live buffers.
+    unsafe { syscall3(nr::SENDMSG, fd, msg.as_ptr() as usize, flags) }
+}
+
+/// `recvmsg`; see [`sendmsg`].
+pub fn recvmsg(fd: usize, msg: &mut [usize; 7], flags: usize) -> isize {
+    // SAFETY: the pointers inside `msg` are the caller's live writable buffers.
+    unsafe { syscall3(nr::RECVMSG, fd, msg.as_mut_ptr() as usize, flags) }
 }
 
 pub fn sched_yield() {

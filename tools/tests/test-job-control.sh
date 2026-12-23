@@ -125,6 +125,7 @@ run_case() {
         "RUSAGE-OK" \
         "SOCKETPAIR-OK" \
         "SYSINFO-OK" \
+        "SCM-RIGHTS-OK" \
         "iron-check h7 ok" \
         "JOB-CONTROL-SHELL-RESUMED" \
         "SHELL-EXPAND-word" \

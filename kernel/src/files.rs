@@ -378,8 +378,7 @@ pub fn openat(
 
 /// `socketpair(AF_UNIX, SOCK_STREAM)`: two pipes crossed over, which is what
 /// libuv needs for the stdio of a child process.
-// shortcut: stream only, no sendmsg/recvmsg (so no `fork()` IPC or descriptor
-// passing); add them when `child_process.fork` is needed.
+// shortcut: stream only; `sendto`/`recvfrom` still answer `ENOTSOCK`.
 pub fn socketpair(
     process: &mut Process,
     user: &mut dyn UserSpace,

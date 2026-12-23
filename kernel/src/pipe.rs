@@ -9,10 +9,16 @@ use crate::sync::SpinLock;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 /// Pipe buffer capacity in bytes (must exceed `PIPE_BUF` 4096).
 pub const CAPACITY: usize = 16 * 1024;
+/// Descriptor batches that may wait in one pipe (`SCM_RIGHTS`).
+const MAX_PENDING_RIGHTS: usize = 16;
+
+/// Open files in flight with a message.
+pub type Rights = Vec<Arc<crate::files::OpenFile>>;
 
 pub const POLLIN: u16 = 0x0001;
 pub const POLLOUT: u16 = 0x0004;
@@ -24,6 +30,10 @@ struct State {
     buffer: VecDeque<u8>,
     readers: usize,
     writers: usize,
+    total_read: u64,
+    total_written: u64,
+    /// Descriptors attached to the byte at the given stream position.
+    rights: VecDeque<(u64, Rights)>,
 }
 
 /// Shared kernel pipe buffer.
@@ -42,10 +52,13 @@ impl Drop for PipeEnd {
     fn drop(&mut self) {
         let pipe = match self {
             PipeEnd::Read(pipe) => {
-                {
+                // Undelivered descriptors are closed here, outside the lock.
+                let undelivered = {
                     let mut state = pipe.state.lock();
                     state.readers = state.readers.saturating_sub(1);
-                }
+                    core::mem::take(&mut state.rights)
+                };
+                drop(undelivered);
                 pipe
             }
             PipeEnd::Write(pipe) => {
@@ -68,6 +81,9 @@ impl Pipe {
                 buffer: VecDeque::new(),
                 readers: 1,
                 writers: 1,
+                total_read: 0,
+                total_written: 0,
+                rights: VecDeque::new(),
             }),
         });
         (PipeEnd::Read(pipe.clone()), PipeEnd::Write(pipe))
@@ -90,20 +106,38 @@ impl Pipe {
     /// Reads up to `out.len()` bytes. Returns `Ok(0)` on EOF when all writers
     /// have closed and the buffer is empty, or `Err(EAGAIN)` if `nonblock`.
     pub fn read(&self, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+        // A plain read discards any descriptors sent with these bytes.
+        self.read_with(out, nonblock).map(|(count, _)| count)
+    }
+
+    /// `read` that also returns the descriptors sent with the first byte. It
+    /// stops before the next byte that carries descriptors.
+    pub fn read_with(&self, out: &mut [u8], nonblock: bool) -> Result<(usize, Rights), i64> {
         if out.is_empty() {
-            return Ok(0);
+            return Ok((0, Rights::new()));
         }
         loop {
             let done = {
                 let mut state = self.state.lock();
                 if !state.buffer.is_empty() {
-                    let count = out.len().min(state.buffer.len());
+                    let start = state.total_read;
+                    let rights = match state.rights.front() {
+                        Some((at, _)) if *at == start => {
+                            state.rights.pop_front().map(|entry| entry.1)
+                        }
+                        _ => None,
+                    };
+                    let mut count = out.len().min(state.buffer.len());
+                    if let Some((at, _)) = state.rights.front() {
+                        count = count.min((*at - start) as usize);
+                    }
+                    state.total_read += count as u64;
                     for slot in out.iter_mut().take(count) {
                         *slot = state.buffer.pop_front().unwrap_or(0);
                     }
-                    Some(Ok(count))
+                    Some(Ok((count, rights.unwrap_or_default())))
                 } else if state.writers == 0 {
-                    Some(Ok(0))
+                    Some(Ok((0, Rights::new())))
                 } else if nonblock || !sched::is_initialized() {
                     Some(Err(EAGAIN))
                 } else {
@@ -111,7 +145,7 @@ impl Pipe {
                 }
             };
             if let Some(result) = done {
-                if matches!(result, Ok(count) if count > 0) {
+                if matches!(result, Ok((count, _)) if count > 0) {
                     self.notify();
                 }
                 return result;
@@ -133,6 +167,17 @@ impl Pipe {
     /// Writes up to `data.len()` bytes. Blocks until all bytes fit (unless
     /// `nonblock`), returning `Err(EPIPE)` if all readers have closed.
     pub fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, i64> {
+        self.write_with(data, nonblock, &mut Rights::new())
+    }
+
+    /// `write` that attaches `rights` to the first byte; they stay with the
+    /// caller when nothing is written.
+    pub fn write_with(
+        &self,
+        data: &[u8],
+        nonblock: bool,
+        rights: &mut Rights,
+    ) -> Result<usize, i64> {
         if data.is_empty() {
             return if self.state.lock().readers == 0 {
                 Err(EPIPE)
@@ -152,10 +197,17 @@ impl Pipe {
                     }
                 } else {
                     let space = CAPACITY.saturating_sub(state.buffer.len());
-                    if space > 0 {
+                    if !rights.is_empty() && state.rights.len() >= MAX_PENDING_RIGHTS {
+                        Some(Err(crate::errno::ETOOMANYREFS))
+                    } else if space > 0 {
+                        if !rights.is_empty() {
+                            let at = state.total_written;
+                            state.rights.push_back((at, core::mem::take(rights)));
+                        }
                         let count = space.min(data.len() - written);
                         state.buffer.extend(&data[written..written + count]);
                         written += count;
+                        state.total_written += count as u64;
                         if written == data.len() || nonblock || !sched::is_initialized() {
                             Some(Ok(written))
                         } else {

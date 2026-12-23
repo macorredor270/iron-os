@@ -1171,6 +1171,61 @@ fn check_threads() {
     let _ = sys::write_all(1, b"THREAD-CLONE-OK\n");
 }
 
+/// Passes a pipe's write end over a socket pair and writes through the copy.
+fn check_scm_rights(ends: &[i32; 2]) {
+    let (read_end, write_end) = sys::pipe2(0).unwrap_or_else(|_| fail("scm pipe2"));
+    let word = core::mem::size_of::<usize>();
+    let mut data = *b"m";
+    let mut iov = [data.as_mut_ptr() as usize, 1usize];
+    // cmsghdr (length, SOL_SOCKET, SCM_RIGHTS) and one descriptor.
+    let mut control = [0usize; 4];
+    let bytes = control.as_mut_ptr().cast::<u8>();
+    let length = word + 12;
+    // SAFETY: `control` holds more than `length` bytes.
+    unsafe {
+        bytes.cast::<usize>().write(length);
+        bytes.add(word).cast::<i32>().write(1);
+        bytes.add(word + 4).cast::<i32>().write(1);
+        bytes.add(word + 8).cast::<i32>().write(write_end as i32);
+    }
+    // struct msghdr as native words.
+    let mut msg = [
+        0usize,
+        0,
+        iov.as_mut_ptr() as usize,
+        1,
+        bytes as usize,
+        length,
+        0,
+    ];
+    if sys::sendmsg(ends[0] as usize, &msg, 0) != 1 {
+        fail("sendmsg SCM_RIGHTS");
+    }
+    control = [0; 4];
+    msg[5] = core::mem::size_of_val(&control);
+    if sys::recvmsg(ends[1] as usize, &mut msg, 0) != 1 || msg[5] == 0 {
+        fail("recvmsg SCM_RIGHTS");
+    }
+    // SAFETY: the kernel wrote a control message with one descriptor.
+    let passed = unsafe {
+        control
+            .as_ptr()
+            .cast::<u8>()
+            .add(word + 8)
+            .cast::<i32>()
+            .read()
+    };
+    let mut byte = [0u8; 1];
+    if sys::write_all(passed as usize, b"z").is_err()
+        || !matches!(sys::read(read_end, &mut byte), Ok(1))
+        || byte != *b"z"
+    {
+        fail("passed descriptor");
+    }
+    let _ = write_end;
+    let _ = sys::write_all(1, b"SCM-RIGHTS-OK\n");
+}
+
 fn main() -> i32 {
     let _ = sys::write_all(1, b"[check] clock_getres\n");
     check_clock_getres();
@@ -1231,6 +1286,7 @@ fn main() -> i32 {
         fail("sysinfo");
     }
     let _ = sys::write_all(1, b"SYSINFO-OK\n");
+    check_scm_rights(&ends);
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }

@@ -269,6 +269,15 @@ const MSG_OOB: u64 = 1;
 const MSG_PEEK: u64 = 2;
 const MSG_DONTWAIT: u64 = 0x40;
 const IOV_MAX: usize = 1024;
+const MSG_CTRUNC: i32 = 8;
+const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+const SOL_SOCKET_LEVEL: u32 = 1;
+const SCM_RIGHTS: u32 = 1;
+/// Linux `SCM_MAX_FD`.
+const SCM_MAX_FD: usize = 253;
+const WORD: usize = core::mem::size_of::<usize>();
+/// `struct cmsghdr`: `size_t` length, level and type.
+const CMSG_HEADER: usize = WORD + 8;
 
 // `struct msghdr` and `struct iovec` are the kernel ABI of each architecture.
 #[cfg(target_pointer_width = "64")]
@@ -412,8 +421,105 @@ fn scatter_iov(user: &mut dyn UserSpace, iov: u64, count: usize, data: &[u8]) ->
     Ok(())
 }
 
+/// Parses the `SCM_RIGHTS` control messages of a `sendmsg` into open files.
+fn read_rights(
+    process: &Process,
+    user: &mut dyn UserSpace,
+    msg: &MsgHdr,
+) -> Result<pipe::Rights, i64> {
+    let mut rights = pipe::Rights::new();
+    if msg.control == 0 || msg.controllen == 0 {
+        return Ok(rights);
+    }
+    // Room for one full message of SCM_MAX_FD descriptors and a few headers.
+    if msg.controllen > 2048 {
+        return Err(EINVAL);
+    }
+    let mut control = vec![0u8; msg.controllen];
+    if !user.copy_from_user(msg.control, &mut control) {
+        return Err(EFAULT);
+    }
+    let mut offset = 0;
+    while offset + CMSG_HEADER <= control.len() {
+        let header = &control[offset..];
+        let length = length_field(header, 0);
+        let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+        if length < CMSG_HEADER
+            || length > header.len()
+            || word(WORD) != SOL_SOCKET_LEVEL
+            || word(WORD + 4) != SCM_RIGHTS
+        {
+            return Err(EINVAL);
+        }
+        for raw in header[CMSG_HEADER..length].chunks_exact(4) {
+            let fd = u32::from_le_bytes(raw.try_into().unwrap());
+            let file = process.files.lock().get(fd as u64)?;
+            // shortcut: a socket pair end cannot be passed, which rules out
+            // reference cycles without a garbage collector.
+            if rights.len() == SCM_MAX_FD || file.duplex.is_some() {
+                return Err(EINVAL);
+            }
+            rights.push(file);
+        }
+        offset += length.next_multiple_of(WORD);
+    }
+    Ok(rights)
+}
+
+/// Installs received descriptors and writes the control message. Returns
+/// `msg_flags`; whatever does not fit is closed.
+fn write_rights(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    msg: &MsgHdr,
+    rights: pipe::Rights,
+    cloexec: bool,
+) -> Result<i32, i64> {
+    let room = if msg.control == 0 {
+        0
+    } else {
+        msg.controllen.saturating_sub(CMSG_HEADER) / 4
+    };
+    let mut flags = if rights.len() > room { MSG_CTRUNC } else { 0 };
+    let mut installed = Vec::new();
+    for file in rights.into_iter().take(room) {
+        match process.files.lock().insert(file, cloexec, 0) {
+            Ok(fd) => installed.push(fd as i32),
+            Err(_) => {
+                flags = MSG_CTRUNC;
+                break;
+            }
+        }
+    }
+    let mut used = 0;
+    let mut copied = true;
+    if !installed.is_empty() {
+        let length = CMSG_HEADER + 4 * installed.len();
+        let mut control = vec![0u8; length];
+        control[..WORD].copy_from_slice(&length.to_le_bytes());
+        control[WORD..WORD + 4].copy_from_slice(&SOL_SOCKET_LEVEL.to_le_bytes());
+        control[WORD + 4..CMSG_HEADER].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+        for (index, fd) in installed.iter().enumerate() {
+            let at = CMSG_HEADER + 4 * index;
+            control[at..at + 4].copy_from_slice(&fd.to_le_bytes());
+        }
+        used = length.next_multiple_of(WORD).min(msg.controllen);
+        copied = user.copy_to_user(msg.control, &control);
+    }
+    copied = copied
+        && user.copy_to_user(msg.header + MSG_CONTROLLEN as u64, &used.to_le_bytes())
+        && user.copy_to_user(msg.header + MSG_FLAGS as u64, &flags.to_le_bytes());
+    if !copied {
+        for fd in installed {
+            let _ = process.files.lock().close(fd as u64);
+        }
+        return Err(EFAULT);
+    }
+    Ok(flags)
+}
+
 /// `sendmsg`: gathers the iovecs and sends them as one datagram or stream
-/// write. Ancillary data is not supported yet and is ignored.
+/// write. Only `AF_UNIX` pairs take ancillary data.
 pub fn sendmsg(
     process: &mut Process,
     user: &mut dyn UserSpace,
@@ -422,6 +528,21 @@ pub fn sendmsg(
     flags: u64,
 ) -> i64 {
     result((|| {
+        let file = process.files.lock().get(fd)?;
+        if let Some(send) = &file.duplex {
+            if flags & MSG_OOB != 0 {
+                return Err(EOPNOTSUPP);
+            }
+            let msg = read_msghdr(user, header)?;
+            let data = gather_iov(user, msg.iov, msg.iovlen)?;
+            let mut rights = read_rights(process, user, &msg)?;
+            let pipe = send.lock().as_ref().map(|end| end.pipe().clone());
+            let nonblocking = file.nonblocking() || flags & MSG_DONTWAIT != 0;
+            return pipe
+                .ok_or(EPIPE)?
+                .write_with(&data, nonblocking, &mut rights)
+                .map(|n| n as i64);
+        }
         let (id, file) = socket_of(process, fd)?;
         if flags & MSG_OOB != 0 {
             return Err(EOPNOTSUPP);
@@ -448,6 +569,23 @@ pub fn recvmsg(
     flags: u64,
 ) -> i64 {
     result((|| {
+        let file = process.files.lock().get(fd)?;
+        if file.duplex.is_some() {
+            if flags & (MSG_OOB | MSG_PEEK) != 0 {
+                return Err(EOPNOTSUPP);
+            }
+            let msg = read_msghdr(user, header)?;
+            let total = iov_len(user, msg.iov, msg.iovlen)?;
+            let Some(pipe::PipeEnd::Read(receive)) = &file.pipe else {
+                return Err(EBADF);
+            };
+            let mut data = vec![0u8; total.min(pipe::CAPACITY)];
+            let nonblocking = file.nonblocking() || flags & MSG_DONTWAIT != 0;
+            let (n, rights) = receive.read_with(&mut data, nonblocking)?;
+            scatter_iov(user, msg.iov, msg.iovlen, &data[..n])?;
+            write_rights(process, user, &msg, rights, flags & MSG_CMSG_CLOEXEC != 0)?;
+            return Ok(n as i64);
+        }
         let (id, file) = socket_of(process, fd)?;
         if flags & (MSG_OOB | MSG_PEEK) != 0 {
             return Err(EOPNOTSUPP);
