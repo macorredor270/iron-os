@@ -83,3 +83,15 @@ for field in "block[0] 0xfffff30a" "block[1] 0x00000400" "block[1] 0xffff0004" "
     debugfs -w -R "set_inode_field /f $field" "$DISK" >/dev/null 2>&1
     reject "extent $field"
 done
+
+# Journal superblock fields (big endian): maxlen at 16, s_start at 28.
+for patch in "16 4294967295" "28 4294967280"; do
+    fresh_disk ext4
+    block="$(debugfs -R 'bmap <8> 0' "$DISK" 2>/dev/null)"
+    python3 -I -c 'import sys, struct
+disk, block, off, value = sys.argv[1], *map(int, sys.argv[2:])
+with open(disk, "r+b") as f:
+    f.seek(block * 1024 + 28); f.write(struct.pack(">I", 1))
+    f.seek(block * 1024 + off); f.write(struct.pack(">I", value))' "$DISK" "$block" $patch
+    reject "journal field $patch"
+done

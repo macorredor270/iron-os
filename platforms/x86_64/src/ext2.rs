@@ -45,6 +45,8 @@ const EXT4_JOURNAL_SUPERBLOCK_V2: u32 = 4;
 const EXT4_JOURNAL_DESCRIPTOR: u32 = 1;
 const EXT4_JOURNAL_COMMIT: u32 = 2;
 const EXT4_JOURNAL_REVOKE: u32 = 5;
+const EXT4_JOURNAL_FLAG_ESCAPE: u32 = 1;
+const EXT4_JOURNAL_FLAG_SAME_UUID: u32 = 2;
 const EXT4_JOURNAL_FLAG_LAST_TAG: u32 = 8;
 const EXTENT_MAGIC: u16 = 0xf30a;
 const EXTENT_HEADER_BYTES: usize = 12;
@@ -821,13 +823,20 @@ impl Ext2 {
         let mut sequence = be32_at(&superblock, 24)?;
         let start = be32_at(&superblock, 28)? as u32;
         let incompat = be32_at(&superblock, 40)?;
-        if journal_block_size != self.block_size || maxlen < 2 || first < 1 || first >= maxlen {
+        let ro_compat = be32_at(&superblock, 44)?;
+        if journal_block_size != self.block_size
+            || maxlen < 2
+            || maxlen as u64 * self.block_size as u64 > inode.size
+            || first < 1
+            || first >= maxlen
+            || (start != 0 && !(first..maxlen).contains(&start))
+        {
             return Err("ext4 journal geometry is invalid");
         }
         if start == 0 {
             return self.clear_recover_flag();
         }
-        if incompat != 0 {
+        if incompat != 0 || ro_compat != 0 {
             return Err("ext4 journal uses features this driver cannot replay");
         }
         let wrap = |logical: u32| -> u32 {
@@ -840,7 +849,10 @@ impl Ext2 {
         let mut cursor = start;
         let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut revoked: Vec<u32> = Vec::new();
-        for _ in 0..(maxlen as usize * 2) {
+        // One pass over the log at most, which also bounds `pending` and `revoked`.
+        let mut consumed = 0u32;
+        while consumed < maxlen {
+            consumed += 1;
             let header = self.read_journal_block(&inode, cursor)?;
             if be32_at(&header, 0)? != EXT4_JOURNAL_MAGIC {
                 break;
@@ -863,16 +875,25 @@ impl Ext2 {
                         if destination == 0 || destination >= self.blocks_count {
                             return Err("ext4 journal descriptor points outside the volume");
                         }
-                        tags.push(destination);
+                        tags.push((destination, flags));
                         offset += 8;
+                        if flags & EXT4_JOURNAL_FLAG_SAME_UUID == 0 {
+                            offset += 16;
+                        }
                         if flags & EXT4_JOURNAL_FLAG_LAST_TAG != 0 {
                             break;
                         }
                     }
                     let mut data_cursor = wrap(cursor + 1);
-                    pending.clear();
-                    for destination in tags {
-                        let data = self.read_journal_block(&inode, data_cursor)?;
+                    for (destination, flags) in tags {
+                        consumed += 1;
+                        if consumed > maxlen {
+                            return Err("ext4 journal transaction is longer than the log");
+                        }
+                        let mut data = self.read_journal_block(&inode, data_cursor)?;
+                        if flags & EXT4_JOURNAL_FLAG_ESCAPE != 0 {
+                            put_be32(&mut data, 0, EXT4_JOURNAL_MAGIC)?;
+                        }
                         pending.push((destination, data));
                         data_cursor = wrap(data_cursor + 1);
                     }
