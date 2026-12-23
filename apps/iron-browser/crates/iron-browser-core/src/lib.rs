@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 pub mod browser;
 pub mod forms;
 pub mod gui;
+mod page_dom;
 pub mod scripts;
 pub mod text;
 pub mod websocket;
@@ -25,6 +26,7 @@ pub use iron_dom as dom;
 pub use iron_html as html;
 pub use iron_layout as layout;
 pub use iron_paint as paint;
+pub use page_dom::View;
 
 use iron_layout::{Color, Layout, Rect};
 use iron_paint::{Canvas, DisplayItem, PaintError};
@@ -148,7 +150,13 @@ pub fn render(source: &[u8], options: &Options) -> Result<Page, EngineError> {
     let text = String::from_utf8_lossy(source);
     let mut dom = iron_html::parse(&text).map_err(EngineError::Html)?;
     // Page scripts run before the cascade, so what they build is laid out.
-    crate::scripts::run_inline(&mut dom, &options.address);
+    let view = View {
+        width: w,
+        height: h,
+        scroll: 0,
+    };
+    scripts::run_inline(&mut dom, &options.address, view);
+    page_dom::flatten_shadows(&mut dom);
     compose(dom, None, options)
 }
 

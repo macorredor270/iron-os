@@ -920,6 +920,24 @@ pub enum PseudoClass {
         of_type: bool,
     },
     Empty,
+    State(State),
+}
+
+/// Pseudo-classes about what an element is or how it is being used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Link,
+    Checked,
+    Disabled,
+    Enabled,
+    Required,
+    Optional,
+    PlaceholderShown,
+    /// Holds for every element (`:defined`, `:valid`).
+    Always,
+    // shortcut: no pointer, focus or history state reaches the cascade, so
+    // `:hover`, `:focus`, `:visited`… never match; pass it in to support them.
+    Never,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -961,7 +979,9 @@ impl Selector {
                         list.iter().map(Selector::specificity).max()
                     }
                     PseudoClass::Has(list) => list.iter().map(|(_, s)| s.specificity()).max(),
-                    PseudoClass::Nth { .. } | PseudoClass::Empty => Some((0, 1, 0)),
+                    PseudoClass::Nth { .. } | PseudoClass::Empty | PseudoClass::State(_) => {
+                        Some((0, 1, 0))
+                    }
                 };
                 let (i, c, t) = inner.unwrap_or_default();
                 s = (s.0 + i, s.1 + c, s.2 + t);
@@ -1059,6 +1079,28 @@ fn has_matches(doc: &Document, anchor: NodeId, how: Combinator, selector: &Selec
     }
 }
 
+fn state_matches(state: State, e: &ElementData) -> bool {
+    let has = |name| e.attr(name).is_some();
+    let control = matches!(
+        e.tag.as_str(),
+        "input" | "button" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+    );
+    let entry = matches!(e.tag.as_str(), "input" | "select" | "textarea");
+    match state {
+        State::Link => matches!(e.tag.as_str(), "a" | "area") && has("href"),
+        State::Checked => {
+            (e.tag == "input" && has("checked")) || (e.tag == "option" && has("selected"))
+        }
+        State::Disabled => control && has("disabled"),
+        State::Enabled => control && !has("disabled"),
+        State::Required => entry && has("required"),
+        State::Optional => entry && !has("required"),
+        State::PlaceholderShown => has("placeholder") && e.attr("value").is_none_or(str::is_empty),
+        State::Always => true,
+        State::Never => false,
+    }
+}
+
 fn compound_matches(c: &Compound, doc: &Document, node: NodeId, e: &ElementData) -> bool {
     c.tag.as_ref().is_none_or(|t| *t == e.tag)
         && c.id.as_ref().is_none_or(|id| e.id() == Some(id.as_str()))
@@ -1069,6 +1111,7 @@ fn compound_matches(c: &Compound, doc: &Document, node: NodeId, e: &ElementData)
             PseudoClass::Is { any, .. } => any.iter().any(|s| s.matches(doc, node)),
             PseudoClass::Not(list) => !list.iter().any(|s| s.matches(doc, node)),
             PseudoClass::Has(list) => list.iter().any(|(how, s)| has_matches(doc, node, *how, s)),
+            PseudoClass::State(state) => state_matches(*state, e),
             PseudoClass::Empty => doc.children(node).iter().all(|&c| {
                 doc.element(c).is_none()
                     && !matches!(&doc.node(c).kind, iron_dom::NodeKind::Text(t) if !t.is_empty())
@@ -1228,6 +1271,44 @@ fn parse_pseudo(name: &str, argument: Option<&str>, depth: u8) -> Option<PseudoC
             "first-of-type" => nth(0, 1, false, true),
             "last-of-type" => nth(0, 1, true, true),
             "empty" => PseudoClass::Empty,
+            "only-child" | "only-of-type" => {
+                let of_type = name == "only-of-type";
+                // Not (a sibling before or after): both ends at once.
+                let ends = [false, true].map(|end| Selector {
+                    parts: alloc::vec![(
+                        Combinator::Descendant,
+                        Compound {
+                            pseudos: alloc::vec![nth(0, 1, end, of_type)],
+                            ..Compound::default()
+                        },
+                    )],
+                    pseudo: None,
+                });
+                let not = |s: Selector| Selector {
+                    parts: alloc::vec![(
+                        Combinator::Descendant,
+                        Compound {
+                            pseudos: alloc::vec![PseudoClass::Not(alloc::vec![s])],
+                            ..Compound::default()
+                        },
+                    )],
+                    pseudo: None,
+                };
+                PseudoClass::Not(ends.map(not).to_vec())
+            }
+            "link" | "any-link" => PseudoClass::State(State::Link),
+            "checked" => PseudoClass::State(State::Checked),
+            "disabled" => PseudoClass::State(State::Disabled),
+            "enabled" => PseudoClass::State(State::Enabled),
+            "required" => PseudoClass::State(State::Required),
+            "optional" => PseudoClass::State(State::Optional),
+            "placeholder-shown" => PseudoClass::State(State::PlaceholderShown),
+            "defined" | "valid" => PseudoClass::State(State::Always),
+            "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited"
+            | "target" | "autofill" | "-webkit-autofill" | "fullscreen" | "invalid"
+            | "indeterminate" | "modal" | "popover-open" | "playing" | "paused" => {
+                PseudoClass::State(State::Never)
+            }
             _ => return None,
         });
     };
@@ -1318,6 +1399,14 @@ fn parse_compound(text: &str, depth: u8) -> Option<Compound> {
         }
     }
     Some(c)
+}
+
+/// A comma-separated list; `None` when any of it is invalid.
+pub fn parse_selector_list(text: &str) -> Option<Vec<Selector>> {
+    split_outside(text, |c| c == ',')
+        .into_iter()
+        .map(parse_selector)
+        .collect()
 }
 
 pub fn parse_selector(text: &str) -> Option<Selector> {
@@ -1540,7 +1629,7 @@ fn parse_media_part(text: &str) -> MediaPart {
 }
 
 /// `screen and (min-width: 756px), print` → one query per comma.
-fn parse_media_list(text: &str) -> Vec<MediaQuery> {
+pub fn parse_media_list(text: &str) -> Vec<MediaQuery> {
     let lower = text.to_ascii_lowercase();
     lower
         .split(',')
@@ -3064,9 +3153,16 @@ pub struct StyleMap {
     /// Generated `::before` / `::after` boxes by (node, is after).
     pseudo: BTreeMap<(usize, bool), (Style, String)>,
     urls: BTreeMap<u32, String>,
+    /// Custom properties in force at each node.
+    custom: Vec<Rc<Vec<(String, String)>>>,
 }
 
 impl StyleMap {
+    /// The value of the custom property `name` (`--x`) at `node`.
+    pub fn custom_property(&self, node: NodeId, name: &str) -> Option<&str> {
+        custom_value(self.custom.get(node.0)?, name)
+    }
+
     /// Background images to load: the key that styles carry, and the address.
     pub fn image_urls(&self) -> impl Iterator<Item = (u32, &str)> {
         self.urls.iter().map(|(&key, url)| (key, url.as_str()))
@@ -3220,11 +3316,15 @@ fn presentational_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
     out
 }
 
-/// Concatenated text of every `<style>` element, in document order.
+/// Concatenated text of every `<style>` element, in document order, and of
+/// `<link>`, where the browser puts the sheet it downloaded.
 pub fn collect_author_css(doc: &Document) -> String {
     let mut css = String::new();
     for node in doc.descendants(Document::ROOT) {
-        if doc.element(node).is_some_and(|e| e.tag == "style") {
+        if doc
+            .element(node)
+            .is_some_and(|e| matches!(e.tag.as_str(), "style" | "link"))
+        {
             for &child in doc.children(node) {
                 if let NodeKind::Text(t) = &doc.node(child).kind {
                     css.push_str(t);
@@ -3819,6 +3919,7 @@ pub fn cascade_motion(
         styles,
         pseudo,
         urls,
+        custom,
     }
 }
 
@@ -3948,7 +4049,7 @@ mod tests {
         assert_eq!(s.parts[1].0, Combinator::Descendant);
         assert_eq!(s.parts[2].0, Combinator::Child);
         assert_eq!(s.specificity(), (1, 2, 3));
-        assert!(parse_selector("a:hover").is_none());
+        assert!(parse_selector("a:bogus").is_none());
         assert!(parse_selector("a[href]").is_none());
         assert!(parse_selector("> a").is_none());
         assert_eq!(parse_selector("*").unwrap().specificity(), (0, 0, 0));

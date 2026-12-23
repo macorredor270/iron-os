@@ -81,6 +81,8 @@ pub struct Document {
     /// The page had no `<!DOCTYPE>`: browsers lay it out in quirks mode
     /// (here: tables do not inherit `text-align`).
     pub quirks: bool,
+    /// Counts changes, so what is derived from the tree knows when it is old.
+    version: u64,
 }
 
 impl Default for Document {
@@ -100,7 +102,12 @@ impl Document {
                 children: Vec::new(),
             }],
             quirks: false,
+            version: 0,
         }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn len(&self) -> usize {
@@ -117,6 +124,7 @@ impl Document {
 
     /// Mutable access, for presentation rewrites (form controls, images).
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        self.version += 1;
         &mut self.nodes[id.0]
     }
 
@@ -137,6 +145,7 @@ impl Document {
 
     /// Appends a new node as the last child of `parent`.
     pub fn append(&mut self, parent: NodeId, kind: NodeKind) -> NodeId {
+        self.version += 1;
         let id = NodeId(self.nodes.len());
         self.nodes.push(Node {
             kind,
@@ -163,13 +172,28 @@ impl Document {
     /// Moves `child` under `parent`, detaching it from its previous parent
     /// first (what `appendChild` does).
     pub fn insert(&mut self, parent: NodeId, child: NodeId) {
-        if let Some(previous) = self.nodes[child.0].parent {
+        self.insert_before(parent, child, None);
+    }
+
+    /// Takes `child` out of the tree; it stays allocated.
+    pub fn detach(&mut self, child: NodeId) {
+        self.version += 1;
+        if let Some(previous) = self.nodes[child.0].parent.take() {
             self.nodes[previous.0]
                 .children
                 .retain(|&node| node != child);
         }
+    }
+
+    /// [`Document::insert`] in front of `before`, a child of `parent`.
+    pub fn insert_before(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+        self.detach(child);
         self.nodes[child.0].parent = Some(parent);
-        self.nodes[parent.0].children.push(child);
+        let children = &mut self.nodes[parent.0].children;
+        let at = before
+            .and_then(|before| children.iter().position(|&node| node == before))
+            .unwrap_or(children.len());
+        children.insert(at, child);
     }
 
     pub fn append_element(
@@ -189,6 +213,7 @@ impl Document {
 
     /// Adds attributes to an element (used for repeated `<html>`/`<body>` tags).
     pub fn add_attributes(&mut self, id: NodeId, attributes: Vec<Attribute>) {
+        self.version += 1;
         if let NodeKind::Element(e) = &mut self.nodes[id.0].kind {
             e.attributes.extend(attributes);
         }
@@ -196,6 +221,7 @@ impl Document {
 
     /// Appends text, merging with a preceding text sibling.
     pub fn append_text(&mut self, parent: NodeId, text: &str) -> NodeId {
+        self.version += 1;
         if let Some(&last) = self.nodes[parent.0].children.last()
             && let NodeKind::Text(existing) = &mut self.nodes[last.0].kind
         {

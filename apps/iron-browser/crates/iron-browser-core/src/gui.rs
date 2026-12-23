@@ -13,8 +13,8 @@ use iron_dom::NodeId;
 use iron_layout::{Color, Face, Layout, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
-use crate::CHROME_HEIGHT;
 use crate::browser::{Browser, Key, Loader, classify_input};
+use crate::{CHROME_HEIGHT, View};
 
 /// Height of the status bar at the bottom, in pixels.
 pub const STATUS_HEIGHT: i32 = 28;
@@ -63,9 +63,8 @@ pub struct Gui {
     height: i32,
     scroll: i32,
     mouse: (i32, i32),
-    /// Generation and URL the cached layout belongs to.
-    /// Generation, URL and edited text the layout was made for.
-    laid_out: Option<(u64, String, Option<String>)>,
+    /// Generation, page and edited text the layout was made for.
+    laid_out: Option<(u64, u64, Option<String>)>,
     layout: Option<Layout>,
     /// The presented document the layout was made from.
     dom: iron_dom::Document,
@@ -89,14 +88,25 @@ fn grid(width: i32, height: i32) -> (usize, usize) {
     ((width / 12).max(20) as usize, (height / 20).max(5) as usize)
 }
 
+/// Pixels of page in a window `height` high.
+fn view_height(height: i32) -> i32 {
+    (height - CHROME_HEIGHT - STATUS_HEIGHT).max(1)
+}
+
 impl Gui {
     pub fn new(width: i32, height: i32, start: &str, loader: &mut dyn Loader) -> Self {
         let (cols, rows) = grid(width, height);
-        let browser = Browser::with_images(cols, rows, start, loader, true);
+        let (width, height) = (width.clamp(200, 4096), height.clamp(150, 4096));
+        let view = View {
+            width,
+            height: view_height(height),
+            scroll: 0,
+        };
+        let browser = Browser::with_view(cols, rows, view, start, loader, true);
         let mut gui = Gui {
             browser,
-            width: width.clamp(200, 4096),
-            height: height.clamp(150, 4096),
+            width,
+            height,
             scroll: 0,
             mouse: (-100, -100),
             laid_out: None,
@@ -120,7 +130,7 @@ impl Gui {
     }
 
     fn view_height(&self) -> i32 {
-        (self.height - CHROME_HEIGHT - STATUS_HEIGHT).max(1)
+        view_height(self.height)
     }
 
     fn doc_height(&self) -> i32 {
@@ -131,23 +141,24 @@ impl Gui {
         (self.doc_height() - self.view_height()).max(0)
     }
 
-    /// Lays the document out again when it, the URL or the width changed.
+    /// Lays the document out again when it or the width changed.
     fn relayout(&mut self) {
         let editing = self.browser.editing.as_ref().map(|e| e.value.clone());
-        let key = (self.browser.generation, self.browser.url.clone(), editing);
+        let key = (self.browser.generation, self.browser.loads, editing);
         if self.laid_out.as_ref() == Some(&key)
             && self
                 .layout
                 .as_ref()
                 .is_some_and(|l| l.viewport.0 == self.width)
         {
+            self.obey_scroll();
             self.sync_view();
             return;
         }
         if self
             .laid_out
             .as_ref()
-            .is_none_or(|(_, url, _)| *url != key.1)
+            .is_some_and(|(_, page, _)| *page != key.1)
         {
             self.scroll = 0;
         }
@@ -175,8 +186,16 @@ impl Gui {
         self.dom = dom;
         self.laid_out = Some(key);
         self.scroll = self.scroll.min(self.max_scroll());
+        self.obey_scroll();
         self.viewed = None;
         self.sync_view();
+    }
+
+    /// Scrolls to where the page asked for.
+    fn obey_scroll(&mut self) {
+        if let Some(top) = self.browser.scroll_to.take() {
+            self.scroll = top.clamp(0, self.max_scroll());
+        }
     }
 
     /// The layout as it looks at the current scroll.
@@ -348,6 +367,14 @@ impl Gui {
                 }
             }
         }
+        self.relayout();
+        // The page hears where its window is, and may answer with changes.
+        let view = View {
+            width: self.width,
+            height: self.view_height(),
+            scroll: self.scroll,
+        };
+        self.browser.set_view(view, loader);
         self.relayout();
         true
     }

@@ -13,6 +13,8 @@ use iron_image::Image;
 use iron_net::url::{self, Url};
 
 use crate::forms::{self, Form, Kind};
+use crate::page_dom::{self, View};
+use crate::scripts::{self, Asked, Input};
 use crate::text::{self, Cell, TextPage};
 
 /// Error text of loaders without networking.
@@ -382,7 +384,7 @@ const MAX_IMAGES: usize = 64;
 const MAX_IMAGE_TOTAL: usize = 16 << 20;
 const MAX_IMAGE_BYTES: usize = 4 << 20;
 const MAX_IMAGE_PIXELS: usize = 16 << 20;
-const IMAGE_CACHE: usize = 32;
+const IMAGE_CACHE: usize = 128;
 
 /// The index of a local folder: a link up, thumbnails of its images, then
 /// every entry (folders first).
@@ -736,15 +738,14 @@ fn meta_refresh(dom: &Document) -> Option<String> {
     None
 }
 
-/// `<base href>` of the document, if any.
 /// At most this many external sheets per page, each and all together under
 /// these sizes; the last `CSS_CACHE` sheets are kept for back/reload.
-const MAX_STYLESHEETS: usize = 8;
-const MAX_CSS_SHEET: usize = 512 * 1024;
-const MAX_CSS_TOTAL: usize = 1536 * 1024;
-const CSS_CACHE: usize = 16;
+const MAX_STYLESHEETS: usize = 32;
+const MAX_CSS_SHEET: usize = 1024 * 1024;
+const MAX_CSS_TOTAL: usize = 4096 * 1024;
+const CSS_CACHE: usize = 32;
 
-/// `<link>` that applies a stylesheet on screens.
+/// `<link>` with a stylesheet that may apply on screens.
 fn is_screen_stylesheet(e: &iron_dom::ElementData) -> bool {
     let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
     let mut words = rel.split_ascii_whitespace();
@@ -752,20 +753,40 @@ fn is_screen_stylesheet(e: &iron_dom::ElementData) -> bool {
         return false;
     }
     let media = e.attr("media").unwrap_or("").to_ascii_lowercase();
-    // Media queries with conditions (widths, print…) are not evaluated yet.
-    media.trim().is_empty()
-        || media
-            .split(',')
-            .any(|m| matches!(m.trim(), "all" | "screen" | "only screen"))
+    e.attr("disabled").is_none()
+        && media.split(',').any(|m| {
+            let kind = m.trim().trim_start_matches("only ");
+            !["print", "speech", "not all", "not screen"]
+                .iter()
+                .any(|other| kind.starts_with(other))
+        })
 }
 
-fn base_href(dom: &Document) -> Option<String> {
+/// What the addresses in `dom` are relative to: `<base href>` or `page`.
+pub(crate) fn document_base(dom: &Document, page: &str) -> String {
     dom.descendants(Document::ROOT)
         .into_iter()
         .filter_map(|id| dom.element(id))
-        .find(|e| e.tag == "base")
-        .and_then(|e| e.attr("href"))
-        .map(String::from)
+        .filter(|e| e.tag == "base")
+        .find_map(|e| e.attr("href"))
+        .and_then(|href| Url::parse(page)?.join(href))
+        .map_or_else(|| String::from(page), |url| url.to_string())
+}
+
+/// The pictures of `dom`: the address of each `<img>`, the markup of each
+/// inline `<svg>` (outermost only).
+fn pictures(dom: &Document) -> Vec<(NodeId, String)> {
+    dom.descendants(Document::ROOT)
+        .into_iter()
+        .filter_map(|id| {
+            let e = dom.element(id)?;
+            match e.tag.as_str() {
+                "img" => Some((id, image_source(e)?)),
+                "svg" if !inside_svg(dom, id) => Some((id, svg_markup(dom, id))),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// A page kept in the history (no refetch when going back).
@@ -774,6 +795,8 @@ struct Visited {
     html: String,
     security: String,
     scroll: usize,
+    /// Pixels above the window of graphical front ends.
+    top: i32,
 }
 
 /// Editing state of a text control.
@@ -811,6 +834,8 @@ pub struct Browser {
     pub load_images: bool,
     /// Decoded images of the current page.
     images: Vec<(NodeId, Rc<Image>)>,
+    /// The addresses `images` and `backgrounds` were loaded for.
+    pictured: (Vec<(NodeId, String)>, Vec<String>),
     /// Decoded CSS background images of the current page, by their `url()`.
     backgrounds: Vec<(String, Rc<Image>)>,
     /// Recently fetched images (URL, image or `None` if it failed).
@@ -819,6 +844,12 @@ pub struct Browser {
     pub script_report: crate::scripts::ScriptReport,
     /// The page's scripts, alive to receive events.
     js: Option<iron_js::Engine>,
+    /// The window over the page, for its scripts and media queries.
+    view: View,
+    /// Pages shown so far: a new one starts at its top.
+    pub loads: u64,
+    /// Where the page asked to be scrolled to; the front end takes it.
+    pub scroll_to: Option<i32>,
 }
 
 impl Browser {
@@ -832,6 +863,18 @@ impl Browser {
     pub fn with_images(
         cols: usize,
         rows: usize,
+        start: &str,
+        loader: &mut dyn Loader,
+        images: bool,
+    ) -> Self {
+        Self::with_view(cols, rows, View::default(), start, loader, images)
+    }
+
+    /// Like [`Browser::with_images`], with the pixels the page is seen in.
+    pub fn with_view(
+        cols: usize,
+        rows: usize,
+        view: View,
         start: &str,
         loader: &mut dyn Loader,
         images: bool,
@@ -860,10 +903,14 @@ impl Browser {
             css_cache: Vec::new(),
             load_images: images,
             images: Vec::new(),
+            pictured: Default::default(),
             backgrounds: Vec::new(),
             image_cache: Vec::new(),
             script_report: crate::scripts::ScriptReport::default(),
             js: None,
+            view,
+            loads: 0,
+            scroll_to: None,
         };
         b.open(classify_input(start), loader, false);
         b
@@ -883,6 +930,7 @@ impl Browser {
     /// The current document with form controls turned into links.
     pub fn presented(&self) -> Document {
         let mut dom = self.dom.clone();
+        page_dom::flatten_shadows(&mut dom);
         forms::present(&mut dom, &self.forms, &|id| self.image(id).is_some());
         self.svg_as_images(&mut dom);
         dom
@@ -892,6 +940,7 @@ impl Browser {
     /// as widgets (the one being edited shows its text and a caret).
     pub fn presented_graphical(&self) -> Document {
         let mut dom = self.dom.clone();
+        page_dom::flatten_shadows(&mut dom);
         let editing = self
             .editing
             .as_ref()
@@ -950,43 +999,96 @@ impl Browser {
             Ok(dom) => dom,
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
-        // Scripts run once, after parsing and before subresources.
+        // Scripts run once parsed and styled, before the pictures.
         loader.websocket_close_all();
-        let (script_report, js) = crate::scripts::run_live(&mut dom, &url, loader);
+        self.loads += 1;
+        self.view.scroll = 0;
+        self.scroll_to = None;
+        self.load_stylesheets(&mut dom, &url, loader);
+        let (report, js) = scripts::run_live(&mut dom, &url, self.view, loader);
         self.js = js;
-        self.script_report = script_report.clone();
+        let asked = report.asked.clone();
+        let note = report.note();
+        self.script_report = report;
         if hops < 3
-            && let Some(target) = script_report
-                .navigate
-                .clone()
-                .or_else(|| meta_refresh(&dom))
+            && let Some(target) = asked.navigate.clone().or_else(|| meta_refresh(&dom))
         {
-            let next = resolve_href(&url, &target);
+            let next = resolve_href(&document_base(&dom, &url), &target);
             if matches!(next, Target::Network(_) | Target::File(_)) {
                 return self.navigate(next, None, loader, hops + 1);
             }
         }
-        self.load_stylesheets(&mut dom, &url, loader);
-        (self.images, self.backgrounds) = if self.load_images {
-            self.fetch_images(&dom, &url, loader)
-        } else {
-            Default::default()
-        };
         self.url = url;
-        if let Some(pushed) = &script_report.pushed {
+        if let Some(pushed) = &asked.pushed {
             self.push_url(pushed);
         }
-        self.forms = forms::extract(&dom);
         self.dom = dom;
         self.html = html;
         self.security = security;
-        if let Some(note) = script_report.note() {
+        if let Some(note) = note {
             self.message = note;
         }
-        self.render();
         self.scroll = 0;
         self.focus = None;
         self.editing = None;
+        self.images.clear();
+        self.pictured = Default::default();
+        self.refresh(loader);
+        self.scroll_page(asked.scroll);
+        if hops < 3
+            && let Some((f, c)) = asked.submit.and_then(|node| self.form_of(node))
+        {
+            self.send_form(f, c, loader);
+        }
+    }
+
+    /// Brings what the document names now (style sheets, pictures) and draws
+    /// it again.
+    fn refresh(&mut self, loader: &mut dyn Loader) {
+        let mut dom = core::mem::take(&mut self.dom);
+        let url = self.url.clone();
+        self.load_stylesheets(&mut dom, &url, loader);
+        if self.load_images {
+            self.fetch_images(&dom, loader);
+        }
+        self.dom = dom;
+        // The control being typed into may have moved.
+        let editing = self.editing.as_ref();
+        let node = editing.and_then(|e| self.control_node(e.form, e.control));
+        self.forms = forms::extract(&self.dom);
+        let now = node.and_then(|node| self.control_at(node));
+        self.editing = self.editing.take().zip(now).map(|(edit, (f, c))| Editing {
+            form: f,
+            control: c,
+            ..edit
+        });
+        self.render();
+    }
+
+    fn scroll_page(&mut self, top: Option<i32>) {
+        if let Some(top) = top {
+            self.view.scroll = top;
+            self.scroll_to = Some(top);
+        }
+    }
+
+    fn control_node(&self, f: usize, c: usize) -> Option<NodeId> {
+        Some(self.forms.get(f)?.controls.get(c)?.node())
+    }
+
+    fn control_at(&self, node: NodeId) -> Option<(usize, usize)> {
+        self.forms.iter().enumerate().find_map(|(f, form)| {
+            let c = form.controls.iter().position(|c| c.node() == node)?;
+            Some((f, c))
+        })
+    }
+
+    /// The form to send for `node`: itself, or the button it is sent with.
+    fn form_of(&self, node: NodeId) -> Option<(usize, Option<usize>)> {
+        match self.forms.iter().position(|form| form.node == node) {
+            Some(f) => Some((f, None)),
+            None => self.control_at(node).map(|(f, c)| (f, Some(c))),
+        }
     }
 
     /// The decoded image of `<img>` element `id`, if it was loaded.
@@ -1005,12 +1107,10 @@ impl Browser {
     }
 
     /// The `url()`s that backgrounds of `dom` name.
-    fn background_urls(dom: &Document) -> Vec<String> {
+    fn background_urls(dom: &Document, view: View) -> Vec<String> {
         let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
         let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
-        // shortcut: media queries are matched for a 1280x720 window; load from
-        // the view's cascade if pages hide backgrounds behind other sizes.
-        let styles = iron_css::cascade_with(dom, &ua, &[author], 1280, 720);
+        let styles = iron_css::cascade_with(dom, &ua, &[author], view.width, view.height);
         styles
             .image_urls()
             .map(|(_, url)| String::from(url))
@@ -1018,31 +1118,24 @@ impl Browser {
             .collect()
     }
 
-    /// Downloads and decodes the page's `<img>` images (PNG, JPEG, GIF; a
-    /// `data:` URL counts too), within the page limits. Images that fail
-    /// keep their `alt` text.
-    fn fetch_images(
-        &mut self,
-        dom: &Document,
-        page: &str,
-        loader: &mut dyn Loader,
-    ) -> (Vec<(NodeId, Rc<Image>)>, Vec<(String, Rc<Image>)>) {
-        let base = base_href(dom)
-            .and_then(|b| Url::parse(page).and_then(|u| u.join(&b)))
-            .map_or_else(|| String::from(page), |u| u.to_string());
-        let mut out = Vec::new();
-        let (mut bytes, mut pixels) = (0usize, 0usize);
-        let css = Self::background_urls(dom);
-        let ahead = dom
-            .descendants(Document::ROOT)
-            .into_iter()
-            .filter_map(|id| dom.element(id))
-            .filter(|e| e.tag == "img")
-            .filter_map(image_source)
+    /// Downloads and decodes the pictures of `dom` (a `data:` URL counts too),
+    /// within the page limits. Those that fail keep their `alt` text.
+    fn fetch_images(&mut self, dom: &Document, loader: &mut dyn Loader) {
+        let wanted = pictures(dom);
+        let css = Self::background_urls(dom, self.view);
+        if self.pictured.0 == wanted && self.pictured.1 == css {
+            return;
+        }
+        let base = document_base(dom, &self.url);
+        let is_svg = |src: &str| src.starts_with('<');
+        let ahead = wanted
+            .iter()
+            .map(|(_, src)| src)
+            .filter(|src| !is_svg(src))
             .take(MAX_IMAGES)
-            .chain(css.iter().cloned())
+            .chain(&css)
             .filter(|src| !src.starts_with("data:"))
-            .filter_map(|src| match resolve_href(&base, &src) {
+            .filter_map(|src| match resolve_href(&base, src) {
                 Target::Network(u) => Some(u),
                 _ => None,
             })
@@ -1052,41 +1145,42 @@ impl Browser {
             })
             .collect();
         let mut ahead = Prefetched::new(loader, ahead);
-        for id in dom.descendants(Document::ROOT) {
-            let Some(e) = dom.element(id) else { continue };
+        let (mut bytes, mut pixels) = (0usize, 0usize);
+        let before = core::mem::take(&mut self.images);
+        let mut out = Vec::new();
+        for picture in &wanted {
+            let (id, src) = picture;
             if out.len() == MAX_IMAGES || bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
                 break;
             }
-            // Inline <svg> (outermost only): drawn like an image.
-            if e.tag == "svg" && !inside_svg(dom, id) {
-                let markup = svg_markup(dom, id);
-                bytes += markup.len();
-                if let Ok(image) = iron_image::svg::decode(markup.as_bytes()) {
-                    pixels += image.width * image.height;
-                    out.push((id, Rc::new(image)));
-                }
-                continue;
-            }
-            if e.tag != "img" {
-                continue;
-            }
-            let Some(src) = image_source(e) else { continue };
-            if let Some(image) = self.image_at(&base, &src, &mut ahead, loader, &mut bytes) {
+            let same = before.iter().find(|(own, _)| own == id);
+            let image = if let Some((_, image)) = same.filter(|_| self.pictured.0.contains(picture))
+            {
+                Some(image.clone())
+            } else if is_svg(src) {
+                bytes += src.len();
+                iron_image::svg::decode(src.as_bytes()).ok().map(Rc::new)
+            } else {
+                self.image_at(&base, src, &mut ahead, loader, &mut bytes)
+            };
+            if let Some(image) = image {
                 pixels += image.width * image.height;
-                out.push((id, image));
+                out.push((*id, image));
             }
         }
         let mut backgrounds = Vec::new();
-        for src in css {
+        for src in &css {
             if bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
                 break;
             }
-            if let Some(image) = self.image_at(&base, &src, &mut ahead, loader, &mut bytes) {
+            if let Some(image) = self.image_at(&base, src, &mut ahead, loader, &mut bytes) {
                 pixels += image.width * image.height;
-                backgrounds.push((src, image));
+                backgrounds.push((src.clone(), image));
             }
         }
-        (out, backgrounds)
+        self.images = out;
+        self.backgrounds = backgrounds;
+        self.pictured = (wanted, css);
     }
 
     /// One image by address, from the cache or the network; adds what it
@@ -1162,19 +1256,25 @@ impl Browser {
         ))
     }
 
-    /// Fetches the page's `<link rel=stylesheet>` sheets and turns each link
-    /// into a `<style>` element holding the sheet, so the cascade sees them
-    /// in document order. Print-only and alternate sheets are skipped.
+    /// Fetches the page's `<link rel=stylesheet>` sheets that are not there
+    /// yet. Each link keeps its sheet as its text, so the cascade sees them in
+    /// document order. Print-only and alternate sheets are skipped.
     fn load_stylesheets(&mut self, dom: &mut Document, page: &str, loader: &mut dyn Loader) {
-        let base = base_href(dom)
-            .and_then(|b| Url::parse(page).and_then(|u| u.join(&b)))
-            .map_or_else(|| String::from(page), |u| u.to_string());
-        let ahead = dom
+        let base = document_base(dom, page);
+        let (filled, links): (Vec<NodeId>, Vec<NodeId>) = dom
             .descendants(Document::ROOT)
             .into_iter()
-            .filter_map(|id| dom.element(id))
-            .filter(|e| e.tag == "link" && is_screen_stylesheet(e))
-            .filter_map(|e| e.attr("href"))
+            .filter(|&id| {
+                dom.element(id)
+                    .is_some_and(|e| e.tag == "link" && is_screen_stylesheet(e))
+            })
+            .partition(|&id| !dom.children(id).is_empty());
+        if links.is_empty() {
+            return;
+        }
+        let ahead = links
+            .iter()
+            .filter_map(|&id| dom.element(id)?.attr("href"))
             .take(MAX_STYLESHEETS)
             .filter_map(|href| match resolve_href(&base, href) {
                 Target::Network(u) => Some(u),
@@ -1186,13 +1286,11 @@ impl Browser {
             })
             .collect();
         let mut ahead = Prefetched::new(loader, ahead);
-        let mut total = 0usize;
-        let mut count = 0usize;
-        for id in dom.descendants(Document::ROOT) {
+        let mut total: usize = filled.iter().map(|&id| dom.text_content(id).len()).sum();
+        let mut count = filled.len();
+        for id in links {
             let Some(e) = dom.element(id) else { continue };
-            if e.tag != "link" || !is_screen_stylesheet(e) {
-                continue;
-            }
+            let media = String::from(e.attr("media").unwrap_or("").trim());
             let Some(href) = e.attr("href") else { continue };
             if count == MAX_STYLESHEETS || total >= MAX_CSS_TOTAL {
                 break;
@@ -1234,18 +1332,20 @@ impl Browser {
                 css
             };
             total += css.len();
-            if let NodeKind::Element(e) = &mut dom.node_mut(id).kind {
-                e.tag = String::from("style");
-            }
-            dom.append_text(id, &css);
+            // Also a sheet that failed: it is not asked for again.
+            // shortcut: a script that changes the `href` of a link keeps the
+            // old sheet; replacing the link works.
+            let css = match media.as_str() {
+                "" | "all" | "screen" => css,
+                media => format!("@media {media} {{\n{css}\n}}"),
+            };
+            dom.append(id, NodeKind::Text(css));
         }
     }
 
     /// Base for resolving links: `<base href>` or the page URL.
     fn link_base(&self) -> String {
-        base_href(&self.dom)
-            .and_then(|b| Url::parse(&self.url).and_then(|u| u.join(&b)))
-            .map_or_else(|| self.url.clone(), |u| u.to_string())
+        document_base(&self.dom, &self.url)
     }
 
     /// Opens `target`, pushing the current page to the history if asked.
@@ -1253,6 +1353,7 @@ impl Browser {
         match target {
             Target::Fragment => return,
             Target::Control(f, c) => return self.activate(f, c, loader),
+            Target::Unsupported(href) if href.starts_with("javascript:") => return,
             Target::Unsupported(href) => {
                 self.message = format!("Enlace no soportado (sin JavaScript): {href}");
                 return;
@@ -1265,6 +1366,7 @@ impl Browser {
                 html: core::mem::take(&mut self.html),
                 security: self.security.clone(),
                 scroll: self.scroll,
+                top: self.view.scroll,
             });
         }
         self.message.clear();
@@ -1382,7 +1484,6 @@ impl Browser {
         }
     }
 
-    /// Activates form control `c` of form `f`.
     /// `history.pushState`: the address changes without a load, and only
     /// within the same origin so a page cannot pose as another.
     fn push_url(&mut self, pushed: &str) {
@@ -1403,21 +1504,8 @@ impl Browser {
         key: &str,
         loader: &mut dyn Loader,
     ) -> bool {
-        let control = self.forms.get(f).and_then(|form| form.controls.get(c));
-        let Some(mut node) = control.map(|control| control.node()) else {
-            return false;
-        };
-        if event == "submit" {
-            let mut current = Some(node);
-            while let Some(id) = current {
-                if self.dom.element(id).is_some_and(|e| e.tag == "form") {
-                    node = id;
-                    break;
-                }
-                current = self.dom.parent(id);
-            }
-        }
-        self.node_event(node, event, key, loader)
+        self.control_node(f, c)
+            .is_some_and(|node| self.node_event(node, event, key, loader))
     }
 
     /// Fires `event` on a node of the live page; `true` if the default action
@@ -1429,51 +1517,75 @@ impl Browser {
         key: &str,
         loader: &mut dyn Loader,
     ) -> bool {
-        if self.js.is_none() || node.0 >= self.dom.len() {
+        if node.0 >= self.dom.len() {
             return false;
         }
-        // What the user typed must be visible to `element.value`.
-        for control in self.forms.iter().flat_map(|form| &form.controls) {
-            if let iron_dom::NodeKind::Element(element) =
-                &mut self.dom.node_mut(control.node()).kind
-            {
-                element.remove_attr("value");
-                element.attributes.push(iron_dom::Attribute {
-                    name: "value".into(),
-                    value: control.value.clone(),
-                });
-            }
-        }
+        self.page_input(Input::Event(node, event, key), loader)
+    }
+
+    fn page_input(&mut self, input: Input<'_>, loader: &mut dyn Loader) -> bool {
         let Some(engine) = self.js.as_mut() else {
             return false;
         };
-        let fired =
-            crate::scripts::fire(engine, &mut self.dom, node, event, key, &self.url, loader);
-        if let Some(error) = fired.errors.first() {
+        let before = self.dom.version();
+        let fired = scripts::fire(engine, &mut self.dom, input, &self.url, loader);
+        self.carry_out(fired.asked, &fired.errors, before, true, loader) || fired.prevented
+    }
+
+    /// The front end's window moved over the page or changed its size.
+    pub fn set_view(&mut self, view: View, loader: &mut dyn Loader) {
+        let resized = (view.width, view.height) != (self.view.width, self.view.height);
+        if resized || view.scroll != self.view.scroll {
+            self.view = view;
+            self.page_input(Input::View(view, resized), loader);
+        }
+    }
+
+    /// Does what scripts asked for; `before` is the version of the document
+    /// they found. `true` if the page went elsewhere, which `push` keeps in
+    /// the history.
+    fn carry_out(
+        &mut self,
+        asked: Asked,
+        errors: &[String],
+        before: u64,
+        push: bool,
+        loader: &mut dyn Loader,
+    ) -> bool {
+        if let Some(error) = errors.first() {
             self.message = error.chars().take(120).collect();
         }
-        if let Some(pushed) = &fired.pushed {
+        if let Some(pushed) = &asked.pushed {
             self.push_url(pushed);
         }
-        if let Some(target) = fired.navigate {
-            let next = resolve_href(&self.url, &target);
+        self.scroll_page(asked.scroll);
+        if let Some(target) = &asked.navigate {
+            let next = resolve_href(&self.link_base(), target);
             if matches!(next, Target::Network(_) | Target::File(_)) {
-                self.navigate(next, None, loader, 0);
+                self.open(next, loader, push);
                 return true;
             }
         }
-        // shortcut: form state is rebuilt from the DOM, so a script that adds
-        // or removes controls can move the focus.
-        self.forms = forms::extract(&self.dom);
-        self.render();
-        fired.prevented
+        if self.dom.version() != before {
+            self.refresh(loader);
+        }
+        let Some((f, c)) = asked.submit.and_then(|node| self.form_of(node)) else {
+            return false;
+        };
+        let loads = self.loads;
+        self.send_form(f, c, loader);
+        self.loads != loads
     }
 
     /// One typed character (`None` is Backspace), as the page sees it:
     /// keydown, the edit, input, keyup.
     fn edit_key(&mut self, f: usize, c: usize, ch: Option<char>, loader: &mut dyn Loader) {
+        let Some(node) = self.control_node(f, c) else {
+            return;
+        };
+        let loads = self.loads;
         let name = ch.map_or_else(|| String::from("Backspace"), String::from);
-        let prevented = self.page_event(f, c, "keydown", &name, loader);
+        let prevented = self.node_event(node, "keydown", &name, loader);
         if let Some(edit) = &mut self.editing
             && !prevented
         {
@@ -1484,18 +1596,31 @@ impl Browser {
                 }
             }
             let value = edit.value.clone();
-            if let Some(control) = self.forms.get_mut(f).and_then(|x| x.controls.get_mut(c)) {
-                control.value = value;
-                self.page_event(f, c, "input", "", loader);
-            }
+            self.write_value(node, value);
+            let typed = ch.map_or_else(String::new, String::from);
+            self.node_event(node, "input", &typed, loader);
         }
-        self.page_event(f, c, "keyup", &name, loader);
+        if self.loads == loads {
+            self.node_event(node, "keyup", &name, loader);
+        }
         // A handler may have rewritten the value.
         if let Some(edit) = &mut self.editing
             && self.js.is_some()
-            && let Some(control) = self.forms.get(f).and_then(|x| x.controls.get(c))
+            && let Some(control) = self
+                .forms
+                .get(edit.form)
+                .and_then(|x| x.controls.get(edit.control))
         {
             edit.value.clone_from(&control.value);
+        }
+    }
+
+    /// Leaves `value` in a control, also for the page's scripts.
+    fn write_value(&mut self, node: NodeId, value: String) {
+        if let Some((f, c)) = self.control_at(node) {
+            let control = &mut self.forms[f].controls[c];
+            control.value = value;
+            control.write(&mut self.dom);
         }
     }
 
@@ -1507,31 +1632,12 @@ impl Browser {
             return Tick::default();
         };
         let now = loader.now_ms();
-        let turn = crate::scripts::poll_page(engine, &mut self.dom, &self.url, loader, now);
-        if !turn.ran {
-            return Tick {
-                redrawn: false,
-                next: turn.next,
-            };
-        }
-        if let Some(error) = turn.error {
-            self.message = error.chars().take(120).collect();
-        }
-        if let Some(target) = turn.navigate {
-            let next = resolve_href(&self.url, &target);
-            if matches!(next, Target::Network(_) | Target::File(_)) {
-                self.navigate(next, None, loader, 0);
-                return Tick {
-                    redrawn: true,
-                    next: Some(0),
-                };
-            }
-        }
-        self.forms = forms::extract(&self.dom);
-        self.render();
+        let (before, generation) = (self.dom.version(), self.generation);
+        let turn = scripts::poll_page(engine, &mut self.dom, &self.url, loader, now);
+        let left = self.carry_out(turn.asked, &turn.errors, before, false, loader);
         Tick {
-            redrawn: true,
-            next: turn.next,
+            redrawn: generation != self.generation || self.scroll_to.is_some(),
+            next: if left { Some(0) } else { turn.next },
         }
     }
 
@@ -1553,13 +1659,19 @@ impl Browser {
         self.open(target, loader, true);
     }
 
+    /// Activates form control `c` of form `f`.
     fn activate(&mut self, f: usize, c: usize, loader: &mut dyn Loader) {
-        if self.page_event(f, c, "click", "", loader) {
-            return;
-        }
-        let Some(control) = self.forms.get(f).and_then(|form| form.controls.get(c)) else {
+        let Some(node) = self.control_node(f, c) else {
             return;
         };
+        if self.node_event(node, "click", "", loader) {
+            return;
+        }
+        // The page's scripts may have moved it.
+        let Some((f, c)) = self.control_at(node) else {
+            return;
+        };
+        let control = &mut self.forms[f].controls[c];
         match &control.kind {
             Kind::Text | Kind::Password | Kind::TextArea => {
                 self.editing = Some(Editing {
@@ -1567,15 +1679,22 @@ impl Browser {
                     control: c,
                     value: control.value.clone(),
                 });
-                self.page_event(f, c, "focus", "", loader);
+                self.node_event(node, "focus", "", loader);
             }
+            // A live page toggles them itself, before its handlers run.
+            Kind::Checkbox | Kind::Radio if self.js.is_some() => {}
             Kind::Checkbox => {
-                let ctl = &mut self.forms[f].controls[c];
-                ctl.checked = !ctl.checked;
+                control.checked = !control.checked;
+                control.write(&mut self.dom);
                 self.render();
             }
             Kind::Radio => {
                 self.forms[f].select_radio(c);
+                for control in &self.forms[f].controls {
+                    if control.kind == Kind::Radio {
+                        control.write(&mut self.dom);
+                    }
+                }
                 self.render();
             }
             Kind::Select(options) => {
@@ -1584,22 +1703,37 @@ impl Browser {
                         .iter()
                         .position(|(v, _)| *v == control.value)
                         .map_or(0, |i| (i + 1) % options.len());
-                    let v = options[i].0.clone();
-                    self.forms[f].controls[c].value = v;
+                    let value = options[i].0.clone();
+                    self.write_value(node, value);
                     self.render();
+                    let loads = self.loads;
+                    self.node_event(node, "input", "", loader);
+                    if self.loads == loads {
+                        self.node_event(node, "change", "", loader);
+                    }
                 }
             }
             Kind::Submit => self.submit(f, Some(c), loader),
-            Kind::Hidden => {}
+            Kind::Hidden | Kind::Button => {}
         }
     }
 
-    /// Submits form `f` (GET query or POST body).
+    /// Submits form `f` (GET query or POST body) unless the page stops it.
     pub fn submit(&mut self, f: usize, submitter: Option<usize>, loader: &mut dyn Loader) {
-        if self.page_event(f, submitter.unwrap_or(0), "submit", "", loader) {
+        let Some(form) = self.forms.get(f).map(|form| form.node) else {
+            return;
+        };
+        let from = submitter.and_then(|c| self.control_node(f, c));
+        if form == Document::ROOT || self.node_event(from.unwrap_or(form), "submit", "", loader) {
             return;
         }
-        let Some(form) = self.forms.get(f) else {
+        if let Some((f, c)) = self.form_of(from.unwrap_or(form)) {
+            self.send_form(f, c, loader);
+        }
+    }
+
+    fn send_form(&mut self, f: usize, submitter: Option<usize>, loader: &mut dyn Loader) {
+        let Some(form) = self.forms.get(f).filter(|f| f.node != Document::ROOT) else {
             return;
         };
         let data = url::form_data(&form.data(submitter));
@@ -1630,6 +1764,7 @@ impl Browser {
                 html: core::mem::take(&mut self.html),
                 security: self.security.clone(),
                 scroll: self.scroll,
+                top: self.view.scroll,
             });
             self.message.clear();
             self.navigate(Target::Network(url), Some(post), loader, 0);
@@ -1667,6 +1802,7 @@ impl Browser {
                 self.message.clear();
                 self.show(v.url, v.html, v.security, loader, 3);
                 self.scroll = v.scroll.min(self.max_scroll());
+                self.scroll_page(Some(v.top));
             }
             None => self.message = String::from("No hay páginas anteriores."),
         }
@@ -1680,21 +1816,30 @@ impl Browser {
                 Key::Enter | Key::Tab => {
                     let value = core::mem::take(&mut edit.value);
                     self.editing = None;
-                    self.forms[f].controls[c].value = value;
-                    self.render();
-                    let name = if key == Key::Enter { "Enter" } else { "Tab" };
-                    let prevented = self.page_event(f, c, "keydown", name, loader);
-                    if !prevented {
-                        self.page_event(f, c, "change", "", loader);
-                    }
-                    self.page_event(f, c, "keyup", name, loader);
-                    if key == Key::Tab {
-                        self.page_event(f, c, "blur", "", loader);
-                    }
-                    if prevented || self.forms.get(f).and_then(|f| f.controls.get(c)).is_none() {
+                    let Some(node) = self.control_node(f, c) else {
                         return true;
+                    };
+                    self.write_value(node, value);
+                    self.render();
+                    let loads = self.loads;
+                    let name = if key == Key::Enter { "Enter" } else { "Tab" };
+                    let prevented = self.node_event(node, "keydown", name, loader);
+                    let after = [
+                        (!prevented, "change", ""),
+                        (true, "keyup", name),
+                        (key == Key::Tab, "blur", ""),
+                    ];
+                    for (_, event, key) in after.into_iter().filter(|(happens, ..)| *happens) {
+                        if self.loads == loads {
+                            self.node_event(node, event, key, loader);
+                        }
                     }
-                    if key == Key::Enter && self.forms[f].controls[c].kind != Kind::TextArea {
+                    if !prevented
+                        && self.loads == loads
+                        && key == Key::Enter
+                        && let Some((f, c)) = self.control_at(node)
+                        && self.forms[f].controls[c].kind != Kind::TextArea
+                    {
                         let button = self.forms[f].default_button();
                         self.submit(f, button, loader);
                     }

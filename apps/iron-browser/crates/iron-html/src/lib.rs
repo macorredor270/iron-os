@@ -340,6 +340,11 @@ pub fn decode_entities(text: &str) -> String {
     out
 }
 
+/// Whether `tag` never has content (`<br>`, `<img>`…).
+pub fn is_void(tag: &str) -> bool {
+    VOID.contains(&tag)
+}
+
 const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
@@ -481,6 +486,12 @@ impl Builder {
         true
     }
 
+    /// A new cell or row ends the cell that was left open.
+    fn close_cell(&mut self) {
+        self.close("td", &["tr", "table"]);
+        self.close("th", &["tr", "table"]);
+    }
+
     fn start(
         &mut self,
         name: String,
@@ -527,6 +538,24 @@ impl Builder {
                 "dd" | "dt" => {
                     if !self.close("dd", &["dl"]) {
                         self.close("dt", &["dl"]);
+                    }
+                }
+                "option" | "optgroup" => {
+                    self.close("option", &["select", "datalist"]);
+                    if name == "optgroup" {
+                        self.close("optgroup", &["select"]);
+                    }
+                }
+                "td" | "th" => self.close_cell(),
+                "tr" => {
+                    self.close_cell();
+                    self.close("tr", &["table"]);
+                }
+                "tbody" | "thead" | "tfoot" => {
+                    self.close_cell();
+                    self.close("tr", &["table"]);
+                    for section in ["tbody", "thead", "tfoot"] {
+                        self.close(section, &["table"]);
                     }
                 }
                 t if is_heading(t) => {

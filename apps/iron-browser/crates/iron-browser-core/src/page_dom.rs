@@ -1,0 +1,1352 @@
+//! What the page's scripts reach of the document: the natives under the
+//! classes of `dom.js`. Each takes the node as `this`; the tree itself is an
+//! [`iron_dom::Document`] the engine holds while scripts run.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use iron_css::{Length, StyleMap, Stylesheet};
+use iron_dom::{Attribute, Document, ElementData, NodeId, NodeKind};
+use iron_js::{Engine, JsError, Value};
+use iron_layout::{LayoutBox, Rect};
+
+/// The window a page is shown in, in CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    pub width: i32,
+    pub height: i32,
+    pub scroll: i32,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        View {
+            width: 1024,
+            height: 768,
+            scroll: 0,
+        }
+    }
+}
+
+/// What the engine holds for the natives.
+#[derive(Default)]
+pub(crate) struct Host {
+    pub dom: Document,
+    pub view: View,
+    /// Where a script scrolled the page to.
+    scrolled: Option<i32>,
+    geometry: Option<Geometry>,
+    /// The page's sheets, parsed, with the text they came from.
+    sheets: Option<(String, [Stylesheet; 2])>,
+    /// Layouts done since the host last handed over control.
+    layouts: usize,
+}
+
+/// The document as it is laid out, for scripts that measure it.
+struct Geometry {
+    of: (u64, i32, i32),
+    height: i32,
+    /// Border and padding boxes by node, in document coordinates.
+    boxes: BTreeMap<usize, (Rect, Rect)>,
+    areas: Vec<(NodeId, Rect)>,
+    styles: StyleMap,
+}
+
+/// Layouts one task may force before it gets the last one again.
+// shortcut: a page that alternates writes and reads sees old sizes past
+// this; lay out incrementally to lift it.
+const MAX_LAYOUTS: usize = 200;
+
+/// The tag of a `DocumentFragment`. A `<template>` keeps one as its only
+/// child: its `content`.
+pub(crate) const FRAGMENT: &str = "#fragment";
+/// The tag of a `ShadowRoot`, kept as a child of its host.
+pub(crate) const SHADOW: &str = "#shadow-root";
+
+pub(crate) fn document(engine: &Engine) -> Option<&Document> {
+    engine.host::<Host>().map(|host| &host.dom)
+}
+
+pub(crate) fn document_mut(engine: &mut Engine) -> Option<&mut Document> {
+    engine.host_mut::<Host>().map(|host| &mut host.dom)
+}
+
+/// Lends the document to the engine until [`give_back`].
+pub(crate) fn lend(engine: &mut Engine, dom: &mut Document, view: Option<View>) {
+    let mut host = engine.take_host::<Host>().unwrap_or_default();
+    host.dom = core::mem::take(dom);
+    host.layouts = 0;
+    if let Some(view) = view {
+        host.view = view;
+    }
+    engine.set_host(host);
+}
+
+pub(crate) fn give_back(engine: &mut Engine, dom: &mut Document) {
+    if let Some(host) = engine.host_mut::<Host>() {
+        *dom = core::mem::take(&mut host.dom);
+    }
+}
+
+/// Tells a resting page the size of its window and how far it is scrolled.
+pub fn set_view(engine: &mut Engine, view: View) {
+    if let Some(host) = engine.host_mut::<Host>() {
+        host.view = view;
+    }
+}
+
+/// Where scripts scrolled the page to since the last call.
+pub(crate) fn take_scroll(engine: &mut Engine) -> Option<i32> {
+    engine.host_mut::<Host>()?.scrolled.take()
+}
+
+/// Registers the natives as the global `$iron_dom`, which `dom.js` takes.
+pub(crate) fn install(engine: &mut Engine) {
+    let object = engine.create_object();
+    for &(name, function) in NATIVES {
+        engine.define_method(&object, name, function);
+    }
+    engine.set_global_value("$iron_dom", object);
+}
+
+type Native = fn(&mut Engine, Value, &[Value]) -> Result<Value, JsError>;
+
+const NATIVES: &[(&str, Native)] = &[
+    ("parentNode", |e, this, _| nav(e, this, visible_parent)),
+    ("parentElement", |e, this, _| {
+        nav(e, this, |dom, id| {
+            visible_parent(dom, id).filter(|&p| is_element(dom, p))
+        })
+    }),
+    ("firstChild", |e, this, _| {
+        nav(e, this, |dom, id| kids(dom, id).next())
+    }),
+    ("lastChild", |e, this, _| {
+        nav(e, this, |dom, id| kids(dom, id).last())
+    }),
+    ("nextSibling", |e, this, _| {
+        nav(e, this, |dom, id| sibling(dom, id, true, false))
+    }),
+    ("previousSibling", |e, this, _| {
+        nav(e, this, |dom, id| sibling(dom, id, false, false))
+    }),
+    ("firstElementChild", |e, this, _| {
+        nav(e, this, |dom, id| {
+            kids(dom, id).find(|&c| is_element(dom, c))
+        })
+    }),
+    ("lastElementChild", |e, this, _| {
+        nav(e, this, |dom, id| {
+            kids(dom, id).filter(|&c| is_element(dom, c)).last()
+        })
+    }),
+    ("nextElementSibling", |e, this, _| {
+        nav(e, this, |dom, id| sibling(dom, id, true, true))
+    }),
+    ("previousElementSibling", |e, this, _| {
+        nav(e, this, |dom, id| sibling(dom, id, false, true))
+    }),
+    ("root", |e, this, _| {
+        nav(e, this, |dom, id| Some(root(dom, id)))
+    }),
+    ("inside", |e, this, _| {
+        // The element a fragment kept in the tree belongs to.
+        nav(e, this, |dom, id| dom.parent(id))
+    }),
+    ("content", template_content),
+    ("shadow", shadow_root),
+    ("childNodes", |e, this, _| {
+        list(e, this, |dom, id| kids(dom, id).collect())
+    }),
+    ("children", |e, this, _| {
+        list(e, this, |dom, id| {
+            kids(dom, id).filter(|&c| is_element(dom, c)).collect()
+        })
+    }),
+    ("node", |e, _, args| {
+        Ok(match args.first() {
+            Some(Value::Number(id)) => element_object(e, NodeId(*id as usize)),
+            _ => Value::Null,
+        })
+    }),
+    ("version", |e, _, _| {
+        Ok(Value::Number(
+            document(e).map_or(0.0, |dom| dom.version() as f64),
+        ))
+    }),
+    ("nodeType", node_type),
+    ("tag", |e, this, _| {
+        let tag = node_of(e, &this)
+            .and_then(|id| document(e)?.element(id))
+            .map(|element| Value::str(&element.tag));
+        Ok(tag.unwrap_or(Value::Null))
+    }),
+    ("getText", get_text),
+    ("setText", set_text),
+    ("getData", |e, this, _| {
+        let data = node_of(e, &this).and_then(|id| match &document(e)?.node(id).kind {
+            NodeKind::Text(text) | NodeKind::Comment(text) => Some(Value::str(text)),
+            _ => None,
+        });
+        Ok(data.unwrap_or(Value::Null))
+    }),
+    ("getHtml", |e, this, args| {
+        let outer = args.first().is_some_and(Value::truthy);
+        let mut out = String::new();
+        if let (Some(id), Some(dom)) = (node_of(e, &this), document(e)) {
+            if outer {
+                write_node(&mut out, dom, id, false);
+            } else {
+                write_children(&mut out, dom, id);
+            }
+        }
+        Ok(Value::str(&out))
+    }),
+    ("parse", |e, _, args| {
+        // A fragment with what `html` holds.
+        let html = text_arg(e, args, 0);
+        let fragment = document_mut(e).map(|dom| {
+            let fragment = new_element(dom, FRAGMENT);
+            append_html(dom, fragment, &html);
+            fragment
+        });
+        Ok(fragment.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("parseDocument", |e, _, args| {
+        // `<html>` of another document, detached from this one.
+        let html = text_arg(e, args, 0);
+        let root = document_mut(e).and_then(|dom| {
+            let source = iron_html::parse(&html).ok()?;
+            let from = source.child_element(Document::ROOT, "html")?;
+            Some(import(dom, &source, from))
+        });
+        Ok(root.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("create", |e, _, args| {
+        let tag = text_arg(e, args, 0);
+        let id = document_mut(e).map(|dom| new_element(dom, &tag));
+        Ok(id.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("createText", |e, _, args| {
+        let kind = NodeKind::Text(text_arg(e, args, 0));
+        let id = document_mut(e).map(|dom| dom.create_detached(kind));
+        Ok(id.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("createComment", |e, _, args| {
+        let kind = NodeKind::Comment(text_arg(e, args, 0));
+        let id = document_mut(e).map(|dom| dom.create_detached(kind));
+        Ok(id.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("clone", |e, this, args| {
+        let deep = args.first().is_some_and(Value::truthy);
+        let Some(id) = node_of(e, &this) else {
+            return Ok(Value::Null);
+        };
+        let copy = document_mut(e).map(|dom| copy_node(dom, id, deep));
+        Ok(copy.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("insert", insert),
+    ("remove", |e, this, _| {
+        let Some(id) = node_of(e, &this) else {
+            return Ok(Value::Bool(false));
+        };
+        let mut hook = false;
+        if let Some(dom) = document_mut(e)
+            && let Some(parent) = dom.parent(id)
+        {
+            dom.detach(id);
+            hook = needs_hook(dom, id);
+            mutated(e, "childList", parent, &[], &[id], None, None);
+        }
+        Ok(Value::Bool(hook))
+    }),
+    ("contains", |e, this, args| {
+        let other = args.first().and_then(|node| node_of(e, node));
+        Ok(Value::Bool(match (node_of(e, &this), other, document(e)) {
+            (Some(this), Some(other), Some(dom)) => is_ancestor(dom, this, other),
+            _ => false,
+        }))
+    }),
+    ("before", |e, this, args| {
+        // Whether `this` comes ahead of the other node of the same tree.
+        let other = args.first().and_then(|node| node_of(e, node));
+        Ok(Value::Bool(match (node_of(e, &this), other, document(e)) {
+            (Some(this), Some(other), Some(dom)) => dom
+                .descendants(root(dom, this))
+                .into_iter()
+                .find(|&id| id == this || id == other)
+                .is_some_and(|first| first == this),
+            _ => false,
+        }))
+    }),
+    ("getAttribute", |e, this, args| {
+        let name = text_arg(e, args, 0).to_ascii_lowercase();
+        let found = node_of(e, &this)
+            .and_then(|id| document(e)?.element(id)?.attr(&name))
+            .map(Value::str);
+        Ok(found.unwrap_or(Value::Null))
+    }),
+    ("hasAttribute", |e, this, args| {
+        let name = text_arg(e, args, 0).to_ascii_lowercase();
+        let found = node_of(e, &this).and_then(|id| document(e)?.element(id)?.attr(&name));
+        Ok(Value::Bool(found.is_some()))
+    }),
+    ("setAttribute", |e, this, args| {
+        let name = text_arg(e, args, 0).to_ascii_lowercase();
+        let value = text_arg(e, args, 1);
+        if let Some(id) = node_of(e, &this) {
+            write_attribute(e, id, &name, Some(&value));
+        }
+        Ok(Value::Undefined)
+    }),
+    ("removeAttribute", |e, this, args| {
+        let name = text_arg(e, args, 0).to_ascii_lowercase();
+        if let Some(id) = node_of(e, &this) {
+            write_attribute(e, id, &name, None);
+        }
+        Ok(Value::Undefined)
+    }),
+    ("attributes", |e, this, _| {
+        let pairs: Vec<(Value, Value)> = node_of(e, &this)
+            .and_then(|id| document(e)?.element(id))
+            .map(|element| {
+                element
+                    .attributes
+                    .iter()
+                    .map(|a| (Value::str(&a.name), Value::str(&a.value)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pairs = pairs
+            .into_iter()
+            .map(|(name, value)| Value::Object(e.heap_mut().alloc_array(alloc::vec![name, value])))
+            .collect();
+        Ok(Value::Object(e.heap_mut().alloc_array(pairs)))
+    }),
+    ("getElementById", |e, this, args| {
+        let wanted = text_arg(e, args, 0);
+        find(e, this, false, |_, element| element.id() == Some(&*wanted))
+    }),
+    ("byTag", |e, this, args| {
+        let tag = text_arg(e, args, 0).to_ascii_lowercase();
+        find(e, this, true, |_, element| tag == "*" || element.tag == tag)
+    }),
+    ("byClass", |e, this, args| {
+        let names = text_arg(e, args, 0);
+        let names: Vec<&str> = names.split_ascii_whitespace().collect();
+        find(e, this, true, |_, element| {
+            !names.is_empty() && names.iter().all(|name| element.has_class(name))
+        })
+    }),
+    ("byAttribute", |e, this, args| {
+        let (name, value) = (text_arg(e, args, 0), args.get(1));
+        let value = value.map(|_| text_arg(e, args, 1));
+        find(e, this, true, |_, element| match &value {
+            Some(value) => element.attr(&name) == Some(value),
+            None => element.attr(&name).is_some(),
+        })
+    }),
+    ("query", query),
+    ("matches", |e, this, args| {
+        let Some(id) = node_of(e, &this) else {
+            return Ok(Value::Bool(false));
+        };
+        select(e, id, args, |dom, matches| Value::Bool(matches(dom, id)))
+    }),
+    ("closest", |e, this, args| {
+        let Some(id) = node_of(e, &this) else {
+            return Ok(Value::Null);
+        };
+        let found = select(e, id, args, |dom, matches| {
+            let mut current = Some(id);
+            while let Some(node) = current {
+                if matches(dom, node) {
+                    return Value::Number(node.0 as f64);
+                }
+                current = visible_parent(dom, node);
+            }
+            Value::Null
+        })?;
+        Ok(match found {
+            Value::Number(id) => element_object(e, NodeId(id as usize)),
+            other => other,
+        })
+    }),
+    ("supports", |e, _, args| {
+        let selector = text_arg(e, args, 0);
+        Ok(Value::Bool(
+            iron_css::parse_selector_list(&selector).is_some(),
+        ))
+    }),
+    ("media", |e, _, args| {
+        let queries = iron_css::parse_media_list(&text_arg(e, args, 0));
+        let view = view_of(e);
+        Ok(Value::Bool(
+            queries.is_empty() || queries.iter().any(|q| q.matches(view.width, view.height)),
+        ))
+    }),
+    ("view", |e, _, _| {
+        let view = view_of(e);
+        Ok(numbers(e, &[view.width, view.height, view.scroll]))
+    }),
+    ("scrollTo", |e, _, args| {
+        if let (Some(Value::Number(y)), Some(host)) = (args.first(), e.host_mut::<Host>()) {
+            host.view.scroll = *y as i32;
+            host.scrolled = Some(*y as i32);
+        }
+        Ok(Value::Undefined)
+    }),
+    ("pageHeight", |e, _, _| {
+        Ok(Value::Number(
+            geometry(e).map_or(0.0, |g| f64::from(g.height)),
+        ))
+    }),
+    ("rect", |e, this, _| {
+        // Border box, then padding box, from the top of the document.
+        let Some(id) = node_of(e, &this) else {
+            return Ok(Value::Null);
+        };
+        let Some(&(b, p)) = geometry(e).and_then(|g| g.boxes.get(&id.0)) else {
+            return Ok(Value::Null);
+        };
+        Ok(numbers(e, &[b.x, b.y, b.w, b.h, p.x, p.y, p.w, p.h]))
+    }),
+    ("fromPoint", |e, _, args| {
+        let number = |at: usize| match args.get(at) {
+            Some(Value::Number(n)) => *n as i32,
+            _ => -1,
+        };
+        let (x, y) = (number(0), number(1) + view_of(e).scroll);
+        let found = geometry(e).and_then(|g| {
+            let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+            g.areas.iter().find(|(_, r)| inside(r)).map(|(id, _)| *id)
+        });
+        Ok(found.map_or(Value::Null, |id| element_object(e, id)))
+    }),
+    ("computed", |e, this, args| {
+        let name = text_arg(e, args, 0);
+        let Some(id) = node_of(e, &this) else {
+            return Ok(Value::str(""));
+        };
+        Ok(Value::str(&computed(e, id, &name).unwrap_or_default()))
+    }),
+    ("flush", |e, _, _| {
+        e.run_microtasks()?;
+        Ok(Value::Undefined)
+    }),
+];
+
+// ------------------------------------------------------------------ objects
+
+/// The one JS object of a node: `el === el`, and what a page sets on it stays.
+/// Arena ids are never reused, so `$iron_nodes` is bounded by the document and
+/// dies with the page's engine.
+/// shortcut: detached nodes keep their entry until then.
+pub(crate) fn element_object(engine: &mut Engine, id: NodeId) -> Value {
+    let cache = match engine.global_value("$iron_nodes") {
+        Value::Object(list) => list,
+        _ => {
+            let list = engine.create_object();
+            engine.set_global_value("$iron_nodes", list.clone());
+            let Value::Object(list) = list else {
+                return Value::Null;
+            };
+            list
+        }
+    };
+    let slot = id.0.to_string();
+    if let found @ Value::Object(_) = engine.heap().get_property(cache, &slot) {
+        return found;
+    }
+    let class = match document(engine) {
+        Some(dom) if id.0 < dom.len() => match &dom.node(id).kind {
+            NodeKind::Document => String::from("#document"),
+            NodeKind::Text(_) => String::from("#text"),
+            NodeKind::Comment(_) => String::from("#comment"),
+            NodeKind::Element(element) => element.tag.clone(),
+        },
+        _ => return Value::Null,
+    };
+    let object = engine.create_object();
+    if let (Value::Object(node), Value::Object(classes)) =
+        (&object, engine.global_value("$iron_classes"))
+    {
+        let mut prototype = engine.heap().get_property(classes, &class);
+        if !matches!(prototype, Value::Object(_)) {
+            // An unknown name: `<my-element>` before it is defined, or none.
+            let other = if class.contains('-') { "*" } else { "?" };
+            prototype = engine.heap().get_property(classes, other);
+        }
+        if let Value::Object(prototype) = prototype {
+            engine.heap_mut().set_prototype(*node, prototype);
+        }
+    }
+    engine.heap_mut().set_property(cache, &slot, object.clone());
+    engine.set_host_handle(&object, id.0 as u64);
+    object
+}
+
+pub(crate) fn node_of(engine: &Engine, value: &Value) -> Option<NodeId> {
+    let id = NodeId(engine.host_handle(value)? as usize);
+    // A handle must point into the live arena: page code cannot forge one,
+    // but a stale object could outlive a load.
+    (id.0 < document(engine)?.len()).then_some(id)
+}
+
+pub(crate) fn text_arg(engine: &Engine, args: &[Value], index: usize) -> String {
+    args.get(index)
+        .map(|value| value.to_js_string(engine.heap()))
+        .unwrap_or_default()
+}
+
+fn numbers(engine: &mut Engine, list: &[i32]) -> Value {
+    let list = list.iter().map(|&n| Value::Number(f64::from(n))).collect();
+    Value::Object(engine.heap_mut().alloc_array(list))
+}
+
+fn objects(engine: &mut Engine, ids: &[NodeId]) -> Value {
+    let nodes = ids.iter().map(|&id| element_object(engine, id)).collect();
+    Value::Object(engine.heap_mut().alloc_array(nodes))
+}
+
+// --------------------------------------------------------------------- tree
+
+/// Kept in the tree without being one of its nodes: see [`FRAGMENT`].
+fn is_internal(dom: &Document, id: NodeId) -> bool {
+    dom.element(id).is_some_and(|e| e.tag.starts_with('#'))
+}
+
+fn is_element(dom: &Document, id: NodeId) -> bool {
+    dom.element(id).is_some() && !is_internal(dom, id)
+}
+
+fn visible_parent(dom: &Document, id: NodeId) -> Option<NodeId> {
+    dom.parent(id).filter(|_| !is_internal(dom, id))
+}
+
+fn kids(dom: &Document, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    dom.children(id)
+        .iter()
+        .copied()
+        .filter(|&child| !is_internal(dom, child))
+}
+
+fn sibling(dom: &Document, id: NodeId, forward: bool, element: bool) -> Option<NodeId> {
+    let all = dom.children(visible_parent(dom, id)?);
+    let at = all.iter().position(|&node| node == id)?;
+    let fits = |&&node: &&NodeId| {
+        if element {
+            is_element(dom, node)
+        } else {
+            !is_internal(dom, node)
+        }
+    };
+    if forward {
+        all[at + 1..].iter().find(fits).copied()
+    } else {
+        all[..at].iter().rev().find(fits).copied()
+    }
+}
+
+fn root(dom: &Document, mut id: NodeId) -> NodeId {
+    while let Some(parent) = visible_parent(dom, id) {
+        id = parent;
+    }
+    id
+}
+
+/// The nodes under `root` in document order, without what templates and
+/// shadow roots keep apart.
+fn walk(dom: &Document, root: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
+    let mut stack: Vec<NodeId> = kids(dom, root).collect();
+    stack.reverse();
+    while let Some(id) = stack.pop() {
+        if !visit(id) {
+            return;
+        }
+        let from = stack.len();
+        stack.extend(kids(dom, id));
+        stack[from..].reverse();
+    }
+}
+
+pub(crate) fn is_ancestor(dom: &Document, ancestor: NodeId, node: NodeId) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if id == ancestor {
+            return true;
+        }
+        current = dom.parent(id);
+    }
+    false
+}
+
+fn nav(
+    engine: &mut Engine,
+    this: Value,
+    pick: fn(&Document, NodeId) -> Option<NodeId>,
+) -> Result<Value, JsError> {
+    let found = node_of(engine, &this).and_then(|id| pick(document(engine)?, id));
+    Ok(found.map_or(Value::Null, |id| element_object(engine, id)))
+}
+
+fn list(
+    engine: &mut Engine,
+    this: Value,
+    pick: fn(&Document, NodeId) -> Vec<NodeId>,
+) -> Result<Value, JsError> {
+    let found = node_of(engine, &this)
+        .and_then(|id| Some(pick(document(engine)?, id)))
+        .unwrap_or_default();
+    Ok(objects(engine, &found))
+}
+
+/// The elements under `this` that `wanted` accepts: all, or the first.
+fn find(
+    engine: &mut Engine,
+    this: Value,
+    all: bool,
+    wanted: impl Fn(NodeId, &ElementData) -> bool,
+) -> Result<Value, JsError> {
+    let mut found = Vec::new();
+    if let (Some(root), Some(dom)) = (node_of(engine, &this), document(engine)) {
+        walk(dom, root, |id| {
+            if dom.element(id).is_some_and(|element| wanted(id, element)) {
+                found.push(id);
+            }
+            all || found.is_empty()
+        });
+    }
+    Ok(if all {
+        objects(engine, &found)
+    } else {
+        found
+            .first()
+            .map_or(Value::Null, |&id| element_object(engine, id))
+    })
+}
+
+fn node_type(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let kind = node_of(engine, &this).and_then(|id| {
+        let dom = document(engine)?;
+        Some(match &dom.node(id).kind {
+            NodeKind::Document => 9,
+            NodeKind::Text(_) => 3,
+            NodeKind::Comment(_) => 8,
+            NodeKind::Element(_) if is_internal(dom, id) => 11,
+            NodeKind::Element(_) => 1,
+        })
+    });
+    Ok(kind.map_or(Value::Undefined, |kind| Value::Number(f64::from(kind))))
+}
+
+fn new_element(dom: &mut Document, tag: &str) -> NodeId {
+    dom.create_detached(NodeKind::Element(ElementData {
+        tag: String::from(tag),
+        attributes: Vec::new(),
+    }))
+}
+
+fn copy_node(dom: &mut Document, id: NodeId, deep: bool) -> NodeId {
+    let kind = dom.node(id).kind.clone();
+    let copy = dom.create_detached(kind);
+    // A template's copy has its own content even when shallow is not asked.
+    for child in dom.children(id).to_vec() {
+        if deep && dom.element(child).is_none_or(|e| e.tag != SHADOW) {
+            let child = copy_node(dom, child, true);
+            dom.insert(copy, child);
+        }
+    }
+    copy
+}
+
+/// The fragment of a `<template>`, made from its children the first time.
+fn template_content(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let Some(id) = node_of(engine, &this) else {
+        return Ok(Value::Null);
+    };
+    let content = document_mut(engine).map(|dom| {
+        if let Some(content) = dom.child_element(id, FRAGMENT) {
+            return content;
+        }
+        let content = new_element(dom, FRAGMENT);
+        for child in dom.children(id).to_vec() {
+            dom.insert(content, child);
+        }
+        dom.insert(id, content);
+        content
+    });
+    Ok(content.map_or(Value::Null, |id| element_object(engine, id)))
+}
+
+/// The shadow root of an element; created when asked with `true`.
+fn shadow_root(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let create = args.first().is_some_and(Value::truthy);
+    let root = node_of(engine, &this).and_then(|id| {
+        let dom = document_mut(engine)?;
+        dom.child_element(id, SHADOW).or_else(|| {
+            create.then(|| {
+                let root = new_element(dom, SHADOW);
+                dom.insert(id, root);
+                root
+            })
+        })
+    });
+    Ok(root.map_or(Value::Null, |id| element_object(engine, id)))
+}
+
+/// Whether `dom.js` must look at a subtree that enters or leaves the
+/// document: custom elements, and elements that load something.
+fn needs_hook(dom: &Document, id: NodeId) -> bool {
+    let watched = |id: NodeId| {
+        dom.element(id).is_some_and(|e| {
+            e.tag.contains('-') || matches!(e.tag.as_str(), "script" | "link" | "iframe" | "style")
+        })
+    };
+    let mut found = watched(id);
+    walk(dom, id, |id| {
+        found |= watched(id);
+        !found
+    });
+    found
+}
+
+/// `insert(child, before)`: the name of the exception to throw, or whether
+/// the inserted nodes need a look.
+fn insert(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let node = |at: usize| args.get(at).and_then(|value| node_of(engine, value));
+    let (Some(parent), Some(child)) = (node_of(engine, &this), node(0)) else {
+        return Ok(Value::str("TypeError"));
+    };
+    let mut before = node(1);
+    let Some(dom) = document_mut(engine) else {
+        return Ok(Value::Bool(false));
+    };
+    if matches!(
+        dom.node(parent).kind,
+        NodeKind::Text(_) | NodeKind::Comment(_)
+    ) || child == Document::ROOT
+        || is_ancestor(dom, child, parent)
+    {
+        return Ok(Value::str("HierarchyRequestError"));
+    }
+    if before.is_some_and(|before| dom.parent(before) != Some(parent)) {
+        return Ok(Value::str("NotFoundError"));
+    }
+    if before == Some(child) {
+        before = sibling(dom, child, true, false);
+    }
+    // A fragment hands over its children and stays behind.
+    let moved = if is_internal(dom, child) {
+        dom.children(child).to_vec()
+    } else {
+        alloc::vec![child]
+    };
+    let from = if is_internal(dom, child) {
+        Some(child).filter(|_| !moved.is_empty())
+    } else {
+        dom.parent(child)
+    };
+    for &node in &moved {
+        dom.insert_before(parent, node, before);
+    }
+    let hook = moved.iter().any(|&node| needs_hook(dom, node));
+    if let Some(from) = from {
+        mutated(engine, "childList", from, &[], &moved, None, None);
+    }
+    if !moved.is_empty() {
+        mutated(engine, "childList", parent, &moved, &[], None, None);
+    }
+    Ok(Value::Bool(hook))
+}
+
+fn get_text(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let mut out = String::new();
+    if let (Some(id), Some(dom)) = (node_of(engine, &this), document(engine)) {
+        if let NodeKind::Text(text) | NodeKind::Comment(text) = &dom.node(id).kind {
+            out.push_str(text);
+        }
+        walk(dom, id, |id| {
+            if let NodeKind::Text(text) = &dom.node(id).kind {
+                out.push_str(text);
+            }
+            true
+        });
+    }
+    Ok(Value::str(&out))
+}
+
+fn set_text(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let text = text_arg(engine, args, 0);
+    let Some(id) = node_of(engine, &this) else {
+        return Ok(Value::Undefined);
+    };
+    let Some(dom) = document_mut(engine) else {
+        return Ok(Value::Undefined);
+    };
+    if let NodeKind::Text(data) | NodeKind::Comment(data) = &mut dom.node_mut(id).kind {
+        let old = core::mem::replace(data, text);
+        mutated(engine, "characterData", id, &[], &[], None, Some(old));
+        return Ok(Value::Undefined);
+    }
+    let removed: Vec<NodeId> = kids(dom, id).collect();
+    for &child in &removed {
+        dom.detach(child);
+    }
+    let mut added = Vec::new();
+    if !text.is_empty() {
+        added.push(dom.append(id, NodeKind::Text(text)));
+    }
+    if !removed.is_empty() || !added.is_empty() {
+        mutated(engine, "childList", id, &added, &removed, None, None);
+    }
+    Ok(Value::Undefined)
+}
+
+fn write_attribute(engine: &mut Engine, id: NodeId, name: &str, value: Option<&str>) {
+    let Some(dom) = document_mut(engine) else {
+        return;
+    };
+    let Some(old) = dom.element(id).map(|e| e.attr(name).map(String::from)) else {
+        return;
+    };
+    if let NodeKind::Element(element) = &mut dom.node_mut(id).kind {
+        let at = element.attributes.iter().position(|a| a.name == name);
+        match (at, value) {
+            (Some(at), Some(value)) => element.attributes[at].value = String::from(value),
+            (None, Some(value)) => element.attributes.push(Attribute {
+                name: String::from(name),
+                value: String::from(value),
+            }),
+            (Some(at), None) => {
+                element.attributes.remove(at);
+            }
+            (None, None) => return,
+        }
+    }
+    mutated(engine, "attributes", id, &[], &[], Some(name), old);
+}
+
+/// Tells the page's `MutationObserver`s, once it has any, about a change.
+fn mutated(
+    engine: &mut Engine,
+    kind: &str,
+    target: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    name: Option<&str>,
+    old: Option<String>,
+) {
+    let notify = engine.global_value("$iron_mutate");
+    if !matches!(notify, Value::Object(_)) {
+        return;
+    }
+    let added = objects(engine, added);
+    let removed = objects(engine, removed);
+    let args = alloc::vec![
+        Value::str(kind),
+        element_object(engine, target),
+        added,
+        removed,
+        name.map_or(Value::Null, Value::str),
+        old.as_deref().map_or(Value::Null, Value::str),
+    ];
+    // The page's callback runs later; only the bookkeeping runs here.
+    let _ = engine.call_function(notify, Value::Undefined, args);
+}
+
+// --------------------------------------------------------------------- HTML
+
+fn import(dom: &mut Document, source: &Document, node: NodeId) -> NodeId {
+    let copy = dom.create_detached(source.node(node).kind.clone());
+    for child in source.children(node) {
+        let child = import(dom, source, *child);
+        dom.insert(copy, child);
+    }
+    copy
+}
+
+/// Copies the parsed `html` under `parent`.
+fn append_html(dom: &mut Document, parent: NodeId, html: &str) {
+    let Ok(source) = iron_html::parse(&format!("<body>{html}")) else {
+        return;
+    };
+    let Some(root) = source.child_element(Document::ROOT, "html") else {
+        return;
+    };
+    for tag in ["head", "body"] {
+        let Some(part) = source.child_element(root, tag) else {
+            continue;
+        };
+        for &child in source.children(part) {
+            let child = import(dom, &source, child);
+            dom.insert(parent, child);
+        }
+    }
+}
+
+fn escape(out: &mut String, text: &str, attribute: bool) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            '"' if attribute => out.push_str("&quot;"),
+            '<' if !attribute => out.push_str("&lt;"),
+            '>' if !attribute => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn write_node(out: &mut String, dom: &Document, id: NodeId, raw: bool) {
+    match &dom.node(id).kind {
+        NodeKind::Document => write_children(out, dom, id),
+        NodeKind::Text(text) if raw => out.push_str(text),
+        NodeKind::Text(text) => escape(out, text, false),
+        NodeKind::Comment(text) => {
+            out.push_str("<!--");
+            out.push_str(text);
+            out.push_str("-->");
+        }
+        NodeKind::Element(element) if element.tag == FRAGMENT => write_children(out, dom, id),
+        NodeKind::Element(element) if element.tag == SHADOW => {}
+        NodeKind::Element(element) => {
+            out.push('<');
+            out.push_str(&element.tag);
+            for attribute in &element.attributes {
+                out.push(' ');
+                out.push_str(&attribute.name);
+                out.push_str("=\"");
+                escape(out, &attribute.value, true);
+                out.push('"');
+            }
+            out.push('>');
+            if iron_html::is_void(&element.tag) {
+                return;
+            }
+            write_children(out, dom, id);
+            out.push_str("</");
+            out.push_str(&element.tag);
+            out.push('>');
+        }
+    }
+}
+
+fn write_children(out: &mut String, dom: &Document, id: NodeId) {
+    let raw = dom
+        .element(id)
+        .is_some_and(|e| matches!(e.tag.as_str(), "script" | "style"));
+    for &child in dom.children(id) {
+        write_node(out, dom, child, raw);
+    }
+}
+
+// ---------------------------------------------------------------- selectors
+
+/// Attribute that marks the element `:scope` stands for during one query.
+const SCOPE: &str = "iron-scope";
+
+/// Runs `with` over a test for the selector in `args[0]`; `Undefined` when
+/// the selector is not valid.
+fn select(
+    engine: &mut Engine,
+    scope: NodeId,
+    args: &[Value],
+    with: impl Fn(&Document, &dyn Fn(&Document, NodeId) -> bool) -> Value,
+) -> Result<Value, JsError> {
+    let mut text = text_arg(engine, args, 0);
+    let scoped = text.contains(":scope");
+    if scoped {
+        text = text.replace(":scope", &format!("[{SCOPE}]"));
+    }
+    let Some(selectors) = iron_css::parse_selector_list(&text) else {
+        return Ok(Value::Undefined);
+    };
+    let Some(dom) = document_mut(engine) else {
+        return Ok(Value::Null);
+    };
+    if scoped && let NodeKind::Element(element) = &mut dom.node_mut(scope).kind {
+        element.attributes.push(Attribute {
+            name: String::from(SCOPE),
+            value: String::new(),
+        });
+    }
+    let result = with(dom, &|dom, id| {
+        selectors
+            .iter()
+            .any(|selector| selector.pseudo.is_none() && selector.matches(dom, id))
+    });
+    if scoped && let NodeKind::Element(element) = &mut dom.node_mut(scope).kind {
+        element.remove_attr(SCOPE);
+    }
+    Ok(result)
+}
+
+/// `query(selector, first)`: an array, or `undefined` if it is not valid.
+fn query(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let first = args.get(1).is_some_and(Value::truthy);
+    let Some(root) = node_of(engine, &this) else {
+        return Ok(Value::Null);
+    };
+    let found = core::cell::RefCell::new(Vec::new());
+    let valid = select(engine, root, args, |dom, matches| {
+        walk(dom, root, |id| {
+            if dom.element(id).is_some() && matches(dom, id) {
+                found.borrow_mut().push(id);
+                return !first;
+            }
+            true
+        });
+        Value::Null
+    })?;
+    if matches!(valid, Value::Undefined) {
+        return Ok(valid);
+    }
+    let found = found.into_inner();
+    Ok(if first {
+        found
+            .first()
+            .map_or(Value::Null, |&id| element_object(engine, id))
+    } else {
+        objects(engine, &found)
+    })
+}
+
+// ----------------------------------------------------------------- geometry
+
+fn view_of(engine: &Engine) -> View {
+    engine
+        .host::<Host>()
+        .map(|host| host.view)
+        .unwrap_or_default()
+}
+
+/// The laid-out document, made again if it changed since the last time.
+fn geometry(engine: &mut Engine) -> Option<&Geometry> {
+    let host = engine.host_mut::<Host>()?;
+    let of = (host.dom.version(), host.view.width, host.view.height);
+    let fresh = host.geometry.as_ref().is_some_and(|g| g.of == of);
+    if fresh || (host.geometry.is_some() && host.layouts >= MAX_LAYOUTS) {
+        return host.geometry.as_ref();
+    }
+    host.layouts += 1;
+    // As it is shown: controls are drawn as widgets and shadow trees in place.
+    let mut dom = host.dom.clone();
+    let forms = crate::forms::extract(&dom);
+    crate::forms::present_widgets(&mut dom, &forms, &|_| true, None);
+    flatten_shadows(&mut dom);
+    let css = iron_css::collect_author_css(&dom);
+    if host.sheets.as_ref().is_none_or(|(text, _)| *text != css) {
+        let sheets = [iron_css::USER_AGENT_CSS, &css].map(iron_css::parse_stylesheet);
+        host.sheets = Some((css, sheets));
+    }
+    let (_, [agent, author]) = host.sheets.as_ref()?;
+    let author = core::slice::from_ref(author);
+    let (width, height) = (host.view.width, host.view.height);
+    let styles = iron_css::cascade_with(&dom, agent, author, width, height);
+    // shortcut: images are not loaded yet when scripts run, so one without
+    // `width` and `height` measures nothing.
+    let layout = iron_layout::layout_with(
+        &dom,
+        &styles,
+        width,
+        height,
+        &iron_layout::no_images,
+        iron_layout::Face::Sans,
+    );
+    let mut boxes = BTreeMap::new();
+    if let Some(root) = &layout.root {
+        collect_boxes(root, &mut boxes);
+        let own: Vec<usize> = boxes.keys().copied().collect();
+        collect_inline(&dom, root, &own, &mut boxes);
+    }
+    host.geometry = Some(Geometry {
+        of,
+        height: layout.height,
+        boxes,
+        areas: layout.box_areas(),
+        styles,
+    });
+    host.geometry.as_ref()
+}
+
+fn collect_boxes(b: &LayoutBox, out: &mut BTreeMap<usize, (Rect, Rect)>) {
+    if let Some(node) = b.node {
+        out.entry(node.0)
+            .or_insert_with(|| (b.border_box(), b.padding_box()));
+    }
+    for child in &b.children {
+        collect_boxes(child, out);
+    }
+}
+
+/// Inline elements have no box: theirs is what surrounds their text.
+fn collect_inline(
+    dom: &Document,
+    b: &LayoutBox,
+    own: &[usize],
+    out: &mut BTreeMap<usize, (Rect, Rect)>,
+) {
+    for fragment in b.lines.iter().flat_map(|line| &line.fragments) {
+        let owner = (fragment.style.owner as usize).checked_sub(1);
+        let mut current = owner.map(NodeId).or(fragment.image);
+        while let Some(node) = current {
+            if own.binary_search(&node.0).is_ok() || node.0 >= dom.len() {
+                break;
+            }
+            let rect = out
+                .get(&node.0)
+                .map_or(fragment.rect, |(r, _)| union(*r, fragment.rect));
+            out.insert(node.0, (rect, rect));
+            current = dom.parent(node);
+        }
+    }
+    for child in &b.children {
+        collect_inline(dom, child, own, out);
+    }
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect {
+        x,
+        y,
+        w: (a.x + a.w).max(b.x + b.w) - x,
+        h: (a.y + a.h).max(b.y + b.h) - y,
+    }
+}
+
+/// Puts every shadow tree where its host's children are, and those in the
+/// `<slot>` that takes them.
+// shortcut: the shadow tree's styles apply to the whole page and `:host` and
+// `::slotted()` do nothing; scope the rules in the cascade to change that.
+pub(crate) fn flatten_shadows(dom: &mut Document) {
+    let hosts: Vec<(NodeId, NodeId)> = (0..dom.len())
+        .map(NodeId)
+        .filter_map(|id| Some((id, dom.child_element(id, SHADOW)?)))
+        .collect();
+    for (host, shadow) in hosts {
+        let light: Vec<NodeId> = kids(dom, host).collect();
+        for &node in &light {
+            dom.detach(node);
+        }
+        for node in dom.children(shadow).to_vec() {
+            dom.insert(host, node);
+        }
+        dom.detach(shadow);
+        let slots: Vec<NodeId> = dom
+            .descendants(host)
+            .into_iter()
+            .filter(|&id| dom.element(id).is_some_and(|e| e.tag == "slot"))
+            .collect();
+        let name_of = |dom: &Document, id: NodeId, attribute: &str| {
+            let name = dom.element(id).and_then(|e| e.attr(attribute));
+            String::from(name.unwrap_or_default())
+        };
+        for slot in slots {
+            let name = name_of(dom, slot, "name");
+            let taken: Vec<NodeId> = light
+                .iter()
+                .copied()
+                .filter(|&id| dom.parent(id).is_none() && name_of(dom, id, "slot") == name)
+                .collect();
+            if taken.is_empty() {
+                continue; // Its own children are the fallback.
+            }
+            for old in dom.children(slot).to_vec() {
+                dom.detach(old);
+            }
+            for node in taken {
+                dom.insert(slot, node);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------- computed styles
+
+fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
+    use iron_css::{Align, Display, Position, TextAlign, WhiteSpace};
+    let geometry = geometry(engine)?;
+    if name.starts_with("--") {
+        return geometry.styles.custom_property(id, name).map(String::from);
+    }
+    let style = geometry.styles.get(id)?;
+    let area = geometry.boxes.get(&id.0).copied();
+    let px = |n: i32| format!("{n}px");
+    let color = |c: iron_css::Color| match c.a {
+        255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
+        a => {
+            let alpha = (f64::from(a) / 255.0 * 100.0 + 0.5) as i32;
+            let alpha = f64::from(alpha) / 100.0;
+            format!("rgba({}, {}, {}, {alpha})", c.r, c.g, c.b)
+        }
+    };
+    let length = |length: Length, reference: Option<i32>, auto: &str| match length {
+        Length::Auto => String::from(auto),
+        Length::Px(n) => px(n),
+        Length::Percent(n) if reference.is_none() => format!("{}%", f64::from(n) / 1000.0),
+        other => px(other.resolve(reference.unwrap_or(0)).unwrap_or(0)),
+    };
+    let sides = ["top", "right", "bottom", "left"];
+    let side = |name: &str| sides.iter().position(|s| *s == name);
+    let text = |t: &str| Some(String::from(t));
+    let align = |a: Align| match a {
+        Align::Stretch => "stretch",
+        Align::Start => "flex-start",
+        Align::End => "flex-end",
+        Align::Center => "center",
+    };
+    if let Some(at) = name.strip_prefix("margin-").and_then(side) {
+        return Some(length(style.margin[at], area.map(|(b, _)| b.w), "0px"));
+    }
+    if let Some(at) = name.strip_prefix("padding-").and_then(side) {
+        return Some(length(style.padding[at], area.map(|(b, _)| b.w), "0px"));
+    }
+    if let Some(at) = side(name) {
+        return Some(length(style.offsets[at], None, "auto"));
+    }
+    if let Some((at, what)) = name
+        .strip_prefix("border-")
+        .and_then(|rest| rest.split_once('-'))
+        .and_then(|(at, what)| Some((side(at)?, what)))
+    {
+        let border = style.border[at];
+        return match what {
+            "width" => Some(px(if border.visible { border.width } else { 0 })),
+            "style" => text(if border.visible { "solid" } else { "none" }),
+            "color" => Some(color(border.color.unwrap_or(style.color))),
+            _ => None,
+        };
+    }
+    // Sizes are those of the content box, or of the border box if asked.
+    let used = |border: i32, edges: [usize; 2], own: Length| match area {
+        Some(_) if style.border_box => px(border),
+        Some((whole, _)) => {
+            let inner: i32 = edges
+                .iter()
+                .map(|&at| {
+                    let line = if style.border[at].visible {
+                        style.border[at].width
+                    } else {
+                        0
+                    };
+                    line + style.padding[at].resolve(whole.w).unwrap_or(0)
+                })
+                .sum();
+            px((border - inner).max(0))
+        }
+        None => length(own, None, "auto"),
+    };
+    let all = |parts: [String; 4]| {
+        if parts.iter().all(|p| *p == parts[0]) {
+            parts[0].clone()
+        } else {
+            parts.join(" ")
+        }
+    };
+    match name {
+        "display" => text(match style.display {
+            Display::None => "none",
+            Display::Inline => "inline",
+            Display::InlineBlock if style.flex_container => "inline-flex",
+            Display::InlineBlock if style.grid_container => "inline-grid",
+            Display::InlineBlock => "inline-block",
+            Display::ListItem => "list-item",
+            Display::Table => "table",
+            Display::TableRowGroup => "table-row-group",
+            Display::TableRow => "table-row",
+            Display::TableCell => "table-cell",
+            Display::Block if style.flex_container => "flex",
+            Display::Block if style.grid_container => "grid",
+            Display::Block => "block",
+        }),
+        "color" => Some(color(style.color)),
+        "background-color" => Some(color(style.background)),
+        "font-size" => Some(px(style.font_size)),
+        "font-weight" => text(if style.bold { "700" } else { "400" }),
+        "font-family" => text("sans-serif"),
+        "font-style" => text("normal"),
+        "line-height" => Some(length(style.line_height, None, "normal")),
+        "width" => {
+            let border = area.map_or(0, |(b, _)| b.w);
+            Some(used(border, [1, 3], style.width))
+        }
+        "height" => {
+            let border = area.map_or(0, |(b, _)| b.h);
+            Some(used(border, [0, 2], style.height))
+        }
+        "min-width" => Some(length(style.min_size[0], None, "auto")),
+        "min-height" => Some(length(style.min_size[1], None, "auto")),
+        "max-width" => Some(length(style.max_size[0], None, "none")),
+        "max-height" => Some(length(style.max_size[1], None, "none")),
+        "margin" => Some(all(style.margin.map(|m| length(m, None, "0px")))),
+        "padding" => Some(all(style.padding.map(|p| length(p, None, "0px")))),
+        "position" => text(match style.position {
+            Position::Static => "static",
+            Position::Relative => "relative",
+            Position::Absolute => "absolute",
+            Position::Fixed => "fixed",
+            Position::Sticky => "sticky",
+        }),
+        "z-index" => Some(
+            style
+                .z_index
+                .map_or(String::from("auto"), |z| z.to_string()),
+        ),
+        "visibility" => text(if style.visible { "visible" } else { "hidden" }),
+        "opacity" => {
+            let hundredths = (f64::from(style.opacity) / 255.0 * 100.0 + 0.5) as i32;
+            Some(format!("{}", f64::from(hundredths) / 100.0))
+        }
+        "overflow" | "overflow-x" | "overflow-y" => {
+            text(if style.clips { "hidden" } else { "visible" })
+        }
+        "text-align" => text(match style.text_align {
+            TextAlign::Left => "start",
+            TextAlign::Center => "center",
+            TextAlign::Right => "right",
+        }),
+        "white-space" => text(match style.white_space {
+            WhiteSpace::Normal => "normal",
+            WhiteSpace::Pre => "pre",
+        }),
+        "text-decoration" | "text-decoration-line" => {
+            text(if style.underline { "underline" } else { "none" })
+        }
+        "float" | "css-float" => text(match style.float {
+            Some(TextAlign::Left) => "left",
+            Some(TextAlign::Right) => "right",
+            _ => "none",
+        }),
+        "box-sizing" => text(if style.border_box {
+            "border-box"
+        } else {
+            "content-box"
+        }),
+        "order" => Some(style.order.to_string()),
+        "flex-grow" => Some(format!("{}", f64::from(style.grow) / 1000.0)),
+        "flex-shrink" => Some(format!("{}", f64::from(style.shrink) / 1000.0)),
+        "flex-basis" => Some(length(style.basis, None, "auto")),
+        "align-self" => text(style.align_self.map_or("auto", align)),
+        "border-width" => Some(all(style
+            .border
+            .map(|b| px(if b.visible { b.width } else { 0 })))),
+        "transform" => text(
+            if style.translate == [Length::Px(0); 2] && style.scale == [1000; 2] {
+                "none"
+            } else {
+                "matrix(1, 0, 0, 1, 0, 0)"
+            },
+        ),
+        "transition-duration" | "animation-duration" | "transition-delay" | "animation-delay" => {
+            text("0s")
+        }
+        "animation-name" | "background-image" | "filter" | "box-shadow" => text("none"),
+        "direction" => text("ltr"),
+        "pointer-events" | "cursor" => text("auto"),
+        "content" => text("normal"),
+        _ => None,
+    }
+}

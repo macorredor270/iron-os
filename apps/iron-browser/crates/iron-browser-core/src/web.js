@@ -4,11 +4,26 @@
   'use strict';
   var iterator = Symbol.iterator;
 
-  function domError(name, message) {
-    var error = new Error(message || name);
-    error.name = name;
-    return error;
+  var classes = {};
+  var codes = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
+    InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9,
+    InUseAttributeError: 10, InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13,
+    NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18,
+    NetworkError: 19, AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22,
+    TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25 };
+  class DOMException extends Error {
+    constructor(message, name) {
+      super(message === undefined ? '' : String(message));
+      if (name && typeof name === 'object') name = name.name;
+      Object.defineProperty(this, 'name', { value: name === undefined ? 'Error' : String(name), configurable: true });
+    }
+    get code() { return codes[this.name] || 0; }
   }
+  Object.keys(codes).forEach(function (name) {
+    var constant = name.replace(/Error$/, '').replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase() + '_ERR';
+    DOMException[constant] = DOMException.prototype[constant] = codes[name];
+  });
+  function domError(name, message) { return new DOMException(message || name, name); }
   function has(object, key) { return Object.prototype.hasOwnProperty.call(object, key); }
   function iterate(list) {
     var at = 0;
@@ -89,6 +104,7 @@
   // ---- events ----
   class Event {
     constructor(type, init) {
+      if (!arguments.length) throw new TypeError('1 argument required');
       init = init || {};
       this.type = String(type);
       this.bubbles = !!init.bubbles;
@@ -97,62 +113,224 @@
       this.defaultPrevented = false;
       this.target = null;
       this.currentTarget = null;
-      this.timeStamp = Date.now();
-      this.stopped = false;
+      this.eventPhase = 0;
+      this.timeStamp = performance.now();
+      this.isTrusted = false;
+      this.$stop = 0;
+      this.$path = null;
+      this.$passive = false;
     }
-    preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
-    stopPropagation() {}
-    stopImmediatePropagation() { this.stopped = true; }
-  }
-  class CustomEvent extends Event {
-    constructor(type, init) {
-      super(type, init);
-      this.detail = init && init.detail !== undefined ? init.detail : null;
+    get srcElement() { return this.target; }
+    get returnValue() { return !this.defaultPrevented; }
+    set returnValue(value) { if (!value) this.preventDefault(); }
+    get cancelBubble() { return this.$stop > 0; }
+    set cancelBubble(value) { if (value) this.stopPropagation(); }
+    preventDefault() { if (this.cancelable && !this.$passive) this.defaultPrevented = true; }
+    stopPropagation() { this.$stop = Math.max(this.$stop, 1); }
+    stopImmediatePropagation() { this.$stop = 2; }
+    composedPath() { return (this.$path || []).map(function (step) { return step[0]; }); }
+    initEvent(type, bubbles, cancelable) {
+      if (this.$path) return;
+      this.type = String(type);
+      this.bubbles = !!bubbles;
+      this.cancelable = !!cancelable;
+      this.defaultPrevented = false;
+      this.$stop = 0;
     }
   }
+  ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].forEach(function (name, i) {
+    Event[name] = Event.prototype[name] = i;
+  });
+  // Every other event is one of those with some fields its `init` may give.
+  function eventClass(name, Base, fields) {
+    var keys = Object.keys(fields);
+    var Class = class extends Base {
+      constructor(type, init) {
+        super(type, init);
+        for (var i = 0; i < keys.length; i += 1) {
+          var given = init ? init[keys[i]] : undefined;
+          this[keys[i]] = given === undefined ? fields[keys[i]] : given;
+        }
+      }
+    };
+    Object.defineProperty(Class, 'name', { value: name, configurable: true });
+    return classes[name] = Class;
+  }
+  var CustomEvent = eventClass('CustomEvent', Event, { detail: null });
+  CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) {
+    this.initEvent(type, bubbles, cancelable);
+    this.detail = detail;
+  };
+  var modifiers = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+  function modifierState(key) { return !!this[{ Control: 'ctrlKey', Shift: 'shiftKey', Alt: 'altKey', Meta: 'metaKey' }[key]]; }
+  var UIEvent = eventClass('UIEvent', Event, { view: null, detail: 0, which: 0 });
+  var MouseEvent = eventClass('MouseEvent', UIEvent, Object.assign({ screenX: 0, screenY: 0, clientX: 0,
+    clientY: 0, movementX: 0, movementY: 0, button: 0, buttons: 0, relatedTarget: null }, modifiers));
+  MouseEvent.prototype.getModifierState = modifierState;
+  MouseEvent.prototype.initMouseEvent = function (type, bubbles, cancelable, view, detail, sx, sy, cx, cy) {
+    this.initEvent(type, bubbles, cancelable);
+    this.view = view; this.detail = detail;
+    this.screenX = sx; this.screenY = sy; this.clientX = cx; this.clientY = cy;
+  };
+  function fromClient(name, axis, offset) {
+    Object.defineProperty(MouseEvent.prototype, name, { configurable: true, enumerable: true,
+      get: function () { return this[axis] + offset(this); } });
+  }
+  function zero() { return 0; }
+  function edge(side) {
+    return function (event) {
+      var target = event.target;
+      return target && target.getBoundingClientRect ? -target.getBoundingClientRect()[side] : 0;
+    };
+  }
+  fromClient('x', 'clientX', zero);
+  fromClient('y', 'clientY', zero);
+  fromClient('pageX', 'clientX', function () { return w.scrollX || 0; });
+  fromClient('pageY', 'clientY', function () { return w.scrollY || 0; });
+  fromClient('offsetX', 'clientX', edge('left'));
+  fromClient('offsetY', 'clientY', edge('top'));
+  var pointer = eventClass('PointerEvent', MouseEvent, { pointerId: 0, width: 1, height: 1, pressure: 0,
+    tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: '', isPrimary: false });
+  pointer.prototype.getCoalescedEvents = function () { return []; };
+  eventClass('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
+  eventClass('DragEvent', MouseEvent, { dataTransfer: null });
+  var keyboard = eventClass('KeyboardEvent', UIEvent, Object.assign({ key: '', code: '', location: 0,
+    repeat: false, isComposing: false, keyCode: 0, charCode: 0 }, modifiers));
+  keyboard.prototype.getModifierState = modifierState;
+  eventClass('InputEvent', UIEvent, { data: null, inputType: '', isComposing: false, dataTransfer: null });
+  eventClass('FocusEvent', UIEvent, { relatedTarget: null });
+  eventClass('CompositionEvent', UIEvent, { data: '' });
+  eventClass('TouchEvent', UIEvent, Object.assign({ touches: [], targetTouches: [], changedTouches: [] }, modifiers));
+  eventClass('ClipboardEvent', Event, { clipboardData: null });
+  var ErrorEvent = eventClass('ErrorEvent', Event, { message: '', filename: '', lineno: 0, colno: 0, error: null });
+  eventClass('PromiseRejectionEvent', Event, { promise: null, reason: undefined });
+  var ProgressEvent = eventClass('ProgressEvent', Event, { lengthComputable: false, loaded: 0, total: 0 });
+  eventClass('PopStateEvent', Event, { state: null, hasUAVisualTransition: false });
+  eventClass('HashChangeEvent', Event, { oldURL: '', newURL: '' });
+  var MessageEvent = eventClass('MessageEvent', Event, { data: null, origin: '', lastEventId: '', source: null, ports: [] });
+  var CloseEvent = eventClass('CloseEvent', Event, { wasClean: false, code: 0, reason: '' });
+  eventClass('StorageEvent', Event, { key: null, oldValue: null, newValue: null, url: '', storageArea: null });
+  eventClass('SubmitEvent', Event, { submitter: null });
+  eventClass('FormDataEvent', Event, { formData: null });
+  eventClass('ToggleEvent', Event, { oldState: '', newState: '' });
+  eventClass('TransitionEvent', Event, { propertyName: '', elapsedTime: 0, pseudoElement: '' });
+  eventClass('AnimationEvent', Event, { animationName: '', elapsedTime: 0, pseudoElement: '' });
+  eventClass('PageTransitionEvent', Event, { persisted: false });
+  eventClass('BeforeUnloadEvent', Event, {});
+  eventClass('MediaQueryListEvent', Event, { media: '', matches: false });
+
+  // What the page failed to catch, for the host to show.
+  var errors = [], reporting = false;
+  w.$iron_errors = function () { return errors.splice(0); };
+  // As a browser does: the window hears of it, and may say it is dealt with.
+  function report(error, where) {
+    if (!reporting) {
+      reporting = true;
+      var event = new ErrorEvent('error', { message: 'Uncaught ' + error, error: error, cancelable: true });
+      try { if (!dispatch(w, event)) return; } finally { reporting = false; }
+    }
+    errors.push((where ? where + ': ' : '') + error);
+  }
+  function isCapture(options) { return typeof options === 'object' && options ? !!options.capture : !!options; }
+  // `$ears`: what listens on a target, by event type.
   class EventTarget {
-    constructor() { this._listeners = []; }
     addEventListener(type, listener, options) {
-      if (!listener) return;
-      if (!this._listeners) this._listeners = [];
-      var capture = typeof options === 'boolean' ? options : !!(options && options.capture);
-      if (this._listeners.some(function (l) {
-        return l.type === type && l.listener === listener && l.capture === capture;
-      })) return;
-      var entry = { type: type, listener: listener, capture: capture, once: !!(options && options.once) };
-      var signal = options && options.signal, self = this;
+      if (listener === null || listener === undefined) return;
+      if (typeof listener !== 'function' && typeof listener !== 'object') {
+        throw new TypeError('the listener is not an object');
+      }
+      var self = this || w, capture = isCapture(options), signal = options && options.signal;
+      type = String(type);
+      if (signal && signal.aborted) return;
+      var ears = self.$ears || (self.$ears = Object.create(null));
+      var list = ears[type] || (ears[type] = []);
+      for (var i = 0; i < list.length; i += 1) {
+        if (list[i].listener === listener && list[i].capture === capture) return;
+      }
+      list.push({ listener: listener, capture: capture, once: !!(options && options.once),
+        passive: !!(options && options.passive), dead: false });
       if (signal) {
-        if (signal.aborted) return;
         signal.addEventListener('abort', function () { self.removeEventListener(type, listener, capture); });
       }
-      this._listeners.push(entry);
     }
     removeEventListener(type, listener, options) {
-      var capture = typeof options === 'boolean' ? options : !!(options && options.capture);
-      this._listeners = (this._listeners || []).filter(function (l) {
-        return !(l.type === type && l.listener === listener && l.capture === capture);
-      });
+      var ears = (this || w).$ears, list = ears && ears[type], capture = isCapture(options);
+      if (!list) return;
+      for (var i = 0; i < list.length; i += 1) {
+        if (list[i].listener === listener && list[i].capture === capture) {
+          list[i].dead = true;
+          list.splice(i, 1);
+          return;
+        }
+      }
     }
     dispatchEvent(event) {
-      var self = this;
-      event.target = event.currentTarget = self;
-      var run = function (listener) {
-        try {
-          if (typeof listener === 'function') listener.call(self, event);
-          else listener.handleEvent(event);
-        } catch (error) { console.error(error); }
-      };
-      var handler = self['on' + event.type];
-      if (typeof handler === 'function') run(handler);
-      (self._listeners || []).slice().forEach(function (l) {
-        if (l.type !== event.type || event.stopped) return;
-        if (l.once) self.removeEventListener(l.type, l.listener, l.capture);
-        run(l.listener);
-      });
-      event.currentTarget = null;
-      return !event.defaultPrevented;
+      if (!(event instanceof Event)) throw new TypeError('parameter 1 is not an Event');
+      if (event.$path) throw domError('InvalidStateError', 'the event is already being dispatched');
+      event.isTrusted = false;
+      return dispatch(this || w, event);
     }
   }
+  // `$up` is where an event goes from a target; `hosted` when the host fires
+  // it, and then microtasks run between listeners.
+  function dispatch(target, event, hosted) {
+    var path = [], node = target, seen = target, i, before = w.event;
+    while (node) {
+      path.push([node, seen]);
+      if (!node.$up) break;
+      var up = node.$up(event);
+      // Outside a shadow tree its host is what the event happened to.
+      if (up && node.$opaque) seen = up;
+      node = up;
+    }
+    event.$path = path;
+    w.event = event;
+    for (i = path.length - 1; i >= 0 && !event.$stop; i -= 1) listen(path[i], event, true, hosted);
+    for (i = 0; i < path.length && !event.$stop; i += 1) {
+      if (event.bubbles || path[i][0] === path[i][1]) listen(path[i], event, false, hosted);
+    }
+    w.event = before;
+    event.target = seen;
+    event.currentTarget = null;
+    event.eventPhase = event.$stop = 0;
+    event.$path = null;
+    return !event.defaultPrevented;
+  }
+  function listen(step, event, capture, hosted) {
+    var node = step[0], type = event.type, list = node.$ears && node.$ears[type];
+    var entries = list ? list.slice() : [];
+    // An `on…` that is not in the list was there before every listener.
+    if (!capture && typeof node['on' + type] === 'function' &&
+        !entries.some(function (entry) { return entry.handler; })) {
+      entries.unshift({ handler: true, capture: false });
+    }
+    if (!entries.length) return;
+    event.target = step[1];
+    event.currentTarget = node;
+    event.eventPhase = node === step[1] ? 2 : capture ? 1 : 3;
+    for (var i = 0; i < entries.length && event.$stop < 2; i += 1) {
+      var entry = entries[i];
+      if (entry.capture !== capture || entry.dead) continue;
+      if (entry.once) node.removeEventListener(type, entry.listener, capture);
+      event.$passive = !!entry.passive;
+      try {
+        if (entry.handler) handle(node, node['on' + type], event);
+        else if (typeof entry.listener === 'function') entry.listener.call(node, event);
+        else entry.listener.handleEvent(event);
+      } catch (error) { report(error, type); }
+      event.$passive = false;
+      if (hosted) flush();
+    }
+  }
+  function handle(node, handler, event) {
+    if (typeof handler !== 'function') return;
+    if (node === w && event instanceof ErrorEvent) {
+      if (handler.call(w, event.message, event.filename, event.lineno, event.colno, event.error) === true) {
+        event.preventDefault();
+      }
+    } else if (handler.call(node, event) === false) event.preventDefault();
+  }
+  var flush = w.$iron_dom.flush;
 
   class AbortSignal extends EventTarget {
     constructor() {
@@ -638,7 +816,7 @@
       });
     }
   }
-  function pageUrl() { return w.location && w.location.href; }
+  function pageUrl() { return w.document && w.document.baseURI; }
   function absolute(url) {
     // A page the URL class cannot read leaves resolution to the host.
     try { return new URL(url, pageUrl()).href; } catch (e) { return String(url); }
@@ -797,7 +975,7 @@
     _finish(event) {
       this._controller = null;
       this._state(4);
-      this.dispatchEvent(new Event(event));
+      this.dispatchEvent(new ProgressEvent(event));
       this.dispatchEvent(new Event('loadend'));
     }
     send(body) {
@@ -830,7 +1008,7 @@
         } else if (type === 'arraybuffer') self._response = (typeof raw === 'string' ? encodeUtf8(raw) : raw.slice()).buffer;
         else if (type === 'blob') self._response = new Blob([raw], { type: response.headers.get('content-type') || '' });
         self._state(3);
-        self.dispatchEvent(new Event('progress'));
+        self.dispatchEvent(new ProgressEvent('progress', { loaded: raw.length }));
         self._finish('load');
       }, function () {
         if (self._controller !== controller) return;
@@ -915,11 +1093,7 @@
       var port = this;
       setTimeout(function () {
         if (!port._queue.length) return;
-        var event = new Event('message');
-        event.data = port._queue.shift();
-        event.ports = [];
-        event.origin = '';
-        port.dispatchEvent(event);
+        port.dispatchEvent(new MessageEvent('message', { data: port._queue.shift() }));
       }, 0);
     }
     close() {
@@ -1157,9 +1331,10 @@
   }
 
   // ---- timers ----
-  // The load runs on a virtual clock (`$iron_timers(null)`: one round of
-  // everything pending); a live page passes the host's milliseconds.
-  var timers = [], timerIds = 0, clock = 0, live = false;
+  // The load runs on a virtual clock that jumps from timer to timer; a page
+  // at rest follows the host's milliseconds.
+  var timers = [], timerIds = 0, clock = 0, live = false, skew = 0;
+  var HORIZON = 5000;
   function addTimer(callback, delay, every, args) {
     delay = Math.max(Number(delay) || 0, 0);
     if (live) delay = Math.max(delay, 4);
@@ -1168,35 +1343,51 @@
       callback: callback, args: args });
     return id;
   }
-  function clear(id) { timers = timers.filter(function (t) { return t.id !== id; }); }
+  function clear(id) {
+    for (var i = 0; i < timers.length; i += 1) {
+      if (timers[i].id === Number(id)) { timers.splice(i, 1); return; }
+    }
+  }
   var scheduling = {
     setTimeout: function (f, delay) { return addTimer(f, delay, false, Array.from(arguments).slice(2)); },
     setInterval: function (f, delay) { return addTimer(f, delay, true, Array.from(arguments).slice(2)); },
     requestAnimationFrame: function (f) { return addTimer(f, 16, false, null); },
-    clearTimeout: clear, clearInterval: clear, cancelAnimationFrame: clear
-  };
-  Object.keys(scheduling).forEach(function (name) { w['$iron_' + name] = scheduling[name]; });
-  // Runs what is due; returns how many ran and, live, the wait until the next.
-  w.$iron_timers = function (now) {
-    if (now !== null) {
-      if (!live) timers.forEach(function (t) { t.at = now + Math.max(t.at - clock, 0); });
-      live = true;
-      clock = now;
+    requestIdleCallback: function (f) {
+      return addTimer(function () { f({ didTimeout: false, timeRemaining: function () { return 50; } }); }, 1, false, []);
+    },
+    clearTimeout: clear, clearInterval: clear, cancelAnimationFrame: clear, cancelIdleCallback: clear,
+    queueMicrotask: function (f) {
+      if (typeof f !== 'function') throw new TypeError('the callback is not a function');
+      Promise.resolve().then(function () { try { f(); } catch (error) { report(error); } });
     }
-    var due = timers.filter(function (t) { return now === null || t.at <= now; });
-    due.sort(function (a, b) { return a.at - b.at || a.id - b.id; });
-    var ran = 0, failed = null;
-    due.forEach(function (t) {
-      // An earlier callback may have cleared it.
-      if (timers.indexOf(t) < 0) return;
-      if (t.every) t.at = clock + t.every;
-      else clear(t.id);
+  };
+  // Runs what is due, earliest first; returns how many ran and the wait until
+  // the next. A load stops as soon as the page asks the host for something.
+  w.$iron_timers = function (now) {
+    if (now !== null && !live) {
+      live = true;
+      skew = now - clock;
+      timers.forEach(function (t) { t.at += skew; });
+    }
+    var until = now === null ? HORIZON : now, ran = 0, budget = timers.length + 16;
+    while (ran < budget) {
+      var due = null;
+      timers.forEach(function (t) {
+        if (t.at <= until && (!due || t.at < due.at || (t.at === due.at && t.id < due.id))) due = t;
+      });
+      if (!due) break;
+      clock = now === null ? Math.max(clock, due.at) : now;
+      if (due.every) due.at = clock + due.every;
+      else clear(due.id);
       ran += 1;
       try {
-        if (typeof t.callback === 'function') t.callback.apply(w, t.args || [clock]);
-      } catch (error) { if (!failed) failed = { error: error }; }
-    });
-    if (failed) throw failed.error;
+        if (typeof due.callback === 'function') due.callback.apply(w, due.args || [clock - skew]);
+        else (0, eval)(String(due.callback));
+      } catch (error) { report(error, 'timer'); }
+      flush();
+      if (now === null && (queue.length || w.$iron_wants())) break;
+    }
+    if (now !== null) clock = now;
     var next = -1;
     timers.forEach(function (t) {
       var wait = Math.max(t.at - clock, 0);
@@ -1204,9 +1395,118 @@
     });
     return [ran, next];
   };
+  // Whether scripts wait for the host; `dom.js` adds its own.
+  w.$iron_wants = function () { return false; };
 
-  var classes = {
-    TextEncoder: TextEncoder, TextDecoder: TextDecoder, Event: Event, CustomEvent: CustomEvent,
+  // ---- performance ----
+  var origin = Date.now(), latest = 0, marks = [];
+  class PerformanceEntry {
+    constructor(name, type, start, duration, detail) {
+      this.name = name; this.entryType = type; this.startTime = start; this.duration = duration;
+      if (detail !== undefined) this.detail = detail;
+    }
+    toJSON() { return Object.assign({}, this); }
+  }
+  class Performance extends EventTarget {
+    get timeOrigin() { return origin; }
+    now() { return latest = Math.max(latest, Date.now() - origin, clock - skew); }
+    mark(name, options) {
+      var at = options && options.startTime !== undefined ? options.startTime : this.now();
+      var mark = new PerformanceEntry(String(name), 'mark', at, 0, (options && options.detail) || null);
+      marks.push(mark);
+      return mark;
+    }
+    measure(name, from, to) {
+      var options = from && typeof from === 'object' ? from : { start: from, end: to };
+      var at = function (point, other) {
+        if (point === undefined) return other;
+        if (typeof point === 'number') return point;
+        var found = marks.filter(function (m) { return m.name === point; }).pop();
+        if (!found && !has(performance.timing, point)) throw domError('SyntaxError', "the mark '" + point + "' does not exist");
+        return found ? found.startTime : 0;
+      };
+      var end = at(options.end, this.now()), start = at(options.start, 0);
+      if (options.duration !== undefined) end = start + options.duration;
+      var measure = new PerformanceEntry(String(name), 'measure', start, end - start, options.detail || null);
+      marks.push(measure);
+      return measure;
+    }
+    getEntries() { return marks.slice(); }
+    getEntriesByType(type) { return marks.filter(function (m) { return m.entryType === type; }); }
+    getEntriesByName(name, type) {
+      return marks.filter(function (m) { return m.name === name && (type === undefined || m.entryType === type); });
+    }
+    clearMarks(name) { drop('mark', name); }
+    clearMeasures(name) { drop('measure', name); }
+    clearResourceTimings() {}
+    setResourceTimingBufferSize() {}
+    toJSON() { return { timeOrigin: origin, timing: this.timing }; }
+  }
+  function drop(type, name) {
+    marks = marks.filter(function (m) { return m.entryType !== type || (name !== undefined && m.name !== name); });
+  }
+  var performance = new Performance();
+  performance.timing = {};
+  ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
+    'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart',
+    'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'].forEach(function (name) {
+    performance.timing[name] = origin;
+  });
+  performance.navigation = { type: 0, redirectCount: 0 };
+  class PerformanceObserver {
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+    static get supportedEntryTypes() { return []; }
+  }
+
+  // ---- WebSocket ----
+  // The host carries out `ops` and hands over what arrives.
+  var sockets = {}, ops = [], socketIds = 0;
+  class WebSocket extends EventTarget {
+    constructor(url, protocols) {
+      super();
+      this.url = absolute(url).replace(/^http/, 'ws');
+      this.readyState = 0; this.protocol = ''; this.extensions = ''; this.bufferedAmount = 0;
+      this.binaryType = 'blob';
+      this.onopen = this.onmessage = this.onerror = this.onclose = null;
+      this.$id = ++socketIds;
+      sockets[this.$id] = this;
+      ops.push(['open', this.$id, this.url, (protocols === undefined ? [] : [].concat(protocols)).join(',')]);
+    }
+    send(data) {
+      if (this.readyState === 0) throw domError('InvalidStateError', 'the socket is still connecting');
+      var raw = w.$iron_binary(data);
+      ops.push(raw === null ? ['send', this.$id, String(data)] : ['sendb', this.$id, raw]);
+    }
+    close(code) {
+      if (this.readyState < 2) { this.readyState = 2; ops.push(['close', this.$id, code || 1000]); }
+    }
+  }
+  ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (name, i) {
+    WebSocket[name] = WebSocket.prototype[name] = i;
+  });
+  w.$iron_ws_take = function () { return ops.splice(0); };
+  w.$iron_ws_ids = function () { return Object.keys(sockets); };
+  w.$iron_ws_event = function (id, type, data, code, state, protocol) {
+    var socket = sockets[id];
+    if (!socket) return;
+    socket.readyState = state;
+    socket.protocol = protocol;
+    if (!type) return;
+    if (data && typeof data !== 'string') {
+      data = new Uint8Array(data);
+      data = socket.binaryType === 'arraybuffer' ? data.buffer : new Blob([data]);
+    }
+    if (type === 'close') { socket.readyState = 3; delete sockets[id]; }
+    dispatch(socket, type === 'message' ? new MessageEvent(type, { data: data, origin: new URL(socket.url).origin })
+      : type === 'close' ? new CloseEvent(type, { code: code, wasClean: code !== 1006 }) : new Event(type), true);
+  };
+
+  Object.assign(classes, {
+    TextEncoder: TextEncoder, TextDecoder: TextDecoder, Event: Event, DOMException: DOMException,
+    WebSocket: WebSocket, Performance: Performance, PerformanceEntry: PerformanceEntry,
+    PerformanceObserver: PerformanceObserver, performance: performance,
     EventTarget: EventTarget, AbortController: AbortController, AbortSignal: AbortSignal,
     URL: URL, URLSearchParams: URLSearchParams, Blob: Blob, File: File, FormData: FormData,
     Headers: Headers, Request: Request, Response: Response, XMLHttpRequest: XMLHttpRequest,
@@ -1214,6 +1514,17 @@
     structuredClone: structuredClone, crypto: crypto,
     Intl: { NumberFormat: NumberFormat, DateTimeFormat: DateTimeFormat, Collator: Collator,
       PluralRules: PluralRules }
-  };
-  Object.keys(classes).forEach(function (name) { w[name] = classes[name]; });
+  }, scheduling);
+  // Names a class to `Object.prototype.toString`, and puts it on the window.
+  function publish(name, value) {
+    if (typeof value === 'function' && value.prototype && /^[A-Z]/.test(name) &&
+        !has(value.prototype, Symbol.toStringTag)) {
+      Object.defineProperty(value.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    }
+    Object.defineProperty(w, name, { value: value, writable: true, configurable: true });
+  }
+  Object.keys(classes).forEach(function (name) { publish(name, classes[name]); });
+  // What dom.js builds on.
+  w.$iron_web = { dispatch: dispatch, report: report, domError: domError, has: has, publish: publish,
+    pageUrl: absolute };
 })(window);
