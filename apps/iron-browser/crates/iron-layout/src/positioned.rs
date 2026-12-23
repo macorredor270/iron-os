@@ -134,7 +134,7 @@ pub(super) fn layout_positioned(
     let node = p.node;
     let (s, text) = match p.pseudo {
         Some(after) => generated(ctx, node, after)?,
-        None => (*ctx.styles.get(node)?, Vec::new()),
+        None => (Rc::clone(ctx.styles.get(node)?), Vec::new()),
     };
     let s = definite(s, Some(cb.h));
     // Generated boxes have no element of their own.
@@ -143,12 +143,11 @@ pub(super) fn layout_positioned(
     let (l, r) = (o[3].resolve(cb.w), o[1].resolve(cb.w));
     let (t, b) = (o[0].resolve(cb.h), o[2].resolve(cb.h));
     let m = resolve4(s.margin, cb.w).map(|v| v.unwrap_or(0));
-    let mut st = ComputedStyle {
-        display: Display::Block,
-        float: None,
-        margin: m.map(Length::Px),
-        ..s
-    };
+    let mut st = restyle(&s, |new| {
+        new.display = Display::Block;
+        new.float = None;
+        new.margin = m.map(Length::Px);
+    });
     let (eh, ev) = edges_of(&s, cb.w);
     // A loaded image is its own content.
     let image: Vec<Inline> = match (
@@ -158,10 +157,9 @@ pub(super) fn layout_positioned(
         (Some(e), Some(natural)) if e.tag == "img" => alloc::vec![Inline::Image {
             node,
             natural,
-            style: ComputedStyle {
-                position: Position::Static,
-                ..s
-            },
+            style: restyle(&s, |new| {
+                new.position = Position::Static;
+            }),
             paint: InlinePaint::NONE,
         }],
         _ => Vec::new(),
@@ -177,18 +175,18 @@ pub(super) fn layout_positioned(
         let w = match (l, r) {
             (Some(l), Some(r)) => cb.w - l - r - m[1] - m[3] - eh,
             _ => {
-                let (_, max) = content_widths(ctx, own, st, content, depth);
+                let (_, max) = content_widths(ctx, own, st.clone(), content, depth);
                 let avail = cb.w - l.unwrap_or(0) - r.unwrap_or(0) - m[1] - m[3];
                 max.min(avail.max(0)) - eh
             }
         };
-        st.width = Length::Px(w.max(0) + outset(&s, 0, cb.w));
+        Rc::make_mut(&mut st).width = Length::Px(w.max(0) + outset(&s, 0, cb.w));
     }
     if s.height == Length::Auto
         && let (Some(t), Some(b)) = (t, b)
     {
         let h = (cb.h - t - b - m[0] - m[2] - ev).max(0);
-        st.height = Length::Px(h + outset(&s, 1, cb.w));
+        Rc::make_mut(&mut st).height = Length::Px(h + outset(&s, 1, cb.w));
     }
     let mut bx = layout_block(ctx, own, st, content, 0, 0, cb.w, depth);
     let mb = bx.margin_box();
@@ -228,24 +226,24 @@ pub(super) fn layout_floats(
     let (mut left, mut right, mut row_y, mut row_h) = (0, width, top, 0);
     for child in group {
         let Child::Block(id, d) = child else { continue };
-        let Some(s) = ctx.styles.get(*id).copied() else {
+        let Some(s) = ctx.styles.get(*id).cloned() else {
             continue;
         };
         let m = resolve4(s.margin, width).map(|v| v.unwrap_or(0));
-        let mut st = ComputedStyle {
-            display: if matches!(s.display, Display::Inline | Display::InlineBlock) {
+        let mut st = restyle(&s, |new| {
+            new.display = if matches!(s.display, Display::Inline | Display::InlineBlock) {
                 Display::Block
             } else {
                 s.display
-            },
-            margin: m.map(Length::Px),
-            ..s
-        };
+            };
+            new.margin = m.map(Length::Px);
+        });
         if s.width.resolve(width).is_none() && s.display != Display::Table {
             let (eh, _) = edges_of(&s, width);
-            let (_, max) = content_widths(ctx, Some(*id), st, BlockContent::Element(*id), *d);
+            let (_, max) =
+                content_widths(ctx, Some(*id), st.clone(), BlockContent::Element(*id), *d);
             let w = (max.min(width - m[1] - m[3]) - eh).max(0);
-            st.width = Length::Px(w + outset(&s, 0, width));
+            Rc::make_mut(&mut st).width = Length::Px(w + outset(&s, 0, width));
         }
         let mut b = layout_block(
             ctx,

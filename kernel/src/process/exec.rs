@@ -217,8 +217,7 @@ pub(super) fn load_elf_into_space(
         .segments()
         .iter()
         .map(|segment| pages_for(segment.virtual_address, segment.memory_size))
-        .sum::<u64>()
-        + abi.stack_size / PAGE;
+        .sum::<u64>();
     let mut loaded = map_elf_image(root, image, &executable);
     if let Some((ref interpreter_image, ref parsed, _)) = interpreter {
         mapped_pages += parsed
@@ -228,14 +227,7 @@ pub(super) fn load_elf_into_space(
             .sum::<u64>();
         loaded = loaded && map_elf_image(root, interpreter_image, parsed);
     }
-    loaded = loaded
-        && map_zeroed_in(
-            root,
-            abi.stack_top - abi.stack_size,
-            abi.stack_size,
-            true,
-            false,
-        );
+    loaded = loaded && arch.reserve_user(root, stack_start, abi.stack_size, true, true, false);
 
     let mut random = [0u8; 16];
     random[..8].copy_from_slice(&next_random(seed).to_le_bytes());
@@ -279,6 +271,8 @@ pub(super) fn load_elf_into_space(
         arch.destroy_address_space(root);
         return Err(ENOMEM);
     }
+    // Only the stack pages that already have a frame; the rest count on fault.
+    mapped_pages += resident_in(root, stack_start, abi.stack_size);
     Ok(LoadedImage {
         root,
         entry: initial_entry,

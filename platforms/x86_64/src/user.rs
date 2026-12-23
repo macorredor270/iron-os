@@ -459,7 +459,7 @@ impl Platform for X86_64Platform {
             user_start: mm::USER_START,
             user_end: mm::USER_END,
             stack_top: 0x0000_7fff_ffff_e000,
-            stack_size: 256 * 1024,
+            stack_size: 8 << 20,
             mmap_top: 0x0000_7f00_0000_0000,
             pie_base: 0x0000_5555_5555_4000,
             hwcap: 0,

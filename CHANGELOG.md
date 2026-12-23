@@ -140,6 +140,14 @@ All notable changes to IRON OS. Dates are UTC.
 
 ### Changed
 
+- Fixed the browser window closing the whole desktop: programs had a 256 KiB
+  stack while `prlimit64` reported 8 MiB. It is now 8 MiB on x86-64, mapped as
+  it is used, and 1 MiB on x86-32 and AArch64; `prlimit64` reports the real
+  size.
+- Page styles are shared instead of copied at every nesting level, which cuts
+  the stack each level needs to about a third.
+- The browser home page no longer shows the block-character logo in graphical
+  mode, where the font lacks those glyphs, nor says there is no JavaScript.
 - `cargo run --example shots -p iron-desktop` draws the desktop at 1920x1080
   and 1024x768 into `build/desktop-shots/` with made-up data.
 - Fixed from those pictures: text against window borders, clipped

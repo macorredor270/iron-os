@@ -32,13 +32,14 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 pub use iron_css::{
     Align, BackgroundLayer, BackgroundSize, Color, ComputedStyle, Display, Gradient, GridTrack,
-    Justify, Length, MAX_TRACKS, ObjectFit, Position, StyleMap, TextAlign, VerticalAlign,
-    WhiteSpace,
+    Justify, Length, MAX_TRACKS, ObjectFit, Position, Style, StyleMap, TextAlign, VerticalAlign,
+    WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 
@@ -240,7 +241,7 @@ pub struct LayoutBox {
     pub node: Option<NodeId>,
     /// Debug label: `<tag#id.class>` or `anonymous`.
     pub label: String,
-    pub style: ComputedStyle,
+    pub style: Style,
     pub content: Rect,
     pub padding: Edges,
     pub border: Edges,
@@ -314,10 +315,10 @@ impl InlinePaint {
 enum Inline {
     Text {
         text: String,
-        style: ComputedStyle,
+        style: Style,
         paint: InlinePaint,
     },
-    Break(ComputedStyle),
+    Break(Style),
     /// The left (`open`) or right margin, border or padding of an inline
     /// element; `anchor` marks a positioned one, a containing block.
     // shortcut: borders show as side bars only, no top or bottom line.
@@ -326,24 +327,24 @@ enum Inline {
         fill: Color,
         open: bool,
         anchor: Option<NodeId>,
-        style: ComputedStyle,
+        style: Style,
         paint: InlinePaint,
     },
     /// A loaded `<img>`: its natural size and its own style (CSS size).
     Image {
         node: NodeId,
         natural: (i32, i32),
-        style: ComputedStyle,
+        style: Style,
         paint: InlinePaint,
     },
     /// An `inline-block` element: laid out as a block, placed like a word.
     Atomic {
         node: NodeId,
-        style: ComputedStyle,
+        style: Style,
     },
     /// An `inline-block` `::before` / `::after`: a box without an element.
     Box {
-        style: ComputedStyle,
+        style: Style,
         items: Vec<Inline>,
     },
 }
@@ -356,7 +357,7 @@ enum Child {
     /// is where the next block would start).
     Abs(NodeId),
     /// A `::before` / `::after` box of its own.
-    Generated(ComputedStyle, Vec<Inline>),
+    Generated(Style, Vec<Inline>),
 }
 
 fn label(doc: &Document, node: NodeId) -> String {
@@ -415,7 +416,7 @@ fn link_of(ctx: &Ctx<'_>, node: NodeId) -> Option<NodeId> {
 fn collect_inline(
     ctx: &Ctx<'_>,
     node: NodeId,
-    parent_style: &ComputedStyle,
+    parent_style: &Style,
     paint: InlinePaint,
     out: &mut Vec<Inline>,
 ) {
@@ -423,7 +424,7 @@ fn collect_inline(
     match &doc.node(node).kind {
         NodeKind::Text(t) => out.push(Inline::Text {
             text: t.clone(),
-            style: *parent_style,
+            style: Rc::clone(parent_style),
             paint,
         }),
         NodeKind::Element(e) => {
@@ -438,7 +439,7 @@ fn collect_inline(
                 return;
             }
             if e.tag == "br" {
-                out.push(Inline::Break(*style));
+                out.push(Inline::Break(Rc::clone(style)));
                 return;
             }
             if e.tag == "img"
@@ -447,7 +448,7 @@ fn collect_inline(
                 out.push(Inline::Image {
                     node,
                     natural,
-                    style: *style,
+                    style: Rc::clone(style),
                     paint,
                 });
                 return;
@@ -456,7 +457,7 @@ fn collect_inline(
             if style.display == Display::InlineBlock && ctx.face == Face::Sans {
                 out.push(Inline::Atomic {
                     node,
-                    style: *style,
+                    style: Rc::clone(style),
                 });
                 return;
             }
@@ -490,7 +491,7 @@ fn collect_inline(
                 fill,
                 open,
                 anchor,
-                style: *style,
+                style: Rc::clone(style),
                 paint,
             };
             if anchor.is_some() {
@@ -516,7 +517,7 @@ fn collect_inline(
 }
 
 /// The style and content of `node`'s `::before` or `::after`.
-fn generated(ctx: &Ctx<'_>, node: NodeId, after: bool) -> Option<(ComputedStyle, Vec<Inline>)> {
+fn generated(ctx: &Ctx<'_>, node: NodeId, after: bool) -> Option<(Style, Vec<Inline>)> {
     let (style, text) = ctx.styles.pseudo(node, after)?;
     if style.display == Display::None {
         return None;
@@ -525,11 +526,11 @@ fn generated(ctx: &Ctx<'_>, node: NodeId, after: bool) -> Option<(ComputedStyle,
     if !text.is_empty() {
         items.push(Inline::Text {
             text: String::from(text),
-            style: *style,
+            style: Rc::clone(style),
             paint: InlinePaint::NONE,
         });
     }
-    Some((*style, items))
+    Some((Rc::clone(style), items))
 }
 
 /// Adds the text of `node`'s `::before` or `::after` to an inline run.
@@ -555,7 +556,7 @@ fn push_generated(
     }
     let block = is_block(&style);
     if block && after && !out.is_empty() {
-        out.push(Inline::Break(style));
+        out.push(Inline::Break(style.clone()));
     }
     if let Some(Inline::Text { paint: own, .. }) = items.first_mut() {
         if !style.background.is_transparent() {
@@ -585,7 +586,7 @@ fn is_collapsible_whitespace(items: &[Inline]) -> bool {
 /// Splits the children of a block container into blocks and inline runs.
 fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
     let (doc, styles) = (ctx.doc, ctx.styles);
-    let style = styles.get(node).copied().unwrap_or(ComputedStyle::INITIAL);
+    let style = styles.get(node).cloned().unwrap_or_default();
     let mut out: Vec<Child> = Vec::new();
     let mut run: Vec<Inline> = Vec::new();
     let flush = |run: &mut Vec<Inline>, out: &mut Vec<Child>| {
@@ -628,12 +629,12 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         if block {
             flush(&mut run, &mut out);
             out.push(Child::Block(child, depth + 1));
-        } else if depth >= MAX_BLOCK_DEPTH && styles.get(child).is_some_and(is_block) {
+        } else if depth >= MAX_BLOCK_DEPTH && styles.get(child).is_some_and(|s| is_block(s)) {
             // Too deep: lay the subtree out as inline text.
             let mut flat = Vec::new();
-            let s = *styles.get(child).unwrap_or(&style);
+            let s = styles.get(child).unwrap_or(&style);
             for &c in doc.children(child) {
-                collect_inline(ctx, c, &s, paint, &mut flat);
+                collect_inline(ctx, c, s, paint, &mut flat);
             }
             run.extend(flat);
         } else {
@@ -735,7 +736,7 @@ fn outset(style: &ComputedStyle, axis: usize, cb: i32) -> i32 {
 fn content_widths(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
-    style: ComputedStyle,
+    style: Style,
     content: BlockContent<'_>,
     depth: usize,
 ) -> (i32, i32) {
@@ -746,17 +747,16 @@ fn content_widths(
     if let Some(v) = key.and_then(|k| ctx.widths.borrow().get(&k).copied()) {
         return v;
     }
-    let style = ComputedStyle {
-        margin: [Length::Px(0); 4],
-        width: Length::Auto,
-        position: Position::Static,
-        float: None,
-        ..style
-    };
+    let style = restyle(&style, |new| {
+        new.margin = [Length::Px(0); 4];
+        new.width = Length::Auto;
+        new.position = Position::Static;
+        new.float = None;
+    });
     let (eh, _) = edges_of(&style, 0);
     let v = measuring(ctx, || {
         let run = |cb: i32| {
-            let lb = layout_block(ctx, node, style, content, 0, 0, cb, depth);
+            let lb = layout_block(ctx, node, style.clone(), content, 0, 0, cb, depth);
             extent(&lb) + eh
         };
         let min = run(1);
@@ -882,7 +882,7 @@ fn definite_height(style: &ComputedStyle, cb: i32) -> Option<i32> {
 
 /// Turns percentage heights into pixels when the containing block's height
 /// is definite, so that they (and the child's own percentages) resolve.
-fn definite(style: ComputedStyle, parent: Option<i32>) -> ComputedStyle {
+fn definite(style: Style, parent: Option<i32>) -> Style {
     let Some(parent) = parent else {
         return style;
     };
@@ -890,12 +890,11 @@ fn definite(style: ComputedStyle, parent: Option<i32>) -> ComputedStyle {
         Length::Percent(_) | Length::Calc(..) => l.resolve(parent).map_or(l, Length::Px),
         l => l,
     };
-    ComputedStyle {
-        height: px(style.height),
-        min_size: [style.min_size[0], px(style.min_size[1])],
-        max_size: [style.max_size[0], px(style.max_size[1])],
-        ..style
-    }
+    restyle(&style, |new| {
+        new.height = px(style.height);
+        new.min_size = [style.min_size[0], px(style.min_size[1])];
+        new.max_size = [style.max_size[0], px(style.max_size[1])];
+    })
 }
 
 /// Content-box `value` kept within the `min-*` / `max-*` of `axis` (0 width, 1 height).
@@ -922,7 +921,7 @@ const CACHED_BOXES: usize = 8192;
 
 /// One layout of a container, and what it left waiting to be positioned.
 struct Cached {
-    style: ComputedStyle,
+    style: Style,
     cb: i32,
     measuring: bool,
     at: (i32, i32),
@@ -965,7 +964,7 @@ fn floats_bottom(ctx: &Ctx<'_>, clear: u8) -> Option<i32> {
 fn layout_block(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
-    style: ComputedStyle,
+    style: Style,
     content: BlockContent<'_>,
     x: i32,
     y: i32,
@@ -986,7 +985,7 @@ fn layout_block(
 fn layout_cached(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
-    style: ComputedStyle,
+    style: Style,
     content: BlockContent<'_>,
     x: i32,
     y: i32,
@@ -1018,7 +1017,7 @@ fn layout_cached(
         return laid;
     }
     let mark = ctx.pending.borrow().len();
-    let laid = layout_fresh(ctx, node, style, content, x, y, cb, depth);
+    let laid = layout_fresh(ctx, node, style.clone(), content, x, y, cb, depth);
     let (map, count) = &mut *ctx.boxes.borrow_mut();
     let held = map.entry(key).or_default();
     if held.len() >= CACHED_PER_NODE {
@@ -1044,7 +1043,7 @@ fn layout_cached(
 fn layout_fresh(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
-    style: ComputedStyle,
+    style: Style,
     content: BlockContent<'_>,
     x: i32,
     y: i32,
@@ -1093,7 +1092,7 @@ fn layout_fresh(
     let mut lb = LayoutBox {
         node,
         label: node.map_or_else(|| String::from("anonymous"), |n| label(ctx.doc, n)),
-        style,
+        style: style.clone(),
         content: Rect {
             x: cx,
             y: cy,
@@ -1232,7 +1231,7 @@ fn layout_fresh(
                     layout_block(
                         ctx,
                         None,
-                        *s,
+                        Rc::clone(s),
                         BlockContent::Inline(items),
                         cx,
                         cursor + gap - mt,
@@ -1241,11 +1240,7 @@ fn layout_fresh(
                     )
                 }
                 Child::Block(id, d) => {
-                    let s = ctx
-                        .styles
-                        .get(*id)
-                        .copied()
-                        .unwrap_or(ComputedStyle::INITIAL);
+                    let s = ctx.styles.get(*id).cloned().unwrap_or_default();
                     let s = definite(s, definite_height(&style, cb));
                     let mt = s.margin[0].resolve(width).unwrap_or(0);
                     let gap = collapse(prev_margin, mt);
@@ -1261,10 +1256,10 @@ fn layout_fresh(
                     )
                 }
                 Child::InlineRun(items) => {
-                    let anon = ComputedStyle {
+                    let anon = Rc::new(ComputedStyle {
                         display: Display::Block,
                         ..ComputedStyle::inherit_from(&style)
-                    };
+                    });
                     layout_block(
                         ctx,
                         None,
@@ -1413,7 +1408,7 @@ pub fn layout(doc: &Document, styles: &StyleMap, width: i32, height: i32) -> Lay
 impl Layout {
     /// Gives `node`'s box a style that only repaints (see
     /// [`iron_css::needs_layout`]); false means the page must be laid out again.
-    pub fn repaint(&mut self, node: NodeId, style: &ComputedStyle) -> bool {
+    pub fn repaint(&mut self, node: NodeId, style: &Style) -> bool {
         fn find(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
             if b.node == Some(node) {
                 return Some(b);
@@ -1431,7 +1426,7 @@ impl Layout {
                 let dy = moved(style, 1) - moved(&b.style, 1);
                 translate(b, dx, dy);
                 recolor(b, b.style.color, style.color);
-                b.style = *style;
+                b.style = Rc::clone(style);
                 true
             }
             _ => false,
@@ -1448,7 +1443,7 @@ fn recolor(b: &mut LayoutBox, from: Color, to: Color) {
     }
     for child in &mut b.children {
         if child.style.color == from {
-            child.style.color = to;
+            Rc::make_mut(&mut child.style).color = to;
             recolor(child, from, to);
         }
     }
@@ -1495,14 +1490,13 @@ pub fn layout_with(
         .copied()
         .find(|&n| doc.element(n).is_some())
         .and_then(|html| {
-            let style = *styles.get(html)?;
+            let style = Rc::clone(styles.get(html)?);
             if style.display == Display::None {
                 return None;
             }
-            let style = ComputedStyle {
-                display: Display::Block,
-                ..style
-            };
+            let style = restyle(&style, |new| {
+                new.display = Display::Block;
+            });
             let style = definite(style, Some(height));
             Some(layout_block(
                 &ctx,

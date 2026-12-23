@@ -438,7 +438,7 @@ pub(super) fn layout_inline(
                 if depth >= MAX_BLOCK_DEPTH {
                     continue;
                 }
-                let bx = inline_block(ctx, *node, *style, width, depth);
+                let bx = inline_block(ctx, *node, style.clone(), width, depth);
                 let mb = bx.margin_box();
                 // Baseline: its first line's, else the bottom margin edge.
                 let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
@@ -451,17 +451,16 @@ pub(super) fn layout_inline(
                     continue;
                 }
                 let margin = resolve4(style.margin, width).map(|v| v.unwrap_or(0));
-                let mut st = ComputedStyle {
-                    margin: margin.map(Length::Px),
-                    ..*style
-                };
+                let mut st = restyle(style, |new| {
+                    new.margin = margin.map(Length::Px);
+                });
                 if style.width.resolve(width).is_none() {
                     let content = BlockContent::Inline(items);
-                    let (_, max) = content_widths(ctx, None, st, content, depth + 1);
+                    let (_, max) = content_widths(ctx, None, st.clone(), content, depth + 1);
                     let (eh, _) = edges_of(style, width);
                     let room = (width - margin[1] - margin[3] - eh).max(0);
                     let w = (max - eh).clamp(0, room);
-                    st.width = Length::Px(w + outset(style, 0, width));
+                    Rc::make_mut(&mut st).width = Length::Px(w + outset(style, 0, width));
                 }
                 let content = BlockContent::Inline(items);
                 let bx = layout_block(ctx, None, st, content, 0, 0, width, depth + 1);
@@ -507,19 +506,12 @@ pub(super) fn layout_inline(
 
 /// Lays out an `inline-block` at the origin, shrink-to-fit when its width
 /// is `auto`.
-fn inline_block(
-    ctx: &Ctx<'_>,
-    node: NodeId,
-    style: ComputedStyle,
-    line: i32,
-    depth: usize,
-) -> LayoutBox {
+fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usize) -> LayoutBox {
     let m = resolve4(style.margin, line).map(|v| v.unwrap_or(0));
-    let mut st = ComputedStyle {
-        display: Display::Block,
-        margin: m.map(Length::Px),
-        ..style
-    };
+    let mut st = restyle(&style, |new| {
+        new.display = Display::Block;
+        new.margin = m.map(Length::Px);
+    });
     // A text field (`<input size>`, `<textarea cols>`) is as wide as its
     // character count, like the replaced element it stands for.
     let field = ctx
@@ -535,14 +527,19 @@ fn inline_block(
         let (eh, _) = edges_of(&style, line);
         let w = chars.clamp(1, 200) * style.font_size * 55 / 100;
         let w = w.min((line - m[1] - m[3] - eh).max(0));
-        st.width = Length::Px(w + outset(&st, 0, line));
+        Rc::make_mut(&mut st).width = Length::Px(w + outset(&st, 0, line));
     } else if style.width.resolve(line).is_none() {
         let (eh, _) = edges_of(&style, line);
-        let (min, max) =
-            content_widths(ctx, Some(node), st, BlockContent::Element(node), depth + 1);
+        let (min, max) = content_widths(
+            ctx,
+            Some(node),
+            st.clone(),
+            BlockContent::Element(node),
+            depth + 1,
+        );
         let avail = (line - m[1] - m[3]).max(min);
         let w = (max.min(avail) - eh).max(0);
-        st.width = Length::Px(w + outset(&st, 0, line));
+        Rc::make_mut(&mut st).width = Length::Px(w + outset(&st, 0, line));
     }
     let mut bx = layout_block(
         ctx,

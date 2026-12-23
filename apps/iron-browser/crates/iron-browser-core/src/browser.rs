@@ -530,7 +530,7 @@ fn home_page() -> String {
     }
     format!(
         "<title>Inicio</title><body style='margin: 1px 16px'>\
-         <pre>{logo}</pre>\
+         <pre id=iron-text-logo>{logo}</pre>\
          <h1>IRON Browser {version}</h1>\
          <p>Navegador propio de IRON OS, escrito desde cero en Rust: HTML, CSS, \
          TLS 1.3 y HTTP sin código de terceros.</p>\
@@ -543,8 +543,7 @@ fn home_page() -> String {
          <li><a href='https://search.brave.com/'>Brave Search</a></li>\
          <li><a href='https://lite.duckduckgo.com/lite/'>DuckDuckGo Lite</a></li>\
          <li><a href='https://www.google.com/'>Google</a></li>\
-         <li><a href='iron://demo'>Página de demostración</a> · <a href='iron://ayuda'>Ayuda y teclas</a></li></ul>\
-         <p>Sin JavaScript todavía: las webs que lo exigen pueden no funcionar.</p></body>",
+         <li><a href='iron://demo'>Página de demostración</a> · <a href='iron://ayuda'>Ayuda y teclas</a></li></ul></body>",
         version = crate::VERSION
     )
 }

@@ -258,6 +258,8 @@ pub trait UserSpace {
     fn word(&self) -> usize;
     /// Lowest address that user mappings may use and the exclusive limit.
     fn user_range(&self) -> (u64, u64);
+    /// Bytes reserved for the initial stack of a program.
+    fn stack_size(&self) -> u64;
     /// Layout of `struct stat` for this ABI.
     fn stat_layout(&self) -> StatLayout;
     /// Physical address behind a user address, used as the key of shared
@@ -2137,7 +2139,7 @@ pub fn dispatch(
                 0
             } else {
                 let mut bytes = Vec::new();
-                bytes.extend_from_slice(&(8u64 << 20).to_le_bytes());
+                bytes.extend_from_slice(&user.stack_size().to_le_bytes());
                 bytes.extend_from_slice(&RLIM_INFINITY.to_le_bytes());
                 if user.copy_to_user(old, &bytes) {
                     0

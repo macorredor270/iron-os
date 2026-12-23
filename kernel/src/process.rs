@@ -657,6 +657,10 @@ impl UserSpace for Context {
         (abi.user_start, abi.user_end)
     }
 
+    fn stack_size(&self) -> u64 {
+        platform().abi().stack_size
+    }
+
     fn stat_layout(&self) -> StatLayout {
         platform().abi().stat
     }

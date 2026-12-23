@@ -424,6 +424,37 @@ fn read_all(fd: usize) -> Vec<u8> {
     }
 }
 
+/// Touches one page per frame, so the stack grows by at least `pages` pages.
+#[inline(never)]
+fn use_stack(pages: usize) -> usize {
+    let mut page = [0u8; 4096];
+    page[0] = pages as u8;
+    let page = core::hint::black_box(&mut page);
+    if pages == 0 {
+        return 0;
+    }
+    use_stack(pages - 1) + usize::from(page[0] == pages as u8)
+}
+
+/// The stack must hold 700 KiB, and running past its end must kill only the
+/// process that did it.
+fn check_deep_stack() {
+    if use_stack(175) != 175 {
+        fail("deep stack lost data");
+    }
+    let child = sys::fork().unwrap_or_else(|_| fail("deep stack fork failed"));
+    if child == 0 {
+        use_stack(4096);
+        sys::exit_group(0);
+    }
+    let (reaped, status) =
+        sys::waitpid(child, 0).unwrap_or_else(|_| fail("deep stack waitpid failed"));
+    const SIGSEGV: i32 = 11;
+    if reaped != child as usize || status & 0x7f != SIGSEGV {
+        fail("stack overflow did not kill the child");
+    }
+}
+
 fn check_vfork() {
     // The child writes into the parent's address space, then execs. The
     // parent must not resume until the execve switch has completed.
@@ -1312,6 +1343,8 @@ fn main() -> i32 {
     check_termios_raw();
     let _ = sys::write_all(1, b"[check] tty signals\n");
     check_tty_signals();
+    let _ = sys::write_all(1, b"[check] deep stack\n");
+    check_deep_stack();
     let _ = sys::write_all(1, b"[check] vfork\n");
     check_vfork();
     let _ = sys::write_all(1, b"[check] process groups\n");

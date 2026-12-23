@@ -91,6 +91,9 @@ impl UserSpace for Fake {
     fn word(&self) -> usize {
         self.word
     }
+    fn stack_size(&self) -> u64 {
+        8 << 20
+    }
     fn user_range(&self) -> (u64, u64) {
         (0x1000, 0x7fff_ffff_f000)
     }

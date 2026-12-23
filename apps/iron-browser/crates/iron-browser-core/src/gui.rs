@@ -148,7 +148,10 @@ impl Gui {
         let dom = self.browser.presented_graphical();
         let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
         let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
-        let styles = iron_css::cascade_with(&dom, &ua, &[author], self.width, self.view_height());
+        // The toolbar has the logo; the one in block characters is for text mode.
+        let own = iron_css::parse_stylesheet("#iron-text-logo { display: none }");
+        let styles =
+            iron_css::cascade_with(&dom, &ua, &[author, own], self.width, self.view_height());
         let browser = &self.browser;
         let sizes = |id| browser.image(id).map(|i| (i.width as i32, i.height as i32));
         let layout = iron_layout::layout_with(

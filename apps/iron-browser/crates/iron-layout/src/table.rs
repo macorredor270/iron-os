@@ -127,18 +127,13 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
 
 /// A cell's style as laid out inside its column: no margins, width from the
 /// column.
-pub(super) fn cell_style(ctx: &Ctx<'_>, cell: NodeId) -> ComputedStyle {
-    let s = ctx
-        .styles
-        .get(cell)
-        .copied()
-        .unwrap_or(ComputedStyle::INITIAL);
-    ComputedStyle {
-        display: Display::Block,
-        margin: [Length::Px(0); 4],
-        width: Length::Auto,
-        ..s
-    }
+pub(super) fn cell_style(ctx: &Ctx<'_>, cell: NodeId) -> Style {
+    let s = ctx.styles.get(cell).cloned().unwrap_or_default();
+    restyle(&s, |new| {
+        new.display = Display::Block;
+        new.margin = [Length::Px(0); 4];
+        new.width = Length::Auto;
+    })
 }
 
 /// Minimum and maximum border-box widths of a cell.
@@ -158,7 +153,7 @@ fn measure_cell(ctx: &Ctx<'_>, cell: NodeId, depth: usize) -> (i32, i32) {
         let lb = layout_block(
             ctx,
             Some(cell),
-            style,
+            style.clone(),
             BlockContent::Element(cell),
             0,
             0,
@@ -232,7 +227,7 @@ pub(super) fn layout_table(
     cb: i32,
     depth: usize,
 ) -> i32 {
-    let style = lb.style;
+    let style = lb.style.clone();
     let (captions, rows) = table_rows(ctx, table);
     // Collapsed: neighbouring borders share their pixels, so they show once.
     let sp = if style.border_collapse {
@@ -382,15 +377,10 @@ pub(super) fn layout_table(
     let (cx, cy) = (lb.content.x, lb.content.y);
     let mut y = cy;
     for cap in captions {
-        let s = ctx
-            .styles
-            .get(cap)
-            .copied()
-            .unwrap_or(ComputedStyle::INITIAL);
-        let s = ComputedStyle {
-            display: Display::Block,
-            ..s
-        };
+        let s = ctx.styles.get(cap).cloned().unwrap_or_default();
+        let s = restyle(&s, |new| {
+            new.display = Display::Block;
+        });
         let b = layout_block(
             ctx,
             Some(cap),
@@ -406,14 +396,9 @@ pub(super) fn layout_table(
         lb.children.push(b);
     }
     y += sp;
-    let row_styles: Vec<ComputedStyle> = rows
+    let row_styles: Vec<Style> = rows
         .iter()
-        .map(|row| {
-            ctx.styles
-                .get(row.node)
-                .copied()
-                .unwrap_or(ComputedStyle::INITIAL)
-        })
+        .map(|row| ctx.styles.get(row.node).cloned().unwrap_or_default())
         .collect();
     // Measure every cell at its column width; the boxes move to their row
     // once the row heights are known.
@@ -494,13 +479,12 @@ pub(super) fn layout_table(
         lb.children.push(LayoutBox {
             node: Some(row.node),
             label: label(ctx.doc, row.node),
-            style: ComputedStyle {
-                display: Display::Block,
-                margin: [Length::Px(0); 4],
-                padding: [Length::Px(0); 4],
-                border: ComputedStyle::INITIAL.border,
-                ..row_styles[r]
-            },
+            style: restyle(&row_styles[r], |new| {
+                new.display = Display::Block;
+                new.margin = [Length::Px(0); 4];
+                new.padding = [Length::Px(0); 4];
+                new.border = ComputedStyle::INITIAL.border;
+            }),
             content: Rect {
                 x: cx,
                 y: row_y,

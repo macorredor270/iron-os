@@ -255,7 +255,8 @@ impl Platform for Aarch64Platform {
             user_start: mm::USER_START,
             user_end: mm::USER_END,
             stack_top: mm::USER_END - 0x2000,
-            stack_size: 256 * 1024,
+            // shortcut: reserved eagerly and copied by fork, raise it with demand-zero pages.
+            stack_size: 1 << 20,
             mmap_top: 0x70_0000_0000,
             pie_base: 0x55_5555_0000,
             hwcap: 0,

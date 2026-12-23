@@ -296,7 +296,7 @@ fn mix(a: &ComputedStyle, b: &ComputedStyle, t: i64) -> ComputedStyle {
             }
         }
     };
-    let mut out = if t < 500 { *a } else { *b };
+    let mut out = if t < 500 { a.clone() } else { b.clone() };
     out.opacity = byte(a.opacity, b.opacity);
     out.color = color(a.color, b.color);
     out.background = color(a.background, b.background);
@@ -322,7 +322,7 @@ pub fn animate(
     elapsed: u32,
     reduced_motion: bool,
 ) -> (ComputedStyle, bool) {
-    let mut out = *style;
+    let mut out = style.clone();
     let mut running = false;
     for timing in [style.animation].into_iter().chain(style.more_animations) {
         let (next, more) = animate_one(&out, timing, sheets, elapsed, reduced_motion);
@@ -345,14 +345,14 @@ fn animate_one(
         .flat_map(|s| s.keyframes.iter().rev())
         .find(|k| k.name == timing.name);
     let Some(keyframes) = found.filter(|_| timing.name != 0 && timing.duration > 0) else {
-        return (*style, false);
+        return (style.clone(), false);
     };
     let duration = i64::from(timing.duration);
     let mut since = i64::from(elapsed) - i64::from(timing.delay);
     let total = timing.iterations.map(|n| duration * i64::from(n));
     let done = reduced_motion || total.is_some_and(|t| since >= t);
     if (done && !timing.forwards) || (!done && since < 0 && !timing.backwards) {
-        return (*style, !done);
+        return (style.clone(), !done);
     }
     since = since.max(0);
     let (iteration, mut at) = if done {
@@ -365,7 +365,7 @@ fn animate_one(
         at = 1000 - at;
     }
     let styled = |declarations: &[Declaration]| {
-        let mut out = *style;
+        let mut out = style.clone();
         for d in declarations {
             let value: String = d.value.clone();
             apply(&mut out, style, &d.name, &value);
@@ -375,8 +375,9 @@ fn animate_one(
     // Missing end frames are the element's own style.
     let before = keyframes.frames.iter().rev().find(|f| i64::from(f.0) <= at);
     let after = keyframes.frames.iter().find(|f| i64::from(f.0) >= at);
-    let (from, start) = before.map_or((*style, 0), |f| (styled(&f.1), i64::from(f.0)));
-    let (to, end) = after.map_or((*style, 1000), |f| (styled(&f.1), i64::from(f.0)));
+    let (from, start) =
+        before.map_or_else(|| (style.clone(), 0), |f| (styled(&f.1), i64::from(f.0)));
+    let (to, end) = after.map_or_else(|| (style.clone(), 1000), |f| (styled(&f.1), i64::from(f.0)));
     let t = if end > start {
         (at - start) * 1000 / (end - start)
     } else {
@@ -393,7 +394,7 @@ pub fn transition(
     elapsed: u32,
     reduced_motion: bool,
 ) -> (ComputedStyle, bool) {
-    let mut out = *to;
+    let mut out = to.clone();
     let mut running = false;
     if reduced_motion {
         return (out, false);
@@ -435,7 +436,7 @@ pub fn needs_layout(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         background: a.background,
         color: a.color,
         translate: a.translate,
-        ..*b
+        ..b.clone()
     };
     painted != *a
 }

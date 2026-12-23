@@ -166,8 +166,7 @@ fn parse_grid_track(token: &str, em: i32) -> Option<GridTrack> {
 }
 
 /// Most tracks an explicit grid keeps.
-// shortcut: fixed arrays keep `ComputedStyle` `Copy`; box the grid fields if
-// a page ever needs more than these.
+// shortcut: fixed limits; use vectors in `GridTemplate` if a page needs more.
 pub const MAX_TRACKS: usize = 24;
 /// Rows and columns of `grid-template-areas`, and how many names it keeps.
 pub const MAX_AREAS: usize = 12;
@@ -1987,7 +1986,44 @@ const BORDER_NONE: BorderSide = BorderSide {
     color: None,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The explicit grid of a container: `grid-template-columns`, `-rows` and
+/// `-areas`. Shared, because few elements have one and it is large.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridTemplate {
+    /// `grid-template-columns` (up to six tracks).
+    pub columns: [GridTrack; MAX_TRACKS],
+    pub column_count: u8,
+    /// `repeat(auto-fill | auto-fit, …)` columns: minimum width, `auto-fit`.
+    pub auto_repeat: Option<(i32, bool)>,
+    /// `grid-template-rows` (up to six tracks).
+    pub rows: [GridTrack; MAX_TRACKS],
+    pub row_count: u8,
+    /// `grid-template-areas`: up to eight area names (32-bit FNV hashes,
+    /// 0 means no name) and a 6×6 map of cells (index + 1 into the names,
+    /// 0 means empty).
+    pub area_names: [u32; MAX_AREA_NAMES],
+    pub area_name_count: u8,
+    pub area_cells: [[u8; MAX_AREAS]; MAX_AREAS],
+    pub area_rows: u8,
+    pub area_cols: u8,
+}
+
+impl GridTemplate {
+    const NONE: GridTemplate = GridTemplate {
+        columns: [GridTrack::AUTO; MAX_TRACKS],
+        column_count: 0,
+        auto_repeat: None,
+        rows: [GridTrack::AUTO; MAX_TRACKS],
+        row_count: 0,
+        area_names: [0; MAX_AREA_NAMES],
+        area_name_count: 0,
+        area_cells: [[0; MAX_AREAS]; MAX_AREAS],
+        area_rows: 0,
+        area_cols: 0,
+    };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComputedStyle {
     pub display: Display,
     pub color: Color,
@@ -2041,14 +2077,8 @@ pub struct ComputedStyle {
     pub scale: [i32; 2],
     /// `display: grid`: children are placed in the columns below.
     pub grid_container: bool,
-    /// `grid-template-columns` (up to six tracks).
-    pub grid_columns: [GridTrack; MAX_TRACKS],
-    pub grid_column_count: u8,
-    /// `repeat(auto-fill | auto-fit, …)` columns: minimum width, `auto-fit`.
-    pub grid_auto_repeat: Option<(i32, bool)>,
-    /// `grid-template-rows` (up to six tracks).
-    pub grid_rows: [GridTrack; MAX_TRACKS],
-    pub grid_row_count: u8,
+    /// Explicit grid; `None` until a `grid-template-*` property sets it.
+    pub grid_template: Option<Rc<GridTemplate>>,
     /// `grid-column`/`grid-row`: 1-based start line (0: auto) and span.
     pub grid_column_start: u8,
     pub grid_column_span: u8,
@@ -2056,14 +2086,6 @@ pub struct ComputedStyle {
     pub grid_row_span: u8,
     /// `grid-auto-flow: column` (items fill columns before rows).
     pub grid_flow_column: bool,
-    /// `grid-template-areas`: up to eight area names (32-bit FNV hashes,
-    /// 0 means no name) and a 6×6 map of cells (index + 1 into the names,
-    /// 0 means empty).
-    pub grid_area_names: [u32; MAX_AREA_NAMES],
-    pub grid_area_name_count: u8,
-    pub grid_area_cells: [[u8; MAX_AREAS]; MAX_AREAS],
-    pub grid_area_rows: u8,
-    pub grid_area_cols: u8,
     /// `grid-area: <name>`: hash of the requested area (0: none).
     pub grid_area_name: u32,
     pub vertical_align: VerticalAlign,
@@ -2099,7 +2121,36 @@ pub struct ComputedStyle {
     pub object_position: [Length; 2],
 }
 
+/// A computed style shared between the cascade, the boxes and their text runs:
+/// it is large, and layout passes it down at every nesting level.
+pub type Style = Rc<ComputedStyle>;
+
+/// `style` with some properties changed.
+pub fn restyle(style: &Style, change: impl FnOnce(&mut ComputedStyle)) -> Style {
+    let mut style = Rc::clone(style);
+    change(Rc::make_mut(&mut style));
+    style
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
 impl ComputedStyle {
+    pub fn grid(&self) -> &GridTemplate {
+        static NONE: GridTemplate = GridTemplate::NONE;
+        self.grid_template.as_deref().unwrap_or(&NONE)
+    }
+
+    pub fn grid_mut(&mut self) -> &mut GridTemplate {
+        Rc::make_mut(
+            self.grid_template
+                .get_or_insert_with(|| Rc::new(GridTemplate::NONE)),
+        )
+    }
+
     pub const INITIAL: ComputedStyle = ComputedStyle {
         display: Display::Inline,
         color: Color::BLACK,
@@ -2135,21 +2186,12 @@ impl ComputedStyle {
         translate: [Length::Px(0); 2],
         scale: [1000; 2],
         grid_container: false,
-        grid_columns: [GridTrack::AUTO; MAX_TRACKS],
-        grid_column_count: 0,
-        grid_auto_repeat: None,
-        grid_rows: [GridTrack::AUTO; MAX_TRACKS],
-        grid_row_count: 0,
+        grid_template: None,
         grid_column_start: 0,
         grid_column_span: 1,
         grid_row_start: 0,
         grid_row_span: 1,
         grid_flow_column: false,
-        grid_area_names: [0; MAX_AREA_NAMES],
-        grid_area_name_count: 0,
-        grid_area_cells: [[0; MAX_AREAS]; MAX_AREAS],
-        grid_area_rows: 0,
-        grid_area_cols: 0,
         grid_area_name: 0,
         vertical_align: VerticalAlign::Baseline,
         border_spacing: 0,
@@ -2286,21 +2328,21 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
         }
         "grid-template-columns" => {
             let (tracks, auto) = parse_grid_tracks(value, em);
-            style.grid_auto_repeat = auto;
+            style.grid_mut().auto_repeat = auto;
             if !tracks.is_empty() {
                 let count = tracks.len().min(MAX_TRACKS);
-                style.grid_columns = [GridTrack::AUTO; MAX_TRACKS];
-                style.grid_columns[..count].copy_from_slice(&tracks[..count]);
-                style.grid_column_count = count as u8;
+                style.grid_mut().columns = [GridTrack::AUTO; MAX_TRACKS];
+                style.grid_mut().columns[..count].copy_from_slice(&tracks[..count]);
+                style.grid_mut().column_count = count as u8;
             }
         }
         "grid-template-rows" => {
             let (tracks, _) = parse_grid_tracks(value, em);
             if !tracks.is_empty() {
                 let count = tracks.len().min(MAX_TRACKS);
-                style.grid_rows = [GridTrack::AUTO; MAX_TRACKS];
-                style.grid_rows[..count].copy_from_slice(&tracks[..count]);
-                style.grid_row_count = count as u8;
+                style.grid_mut().rows = [GridTrack::AUTO; MAX_TRACKS];
+                style.grid_mut().rows[..count].copy_from_slice(&tracks[..count]);
+                style.grid_mut().row_count = count as u8;
             }
         }
         "grid-column" => {
@@ -2330,14 +2372,14 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
         }
         "grid-template-areas" => {
             if let Some(areas) = parse_grid_areas(value) {
-                style.grid_area_names = areas.names;
-                style.grid_area_name_count = areas.count;
-                style.grid_area_cells = areas.cells;
-                style.grid_area_rows = areas.rows;
-                style.grid_area_cols = areas.cols;
+                style.grid_mut().area_names = areas.names;
+                style.grid_mut().area_name_count = areas.count;
+                style.grid_mut().area_cells = areas.cells;
+                style.grid_mut().area_rows = areas.rows;
+                style.grid_mut().area_cols = areas.cols;
                 // The named rows and columns are part of the explicit grid.
-                style.grid_row_count = style.grid_row_count.max(areas.rows);
-                style.grid_column_count = style.grid_column_count.max(areas.cols);
+                style.grid_mut().row_count = style.grid().row_count.max(areas.rows);
+                style.grid_mut().column_count = style.grid().column_count.max(areas.cols);
             }
         }
         "color" => {
@@ -2877,11 +2919,11 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
             style.display = source.display;
             style.flex_container = source.flex_container;
             style.grid_container = source.grid_container;
-            style.grid_columns = source.grid_columns;
-            style.grid_column_count = source.grid_column_count;
-            style.grid_auto_repeat = source.grid_auto_repeat;
-            style.grid_rows = source.grid_rows;
-            style.grid_row_count = source.grid_row_count;
+            style.grid_mut().columns = source.grid().columns;
+            style.grid_mut().column_count = source.grid().column_count;
+            style.grid_mut().auto_repeat = source.grid().auto_repeat;
+            style.grid_mut().rows = source.grid().rows;
+            style.grid_mut().row_count = source.grid().row_count;
             style.grid_column_start = source.grid_column_start;
             style.grid_column_span = source.grid_column_span;
             style.grid_row_start = source.grid_row_start;
@@ -2921,11 +2963,11 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
             style.grid_area_name = source.grid_area_name;
         }
         "grid-template-areas" => {
-            style.grid_area_names = source.grid_area_names;
-            style.grid_area_name_count = source.grid_area_name_count;
-            style.grid_area_cells = source.grid_area_cells;
-            style.grid_area_rows = source.grid_area_rows;
-            style.grid_area_cols = source.grid_area_cols;
+            style.grid_mut().area_names = source.grid().area_names;
+            style.grid_mut().area_name_count = source.grid().area_name_count;
+            style.grid_mut().area_cells = source.grid().area_cells;
+            style.grid_mut().area_rows = source.grid().area_rows;
+            style.grid_mut().area_cols = source.grid().area_cols;
         }
         "float" => style.float = source.float,
         "visibility" => style.visible = source.visible,
@@ -2960,9 +3002,9 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
 /// Computed styles for every element; `None` for non-elements.
 #[derive(Debug, Clone)]
 pub struct StyleMap {
-    styles: Vec<Option<ComputedStyle>>,
+    styles: Vec<Option<Style>>,
     /// Generated `::before` / `::after` boxes by (node, is after).
-    pseudo: BTreeMap<(usize, bool), (ComputedStyle, String)>,
+    pseudo: BTreeMap<(usize, bool), (Style, String)>,
     urls: BTreeMap<u32, String>,
 }
 
@@ -2974,16 +3016,19 @@ impl StyleMap {
 
     /// One node's style, for applying an animation frame.
     pub fn get_mut(&mut self, node: NodeId) -> Option<&mut ComputedStyle> {
-        self.styles.get_mut(node.0).and_then(Option::as_mut)
+        self.styles
+            .get_mut(node.0)
+            .and_then(Option::as_mut)
+            .map(Rc::make_mut)
     }
 
     /// Style and text of `node`'s `::after` (`after`) or `::before`.
-    pub fn pseudo(&self, node: NodeId, after: bool) -> Option<(&ComputedStyle, &str)> {
+    pub fn pseudo(&self, node: NodeId, after: bool) -> Option<(&Style, &str)> {
         let (style, text) = self.pseudo.get(&(node.0, after))?;
         Some((style, text))
     }
 
-    pub fn get(&self, node: NodeId) -> Option<&ComputedStyle> {
+    pub fn get(&self, node: NodeId) -> Option<&Style> {
         self.styles.get(node.0).and_then(Option::as_ref)
     }
 
@@ -2994,6 +3039,7 @@ impl StyleMap {
             .iter_mut()
             .flatten()
             .chain(self.pseudo.values_mut().map(|(style, _)| style))
+            .map(Rc::make_mut)
     }
 }
 
@@ -3588,7 +3634,7 @@ pub fn cascade_motion(
     height: i32,
     reduced_motion: bool,
 ) -> StyleMap {
-    let mut styles: Vec<Option<ComputedStyle>> = alloc::vec![None; doc.len()];
+    let mut styles: Vec<Option<Style>> = alloc::vec![None; doc.len()];
     // Inherited custom properties per node, in cascade order (later wins).
     // Shared with the parent unless a node defines properties of its own.
     let mut custom: Vec<Rc<Vec<(String, String)>>> = alloc::vec![Rc::default(); doc.len()];
@@ -3603,8 +3649,8 @@ pub fn cascade_motion(
         };
         let parent = doc
             .parent(node)
-            .and_then(|p| styles[p.0])
-            .unwrap_or(ComputedStyle::INITIAL);
+            .and_then(|p| styles[p.0].clone())
+            .unwrap_or_default();
         // (level, specificity, order) → declaration.
         let mut matched: Vec<((Level, u32, Specificity, usize), &Declaration)> = Vec::new();
         let mut generated: [Vec<((Level, u32, Specificity, usize), &Declaration)>; 2] =
@@ -3706,9 +3752,9 @@ pub fn cascade_motion(
             for (_, d) in list.iter().filter(|(_, d)| !d.name.starts_with("--")) {
                 apply_declaration(&mut own, &style, &vars, d, (width, height), &mut urls);
             }
-            pseudo.insert((node.0, after), (own, text));
+            pseudo.insert((node.0, after), (Rc::new(own), text));
         }
-        styles[node.0] = Some(style);
+        styles[node.0] = Some(Rc::new(style));
         custom[node.0] = vars;
     }
     StyleMap {
@@ -4000,24 +4046,24 @@ mod tests {
         let map = cascade(&d, &ua, &[author]);
         let style = map.get(ids[2]).unwrap();
         assert!(style.grid_container);
-        assert_eq!(style.grid_column_count, 3);
+        assert_eq!(style.grid().column_count, 3);
         assert_eq!(
-            style.grid_columns[0],
+            style.grid().columns[0],
             GridTrack {
                 length: Length::Px(100),
                 fr: 0,
                 min: 0,
             }
         );
-        assert_eq!(style.grid_columns[1].fr, 1000);
-        assert_eq!(style.grid_columns[2].fr, 2000);
+        assert_eq!(style.grid().columns[1].fr, 1000);
+        assert_eq!(style.grid().columns[2].fr, 2000);
         let author =
             parse_stylesheet("div { display: grid; grid-template-columns: repeat(3, 1fr) }");
         let map = cascade(&d, &ua, &[author]);
         let style = map.get(ids[2]).unwrap();
         assert!(style.grid_container);
-        assert_eq!(style.grid_column_count, 3);
-        assert_eq!(style.grid_columns[2].fr, 1000);
+        assert_eq!(style.grid().column_count, 3);
+        assert_eq!(style.grid().columns[2].fr, 1000);
     }
 
     #[test]
@@ -4144,9 +4190,9 @@ mod tests {
         apply(&mut style, &parent, "grid-column", "2 / span 2");
         apply(&mut style, &parent, "grid-row", "3");
         assert!(style.grid_container);
-        assert_eq!(style.grid_row_count, 2);
-        assert_eq!(style.grid_rows[0].length, Length::Px(40));
-        assert_eq!(style.grid_rows[1].fr, 1000);
+        assert_eq!(style.grid().row_count, 2);
+        assert_eq!(style.grid().rows[0].length, Length::Px(40));
+        assert_eq!(style.grid().rows[1].fr, 1000);
         assert_eq!((style.grid_column_start, style.grid_column_span), (2, 2));
         assert_eq!((style.grid_row_start, style.grid_row_span), (3, 1));
     }
@@ -4174,9 +4220,9 @@ mod tests {
             "grid-template-areas",
             "'head head' 'side main'",
         );
-        assert_eq!((style.grid_area_rows, style.grid_area_cols), (2, 2));
-        assert_eq!(style.grid_area_name_count, 3);
-        assert_eq!((style.grid_row_count, style.grid_column_count), (2, 2));
+        assert_eq!((style.grid().area_rows, style.grid().area_cols), (2, 2));
+        assert_eq!(style.grid().area_name_count, 3);
+        assert_eq!((style.grid().row_count, style.grid().column_count), (2, 2));
         apply(&mut style, &parent, "grid-area", "main");
         assert_eq!(style.grid_area_name, area_hash("main"));
         assert_ne!(area_hash("head"), area_hash("side"));
