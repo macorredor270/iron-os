@@ -4,7 +4,7 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
-- **IRON Browser: módulos ES de verdad.** `iron-js` analiza `import` y `export` (todas las formas estáticas, `import.meta.url`, `import()` con cualquier expresión), sustituyendo la reescritura de texto línea a línea: también los módulos minificados, con enlaces vivos, ciclos, `await` de nivel superior y una caché por página (máximo 64 módulos).
+- **IRON Browser: módulos ES de verdad.** `iron-js` analiza `import` y `export` (todas las formas estáticas, `import.meta.url`, `import()` con cualquier expresión), sustituyendo la reescritura de texto línea a línea: también los módulos minificados, con enlaces vivos, ciclos, `await` de nivel superior y una caché por página (máximo 64 módulos, contados fuera de la página). Los módulos de otro origen exigen CORS, los ciclos siguen los estados de evaluación de la especificación y `with { type: "json" }` funciona; otros atributos se rechazan.
 
 - **IRON Browser: campos de clase.** `iron-js` no admitía campos de clase (`x = 1`, `#x`, `static x`) ni bloques `static {}`; ya sí. `in` ve los accesores, `then(ok, error)` llama al segundo callback (antes se ignoraba), `Promise.resolve(promesa)` devuelve la misma promesa y un fallo del preludio deja de ser silencioso.
 

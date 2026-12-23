@@ -457,6 +457,21 @@ fn module_records_its_requests() {
     let mut engine = iron_js::Engine::new(iron_js::Limits::default());
     let source = "import d,{a as b}from'x';import*as n from'y';export*from'z';\
                   export{b as c,d};export default class{}export const{p,q:r}={}";
-    let (_, requests) = engine.compile_module(source).unwrap();
+    let (_, requests, _) = engine.compile_module(source).unwrap();
     assert_eq!(requests, ["x", "y", "z"]);
+}
+
+#[test]
+fn module_attributes_and_limits() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let (_, requests, _) = engine
+        .compile_module("import a from'a'with{type:'json'}")
+        .unwrap();
+    assert_eq!(requests, ["a\0json"]);
+    assert!(
+        engine
+            .compile_module("import a from'a'with{type:'css'}")
+            .is_err()
+    );
+    assert!((0..64).any(|_| engine.compile_module("1").is_err()));
 }

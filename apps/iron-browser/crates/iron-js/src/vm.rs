@@ -83,6 +83,10 @@ impl From<JsError> for Unwind {
     }
 }
 
+/// Most modules one engine compiles, and their total source.
+const MAX_MODULES: usize = 64;
+const MAX_MODULE_BYTES: usize = 8 * 1024 * 1024;
+
 /// A JavaScript engine with its own heap and globals.
 pub struct Engine {
     pub(crate) heap: Heap,
@@ -107,6 +111,9 @@ pub struct Engine {
     /// Host clock in milliseconds; without one every timer is due.
     clock: Option<fn() -> u64>,
     steps: u64,
+    /// Modules compiled and their source bytes. Kept here so no script can
+    /// reset them.
+    modules: (usize, usize),
     depth: usize,
     max_depth: usize,
     /// Paused generator bodies, by index.
@@ -155,6 +162,7 @@ impl Engine {
             next_timer_id: 1,
             clock: None,
             steps: 0,
+            modules: (0, 0),
             depth: 0,
             // The interpreter recurses in Rust, one frame per JavaScript call,
             // so this limit is bounded by the host stack as well. A page that
@@ -376,13 +384,22 @@ impl Engine {
     /// Compile an ES module to its factory function (see
     /// [`crate::parser::Module`]) and list what it imports. The factory is not
     /// rooted: store it before the next `eval`.
-    pub fn compile_module(&mut self, source: &str) -> Result<(Value, Vec<String>), JsError> {
+    pub fn compile_module(&mut self, source: &str) -> Result<(Value, Vec<String>, bool), JsError> {
+        let (count, bytes) = (
+            self.modules.0 + 1,
+            self.modules.1.saturating_add(source.len()),
+        );
+        if count > MAX_MODULES || bytes > MAX_MODULE_BYTES {
+            return Err(JsError::new(String::from("too many modules"), 0, 0));
+        }
+        self.modules = (count, bytes);
         let module = crate::parser::parse_module(source)?;
         let requests = module.requests.clone();
+        let is_async = module.is_async;
         let chunk = crate::compiler::Compiler::compile_module(module)?;
         self.steps = 0;
         match self.run_chunk(chunk) {
-            Ok(factory) => Ok((factory, requests)),
+            Ok(factory) => Ok((factory, requests, is_async)),
             Err(Unwind::Throw(value)) => Err(JsError::new(value.to_js_string(&self.heap), 0, 0)),
             Err(Unwind::Error(error)) => Err(error),
         }

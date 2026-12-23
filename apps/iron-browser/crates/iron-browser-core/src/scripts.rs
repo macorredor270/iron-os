@@ -288,50 +288,96 @@ const MAX_FETCH_BODY: usize = 1024 * 1024;
 /// and third-party binaries, so every request for them rejects with
 /// `NotSupportedError` — the same answer a browser without those CDMs gives.
 const PRELUDE_JS: &str = r##"
-var $iron_modules = {}, $iron_module_count = 0, $iron_module_bytes = 0,
-    $iron_module_errors = [], $iron_imports = [], $iron_import_id = 0, $iron_importing = {};
+var $iron_modules = {}, $iron_module_errors = [], $iron_imports = [],
+    $iron_import_id = 0, $iron_importing = {};
 function $iron_has(key) { return Object.prototype.hasOwnProperty.call($iron_modules, key); }
-function $iron_define(key, url, factory, deps, bytes) {
-  $iron_modules[key] = { url: url, factory: factory, deps: deps, ns: null, done: null };
-  $iron_module_count += 1;
-  $iron_module_bytes += bytes;
+function $iron_define(key, url, factory, deps, tla) {
+  // `state`: 0 new, 1 on the stack of the linking walk, 2 in a finished cycle group.
+  $iron_modules[key] = { url: url, factory: factory, deps: deps, tla: tla,
+    async: false, state: 0, ns: null, done: null, root: null, stars: [] };
 }
-// `chain` is the path of importers: meeting one again is a cycle, which takes the
-// namespace as it stands instead of waiting for itself.
-// shortcut: two branches that close a cycle between them would wait forever; needs
-// the spec's strongly-connected components.
-function $iron_require(key, chain) {
-  if (!$iron_has(key)) return Promise.reject(new Error('no se pudo cargar ' + key));
-  var m = $iron_modules[key];
-  if (chain.indexOf(key) >= 0) return m.ns;
-  if (!m.done) {
-    var path = chain.concat([key]);
-    m.ns = {};
+// Links the graph under `key` and schedules its evaluation, as the spec does
+// (Tarjan's strongly connected components): a module waits for what it imports,
+// except along the edge that closes a cycle, and an importer from outside a
+// cycle waits for the whole of it. Synchronous modules run in import order.
+function $iron_require(key) {
+  var index = 0, stack = [], linked = [], previous = null;
+  function visit(key) {
+    if (!$iron_has(key)) throw new TypeError('no se pudo cargar ' + key);
+    var m = $iron_modules[key];
+    if (m.state) return m;
+    m.state = 1; m.index = m.low = index++; m.ns = {}; m.done = null; m.stars = [];
+    m.async = m.tla;
+    stack.push(m);
+    var waits = [];
+    Object.keys(m.deps).forEach(function (spec) {
+      var d = visit(m.deps[spec]);
+      if (d.state === 1) {
+        m.low = Math.min(m.low, d.low);
+        if (d.done) waits.push(d.done);
+      } else {
+        waits.push(d.root.done);
+      }
+      if (d.async) m.async = true;
+    });
+    var open, fail, gate = new Promise(function (resolve, reject) { open = resolve; fail = reject; });
     m.done = m.factory(
       function (name, get) {
         Object.defineProperty(m.ns, name, { get: get, enumerable: true, configurable: true });
       },
-      function (spec) { return $iron_require(m.deps[spec], path); },
-      function (from) {
+      function (spec) { return spec === undefined ? gate : $iron_modules[m.deps[spec]].ns; },
+      function (from) { m.stars.push(from); },
+      { url: m.url },
+      function (spec, options) { return $iron_import(m.url, spec, options); },
+      []
+    );
+    linked.push(m);
+    if (previous) waits.push(previous);
+    if (!m.async) previous = m.done;
+    Promise.all(waits).then(open, fail);
+    if (m.low === m.index) {
+      var member;
+      do { member = stack.pop(); member.state = 2; member.root = m; } while (member !== m);
+    }
+    return m;
+  }
+  try {
+    var top = visit(key);
+  } catch (error) {
+    stack.forEach(function (m) { m.state = 0; });
+    return Promise.reject(error);
+  }
+  // `export * from`, once every name exists; repeated because stars chain.
+  var more = true;
+  while (more) {
+    more = false;
+    linked.forEach(function (m) {
+      m.stars.forEach(function (from) {
         Object.keys(from).forEach(function (name) {
           if (name === 'default' || Object.prototype.hasOwnProperty.call(m.ns, name)) return;
           Object.defineProperty(m.ns, name,
             { get: function () { return from[name]; }, enumerable: true, configurable: true });
+          more = true;
         });
-      },
-      { url: m.url },
-      function (spec) { return $iron_import(m.url, spec); },
-      []
-    ).then(function () { return m.ns; });
+      });
+    });
   }
-  return m.done;
+  return top.root.done.then(function () { return top.ns; });
 }
 function $iron_module_start(key) {
-  $iron_require(key, []).catch(function (e) { $iron_module_errors.push(String(e)); });
+  $iron_require(key).catch(function (e) { $iron_module_errors.push(String(e)); });
 }
-function $iron_import(referrer, spec) {
+function $iron_import(referrer, spec, options) {
   return new Promise(function (resolve, reject) {
-    $iron_imports.push([++$iron_import_id, referrer, String(spec), resolve, reject]);
+    var attributes = (options && options.with) || {};
+    spec = String(spec);
+    Object.keys(attributes).forEach(function (name) {
+      if (name !== 'type' || attributes[name] !== 'json') {
+        throw new TypeError('unsupported import attribute');
+      }
+      spec += '\0json';
+    });
+    $iron_imports.push([++$iron_import_id, referrer, spec, resolve, reject]);
   });
 }
 function $iron_import_next() {
@@ -343,10 +389,10 @@ function $iron_import_settle(id, key, error) {
   var request = $iron_importing[id];
   delete $iron_importing[id];
   if (error) request[4](new TypeError(error));
-  else $iron_require(key, []).then(request[3], request[4]);
+  else $iron_require(key).then(request[3], request[4]);
 }
 // `import()` in a classic script resolves against the page.
-function $iron_import_classic(spec) { return $iron_import('', spec); }
+function $iron_import_classic(spec, options) { return $iron_import('', spec, options); }
 (function () {
   var sockets = {}, ops = [], next = 1;
   function WebSocket(url, protocols) {
@@ -1353,28 +1399,17 @@ fn load_script(
     Ok((code, base))
 }
 
-/// Most modules one page may link; their source also counts against
-/// [`MAX_SOURCE`].
-// shortcut: the counters live in the page's own JS realm, so a hostile page can
-// reset them (it can call fetch() without limit anyway); move to host state if
-// module loading ever becomes costlier than fetch.
-const MAX_MODULES: f64 = 64.0;
-
 /// Compiles `code` as a module, registers it under `key` and does the same for
 /// everything it imports. The registry is the page's module cache.
 fn load_module(
     engine: &mut Engine,
+    page_url: &str,
     loader: &mut Option<&mut dyn Loader>,
     key: &str,
     code: &str,
     base: &str,
 ) -> Result<(), String> {
-    let count = number(engine.global_value("$iron_module_count"));
-    let bytes = number(engine.global_value("$iron_module_bytes")) + code.len() as f64;
-    if count >= MAX_MODULES || bytes > MAX_SOURCE as f64 {
-        return Err(String::from("demasiados módulos"));
-    }
-    let (factory, requests) = engine
+    let (factory, requests, is_async) = engine
         .compile_module(code)
         .map_err(|error| format!("{base}: {}", error.message))?;
     // Nothing else holds the factory until the registry does.
@@ -1394,19 +1429,23 @@ fn load_module(
         Value::str(base),
         factory,
         deps,
-        Value::Number(code.len() as f64),
+        Value::Bool(is_async),
     ];
     engine
         .call_function(define, Value::Undefined, args)
         .map_err(|error| error.message)?;
     for (dep_key, target) in targets {
-        ensure_module(engine, loader, &dep_key, &target)?;
+        ensure_module(engine, page_url, loader, &dep_key, &target)?;
     }
     Ok(())
 }
 
+/// The suffix the parser puts on a `type: "json"` request.
+const JSON_TYPE: &str = "\0json";
+
 fn ensure_module(
     engine: &mut Engine,
+    page_url: &str,
     loader: &mut Option<&mut dyn Loader>,
     key: &str,
     target: &Resolved,
@@ -1416,19 +1455,45 @@ fn ensure_module(
     if matches!(known, Ok(Value::Bool(true))) {
         return Ok(());
     }
-    let code = loader
+    let json = key.ends_with(JSON_TYPE);
+    let name = key.strip_suffix(JSON_TYPE).unwrap_or(key);
+    let mut code = loader
         .as_mut()
-        .and_then(|loader| fetch_script(&mut **loader, target))
-        .ok_or_else(|| format!("no se pudo cargar {key}"))?;
+        .and_then(|loader| fetch_module(&mut **loader, page_url, target, json))
+        .ok_or_else(|| format!("no se pudo cargar {name}"))?;
+    if json {
+        code = format!("export default JSON.parse({})", js_string(&code));
+    }
     let base = match target {
         Resolved::Network(url) => url.clone(),
         Resolved::File(path) => format!("file://{path}"),
     };
-    load_module(engine, loader, key, &code, &base)
+    load_module(engine, page_url, loader, key, &code, &base)
+}
+
+/// Like [`fetch_script`], but a module from another origin needs CORS, and JSON
+/// must be served as JSON.
+fn fetch_module(
+    loader: &mut dyn Loader,
+    page_url: &str,
+    target: &Resolved,
+    json: bool,
+) -> Option<String> {
+    let Resolved::Network(url) = target else {
+        return fetch_script(loader, target);
+    };
+    let response = loader.fetch(url, None).ok()?;
+    let typed = !json || response.content_type.to_ascii_lowercase().contains("json");
+    (response.status < 400 && typed && cors_allows(page_url, url, &response.headers))
+        .then(|| String::from_utf8_lossy(&response.body).into_owned())
 }
 
 /// The cache key and location of `spec` as imported from `base`.
 fn module_target(base: &str, spec: &str) -> Result<(String, Resolved), String> {
+    let (spec, kind) = match spec.strip_suffix(JSON_TYPE) {
+        Some(spec) => (spec, JSON_TYPE),
+        None => (spec, ""),
+    };
     let target =
         resolve_source(base, spec).ok_or_else(|| format!("no se puede resolver {spec}"))?;
     let key = match &target {
@@ -1440,26 +1505,20 @@ fn module_target(base: &str, spec: &str) -> Result<(String, Resolved), String> {
             path.clone()
         }
     };
-    Ok((key, target))
-}
-
-fn number(value: Value) -> f64 {
-    match value {
-        Value::Number(number) => number,
-        _ => 0.0,
-    }
+    Ok((key + kind, target))
 }
 
 /// Runs an entry module and reports what failed by the time the microtask queue
 /// drained. A top-level await still pending then finishes later.
 fn run_module(
     engine: &mut Engine,
+    page_url: &str,
     code: &str,
     base: &str,
     key: &str,
     loader: &mut Option<&mut dyn Loader>,
 ) -> Result<(), String> {
-    load_module(engine, loader, key, code, base)?;
+    load_module(engine, page_url, loader, key, code, base)?;
     let start = engine.global_value("$iron_module_start");
     engine
         .call_function(start, Value::Undefined, vec![Value::str(key)])
@@ -1473,7 +1532,7 @@ fn run_module(
 
 /// Loads what `import()` asked for and settles its promise.
 fn pump_imports(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
-    for _ in 0..MAX_MODULES as usize {
+    for _ in 0..256 {
         // One at a time: the callbacks stay in the page until settled.
         let Ok(Value::Object(request)) = engine.eval("$iron_import_next()") else {
             return;
@@ -1493,8 +1552,9 @@ fn pump_imports(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
         } else {
             referrer
         };
-        let loaded = module_target(&referrer, &spec)
-            .and_then(|(key, target)| ensure_module(engine, loader, &key, &target).map(|()| key));
+        let loaded = module_target(&referrer, &spec).and_then(|(key, target)| {
+            ensure_module(engine, page_url, loader, &key, &target).map(|()| key)
+        });
         let (key, error) = match loaded {
             Ok(key) => (key, String::new()),
             Err(error) => (String::new(), error),
@@ -1573,6 +1633,7 @@ fn execute(
         if module {
             match run_module(
                 &mut engine,
+                page_url,
                 &code,
                 &base,
                 &format!("{base}#{index}"),
@@ -1833,6 +1894,61 @@ mod tests {
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
         assert_eq!(dom.text_content(a), "2xtrue", "{:?}", report.errors);
+    }
+
+    /// Same-origin modules by file name; `j` is JSON.
+    struct ModuleLoader(&'static [(&'static str, &'static str)]);
+
+    impl Loader for ModuleLoader {
+        fn load(&mut self, _path: &str) -> Result<Vec<u8>, String> {
+            Err(String::from("no files"))
+        }
+        fn fetch(
+            &mut self,
+            url: &str,
+            _post: Option<&crate::browser::Post>,
+        ) -> Result<crate::browser::Fetched, String> {
+            let name = url.rsplit('/').next().unwrap_or_default();
+            let (name, body) = self.0.iter().find(|m| m.0 == name).ok_or("404")?;
+            Ok(crate::browser::Fetched {
+                url: String::from(url),
+                status: 200,
+                content_type: String::from(if *name == "j" {
+                    "application/json"
+                } else {
+                    "text/javascript"
+                }),
+                body: Vec::from(body.as_bytes()),
+                security: String::new(),
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn cyclic_module_branches_do_not_hang() {
+        let source = "<body><p id='a'></p><script type='module'>\
+            import {a} from './a.js';import {b} from './b.js';import j from './j' with{type:'json'};\
+            document.getElementById('a').textContent=a()+b()+j.n;</script></body>";
+        let mut loader = ModuleLoader(&[
+            (
+                "a.js",
+                "import{b}from'./b.js';await 0;export function a(){return'a'}",
+            ),
+            (
+                "b.js",
+                "import{a}from'./a.js';export function b(){return'b'}",
+            ),
+            ("j", "{\"n\":1}"),
+        ]);
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_page(&mut dom, "https://m.test/", &mut loader);
+        let a = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
+            .expect("element by id");
+        assert_eq!(dom.text_content(a), "ab1", "{:?}", report.errors);
     }
 
     #[test]
@@ -3108,7 +3224,7 @@ mod external_tests {
             fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
                 if path.ends_with("main.js") {
                     Ok(Vec::from(
-                        &b"import d, {\n  value as v,\n  Box,\n  config,\n  name,\n  size,\n  twice,\n  star\n} from './dep.js';\ndocument.getElementById('a').textContent = v + new Box().answer() + config.name + name + size + twice(3) + d + star;\nimport('./extra.js').then(function (m) { document.getElementById('b').textContent = m.doubled(5); });"[..],
+                        &b"import d, {\n  value as v,\n  Box,\n  config,\n  name,\n  n,\n  twice,\n  star\n} from './dep.js';\ndocument.getElementById('a').textContent = v + new Box().answer() + config.name + name + n + twice(3) + d + star;\nimport('./extra.js').then(function (m) { document.getElementById('b').textContent = m.doubled(5); });"[..],
                     ))
                 } else if path.ends_with("star.js") {
                     Ok(Vec::from(&b"export const star = 'S';"[..]))

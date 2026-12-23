@@ -29,6 +29,7 @@ pub fn parse(src: &str) -> Result<Program, JsError> {
         pos: 0,
         no_in: false,
         in_template: false,
+        saw_await: false,
     };
     parser.parse_program()
 }
@@ -42,6 +43,10 @@ pub struct Parser {
     /// Set while parsing a `${ … }` substitution: the next template chunk
     /// belongs to the enclosing template, not to a tagged template.
     in_template: bool,
+    /// Set by any `await`. A module that has one is evaluated as asynchronous.
+    // shortcut: an `await` inside a function counts too, which only lets later
+    // siblings not queue behind that module; track function depth if it matters.
+    saw_await: bool,
 }
 
 impl Parser {
@@ -52,6 +57,7 @@ impl Parser {
             pos: 0,
             no_in: false,
             in_template: false,
+            saw_await: false,
         })
     }
 
@@ -1179,6 +1185,7 @@ impl Parser {
         }
         if self.at_kw(Keyword::Await) {
             self.bump();
+            self.saw_await = true;
             let arg = self.parse_unary()?;
             return Ok(Expr::Await(Box::new(arg)));
         }
@@ -1370,14 +1377,14 @@ impl Parser {
                     return Ok(Expr::Ident(String::from("@@meta")));
                 }
                 self.expect_punct(Punct::LParen)?;
-                let specifier = self.parse_assignment()?;
+                let mut args = alloc::vec![self.parse_assignment()?];
                 if self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
-                    // Import attributes: parsed and ignored.
-                    self.parse_assignment()?;
+                    // The options object; the loader checks its `with`.
+                    args.push(self.parse_assignment()?);
                     self.eat_punct(Punct::Comma);
                 }
                 self.expect_punct(Punct::RParen)?;
-                Ok(call("@@import", alloc::vec![specifier]))
+                Ok(call("@@import", args))
             }
             TokenKind::Keyword(k) => {
                 Err(self.error(&alloc::format!("unexpected keyword `{}`", k.as_str())))
@@ -1577,6 +1584,8 @@ pub struct Module {
     pub function: Function,
     /// Specifiers, in the order they are imported.
     pub requests: Vec<String>,
+    /// Whether it may suspend, see `Parser::saw_await`.
+    pub is_async: bool,
     /// Imported binding to (request, export name; `None` is the namespace).
     /// The compiler reads the exporter at every use, so bindings are live.
     pub imports: BTreeMap<String, (usize, Option<String>)>,
@@ -1674,11 +1683,14 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
     }
     for (index, specifier) in links.requests.iter().enumerate() {
         let required = call("__require", alloc::vec![Expr::Str(specifier.clone())]);
-        prologue.push(assign(namespace(index), Expr::Await(Box::new(required))));
+        prologue.push(assign(namespace(index), required));
     }
     for index in links.stars {
         prologue.push(Stmt::Expr(call("__star", alloc::vec![namespace(index)])));
     }
+    // Linking ends here; the registry says when evaluation may start.
+    let gate = call("__require", Vec::new());
+    prologue.push(Stmt::Expr(Expr::Await(Box::new(gate))));
     prologue.append(&mut body);
     let params = [
         "__export",
@@ -1701,6 +1713,7 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
             is_generator: false,
         },
         requests: links.requests,
+        is_async: parser.saw_await,
         imports: links.imports,
     })
 }
@@ -1722,12 +1735,36 @@ impl Parser {
             return Err(self.error("expected a module specifier"));
         };
         self.bump();
-        // `with { type: "json" }` is accepted and ignored.
-        if self.at_ident("with") && !self.at(1).nl_before {
-            self.bump();
-            self.parse_primary()?;
+        if !(self.at_ident("with") && !self.at(1).nl_before) {
+            return Ok(specifier);
         }
-        Ok(specifier)
+        self.bump();
+        self.expect_punct(Punct::LBrace)?;
+        let mut json = false;
+        while !self.eat_punct(Punct::RBrace) {
+            let key = match self.current_kind() {
+                TokenKind::Str(key) => {
+                    self.bump();
+                    key
+                }
+                _ => self.module_name()?,
+            };
+            self.expect_punct(Punct::Colon)?;
+            if key != "type"
+                || !matches!(self.current_kind(), TokenKind::Str(value) if value == "json")
+            {
+                return Err(self.error("unsupported import attribute"));
+            }
+            self.bump();
+            json = true;
+            self.eat_punct(Punct::Comma);
+        }
+        // The type travels with the request: it names a different module.
+        Ok(if json {
+            alloc::format!("{specifier}\0json")
+        } else {
+            specifier
+        })
     }
 
     fn expect_from(&mut self) -> Result<String, JsError> {
