@@ -307,6 +307,16 @@ fn floats_sit_side_by_side_and_shrink_to_fit() {
     assert_eq!(bb(&b.children[3]).1, 30);
 }
 
+#[test]
+fn a_percentage_limit_does_not_widen_a_shrunk_box() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"float: left\">\
+         <div style=\"min-width: 50%\">menu</div></div></body></html>",
+        300,
+    );
+    assert_eq!(body(&l).children[0].border_box().w, text_width("menu", 2));
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
