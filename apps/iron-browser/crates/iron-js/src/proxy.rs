@@ -132,7 +132,7 @@ impl Engine {
         let result = self.call_value(trap, handler, args)?;
         let found = match result {
             Value::Undefined => None,
-            Value::Object(object) => Some(self.to_desc(object)?),
+            Value::Object(object) => Some(self.read_desc(object)?),
             _ => return Err(broken("getOwnPropertyDescriptor")),
         };
         let real = self.own_descriptor(target, key)?;
@@ -150,7 +150,7 @@ impl Engine {
         Ok(found)
     }
 
-    fn to_desc(&mut self, object: ObjId) -> Res<Desc> {
+    fn read_desc(&mut self, object: ObjId) -> Res<Desc> {
         let value = Value::Object(object);
         let field = |engine: &mut Engine, name: &str| -> Res<Option<Value>> {
             if engine.has(object, name)? {
@@ -169,7 +169,7 @@ impl Engine {
         })
     }
 
-    fn from_desc(&mut self, desc: Desc) -> Value {
+    fn desc_object(&mut self, desc: Desc) -> Value {
         let object = self.create_object();
         let flags = [
             ("writable", desc.writable),
@@ -190,7 +190,7 @@ impl Engine {
     }
 
     pub(crate) fn define(&mut self, id: ObjId, key: &str, attributes: ObjId) -> Res<bool> {
-        let desc = self.to_desc(attributes)?;
+        let desc = self.read_desc(attributes)?;
         let Some((target, handler, trap)) = self.trap(id, "defineProperty")? else {
             self.ensure_own_prototype(id, key);
             let current = self.heap().attributes(id, key);
@@ -612,6 +612,7 @@ macro_rules! natives {
             $this: Value,
             $args: &[Value],
         ) -> Result<Value, JsError> {
+            #[allow(clippy::redundant_closure_call)] // So that `?` works in the body.
             let result: Res<Value> = (|| $body)();
             result.map_err(|unwind| $engine.js_error(unwind))
         }
@@ -691,7 +692,7 @@ natives! {
         };
         let key = key(engine, args)?;
         Ok(match engine.own_descriptor(id, &key)? {
-            Some(found) => engine.from_desc(found),
+            Some(found) => engine.desc_object(found),
             None => Value::Undefined,
         })
     }
@@ -766,7 +767,7 @@ natives! {
         if let (Ok(id), Value::Object(into)) = (object(args, 0), &result) {
             for key in engine.all_keys(id)? {
                 if let Some(found) = engine.own_descriptor(id, &key)? {
-                    let found = engine.from_desc(found);
+                    let found = engine.desc_object(found);
                     engine.heap_mut().define(*into, &key, found, Attr::data());
                 }
             }

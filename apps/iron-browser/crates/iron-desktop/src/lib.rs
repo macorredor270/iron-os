@@ -545,6 +545,9 @@ enum Drag {
     Split,
 }
 
+/// A (row, column) place in a terminal.
+type Place = (usize, usize);
+
 pub struct Desktop {
     width: i32,
     height: i32,
@@ -598,7 +601,7 @@ pub struct Desktop {
     notices: Vec<(String, u64)>,
     clipboard: String,
     /// Selected terminal text: window and two (row, column) ends.
-    selection: Option<(u32, (usize, usize), (usize, usize))>,
+    selection: Option<(u32, Place, Place)>,
     /// The bar or menu item under the pointer.
     hover: Option<Rect>,
 }

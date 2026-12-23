@@ -89,7 +89,7 @@ pub fn coverage(scale: i32) -> (i32, i32, Vec<u8>) {
         }
         crossings.sort_unstable();
         // Even-odd: holes are just more outlines.
-        for span in crossings.chunks_exact(2) {
+        for span in crossings.as_chunks::<2>().0 {
             let (first, end) = (span[0] / 2, span[1] / 2);
             for sample in first.max(0)..end.min(w * SUB) {
                 count[((line / SUB) * w + sample / SUB) as usize] += 1;

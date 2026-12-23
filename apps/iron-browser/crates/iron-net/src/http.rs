@@ -900,6 +900,7 @@ async fn secure<C: Transport>(
     })
 }
 
+#[allow(clippy::large_enum_variant)] // One at a time, moved once.
 enum Link<C: Transport> {
     Idle(Idle<C>),
     New(C, (String, u16, bool), Option<Handshake>),
@@ -1092,6 +1093,8 @@ struct Hop<C: Transport> {
     reused: bool,
 }
 
+type Headers = Vec<(String, String)>;
+
 /// A request in flight. Dropping it cancels it and closes its connection.
 pub struct Pending<C: Transport> {
     url: Url,
@@ -1099,7 +1102,7 @@ pub struct Pending<C: Transport> {
     redirects: usize,
     partition: Option<String>,
     /// Cache key, request headers and validators of a cacheable request.
-    cached: Option<(String, Vec<(String, String)>, String)>,
+    cached: Option<(String, Headers, String)>,
     now: Option<i64>,
     step: bool,
     started: Option<i64>,

@@ -166,7 +166,7 @@ pub(super) fn layout_positioned(
                 max.min(avail.max(0)) - eh
             }
         };
-        Rc::make_mut(&mut st).width = Length::Px(w.max(0) + outset(&s, 0, cb.w));
+        Rc::make_mut(&mut st).width = Length::Px(w.max(0) + outset(s, 0, cb.w));
     }
     if s.height == Length::Auto
         && !picture
@@ -174,7 +174,7 @@ pub(super) fn layout_positioned(
         && let (Some(t), Some(b)) = (t, b)
     {
         let h = (cb.h - t - b - m[0] - m[2] - ev).max(0);
-        Rc::make_mut(&mut st).height = Length::Px(h + outset(&s, 1, cb.w));
+        Rc::make_mut(&mut st).height = Length::Px(h + outset(s, 1, cb.w));
     }
     let mut bx = layout_block(ctx, own, st, content, 0, 0, cb.w, depth);
     let mb = bx.margin_box();

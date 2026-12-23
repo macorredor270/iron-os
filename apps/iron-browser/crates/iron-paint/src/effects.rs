@@ -326,8 +326,10 @@ impl Canvas {
         };
         let (black, white) = (on(Color::BLACK)?, on(Color::WHITE)?);
         let pixels = black
-            .chunks_exact(3)
-            .zip(white.chunks_exact(3))
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(white.as_chunks::<3>().0)
             .map(|(b, w)| [b[0], b[1], b[2], 255 - w[1].saturating_sub(b[1])])
             .collect();
         Some(Layer { rect, pixels })
@@ -453,7 +455,12 @@ impl Canvas {
         for y in rect.y..rect.y + rect.h {
             let from = (y as usize * self.width + rect.x as usize) * 3;
             let row = &self.pixels[from..from + rect.w as usize * 3];
-            pixels.extend(row.chunks_exact(3).map(|p| [p[0], p[1], p[2], 255]));
+            pixels.extend(
+                row.as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|p| [p[0], p[1], p[2], 255]),
+            );
         }
         let mut layer = Layer { rect, pixels };
         apply(&mut layer, filters);

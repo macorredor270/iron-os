@@ -244,7 +244,7 @@ fn main() -> ExitCode {
         ..Options::new(width, height, &address)
     };
     let mut loader = LinuxLoader::new(None);
-    let browser = Browser::with_images(80, 25, &path, &mut loader, true);
+    let browser = Browser::with_images(80, 25, &address_of(&path), &mut loader, true);
     let page = match core::render_browser(&browser, &options) {
         Ok(page) => page,
         Err(e) => return fail(&e.to_string()),

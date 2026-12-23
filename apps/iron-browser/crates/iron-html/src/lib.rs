@@ -101,7 +101,7 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
-    use iron_dom::{Attribute, NodeId};
+    use iron_dom::Attribute;
 
     fn tokens(src: &str) -> Vec<Token> {
         Tokenizer::new(src).collect()

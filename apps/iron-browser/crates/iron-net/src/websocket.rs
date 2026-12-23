@@ -47,9 +47,9 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         m.push(0);
     }
     m.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
-    for block in m.chunks_exact(64) {
+    for block in m.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in block.chunks_exact(4).enumerate() {
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..80 {
@@ -76,7 +76,7 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         }
     }
     let mut out = [0u8; 20];
-    for (o, v) in out.chunks_exact_mut(4).zip(h) {
+    for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
         o.copy_from_slice(&v.to_be_bytes());
     }
     out

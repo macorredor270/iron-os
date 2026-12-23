@@ -108,13 +108,8 @@ impl Layout {
         })
     }
 
-    fn areas(&self, own: &dyn Fn(&LayoutBox, &mut Vec<(NodeId, Rect)>)) -> Vec<(NodeId, Rect)> {
-        fn walk(
-            b: &LayoutBox,
-            clip: Option<Rect>,
-            own: &dyn Fn(&LayoutBox, &mut Vec<(NodeId, Rect)>),
-            out: &mut Vec<(NodeId, Rect)>,
-        ) {
+    fn areas(&self, own: &Own) -> Vec<(NodeId, Rect)> {
+        fn walk(b: &LayoutBox, clip: Option<Rect>, own: &Own, out: &mut Vec<(NodeId, Rect)>) {
             let start = out.len();
             if b.style.visible {
                 own(b, out);
@@ -143,6 +138,9 @@ impl Layout {
         out
     }
 }
+
+/// Adds the areas of one box, without its children.
+type Own = dyn Fn(&LayoutBox, &mut Vec<(NodeId, Rect)>);
 
 fn intersect(a: Rect, b: Rect) -> Rect {
     let (x, y) = (a.x.max(b.x), a.y.max(b.y));

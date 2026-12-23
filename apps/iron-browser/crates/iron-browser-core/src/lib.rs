@@ -297,6 +297,7 @@ pub fn self_test() -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iron_layout::Rect;
 
     #[test]
     fn hidden_and_transparent_overlays_are_not_painted() {

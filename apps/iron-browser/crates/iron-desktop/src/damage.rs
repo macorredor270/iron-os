@@ -206,7 +206,7 @@ pub fn round_corners(
         return;
     }
     let edge = [edge.r, edge.g, edge.b];
-    for (quad, &(outer, inner)) in saved.chunks_exact(4).zip(mask) {
+    for (quad, &(outer, inner)) in saved.as_chunks::<4>().0.iter().zip(mask) {
         let (outer, inner) = (u32::from(outer), u32::from(inner.min(outer)));
         for &(i, under) in quad {
             if i == usize::MAX {

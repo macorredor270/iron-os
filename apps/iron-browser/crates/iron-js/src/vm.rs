@@ -2075,6 +2075,7 @@ impl Engine {
     }
 
     /// What a call results in; its stack serves the next one.
+    #[allow(clippy::boxed_local)] // Unboxing would copy the whole frame.
     fn finish(&mut self, mut frame: Box<Frame>, value: Value) -> Result<Value, Unwind> {
         let mut stack = core::mem::take(&mut frame.stack);
         if self.stacks.len() < 64 && stack.capacity() <= 256 {
@@ -2947,6 +2948,7 @@ impl Engine {
 
     /// The language's `ToPrimitive`: runs the page's own `Symbol.toPrimitive`,
     /// `toString` or `valueOf`. Symbols are primitives and come back as they are.
+    #[allow(clippy::wrong_self_convention)] // The name in the standard.
     pub(crate) fn to_primitive(&mut self, value: &Value, hint: Hint) -> Result<Value, Unwind> {
         if !self.is_object(value) {
             return Ok(value.clone());

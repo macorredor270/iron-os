@@ -106,6 +106,7 @@ impl<'a> LineBuilder<'a> {
     }
 
     /// Puts a laid out float beside the current line, or hands it back.
+    #[allow(clippy::result_large_err)] // `Err` is the same box, not an error.
     fn place_float(
         &mut self,
         mut bx: LayoutBox,
@@ -771,7 +772,7 @@ fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usi
         let w = (max.min(avail) - eh).max(0);
         Rc::make_mut(&mut st).width = Length::Px(w + outset(&st, 0, line));
     }
-    let bx = layout_block(
+    layout_block(
         ctx,
         Some(node),
         st,
@@ -780,6 +781,5 @@ fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usi
         0,
         line,
         depth + 1,
-    );
-    bx
+    )
 }

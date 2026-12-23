@@ -581,7 +581,7 @@ impl Canvas {
             // Build the first row once and copy it over the others.
             let (first, rest) = rows.split_at_mut(stride);
             let first = &mut first[from..to];
-            for pixel in first.chunks_exact_mut(3) {
+            for pixel in first.as_chunks_mut::<3>().0 {
                 pixel.copy_from_slice(&[color.r, color.g, color.b]);
             }
             for row in rest.chunks_exact_mut(stride) {
@@ -590,7 +590,7 @@ impl Canvas {
             return;
         }
         for row in rows.chunks_exact_mut(stride) {
-            for pixel in row[from..to].chunks_exact_mut(3) {
+            for pixel in row[from..to].as_chunks_mut::<3>().0 {
                 for (below, v) in pixel.iter_mut().zip([color.r, color.g, color.b]) {
                     *below = ((u32::from(v) * a + u32::from(*below) * (255 - a)) / 255) as u8;
                 }
@@ -1002,8 +1002,10 @@ impl Canvas {
             let from = ((rect.y as usize + i) * self.width + rect.x as usize) * 3;
             let row = &mut self.pixels[from..from + width * 3];
             for (x, (now, below)) in row
-                .chunks_exact_mut(3)
-                .zip(saved.chunks_exact(3))
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(saved.as_chunks::<3>().0)
                 .enumerate()
             {
                 let a = u32::from(match &veil {

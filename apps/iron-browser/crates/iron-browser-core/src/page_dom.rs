@@ -915,7 +915,7 @@ fn insert(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsE
         alloc::vec![child]
     };
     let from = if is_internal(dom, child) {
-        Some(child).filter(|_| !moved.is_empty())
+        (!moved.is_empty()).then_some(child)
     } else {
         dom.parent(child)
     };

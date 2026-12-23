@@ -659,6 +659,7 @@ pub fn to_xrgb(canvas: &Canvas, out: &mut [u32], stride: usize) {
 mod tests {
     use super::*;
     use crate::browser::Fetched;
+    use alloc::format;
 
     struct Pages;
 
