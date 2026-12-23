@@ -524,20 +524,8 @@ impl Context<'_> {
         for side in &mut style.border {
             side.color.get_or_insert(style.color);
         }
+        // Behind clipped text of an inline element there is no background.
         if style.clip_text && style.layers.is_some() && style.display == Display::Inline {
-            // shortcut: an inline element has no box to fill; its text takes
-            // the first colour of the gradient.
-            let first = style.layers.take().and_then(|layers| {
-                layers.iter().find_map(|layer| match layer.image {
-                    BackgroundImage::Gradient(g) => {
-                        g.stops.iter().map(|s| s.0).find(|c| !c.is_transparent())
-                    }
-                    _ => None,
-                })
-            });
-            if style.color.is_transparent() {
-                style.color = first.unwrap_or(self.parent.color);
-            }
             style.background = Color::TRANSPARENT;
         }
     }

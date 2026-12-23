@@ -20,6 +20,8 @@ struct Painter<'a> {
     backgrounds: Backgrounds<'a>,
     /// The box whose background covers the whole canvas.
     canvas: Option<&'a LayoutBox>,
+    /// See [`Layout::fills`].
+    fills: &'a [(u32, Rc<Layers>)],
 }
 
 fn push_rect(list: &mut Vec<DisplayItem>, rect: Rect, color: Color) {
@@ -134,7 +136,7 @@ impl Painter<'_> {
         if let Some(mask) = mask {
             let rect = b.border_box();
             let mut items = Vec::new();
-            self.layers(&mut items, mask, rect, [0; 4]);
+            self.layers(&mut items, mask, rect, [0; 4], [0; 4]);
             list.push(DisplayItem::Mask { rect, items });
         }
         if b.style.visible {
@@ -162,7 +164,7 @@ impl Painter<'_> {
             rect: area,
             items: all,
         });
-        self.layers(list, layers, area, [0; 4]);
+        self.layers(list, layers, area, [0; 4], [0; 4]);
         list.push(DisplayItem::ClipEnd);
     }
 
@@ -183,7 +185,15 @@ impl Painter<'_> {
     }
 
     /// Images and gradients behind a box, from the lowest one up.
-    fn layers(&self, list: &mut Vec<DisplayItem>, layers: &Layers, area: Rect, radius: [i32; 4]) {
+    fn layers(
+        &self,
+        list: &mut Vec<DisplayItem>,
+        layers: &Layers,
+        border_box: Rect,
+        corners: [i32; 4],
+        border: [i32; 4],
+    ) {
+        let area = border_box;
         if area.w <= 0 || area.h <= 0 {
             return;
         }
@@ -199,6 +209,18 @@ impl Painter<'_> {
                     (Some((image.width as i64, image.height as i64)), Some(image))
                 }
             };
+            let (mut area, mut radius) = (border_box, corners);
+            if layer.padded {
+                let [top, right, bottom, left] = border;
+                area = Rect {
+                    x: area.x + left,
+                    y: area.y + top,
+                    w: area.w - left - right,
+                    h: area.h - top - bottom,
+                };
+                let widest = border.into_iter().max().unwrap_or(0);
+                radius = radius.map(|r| (r - widest).max(0));
+            }
             let (w, h) = tile_size(layer.size, area, natural);
             if w > 0 && h > 0 {
                 let tile = |rect: Rect, radius: [i32; 4]| match (&image, layer.image) {
@@ -282,7 +304,7 @@ impl Painter<'_> {
                 if !fill.is_transparent() {
                     list.push(shape(fill, 0, fill));
                 }
-                self.layers(list, layers, bb, radius);
+                self.layers(list, layers, bb, radius, widths);
                 if ring {
                     list.push(shape(Color::TRANSPARENT, border, color(side)));
                 }
@@ -296,7 +318,7 @@ impl Painter<'_> {
         } else {
             push_rect(list, bb, fill);
             if let Some(layers) = layers {
-                self.layers(list, layers, bb, radius);
+                self.layers(list, layers, bb, radius, widths);
             }
             let right = bb.x + bb.w - e.right;
             let bottom = bb.y + bb.h - e.bottom;
@@ -337,9 +359,45 @@ impl Painter<'_> {
         for f in b.lines.iter().flat_map(|line| &line.fragments) {
             self.fragment(list, f);
         }
+        for (owner, layers) in self.fills {
+            self.inline_fill(list, b, *owner, layers);
+        }
         if clip {
             list.push(DisplayItem::ClipEnd);
         }
+    }
+
+    /// The background of an inline element seen through its text in `b`,
+    /// stretched over all of its fragments there.
+    fn inline_fill(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox, owner: u32, layers: &Layers) {
+        let mut shapes = Vec::new();
+        let mut area: Option<Rect> = None;
+        let fragments = b.lines.iter().flat_map(|line| &line.fragments);
+        for f in fragments.filter(|f| f.style.owner == owner) {
+            self.fragment(&mut shapes, f);
+            let a = area.unwrap_or(f.rect);
+            let (x, y) = (a.x.min(f.rect.x), a.y.min(f.rect.y));
+            area = Some(Rect {
+                x,
+                y,
+                w: (a.x + a.w).max(f.rect.x + f.rect.w) - x,
+                h: (a.y + a.h).max(f.rect.y + f.rect.h) - y,
+            });
+        }
+        let Some(area) = area else {
+            return;
+        };
+        for item in &mut shapes {
+            if let DisplayItem::Text { color, .. } = item {
+                *color = Color::WHITE;
+            }
+        }
+        list.push(DisplayItem::Mask {
+            rect: area,
+            items: shapes,
+        });
+        self.layers(list, layers, area, [0; 4], [0; 4]);
+        list.push(DisplayItem::ClipEnd);
     }
 }
 
@@ -637,7 +695,13 @@ fn tile_size(size: BackgroundSize, area: Rect, natural: Option<(i64, i64)>) -> (
 /// The box whose background covers the canvas: the root, or else the body.
 fn canvas_box(layout: &Layout) -> Option<&LayoutBox> {
     let root = layout.root.as_ref()?;
-    let painted = |b: &&LayoutBox| !b.style.background.is_transparent() || b.style.layers.as_ref().is_some_and(|l| l.iter().next().is_some());
+    let painted = |b: &&LayoutBox| {
+        !b.style.background.is_transparent()
+            || b.style
+                .layers
+                .as_ref()
+                .is_some_and(|l| l.iter().next().is_some())
+    };
     Some(root).filter(painted).or_else(|| {
         let mut children = root.children.iter();
         let body = children.find(|c| c.label.starts_with("<body"));
@@ -650,10 +714,12 @@ pub fn canvas_background(layout: &Layout) -> Color {
     canvas_box(layout)
         .map(|b| b.style.background)
         .filter(|c| !c.is_transparent())
-        .unwrap_or_else(|| match layout.root.as_ref().is_some_and(|b| b.style.dark) {
-            true => Color::rgb(0x12, 0x12, 0x12),
-            false => Color::WHITE,
-        })
+        .unwrap_or_else(
+            || match layout.root.as_ref().is_some_and(|b| b.style.dark) {
+                true => Color::rgb(0x12, 0x12, 0x12),
+                false => Color::WHITE,
+            },
+        )
 }
 
 /// Builds the display list for a layout, in painting order.
@@ -677,6 +743,7 @@ pub fn build_display_list_with_backgrounds(
         images,
         backgrounds,
         canvas: canvas_box(layout),
+        fills: &layout.fills,
     };
     let page = Rect {
         x: 0,
@@ -686,7 +753,7 @@ pub fn build_display_list_with_backgrounds(
     };
     push_rect(&mut list, page, canvas_background(layout));
     if let Some(layers) = painter.canvas.and_then(|b| b.style.layers.as_ref()) {
-        painter.layers(&mut list, layers, page, [0; 4]);
+        painter.layers(&mut list, layers, page, [0; 4], [0; 4]);
     }
     if let Some(root) = &layout.root {
         painter.tree(&mut list, root);
