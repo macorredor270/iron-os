@@ -1162,6 +1162,10 @@ impl Ext2 {
         for (index, block) in blocks.iter_mut().enumerate() {
             *block = u32_at(&raw, INODE_BLOCKS_OFFSET + index * 4)?;
         }
+        // shortcut: rejects sparse files longer than the volume, stream reads if one is ever needed.
+        if size_low | (size_high << 32) > self.blocks_count as u64 * self.block_size as u64 {
+            return Err("ext2 inode size exceeds the volume");
+        }
         Ok(Inode {
             number,
             mode,
@@ -2690,7 +2694,11 @@ impl Ext2 {
 
     fn read_inode_bytes(&self, inode: &Inode) -> Result<Vec<u8>, &'static str> {
         let size = usize::try_from(inode.size).map_err(|_| "ext2 file too large")?;
-        let mut result = vec![0u8; size];
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(size)
+            .map_err(|_| "ext2 file does not fit in memory")?;
+        result.resize(size, 0);
         let mut copied = 0usize;
         while copied < size {
             let logical = copied / self.block_size;

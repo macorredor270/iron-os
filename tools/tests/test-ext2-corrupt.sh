@@ -45,6 +45,8 @@ fresh_disk ext2 -m 0 -O none,filetype,sparse_super,large_file
 printf 'IRON-EXT2-STATE-0001\n' > "$WORK/seed"
 printf 'x' > "$WORK/one"
 debugfs -w -R "write $WORK/seed /hello.txt" "$DISK" >/dev/null 2>&1
+python3 -I -c 'import sys; open(sys.argv[1], "wb").write(bytes((i * 37 + 11) & 0xff for i in range(24576)))' "$WORK/large"
+debugfs -w -R "write $WORK/large /large.bin" "$DISK" >/dev/null 2>&1
 free="$(debugfs -R stats "$DISK" 2>/dev/null | awk -F: '/^Free blocks:/ {print $2+0}')"
 for i in $(seq 1 "$free"); do echo "write $WORK/one /f$i"; done > "$WORK/fill"
 debugfs -w -f "$WORK/fill" "$DISK" >/dev/null 2>&1
@@ -53,3 +55,16 @@ grep -aqF '[FAIL] ext2 persistence test:' "$LOG" || fail "overwrite on a full di
 [[ "$(debugfs -R 'cat /hello.txt' "$DISK" 2>/dev/null)" == IRON-EXT2-STATE-0001 ]] ||
     fail "old content lost after a failed overwrite"
 echo "PASS: full disk keeps the old file"
+
+reject() { # reject <case name>: mounting $DISK must fail cleanly
+    boot mount-ext2
+    grep -aqF '[FAIL] ext2 mount:' "$LOG" || fail "$1: mount did not fail cleanly"
+    if grep -aqi 'panic' "$LOG"; then fail "$1: kernel panic"; fi
+    echo "PASS: $1 rejected"
+}
+
+fresh_disk ext4
+printf 'x' > "$WORK/one"
+debugfs -w -R "write $WORK/one /huge" "$DISK" >/dev/null 2>&1
+debugfs -w -R "set_inode_field /huge size 0x7fffffffffff" "$DISK" >/dev/null 2>&1
+reject "inode size larger than the volume"
