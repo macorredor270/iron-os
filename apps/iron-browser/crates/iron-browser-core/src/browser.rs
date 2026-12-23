@@ -62,6 +62,26 @@ pub trait Loader {
     /// The page now being loaded or shown; network caches are partitioned
     /// by its origin.
     fn top_level(&mut self, _url: &str) {}
+    /// `new WebSocket(url, protocols)` on `page`. The front end keeps the
+    /// sockets (`websocket::JsSocket`) by the script's `id`.
+    fn websocket(
+        &mut self,
+        _id: u32,
+        _page: &str,
+        _url: &str,
+        _protocols: &[&str],
+    ) -> Result<(), String> {
+        Err(String::from("WebSocket no disponible"))
+    }
+    fn websocket_send(&mut self, _id: u32, _text: &str) {}
+    fn websocket_close(&mut self, _id: u32, _code: u16) {}
+    /// `readyState`, `protocol` and the events since the last call, without
+    /// blocking.
+    fn websocket_poll(&mut self, _id: u32) -> (u8, String, Vec<crate::websocket::Event>) {
+        (crate::websocket::CLOSED, String::new(), Vec::new())
+    }
+    /// The page is going away: close every socket.
+    fn websocket_close_all(&mut self) {}
     /// Lists a local folder (`None`: not a folder, or not supported).
     fn list(&mut self, _path: &str) -> Option<Vec<DirEntry>> {
         None
@@ -821,6 +841,7 @@ impl Browser {
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
         // Scripts run once, after parsing and before subresources.
+        loader.websocket_close_all();
         let (script_report, js) = crate::scripts::run_live(&mut dom, &url, loader);
         self.js = js;
         self.script_report = script_report.clone();
@@ -1288,6 +1309,20 @@ impl Browser {
         {
             edit.value.clone_from(&control.value);
         }
+    }
+
+    /// One turn of the page's event loop while nothing is typed or clicked:
+    /// WebSocket messages and due timers. `true` if the page was redrawn.
+    pub fn tick(&mut self, loader: &mut dyn Loader) -> bool {
+        let Some(engine) = self.js.as_mut() else {
+            return false;
+        };
+        if !crate::scripts::poll_sockets(engine, &mut self.dom, &self.url, loader) {
+            return false;
+        }
+        self.forms = forms::extract(&self.dom);
+        self.render();
+        true
     }
 
     /// A click on any other element; only the page's scripts care.

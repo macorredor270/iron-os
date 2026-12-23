@@ -16,12 +16,14 @@
 //! Limits: at most [`MAX_SCRIPTS`] scripts and [`MAX_SOURCE`] bytes of source
 //! per page. A script that fails does not stop the next one.
 
+use crate::websocket;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use iron_dom::{Attribute, Document, NodeId, NodeKind};
 use iron_js::{Engine, JsError, Limits, Value};
 use iron_net::url::Url;
+use iron_net::websocket::Message;
 
 use crate::browser::Loader;
 
@@ -198,6 +200,7 @@ pub fn fire(
         .map(|loader| loader.cookies(page_url))
         .unwrap_or_default();
     sync_cookies(engine, page_url, &mut loader, &mut cookies);
+    pump_sockets(engine, page_url, &mut loader);
     if let Ok(Value::Str(url)) = engine.eval("$iron_navigate") {
         fired.navigate = Some(url.to_string());
     }
@@ -284,6 +287,49 @@ const MAX_FETCH_BODY: usize = 1024 * 1024;
 /// and third-party binaries, so every request for them rejects with
 /// `NotSupportedError` — the same answer a browser without those CDMs gives.
 const PRELUDE_JS: &str = r##"
+(function () {
+  var sockets = {}, ops = [], next = 1;
+  function WebSocket(url, protocols) {
+    var id = next++, listeners = [];
+    this.url = String(url); this.readyState = 0; this.protocol = ''; this.binaryType = 'blob';
+    this.onopen = this.onmessage = this.onerror = this.onclose = null;
+    this.addEventListener = function (type, f) { listeners.push([type, f]) };
+    this.removeEventListener = function (type, f) {
+      listeners = listeners.filter(function (l) { return l[0] !== type || l[1] !== f });
+    };
+    this.send = function (data) {
+      if (this.readyState === 0) throw new Error('InvalidStateError');
+      ops.push(['send', id, String(data)]);
+    };
+    this.close = function (code) {
+      if (this.readyState < 2) { this.readyState = 2; ops.push(['close', id, code || 1000]) }
+    };
+    this.$emit = function (event) {
+      event.target = this;
+      var on = this['on' + event.type];
+      if (on) on.call(this, event);
+      var self = this;
+      listeners.slice().forEach(function (l) { if (l[0] === event.type) l[1].call(self, event) });
+    };
+    sockets[id] = this;
+    var list = protocols === undefined ? [] : [].concat(protocols);
+    ops.push(['open', id, this.url, list.join(',')]);
+  }
+  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+  window.WebSocket = WebSocket;
+  $iron_ws_take = function () { return ops.splice(0) };
+  $iron_ws_ids = function () { return Object.keys(sockets) };
+  $iron_ws_event = function (id, type, data, code, state, protocol) {
+    var socket = sockets[id];
+    if (!socket) return;
+    socket.readyState = state;
+    socket.protocol = protocol;
+    if (!type) return;
+    if (data && typeof data !== 'string') data = new Uint8Array(data).buffer;
+    if (type === 'close') { socket.readyState = 3; delete sockets[id] }
+    socket.$emit({ type: type, data: data, code: code, reason: '', wasClean: code !== 1006 });
+  };
+})();
 (function () {
   var observers = [];
   window.MutationObserver = function (callback) {
@@ -963,6 +1009,106 @@ fn sync_cookies(
         loader.set_cookie(page_url, &value);
     }
     *last = value;
+}
+
+/// Carries out what the page asked of its sockets and hands it what arrived.
+/// `true` if a handler ran.
+fn pump_sockets(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) -> bool {
+    let Some(loader) = loader.as_deref_mut() else {
+        return false;
+    };
+    let mut ran = false;
+    let Ok(Value::Object(ops)) = engine.eval("$iron_ws_take()") else {
+        return false;
+    };
+    for op in engine.heap().array_elements(ops).unwrap_or_default() {
+        let Value::Object(op) = op else { continue };
+        let items = engine.heap().array_elements(op).unwrap_or_default();
+        let (Some(Value::Str(kind)), Some(Value::Number(id))) = (items.first(), items.get(1))
+        else {
+            continue;
+        };
+        let id = *id as u32;
+        match (&**kind, items.get(2)) {
+            ("open", Some(Value::Str(url))) => {
+                let protocols = match items.get(3) {
+                    Some(Value::Str(list)) => list.to_string(),
+                    _ => String::new(),
+                };
+                let protocols: Vec<&str> = protocols.split(',').filter(|p| !p.is_empty()).collect();
+                if loader.websocket(id, page_url, url, &protocols).is_err() {
+                    socket_event(engine, id, "error", Value::Null, 0, 3, "");
+                    socket_event(engine, id, "close", Value::Null, 1006, 3, "");
+                    ran = true;
+                }
+            }
+            ("send", Some(Value::Str(text))) => loader.websocket_send(id, text),
+            ("close", Some(Value::Number(code))) => loader.websocket_close(id, *code as u16),
+            _ => {}
+        }
+    }
+    let Ok(Value::Object(ids)) = engine.eval("$iron_ws_ids()") else {
+        return ran;
+    };
+    for id in engine.heap().array_elements(ids).unwrap_or_default() {
+        let Ok(id) = id.to_js_string(engine.heap()).parse::<u32>() else {
+            continue;
+        };
+        let (state, protocol, events) = loader.websocket_poll(id);
+        for event in events {
+            let (kind, data, code) = match event {
+                websocket::Event::Open => ("open", Value::Null, 0),
+                websocket::Event::Message(Message::Text(text)) => ("message", Value::str(&text), 0),
+                websocket::Event::Message(Message::Binary(bytes)) => {
+                    let bytes = bytes.iter().map(|&b| Value::Number(f64::from(b))).collect();
+                    let list = engine.heap_mut().alloc_array(bytes);
+                    ("message", Value::Object(list), 0)
+                }
+                websocket::Event::Error(_) => ("error", Value::Null, 0),
+                websocket::Event::Close(code) => ("close", Value::Null, code),
+            };
+            socket_event(engine, id, kind, data, code, state, &protocol);
+            ran = true;
+        }
+    }
+    ran
+}
+
+fn socket_event(
+    engine: &mut Engine,
+    id: u32,
+    kind: &str,
+    data: Value,
+    code: u16,
+    state: u8,
+    protocol: &str,
+) {
+    let emit = engine.global_value("$iron_ws_event");
+    let args = alloc::vec![
+        Value::Number(f64::from(id)),
+        Value::str(kind),
+        data,
+        Value::Number(f64::from(code)),
+        Value::Number(f64::from(state)),
+        Value::str(protocol),
+    ];
+    // A throwing handler must not stop the others.
+    let _ = engine.call_function(emit, Value::Undefined, args);
+}
+
+/// `pump_sockets` for a page at rest.
+pub fn poll_sockets(
+    engine: &mut Engine,
+    dom: &mut Document,
+    page_url: &str,
+    loader: &mut dyn Loader,
+) -> bool {
+    engine.set_host(core::mem::take(dom));
+    let ran = pump_sockets(engine, page_url, &mut Some(loader));
+    // Also runs the microtasks the handlers queued.
+    let _ = engine.eval("");
+    *dom = engine.take_host::<Document>().unwrap_or_default();
+    ran
 }
 
 fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
@@ -1821,6 +1967,7 @@ fn execute(
         }
         pump_fetches(&mut engine, page_url, &mut loader);
     }
+    pump_sockets(&mut engine, page_url, &mut loader);
     // A timer may have set a cookie just before navigating.
     sync_cookies(&mut engine, page_url, &mut loader, &mut last_cookies);
     if let Ok(Value::Str(target)) = engine.eval("$iron_navigate") {
@@ -3519,5 +3666,46 @@ mod external_tests {
             dom.text_content(out),
             "attributes:null:0,attributes:1:0,childList:null:1"
         );
+    }
+
+    #[test]
+    fn websockets_reach_the_page() {
+        #[derive(Default)]
+        struct Echo(Vec<String>);
+        impl Loader for Echo {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+            fn websocket(&mut self, _: u32, _: &str, _: &str, _: &[&str]) -> Result<(), String> {
+                Ok(())
+            }
+            fn websocket_send(&mut self, _: u32, text: &str) {
+                self.0.push(String::from(text));
+            }
+            fn websocket_poll(&mut self, _: u32) -> (u8, String, Vec<websocket::Event>) {
+                let mut events = Vec::new();
+                for text in self.0.drain(..) {
+                    events.push(websocket::Event::Message(Message::Text(text)));
+                }
+                if events.is_empty() {
+                    events.push(websocket::Event::Open);
+                }
+                (websocket::OPEN, String::new(), events)
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<p></p><script>var s = new WebSocket('wss://example.test/');\
+             s.onopen = function () { s.send('hola') };\
+             s.onmessage = function (e) { document.querySelector('p').textContent = e.data };\
+             </script>",
+        )
+        .unwrap();
+        let mut echo = Echo::default();
+        let url = "https://example.test/";
+        let (_, engine) = run_live(&mut dom, url, &mut echo);
+        let mut engine = engine.unwrap();
+        assert!(poll_sockets(&mut engine, &mut dom, url, &mut echo));
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        assert_eq!(dom.text_content(out), "hola");
     }
 }
