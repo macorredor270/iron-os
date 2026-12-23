@@ -977,3 +977,68 @@ fn text_wraps_beside_a_float_and_clear_goes_below() {
     );
     assert!(page.height >= 80);
 }
+
+/// The widths and left edges of the boxes of `class`, in tree order.
+fn areas(html: &str, css: &str, class: &str) -> Vec<Rect> {
+    fn walk(b: &LayoutBox, class: &str, out: &mut Vec<Rect>) {
+        if b.label.ends_with(class) {
+            out.push(b.content);
+        }
+        b.children.iter().for_each(|c| walk(c, class, out));
+    }
+    let doc = iron_html_like(html);
+    let styles = cascade(&doc, &parse_stylesheet(css), &[]);
+    let page = layout(&doc, &styles, 800, 600);
+    let mut out = Vec::new();
+    walk(page.root.as_ref().unwrap(), class, &mut out);
+    out
+}
+
+#[test]
+fn percent_width_counts_as_auto_while_shrinking_to_fit() {
+    let html = "<div class=\"f\"><div class=\"c\">abcdefgh</div></div>";
+    let css = "div { display: block } .f { float: left } .c { width: 50% }";
+    let outer = areas(html, css, ".f")[0];
+    let inner = areas(html, css, ".c")[0];
+    assert!(outer.w > 0 && outer.w < 800);
+    assert!((outer.w - 2 * inner.w).abs() <= 1, "{outer:?} {inner:?}");
+}
+
+#[test]
+fn blank_text_between_flex_and_grid_items_is_no_item() {
+    let html = "<div class=\"f\"> <div class=\"a\">a</div> <div class=\"b\">b</div> </div>";
+    for display in ["flex", "grid; grid-template-columns: 50px 50px"] {
+        let css = alloc::format!(
+            "div {{ display: block }} .f {{ display: {display} }} .a, .b {{ width: 50px }}"
+        );
+        assert_eq!(areas(html, &css, ".a")[0].x, 0, "{display}");
+        assert_eq!(areas(html, &css, ".b")[0].x, 50, "{display}");
+    }
+}
+
+#[test]
+fn spare_table_width_goes_to_columns_without_a_length() {
+    let html = "<div class=\"t\"><div class=\"r\"><div class=\"a\">a</div>\
+                <div class=\"b\">b</div></div></div>";
+    let css = ".t { display: table; width: 400px; border-spacing: 0 } .r { display: table-row } \
+               .a, .b { display: table-cell } .a { width: 100px }";
+    assert_eq!(areas(html, css, ".a")[0].w, 100);
+    assert_eq!(areas(html, css, ".b")[0].w, 300);
+}
+
+#[test]
+fn line_height_is_split_above_and_below_the_text() {
+    let html = "<div class=\"a\">x</div>";
+    let half = |height: i32| {
+        let doc = iron_html_like(html);
+        let css = alloc::format!("div {{ display: block; line-height: {height}px }}");
+        let styles = cascade(&doc, &parse_stylesheet(&css), &[]);
+        let page = layout(&doc, &styles, 800, 600);
+        let mut b = page.root.as_ref().unwrap();
+        while let Some(child) = b.children.first() {
+            b = child;
+        }
+        b.lines[0].fragments[0].style.half_leading()
+    };
+    assert_eq!(half(60) - half(40), 10);
+}
