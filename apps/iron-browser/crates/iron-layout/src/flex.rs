@@ -59,7 +59,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     let mut sources: Vec<Source> = Vec::new();
     let mut text: Vec<Inline> = Vec::new();
     let flush = |text: &mut Vec<Inline>, sources: &mut Vec<Source>| {
-        if !text.is_empty() && !is_collapsible_whitespace(text) {
+        if !is_blank(text) {
             sources.push(Source::Inline(anon.clone(), core::mem::take(text)));
         }
         text.clear();

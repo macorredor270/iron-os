@@ -772,6 +772,14 @@ fn push_generated(
     }
 }
 
+/// Whether a flex or grid container leaves `items` out: only white space,
+/// even where it is kept.
+fn is_blank(items: &[Inline]) -> bool {
+    items.iter().all(
+        |i| matches!(i, Inline::Text { text, .. } if text.chars().all(|c| c.is_ascii_whitespace())),
+    )
+}
+
 fn is_collapsible_whitespace(items: &[Inline]) -> bool {
     items.iter().all(|i| match i {
         Inline::Text { text, style, .. } => {
@@ -795,8 +803,14 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
     let style = styles.get(node).cloned().unwrap_or_default();
     let mut out: Vec<Child> = Vec::new();
     let mut run: Vec<Inline> = Vec::new();
+    let grid = style.grid_container;
     let flush = |run: &mut Vec<Inline>, out: &mut Vec<Child>| {
-        if !run.is_empty() && !is_collapsible_whitespace(run) {
+        let blank = if grid {
+            is_blank(run)
+        } else {
+            is_collapsible_whitespace(run)
+        };
+        if !run.is_empty() && !blank {
             out.push(Child::InlineRun(core::mem::take(run)));
         }
         run.clear();
@@ -806,7 +820,6 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         background: Color::TRANSPARENT,
         link: link_of(ctx, node),
     };
-    let grid = style.grid_container;
     for flat in flat_children(ctx, node) {
         let (child, owner) = match flat {
             Flat::Node(child, owner) => (child, owner),

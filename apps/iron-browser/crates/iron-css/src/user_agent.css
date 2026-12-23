@@ -36,7 +36,7 @@ input, textarea, select, button { display: inline-block; font-size: 13px;
   overflow: hidden }
 button, input[type=submit], input[type=button], input[type=reset], input[type=file] {
   background: #f4f5f7; text-align: center; box-sizing: border-box; padding: 4px 12px }
-button { overflow: visible }
+button { overflow: visible; white-space: normal }
 select { box-sizing: border-box }
 textarea { white-space: pre-wrap; overflow: auto }
 input[type=image] { border: 0; padding: 0; background: transparent }
