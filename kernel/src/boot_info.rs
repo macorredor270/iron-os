@@ -294,3 +294,75 @@ mod tests {
         assert!(unsafe { add_multiboot2(bare.as_ptr(), 0x1000, &mut builder) }.is_err());
     }
 }
+
+/// Linear RGB framebuffer handed over by the loader (Multiboot2 tag 8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootFramebuffer {
+    pub address: u64,
+    pub pitch: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_pixel: u8,
+}
+
+/// The direct-RGB framebuffer tag of a Multiboot2 structure, if there is one.
+///
+/// # Safety
+/// `base` must point to a Multiboot2 information structure written by a loader.
+pub unsafe fn multiboot2_framebuffer(base: *const u8) -> Option<BootFramebuffer> {
+    // SAFETY: caller contract; every read stays below the validated total size.
+    unsafe {
+        let word = |at: usize| ptr::read_unaligned(base.add(at).cast::<u32>());
+        let total = word(0) as usize;
+        if !(16..=1024 * 1024).contains(&total) {
+            return None;
+        }
+        let mut offset = 8usize;
+        while offset + 8 <= total {
+            let (kind, size) = (word(offset), word(offset + 4) as usize);
+            if kind == 0 || size < 8 || size > total - offset {
+                break;
+            }
+            // Type 1 is direct RGB; 2 would be VGA text.
+            if kind == 8 && size >= 31 && *base.add(offset + 29) == 1 {
+                return Some(BootFramebuffer {
+                    address: ptr::read_unaligned(base.add(offset + 8).cast::<u64>()),
+                    pitch: word(offset + 16),
+                    width: word(offset + 20),
+                    height: word(offset + 24),
+                    bits_per_pixel: *base.add(offset + 28),
+                });
+            }
+            offset += size.next_multiple_of(8);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod framebuffer_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_framebuffer_tag() {
+        let mut info = [0u8; 56];
+        for (at, value) in [
+            (0, 56),
+            (8, 8),
+            (12, 38),
+            (16, 0x8000_0000u32),
+            (24, 4096),
+            (28, 1024),
+            (32, 768),
+        ] {
+            info[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        (info[36], info[37], info[48 + 4]) = (32, 1, 8);
+        // SAFETY: a complete structure built above.
+        let fb = unsafe { multiboot2_framebuffer(info.as_ptr()) }.unwrap();
+        assert_eq!(
+            (fb.address, fb.pitch, fb.width, fb.height),
+            (0x8000_0000, 4096, 1024, 768)
+        );
+    }
+}
