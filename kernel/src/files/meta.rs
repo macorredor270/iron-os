@@ -96,7 +96,30 @@ pub(super) fn stat_open(
     if file.pipe.is_some() {
         let stat = Stat {
             ino: 0,
-            mode: 0o010_600,
+            mode: if file.duplex.is_some() {
+                0o140_600
+            } else {
+                0o010_600
+            },
+            links: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            rdev: 0,
+            modified: 0,
+        };
+        let bytes = stat_bytes(user.stat_layout(), &stat);
+        return if user.copy_to_user(address, &bytes) {
+            Ok(0)
+        } else {
+            Err(EFAULT)
+        };
+    }
+    if file.snapshot.is_some() {
+        // As on Linux, `/proc` files report size 0.
+        let stat = Stat {
+            ino: 0,
+            mode: if file.directory { 0o040_555 } else { 0o100_444 },
             links: 1,
             uid: 0,
             gid: 0,
@@ -137,6 +160,7 @@ pub fn fstatat(
 ) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = super::proc::absolute(process, dirfd, path);
         if path.is_empty() {
             if flags & AT_EMPTY_PATH == 0 {
                 return Err(ENOENT);
@@ -146,6 +170,24 @@ pub fn fstatat(
             }
             let file = process.files.lock().get(dirfd)?;
             return stat_open(user, address, &file);
+        }
+        if let Some(kind) = super::proc::entry(process, user, &path) {
+            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+            if follow && matches!(kind, super::proc::Entry::Link) {
+                if path == "/proc/self/exe" {
+                    let ino = with_fs(|fs| fs.lookup(ROOT, &process.executable, true))?;
+                    return copy_stat(user, address, ino);
+                }
+                let number = path.rsplit('/').next().and_then(|n| n.parse().ok());
+                let file = process.files.lock().get(number.ok_or(ENOENT)?)?;
+                return stat_open(user, address, &file);
+            }
+            let bytes = stat_bytes(user.stat_layout(), &super::proc::stat(&kind));
+            return if user.copy_to_user(address, &bytes) {
+                Ok(0)
+            } else {
+                Err(EFAULT)
+            };
         }
         let start = base(process, dirfd, &path)?;
         let ino = with_fs(|fs| fs.lookup(start, &path, flags & AT_SYMLINK_NOFOLLOW == 0))?;
@@ -167,24 +209,42 @@ pub fn getdents64(
         if !file.directory {
             return Err(ENOTDIR);
         }
-        let entries = with_fs(|fs| fs.entries(file.ino))?;
+        // A `/proc` directory carries its children as "type name" lines.
+        let entries = match &file.snapshot {
+            Some(listing) => listing
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(' '))
+                .map(|(kind, name)| (0, kind.parse().unwrap_or(0), String::from(name)))
+                .collect::<Vec<(u64, u8, String)>>(),
+            None => with_fs(|fs| fs.entries(file.ino))?
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.ino as u64,
+                        entry.kind as u8,
+                        String::from(&*entry.name),
+                    )
+                })
+                .collect(),
+        };
         let mut offset = file.offset.lock();
         let mut out = Vec::new();
         let mut index = *offset as usize;
-        while let Some(entry) = entries.get(index) {
-            let record = (19 + entry.name.len() + 1).next_multiple_of(8);
+        while let Some((ino, kind, name)) = entries.get(index) {
+            let record = (19 + name.len() + 1).next_multiple_of(8);
             if out.len() + record > length as usize {
                 if out.is_empty() {
                     return Err(EINVAL);
                 }
                 break;
             }
-            out.extend_from_slice(&entry.ino.to_le_bytes());
+            out.extend_from_slice(&ino.to_le_bytes());
             out.extend_from_slice(&((index + 1) as u64).to_le_bytes());
             out.extend_from_slice(&(record as u16).to_le_bytes());
-            out.push(entry.kind as u8);
-            out.extend_from_slice(entry.name.as_bytes());
-            out.resize(out.len() + record - 19 - entry.name.len(), 0);
+            out.push(*kind);
+            out.extend_from_slice(name.as_bytes());
+            out.resize(out.len() + record - 19 - name.len(), 0);
             index += 1;
         }
         if !user.copy_to_user(address, &out) {
@@ -291,13 +351,13 @@ pub fn readlinkat(
 ) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = super::proc::absolute(process, dirfd, path);
         if size == 0 || size as i64 > i32::MAX as i64 {
             return Err(EINVAL);
         }
-        // /proc/self/exe: the running program's path.
-        if path == "/proc/self/exe" {
-            let name = process.executable.clone();
-            let bytes = &name.as_bytes()[..name.len().min(size as usize)];
+        if let Some(target) = super::proc::link(process, &path) {
+            let target = target?;
+            let bytes = &target.as_bytes()[..target.len().min(size as usize)];
             return if user.copy_to_user(address, bytes) {
                 Ok(bytes.len() as i64)
             } else {
@@ -320,7 +380,10 @@ pub fn readlinkat(
 
 pub fn getcwd(process: &mut Process, user: &mut dyn UserSpace, address: u64, size: u64) -> i64 {
     result((|| {
-        let path = with_fs(|fs| fs.path_of(cwd(process)))?;
+        let path = match &process.proc_cwd {
+            Some(path) => path.clone(),
+            None => with_fs(|fs| fs.path_of(cwd(process)))?,
+        };
         if (size as usize) < path.len() + 1 {
             return Err(ERANGE);
         }
@@ -337,6 +400,17 @@ pub fn getcwd(process: &mut Process, user: &mut dyn UserSpace, address: u64, siz
 pub fn chdir(process: &mut Process, user: &mut dyn UserSpace, path: u64) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = super::proc::absolute(process, AT_FDCWD as u64, path);
+        if matches!(
+            super::proc::entry(process, user, &path),
+            Some(super::proc::Entry::Directory(_))
+        ) {
+            // The real `/proc` directory stands in wherever an inode is needed.
+            process.cwd = with_fs(|fs| fs.lookup(ROOT, "/proc", true))?;
+            process.proc_cwd = Some(path);
+            return Ok(0);
+        }
+        process.proc_cwd = None;
         let start = cwd(process);
         let ino = with_fs(|fs| {
             let ino = fs.lookup(start, &path, true)?;
@@ -391,6 +465,10 @@ pub fn truncate(process: &mut Process, user: &mut dyn UserSpace, path: u64, leng
 pub fn faccessat(process: &mut Process, user: &mut dyn UserSpace, dirfd: u64, path: u64) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = super::proc::absolute(process, dirfd, path);
+        if super::proc::entry(process, user, &path).is_some() {
+            return Ok(0);
+        }
         let start = base(process, dirfd, &path)?;
         with_fs(|fs| fs.lookup(start, &path, true)).map(|_| 0)
     })())

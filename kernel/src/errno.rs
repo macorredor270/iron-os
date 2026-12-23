@@ -52,3 +52,4 @@ pub const ENOTCONN: i64 = 107;
 pub const ECONNREFUSED: i64 = 111;
 pub const EINPROGRESS: i64 = 115;
 pub const ENODEV: i64 = 19;
+pub const ETOOMANYREFS: i64 = 109;

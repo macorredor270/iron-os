@@ -776,3 +776,43 @@ pub fn switch_ttbr0(root: u64) {
         );
     }
 }
+
+/// Read-only walk of the user pages in `start..end`, for `/proc/self/maps` and
+/// resident accounting. `flags` are `iron_core::process::PAGE_*`.
+pub fn user_pages(root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+    use iron_core::process::{PAGE_EXEC, PAGE_READ, PAGE_RESIDENT, PAGE_WRITE};
+    fn walk(table: u64, level: u32, base: u64, range: (u64, u64), visit: &mut dyn FnMut(u64, u8)) {
+        let size = 1u64 << (12 + 9 * (3 - level));
+        for slot in 0..512u64 {
+            let address = base + slot * size;
+            if address >= range.1 || address + size <= range.0 {
+                continue;
+            }
+            // SAFETY: walking a table of this address space.
+            let value = unsafe {
+                phys_to_virt(table)
+                    .cast::<u64>()
+                    .wrapping_add(slot as usize)
+                    .read_volatile()
+            };
+            if level < 3 {
+                if value & VALID != 0 && value & TABLE != 0 {
+                    walk(value & ADDRESS_MASK, level + 1, address, range, visit);
+                }
+            } else if value & AP_EL0 != 0 && value & ADDRESS_MASK != 0 {
+                let mut flags = PAGE_RESIDENT;
+                if value & VALID != 0 {
+                    flags |= PAGE_READ;
+                    if value & AP_READ_ONLY == 0 {
+                        flags |= PAGE_WRITE;
+                    }
+                    if value & UXN == 0 {
+                        flags |= PAGE_EXEC;
+                    }
+                }
+                visit(address, flags);
+            }
+        }
+    }
+    walk(root, 1, 0, (start, end), visit);
+}

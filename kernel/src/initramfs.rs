@@ -212,6 +212,8 @@ mod tests {
         let mut fs = FileSystem::new(|| 0);
         unpack(&mut fs, BUILTIN).unwrap();
         assert_eq!(read(&fs, "/etc/hostname"), b"iron\n");
+        assert!(read(&fs, "/etc/passwd").starts_with(b"root:x:0:0:"));
+        assert_eq!(read(&fs, "/etc/group"), b"root:x:0:\n");
         assert!(read(&fs, "/etc/os-release").starts_with(b"NAME=\"IRON OS\""));
         assert!(read(&fs, "/etc/README").starts_with("IRON OS".as_bytes()));
     }

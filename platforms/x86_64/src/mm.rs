@@ -904,3 +904,49 @@ pub fn map_device(physical: u64, size: u64) -> Option<u64> {
     }
     Some(HHDM_BASE + physical)
 }
+
+/// Read-only walk of the user pages in `start..end`, for `/proc/self/maps` and
+/// resident accounting. `flags` are `iron_core::process::PAGE_*`.
+pub fn user_pages(root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+    use iron_core::process::{PAGE_EXEC, PAGE_READ, PAGE_RESIDENT, PAGE_WRITE};
+    fn walk(table: u64, level: u32, base: u64, range: (u64, u64), visit: &mut dyn FnMut(u64, u8)) {
+        let size = 1u64 << (12 + 9 * level);
+        // The top level covers only the user half.
+        let slots = if level == 3 { 256 } else { 512 };
+        for slot in 0..slots {
+            let address = base + slot as u64 * size;
+            if address >= range.1 || address + size <= range.0 {
+                continue;
+            }
+            // SAFETY: walking a valid table of the address space.
+            let value = unsafe {
+                phys_to_virt(table)
+                    .cast::<u64>()
+                    .wrapping_add(slot)
+                    .read_volatile()
+            };
+            if level > 0 {
+                if value & PRESENT != 0 && value & HUGE == 0 && value & USER != 0 {
+                    walk(value & ADDRESS_MASK, level - 1, address, range, visit);
+                }
+            } else if value & USER != 0 && value & (PRESENT | ADDRESS_MASK | SW_MAPPED) != 0 {
+                let present = value & PRESENT != 0;
+                let mut flags = 0;
+                if present || value & (SW_MAPPED | SW_READ) == SW_MAPPED | SW_READ {
+                    flags |= PAGE_READ;
+                    if value & WRITABLE != 0 {
+                        flags |= PAGE_WRITE;
+                    }
+                    if value & NO_EXECUTE == 0 {
+                        flags |= PAGE_EXEC;
+                    }
+                }
+                if value & ADDRESS_MASK != 0 {
+                    flags |= PAGE_RESIDENT;
+                }
+                visit(address, flags);
+            }
+        }
+    }
+    walk(root, 3, 0, (start, end), visit);
+}

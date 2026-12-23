@@ -167,7 +167,16 @@ impl Sandbox {
             | Sys::Getpeername
             | Sys::Setsockopt
             | Sys::Getsockopt => {
-                if !self.network {
+                // Data on an already open `AF_UNIX` pair never leaves the machine.
+                let local = matches!(
+                    sys,
+                    Sys::Sendto | Sys::Recvfrom | Sys::Sendmsg | Sys::Recvmsg
+                ) && process
+                    .files
+                    .lock()
+                    .get(args[0])
+                    .is_ok_and(|file| file.is_unix_pair());
+                if !self.network && !local {
                     return Some(DENIED);
                 }
                 None
@@ -250,6 +259,7 @@ impl Sandbox {
         let cwd = crate::vfs::with(|fs| fs.path_of(process.cwd))
             .and_then(|path| path.ok())
             .unwrap_or_else(|| "/".into());
+        let cwd = process.proc_cwd.clone().unwrap_or(cwd);
         let absolute = normalise(&cwd, &path);
         if self.permits_path(&absolute, write) {
             None
@@ -299,7 +309,7 @@ fn truthy(value: &str) -> bool {
 
 /// Collapses `.`/`..` and duplicate separators. `cwd` is prepended when
 /// `path` is relative; the result always starts with `/`.
-pub fn normalise(cwd: &str, path: &str) -> String {
+pub(crate) fn normalise(cwd: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let absolute = path.starts_with('/');
     if !absolute {

@@ -16,6 +16,18 @@ All notable changes to IRON OS. Dates are UTC.
 
 - **Cargador UEFI propio (escrito, sin probar).** `bootloader/uefi/` genera `BOOTX64.EFI`: lee `\iron\iron.elf`, lo valida, pide el framebuffer GOP y el mapa de memoria, sale de los servicios de arranque y entra por Multiboot2; variante AArch64 con DTB. Compila, pero no se ha arrancado en ningún firmware. Sin Secure Boot y, por ahora, sin consola de texto en pantalla. Prueba: `tools/tests/test-uefi-boot.sh`.
 
+- H9.5: the Node.js harness boots QEMU with `-cpu max`; the host Node (V8 with JIT) now runs JavaScript on IRON OS x86-64.
+- H9: `getrusage` on x86-64, i386 and AArch64.
+- H9: `socketpair(AF_UNIX, SOCK_STREAM)` on the three architectures, for child process stdio (not yet run in QEMU).
+- H9: `sendmsg`/`recvmsg` with `SCM_RIGHTS` on `AF_UNIX` socket pairs (not yet run).
+- H9: per-open snapshots of `/proc/{meminfo,uptime,cpuinfo,stat}` and `/proc/self/{stat,statm,status}`, plus `/proc/self/fd/N` links (not yet run).
+- H9: real CPU times in `/proc/stat`, `/proc/self/stat` and `getrusage`; `send`/`recv` on `AF_UNIX` pairs, also inside a no-network sandbox (not yet run).
+- H9: `/proc/<pid>` (`stat`, `statm`, `status`, `cmdline`, `exe`), `chdir` and relative paths in `/proc`, `RUSAGE_CHILDREN`, `cutime`/`cstime`, finished-thread times and `btime` (not yet run).
+- H9: `inotify` with a bounded queue, for `fs.watch` (not yet run).
+- H9: `stat`, `access` and `open` agree on `/proc`; `/proc/self/fd` is listable and `fd/N` of a file resolves to a current name (not yet run).
+- H9: `/proc/self/maps` for the caller only; eager reservations are undone on failure and `PROT_NONE` pages leave `resident_pages` on `munmap` (not yet run).
+- H9: `/etc/passwd` and `/etc/group` with the only account, root (not yet run).
+- H9: `sysinfo` (RAM and uptime) on the three architectures (not yet run in QEMU).
 - **ext2/ext4: integridad y datos corruptos.** Sobrescribir un fichero escribe primero los datos nuevos y solo después libera los antiguos; se validan los tamaños de inodo, la geometría del superbloque, las tablas de inodos, las cabeceras y extents de ext4 y los límites del journal jbd2 (además se interpretan el UUID de las etiquetas, los bloques escapados y varios descriptores por transacción). Regresiones en `tools/tests/test-ext2-corrupt.sh`, todavía sin ejecutar.
 
 - **Memoria de usuario (x86-64, x86-32, AArch64).** Las páginas `PROT_NONE` ya no pierden su marco al desmapear o destruir el proceso y `fork` conserva su contenido; en AArch64 `PROT_NONE` invalida además la TLB. En x86-64 una reserva `mmap` fallida a medias se deshace. Sin probar en QEMU.

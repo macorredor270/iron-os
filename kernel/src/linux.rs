@@ -48,10 +48,15 @@ pub enum Sys {
     Getgid,
     Getegid,
     Uname,
+    Sysinfo,
     SetTidAddress,
     Futex,
     SchedYield,
     Eventfd2,
+    InotifyInit,
+    InotifyInit1,
+    InotifyAddWatch,
+    InotifyRmWatch,
     EpollCreate1,
     EpollCtl,
     EpollWait,
@@ -141,6 +146,7 @@ pub enum Sys {
     Execve,
     Wait4,
     Waitpid,
+    Getrusage,
     Getppid,
     Getpgrp,
     Getpgid,
@@ -156,6 +162,7 @@ pub enum Sys {
     Reboot,
     // Sockets (H10).
     Socket,
+    Socketpair,
     Bind,
     Listen,
     Accept,
@@ -223,6 +230,12 @@ pub trait UserSpace {
     fn random(&mut self) -> u64;
     /// `uname` machine string ("x86_64", "aarch64", "i686").
     fn machine(&self) -> &'static str;
+    /// The caller's own mapped pages with their `process::PAGE_*` flags.
+    fn user_pages(&self, _visit: &mut dyn FnMut(u64, u8)) {}
+    /// Usable and free physical memory in bytes, for `sysinfo`.
+    fn memory_bytes(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// Pointer size of the user ABI (8 or 4).
     fn word(&self) -> usize;
     /// Lowest address that user mappings may use and the exclusive limit.
@@ -397,6 +410,8 @@ pub struct Process {
     pub files: Arc<SpinLock<Files>>,
     /// Working directory (0 means the root).
     pub cwd: crate::vfs::Ino,
+    /// Set while the working directory is inside `/proc`.
+    pub proc_cwd: Option<String>,
     pub umask: u32,
     /// Path reported by `/proc/self/exe`.
     pub executable: String,
@@ -546,6 +561,29 @@ fn read_timespec_ms(
         .saturating_mul(1000)
         .saturating_add((nanoseconds + 999_999) / 1_000_000);
     Ok(Some(ms))
+}
+
+/// `sysinfo`: uptime and RAM (libuv's `os.totalmem`/`freemem`/`uptime`); load,
+/// swap and process count are zero.
+fn sysinfo(user: &mut dyn UserSpace, address: u64) -> i64 {
+    const UNIT: u64 = 4096;
+    let word = user.word();
+    let (total, free) = user.memory_bytes();
+    let mut data = [0u8; 112];
+    let mut put = |offset: usize, value: u64, size: usize| {
+        data[offset..offset + size].copy_from_slice(&value.to_le_bytes()[..size]);
+    };
+    put(0, user.uptime_ns() / 1_000_000_000, word);
+    // Counted in pages, so 32-bit fields do not overflow.
+    put(4 * word, total / UNIT, word);
+    put(5 * word, free / UNIT, word);
+    put(13 * word, UNIT, 4);
+    let size = if word == 8 { 112 } else { 64 };
+    if user.copy_to_user(address, &data[..size]) {
+        0
+    } else {
+        -EFAULT
+    }
 }
 
 fn uname(user: &mut dyn UserSpace, address: u64) -> i64 {
@@ -992,15 +1030,18 @@ pub fn dispatch(
         Sys::Pipe => files::pipe(process, user, args[0], 0),
         Sys::Pipe2 => files::pipe(process, user, args[0], args[1]),
         Sys::Socket => files::socket(process, args[0], args[1], args[2]),
+        Sys::Socketpair => files::socketpair(process, user, args[0], args[1], args[3]),
         Sys::Bind => files::bind(process, user, args[0], args[1], args[2]),
         Sys::Listen => files::listen(process, args[0], args[1]),
         Sys::Accept => files::accept(process, user, args[0], args[1], args[2], 0),
         Sys::Accept4 => files::accept(process, user, args[0], args[1], args[2], args[3]),
         Sys::Connect => files::connect(process, user, args[0], args[1], args[2]),
-        Sys::Sendto => files::sendto(process, user, args[0], args[1], args[2], args[4], args[5]),
-        Sys::Recvfrom => {
-            files::recvfrom(process, user, args[0], args[1], args[2], args[4], args[5])
-        }
+        Sys::Sendto => files::sendto(
+            process, user, args[0], args[1], args[2], args[4], args[5], args[3],
+        ),
+        Sys::Recvfrom => files::recvfrom(
+            process, user, args[0], args[1], args[2], args[4], args[5], args[3],
+        ),
         Sys::Sendmsg => files::sendmsg(process, user, args[0], args[1], args[2]),
         Sys::Recvmsg => files::recvmsg(process, user, args[0], args[1], args[2]),
         Sys::Shutdown => files::shutdown(process, args[0], args[1]),
@@ -1314,6 +1355,10 @@ pub fn dispatch(
                 Err(error) => error,
             }
         }
+        Sys::InotifyInit => files::inotify_init(process, 0),
+        Sys::InotifyInit1 => files::inotify_init(process, args[0]),
+        Sys::InotifyAddWatch => files::inotify_add_watch(process, user, args[0], args[1], args[2]),
+        Sys::InotifyRmWatch => files::inotify_rm_watch(process, args[0], args[1]),
         Sys::Eventfd2 => {
             const EFD_SEMAPHORE: u64 = 1;
             const EFD_NONBLOCK: u64 = 0x800;
@@ -1515,6 +1560,7 @@ pub fn dispatch(
         Sys::Gettid => process.pid as i64,
         Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
         Sys::Uname => uname(user, args[0]),
+        Sys::Sysinfo => sysinfo(user, args[0]),
         Sys::SetTidAddress => {
             // The address is cleared and its futex woken when the process
             // exits (`process::finish`).
@@ -2042,6 +2088,7 @@ pub fn dispatch(
         | Sys::Execve
         | Sys::Wait4
         | Sys::Waitpid
+        | Sys::Getrusage
         | Sys::Getppid
         | Sys::Getpgrp
         | Sys::Getpgid

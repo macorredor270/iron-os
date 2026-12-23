@@ -103,6 +103,9 @@ fn map_number(number: u64) -> Sys {
         96 => Sys::SetTidAddress,
         98 => Sys::Futex,
         19 => Sys::Eventfd2,
+        26 => Sys::InotifyInit1,
+        27 => Sys::InotifyAddWatch,
+        28 => Sys::InotifyRmWatch,
         20 => Sys::EpollCreate1,
         21 => Sys::EpollCtl,
         22 => Sys::EpollPwait,
@@ -126,6 +129,7 @@ fn map_number(number: u64) -> Sys {
         157 => Sys::Setsid,
         160 => Sys::Uname,
         142 => Sys::Reboot,
+        179 => Sys::Sysinfo,
         172 => Sys::Getpid,
         173 => Sys::Getppid,
         174 => Sys::Getuid,
@@ -142,6 +146,7 @@ fn map_number(number: u64) -> Sys {
         222 => Sys::Mmap,
         226 => Sys::Mprotect,
         233 => Sys::Madvise,
+        165 => Sys::Getrusage,
         260 => Sys::Wait4,
         261 => Sys::Prlimit64,
         278 => Sys::Getrandom,
@@ -163,6 +168,7 @@ fn map_number(number: u64) -> Sys {
         53 => Sys::Fchmodat,
         56 => Sys::Openat,
         198 => Sys::Socket,
+        199 => Sys::Socketpair,
         200 => Sys::Bind,
         201 => Sys::Listen,
         202 => Sys::Accept,
@@ -243,6 +249,12 @@ impl Platform for Aarch64Platform {
     }
     fn initramfs(&self) -> &'static [u8] {
         ARCH_INITRAMFS
+    }
+    fn user_pages(&self, root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+        mm::user_pages(root, start, end, visit);
+    }
+    fn memory_bytes(&self) -> (u64, u64) {
+        (mm::usable_bytes(), mm::free_frame_bytes())
     }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()

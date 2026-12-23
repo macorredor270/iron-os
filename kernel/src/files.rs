@@ -12,6 +12,7 @@ extern crate alloc;
 
 mod events;
 mod meta;
+mod proc;
 mod sockets;
 
 pub use events::*;
@@ -20,7 +21,7 @@ pub use sockets::*;
 
 use crate::errno::*;
 use crate::linux::{Process, StatLayout, UserSpace};
-use crate::pipe::{self, POLLHUP, POLLIN, POLLNVAL, POLLOUT, Pipe, PipeEnd};
+use crate::pipe::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, Pipe, PipeEnd};
 use crate::sched;
 use crate::sync::SpinLock;
 use crate::vfs::{self, Device, Ino, Node, ROOT, Stat};
@@ -83,6 +84,12 @@ pub struct OpenFile {
     pub pty: Option<Arc<crate::pty::Pty>>,
     /// True for the master endpoint; false for the slave endpoint.
     pub pty_master: bool,
+    /// `Some` for an end of an `AF_UNIX` `socketpair`: `pipe` is the receiving
+    /// half and this the sending half, emptied by `shutdown(SHUT_WR)`.
+    duplex: Option<SpinLock<Option<PipeEnd>>>,
+    /// Contents of a `/proc` file, taken when it was opened.
+    snapshot: Option<String>,
+    inotify: Option<Arc<crate::inotify::Inotify>>,
     /// A network socket (H10); closed when the last descriptor goes away.
     socket: Option<Arc<SocketHandle>>,
     /// Holds the display in graphics mode while `/dev/fb0` is open (B7).
@@ -119,6 +126,10 @@ impl OpenFile {
     }
     fn writable(&self) -> bool {
         matches!(*self.flags.lock() & O_ACCMODE, O_WRONLY | O_RDWR)
+    }
+    /// An end of an `AF_UNIX` socket pair: local IPC, never the network.
+    pub(crate) fn is_unix_pair(&self) -> bool {
+        self.duplex.is_some()
     }
     fn nonblocking(&self) -> bool {
         *self.flags.lock() & O_NONBLOCK != 0
@@ -158,11 +169,14 @@ impl Files {
             pipe: None,
             pty: None,
             pty_master: false,
+            duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
@@ -173,7 +187,7 @@ impl Files {
         files
     }
 
-    fn get(&self, fd: u64) -> Result<Arc<OpenFile>, i64> {
+    pub(crate) fn get(&self, fd: u64) -> Result<Arc<OpenFile>, i64> {
         let fd = fd as i32;
         if fd < 0 {
             return Err(EBADF);
@@ -284,6 +298,10 @@ fn base(process: &Process, dirfd: u64, path: &str) -> Result<Ino, i64> {
     if !file.directory {
         return Err(ENOTDIR);
     }
+    // `/proc` directories have no inode to resolve against.
+    if file.snapshot.is_some() {
+        return Err(ENOENT);
+    }
     Ok(file.ino)
 }
 
@@ -301,10 +319,62 @@ pub fn openat(
 ) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = proc::absolute(process, dirfd, path);
         let flags = flags as u32;
         let (o_directory, o_nofollow) = arch_flags(user.stat_layout());
         let start = base(process, dirfd, &path)?;
         let umask = process.umask;
+        let listing = match proc::entry(process, user, &path) {
+            Some(proc::Entry::Directory(children)) => Some(
+                // First line: the directory's path, for relative lookups.
+                core::iter::once(alloc::format!("{path}\n"))
+                    .chain(
+                        children
+                            .iter()
+                            .map(|(kind, name)| alloc::format!("{kind} {name}\n")),
+                    )
+                    .collect::<String>(),
+            ),
+            // Reopening `/proc/self/fd/N` shares the open description.
+            Some(proc::Entry::Link) if path != "/proc/self/exe" => {
+                let number = path.rsplit('/').next().and_then(|n| n.parse().ok());
+                let mut files = process.files.lock();
+                let file = files.get(number.ok_or(ENOENT)?)?;
+                return files.insert(file, flags & O_CLOEXEC != 0, 0);
+            }
+            _ => None,
+        };
+        let directory = listing.is_some();
+        if let Some(snapshot) = listing.or_else(|| proc::content(process, user, &path)) {
+            if flags & (O_ACCMODE | O_TRUNC) != 0 {
+                return Err(EACCES);
+            }
+            let file = Arc::new(OpenFile {
+                ino: 0,
+                device: None,
+                pipe: None,
+                pty: None,
+                pty_master: false,
+                duplex: None,
+                snapshot: Some(snapshot),
+                socket: None,
+                fb: None,
+                eventfd: None,
+                timerfd: None,
+                epoll: None,
+                inotify: None,
+                directory,
+                offset: SpinLock::new(0),
+                flags: SpinLock::new(flags & O_NONBLOCK),
+            });
+            return process.files.lock().insert(file, flags & O_CLOEXEC != 0, 0);
+        }
+        // Opening the running program goes through its real path.
+        let path = if path == "/proc/self/exe" {
+            process.executable.clone()
+        } else {
+            path
+        };
         let ino = with_fs(|fs| {
             let ino = if flags & O_CREAT != 0 {
                 match fs.lookup(start, &path, flags & o_nofollow == 0) {
@@ -358,16 +428,83 @@ pub fn openat(
             pipe: None,
             pty,
             pty_master,
+            duplex: None,
+            snapshot: None,
             socket: None,
             fb,
             eventfd: None,
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory,
             offset: SpinLock::new(0),
             flags: SpinLock::new(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
         });
         process.files.lock().insert(file, flags & O_CLOEXEC != 0, 0)
+    })())
+}
+
+/// `socketpair(AF_UNIX, SOCK_STREAM)`: two pipes crossed over, which is what
+/// libuv needs for the stdio of a child process.
+// shortcut: stream only.
+pub fn socketpair(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    domain: u64,
+    kind: u64,
+    fds_addr: u64,
+) -> i64 {
+    result((|| {
+        const AF_UNIX: u64 = 1;
+        const SOCK_STREAM: u32 = 1;
+        if domain != AF_UNIX {
+            return Err(EAFNOSUPPORT);
+        }
+        let kind = kind as u32;
+        if kind & !(O_NONBLOCK | O_CLOEXEC) != SOCK_STREAM {
+            return Err(EPROTONOSUPPORT);
+        }
+        let (first_read, second_write) = Pipe::pair();
+        let (second_read, first_write) = Pipe::pair();
+        let end = |receive, send| {
+            Arc::new(OpenFile {
+                ino: 0,
+                device: None,
+                pipe: Some(receive),
+                pty: None,
+                pty_master: false,
+                duplex: Some(SpinLock::new(Some(send))),
+                snapshot: None,
+                socket: None,
+                fb: None,
+                eventfd: None,
+                timerfd: None,
+                epoll: None,
+                inotify: None,
+                directory: false,
+                offset: SpinLock::new(0),
+                flags: SpinLock::new(O_RDWR | (kind & O_NONBLOCK)),
+            })
+        };
+        let cloexec = kind & O_CLOEXEC != 0;
+        let mut files = process.files.lock();
+        let first = files.insert(end(first_read, first_write), cloexec, 0)?;
+        let second = match files.insert(end(second_read, second_write), cloexec, 0) {
+            Ok(second) => second,
+            Err(error) => {
+                let _ = files.close(first as u64);
+                return Err(error);
+            }
+        };
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&(first as i32).to_le_bytes());
+        bytes[4..].copy_from_slice(&(second as i32).to_le_bytes());
+        if !user.copy_to_user(fds_addr, &bytes) {
+            let _ = files.close(first as u64);
+            let _ = files.close(second as u64);
+            return Err(EFAULT);
+        }
+        Ok(0)
     })())
 }
 
@@ -387,11 +524,14 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             pipe: Some(read_end),
             pty: None,
             pty_master: false,
+            duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(nonblock),
@@ -402,11 +542,14 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             pipe: Some(write_end),
             pty: None,
             pty_master: false,
+            duplex: None,
+            snapshot: None,
             socket: None,
             fb: None,
             eventfd: None,
             timerfd: None,
             epoll: None,
+            inotify: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_WRONLY | nonblock),
@@ -517,6 +660,33 @@ fn read_file(
         let count = pipe.read(&mut buffer, file.nonblocking())?;
         buffer.truncate(count);
         return Ok(buffer);
+    }
+    if let Some(watcher) = &file.inotify {
+        loop {
+            let events = watcher.take(length)?;
+            if !events.is_empty() {
+                return Ok(events);
+            }
+            if file.nonblocking() {
+                return Err(EAGAIN);
+            }
+            if !sched::wait_until_interruptible(
+                watcher.channel(),
+                || watcher.readable(),
+                crate::process::current_has_unblocked_signal,
+            ) {
+                return Err(EINTR);
+            }
+        }
+    }
+    if let Some(snapshot) = &file.snapshot {
+        let mut offset = file.offset.lock();
+        let start = (at.unwrap_or(*offset) as usize).min(snapshot.len());
+        let end = start + length.min(snapshot.len() - start);
+        if at.is_none() {
+            *offset = end as u64;
+        }
+        return Ok(snapshot.as_bytes()[start..end].to_vec());
     }
     match file.device {
         Some(Device::Console) => {
@@ -635,6 +805,11 @@ fn write_file(
             settings.lflag & crate::tty::TOSTOP != 0,
         )?;
         return pty.write_slave(data, file.nonblocking());
+    }
+    if let Some(send) = &file.duplex {
+        // Cloned out so the lock is not held while the write blocks.
+        let pipe = send.lock().as_ref().map(|end| end.pipe().clone());
+        return pipe.ok_or(EPIPE)?.write(data, file.nonblocking());
     }
     if let Some(PipeEnd::Write(pipe)) = &file.pipe {
         return pipe.write(data, file.nonblocking());
@@ -936,6 +1111,24 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
         } else {
             0
         };
+    }
+    if let Some(watcher) = &file.inotify {
+        return if watcher.readable() {
+            POLLIN & requested
+        } else {
+            0
+        };
+    }
+    if let Some(send) = &file.duplex {
+        let receive = file
+            .pipe
+            .as_ref()
+            .map_or(0, |end| end.poll_events(requested));
+        return receive
+            | match send.lock().as_ref() {
+                Some(end) => end.poll_events(requested) & !POLLERR,
+                None => 0,
+            };
     }
     if let Some(pipe_end) = &file.pipe {
         return pipe_end.poll_events(requested);

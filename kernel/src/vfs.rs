@@ -13,6 +13,10 @@
 extern crate alloc;
 
 use crate::errno::*;
+use crate::inotify::{
+    self, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM,
+    IN_MOVED_TO,
+};
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -295,13 +299,25 @@ impl FileSystem {
     }
 
     /// Creates a node at `path`; `EEXIST` if the name is taken.
+    /// Name under which `directory` holds `ino`, if it does.
+    pub fn name_in(&self, directory: Ino, ino: Ino) -> Option<String> {
+        self.children(directory)
+            .ok()?
+            .iter()
+            .find(|(_, child)| **child == ino)
+            .map(|(name, _)| name.clone())
+    }
+
     pub fn create(&mut self, start: Ino, path: &str, node: Node, permissions: u32) -> Result<Ino> {
         writable()?;
         let (parent, name) = self.lookup_parent(start, path)?;
         if name == "." || name == ".." {
             return Err(EEXIST);
         }
-        self.insert(parent, name, node, permissions)
+        let ino = self.insert(parent, name, node, permissions)?;
+        let directory = if self.is_directory(ino) { IN_ISDIR } else { 0 };
+        inotify::entry_changed(parent, name, IN_CREATE | directory, 0);
+        Ok(ino)
     }
 
     pub fn mkdir(&mut self, start: Ino, path: &str, permissions: u32) -> Result<Ino> {
@@ -359,6 +375,10 @@ impl FileSystem {
         self.children_mut(parent)?.remove(name);
         self.inode_mut(parent)?.modified = (self.clock)();
         self.release(ino);
+        inotify::entry_changed(parent, name, IN_DELETE, 0);
+        if !self.inodes.contains_key(&ino) {
+            inotify::inode_removed(ino);
+        }
         Ok(())
     }
 
@@ -387,6 +407,8 @@ impl FileSystem {
         parent_inode.links -= 1;
         parent_inode.modified = now;
         self.inodes.remove(&ino);
+        inotify::inode_removed(ino);
+        inotify::entry_changed(parent, name, IN_DELETE | IN_ISDIR, 0);
         Ok(())
     }
 
@@ -450,6 +472,12 @@ impl FileSystem {
         }
         self.inode_mut(old_parent)?.modified = now;
         self.inode_mut(new_parent)?.modified = now;
+        // Both halves of a rename share a cookie.
+        let cookie = ino as u32;
+        let kind = if directory { IN_ISDIR } else { 0 };
+        inotify::entry_changed(old_parent, old_name, IN_MOVED_FROM | kind, cookie);
+        inotify::entry_changed(new_parent, new_name, IN_MOVED_TO | kind, cookie);
+        inotify::inode_changed(self, ino, IN_MOVE_SELF);
         Ok(())
     }
 
@@ -501,6 +529,7 @@ impl FileSystem {
                 }
                 data[offset as usize..end].copy_from_slice(bytes);
                 inode.modified = now;
+                inotify::inode_changed(self, ino, IN_MODIFY);
                 Ok(bytes.len())
             }
             Node::Directory(_) => Err(EISDIR),
@@ -519,6 +548,7 @@ impl FileSystem {
             Node::File(data) => {
                 data.resize(length as usize, 0);
                 inode.modified = now;
+                inotify::inode_changed(self, ino, IN_MODIFY);
                 Ok(())
             }
             Node::Directory(_) => Err(EISDIR),
@@ -551,6 +581,7 @@ impl FileSystem {
         let inode = self.inode_mut(ino)?;
         inode.permissions = permissions & 0o7777;
         inode.modified = now;
+        inotify::inode_changed(self, ino, IN_ATTRIB);
         Ok(())
     }
 
@@ -650,6 +681,8 @@ pub fn init(clock: fn() -> u64) {
         ("/dev/input", 0o755),
         ("/dev/pts", 0o755),
         ("/etc", 0o755),
+        // Contents are synthesised by `files::proc`.
+        ("/proc", 0o555),
         ("/home", 0o755),
         ("/root", 0o700),
         ("/tmp", 0o1777),

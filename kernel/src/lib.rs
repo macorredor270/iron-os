@@ -12,6 +12,8 @@ pub mod heap;
 #[cfg(feature = "alloc")]
 pub mod initramfs;
 #[cfg(feature = "alloc")]
+pub mod inotify;
+#[cfg(feature = "alloc")]
 pub mod linux;
 pub mod logo;
 pub mod memory;

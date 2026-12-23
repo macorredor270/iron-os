@@ -268,8 +268,10 @@ fn map_number(number: u64) -> Sys {
         59 => Sys::Execve,
         60 => Sys::Exit,
         61 => Sys::Wait4,
+        98 => Sys::Getrusage,
         62 => Sys::Kill,
         63 => Sys::Uname,
+        99 => Sys::Sysinfo,
         96 => Sys::Gettimeofday,
         102 => Sys::Getuid,
         104 => Sys::Getgid,
@@ -293,6 +295,10 @@ fn map_number(number: u64) -> Sys {
         143 => Sys::SchedGetparam,
         145 => Sys::SchedGetscheduler,
         290 => Sys::Eventfd2,
+        253 => Sys::InotifyInit,
+        294 => Sys::InotifyInit1,
+        254 => Sys::InotifyAddWatch,
+        255 => Sys::InotifyRmWatch,
         218 => Sys::SetTidAddress,
         228 => Sys::ClockGettime,
         229 => Sys::ClockGetres,
@@ -353,6 +359,7 @@ fn map_number(number: u64) -> Sys {
         280 => Sys::Utimensat,
         292 => Sys::Dup3,
         41 => Sys::Socket,
+        53 => Sys::Socketpair,
         42 => Sys::Connect,
         43 => Sys::Accept,
         49 => Sys::Bind,
@@ -444,6 +451,12 @@ impl Platform for X86_64Platform {
     }
     fn initramfs(&self) -> &'static [u8] {
         ARCH_INITRAMFS
+    }
+    fn user_pages(&self, root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
+        mm::user_pages(root, start, end, visit);
+    }
+    fn memory_bytes(&self) -> (u64, u64) {
+        (mm::usable_bytes(), mm::free_frame_bytes())
     }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()
