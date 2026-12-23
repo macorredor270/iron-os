@@ -337,3 +337,14 @@ fn super_spread_and_object_rest() {
         )
         .unwrap();
 }
+
+#[test]
+fn object_is() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval("if (!Object.is(NaN, NaN) || Object.is(0, -0) || !Object.is('a', 'a')) throw 1;")
+        .unwrap();
+}

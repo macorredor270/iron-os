@@ -125,7 +125,9 @@ const PRELUDE_JS: &str = r##"
   // Interface objects that polyfills read `.prototype` from.
   var names = ["EventTarget", "Node", "Element", "HTMLElement", "HTMLFormElement",
     "HTMLInputElement", "HTMLAnchorElement", "HTMLImageElement", "HTMLScriptElement",
-    "SVGElement", "Event", "Window", "Document", "DocumentFragment"];
+    "SVGElement", "Event", "Window", "Document", "DocumentFragment", "CharacterData",
+    "Text", "Comment", "HTMLDocument", "HTMLButtonElement", "HTMLSelectElement",
+    "HTMLTextAreaElement", "HTMLDivElement", "HTMLMediaElement", "HTMLIFrameElement"];
   for (var n = 0; n < names.length; n++) {
     if (!window[names[n]]) window[names[n]] = function () {};
   }
@@ -1930,6 +1932,7 @@ fn element_object(engine: &mut Engine, id: NodeId) -> Value {
     engine.define_method(&object, "addEventListener", add_event_listener);
     engine.define_method(&object, "removeEventListener", remove_event_listener);
     engine.define_method(&object, "remove", remove_self);
+    engine.define_method(&object, "hasAttribute", has_attribute);
     engine.define_getter(&object, "parentNode", get_parent);
     engine.define_getter(&object, "parentElement", get_parent);
     engine.define_getter(&object, "src", get_src);
@@ -2149,7 +2152,18 @@ fn remove_self(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Valu
 }
 
 fn get_src(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    get_attribute(engine, this, &[Value::str("src")])
+    Ok(match get_attribute(engine, this, &[Value::str("src")])? {
+        Value::Null | Value::Undefined => Value::str(""),
+        value => value,
+    })
+}
+
+fn has_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let value = get_attribute(engine, this, args)?;
+    Ok(Value::Bool(!matches!(
+        value,
+        Value::Null | Value::Undefined
+    )))
 }
 
 fn set_src(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {

@@ -3471,6 +3471,23 @@ fn decode_uri_component(
 
 // ------------------------------------------------------------------ Object
 
+/// `===`, except that `NaN` is itself and the two zeros differ.
+fn object_is(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let (a, b) = (argument(args, 0), argument(args, 1));
+    let same = match (&a, &b) {
+        (Value::Number(a), Value::Number(b)) => {
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+        }
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Object(a), Value::Object(b)) => a == b,
+        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+        _ => false,
+    };
+    let _ = engine;
+    Ok(Value::Bool(same))
+}
+
 fn object_keys(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let keys = match argument(args, 0) {
         Value::Object(id) => engine.heap().own_keys(id),
@@ -4102,6 +4119,7 @@ pub fn install_stdlib(engine: &mut Engine) {
             ("values", object_values),
             ("create", object_create),
             ("assign", object_assign),
+            ("is", object_is),
             ("defineProperty", object_define_property),
             ("freeze", object_freeze),
             ("seal", object_freeze),
