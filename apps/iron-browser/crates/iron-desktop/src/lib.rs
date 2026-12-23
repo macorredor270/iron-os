@@ -1,32 +1,40 @@
-//! IRON OS desktop (H16 preview): a monochrome screen with the IRON logo, a
-//! top bar (launchers, open windows, clock, exit), movable windows with a
-//! title bar and close box, the IRON Browser as a window and a text
-//! terminal window, all drawn in software with the IRON bitmap font.
+//! IRON OS desktop: tiling windows (master and stack) on four workspaces,
+//! optional floating, a taskbar and/or a top bar, and a theme, all set by
+//! `/etc/iron/desktop.conf` (see [`config`]) and drawn in software.
 //!
 //! The crate is platform independent (`#![no_std]` + `alloc`): a host turns
 //! keyboard and mouse into [`Input`]s, runs the [`Action`]s the desktop asks
 //! for (start a shell for a terminal window, send it a line, exit) and
-//! copies the rows reported by [`Desktop::frame`] to the screen.
+//! copies the rectangles reported by [`Desktop::frame`] to the screen.
 
 #![no_std]
 
 extern crate alloc;
 
+pub mod config;
+mod damage;
+pub mod files;
+pub mod keys;
+pub mod popup;
+pub mod stats;
 pub mod terminal;
+pub mod tiling;
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use iron_browser_core::browser::{HOME, Key, Loader};
+use config::{Bar, Chord, Command, Config, Module, WORKSPACES};
+use files::{Files, Request};
+use iron_browser_core::browser::{Fetched, HOME, Key, Loader, Post};
 use iron_browser_core::gui::{self, Event, Gui, Hover};
-use iron_layout::{Color, Rect};
-use iron_paint::{Canvas, logo};
+use iron_layout::Color;
+use iron_paint::{Canvas, DisplayItem, logo};
+use popup::{Choice, Popup};
 
+pub use iron_layout::Rect;
 pub use terminal::Terminal;
 
-/// Height of the top bar.
-pub const BAR_H: i32 = 32;
 /// Height of a window title bar.
 pub const TITLE_H: i32 = 24;
 /// Terminal character cell (IRON font at scale 2).
@@ -34,14 +42,20 @@ pub const CELL_W: i32 = 12;
 pub const CELL_H: i32 = 20;
 const TERM_PAD: i32 = 4;
 const TEXT_SCALE: i32 = 2;
-
-const BLACK: Color = Color::rgb(0, 0, 0);
-const WHITE: Color = Color::rgb(255, 255, 255);
-const BACKGROUND: Color = Color::rgb(28, 28, 28);
-const WATERMARK: Color = Color::rgb(46, 46, 46);
-const GREY: Color = Color::rgb(150, 150, 150);
-const DIM: Color = Color::rgb(90, 90, 90);
-const TERM_TEXT: Color = Color::rgb(220, 220, 220);
+/// Size of the pointer drawn by `gui::draw_pointer`.
+const POINTER_W: i32 = 12;
+const POINTER_H: i32 = 16;
+const MENU_W: i32 = 168;
+const MENU_ROW: i32 = 28;
+const MENU: [(&str, Command); 4] = [
+    ("Navegador", Command::Browser),
+    ("Terminal", Command::Terminal),
+    ("Imágenes", Command::Images),
+    ("Archivos", Command::Files),
+];
+const POPUP_W: i32 = 360;
+/// Browser windows are laid out at most this often while resizing.
+const RELAYOUT_MS: u64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -53,6 +67,14 @@ pub enum Input {
     Release(i32, i32),
     /// Wheel notches, positive = down.
     Wheel(i32),
+    /// Ctrl plus a letter, as its control byte (1 is Ctrl-A).
+    Ctrl(u8),
+    /// A key with Super or Alt ([`keys`] modifier bits and character).
+    Chord(u8, char),
+    /// The Super key went down or up.
+    Super(bool),
+    /// Secondary button pressed at (x, y).
+    RightPress(i32, i32),
 }
 
 /// Requests to the host.
@@ -68,89 +90,261 @@ pub enum Action {
     Hangup(u32),
     /// Leave the desktop (back to the text console).
     Exit,
+    Reboot,
+    PowerOff,
+    /// A change asked for in file window `id`; answer with
+    /// [`Desktop::files_done`].
+    Files(u32, Request),
 }
 
 enum Content {
     /// Boxed: the browser state is about 1 KiB, a terminal much less.
     Browser(Box<Gui>),
     Terminal(Terminal),
+    Files(Files),
 }
 
 struct Window {
     id: u32,
     title: String,
-    /// Outer rectangle (border, title bar and content).
+    /// Outer rectangle (border, title bar and content) as laid out.
     rect: Rect,
+    /// Where it sits when it floats.
+    float_rect: Rect,
+    workspace: usize,
+    floating: bool,
+    minimized: bool,
     content: Content,
+    /// Browser content. Terminals are drawn straight into the screen.
     canvas: Option<Canvas>,
+    /// Terminal rows and cursor as they are on screen.
+    rows: Vec<String>,
+    cursor: Option<(usize, usize)>,
     dirty: bool,
     /// Browser state last drawn (hover and status line).
     shown: Option<(Hover, String)>,
 }
 
+fn content_rect(window: Rect, border: i32) -> Rect {
+    Rect {
+        x: window.x + border,
+        y: window.y + border + TITLE_H,
+        w: (window.w - 2 * border).max(1),
+        h: (window.h - 2 * border - TITLE_H).max(1),
+    }
+}
+
+/// The close (`from_right` 0) or minimize (1) box of a title bar.
+fn title_box(window: Rect, border: i32, from_right: i32) -> Rect {
+    Rect {
+        x: window.x + window.w - border - (from_right + 1) * TITLE_H,
+        y: window.y + border,
+        w: TITLE_H,
+        h: TITLE_H,
+    }
+}
+
+fn title_rect(window: Rect, border: i32) -> Rect {
+    Rect {
+        h: TITLE_H + border,
+        ..window
+    }
+}
+
+/// Browser resizes never load anything.
+struct NoLoader;
+
+impl Loader for NoLoader {
+    fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+        Err(String::new())
+    }
+    fn fetch(&mut self, _: &str, _: Option<&Post>) -> Result<Fetched, String> {
+        Err(String::new())
+    }
+}
+
 impl Window {
-    fn content_rect(&self) -> Rect {
-        Rect {
-            x: self.rect.x + 1,
-            y: self.rect.y + 1 + TITLE_H,
-            w: self.rect.w - 2,
-            h: self.rect.h - 2 - TITLE_H,
+    /// Makes the content fit `rect`.
+    fn resize(&mut self, border: i32, relayout: bool) {
+        let r = content_rect(self.rect, border);
+        match &mut self.content {
+            Content::Files(_) => self.dirty = true,
+            Content::Browser(gui) if relayout => {
+                // The browser has a minimum size of its own.
+                let want = (r.w.clamp(200, 4096), r.h.clamp(150, 4096));
+                if gui.size() != want {
+                    gui.handle(Event::Resize(r.w, r.h), &mut NoLoader);
+                    self.dirty = true;
+                }
+            }
+            Content::Browser(_) => {}
+            Content::Terminal(t) => {
+                let cols = (((r.w - 2 * TERM_PAD) / CELL_W).max(10)) as usize;
+                let rows = (((r.h - 2 * TERM_PAD) / CELL_H).max(3)) as usize;
+                if (t.cols, t.rows) != (cols.max(10), rows.max(3)) {
+                    t.resize(cols, rows);
+                    self.dirty = true;
+                }
+            }
         }
     }
 
-    fn close_rect(&self) -> Rect {
-        Rect {
-            x: self.rect.x + self.rect.w - 1 - TITLE_H,
-            y: self.rect.y + 1,
-            w: TITLE_H,
-            h: TITLE_H,
-        }
-    }
-
-    fn title_rect(&self) -> Rect {
-        Rect {
-            x: self.rect.x,
-            y: self.rect.y,
-            w: self.rect.w,
-            h: TITLE_H + 1,
-        }
-    }
-
-    fn render(&mut self) {
-        let r = self.content_rect();
+    /// Brings the content up to date and adds what changed to `damage`.
+    fn update(&mut self, border: i32, screen: Rect, damage: &mut Vec<Rect>) {
+        self.dirty = false;
+        let r = content_rect(self.rect, border);
+        let title_bar = title_rect(self.rect, border);
         match &mut self.content {
             Content::Browser(gui) => {
-                self.title = if gui.browser.page.title.is_empty() {
-                    gui.browser.url.clone()
+                let title = if gui.browser.page.title.is_empty() {
+                    &gui.browser.url
                 } else {
-                    gui.browser.page.title.clone()
+                    &gui.browser.page.title
                 };
-                self.canvas = Some(gui.frame());
-            }
-            Content::Terminal(t) => {
-                let mut c = Canvas::new(r.w.max(1), r.h.max(1), BLACK).ok();
-                if let Some(c) = &mut c {
-                    let (rows, cursor) = t.view();
-                    for (i, row) in rows.iter().enumerate() {
-                        let y = TERM_PAD + i as i32 * CELL_H;
-                        c.draw_text(TERM_PAD, y, row, TERM_TEXT, TEXT_SCALE, false);
-                    }
-                    if let Some((col, row)) = cursor {
-                        c.fill_rect(
-                            Rect {
-                                x: TERM_PAD + col as i32 * CELL_W,
-                                y: TERM_PAD + row as i32 * CELL_H + CELL_H - 4,
-                                w: CELL_W - 2,
-                                h: 3,
-                            },
-                            WHITE,
-                        );
+                if self.title != *title {
+                    self.title = title.clone();
+                    // The bars show titles too: the caller damages them.
+                    damage::add(damage, screen, title_bar);
+                }
+                let new = gui.frame();
+                let changed = match &self.canvas {
+                    Some(old) => damage::changes(old, &new),
+                    None => alloc::vec![Rect {
+                        x: 0,
+                        y: 0,
+                        w: r.w,
+                        h: r.h
+                    }],
+                };
+                for d in changed {
+                    let d = Rect {
+                        x: r.x + d.x,
+                        y: r.y + d.y,
+                        ..d
+                    };
+                    if let Some(d) = damage::intersect(d, r) {
+                        damage::add(damage, screen, d);
                     }
                 }
-                self.canvas = c;
+                self.canvas = Some(new);
+            }
+            Content::Files(files) => {
+                let cols = ((r.w - 2 * TERM_PAD) / CELL_W).max(10) as usize;
+                let lines = ((r.h - 2 * TERM_PAD) / CELL_H).max(3) as usize;
+                let (rows, selected) = files.view(cols, lines);
+                let cursor = selected.map(|row| (0, row));
+                if rows != self.rows || cursor != self.cursor {
+                    damage::add(damage, screen, r);
+                }
+                (self.rows, self.cursor) = (rows, cursor);
+            }
+            Content::Terminal(t) => {
+                let (rows, cursor) = t.view();
+                let cell = |col: usize, row: usize, cols: usize| Rect {
+                    x: r.x + TERM_PAD + col as i32 * CELL_W,
+                    y: r.y + TERM_PAD + row as i32 * CELL_H,
+                    w: cols as i32 * CELL_W,
+                    h: CELL_H,
+                };
+                let mut add = |d| {
+                    if let Some(d) = damage::intersect(d, r) {
+                        damage::add(damage, screen, d);
+                    }
+                };
+                for i in 0..rows.len().max(self.rows.len()) {
+                    let old = self.rows.get(i).map_or("", String::as_str);
+                    let new = rows.get(i).map_or("", String::as_str);
+                    if old != new {
+                        let same = old
+                            .chars()
+                            .zip(new.chars())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let len = old.chars().count().max(new.chars().count());
+                        add(cell(same, i, len - same));
+                    }
+                }
+                if self.cursor != cursor {
+                    for (col, row) in [self.cursor, cursor].into_iter().flatten() {
+                        add(cell(col, row, 1));
+                    }
+                }
+                self.rows = rows;
+                self.cursor = cursor;
             }
         }
-        self.dirty = false;
+    }
+
+    /// Draws the window into `c`, touching only `clip`.
+    fn draw(&self, c: &mut Canvas, clip: Rect, cfg: &Config, focused: bool) {
+        let (r, b, theme) = (self.rect, cfg.border, &cfg.theme);
+        let edge = if focused { theme.accent } else { theme.muted };
+        for e in edges(r, b) {
+            damage::fill(c, clip, e, edge);
+        }
+        let bar = Rect {
+            x: r.x + b,
+            y: r.y + b,
+            w: r.w - 2 * b,
+            h: TITLE_H,
+        };
+        damage::fill(c, clip, bar, theme.surface);
+        let fg = if focused { theme.text } else { theme.muted };
+        if damage::intersect(bar, clip).is_some() {
+            let max = ((r.w - 2 * TITLE_H - 16) / CELL_W).max(1) as usize;
+            let y = r.y + b + 2;
+            c.draw_text(
+                r.x + b + 8,
+                y,
+                &shorten(&self.title, max),
+                fg,
+                TEXT_SCALE,
+                focused,
+            );
+            for (i, mark) in ["x", "_"].into_iter().enumerate() {
+                let at = title_box(r, b, i as i32);
+                c.draw_text(at.x + 6, y, mark, fg, TEXT_SCALE, true);
+            }
+        }
+        let cr = content_rect(r, b);
+        let Some(inside) = damage::intersect(cr, clip) else {
+            return;
+        };
+        if let Some(canvas) = &self.canvas {
+            // While a resize waits for its layout the old page is clipped.
+            if (canvas.width as i32) < cr.w || (canvas.height as i32) < cr.h {
+                damage::fill(c, inside, cr, theme.background);
+            }
+            damage::blit(c, inside, canvas, cr.x, cr.y);
+            return;
+        }
+        damage::fill(c, inside, cr, theme.background);
+        let files = matches!(self.content, Content::Files(_));
+        if let Some((_, row)) = self.cursor.filter(|_| files) {
+            let line = Rect {
+                y: cr.y + TERM_PAD + row as i32 * CELL_H,
+                h: CELL_H,
+                ..cr
+            };
+            damage::fill(c, inside, line, theme.surface);
+        }
+        c.paint(&[DisplayItem::Clip { rect: inside }]);
+        for (i, row) in self.rows.iter().enumerate() {
+            let y = cr.y + TERM_PAD + i as i32 * CELL_H;
+            if y < inside.y + inside.h && y + CELL_H > inside.y {
+                c.draw_text(cr.x + TERM_PAD, y, row, theme.text, TEXT_SCALE, false);
+            }
+        }
+        if let Some((col, row)) = self.cursor.filter(|_| !files) {
+            let cursor = Rect {
+                x: cr.x + TERM_PAD + col as i32 * CELL_W,
+                y: cr.y + TERM_PAD + row as i32 * CELL_H + CELL_H - 4,
+                w: CELL_W - 2,
+                h: 3,
+            };
+            damage::fill(c, inside, cursor, theme.accent);
+        }
+        c.paint(&[DisplayItem::ClipEnd]);
     }
 }
 
@@ -160,79 +354,92 @@ pub const IMAGES: &str = "/usr/share/imagenes/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BarItem {
-    Browser,
-    Images,
-    Terminal,
+    Menu,
+    Workspace(usize),
     Window(u32),
+    Minimize(u32),
+    Close(u32),
+    Clock,
+    Cpu,
+    Memory,
     Exit,
 }
 
-struct Drag {
-    id: u32,
-    dx: i32,
-    dy: i32,
+type Item = (Rect, BarItem, String);
+
+/// What the held button is doing.
+enum Drag {
+    /// Moving a floating window, grabbed at (`dx`, `dy`) from its corner.
+    Move { id: u32, dx: i32, dy: i32 },
+    /// Resizing a floating window from its bottom right.
+    Size { id: u32, dx: i32, dy: i32 },
+    /// Moving the split between the master column and the stack.
+    Split,
 }
 
 pub struct Desktop {
     width: i32,
     height: i32,
-    /// Bottom to top; the last one has the focus.
+    /// In focus order: the last one that shows has the focus.
     windows: Vec<Window>,
     next_id: u32,
     pointer: (i32, i32),
     drag: Option<Drag>,
     clock: String,
-    base: Canvas,
+    /// Percent of CPU and memory in use, when the system says.
+    cpu: Option<u8>,
+    memory: Option<u8>,
     frame: Canvas,
-    base_dirty: bool,
-    /// Pointer position in `frame`, if drawn.
-    drawn: Option<(i32, i32)>,
+    /// Screen rectangles to draw again.
+    damage: Vec<Rect>,
+    /// Pointer in `frame` (position and link shape), if drawn.
+    drawn: Option<(i32, i32, bool)>,
+    /// Pixels of `frame` hidden by the pointer.
+    under: Vec<u8>,
     actions: Vec<Action>,
     opened: u32,
+    config: Config,
+    /// Coverage of a rounded corner (see [`damage::corner_mask`]).
+    mask: Vec<(u8, u8)>,
+    /// Scratch for the pixels behind the corners.
+    corners: Vec<(usize, [u8; 3])>,
+    workspace: usize,
+    fullscreen: Option<u32>,
+    /// Open menu: the button that opened it and whether its bar is on top.
+    menu: Option<(Rect, bool)>,
+    /// The leader was pressed.
+    leader: bool,
+    popup: Option<Popup>,
+    /// Reboot and power off are offered.
+    power: bool,
+    super_held: bool,
+    /// Milliseconds from the host, and the last browser layout while dragging.
+    now: u64,
+    relaid: u64,
+    hold: bool,
+    /// Wallpaper colour of every screen row, rendered once.
+    wallpaper: Vec<Color>,
 }
 
 fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
-/// Copies `src` to `dst` at (`x`, `y`), clipped.
-fn blit(dst: &mut Canvas, src: &Canvas, x: i32, y: i32) {
-    let (dw, dh) = (dst.width as i32, dst.height as i32);
-    let x0 = x.max(0);
-    let x1 = (x + src.width as i32).min(dw);
-    if x0 >= x1 {
-        return;
-    }
-    for sy in 0..src.height as i32 {
-        let ty = y + sy;
-        if ty < 0 || ty >= dh {
-            continue;
-        }
-        let s = ((sy * src.width as i32 + (x0 - x)) * 3) as usize;
-        let d = ((ty * dw + x0) * 3) as usize;
-        let n = ((x1 - x0) * 3) as usize;
-        dst.pixels[d..d + n].copy_from_slice(&src.pixels[s..s + n]);
-    }
-}
-
-fn outline(c: &mut Canvas, r: Rect, color: Color) {
-    let edges = [
-        Rect { h: 1, ..r },
+fn edges(r: Rect, t: i32) -> [Rect; 4] {
+    [
+        Rect { h: t, ..r },
         Rect {
-            y: r.y + r.h - 1,
-            h: 1,
+            y: r.y + r.h - t,
+            h: t,
             ..r
         },
-        Rect { w: 1, ..r },
+        Rect { w: t, ..r },
         Rect {
-            x: r.x + r.w - 1,
-            w: 1,
+            x: r.x + r.w - t,
+            w: t,
             ..r
         },
-    ];
-    for e in edges {
-        c.fill_rect(e, color);
-    }
+    ]
 }
 
 fn text_width(text: &str) -> i32 {
@@ -251,8 +458,10 @@ fn shorten(text: &str, max: usize) -> String {
 
 impl Desktop {
     pub fn new(width: i32, height: i32) -> Self {
-        let blank = || Canvas::new(width.max(1), height.max(1), BACKGROUND).expect("screen size");
-        Self {
+        let config = Config::default();
+        let frame =
+            Canvas::new(width.max(1), height.max(1), config.theme.background).expect("screen size");
+        let mut desktop = Self {
             width,
             height,
             windows: Vec::new(),
@@ -260,13 +469,313 @@ impl Desktop {
             pointer: (width / 2, height / 2),
             drag: None,
             clock: String::new(),
-            base: blank(),
-            frame: blank(),
-            base_dirty: true,
+            cpu: None,
+            memory: None,
+            frame,
+            damage: Vec::new(),
             drawn: None,
+            under: Vec::new(),
             actions: Vec::new(),
             opened: 0,
+            mask: damage::corner_mask(config.radius, config.border),
+            config,
+            corners: Vec::new(),
+            workspace: 0,
+            fullscreen: None,
+            menu: None,
+            leader: false,
+            popup: None,
+            power: false,
+            super_held: false,
+            now: 0,
+            relaid: 0,
+            hold: false,
+            wallpaper: Vec::new(),
+        };
+        desktop.render_wallpaper();
+        desktop.damage_all();
+        desktop
+    }
+
+    pub fn set_config(&mut self, config: Config) {
+        self.mask = damage::corner_mask(config.radius, config.border);
+        self.config = config;
+        self.render_wallpaper();
+        self.arrange();
+    }
+
+    fn render_wallpaper(&mut self) {
+        let from = self.config.theme.background;
+        let to = self.config.theme.gradient.unwrap_or(from);
+        let last = (self.height - 1).max(1);
+        let mix =
+            |a: u8, b: u8, y: i32| (i32::from(a) + (i32::from(b) - i32::from(a)) * y / last) as u8;
+        self.wallpaper = (0..self.height.max(1))
+            .map(|y| {
+                Color::rgb(
+                    mix(from.r, to.r, y),
+                    mix(from.g, to.g, y),
+                    mix(from.b, to.b, y),
+                )
+            })
+            .collect();
+    }
+
+    /// The host's monotonic clock, used to pace layouts while resizing.
+    pub fn tick(&mut self, ms: u64) {
+        self.now = ms;
+    }
+
+    /// Whether the host can reboot and power off.
+    pub fn set_power(&mut self, available: bool) {
+        self.power = available;
+    }
+
+    /// A bar shows CPU or memory, so they are worth sampling.
+    pub fn wants_meters(&self) -> bool {
+        self.bars().iter().any(|(_, bar, _)| {
+            [&bar.left, &bar.center, &bar.right]
+                .into_iter()
+                .flatten()
+                .any(|m| matches!(m, Module::Cpu | Module::Memory))
+        })
+    }
+
+    /// The result of an [`Action::Files`] request.
+    pub fn files_done(&mut self, id: u32, error: Option<&str>, loader: &mut dyn Loader) {
+        if let Some(w) = self.window_mut(id)
+            && let Content::Files(files) = &mut w.content
+        {
+            files.reload(loader);
+            if let Some(error) = error {
+                files.report(error);
+            }
+            w.dirty = true;
         }
+    }
+
+    fn files_request(&mut self, id: u32, request: Option<Request>, loader: &mut dyn Loader) {
+        match request {
+            Some(Request::Open(path)) => {
+                self.open_browser(&path, loader);
+            }
+            Some(change) => self.actions.push(Action::Files(id, change)),
+            None => {}
+        }
+    }
+
+    pub fn open_files(&mut self, path: &str, loader: &mut dyn Loader) {
+        let files = Files::new(path, loader);
+        let rect = self.cascade(640, 480);
+        self.add("Archivos", rect, Content::Files(files));
+    }
+
+    fn open_launcher(&mut self, loader: &mut dyn Loader) {
+        let mut entries: Vec<(String, Choice)> = [
+            ("Navegador", Choice::Browser),
+            ("Terminal", Choice::Terminal),
+            ("Archivos", Choice::Files),
+            ("Imágenes", Choice::Images),
+        ]
+        .into_iter()
+        .map(|(name, c)| (String::from(name), c))
+        .collect();
+        let dir = self.config.launcher_dir.clone();
+        let mut programs = loader.list(&dir).unwrap_or_default();
+        programs.sort_by(|a, b| a.name.cmp(&b.name));
+        // The name is typed into a shell: nothing it would interpret.
+        let plain = |n: &str| {
+            !n.starts_with(['.', '-'])
+                && n.chars()
+                    .all(|c| c.is_alphanumeric() || "._-+[".contains(c))
+        };
+        for p in programs {
+            if !p.dir && plain(&p.name) {
+                let path = format!("{dir}/{}", p.name);
+                entries.push((p.name, Choice::Run(path)));
+            }
+        }
+        self.show_popup(Popup::new(entries, false));
+    }
+
+    fn open_power(&mut self) {
+        let mut entries = alloc::vec![(String::from("Salir a la consola"), Choice::Exit)];
+        if self.power {
+            entries.push((String::from("Reiniciar"), Choice::Reboot));
+            entries.push((String::from("Apagar"), Choice::PowerOff));
+        }
+        self.show_popup(Popup::new(entries, true));
+    }
+
+    fn popup_rect(&self) -> Rect {
+        let h = (popup::ROWS as i32 + 1) * MENU_ROW + 16;
+        Rect {
+            x: (self.width - POPUP_W) / 2,
+            y: (self.height - h) / 2,
+            w: POPUP_W,
+            h,
+        }
+    }
+
+    fn show_popup(&mut self, popup: Popup) {
+        self.close_menu();
+        self.popup = Some(popup);
+        self.damage(self.popup_rect());
+    }
+
+    fn close_popup(&mut self) {
+        self.popup = None;
+        self.damage(self.popup_rect());
+    }
+
+    fn chosen(&mut self, choice: Option<Choice>, loader: &mut dyn Loader) {
+        self.damage(self.popup_rect());
+        let Some(choice) = choice else {
+            return;
+        };
+        self.close_popup();
+        match choice {
+            Choice::Browser => self.run(Command::Browser, loader),
+            Choice::Terminal => self.run(Command::Terminal, loader),
+            Choice::Files => self.run(Command::Files, loader),
+            Choice::Images => self.run(Command::Images, loader),
+            Choice::Run(path) => {
+                let id = self.open_terminal();
+                let line = format!("{path}\n").into_bytes();
+                self.actions.push(Action::Write(id, line));
+            }
+            Choice::Exit => self.actions.push(Action::Exit),
+            Choice::Reboot => self.actions.push(Action::Reboot),
+            Choice::PowerOff => self.actions.push(Action::PowerOff),
+        }
+    }
+
+    fn screen(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        }
+    }
+
+    fn damage(&mut self, r: Rect) {
+        let screen = self.screen();
+        damage::add(&mut self.damage, screen, r);
+    }
+
+    fn damage_all(&mut self) {
+        self.damage(self.screen());
+    }
+
+    /// The enabled bars and where they are; bars on one edge stack.
+    fn bars(&self) -> Vec<(Rect, &Bar, bool)> {
+        let c = &self.config;
+        let (mut top, mut bottom) = (0, 0);
+        let mut out = Vec::new();
+        for (on, bar, taskbar) in [
+            (c.taskbar_on, &c.taskbar, true),
+            (c.waybar_on, &c.waybar, false),
+        ] {
+            if !on {
+                continue;
+            }
+            let y = if bar.top {
+                top += bar.height;
+                top - bar.height
+            } else {
+                bottom += bar.height;
+                self.height - bottom
+            };
+            let rect = Rect {
+                x: 0,
+                y,
+                w: self.width,
+                h: bar.height,
+            };
+            out.push((rect, bar, taskbar));
+        }
+        out
+    }
+
+    /// The screen without the bars.
+    fn area(&self) -> Rect {
+        let mut area = self.screen();
+        for (r, bar, _) in self.bars() {
+            area.h -= r.h;
+            if bar.top {
+                area.y += r.h;
+            }
+        }
+        area
+    }
+
+    fn damage_bars(&mut self) {
+        let rects: Vec<Rect> = self.bars().into_iter().map(|b| b.0).collect();
+        for r in rects {
+            self.damage(r);
+        }
+    }
+
+    fn floats(&self, w: &Window) -> bool {
+        w.floating || !self.config.tiling
+    }
+
+    /// On the current workspace and not minimized.
+    fn present(&self, w: &Window) -> bool {
+        w.workspace == self.workspace && !w.minimized
+    }
+
+    /// Indices of the windows on screen, bottom to top.
+    fn stack(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = (0..self.windows.len())
+            .filter(|&i| {
+                let w = &self.windows[i];
+                self.present(w) && self.fullscreen.is_none_or(|id| id == w.id)
+            })
+            .collect();
+        out.sort_by_key(|&i| self.floats(&self.windows[i]));
+        out
+    }
+
+    fn focused(&self) -> Option<usize> {
+        match self.fullscreen {
+            Some(id) => self.windows.iter().position(|w| w.id == id),
+            None => self.windows.iter().rposition(|w| self.present(w)),
+        }
+    }
+
+    /// Lays the windows out again. Geometry changes repaint the screen.
+    fn arrange(&mut self) {
+        if let Some(id) = self.fullscreen
+            && !self.windows.iter().any(|w| w.id == id && self.present(w))
+        {
+            self.fullscreen = None;
+        }
+        let area = self.area();
+        let mut tiled: Vec<(u32, usize)> = (0..self.windows.len())
+            .filter(|&i| self.present(&self.windows[i]) && !self.floats(&self.windows[i]))
+            .map(|i| (self.windows[i].id, i))
+            .collect();
+        // By age, so that changing the focus does not move windows.
+        tiled.sort_unstable();
+        let rects = tiling::tile(area, tiled.len(), self.config.gap, self.config.master);
+        for w in &mut self.windows {
+            w.rect = w.float_rect;
+        }
+        for ((_, i), r) in tiled.into_iter().zip(rects) {
+            self.windows[i].rect = r;
+        }
+        for w in &mut self.windows {
+            if self.fullscreen == Some(w.id) {
+                w.rect = area;
+            }
+        }
+        for i in self.stack() {
+            self.windows[i].resize(self.config.border, !self.hold);
+        }
+        self.drag = None;
+        self.damage_all();
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -278,17 +787,58 @@ impl Desktop {
         self.windows.len()
     }
 
-    /// Titles of the open windows, bottom to top.
+    /// Titles of the open windows, in focus order.
     pub fn titles(&self) -> Vec<String> {
         self.windows.iter().map(|w| w.title.clone()).collect()
     }
 
-    /// Shows `text` (e.g. "12:34") at the right of the bar.
+    /// Changes what a module shows, repainting only that module unless
+    /// its neighbours moved.
+    fn relabel(&mut self, item: BarItem, change: impl FnOnce(&mut Self)) {
+        let rects = |d: &Desktop| -> Vec<Rect> {
+            d.bar_items()
+                .into_iter()
+                .filter(|i| i.1 == item)
+                .map(|i| i.0)
+                .collect()
+        };
+        let before = rects(self);
+        change(self);
+        let after = rects(self);
+        if before == after {
+            for r in after {
+                self.damage(r);
+            }
+        } else {
+            self.damage_bars();
+        }
+    }
+
+    /// Shows `text` (e.g. "12:34") in the clock module.
     pub fn set_clock(&mut self, text: &str) {
         if self.clock != text {
-            self.clock = String::from(text);
-            self.base_dirty = true;
+            self.relabel(BarItem::Clock, |d| d.clock = String::from(text));
         }
+    }
+
+    /// Percent of CPU and memory in use; `None` hides the module.
+    pub fn set_stats(&mut self, cpu: Option<u8>, memory: Option<u8>) {
+        if self.cpu != cpu {
+            self.relabel(BarItem::Cpu, |d| d.cpu = cpu);
+        }
+        if self.memory != memory {
+            self.relabel(BarItem::Memory, |d| d.memory = memory);
+        }
+    }
+
+    /// Columns and rows of terminal window `id`.
+    pub fn terminal_size(&self, id: u32) -> Option<(u16, u16)> {
+        self.windows.iter().find(|w| w.id == id).and_then(|w| {
+            let Content::Terminal(t) = &w.content else {
+                return None;
+            };
+            Some((t.cols as u16, t.rows as u16))
+        })
     }
 
     /// Requests made since the last call.
@@ -299,11 +849,12 @@ impl Desktop {
     fn cascade(&mut self, w: i32, h: i32) -> Rect {
         let k = (self.opened % 6) as i32;
         self.opened += 1;
-        let w = w.min(self.width - 8);
-        let h = h.min(self.height - BAR_H - 8);
+        let area = self.area();
+        let w = w.min(area.w - 8);
+        let h = h.min(area.h - 8);
         Rect {
             x: (24 + 32 * k).min(self.width - w).max(0),
-            y: (BAR_H + 16 + 28 * k).min(self.height - h).max(BAR_H),
+            y: (area.y + 16 + 28 * k).min(area.y + area.h - h).max(area.y),
             w,
             h,
         }
@@ -312,47 +863,43 @@ impl Desktop {
     fn add(&mut self, title: &str, rect: Rect, content: Content) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
+        self.fullscreen = None;
         self.windows.push(Window {
             id,
             title: String::from(title),
             rect,
+            float_rect: rect,
+            workspace: self.workspace,
+            floating: false,
+            minimized: false,
             content,
             canvas: None,
+            rows: Vec::new(),
+            cursor: None,
             dirty: true,
             shown: None,
         });
-        self.base_dirty = true;
+        self.arrange();
         id
     }
 
     /// Opens a browser window on `address`.
     pub fn open_browser(&mut self, address: &str, loader: &mut dyn Loader) -> u32 {
         let rect = self.cascade(900, 620);
-        let w = Window {
-            id: 0,
-            title: String::new(),
-            rect,
-            content: Content::Terminal(Terminal::new(1, 1)),
-            canvas: None,
-            dirty: false,
-            shown: None,
-        };
-        let c = w.content_rect();
+        let c = content_rect(rect, self.config.border);
         let gui = Gui::new(c.w, c.h, address, loader);
         self.add("Navegador", rect, Content::Browser(Box::new(gui)))
     }
 
     /// Opens a terminal window and asks the host for its shell.
     pub fn open_terminal(&mut self) -> u32 {
-        let (cols, rows) = (72, 24);
+        let b = self.config.border;
         let rect = self.cascade(
-            cols * CELL_W + 2 * TERM_PAD + 2,
-            rows * CELL_H + 2 * TERM_PAD + TITLE_H + 2,
+            72 * CELL_W + 2 * TERM_PAD + 2 * b,
+            24 * CELL_H + 2 * TERM_PAD + TITLE_H + 2 * b,
         );
-        let inner_w = rect.w - 2 - 2 * TERM_PAD;
-        let inner_h = rect.h - 2 - TITLE_H - 2 * TERM_PAD;
-        let term = Terminal::new((inner_w / CELL_W) as usize, (inner_h / CELL_H) as usize);
-        let id = self.add("Terminal", rect, Content::Terminal(term));
+        // `arrange` sets the real size.
+        let id = self.add("Terminal", rect, Content::Terminal(Terminal::new(72, 24)));
         self.actions.push(Action::SpawnShell(id));
         id
     }
@@ -368,7 +915,6 @@ impl Desktop {
         {
             t.feed(bytes);
             w.dirty = true;
-            self.base_dirty = true;
         }
     }
 
@@ -380,7 +926,6 @@ impl Desktop {
             t.feed(format!("\r\n[{message}]\r\n").as_bytes());
             t.exited = true;
             w.dirty = true;
-            self.base_dirty = true;
         }
     }
 
@@ -391,91 +936,445 @@ impl Desktop {
         {
             self.actions.push(Action::Hangup(w.id));
         }
-        self.drag = None;
-        self.base_dirty = true;
+        self.arrange();
     }
 
-    fn focus(&mut self, index: usize) {
-        if index + 1 != self.windows.len() {
-            let w = self.windows.remove(index);
-            self.windows.push(w);
-            self.base_dirty = true;
+    /// Damages what changes colour with the focus: title bar and border.
+    fn restyle(&mut self, index: usize) {
+        let (b, r) = (self.config.border, self.windows[index].rect);
+        let corner = self.config.radius.max(b);
+        self.damage(Rect {
+            h: (TITLE_H + b).max(corner),
+            ..r
+        });
+        self.damage(Rect {
+            y: r.y + r.h - corner,
+            h: corner,
+            ..r
+        });
+        for e in edges(r, b) {
+            self.damage(e);
         }
+    }
+
+    /// Focuses (and restores) window `id`, going to its workspace.
+    fn focus(&mut self, id: u32) {
+        let Some(index) = self.windows.iter().position(|w| w.id == id) else {
+            return;
+        };
+        let old = self.focused().map(|i| self.windows[i].id);
+        let mut w = self.windows.remove(index);
+        let moved = w.minimized
+            || w.workspace != self.workspace
+            || self.fullscreen.is_some_and(|f| f != id);
+        self.workspace = w.workspace;
+        w.minimized = false;
+        let (rect, floating) = (w.rect, w.floating || !self.config.tiling);
+        self.windows.push(w);
+        if moved {
+            self.fullscreen = None;
+            return self.arrange();
+        }
+        if old == Some(id) {
+            return;
+        }
+        if let Some(i) = self.windows.iter().position(|w| Some(w.id) == old) {
+            self.restyle(i);
+        }
+        if floating {
+            // It may have been covered.
+            self.damage(rect);
+        }
+        self.restyle(self.windows.len() - 1);
+        self.damage_bars();
+    }
+
+    fn minimize(&mut self, id: u32) {
+        if let Some(w) = self.window_mut(id) {
+            w.minimized = true;
+            self.arrange();
+        }
+    }
+
+    fn switch(&mut self, workspace: usize) {
+        if self.workspace != workspace {
+            self.workspace = workspace;
+            self.fullscreen = None;
+            self.arrange();
+        }
+    }
+
+    fn run(&mut self, command: Command, loader: &mut dyn Loader) {
+        let focused = self.focused().map(|i| self.windows[i].id);
+        match command {
+            Command::Terminal => {
+                self.open_terminal();
+            }
+            Command::Browser => {
+                self.open_browser(HOME, loader);
+            }
+            Command::Images => {
+                self.open_browser(IMAGES, loader);
+            }
+            Command::Files => self.open_files("/", loader),
+            Command::Launcher => {
+                if self.popup.is_some() {
+                    self.close_popup();
+                } else {
+                    self.open_launcher(loader);
+                }
+            }
+            Command::Workspace(n) => self.switch(n),
+            Command::Next | Command::Previous => {
+                let mut ids: Vec<u32> = self
+                    .windows
+                    .iter()
+                    .filter(|w| self.present(w))
+                    .map(|w| w.id)
+                    .collect();
+                ids.sort_unstable();
+                if let Some(at) = ids.iter().position(|&id| Some(id) == focused) {
+                    let step = if command == Command::Next {
+                        1
+                    } else {
+                        ids.len() - 1
+                    };
+                    self.focus(ids[(at + step) % ids.len()]);
+                }
+            }
+            Command::Close => {
+                if let Some(i) = self.focused() {
+                    self.close(i);
+                }
+            }
+            Command::Minimize => {
+                if let Some(id) = focused {
+                    self.minimize(id);
+                }
+            }
+            Command::Fullscreen => {
+                self.fullscreen = match self.fullscreen {
+                    Some(_) => None,
+                    None => focused,
+                };
+                self.arrange();
+            }
+            Command::Float => {
+                if let Some(i) = self.focused() {
+                    self.windows[i].floating = !self.windows[i].floating;
+                    self.arrange();
+                }
+            }
+            Command::MoveTo(n) => {
+                if let Some(i) = self.focused() {
+                    self.windows[i].workspace = n;
+                    self.arrange();
+                }
+            }
+        }
+    }
+
+    fn shortcut(&mut self, chord: Chord, loader: &mut dyn Loader) {
+        let found = self.config.keys.iter().find(|k| k.1 == chord).map(|k| k.0);
+        if let Some(command) = found {
+            self.run(command, loader);
+        }
+    }
+
+    /// True between the master column and the stack.
+    fn on_split(&self, x: i32, y: i32) -> bool {
+        if self.fullscreen.is_some()
+            || self
+                .window_at(x, y)
+                .is_some_and(|i| self.floats(&self.windows[i]))
+        {
+            return false;
+        }
+        let mut tiled: Vec<&Window> = self
+            .windows
+            .iter()
+            .filter(|w| self.present(w) && !self.floats(w))
+            .collect();
+        tiled.sort_by_key(|w| w.id);
+        let area = self.area();
+        tiled.len() > 1 && {
+            let edge = tiled[0].rect.x + tiled[0].rect.w;
+            x >= edge - 3 && x < edge + self.config.gap + 3 && y >= area.y && y < area.y + area.h
+        }
+    }
+
+    fn dragged(&mut self, x: i32, y: i32) {
+        let (sw, area, border) = (self.width, self.area(), self.config.border);
+        let relayout = self.now.saturating_sub(self.relaid) >= RELAYOUT_MS;
+        if relayout && matches!(self.drag, Some(Drag::Size { .. } | Drag::Split)) {
+            self.relaid = self.now;
+        }
+        self.hold = !relayout;
+        match self.drag {
+            Some(Drag::Move { id, dx, dy }) => self.reshape(id, |r| Rect {
+                x: (x - dx).clamp(-r.w + 60, sw - 60),
+                y: (y - dy).clamp(area.y, area.y + area.h - TITLE_H),
+                ..r
+            }),
+            Some(Drag::Size { id, dx, dy }) => {
+                self.reshape(id, |r| Rect {
+                    w: (x + dx - r.x).max(160),
+                    h: (y + dy - r.y).max(TITLE_H + 2 * border + 3 * CELL_H),
+                    ..r
+                });
+                if let Some(w) = self.window_mut(id) {
+                    w.resize(border, relayout);
+                }
+            }
+            Some(Drag::Split) => {
+                let gap = self.config.gap;
+                let room = (area.w - 3 * gap).max(1);
+                let master = ((x - area.x - gap - gap / 2) * 100 / room).clamp(10, 90);
+                if master != self.config.master {
+                    self.config.master = master;
+                    self.arrange();
+                    // `arrange` ends drags: this one goes on.
+                    self.drag = Some(Drag::Split);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Changes the rectangle of floating window `id`.
+    fn reshape(&mut self, id: u32, change: impl FnOnce(Rect) -> Rect) {
+        let Some(w) = self.window_mut(id) else {
+            return;
+        };
+        let old = w.rect;
+        w.rect = change(old);
+        w.float_rect = w.rect;
+        let new = w.rect;
+        if new != old {
+            self.damage(old);
+            self.damage(new);
+        }
+    }
+
+    /// Super+drag: moves (or resizes) the window under the pointer from
+    /// anywhere in it, floating it first.
+    fn grab(&mut self, x: i32, y: i32, size: bool) -> bool {
+        let Some(i) = self.window_at(x, y) else {
+            return false;
+        };
+        let id = self.windows[i].id;
+        self.focus(id);
+        if self.fullscreen.is_some() {
+            return true;
+        }
+        let tiled = self
+            .windows
+            .iter()
+            .position(|w| w.id == id && !self.floats(w));
+        if let Some(i) = tiled {
+            self.windows[i].float_rect = self.windows[i].rect;
+            self.windows[i].floating = true;
+            self.arrange();
+        }
+        if let Some(w) = self.window_mut(id) {
+            let r = w.rect;
+            self.drag = Some(if size {
+                Drag::Size {
+                    id,
+                    dx: r.x + r.w - x,
+                    dy: r.y + r.h - y,
+                }
+            } else {
+                Drag::Move {
+                    id,
+                    dx: x - r.x,
+                    dy: y - r.y,
+                }
+            });
+        }
+        true
     }
 
     fn window_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.windows.iter().rposition(|w| contains(w.rect, x, y))
-    }
-
-    fn bar_items(&self) -> Vec<(Rect, BarItem, String)> {
-        let mut items = Vec::new();
-        let mut x = 12 + logo::WIDTH as i32 + 16;
-        let mut push = |x: &mut i32, item, label: String| {
-            let w = text_width(&label) + 16;
-            items.push((
-                Rect {
-                    x: *x,
-                    y: 4,
-                    w,
-                    h: BAR_H - 8,
-                },
-                item,
-                label,
-            ));
-            *x += w + 6;
-        };
-        push(&mut x, BarItem::Browser, String::from("Navegador"));
-        push(&mut x, BarItem::Terminal, String::from("Terminal"));
-        push(&mut x, BarItem::Images, String::from("Imágenes"));
-        x += 10;
-        let exit_w = text_width("Salir") + 16;
-        let right = self.width - exit_w - 12 - text_width(&self.clock) - 16;
-        for w in &self.windows {
-            let label = shorten(&w.title, 14);
-            if x + text_width(&label) + 16 > right {
-                break;
-            }
-            push(&mut x, BarItem::Window(w.id), label);
-        }
-        items.push((
-            Rect {
-                x: self.width - exit_w - 8,
-                y: 4,
-                w: exit_w,
-                h: BAR_H - 8,
-            },
-            BarItem::Exit,
-            String::from("Salir"),
-        ));
-        items
-    }
-
-    fn bar_click(&mut self, x: i32, y: i32, loader: &mut dyn Loader) {
-        let Some(item) = self
-            .bar_items()
+        self.stack()
             .into_iter()
-            .find(|(r, _, _)| contains(*r, x, y))
-            .map(|(_, item, _)| item)
+            .rev()
+            .find(|&i| contains(self.windows[i].rect, x, y))
+    }
+
+    /// The items of one group of modules, placed from x = 0; window buttons
+    /// stop at `room` pixels.
+    fn group(&self, modules: &[Module], bar: Rect, taskbar: bool, room: i32) -> (Vec<Item>, i32) {
+        let mut items = Vec::new();
+        let mut x = 0;
+        let mut push = |x: &mut i32, w: i32, item, label: String, gap: i32| {
+            let rect = Rect {
+                x: *x,
+                y: bar.y + 4,
+                w,
+                h: bar.h - 8,
+            };
+            items.push((rect, item, label));
+            *x += w + gap;
+        };
+        let button = |label: &str| text_width(label) + 16;
+        for module in modules {
+            match module {
+                Module::Menu => push(
+                    &mut x,
+                    logo::WIDTH as i32 + 16,
+                    BarItem::Menu,
+                    String::new(),
+                    6,
+                ),
+                Module::Workspaces => {
+                    for n in 0..WORKSPACES {
+                        let label = format!("{}", n + 1);
+                        push(&mut x, button(&label), BarItem::Workspace(n), label, 2);
+                    }
+                    x += 4;
+                }
+                Module::Windows => {
+                    let mut list: Vec<&Window> = self
+                        .windows
+                        .iter()
+                        .filter(|w| w.workspace == self.workspace)
+                        .collect();
+                    list.sort_by_key(|w| w.id);
+                    let end = x + room;
+                    for w in list {
+                        let label = shorten(&w.title, 12);
+                        let boxes = if taskbar { 2 * 22 } else { 0 };
+                        if x + button(&label) + boxes > end {
+                            break;
+                        }
+                        let gap = if taskbar { 0 } else { 6 };
+                        push(&mut x, button(&label), BarItem::Window(w.id), label, gap);
+                        if taskbar {
+                            let mark = String::from("_");
+                            push(&mut x, 22, BarItem::Minimize(w.id), mark, 0);
+                            push(&mut x, 22, BarItem::Close(w.id), String::from("x"), 6);
+                        }
+                    }
+                }
+                Module::Clock if !self.clock.is_empty() => {
+                    let label = self.clock.clone();
+                    push(&mut x, button(&label), BarItem::Clock, label, 6);
+                }
+                Module::Power => {
+                    let label = String::from("Salir");
+                    push(&mut x, button(&label), BarItem::Exit, label, 6);
+                }
+                Module::Cpu if self.cpu.is_some() => {
+                    let label = format!("CPU {:>3}%", self.cpu.unwrap_or(0));
+                    push(&mut x, button(&label), BarItem::Cpu, label, 6);
+                }
+                Module::Memory if self.memory.is_some() => {
+                    let label = format!("RAM {:>3}%", self.memory.unwrap_or(0));
+                    push(&mut x, button(&label), BarItem::Memory, label, 6);
+                }
+                // No data to show (see `Module`).
+                Module::Clock | Module::Cpu | Module::Memory | Module::Network => {}
+            }
+        }
+        (items, x)
+    }
+
+    fn bar_items(&self) -> Vec<Item> {
+        let mut out = Vec::new();
+        for (rect, bar, taskbar) in self.bars() {
+            let groups = [&bar.left, &bar.center, &bar.right];
+            // Fixed modules first; window buttons get what is left.
+            let fixed: i32 = groups
+                .iter()
+                .map(|g| self.group(g, rect, taskbar, 0).1)
+                .sum();
+            let mut room = (rect.w - fixed - 32).max(0);
+            let mut placed = groups.map(|g| {
+                let group = self.group(g, rect, taskbar, room);
+                if g.contains(&Module::Windows) {
+                    room = 0;
+                }
+                group
+            });
+            let [left, center, right] = &placed;
+            let starts = [
+                8,
+                ((rect.w - center.1) / 2).max(left.1 + 16),
+                rect.w - right.1 - 2,
+            ];
+            for ((items, _), start) in placed.iter_mut().zip(starts) {
+                for item in items.iter_mut() {
+                    item.0.x += start;
+                }
+                out.append(items);
+            }
+        }
+        out
+    }
+
+    fn menu_rect(&self) -> Option<Rect> {
+        self.menu.map(|(button, top)| {
+            let h = MENU.len() as i32 * MENU_ROW + 8;
+            Rect {
+                x: button.x.min(self.width - MENU_W).max(0),
+                y: if top {
+                    button.y + button.h + 4
+                } else {
+                    button.y - 4 - h
+                },
+                w: MENU_W,
+                h,
+            }
+        })
+    }
+
+    fn close_menu(&mut self) {
+        if let Some(r) = self.menu_rect() {
+            self.damage(r);
+            self.menu = None;
+        }
+    }
+
+    /// A click on the menu or a bar; `false` when it was on neither.
+    fn bar_click(&mut self, x: i32, y: i32, loader: &mut dyn Loader) -> bool {
+        if let Some(menu) = self.menu_rect() {
+            self.close_menu();
+            if contains(menu, x, y) {
+                let row = ((y - menu.y - 4) / MENU_ROW).max(0) as usize;
+                if let Some(&(_, command)) = MENU.get(row) {
+                    self.run(command, loader);
+                }
+                return true;
+            }
+        }
+        if !self.bars().iter().any(|b| contains(b.0, x, y)) {
+            return false;
+        }
+        let Some((rect, item, _)) = self.bar_items().into_iter().find(|i| contains(i.0, x, y))
         else {
-            return;
+            return true;
         };
         match item {
-            BarItem::Browser => {
-                self.open_browser(HOME, loader);
-            }
-            BarItem::Images => {
-                self.open_browser(IMAGES, loader);
-            }
-            BarItem::Terminal => {
-                self.open_terminal();
-            }
-            BarItem::Window(id) => {
-                if let Some(i) = self.windows.iter().position(|w| w.id == id) {
-                    self.focus(i);
+            BarItem::Menu => {
+                let top = self.bars().iter().any(|b| contains(b.0, x, y) && b.1.top);
+                self.menu = Some((rect, top));
+                if let Some(r) = self.menu_rect() {
+                    self.damage(r);
                 }
             }
-            BarItem::Exit => self.actions.push(Action::Exit),
+            BarItem::Workspace(n) => self.switch(n),
+            BarItem::Window(id) => self.focus(id),
+            BarItem::Minimize(id) => self.minimize(id),
+            BarItem::Close(id) => {
+                if let Some(i) = self.windows.iter().position(|w| w.id == id) {
+                    self.close(i);
+                }
+            }
+            BarItem::Clock | BarItem::Cpu | BarItem::Memory => {}
+            BarItem::Exit => self.open_power(),
         }
+        true
     }
 
     /// Sends a browser event to window `index`; closes it when the browser
@@ -497,27 +1396,20 @@ impl Desktop {
         if changed {
             w.shown = Some(state);
             w.dirty = true;
-            self.base_dirty = true;
         }
     }
 
     pub fn handle(&mut self, input: Input, loader: &mut dyn Loader) {
+        let border = self.config.border;
         match input {
             Input::Move(x, y) => {
                 let (x, y) = (x.clamp(0, self.width - 1), y.clamp(0, self.height - 1));
                 self.pointer = (x, y);
-                if let Some(d) = &self.drag {
-                    let (id, dx, dy) = (d.id, d.dx, d.dy);
-                    let (sw, sh) = (self.width, self.height);
-                    if let Some(w) = self.window_mut(id) {
-                        w.rect.x = (x - dx).clamp(-w.rect.w + 60, sw - 60);
-                        w.rect.y = (y - dy).clamp(BAR_H, sh - TITLE_H);
-                    }
-                    self.base_dirty = true;
-                    return;
+                if self.drag.is_some() {
+                    return self.dragged(x, y);
                 }
                 if let Some(i) = self.window_at(x, y) {
-                    let c = self.windows[i].content_rect();
+                    let c = content_rect(self.windows[i].rect, border);
                     if contains(c, x, y) {
                         self.browser_event(i, Event::Move(x - c.x, y - c.y), loader);
                     }
@@ -525,62 +1417,166 @@ impl Desktop {
             }
             Input::Press(x, y) => {
                 self.pointer = (x, y);
-                if y < BAR_H {
-                    return self.bar_click(x, y, loader);
+                let r = self.popup_rect();
+                if let Some(popup) = &mut self.popup {
+                    if !contains(r, x, y) {
+                        return self.close_popup();
+                    }
+                    let row = (y - r.y - 8) / MENU_ROW - 1;
+                    let choice = usize::try_from(row).ok().and_then(|n| {
+                        if n < popup::ROWS {
+                            popup.click(n)
+                        } else {
+                            None
+                        }
+                    });
+                    return self.chosen(choice, loader);
+                }
+                if self.super_held && self.grab(x, y, false) {
+                    return;
+                }
+                if self.bar_click(x, y, loader) {
+                    return;
+                }
+                if self.on_split(x, y) {
+                    self.drag = Some(Drag::Split);
+                    return;
                 }
                 let Some(i) = self.window_at(x, y) else {
                     return;
                 };
-                self.focus(i);
-                let i = self.windows.len() - 1;
+                let id = self.windows[i].id;
+                self.focus(id);
+                let Some(i) = self.windows.iter().position(|w| w.id == id) else {
+                    return;
+                };
                 let w = &self.windows[i];
-                if contains(w.close_rect(), x, y) {
+                let (rect, floating) = (w.rect, self.floats(w));
+                if contains(title_box(rect, border, 0), x, y) {
                     return self.close(i);
                 }
-                if contains(w.title_rect(), x, y) {
-                    self.drag = Some(Drag {
-                        id: w.id,
-                        dx: x - w.rect.x,
-                        dy: y - w.rect.y,
+                if contains(title_box(rect, border, 1), x, y) {
+                    return self.minimize(id);
+                }
+                // The bottom and right edges of a floating window resize it.
+                let (right, bottom) = (rect.x + rect.w - x, rect.y + rect.h - y);
+                let grip = border.max(6);
+                if floating && self.fullscreen.is_none() && (right <= grip || bottom <= grip) {
+                    self.drag = Some(Drag::Size {
+                        id,
+                        dx: right,
+                        dy: bottom,
                     });
                     return;
                 }
-                let c = w.content_rect();
+                if contains(title_rect(rect, border), x, y) {
+                    // Tiled windows stay where the layout puts them.
+                    if floating && self.fullscreen.is_none() {
+                        self.drag = Some(Drag::Move {
+                            id,
+                            dx: x - rect.x,
+                            dy: y - rect.y,
+                        });
+                    }
+                    return;
+                }
+                let c = content_rect(rect, border);
                 if contains(c, x, y) {
+                    let w = &mut self.windows[i];
+                    if let Content::Files(files) = &mut w.content {
+                        let line = usize::try_from((y - c.y - TERM_PAD) / CELL_H);
+                        let request = line.ok().and_then(|n| files.click(n, loader));
+                        w.dirty = true;
+                        return self.files_request(id, request, loader);
+                    }
                     self.browser_event(i, Event::Click(x - c.x, y - c.y), loader);
                 }
             }
-            Input::Release(..) => self.drag = None,
+            Input::Release(..) => {
+                let dragged = self.drag.take().is_some();
+                // Lay out what was waiting for the end of the drag, even
+                // if something else ended it first.
+                if core::mem::take(&mut self.hold) || dragged {
+                    for i in self.stack() {
+                        self.windows[i].resize(border, true);
+                    }
+                }
+            }
+            Input::Super(held) => self.super_held = held,
+            Input::RightPress(x, y) => {
+                self.pointer = (x, y);
+                if self.super_held && self.popup.is_none() {
+                    self.grab(x, y, true);
+                }
+            }
             Input::Wheel(n) => {
                 let (x, y) = self.pointer;
                 let Some(i) = self.window_at(x, y) else {
                     return;
                 };
-                if let Content::Terminal(t) = &mut self.windows[i].content {
-                    t.scroll_by(-(n as isize) * 3);
-                    self.windows[i].dirty = true;
-                    self.base_dirty = true;
-                } else {
-                    self.browser_event(i, Event::Wheel(n), loader);
+                match &mut self.windows[i].content {
+                    Content::Terminal(t) => t.scroll_by(-(n as isize) * 3),
+                    Content::Files(f) => f.scroll(n as isize * 3),
+                    Content::Browser(_) => {
+                        return self.browser_event(i, Event::Wheel(n), loader);
+                    }
+                }
+                self.windows[i].dirty = true;
+            }
+            Input::Chord(mods, c) => {
+                self.leader = false;
+                let chord = Chord::Mod(mods, c);
+                if self.config.keys.iter().any(|k| k.1 == chord) {
+                    self.shortcut(chord, loader);
+                } else if mods & keys::SUPER == 0 {
+                    // An Alt nobody bound still types its character.
+                    let c = if mods & keys::SHIFT != 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    };
+                    let key = if c == '\r' { Key::Enter } else { Key::Char(c) };
+                    self.key(key, loader);
                 }
             }
-            Input::Key(key) => self.key(key, loader),
+            Input::Ctrl(byte) => {
+                if byte == self.config.leader {
+                    self.leader = !self.leader;
+                } else {
+                    self.leader = false;
+                    self.shortcut(Chord::Ctrl(byte), loader);
+                }
+            }
+            Input::Key(key) => {
+                if core::mem::take(&mut self.leader) {
+                    match key {
+                        Key::Enter => self.shortcut(Chord::After('\r'), loader),
+                        Key::Char(c) => self.shortcut(Chord::After(c), loader),
+                        _ => {}
+                    }
+                } else if let Some(popup) = &mut self.popup {
+                    if key == Key::Escape {
+                        self.close_popup();
+                    } else {
+                        let choice = popup.key(key);
+                        self.chosen(choice, loader);
+                    }
+                } else if self.menu.is_some() && key == Key::Escape {
+                    self.close_menu();
+                } else {
+                    self.key(key, loader);
+                }
+            }
         }
     }
 
     fn key(&mut self, key: Key, loader: &mut dyn Loader) {
-        let Some(i) = self.windows.len().checked_sub(1) else {
-            // No window: shortcuts for the launchers.
+        let Some(i) = self.focused() else {
+            // Nothing to type into: plain keys launch.
             match key {
-                Key::Char('i' | 'I') => {
-                    self.open_browser(IMAGES, loader);
-                }
-                Key::Char('n' | 'N') => {
-                    self.open_browser(HOME, loader);
-                }
-                Key::Char('t' | 'T') | Key::Enter => {
-                    self.open_terminal();
-                }
+                Key::Char('i' | 'I') => self.run(Command::Images, loader),
+                Key::Char('n' | 'N') => self.run(Command::Browser, loader),
+                Key::Char('t' | 'T') | Key::Enter => self.run(Command::Terminal, loader),
                 _ => {}
             }
             return;
@@ -589,6 +1585,11 @@ impl Desktop {
         let w = &mut self.windows[i];
         match &mut w.content {
             Content::Browser(_) => self.browser_event(i, Event::Key(key), loader),
+            Content::Files(files) => {
+                let request = files.key(key, loader);
+                w.dirty = true;
+                self.files_request(id, request, loader);
+            }
             Content::Terminal(t) => {
                 match key {
                     Key::Char(c) if !t.exited => t.type_char(c),
@@ -608,130 +1609,188 @@ impl Desktop {
                     _ => return,
                 }
                 w.dirty = true;
-                self.base_dirty = true;
             }
         }
     }
 
-    fn compose(&mut self) {
+    /// Draws again everything inside `clip`.
+    fn compose(&mut self, clip: Rect) {
         let (sw, sh) = (self.width, self.height);
-        let items = self.bar_items();
-        let focused = self.windows.last().map(|w| w.id);
-        let clock = self.clock.clone();
-        let c = &mut self.base;
-        c.fill_rect(
-            Rect {
+        let stack = self.stack();
+        let focused = self.focused();
+        // Nothing below a window that covers the whole rectangle shows
+        // (rounded corners aside).
+        let inset = self.config.radius.max(self.config.border);
+        let cover = stack.iter().rposition(|&i| {
+            let r = self.windows[i].rect;
+            let inner = Rect {
+                x: r.x + inset,
+                y: r.y + inset,
+                w: r.w - 2 * inset,
+                h: r.h - 2 * inset,
+            };
+            damage::intersect(inner, clip) == Some(clip)
+        });
+        // Text is clipped by the canvas, fills by `damage::fill`.
+        self.frame.paint(&[DisplayItem::Clip { rect: clip }]);
+        let theme = self.config.theme.clone();
+        let c = &mut self.frame;
+        if cover.is_none() {
+            let screen = Rect {
                 x: 0,
                 y: 0,
                 w: sw,
                 h: sh,
-            },
-            BACKGROUND,
-        );
-        // Large IRON logo in the middle of the screen.
-        let scale = 4;
-        let (lw, lh) = (logo::WIDTH as i32 * scale, logo::HEIGHT as i32 * scale);
-        let (lx, ly) = ((sw - lw) / 2, (sh - lh) / 2 + BAR_H / 2);
-        for y in 0..logo::HEIGHT {
-            for x in 0..logo::WIDTH {
-                if logo::pixel(x, y) {
-                    c.fill_rect(
-                        Rect {
+            };
+            // One colour per row, so a gradient costs what a solid fill does.
+            for y in clip.y..clip.y + clip.h {
+                let row = Rect { y, h: 1, ..screen };
+                let color = self.wallpaper.get(y as usize).copied();
+                damage::fill(c, clip, row, color.unwrap_or(theme.background));
+            }
+            // Large IRON logo in the middle of the screen.
+            let scale = 4;
+            let (lw, lh) = (logo::WIDTH as i32 * scale, logo::HEIGHT as i32 * scale);
+            let (lx, ly) = ((sw - lw) / 2, (sh - lh) / 2);
+            for y in 0..logo::HEIGHT {
+                for x in 0..logo::WIDTH {
+                    if logo::pixel(x, y) {
+                        let dot = Rect {
                             x: lx + x as i32 * scale,
                             y: ly + y as i32 * scale,
                             w: scale,
                             h: scale,
-                        },
-                        WATERMARK,
-                    );
+                        };
+                        damage::fill(c, clip, dot, theme.surface);
+                    }
                 }
             }
-        }
-        if self.windows.is_empty() {
-            let hint = "Navegador (n) · Imágenes (i) · Terminal (t) · Salir vuelve a la consola";
-            c.draw_text(
-                (sw - text_width(hint)) / 2,
-                ly + lh + 24,
-                hint,
-                GREY,
-                TEXT_SCALE,
-                false,
-            );
-        }
-        let top = self.windows.len().saturating_sub(1);
-        for (i, w) in self.windows.iter_mut().enumerate() {
-            if w.dirty || w.canvas.is_none() {
-                w.render();
-            }
-            let focused = i == top;
-            let r = w.rect;
-            let frame_color = if focused { WHITE } else { DIM };
-            outline(c, r, frame_color);
-            let title_bg = if focused { WHITE } else { DIM };
-            let title_fg = if focused { BLACK } else { WHITE };
-            c.fill_rect(
-                Rect {
-                    x: r.x + 1,
-                    y: r.y + 1,
-                    w: r.w - 2,
-                    h: TITLE_H,
-                },
-                title_bg,
-            );
-            let max = ((r.w - TITLE_H - 16) / CELL_W).max(1) as usize;
-            c.draw_text(
-                r.x + 8,
-                r.y + 3,
-                &shorten(&w.title, max),
-                title_fg,
-                TEXT_SCALE,
-                focused,
-            );
-            let close = w.close_rect();
-            c.draw_text(close.x + 6, close.y + 3, "x", title_fg, TEXT_SCALE, true);
-            if let Some(canvas) = &w.canvas {
-                let cr = w.content_rect();
-                blit(c, canvas, cr.x, cr.y);
-            }
-        }
-        // Top bar.
-        c.fill_rect(
-            Rect {
-                x: 0,
-                y: 0,
-                w: sw,
-                h: BAR_H,
-            },
-            BLACK,
-        );
-        c.draw_logo(12, (BAR_H - logo::HEIGHT as i32) / 2, WHITE);
-        for (r, item, label) in items {
-            let active = matches!(item, BarItem::Window(id) if Some(id) == focused);
-            if active {
-                c.fill_rect(r, WHITE);
-            } else {
-                outline(
-                    c,
-                    r,
-                    if matches!(item, BarItem::Window(_)) {
-                        DIM
-                    } else {
-                        GREY
-                    },
+            if stack.is_empty() {
+                let hint = "Terminal (Super+Intro) · Navegador (Super+N) · Imágenes (Super+I)";
+                c.draw_text(
+                    (sw - text_width(hint)) / 2,
+                    ly + lh + 24,
+                    hint,
+                    theme.muted,
+                    TEXT_SCALE,
+                    false,
                 );
             }
-            let fg = if active { BLACK } else { WHITE };
-            c.draw_text(r.x + 8, r.y + 2, &label, fg, TEXT_SCALE, false);
         }
-        let exit_x = sw - text_width("Salir") - 16 - 8;
-        c.draw_text(
-            exit_x - 16 - text_width(&clock),
-            6,
-            &clock,
-            WHITE,
-            TEXT_SCALE,
-            false,
-        );
+        for &i in stack.iter().skip(cover.unwrap_or(0)) {
+            let w = &self.windows[i];
+            if damage::intersect(w.rect, clip).is_none() {
+                continue;
+            }
+            damage::save_corners(c, clip, w.rect, self.config.radius, &mut self.corners);
+            w.draw(c, clip, &self.config, focused == Some(i));
+            let edge = if focused == Some(i) {
+                theme.accent
+            } else {
+                theme.muted
+            };
+            damage::round_corners(c, w.rect, &self.mask, edge, &self.corners);
+        }
+        self.compose_bars(clip);
+        self.compose_menu(clip);
+        self.compose_popup(clip);
+        self.frame.paint(&[DisplayItem::ClipEnd]);
+    }
+
+    fn compose_bars(&mut self, clip: Rect) {
+        let bars: Vec<Rect> = self.bars().into_iter().map(|b| b.0).collect();
+        if !bars.iter().any(|&r| damage::intersect(r, clip).is_some()) {
+            return;
+        }
+        let items = self.bar_items();
+        let focused = self.focused().map(|i| self.windows[i].id);
+        let theme = &self.config.theme;
+        let c = &mut self.frame;
+        for r in bars {
+            damage::fill(c, clip, r, theme.surface);
+        }
+        for (r, item, label) in items {
+            if damage::intersect(r, clip).is_none() {
+                continue;
+            }
+            let active = match item {
+                BarItem::Window(id) => Some(id) == focused,
+                BarItem::Workspace(n) => n == self.workspace,
+                _ => false,
+            };
+            if active {
+                damage::fill(c, clip, r, theme.accent);
+            }
+            if item == BarItem::Menu {
+                let y = r.y + (r.h - logo::HEIGHT as i32) / 2;
+                c.draw_logo(r.x + 8, y, theme.accent);
+                continue;
+            }
+            let minimized = matches!(item, BarItem::Window(id)
+                if self.windows.iter().any(|w| w.id == id && w.minimized));
+            let fg = if active {
+                theme.background
+            } else if minimized {
+                theme.muted
+            } else {
+                theme.text
+            };
+            let x = r.x + (r.w - text_width(&label)) / 2;
+            c.draw_text(x, r.y + (r.h - CELL_H) / 2, &label, fg, TEXT_SCALE, false);
+        }
+    }
+
+    fn compose_menu(&mut self, clip: Rect) {
+        let Some(r) = self.menu_rect() else {
+            return;
+        };
+        if damage::intersect(r, clip).is_none() {
+            return;
+        }
+        let theme = &self.config.theme;
+        let c = &mut self.frame;
+        damage::fill(c, clip, r, theme.surface);
+        for e in edges(r, 1) {
+            damage::fill(c, clip, e, theme.accent);
+        }
+        for (row, (label, _)) in MENU.iter().enumerate() {
+            let y = r.y + 8 + row as i32 * MENU_ROW;
+            c.draw_text(r.x + 12, y, label, theme.text, TEXT_SCALE, false);
+        }
+    }
+
+    fn compose_popup(&mut self, clip: Rect) {
+        let r = self.popup_rect();
+        let Some(popup) = &self.popup else {
+            return;
+        };
+        if damage::intersect(r, clip).is_none() {
+            return;
+        }
+        let (title, rows, selected) = popup.view();
+        let theme = &self.config.theme;
+        let c = &mut self.frame;
+        damage::fill(c, clip, r, theme.surface);
+        for e in edges(r, 2) {
+            damage::fill(c, clip, e, theme.accent);
+        }
+        let max = ((r.w - 32) / CELL_W) as usize;
+        c.draw_text(r.x + 16, r.y + 12, &title, theme.text, TEXT_SCALE, true);
+        for (i, label) in rows.iter().enumerate() {
+            let y = r.y + 8 + (i as i32 + 1) * MENU_ROW;
+            let mut fg = theme.text;
+            if i == selected {
+                let line = Rect {
+                    x: r.x + 8,
+                    y,
+                    w: r.w - 16,
+                    h: MENU_ROW,
+                };
+                damage::fill(c, clip, line, theme.accent);
+                fg = theme.background;
+            }
+            c.draw_text(r.x + 16, y + 4, &shorten(label, max), fg, TEXT_SCALE, false);
+        }
     }
 
     /// True when the pointer is over a link in a browser window.
@@ -740,54 +1799,64 @@ impl Desktop {
         self.window_at(x, y).is_some_and(|i| {
             let w = &self.windows[i];
             matches!(&w.content, Content::Browser(g) if g.hover() == Hover::Link)
-                && contains(w.content_rect(), x, y)
+                && contains(content_rect(w.rect, self.config.border), x, y)
         })
     }
 
-    /// The screen, and the rows that changed since the last call
-    /// (`None`: nothing to copy).
-    pub fn frame(&mut self) -> (&Canvas, Option<(usize, usize)>) {
-        let stride = self.width as usize * 3;
-        let height = self.height;
-        let rows = move |y: i32| -> (usize, usize) {
-            let y0 = y.clamp(0, height) as usize;
-            let y1 = (y + 18).clamp(0, height) as usize;
-            (y0, y1)
-        };
-        let damage = if self.base_dirty {
-            self.compose();
-            self.base_dirty = false;
-            self.frame.pixels.copy_from_slice(&self.base.pixels);
-            Some((0, self.height as usize))
-        } else if self.drawn != Some(self.pointer) {
-            let mut d = rows(self.pointer.1);
-            if let Some((_, oy)) = self.drawn {
-                let (a, b) = rows(oy);
-                // Restore the rows under the old pointer.
-                self.frame.pixels[a * stride..b * stride]
-                    .copy_from_slice(&self.base.pixels[a * stride..b * stride]);
-                d = (d.0.min(a), d.1.max(b));
+    /// The screen, and the rectangles that changed since the last call
+    /// (empty: nothing to copy).
+    pub fn frame(&mut self) -> (&Canvas, Vec<Rect>) {
+        let screen = self.screen();
+        let mut titled = false;
+        for i in self.stack() {
+            let w = &mut self.windows[i];
+            if w.dirty {
+                let title = w.title.clone();
+                w.update(self.config.border, screen, &mut self.damage);
+                titled |= title != w.title;
             }
-            Some(d)
-        } else {
-            None
-        };
-        if damage.is_some() {
-            let (a, b) = rows(self.pointer.1);
-            self.frame.pixels[a * stride..b * stride]
-                .copy_from_slice(&self.base.pixels[a * stride..b * stride]);
-            let link = self.pointer_on_link();
-            gui::draw_pointer(&mut self.frame, self.pointer.0, self.pointer.1, link);
-            self.drawn = Some(self.pointer);
         }
-        (&self.frame, damage)
+        if titled {
+            self.damage_bars();
+        }
+        let pointer = (self.pointer.0, self.pointer.1, self.pointer_on_link());
+        if self.damage.is_empty() && self.drawn == Some(pointer) {
+            return (&self.frame, Vec::new());
+        }
+        let dirty = core::mem::take(&mut self.damage);
+        let mut out = dirty.clone();
+        let under = |x, y| {
+            let r = Rect {
+                x,
+                y,
+                w: POINTER_W,
+                h: POINTER_H,
+            };
+            damage::intersect(r, screen)
+        };
+        // Take the old pointer off before drawing below it.
+        if let Some((x, y, _)) = self.drawn
+            && let Some(r) = under(x, y)
+        {
+            damage::restore(&mut self.frame, r, &self.under);
+            damage::add(&mut out, screen, r);
+        }
+        for r in dirty {
+            self.compose(r);
+        }
+        if let Some(r) = under(pointer.0, pointer.1) {
+            damage::save(&self.frame, r, &mut self.under);
+            gui::draw_pointer(&mut self.frame, pointer.0, pointer.1, pointer.2);
+            damage::add(&mut out, screen, r);
+        }
+        self.drawn = Some(pointer);
+        (&self.frame, out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iron_browser_core::browser::{Fetched, Post};
 
     struct Pages;
 
@@ -806,118 +1875,157 @@ mod tests {
         d.handle(Input::Release(x, y), &mut Pages);
     }
 
-    fn item(d: &Desktop, which: BarItem) -> Rect {
-        d.bar_items()
-            .into_iter()
-            .find(|(_, i, _)| *i == which)
-            .unwrap()
-            .0
+    fn click_item(d: &mut Desktop, which: BarItem) {
+        let r = d.bar_items().into_iter().find(|i| i.1 == which).unwrap().0;
+        click(d, r.x + 4, r.y + 4);
+    }
+
+    fn lead(d: &mut Desktop, key: Key) {
+        d.handle(Input::Ctrl(1), &mut Pages);
+        d.handle(Input::Key(key), &mut Pages);
     }
 
     #[test]
-    fn launchers_open_windows_and_exit() {
+    fn menu_launches_and_taskbar_controls_windows() {
         let mut d = Desktop::new(1024, 768);
-        let (_, damage) = d.frame();
-        assert_eq!(damage, Some((0, 768)));
-        let b = item(&d, BarItem::Browser);
-        click(&mut d, b.x + 4, b.y + 4);
-        assert_eq!(d.window_count(), 1);
-        let t = item(&d, BarItem::Terminal);
-        click(&mut d, t.x + 4, t.y + 4);
-        assert_eq!(d.window_count(), 2);
-        assert_eq!(d.take_actions(), [Action::SpawnShell(2)]);
-        d.frame();
-        assert_eq!(d.titles(), ["Inicio", "Terminal"]);
-        let e = item(&d, BarItem::Exit);
-        click(&mut d, e.x + 2, e.y + 2);
-        assert_eq!(d.take_actions(), [Action::Exit]);
-    }
-
-    #[test]
-    fn images_launcher_opens_the_picture_folder() {
-        struct Folder;
-        impl Loader for Folder {
-            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
-                Err(String::from("es una carpeta"))
-            }
-            fn list(&mut self, path: &str) -> Option<Vec<iron_browser_core::browser::DirEntry>> {
-                (path.trim_end_matches('/') == IMAGES.trim_end_matches('/')).then(Vec::new)
-            }
+        click_item(&mut d, BarItem::Menu);
+        let m = d.menu_rect().unwrap();
+        // Second row: Terminal.
+        click(&mut d, m.x + 10, m.y + 4 + MENU_ROW + 2);
+        assert_eq!(d.take_actions(), [Action::SpawnShell(1)]);
+        assert!(d.menu.is_none());
+        click_item(&mut d, BarItem::Minimize(1));
+        assert!(d.stack().is_empty());
+        click_item(&mut d, BarItem::Window(1));
+        assert_eq!(d.stack().len(), 1);
+        click_item(&mut d, BarItem::Close(1));
+        assert_eq!(d.window_count(), 0);
+        click_item(&mut d, BarItem::Exit);
+        for _ in 0..2 {
+            d.handle(Input::Key(Key::Enter), &mut Pages);
         }
-        // Keyboard shortcut (no window open yet), then the bar button.
+        assert_eq!(d.take_actions(), [Action::Hangup(1), Action::Exit]);
+    }
+
+    #[test]
+    fn shortcuts_tile_move_and_fill_the_screen() {
         let mut d = Desktop::new(1024, 768);
-        d.handle(Input::Key(Key::Char('i')), &mut Folder);
-        let r = item(&d, BarItem::Images);
-        d.handle(Input::Move(r.x + 4, r.y + 4), &mut Folder);
-        d.handle(Input::Press(r.x + 4, r.y + 4), &mut Folder);
-        d.handle(Input::Release(r.x + 4, r.y + 4), &mut Folder);
-        d.frame();
-        let title = format!("Índice de {IMAGES}");
-        assert_eq!(d.titles(), [title.clone(), title]);
+        lead(&mut d, Key::Enter);
+        lead(&mut d, Key::Enter);
+        let (a, b) = (d.windows[0].rect, d.windows[1].rect);
+        assert!(a.x + a.w < b.x && a.y == b.y);
+        lead(&mut d, Key::Char('k'));
+        assert_eq!(d.windows.last().unwrap().id, 1);
+        assert_eq!(d.windows.last().unwrap().rect, a);
+        lead(&mut d, Key::Char('f'));
+        assert_eq!(d.stack().len(), 1);
+        assert_eq!(d.windows.last().unwrap().rect, d.area());
+        lead(&mut d, Key::Char('u'));
+        assert_eq!(d.stack().len(), 1);
+        lead(&mut d, Key::Char('1'));
+        assert_eq!(d.stack().len(), 1);
     }
 
     #[test]
     fn terminal_lines_go_to_the_program() {
         let mut d = Desktop::new(1024, 768);
         let id = d.open_terminal();
-        d.terminal_output(id, b"iron / $ ");
-        for c in "ls -l".chars() {
-            d.handle(Input::Key(Key::Char(c)), &mut Pages);
+        for key in [Key::Char('l'), Key::Char('s'), Key::Enter, Key::Interrupt] {
+            d.handle(Input::Key(key), &mut Pages);
         }
-        d.handle(Input::Key(Key::Backspace), &mut Pages);
-        d.handle(Input::Key(Key::Enter), &mut Pages);
-        d.handle(Input::Key(Key::Interrupt), &mut Pages);
         assert_eq!(
             d.take_actions(),
             [
                 Action::SpawnShell(id),
-                Action::Write(id, b"ls -\n".to_vec()),
+                Action::Write(id, b"ls\n".to_vec()),
                 Action::Interrupt(id)
             ]
         );
-        d.terminal_exited(id, "terminado");
-        // Closing a finished terminal does not hang anything up.
-        let close = d.windows[0].close_rect();
-        click(&mut d, close.x + 4, close.y + 4);
-        assert_eq!(d.window_count(), 0);
-        assert!(d.take_actions().is_empty());
     }
 
     #[test]
-    fn windows_focus_drag_and_close() {
+    fn a_clock_tick_damages_only_the_clock() {
         let mut d = Desktop::new(1024, 768);
-        let a = d.open_terminal();
-        let b = d.open_terminal();
-        d.take_actions();
-        // Clicking the lower window brings it to the front.
-        let ra = d.windows[0].rect;
-        click(&mut d, ra.x + 2, ra.y + ra.h - 3);
-        assert_eq!(d.windows.last().unwrap().id, a);
-        // Dragging the title bar moves it.
-        let (x, y) = (ra.x + 40, ra.y + 10);
-        d.handle(Input::Move(x, y), &mut Pages);
-        d.handle(Input::Press(x, y), &mut Pages);
-        d.handle(Input::Move(x + 100, y + 50), &mut Pages);
-        d.handle(Input::Release(x + 100, y + 50), &mut Pages);
-        let moved = d.windows.last().unwrap().rect;
-        assert_eq!((moved.x, moved.y), (ra.x + 100, ra.y + 50));
-        // Close box: the running shell is hung up.
-        let close = d.windows.last().unwrap().close_rect();
-        click(&mut d, close.x + 4, close.y + 4);
-        assert_eq!(d.take_actions(), [Action::Hangup(a)]);
-        assert_eq!(d.windows[0].id, b);
+        d.set_clock("12:00");
+        d.frame();
+        d.set_clock("12:01");
+        let damage = d.frame().1;
+        let clock = d
+            .bar_items()
+            .into_iter()
+            .find(|i| i.1 == BarItem::Clock)
+            .unwrap()
+            .0;
+        assert!(damage.contains(&clock), "{damage:?}");
     }
 
+    /// The partial redraws must leave the same screen as a full one.
     #[test]
-    fn pointer_moves_redraw_only_their_rows() {
-        let mut d = Desktop::new(640, 480);
-        d.frame();
-        d.handle(Input::Move(100, 200), &mut Pages);
-        let (_, damage) = d.frame();
-        // Rows of the old pointer (240) and of the new one (200).
-        assert_eq!(damage, Some((200, 258)));
-        let (_, damage) = d.frame();
-        assert_eq!(damage, None);
+    fn damage_matches_a_full_redraw() {
+        fn check(d: &mut Desktop, shadow: &mut Vec<u8>, step: &str) {
+            let (frame, damage) = d.frame();
+            // What a host that copies only the damage has on screen.
+            for r in damage {
+                for y in r.y..r.y + r.h {
+                    let a = (y as usize * frame.width + r.x as usize) * 3;
+                    let b = a + r.w as usize * 3;
+                    shadow[a..b].copy_from_slice(&frame.pixels[a..b]);
+                }
+            }
+            let partial = d.frame.pixels.clone();
+            assert!(*shadow == partial, "host copy after {step}");
+            d.damage_all();
+            assert!(d.frame().0.pixels == partial, "frame after {step}");
+        }
+        let mut d = Desktop::new(1024, 768);
+        let mut s = alloc::vec![0; 1024 * 768 * 3];
+        check(&mut d, &mut s, "start");
+        d.open_browser(HOME, &mut Pages);
+        check(&mut d, &mut s, "browser");
+        let a = d.open_terminal();
+        check(&mut d, &mut s, "first terminal");
+        let b = d.open_terminal();
+        check(&mut d, &mut s, "second terminal");
+        for i in 0..30 {
+            d.terminal_output(a, format!("oculta {i}\r\n").as_bytes());
+            d.terminal_output(b, format!("línea {i}\r\n").as_bytes());
+            check(&mut d, &mut s, "output");
+        }
+        d.handle(Input::Key(Key::Char('x')), &mut Pages);
+        check(&mut d, &mut s, "type");
+        d.handle(Input::Key(Key::Backspace), &mut Pages);
+        check(&mut d, &mut s, "backspace");
+        d.handle(Input::Key(Key::PageUp), &mut Pages);
+        check(&mut d, &mut s, "scrollback");
+        d.set_clock("12:00");
+        check(&mut d, &mut s, "clock");
+        d.set_clock("12:01");
+        check(&mut d, &mut s, "clock tick");
+        d.run(Command::Float, &mut Pages);
+        check(&mut d, &mut s, "float");
+        let r = d.windows.last().unwrap().rect;
+        d.handle(Input::Move(r.x + 40, r.y + 10), &mut Pages);
+        d.handle(Input::Press(r.x + 40, r.y + 10), &mut Pages);
+        for (x, y) in [(400, 300), (1023, 767), (0, 0)] {
+            d.handle(Input::Move(x, y), &mut Pages);
+            check(&mut d, &mut s, "drag");
+        }
+        d.handle(Input::Release(0, 0), &mut Pages);
+        let below = d.windows[0].rect;
+        click(&mut d, below.x + 2, below.y + 200);
+        check(&mut d, &mut s, "focus");
+        for key in "g iron://demo".chars().filter(|c| *c != ' ') {
+            d.handle(Input::Key(Key::Char(key)), &mut Pages);
+        }
+        check(&mut d, &mut s, "address");
+        d.handle(Input::Key(Key::Enter), &mut Pages);
+        check(&mut d, &mut s, "page");
+        d.handle(Input::Key(Key::Char('q')), &mut Pages);
+        check(&mut d, &mut s, "close");
+        while d.window_count() > 0 {
+            d.close(0);
+            check(&mut d, &mut s, "close all");
+        }
     }
 
     #[test]
