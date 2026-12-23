@@ -1004,7 +1004,7 @@ pub struct Browser {
     pub url: String,
     pub page: TextPage,
     /// Parsed document and form state of the current page.
-    dom: Document,
+    pub dom: Document,
     pub forms: Vec<Form>,
     html: String,
     pub security: String,
