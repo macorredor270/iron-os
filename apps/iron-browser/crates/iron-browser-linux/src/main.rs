@@ -125,6 +125,9 @@ fn main() -> ExitCode {
             gui.status(),
             start.elapsed().as_millis()
         );
+        if args.iter().any(|a| a == "--dump-dom") {
+            print!("{}", gui.browser.dom.dump());
+        }
         if dump_scripts {
             let report = &gui.browser.script_report;
             eprintln!(

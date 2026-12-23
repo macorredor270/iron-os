@@ -53,11 +53,17 @@ pub(crate) struct Host {
 /// The document as it is laid out, for scripts that measure it.
 struct Geometry {
     of: (u64, i32, i32),
+    /// The document as it is shown.
+    dom: Document,
+    styles: StyleMap,
+    laid: Option<Laid>,
+}
+
+struct Laid {
     height: i32,
     /// Border and padding boxes by node, in document coordinates.
     boxes: BTreeMap<usize, (Rect, Rect)>,
     areas: Vec<(NodeId, Rect)>,
-    styles: StyleMap,
 }
 
 /// Layouts one task may force before it gets the last one again.
@@ -942,7 +948,10 @@ fn write_attribute(engine: &mut Engine, id: NodeId, name: &str, value: Option<&s
     let Some(old) = dom.element(id).map(|e| e.attr(name).map(String::from)) else {
         return;
     };
-    if let NodeKind::Element(element) = &mut dom.node_mut(id).kind {
+    // Writing the same value again changes nothing to lay out.
+    if old.as_deref() != value
+        && let NodeKind::Element(element) = &mut dom.node_mut(id).kind
+    {
         let at = element.attributes.iter().position(|a| a.name == name);
         match (at, value) {
             (Some(at), Some(value)) => element.attributes[at].value = String::from(value),
@@ -953,8 +962,11 @@ fn write_attribute(engine: &mut Engine, id: NodeId, name: &str, value: Option<&s
             (Some(at), None) => {
                 element.attributes.remove(at);
             }
-            (None, None) => return,
+            (None, None) => {}
         }
+    }
+    if old.is_none() && value.is_none() {
+        return;
     }
     mutated(engine, "attributes", id, &[], &[], Some(name), old);
 }
@@ -1165,13 +1177,13 @@ fn view_of(engine: &Engine) -> View {
         .unwrap_or_default()
 }
 
-/// The laid-out document, made again if it changed since the last time.
-fn geometry(engine: &mut Engine) -> Option<&Geometry> {
+/// The document with its styles, made again if it changed since the last time.
+fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
     let host = engine.host_mut::<Host>()?;
     let of = (host.dom.version(), host.view.width, host.view.height);
     let fresh = host.geometry.as_ref().is_some_and(|g| g.of == of);
     if fresh || (host.geometry.is_some() && host.layouts >= MAX_LAYOUTS) {
-        return host.geometry.as_ref();
+        return host.geometry.as_mut();
     }
     host.layouts += 1;
     // As it is shown: controls are drawn as widgets and shadow trees in place.
@@ -1186,26 +1198,60 @@ fn geometry(engine: &mut Engine) -> Option<&Geometry> {
     }
     let (_, [agent, author]) = host.sheets.as_ref()?;
     let author = core::slice::from_ref(author);
-    let (width, height) = (host.view.width, host.view.height);
+    let styles = iron_css::cascade_with(&dom, agent, author, of.1, of.2);
+    host.geometry = Some(Geometry {
+        of,
+        dom,
+        styles,
+        laid: None,
+    });
+    // `@container` asks for the sizes of boxes.
+    if host.geometry.as_ref()?.styles.uses_containers() {
+        lay_out(host);
+    }
+    host.geometry.as_mut()
+}
+
+/// Lays out what [`styled`] left.
+fn lay_out(host: &mut Host) -> Option<()> {
+    let geometry = host.geometry.as_mut()?;
+    let (_, width, height) = geometry.of;
+    let dom = &geometry.dom;
     // shortcut: images are not loaded yet when scripts run, so one without
     // `width` and `height` measures nothing.
     let images = &iron_layout::no_images;
-    let (styles, layout) =
-        crate::lay_out(&dom, agent, author, (width, height), images, &host.fonts);
+    let layout = if geometry.styles.uses_containers() {
+        let (_, [agent, author]) = host.sheets.as_ref()?;
+        let author = core::slice::from_ref(author);
+        let (styles, layout) =
+            crate::lay_out(dom, agent, author, (width, height), images, &host.fonts);
+        geometry.styles = styles;
+        layout
+    } else {
+        let face = iron_layout::Face::Sans;
+        let size = (width, height);
+        iron_layout::layout_fonts(dom, &geometry.styles, size, images, face, &host.fonts)
+    };
     let mut boxes = BTreeMap::new();
     if let Some(root) = &layout.root {
         collect_boxes(root, &mut boxes);
         let own: Vec<usize> = boxes.keys().copied().collect();
-        collect_inline(&dom, root, &own, &mut boxes);
+        collect_inline(dom, root, &own, &mut boxes);
     }
-    host.geometry = Some(Geometry {
-        of,
+    geometry.laid = Some(Laid {
         height: layout.height,
         boxes,
         areas: layout.box_areas(),
-        styles,
     });
-    host.geometry.as_ref()
+    Some(())
+}
+
+/// The boxes of the document as it is now.
+fn geometry(engine: &mut Engine) -> Option<&Laid> {
+    if styled(engine)?.laid.is_none() {
+        lay_out(engine.host_mut::<Host>()?);
+    }
+    engine.host::<Host>()?.geometry.as_ref()?.laid.as_ref()
 }
 
 fn collect_boxes(b: &LayoutBox, out: &mut BTreeMap<usize, (Rect, Rect)>) {
@@ -1317,12 +1363,18 @@ pub(crate) fn flatten_shadows(dom: &mut Document) {
 
 fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
     use iron_css::{Align, Display, Position, TextAlign, WhiteSpace};
-    let geometry = geometry(engine)?;
+    // Only these depend on the boxes.
+    let measured = ["margin-", "padding-"].iter().any(|n| name.starts_with(n))
+        || matches!(name, "width" | "height");
+    let area = match measured {
+        true => geometry(engine)?.boxes.get(&id.0).copied(),
+        false => None,
+    };
+    let geometry = styled(engine)?;
     if name.starts_with("--") {
         return geometry.styles.custom_property(id, name).map(String::from);
     }
     let style = geometry.styles.get(id)?;
-    let area = geometry.boxes.get(&id.0).copied();
     let px = |n: i32| format!("{n}px");
     let color = |c: iron_css::Color| match c.a {
         255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),
@@ -1415,9 +1467,21 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
         "color" => Some(color(style.color)),
         "background-color" => Some(color(style.background)),
         "font-size" => Some(px(style.font_size)),
-        "font-weight" => text(if style.bold { "700" } else { "400" }),
-        "font-family" => text("sans-serif"),
-        "font-style" => text("normal"),
+        "font-weight" => Some(format!("{}", style.weight)),
+        "font-family" => Some(style.families.as_ref().map_or_else(
+            || String::from("sans-serif"),
+            |names| {
+                let names = names.iter().map(|n| match n.contains(' ') {
+                    true => format!("\"{n}\""),
+                    false => n.clone(),
+                });
+                names.collect::<Vec<_>>().join(", ")
+            },
+        )),
+        "font-style" => text(if style.italic { "italic" } else { "normal" }),
+        "letter-spacing" => text("normal")
+            .filter(|_| style.letter_spacing == 0)
+            .or_else(|| Some(px(style.letter_spacing))),
         "line-height" => Some(length(style.line_height, None, "normal")),
         "width" => {
             let border = area.map_or(0, |(b, _)| b.w);
