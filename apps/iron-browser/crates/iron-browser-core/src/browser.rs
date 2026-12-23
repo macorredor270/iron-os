@@ -907,7 +907,8 @@ impl Browser {
                     Target::File(p) => format!("file://{p}"),
                     _ => continue,
                 };
-                if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == key) {
+                let slot = partitioned(&self.url, &key);
+                if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == slot) {
                     cached.clone()
                 } else {
                     let data = if let Some(path) = key.strip_prefix("file://") {
@@ -926,7 +927,7 @@ impl Browser {
                     if self.image_cache.len() == IMAGE_CACHE {
                         self.image_cache.remove(0);
                     }
-                    self.image_cache.push((key, image.clone()));
+                    self.image_cache.push((slot, image.clone()));
                     image
                 }
             };
@@ -956,11 +957,12 @@ impl Browser {
             image.width,
             image.height
         );
-        self.image_cache.retain(|(u, _)| u != url);
+        let slot = partitioned(url, url);
+        self.image_cache.retain(|(u, _)| *u != slot);
         if self.image_cache.len() == IMAGE_CACHE {
             self.image_cache.remove(0);
         }
-        self.image_cache.push((String::from(url), Some(image)));
+        self.image_cache.push((slot, Some(image)));
         Some(format!(
             "<title>{t}</title><body style='margin: 8px'><img src=\"{u}\" alt=\"{t}\"></body>",
             t = escape_html(&title),
@@ -993,7 +995,8 @@ impl Browser {
                 Target::File(p) => format!("file://{p}"),
                 _ => continue,
             };
-            let css = if let Some((_, css)) = self.css_cache.iter().find(|(u, _)| *u == key) {
+            let slot = partitioned(page, &key);
+            let css = if let Some((_, css)) = self.css_cache.iter().find(|(u, _)| *u == slot) {
                 css.clone()
             } else {
                 let css = match target {
@@ -1018,7 +1021,7 @@ impl Browser {
                 if self.css_cache.len() == CSS_CACHE {
                     self.css_cache.remove(0);
                 }
-                self.css_cache.push((key, css.clone()));
+                self.css_cache.push((slot, css.clone()));
                 css
             };
             total += css.len();
@@ -1620,6 +1623,13 @@ fn resolve_href_display(base: &str, href: &str) -> String {
     }
 }
 
+/// The cache key of `resource` as used by `page`: one site cannot tell what
+/// another has already loaded.
+fn partitioned(page: &str, resource: &str) -> String {
+    let site = Url::parse(page).map_or_else(String::new, |u| u.origin());
+    format!("{site} {resource}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2102,5 +2112,18 @@ mod tests {
         assert!(b.screen().contains("Ir a / buscar: x_"));
         keys(&mut b, &mut l, &[Key::Escape]);
         assert!(b.input.is_none());
+    }
+
+    #[test]
+    fn caches_are_partitioned_by_site() {
+        let resource = "https://cdn.test/a.css";
+        assert_ne!(
+            partitioned("https://one.test/x", resource),
+            partitioned("https://two.test/", resource)
+        );
+        assert_eq!(
+            partitioned("https://one.test/x", resource),
+            partitioned("https://one.test/y", resource)
+        );
     }
 }
