@@ -26,6 +26,7 @@ extern crate alloc;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_dom::{Document, ElementData, NodeId, NodeKind};
@@ -3286,6 +3287,71 @@ fn expand_viewport(value: &str, viewport: (i32, i32)) -> String {
     out
 }
 
+/// Rules that apply to the viewport, bucketed by what their rightmost
+/// compound requires, so that a node only tries the rules it could match.
+struct RuleIndex<'a> {
+    /// In cascade order: the position is the rule's order.
+    rules: Vec<(Level, &'a Rule)>,
+    /// Keyed by (0, id), (1, class) or (2, tag).
+    buckets: BTreeMap<(u8, &'a str), Vec<usize>>,
+    anything: Vec<usize>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn new(sheets: impl Iterator<Item = (Level, &'a Stylesheet)>, viewport: (i32, i32)) -> Self {
+        let mut index = RuleIndex {
+            rules: Vec::new(),
+            buckets: BTreeMap::new(),
+            anything: Vec::new(),
+        };
+        for (level, sheet) in sheets {
+            for rule in &sheet.rules {
+                if !rule.media.is_empty()
+                    && !rule
+                        .media
+                        .iter()
+                        .any(|query| query.matches(viewport.0, viewport.1))
+                {
+                    continue;
+                }
+                let at = index.rules.len();
+                index.rules.push((level, rule));
+                for selector in &rule.selectors {
+                    let key = selector.parts.first().and_then(|(_, c)| {
+                        let id = c.id.as_deref().map(|id| (0, id));
+                        let class = c.classes.first().map(|class| (1, class.as_str()));
+                        id.or(class).or(c.tag.as_deref().map(|tag| (2, tag)))
+                    });
+                    let bucket = match key {
+                        Some(key) => index.buckets.entry(key).or_default(),
+                        None => &mut index.anything,
+                    };
+                    bucket.push(at);
+                }
+            }
+        }
+        index
+    }
+
+    /// Positions of the rules `element` could match, in order.
+    fn candidates(&self, element: &ElementData) -> Vec<usize> {
+        let mut out = self.anything.clone();
+        let id = element.id().map(|id| (0, id));
+        let keys = id
+            .into_iter()
+            .chain(element.classes().map(|class| (1, class)))
+            .chain(core::iter::once((2, element.tag.as_str())));
+        for key in keys {
+            if let Some(bucket) = self.buckets.get(&key) {
+                out.extend_from_slice(bucket);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 /// Applies one declaration, substituting CSS custom properties first.
 fn apply_declaration(
     style: &mut ComputedStyle,
@@ -3342,7 +3408,11 @@ pub fn cascade_with(
 ) -> StyleMap {
     let mut styles: Vec<Option<ComputedStyle>> = alloc::vec![None; doc.len()];
     // Inherited custom properties per node, in cascade order (later wins).
-    let mut custom: Vec<Vec<(String, String)>> = alloc::vec![Vec::new(); doc.len()];
+    // Shared with the parent unless a node defines properties of its own.
+    let mut custom: Vec<Rc<Vec<(String, String)>>> = alloc::vec![Rc::default(); doc.len()];
+    let sheets = core::iter::once((Level::UserAgent, user_agent))
+        .chain(author.iter().map(|s| (Level::Author, s)));
+    let index = RuleIndex::new(sheets, (width, height));
     let mut pseudo = BTreeMap::new();
     for node in doc.descendants(Document::ROOT) {
         let Some(element) = doc.element(node) else {
@@ -3356,41 +3426,32 @@ pub fn cascade_with(
         let mut matched: Vec<((Level, u32, Specificity, usize), &Declaration)> = Vec::new();
         let mut generated: [Vec<((Level, u32, Specificity, usize), &Declaration)>; 2] =
             [Vec::new(), Vec::new()];
-        let mut order = 0usize;
-        let sheets = core::iter::once((Level::UserAgent, user_agent))
-            .chain(author.iter().map(|s| (Level::Author, s)));
-        for (level, sheet) in sheets {
-            for rule in &sheet.rules {
-                if !rule.media.is_empty()
-                    && !rule.media.iter().any(|query| query.matches(width, height))
-                {
-                    continue;
-                }
-                order += 1;
-                for target in [None, Some(false), Some(true)] {
-                    let best = rule
-                        .selectors
-                        .iter()
-                        .filter(|s| s.pseudo == target && s.matches(doc, node))
-                        .map(Selector::specificity)
-                        .max();
-                    let Some(spec) = best else { continue };
-                    let list = match target {
-                        None => &mut matched,
-                        Some(after) => &mut generated[usize::from(after)],
+        for order in index.candidates(element) {
+            let (level, rule) = index.rules[order];
+            for target in [None, Some(false), Some(true)] {
+                let best = rule
+                    .selectors
+                    .iter()
+                    .filter(|s| s.pseudo == target && s.matches(doc, node))
+                    .map(Selector::specificity)
+                    .max();
+                let Some(spec) = best else { continue };
+                let list = match target {
+                    None => &mut matched,
+                    Some(after) => &mut generated[usize::from(after)],
+                };
+                for d in &rule.declarations {
+                    // Important declarations reverse the layer order.
+                    let (lvl, layer) = if d.important && level == Level::Author {
+                        (Level::AuthorImportant, u32::MAX - rule.layer)
+                    } else {
+                        (level, rule.layer)
                     };
-                    for d in &rule.declarations {
-                        // Important declarations reverse the layer order.
-                        let (lvl, layer) = if d.important && level == Level::Author {
-                            (Level::AuthorImportant, u32::MAX - rule.layer)
-                        } else {
-                            (level, rule.layer)
-                        };
-                        list.push(((lvl, layer, spec, order), d));
-                    }
+                    list.push(((lvl, layer, spec, order), d));
                 }
             }
         }
+        let mut order = index.rules.len();
         let hints = presentational_hints(doc, node);
         for d in &hints {
             order += 1;
@@ -3416,6 +3477,7 @@ pub fn cascade_with(
             .cloned()
             .unwrap_or_default();
         for (_, d) in matched.iter().filter(|(_, d)| d.name.starts_with("--")) {
+            let vars = Rc::make_mut(&mut vars);
             let value = if d.value.contains("var(") {
                 match substitute_vars(&d.value, &vars, 0) {
                     Some(value) => value,
