@@ -314,7 +314,12 @@ impl Painter<'_> {
             }
             if !same {
                 let dashes = b.style.border.map(|s| s.dash);
-                push_ring(list, bb, radius, widths, [0, 1, 2, 3].map(color), dashes);
+                let colors = [0, 1, 2, 3].map(color);
+                if radius == [0; 4] && dashes == [0; 4] {
+                    push_mitred(list, bb, widths, colors);
+                } else {
+                    push_ring(list, bb, radius, widths, colors, dashes);
+                }
             }
         } else {
             push_rect(list, bb, fill);
@@ -337,8 +342,14 @@ impl Painter<'_> {
                 },
                 Rect { w: e.left, ..bb },
             ];
-            for (i, side) in sides.into_iter().enumerate() {
-                push_side(list, side, color(i), b.style.border[i].dash, i % 2 == 0);
+            let drawn = || (0..4).filter(|&i| widths[i] > 0);
+            let mixed = drawn().any(|i| drawn().any(|j| color(i) != color(j)));
+            if mixed && drawn().all(|i| b.style.border[i].dash == 0) {
+                push_mitred(list, bb, widths, [0, 1, 2, 3].map(color));
+            } else {
+                for (i, side) in sides.into_iter().enumerate() {
+                    push_side(list, side, color(i), b.style.border[i].dash, i % 2 == 0);
+                }
             }
         }
         for shadow in shadows.iter().rev().filter(|s| s.inset) {
@@ -464,6 +475,58 @@ fn push_inset(
 
 /// A rounded border whose sides differ: each is the ring of its own width and
 /// colour, seen through the band of that side, in pieces when dashed.
+/// Square borders whose sides differ: each meets the next along the
+/// diagonal of their corner, antialiased, which also draws the triangles of
+/// boxes without content.
+fn push_mitred(list: &mut Vec<DisplayItem>, bb: Rect, widths: [i32; 4], colors: [Color; 4]) {
+    let [top, right, bottom, left] = widths.map(|w| w.max(0));
+    let top = top.min(bb.h);
+    let bottom = bottom.min(bb.h - top);
+    let mut fill = |x: i32, y: i32, w: i32, h: i32, color: Color| {
+        if w > 0 && h > 0 && !color.is_transparent() {
+            push_rect(list, Rect { x, y, w, h }, color);
+        }
+    };
+    fill(bb.x, bb.y + top, left, bb.h - top - bottom, colors[3]);
+    let far = bb.x + bb.w - right;
+    fill(far, bb.y + top, right, bb.h - top - bottom, colors[1]);
+    for (side, band, from) in [(0, top, bb.y), (2, bottom, bb.y + bb.h - bottom)] {
+        for row in 0..band {
+            // How far into the corner the middle of this row is, of 256.
+            let depth = if side == 0 { row } else { band - 1 - row };
+            let at =
+                |w: i32| (i64::from(w) * i64::from(2 * depth + 1) * 128 / i64::from(band)) as i32;
+            let (a, b) = (at(left), (bb.w * 256 - at(right)).max(at(left)));
+            let y = from + row;
+            let mut x = 0;
+            // The two diagonals cut the row; the pixel on a cut is shared.
+            for (cut, before, after) in [(a, colors[3], colors[side]), (b, colors[side], colors[1])]
+            {
+                let whole = (cut / 256).clamp(x, bb.w);
+                fill(bb.x + x, y, whole - x, 1, before);
+                x = whole;
+                if cut % 256 != 0 && x < bb.w {
+                    fill(bb.x + x, y, 1, 1, mix(before, after, cut % 256));
+                    x += 1;
+                }
+            }
+            fill(bb.x + x, y, bb.w - x, 1, colors[1]);
+        }
+    }
+}
+
+/// `part` of 256 of `a` and the rest of `b`.
+fn mix(a: Color, b: Color, part: i32) -> Color {
+    let (wa, wb) = (i32::from(a.a) * part, i32::from(b.a) * (256 - part));
+    let channel = |x: u8, y: u8| ((i32::from(x) * wa + i32::from(y) * wb) / (wa + wb).max(1)) as u8;
+    Color {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: ((wa + wb) / 256) as u8,
+    }
+}
+
 fn push_ring(
     list: &mut Vec<DisplayItem>,
     bb: Rect,
