@@ -6,6 +6,7 @@ All notable changes to IRON OS. Dates are UTC.
 
 ### Security
 
+- Networking: the HTTP cache and TLS tickets are partitioned by the top-level page, TLS 1.3 HelloRetryRequest, send timeouts, and the state behind a JavaScript `WebSocket` (not yet bound to scripts).
 - Networking: TLS 1.3 session resumption (PSK with ECDHE, no early data), iPAddress certificate names, DNS cache, `Expires` in the HTTP cache (now used only when the page's origin is set) and non-blocking WebSocket receive.
 - Networking: IPv6 literal URLs, in-memory HTTP cache with revalidation, IPv4 fragment reassembly and a WebSocket client library (not yet exposed to scripts).
 - Network hardening: CA `pathLen`/`keyCertSign` checks, truncated TLS/HTTP responses rejected, public-suffix cookie domains refused, bounded ARP table, SYN backlog eviction, RFC 5961 RST checks and CSPRNG initial sequence numbers.
