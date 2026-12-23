@@ -29,6 +29,8 @@ pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
     lines: Vec<Vec<char>>,
+    /// Lines that go on in the next one because they reached the width.
+    soft: Vec<bool>,
     col: usize,
     /// Line being typed (not yet sent).
     pub input: String,
@@ -47,6 +49,7 @@ impl Terminal {
             cols: cols.max(10),
             rows: rows.max(3),
             lines: alloc::vec![Vec::new()],
+            soft: alloc::vec![false],
             col: 0,
             input: String::new(),
             scroll: 0,
@@ -59,14 +62,78 @@ impl Terminal {
 
     fn new_line(&mut self) {
         self.lines.push(Vec::new());
+        self.soft.push(false);
         if self.lines.len() > SCROLLBACK {
             self.lines.remove(0);
+            self.soft.remove(0);
         }
         self.col = 0;
     }
 
+    /// Changes the size, wrapping the lines again at the new width.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.max(10), rows.max(3));
+        self.rows = rows;
+        self.scroll = 0;
+        if cols == self.cols {
+            return;
+        }
+        self.cols = cols;
+        let mut joined: Vec<Vec<char>> = Vec::new();
+        let mut open = false;
+        let mut cursor = 0;
+        let count = self.lines.len();
+        for (i, (mut line, soft)) in core::mem::take(&mut self.lines)
+            .into_iter()
+            .zip(core::mem::take(&mut self.soft))
+            .enumerate()
+        {
+            if i + 1 == count {
+                cursor = self.col
+                    + if open {
+                        joined.last().map_or(0, Vec::len)
+                    } else {
+                        0
+                    };
+            }
+            match joined.last_mut() {
+                Some(last) if open => last.append(&mut line),
+                _ => joined.push(line),
+            }
+            open = soft;
+        }
+        let logical = joined.len();
+        for (i, line) in joined.into_iter().enumerate() {
+            let start = self.lines.len();
+            if line.is_empty() {
+                self.lines.push(Vec::new());
+            }
+            self.lines.extend(line.chunks(cols).map(<[char]>::to_vec));
+            self.soft.resize(self.lines.len(), true);
+            if let Some(last) = self.soft.last_mut() {
+                *last = false;
+            }
+            if i + 1 == logical {
+                // The cursor stays on the same character of the last line.
+                let row = (cursor / cols).min(self.lines.len() - 1 - start);
+                self.col = (cursor - row * cols).min(cols);
+                for soft in &mut self.soft[start + row..] {
+                    *soft = false;
+                }
+                self.lines.truncate(start + row + 1);
+                self.soft.truncate(start + row + 1);
+            }
+        }
+        let extra = self.lines.len().saturating_sub(SCROLLBACK);
+        self.lines.drain(..extra);
+        self.soft.drain(..extra);
+    }
+
     fn put(&mut self, c: char) {
         if self.col >= self.cols {
+            if let Some(soft) = self.soft.last_mut() {
+                *soft = true;
+            }
             self.new_line();
         }
         let line = self.lines.last_mut().expect("at least one line");
@@ -90,6 +157,8 @@ impl Terminal {
             b'J' if first >= 2 => {
                 self.lines.clear();
                 self.lines.push(Vec::new());
+                self.soft.clear();
+                self.soft.push(false);
                 self.col = 0;
             }
             // Erase to the end of the line.
@@ -248,6 +317,22 @@ mod tests {
         let (rows, cursor) = t.view();
         assert_eq!(rows, ["iron / $ ls", "a       b", "ñandú", ""]);
         assert_eq!(cursor, Some((0, 3)));
+    }
+
+    #[test]
+    fn resizing_wraps_the_lines_again() {
+        let mut t = Terminal::new(20, 4);
+        t.feed(b"0123456789abcde\nfin$ ");
+        t.resize(10, 4);
+        assert_eq!(t.view().0, ["0123456789", "abcde", "fin$ "]);
+        t.resize(20, 4);
+        assert_eq!(
+            t.view(),
+            (
+                alloc::vec!["0123456789abcde".into(), "fin$ ".into()],
+                Some((5, 1))
+            )
+        );
     }
 
     #[test]

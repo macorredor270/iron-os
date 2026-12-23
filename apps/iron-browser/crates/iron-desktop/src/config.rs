@@ -1,6 +1,7 @@
 //! `/etc/iron/desktop.conf`: ini style. A missing key or a bad value keeps
 //! the default of that key, so a broken file never stops the desktop.
 
+use crate::keys::{ALT, SHIFT, SUPER};
 use alloc::vec::Vec;
 use iron_layout::Color;
 
@@ -36,13 +37,13 @@ pub enum Command {
     MoveTo(usize),
 }
 
-/// The key of a shortcut: Ctrl plus a letter (its control byte), or a
-/// character typed after the leader.
+/// The key of a shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chord {
     Ctrl(u8),
     After(char),
-    Enter,
+    /// Super or Alt (and Shift), see [`crate::keys`]; Enter is `'\r'`.
+    Mod(u8, char),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,21 +85,29 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         use Module::*;
-        let mut keys = alloc::vec![
-            (Command::Terminal, Chord::Enter),
-            (Command::Browser, Chord::After('n')),
-            (Command::Images, Chord::After('i')),
-            (Command::Close, Chord::After('q')),
-            (Command::Next, Chord::After('j')),
-            (Command::Previous, Chord::After('k')),
-            (Command::Fullscreen, Chord::After('f')),
-            (Command::Float, Chord::After(' ')),
-            (Command::Minimize, Chord::After('m')),
-        ];
-        for (n, key) in ['u', 'o', 'p', 'y'].into_iter().enumerate() {
+        // Super chords, and the same key after the leader as a fallback.
+        let mut keys = Vec::new();
+        let mut bind = |command, key: char, mods: u8, after: char| {
+            keys.push((command, Chord::Mod(mods, key)));
+            keys.push((command, Chord::After(after)));
+        };
+        bind(Command::Terminal, '\r', SUPER, '\r');
+        for (command, key) in [
+            (Command::Browser, 'n'),
+            (Command::Images, 'i'),
+            (Command::Close, 'q'),
+            (Command::Next, 'j'),
+            (Command::Previous, 'k'),
+            (Command::Fullscreen, 'f'),
+            (Command::Float, ' '),
+            (Command::Minimize, 'm'),
+        ] {
+            bind(command, key, SUPER, key);
+        }
+        for (n, after) in ['u', 'o', 'p', 'y'].into_iter().enumerate() {
             let digit = char::from(b'1' + n as u8);
-            keys.push((Command::Workspace(n), Chord::After(digit)));
-            keys.push((Command::MoveTo(n), Chord::After(key)));
+            bind(Command::Workspace(n), digit, SUPER, digit);
+            bind(Command::MoveTo(n), digit, SUPER | SHIFT, after);
         }
         Config {
             taskbar_on: true,
@@ -189,13 +198,40 @@ fn control(value: &str) -> Option<u8> {
     }
 }
 
-fn chord(value: &str) -> Option<Chord> {
+/// `enter`, `espacio` or one character.
+fn key_name(value: &str) -> Option<char> {
     let mut chars = value.chars();
     match (value, chars.next(), chars.next()) {
-        ("enter", ..) => Some(Chord::Enter),
-        ("espacio", ..) => Some(Chord::After(' ')),
-        (_, Some(c), None) => Some(Chord::After(c)),
-        _ => control(value).map(Chord::Ctrl),
+        ("enter", ..) => Some('\r'),
+        ("espacio", ..) => Some(' '),
+        (_, Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+/// `super+shift+1`, `alt+enter`, `ctrl-x`, or a key typed after the leader.
+fn chord(value: &str) -> Option<Chord> {
+    if let Some(byte) = control(value) {
+        return Some(Chord::Ctrl(byte));
+    }
+    let (mut mods, mut rest) = (0, value);
+    while let Some((name, after)) = rest.split_once('+')
+        && !after.is_empty()
+    {
+        mods |= match name {
+            "super" => SUPER,
+            "alt" => ALT,
+            "shift" => SHIFT,
+            _ => return None,
+        };
+        rest = after;
+    }
+    let key = key_name(rest)?;
+    match mods {
+        0 => Some(Chord::After(key)),
+        // Shift alone is just typing.
+        SHIFT => None,
+        _ => Some(Chord::Mod(mods, key)),
     }
 }
 
@@ -296,10 +332,11 @@ impl Config {
                 }
             }
             ("atajos", _) => {
-                if let (Some(cmd), Some(new)) = (command(key), chord(value))
-                    && let Some(entry) = self.keys.iter_mut().find(|(c, _)| *c == cmd)
-                {
-                    entry.1 = new;
+                // A comma separated list; it replaces the command's keys.
+                let list: Option<Vec<Chord>> = value.split(',').map(|v| chord(v.trim())).collect();
+                if let (Some(cmd), Some(list)) = (command(key), list) {
+                    self.keys.retain(|(c, _)| *c != cmd);
+                    self.keys.extend(list.into_iter().map(|k| (cmd, k)));
                 }
             }
             _ => {}
@@ -314,7 +351,13 @@ mod tests {
     #[test]
     fn shipped_file_is_the_default() {
         let text = include_str!("../../../../../userland/rootfs/etc/iron/desktop.conf");
-        assert_eq!(Config::parse(text), Config::default());
+        let mut parsed = Config::parse(text);
+        let mut default = Config::default();
+        // The file lists the commands in its own order.
+        for c in [&mut parsed, &mut default] {
+            c.keys.sort_by_key(|k| alloc::format!("{k:?}"));
+        }
+        assert_eq!(parsed, default);
     }
 
     #[test]
@@ -334,5 +377,7 @@ mod tests {
         assert!(c.waybar.center.is_empty());
         assert_eq!(c.leader, d.leader);
         assert!(c.keys.contains(&(Command::Close, Chord::Ctrl(23))));
+        assert_eq!(chord("super+shift+1"), Some(Chord::Mod(SUPER | SHIFT, '1')));
+        assert_eq!(chord("super+f9"), None);
     }
 }

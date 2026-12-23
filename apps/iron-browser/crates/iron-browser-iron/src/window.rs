@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use iron_browser_core::browser::KeyDecoder;
 use iron_browser_core::gui::{Event, Gui};
 use iron_browser_core::paint::Canvas;
+use iron_desktop::keys::{Chords, SUPER};
 use iron_rt::sys;
 
 #[cfg(target_arch = "x86_64")]
@@ -200,6 +201,7 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
     gui.handle(Event::Move(px, py), loader);
     screen.show(&mut gui);
     let mut decoder = KeyDecoder::new();
+    let mut chords = Chords::default();
     let mut buttons = 0u8;
     loop {
         let mut fds = [
@@ -223,10 +225,21 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
             match sys::read(0, &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    let mut plain = Vec::new();
                     for &b in &buf[..n] {
-                        if let Some(key) = decoder.feed(b) {
-                            events.push(Event::Key(key));
+                        // With the screen open the console reports Alt
+                        // chords apart: here they just type the character.
+                        if let Some((mods, c)) = chords.feed(b, &mut plain)
+                            && mods & SUPER == 0
+                        {
+                            plain.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                         }
+                        for &b in &plain {
+                            if let Some(key) = decoder.feed(b) {
+                                events.push(Event::Key(key));
+                            }
+                        }
+                        plain.clear();
                     }
                 }
             }

@@ -13,6 +13,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use iron_browser_core::browser::{KeyDecoder, Loader};
 use iron_desktop::config::Config;
+use iron_desktop::keys::Chords;
+use iron_desktop::stats;
 use iron_desktop::{Action, Desktop, Input};
 use iron_rt::sys;
 
@@ -22,6 +24,7 @@ use crate::window::Screen;
 const SIGINT: usize = 2;
 const SIGHUP: usize = 1;
 const CLOCK_REALTIME: usize = 0;
+const CLOCK_MONOTONIC: usize = 1;
 /// termios local flags the window replaces with its own edit line.
 const ECHO_FLAGS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0040; // ECHO ECHOE ECHOK ECHONL
 /// Interrupt character (VINTR) written to the master for Ctrl-C.
@@ -39,6 +42,8 @@ struct Shell {
     output: usize,
     /// Runs on a PTY (Ctrl-C goes through the line discipline).
     pty: bool,
+    /// Columns and rows the PTY was told.
+    size: (u16, u16),
 }
 
 impl Shell {
@@ -110,6 +115,7 @@ fn spawn_on_pty(window: u32) -> Result<Shell, String> {
         input: Some(master),
         output: master,
         pty: true,
+        size: (0, 0),
     })
 }
 
@@ -157,7 +163,31 @@ fn spawn_on_pipes(window: u32) -> Result<Shell, String> {
         input: Some(in_w),
         output: out_r,
         pty: false,
+        size: (0, 0),
     })
+}
+
+/// Tells the PTY the size of its window; the kernel then sends SIGWINCH.
+fn set_size(s: &mut Shell, size: (u16, u16)) {
+    if s.pty && s.size != size {
+        let winsize = [size.1, size.0, 0, 0];
+        if sys::ioctl(s.output, sys::TIOCSWINSZ, winsize.as_ptr() as usize).is_ok() {
+            s.size = size;
+        }
+    }
+}
+
+/// CPU and memory percentages; `None` when the file is missing or odd.
+fn sample(loader: &mut VfsLoader, ticks: &mut Option<(u64, u64)>) -> (Option<u8>, Option<u8>) {
+    let mut read = |path| {
+        let bytes = loader.load(path).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let now = read("/proc/stat").and_then(|t| stats::cpu_ticks(&t));
+    let cpu = now.map(|n| stats::cpu_percent(ticks.unwrap_or((0, 0)), n));
+    *ticks = now;
+    let memory = read("/proc/meminfo").and_then(|t| stats::memory_percent(&t));
+    (cpu, memory)
 }
 
 /// "HH:MM UTC" from the kernel wall clock (empty without an RTC).
@@ -192,6 +222,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     // Hung-up shells still to be reaped.
     let mut zombies: Vec<isize> = Vec::new();
     let mut decoder = KeyDecoder::new();
+    let mut chords = Chords::default();
+    let mut ticks = None;
+    let mut sampled = None;
     let (mut px, mut py) = (w / 2, h / 2);
     let mut buttons = 0u8;
     let mut running = true;
@@ -230,7 +263,19 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         if fds[0].revents != 0 {
             let mut buf = [0u8; 64];
             if let Ok(n) = sys::read(0, &mut buf) {
-                for &b in &buf[..n] {
+                let mut plain = Vec::new();
+                let mut after = Vec::new();
+                for &raw in &buf[..n] {
+                    if let Some((mods, c)) = chords.feed(raw, &mut plain) {
+                        after.push((plain.len(), Input::Chord(mods, c)));
+                    }
+                }
+                // Chords keep their place among the other keys.
+                let mut after = after.into_iter().peekable();
+                for (at, &b) in plain.iter().enumerate() {
+                    while let Some((_, chord)) = after.next_if(|c| c.0 <= at) {
+                        inputs.push(chord);
+                    }
                     // Ctrl plus a letter is a shortcut. The bytes of Ctrl-C,
                     // Backspace, Tab and Enter stay keys.
                     if matches!(b, 1..=26 if !matches!(b, 3 | 8 | 9 | 10 | 13)) {
@@ -239,6 +284,7 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                         inputs.push(Input::Key(key));
                     }
                 }
+                inputs.extend(after.map(|c| c.1));
             }
         }
         if let Some(m) = mice.filter(|_| fds[1].revents != 0) {
@@ -353,6 +399,18 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
             |&pid| !matches!(sys::waitpid(pid, sys::WNOHANG), Ok((p, _)) if p as isize == pid),
         );
         desktop.set_clock(&clock());
+        // At most once a second; `ppoll` wakes at least that often.
+        let second = sys::clock_gettime(CLOCK_MONOTONIC).map(|t| t.sec).ok();
+        if second != sampled {
+            sampled = second;
+            let (cpu, memory) = sample(loader, &mut ticks);
+            desktop.set_stats(cpu, memory);
+        }
+        for s in &mut shells {
+            if let Some(size) = desktop.terminal_size(s.window) {
+                set_size(s, size);
+            }
+        }
     }
     for mut s in shells {
         s.close();

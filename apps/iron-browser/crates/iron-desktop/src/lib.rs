@@ -13,6 +13,8 @@ extern crate alloc;
 
 pub mod config;
 mod damage;
+pub mod keys;
+pub mod stats;
 pub mod terminal;
 pub mod tiling;
 
@@ -58,6 +60,8 @@ pub enum Input {
     Wheel(i32),
     /// Ctrl plus a letter, as its control byte (1 is Ctrl-A).
     Ctrl(u8),
+    /// A key with Super or Alt ([`keys`] modifier bits and character).
+    Chord(u8, char),
 }
 
 /// Requests to the host.
@@ -156,8 +160,8 @@ impl Window {
             Content::Terminal(t) => {
                 let cols = (((r.w - 2 * TERM_PAD) / CELL_W).max(10)) as usize;
                 let rows = (((r.h - 2 * TERM_PAD) / CELL_H).max(3)) as usize;
-                if (t.cols, t.rows) != (cols, rows) {
-                    (t.cols, t.rows, t.scroll) = (cols, rows, 0);
+                if (t.cols, t.rows) != (cols.max(10), rows.max(3)) {
+                    t.resize(cols, rows);
                     self.dirty = true;
                 }
             }
@@ -312,15 +316,21 @@ enum BarItem {
     Minimize(u32),
     Close(u32),
     Clock,
+    Cpu,
+    Memory,
     Exit,
 }
 
 type Item = (Rect, BarItem, String);
 
-struct Drag {
-    id: u32,
-    dx: i32,
-    dy: i32,
+/// What the held button is doing.
+enum Drag {
+    /// Moving a floating window, grabbed at (`dx`, `dy`) from its corner.
+    Move { id: u32, dx: i32, dy: i32 },
+    /// Resizing a floating window from its bottom right.
+    Size { id: u32, dx: i32, dy: i32 },
+    /// Moving the split between the master column and the stack.
+    Split,
 }
 
 pub struct Desktop {
@@ -332,6 +342,9 @@ pub struct Desktop {
     pointer: (i32, i32),
     drag: Option<Drag>,
     clock: String,
+    /// Percent of CPU and memory in use, when the system says.
+    cpu: Option<u8>,
+    memory: Option<u8>,
     frame: Canvas,
     /// Screen rectangles to draw again.
     damage: Vec<Rect>,
@@ -402,6 +415,8 @@ impl Desktop {
             pointer: (width / 2, height / 2),
             drag: None,
             clock: String::new(),
+            cpu: None,
+            memory: None,
             frame,
             damage: Vec::new(),
             drawn: None,
@@ -568,22 +583,19 @@ impl Desktop {
         self.windows.iter().map(|w| w.title.clone()).collect()
     }
 
-    /// Shows `text` (e.g. "12:34") in the clock module.
-    pub fn set_clock(&mut self, text: &str) {
-        if self.clock == text {
-            return;
-        }
+    /// Changes what a module shows, repainting only that module unless
+    /// its neighbours moved.
+    fn relabel(&mut self, item: BarItem, change: impl FnOnce(&mut Self)) {
         let rects = |d: &Desktop| -> Vec<Rect> {
             d.bar_items()
                 .into_iter()
-                .filter(|i| i.1 == BarItem::Clock)
+                .filter(|i| i.1 == item)
                 .map(|i| i.0)
                 .collect()
         };
         let before = rects(self);
-        self.clock = String::from(text);
+        change(self);
         let after = rects(self);
-        // Same place: only the clock. Otherwise its neighbours moved.
         if before == after {
             for r in after {
                 self.damage(r);
@@ -591,6 +603,33 @@ impl Desktop {
         } else {
             self.damage_bars();
         }
+    }
+
+    /// Shows `text` (e.g. "12:34") in the clock module.
+    pub fn set_clock(&mut self, text: &str) {
+        if self.clock != text {
+            self.relabel(BarItem::Clock, |d| d.clock = String::from(text));
+        }
+    }
+
+    /// Percent of CPU and memory in use; `None` hides the module.
+    pub fn set_stats(&mut self, cpu: Option<u8>, memory: Option<u8>) {
+        if self.cpu != cpu {
+            self.relabel(BarItem::Cpu, |d| d.cpu = cpu);
+        }
+        if self.memory != memory {
+            self.relabel(BarItem::Memory, |d| d.memory = memory);
+        }
+    }
+
+    /// Columns and rows of terminal window `id`.
+    pub fn terminal_size(&self, id: u32) -> Option<(u16, u16)> {
+        self.windows.iter().find(|w| w.id == id).and_then(|w| {
+            let Content::Terminal(t) = &w.content else {
+                return None;
+            };
+            Some((t.cols as u16, t.rows as u16))
+        })
     }
 
     /// Requests made since the last call.
@@ -825,6 +864,76 @@ impl Desktop {
         }
     }
 
+    /// True between the master column and the stack.
+    fn on_split(&self, x: i32, y: i32) -> bool {
+        if self.fullscreen.is_some()
+            || self
+                .window_at(x, y)
+                .is_some_and(|i| self.floats(&self.windows[i]))
+        {
+            return false;
+        }
+        let mut tiled: Vec<&Window> = self
+            .windows
+            .iter()
+            .filter(|w| self.present(w) && !self.floats(w))
+            .collect();
+        tiled.sort_by_key(|w| w.id);
+        let area = self.area();
+        tiled.len() > 1 && {
+            let edge = tiled[0].rect.x + tiled[0].rect.w;
+            x >= edge - 3 && x < edge + self.config.gap + 3 && y >= area.y && y < area.y + area.h
+        }
+    }
+
+    fn dragged(&mut self, x: i32, y: i32) {
+        let (sw, area, border) = (self.width, self.area(), self.config.border);
+        match self.drag {
+            Some(Drag::Move { id, dx, dy }) => self.reshape(id, |r| Rect {
+                x: (x - dx).clamp(-r.w + 60, sw - 60),
+                y: (y - dy).clamp(area.y, area.y + area.h - TITLE_H),
+                ..r
+            }),
+            Some(Drag::Size { id, dx, dy }) => {
+                self.reshape(id, |r| Rect {
+                    w: (x + dx - r.x).max(160),
+                    h: (y + dy - r.y).max(TITLE_H + 2 * border + 3 * CELL_H),
+                    ..r
+                });
+                if let Some(w) = self.window_mut(id) {
+                    w.resize(border);
+                }
+            }
+            Some(Drag::Split) => {
+                let gap = self.config.gap;
+                let room = (area.w - 3 * gap).max(1);
+                let master = ((x - area.x - gap - gap / 2) * 100 / room).clamp(10, 90);
+                if master != self.config.master {
+                    self.config.master = master;
+                    self.arrange();
+                    // `arrange` ends drags: this one goes on.
+                    self.drag = Some(Drag::Split);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Changes the rectangle of floating window `id`.
+    fn reshape(&mut self, id: u32, change: impl FnOnce(Rect) -> Rect) {
+        let Some(w) = self.window_mut(id) else {
+            return;
+        };
+        let old = w.rect;
+        w.rect = change(old);
+        w.float_rect = w.rect;
+        let new = w.rect;
+        if new != old {
+            self.damage(old);
+            self.damage(new);
+        }
+    }
+
     fn window_at(&self, x: i32, y: i32) -> Option<usize> {
         self.stack()
             .into_iter()
@@ -894,6 +1003,14 @@ impl Desktop {
                 Module::Power => {
                     let label = String::from("Salir");
                     push(&mut x, button(&label), BarItem::Exit, label, 6);
+                }
+                Module::Cpu if self.cpu.is_some() => {
+                    let label = format!("CPU {:>3}%", self.cpu.unwrap_or(0));
+                    push(&mut x, button(&label), BarItem::Cpu, label, 6);
+                }
+                Module::Memory if self.memory.is_some() => {
+                    let label = format!("RAM {:>3}%", self.memory.unwrap_or(0));
+                    push(&mut x, button(&label), BarItem::Memory, label, 6);
                 }
                 // No data to show (see `Module`).
                 Module::Clock | Module::Cpu | Module::Memory | Module::Network => {}
@@ -993,7 +1110,7 @@ impl Desktop {
                     self.close(i);
                 }
             }
-            BarItem::Clock => {}
+            BarItem::Clock | BarItem::Cpu | BarItem::Memory => {}
             BarItem::Exit => self.actions.push(Action::Exit),
         }
         true
@@ -1027,21 +1144,8 @@ impl Desktop {
             Input::Move(x, y) => {
                 let (x, y) = (x.clamp(0, self.width - 1), y.clamp(0, self.height - 1));
                 self.pointer = (x, y);
-                if let Some(d) = &self.drag {
-                    let (id, dx, dy) = (d.id, d.dx, d.dy);
-                    let (sw, area) = (self.width, self.area());
-                    if let Some(w) = self.window_mut(id) {
-                        let old = w.rect;
-                        w.rect.x = (x - dx).clamp(-w.rect.w + 60, sw - 60);
-                        w.rect.y = (y - dy).clamp(area.y, area.y + area.h - TITLE_H);
-                        w.float_rect = w.rect;
-                        let new = w.rect;
-                        if new != old {
-                            self.damage(old);
-                            self.damage(new);
-                        }
-                    }
-                    return;
+                if self.drag.is_some() {
+                    return self.dragged(x, y);
                 }
                 if let Some(i) = self.window_at(x, y) {
                     let c = content_rect(self.windows[i].rect, border);
@@ -1053,6 +1157,10 @@ impl Desktop {
             Input::Press(x, y) => {
                 self.pointer = (x, y);
                 if self.bar_click(x, y, loader) {
+                    return;
+                }
+                if self.on_split(x, y) {
+                    self.drag = Some(Drag::Split);
                     return;
                 }
                 let Some(i) = self.window_at(x, y) else {
@@ -1071,10 +1179,21 @@ impl Desktop {
                 if contains(title_box(rect, border, 1), x, y) {
                     return self.minimize(id);
                 }
+                // The bottom and right edges of a floating window resize it.
+                let (right, bottom) = (rect.x + rect.w - x, rect.y + rect.h - y);
+                let grip = border.max(6);
+                if floating && self.fullscreen.is_none() && (right <= grip || bottom <= grip) {
+                    self.drag = Some(Drag::Size {
+                        id,
+                        dx: right,
+                        dy: bottom,
+                    });
+                    return;
+                }
                 if contains(title_rect(rect, border), x, y) {
                     // Tiled windows stay where the layout puts them.
                     if floating && self.fullscreen.is_none() {
-                        self.drag = Some(Drag {
+                        self.drag = Some(Drag::Move {
                             id,
                             dx: x - rect.x,
                             dy: y - rect.y,
@@ -1100,6 +1219,22 @@ impl Desktop {
                     self.browser_event(i, Event::Wheel(n), loader);
                 }
             }
+            Input::Chord(mods, c) => {
+                self.leader = false;
+                let chord = Chord::Mod(mods, c);
+                if self.config.keys.iter().any(|k| k.1 == chord) {
+                    self.shortcut(chord, loader);
+                } else if mods & keys::SUPER == 0 {
+                    // An Alt nobody bound still types its character.
+                    let c = if mods & keys::SHIFT != 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    };
+                    let key = if c == '\r' { Key::Enter } else { Key::Char(c) };
+                    self.key(key, loader);
+                }
+            }
             Input::Ctrl(byte) => {
                 if byte == self.config.leader {
                     self.leader = !self.leader;
@@ -1111,7 +1246,7 @@ impl Desktop {
             Input::Key(key) => {
                 if core::mem::take(&mut self.leader) {
                     match key {
-                        Key::Enter => self.shortcut(Chord::Enter, loader),
+                        Key::Enter => self.shortcut(Chord::After('\r'), loader),
                         Key::Char(c) => self.shortcut(Chord::After(c), loader),
                         _ => {}
                     }
@@ -1210,7 +1345,7 @@ impl Desktop {
                 }
             }
             if stack.is_empty() {
-                let hint = "Terminal (t) · Navegador (n) · Imágenes (i)";
+                let hint = "Terminal (Super+Intro) · Navegador (Super+N) · Imágenes (Super+I)";
                 c.draw_text(
                     (sw - text_width(hint)) / 2,
                     ly + lh + 24,
