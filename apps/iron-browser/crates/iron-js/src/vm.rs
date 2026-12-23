@@ -335,20 +335,9 @@ impl Engine {
 
     /// Compile and run `source` in the global scope.
     pub fn eval(&mut self, source: &str) -> Result<Value, JsError> {
-        let program = crate::parser::parse(source)?;
-        let chunk = crate::compiler::Compiler::compile_program(&program)?;
         self.steps = 0;
         self.missing.clear();
-        let env = ScopeEnv::with_tdz(chunk.n_locals as usize, None, &chunk.let_slots);
-        {
-            let mut values = env.values.borrow_mut();
-            if values.is_empty() {
-                values.push(self.global_this.clone());
-            } else {
-                values[0] = self.global_this.clone();
-            }
-        }
-        match self.execute(&Rc::new(chunk), env) {
+        match self.run_global(source) {
             Ok(value) => {
                 self.run_microtasks()?;
                 self.sweep_keeping(&value);
@@ -360,6 +349,32 @@ impl Engine {
             }
             Err(Unwind::Error(error)) => Err(error),
         }
+    }
+
+    /// The `eval` builtin: global scope, inside the running script, so no
+    /// step reset, microtasks or sweep.
+    // shortcut: always an indirect eval (no access to the caller's locals);
+    // needs compiler support if a page depends on direct eval.
+    pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
+        self.run_global(source).map_err(|unwind| match unwind {
+            Unwind::Throw(value) => JsError::new(value.to_js_string(&self.heap), 0, 0),
+            Unwind::Error(error) => error,
+        })
+    }
+
+    fn run_global(&mut self, source: &str) -> Result<Value, Unwind> {
+        let program = crate::parser::parse(source).map_err(Unwind::Error)?;
+        let chunk = crate::compiler::Compiler::compile_program(&program).map_err(Unwind::Error)?;
+        let env = ScopeEnv::with_tdz(chunk.n_locals as usize, None, &chunk.let_slots);
+        {
+            let mut values = env.values.borrow_mut();
+            if values.is_empty() {
+                values.push(self.global_this.clone());
+            } else {
+                values[0] = self.global_this.clone();
+            }
+        }
+        self.execute(&Rc::new(chunk), env)
     }
 
     /// Objects still allocated. Useful after [`Engine::collect`].

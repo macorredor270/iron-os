@@ -275,3 +275,18 @@ fn syntax_that_real_sites_use() {
         )
         .unwrap();
 }
+
+#[test]
+fn eval_runs_in_the_global_scope() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "var kept = {n: 1}; if (eval('var z = kept.n + 1; z') !== 2) throw 'value';\
+             if (z !== 2 || eval(7) !== 7) throw 'global';\
+             var ok = false; try { eval('(') } catch (e) { ok = true } if (!ok) throw 'catch';",
+        )
+        .unwrap();
+}

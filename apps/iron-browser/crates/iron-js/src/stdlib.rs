@@ -1374,6 +1374,13 @@ fn json_parse(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value
 
 // --------------------------------------------------------------- conversión
 
+fn eval(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    match args.first() {
+        Some(Value::Str(source)) => engine.eval_nested(source),
+        other => Ok(other.cloned().unwrap_or(Value::Undefined)),
+    }
+}
+
 fn parse_int(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let text = text_argument(engine, args, 0).trim().to_string();
     let radix = match args.get(1) {
@@ -4346,6 +4353,7 @@ pub fn install_stdlib(engine: &mut Engine) {
 
     // Global conversion helpers.
     for (name, function) in [
+        ("eval", eval as NativeFn),
         ("parseInt", parse_int as NativeFn),
         ("parseFloat", parse_float as NativeFn),
         ("isNaN", is_nan as NativeFn),
