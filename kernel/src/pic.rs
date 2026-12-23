@@ -167,9 +167,10 @@ pub fn enable_mouse() -> bool {
     // Everything masked while the controller is probed.
     program_mask(0xff, 0xff);
     let ok = crate::fb::x86::ps2_mouse_init();
-    // Unmask IRQ 1, 4 and, when present, IRQ 12 on the slave.
+    // Unmask IRQ 1, 4 and, when present, IRQ 12 on the slave, which only
+    // reaches the CPU through the cascade (IRQ 2).
     if ok {
-        program_mask(!((1 << 1) | (1 << 4)), !(1 << 4));
+        program_mask(!((1 << 1) | (1 << 2) | (1 << 4)), !(1 << 4));
     } else {
         program_mask(!((1 << 1) | (1 << 4)), 0xff);
     }
