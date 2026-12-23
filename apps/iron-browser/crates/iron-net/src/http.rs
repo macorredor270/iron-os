@@ -230,6 +230,8 @@ pub struct Client<P: Platform> {
 }
 
 const MAX_IDLE: usize = 6;
+/// Servers and NATs drop quiet connections without saying so.
+const IDLE_SECONDS: i64 = 30;
 
 struct Idle<C: Transport> {
     https: bool,
@@ -237,6 +239,8 @@ struct Idle<C: Transport> {
     port: u16,
     stream: Stream<C>,
     security: String,
+    /// When it was returned to the pool, if the platform has a clock.
+    since: Option<i64>,
 }
 
 struct Failed {
@@ -306,6 +310,9 @@ impl<P: Platform> Client<P> {
         body: Option<(&str, &str, &[u8], &[(String, String)])>,
     ) -> Result<Response, String> {
         // Only requests that are safe to send twice go on a reused connection.
+        let now = self.platform.now();
+        self.idle
+            .retain(|c| now.zip(c.since).is_none_or(|(n, s)| n - s < IDLE_SECONDS));
         if body.is_none_or(|(m, ..)| matches!(m, "GET" | "HEAD"))
             && let Some(i) = self
                 .idle
@@ -344,6 +351,7 @@ impl<P: Platform> Client<P> {
             port: url.port,
             stream,
             security,
+            since: None,
         })
     }
 
@@ -487,6 +495,7 @@ impl<P: Platform> Client<P> {
             if self.idle.len() >= MAX_IDLE {
                 self.idle.remove(0);
             }
+            conn.since = self.platform.now();
             self.idle.push(conn);
         } else if let Stream::Tls(t) = &mut conn.stream {
             t.close();
@@ -619,7 +628,7 @@ mod tests {
     }
 
     /// Answers each request with one response; the connection stays open.
-    struct Server(usize);
+    struct Server(usize, i64);
     impl Platform for Server {
         type Conn = Pipe;
         fn connect(&mut self, _: &str, _: u16) -> Result<Pipe, String> {
@@ -628,7 +637,7 @@ mod tests {
         }
         fn random(&mut self, _: &mut [u8]) {}
         fn now(&self) -> Option<i64> {
-            None
+            Some(self.1)
         }
     }
     struct Pipe(bool);
@@ -649,12 +658,15 @@ mod tests {
 
     #[test]
     fn connections_are_reused() {
-        let mut client = Client::new(Server(0), RootStore::from_pem(""));
+        let mut client = Client::new(Server(0, 0), RootStore::from_pem(""));
         let url = Url::parse("http://a.test/").unwrap();
         for _ in 0..3 {
             assert_eq!(client.fetch(&url, None).unwrap().body, b"ok");
         }
         assert_eq!(client.platform.0, 1);
+        client.platform.1 = IDLE_SECONDS;
+        client.fetch(&url, None).unwrap();
+        assert_eq!(client.platform.0, 2);
     }
 
     #[test]
