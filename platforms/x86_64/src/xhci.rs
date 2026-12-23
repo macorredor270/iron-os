@@ -6,13 +6,15 @@ use crate::{interrupts, mm, pci, serial};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
-use core::sync::atomic::{AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use iron_core::usb::{BootKeyboard, EventRing, HidEndpoint, HidKind, Ring};
 
 const TRBS: usize = 256;
 const PAGE: usize = 4096;
 const TIMEOUT_MS: u64 = 1000;
+// No MSI helper on this platform: poll, slower after a second without input.
 const POLL_MS: u64 = 8;
+const IDLE_POLL_MS: u64 = 32;
 
 // TRB types (6.4.6).
 const NORMAL: u32 = 1;
@@ -25,6 +27,9 @@ const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
 const CONFIGURE_ENDPOINT: u32 = 12;
 const EVALUATE_CONTEXT: u32 = 13;
+const RESET_ENDPOINT: u32 = 14;
+const STOP_ENDPOINT: u32 = 15;
+const SET_DEQUEUE: u32 = 16;
 const TRANSFER_EVENT: u32 = 32;
 const COMMAND_EVENT: u32 = 33;
 
@@ -37,8 +42,18 @@ const RESET_CHANGE: u32 = 1 << 21;
 /// Bits that can be written back without clearing or disabling anything.
 const PORT_KEEP: u32 = 0x0e00_c3e0;
 
+/// Set for a controller that only does 32-bit DMA.
+static LOW_ONLY: AtomicBool = AtomicBool::new(false);
+/// Halting errors in a row before an endpoint is given up.
+const RETRIES: u8 = 3;
+
+/// Every DMA address comes from here.
 fn frame() -> Option<u64> {
     let physical = mm::allocate_frame()?;
+    if LOW_ONLY.load(Ordering::Relaxed) && physical >> 32 != 0 {
+        mm::free_frame(physical);
+        return None;
+    }
     // SAFETY: a fresh frame reached through the direct map.
     unsafe { write_bytes(mm::phys_to_virt(physical), 0, PAGE) };
     Some(physical)
@@ -70,6 +85,12 @@ impl TransferRing {
             physical: frame()?,
             state: Ring::new(TRBS),
         })
+    }
+
+    /// Set TR Dequeue Pointer value for the next TRB to be pushed.
+    fn dequeue(&self) -> u64 {
+        let (index, cycle) = self.state.position();
+        (self.physical + index as u64 * 16) | u64::from(cycle)
     }
 
     /// Writes one TRB; the cycle bit goes last and hands it to the controller.
@@ -104,6 +125,7 @@ struct Pipe {
     endpoint: HidEndpoint,
     ring: TransferRing,
     buffer: u64,
+    errors: u8,
 }
 
 struct Device {
@@ -168,9 +190,10 @@ struct Controller {
     /// Input reports that arrived while waiting for something else.
     deferred: Vec<Event>,
     devices: Vec<Device>,
+    /// Disable Slot failed: the controller may still own their memory.
+    retired: Vec<Device>,
     /// Stops all use after a command the controller never answered.
     dead: bool,
-    layout: iron_core::pc::Keyboard,
 }
 
 fn read32(address: usize) -> u32 {
@@ -271,6 +294,7 @@ impl Controller {
             return Err("4 KiB pages are not supported");
         }
 
+        LOW_ONLY.store(hcc1 & 1 == 0, Ordering::Relaxed);
         let dcbaa = frame().ok_or("out of memory")?;
         let scratchpads = ((hcs2 >> 27) & 0x1f) | (((hcs2 >> 21) & 0x1f) << 5);
         if scratchpads as usize > PAGE / 8 {
@@ -289,10 +313,6 @@ impl Controller {
         let command = TransferRing::new().ok_or("out of memory")?;
         let event_ring = frame().ok_or("out of memory")?;
         let segments = frame().ok_or("out of memory")?;
-        // Frames above 4 GiB need 64-bit addressing.
-        if hcc1 & 1 == 0 && segments >> 32 != 0 {
-            return Err("32-bit controller and no low memory");
-        }
         // SAFETY: the one-entry event ring segment table.
         unsafe {
             let entry = mm::phys_to_virt(segments) as *mut u64;
@@ -324,8 +344,8 @@ impl Controller {
             events: EventRing::new(TRBS),
             deferred: Vec::new(),
             devices: Vec::new(),
+            retired: Vec::new(),
             dead: false,
-            layout: iron_core::pc::Keyboard::new(iron_core::pc::x86::layout()),
         })
     }
 
@@ -387,6 +407,19 @@ impl Controller {
         write32(self.doorbells + usize::from(slot) * 4, endpoint);
     }
 
+    /// Puts a halted (or, with `stop`, a stuck) endpoint back to work at
+    /// `dequeue`.
+    fn restart(&mut self, slot: u8, dci: u32, dequeue: u64, stop: bool) -> bool {
+        let select = (u32::from(slot) << 24) | (dci << 16);
+        let kind = if stop { STOP_ENDPOINT } else { RESET_ENDPOINT };
+        // Fails with a context state error if the endpoint did not halt.
+        self.command(0, (kind << 10) | select);
+        !self.dead
+            && self
+                .command(dequeue, (SET_DEQUEUE << 10) | select)
+                .is_some()
+    }
+
     /// A control transfer on endpoint 0; `data` bytes move through `device.data`.
     fn control(
         &mut self,
@@ -397,6 +430,30 @@ impl Controller {
         index: u16,
         length: u16,
     ) -> bool {
+        for _ in 0..RETRIES {
+            let code = self.transfer(device, request_type, request, value, index, length);
+            if code == Some(1) {
+                return true;
+            }
+            let dequeue = device.control.dequeue();
+            if !self.restart(device.slot, 1, dequeue, code.is_none()) || code != Some(4) {
+                break;
+            }
+        }
+        // Only transaction errors are retried: a STALL is the device's answer.
+        false
+    }
+
+    /// The completion code, `None` on a timeout.
+    fn transfer(
+        &mut self,
+        device: &mut Device,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        length: u16,
+    ) -> Option<u32> {
         let input = request_type & 0x80 != 0;
         let setup = u64::from(request_type)
             | (u64::from(request) << 8)
@@ -426,7 +483,7 @@ impl Controller {
         let slot = device.slot;
         // A short data stage reports success or "short packet"; errors end it.
         self.wait_event(|e| e.kind() == TRANSFER_EVENT && e.slot() == slot && e.endpoint() == 1)
-            .is_some_and(|e| e.code() == 1)
+            .map(Event::code)
     }
 
     /// Context `index` of an input context: 0 is the control context.
@@ -482,6 +539,7 @@ impl Controller {
             return;
         }
         device.slot = slot;
+        self.reclaim(Some(slot));
         // SAFETY: the slot's entry in the context array.
         unsafe {
             write_volatile(
@@ -618,6 +676,7 @@ impl Controller {
                 endpoint,
                 ring,
                 buffer,
+                errors: 0,
             });
         }
         // SAFETY: input context.
@@ -638,18 +697,36 @@ impl Controller {
         })
     }
 
-    /// Disables the slot and frees its memory; leaks it if that fails.
+    /// Disables the slot and frees its memory, or retires it until the
+    /// controller gives the slot up.
     fn release(&mut self, device: Device) {
         let select = u32::from(device.slot) << 24;
         if !self.dead && self.command(0, (DISABLE_SLOT << 10) | select).is_some() {
-            // SAFETY: the slot's entry in the context array.
-            unsafe {
-                write_volatile(
-                    (mm::phys_to_virt(self.dcbaa) as *mut u64).add(usize::from(device.slot)),
-                    0,
-                );
-            }
+            self.clear_slot(device.slot);
             device.free();
+        } else {
+            self.retired.push(device);
+        }
+    }
+
+    fn clear_slot(&self, slot: u8) {
+        // SAFETY: the slot's entry in the context array.
+        unsafe {
+            write_volatile(
+                (mm::phys_to_virt(self.dcbaa) as *mut u64).add(usize::from(slot)),
+                0,
+            );
+        }
+    }
+
+    /// Enable Slot handed `slot` out again, or the controller halted.
+    fn reclaim(&mut self, slot: Option<u8>) {
+        while let Some(index) = self
+            .retired
+            .iter()
+            .position(|d| slot.is_none_or(|s| s == d.slot))
+        {
+            self.retired.swap_remove(index).free();
         }
     }
 
@@ -666,23 +743,11 @@ impl Controller {
 
     /// Feeds scancodes through the same decoder and input path as PS/2.
     fn type_keys(&mut self, codes: &[u8]) {
-        // Changing the layout drops a pending dead key, so only on a real change.
-        let layout = iron_core::pc::x86::layout();
-        if self.layout.layout() != layout {
-            self.layout.set_layout(layout);
+        if !codes.is_empty() {
+            iron_core::sched::without_interrupts(|| {
+                iron_core::pc::x86::inject(codes, iron_core::tty::input);
+            });
         }
-        let mut bytes = [0u8; 32];
-        let mut count = 0;
-        for &code in codes {
-            self.layout.feed(code);
-            while let Some(byte) = self.layout.pop() {
-                if count < bytes.len() {
-                    bytes[count] = byte;
-                    count += 1;
-                }
-            }
-        }
-        iron_core::sched::without_interrupts(|| iron_core::tty::input(&bytes[..count]));
     }
 
     fn report(&mut self, event: Event) {
@@ -696,9 +761,11 @@ impl Controller {
         else {
             return;
         };
-        // On an error the pipe stays idle until the device is plugged again.
-        if event.code() != 1 && event.code() != 13 {
-            return;
+        match event.code() {
+            1 | 13 => self.devices[index].pipes[pipe].errors = 0,
+            // Data buffer, babble, transaction and STALL errors halt the pipe.
+            2 | 3 | 4 | 6 => return self.recover(index, pipe),
+            _ => return,
         }
         let device = &mut self.devices[index];
         let endpoint = device.pipes[pipe].endpoint;
@@ -727,6 +794,27 @@ impl Controller {
         self.type_keys(&codes);
     }
 
+    fn recover(&mut self, index: usize, pipe: usize) {
+        let errors = &mut self.devices[index].pipes[pipe].errors;
+        if *errors >= RETRIES {
+            serial::write_str("[FAIL] USB: endpoint keeps failing; unplug the device\n");
+            return;
+        }
+        *errors += 1;
+        let mut device = self.devices.remove(index);
+        let (number, dequeue) = (
+            device.pipes[pipe].endpoint.number,
+            device.pipes[pipe].ring.dequeue(),
+        );
+        // CLEAR_FEATURE(ENDPOINT_HALT) also resets the device's data toggle.
+        let ready = self.restart(device.slot, u32::from(number) * 2 + 1, dequeue, false)
+            && self.control(&mut device, 0x02, 1, 0, u16::from(number) | 0x80, 0);
+        self.devices.insert(index, device);
+        if ready {
+            self.queue_report(index, pipe);
+        }
+    }
+
     /// Key repeat and lock LEDs.
     fn tick(&mut self) {
         let now = interrupts::uptime_ms();
@@ -734,7 +822,8 @@ impl Controller {
             let mut codes = Vec::new();
             self.devices[index].keyboard.tick(now, |b| codes.push(b));
             self.type_keys(&codes);
-            let leds = self.devices[index].keyboard.leds;
+            let caps = u8::from(iron_core::pc::x86::caps_lock()) << 1;
+            let leds = self.devices[index].keyboard.leds | caps;
             if leds != self.devices[index].leds_sent {
                 let mut device = self.devices.remove(index);
                 device.leds_sent = leds;
@@ -781,14 +870,18 @@ impl Controller {
         }
     }
 
-    fn poll(&mut self) {
+    /// True while there is input or a key is held.
+    fn poll(&mut self) -> bool {
+        let mut busy = self.devices.iter().any(|d| d.keyboard.held());
         while let Some(event) = self.deferred.pop().or_else(|| self.next_event()) {
             if event.kind() == TRANSFER_EVENT {
+                busy = true;
                 self.report(event);
             }
         }
         self.scan_ports();
         self.tick();
+        busy
     }
 }
 
@@ -797,9 +890,18 @@ static CONTROLLER: AtomicUsize = AtomicUsize::new(0);
 fn poll_thread(_: usize) {
     // SAFETY: published once by `init`, which never touches it again.
     let controller = unsafe { &mut *(CONTROLLER.load(Ordering::Acquire) as *mut Controller) };
+    let mut active = 0;
     while !controller.dead {
-        controller.poll();
-        delay(POLL_MS);
+        if controller.poll() {
+            active = interrupts::uptime_ms();
+        }
+        let idle = interrupts::uptime_ms() - active > 1000;
+        delay(if idle { IDLE_POLL_MS } else { POLL_MS });
+    }
+    // Nothing reaches memory once the controller halts.
+    if wait(|| read32(controller.operational + 4) & 1 != 0) {
+        controller.retired.append(&mut controller.devices);
+        controller.reclaim(None);
     }
 }
 

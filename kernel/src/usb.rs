@@ -27,6 +27,11 @@ impl Ring {
         }
     }
 
+    /// Where the next push goes, to restart a halted endpoint there.
+    pub fn position(&self) -> (usize, bool) {
+        (self.index, self.cycle)
+    }
+
     pub fn push(&mut self) -> Push {
         let (index, cycle) = (self.index, self.cycle);
         self.index += 1;
@@ -178,7 +183,7 @@ pub struct BootKeyboard {
     modifiers: u8,
     keys: [u8; 6],
     repeat: Option<(u8, u64)>,
-    /// HID LED output report: bit 0 Num Lock, bit 1 Caps Lock.
+    /// HID LED output report bit 0; Caps Lock belongs to the shared decoder.
     pub leds: u8,
 }
 
@@ -207,12 +212,17 @@ impl BootKeyboard {
         for &new in keys.iter().filter(|&&k| k != 0 && !self.keys.contains(&k)) {
             send(scancode(new), false, &mut emit);
             match new {
-                0x39 => self.leds ^= 2,
+                0x39 => {}
                 0x53 => self.leds ^= 1,
                 _ => self.repeat = Some((new, now_ms + REPEAT_DELAY_MS)),
             }
         }
         (self.modifiers, self.keys) = (report[0], keys);
+    }
+
+    /// A repeating key is held.
+    pub fn held(&self) -> bool {
+        self.repeat.is_some()
     }
 
     /// Typematic repeat of the last key held.
