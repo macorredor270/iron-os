@@ -285,6 +285,56 @@ const MAX_FETCH_BODY: usize = 1024 * 1024;
 /// `NotSupportedError` — the same answer a browser without those CDMs gives.
 const PRELUDE_JS: &str = r##"
 (function () {
+  var observers = [];
+  window.MutationObserver = function (callback) {
+    var self = this, targets = [], records = [], queued = false;
+    function deliver() {
+      queued = false;
+      var batch = records.splice(0);
+      if (batch.length) callback.call(self, batch, self);
+    }
+    this.observe = function (target, options) {
+      var o = options || {};
+      var found = targets.filter(function (t) { return t.node === target })[0];
+      if (found) found.options = o; else targets.push({ node: target, options: o });
+      if (observers.indexOf(self) < 0) observers.push(self);
+      $iron_mutate = notify;
+    };
+    this.disconnect = function () {
+      targets = []; records = [];
+      observers = observers.filter(function (x) { return x !== self });
+    };
+    this.takeRecords = function () { return records.splice(0) };
+    this.$offer = function (type, node, added, removed, name, old) {
+      var wanted = false, keepOld = false;
+      targets.forEach(function (t) {
+        var o = t.options, n = node;
+        while (n && n !== t.node && o.subtree) n = n.parentNode;
+        if (n !== t.node) return;
+        var filter = o.attributeFilter;
+        if (type === 'childList' && !o.childList) return;
+        if (type === 'attributes') {
+          if (!(o.attributes || o.attributeOldValue || filter)) return;
+          if (filter && filter.indexOf(name) < 0) return;
+          keepOld = keepOld || !!o.attributeOldValue;
+        }
+        if (type === 'characterData') {
+          if (!(o.characterData || o.characterDataOldValue)) return;
+          keepOld = keepOld || !!o.characterDataOldValue;
+        }
+        wanted = true;
+      });
+      if (!wanted) return;
+      records.push({ type: type, target: node, addedNodes: added, removedNodes: removed,
+        attributeName: name, oldValue: keepOld ? old : null });
+      if (!queued) { queued = true; queueMicrotask(deliver) }
+    };
+  };
+  function notify(type, node, added, removed, name, old) {
+    observers.forEach(function (o) { o.$offer(type, node, added, removed, name, old) });
+  }
+})();
+(function () {
   window.AbortController = function () {
     var listeners = [];
     var signal = {
@@ -2432,8 +2482,10 @@ fn get_parent(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value
 fn remove_self(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     if let Some(id) = node_of(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
+        && let Some(parent) = dom.parent(id)
     {
         detach(dom, id);
+        mutated(engine, "childList", parent, &[], &[id], None, None);
     }
     Ok(Value::Undefined)
 }
@@ -2498,10 +2550,13 @@ fn set_inner_html(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Va
     if let Some(id) = node_of(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
     {
-        for child in dom.children(id).to_vec() {
+        let removed = dom.children(id).to_vec();
+        for &child in &removed {
             detach(dom, child);
         }
         append_html(dom, id, &html);
+        let added = children_of(engine, id);
+        mutated(engine, "childList", id, &added, &removed, None, None);
     }
     Ok(Value::Undefined)
 }
@@ -2702,8 +2757,18 @@ fn set_text_content(engine: &mut Engine, this: Value, args: &[Value]) -> Result<
     if let Some(id) = element_id(engine, &this)
         && let Some(dom) = engine.host_mut::<Document>()
     {
-        dom.node_mut(id).children.clear();
-        dom.append_text(id, &text);
+        if let NodeKind::Text(existing) = &mut dom.node_mut(id).kind {
+            let old = core::mem::replace(existing, text);
+            mutated(engine, "characterData", id, &[], &[], None, Some(old));
+        } else {
+            let removed = dom.children(id).to_vec();
+            for &child in &removed {
+                detach(dom, child);
+            }
+            dom.append_text(id, &text);
+            let added = children_of(engine, id);
+            mutated(engine, "childList", id, &added, &removed, None, None);
+        }
     }
     Ok(Value::Undefined)
 }
@@ -2777,7 +2842,9 @@ fn get_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Val
 
 fn remove_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let name = text_arg(engine, args, 0);
-    let removed = if let Some(id) = element_id(engine, &this) {
+    let target = element_id(engine, &this);
+    let old = target.and_then(|id| attribute_of(engine, id, &name));
+    let removed = if let Some(id) = target {
         if let Some(dom) = engine.host_mut::<Document>() {
             if let NodeKind::Element(element) = &mut dom.node_mut(id).kind {
                 if let Some(pos) = element.attributes.iter().position(|a| a.name == name) {
@@ -2795,10 +2862,58 @@ fn remove_attribute(engine: &mut Engine, this: Value, args: &[Value]) -> Result<
     } else {
         false
     };
+    if removed && let Some(id) = target {
+        mutated(engine, "attributes", id, &[], &[], Some(&name), old);
+    }
     Ok(Value::Bool(removed))
 }
 
+/// Tells the page's `MutationObserver`s, once it has any, about a change.
+fn mutated(
+    engine: &mut Engine,
+    kind: &str,
+    target: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    name: Option<&str>,
+    old: Option<String>,
+) {
+    let notify = engine.global_value("$iron_mutate");
+    if !matches!(notify, Value::Object(_)) {
+        return;
+    }
+    let list = |engine: &mut Engine, ids: &[NodeId]| {
+        let nodes = ids.iter().map(|&id| element_object(engine, id)).collect();
+        Value::Object(engine.heap_mut().alloc_array(nodes))
+    };
+    let added = list(engine, added);
+    let removed = list(engine, removed);
+    let args = alloc::vec![
+        Value::str(kind),
+        element_object(engine, target),
+        added,
+        removed,
+        name.map_or(Value::Null, Value::str),
+        old.as_deref().map_or(Value::Null, Value::str),
+    ];
+    // The page's callback runs later; only the bookkeeping runs here.
+    let _ = engine.call_function(notify, Value::Undefined, args);
+}
+
+fn attribute_of(engine: &Engine, id: NodeId, name: &str) -> Option<String> {
+    let dom = engine.host::<Document>()?;
+    dom.element(id)?.attr(name).map(String::from)
+}
+
+fn children_of(engine: &Engine, id: NodeId) -> Vec<NodeId> {
+    engine
+        .host::<Document>()
+        .map_or_else(Vec::new, |dom| dom.children(id).to_vec())
+}
+
 fn write_attribute(engine: &mut Engine, this: &Value, name: &str, value: &str) {
+    let target = node_of(engine, this);
+    let old = target.and_then(|id| attribute_of(engine, id, name));
     if let Some(id) = node_of(engine, this)
         && let Some(dom) = engine.host_mut::<Document>()
         && let NodeKind::Element(element) = &mut dom.node_mut(id).kind
@@ -2814,6 +2929,7 @@ fn write_attribute(engine: &mut Engine, this: &Value, name: &str, value: &str) {
                 value: String::from(value),
             }),
         }
+        mutated(engine, "attributes", id, &[], &[], Some(name), old);
     }
 }
 
@@ -2825,6 +2941,10 @@ fn append_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
     let Some(child_id) = node_of(engine, &child) else {
         return Ok(child);
     };
+    let from = engine
+        .host::<Document>()
+        .and_then(|dom| dom.parent(child_id));
+    let mut moved = Vec::new();
     if let Some(dom) = engine.host_mut::<Document>()
         && child_id != parent
         && !is_ancestor(dom, child_id, parent)
@@ -2834,11 +2954,19 @@ fn append_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
             for node in dom.children(child_id).to_vec() {
                 detach(dom, node);
                 dom.insert(parent, node);
+                moved.push(node);
             }
         } else {
             detach(dom, child_id);
             dom.insert(parent, child_id);
+            moved.push(child_id);
         }
+    }
+    if !moved.is_empty() {
+        if let Some(from) = from {
+            mutated(engine, "childList", from, &[], &moved, None, None);
+        }
+        mutated(engine, "childList", parent, &moved, &[], None, None);
     }
     Ok(child)
 }
@@ -2850,6 +2978,7 @@ fn remove_child(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
     {
         if dom.parent(child_id) == Some(parent) {
             detach(dom, child_id);
+            mutated(engine, "childList", parent, &[], &[child_id], None, None);
         }
     }
     Ok(child)
@@ -3368,5 +3497,27 @@ mod external_tests {
         let url = "https://example.test/";
         let fired = fire(&mut engine, &mut dom, link, "keyup", "a", url, &mut Nothing);
         assert!(!fired.prevented);
+    }
+
+    #[test]
+    fn mutation_observer_reports_changes() {
+        let mut dom = iron_html::parse(
+            "<div id='d'></div><p></p><script>\
+             var d = document.getElementById('d');\
+             new MutationObserver(function (records) {\
+             document.querySelector('p').textContent = records.map(function (r) {\
+             return r.type + ':' + r.oldValue + ':' + r.addedNodes.length }).join() })\
+             .observe(d, { childList: true, attributeOldValue: true, subtree: true });\
+             d.setAttribute('a', '1'); d.setAttribute('a', '2');\
+             d.appendChild(document.createElement('i'));</script>",
+        )
+        .unwrap();
+        let report = run_inline(&mut dom, "https://example.test/");
+        assert_eq!(report.errors, Vec::<String>::new());
+        let out = first_element(&dom, Document::ROOT, "p").unwrap();
+        assert_eq!(
+            dom.text_content(out),
+            "attributes:null:0,attributes:1:0,childList:null:1"
+        );
     }
 }
