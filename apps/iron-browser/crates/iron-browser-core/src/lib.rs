@@ -149,16 +149,44 @@ pub fn render(source: &[u8], options: &Options) -> Result<Page, EngineError> {
     let mut dom = iron_html::parse(&text).map_err(EngineError::Html)?;
     // Page scripts run before the cascade, so what they build is laid out.
     crate::scripts::run_inline(&mut dom, &options.address);
+    compose(dom, None, options)
+}
+
+/// [`render`] for a document a [`browser::Browser`] has loaded, with its
+/// stylesheets, images, backgrounds and form controls.
+pub fn render_browser(browser: &browser::Browser, options: &Options) -> Result<Page, EngineError> {
+    let (w, h) = (options.width, options.height);
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+        return Err(EngineError::BadViewport {
+            width: w,
+            height: h,
+        });
+    }
+    compose(browser.presented_graphical(), Some(browser), options)
+}
+
+fn compose(
+    dom: iron_dom::Document,
+    browser: Option<&browser::Browser>,
+    options: &Options,
+) -> Result<Page, EngineError> {
+    let (w, h) = (options.width, options.height);
     let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
     let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
     let styles = iron_css::cascade_with(&dom, &ua, &[author], w, h);
-    let layout = iron_layout::layout(&dom, &styles, w, h);
+    let image = |id| browser.and_then(|b| b.image(id));
+    let sizes = |id| image(id).map(|i| (i.width as i32, i.height as i32));
+    let layout = iron_layout::layout_with(&dom, &styles, w, h, &sizes, iron_layout::Face::Sans);
+    let background = |key| {
+        let (_, url) = styles.image_urls().find(|(own, _)| *own == key)?;
+        browser?.background(url)
+    };
     let mut display_list = Vec::new();
     let top = if options.chrome { CHROME_HEIGHT } else { 0 };
     if options.chrome {
         display_list.extend(chrome_items(w, &options.address));
     }
-    for mut item in iron_paint::build_display_list(&layout) {
+    for mut item in iron_paint::build_display_list_with_backgrounds(&layout, &image, &background) {
         item.translate(0, top);
         display_list.push(item);
     }

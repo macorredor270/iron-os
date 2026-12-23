@@ -594,7 +594,9 @@ fn dump_layout(path: Option<&str>, dump_dom: bool) -> i32 {
     };
     let (w, h) = core_engine::SELF_TEST_VIEWPORT;
     let address = format!("file://{path}");
-    match core_engine::render(&source, &Options::new(w, h, &address)) {
+    let mut loader = VfsLoader::new(None);
+    let browser = Browser::with_images(80, 25, path, &mut loader, true);
+    match core_engine::render_browser(&browser, &Options::new(w, h, &address)) {
         Ok(page) => {
             let mut text = String::new();
             if dump_dom {

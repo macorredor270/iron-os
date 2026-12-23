@@ -811,6 +811,8 @@ pub struct Browser {
     pub load_images: bool,
     /// Decoded images of the current page.
     images: Vec<(NodeId, Rc<Image>)>,
+    /// Decoded CSS background images of the current page, by their `url()`.
+    backgrounds: Vec<(String, Rc<Image>)>,
     /// Recently fetched images (URL, image or `None` if it failed).
     image_cache: Vec<(String, Option<Rc<Image>>)>,
     /// What the page's scripts did during the last load (diagnostics).
@@ -858,6 +860,7 @@ impl Browser {
             css_cache: Vec::new(),
             load_images: images,
             images: Vec::new(),
+            backgrounds: Vec::new(),
             image_cache: Vec::new(),
             script_report: crate::scripts::ScriptReport::default(),
             js: None,
@@ -964,10 +967,10 @@ impl Browser {
             }
         }
         self.load_stylesheets(&mut dom, &url, loader);
-        self.images = if self.load_images {
+        (self.images, self.backgrounds) = if self.load_images {
             self.fetch_images(&dom, &url, loader)
         } else {
-            Vec::new()
+            Default::default()
         };
         self.url = url;
         if let Some(pushed) = &script_report.pushed {
@@ -994,6 +997,27 @@ impl Browser {
             .map(|(_, i)| i.clone())
     }
 
+    pub fn background(&self, url: &str) -> Option<Rc<Image>> {
+        self.backgrounds
+            .iter()
+            .find(|(own, _)| own == url)
+            .map(|(_, image)| image.clone())
+    }
+
+    /// The `url()`s that backgrounds of `dom` name.
+    fn background_urls(dom: &Document) -> Vec<String> {
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
+        // shortcut: media queries are matched for a 1280x720 window; load from
+        // the view's cascade if pages hide backgrounds behind other sizes.
+        let styles = iron_css::cascade_with(dom, &ua, &[author], 1280, 720);
+        styles
+            .image_urls()
+            .map(|(_, url)| String::from(url))
+            .take(MAX_IMAGES)
+            .collect()
+    }
+
     /// Downloads and decodes the page's `<img>` images (PNG, JPEG, GIF; a
     /// `data:` URL counts too), within the page limits. Images that fail
     /// keep their `alt` text.
@@ -1002,12 +1026,13 @@ impl Browser {
         dom: &Document,
         page: &str,
         loader: &mut dyn Loader,
-    ) -> Vec<(NodeId, Rc<Image>)> {
+    ) -> (Vec<(NodeId, Rc<Image>)>, Vec<(String, Rc<Image>)>) {
         let base = base_href(dom)
             .and_then(|b| Url::parse(page).and_then(|u| u.join(&b)))
             .map_or_else(|| String::from(page), |u| u.to_string());
         let mut out = Vec::new();
         let (mut bytes, mut pixels) = (0usize, 0usize);
+        let css = Self::background_urls(dom);
         let ahead = dom
             .descendants(Document::ROOT)
             .into_iter()
@@ -1015,6 +1040,7 @@ impl Browser {
             .filter(|e| e.tag == "img")
             .filter_map(image_source)
             .take(MAX_IMAGES)
+            .chain(css.iter().cloned())
             .filter(|src| !src.starts_with("data:"))
             .filter_map(|src| match resolve_href(&base, &src) {
                 Target::Network(u) => Some(u),
@@ -1045,44 +1071,64 @@ impl Browser {
                 continue;
             }
             let Some(src) = image_source(e) else { continue };
-            let image = if let Some(data) = src.strip_prefix("data:") {
-                decode_data_url(data).and_then(|d| iron_image::decode(&d).ok().map(Rc::new))
-            } else {
-                let key = match resolve_href(&base, &src) {
-                    Target::Network(u) => u,
-                    Target::File(p) => format!("file://{p}"),
-                    _ => continue,
-                };
-                let slot = partitioned(&self.url, &key);
-                if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == slot) {
-                    cached.clone()
-                } else {
-                    let data = if let Some(path) = key.strip_prefix("file://") {
-                        loader.load(path).ok()
-                    } else {
-                        loader.progress(&format!("Cargando imagen {key} …"));
-                        match ahead.fetch(loader, &key) {
-                            Ok(f) if f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES => {
-                                Some(f.body)
-                            }
-                            _ => None,
-                        }
-                    };
-                    bytes += data.as_ref().map_or(0, |d| d.len());
-                    let image = data.and_then(|d| iron_image::decode(&d).ok().map(Rc::new));
-                    if self.image_cache.len() == IMAGE_CACHE {
-                        self.image_cache.remove(0);
-                    }
-                    self.image_cache.push((slot, image.clone()));
-                    image
-                }
-            };
-            if let Some(image) = image {
+            if let Some(image) = self.image_at(&base, &src, &mut ahead, loader, &mut bytes) {
                 pixels += image.width * image.height;
                 out.push((id, image));
             }
         }
-        out
+        let mut backgrounds = Vec::new();
+        for src in css {
+            if bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
+                break;
+            }
+            if let Some(image) = self.image_at(&base, &src, &mut ahead, loader, &mut bytes) {
+                pixels += image.width * image.height;
+                backgrounds.push((src, image));
+            }
+        }
+        (out, backgrounds)
+    }
+
+    /// One image by address, from the cache or the network; adds what it
+    /// downloads to `bytes`.
+    fn image_at(
+        &mut self,
+        base: &str,
+        src: &str,
+        ahead: &mut Prefetched,
+        loader: &mut dyn Loader,
+        bytes: &mut usize,
+    ) -> Option<Rc<Image>> {
+        if let Some(data) = src.strip_prefix("data:") {
+            decode_data_url(data).and_then(|d| iron_image::decode(&d).ok().map(Rc::new))
+        } else {
+            let key = match resolve_href(base, src) {
+                Target::Network(u) => u,
+                Target::File(p) => format!("file://{p}"),
+                _ => return None,
+            };
+            let slot = partitioned(&self.url, &key);
+            if let Some((_, cached)) = self.image_cache.iter().find(|(u, _)| *u == slot) {
+                cached.clone()
+            } else {
+                let data = if let Some(path) = key.strip_prefix("file://") {
+                    loader.load(path).ok()
+                } else {
+                    loader.progress(&format!("Cargando imagen {key} …"));
+                    match ahead.fetch(loader, &key) {
+                        Ok(f) if f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES => Some(f.body),
+                        _ => None,
+                    }
+                };
+                *bytes += data.as_ref().map_or(0, |d| d.len());
+                let image = data.and_then(|d| iron_image::decode(&d).ok().map(Rc::new));
+                if self.image_cache.len() == IMAGE_CACHE {
+                    self.image_cache.remove(0);
+                }
+                self.image_cache.push((slot, image.clone()));
+                image
+            }
+        }
     }
 
     /// A page showing the image at `url` (already downloaded as `data`), or

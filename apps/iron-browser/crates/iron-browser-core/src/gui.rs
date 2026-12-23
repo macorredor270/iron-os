@@ -17,13 +17,13 @@ use crate::CHROME_HEIGHT;
 use crate::browser::{Browser, Key, Loader, classify_input};
 
 /// Height of the status bar at the bottom, in pixels.
-pub const STATUS_HEIGHT: i32 = 22;
+pub const STATUS_HEIGHT: i32 = 28;
 const BACK_W: i32 = 36;
 const LOGO_X: i32 = 12 + BACK_W;
 const WHEEL_STEP: i32 = 60;
 /// Text sizes of the address field and the status bar, in pixels.
 const ADDRESS_PX: i32 = 15;
-const STATUS_PX: i32 = 12;
+const STATUS_PX: i32 = 15;
 
 const BLACK: Color = Color::rgb(0, 0, 0);
 const WHITE: Color = Color::rgb(255, 255, 255);
@@ -72,6 +72,10 @@ pub struct Gui {
     /// `layout` with fixed and sticky boxes moved to `viewed`, if it has any.
     view: Option<Layout>,
     viewed: Option<i32>,
+    /// The styles of `layout`, for the addresses of its backgrounds.
+    styles: Option<iron_css::StyleMap>,
+    /// Selected page text: start and end points in document coordinates.
+    selection: Option<((i32, i32), (i32, i32))>,
     items: Vec<DisplayItem>,
     background: Color,
     links: Vec<LinkArea>,
@@ -100,6 +104,8 @@ impl Gui {
             dom: iron_dom::Document::default(),
             view: None,
             viewed: None,
+            styles: None,
+            selection: None,
             items: Vec::new(),
             background: WHITE,
             links: Vec::new(),
@@ -164,6 +170,8 @@ impl Gui {
         );
         self.background = iron_paint::canvas_background(&layout);
         self.layout = Some(layout);
+        self.styles = Some(styles);
+        self.selection = None;
         self.dom = dom;
         self.laid_out = Some(key);
         self.scroll = self.scroll.min(self.max_scroll());
@@ -192,7 +200,15 @@ impl Gui {
             return;
         };
         let browser = &self.browser;
-        self.items = iron_paint::build_display_list_with_images(view, &|id| browser.image(id));
+        let styles = &self.styles;
+        self.items = iron_paint::build_display_list_with_backgrounds(
+            view,
+            &|id| browser.image(id),
+            &|key| {
+                let (_, url) = styles.as_ref()?.image_urls().find(|(own, _)| *own == key)?;
+                browser.background(url)
+            },
+        );
         let dom = &self.dom;
         self.links = view
             .link_areas()
@@ -336,6 +352,78 @@ impl Gui {
         true
     }
 
+    /// Selects page text between two window points and returns it.
+    pub fn select(&mut self, from: (i32, i32), to: (i32, i32)) -> String {
+        let doc = |(x, y): (i32, i32)| (x, y - CHROME_HEIGHT + self.scroll);
+        self.selection = Some((doc(from), doc(to)));
+        let mut text = String::new();
+        let mut last = None;
+        for ((run, width), x, y, _) in self.selected() {
+            match last {
+                Some((line, _)) if line != y => text.push('\n'),
+                Some((_, end)) if x > end + 2 && !text.ends_with(' ') => text.push(' '),
+                _ => {}
+            }
+            last = Some((y, x + width));
+            text.push_str(&run);
+        }
+        text
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// The selected part of each line of text: (text, width), x, y, height.
+    fn selected(&self) -> Vec<((String, i32), i32, i32, i32)> {
+        let mut out = Vec::new();
+        let Some((mut start, mut end)) = self.selection else {
+            return out;
+        };
+        if (end.1, end.0) < (start.1, start.0) {
+            core::mem::swap(&mut start, &mut end);
+        }
+        for item in &self.items {
+            let DisplayItem::Text {
+                x,
+                y,
+                text,
+                scale,
+                bold,
+                px,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let (y, height) = (*y, item_span(item).1);
+            if y + height <= start.1 || y > end.1 {
+                continue;
+            }
+            let (mut at, mut left, mut run) = (*x, None, (String::new(), 0));
+            for c in text.chars() {
+                let width = match *px {
+                    0 => 8 * scale,
+                    px => iron_font::text_width(c.encode_utf8(&mut [0; 4]), px, *bold),
+                };
+                let middle = at + width / 2;
+                // Only the first and last selected lines are cut.
+                if (y > start.1 || middle >= start.0) && (y + height <= end.1 || middle <= end.0) {
+                    left.get_or_insert(at);
+                    run.0.push(c);
+                    run.1 += width;
+                }
+                at += width;
+            }
+            if let Some(left) = left {
+                out.push((run, left, y, height));
+            }
+        }
+        // Reading order; the list is in paint order.
+        out.sort_by_key(|&(_, x, y, _)| (y, x));
+        out
+    }
+
     /// Text of the status bar.
     pub fn status(&self) -> String {
         if let Some(e) = &self.browser.editing {
@@ -385,6 +473,18 @@ impl Gui {
             let mut item = item.clone();
             item.translate(0, top);
             canvas.paint(core::slice::from_ref(&item));
+        }
+        // shortcut: the selection is underlined; shade it once the canvas blends.
+        for ((_, width), x, y, height) in self.selected() {
+            let bar = Rect {
+                x,
+                y: y + top + height - 2,
+                w: width,
+                h: 2,
+            };
+            if bar.y >= CHROME_HEIGHT && bar.y < bottom {
+                canvas.fill_rect(bar, GREY);
+            }
         }
         // Hovered link: underline bar in black/white inverse.
         if let Some(link) = self.link_at(self.mouse.0, self.mouse.1) {
