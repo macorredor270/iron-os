@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- USB propio en x86-64 (sin probar todavía): controlador xHCI (traspaso desde el firmware, anillos, scratchpads, contextos de 32 y 64 bytes, conexión en caliente) y teclado y ratón HID en protocolo de arranque, con repetición y LEDs, por la misma entrada que PS/2. Solo puertos raíz (sin hubs) y un controlador; por sondeo. `tools/tests/test-usb-input.sh` y las pruebas de `kernel/src/usb.rs` no se han ejecutado.
+
 - **Pantalla bajo UEFI (escrita, sin probar).** Los kernels x86-64 y x86-32 usan el framebuffer del cargador (Multiboot2, 32 bpp RGB o BGR) como `/dev/fb0` y como consola de texto 80x25 con la fuente propia de IRON Browser; el escritorio la toma y la devuelve. El registro inicial aparece en pantalla al mapear el framebuffer (hasta entonces solo por serie). Además, x2APIC se devuelve a xAPIC y el teclado PS/2 se configura sin dar por hecho los valores de la BIOS. Sin teclado USB ni ratón USB.
 
 - **Cargador UEFI propio (escrito, sin probar).** `bootloader/uefi/` genera `BOOTX64.EFI`: lee `\iron\iron.elf`, lo valida, pide el framebuffer GOP y el mapa de memoria, sale de los servicios de arranque y entra por Multiboot2; variante AArch64 con DTB. Compila, pero no se ha arrancado en ningún firmware. Sin Secure Boot y, por ahora, sin consola de texto en pantalla. Prueba: `tools/tests/test-uefi-boot.sh`.

@@ -123,7 +123,8 @@ IRON OS se orienta primero a **desarrollo y servidores sin pantalla**, no a uso 
 
 - **Prioridad actual: H7 → H9/H10 → H12.** El resultado prioritario es una plataforma real de desarrollo web; Docker y escritorio vienen después.
 - **El cargador UEFI puede esperar hasta H14.** QEMU arranca por BIOS y no bloquea ningún hito. Pero es **obligatorio para la nube**: las VPS modernas (por ejemplo las AArch64 de Oracle Cloud) sólo arrancan por UEFI. Se hará antes de desplegar en una VPS real.
-- ⏳ **Cargador UEFI propio (`bootloader/uefi/`):** escrito para x86-64 y AArch64, sin arrancar nunca. Falta probarlo en OVMF/AAVMF, una Secure Boot (no soportado). La consola de texto sobre el framebuffer está escrita en x86 (sin probar); faltan teclado USB y la consola en AArch64 vía GOP.
+- ⏳ **Cargador UEFI propio (`bootloader/uefi/`):** escrito para x86-64 y AArch64, sin arrancar nunca. Falta probarlo en OVMF/AAVMF, una Secure Boot (no soportado). La consola de texto sobre el framebuffer está escrita en x86 (sin probar); falta la consola en AArch64 vía GOP.
+- ⏳ **USB propio (x86-64):** xHCI con teclado y ratón HID de arranque escrito, nunca ejecutado (`tools/tests/test-usb-input.sh`). Faltan hubs, varios controladores, USB en x86-32/AArch64 y hardware real.
 - **El TLS propio e `iron-curl` dejan de ser urgentes.** Node trae OpenSSL y OpenSSH trae su criptografía, así que para HTTPS y SSH basta con que el kernel dé sockets TCP. Quedan como objetivo opcional a largo plazo, igual que el SSH propio.
 - **Orden de hardware real:** servidores y VPS (H14) → Raspberry Pi (H15) → escritorio (H16).
 
