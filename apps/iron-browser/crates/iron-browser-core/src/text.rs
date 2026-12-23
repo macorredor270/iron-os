@@ -40,6 +40,7 @@ impl Cell {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
+    pub node: NodeId,
     pub href: String,
     /// Grid position of the first character of the link.
     pub row: usize,
@@ -146,6 +147,7 @@ impl Builder<'_> {
         self.link_nodes.push(node);
         self.links.push(Link {
             href: String::from(href.trim()),
+            node,
             row,
             col,
         });

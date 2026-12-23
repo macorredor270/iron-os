@@ -310,10 +310,69 @@ pub fn enable_console_interrupts() {
     iron_core::pic::unmask_console();
 }
 
+/// Masks every IOAPIC entry the firmware left: only the legacy PIC and the
+/// Local APIC are used.
+fn mask_ioapics() -> Result<(), &'static str> {
+    let Some(acpi) = iron_core::power::acpi() else {
+        return Ok(());
+    };
+    for base in acpi.ioapics.into_iter().filter(|&base| base != 0) {
+        let base = u64::from(base);
+        let registers = mm::HHDM_BASE + base;
+        // PWT | PCD: uncached. May already be mapped.
+        mm::map_4k(registers, base, (1 << 1) | (1 << 3) | (1 << 4) | (1 << 63)).or_else(
+            |error| {
+                if mm::translate(registers) == Some(base) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            },
+        )?;
+        let select = registers as *mut u32;
+        let window = (registers + 0x10) as *mut u32;
+        // SAFETY: the IOAPIC's index and data registers, mapped above.
+        unsafe {
+            select.write_volatile(1);
+            let last = (window.read_volatile() >> 16) & 0xff;
+            for entry in 0..=last {
+                select.write_volatile(0x10 + 2 * entry);
+                window.write_volatile(1 << 16);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `pic::calibrate` against the ACPI timer, for machines without a PIT.
+fn calibrate_pm_timer() -> (u32, u64) {
+    let Some(port) = iron_core::power::acpi().map(|acpi| acpi.pm_timer) else {
+        return (0, 0);
+    };
+    if port == 0 {
+        return (0, 0);
+    }
+    // SAFETY: the FADT's timer port; reading has no side effects. 24 bits.
+    let now = || unsafe { iron_core::port::inl(port) } & 0x00ff_ffff;
+    lapic_write(0x3e0, 0x3);
+    lapic_write(0x380, u32::MAX);
+    let (start, tsc_start) = (now(), pic::rdtsc());
+    while (now().wrapping_sub(start) & 0x00ff_ffff) < 35_795 {
+        if pic::rdtsc() - tsc_start > 2_000_000_000 {
+            lapic_write(0x380, 0);
+            return (0, 0);
+        }
+    }
+    let result = (u32::MAX - lapic_read(0x390), pic::rdtsc() - tsc_start);
+    lapic_write(0x380, 0);
+    result
+}
+
 pub fn init() -> Result<(), &'static str> {
     load_gdt_and_tss();
     load_idt();
     pic::mask_legacy_pics();
+    mask_ioapics()?;
     serial::write_str("[OK] GDT+TSS (IST for NMI, #DF, #MC) and IDT (exceptions 0-31) loaded\n");
 
     // Breakpoint must come back: proves the IDT, stubs and iretq path.
@@ -328,7 +387,19 @@ pub fn init() -> Result<(), &'static str> {
     if core::arch::x86_64::__cpuid(1).edx & (1 << 9) == 0 {
         return Err("CPU without a Local APIC");
     }
-    let base = rdmsr(0x1b) & 0x000f_ffff_ffff_f000;
+    // UEFI may hand over in x2APIC mode, where the MMIO registers do not work:
+    // disable the APIC and re-enable it as xAPIC.
+    let apic = rdmsr(0x1b);
+    if apic & (1 << 10) != 0 {
+        for value in [apic & !(3 << 10), (apic & !(1 << 10)) | (1 << 11)] {
+            // SAFETY: documented x2APIC to xAPIC transition, interrupts off.
+            unsafe {
+                asm!("wrmsr", in("ecx") 0x1bu32, in("eax") value as u32,
+                    in("edx") (value >> 32) as u32, options(nostack));
+            }
+        }
+    }
+    let base = apic & 0x000f_ffff_ffff_f000;
     let virtual_base = mm::HHDM_BASE + base;
     const PWT: u64 = 1 << 3;
     const PCD: u64 = 1 << 4;
@@ -343,7 +414,10 @@ pub fn init() -> Result<(), &'static str> {
     lapic_write(0x80, 0); // task priority: accept everything
     lapic_write(0xf0, 0x100 | SPURIOUS_VECTOR as u32); // enable + spurious vector
 
-    let (ticks_10ms, tsc_10ms) = pic::calibrate(lapic_write, lapic_read);
+    let (mut ticks_10ms, mut tsc_10ms) = pic::calibrate(lapic_write, lapic_read);
+    if ticks_10ms == 0 {
+        (ticks_10ms, tsc_10ms) = calibrate_pm_timer();
+    }
     if ticks_10ms == 0 {
         return Err("LAPIC timer calibration failed");
     }
@@ -369,8 +443,8 @@ pub fn init() -> Result<(), &'static str> {
     let start = TICKS.load(Ordering::Relaxed);
     let tsc_start = pic::rdtsc();
     while TICKS.load(Ordering::Relaxed) < start + 5 {
-        // SAFETY: interrupts are enabled; the timer wakes us.
-        unsafe { asm!("hlt", options(nomem, nostack)) };
+        // Not `hlt`: with a dead timer nothing would wake us.
+        core::hint::spin_loop();
         if pic::rdtsc() - tsc_start > tsc_10ms.max(1) * 500 {
             return Err("timer interrupts are not arriving");
         }

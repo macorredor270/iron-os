@@ -182,6 +182,7 @@ mod nr {
     pub const GETTIMEOFDAY: usize = 96;
     pub const TGKILL: usize = 234;
     pub const UNAME: usize = 63;
+    pub const REBOOT: usize = 169;
     pub const FCNTL: usize = 72;
     pub const GETCWD: usize = 79;
     pub const CHDIR: usize = 80;
@@ -257,6 +258,7 @@ mod nr {
     pub const CLONE: usize = 120;
     pub const VFORK: usize = 190;
     pub const UNAME: usize = 122;
+    pub const REBOOT: usize = 88;
     pub const MPROTECT: usize = 125;
     pub const GETCWD: usize = 183;
     pub const MMAP2: usize = 192;
@@ -305,6 +307,7 @@ mod nr {
     pub const UTIMENSAT: usize = 88;
     pub const EXIT_GROUP: usize = 94;
     pub const UNAME: usize = 160;
+    pub const REBOOT: usize = 142;
     pub const GETPID: usize = 172;
     pub const GETTID: usize = 178;
     pub const EXIT: usize = 93;
@@ -346,6 +349,12 @@ mod nr {
     pub const RT_SIGACTION: usize = 134;
     pub const RT_SIGPROCMASK: usize = 135;
     pub const SIGALTSTACK: usize = 132;
+}
+
+/// reboot(2) with the Linux magic numbers: restart, halt or power off.
+pub fn reboot(command: u32) -> isize {
+    // SAFETY: integer arguments only.
+    unsafe { syscall4(nr::REBOOT, 0xfee1_dead, 672_274_793, command as usize, 0) }
 }
 
 /// # Safety

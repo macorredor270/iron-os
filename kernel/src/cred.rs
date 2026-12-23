@@ -153,8 +153,47 @@ fn set_ids(ids: [u32; 4], root: bool, sys: Sys, args: [u64; 6]) -> Result<[u32; 
     Ok([r, e, s, e])
 }
 
-/// The credential system calls. Returns the syscall result.
-pub fn syscall(cred: &mut Arc<Cred>, user: &mut dyn UserSpace, sys: Sys, args: [u64; 6]) -> i64 {
+/// The i386 calls with 16-bit ids, as their 32-bit forms: 0xffff means "keep".
+pub fn widen16(number: u16, args: [u64; 6]) -> (Sys, [u64; 6]) {
+    let id = |value: u64| {
+        if value as u16 == u16::MAX {
+            KEEP.into()
+        } else {
+            u64::from(value as u16)
+        }
+    };
+    let [a, b, c, ..] = args;
+    let ids = [id(a), id(b), id(c), 0, 0, 0];
+    let owner = [a, id(b), id(c), 0, 0, 0];
+    match number {
+        23 => (Sys::Setuid, ids),
+        46 => (Sys::Setgid, ids),
+        70 => (Sys::Setreuid, ids),
+        71 => (Sys::Setregid, ids),
+        164 => (Sys::Setresuid, ids),
+        170 => (Sys::Setresgid, ids),
+        138 => (Sys::Setfsuid, ids),
+        139 => (Sys::Setfsgid, ids),
+        165 => (Sys::Getresuid, args),
+        171 => (Sys::Getresgid, args),
+        80 => (Sys::Getgroups, args),
+        81 => (Sys::Setgroups, args),
+        182 => (Sys::Chown, owner),
+        16 => (Sys::Lchown, owner),
+        95 => (Sys::Fchown, owner),
+        _ => (Sys::Unknown(number.into()), args),
+    }
+}
+
+/// The credential system calls. `size` is the width in bytes of an id in user
+/// memory. Returns the syscall result.
+pub fn syscall(
+    cred: &mut Arc<Cred>,
+    user: &mut dyn UserSpace,
+    sys: Sys,
+    args: [u64; 6],
+    size: usize,
+) -> i64 {
     let root = cred.is_root();
     let uids = [cred.ruid, cred.euid, cred.suid, cred.fsuid];
     let gids = [cred.rgid, cred.egid, cred.sgid, cred.fsgid];
@@ -167,7 +206,7 @@ pub fn syscall(cred: &mut Arc<Cred>, user: &mut dyn UserSpace, sys: Sys, args: [
             Sys::Getresuid | Sys::Getresgid => {
                 let ids = if sys == Sys::Getresuid { uids } else { gids };
                 for (&address, id) in args.iter().zip(&ids[..3]) {
-                    if !user.copy_to_user(address, &id.to_le_bytes()) {
+                    if !user.copy_to_user(address, &id.to_le_bytes()[..size]) {
                         return Err(EFAULT);
                     }
                 }
@@ -201,13 +240,16 @@ pub fn syscall(cred: &mut Arc<Cred>, user: &mut dyn UserSpace, sys: Sys, args: [
                 gids[3].into()
             }
             Sys::Getgroups => {
-                let size = i32::try_from(args[0] as i64).map_err(|_| EINVAL)?;
-                if size != 0 {
-                    if (size as usize) < cred.groups.len() {
+                let count = i32::try_from(args[0] as i64).map_err(|_| EINVAL)?;
+                if count != 0 {
+                    if (count as usize) < cred.groups.len() {
                         return Err(EINVAL);
                     }
                     for (index, gid) in cred.groups.iter().enumerate() {
-                        if !user.copy_to_user(args[1] + 4 * index as u64, &gid.to_le_bytes()) {
+                        if !user.copy_to_user(
+                            args[1] + (size * index) as u64,
+                            &gid.to_le_bytes()[..size],
+                        ) {
                             return Err(EFAULT);
                         }
                     }
@@ -224,7 +266,7 @@ pub fn syscall(cred: &mut Arc<Cred>, user: &mut dyn UserSpace, sys: Sys, args: [
                 let mut groups = Vec::new();
                 for index in 0..args[0] {
                     let mut bytes = [0; 4];
-                    if !user.copy_from_user(args[1] + 4 * index, &mut bytes) {
+                    if !user.copy_from_user(args[1] + size as u64 * index, &mut bytes[..size]) {
                         return Err(EFAULT);
                     }
                     groups.push(u32::from_le_bytes(bytes));

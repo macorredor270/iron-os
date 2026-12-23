@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use iron_browser_core::browser::KeyDecoder;
 use iron_browser_core::gui::{Event, Gui};
 use iron_browser_core::paint::Canvas;
+use iron_desktop::keys::{Chords, SUPER};
 use iron_rt::sys;
 
 #[cfg(target_arch = "x86_64")]
@@ -66,8 +67,10 @@ pub(crate) struct Screen {
     pub height: usize,
     /// Bytes per row of the device.
     pitch: usize,
-    shown: Vec<u32>,
-    next: Vec<u32>,
+    /// RGB rows last copied by [`Screen::put`] (browser window only).
+    shown: Vec<u8>,
+    /// Reused buffer for the pixels of one write.
+    bytes: Vec<u8>,
 }
 
 impl Screen {
@@ -109,61 +112,68 @@ impl Screen {
             height,
             pitch,
             shown: Vec::new(),
-            next: vec![0; width * height],
+            bytes: Vec::new(),
         })
     }
 
     /// Writes the rows that differ from what is on screen.
-    fn show(&mut self, gui: &mut Gui) {
-        let frame = gui.frame();
-        self.put(&frame, 0, self.height);
+    fn show(&mut self, gui: &mut Gui, canvas: &mut Canvas) {
+        gui.frame_into(canvas);
+        self.put(canvas);
     }
 
-    /// Copies rows `y0..y1` of `canvas` (screen-sized) where they differ
-    /// from what is on screen.
-    pub fn put(&mut self, canvas: &Canvas, y0: usize, y1: usize) {
-        let first = self.shown.is_empty();
+    /// Copies the rows of `canvas` (screen-sized) that differ from what is
+    /// on screen.
+    fn put(&mut self, canvas: &Canvas) {
+        let (w, h) = (self.width.min(canvas.width), self.height.min(canvas.height));
+        let first = self.shown.len() != w * h * 3;
         if first {
-            self.shown = vec![0; self.width * self.height];
+            self.shown = vec![0; w * h * 3];
         }
-        let (y0, y1) = if first {
-            (0, self.height)
-        } else {
-            (y0.min(self.height), y1.min(self.height))
-        };
-        let w = self.width.min(canvas.width);
-        // Convert the rows and find which changed.
-        let mut changed = vec![false; y1.saturating_sub(y0)];
-        for y in y0..y1.min(canvas.height) {
-            let src = &canvas.pixels[y * canvas.width * 3..(y * canvas.width + w) * 3];
-            let dst = &mut self.next[y * self.width..y * self.width + w];
-            for (d, px) in dst.iter_mut().zip(src.chunks_exact(3)) {
-                *d = (px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32;
-            }
-            changed[y - y0] = first
-                || self.shown[y * self.width..(y + 1) * self.width]
-                    != self.next[y * self.width..(y + 1) * self.width];
-        }
-        let mut y = y0;
-        while y < y1 {
-            if !changed[y - y0] {
-                y += 1;
-                continue;
-            }
-            let start = y;
-            while y < y1 && changed[y - y0] {
-                y += 1;
-            }
-            let mut bytes = Vec::with_capacity((y - start) * self.pitch);
-            for r in start..y {
-                for px in &self.next[r * self.width..(r + 1) * self.width] {
-                    bytes.extend_from_slice(&px.to_le_bytes());
+        let mut start = None;
+        for y in 0..=h {
+            let changed = y < h && {
+                let src = &canvas.pixels[y * canvas.width * 3..][..w * 3];
+                let old = &mut self.shown[y * w * 3..][..w * 3];
+                let changed = first || old != src;
+                if changed {
+                    old.copy_from_slice(src);
                 }
-                bytes.resize((r + 1 - start) * self.pitch, 0);
+                changed
+            };
+            match start {
+                None if changed => start = Some(y),
+                Some(y0) if !changed => {
+                    self.put_rect(canvas, 0, y0, w, y - y0);
+                    start = None;
+                }
+                _ => {}
             }
-            pwrite(self.fd, &bytes, (start * self.pitch) as u64);
-            self.shown[start * self.width..y * self.width]
-                .copy_from_slice(&self.next[start * self.width..y * self.width]);
+        }
+    }
+
+    /// Writes the rectangle (`x`, `y`, `w`, `h`) of `canvas` to the screen.
+    pub fn put_rect(&mut self, canvas: &Canvas, x: usize, y: usize, w: usize, h: usize) {
+        let x1 = (x + w).min(self.width).min(canvas.width);
+        let y1 = (y + h).min(self.height).min(canvas.height);
+        if x >= x1 || y >= y1 {
+            return;
+        }
+        // Rows that fill the pitch are contiguous on the device: send them
+        // in bands. Others take one write each.
+        let band = if (x1 - x) * 4 == self.pitch { 16 } else { 1 };
+        let mut row = y;
+        while row < y1 {
+            let end = (row + band).min(y1);
+            self.bytes.clear();
+            for r in row..end {
+                let src = &canvas.pixels[(r * canvas.width + x) * 3..(r * canvas.width + x1) * 3];
+                for px in src.chunks_exact(3) {
+                    self.bytes.extend_from_slice(&[px[2], px[1], px[0], 0]);
+                }
+            }
+            pwrite(self.fd, &self.bytes, (row * self.pitch + x * 4) as u64);
+            row = end;
         }
     }
 }
@@ -189,8 +199,11 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
     gui.draw_pointer = true;
     let (mut px, mut py) = (w / 2, h / 2);
     gui.handle(Event::Move(px, py), loader);
-    screen.show(&mut gui);
+    // One canvas for the whole session: the glyph cache stays warm.
+    let mut canvas = gui.frame();
+    screen.put(&canvas);
     let mut decoder = KeyDecoder::new();
+    let mut chords = Chords::default();
     let mut buttons = 0u8;
     loop {
         let mut fds = [
@@ -214,10 +227,21 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
             match sys::read(0, &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    let mut plain = Vec::new();
                     for &b in &buf[..n] {
-                        if let Some(key) = decoder.feed(b) {
-                            events.push(Event::Key(key));
+                        // With the screen open the console reports Alt
+                        // chords apart: here they just type the character.
+                        if let Some((mods, c)) = chords.feed(b, &mut plain)
+                            && mods & SUPER == 0
+                        {
+                            plain.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                         }
+                        for &b in &plain {
+                            if let Some(key) = decoder.feed(b) {
+                                events.push(Event::Key(key));
+                            }
+                        }
+                        plain.clear();
                     }
                 }
             }
@@ -253,7 +277,7 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
                 return Ok(0);
             }
         }
-        screen.show(&mut gui);
+        screen.show(&mut gui, &mut canvas);
     }
     Ok(0)
 }

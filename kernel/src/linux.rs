@@ -175,6 +175,9 @@ pub enum Sys {
     RtSigreturn,
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
+    Reboot,
+    /// An i386 call with 16-bit ids, by its number.
+    Id16(u16),
     // Sockets (H10).
     Socket,
     Socketpair,
@@ -891,6 +894,34 @@ fn brk(process: &mut Process, user: &mut dyn UserSpace, requested: u64) -> i64 {
     requested as i64
 }
 
+/// reboot(2), for root outside a sandbox. As on Linux, privilege is checked
+/// before the arguments, so an unprivileged probe sees `EPERM`, not `EINVAL`.
+fn reboot(process: &Process, args: [u64; 6]) -> i64 {
+    use crate::power::{self, Action};
+    if !process.cred.is_root() || process.sandbox.is_active() {
+        return -EPERM;
+    }
+    if args[0] as u32 != 0xfee1_dead
+        || !matches!(
+            args[1] as u32,
+            672_274_793 | 85_072_278 | 369_367_448 | 537_993_216
+        )
+    {
+        return -EINVAL;
+    }
+    let action = match args[2] as u32 {
+        0x0123_4567 => Action::Restart,
+        0x4321_fedc => Action::PowerOff,
+        0xcdef_0123 => Action::Halt,
+        // Ctrl-Alt-Del on/off: nothing to configure.
+        0x89ab_cdef | 0 => return 0,
+        _ => return -EINVAL,
+    };
+    // Comes back only when the disks could not be saved.
+    power::execute(action);
+    -crate::errno::EIO
+}
+
 /// Executes one generic system call.
 pub fn dispatch(
     process: &mut Process,
@@ -898,12 +929,21 @@ pub fn dispatch(
     sys: Sys,
     args: [u64; 6],
 ) -> Outcome {
+    // Widened first, so the sandbox sees the same calls as for 32-bit ids.
+    let (sys, args, id_size) = match sys {
+        Sys::Id16(number) => {
+            let (sys, args) = crate::cred::widen16(number, args);
+            (sys, args, 2)
+        }
+        _ => (sys, args, 4),
+    };
     // H7.6: a program with a declared policy is refused before any generic
     // handler touches user memory or the file tree.
     if let Some(error) = process.sandbox.check(process, user, sys, args) {
         return Outcome::Return(error);
     }
     let result = match sys {
+        Sys::Reboot => reboot(process, args),
         Sys::Read => files::read(process, user, args[0], args[1], args[2], None),
         Sys::Write => files::write(process, user, args[0], args[1], args[2], None),
         Sys::Readv => files::vectored(process, user, args[0], args[1], args[2], false),
@@ -1565,7 +1605,7 @@ pub fn dispatch(
         | Sys::Setfsgid
         | Sys::Getgroups
         | Sys::Setgroups => {
-            let result = crate::cred::syscall(&mut process.cred, user, sys, args);
+            let result = crate::cred::syscall(&mut process.cred, user, sys, args, id_size);
             crate::process::set_cred(process.pid, &process.cred);
             result
         }
@@ -2118,6 +2158,7 @@ pub fn dispatch(
         | Sys::Getppid
         | Sys::Getpgrp
         | Sys::Getpgid
+        | Sys::Id16(_) // widened on entry
         | Sys::Setpgid
         | Sys::Getsid
         | Sys::Setsid

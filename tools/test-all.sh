@@ -40,8 +40,25 @@ fi
 # Guardian (G1): MBR -> Guardian -> IRON OS x86-64/x86-32, password, rescue.
 "$ROOT/guardian/build.sh" >/dev/null
 python3 "$ROOT/tools/tests/test-guardian.py"
+python3 "$ROOT/tools/tests/test-guardian-snapshot.py"
+python3 "$ROOT/tools/tests/test-guardian-protection.py"
+rustc --edition 2024 --test "$ROOT/guardian/src/lz.rs" -o "$ROOT/build/lz-test"
+"$ROOT/build/lz-test"
+# Own UEFI loader and Limine (each skips itself when its tools are missing).
+"$ROOT/tools/tests/test-uefi-boot.sh"
+"$ROOT/tools/tests/test-limine-boot.sh"
 # Hito T: USB boot on a PC without serial port, VGA screen and keyboard.
 python3 "$ROOT/tools/tests/test-pc-console.py"
 # Interactive serial tests: x86_64, x86_32 and, when QEMU ARM is installed, AArch64/ARMv7.
 python3 "$ROOT/tools/tests/test-terminal.py"
+# Storage and ext2/ext4.
+for t in storage ext2 ext2-ahci ext2-nvme ext2-part ext2-blocksizes ext2-multigroup \
+    ext2-live ext2-crash ext2-stress ext4 ext4-default ext4-sparse ext4-index \
+    ext4-journal ext4-crash; do
+    "$ROOT/tools/tests/test-$t.sh"
+done
+# Processes, networking and graphics; iron-net needs Internet on the host.
+for t in dynamic-elf epoll job-control net-server h9-node iron-gui iron-desktop iron-net; do
+    "$ROOT/tools/tests/test-$t.sh"
+done
 echo "All boot tests, terminal tests and cross-architecture builds passed (see SKIP lines above, if any)."

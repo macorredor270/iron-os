@@ -10,7 +10,7 @@ use std::process::Command;
 
 const APPLETS: &[&str] = &[
     "ls", "cat", "echo", "pwd", "mkdir", "rmdir", "rm", "mv", "ln", "touch", "stat", "uname",
-    "true", "false",
+    "poweroff", "reboot", "true", "false",
 ];
 
 fn run(command: &mut Command, what: &str) {

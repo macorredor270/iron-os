@@ -103,6 +103,7 @@ pub(super) fn write_sockaddr(
 
 fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool) -> i64 {
     let file = Arc::new(OpenFile {
+        owner: (process.cred.fsuid, process.cred.fsgid),
         ino: 0,
         device: None,
         pipe: None,
@@ -139,9 +140,6 @@ pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i
             SOCK_DGRAM if protocol == 0 || protocol == 17 => crate::net::Kind::Datagram,
             _ => return Err(EPROTONOSUPPORT),
         };
-        if !crate::net::is_present() {
-            return Err(ENETDOWN);
-        }
         let id = crate::net::socket(net_kind, family)?;
         Ok(add_socket(
             process,

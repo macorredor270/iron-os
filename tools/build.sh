@@ -49,13 +49,18 @@ if (( SECTORS < 1 || 16#$BSS_END > 0x400000 )); then
     exit 1
 fi
 
+CRC="$(python3 -I -c 'import sys,zlib; print(zlib.crc32(open(sys.argv[1],"rb").read()))' "$KERNEL")"
 nasm -f bin -Wall -w-reloc-abs-word -w-reloc-abs-dword -w-reloc-rel-dword \
-    -D KERNEL_SECTORS="$SECTORS" platforms/x86_64/boot/mbr.asm -o build/iron-boot.bin
+    -D KERNEL_SECTORS="$SECTORS" -D KERNEL_BYTES="$BYTES" -D KERNEL_CRC="$CRC" platforms/x86_64/boot/mbr.asm -o build/iron-boot.bin
 
-# Raw BIOS disk: sector 0 is our bootloader; the kernel begins at LBA 1.
+# Raw BIOS disk: sector 0 is our bootloader, the kernel begins at LBA 1 and
+# the loader's second stage follows it.
 truncate -s 16M build/iron.img
-dd if=build/iron-boot.bin of=build/iron.img conv=notrunc status=none
+dd if=build/iron-boot.bin of=build/iron.img count=1 conv=notrunc status=none
+dd if=build/iron-boot.bin of=build/iron.img skip=1 seek=$((1 + SECTORS)) conv=notrunc status=none
 dd if="$KERNEL" of=build/iron.img bs=512 seek=1 conv=notrunc status=none
+# The loader checks a CRC of exactly BYTES from LBA 1: the disk must hold them.
+cmp -n "$BYTES" "$KERNEL" "build/iron.img" 0 512 || { echo "Disk image and checksum disagree" >&2; exit 1; }
 
 install -m 0644 "$ELF" build/iron.elf
 OUTPUTS=("$ELF" build/iron-boot.bin build/iron.img)
@@ -65,6 +70,8 @@ if (( WITH_GRUB )); then
     mkdir -p build/iso/boot/grub
     install -m 0644 "$ELF" build/iso/boot/iron.elf
     install -m 0644 platforms/x86_64/grub/grub.cfg build/iso/boot/grub/grub.cfg
+    python3 -I "$ROOT/tools/multiboot2-gfx.py" "$ELF" build/iso/boot/iron-gfx.elf
+    python3 -I "$ROOT/tools/check-multiboot2.py" build/iso/boot/iron-gfx.elf
     grub-mkrescue -o build/iron-grub.iso build/iso >/dev/null
     OUTPUTS+=(build/iron-grub.iso)
 else

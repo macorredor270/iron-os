@@ -98,6 +98,33 @@ pub fn random_bytes() -> [u8; 32] {
     }
 }
 
+fn cmos(register: u8) -> u8 {
+    // SAFETY: CMOS index and data ports; reading has no side effects.
+    unsafe {
+        outb(0x70, register);
+        inb(0x71)
+    }
+}
+
+/// RTC date and time as BCD: century, year, month, day, hour, minute.
+pub fn clock() -> [u8; 6] {
+    let read = || [0x32, 9, 8, 7, 4, 2].map(cmos);
+    // Read until two passes agree, outside an update (register A, bit 7).
+    let mut time = read();
+    for _ in 0..100_000 {
+        let again = read();
+        if cmos(0x0a) & 0x80 == 0 && again == time {
+            break;
+        }
+        time = again;
+    }
+    // Register B, bit 2: the RTC counts in binary.
+    if cmos(0x0b) & 0x04 != 0 {
+        time = time.map(|value| (value / 10) << 4 | value % 10);
+    }
+    time
+}
+
 /// Busy-waits `ms` milliseconds with PIT channel 2 (no interrupts needed).
 pub fn sleep_ms(ms: u32) {
     const COUNT: u16 = 1193; // ~1 ms at 1.193182 MHz

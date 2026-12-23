@@ -3116,6 +3116,46 @@ impl Ext2 {
     /// creates it, overwrites it, replaces it when its type changed or removes
     /// it when it disappeared. The caller orders the calls.
     pub fn persist_path(&self, relative: &str) -> Result<(), &'static str> {
+        self.persist_content(relative)?;
+        self.persist_owner(relative)
+    }
+
+    /// Writes a `/mnt` entry's owner to its inode. It is a single inode write
+    /// after the content, so a crash leaves the entry root's, never more open.
+    fn persist_owner(&self, relative: &str) -> Result<(), &'static str> {
+        let path = alloc::format!("/mnt/{relative}");
+        let stat = iron_core::vfs::with(|tree| {
+            let ino = tree.lookup(iron_core::vfs::ROOT, &path, false).ok()?;
+            tree.stat(ino).ok()
+        })
+        .flatten();
+        let Some(stat) = stat else { return Ok(()) };
+        // A link's own owner grants nothing, and `lookup` below would follow it.
+        if stat.mode & iron_core::vfs::S_IFMT == iron_core::vfs::S_IFLNK {
+            return Ok(());
+        }
+        let mut inode = self.lookup(&alloc::format!("/{relative}"))?;
+        let halves = [(2, 120, stat.uid), (24, 122, stat.gid)];
+        let mut changed = false;
+        for (low, high, id) in halves {
+            for (at, half) in [(low, id as u16), (high, (id >> 16) as u16)] {
+                if u16_at(&inode.raw, at)? != half {
+                    put_u16(&mut inode.raw, at, half)?;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if stat.uid != 0 || stat.gid != 0 {
+                inode.mode &= !0o6000;
+                put_u16(&mut inode.raw, 0, inode.mode)?;
+            }
+            self.write_inode(&inode)?;
+        }
+        Ok(())
+    }
+
+    fn persist_content(&self, relative: &str) -> Result<(), &'static str> {
         if relative.is_empty() {
             return Ok(());
         }

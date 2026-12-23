@@ -2,18 +2,35 @@
 //! from `/dev/urandom`, the system clock and the system root certificates.
 //! Everything above TCP (TLS 1.3, HTTP, cookies) is `iron-net`.
 
+use iron_net::dns;
 use iron_net::http::{Client, Platform};
 use iron_net::tls::Transport;
 use iron_net::x509::RootStore;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ROOTS_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 pub struct Tcp(TcpStream);
 
+impl std::os::fd::AsRawFd for Tcp {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
 impl Transport for Tcp {
+    fn ready(&mut self) -> Result<bool, String> {
+        self.0.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let peeked = self.0.peek(&mut [0]);
+        self.0.set_nonblocking(false).map_err(|e| e.to_string())?;
+        match peeked {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         self.0.read(buf).map_err(|e| e.to_string())
     }
@@ -28,22 +45,20 @@ impl Platform for LinuxNet {
     type Conn = Tcp;
 
     fn connect(&mut self, host: &str, port: u16) -> Result<Tcp, String> {
-        let addrs: Vec<_> = (host, port)
+        let (v6, v4): (Vec<IpAddr>, Vec<IpAddr>) = (host.trim_matches(['[', ']']), port)
             .to_socket_addrs()
             .map_err(|e| format!("no se encuentra {host}: {e}"))?
-            .collect();
-        let mut last = String::from("sin direcciones");
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
-                Ok(s) => {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-                    let _ = s.set_nodelay(true);
-                    return Ok(Tcp(s));
-                }
-                Err(e) => last = format!("{addr}: {e}"),
-            }
-        }
-        Err(format!("no se puede conectar con {host}: {last}"))
+            .map(|a| a.ip())
+            .partition(IpAddr::is_ipv6);
+        dns::first_connected(&dns::connect_order(&v6, &v4), |ip| {
+            let s = TcpStream::connect_timeout(&(ip, port).into(), Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
+            let _ = s.set_nodelay(true);
+            Ok(Tcp(s))
+        })
+        .map_err(|e| format!("no se puede conectar con {host}: {e}"))
     }
 
     fn random(&mut self, buf: &mut [u8]) {

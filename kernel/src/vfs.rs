@@ -141,6 +141,15 @@ fn drop_set_id(permissions: &mut u32) {
     }
 }
 
+/// Changes are refused once the machine is going down (see `power`).
+fn writable() -> Result<()> {
+    if crate::power::writes_stopped() {
+        Err(-crate::errno::EROFS)
+    } else {
+        Ok(())
+    }
+}
+
 impl FileSystem {
     /// An empty tree with only `/` (mode 0755). `clock` timestamps changes.
     pub fn new(clock: fn() -> u64) -> Self {
@@ -208,6 +217,7 @@ impl FileSystem {
     /// `chown`; `KEEP` leaves an id as it is. Only root gives files away, the
     /// owner may move one to a group of theirs.
     pub fn chown(&mut self, ino: Ino, uid: u32, gid: u32) -> Result<()> {
+        writable()?;
         let inode = self.inode(ino)?;
         if let Some(cred) = &self.actor {
             let owner = cred.fsuid == inode.uid;
@@ -392,6 +402,7 @@ impl FileSystem {
     }
 
     pub fn create(&mut self, start: Ino, path: &str, node: Node, permissions: u32) -> Result<Ino> {
+        writable()?;
         let (parent, name) = self.lookup_parent(start, path)?;
         if name == "." || name == ".." {
             return Err(EEXIST);
@@ -448,6 +459,7 @@ impl FileSystem {
 
     /// Removes a non-directory name (`unlink`).
     pub fn unlink(&mut self, start: Ino, path: &str) -> Result<()> {
+        writable()?;
         let (parent, name) = self.lookup_parent(start, path)?;
         let ino = *self.children(parent)?.get(name).ok_or(ENOENT)?;
         if self.is_directory(ino) {
@@ -512,6 +524,7 @@ impl FileSystem {
 
     /// Moves `from` to `to`, replacing a compatible existing target.
     pub fn rename(&mut self, start: Ino, from: &str, to: &str) -> Result<()> {
+        writable()?;
         let (old_parent, old_name) = self.lookup_parent(start, from)?;
         let (new_parent, new_name) = self.lookup_parent(start, to)?;
         if [old_name, new_name]
@@ -599,6 +612,7 @@ impl FileSystem {
 
     /// Writes a regular file at `offset`, growing it (holes read as zeros).
     pub fn write(&mut self, ino: Ino, offset: u64, bytes: &[u8]) -> Result<usize> {
+        writable()?;
         let now = (self.clock)();
         // Rewriting a program takes its set-id bits away (not for root).
         let unprivileged = self.actor.is_some();
@@ -627,6 +641,7 @@ impl FileSystem {
     }
 
     pub fn truncate(&mut self, ino: Ino, length: u64) -> Result<()> {
+        writable()?;
         if length as usize > FILE_MAX {
             return Err(EFBIG);
         }
@@ -665,6 +680,7 @@ impl FileSystem {
     }
 
     pub fn chmod(&mut self, ino: Ino, mut permissions: u32) -> Result<()> {
+        writable()?;
         self.owns(ino)?;
         // Set-group-id is only for members of the file's group.
         if let Some(cred) = &self.actor

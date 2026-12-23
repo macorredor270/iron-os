@@ -2,7 +2,7 @@
 
 use crate::console::{self, Screen, put, put_dec, put_hex_bytes, puts};
 use crate::store::{self, Entry};
-use crate::{E820, disk, launch};
+use crate::{E820, disk, launch, snapshot};
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_core::terminal::LineEditor;
@@ -245,6 +245,31 @@ fn reboot() -> ! {
     halt()
 }
 
+fn snapshot_command(argument: &str) {
+    let mut words = argument.split_whitespace();
+    let result = match (words.next(), words.next(), words.next()) {
+        (None, ..) => {
+            snapshot::list();
+            Ok(())
+        }
+        (Some("create"), None, _) => snapshot::create().map(|number| {
+            puts("[guardian] snapshot ");
+            put_dec(number as u64);
+            puts(" created and verified\n");
+        }),
+        (Some("restore"), Some(number), confirm @ (None | Some("confirm"))) => number
+            .parse()
+            .map_err(|_| "not a snapshot number")
+            .and_then(|number| snapshot::restore(number, confirm.is_some())),
+        _ => Err("usage: snapshot [create | restore N [confirm]]"),
+    };
+    if let Err(message) = result {
+        puts("[guardian] snapshot: ");
+        puts(message);
+        puts("\n");
+    }
+}
+
 fn execute(command: &str, argument: &str, memory: &[E820]) {
     match command {
         "" => {}
@@ -253,6 +278,10 @@ fn execute(command: &str, argument: &str, memory: &[E820]) {
              restore         copy the protected kernels back to the system area\n\
              boot            start IRON OS (active kernel, protected copy if damaged)\n\
              boot protected  start the protected copy directly\n\
+             boot lba S N    start a Multiboot2 ELF of N sectors at LBA S (unverified)\n\
+             snapshot        list the snapshots and check their integrity\n\
+             snapshot create save the system and the data partitions\n\
+             snapshot restore N  verify N and list what it overwrites (add confirm)\n\
              passwd          change the Guardian password\n\
              reboot          restart the machine\n",
         ),
@@ -269,8 +298,17 @@ fn execute(command: &str, argument: &str, memory: &[E820]) {
                 puts("\n");
             }
         },
+        "snapshot" => snapshot_command(argument),
         "boot" => {
-            let result = if argument == "protected" {
+            let result = if let Some(place) = argument.strip_prefix("lba ") {
+                let mut words = place.split_whitespace().map(str::parse::<u64>);
+                match (words.next(), words.next(), words.next()) {
+                    (Some(Ok(lba)), Some(Ok(sectors)), None) => {
+                        launch::boot_sectors(lba, sectors, memory)
+                    }
+                    _ => Err("usage: boot lba START SECTORS"),
+                }
+            } else if argument == "protected" {
                 launch::boot_protected(launch::kernel_name(), memory)
             } else {
                 launch::boot_default(memory)

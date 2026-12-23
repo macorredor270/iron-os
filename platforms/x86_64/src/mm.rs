@@ -858,6 +858,37 @@ fn init_heap() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Like `map_device`, write-combining when the CPU has PAT (else unchanged).
+/// Without it every store to the framebuffer is a separate bus write.
+pub fn map_framebuffer(physical: u64, size: u64) -> Option<u64> {
+    // PTE bit 7 selects PAT entry 4, which nothing else uses.
+    let combining = if enable_write_combining() { 1 << 7 } else { 0 };
+    let mut page = physical & !0xfff;
+    let end = physical.checked_add(size)?.next_multiple_of(0x1000);
+    while page < end {
+        if translate(HHDM_BASE + page) != Some(page) {
+            map_4k(HHDM_BASE + page, page, WRITABLE | NO_EXECUTE | combining).ok()?;
+        }
+        page += 0x1000;
+    }
+    Some(HHDM_BASE + physical)
+}
+
+/// Sets PAT entry 4 to write-combining; false without PAT.
+fn enable_write_combining() -> bool {
+    if core::arch::x86_64::__cpuid(1).edx & (1 << 16) == 0 {
+        return false;
+    }
+    let (low, high): (u32, u32);
+    // SAFETY: IA32_PAT exists (checked above); only entry 4 changes.
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") 0x277u32, out("eax") low, out("edx") high);
+        core::arch::asm!("wrmsr", in("ecx") 0x277u32, in("eax") low,
+            in("edx") (high & !0xff) | 0x01);
+    }
+    true
+}
+
 /// Maps device memory (e.g. a PCI framebuffer BAR) into the HHDM at
 /// `HHDM_BASE + physical`, writable and never executable. Returns the
 /// virtual address.

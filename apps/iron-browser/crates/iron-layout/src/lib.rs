@@ -36,11 +36,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 pub use iron_css::{
-    Align, Color, ComputedStyle, Display, GridTrack, Justify, Length, ObjectFit, Position,
-    StyleMap, TextAlign, VerticalAlign, WhiteSpace,
+    Align, Color, ComputedStyle, Display, Gradient, GridTrack, Justify, Length, MAX_TRACKS,
+    ObjectFit, Position, StyleMap, TextAlign, VerticalAlign, WhiteSpace,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 
+mod areas;
 mod flex;
 mod grid;
 mod inline;
@@ -327,6 +328,11 @@ enum Inline {
         node: NodeId,
         style: ComputedStyle,
     },
+    /// An `inline-block` `::before` / `::after`: a box without an element.
+    Box {
+        style: ComputedStyle,
+        items: Vec<Inline>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +342,8 @@ enum Child {
     /// An absolutely positioned box met between blocks (its static position
     /// is where the next block would start).
     Abs(NodeId),
+    /// A `::before` / `::after` box of its own.
+    Generated(ComputedStyle, Vec<Inline>),
 }
 
 fn label(doc: &Document, node: NodeId) -> String {
@@ -439,11 +447,67 @@ fn collect_inline(
                     paint.link
                 },
             };
+            push_generated(ctx, node, false, paint, out);
             for &child in doc.children(node) {
                 collect_inline(ctx, child, style, paint, out);
             }
+            push_generated(ctx, node, true, paint, out);
         }
         _ => {}
+    }
+}
+
+/// The style and content of `node`'s `::before` or `::after`.
+fn generated(ctx: &Ctx<'_>, node: NodeId, after: bool) -> Option<(ComputedStyle, Vec<Inline>)> {
+    let (style, text) = ctx.styles.pseudo(node, after)?;
+    if style.display == Display::None {
+        return None;
+    }
+    let mut items = Vec::new();
+    if !text.is_empty() {
+        items.push(Inline::Text {
+            text: String::from(text),
+            style: *style,
+            paint: InlinePaint::NONE,
+        });
+    }
+    Some((*style, items))
+}
+
+/// Adds the text of `node`'s `::before` or `::after` to an inline run.
+// An `inline` pseudo-element is its text only, as CSS sizes do not apply to it.
+fn push_generated(
+    ctx: &Ctx<'_>,
+    node: NodeId,
+    after: bool,
+    mut paint: InlinePaint,
+    out: &mut Vec<Inline>,
+) {
+    let Some((style, mut items)) = generated(ctx, node, after) else {
+        return;
+    };
+    if style.out_of_flow() {
+        push_pseudo(ctx, node, after, None);
+        return;
+    }
+    // In the monospace grid (text mode) it stays plain text.
+    if style.display == Display::InlineBlock && ctx.face == Face::Sans {
+        out.push(Inline::Box { style, items });
+        return;
+    }
+    let block = is_block(&style);
+    if block && after && !out.is_empty() {
+        out.push(Inline::Break(style));
+    }
+    if let Some(Inline::Text { paint: own, .. }) = items.first_mut() {
+        if !style.background.is_transparent() {
+            paint.background = style.background;
+        }
+        *own = paint;
+    }
+    out.append(&mut items);
+    if block && !after {
+        out.push(Inline::Break(style));
     }
 }
 
@@ -452,7 +516,9 @@ fn is_collapsible_whitespace(items: &[Inline]) -> bool {
         Inline::Text { text, style, .. } => {
             style.white_space == WhiteSpace::Normal && text.chars().all(|c| c.is_ascii_whitespace())
         }
-        Inline::Break(_) | Inline::Image { .. } | Inline::Atomic { .. } => false,
+        Inline::Break(_) | Inline::Image { .. } | Inline::Atomic { .. } | Inline::Box { .. } => {
+            false
+        }
     })
 }
 
@@ -472,6 +538,17 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         background: Color::TRANSPARENT,
         link: link_of(doc, node),
     };
+    let container = style.flex_container || style.grid_container;
+    let pseudo = |after: bool, run: &mut Vec<Inline>, out: &mut Vec<Child>| match generated(
+        ctx, node, after,
+    ) {
+        Some((s, items)) if !s.out_of_flow() && (container || is_block(&s)) => {
+            flush(run, out);
+            out.push(Child::Generated(s, items));
+        }
+        _ => push_generated(ctx, node, after, paint, run),
+    };
+    pseudo(false, &mut run, &mut out);
     for &child in doc.children(node) {
         if styles
             .get(child)
@@ -503,6 +580,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
             collect_inline(ctx, child, &style, paint, &mut run);
         }
     }
+    pseudo(true, &mut run, &mut out);
     flush(&mut run, &mut out);
     out
 }
@@ -530,12 +608,29 @@ struct Ctx<'a> {
 struct Pending {
     node: NodeId,
     at: Option<(i32, i32)>,
+    /// The box is `node`'s `::before` (`Some(false)`) or `::after`.
+    pseudo: Option<bool>,
 }
 
 fn push_pending(ctx: &Ctx<'_>, node: NodeId, at: Option<(i32, i32)>) {
     let mut p = ctx.pending.borrow_mut();
     if p.len() < 4096 {
-        p.push(Pending { node, at });
+        p.push(Pending {
+            node,
+            at,
+            pseudo: None,
+        });
+    }
+}
+
+fn push_pseudo(ctx: &Ctx<'_>, node: NodeId, after: bool, at: Option<(i32, i32)>) {
+    let mut p = ctx.pending.borrow_mut();
+    if p.len() < 4096 {
+        p.push(Pending {
+            node,
+            at,
+            pseudo: Some(after),
+        });
     }
 }
 
@@ -553,6 +648,16 @@ fn edges_of(style: &ComputedStyle, cb: i32) -> (i32, i32) {
     let p = resolve4(style.padding, cb).map(|v| v.unwrap_or(0).max(0));
     let b = style.border.map(|b| b.used_width());
     (p[1] + p[3] + b[1] + b[3], p[0] + p[2] + b[0] + b[2])
+}
+
+/// What `width` / `height` (`axis` 0 / 1) count on top of the content:
+/// padding and border under `box-sizing: border-box`, else nothing.
+fn outset(style: &ComputedStyle, axis: usize, cb: i32) -> i32 {
+    if !style.border_box {
+        return 0;
+    }
+    let (horizontal, vertical) = edges_of(style, cb);
+    if axis == 0 { horizontal } else { vertical }
 }
 
 /// Min-content and max-content border-box widths of a box.
@@ -593,23 +698,147 @@ fn content_widths(
 }
 
 /// `position: relative`: moves the laid-out box by its offsets.
+/// Shifts a placed box by its `position: relative` offsets and its
+/// `transform`.
+// shortcut: not applied to table rows or cells.
 fn relative(lb: &mut LayoutBox, cb: i32) {
-    if lb.style.position != Position::Relative {
-        return;
+    let own = lb.border_box();
+    let t = lb.style.translate;
+    let mut dx = t[0].resolve(own.w).unwrap_or(0);
+    let mut dy = t[1].resolve(own.h).unwrap_or(0);
+    if lb.style.position == Position::Relative {
+        let o = lb.style.offsets;
+        dx += o[3]
+            .resolve(cb)
+            .or_else(|| o[1].resolve(cb).map(|r| -r))
+            .unwrap_or(0);
+        dy += match (o[0], o[2]) {
+            (Length::Px(t), _) => t,
+            (_, Length::Px(b)) => -b,
+            _ => 0,
+        };
     }
-    let o = lb.style.offsets;
-    let dx = o[3]
-        .resolve(cb)
-        .or_else(|| o[1].resolve(cb).map(|r| -r))
-        .unwrap_or(0);
-    let dy = match (o[0], o[2]) {
-        (Length::Px(t), _) => t,
-        (_, Length::Px(b)) => -b,
-        _ => 0,
-    };
     if dx != 0 || dy != 0 {
         translate(lb, dx, dy);
     }
+    if lb.style.scale != [1000; 2] {
+        let b = lb.border_box();
+        let center = (b.x + b.w / 2, b.y + b.h / 2);
+        scale_box(lb, center, lb.style.scale.map(|s| s.clamp(0, 10_000)));
+    }
+}
+
+/// `transform: scale()` about `center`, applied to the geometry so that
+/// painting and hit testing agree.
+// shortcut: glyph widths follow the vertical factor.
+fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
+    let size = |v: i32, f: i32| (i64::from(v) * i64::from(f) / 1000) as i32;
+    let rect = |r: &mut Rect| {
+        r.x = center.0 + size(r.x - center.0, scale[0]);
+        r.y = center.1 + size(r.y - center.1, scale[1]);
+        r.w = size(r.w, scale[0]);
+        r.h = size(r.h, scale[1]);
+    };
+    let fragment = |f: &mut TextFragment| {
+        rect(&mut f.rect);
+        if scale.contains(&0) {
+            f.text.clear();
+        } else {
+            f.style.px = size(f.style.px, scale[1]).max(1);
+            f.style.scale = size(f.style.scale, scale[1]).max(1);
+        }
+    };
+    rect(&mut lb.content);
+    for e in [&mut lb.padding, &mut lb.border, &mut lb.margin] {
+        e.top = size(e.top, scale[1]);
+        e.bottom = size(e.bottom, scale[1]);
+        e.left = size(e.left, scale[0]);
+        e.right = size(e.right, scale[0]);
+    }
+    for line in &mut lb.lines {
+        rect(&mut line.rect);
+        line.fragments.iter_mut().for_each(fragment);
+    }
+    match &mut lb.marker {
+        Some(Marker::Square { rect: r, .. }) => rect(r),
+        Some(Marker::Text(f)) => fragment(f),
+        None => {}
+    }
+    for child in &mut lb.children {
+        scale_box(child, center, scale);
+    }
+}
+
+/// Cuts a line that passes `right` and ends it with `...`.
+fn ellipsize(line: &mut LineBox, right: i32) {
+    let fits = |f: &TextFragment| f.rect.x.saturating_add(f.rect.w) <= right;
+    if line.fragments.iter().all(fits) {
+        return;
+    }
+    // The last fragment with room for at least the dots takes them.
+    let Some(at) = line
+        .fragments
+        .iter()
+        .rposition(|f| f.image.is_none() && f.rect.x.saturating_add(f.style.width("...")) <= right)
+    else {
+        return;
+    };
+    line.fragments.truncate(at + 1);
+    let f = &mut line.fragments[at];
+    let room = right - f.rect.x - f.style.width("...");
+    // One pass over the characters: the longest prefix that leaves room.
+    let mut used = 0;
+    let mut end = 0;
+    for (i, c) in f.text.char_indices() {
+        used += f.style.width(c.encode_utf8(&mut [0; 4]));
+        if used > room {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    f.text.truncate(end);
+    f.text.push_str("...");
+    f.rect.w = f.style.width(&f.text);
+}
+
+/// The content height `style` fixes, if it does.
+fn definite_height(style: &ComputedStyle, cb: i32) -> Option<i32> {
+    match style.height {
+        Length::Px(h) => Some((h - outset(style, 1, cb)).max(0)),
+        _ => None,
+    }
+}
+
+/// Turns percentage heights into pixels when the containing block's height
+/// is definite, so that they (and the child's own percentages) resolve.
+fn definite(style: ComputedStyle, parent: Option<i32>) -> ComputedStyle {
+    let Some(parent) = parent else {
+        return style;
+    };
+    let px = |l: Length| match l {
+        Length::Percent(_) | Length::Calc(..) => l.resolve(parent).map_or(l, Length::Px),
+        l => l,
+    };
+    ComputedStyle {
+        height: px(style.height),
+        min_size: [style.min_size[0], px(style.min_size[1])],
+        max_size: [style.max_size[0], px(style.max_size[1])],
+        ..style
+    }
+}
+
+/// Content-box `value` kept within the `min-*` / `max-*` of `axis` (0 width, 1 height).
+/// Percentage heights are ignored: the containing height is not known here.
+fn limit(style: &ComputedStyle, axis: usize, value: i32, cb: i32) -> i32 {
+    let bound = |l: Length| match (axis, l) {
+        (0, l) => l.resolve(cb),
+        (_, Length::Px(px)) => Some(px),
+        _ => None,
+    };
+    let out = outset(style, axis, cb);
+    let content = |l| bound(l).map(|v| (v - out).max(0));
+    let value = content(style.max_size[axis]).map_or(value, |m| value.min(m));
+    content(style.min_size[axis]).map_or(value, |m| value.max(m))
 }
 
 fn resolve4(values: [Length; 4], cb: i32) -> [Option<i32>; 4] {
@@ -634,7 +863,15 @@ fn layout_block(
     let mut ml = margin[3];
     let mut mr = margin[1];
     let edges = padding.left + padding.right + border.left + border.right;
-    let width = match style.width.resolve(cb) {
+    let specified = style
+        .width
+        .resolve(cb)
+        .map(|w| (w - outset(&style, 0, cb)).max(0));
+    let stretched = (cb - ml.unwrap_or(0) - mr.unwrap_or(0) - edges).max(0);
+    let wanted = specified.unwrap_or(stretched);
+    let limited = limit(&style, 0, wanted, cb);
+    // A `min-width` / `max-width` that bites behaves like a given width.
+    let width = match (specified.is_some() || limited != wanted).then_some(limited) {
         Some(w) => {
             let free = cb - w - edges;
             match (ml, mr) {
@@ -648,7 +885,7 @@ fn layout_block(
             }
             w
         }
-        None => (cb - ml.unwrap_or(0) - mr.unwrap_or(0) - edges).max(0),
+        None => stretched,
     };
     let margin = Edges {
         top: margin[0].unwrap_or(0),
@@ -681,7 +918,7 @@ fn layout_block(
     {
         let h = layout_table(ctx, *table, &mut lb, cb, depth);
         lb.content.h = match style.height {
-            Length::Px(px) => px.max(h),
+            Length::Px(px) => (px - outset(&style, 1, cb)).max(h),
             _ => h,
         };
         return lb;
@@ -726,7 +963,14 @@ fn layout_block(
                 f.rect.y += line.rect.y;
                 if let Some(bx) = f.inline_box.and_then(|i| boxes.get_mut(i)) {
                     translate(bx, f.rect.x, f.rect.y);
+                    // Offsets and `transform`.
+                    relative(bx, width);
                 }
+            }
+        }
+        if style.ellipsis && style.clips {
+            for line in &mut lines {
+                ellipsize(line, cx.saturating_add(width));
             }
         }
         lb.lines = lines;
@@ -764,12 +1008,27 @@ fn layout_block(
             }
             let child_box = match child {
                 Child::Abs(_) => continue,
+                Child::Generated(s, items) => {
+                    let mt = s.margin[0].resolve(width).unwrap_or(0);
+                    let gap = collapse(prev_margin, mt);
+                    layout_block(
+                        ctx,
+                        None,
+                        *s,
+                        BlockContent::Inline(items),
+                        cx,
+                        cursor + gap - mt,
+                        width,
+                        depth,
+                    )
+                }
                 Child::Block(id, d) => {
                     let s = ctx
                         .styles
                         .get(*id)
                         .copied()
                         .unwrap_or(ComputedStyle::INITIAL);
+                    let s = definite(s, definite_height(&style, cb));
                     let mt = s.margin[0].resolve(width).unwrap_or(0);
                     let gap = collapse(prev_margin, mt);
                     layout_block(
@@ -809,10 +1068,11 @@ fn layout_block(
         }
         cursor + prev_margin - cy
     };
-    lb.content.h = match style.height {
-        Length::Px(h) => h,
+    let height = match style.height {
+        Length::Px(h) => (h - outset(&style, 1, cb)).max(0),
         _ => auto_height.max(0),
     };
+    lb.content.h = limit(&style, 1, height, cb);
     if style.clips && auto_height > lb.content.h {
         // Hidden overflow: the content keeps its layout (links, scroll) and
         // the painter clips it to the padding box.
@@ -969,6 +1229,7 @@ pub fn layout_with(
                 display: Display::Block,
                 ..style
             };
+            let style = definite(style, Some(height));
             Some(layout_block(
                 &ctx,
                 Some(html),

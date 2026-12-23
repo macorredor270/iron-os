@@ -99,6 +99,8 @@ pub struct OpenFile {
     eventfd: Option<Arc<EventCounter>>,
     timerfd: Option<Arc<TimerFd>>,
     epoll: Option<Arc<Epoll>>,
+    /// fsuid and fsgid of the creator, for `fstat` of what has no inode.
+    owner: (u32, u32),
     pub directory: bool,
     offset: SpinLock<u64>,
     /// Access mode and status flags (O_APPEND, O_NONBLOCK...).
@@ -165,6 +167,7 @@ impl Files {
         let mut files = Files::default();
         let console = vfs::with(|fs| fs.lookup(ROOT, "/dev/console", true).ok()).flatten();
         let file = Arc::new(OpenFile {
+            owner: (0, 0),
             ino: console.unwrap_or(0),
             device: Some(Device::Console),
             pipe: None,
@@ -361,6 +364,7 @@ pub fn openat(
                 return Err(EACCES);
             }
             let file = Arc::new(OpenFile {
+                owner: (process.cred.fsuid, process.cred.fsgid),
                 ino: 0,
                 device: None,
                 pipe: None,
@@ -446,6 +450,7 @@ pub fn openat(
             _ => (None, false),
         };
         let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino,
             device,
             pipe: None,
@@ -491,6 +496,7 @@ pub fn socketpair(
         let (second_read, first_write) = Pipe::pair();
         let end = |receive, send| {
             Arc::new(OpenFile {
+                owner: (process.cred.fsuid, process.cred.fsgid),
                 ino: 0,
                 device: None,
                 pipe: Some(receive),
@@ -542,6 +548,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
         let nonblock = flags & O_NONBLOCK;
         let (read_end, write_end) = Pipe::pair();
         let read_file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: Some(read_end),
@@ -560,6 +567,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             flags: SpinLock::new(nonblock),
         });
         let write_file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: Some(write_end),

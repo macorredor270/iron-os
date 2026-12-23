@@ -13,10 +13,13 @@ extern __bss_start
 extern __bss_end
 
 _start32:
+    ; Multiboot2 guarantees only flat 32-bit protected mode, no paging, A20,
+    ; and EAX/EBX: no usable stack or GDT.
     cli
     cld
     mov [boot_magic], eax
     mov [boot_info], ebx
+    mov esp, early_stack_top
     lgdt [gdt_pointer]
     jmp 0x08:pm_continue
 
@@ -39,6 +42,7 @@ multiboot2_header:
     dw 0
     dd 8
 header_end:
+    times 24 db 0                ; room for tools/multiboot2-gfx.py
 
 section .boot32
 pm_continue:
@@ -48,7 +52,33 @@ pm_continue:
     mov fs, ax
     mov gs, ax
     mov ss, ax
-    mov esp, 0x90000
+
+    cmp dword [boot_magic], 0x36D76289   ; Multiboot2
+    je .magic_ok
+    cmp dword [boot_magic], 0x49524F4E   ; IRON bootloader
+    mov esi, bad_magic_message
+    jne early_fail
+.magic_ok:
+    ; CPUID exists if EFLAGS.ID can be flipped.
+    mov esi, no_long_mode_message
+    pushfd
+    pop eax
+    mov ecx, eax
+    xor eax, 1 << 21
+    push eax
+    popfd
+    pushfd
+    pop eax
+    cmp eax, ecx
+    je early_fail
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb early_fail
+    mov eax, 0x80000001
+    cpuid
+    test edx, 1 << 29                    ; long mode
+    jz early_fail
 
     ; Clear every NOLOAD byte before using BSS-backed page tables and stack.
     xor eax, eax
@@ -106,6 +136,23 @@ pm_continue:
 
     jmp 0x18:long_mode_start
 
+; ESI = message. COM1 and VGA text, then halt.
+early_fail:
+    mov edi, 0xB8000
+.print:
+    lodsb
+    test al, al
+    jz .halt
+    mov dx, 0x3F8
+    out dx, al
+    mov ah, 0x4F
+    stosw
+    jmp .print
+.halt:
+    cli
+    hlt
+    jmp .halt
+
 BITS 64
 long_mode_start:
     cli
@@ -137,6 +184,11 @@ gdt64:
     dq 0x00AF9A000000FFFF        ; ring-0 64-bit long-mode code
 gdt64_end:
 
+bad_magic_message:
+    db "IRON OS: unknown boot protocol (need Multiboot2 or the IRON loader)", 0
+no_long_mode_message:
+    db "IRON OS x86-64: this CPU has no long mode (use the x86_32 kernel)", 0
+
 gdt_pointer:
     dw gdt64_end - gdt64 - 1
     dd gdt64
@@ -146,6 +198,9 @@ boot_magic:
     dd 0
 boot_info:
     dd 0
+align 16
+    times 64 db 0
+early_stack_top:
 
 section .boot.bss nobits alloc noexec write align=4096
 align 4096

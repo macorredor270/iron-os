@@ -144,6 +144,9 @@ fn map_number(number: u32) -> Sys {
         20 => Sys::Getpid,
         37 => Sys::Kill,
         24 | 199 => Sys::Getuid,
+        16 | 23 | 46 | 70 | 71 | 80 | 81 | 95 | 138 | 139 | 164 | 165 | 170 | 171 | 182 => {
+            Sys::Id16(number as u16)
+        }
         213 => Sys::Setuid,
         214 => Sys::Setgid,
         203 => Sys::Setreuid,
@@ -263,6 +266,7 @@ fn map_number(number: u32) -> Sys {
         296 => Sys::Mkdirat,
         301 => Sys::Unlinkat,
         302 => Sys::Renameat,
+        88 => Sys::Reboot,
         304 => Sys::Symlinkat,
         306 => Sys::Fchmodat,
         307 => Sys::Faccessat,

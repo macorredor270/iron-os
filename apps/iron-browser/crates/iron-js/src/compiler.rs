@@ -159,6 +159,18 @@ impl Compiler {
                     self.declare_var_pattern(&declarator.pattern);
                 }
             }
+            // Function and class names too, also inside blocks: a function
+            // compiled earlier must not resolve them as globals.
+            Stmt::Function(function) => {
+                if let Some(name) = &function.name {
+                    self.declare_var(name);
+                }
+            }
+            Stmt::Class(class) => {
+                if let Some(name) = &class.name {
+                    self.declare_var(name);
+                }
+            }
             Stmt::Block(body) => self.hoist_vars(body),
             Stmt::If {
                 consequent,
@@ -929,7 +941,8 @@ impl Compiler {
                     }
                 }
                 None => {
-                    if context.label.is_none() && (!is_continue || context.is_loop) {
+                    // A labelled loop is still the target of a bare jump.
+                    if context.is_loop || (!is_continue && context.label.is_none()) {
                         return Ok(index);
                     }
                 }
@@ -1031,6 +1044,14 @@ impl Compiler {
                 self.chunk.patch_jump(end);
             }
             Pattern::Array(elements) => {
+                // Any iterable (a `Set`, `map.entries()`) is spread first.
+                let list = self.temporary();
+                self.chunk.push(Op::NewArray);
+                self.chunk.push(Op::GetLocal(source));
+                self.chunk.push(Op::ArrayPushSpread);
+                self.chunk.push(Op::SetLocal(list));
+                self.chunk.push(Op::Pop);
+                let source = list;
                 for (index, element) in elements.iter().enumerate() {
                     let element = match element {
                         Some(element) => element,
@@ -1098,12 +1119,29 @@ impl Compiler {
                                 }
                             }
                         }
-                        ObjectPatternProp::Rest(_) => {
-                            return Err(JsError::new(
-                                "object rest in destructuring is not supported yet",
-                                0,
-                                0,
-                            ));
+                        ObjectPatternProp::Rest(name) => {
+                            // A copy of the source without the keys taken before.
+                            self.chunk.push(Op::NewObject);
+                            self.chunk.push(Op::GetLocal(source));
+                            self.chunk.push(Op::ObjectAssign);
+                            for taken in props {
+                                match taken {
+                                    ObjectPatternProp::Key { key, .. } => {
+                                        self.chunk.push(Op::Dup);
+                                        self.push_prop_key(key)?;
+                                    }
+                                    ObjectPatternProp::Shorthand { name, .. } => {
+                                        self.chunk.push(Op::Dup);
+                                        let key = self.chunk.string(name);
+                                        self.chunk.push(Op::Const(key));
+                                    }
+                                    ObjectPatternProp::Rest(_) => continue,
+                                }
+                                self.chunk.push(Op::Delete);
+                                self.chunk.push(Op::Pop);
+                            }
+                            self.store_binding(name);
+                            self.chunk.push(Op::Pop);
                         }
                     }
                 }
@@ -1128,7 +1166,7 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(iter));
         self.chunk.push(Op::Pop);
         self.loops.push(LoopContext {
-            label: None,
+            label: self.pending_label.take(),
             breaks: Vec::new(),
             continues: Vec::new(),
             continue_target: None,
@@ -1208,6 +1246,80 @@ impl Compiler {
                 self.chunk.push(Op::GetLocal(source));
                 self.chunk.push(self.set_prop_op());
                 self.chunk.push(Op::Pop);
+                Ok(())
+            }
+            // `[a, b.c] = …` and `({x, y: z = 1} = …)`.
+            Expr::Array(elements) => {
+                for (index, element) in elements.iter().enumerate() {
+                    let Some(element) = element else { continue };
+                    let slot = self.temporary();
+                    self.chunk.push(Op::GetLocal(source));
+                    if let Expr::Spread(rest) = element {
+                        // The rest is `source.slice(index)`.
+                        self.chunk.push(Op::Dup);
+                        let key = self.chunk.string("slice");
+                        self.chunk.push(Op::Const(key));
+                        self.chunk.push(Op::GetProp);
+                        let start = self.chunk.number(index as f64);
+                        self.chunk.push(Op::Const(start));
+                        self.chunk.push(Op::CallMethod(1));
+                        self.chunk.push(Op::SetLocal(slot));
+                        self.chunk.push(Op::Pop);
+                        self.assign_expression(rest, slot)?;
+                    } else {
+                        let key = self.chunk.number(index as f64);
+                        self.chunk.push(Op::Const(key));
+                        self.chunk.push(Op::GetProp);
+                        self.chunk.push(Op::SetLocal(slot));
+                        self.chunk.push(Op::Pop);
+                        self.assign_expression(element, slot)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Object(props) => {
+                for prop in props {
+                    let slot = self.temporary();
+                    self.chunk.push(Op::GetLocal(source));
+                    let target = match prop {
+                        ObjectProp::KeyValue { key, value } => {
+                            self.push_prop_key(key)?;
+                            value.clone()
+                        }
+                        ObjectProp::Shorthand(name) => {
+                            let key = self.chunk.string(name);
+                            self.chunk.push(Op::Const(key));
+                            Expr::Ident(name.clone())
+                        }
+                        _ => return Err(JsError::new("invalid assignment target", 0, 0)),
+                    };
+                    self.chunk.push(Op::GetProp);
+                    self.chunk.push(Op::SetLocal(slot));
+                    self.chunk.push(Op::Pop);
+                    self.assign_expression(&target, slot)?;
+                }
+                Ok(())
+            }
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } => {
+                let chosen = self.temporary();
+                self.chunk.push(Op::GetLocal(source));
+                self.chunk.push(Op::Undefined);
+                self.chunk.push(Op::StrictEq);
+                let skip = self.chunk.emit_jump(Op::JumpIfFalse(0));
+                self.chunk.push(Op::Pop);
+                self.expression(value)?;
+                self.chunk.push(Op::SetLocal(chosen));
+                self.chunk.push(Op::Pop);
+                self.assign_expression(target, chosen)?;
+                let end = self.chunk.emit_jump(Op::Jump(0));
+                self.chunk.patch_jump(skip);
+                self.chunk.push(Op::Pop);
+                self.assign_expression(target, source)?;
+                self.chunk.patch_jump(end);
                 Ok(())
             }
             _ => Err(JsError::new("invalid assignment target", 0, 0)),
@@ -1395,6 +1507,10 @@ impl Compiler {
 
     fn expression(&mut self, expr: &Expr) -> Result<(), JsError> {
         match expr {
+            Expr::BigInt(value) => {
+                let index = self.chunk.big_int(*value);
+                self.chunk.push(Op::Const(index));
+            }
             Expr::Number(value) => {
                 let index = self.chunk.number(*value);
                 self.chunk.push(Op::Const(index));
@@ -1749,6 +1865,22 @@ impl Compiler {
             let key = self.chunk.string("constructor");
             self.chunk.push(Op::Const(key));
             self.chunk.push(Op::GetProp);
+            if args.iter().any(|a| matches!(a, Argument::Spread(_))) {
+                // `[this, constructor, …]` is the layout of a method call.
+                let mut spread = 0u8;
+                for argument in args {
+                    match argument {
+                        Argument::Expr(argument) => self.expression(argument)?,
+                        Argument::Spread(argument) => {
+                            self.expression(argument)?;
+                            spread += 1;
+                        }
+                    }
+                }
+                let plain = (args.len() - spread as usize) as u8;
+                self.chunk.push(Op::CallMethodSpread(plain, spread));
+                return Ok(());
+            }
             for argument in args {
                 match argument {
                     Argument::Expr(argument) => self.expression(argument)?,
@@ -1844,10 +1976,9 @@ impl Compiler {
 
     fn update(&mut self, op: UpdateOp, prefix: bool, arg: &Expr) -> Result<(), JsError> {
         let step = match op {
-            UpdateOp::Inc => Op::Add,
-            UpdateOp::Dec => Op::Sub,
+            UpdateOp::Inc => Op::Inc,
+            UpdateOp::Dec => Op::Dec,
         };
-        let one = self.chunk.number(1.0);
         let old_slot = self.temporary();
         let new_slot = self.temporary();
 
@@ -1855,7 +1986,6 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(old_slot));
         self.chunk.push(Op::Pop);
         self.chunk.push(Op::GetLocal(old_slot));
-        self.chunk.push(Op::Const(one));
         self.chunk.push(step);
         self.chunk.push(Op::SetLocal(new_slot));
         self.chunk.push(Op::Pop);
@@ -1943,6 +2073,15 @@ impl Compiler {
                     self.push_key(property)?;
                     self.expression(value)?;
                     self.chunk.push(self.set_prop_op());
+                }
+                Expr::Array(_) | Expr::Object(_) => {
+                    // The value of the assignment is the whole right side.
+                    let source = self.temporary();
+                    self.expression(value)?;
+                    self.chunk.push(Op::SetLocal(source));
+                    self.chunk.push(Op::Pop);
+                    self.assign_expression(target, source)?;
+                    self.chunk.push(Op::GetLocal(source));
                 }
                 _ => return Err(JsError::new("invalid assignment target", 0, 0)),
             }
@@ -2079,6 +2218,8 @@ impl Compiler {
     fn compile_function(&mut self, function: &Function) -> Result<FunctionProto, JsError> {
         let outer_chunk = core::mem::take(&mut self.chunk);
         let outer_loops = core::mem::take(&mut self.loops);
+        // A function in a labelled loop's head must not steal its label.
+        let outer_label = self.pending_label.take();
         let outer_slots = self.slot_count;
         let outer_env_layers = self.env_layers;
         let outer_lets = core::mem::take(&mut self.let_slots);
@@ -2136,6 +2277,7 @@ impl Compiler {
 
         let mut chunk = core::mem::replace(&mut self.chunk, outer_chunk);
         self.loops = outer_loops;
+        self.pending_label = outer_label;
         self.finalizers = outer_finalizers;
         self.handler_depth = outer_handler_depth;
         self.env_layers = outer_env_layers;

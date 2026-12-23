@@ -14,5 +14,11 @@ lto = true
 codegen-units = 1
 strip = false
 
+# no_std binary tested in QEMU: `cargo test` would link a second panic_impl.
+[[bin]]
+name = "iron-guardian"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 iron-core = { path = "../kernel", features = ["alloc"] }
