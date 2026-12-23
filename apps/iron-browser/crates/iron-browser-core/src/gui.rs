@@ -10,7 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_dom::NodeId;
-use iron_layout::{Color, Face, Layout, LayoutBox, Marker, Rect};
+use iron_layout::{Color, Face, Layout, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
 use crate::CHROME_HEIGHT;
@@ -67,6 +67,11 @@ pub struct Gui {
     /// Generation, URL and edited text the layout was made for.
     laid_out: Option<(u64, String, Option<String>)>,
     layout: Option<Layout>,
+    /// The presented document the layout was made from.
+    dom: iron_dom::Document,
+    /// `layout` with fixed and sticky boxes moved to `viewed`, if it has any.
+    view: Option<Layout>,
+    viewed: Option<i32>,
     items: Vec<DisplayItem>,
     background: Color,
     links: Vec<LinkArea>,
@@ -92,6 +97,9 @@ impl Gui {
             mouse: (-100, -100),
             laid_out: None,
             layout: None,
+            dom: iron_dom::Document::default(),
+            view: None,
+            viewed: None,
             items: Vec::new(),
             background: WHITE,
             links: Vec::new(),
@@ -127,6 +135,7 @@ impl Gui {
                 .as_ref()
                 .is_some_and(|l| l.viewport.0 == self.width)
         {
+            self.sync_view();
             return;
         }
         if self
@@ -151,14 +160,58 @@ impl Gui {
             Face::Sans,
         );
         self.background = iron_paint::canvas_background(&layout);
-        self.items = iron_paint::build_display_list_with_images(&layout, &|id| browser.image(id));
-        self.links.clear();
-        if let Some(root) = &layout.root {
-            collect_links(root, &dom, &mut self.links);
-        }
         self.layout = Some(layout);
+        self.dom = dom;
         self.laid_out = Some(key);
         self.scroll = self.scroll.min(self.max_scroll());
+        self.viewed = None;
+        self.sync_view();
+    }
+
+    /// The layout as it looks at the current scroll.
+    fn view(&self) -> Option<&Layout> {
+        self.view.as_ref().or(self.layout.as_ref())
+    }
+
+    /// Rebuilds what is painted and hit-tested: after a layout, and on every
+    /// scroll change when boxes follow the scroll.
+    fn sync_view(&mut self) {
+        let follows = self.layout.as_ref().is_some_and(Layout::follows_scroll);
+        if self.viewed.is_some_and(|at| !follows || at == self.scroll) {
+            return;
+        }
+        self.viewed = Some(self.scroll);
+        self.view = match &self.layout {
+            Some(layout) if follows => Some(layout.scrolled(self.scroll)),
+            _ => None,
+        };
+        let Some(view) = self.view.as_ref().or(self.layout.as_ref()) else {
+            return;
+        };
+        let browser = &self.browser;
+        self.items = iron_paint::build_display_list_with_images(view, &|id| browser.image(id));
+        let dom = &self.dom;
+        self.links = view
+            .link_areas()
+            .into_iter()
+            .filter_map(|(node, rect)| {
+                let href = String::from(dom.element(node)?.attr("href")?);
+                Some(LinkArea { rect, href, node })
+            })
+            .collect();
+    }
+
+    /// The topmost element under a point of the window.
+    fn node_at(&self, x: i32, y: i32) -> Option<NodeId> {
+        if y < CHROME_HEIGHT || y >= self.height - STATUS_HEIGHT {
+            return None;
+        }
+        let dy = y - CHROME_HEIGHT + self.scroll;
+        let areas = self.view()?.box_areas();
+        areas
+            .into_iter()
+            .find(|(_, rect)| contains(*rect, x, dy))
+            .map(|(node, _)| node)
     }
 
     fn scroll_by(&mut self, dy: i32) {
@@ -241,8 +294,12 @@ impl Gui {
                     }
                     Hover::Nothing => {
                         self.browser.input = None;
+                        let node = self.node_at(x, y);
                         if self.browser.editing.is_some() {
                             self.browser.handle(Key::Tab, loader);
+                        }
+                        if let Some(node) = node {
+                            self.browser.click_node(node, loader);
                         }
                     }
                 }
@@ -299,9 +356,18 @@ impl Gui {
     /// Paints the whole window.
     pub fn frame(&mut self) -> Canvas {
         self.relayout();
-        let (w, h) = (self.width, self.height);
-        let mut canvas = Canvas::new(w, h, self.background)
+        let mut canvas = Canvas::new(self.width, self.height, self.background)
             .unwrap_or_else(|_| Canvas::new(1, 1, WHITE).unwrap());
+        self.frame_into(&mut canvas);
+        canvas
+    }
+
+    /// Paints into a canvas of the window's size that the caller keeps, and
+    /// with it the glyph cache.
+    pub fn frame_into(&mut self, canvas: &mut Canvas) {
+        self.relayout();
+        let (w, h) = (self.width, self.height);
+        canvas.fill_rect(Rect { x: 0, y: 0, w, h }, self.background);
         // Page, translated by the scroll and clipped to the viewport.
         let top = CHROME_HEIGHT - self.scroll;
         let bottom = h - STATUS_HEIGHT;
@@ -477,13 +543,12 @@ impl Gui {
         }
         if self.draw_pointer {
             draw_pointer(
-                &mut canvas,
+                canvas,
                 self.mouse.0,
                 self.mouse.1,
                 self.hover() == Hover::Link,
             );
         }
-        canvas
     }
 }
 
@@ -513,31 +578,6 @@ fn item_span(item: &DisplayItem) -> (i32, i32) {
         DisplayItem::Image { rect, .. } => (rect.y, rect.h),
         DisplayItem::Clip { rect } => (rect.y, rect.h),
         DisplayItem::ClipEnd => (0, 0),
-    }
-}
-
-fn collect_links(b: &LayoutBox, dom: &iron_dom::Document, out: &mut Vec<LinkArea>) {
-    let mut push = |link: Option<NodeId>, rect: Rect| {
-        if let Some(node) = link
-            && let Some(href) = dom.element(node).and_then(|e| e.attr("href"))
-        {
-            out.push(LinkArea {
-                rect,
-                href: String::from(href),
-                node,
-            });
-        }
-    };
-    for line in &b.lines {
-        for f in &line.fragments {
-            push(f.style.link, f.rect);
-        }
-    }
-    if let Some(Marker::Text(f)) = &b.marker {
-        push(f.style.link, f.rect);
-    }
-    for c in &b.children {
-        collect_links(c, dom, out);
     }
 }
 

@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **IRON Browser: BigInt y clics.** `iron-js` tiene BigInt como tipo propio (literales, operadores, comparaciones, `asIntN`/`asUintN`, `toString(base)`; límite ±2^127). En la ventana gráfica se puede pulsar cualquier elemento, y las zonas pulsables siguen a las cajas fijas y pegajosas; `frame_into` permite reutilizar el lienzo.
+
 - **IRON Browser: eventos de usuario y motor general.** Los scripts de la página siguen vivos tras cargar: `click`, `input`, `change`, `keydown` (en cada tecla), `focus`/`blur` y `submit` sobre controles de formulario, y `click` en enlaces (`preventDefault` impide navegar), llegan a sus listeners y atributos `on…`, con burbujeo y `preventDefault`; `history.pushState`/`replaceState` (mismo origen) y `element.value`. En `iron-js`: nombres de clase y funciones en bloques visibles antes de su declaración, `[].push.call` sobre objetos, `toString.call`, desestructuración de iterables y `keys`/`values`/`entries` de arrays como iteradores reales (y `Array.from` sobre iterables); `toString.call(null)`; un único objeto JS por nodo (`el === el`, `el.onclick = …`); tras cada evento corren microtareas, `fetch` y temporizadores; hasta 8 MiB de scripts por página.
 
 - **IRON Browser: el buscador por defecto es Brave Search**, que sirve los resultados en HTML; `!d` busca en DuckDuckGo Lite.

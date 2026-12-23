@@ -1282,6 +1282,11 @@ impl Browser {
         }
     }
 
+    /// A click on any other element; only the page's scripts care.
+    pub fn click_node(&mut self, node: NodeId, loader: &mut dyn Loader) {
+        self.node_event(node, "click", "", loader);
+    }
+
     /// A click on a link: the page hears it first and may cancel it.
     pub fn click_link(&mut self, node: Option<NodeId>, href: &str, loader: &mut dyn Loader) {
         let target = resolve_href(&self.link_base(), href);
