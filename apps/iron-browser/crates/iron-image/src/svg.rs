@@ -1445,4 +1445,24 @@ mod tests {
             let _ = decode(svg);
         }
     }
+
+    #[test]
+    fn use_of_a_symbol_takes_the_size_of_the_use() {
+        let svg = b"<svg width='20' height='20'><symbol id='s' viewBox='0 0 10 10'>\
+                    <rect width='10' height='10' fill='#f00'/></symbol>\
+                    <use href='#s' width='20' height='20'/></svg>";
+        let img = decode(svg).unwrap();
+        let (w, d) = (img.width, img.density);
+        assert_eq!(img.natural(), (20, 20));
+        assert_eq!(px(&img, w - 2 * d, w - 2 * d), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn small_and_viewbox_only_drawings_keep_their_proportions() {
+        let small = decode(b"<svg width='16' height='8'><rect width='16' height='8'/></svg>");
+        assert_eq!(small.unwrap().natural(), (16, 8));
+        let free = decode(b"<svg viewBox='0 0 40 20'><rect width='40' height='20'/></svg>");
+        let (w, h) = free.unwrap().natural();
+        assert_eq!(w, 2 * h);
+    }
 }
