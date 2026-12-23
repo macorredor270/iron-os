@@ -842,6 +842,13 @@ fn block_end(text: &str, open: usize) -> usize {
     text.len()
 }
 
+/// What is between the braces. An unterminated block runs to the end of the
+/// text, whose last character may be longer than one byte.
+fn block_body(text: &str, open: usize, end: usize) -> &str {
+    let inner = &text[open + 1..end];
+    inner.strip_suffix('}').unwrap_or(inner)
+}
+
 /// Parses a declaration block body (`a: b; c: d !important`).
 pub fn parse_declarations(text: &str) -> Vec<Declaration> {
     let mut out = Vec::new();
@@ -910,7 +917,7 @@ fn parse_rules_into(text: &str, media: Vec<MediaQuery>, rules: &mut Vec<Rule>) {
             {
                 let end = block_end(trimmed, b);
                 let prelude = &trimmed[6..b];
-                let body = &trimmed[b + 1..end.saturating_sub(1).max(b + 1)];
+                let body = block_body(trimmed, b, end);
                 pos += end;
                 let nested = merge_media(&media, &parse_media_list(prelude));
                 parse_rules_into(body, nested, rules);
@@ -927,7 +934,7 @@ fn parse_rules_into(text: &str, media: Vec<MediaQuery>, rules: &mut Vec<Rule>) {
         let Some(b) = brace else { break };
         let end = block_end(trimmed, b);
         let prelude = &trimmed[..b];
-        let body = &trimmed[b + 1..end.saturating_sub(1).max(b + 1)];
+        let body = block_body(trimmed, b, end);
         pos += end;
         let selectors: Option<Vec<Selector>> = prelude.split(',').map(parse_selector).collect();
         if let Some(selectors) = selectors {
@@ -2698,5 +2705,15 @@ mod tests {
         apply(&mut style, &parent, "z-index", "7");
         apply(&mut style, &parent, "z-index", "1.5");
         assert_eq!(style.z_index, Some(7), "a fractional value is ignored");
+    }
+}
+
+#[cfg(test)]
+mod unterminated_tests {
+    #[test]
+    fn unterminated_block_ending_in_a_multibyte_character() {
+        for sheet in ["a { content: 'é", "@media screen { a { b: ñ", "p{}a{€"] {
+            let _ = super::parse_stylesheet(sheet);
+        }
     }
 }
