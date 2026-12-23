@@ -79,6 +79,36 @@ impl Painter<'_> {
     }
 
     fn tree(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+        let Some(effect) = b.style.effects.as_ref().filter(|e| e.layered()) else {
+            return self.group(list, b);
+        };
+        let mut items = Vec::new();
+        self.group(&mut items, b);
+        let bb = b.border_box();
+        let at = |l: Length, size: i32| l.resolve(size).unwrap_or(0);
+        let origin = (
+            bb.x + at(effect.origin[0], bb.w),
+            bb.y + at(effect.origin[1], bb.h),
+        );
+        let half = (bb.w.min(bb.h) / 2).max(0);
+        let radius = b
+            .style
+            .radius
+            .map(|r| r.resolve(bb.w.min(bb.h)).unwrap_or(0).clamp(0, half));
+        // Outer shadows are part of the layer.
+        let source = ink(b);
+        list.push(DisplayItem::Layer {
+            rect: crate::effects::bounds(source, origin, effect),
+            source,
+            origin,
+            area: (bb, radius),
+            effect: effect.clone(),
+            items,
+        });
+    }
+
+    /// One box and its subtree, with its opacity and mask.
+    fn group(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
         // Fully transparent boxes vanish.
         let alpha = b.style.opacity;
         if alpha == 0 || b.style.clipped_away {
@@ -98,6 +128,9 @@ impl Painter<'_> {
             list.push(DisplayItem::Mask { rect, items });
         }
         if b.style.visible {
+            if let Some(layers) = b.style.layers.as_ref().filter(|_| b.style.clip_text) {
+                self.gradient_text(list, layers, b);
+            }
             self.own(list, b);
         }
         let clip = push_clip(list, b);
@@ -107,6 +140,35 @@ impl Painter<'_> {
         let open = usize::from(clip) + usize::from(b.style.mask.is_some());
         for _ in 0..open + usize::from(alpha < 255) {
             list.push(DisplayItem::ClipEnd);
+        }
+    }
+
+    /// `background-clip: text`: the background seen through the text of the box.
+    fn gradient_text(&self, list: &mut Vec<DisplayItem>, layers: &Layers, b: &LayoutBox) {
+        let mut all = Vec::new();
+        self.words(&mut all, b);
+        let area = b.border_box();
+        list.push(DisplayItem::Mask {
+            rect: area,
+            items: all,
+        });
+        self.layers(list, layers, area, [0; 4]);
+        list.push(DisplayItem::ClipEnd);
+    }
+
+    /// Every run of text under `b`, as opaque shapes.
+    fn words(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+        for f in b.lines.iter().flat_map(|line| &line.fragments) {
+            let from = list.len();
+            self.fragment(list, f);
+            for item in &mut list[from..] {
+                if let DisplayItem::Text { color, .. } = item {
+                    *color = Color::WHITE;
+                }
+            }
+        }
+        for child in b.paint_order() {
+            self.words(list, child);
         }
     }
 
@@ -177,6 +239,7 @@ impl Painter<'_> {
                 radius: (widest + shadow.spread).max(0),
                 blur: shadow.blur,
                 color: shadow.color,
+                inset: false,
             });
         }
         let shape = |fill, border, border_color| DisplayItem::RoundRect {
@@ -188,15 +251,22 @@ impl Painter<'_> {
             gradient: None,
         };
         let layers = b.style.layers.as_ref();
+        let layers = layers.filter(|_| !b.style.clip_text);
         let layers = layers.filter(|_| !self.canvas.is_some_and(|c| core::ptr::eq(c, b)));
-        let fill = b.style.background;
+        let fill = match b.style.clip_text {
+            true => Color::TRANSPARENT,
+            false => b.style.background,
+        };
         let e = b.border;
         let widths = [e.top, e.right, e.bottom, e.left];
         let color = |i: usize| b.style.border[i].color.unwrap_or(b.style.color);
         if widest > 0 {
-            // One ring width and colour for all sides (the widest side's).
             let side = (0..4).max_by_key(|&i| widths[i]).unwrap_or(0);
-            let ring = widths[side] > 0 && !color(side).is_transparent();
+            // One ring does for four equal solid sides.
+            let same = (0..4).all(|i| {
+                widths[i] == widths[side] && color(i) == color(side) && b.style.border[i].dash == 0
+            });
+            let ring = same && widths[side] > 0 && !color(side).is_transparent();
             let border = if ring { widths[side] } else { 0 };
             if let Some(layers) = layers {
                 if !fill.is_transparent() {
@@ -208,6 +278,10 @@ impl Painter<'_> {
                 }
             } else if ring || !fill.is_transparent() {
                 list.push(shape(fill, border, color(side)));
+            }
+            if !same {
+                let dashes = b.style.border.map(|s| s.dash);
+                push_ring(list, bb, radius, widths, [0, 1, 2, 3].map(color), dashes);
             }
         } else {
             push_rect(list, bb, fill);
@@ -293,9 +367,7 @@ fn push_side(list: &mut Vec<DisplayItem>, side: Rect, color: Color, dash: u8, ac
     }
 }
 
-/// An `inset` shadow: the part of the padding box `inside` that the box moved
-/// and shrunk by the shadow leaves uncovered. A blur is a stack of frames.
-// shortcut: a blurred or moved one ignores the rounded corners.
+/// An `inset` shadow of the padding box `inside`.
 fn push_inset(
     list: &mut Vec<DisplayItem>,
     inside: Rect,
@@ -305,54 +377,99 @@ fn push_inset(
 ) {
     let widest = border.into_iter().max().unwrap_or(0);
     let radius = radius.map(|r| (r - widest).max(0));
-    if shadow.blur == 0 && shadow.dx == 0 && shadow.dy == 0 && shadow.spread > 0 {
-        list.push(DisplayItem::RoundRect {
-            rect: inside,
-            radius,
-            fill: Color::TRANSPARENT,
-            border: shadow.spread,
-            border_color: shadow.color,
-            gradient: None,
-        });
-        return;
-    }
-    let steps = shadow.blur.clamp(1, 8);
-    let color = Color {
-        a: (i32::from(shadow.color.a) / steps).max(1) as u8,
-        ..shadow.color
+    let corner = radius.into_iter().max().unwrap_or(0);
+    list.push(DisplayItem::Shadow {
+        rect: Rect {
+            x: inside.x + shadow.dx + shadow.spread,
+            y: inside.y + shadow.dy + shadow.spread,
+            w: inside.w - shadow.spread * 2,
+            h: inside.h - shadow.spread * 2,
+        },
+        radius: (corner - shadow.spread).max(0),
+        blur: shadow.blur,
+        color: shadow.color,
+        hole: (inside, radius),
+        inset: true,
+    });
+}
+
+/// A rounded border whose sides differ: each is the ring of its own width and
+/// colour, seen through the band of that side, in pieces when dashed.
+fn push_ring(
+    list: &mut Vec<DisplayItem>,
+    bb: Rect,
+    radius: [i32; 4],
+    widths: [i32; 4],
+    colors: [Color; 4],
+    dashes: [u8; 4],
+) {
+    let corner = radius.into_iter().max().unwrap_or(0);
+    // Top and bottom take the corners, as far as the middle.
+    let top = corner.max(widths[0]).min(bb.h / 2);
+    let bottom = corner.max(widths[2]).min(bb.h - top);
+    let middle = Rect {
+        y: bb.y + top,
+        h: bb.h - top - bottom,
+        ..bb
     };
-    for step in 0..steps {
-        let depth = shadow.spread + shadow.blur * step / steps - shadow.blur / 2;
-        let edge = |by: i32, most: i32| (depth + by).clamp(0, most);
-        let top = edge(shadow.dy, inside.h);
-        let bottom = edge(-shadow.dy, inside.h - top);
-        let left = edge(shadow.dx, inside.w);
-        let right = edge(-shadow.dx, inside.w - left);
-        let middle = Rect {
-            y: inside.y + top,
-            h: inside.h - top - bottom,
-            ..inside
+    let bands = [
+        Rect { h: top, ..bb },
+        Rect {
+            x: bb.x + bb.w - widths[1],
+            w: widths[1],
+            ..middle
+        },
+        Rect {
+            y: bb.y + bb.h - bottom,
+            h: bottom,
+            ..bb
+        },
+        Rect {
+            w: widths[3],
+            ..middle
+        },
+    ];
+    for (i, band) in bands.into_iter().enumerate() {
+        if widths[i] <= 0 || colors[i].is_transparent() {
+            continue;
+        }
+        let across = i % 2 == 0;
+        let length = if across { band.w } else { band.h };
+        let on = widths[i].saturating_mul(i32::from(dashes[i]));
+        let (on, period) = match on {
+            0 => (length, length),
+            on => (on, on.saturating_mul(2)),
         };
-        push_rect(list, Rect { h: top, ..inside }, color);
-        push_rect(
-            list,
-            Rect {
-                y: inside.y + inside.h - bottom,
-                h: bottom,
-                ..inside
-            },
-            color,
-        );
-        push_rect(list, Rect { w: left, ..middle }, color);
-        push_rect(
-            list,
-            Rect {
-                x: inside.x + inside.w - right,
-                w: right,
-                ..middle
-            },
-            color,
-        );
+        for at in (0..length).step_by(period.max(1) as usize).take(500) {
+            let run = on.min(length - at);
+            let rect = if across {
+                Rect {
+                    x: band.x + at,
+                    w: run,
+                    ..band
+                }
+            } else {
+                Rect {
+                    y: band.y + at,
+                    h: run,
+                    ..band
+                }
+            };
+            list.push(DisplayItem::Clip {
+                rect,
+                alpha: 255,
+                radius: [0; 4],
+            });
+            list.push(DisplayItem::RoundRect {
+                rect: bb,
+                radius,
+                fill: Color::TRANSPARENT,
+                border: widths[i],
+                border_color: colors[i],
+                gradient: None,
+            });
+            list.push(DisplayItem::ClipEnd);
+        }
     }
 }
 

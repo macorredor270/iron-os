@@ -32,9 +32,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 pub use iron_css::{
-    Align, BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, ComputedStyle,
-    Display, Gradient, GridTrack, Justify, Layers, Length, MAX_TRACKS, ObjectFit, Position, Shape,
-    Style, StyleMap, TextAlign, TextTransform, VerticalAlign, WhiteSpace, restyle,
+    Align, BackgroundImage, BackgroundLayer, BackgroundSize, Blend, BoxShadow, ClipPath, Color,
+    ComputedStyle, Display, Effects, Filter, Gradient, GridTrack, Justify, Layers, Length,
+    MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign, TextTransform,
+    VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 

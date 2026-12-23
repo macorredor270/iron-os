@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use crate::animation;
 use crate::background::{apply_layers, parse_position};
 use crate::color::{Color, parse_color};
+use crate::effects::{parse_blend, parse_clip_path, parse_filters, parse_matrix, parse_rotate};
 use crate::grid::{
     MAX_TRACKS, area_name, line_names, parse_grid_area, parse_grid_areas, parse_grid_placement,
     parse_grid_tracks, parse_named_placement,
@@ -444,6 +445,7 @@ fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
 
 /// Properties by their exact name, besides those [`box_sides`] knows.
 const KNOWN: &[&str] = &[
+    "-webkit-backdrop-filter",
     "align-content",
     "align-items",
     "align-self",
@@ -457,6 +459,7 @@ const KNOWN: &[&str] = &[
     "animation-name",
     "animation-timing-function",
     "aspect-ratio",
+    "backdrop-filter",
     "background",
     "background-clip",
     "background-color",
@@ -488,6 +491,7 @@ const KNOWN: &[&str] = &[
     "content",
     "display",
     "fill",
+    "filter",
     "flex",
     "flex-basis",
     "flex-direction",
@@ -535,6 +539,7 @@ const KNOWN: &[&str] = &[
     "max-width",
     "min-height",
     "min-width",
+    "mix-blend-mode",
     "object-fit",
     "object-position",
     "opacity",
@@ -547,6 +552,7 @@ const KNOWN: &[&str] = &[
     "place-self",
     "position",
     "right",
+    "rotate",
     "row-gap",
     "scale",
     "stroke",
@@ -557,6 +563,7 @@ const KNOWN: &[&str] = &[
     "text-transform",
     "top",
     "transform",
+    "transform-origin",
     "transition",
     "transition-delay",
     "transition-duration",
@@ -709,7 +716,25 @@ fn set(
             // The page is light unless it only offers the dark one.
             style.dark = list.contains(&"dark") && !list.contains(&"light");
         }
-        "transform" => (style.translate, style.scale) = parse_transform(value, em)?,
+        "transform" => {
+            let (translate, scale) = parse_transform(value, em)?;
+            let matrix = parse_matrix(value);
+            (style.translate, style.scale) = (translate, scale);
+            if matrix.is_some() {
+                // The matrix already holds the scale.
+                style.scale = [1000; 2];
+            }
+            if matrix.is_some() || style.effects.is_some() {
+                style.effects_mut().matrix = matrix;
+            }
+        }
+        "rotate" => style.effects_mut().rotate = parse_rotate(value),
+        "transform-origin" => style.effects_mut().origin = parse_position(lower, em)?,
+        "filter" => style.effects_mut().filter = parse_filters(value, em)?,
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
+            style.effects_mut().backdrop = parse_filters(value, em)?
+        }
+        "mix-blend-mode" => style.effects_mut().blend = parse_blend(lower),
         // shortcut: these share their fields with `transform`, which matters
         // only to a box that sets both.
         "translate" => {
@@ -942,7 +967,13 @@ fn set(
                 style.clips_x = first != "visible";
             }
         }
-        "clip" | "clip-path" => style.clipped_away = clips_everything(lower),
+        "clip" | "clip-path" => {
+            style.clipped_away = clips_everything(lower);
+            let shape = parse_clip_path(lower, em).filter(|_| name == "clip-path");
+            if shape.is_some() || style.effects.is_some() {
+                style.effects_mut().clip = shape;
+            }
+        }
         "list-style" | "list-style-type" => style.no_marker = list.contains(&"none"),
         "border-collapse" => style.border_collapse = lower == "collapse",
         "clear" => {
@@ -1065,7 +1096,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "background" => copy!(background, layers, clip_text),
         "background-color" => copy!(background),
         "background-clip" => copy!(clip_text),
-        "transform" => copy!(translate, scale),
+        "transform" => copy!(translate, scale, effects),
         "translate" => copy!(translate),
         "scale" => copy!(scale),
         "font-size" => copy!(font_size),
@@ -1171,7 +1202,13 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "overflow" => copy!(clips, clips_x),
         "overflow-x" => copy!(clips_x),
         "overflow-y" => copy!(clips),
-        "clip" | "clip-path" => copy!(clipped_away),
+        "clip" | "clip-path" => copy!(clipped_away, effects),
+        "rotate"
+        | "transform-origin"
+        | "filter"
+        | "backdrop-filter"
+        | "-webkit-backdrop-filter"
+        | "mix-blend-mode" => copy!(effects),
         "width" => copy!(width),
         "height" => copy!(height),
         "min-width" => style.min_size[0] = source.min_size[0],

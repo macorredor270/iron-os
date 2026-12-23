@@ -690,7 +690,8 @@ fn item_span(item: &DisplayItem) -> (i32, i32) {
     match item {
         DisplayItem::Rect { rect, .. }
         | DisplayItem::RoundRect { rect, .. }
-        | DisplayItem::Shadow { rect, .. } => (rect.y, rect.h),
+        | DisplayItem::Shadow { rect, .. }
+        | DisplayItem::Layer { rect, .. } => (rect.y, rect.h),
         DisplayItem::Text { y, scale, px, .. } => (
             *y,
             if *px > 0 {

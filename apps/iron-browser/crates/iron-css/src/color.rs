@@ -249,7 +249,7 @@ fn power(x: f64, n: i32) -> f64 {
 }
 
 /// Sine and cosine of an angle in degrees, by their series.
-fn sin_cos(degrees: f64) -> (f64, f64) {
+pub(crate) fn sin_cos(degrees: f64) -> (f64, f64) {
     let turns = degrees / 360.0;
     let whole = turns as i64 as f64;
     let x = (turns - whole) * core::f64::consts::TAU;

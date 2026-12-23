@@ -349,6 +349,8 @@ pub enum Shape {
         radii: Option<[Length; 2]>,
         circle: bool,
     },
+    /// Around `center`, starting `from` degrees after straight up.
+    Conic { from: i32, center: [Length; 2] },
 }
 
 /// `sin(degrees)` in thousandths (Bhaskara's approximation, without `libm`).
@@ -390,6 +392,29 @@ fn parse_direction(first: &str) -> Option<Shape> {
 }
 
 /// `circle 80px at 50% 20%`.
+/// `from 45deg at 20% 30%`, either part or both.
+fn parse_conic(first: &str) -> Option<Shape> {
+    let (start, place) = match first.strip_prefix("at ") {
+        Some(place) => ("", place),
+        None => first.split_once(" at ").unwrap_or((first, "")),
+    };
+    let from = match start.strip_prefix("from ") {
+        Some(angle) => match parse_number(angle.trim())? {
+            (n, "deg") => n / 1000,
+            (n, "turn") => (i64::from(n) * 360 / 1000) as i32,
+            (0, _) => 0,
+            _ => return None,
+        },
+        None if start.is_empty() && !place.is_empty() => 0,
+        None => return None,
+    };
+    let center = match place {
+        "" => [Length::Percent(50_000); 2],
+        place => parse_position(place, 16)?,
+    };
+    Some(Shape::Conic { from, center })
+}
+
 fn parse_radial(first: &str) -> Option<Shape> {
     let (size, place) = match first.strip_prefix("at ") {
         Some(place) => ("", place),
@@ -432,9 +457,9 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
         None => (false, lower),
     };
     let linear = call(text, "linear-gradient");
-    let args = split_outside(linear.or_else(|| call(text, "radial-gradient"))?, |c| {
-        c == ','
-    });
+    let conic = call(text, "conic-gradient");
+    let other = || conic.or_else(|| call(text, "radial-gradient"));
+    let args = split_outside(linear.or_else(other)?, |c| c == ',');
     let first = *args.first()?;
     // `to right in oklab`: the colour space hardly shows.
     let (first, space) = match first.strip_prefix("in ") {
@@ -445,6 +470,8 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     };
     let shape = if linear.is_some() {
         parse_direction(first)
+    } else if conic.is_some() {
+        parse_conic(first)
     } else {
         parse_radial(first)
     };
@@ -462,6 +489,8 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
             let position = match parse_number(position)? {
                 (n, "%") => n,
                 (0, _) => 0,
+                (n, "deg") if conic.is_some() => (i64::from(n) * 100 / 360) as i32,
+                (n, "turn") if conic.is_some() => n.saturating_mul(100),
                 // shortcut: lengths along the line need its size; without
                 // them a pattern would be painted as a wash of colour.
                 _ => return None,
@@ -490,6 +519,11 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     }
     let default = if linear.is_some() {
         Shape::Linear(0, 1000)
+    } else if conic.is_some() {
+        Shape::Conic {
+            from: 0,
+            center: [Length::Percent(50_000); 2],
+        }
     } else {
         Shape::Radial {
             center: [Length::Percent(50_000); 2],

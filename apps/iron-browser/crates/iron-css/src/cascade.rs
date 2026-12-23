@@ -17,7 +17,7 @@ use crate::hints::presentational_hints;
 use crate::media::Environment;
 use crate::selector::{Compound, PseudoClass, PseudoElement, Selector, Specificity};
 use crate::sheet::{Declaration, Rule, SHEET_END, Stylesheet, parse_declarations};
-use crate::style::{ComputedStyle, Container, Style};
+use crate::style::{ComputedStyle, Container, Display, Style};
 use crate::syntax::{call, find_top, is_ident_char, split_outside, step, string};
 use crate::values::{Units, expand_calc, expand_units, find_math};
 use crate::vars::{Vars, VarsCache, Winners};
@@ -456,8 +456,9 @@ impl Context<'_> {
         for side in &mut style.border {
             side.color.get_or_insert(style.color);
         }
-        if style.clip_text && style.layers.is_some() {
-            // shortcut: text filled with a gradient takes its first colour.
+        if style.clip_text && style.layers.is_some() && style.display == Display::Inline {
+            // shortcut: an inline element has no box to fill; its text takes
+            // the first colour of the gradient.
             let first = style.layers.take().and_then(|layers| {
                 layers.iter().find_map(|layer| match layer.image {
                     BackgroundImage::Gradient(g) => {
@@ -554,7 +555,8 @@ pub fn cascade_sized(
         };
 
         let mut lists: [Matched; 3] = Default::default();
-        let mut current = (u32::MAX, true);
+        // Off until a rule is current: an element may have no candidate at all.
+        let mut current = (u32::MAX, false);
         let mut best = [None::<Specificity>; 3];
         let candidates = index.candidates(element);
         // One more, past the end, to hand over the last rule.

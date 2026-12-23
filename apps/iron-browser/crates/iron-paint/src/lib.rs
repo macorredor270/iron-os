@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod boxes;
+mod effects;
 pub mod font;
 pub mod logo;
 
@@ -19,7 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
-use iron_layout::{ADVANCE, ASCENT_PAD, Color, Gradient, Length, ObjectFit, Rect, Shape};
+use iron_layout::{ADVANCE, ASCENT_PAD, Color, Effects, Gradient, Length, ObjectFit, Rect, Shape};
 
 pub use boxes::{
     build_display_list, build_display_list_with_backgrounds, build_display_list_with_images,
@@ -97,8 +98,23 @@ pub enum DisplayItem {
         radius: i32,
         blur: i32,
         color: Color,
-        /// The box casting it: an outer shadow never paints under it.
+        /// The box casting it: an outer shadow never paints under it, and
+        /// an `inset` one only inside it.
         hole: (Rect, [i32; 4]),
+        inset: bool,
+    },
+    /// A box painted apart to be filtered, clipped, turned or blended.
+    Layer {
+        /// All it can paint over.
+        rect: Rect,
+        /// Where `items` paint before any transform.
+        source: Rect,
+        /// The point transforms turn about.
+        origin: (i32, i32),
+        /// The border box and its corners.
+        area: (Rect, [i32; 4]),
+        effect: Rc<Effects>,
+        items: Vec<DisplayItem>,
     },
 }
 
@@ -142,6 +158,24 @@ impl DisplayItem {
                     item.translate(dx, dy);
                 }
             }
+            DisplayItem::Layer {
+                rect,
+                source,
+                origin,
+                area,
+                items,
+                ..
+            } => {
+                for r in [rect, source, &mut area.0] {
+                    r.x += dx;
+                    r.y += dy;
+                }
+                origin.0 += dx;
+                origin.1 += dy;
+                for item in items {
+                    item.translate(dx, dy);
+                }
+            }
             DisplayItem::ClipEnd => {}
         }
     }
@@ -173,11 +207,32 @@ fn coverage(rect: Rect, radius: [i32; 4], x: i32, y: i32) -> f32 {
     1.0
 }
 
+/// The angle from the `up` axis towards `right`, in turns from 0 to 1.
+fn turn(right: f32, up: f32) -> f32 {
+    let (x, y) = (right.abs(), up.abs());
+    if x == 0.0 && y == 0.0 {
+        return 0.0;
+    }
+    let z = x.min(y) / x.max(y);
+    // `atan` over 0..=1, within 0.3 degrees.
+    let small = z * (0.125 - (z - 1.0) * (0.0389 + 0.0106 * z));
+    let from_up = if x <= y { small } else { 0.25 - small };
+    let half = if up >= 0.0 { from_up } else { 0.5 - from_up };
+    if right >= 0.0 { half } else { 1.0 - half }
+}
+
 /// Color of `g` at pixel (`x`, `y`) of `rect`.
 fn gradient_at(g: &Gradient, rect: Rect, x: f32, y: f32) -> Color {
     let (w, h) = (rect.w as f32, rect.h as f32);
     let (x, y) = (x - rect.x as f32, y - rect.y as f32);
     let at = match g.shape {
+        Shape::Conic { from, center } => {
+            let resolve = |l: Length, of: i32| l.resolve(of).unwrap_or(0) as f32;
+            let (cx, cy) = (resolve(center[0], rect.w), resolve(center[1], rect.h));
+            // Turns clockwise from straight up.
+            let at = turn(x - cx, cy - y) - (from.rem_euclid(360)) as f32 / 360.0;
+            if at < 0.0 { at + 1.0 } else { at }
+        }
         Shape::Linear(dx, dy) => {
             let (dx, dy) = (dx as f32 / 1000.0, dy as f32 / 1000.0);
             // The line spans the box's projection on its direction.
@@ -247,6 +302,11 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 "clip x={} y={} w={} h={}\n",
                 rect.x, rect.y, rect.w, rect.h
             )),
+            DisplayItem::Layer { rect, items, .. } => {
+                let Rect { x, y, w, h } = rect;
+                out.push_str(&format!("layer x={x} y={y} w={w} h={h}\n"));
+                out.push_str(&dump_display_list(items));
+            }
             DisplayItem::Mask { rect, .. } => out.push_str(&format!(
                 "mask x={} y={} w={} h={}\n",
                 rect.x, rect.y, rect.w, rect.h
@@ -441,6 +501,8 @@ pub struct Canvas {
     groups: Vec<Option<(Rect, Vec<u8>, Veil)>>,
     /// Everything is painted white: the canvas is a mask.
     silhouette: bool,
+    /// How many layers this canvas is inside.
+    depth: u8,
 }
 
 /// Canvases are equal when their pixels are (the glyph cache does not count).
@@ -473,6 +535,7 @@ impl Canvas {
             clips: Vec::new(),
             groups: Vec::new(),
             silhouette: false,
+            depth: 0,
         })
     }
 
@@ -981,7 +1044,24 @@ impl Canvas {
                     blur,
                     color,
                     hole,
+                    inset: false,
                 } => self.shadow(*rect, *radius, *blur, *color, Some(*hole)),
+                DisplayItem::Shadow {
+                    rect,
+                    radius,
+                    blur,
+                    color,
+                    hole,
+                    inset: true,
+                } => self.inset_shadow(*rect, *radius, *blur, *color, *hole),
+                DisplayItem::Layer {
+                    source,
+                    origin,
+                    area,
+                    effect,
+                    items,
+                    ..
+                } => self.layer(*source, *origin, *area, effect, items),
             }
         }
     }

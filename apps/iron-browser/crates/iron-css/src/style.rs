@@ -329,6 +329,8 @@ pub struct ComputedStyle {
     pub mask: Option<Rc<Layers>>,
     /// `background-clip: text`: the background paints the glyphs.
     pub clip_text: bool,
+    /// Transforms that turn or skew, `clip-path`, filters and blending.
+    pub effects: Option<Rc<crate::Effects>>,
     /// `list-style: none` (inherited).
     pub no_marker: bool,
     /// `clear`: 1 left, 2 right, 3 both.
@@ -426,6 +428,13 @@ impl ComputedStyle {
         self.grid_template.as_deref().unwrap_or(&NONE)
     }
 
+    pub fn effects_mut(&mut self) -> &mut crate::Effects {
+        Rc::make_mut(
+            self.effects
+                .get_or_insert_with(|| Rc::new(crate::Effects::NONE)),
+        )
+    }
+
     pub fn grid_mut(&mut self) -> &mut GridTemplate {
         Rc::make_mut(
             self.grid_template
@@ -464,6 +473,7 @@ impl ComputedStyle {
         layers: None,
         mask: None,
         clip_text: false,
+        effects: None,
         no_marker: false,
         clear: 0,
         border_collapse: false,
