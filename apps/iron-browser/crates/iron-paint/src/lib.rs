@@ -1808,4 +1808,24 @@ mod corner_tests {
         ]);
         assert_ne!(canvas.pixel(0, 0), canvas.pixel(10, 10));
     }
+
+    #[test]
+    fn object_position_moves_a_contained_image() {
+        let red = Image {
+            width: 1,
+            height: 1,
+            rgba: alloc::vec![255, 0, 0, 255],
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 10,
+        };
+        let mut canvas = Canvas::new(20, 10, Color::TRANSPARENT).unwrap();
+        let right = [Length::Percent(100_000), Length::Percent(50_000)];
+        canvas.draw_image_positioned(rect, &red, ObjectFit::Contain, right);
+        assert_eq!(canvas.pixel(19, 5), [255, 0, 0]);
+        assert_ne!(canvas.pixel(0, 5), [255, 0, 0]);
+    }
 }
