@@ -12,6 +12,7 @@ extern crate std;
 
 pub mod aes;
 pub mod bigint;
+pub mod cache;
 pub mod chacha;
 pub mod der;
 pub mod dns;

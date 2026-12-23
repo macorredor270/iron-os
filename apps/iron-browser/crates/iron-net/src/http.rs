@@ -1,6 +1,7 @@
 //! HTTP/1.1 client (RFC 9112) over plain TCP or TLS 1.3, with redirects,
 //! chunked bodies, cookies and charset conversion to UTF-8.
 
+use crate::cache::{self, HttpCache, Lookup};
 use crate::tls::{self, Config, TlsError, TlsStream, Transport};
 use crate::url::Url;
 use crate::x509::RootStore;
@@ -225,6 +226,10 @@ pub struct Client<P: Platform> {
     pub platform: P,
     pub roots: RootStore,
     pub cookies: CookieJar,
+    pub cache: HttpCache,
+    /// Top-level site of the page making requests. Cache entries are only
+    /// shared within it; empty means each URL's own origin.
+    pub partition: String,
     /// Keep-alive connections, oldest first; at most `MAX_IDLE`.
     idle: Vec<Idle<P::Conn>>,
 }
@@ -266,6 +271,8 @@ impl<P: Platform> Client<P> {
             platform,
             roots,
             cookies: CookieJar::default(),
+            cache: HttpCache::default(),
+            partition: String::new(),
             idle: Vec::new(),
         }
     }
@@ -304,10 +311,53 @@ impl<P: Platform> Client<P> {
         Err(String::from("demasiadas redirecciones"))
     }
 
+    /// One exchange, answered or revalidated by the cache when possible.
     fn request(
         &mut self,
         url: &Url,
         body: Option<(&str, &str, &[u8], &[(String, String)])>,
+    ) -> Result<Response, String> {
+        let method = body.map(|(m, ..)| m).unwrap_or("GET");
+        let mut headers = body.map(|(.., h)| h.to_vec()).unwrap_or_default();
+        let partition = if self.partition.is_empty() {
+            url.origin()
+        } else {
+            self.partition.clone()
+        };
+        let key = format!("{}://{}{}", url.scheme, url.authority(), url.path);
+        if method != "GET" || cache::bypass(&headers) {
+            if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+                self.cache.remove(&partition, &key);
+            }
+            return self.transfer(url, body, "");
+        }
+        if let Some(c) = self.cookies.header_for(url) {
+            headers.push((String::from("Cookie"), c));
+        }
+        let now = self.platform.now();
+        let conditional = match self.cache.lookup(&partition, &key, &headers, now) {
+            Lookup::Fresh(response) => return Ok(response),
+            Lookup::Stale(lines) => lines,
+            Lookup::Miss => String::new(),
+        };
+        let response = self.transfer(url, body, &conditional)?;
+        if response.status == 304
+            && !conditional.is_empty()
+            && let Some(cached) = self
+                .cache
+                .revalidated(&partition, &key, &headers, &response, now)
+        {
+            return Ok(cached);
+        }
+        self.cache.store(&partition, &key, &headers, &response, now);
+        Ok(response)
+    }
+
+    fn transfer(
+        &mut self,
+        url: &Url,
+        body: Option<(&str, &str, &[u8], &[(String, String)])>,
+        extra: &str,
     ) -> Result<Response, String> {
         // Only requests that are safe to send twice go on a reused connection.
         let now = self.platform.now();
@@ -320,13 +370,13 @@ impl<P: Platform> Client<P> {
                 .position(|c| c.https == url.is_https() && c.host == url.host && c.port == url.port)
         {
             let conn = self.idle.remove(i);
-            match self.exchange(conn, url, body) {
+            match self.exchange(conn, url, body, extra) {
                 Err(f) if f.unanswered => {}
                 other => return other.map_err(|f| f.error),
             }
         }
         let conn = self.open(url)?;
-        self.exchange(conn, url, body).map_err(|f| f.error)
+        self.exchange(conn, url, body, extra).map_err(|f| f.error)
     }
 
     fn open(&mut self, url: &Url) -> Result<Idle<P::Conn>, String> {
@@ -360,6 +410,7 @@ impl<P: Platform> Client<P> {
         mut conn: Idle<P::Conn>,
         url: &Url,
         body: Option<(&str, &str, &[u8], &[(String, String)])>,
+        extra: &str,
     ) -> Result<Response, Failed> {
         let stream = &mut conn.stream;
         let method = body.map(|(m, ..)| m).unwrap_or("GET");
@@ -368,6 +419,7 @@ impl<P: Platform> Client<P> {
             url.path,
             url.authority()
         );
+        req.push_str(extra);
         if let Some(c) = self.cookies.header_for(url) {
             req.push_str(&format!("Cookie: {c}\r\n"));
         }
@@ -500,7 +552,11 @@ impl<P: Platform> Client<P> {
         } else if let Stream::Tls(t) = &mut conn.stream {
             t.close();
         }
-        let body = decode_body(get("content-encoding").as_deref(), body).map_err(answered)?;
+        let body = if body.is_empty() {
+            body
+        } else {
+            decode_body(get("content-encoding").as_deref(), body).map_err(answered)?
+        };
         Ok(Response {
             url: url.clone(),
             status,
