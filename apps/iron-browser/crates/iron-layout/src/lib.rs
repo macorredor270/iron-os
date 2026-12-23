@@ -769,6 +769,38 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
     }
 }
 
+/// Cuts a line that passes `right` and ends it with `...`.
+fn ellipsize(line: &mut LineBox, right: i32) {
+    let fits = |f: &TextFragment| f.rect.x.saturating_add(f.rect.w) <= right;
+    if line.fragments.iter().all(fits) {
+        return;
+    }
+    // The last fragment with room for at least the dots takes them.
+    let Some(at) = line
+        .fragments
+        .iter()
+        .rposition(|f| f.image.is_none() && f.rect.x.saturating_add(f.style.width("...")) <= right)
+    else {
+        return;
+    };
+    line.fragments.truncate(at + 1);
+    let f = &mut line.fragments[at];
+    let room = right - f.rect.x - f.style.width("...");
+    // One pass over the characters: the longest prefix that leaves room.
+    let mut used = 0;
+    let mut end = 0;
+    for (i, c) in f.text.char_indices() {
+        used += f.style.width(c.encode_utf8(&mut [0; 4]));
+        if used > room {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    f.text.truncate(end);
+    f.text.push_str("...");
+    f.rect.w = f.style.width(&f.text);
+}
+
 /// Turns percentage heights into pixels when the containing block's height
 /// is definite, so that they (and the child's own percentages) resolve.
 fn definite(style: ComputedStyle, parent: Option<i32>) -> ComputedStyle {
@@ -926,6 +958,11 @@ fn layout_block(
                     // Offsets and `transform`.
                     relative(bx, width);
                 }
+            }
+        }
+        if style.ellipsis && style.clips {
+            for line in &mut lines {
+                ellipsize(line, cx.saturating_add(width));
             }
         }
         lb.lines = lines;

@@ -1998,6 +1998,8 @@ pub struct ComputedStyle {
     pub order: i32,
     /// `box-sizing: border-box`: sizes include padding and border.
     pub border_box: bool,
+    /// `text-overflow: ellipsis`.
+    pub ellipsis: bool,
     /// `transform: translate()`; percentages are of the box itself.
     pub translate: [Length; 2],
     /// `transform: scale()` in thousandths.
@@ -2082,6 +2084,7 @@ impl ComputedStyle {
         max_size: [Length::Auto; 2],
         order: 0,
         border_box: false,
+        ellipsis: false,
         translate: [Length::Px(0); 2],
         scale: [1000; 2],
         grid_container: false,
@@ -2631,6 +2634,7 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
             "content-box" => style.border_box = false,
             _ => {}
         },
+        "text-overflow" => style.ellipsis = lower.starts_with("ellipsis"),
         "order" => {
             if let Ok(n) = lower.trim().parse() {
                 style.order = n;
@@ -2825,6 +2829,7 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "max-height" => style.max_size[1] = source.max_size[1],
         "order" => style.order = source.order,
         "box-sizing" => style.border_box = source.border_box,
+        "text-overflow" => style.ellipsis = source.ellipsis,
         "margin" => style.margin = source.margin,
         "padding" => style.padding = source.padding,
         "border" => style.border = source.border,

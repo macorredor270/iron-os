@@ -908,3 +908,15 @@ fn inline_block_pseudo_has_a_box() {
     let dump = layout(&doc, &styles, 800, 600).dump();
     assert!(dump.contains("43") && dump.contains("29"), "{dump}");
 }
+
+#[test]
+fn overflowing_text_ends_in_an_ellipsis() {
+    let doc = iron_html_like("<div>abcdefghijklmnopqrstuvwxyz</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block; width: 80px; overflow: hidden; white-space: nowrap; \
+         text-overflow: ellipsis }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("...") && !dump.contains("xyz"), "{dump}");
+}
