@@ -857,3 +857,15 @@ fn max_width_order_and_flex_limits() {
     assert!(dump.contains("300") && dump.contains("73"), "{dump}");
     assert!(dump.find(".b>") < dump.find(".a>"), "{dump}");
 }
+
+#[test]
+fn border_box_sizes_include_padding_and_border() {
+    let doc = iron_html_like("<div class=\"a\">x</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block; box-sizing: border-box; width: 200px; padding: 13px; \
+         border: 2px solid red; height: 70px }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("200") && !dump.contains("230"), "{dump}");
+}

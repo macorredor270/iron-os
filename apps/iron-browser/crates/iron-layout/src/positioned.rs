@@ -127,12 +127,13 @@ pub(super) fn layout_positioned(
                 max.min(avail.max(0)) - eh
             }
         };
-        st.width = Length::Px(w.max(0));
+        st.width = Length::Px(w.max(0) + outset(&s, 0, cb.w));
     }
     if s.height == Length::Auto
         && let (Some(t), Some(b)) = (t, b)
     {
-        st.height = Length::Px((cb.h - t - b - m[0] - m[2] - ev).max(0));
+        let h = (cb.h - t - b - m[0] - m[2] - ev).max(0);
+        st.height = Length::Px(h + outset(&s, 1, cb.w));
     }
     let mut bx = layout_block(ctx, own, st, content, 0, 0, cb.w, depth);
     let mb = bx.margin_box();
@@ -188,7 +189,8 @@ pub(super) fn layout_floats(
         if s.width.resolve(width).is_none() && s.display != Display::Table {
             let (eh, _) = edges_of(&s, width);
             let (_, max) = content_widths(ctx, Some(*id), st, BlockContent::Element(*id), *d);
-            st.width = Length::Px((max.min(width - m[1] - m[3]) - eh).max(0));
+            let w = (max.min(width - m[1] - m[3]) - eh).max(0);
+            st.width = Length::Px(w + outset(&s, 0, width));
         }
         let mut b = layout_block(
             ctx,

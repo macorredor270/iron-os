@@ -1605,7 +1605,7 @@ const SUPPORTED: &str = " display position width height min-width max-width \
 min-height max-height margin padding border border-radius color background \
 background-color background-image transform flex flex-wrap flex-direction \
 grid grid-template-columns grid-template-areas gap box-shadow opacity \
-z-index overflow order align-items justify-content font-size font-weight ";
+z-index overflow order box-sizing align-items justify-content font-size font-weight ";
 
 fn supports(condition: &str, depth: u8) -> bool {
     let condition = condition.trim();
@@ -1979,6 +1979,8 @@ pub struct ComputedStyle {
     pub max_size: [Length; 2],
     /// Flex `order`.
     pub order: i32,
+    /// `box-sizing: border-box`: sizes include padding and border.
+    pub border_box: bool,
     /// `transform: translate()`; percentages are of the box itself.
     pub translate: [Length; 2],
     /// `transform: scale()` in thousandths.
@@ -2062,6 +2064,7 @@ impl ComputedStyle {
         min_size: [Length::Auto; 2],
         max_size: [Length::Auto; 2],
         order: 0,
+        border_box: false,
         translate: [Length::Px(0); 2],
         scale: [1000; 2],
         grid_container: false,
@@ -2606,6 +2609,11 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 }
             }
         }
+        "box-sizing" | "-webkit-box-sizing" | "-moz-box-sizing" => match lower.as_str() {
+            "border-box" => style.border_box = true,
+            "content-box" => style.border_box = false,
+            _ => {}
+        },
         "order" => {
             if let Ok(n) = lower.trim().parse() {
                 style.order = n;
@@ -2799,6 +2807,7 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "max-width" => style.max_size[0] = source.max_size[0],
         "max-height" => style.max_size[1] = source.max_size[1],
         "order" => style.order = source.order,
+        "box-sizing" => style.border_box = source.border_box,
         "margin" => style.margin = source.margin,
         "padding" => style.padding = source.padding,
         "border" => style.border = source.border,

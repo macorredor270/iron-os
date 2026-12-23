@@ -638,6 +638,16 @@ fn edges_of(style: &ComputedStyle, cb: i32) -> (i32, i32) {
     (p[1] + p[3] + b[1] + b[3], p[0] + p[2] + b[0] + b[2])
 }
 
+/// What `width` / `height` (`axis` 0 / 1) count on top of the content:
+/// padding and border under `box-sizing: border-box`, else nothing.
+fn outset(style: &ComputedStyle, axis: usize, cb: i32) -> i32 {
+    if !style.border_box {
+        return 0;
+    }
+    let (horizontal, vertical) = edges_of(style, cb);
+    if axis == 0 { horizontal } else { vertical }
+}
+
 /// Min-content and max-content border-box widths of a box.
 fn content_widths(
     ctx: &Ctx<'_>,
@@ -747,7 +757,7 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
     }
 }
 
-/// `value` kept within the `min-*` / `max-*` of `axis` (0 width, 1 height).
+/// Content-box `value` kept within the `min-*` / `max-*` of `axis` (0 width, 1 height).
 /// Percentage heights are ignored: the containing height is not known here.
 fn limit(style: &ComputedStyle, axis: usize, value: i32, cb: i32) -> i32 {
     let bound = |l: Length| match (axis, l) {
@@ -755,8 +765,10 @@ fn limit(style: &ComputedStyle, axis: usize, value: i32, cb: i32) -> i32 {
         (_, Length::Px(px)) => Some(px),
         _ => None,
     };
-    let value = bound(style.max_size[axis]).map_or(value, |m| value.min(m));
-    bound(style.min_size[axis]).map_or(value, |m| value.max(m))
+    let out = outset(style, axis, cb);
+    let content = |l| bound(l).map(|v| (v - out).max(0));
+    let value = content(style.max_size[axis]).map_or(value, |m| value.min(m));
+    content(style.min_size[axis]).map_or(value, |m| value.max(m))
 }
 
 fn resolve4(values: [Length; 4], cb: i32) -> [Option<i32>; 4] {
@@ -781,7 +793,10 @@ fn layout_block(
     let mut ml = margin[3];
     let mut mr = margin[1];
     let edges = padding.left + padding.right + border.left + border.right;
-    let specified = style.width.resolve(cb);
+    let specified = style
+        .width
+        .resolve(cb)
+        .map(|w| (w - outset(&style, 0, cb)).max(0));
     let stretched = (cb - ml.unwrap_or(0) - mr.unwrap_or(0) - edges).max(0);
     let wanted = specified.unwrap_or(stretched);
     let limited = limit(&style, 0, wanted, cb);
@@ -833,7 +848,7 @@ fn layout_block(
     {
         let h = layout_table(ctx, *table, &mut lb, cb, depth);
         lb.content.h = match style.height {
-            Length::Px(px) => px.max(h),
+            Length::Px(px) => (px - outset(&style, 1, cb)).max(h),
             _ => h,
         };
         return lb;
@@ -976,7 +991,7 @@ fn layout_block(
         cursor + prev_margin - cy
     };
     let height = match style.height {
-        Length::Px(h) => h,
+        Length::Px(h) => (h - outset(&style, 1, cb)).max(0),
         _ => auto_height.max(0),
     };
     lb.content.h = limit(&style, 1, height, cb);
