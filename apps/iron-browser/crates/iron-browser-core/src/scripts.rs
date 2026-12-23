@@ -126,7 +126,7 @@ const PRELUDE_JS: &str = r##"
   var names = ["EventTarget", "Node", "Element", "HTMLElement", "HTMLFormElement",
     "HTMLInputElement", "HTMLAnchorElement", "HTMLImageElement", "HTMLScriptElement",
     "SVGElement", "Event", "Window", "Document", "DocumentFragment", "CharacterData",
-    "Text", "Comment", "HTMLDocument", "HTMLButtonElement", "HTMLSelectElement",
+    "Text", "Comment", "DocumentType", "HTMLDocument", "HTMLButtonElement", "HTMLSelectElement",
     "HTMLTextAreaElement", "HTMLDivElement", "HTMLMediaElement", "HTMLIFrameElement"];
   for (var n = 0; n < names.length; n++) {
     if (!window[names[n]]) window[names[n]] = function () {};
