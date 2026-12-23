@@ -79,7 +79,7 @@ pub unsafe fn add_multiboot2<const N: usize>(
                 ptr::read_unaligned(base.add(offset + 4).cast::<u32>()) as usize,
             )
         };
-        if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
+        if tag_type == 0 || tag_size < 8 || tag_size > total - offset {
             break;
         }
         if tag_type == 3 && tag_size >= 16 {
@@ -145,7 +145,7 @@ pub unsafe fn multiboot2_loader(base: *const u8) -> &'static str {
         while offset + 8 <= total {
             let tag_type = ptr::read_unaligned(base.add(offset).cast::<u32>());
             let tag_size = ptr::read_unaligned(base.add(offset + 4).cast::<u32>()) as usize;
-            if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
+            if tag_type == 0 || tag_size < 8 || tag_size > total - offset {
                 break;
             }
             if tag_type == 2 {
@@ -181,7 +181,7 @@ pub unsafe fn for_each_module(base: *const u8, mut visit: impl FnMut(u64, u64, &
         while offset + 8 <= total {
             let tag_type = ptr::read_unaligned(base.add(offset).cast::<u32>());
             let tag_size = ptr::read_unaligned(base.add(offset + 4).cast::<u32>()) as usize;
-            if tag_type == 0 || tag_size < 8 || offset + tag_size > total {
+            if tag_type == 0 || tag_size < 8 || tag_size > total - offset {
                 return;
             }
             if tag_type == 3 && tag_size >= 17 {
@@ -364,5 +364,28 @@ mod framebuffer_tests {
             (fb.address, fb.pitch, fb.width, fb.height),
             (0x8000_0000, 4096, 1024, 768)
         );
+    }
+}
+
+#[cfg(test)]
+mod giant_tag_tests {
+    use super::*;
+
+    /// A size that wraps `offset + size` on 32-bit targets must end the walk.
+    #[test]
+    fn rejects_a_tag_larger_than_the_structure() {
+        for kind in [2u32, 3, 6] {
+            let mut info = [0u8; 40];
+            for (at, value) in [(0, 40), (8, kind), (12, u32::MAX - 3)] {
+                info[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let mut builder = MemoryMapBuilder::<8>::new();
+            // SAFETY: a complete 40-byte structure.
+            unsafe {
+                assert!(add_multiboot2(info.as_ptr(), 0x1000, &mut builder).is_err());
+                for_each_module(info.as_ptr(), |_, _, _| panic!("giant module accepted"));
+                multiboot2_loader(info.as_ptr());
+            }
+        }
     }
 }
