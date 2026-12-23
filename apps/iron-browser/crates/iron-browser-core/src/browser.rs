@@ -664,7 +664,9 @@ pub fn resolve_href(base: &str, href: &str) -> Target {
         return Target::Fragment;
     }
     let lower = href.to_ascii_lowercase();
-    if lower.starts_with("javascript:") || lower.starts_with("mailto:") || lower.starts_with("tel:")
+    if ["javascript:", "mailto:", "tel:", "data:", "blob:", "about:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
     {
         return Target::Unsupported(String::from(href));
     }
