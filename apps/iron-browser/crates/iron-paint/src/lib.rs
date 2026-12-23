@@ -19,8 +19,8 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
 use iron_layout::{
-    ADVANCE, ASCENT_PAD, Color, Face, Gradient, Layout, LayoutBox, Marker, ObjectFit, Position,
-    Rect, TextFragment,
+    ADVANCE, ASCENT_PAD, Color, Face, Gradient, Layout, LayoutBox, Marker, ObjectFit, Rect,
+    TextFragment,
 };
 
 /// Largest canvas accepted by the rasterizer, in pixels.
@@ -182,14 +182,7 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
             rect: b.padding_box(),
         });
     }
-    // Stable, so boxes without `z-index` keep their tree order.
-    let z = |c: &LayoutBox| {
-        let positioned = c.style.position != Position::Static;
-        c.style.z_index.filter(|_| positioned).unwrap_or(0)
-    };
-    let mut children: Vec<&LayoutBox> = b.children.iter().collect();
-    children.sort_by_key(|c| z(c));
-    for child in children {
+    for child in b.paint_order() {
         paint_box(list, child, images, alpha);
     }
     if clip {

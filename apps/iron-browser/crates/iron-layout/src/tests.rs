@@ -869,3 +869,17 @@ fn border_box_sizes_include_padding_and_border() {
     let dump = layout(&doc, &styles, 800, 600).dump();
     assert!(dump.contains("200") && !dump.contains("230"), "{dump}");
 }
+
+#[test]
+fn sticky_and_fixed_follow_the_scroll() {
+    let doc =
+        iron_html_like("<div class=\"p\"><div class=\"s\">s</div><div class=\"t\">t</div></div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } .t { height: 500px } .s { position: sticky; top: 0 }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let page = layout(&doc, &styles, 800, 100);
+    assert!(page.follows_scroll());
+    let top = |l: &Layout| l.box_areas().iter().map(|a| a.1.y).max();
+    assert!(top(&page.scrolled(200)) >= Some(200));
+}

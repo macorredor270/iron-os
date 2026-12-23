@@ -41,6 +41,7 @@ pub use iron_css::{
 };
 use iron_dom::{Document, NodeId, NodeKind};
 
+mod areas;
 mod flex;
 mod grid;
 mod inline;
