@@ -42,6 +42,8 @@ pub(crate) struct Host {
     /// Where a script scrolled the page to.
     scrolled: Option<i32>,
     geometry: Option<Geometry>,
+    /// The styles of the one element last asked for, and of those above it.
+    single: Option<((u64, i32, i32), StyleMap)>,
     /// The layout tree behind [`text_rects`], kept apart from the boxes.
     lines: Option<((u64, i32, i32), Option<LayoutBox>)>,
     /// The fonts loaded for the page.
@@ -1202,6 +1204,13 @@ fn query(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsEr
 
 // ----------------------------------------------------------------- geometry
 
+impl Host {
+    /// What the styles and boxes of the document depend on.
+    fn now(&self) -> (u64, i32, i32) {
+        (self.dom.version(), self.view.width, self.view.height)
+    }
+}
+
 fn view_of(engine: &Engine) -> View {
     engine
         .host::<Host>()
@@ -1209,15 +1218,56 @@ fn view_of(engine: &Engine) -> View {
         .unwrap_or_default()
 }
 
+/// The styles of `id`. The first question after a change is answered for that
+/// element alone, as scripts often change something between questions.
+fn styled_one(engine: &mut Engine, id: NodeId) -> Option<&StyleMap> {
+    let host = engine.host_mut::<Host>()?;
+    let of = host.now();
+    let known = host.geometry.as_ref().is_some_and(|g| g.of == of);
+    let asked = host.single.as_ref().is_some_and(|s| s.0 == of);
+    // Sizes of containers come from a first look at the whole document.
+    let sized = !host.containers.is_empty()
+        || (host.geometry.as_ref()).is_some_and(|g| !g.styles.uses_containers());
+    if known || !asked && (!sized || host.layouts >= MAX_LAYOUTS) {
+        return styled(engine).map(|g| &g.styles);
+    }
+    if !asked {
+        host.layouts += 1;
+        let (_, styles) = make_styles(host, Some(id))?;
+        host.single = Some((of, styles));
+    }
+    if host.single.as_ref()?.1.get(id).is_none() {
+        return styled(engine).map(|g| &g.styles);
+    }
+    engine.host::<Host>()?.single.as_ref().map(|s| &s.1)
+}
+
 /// The document with its styles, made again if it changed since the last time.
 fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
     let host = engine.host_mut::<Host>()?;
-    let of = (host.dom.version(), host.view.width, host.view.height);
+    let of = host.now();
     let fresh = host.geometry.as_ref().is_some_and(|g| g.of == of);
     if fresh || (host.geometry.is_some() && host.layouts >= MAX_LAYOUTS) {
         return host.geometry.as_mut();
     }
     host.layouts += 1;
+    let (dom, styles) = make_styles(host, None)?;
+    host.geometry = Some(Geometry {
+        of,
+        dom,
+        styles,
+        laid: None,
+    });
+    // shortcut: later styles go by the container sizes of the last layout, as
+    // scripts mostly read what does not depend on them.
+    if host.containers.is_empty() && host.geometry.as_ref()?.styles.uses_containers() {
+        lay_out(host);
+    }
+    host.geometry.as_mut()
+}
+
+/// The document as it is shown, with the styles of all or of one element.
+fn make_styles(host: &mut Host, only: Option<NodeId>) -> Option<(Document, StyleMap)> {
     // As it is shown: controls are drawn as widgets and shadow trees in place.
     let mut dom = host.dom.clone();
     let forms = crate::forms::extract(&dom);
@@ -1231,23 +1281,16 @@ fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
     let (_, [agent, author]) = host.sheets.as_ref()?;
     let author = core::slice::from_ref(author);
     let env = iron_css::Environment {
-        width: of.1,
-        height: of.2,
+        width: host.view.width,
+        height: host.view.height,
         reduced_motion: false,
     };
-    let styles = iron_css::cascade_sized(&dom, agent, author, &env, &host.containers);
-    host.geometry = Some(Geometry {
-        of,
-        dom,
-        styles,
-        laid: None,
-    });
-    // shortcut: later styles go by the container sizes of the last layout, as
-    // scripts mostly read what does not depend on them.
-    if host.containers.is_empty() && host.geometry.as_ref()?.styles.uses_containers() {
-        lay_out(host);
-    }
-    host.geometry.as_mut()
+    let sizes = &host.containers;
+    let styles = match only {
+        Some(id) => iron_css::cascade_of(&dom, agent, author, &env, sizes, id),
+        None => iron_css::cascade_sized(&dom, agent, author, &env, sizes),
+    };
+    Some((dom, styles))
 }
 
 /// Lays out what [`styled`] left.
@@ -1571,11 +1614,11 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
         true => geometry(engine)?.boxes.get(&id.0).copied(),
         false => None,
     };
-    let geometry = styled(engine)?;
+    let styles = styled_one(engine, id)?;
     if name.starts_with("--") {
-        return geometry.styles.custom_property(id, name).map(String::from);
+        return styles.custom_property(id, name).map(String::from);
     }
-    let style = geometry.styles.get(id)?;
+    let style = styles.get(id)?;
     let px = |n: i32| format!("{n}px");
     let color = |c: iron_css::Color| match c.a {
         255 => format!("rgb({}, {}, {})", c.r, c.g, c.b),

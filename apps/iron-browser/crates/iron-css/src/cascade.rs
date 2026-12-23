@@ -8,7 +8,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use iron_dom::{Document, ElementData, NodeId, NodeKind};
+use iron_dom::{Document, ElementData, NodeId, NodeKind, TEMPLATE_CONTENT};
 
 use crate::apply::{apply, copy_property, font_parts, is_known};
 use crate::background::{BackgroundImage, collect_urls};
@@ -565,6 +565,40 @@ pub fn cascade_sized(
     env: &Environment,
     sizes: &BTreeMap<usize, (i32, i32)>,
 ) -> StyleMap {
+    let all = doc.descendants(Document::ROOT);
+    cascade_nodes(doc, user_agent, author, env, sizes, &all)
+}
+
+/// [`cascade_sized`] of one element and those above it only.
+pub fn cascade_of(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    env: &Environment,
+    sizes: &BTreeMap<usize, (i32, i32)>,
+    node: NodeId,
+) -> StyleMap {
+    let mut line = alloc::vec![node];
+    while let Some(above) = doc.parent(line[line.len() - 1]) {
+        line.push(above);
+    }
+    line.reverse();
+    let is_content = |id: &NodeId| doc.element(*id).is_some_and(|e| e.tag == TEMPLATE_CONTENT);
+    if line[0] != Document::ROOT || line[..line.len() - 1].iter().any(is_content) {
+        line.clear();
+    }
+    cascade_nodes(doc, user_agent, author, env, sizes, &line)
+}
+
+/// Of `nodes`, where each comes after the one above it.
+fn cascade_nodes(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    env: &Environment,
+    sizes: &BTreeMap<usize, (i32, i32)>,
+    nodes: &[NodeId],
+) -> StyleMap {
     let sheets = core::iter::once((Level::UserAgent, user_agent))
         .chain(author.iter().map(|s| (Level::Author, s)));
     let index = RuleIndex::new(sheets, env);
@@ -585,7 +619,7 @@ pub fn cascade_sized(
     let mut names = alloc::vec![Names::default(); doc.len()];
     let mut default = Style::default();
     Rc::make_mut(&mut default).dark = meta_dark(doc);
-    for node in doc.descendants(Document::ROOT) {
+    for &node in nodes {
         let Some(element) = doc.element(node) else {
             continue;
         };
