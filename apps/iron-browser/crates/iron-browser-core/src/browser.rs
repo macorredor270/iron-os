@@ -1130,10 +1130,9 @@ impl Browser {
     fn svg_as_images(&self, dom: &mut Document) {
         // Loaded inline <svg> elements are laid out as images.
         for (id, _) in &self.images {
-            if let NodeKind::Element(e) = &mut dom.node_mut(*id).kind
+            if let NodeKind::Element(e) = &dom.node(*id).kind
                 && e.tag == "svg"
             {
-                e.tag = String::from("img");
                 dom.node_mut(*id).children.clear();
             }
         }

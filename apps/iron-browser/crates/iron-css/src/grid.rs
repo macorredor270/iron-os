@@ -9,7 +9,6 @@ use crate::values::{Length, parse_length, parse_number};
 fn parse_grid_track(token: &str, em: i32) -> Option<GridTrack> {
     let token = token.trim().trim_end_matches(',');
     let token = &*token.to_ascii_lowercase();
-    // shortcut: the limit of `fit-content(20rem)` is not kept.
     let by_content = match token {
         "auto" => Some(Length::Auto),
         "min-content" => Some(Length::MinContent),
@@ -19,8 +18,14 @@ fn parse_grid_track(token: &str, em: i32) -> Option<GridTrack> {
             .then_some(Length::FitContent),
     };
     if let Some(length) = by_content {
+        let limit = call(token, "fit-content").and_then(|l| parse_length(l.trim(), em, false));
+        let cap = match limit {
+            Some(Length::Px(px)) => px.max(0),
+            _ => i32::MAX,
+        };
         return Some(GridTrack {
             length,
+            cap,
             ..GridTrack::AUTO
         });
     }
@@ -41,6 +46,7 @@ fn parse_grid_track(token: &str, em: i32) -> Option<GridTrack> {
             length: l,
             fr: 0,
             min: i32::MAX,
+            cap: i32::MAX,
         }),
         _ => None,
     }

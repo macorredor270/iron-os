@@ -229,7 +229,8 @@ fn cascade_orders_origin_specificity_importance_and_inherits() {
         BorderSide {
             width: 2,
             visible: true,
-            color: Some(Color::rgb(255, 0, 0))
+            color: Some(Color::rgb(255, 0, 0)),
+            dash: 0,
         }
     );
     let sp = map.get(span).unwrap();
@@ -302,6 +303,7 @@ fn grid_template_columns_parses_tracks_and_repeat() {
             length: Length::Px(100),
             fr: 0,
             min: 0,
+            cap: i32::MAX,
         }
     );
     assert_eq!(style.grid().columns[1].fr, 1000);
@@ -320,7 +322,8 @@ fn box_shadow_parses_offsets_blur_spread_and_color() {
     let ua = parse_stylesheet(USER_AGENT_CSS);
     let author = parse_stylesheet("div { box-shadow: 4px 6px 2px 1px rgba(1, 2, 3, 0.5) }");
     let map = cascade(&d, &ua, &[author]);
-    let shadow = map.get(ids[2]).unwrap().shadow.unwrap();
+    let shadows = map.get(ids[2]).unwrap().shadows.clone().unwrap();
+    let shadow = &shadows[0];
     assert_eq!(
         (shadow.dx, shadow.dy, shadow.blur, shadow.spread),
         (4, 6, 2, 1)
@@ -332,7 +335,7 @@ fn box_shadow_parses_offsets_blur_spread_and_color() {
     );
     let author = parse_stylesheet("div { box-shadow: none }");
     let map = cascade(&d, &ua, &[author]);
-    assert!(map.get(ids[2]).unwrap().shadow.is_none());
+    assert!(map.get(ids[2]).unwrap().shadows.is_none());
 }
 
 #[test]
@@ -612,26 +615,32 @@ fn elements_that_no_rule_can_match_have_a_style() {
 }
 
 #[test]
-fn shadow_trees_keep_their_rules() {
-    let mut d = iron_html::parse(
-        "<style>p{color:#111} i{color:#777}</style><p>a</p><div><p>b</p><slot><i>c</i></slot></div>",
-    )
-    .unwrap();
-    let find = |d: &Document, tag: &str| -> Vec<NodeId> {
-        let all = d.descendants(Document::ROOT).into_iter();
-        all.filter(|&n| d.element(n).is_some_and(|e| e.tag == tag))
-            .collect()
+fn color_scheme_applies_before_color() {
+    let (mut d, ids) = doc(&[("html", "", ""), ("p", "", "")]);
+    let style = iron_dom::Attribute {
+        name: "style".into(),
+        value: "color: light-dark(#000, #fff); color-scheme: dark".into(),
     };
-    let (p, host) = (find(&d, "p"), find(&d, "div")[0]);
-    let (slot, i) = (find(&d, "slot")[0], find(&d, "i")[0]);
-    d.set_hosted(host, 7);
-    d.set_tree(p[1], 7);
+    d.add_attributes(ids[1], alloc::vec![style]);
+    let styles = cascade(&d, &Stylesheet::default(), &[]);
+    assert_eq!(styles.get(ids[1]).unwrap().color.r, 255);
+}
+
+#[test]
+fn shadow_trees_keep_their_rules() {
+    // div hosts the tree 7: p and slot; i is the page's, in the slot.
+    let (mut d, ids) = doc(&[("html", "", ""), ("div", "", ""), ("p", "", "")]);
+    let slot = d.append_element(ids[1], "slot", Vec::new());
+    let i = d.append_element(slot, "i", Vec::new());
+    let page = d.append_element(ids[0], "p", Vec::new());
+    d.set_hosted(ids[1], 7);
+    d.set_tree(ids[2], 7);
     d.set_tree(slot, 7);
-    let css = "\u{2}7,\u{2}p{color:#222} :host{color:#333} ::slotted(i){color:#444;margin:5px}";
-    let css = alloc::format!("{}{css}", collect_author_css(&d));
-    let styles = cascade(&d, &Stylesheet::default(), &[parse_stylesheet(&css)]);
+    let css = "p{color:#111} i{color:#777}\u{1}\u{2}7,\u{2}p{color:#222} :host{color:#333} \
+               ::slotted(i){color:#444;margin:5px}";
+    let styles = cascade(&d, &Stylesheet::default(), &[parse_stylesheet(css)]);
     let red = |n| styles.get(n).unwrap().color.r;
-    assert_eq!([red(p[0]), red(p[1]), red(host)], [0x11, 0x22, 0x33]);
+    assert_eq!([red(page), red(ids[2]), red(ids[1])], [0x11, 0x22, 0x33]);
     // The page's own rules win over `::slotted()`.
     assert_eq!(red(i), 0x77);
     assert_eq!(styles.get(i).unwrap().margin[0], Length::Px(5));

@@ -427,6 +427,9 @@ fn size_tracks(
     for (most, base) in most.iter_mut().zip(&base) {
         *most = (*most).max(*base);
     }
+    for ((most, base), t) in most.iter_mut().zip(&base).zip(tracks) {
+        *most = (*most).min(t.cap).max(*base);
+    }
     let gaps = gap * (tracks.len() as i32 - 1).max(0);
     let Some(room) = room else {
         // No limit: every track gets what it wants, `fr` ones in proportion.

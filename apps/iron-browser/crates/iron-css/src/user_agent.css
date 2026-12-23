@@ -24,7 +24,7 @@ ul ul, ul ol, ol ul, ol ol { margin: 0 }
 dd { margin-left: 40px }
 b, strong, th { font-weight: bold }
 i, em, cite, dfn, var, address { font-style: italic }
-a { color: #0000ee; text-decoration: underline }
+:any-link { color: #0000ee; text-decoration: underline }
 u, ins { text-decoration: underline }
 pre { white-space: pre }
 hr { border: 1px solid #808080; margin: 8px 0 }
@@ -72,3 +72,5 @@ sub, sup { line-height: 0 }
 mark { background: #ffff00; color: #000000 }
 td[nowrap], th[nowrap] { white-space: nowrap }
 img, svg, video, canvas { overflow: clip }
+svg { object-fit: contain }
+svg[preserveAspectRatio="none" i] { object-fit: fill }

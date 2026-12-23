@@ -178,7 +178,11 @@ pub(super) fn layout_positioned(
     }
     let mut bx = layout_block(ctx, own, st, content, 0, 0, cb.w, depth);
     let mb = bx.margin_box();
-    let (sx, sy) = p.at.unwrap_or((cb.x, cb.y));
+    let (mut sx, mut sy) = p.at.unwrap_or((cb.x, cb.y));
+    if let Some((w, h, across, down)) = p.within {
+        sx += (w - mb.w) * i32::from(across) / 2;
+        sy += (h - mb.h) * i32::from(down) / 2;
+    }
     let x = match (l, r) {
         (Some(l), _) => cb.x + l,
         (None, Some(r)) => cb.x + cb.w - r - mb.w,

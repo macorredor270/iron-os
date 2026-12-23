@@ -32,9 +32,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 pub use iron_css::{
-    Align, BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, ComputedStyle,
-    Display, Gradient, GridTrack, Justify, Layers, Length, MAX_TRACKS, ObjectFit, Position, Shape,
-    Style, StyleMap, TextAlign, TextTransform, VerticalAlign, WhiteSpace, restyle,
+    Align, BackgroundImage, BackgroundLayer, BackgroundSize, Blend, BoxShadow, ClipPath, Color,
+    ComputedStyle, Display, Effects, Filter, Gradient, GridTrack, Justify, Layers, Length,
+    MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign, TextTransform,
+    VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 pub use iron_font::{FontBook, FontSet};
@@ -479,7 +480,9 @@ fn block_style(ctx: &Ctx<'_>, node: NodeId) -> Style {
 
 /// The pixels of the picture `node` shows, if it is a loaded one.
 fn natural_size(ctx: &Ctx<'_>, node: NodeId) -> Option<(i32, i32)> {
-    ctx.doc.element(node).filter(|e| e.tag == "img")?;
+    ctx.doc
+        .element(node)
+        .filter(|e| matches!(e.tag.as_str(), "img" | "svg"))?;
     (ctx.images)(node)
 }
 
@@ -585,7 +588,8 @@ fn collect_inline(
             let Some(style) = styles.get(node) else {
                 return;
             };
-            if style.display == Display::None || e.tag == "svg" {
+            let drawn = e.tag != "svg" || (ctx.images)(node).is_some();
+            if style.display == Display::None || !drawn {
                 return;
             }
             if style.display == Display::Contents {
@@ -609,7 +613,7 @@ fn collect_inline(
                 return;
             }
             // In pixels a picture is a box, with its margins and borders.
-            if e.tag == "img"
+            if matches!(e.tag.as_str(), "img" | "svg")
                 && ctx.face == Face::Mono
                 && let Some(natural) = (ctx.images)(node)
             {
@@ -896,6 +900,9 @@ struct Pending {
     at: Option<(i32, i32)>,
     /// The box is `node`'s `::before` (`Some(false)`) or `::after`.
     pseudo: Option<bool>,
+    /// The flex or grid container it was written in: its content size and
+    /// where its alignment puts the box on each axis (0 start, 1 centre, 2 end).
+    within: Option<(i32, i32, u8, u8)>,
 }
 
 fn push_pending(ctx: &Ctx<'_>, node: NodeId, at: Option<(i32, i32)>) {
@@ -904,6 +911,7 @@ fn push_pending(ctx: &Ctx<'_>, node: NodeId, at: Option<(i32, i32)>) {
         p.push(Pending {
             node,
             at,
+            within: None,
             pseudo: None,
         });
     }
@@ -915,6 +923,7 @@ fn push_pseudo(ctx: &Ctx<'_>, node: NodeId, after: bool, at: Option<(i32, i32)>)
         p.push(Pending {
             node,
             at,
+            within: None,
             pseudo: Some(after),
         });
     }
@@ -964,6 +973,16 @@ fn settle(
             l,
             Length::MinContent | Length::MaxContent | Length::FitContent
         )
+    };
+    // Without a limit there is nothing to take a percentage of.
+    let relative = matches!(
+        style.width,
+        Length::Percent(_) | Length::Calc(..) | Length::Math(_)
+    );
+    let style = if relative && cb >= UNBOUNDED {
+        restyle(&style, |new| new.width = Length::Auto)
+    } else {
+        style
     };
     let sizes = [style.width, style.min_size[0], style.max_size[0]];
     let heights = [style.height, style.min_size[1], style.max_size[1]];
@@ -1608,8 +1627,18 @@ fn layout_fresh(
                 Child::Block(id, d) => {
                     let s = block_style(ctx, *id);
                     let s = definite(s, definite_height(&style, cb));
+                    let s = open_margins(ctx, *id, s, width);
                     let mt = s.margin[0].resolve(width).unwrap_or(0);
-                    let gap = collapse(prev_margin, mt);
+                    let outside = style.margin_through
+                        && cursor == cy
+                        && prev_margin == 0
+                        && padding.top == 0
+                        && border.top == 0;
+                    let gap = if outside {
+                        0
+                    } else {
+                        collapse(prev_margin, mt)
+                    };
                     layout_block(
                         ctx,
                         Some(*id),
@@ -1645,7 +1674,17 @@ fn layout_fresh(
             relative(&mut child_box, width);
             lb.children.push(child_box);
         }
-        cursor + prev_margin - cy
+        let through = style.margin_through
+            && style.height == Length::Auto
+            && style.min_size[1] == Length::Auto
+            && padding.bottom == 0
+            && border.bottom == 0;
+        if through && cursor > cy {
+            lb.margin.bottom = collapse(lb.margin.bottom, prev_margin);
+            cursor - cy
+        } else {
+            cursor + prev_margin - cy
+        }
     };
     let auto_height = match floats_bottom(ctx, 3) {
         Some(bottom) if contains_floats(ctx, node, &style) => auto_height.max(bottom - cy),
@@ -1684,10 +1723,127 @@ fn layout_fresh(
     if style.display == Display::ListItem && !style.no_marker {
         lb.marker = Some(marker(ctx, &lb));
     }
+    if let Some(node) = node.filter(|_| style.flex_container || style.grid_container) {
+        align_static(ctx, node, &style, lb.content);
+    }
     if style.position != Position::Static {
         place_out_of_flow(ctx, &mut lb, mark, depth, false);
     }
     lb
+}
+
+/// Whether margins of the children of `node` can leave its box: a plain block
+/// that does not start a formatting context of its own.
+fn open_box(ctx: &Ctx<'_>, node: NodeId, style: &ComputedStyle) -> bool {
+    matches!(style.display, Display::Block | Display::ListItem)
+        && !style.flex_container
+        && !style.grid_container
+        && !style.clips
+        && !style.clips_x
+        && style.float.is_none()
+        && matches!(style.position, Position::Static | Position::Relative)
+        && ctx.doc.element(node).is_some_and(|e| {
+            !matches!(
+                e.tag.as_str(),
+                "button" | "input" | "select" | "textarea" | "td" | "th"
+            )
+        })
+}
+
+/// The first child of `node` when it is a block with nothing before it.
+fn first_block(ctx: &Ctx<'_>, node: NodeId) -> Option<NodeId> {
+    for child in flat_children(ctx, node) {
+        match child {
+            Flat::Pseudo(owner, after) => {
+                if ctx.styles.pseudo(owner, after).is_some() {
+                    return None;
+                }
+            }
+            Flat::Node(child, _) => {
+                if let Some(element) = ctx.doc.element(child) {
+                    let style = ctx.styles.get(child)?;
+                    let gone = style.display == Display::None
+                        || matches!(style.position, Position::Absolute | Position::Fixed);
+                    if gone {
+                        continue;
+                    }
+                    let block = is_block(style) && style.float.is_none() && style.clear == 0;
+                    return (block && element.tag != "br").then_some(child);
+                }
+                match &ctx.doc.node(child).kind {
+                    NodeKind::Text(text) if !text.trim().is_empty() => return None,
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `style` for a child in block flow: its top margin takes in the margins of
+/// the first children that collapse through it.
+fn open_margins(ctx: &Ctx<'_>, node: NodeId, style: Style, cb: i32) -> Style {
+    if !open_box(ctx, node, &style) {
+        return style;
+    }
+    let mut margin = style.margin[0].resolve(cb).unwrap_or(0);
+    let (mut at, mut outer) = (node, Rc::clone(&style));
+    for _ in 0..MAX_BLOCK_DEPTH {
+        let edge = outer.padding[0].resolve(cb).unwrap_or(0) != 0
+            || (outer.border[0].visible && outer.border[0].width > 0);
+        let Some(child) = first_block(ctx, at).filter(|_| !edge) else {
+            break;
+        };
+        let inner = block_style(ctx, child);
+        margin = collapse(margin, inner.margin[0].resolve(cb).unwrap_or(0));
+        if !open_box(ctx, child, &inner) {
+            break;
+        }
+        (at, outer) = (child, inner);
+    }
+    restyle(&style, |new| {
+        new.margin[0] = Length::Px(margin);
+        new.margin_through = true;
+    })
+}
+
+/// Records where the alignment of a flex or grid container puts the absolute
+/// children that have no offsets of their own.
+fn align_static(ctx: &Ctx<'_>, node: NodeId, style: &ComputedStyle, content: Rect) {
+    let flex = style.flex;
+    let justify = |j: Justify| match j {
+        Justify::Center | Justify::SpaceAround | Justify::SpaceEvenly => 1,
+        Justify::End => 2,
+        _ => 0,
+    };
+    let align = |a: Align| match a {
+        Align::Center => 1,
+        Align::End => 2,
+        _ => 0,
+    };
+    for p in ctx.pending.borrow_mut().iter_mut() {
+        if p.pseudo.is_some() || ctx.doc.parent(p.node) != Some(node) {
+            continue;
+        }
+        let own = ctx.styles.get(p.node);
+        let (across, down) = if style.grid_container {
+            let across = own.and_then(|s| s.justify_self);
+            let down = own.and_then(|s| s.align_self);
+            (
+                align(across.unwrap_or(flex.justify_items)),
+                align(down.unwrap_or(flex.align)),
+            )
+        } else {
+            let cross = align(own.and_then(|s| s.align_self).unwrap_or(flex.align));
+            let main = justify(flex.justify);
+            if flex.column {
+                (cross, main)
+            } else {
+                (main, cross)
+            }
+        };
+        p.within = Some((content.w, content.h, across, down));
+    }
 }
 
 /// Collapses two adjacent vertical margins.

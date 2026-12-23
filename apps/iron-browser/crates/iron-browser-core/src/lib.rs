@@ -266,6 +266,10 @@ pub fn display_counts(list: &[DisplayItem]) -> (usize, usize, usize) {
         DisplayItem::Logo { .. } => (r, t, l + 1),
         DisplayItem::Image { .. } => (r, t, l),
         DisplayItem::Clip { .. } | DisplayItem::Mask { .. } | DisplayItem::ClipEnd => (r, t, l),
+        DisplayItem::Layer { items, .. } => {
+            let (a, b, c) = display_counts(items);
+            (r + a, t + b, l + c)
+        }
     })
 }
 

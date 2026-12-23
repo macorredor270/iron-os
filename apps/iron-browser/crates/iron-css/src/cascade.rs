@@ -17,7 +17,7 @@ use crate::hints::presentational_hints;
 use crate::media::Environment;
 use crate::selector::{Compound, PseudoClass, PseudoElement, Selector, Specificity};
 use crate::sheet::{Declaration, Rule, SHEET_END, SHEET_TREES, Stylesheet, parse_declarations};
-use crate::style::{ComputedStyle, Container, Style};
+use crate::style::{ComputedStyle, Container, Display, Style};
 use crate::syntax::{call, find_top, is_ident_char, split_outside, step, string};
 use crate::values::{Units, expand_calc, expand_units, find_math};
 use crate::vars::{Vars, VarsCache, Winners};
@@ -359,6 +359,18 @@ fn replace_word(value: &str, name: &str, by: &str) -> String {
     out
 }
 
+/// The system colours that differ on a dark scheme, as the whole value.
+fn dark_system_color(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "canvas" | "field" => "#121212",
+        "canvastext" | "fieldtext" | "buttontext" => "#fff",
+        "buttonface" => "#6b6b6b",
+        "linktext" => "#9e9eff",
+        "visitedtext" => "#d0adf0",
+        _ => return None,
+    })
+}
+
 /// Every `light-dark(a, b)` as the side in use.
 fn pick_scheme(value: &str, dark: bool) -> Option<String> {
     let mut out = String::from(value);
@@ -393,6 +405,11 @@ impl Context<'_> {
         let lower = value.to_ascii_lowercase();
         if lower.contains("light-dark(") {
             value = Cow::Owned(pick_scheme(&value, style.dark)?);
+        }
+        if style.dark
+            && let Some(dark) = dark_system_color(&lower)
+        {
+            value = Cow::Borrowed(dark);
         }
         if lower.contains("currentcolor") {
             let Color { r, g, b, a } = match name {
@@ -507,8 +524,9 @@ impl Context<'_> {
         for side in &mut style.border {
             side.color.get_or_insert(style.color);
         }
-        if style.clip_text && style.layers.is_some() {
-            // shortcut: text filled with a gradient takes its first colour.
+        if style.clip_text && style.layers.is_some() && style.display == Display::Inline {
+            // shortcut: an inline element has no box to fill; its text takes
+            // the first colour of the gradient.
             let first = style.layers.take().and_then(|layers| {
                 layers.iter().find_map(|layer| match layer.image {
                     BackgroundImage::Gradient(g) => {
@@ -690,7 +708,12 @@ pub fn cascade_sized(
             vars: &vars,
             units,
         };
-        let style = context.style(matched, &mut seen);
+        let mut style = context.style(matched, &mut seen);
+        // A dark page writes in white unless told otherwise.
+        let is_root = above.is_none_or(|p| doc.element(p).is_none());
+        if is_root && style.dark && style.color == Color::BLACK {
+            style.color = Color::WHITE;
+        }
         if element.tag == "html" {
             root_font = style.font_size;
         }
@@ -764,20 +787,5 @@ fn note_images(
                 used.entry(key).or_insert_with(|| url.clone());
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod scheme_tests {
-    use super::*;
-
-    #[test]
-    fn color_scheme_applies_before_color() {
-        let doc = iron_html::parse("<p style='color: light-dark(#000, #fff); color-scheme: dark'>");
-        let styles = cascade(&doc, &Stylesheet::default(), &[]);
-        let p = doc
-            .descendants(Document::ROOT)
-            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "p"));
-        assert_eq!(styles.get(p.unwrap()).unwrap().color.r, 255);
     }
 }
