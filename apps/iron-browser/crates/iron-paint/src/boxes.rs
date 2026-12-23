@@ -206,7 +206,8 @@ impl Painter<'_> {
                     let Some(image) = found.filter(|i| i.width > 0 && i.height > 0) else {
                         continue;
                     };
-                    (Some((image.width as i64, image.height as i64)), Some(image))
+                    let (w, h) = image.natural();
+                    (Some((w as i64, h as i64)), Some(image))
                 }
             };
             let (mut area, mut radius) = (border_box, corners);

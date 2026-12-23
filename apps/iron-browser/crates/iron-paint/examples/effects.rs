@@ -30,6 +30,7 @@ fn main() {
         width: 16,
         height: 16,
         rgba,
+        density: 1,
     });
     let mut layout = iron_layout::layout(&doc, &styles, width, 600);
     for name in ["before", "after"] {

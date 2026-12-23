@@ -1294,6 +1294,16 @@ fn fit_view(e: &Element, view: Option<(f64, f64, f64, f64)>, w: f64, h: f64) -> 
 
 /// Renders an SVG document at its own size (or `size` if given).
 pub fn render(data: &[u8], size: Option<(usize, usize)>) -> Result<Image, ImageError> {
+    draw(data, size, false)
+}
+
+/// Like [`decode`], but a small drawing gets several pixels per pixel, so that
+/// it can be enlarged.
+pub fn sharp(data: &[u8]) -> Result<Image, ImageError> {
+    draw(data, None, true)
+}
+
+fn draw(data: &[u8], size: Option<(usize, usize)>, dense: bool) -> Result<Image, ImageError> {
     let src = core::str::from_utf8(data).map_err(|_| ImageError::Corrupt)?;
     let root = parse_xml(src).ok_or(ImageError::Corrupt)?;
     let vb = view_box(&root);
@@ -1311,7 +1321,11 @@ pub fn render(data: &[u8], size: Option<(usize, usize)>) -> Result<Image, ImageE
         Some((sw, sh)) => (sw as f64, sh as f64),
         None => (w, h),
     };
-    let k = (MAX_SIDE / w.max(h)).min(1.0);
+    let density = match dense {
+        true => (1..8).find(|d| w.max(h) * *d as f64 >= 128.0).unwrap_or(8),
+        false => 1,
+    };
+    let k = (MAX_SIDE / w.max(h)).min(density as f64);
     let (w, h) = (round(w * k).max(1.0), round(h * k).max(1.0));
     let m = match vb {
         Some(_) => fit_view(&root, vb, w, h),
@@ -1336,6 +1350,7 @@ pub fn render(data: &[u8], size: Option<(usize, usize)>) -> Result<Image, ImageE
             r.element(c, m, &st, None);
         }
     }
+    r.img.density = density;
     Ok(r.img)
 }
 
