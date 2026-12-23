@@ -758,6 +758,24 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
     }
 }
 
+/// Turns percentage heights into pixels when the containing block's height
+/// is definite, so that they (and the child's own percentages) resolve.
+fn definite(style: ComputedStyle, parent: Option<i32>) -> ComputedStyle {
+    let Some(parent) = parent else {
+        return style;
+    };
+    let px = |l: Length| match l {
+        Length::Percent(_) | Length::Calc(..) => l.resolve(parent).map_or(l, Length::Px),
+        l => l,
+    };
+    ComputedStyle {
+        height: px(style.height),
+        min_size: [style.min_size[0], px(style.min_size[1])],
+        max_size: [style.max_size[0], px(style.max_size[1])],
+        ..style
+    }
+}
+
 /// Content-box `value` kept within the `min-*` / `max-*` of `axis` (0 width, 1 height).
 /// Percentage heights are ignored: the containing height is not known here.
 fn limit(style: &ComputedStyle, axis: usize, value: i32, cb: i32) -> i32 {
@@ -952,6 +970,11 @@ fn layout_block(
                         .get(*id)
                         .copied()
                         .unwrap_or(ComputedStyle::INITIAL);
+                    let parent_height = match style.height {
+                        Length::Px(h) => Some((h - outset(&style, 1, cb)).max(0)),
+                        _ => None,
+                    };
+                    let s = definite(s, parent_height);
                     let mt = s.margin[0].resolve(width).unwrap_or(0);
                     let gap = collapse(prev_margin, mt);
                     layout_block(
@@ -1152,6 +1175,7 @@ pub fn layout_with(
                 display: Display::Block,
                 ..style
             };
+            let style = definite(style, Some(height));
             Some(layout_block(
                 &ctx,
                 Some(html),

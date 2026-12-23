@@ -258,42 +258,11 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     for (li, line) in lines.iter().enumerate() {
         let n = line.len() as i32;
         let gaps = gap_main * (n - 1).max(0);
-        let outer: i32 = items[line.clone()]
-            .iter()
-            .map(|it| it.base + it.main_edges(column))
-            .sum();
         // Grow or shrink.
         if let Some(avail) = main_avail
             && !sizing
         {
-            let free = avail - outer - gaps;
-            let its = &mut items[line.clone()];
-            if free > 0 {
-                let total: i64 = its.iter().map(|it| i64::from(it.style.grow)).sum();
-                if total > 0 {
-                    // Less than 1 in total: only that fraction of the space.
-                    let share = i64::from(free) * total.min(1000) / 1000;
-                    for it in its.iter_mut() {
-                        let grown = it.base + (share * i64::from(it.style.grow) / total) as i32;
-                        // shortcut: what a clamped item leaves is not
-                        // handed to the others.
-                        it.size = grown.min(it.max).max(it.min);
-                    }
-                }
-            } else if free < 0 {
-                let total: i64 = its
-                    .iter()
-                    .map(|it| i64::from(it.style.shrink) * i64::from(it.base))
-                    .sum();
-                if total > 0 {
-                    for it in its.iter_mut() {
-                        let part =
-                            i64::from(-free) * i64::from(it.style.shrink) * i64::from(it.base)
-                                / total;
-                        it.size = (it.base - part as i32).min(it.max).max(it.min);
-                    }
-                }
-            }
+            resolve_flexible(&mut items[line.clone()], avail - gaps, column);
         }
         let its = &mut items[line.clone()];
         let used: i32 = its
@@ -452,6 +421,67 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         main_avail.unwrap_or(main_total.max(0))
     } else {
         cross_pos
+    }
+}
+
+/// The spec's "resolve flexible lengths": share the free space, freeze the
+/// items that hit `min` / `max`, and share again among the rest.
+fn resolve_flexible(items: &mut [FlexItem<'_>], avail: i32, column: bool) {
+    let hypothetical: i64 = items
+        .iter()
+        .map(|it| i64::from(it.size) + i64::from(it.main_edges(column)))
+        .sum();
+    let growing = hypothetical < i64::from(avail);
+    let factor = |it: &FlexItem<'_>| {
+        i64::from(if growing {
+            it.style.grow
+        } else {
+            it.style.shrink
+        })
+    };
+    let mut frozen: Vec<bool> = items.iter().map(|it| factor(it) == 0).collect();
+    // Bounded: each pass freezes at least one item; past 32 the targets of
+    // the last pass stand, already clamped.
+    for _ in 0..32 {
+        let mut free = i64::from(avail);
+        let (mut total, mut weight) = (0i64, 0i64);
+        for (it, &done) in items.iter().zip(&frozen) {
+            let size = if done { it.size } else { it.base };
+            free -= i64::from(size) + i64::from(it.main_edges(column));
+            if !done {
+                total += factor(it);
+                weight += factor(it) * if growing { 1 } else { i64::from(it.base) };
+            }
+        }
+        if total <= 0 || weight <= 0 {
+            return;
+        }
+        // Grow factors adding up to less than 1 take only that fraction.
+        let share = if growing {
+            free.max(0) * total.min(1000) / 1000
+        } else {
+            free.min(0)
+        };
+        let mut violation = 0i64;
+        let mut wanted = Vec::with_capacity(items.len());
+        for (it, &done) in items.iter_mut().zip(&frozen) {
+            if done {
+                wanted.push(0);
+                continue;
+            }
+            let part = factor(it) * if growing { 1 } else { i64::from(it.base) };
+            let target = (i64::from(it.base) + share.saturating_mul(part) / weight)
+                .clamp(0, i64::from(i32::MAX)) as i32;
+            it.size = target.min(it.max).max(it.min);
+            violation += i64::from(it.size) - i64::from(target);
+            wanted.push(target);
+        }
+        if violation == 0 {
+            return;
+        }
+        for ((it, done), target) in items.iter().zip(&mut frozen).zip(wanted) {
+            *done |= (violation > 0 && it.size > target) || (violation < 0 && it.size < target);
+        }
     }
 }
 

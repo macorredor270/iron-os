@@ -883,3 +883,16 @@ fn sticky_and_fixed_follow_the_scroll() {
     let top = |l: &Layout| l.box_areas().iter().map(|a| a.1.y).max();
     assert!(top(&page.scrolled(200)) >= Some(200));
 }
+
+#[test]
+fn flex_shares_again_after_clamping() {
+    let doc =
+        iron_html_like("<div class=\"f\"><div class=\"a\">a</div><div class=\"b\">b</div></div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } .f { display: flex; width: 400px; height: 90% } \
+         .a { flex: 1 1 0; max-width: 53px } .b { flex: 1 1 0 }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("347"), "{dump}");
+}
