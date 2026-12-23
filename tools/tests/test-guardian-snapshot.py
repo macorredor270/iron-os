@@ -108,7 +108,9 @@ def main():
         write(disk, SYSTEM_LBA * SECTOR, noise((8 + 2 * 4096) * SECTOR))
         machine = terminal(disk)
         try:
-            run(machine, "snapshot restore 1", "usage:")
+            run(machine, "snapshot restore 1", "Nothing written.")
+            if state(disk) == good or "partition at LBA 65536" not in machine.text():
+                raise AssertionError("restore without confirm wrote, or did not list the partitions")
             run(machine, "snapshot restore 1 confirm", "snapshot restored")
             machine.send("boot\r")
             machine.expect("active kernel-x86_64 verified (SHA-256)")

@@ -358,31 +358,16 @@ pub fn create() -> Result<u32> {
     Ok(sequence)
 }
 
-/// Puts the system area and the partitions back as they were. The snapshot is
-/// verified before the first write and never modified, so an interrupted
-/// restore is repeated.
-pub fn restore(sequence: u32) -> Result<()> {
-    let slot = (0..SLOTS)
-        .find(|&slot| header(slot).is_ok_and(|h| h.sequence == sequence))
-        .ok_or("no such snapshot")?;
-    let found = verify(slot)?;
-    let base = slot_lba(slot) + 1;
-    let mut meta = [0u8; SECTOR];
-    disk::read(base, &mut meta)?;
-
-    puts("[guardian] restoring (if interrupted, run it again)\n");
-    let mut buffer = vec![0u8; CHUNK as usize * SECTOR];
-    for (start, count) in saved_partitions(&meta)? {
-        for at in (0..count).step_by(CHUNK as usize) {
-            let length = CHUNK.min(count - at) as usize * SECTOR;
-            disk::write(start + at, &buffer[..length])?;
-        }
-    }
-
-    let mut table = [0u8; SECTOR];
+/// Reads, checks and unpacks every record of a verified payload.
+fn each_record(
+    base: u64,
+    sectors: u64,
+    apply: &mut dyn FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
     let mut stored = vec![0u8; CHUNK as usize * SECTOR];
+    let mut unpacked = vec![0u8; CHUNK as usize * SECTOR];
     let mut at = 1;
-    while at < found.sectors {
+    while at < sectors {
         let mut head = [0u8; SECTOR];
         disk::read(base + at, &mut head)?;
         let lba = u64::from_le_bytes(head[..8].try_into().unwrap());
@@ -395,14 +380,15 @@ pub fn restore(sequence: u32) -> Result<()> {
             (packed as u64).div_ceil(SECTOR as u64)
         };
         if lba < SYSTEM_LBA
+            || count == 0
             || count > CHUNK
             || size > CHUNK
             || lba + count > disk::sectors()
-            || at + size > found.sectors
+            || at + size > sectors
         {
             return Err("invalid record in the snapshot");
         }
-        let data = &mut buffer[..count as usize * SECTOR];
+        let data = &mut unpacked[..count as usize * SECTOR];
         let input = &mut stored[..size as usize * SECTOR];
         disk::read(base + at, input)?;
         if packed == 0 {
@@ -410,18 +396,87 @@ pub fn restore(sequence: u32) -> Result<()> {
         } else if !lz::decompress(&input[..packed], data) {
             return Err("invalid compressed data in the snapshot");
         }
-        if lba == SYSTEM_LBA {
-            // The system table goes last, once its kernels are in place.
-            table.copy_from_slice(&data[..SECTOR]);
-        } else {
-            disk::write(lba, data)?;
-        }
+        apply(lba, data)?;
         at += size;
     }
-    drop((buffer, stored));
+    Ok(())
+}
 
+fn announce(regions: &[(u64, u64)], table_differs: bool) {
+    puts("Restoring overwrites, losing every later change:\n  system table and kernels (LBA ");
+    put_dec(SYSTEM_LBA);
+    puts(")\n");
+    for (start, count) in regions {
+        puts("  partition at LBA ");
+        put_dec(*start);
+        puts(", ");
+        put_dec(count / 2);
+        puts(" KiB: the whole partition\n");
+    }
+    puts(if table_differs {
+        "  the MBR partition table (it differs from the saved one)\n"
+    } else {
+        "  the MBR partition table is unchanged\n"
+    });
+}
+
+/// Puts the system area and the partitions back as they were. Everything is
+/// verified and listed before the first write, and only `confirmed` writes.
+/// The snapshot is never modified, so an interrupted restore is repeated.
+pub fn restore(sequence: u32, confirmed: bool) -> Result<()> {
+    let slot = (0..SLOTS)
+        .find(|&slot| header(slot).is_ok_and(|h| h.sequence == sequence))
+        .ok_or("no such snapshot")?;
+    let found = verify(slot)?;
+    let base = slot_lba(slot) + 1;
+    let mut meta = [0u8; SECTOR];
+    disk::read(base, &mut meta)?;
+    let regions = saved_partitions(&meta)?;
+
+    // Dry run: every record unpacks and the system kernels can be rebuilt.
+    let mut table = [0u8; SECTOR];
+    each_record(base, found.sectors, &mut |lba, data| {
+        if lba == SYSTEM_LBA {
+            table.copy_from_slice(&data[..SECTOR]);
+        }
+        Ok(())
+    })?;
     let zone = store::read_table(ZONE_LBA, ZONE_MAGIC)?;
-    for entry in store::parse_table(&table, SYSTEM_MAGIC)? {
+    let system = store::parse_table(&table, SYSTEM_MAGIC)?;
+    for kept in &zone {
+        if system.iter().any(|entry| entry.sha256 == kept.sha256) {
+            store::load(kept)?;
+        }
+    }
+
+    let mut mbr = [0u8; SECTOR];
+    disk::read(0, &mut mbr)?;
+    announce(&regions, mbr[TABLE] != meta[TABLE]);
+    if !confirmed {
+        puts("Nothing written. To proceed: snapshot restore ");
+        put_dec(sequence as u64);
+        puts(" confirm\n");
+        return Ok(());
+    }
+
+    puts("[guardian] restoring (if interrupted, run it again)\n");
+    let zeros = vec![0u8; CHUNK as usize * SECTOR];
+    for (start, count) in regions {
+        for at in (0..count).step_by(CHUNK as usize) {
+            let length = CHUNK.min(count - at) as usize * SECTOR;
+            disk::write(start + at, &zeros[..length])?;
+        }
+    }
+    drop(zeros);
+    each_record(base, found.sectors, &mut |lba, data| {
+        // The system table goes last, once its kernels are in place.
+        if lba == SYSTEM_LBA {
+            Ok(())
+        } else {
+            disk::write(lba, data)
+        }
+    })?;
+    for entry in system {
         if let Some(kept) = zone.iter().find(|kept| kept.sha256 == entry.sha256) {
             let mut data = store::load(kept)?;
             data.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);
@@ -429,12 +484,10 @@ pub fn restore(sequence: u32) -> Result<()> {
         }
     }
     disk::write(SYSTEM_LBA, &table)?;
-
-    let mut mbr = [0u8; SECTOR];
-    disk::read(0, &mut mbr)?;
     if mbr[TABLE] != meta[TABLE] {
         mbr[TABLE].copy_from_slice(&meta[TABLE]);
         disk::write(0, &mbr)?;
     }
+    puts("[guardian] snapshot restored\n");
     Ok(())
 }

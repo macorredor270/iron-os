@@ -257,12 +257,11 @@ fn snapshot_command(argument: &str) {
             put_dec(number as u64);
             puts(" created and verified\n");
         }),
-        (Some("restore"), Some(number), Some("confirm")) => number
+        (Some("restore"), Some(number), confirm @ (None | Some("confirm"))) => number
             .parse()
             .map_err(|_| "not a snapshot number")
-            .and_then(snapshot::restore)
-            .map(|()| puts("[guardian] snapshot restored\n")),
-        _ => Err("usage: snapshot [create | restore N confirm]"),
+            .and_then(|number| snapshot::restore(number, confirm.is_some())),
+        _ => Err("usage: snapshot [create | restore N [confirm]]"),
     };
     if let Err(message) = result {
         puts("[guardian] snapshot: ");
@@ -281,7 +280,7 @@ fn execute(command: &str, argument: &str, memory: &[E820]) {
              boot protected  start the protected copy directly\n\
              snapshot        list the snapshots and check their integrity\n\
              snapshot create save the system and the data partitions\n\
-             snapshot restore N confirm  put snapshot N back (overwrites)\n\
+             snapshot restore N  verify N and list what it overwrites (add confirm)\n\
              passwd          change the Guardian password\n\
              reboot          restart the machine\n",
         ),
