@@ -145,6 +145,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             Source::Element(n, s) => (Some(*n), *s, BlockContent::Element(*n)),
             Source::Inline(n, s, items) => (*n, *s, BlockContent::Inline(items)),
         };
+        let s = definite(s, definite_height(&style, width));
         let mr = resolve4(s.margin, width);
         let auto = mr.map(|m| m.is_none());
         let margin = mr.map(|m| m.unwrap_or(0));

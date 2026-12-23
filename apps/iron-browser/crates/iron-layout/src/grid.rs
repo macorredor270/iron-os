@@ -226,7 +226,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 layout_block(
                     ctx,
                     Some(*node),
-                    child_style,
+                    definite(child_style, definite_height(&style, width)),
                     BlockContent::Element(*node),
                     starts[slot.col],
                     0,

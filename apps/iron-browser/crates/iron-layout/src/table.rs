@@ -108,7 +108,7 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
     }
     for c in &lb.children {
         let inner = match c.style.width {
-            Length::Px(px) => px,
+            Length::Px(px) => (px - outset(&c.style, 0, 0)).max(0),
             _ => extent(c),
         };
         let side = |l: Length, used: i32| if l == Length::Auto { 0 } else { used.max(0) };
@@ -164,13 +164,16 @@ pub(super) fn cell_widths(ctx: &Ctx<'_>, cell: NodeId, depth: usize) -> (i32, i3
     match ctx.styles.get(cell).map(|s| s.width) {
         // An explicit width fixes the column (but never below the content).
         Some(Length::Px(px)) => {
-            let edges = style
+            let mut edges = style
                 .padding
                 .iter()
                 .filter_map(|p| p.resolve(0))
                 .sum::<i32>()
                 + style.border[1].used_width()
                 + style.border[3].used_width();
+            if ctx.styles.get(cell).is_some_and(|s| s.border_box) {
+                edges = 0;
+            }
             let w = (px + edges).max(min);
             (w, w)
         }

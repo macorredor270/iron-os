@@ -801,6 +801,14 @@ fn ellipsize(line: &mut LineBox, right: i32) {
     f.rect.w = f.style.width(&f.text);
 }
 
+/// The content height `style` fixes, if it does.
+fn definite_height(style: &ComputedStyle, cb: i32) -> Option<i32> {
+    match style.height {
+        Length::Px(h) => Some((h - outset(style, 1, cb)).max(0)),
+        _ => None,
+    }
+}
+
 /// Turns percentage heights into pixels when the containing block's height
 /// is definite, so that they (and the child's own percentages) resolve.
 fn definite(style: ComputedStyle, parent: Option<i32>) -> ComputedStyle {
@@ -1020,11 +1028,7 @@ fn layout_block(
                         .get(*id)
                         .copied()
                         .unwrap_or(ComputedStyle::INITIAL);
-                    let parent_height = match style.height {
-                        Length::Px(h) => Some((h - outset(&style, 1, cb)).max(0)),
-                        _ => None,
-                    };
-                    let s = definite(s, parent_height);
+                    let s = definite(s, definite_height(&style, cb));
                     let mt = s.margin[0].resolve(width).unwrap_or(0);
                     let gap = collapse(prev_margin, mt);
                     layout_block(

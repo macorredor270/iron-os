@@ -35,8 +35,8 @@ impl Layout {
     /// The layout as seen scrolled down `scroll` pixels, still in document
     /// coordinates: `fixed` boxes move with the viewport and `sticky` ones
     /// stop at their `top` while their parent lasts.
-    // shortcut: sticky `bottom` / `left` / `right` and scrolling inside an
-    // `overflow` box are not handled.
+    // shortcut: only the page's vertical scroll exists, so sticky `left` /
+    // `right` and scrolling inside an `overflow` box are not handled.
     pub fn scrolled(&self, scroll: i32) -> Layout {
         fn follow(b: &mut LayoutBox, scroll: i32, viewport: i32) {
             let parent = b.content;
@@ -47,15 +47,27 @@ impl Layout {
                         continue;
                     }
                     Position::Sticky => {
-                        if let Some(top) = match child.style.offsets[0] {
+                        let inset = |l: Length| match l {
                             Length::Auto => None,
-                            top => top.resolve(viewport),
-                        } {
-                            let own = child.border_box();
-                            let room = (parent.y + parent.h - own.y - own.h).max(0);
-                            let dy = scroll.saturating_add(top).saturating_sub(own.y);
-                            translate(child, 0, dy.clamp(0, room));
+                            l => l.resolve(viewport),
+                        };
+                        let own = child.border_box();
+                        let [top, _, bottom, _] = child.style.offsets.map(inset);
+                        let mut dy = 0;
+                        if let Some(bottom) = bottom {
+                            // Pulled up to stay `bottom` above the lower edge.
+                            let edge = scroll.saturating_add(viewport - bottom);
+                            let room = (own.y - parent.y).max(0);
+                            dy = edge.saturating_sub(own.y + own.h).clamp(-room, 0);
                         }
+                        if let Some(top) = top {
+                            let room = (parent.y + parent.h - own.y - own.h).max(0);
+                            let down = scroll.saturating_add(top).saturating_sub(own.y);
+                            if down > 0 {
+                                dy = down.min(room);
+                            }
+                        }
+                        translate(child, 0, dy);
                     }
                     _ => {}
                 }
