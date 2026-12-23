@@ -507,6 +507,13 @@ enum TcpState {
     TimeWait,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Rst {
+    Accept,
+    Challenge,
+    Ignore,
+}
+
 struct Tcp {
     state: TcpState,
     /// Address the connection is bound to (the interface address or the
@@ -598,6 +605,24 @@ impl Tcp {
     }
 
     /// Counts an ACK that repeats `snd_una` while data is in flight.
+    /// RFC 5961: only a RST at exactly the expected sequence number (or one
+    /// acknowledging our SYN) kills the connection.
+    fn rst_check(&self, flags: u8, seq: u32, ack: u32) -> Rst {
+        if self.state == TcpState::SynSent {
+            if flags & 0x10 != 0 && ack == self.snd_nxt {
+                Rst::Accept
+            } else {
+                Rst::Ignore
+            }
+        } else if seq == self.rcv_nxt {
+            Rst::Accept
+        } else if seq.wrapping_sub(self.rcv_nxt) < 65535 {
+            Rst::Challenge
+        } else {
+            Rst::Ignore
+        }
+    }
+
     fn note_duplicate_ack(&mut self) -> bool {
         self.dup_acks += 1;
         if self.dup_acks >= 3 {
@@ -1508,9 +1533,7 @@ impl Stack {
                     self.tcp_reset(dst, src, dport, sport, seq.wrapping_add(1));
                     return;
                 }
-                let iss = (now as u32).wrapping_mul(2_654_435_761)
-                    ^ ((dport as u32) << 16)
-                    ^ sport as u32;
+                let iss = initial_seq(now, dport, sport);
                 let child = match self.sockets.iter().position(|s| matches!(s, Socket::Free)) {
                     Some(i) => i,
                     None => {
@@ -1569,7 +1592,15 @@ impl Stack {
                 return;
             };
             if flags & 0x04 != 0 {
-                // RST
+                match t.rst_check(flags, seq, ack) {
+                    Rst::Accept => {}
+                    Rst::Ignore => return,
+                    Rst::Challenge => {
+                        let next = t.snd_nxt;
+                        self.tcp_segment(idx, 0x10, next, &[]);
+                        return;
+                    }
+                }
                 t.error = if t.state == TcpState::SynSent {
                     ECONNREFUSED
                 } else {
@@ -2317,8 +2348,7 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
             Addr::V4(s.ip)
         };
         let now = (s.now)();
-        let iss =
-            (now as u32).wrapping_mul(2_654_435_761) ^ ((local_port as u32) << 16) ^ port as u32;
+        let iss = initial_seq(now, local_port, port);
         s.sockets[id] = Socket::Tcp(Tcp {
             state: TcpState::SynSent,
             local_ip,
@@ -2753,6 +2783,16 @@ fn learn_arp(table: &mut Vec<(Ip, Mac)>, gateway: Ip, ip: Ip, mac: Mac) {
     table.push((ip, mac));
 }
 
+/// Initial sequence number, unpredictable to an off-path attacker.
+fn initial_seq(now: u64, local: u16, remote: u16) -> u32 {
+    let mut b = [0; 4];
+    if crate::entropy::fill(&mut b) {
+        return u32::from_le_bytes(b);
+    }
+    // shortcut: guessable without an entropy device; needs another seed source.
+    (now as u32).wrapping_mul(2_654_435_761) ^ ((local as u32) << 16) ^ remote as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2959,6 +2999,18 @@ mod tests {
         }
         assert_eq!(table.len(), ARP_MAX);
         assert!(table.contains(&(gateway, [1; 6])));
+    }
+
+    #[test]
+    fn rst_needs_the_exact_sequence_number() {
+        let mut t = connection();
+        assert_eq!(t.rst_check(0x04, 100, 0), Rst::Accept);
+        assert_eq!(t.rst_check(0x04, 101, 0), Rst::Challenge);
+        assert_eq!(t.rst_check(0x04, 99, 0), Rst::Ignore);
+        t.state = TcpState::SynSent;
+        t.snd_nxt = 7;
+        assert_eq!(t.rst_check(0x04, 100, 7), Rst::Ignore);
+        assert_eq!(t.rst_check(0x14, 0, 7), Rst::Accept);
     }
 
     #[test]
