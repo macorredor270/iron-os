@@ -125,7 +125,10 @@ IRON OS se orienta primero a **desarrollo y servidores sin pantalla**, no a uso 
 - **El cargador UEFI puede esperar hasta H14.** QEMU arranca por BIOS y no bloquea ningún hito. Pero es **obligatorio para la nube**: las VPS modernas (por ejemplo las AArch64 de Oracle Cloud) sólo arrancan por UEFI. Se hará antes de desplegar en una VPS real.
 - ⏳ **Cargador UEFI propio (`bootloader/uefi/`):** escrito para x86-64 y AArch64, sin arrancar nunca. Falta probarlo en OVMF/AAVMF, una Secure Boot (no soportado). La consola de texto sobre el framebuffer está escrita en x86 (sin probar); falta la consola en AArch64 vía GOP.
 - ⏳ **USB propio (x86-64):** xHCI con teclado y ratón HID de arranque escrito, nunca ejecutado (`tools/tests/test-usb-input.sh`). Un nivel de hubs USB 2. Faltan varios controladores, hubs encadenados, MSI, USB en x86-32/AArch64 y hardware real.
-- ⏳ **Ethernet Intel gigabit (x86-64):** `kernel/src/e1000.rs` escrito, nunca ejecutado. Faltan 82574L, I219 (la de la mayoría de PC actuales) y otras marcas.
+- ⏳ **Ethernet Intel gigabit (x86-64):** `kernel/src/e1000.rs` (8254x, 82574L y 82583V). En QEMU (commit 0481319) detectó una tarjeta `e1000` e inició DHCP; no se sabe si obtuvo concesión. El 82574L no se ha ejecutado nunca. `tools/tests/test-e1000.sh` (concesión y descarga HTTP) escrito, sin ejecutar.
+  - **I225/I226 (no implementados):** solo se pudo leer la actualización de especificaciones del I225 (`cdrdv2.intel.com/v1/dl/getContent/621661`), que no da identificadores PCI ni registros. Haría falta el datasheet de Intel del I225/I226 con el mapa de registros y los descriptores; no se encontró publicado.
+  - **I219 (no implementado, sin verificar en documentos):** es el MAC integrado en el chipset con un PHY aparte. Haría falta el datasheet del PCH (identificadores y registros del MAC) y el del PHY I219 (acceso por MDIO y arbitraje con el firmware de gestión). No se ha comprobado que la documentación pública baste.
+  - **Realtek RTL8111/8168/8125 (no implementados, sin verificar en documentos):** haría falta el datasheet de registros de Realtek de cada familia (anillos, reinicio, PHY). No se ha comprobado que Realtek lo publique sin acuerdo de confidencialidad; sin él no se escribe el driver.
 - **El TLS propio e `iron-curl` dejan de ser urgentes.** Node trae OpenSSL y OpenSSH trae su criptografía, así que para HTTPS y SSH basta con que el kernel dé sockets TCP. Quedan como objetivo opcional a largo plazo, igual que el SSH propio.
 - **Orden de hardware real:** servidores y VPS (H14) → Raspberry Pi (H15) → escritorio (H16).
 
@@ -376,6 +379,15 @@ La política de escritura sobre la región Guardian (LBA 2048–34815) vive en e
 
 **Dependencia de H10:** el runtime y los frameworks locales se validan primero sin red; la instalación npm y el acceso externo se certifican después de TCP/IP, DNS y TLS. H9 no se cierra hasta completar la matriz anterior en la arquitectura objetivo x86-64.
 
+#### Lo que falta para cerrar H9
+- Ejecutar en QEMU lo escrito solo compilado: `socketpair`, `SCM_RIGHTS`, inotify, `/proc`, CPU por proceso (`tools/tests/test-job-control.sh`).
+- `FUTEX_WAKE_OP` y futex PI; `CLONE_FS` y disposiciones de señal compartidas entre hilos; `robust_list`/`rseq` reales.
+- `mmap` `MAP_SHARED` de fichero y copy-on-write; transiciones W^X y caché de instrucciones para el JIT de V8.
+- `signalfd4`, máscara temporal en `epoll_pwait`, epoll anidado; `getrandom` que bloquee hasta tener semilla.
+- `dlopen` y cadenas `DT_NEEDED` más allá de `libc.so.6`.
+- `node --version` y las pruebas de H9.5.1 dentro de IRON OS, con `node` y sus bibliotecas en la imagen; después npm (H9.6) y los frameworks (H9.7).
+- SMP (H9.4).
+
 ### H10 — Red y TLS 🔄
 - ✅ **H10.1 VirtIO común y virtio-net:** transporte legacy PCI (x86) y MMIO (AArch64), virtqueues con DMA y driver de red por sondeo desde un hilo del kernel (`kernel/src/virtio.rs`, `net.rs`).
 - ✅ **H10.2 Pila IPv4 propia:** Ethernet, ARP, IPv4, ICMP echo, UDP y TCP cliente (retransmisión con RTO exponencial, ventana, FIN/RST, cierre en segundo plano), DHCP con respaldo estático de QEMU y `/etc/resolv.conf`.
@@ -403,6 +415,7 @@ Plan original:
 
 ### H11 — SSH ⏳
 - Base de usuarios escrita y solo compilada (sin ejecutar): credenciales, permisos del árbol en RAM, `setuid` en `exec`, señales, puertos < 1024 y `/proc/<pid>/exe`. Faltan las pruebas en QEMU y los huecos de `docs/THREAT-MODEL.md`.
+- Falta para cerrar H11: login y sesiones sin root (pendiente de decisión); `/etc/shadow` y hash de contraseñas propio; `sshd` necesita `chroot` para la separación de privilegios (no existe), `AF_UNIX` y pty (escritos, sin probar), y `TCP` en escucha (H10); después, el cliente y el servidor OpenSSH sin modificar en QEMU.
 - Cliente OpenSSH sin modificar: `ssh usuario@host`.
 - Servidor `sshd`: usuarios, `/etc/passwd`, pty y `setuid`.
 - Opcional a largo plazo: SSH propio a partir del framing RFC 4253 existente.

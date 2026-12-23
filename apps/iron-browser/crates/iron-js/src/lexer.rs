@@ -1450,6 +1450,7 @@ mod tests {
             kinds("`a\n\\`b`")[0],
             TokenKind::Template {
                 cooked: String::from("a\n`b"),
+                raw: String::from("a\n\\`b"),
                 tail: true
             }
         );

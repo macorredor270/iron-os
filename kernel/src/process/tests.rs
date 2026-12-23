@@ -408,3 +408,11 @@ fn signals_do_not_cross_users_and_carry_the_real_uid() {
     assert_eq!(table.signal_thread(11, None, 15, info), Err(EPERM));
     assert!(table.signal_thread(10, None, 15, info).is_ok());
 }
+
+#[test]
+fn a_group_reports_its_session_only_while_alive() {
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    assert_eq!(table.group_session(10), Some(10));
+    assert_eq!(table.group_session(11), None);
+}

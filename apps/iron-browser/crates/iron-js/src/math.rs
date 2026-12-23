@@ -740,9 +740,9 @@ mod tests {
         assert!(tan(FRAC_PI_2).is_finite());
         assert_eq!(cbrt(27.0), 3.0);
         assert_eq!(cbrt(-8.0), -2.0);
-        assert_eq!(log_base(8.0, 2.0), 3.0);
-        assert_eq!(log_base(1000.0, 10.0), 3.0);
-        assert!(close(log_base(5.0, 2.0), 2.321_928_094_887_362));
+        assert_eq!(log2(8.0), 3.0);
+        assert_eq!(log10(1000.0), 3.0);
+        assert!(close(log2(5.0), 2.321_928_094_887_362));
         assert!(close(hypot(3.0, 4.0), 5.0));
     }
 

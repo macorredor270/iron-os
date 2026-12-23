@@ -599,8 +599,19 @@ pub fn run_desktop(log: fn(&str)) {
         return;
     }
     log("[OK] Boot option opt/iron/desktop: starting /bin/iron-desktop\n");
-    match crate::process::run_path("/bin/iron-desktop", &["iron-desktop"], crate::vfs::ROOT) {
-        Ok(_) => log("[OK] Desktop closed: text console\n"),
+    match crate::process::run_path_status("/bin/iron-desktop", &["iron-desktop"], crate::vfs::ROOT)
+    {
+        Ok(0) => log("[OK] Desktop closed: text console\n"),
+        Ok(status) => {
+            // A `wait4` status: the signal in the low bits, else the exit code.
+            let (what, number) = match status & 0x7f {
+                0 => ("exit status", status >> 8),
+                signal => ("signal", signal),
+            };
+            log(&alloc::format!(
+                "[FAIL] Desktop ended with {what} {number}: text console\n"
+            ));
+        }
         Err(_) => log("[FAIL] Cannot start /bin/iron-desktop\n"),
     }
 }

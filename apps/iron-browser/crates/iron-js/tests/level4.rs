@@ -84,7 +84,7 @@ fn objects_without_roots_are_all_collected() {
 
 #[test]
 fn plain_objects_start_with_no_properties() {
-    let plain = PlainObject::new();
+    let plain = PlainObject::default();
     assert!(plain.props.is_empty());
     assert!(plain.prototype.is_none());
 }

@@ -1481,12 +1481,19 @@ fn spawn_process(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> (
 
 /// Runs a user ELF image with explicit arguments and working directory to completion.
 pub fn run_with_args(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> i32 {
+    run_to_end(executable, image, args, cwd).0
+}
+
+/// Runs a process until it ends: its exit code and its `wait4` status.
+fn run_to_end(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> (i32, i32) {
     let (tid, pid) = spawn_process(executable, image, args, cwd);
     sched::join(tid);
-    PROC_TABLE
-        .lock()
+    let mut table = PROC_TABLE.lock();
+    let status = table.wait_status(pid);
+    table
         .take_run_exit(pid)
-        .map_or(-1, |(code, _)| code)
+        .zip(status)
+        .map_or((-1, -1), |((code, _), status)| (code, status))
 }
 
 /// Runs a named image with no extra arguments from `/`.
@@ -1533,6 +1540,15 @@ fn load_executable(path: &str, cwd: Ino, who: &Arc<Cred>) -> Result<(String, Vec
         }
     })
     .unwrap_or(Err(ENOSYS))
+}
+
+/// `run_path` for callers that must tell a signal from an exit: returns the
+/// `wait4` status.
+pub fn run_path_status(path: &str, args: &[&str], cwd: Ino) -> Result<i32, i64> {
+    let initial: Vec<String> = args.iter().map(|&s| String::from(s)).collect();
+    let (resolved, final_args, image) = resolve_program(cwd, path, &initial, &Default::default())?;
+    let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
+    Ok(run_to_end(&resolved, image, &arg_refs, cwd).1)
 }
 
 /// Resolves and runs an executable at `path` (or `/bin/<name>`) with `args`.
