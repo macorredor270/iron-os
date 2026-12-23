@@ -1040,6 +1040,15 @@ impl Ext2 {
         if !(128..=block_size).contains(&inode_size) || block_size % inode_size != 0 {
             return Err("ext2 inode size is invalid");
         }
+        // One bitmap block covers a group; mke2fs never makes groups under 256 blocks.
+        let bitmap_bits = block_size as u32 * 8;
+        if !(256..=bitmap_bits).contains(&blocks_per_group)
+            || inodes_per_group > bitmap_bits
+            || first_data_block != u32::from(block_size == 1024)
+            || first_data_block >= blocks_count
+        {
+            return Err("ext2 superblock geometry is out of range");
+        }
         if feature_compat & !EXT2_FEATURE_COMPAT_SUPPORTED != 0
             || feature_incompat & !EXT2_FEATURE_INCOMPAT_SUPPORTED != 0
             || feature_ro_compat & !EXT2_FEATURE_RO_COMPAT_SUPPORTED != 0
@@ -1054,6 +1063,10 @@ impl Ext2 {
             return Err("ext2 block and inode group counts disagree");
         }
         let groups_count = groups_by_blocks;
+        let descriptor_blocks = (groups_count as u64 * desc_size as u64).div_ceil(block_size as u64);
+        if first_data_block as u64 + 1 + descriptor_blocks > blocks_count as u64 {
+            return Err("ext2 group descriptor table exceeds the volume");
+        }
         let volume_bytes = (blocks_count as u64)
             .checked_mul(block_size as u64)
             .ok_or("ext2 volume size overflow")?;
@@ -1132,22 +1145,7 @@ impl Ext2 {
         if number == 0 || number > self.inodes_count {
             return Err("ext2 inode number is invalid");
         }
-        let zero_based = number - 1;
-        let group = zero_based / self.inodes_per_group;
-        let index = zero_based % self.inodes_per_group;
-        if group >= self.groups_count {
-            return Err("ext2 inode group is invalid");
-        }
-        let descriptor = self.read_group_descriptor(group)?;
-        let inode_table = self.group_inode_table(&descriptor)?;
-        if inode_table == 0 || inode_table >= self.blocks_count {
-            return Err("ext2 inode table block is invalid");
-        }
-        let inode_offset = (inode_table as u64)
-            .checked_mul(self.block_size as u64)
-            .and_then(|start| start.checked_add(index as u64 * self.inode_size as u64))
-            .and_then(|start| self.base.checked_add(start))
-            .ok_or("ext2 inode offset overflow")?;
+        let inode_offset = self.inode_disk_offset(number)?;
         let mut raw = vec![0u8; self.inode_size];
         crate::block_cache::read(inode_offset, &mut raw)?;
         self.verify_inode(number, &raw)?;
@@ -1365,7 +1363,9 @@ impl Ext2 {
         let index = zero_based % self.inodes_per_group;
         let descriptor = self.read_group_descriptor(group)?;
         let inode_table = self.group_inode_table(&descriptor)?;
-        if inode_table == 0 || inode_table >= self.blocks_count {
+        let table_blocks = (self.inodes_per_group as u64 * self.inode_size as u64)
+            .div_ceil(self.block_size as u64);
+        if inode_table == 0 || inode_table as u64 + table_blocks > self.blocks_count as u64 {
             return Err("ext2 inode table block is invalid");
         }
         (inode_table as u64)

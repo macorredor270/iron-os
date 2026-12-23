@@ -68,3 +68,10 @@ printf 'x' > "$WORK/one"
 debugfs -w -R "write $WORK/one /huge" "$DISK" >/dev/null 2>&1
 debugfs -w -R "set_inode_field /huge size 0x7fffffffffff" "$DISK" >/dev/null 2>&1
 reject "inode size larger than the volume"
+
+for field in "log_block_size 20" "blocks_per_group 0" "blocks_per_group 1000000" \
+    "inodes_per_group 0" "inodes_per_group 1000000" "first_data_block 500000" "blocks_count 4000000000"; do
+    fresh_disk ext2 -O none,filetype,sparse_super
+    debugfs -w -R "set_super_value $field" "$DISK" >/dev/null 2>&1
+    reject "superblock $field"
+done
