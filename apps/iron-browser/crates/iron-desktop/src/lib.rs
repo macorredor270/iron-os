@@ -190,7 +190,7 @@ impl Window {
     }
 
     /// Brings the content up to date and adds what changed to `damage`.
-    fn update(&mut self, border: i32, screen: Rect, damage: &mut Vec<Rect>) {
+    fn update(&mut self, border: i32, screen: Rect, damage: &mut Vec<Rect>, old: &mut Vec<u8>) {
         self.dirty = false;
         let r = content_rect(self.rect, border);
         let title_bar = title_rect(self.rect, border);
@@ -206,15 +206,25 @@ impl Window {
                     // The bars show titles too: the caller damages them.
                     damage::add(damage, screen, title_bar);
                 }
-                let new = gui.frame();
-                let changed = match &self.canvas {
-                    Some(old) => damage::changes(old, &new),
-                    None => alloc::vec![Rect {
-                        x: 0,
-                        y: 0,
-                        w: r.w,
-                        h: r.h
-                    }],
+                // The window keeps its canvas (and glyph cache); what was
+                // on it is copied aside to find what the repaint changed.
+                let (w, h) = gui.size();
+                let changed = match &mut self.canvas {
+                    Some(c) if (c.width, c.height) == (w as usize, h as usize) => {
+                        old.clear();
+                        old.extend_from_slice(&c.pixels);
+                        gui.frame_into(c);
+                        damage::changes(c.width, old, &c.pixels)
+                    }
+                    slot => {
+                        *slot = Some(gui.frame());
+                        alloc::vec![Rect {
+                            x: 0,
+                            y: 0,
+                            w: r.w,
+                            h: r.h
+                        }]
+                    }
                 };
                 for d in changed {
                     let d = Rect {
@@ -226,7 +236,6 @@ impl Window {
                         damage::add(damage, screen, d);
                     }
                 }
-                self.canvas = Some(new);
             }
             Content::Files(files) => {
                 let cols = ((r.w - 2 * TERM_PAD) / CELL_W).max(10) as usize;
@@ -401,6 +410,8 @@ pub struct Desktop {
     config: Config,
     /// Coverage of a rounded corner (see [`damage::corner_mask`]).
     mask: Vec<(u8, u8)>,
+    /// Scratch copy of a browser canvas, shared by the windows.
+    scratch: Vec<u8>,
     /// Scratch for the pixels behind the corners.
     corners: Vec<(usize, [u8; 3])>,
     workspace: usize,
@@ -480,6 +491,7 @@ impl Desktop {
             mask: damage::corner_mask(config.radius, config.border),
             config,
             corners: Vec::new(),
+            scratch: Vec::new(),
             workspace: 0,
             fullscreen: None,
             menu: None,
@@ -1812,7 +1824,12 @@ impl Desktop {
             let w = &mut self.windows[i];
             if w.dirty {
                 let title = w.title.clone();
-                w.update(self.config.border, screen, &mut self.damage);
+                w.update(
+                    self.config.border,
+                    screen,
+                    &mut self.damage,
+                    &mut self.scratch,
+                );
                 titled |= title != w.title;
             }
         }

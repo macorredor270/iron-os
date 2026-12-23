@@ -117,9 +117,9 @@ impl Screen {
     }
 
     /// Writes the rows that differ from what is on screen.
-    fn show(&mut self, gui: &mut Gui) {
-        let frame = gui.frame();
-        self.put(&frame);
+    fn show(&mut self, gui: &mut Gui, canvas: &mut Canvas) {
+        gui.frame_into(canvas);
+        self.put(canvas);
     }
 
     /// Copies the rows of `canvas` (screen-sized) that differ from what is
@@ -199,7 +199,9 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
     gui.draw_pointer = true;
     let (mut px, mut py) = (w / 2, h / 2);
     gui.handle(Event::Move(px, py), loader);
-    screen.show(&mut gui);
+    // One canvas for the whole session: the glyph cache stays warm.
+    let mut canvas = gui.frame();
+    screen.put(&canvas);
     let mut decoder = KeyDecoder::new();
     let mut chords = Chords::default();
     let mut buttons = 0u8;
@@ -275,7 +277,7 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
                 return Ok(0);
             }
         }
-        screen.show(&mut gui);
+        screen.show(&mut gui, &mut canvas);
     }
     Ok(0)
 }

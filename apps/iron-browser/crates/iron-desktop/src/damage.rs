@@ -104,16 +104,13 @@ pub fn restore(c: &mut Canvas, r: Rect, saved: &[u8]) {
     }
 }
 
-/// Rectangles where two canvases differ: one per run of changed rows. A new
-/// size changes everything.
-pub fn changes(old: &Canvas, new: &Canvas) -> Vec<Rect> {
-    if (old.width, old.height) != (new.width, new.height) {
-        return alloc::vec![bounds(new)];
-    }
-    let stride = new.width * 3;
+/// Rectangles where two images of the same size, `width` pixels wide,
+/// differ: one per run of changed rows.
+pub fn changes(width: usize, old: &[u8], new: &[u8]) -> Vec<Rect> {
+    let stride = width * 3;
     let mut out: Vec<Rect> = Vec::new();
-    let rows = old.pixels.chunks_exact(stride);
-    for (y, (a, b)) in rows.zip(new.pixels.chunks_exact(stride)).enumerate() {
+    let rows = old.chunks_exact(stride);
+    for (y, (a, b)) in rows.zip(new.chunks_exact(stride)).enumerate() {
         if a == b {
             continue;
         }
@@ -250,9 +247,12 @@ mod tests {
         let white = Color::rgb(255, 255, 255);
         let old = Canvas::new(20, 10, black).unwrap();
         let mut new = old.clone();
-        assert!(changes(&old, &new).is_empty());
+        assert!(changes(20, &old.pixels, &new.pixels).is_empty());
         fill(&mut new, r(0, 0, 20, 10), r(3, 1, 2, 2), white);
         fill(&mut new, r(0, 0, 20, 10), r(10, 7, 5, 9), white);
-        assert_eq!(changes(&old, &new), [r(3, 1, 2, 2), r(10, 7, 5, 3)]);
+        assert_eq!(
+            changes(20, &old.pixels, &new.pixels),
+            [r(3, 1, 2, 2), r(10, 7, 5, 3)]
+        );
     }
 }
