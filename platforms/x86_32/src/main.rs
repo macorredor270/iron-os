@@ -43,6 +43,11 @@ _start:
     /* Multiboot2 leaves ESP undefined: use our own stack before any push. */
     mov esp, offset __stack_top
     and esp, -16
+    cmp esi, 0x36d76289          /* Multiboot2 */
+    je 2f
+    cmp esi, 0x49524f4e          /* IRON bootloader */
+    jne 7f
+2:
     /* Refuse to run Rust code on CPUs without CPUID/SSE2 instead of faulting. */
     pushfd
     pop eax
@@ -80,6 +85,9 @@ _start:
 1:  cli
     hlt
     jmp 1b
+7:  mov esi, offset bad_magic_message
+    mov dx, 0x3f8
+    jmp 8f
 9:  /* No SSE2: report on COM1 (polled, firmware UART settings) and halt. */
     mov esi, offset no_sse2_message
     mov dx, 0x3f8
@@ -112,6 +120,8 @@ iron32_gdt_end:
 iron32_gdt_pointer:
     .short iron32_gdt_end - iron32_gdt - 1
     .long iron32_gdt
+bad_magic_message:
+    .asciz "\r\nIRON OS x86_32: unknown boot protocol (need Multiboot2 or the IRON loader)\r\n"
 no_sse2_message:
     .asciz "\r\nIRON OS x86_32: CPU without CPUID/SSE2 is not supported\r\n"
 "#

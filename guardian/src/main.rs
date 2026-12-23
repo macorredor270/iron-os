@@ -37,10 +37,65 @@ guardian_boot16:
     xor ax, ax
     mov ss, ax
     mov sp, 0x7c00
-    in al, 0x92                  /* A20 through the fast gate */
+    /* A20, as in mbr.asm: verified after the BIOS, port 0x92 and the
+       keyboard controller. */
+    xor ax, ax
+    mov fs, ax
+    mov ax, 0xffff
+    mov gs, ax
+    call 20f
+    jnz 25f
+    mov ax, 0x2401
+    int 0x15
+    call 20f
+    jnz 25f
+    in al, 0x92
     or al, 0x02
     and al, 0xfe
     out 0x92, al
+    call 20f
+    jnz 25f
+    call 22f
+    mov al, 0xd1
+    out 0x64, al
+    call 22f
+    mov al, 0xdf
+    out 0x60, al
+    call 22f
+    mov cx, 0xffff
+21:
+    call 20f
+    jnz 25f
+    loop 21b
+    mov dx, 0x3f8                /* "E3": A20 cannot be enabled */
+    mov al, 'E'
+    out dx, al
+    mov al, '3'
+    out dx, al
+    mov ax, 0x0e45
+    xor bx, bx
+    int 0x10
+    mov ax, 0x0e33
+    int 0x10
+    cli
+    hlt
+20: /* ZF clear if A20 is on: the boot signature against its 1 MiB alias. */
+    mov ax, word ptr fs:[0x7dfe]
+    cmp ax, word ptr gs:[0x7e0e]
+    jne 23f
+    not word ptr fs:[0x7dfe]
+    mov ax, word ptr fs:[0x7dfe]
+    cmp ax, word ptr gs:[0x7e0e]
+    not word ptr fs:[0x7dfe]
+23: ret
+22: /* Bounded wait for the keyboard controller. */
+    mov cx, 0xffff
+24:
+    in al, 0x64
+    test al, 0x02
+    loopnz 24b
+    ret
+25:
     /* BIOS E820 map at 0x1000: +0 count, +4 entry size (24), +8 entries. */
     xor ax, ax
     mov es, ax

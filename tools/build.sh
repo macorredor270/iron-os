@@ -58,6 +58,8 @@ nasm -f bin -Wall -w-reloc-abs-word -w-reloc-abs-dword -w-reloc-rel-dword \
 truncate -s 16M build/iron.img
 dd if=build/iron-boot.bin of=build/iron.img count=1 conv=notrunc status=none
 dd if=build/iron-boot.bin of=build/iron.img skip=1 seek=$((1 + SECTORS)) conv=notrunc status=none
+# The loader checks a CRC of exactly BYTES from LBA 1: the disk must hold them.
+cmp -n "$BYTES" "$KERNEL" "build/iron.img" 0 512 || { echo "Disk image and checksum disagree" >&2; exit 1; }
 dd if="$KERNEL" of=build/iron.img bs=512 seek=1 conv=notrunc status=none
 
 install -m 0644 "$ELF" build/iron.elf

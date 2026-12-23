@@ -46,6 +46,8 @@ rm -f "$OUT/iron-x86-32.img"
 truncate -s 16M "$OUT/iron-x86-32.img"
 dd if="$OUT/iron-x86-32-boot.bin" of="$OUT/iron-x86-32.img" count=1 conv=notrunc status=none
 dd if="$OUT/iron-x86-32-boot.bin" of="$OUT/iron-x86-32.img" skip=1 seek=$((1 + SECTORS)) conv=notrunc status=none
+# The loader checks a CRC of exactly BYTES from LBA 1: the disk must hold them.
+cmp -n "$BYTES" "$OUT/iron-x86-32.bin" "$OUT/iron-x86-32.img" 0 512 || { echo "Disk image and checksum disagree" >&2; exit 1; }
 dd if="$OUT/iron-x86-32.bin" of="$OUT/iron-x86-32.img" bs=512 seek=1 conv=notrunc status=none
 OUTPUTS=("$OUT/iron-x86-32.elf" "$OUT/iron-x86-32.bin" "$OUT/iron-x86-32.img")
 

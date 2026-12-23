@@ -30,4 +30,6 @@ python3 -I "$ROOT/tools/make-disk.py" --mbr "$OUT/mbr.bin" --guardian "$OUT/guar
     --kernel kernel-x86_64 "$OUT/kernel-x86_64.elf" \
     --kernel kernel-x86_32 "$OUT/kernel-x86_32.elf" \
     --out "$ROOT/build/iron-disk.img"
+# The MBR checks a CRC of exactly BYTES from LBA 1: the disk must hold them.
+cmp -n "$BYTES" "$OUT/guardian.bin" "$ROOT/build/iron-disk.img" 0 512 || { echo "Disk image and checksum disagree" >&2; exit 1; }
 echo "Disk image: $ROOT/build/iron-disk.img"
