@@ -117,6 +117,7 @@ pub fn eventfd(process: &mut Process, initial: u32, flags: u32, semaphore: bool)
             return Err(EINVAL);
         }
         let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: None,
@@ -292,6 +293,7 @@ pub fn timerfd_create(process: &mut Process, clock: u64, flags: u64) -> i64 {
             return Err(EINVAL);
         }
         let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: None,
@@ -328,6 +330,7 @@ pub fn epoll_create1(process: &mut Process, flags: u64) -> i64 {
             return Err(EINVAL);
         }
         let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: None,
@@ -585,6 +588,7 @@ pub fn inotify_init(process: &mut Process, flags: u64) -> i64 {
             return Err(EINVAL);
         }
         let file = Arc::new(OpenFile {
+            owner: (process.cred.fsuid, process.cred.fsgid),
             ino: 0,
             device: None,
             pipe: None,
@@ -627,11 +631,12 @@ pub fn inotify_add_watch(
         }
         let path = read_path(user, path)?;
         let start = cwd(process);
-        let ino = with_fs(|fs| {
+        let ino = with_fs(&process.cred, |fs| {
             let ino = fs.lookup(start, &path, mask & IN_DONT_FOLLOW == 0)?;
             if mask & IN_ONLYDIR != 0 && !fs.is_directory(ino) {
                 return Err(ENOTDIR);
             }
+            fs.access(ino, crate::cred::R)?;
             Ok(ino)
         })?;
         watcher.add_watch(ino, mask).map(i64::from)

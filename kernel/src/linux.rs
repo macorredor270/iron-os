@@ -44,6 +44,22 @@ pub enum Sys {
     Getpid,
     Gettid,
     Getuid,
+    Setuid,
+    Setgid,
+    Setreuid,
+    Setregid,
+    Setresuid,
+    Setresgid,
+    Getresuid,
+    Getresgid,
+    Setfsuid,
+    Setfsgid,
+    Getgroups,
+    Setgroups,
+    Chown,
+    Lchown,
+    Fchown,
+    Fchownat,
     Geteuid,
     Getgid,
     Getegid,
@@ -160,6 +176,8 @@ pub enum Sys {
     /// Architecture-specific; handled by the architecture layer.
     Arch(u64),
     Reboot,
+    /// An i386 call with 16-bit ids, by its number.
+    Id16(u16),
     // Sockets (H10).
     Socket,
     Socketpair,
@@ -413,6 +431,8 @@ pub struct Process {
     /// Set while the working directory is inside `/proc`.
     pub proc_cwd: Option<String>,
     pub umask: u32,
+    /// Who this thread is; shared until one side changes it.
+    pub cred: alloc::sync::Arc<crate::cred::Cred>,
     /// Path reported by `/proc/self/exe`.
     pub executable: String,
     /// Controlling Unix98 PTY number, if this process has acquired one.
@@ -874,11 +894,11 @@ fn brk(process: &mut Process, user: &mut dyn UserSpace, requested: u64) -> i64 {
     requested as i64
 }
 
-/// reboot(2). Every process is uid 0 today, so "root only" holds by
-/// construction; sandboxed programs are refused.
+/// reboot(2), for root outside a sandbox. As on Linux, privilege is checked
+/// before the arguments, so an unprivileged probe sees `EPERM`, not `EINVAL`.
 fn reboot(process: &Process, args: [u64; 6]) -> i64 {
     use crate::power::{self, Action};
-    if process.sandbox.is_active() {
+    if !process.cred.is_root() || process.sandbox.is_active() {
         return -EPERM;
     }
     if args[0] as u32 != 0xfee1_dead
@@ -909,6 +929,14 @@ pub fn dispatch(
     sys: Sys,
     args: [u64; 6],
 ) -> Outcome {
+    // Widened first, so the sandbox sees the same calls as for 32-bit ids.
+    let (sys, args, id_size) = match sys {
+        Sys::Id16(number) => {
+            let (sys, args) = crate::cred::widen16(number, args);
+            (sys, args, 2)
+        }
+        _ => (sys, args, 4),
+    };
     // H7.6: a program with a declared policy is refused before any generic
     // handler touches user memory or the file tree.
     if let Some(error) = process.sandbox.check(process, user, sys, args) {
@@ -990,8 +1018,8 @@ pub fn dispatch(
         Sys::Ftruncate => files::ftruncate(process, args[0], args[1]),
         Sys::Truncate64 => files::truncate(process, user, args[0], args[1] | (args[2] << 32)),
         Sys::Ftruncate64 => files::ftruncate(process, args[0], args[1] | (args[2] << 32)),
-        Sys::Access => files::faccessat(process, user, CWD, args[0]),
-        Sys::Faccessat => files::faccessat(process, user, args[0], args[1]),
+        Sys::Access => files::faccessat(process, user, CWD, args[0], args[1]),
+        Sys::Faccessat => files::faccessat(process, user, args[0], args[1], args[2]),
         Sys::Chmod => files::fchmodat(process, user, CWD, args[0], args[1]),
         Sys::Fchmod => files::fchmod(process, args[0], args[1]),
         Sys::Fchmodat => files::fchmodat(process, user, args[0], args[1], args[2]),
@@ -1140,15 +1168,18 @@ pub fn dispatch(
                             0 => {
                                 pty.set_locked(false);
                                 let path = alloc::format!("/dev/pts/{}", pty.id());
+                                let cred = &process.cred;
                                 let _ = crate::vfs::with(|fs| {
-                                    fs.create(
+                                    let node = fs.create(
                                         crate::vfs::ROOT,
                                         &path,
                                         crate::vfs::Node::Device(crate::vfs::Device::PtySlave(
                                             pty.id(),
                                         )),
                                         0o620,
-                                    )
+                                    )?;
+                                    // The slave belongs to whoever opened the pair.
+                                    fs.chown(node, cred.fsuid, cred.fsgid)
                                 });
                                 0
                             }
@@ -1558,7 +1589,33 @@ pub fn dispatch(
         }
         Sys::Getpid => process.tgid as i64,
         Sys::Gettid => process.pid as i64,
-        Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
+        Sys::Getuid
+        | Sys::Geteuid
+        | Sys::Getgid
+        | Sys::Getegid
+        | Sys::Setuid
+        | Sys::Setgid
+        | Sys::Setreuid
+        | Sys::Setregid
+        | Sys::Setresuid
+        | Sys::Setresgid
+        | Sys::Getresuid
+        | Sys::Getresgid
+        | Sys::Setfsuid
+        | Sys::Setfsgid
+        | Sys::Getgroups
+        | Sys::Setgroups => {
+            let result = crate::cred::syscall(&mut process.cred, user, sys, args, id_size);
+            crate::process::set_cred(process.pid, &process.cred);
+            result
+        }
+        Sys::Chown => files::fchownat(process, user, CWD, args[0], args[1], args[2], 0),
+        // 0x100 is AT_SYMLINK_NOFOLLOW.
+        Sys::Lchown => files::fchownat(process, user, CWD, args[0], args[1], args[2], 0x100),
+        Sys::Fchown => files::fchown(process, args[0], args[1], args[2]),
+        Sys::Fchownat => {
+            files::fchownat(process, user, args[0], args[1], args[2], args[3], args[4])
+        }
         Sys::Uname => uname(user, args[0]),
         Sys::Sysinfo => sysinfo(user, args[0]),
         Sys::SetTidAddress => {
@@ -1955,6 +2012,7 @@ pub fn dispatch(
             const PR_SET_SECCOMP: u64 = 22;
             const PR_SET_CHILD_SUBREAPER: u64 = 36;
             const PR_SET_NO_NEW_PRIVS: u64 = 38;
+            const PR_GET_NO_NEW_PRIVS: u64 = 39;
             const PR_SET_THP_DISABLE: u64 = 41;
             const PR_SET_VMA: u64 = 0x5356_4d41;
             match args[0] {
@@ -1985,9 +2043,17 @@ pub fn dispatch(
                 PR_SET_PDEATHSIG
                 | PR_SET_DUMPABLE
                 | PR_SET_CHILD_SUBREAPER
-                | PR_SET_NO_NEW_PRIVS
                 | PR_SET_THP_DISABLE
                 | PR_SET_VMA => 0,
+                PR_SET_NO_NEW_PRIVS => {
+                    if args[1] != 1 || args[2..5] != [0; 3] {
+                        -EINVAL
+                    } else {
+                        alloc::sync::Arc::make_mut(&mut process.cred).no_new_privs = true;
+                        0
+                    }
+                }
+                PR_GET_NO_NEW_PRIVS => process.cred.no_new_privs.into(),
                 PR_GET_DUMPABLE => 1,
                 PR_SET_SECCOMP => -EINVAL,
                 _ => -EINVAL,
@@ -2092,6 +2158,7 @@ pub fn dispatch(
         | Sys::Getppid
         | Sys::Getpgrp
         | Sys::Getpgid
+        | Sys::Id16(_) // widened on entry
         | Sys::Setpgid
         | Sys::Getsid
         | Sys::Setsid

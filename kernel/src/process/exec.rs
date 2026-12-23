@@ -155,6 +155,8 @@ pub(super) fn load_elf_into_space(
     envs: &[&str],
     seed: &mut u64,
     cwd: Ino,
+    who: &Arc<Cred>,
+    cred: &Cred,
 ) -> Result<LoadedImage, i64> {
     const INTERPRETER_RESERVATION: u64 = 256 * 1024 * 1024;
 
@@ -176,7 +178,7 @@ pub(super) fn load_elf_into_space(
     // Keep the main executable's AT_ENTRY/PHDR metadata in the initial stack
     // so the dynamic linker can relocate it and transfer control afterwards.
     let interpreter = if let Some(path) = executable.interpreter() {
-        let (_, interpreter_image) = load_executable(path, cwd)?;
+        let (_, interpreter_image) = load_executable(path, cwd, who)?;
         let interpreter_base = abi
             .mmap_top
             .checked_sub(INTERPRETER_RESERVATION)
@@ -261,13 +263,13 @@ pub(super) fn load_elf_into_space(
             (crate::exec::AT_BASE, interpreter_base),
             (crate::exec::AT_FLAGS, 0),
             (crate::exec::AT_ENTRY, executable.entry),
-            (crate::exec::AT_UID, 0),
-            (crate::exec::AT_EUID, 0),
-            (crate::exec::AT_GID, 0),
-            (crate::exec::AT_EGID, 0),
+            (crate::exec::AT_UID, cred.ruid.into()),
+            (crate::exec::AT_EUID, cred.euid.into()),
+            (crate::exec::AT_GID, cred.rgid.into()),
+            (crate::exec::AT_EGID, cred.egid.into()),
             (crate::exec::AT_HWCAP, abi.hwcap),
             (crate::exec::AT_CLKTCK, 100),
-            (crate::exec::AT_SECURE, 0),
+            (crate::exec::AT_SECURE, cred.secure().into()),
         ],
         abi.platform,
         random,
@@ -310,8 +312,9 @@ pub(super) fn resolve_program(
     cwd: Ino,
     path: &str,
     initial_args: &[String],
+    who: &Arc<Cred>,
 ) -> Result<(String, Vec<String>, Vec<u8>), i64> {
-    let (mut resolved, mut image) = load_executable(path, cwd)?;
+    let (mut resolved, mut image) = load_executable(path, cwd, who)?;
     let mut args = initial_args.to_vec();
     for _ in 0..MAX_SHEBANG_DEPTH {
         if !image.starts_with(b"#!") {
@@ -323,7 +326,7 @@ pub(super) fn resolve_program(
         let interp_owned = String::from(interp);
         let opt_owned = opt_arg.map(String::from);
         let script_path = resolved;
-        let (next_resolved, next_image) = load_executable(&interp_owned, cwd)?;
+        let (next_resolved, next_image) = load_executable(&interp_owned, cwd, who)?;
         let mut rebuilt = Vec::with_capacity(args.len() + 3);
         rebuilt.push(interp_owned);
         if let Some(arg) = opt_owned {
@@ -366,15 +369,26 @@ pub(super) fn sys_execve(
         Ok(e) => e,
         Err(e) => return fail_exec(e),
     };
-    let (resolved, final_args, image) = match resolve_program(context.process.cwd, &path, &raw_args)
-    {
-        Ok(res) => res,
-        Err(e) => return fail_exec(e),
-    };
+    let who = context.process.cred.clone();
+    let (resolved, final_args, image) =
+        match resolve_program(context.process.cwd, &path, &raw_args, &who) {
+            Ok(res) => res,
+            Err(e) => return fail_exec(e),
+        };
     let arch = platform();
     let abi = arch.abi();
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = envs.iter().map(String::as_str).collect();
+    // The final binary's bits count: a script's own set-id bits do not.
+    let (mode, uid, gid) = vfs::with(|fs| {
+        let ino = fs.lookup(context.process.cwd, &resolved, true)?;
+        fs.stat(ino).map(|stat| (stat.mode, stat.uid, stat.gid))
+    })
+    .and_then(Result::ok)
+    .unwrap_or_default();
+    let sandbox = crate::sandbox::Sandbox::for_program(&resolved);
+    let trusted = !context.process.sandbox.is_active() && !sandbox.is_active();
+    let cred = Arc::new(who.exec(mode, uid, gid, trusted));
     let loaded = match load_elf_into_space(
         &abi,
         &image,
@@ -382,6 +396,8 @@ pub(super) fn sys_execve(
         &env_refs,
         &mut context.random,
         context.process.cwd,
+        &who,
+        &cred,
     ) {
         Ok(l) => l,
         Err(e) => return fail_exec(e),
@@ -417,7 +433,9 @@ pub(super) fn sys_execve(
     context.process.mmap_top = loaded.mmap_top;
     context.process.executable = resolved.clone();
     // H7.6: the policy follows the executable, not the parent process.
-    context.process.sandbox = crate::sandbox::Sandbox::for_program(&resolved);
+    context.process.sandbox = sandbox;
+    context.process.cred = cred;
+    crate::process::set_cred(context.process.pid, &context.process.cred);
     {
         let mut table = PROC_TABLE.lock();
         table.set_image(context.process.pid, &resolved, &arg_refs);

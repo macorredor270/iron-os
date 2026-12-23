@@ -70,15 +70,39 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
             let name = process.executable.rsplit('/').next().unwrap_or("");
             format!(
                 "Name:\t{name}\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\n\
-                 Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmHWM:\t{} kB\nVmRSS:\t{} kB\n",
+                 {}VmHWM:\t{} kB\nVmRSS:\t{} kB\n",
                 process.tgid,
                 process.pid,
+                id_lines(&process.cred),
                 process.peak_pages * page_kib,
                 rss * page_kib
             )
         }
         other => return other_process(other),
     })
+}
+
+fn id_lines(cred: &crate::cred::Cred) -> String {
+    let c = cred;
+    format!(
+        "Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n",
+        c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid
+    )
+}
+
+/// Owner of a `/proc` path: the effective ids of the process it describes.
+pub(super) fn owner(process: &Process, path: &str) -> (u32, u32) {
+    let first = path
+        .strip_prefix("/proc/")
+        .and_then(|rest| rest.split('/').next());
+    let cred = match first {
+        Some("self") => Some(process.cred.clone()),
+        other => other
+            .and_then(|pid| pid.parse().ok())
+            .and_then(crate::process::info)
+            .map(|info| info.cred),
+    };
+    cred.map_or((0, 0), |cred| (cred.euid, cred.egid))
 }
 
 /// `/proc/<pid>/...` of another process: only what Linux shows to anyone
@@ -94,8 +118,9 @@ fn other_process(path: &str) -> Option<String> {
         "statm" => String::from("0 0 0 0 0 0 0\n"),
         "status" => format!(
             "Name:\t{name}\nState:\t{state}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\n\
-             Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
-            info.ppid
+             {}",
+            info.ppid,
+            id_lines(&info.cred)
         ),
         "stat" => {
             let (utime, stime) = crate::sched::thread_usage(info.thread_id);
@@ -199,7 +224,13 @@ pub(super) fn link(process: &Process, path: &str) -> Option<Result<String, i64>>
         .and_then(|rest| rest.strip_suffix("/exe"))
         .and_then(|pid| pid.parse().ok())
     {
-        return Some(crate::process::info(pid).map(|info| info.exe).ok_or(ENOENT));
+        return Some(crate::process::info(pid).ok_or(ENOENT).and_then(|info| {
+            if process.cred.may_inspect(&info.cred) {
+                Ok(info.exe)
+            } else {
+                Err(EACCES)
+            }
+        }));
     }
     if path == "/proc/self/exe" {
         return Some(Ok(process.executable.clone()));
@@ -212,10 +243,12 @@ pub(super) fn link(process: &Process, path: &str) -> Option<Result<String, i64>>
         } else if file.pipe.is_some() {
             Ok(String::from("pipe:[0]"))
         } else if file.directory {
-            with_fs(|fs| fs.path_of(file.ino))
+            with_fs(&process.cred, |fs| fs.path_of(file.ino))
         } else {
             // A current name of the inode; a deleted file has none.
-            with_fs(|fs| name_of(fs, ROOT, "", file.ino, 0).ok_or(ENOENT))
+            with_fs(&process.cred, |fs| {
+                name_of(fs, ROOT, "", file.ino, 0).ok_or(ENOENT)
+            })
         }
     })())
 }

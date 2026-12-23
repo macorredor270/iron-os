@@ -402,6 +402,7 @@ Plan original:
 **Pruebas:** DHCP, ping, DNS, `curl`/`fetch` HTTPS desde Node, `npm ping` y `npm install` desde el registro público. Esta fase habilita H9.6/H9.7 online.
 
 ### H11 — SSH ⏳
+- Base de usuarios escrita y solo compilada (sin ejecutar): credenciales, permisos del árbol en RAM, `setuid` en `exec`, señales, puertos < 1024 y `/proc/<pid>/exe`. Faltan las pruebas en QEMU y los huecos de `docs/THREAT-MODEL.md`.
 - Cliente OpenSSH sin modificar: `ssh usuario@host`.
 - Servidor `sshd`: usuarios, `/etc/passwd`, pty y `setuid`.
 - Opcional a largo plazo: SSH propio a partir del framing RFC 4253 existente.

@@ -1,4 +1,6 @@
 #![no_std]
+#[cfg(feature = "alloc")]
+pub mod cred;
 pub mod entropy;
 pub mod errno;
 #[cfg(feature = "alloc")]
