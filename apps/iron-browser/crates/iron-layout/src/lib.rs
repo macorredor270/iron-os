@@ -38,6 +38,7 @@ pub use iron_css::{
     VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
+pub use iron_font::{FontBook, FontSet};
 
 mod areas;
 mod flex;
@@ -91,6 +92,23 @@ pub enum Face {
     Sans,
 }
 
+/// The face to measure with, and the fonts that the page brings.
+#[derive(Clone, Copy)]
+struct Fonts<'a> {
+    face: Face,
+    book: &'a FontBook,
+}
+
+impl Fonts<'_> {
+    fn choose(&self, style: &ComputedStyle) -> Option<Rc<FontSet>> {
+        if self.face == Face::Mono {
+            return None;
+        }
+        let families = style.families.clone().unwrap_or_default();
+        self.book.choose(&families, style.weight, style.italic)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Geometry and results
 // ---------------------------------------------------------------------------
@@ -123,7 +141,7 @@ impl Edges {
 }
 
 /// Text style relevant to painting a fragment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextStyle {
     pub color: Color,
     /// Integer scale of the monospace face.
@@ -131,6 +149,10 @@ pub struct TextStyle {
     /// CSS font size in pixels (used by [`Face::Sans`]).
     pub px: i32,
     pub face: Face,
+    /// The fonts of the page, instead of IRON Sans.
+    pub font: Option<Rc<FontSet>>,
+    /// `letter-spacing`, in thousandths of a pixel.
+    pub spacing: i32,
     pub bold: bool,
     pub underline: bool,
     pub strike: bool,
@@ -138,8 +160,8 @@ pub struct TextStyle {
     pub object_fit: ObjectFit,
     pub object_position: [Length; 2],
     pub background: Color,
-    /// CSS `line-height` in pixels; `0` means the font's natural metrics.
-    pub line_height: i32,
+    /// CSS `line-height` in pixels; `None` for the font's natural metrics.
+    pub line_height: Option<i32>,
     /// The `<a href>` element this text belongs to, if any.
     pub link: Option<NodeId>,
     /// Index plus one of the element whose `color` this is; 0 for none.
@@ -152,35 +174,52 @@ impl TextStyle {
         match self.face {
             Face::Mono => (BASELINE * self.scale, (LINE - BASELINE) * self.scale),
             Face::Sans => {
-                let m = iron_font::line_metrics(self.px);
+                let m = match &self.font {
+                    Some(font) => font.line_metrics(self.px),
+                    None => iron_font::line_metrics(self.px),
+                };
                 (m.ascent, m.descent)
             }
         }
     }
 
-    /// From the top of the line slot to the baseline, including half of the
-    /// leading when `line-height` is larger than the font metrics.
-    pub fn ascent(&self) -> i32 {
+    /// Space added above the text to fill `line-height`, half of the total;
+    /// negative when the lines are closer than the font asks.
+    pub fn half_leading(&self) -> i32 {
         let (ascent, descent) = self.metrics();
-        ascent + (self.line_height - ascent - descent).max(0) / 2
+        let natural = ascent + descent;
+        (self.line_height.unwrap_or(natural) - natural).div_euclid(2)
     }
 
-    /// From the baseline to the bottom of the line slot (the other half of
-    /// the leading).
+    /// From the top of the line slot to the baseline.
+    pub fn ascent(&self) -> i32 {
+        self.metrics().0 + self.half_leading()
+    }
+
+    /// From the baseline to the bottom of the line slot.
     pub fn descent(&self) -> i32 {
-        let (ascent, descent) = self.metrics();
-        let extra = (self.line_height - ascent - descent).max(0);
-        descent + (extra - extra / 2)
+        self.line_height() - self.ascent()
     }
 
     pub fn line_height(&self) -> i32 {
-        self.ascent() + self.descent()
+        let (ascent, descent) = self.metrics();
+        self.line_height.unwrap_or(ascent + descent)
+    }
+
+    /// How the text is set in [`Face::Sans`].
+    pub fn run(&self) -> iron_font::Run<'_> {
+        iron_font::Run {
+            font: self.font.as_deref(),
+            px: self.px,
+            bold: self.bold,
+            spacing: self.spacing,
+        }
     }
 
     pub fn width(&self, text: &str) -> i32 {
         match self.face {
             Face::Mono => text_width(text, self.scale),
-            Face::Sans => iron_font::text_width(text, self.px, self.bold),
+            Face::Sans => self.run().width(text),
         }
     }
 
@@ -475,7 +514,33 @@ fn flat_children(ctx: &Ctx<'_>, node: NodeId) -> Vec<Flat> {
     out
 }
 
-/// The `<a href>` element `node` is inside of (or is), if any.
+/// Whether clicking `e` follows an address: a link, or a form control that the
+/// browser gave one.
+fn is_link(e: &iron_dom::ElementData) -> bool {
+    e.attr("href")
+        .is_some_and(|h| e.tag == "a" || h.starts_with("iron-form:"))
+}
+
+/// Width in characters of a text field, which stands for a replaced element.
+fn field_chars(e: &iron_dom::ElementData) -> Option<i32> {
+    let number = |name, fallback| {
+        e.attr(name)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(fallback)
+    };
+    match e.tag.as_str() {
+        "textarea" => Some(number("cols", 30)),
+        "input" => match e.attr("type").unwrap_or("text") {
+            "checkbox" | "radio" | "range" | "submit" | "button" | "reset" | "image" | "file"
+            | "hidden" => None,
+            _ => Some(number("size", 20)),
+        },
+        _ => None,
+    }
+    .map(|n: i32| n.clamp(1, 200))
+}
+
+/// The link element `node` is inside of (or is), if any.
 fn link_of(ctx: &Ctx<'_>, node: NodeId) -> Option<NodeId> {
     let mut walked = Vec::new();
     let mut at = Some(node);
@@ -486,11 +551,7 @@ fn link_of(ctx: &Ctx<'_>, node: NodeId) -> Option<NodeId> {
             break;
         }
         walked.push(n);
-        if ctx
-            .doc
-            .element(n)
-            .is_some_and(|e| e.tag == "a" && e.attr("href").is_some())
-        {
+        if ctx.doc.element(n).is_some_and(is_link) {
             found = Some(n);
             break;
         }
@@ -577,11 +638,7 @@ fn collect_inline(
                 } else {
                     style.background
                 },
-                link: if e.tag == "a" && e.attr("href").is_some() {
-                    Some(node)
-                } else {
-                    paint.link
-                },
+                link: if is_link(e) { Some(node) } else { paint.link },
                 owner: node.0 as u32 + 1,
             };
             let anchor = (style.position != Position::Static).then_some(node);
@@ -612,7 +669,7 @@ fn collect_inline(
             // In the monospace grid a side takes whole character cells, so
             // that text mode keeps its columns.
             let snap = |side: [(i32, Color); 3]| {
-                let cell = text_style(style, paint, ctx.face).space().max(1);
+                let cell = text_style(style, paint, ctx.fonts).space().max(1);
                 let total: i32 = side.iter().map(|e| e.0).sum();
                 match ctx.face {
                     Face::Mono => (total + cell / 2).div_euclid(cell) * cell - total,
@@ -830,6 +887,7 @@ struct Ctx<'a> {
     /// and whether each is a right float.
     floats: RefCell<Vec<(Rect, bool)>>,
     face: Face,
+    fonts: Fonts<'a>,
 }
 
 /// An absolutely or fixed positioned element and its static position.
@@ -968,6 +1026,10 @@ fn content_widths(
         new.float = None;
     });
     let (eh, _) = edges_of(&style, 0);
+    if let Some(chars) = node.and_then(|n| ctx.doc.element(n)).and_then(field_chars) {
+        let w = chars * style.font_size * 55 / 100 + eh;
+        return (w, w);
+    }
     let v = measuring(ctx, || {
         let run = |cb: i32| {
             let lb = layout_block(ctx, node, style.clone(), content, 0, 0, cb, depth);
@@ -1375,7 +1437,7 @@ fn layout_fresh(
                 style: TextStyle {
                     underline: false,
                     strike: false,
-                    ..text_style(&style, paint, ctx.face)
+                    ..text_style(&style, paint, ctx.fonts)
                 },
                 image: Some(el),
                 inline_box: None,
@@ -1590,6 +1652,19 @@ fn layout_fresh(
         Some(bottom) if contains_floats(ctx, node, &style) => auto_height.max(bottom - cy),
         _ => auto_height,
     };
+    let control = node.and_then(|n| ctx.doc.element(n));
+    let rows = control.filter(|e| e.tag == "textarea").map(|e| {
+        let rows = e.attr("rows").and_then(|v| v.parse::<i32>().ok());
+        rows.unwrap_or(2).clamp(1, 200)
+    });
+    let text_height = auto_height;
+    let auto_height = match rows {
+        Some(rows) => {
+            let line = style.line_height.resolve(0);
+            auto_height.max(rows * line.unwrap_or(style.font_size * 6 / 5))
+        }
+        None => auto_height,
+    };
     let height = match style.height {
         Length::Px(h) if ratio.is_some() && !style.clips => {
             (h - outset(&style, 1, cb)).max(auto_height)
@@ -1598,6 +1673,15 @@ fn layout_fresh(
         _ => auto_height.max(0),
     };
     lb.content.h = limit(&style, 1, height, cb);
+    // Single-line controls centre their content, like browsers do.
+    if control.is_some_and(|e| matches!(e.tag.as_str(), "input" | "button" | "select"))
+        && !style.flex_container
+        && !style.grid_container
+        && lb.content.h > text_height
+    {
+        let shift = (lb.content.h - text_height) / 2;
+        table::translate_inside(&mut lb, 0, shift);
+    }
     if style.display == Display::ListItem && !style.no_marker {
         lb.marker = Some(marker(ctx, &lb));
     }
@@ -1633,19 +1717,10 @@ fn first_baseline(lb: &LayoutBox) -> Option<(i32, i32)> {
 fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
     let scale = font_scale(lb.style.font_size);
     let style = TextStyle {
-        color: lb.style.color,
-        scale,
-        px: lb.style.font_size,
-        face: ctx.face,
-        bold: lb.style.bold,
         underline: false,
         strike: false,
-        object_fit: ObjectFit::Fill,
-        object_position: [Length::Percent(50_000); 2],
-        background: Color::TRANSPARENT,
-        line_height: 0,
-        link: None,
-        owner: 0,
+        line_height: None,
+        ..text_style(&lb.style, InlinePaint::NONE, ctx.fonts)
     };
     let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));
     let ordinal = lb.node.and_then(|n| {
@@ -1788,6 +1863,19 @@ pub fn layout_with(
     images: ImageSizes<'_>,
     face: Face,
 ) -> Layout {
+    let book = FontBook::default();
+    layout_fonts(doc, styles, (width, height), images, face, &book)
+}
+
+/// Like [`layout_with`], with the fonts that the page brings.
+pub fn layout_fonts(
+    doc: &Document,
+    styles: &StyleMap,
+    (width, height): (i32, i32),
+    images: ImageSizes<'_>,
+    face: Face,
+    book: &FontBook,
+) -> Layout {
     let width = width.max(1);
     let ctx = Ctx {
         doc,
@@ -1804,6 +1892,7 @@ pub fn layout_with(
         boxes: RefCell::new((BTreeMap::new(), 0)),
         floats: RefCell::new(Vec::new()),
         face,
+        fonts: Fonts { face, book },
     };
     let root = doc
         .children(Document::ROOT)

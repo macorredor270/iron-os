@@ -1,5 +1,6 @@
-//! IRON Sans: the browser's own proportional typeface, designed for this
-//! project, and its antialiased rasterizer. `#![no_std]` + `alloc`.
+//! Fonts for IRON Browser (`#![no_std]` + `alloc`): [`Font`] reads the font
+//! files pages bring; the rest of this module is IRON Sans, the browser's own
+//! proportional typeface, designed for this project.
 //!
 //! Every glyph is a set of strokes (lines and elliptical arcs) on a
 //! 1000-unit em, baseline at 0 and y pointing up (see [`glyphs`]). A pixel's
@@ -11,11 +12,21 @@
 
 extern crate alloc;
 
+mod book;
+pub mod brotli;
+mod cff;
 mod glyphs;
+mod kern;
 pub mod math;
-pub mod truetype;
+mod raster;
+mod truetype;
+mod var;
+mod webfont;
+mod woff;
 
 use alloc::vec::Vec;
+pub use book::{Face as FontFace, FontBook, FontSet, Run};
+pub use webfont::Font;
 
 /// Units per em in the glyph data.
 pub const UNITS: f32 = 1000.0;

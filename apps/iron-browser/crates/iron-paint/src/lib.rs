@@ -19,6 +19,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_dom::NodeId;
+use iron_font::FontSet;
 pub use iron_image::Image;
 use iron_layout::{ADVANCE, ASCENT_PAD, Color, Effects, Gradient, Length, ObjectFit, Rect, Shape};
 
@@ -48,6 +49,10 @@ pub enum DisplayItem {
         /// this many pixels, baseline `iron_font::line_metrics(px).ascent`
         /// below `y`.
         px: i32,
+        /// The page's own fonts, with their own baseline.
+        font: Option<Rc<FontSet>>,
+        /// `letter-spacing`, in thousandths of a pixel.
+        spacing: i32,
     },
     /// Starts clipping every following item to `rect` until the matching
     /// `ClipEnd` (`overflow: hidden`).
@@ -343,6 +348,7 @@ pub fn dump_display_list(list: &[DisplayItem]) -> String {
                 scale,
                 bold,
                 px,
+                ..
             } => {
                 if *px > 0 {
                     out.push_str(&format!("text x={x} y={y} px={px} {color}"));
@@ -488,7 +494,7 @@ pub struct Canvas {
     pub height: usize,
     pub pixels: Vec<u8>,
     /// Rasterized IRON Sans glyphs by (character, pixels, bold).
-    glyphs: BTreeMap<(char, i32, bool), Option<Rc<iron_font::Coverage>>>,
+    glyphs: BTreeMap<(char, i32, bool, u32), Option<Rc<iron_font::Coverage>>>,
     /// Current clip rectangle (`overflow: hidden`), intersected with the canvas.
     clip: Option<Rect>,
     /// Rounded corners of the innermost clip that has them.
@@ -624,26 +630,43 @@ impl Canvas {
     /// Draws `text` in IRON Sans at `px` pixels, antialiased and blended
     /// over what is below, with the line slot's top at `y`.
     pub fn draw_sans(&mut self, x: i32, y: i32, text: &str, color: Color, px: i32, bold: bool) {
-        let baseline = y + iron_font::line_metrics(px).ascent;
-        let scale = px as f32 / iron_font::UNITS;
-        let mut pen = x as f32;
-        for c in text.chars() {
-            if pen >= self.width as f32 {
-                break;
+        let run = iron_font::Run {
+            font: None,
+            px,
+            bold,
+            spacing: 0,
+        };
+        self.draw_run(x, y, text, color, run);
+    }
+
+    /// [`Canvas::draw_sans`] with any font.
+    pub fn draw_run(&mut self, x: i32, y: i32, text: &str, color: Color, run: iron_font::Run<'_>) {
+        let (px, bold) = (run.px, run.bold);
+        let (metrics, id) = match run.font {
+            Some(font) => (font.line_metrics(px), font.id),
+            None => (iron_font::line_metrics(px), 0),
+        };
+        let baseline = y + metrics.ascent;
+        run.set(text, |c, pen| {
+            let left = x + iron_font::math::floor(pen + 0.5) as i32;
+            if left - px >= self.width as i32 {
+                return;
             }
             let glyph = self
                 .glyphs
-                .entry((c, px, bold))
+                .entry((c, px, bold, id))
                 .or_insert_with(|| {
-                    let mut buf = [0u8; 4];
-                    iron_font::render(c.encode_utf8(&mut buf), px, bold).map(Rc::new)
+                    let ink = match run.font {
+                        Some(font) => font.glyph(c, px),
+                        None => iron_font::render(c.encode_utf8(&mut [0; 4]), px, bold),
+                    };
+                    ink.map(Rc::new)
                 })
                 .clone();
             if let Some(g) = glyph {
-                self.blend_mask(pen as i32 + g.x, baseline + g.y, &g, color);
+                self.blend_mask(left + g.x, baseline + g.y, &g, color);
             }
-            pen += iron_font::advance(c, bold) * scale;
-        }
+        });
     }
 
     fn blend_mask(&mut self, left: i32, top: i32, mask: &iron_font::Coverage, color: Color) {
@@ -1011,9 +1034,17 @@ impl Canvas {
                     scale,
                     bold,
                     px,
+                    font,
+                    spacing,
                 } => {
                     if *px > 0 {
-                        self.draw_sans(*x, *y, text, *color, *px, *bold)
+                        let run = iron_font::Run {
+                            font: font.as_deref(),
+                            px: *px,
+                            bold: *bold,
+                            spacing: *spacing,
+                        };
+                        self.draw_run(*x, *y, text, *color, run)
                     } else {
                         self.draw_text(*x, *y, text, *color, *scale, *bold)
                     }
@@ -1201,9 +1232,10 @@ mod tests {
         stops[0] = (RED, 0);
         stops[1] = (Color::WHITE, 100_000);
         let g = Gradient {
-            direction: (-1000, 0),
+            shape: Shape::Linear(-1000, 0),
             stops,
             len: 2,
+            repeating: false,
         };
         let rect = Rect {
             x: 0,

@@ -16,7 +16,7 @@ use crate::style::{
     Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, ObjectFit,
     Position, SvgPaint, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
-use crate::syntax::{bracketed, call, find_top, split_outside, words};
+use crate::syntax::{bracketed, call, find_top, split_outside, string, words};
 use crate::values::{Length, parse_length, parse_number, parse_size, round_milli};
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
@@ -240,24 +240,88 @@ fn justify(word: &str) -> Option<Option<Justify>> {
     }))
 }
 
-/// The parts of a `font` shorthand: bold, size and line height.
-pub(crate) fn font_parts(value: &str) -> Option<(bool, &str, Option<&str>)> {
-    let mut bold = false;
-    for word in words(value) {
+/// The parts of a `font` shorthand.
+#[derive(Default)]
+pub(crate) struct FontParts<'a> {
+    pub weight: Option<&'a str>,
+    pub italic: bool,
+    pub size: &'a str,
+    pub line: Option<&'a str>,
+    pub families: &'a str,
+}
+
+pub(crate) fn font_parts(value: &str) -> Option<FontParts<'_>> {
+    let mut parts = FontParts::default();
+    let list = words(value);
+    for (at, &word) in list.iter().enumerate() {
         let (size, line) = match find_top(word, 0, b"/") {
             Some(i) => (&word[..i], Some(&word[i + 1..])),
             None => (word, None),
         };
         let lower = size.to_ascii_lowercase();
-        if matches!(lower.as_str(), "bold" | "bolder") {
-            bold = true;
-        } else if let Some((weight, "")) = parse_number(size) {
-            bold = weight >= 600_000;
+        if matches!(lower.as_str(), "italic" | "oblique") {
+            parts.italic = true;
+        } else if matches!(lower.as_str(), "bold" | "bolder" | "lighter")
+            || matches!(parse_number(size), Some((_, "")))
+        {
+            parts.weight = Some(size);
         } else if font_size(size, 16).is_some() {
-            return Some((bold, size, line));
+            let next = |at: usize| list.get(at).copied();
+            // `16px / 1.5` and `16px/ 1.5` too.
+            let (line, used) = match line {
+                Some("") => (next(at + 1), 2),
+                None if next(at + 1) == Some("/") => (next(at + 2), 3),
+                None => match next(at + 1).and_then(|w| w.strip_prefix('/')) {
+                    Some(line) => (Some(line), 2),
+                    None => (None, 1),
+                },
+                line => (line, 1),
+            };
+            let families = next(at + used)?;
+            let from = families.as_ptr() as usize - value.as_ptr() as usize;
+            return Some(FontParts {
+                size,
+                line,
+                families: &value[from..],
+                ..parts
+            });
         }
     }
     None
+}
+
+/// `"Open Sans", Arial` → `open sans`, `arial`.
+fn families(value: &str) -> Option<Rc<[String]>> {
+    let list = split_outside(value, |c| c == ',').into_iter();
+    let list = list.filter_map(|name| {
+        let name = name.trim();
+        let name = string(name).map_or_else(|| words(name).join(" "), |(name, _)| name);
+        (!name.is_empty()).then(|| name.to_lowercase())
+    });
+    let list: Vec<String> = list.collect();
+    (!list.is_empty()).then(|| list.into())
+}
+
+pub(crate) fn font_weight(value: &str, parent: u16) -> Option<u16> {
+    Some(match value.to_ascii_lowercase().as_str() {
+        "normal" => 400,
+        "bold" => 700,
+        "bolder" => match parent {
+            0..350 => 400,
+            350..600 => 700,
+            _ => 900,
+        },
+        "lighter" => match parent {
+            0..600 => 100,
+            600..800 => 400,
+            _ => 700,
+        },
+        _ => {
+            let (weight, unit) = parse_number(value)?;
+            let valid = unit.is_empty() && (1000..=1_000_000).contains(&weight);
+            valid.then_some((weight / 1000) as u16)?
+        }
+    })
 }
 
 fn font_size(value: &str, parent: i32) -> Option<i32> {
@@ -444,7 +508,7 @@ fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
 }
 
 /// Properties by their exact name, besides those [`box_sides`] knows.
-const KNOWN: &[&str] = &[
+pub(crate) const KNOWN: &[&str] = &[
     "-webkit-backdrop-filter",
     "align-content",
     "align-items",
@@ -458,6 +522,7 @@ const KNOWN: &[&str] = &[
     "animation-iteration-count",
     "animation-name",
     "animation-timing-function",
+    "appearance",
     "aspect-ratio",
     "backdrop-filter",
     "background",
@@ -501,7 +566,9 @@ const KNOWN: &[&str] = &[
     "flex-wrap",
     "float",
     "font",
+    "font-family",
     "font-size",
+    "font-style",
     "font-weight",
     "gap",
     "grid",
@@ -527,6 +594,7 @@ const KNOWN: &[&str] = &[
     "justify-items",
     "justify-self",
     "left",
+    "letter-spacing",
     "line-height",
     "list-style",
     "list-style-type",
@@ -589,7 +657,10 @@ pub(crate) fn is_inherited(name: &str) -> bool {
         "color"
             | "color-scheme"
             | "font"
+            | "font-family"
             | "font-size"
+            | "font-style"
+            | "letter-spacing"
             | "font-weight"
             | "line-height"
             | "list-style"
@@ -765,17 +836,28 @@ fn set(
             }
         }
         "font" => {
-            let (bold, _, line) = font_parts(value)?;
-            style.bold = bold;
-            line_height(style, line.unwrap_or("normal"), em);
+            let parts = font_parts(value)?;
+            style.weight = font_weight(parts.weight.unwrap_or("normal"), parent.weight)?;
+            style.bold = style.weight >= 600;
+            style.italic = parts.italic;
+            style.families = families(parts.families);
+            line_height(style, parts.line.unwrap_or("normal"), em);
+        }
+        "font-family" => style.families = families(value),
+        "font-style" => style.italic = lower.starts_with("italic") || lower.starts_with("oblique"),
+        "letter-spacing" => {
+            style.letter_spacing = match parse_number(lower) {
+                None if lower == "normal" => 0,
+                Some((n, "em")) => n.clamp(-10_000, 10_000) * em,
+                Some((n, "" | "px")) => n,
+                _ => parse_length(value, em, false)?.resolve(em)? * 1000,
+            }
+            .clamp(-100_000, 1_000_000);
         }
         "line-height" => line_height(style, value, em),
         "font-weight" => {
-            style.bold = match lower {
-                "bold" | "bolder" => true,
-                "normal" | "lighter" => false,
-                _ => parse_number(lower)?.0 >= 600_000,
-            }
+            style.weight = font_weight(value, parent.weight)?;
+            style.bold = style.weight >= 600;
         }
         "box-shadow" => style.shadows = parse_shadows(value, em),
         "object-fit" => {
@@ -976,6 +1058,7 @@ fn set(
         }
         "list-style" | "list-style-type" => style.no_marker = list.contains(&"none"),
         "border-collapse" => style.border_collapse = lower == "collapse",
+        "appearance" => style.no_appearance = lower == "none",
         "clear" => {
             style.clear = match lower {
                 "left" | "inline-start" => 1,
@@ -1100,9 +1183,12 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "translate" => copy!(translate),
         "scale" => copy!(scale),
         "font-size" => copy!(font_size),
-        "font" => copy!(bold, line_height, line_factor),
+        "font" => copy!(bold, weight, italic, families, line_height, line_factor),
+        "font-family" => copy!(families),
+        "font-style" => copy!(italic),
+        "letter-spacing" => copy!(letter_spacing),
         "line-height" => copy!(line_height, line_factor),
-        "font-weight" => copy!(bold),
+        "font-weight" => copy!(bold, weight),
         "text-align" => copy!(text_align),
         "text-decoration" | "text-decoration-line" => copy!(underline, strike),
         "text-transform" => copy!(text_transform),
@@ -1165,6 +1251,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         }
         "float" => copy!(float),
         "clear" => copy!(clear),
+        "appearance" => copy!(no_appearance),
         "visibility" => copy!(visible),
         "opacity" => copy!(opacity),
         "flex-direction" => {

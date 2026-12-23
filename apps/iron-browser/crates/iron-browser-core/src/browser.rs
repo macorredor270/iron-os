@@ -4,13 +4,14 @@
 //! provide a [`Loader`] (files and, where the platform has networking,
 //! HTTP/HTTPS through `iron-net`) and feed terminal bytes to [`KeyDecoder`].
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use iron_css::{Display, Length, StyleMap, SvgPaint};
+use iron_css::{ComputedStyle, Display, Length, StyleMap, SvgPaint};
 use iron_dom::{Document, Namespace, NodeId, NodeKind};
+use iron_font::{Font, FontBook, FontFace};
 use iron_image::Image;
 use iron_net::url::{self, Url};
 
@@ -391,6 +392,10 @@ const MAX_IMAGE_TOTAL: usize = 16 << 20;
 const MAX_IMAGE_BYTES: usize = 4 << 20;
 const MAX_IMAGE_PIXELS: usize = 16 << 20;
 const IMAGE_CACHE: usize = 128;
+const MAX_FONTS: usize = 24;
+const MAX_FONT_BYTES: usize = 4 << 20;
+const MAX_FONT_TOTAL: usize = 16 << 20;
+const FONT_CACHE: usize = 64;
 
 /// The index of a local folder: a link up, thumbnails of its images, then
 /// every entry (folders first).
@@ -898,6 +903,58 @@ fn pictures(dom: &Document, styles: &StyleMap) -> Vec<(NodeId, String)> {
         .collect()
 }
 
+/// A font as a style asks for it: families, weight, italic.
+type FontUse = (Rc<[String]>, u16, bool);
+
+/// The fonts that visible text asks for, each with its characters.
+fn font_uses(dom: &Document, styles: &StyleMap) -> BTreeMap<FontUse, BTreeSet<char>> {
+    let mut used: BTreeMap<FontUse, BTreeSet<char>> = BTreeMap::new();
+    let mut add = |style: &ComputedStyle, text: &str| {
+        let Some(families) = &style.families else {
+            return;
+        };
+        let key = (Rc::clone(families), style.weight, style.italic);
+        let chars = used.entry(key).or_default();
+        for c in text.chars().filter(|c| !c.is_whitespace()) {
+            // `text-transform` may ask for the other case.
+            if chars.insert(c) && c.is_alphabetic() {
+                chars.extend(c.to_uppercase().chain(c.to_lowercase()));
+            }
+        }
+    };
+    let mut hidden = BTreeSet::new();
+    for id in dom.descendants(Document::ROOT) {
+        let parent = dom.parent(id);
+        // Parents come first.
+        if parent.is_some_and(|p| hidden.contains(&p)) {
+            hidden.insert(id);
+            continue;
+        }
+        if let NodeKind::Text(text) = &dom.node(id).kind {
+            if let Some(style) = parent.and_then(|p| styles.get(p)) {
+                add(style, text);
+            }
+            continue;
+        }
+        let Some(style) = styles.get(id) else {
+            continue;
+        };
+        if style.display == Display::None {
+            hidden.insert(id);
+            continue;
+        }
+        for (style, text) in [false, true].iter().filter_map(|&a| styles.pseudo(id, a)) {
+            add(style, text);
+        }
+        for name in ["value", "placeholder"] {
+            if let Some(text) = dom.element(id).and_then(|e| e.attr(name)) {
+                add(style, text);
+            }
+        }
+    }
+    used
+}
+
 /// A page kept in the history (no refetch when going back).
 struct Visited {
     url: String,
@@ -949,6 +1006,10 @@ pub struct Browser {
     backgrounds: Vec<(String, Rc<Image>)>,
     /// Recently fetched images (URL, image or `None` if it failed).
     image_cache: Vec<(String, Option<Rc<Image>>)>,
+    /// The fonts of the current page.
+    fonts: Rc<FontBook>,
+    /// Recently fetched fonts (URL, font or `None` if it failed).
+    font_cache: Vec<(String, Option<Font>)>,
     /// What the page's scripts did during the last load (diagnostics).
     pub script_report: crate::scripts::ScriptReport,
     /// The page's scripts, alive to receive events.
@@ -1015,6 +1076,8 @@ impl Browser {
             pictured: Default::default(),
             backgrounds: Vec::new(),
             image_cache: Vec::new(),
+            fonts: Rc::default(),
+            font_cache: Vec::new(),
             script_report: crate::scripts::ScriptReport::default(),
             js: None,
             view,
@@ -1219,9 +1282,11 @@ impl Browser {
     /// within the page limits. Those that fail keep their `alt` text.
     fn fetch_images(&mut self, dom: &Document, loader: &mut dyn Loader) {
         let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
-        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
+        let mut author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
+        let declared = core::mem::take(&mut author.fonts);
         let view = self.view;
         let styles = iron_css::cascade_with(dom, &ua, &[author], view.width, view.height);
+        self.fetch_fonts(dom, &styles, declared, loader);
         let wanted = pictures(dom, &styles);
         let css: Vec<String> = styles
             .image_urls()
@@ -1286,6 +1351,111 @@ impl Browser {
         self.images = out;
         self.backgrounds = backgrounds;
         self.pictured = (wanted, css);
+    }
+
+    /// The fonts of the current page.
+    pub fn fonts(&self) -> Rc<FontBook> {
+        Rc::clone(&self.fonts)
+    }
+
+    /// Downloads those of the `declared` fonts that the text of `dom` uses.
+    /// Text whose font fails is shown in the browser's own.
+    fn fetch_fonts(
+        &mut self,
+        dom: &Document,
+        styles: &StyleMap,
+        declared: Vec<iron_css::FontFace>,
+        loader: &mut dyn Loader,
+    ) {
+        let faces = declared.into_iter().map(|f| FontFace {
+            family: f.family,
+            sources: f.sources,
+            weights: f.weights,
+            italic: f.italic,
+            ranges: f.ranges,
+        });
+        let mut book = FontBook::new(faces.collect());
+        if book.is_empty() {
+            self.fonts = Rc::default();
+            return;
+        }
+        let base = document_base(dom, &self.url);
+        let used = font_uses(dom, styles);
+        let (mut count, mut bytes) = (0, 0);
+        // A face that fails leaves its place to the next nearest.
+        for _ in 0..3 {
+            let mut wanted: Vec<usize> = Vec::new();
+            for ((families, weight, italic), text) in &used {
+                let text: Vec<char> = text.iter().copied().collect();
+                wanted.extend(book.missing(families, *weight, *italic, &text));
+            }
+            wanted.sort_unstable();
+            wanted.dedup();
+            wanted.truncate(MAX_FONTS - count);
+            if wanted.is_empty() {
+                break;
+            }
+            count += wanted.len();
+            let address = |source: &str| match resolve_href(&base, source) {
+                Target::Network(url) => Some(url),
+                Target::File(path) => Some(format!("file://{path}")),
+                _ => None,
+            };
+            let cached = |cache: &[(String, Option<Font>)], slot: &str| {
+                cache
+                    .iter()
+                    .find(|(own, _)| own == slot)
+                    .map(|(_, f)| f.clone())
+            };
+            let ahead = wanted
+                .iter()
+                .filter_map(|&i| book.face(i).sources.first())
+                .filter(|source| !source.starts_with("data:"))
+                .filter_map(|source| address(source))
+                .filter(|url| !url.starts_with("file://"))
+                .filter(|url| cached(&self.font_cache, &partitioned(&self.url, url)).is_none())
+                .collect();
+            let mut ahead = Prefetched::new(loader, ahead);
+            for i in wanted {
+                let mut font = None;
+                for source in &book.face(i).sources {
+                    if font.is_some() || bytes >= MAX_FONT_TOTAL {
+                        break;
+                    }
+                    if let Some(data) = source.strip_prefix("data:") {
+                        font = decode_data_url(data).and_then(|data| Font::decode(&data));
+                        continue;
+                    }
+                    let Some(url) = address(source) else {
+                        continue;
+                    };
+                    let slot = partitioned(&self.url, &url);
+                    if let Some(known) = cached(&self.font_cache, &slot) {
+                        font = known;
+                        continue;
+                    }
+                    let data = match url.strip_prefix("file://") {
+                        Some(path) => loader.load(path).ok(),
+                        None => {
+                            let got = ahead.fetch(loader, &url).ok();
+                            got.filter(|f| f.status < 400).map(|f| f.body)
+                        }
+                    };
+                    let data = data.filter(|d| d.len() <= MAX_FONT_BYTES);
+                    bytes += data.as_ref().map_or(0, Vec::len);
+                    font = data.and_then(|data| Font::decode(&data));
+                    if self.font_cache.len() == FONT_CACHE {
+                        self.font_cache.remove(0);
+                    }
+                    self.font_cache.push((slot, font.clone()));
+                }
+                book.loaded(i, font);
+            }
+        }
+        self.fonts = Rc::new(book);
+        if let Some(js) = &mut self.js {
+            page_dom::set_fonts(js, Rc::clone(&self.fonts));
+        }
     }
 
     /// One image by address, from the cache or the network; adds what it

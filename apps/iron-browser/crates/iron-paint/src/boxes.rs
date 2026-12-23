@@ -30,7 +30,14 @@ fn push_rect(list: &mut Vec<DisplayItem>, rect: Rect, color: Color) {
 
 impl Painter<'_> {
     fn fragment(&self, list: &mut Vec<DisplayItem>, f: &TextFragment) {
-        push_rect(list, f.rect, f.style.background);
+        // The background covers the text, not the space between lines.
+        let lead = f.style.half_leading();
+        let text = Rect {
+            y: f.rect.y + lead,
+            h: f.rect.h - 2 * lead,
+            ..f.rect
+        };
+        push_rect(list, text, f.style.background);
         if let Some(node) = f.image {
             if let Some(image) = (self.images)(node) {
                 list.push(DisplayItem::Image {
@@ -48,7 +55,7 @@ impl Painter<'_> {
         }
         list.push(DisplayItem::Text {
             x: f.rect.x,
-            y: f.rect.y,
+            y: text.y,
             text: f.text.clone(),
             color: f.style.color,
             scale: f.style.scale,
@@ -57,6 +64,8 @@ impl Painter<'_> {
                 Face::Mono => 0,
                 Face::Sans => f.style.px.max(1),
             },
+            font: f.style.font.clone(),
+            spacing: f.style.spacing,
         });
         let stroke = f.style.stroke();
         let gap = match f.style.face {

@@ -292,7 +292,14 @@ pub struct ComputedStyle {
     /// A `line-height` without a unit, in thousandths: what is inherited
     /// instead of the length.
     pub line_factor: Option<i32>,
+    /// `font-weight` of 600 or more.
     pub bold: bool,
+    pub weight: u16,
+    pub italic: bool,
+    /// `font-family` in lower case; `None` for the browser's own.
+    pub families: Option<Rc<[String]>>,
+    /// `letter-spacing`, in thousandths of a pixel.
+    pub letter_spacing: i32,
     pub underline: bool,
     /// `text-decoration: line-through`.
     pub strike: bool,
@@ -333,6 +340,8 @@ pub struct ComputedStyle {
     pub effects: Option<Rc<crate::Effects>>,
     /// `list-style: none` (inherited).
     pub no_marker: bool,
+    /// `appearance: none`: a control shows none of its own glyphs.
+    pub no_appearance: bool,
     /// `clear`: 1 left, 2 right, 3 both.
     pub clear: u8,
     /// `border-collapse: collapse` (inherited).
@@ -450,6 +459,10 @@ impl ComputedStyle {
         line_height: Length::Auto,
         line_factor: None,
         bold: false,
+        weight: 400,
+        italic: false,
+        families: None,
+        letter_spacing: 0,
         underline: false,
         strike: false,
         text_transform: TextTransform::None,
@@ -475,6 +488,7 @@ impl ComputedStyle {
         clip_text: false,
         effects: None,
         no_marker: false,
+        no_appearance: false,
         clear: 0,
         border_collapse: false,
         more_animations: [Timing::NONE; 2],
@@ -531,6 +545,10 @@ impl ComputedStyle {
             line_height: parent.line_height,
             line_factor: parent.line_factor,
             bold: parent.bold,
+            weight: parent.weight,
+            italic: parent.italic,
+            families: parent.families.clone(),
+            letter_spacing: parent.letter_spacing,
             underline: parent.underline,
             strike: parent.strike,
             text_transform: parent.text_transform,

@@ -447,8 +447,9 @@ mod tests {
 
     #[test]
     fn keyframes_and_transitions_interpolate() {
-        let sheet =
-            crate::sheet::parse_stylesheet("@keyframes fade { from { opacity: 0 } to { opacity: 1 } }");
+        let sheet = crate::sheet::parse_stylesheet(
+            "@keyframes fade { from { opacity: 0 } to { opacity: 1 } }",
+        );
         let mut style = ComputedStyle::INITIAL;
         let mut list = [Timing::NONE; MAX_TIMINGS];
         parse_timing(&mut list, "animation", "fade 1s linear forwards");

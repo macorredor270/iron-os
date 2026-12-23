@@ -4,6 +4,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use iron_css::{Color, Length, StyleMap, Stylesheet, SvgPaint, TextTransform};
@@ -40,6 +41,8 @@ pub(crate) struct Host {
     /// Where a script scrolled the page to.
     scrolled: Option<i32>,
     geometry: Option<Geometry>,
+    /// The fonts loaded for the page.
+    fonts: Rc<iron_font::FontBook>,
     /// The page's sheets, parsed, with the text they came from.
     sheets: Option<(String, [Stylesheet; 2])>,
     /// Layouts done since the host last handed over control.
@@ -67,6 +70,14 @@ pub(crate) fn document(engine: &Engine) -> Option<&Document> {
 
 pub(crate) fn document_mut(engine: &mut Engine) -> Option<&mut Document> {
     engine.host_mut::<Host>().map(|host| &mut host.dom)
+}
+
+/// The fonts to measure text with changed.
+pub(crate) fn set_fonts(engine: &mut Engine, fonts: Rc<iron_font::FontBook>) {
+    if let Some(host) = engine.host_mut::<Host>() {
+        host.fonts = fonts;
+        host.geometry = None;
+    }
 }
 
 /// Lends the document to the engine until [`give_back`].
@@ -1148,7 +1159,8 @@ fn geometry(engine: &mut Engine) -> Option<&Geometry> {
     // shortcut: images are not loaded yet when scripts run, so one without
     // `width` and `height` measures nothing.
     let images = &iron_layout::no_images;
-    let (styles, layout) = crate::lay_out(&dom, agent, author, (width, height), images);
+    let (styles, layout) =
+        crate::lay_out(&dom, agent, author, (width, height), images, &host.fonts);
     let mut boxes = BTreeMap::new();
     if let Some(root) = &layout.root {
         collect_boxes(root, &mut boxes);

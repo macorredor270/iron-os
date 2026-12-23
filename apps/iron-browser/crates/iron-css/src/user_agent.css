@@ -23,21 +23,41 @@ ul, ol { padding-left: 40px }
 ul ul, ul ol, ol ul, ol ol { margin: 0 }
 dd { margin-left: 40px }
 b, strong, th { font-weight: bold }
+i, em, cite, dfn, var, address { font-style: italic }
 a { color: #0000ee; text-decoration: underline }
 u, ins { text-decoration: underline }
 pre { white-space: pre }
 hr { border: 1px solid #808080; margin: 8px 0 }
 center { text-align: center }
-iron-field, iron-button, iron-check, iron-radio { display: inline-block;
-  font-size: 13px; font-weight: normal; text-decoration: none; color: #1f1f1f;
-  border: 1px solid #767676; background: #ffffff; white-space: pre }
-iron-field { padding: 2px 4px; border-radius: 3px; overflow: hidden; text-align: left }
-iron-button { padding: 2px 8px; border-radius: 4px; background: #efefef; text-align: center }
-iron-check, iron-radio { width: 13px; height: 13px; margin: 3px 4px; font-size: 11px;
-  border-radius: 3px; text-align: center; color: #1a73e8; font-weight: bold }
-iron-radio { border-radius: 50% }
-iron-placeholder { color: #757575 }
+input, textarea, select, button { display: inline-block; font-size: 13px;
+  font-weight: normal; font-style: normal; text-transform: none; text-align: left;
+  line-height: normal; text-decoration: none; color: #1f1f1f; background: #ffffff;
+  border: 1px solid #c4c7ce; border-radius: 6px; padding: 4px 8px; white-space: pre;
+  overflow: hidden }
+button, input[type=submit], input[type=button], input[type=reset], input[type=file] {
+  background: #f4f5f7; text-align: center; box-sizing: border-box; padding: 4px 12px }
+button { overflow: visible }
+select { box-sizing: border-box }
+textarea { white-space: pre-wrap; overflow: auto }
+input[type=image] { border: 0; padding: 0; background: transparent }
+input[type=checkbox], input[type=radio] { box-sizing: border-box; width: 14px; height: 14px;
+  margin: 3px 4px; padding: 0; border-color: #8a8f98; border-radius: 3px; font-size: 11px;
+  line-height: 12px; text-align: center; color: #ffffff; font-weight: bold }
+input[type=radio] { border-radius: 50%; color: #1a73e8 }
+input[type=checkbox]:checked { background: #1a73e8; border-color: #1a73e8 }
+input[type=radio]:checked { border-color: #1a73e8 }
+input[type=range] { width: 130px; height: 16px; border: 0; padding: 0; margin: 2px;
+  background: transparent; overflow: visible }
+iron-track { display: block; height: 4px; margin-top: 6px; border-radius: 2px; background: #c4c7ce }
+iron-thumb { display: block; width: 14px; height: 14px; margin-top: -9px; border-radius: 50%;
+  background: #1a73e8 }
+input:focus, textarea:focus, select:focus { border-color: #1a73e8; box-shadow: 0 0 0 2px #1a73e866 }
+select > iron-mark { margin-left: 8px }
+iron-placeholder { color: #767b84 }
 iron-caret { color: #1a73e8 }
+input[type=hidden] { display: none !important }
+/* Scripts always run here; page styles must not bring this back. */
+noscript { display: none !important }
 [hidden]:not([hidden="until-found"]), dialog:not([open]), audio:not([controls]),
 area, param, source, track, col, colgroup { display: none }
 hgroup, menu, search, legend, optgroup, option, dialog { display: block }
@@ -50,6 +70,5 @@ small, sub, sup { font-size: smaller }
 big { font-size: larger }
 sub, sup { line-height: 0 }
 mark { background: #ffff00; color: #000000 }
-textarea { white-space: pre-wrap }
 td[nowrap], th[nowrap] { white-space: nowrap }
 img, svg, video, canvas { overflow: clip }

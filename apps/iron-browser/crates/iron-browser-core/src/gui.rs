@@ -170,7 +170,8 @@ impl Gui {
         let browser = &self.browser;
         let sizes = |id| browser.image(id).map(|i| (i.width as i32, i.height as i32));
         let view = (self.width, self.view_height());
-        let (styles, layout) = crate::lay_out(&dom, &ua, &[author, own], view, &sizes);
+        let (styles, layout) =
+            crate::lay_out(&dom, &ua, &[author, own], view, &sizes, &browser.fonts());
         self.background = iron_paint::canvas_background(&layout);
         self.layout = Some(layout);
         self.styles = Some(styles);
@@ -410,6 +411,8 @@ impl Gui {
                 scale,
                 bold,
                 px,
+                font,
+                spacing,
                 ..
             } = item
             else {
@@ -420,10 +423,23 @@ impl Gui {
                 continue;
             }
             let (mut at, mut left, mut run) = (*x, None, (String::new(), 0));
-            for c in text.chars() {
-                let width = match *px {
-                    0 => 8 * scale,
-                    px => iron_font::text_width(c.encode_utf8(&mut [0; 4]), px, *bold),
+            let set = iron_font::Run {
+                font: font.as_deref(),
+                px: *px,
+                bold: *bold,
+                spacing: *spacing,
+            };
+            // Where each character ends.
+            let mut ends = Vec::new();
+            if *px > 0 {
+                let end = set.set(text, |_, pen| ends.push(pen as i32));
+                ends.push(end as i32);
+                ends.remove(0);
+            }
+            for (i, c) in text.chars().enumerate() {
+                let width = match ends.get(i) {
+                    Some(end) => x + end - at,
+                    None => 8 * scale,
                 };
                 let middle = at + width / 2;
                 // Only the first and last selected lines are cut.

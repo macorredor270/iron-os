@@ -433,7 +433,7 @@ impl Context<'_> {
                     };
                 } else if name == "font" && first_pass {
                     // The size of the shorthand; the second pass does the rest.
-                    let size = font_parts(&value).map_or(&*value, |(_, size, _)| size);
+                    let size = font_parts(&value).map_or(&*value, |parts| parts.size);
                     apply(&mut style, self.parent, "font-size", size);
                 } else {
                     if (name.starts_with("background") || name.starts_with("mask"))
@@ -572,16 +572,15 @@ pub fn cascade_sized(
         };
 
         let mut lists: [Matched; 3] = Default::default();
-        // Off until a rule is current: an element may have no candidate at all.
-        let mut current = (u32::MAX, false);
+        let mut current = (None, true);
         let mut best = [None::<Specificity>; 3];
         let candidates = index.candidates(element);
         // One more, past the end, to hand over the last rule.
         for (at, i) in candidates.into_iter().chain([(u32::MAX, 0)]) {
-            if at != current.0 {
+            if Some(at) != current.0 {
                 for (list, found) in lists.iter_mut().zip(core::mem::take(&mut best)) {
-                    if let Some(specificity) = found {
-                        add_rule(list, &index, current.0 as usize, specificity);
+                    if let (Some(specificity), Some(rule)) = (found, current.0) {
+                        add_rule(list, &index, rule as usize, specificity);
                     }
                 }
                 let Some((_, rule)) = index.rules.get(at as usize) else {
@@ -592,7 +591,7 @@ pub fn cascade_sized(
                     out.uses_containers = true;
                     holds &= condition.eval(env, &container) == Some(true);
                 }
-                current = (at, holds);
+                current = (Some(at), holds);
             }
             if !current.1 {
                 continue;

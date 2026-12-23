@@ -81,7 +81,11 @@ fn import(text: &str) -> Option<Import> {
         None => {
             let open = text.find('(')?;
             let raw = step(text.as_bytes(), 0);
-            let end = if raw > open { raw } else { block_end(text, open) };
+            let end = if raw > open {
+                raw
+            } else {
+                block_end(text, open)
+            };
             (url(&text[..end])?, &text[end..])
         }
     };
@@ -93,7 +97,9 @@ fn import(text: &str) -> Option<Import> {
     };
     loop {
         rest = rest.trim();
-        let Some((name, tail)) = ident(rest) else { break };
+        let Some((name, tail)) = ident(rest) else {
+            break;
+        };
         let name = name.to_ascii_lowercase();
         match (name.as_str(), bracketed(tail)) {
             ("layer", Some((inner, after))) => {
