@@ -6,6 +6,7 @@ All notable changes to IRON OS. Dates are UTC.
 
 ### Security
 
+- Networking: TLS 1.3 session resumption (PSK with ECDHE, no early data), iPAddress certificate names, DNS cache, `Expires` in the HTTP cache (now used only when the page's origin is set) and non-blocking WebSocket receive.
 - Networking: IPv6 literal URLs, in-memory HTTP cache with revalidation, IPv4 fragment reassembly and a WebSocket client library (not yet exposed to scripts).
 - Network hardening: CA `pathLen`/`keyCertSign` checks, truncated TLS/HTTP responses rejected, public-suffix cookie domains refused, bounded ARP table, SYN backlog eviction, RFC 5961 RST checks and CSPRNG initial sequence numbers.
 - Networking: loopback (`127.0.0.0/8`, `::1`) works without a network card and wire frames claiming it are dropped; the browser resolves A and AAAA with fallback; HTTP keep-alive pool with a 30 s idle limit, bounded IPv6 fragment reassembly and IPv6 neighbour expiry.

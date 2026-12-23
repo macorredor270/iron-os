@@ -260,6 +260,35 @@ pub struct SessionInfo {
     pub issuer_chain: Vec<String>,
 }
 
+/// Longest a ticket is kept, whatever the server allows.
+const TICKET_MAX_SECONDS: i64 = 7200;
+const EXT_PRE_SHARED_KEY: usize = 41;
+
+/// A resumption ticket (RFC 8446 §4.6.1). Memory only, and used once: it is
+/// moved into the handshake that offers it.
+pub struct Ticket {
+    host: String,
+    identity: Vec<u8>,
+    psk: Vec<u8>,
+    suite: Suite,
+    age_add: u32,
+    received: i64,
+    lifetime: i64,
+    /// Earliest expiry in the certificate chain validated originally.
+    not_after: i64,
+    subject: Option<String>,
+    issuer_chain: Vec<String>,
+}
+
+impl Ticket {
+    pub fn usable(&self, host: &str, now: i64) -> bool {
+        self.host == host
+            && now >= self.received
+            && now - self.received < self.lifetime
+            && now <= self.not_after
+    }
+}
+
 pub struct TlsStream<T: Transport> {
     io: T,
     raw: Vec<u8>,
@@ -270,6 +299,14 @@ pub struct TlsStream<T: Transport> {
     hs_buf: Vec<u8>,
     closed: bool,
     pub info: SessionInfo,
+    host: String,
+    /// Wall clock at the handshake; tickets are only kept if there is one.
+    now: Option<i64>,
+    not_after: i64,
+    resumption_secret: Vec<u8>,
+    tickets: Vec<Ticket>,
+    /// The server accepted the ticket offered.
+    pub resumed: bool,
 }
 
 fn put_u16(v: &mut Vec<u8>, x: usize) {
@@ -338,6 +375,37 @@ fn client_hello(
     msg
 }
 
+/// Appends `pre_shared_key`, which must be last, with its binder.
+fn offer_psk(hello: &mut Vec<u8>, t: &Ticket, now: i64) {
+    let h = t.suite.hash();
+    let age = ((now - t.received).max(0) as u32)
+        .wrapping_mul(1000)
+        .wrapping_add(t.age_add);
+    let mut body = Vec::new();
+    put_u16(&mut body, t.identity.len() + 6);
+    put_u16(&mut body, t.identity.len());
+    body.extend_from_slice(&t.identity);
+    body.extend_from_slice(&age.to_be_bytes());
+    put_u16(&mut body, hlen(h) + 1);
+    body.push(hlen(h) as u8);
+    body.resize(body.len() + hlen(h), 0);
+    // Extensions length sits after the fixed fields (see `client_hello`).
+    let at = 4 + 2 + 32 + 33 + 8 + 2;
+    let exts = u16::from_be_bytes([hello[at], hello[at + 1]]) as usize + body.len() + 4;
+    hello[at..at + 2].copy_from_slice(&(exts as u16).to_be_bytes());
+    ext(hello, EXT_PRE_SHARED_KEY as u16, &body);
+    let len = (hello.len() - 4) as u32;
+    hello[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
+    // The binder covers the hello up to the binder list.
+    let cut = hello.len() - hlen(h) - 3;
+    let early = extract(h, &[], &t.psk);
+    let key = derive_secret(h, &early, "res binder", &[]);
+    let finished = expand_label(h, &key, "finished", &[], hlen(h));
+    let binder = mac(h, &finished, &h.digest(&hello[..cut]));
+    let start = hello.len() - binder.len();
+    hello[start..].copy_from_slice(&binder);
+}
+
 /// Bounds-checked reader over handshake bytes.
 struct Cursor<'a> {
     d: &'a [u8],
@@ -378,15 +446,8 @@ impl<'a> Cursor<'a> {
 }
 
 impl<T: Transport> TlsStream<T> {
-    /// Runs the full handshake over `io` for `host`. `random` supplies 64
-    /// fresh random bytes (client random, session id) and 32 for the key.
-    pub fn connect(
-        io: T,
-        host: &str,
-        config: &Config,
-        random: &[u8; 96],
-    ) -> Result<Self, TlsError> {
-        let mut s = Self {
+    fn new(io: T) -> Self {
+        Self {
             io,
             raw: Vec::new(),
             read_prot: None,
@@ -401,12 +462,74 @@ impl<T: Transport> TlsStream<T> {
                 subject: None,
                 issuer_chain: Vec::new(),
             },
+            host: String::new(),
+            now: None,
+            not_after: i64::MAX,
+            resumption_secret: Vec::new(),
+            tickets: Vec::new(),
+            resumed: false,
+        }
+    }
+
+    /// Tickets received since the last call.
+    pub fn take_tickets(&mut self) -> Vec<Ticket> {
+        core::mem::take(&mut self.tickets)
+    }
+
+    fn new_ticket(&mut self, body: &[u8]) -> Result<(), TlsError> {
+        let mut c = Cursor { d: body };
+        let word = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let lifetime = word(c.take(4)?) as i64;
+        let age_add = word(c.take(4)?);
+        let nonce = c.vec8()?;
+        let identity = c.vec16()?;
+        let Some(now) = self.now else {
+            return Ok(());
         };
+        if lifetime == 0 || identity.is_empty() || identity.len() > 4096 {
+            return Ok(());
+        }
+        let h = self.info.suite.hash();
+        if self.tickets.len() >= 2 {
+            self.tickets.remove(0);
+        }
+        self.tickets.push(Ticket {
+            host: self.host.clone(),
+            identity: identity.to_vec(),
+            psk: expand_label(h, &self.resumption_secret, "resumption", nonce, hlen(h)),
+            suite: self.info.suite,
+            age_add,
+            received: now,
+            lifetime: lifetime.min(TICKET_MAX_SECONDS),
+            not_after: self.not_after,
+            subject: self.info.subject.clone(),
+            issuer_chain: self.info.issuer_chain.clone(),
+        });
+        Ok(())
+    }
+
+    /// Handshake over `io` for `host`, resuming with `ticket` (PSK with
+    /// ECDHE, no early data) if the server accepts it, in full otherwise.
+    /// `random` supplies 64 fresh random bytes and 32 for the key.
+    pub fn connect(
+        io: T,
+        host: &str,
+        config: &Config,
+        random: &[u8; 96],
+        ticket: Option<Ticket>,
+    ) -> Result<Self, TlsError> {
+        let mut s = Self::new(io);
+        s.host = String::from(host);
+        s.now = config.now;
+        let ticket = ticket.filter(|t| config.now.is_some_and(|n| t.usable(host, n)));
         let client_random: [u8; 32] = random[..32].try_into().unwrap();
         let session_id: [u8; 32] = random[32..64].try_into().unwrap();
         let secret: [u8; 32] = random[64..96].try_into().unwrap();
         let public = x25519::public_key(&secret);
-        let hello = client_hello(host, &client_random, &session_id, &public);
+        let mut hello = client_hello(host, &client_random, &session_id, &public);
+        if let Some(t) = &ticket {
+            offer_psk(&mut hello, t, config.now.unwrap_or(t.received));
+        }
         let mut transcript = hello.clone();
         let mut rec = vec![CONTENT_HANDSHAKE, 3, 1];
         put_u16(&mut rec, hello.len());
@@ -431,12 +554,18 @@ impl<T: Transport> TlsStream<T> {
             Suite::from_id(c.u16()? as u16).ok_or(TlsError::Protocol("suite no ofrecida"))?;
         c.u8()?;
         let mut exts = Cursor { d: c.vec16()? };
-        let (mut tls13, mut server_key) = (false, None);
+        let (mut tls13, mut server_key, mut resumed) = (false, None, false);
         while !exts.d.is_empty() {
             let kind = exts.u16()?;
             let mut body = Cursor { d: exts.vec16()? };
             match kind {
                 43 => tls13 = body.u16()? == 0x0304,
+                EXT_PRE_SHARED_KEY => {
+                    if ticket.is_none() || body.u16()? != 0 {
+                        return Err(TlsError::Protocol("PSK no ofrecida"));
+                    }
+                    resumed = true;
+                }
                 51 => {
                     if body.u16()? != 0x001d {
                         return Err(TlsError::Protocol("grupo de claves inesperado"));
@@ -461,7 +590,20 @@ impl<T: Transport> TlsStream<T> {
 
         let h = suite.hash();
         let zeros = vec![0u8; hlen(h)];
-        let early = extract(h, &[], &zeros);
+        let psk = match &ticket {
+            Some(t) if resumed => {
+                if t.suite.hash() != h {
+                    return Err(TlsError::Protocol("suite incompatible con la PSK"));
+                }
+                s.info.subject = t.subject.clone();
+                s.info.issuer_chain = t.issuer_chain.clone();
+                s.not_after = t.not_after;
+                s.resumed = true;
+                t.psk.clone()
+            }
+            _ => zeros.clone(),
+        };
+        let early = extract(h, &[], &psk);
         let derived = derive_secret(h, &early, "derived", &[]);
         let hs_secret = extract(h, &derived, &shared);
         let c_hs = derive_secret(h, &hs_secret, "c hs traffic", &transcript);
@@ -491,6 +633,9 @@ impl<T: Transport> TlsStream<T> {
                         "el servidor pide certificado de cliente",
                     ));
                 }
+                HS_CERTIFICATE | HS_CERTIFICATE_VERIFY if resumed => {
+                    return Err(TlsError::Protocol("certificado en una sesión reanudada"));
+                }
                 HS_CERTIFICATE => {
                     let mut c = Cursor { d: &msg[4..] };
                     c.vec8()?;
@@ -502,6 +647,7 @@ impl<T: Transport> TlsStream<T> {
                     }
                     x509::verify_chain(&certs, host, config.roots, config.now)
                         .map_err(TlsError::Certificate)?;
+                    s.not_after = certs.iter().map(|c| c.not_after).min().unwrap_or(0);
                     s.info.subject = certs[0]
                         .common_name
                         .clone()
@@ -526,7 +672,7 @@ impl<T: Transport> TlsStream<T> {
                     }
                 }
                 HS_FINISHED => {
-                    if certs.is_empty() {
+                    if certs.is_empty() && !resumed {
                         return Err(TlsError::Protocol(
                             "Finished sin autenticación del servidor",
                         ));
@@ -555,6 +701,8 @@ impl<T: Transport> TlsStream<T> {
         let mut fin = vec![HS_FINISHED];
         put_u24(&mut fin, verify.len());
         fin.extend_from_slice(&verify);
+        transcript.extend_from_slice(&fin);
+        s.resumption_secret = derive_secret(h, &master, "res master", &transcript);
         let mut out = vec![CONTENT_CCS, 3, 3, 0, 1, 1];
         let mut hs_write = Protection::new(suite, &c_hs);
         out.extend_from_slice(&hs_write.seal(CONTENT_HANDSHAKE, &fin));
@@ -702,7 +850,7 @@ impl<T: Transport> TlsStream<T> {
                     }
                     let msg: Vec<u8> = self.hs_buf.drain(..4 + len).collect();
                     match msg[0] {
-                        HS_NEW_SESSION_TICKET => {}
+                        HS_NEW_SESSION_TICKET => self.new_ticket(&msg[4..])?,
                         HS_KEY_UPDATE => {
                             if let Some(p) = &mut self.read_prot {
                                 p.update();
@@ -819,23 +967,34 @@ mod tests {
 
     #[test]
     fn eof_without_close_notify_is_an_error() {
-        let mut t = TlsStream {
-            io: Closed,
-            raw: Vec::new(),
-            read_prot: None,
-            write_prot: None,
-            plain: Vec::new(),
-            plain_pos: 0,
-            hs_buf: Vec::new(),
-            closed: false,
-            info: SessionInfo {
-                suite: Suite::Aes128Gcm,
-                alpn: None,
-                subject: None,
-                issuer_chain: Vec::new(),
-            },
-        };
+        let mut t = TlsStream::new(Closed);
         assert!(matches!(t.read(&mut [0; 8]), Err(TlsError::Io(_))));
+    }
+
+    #[test]
+    fn psk_offer_keeps_lengths_consistent() {
+        let t = Ticket {
+            host: String::from("a.test"),
+            identity: vec![7; 20],
+            psk: vec![1; 32],
+            suite: Suite::Aes128Gcm,
+            age_add: 5,
+            received: 100,
+            lifetime: 60,
+            not_after: 1000,
+            subject: None,
+            issuer_chain: Vec::new(),
+        };
+        assert!(t.usable("a.test", 159));
+        assert!(!t.usable("a.test", 160));
+        assert!(!t.usable("b.test", 101));
+        let mut hello = client_hello("a.test", &[0; 32], &[0; 32], &[0; 32]);
+        offer_psk(&mut hello, &t, 101);
+        let len = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize;
+        assert_eq!(len, hello.len() - 4);
+        let at = 81;
+        let exts = u16::from_be_bytes([hello[at], hello[at + 1]]) as usize;
+        assert_eq!(at + 2 + exts, hello.len());
     }
 
     #[test]

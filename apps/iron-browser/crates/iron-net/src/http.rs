@@ -2,7 +2,7 @@
 //! chunked bodies, cookies and charset conversion to UTF-8.
 
 use crate::cache::{self, HttpCache, Lookup};
-use crate::tls::{self, Config, TlsError, TlsStream, Transport};
+use crate::tls::{self, Config, Ticket, TlsError, TlsStream, Transport};
 use crate::url::Url;
 use crate::websocket::{self, WebSocket};
 use crate::x509::RootStore;
@@ -250,9 +250,12 @@ pub struct Client<P: Platform> {
     pub partition: Option<String>,
     /// Keep-alive connections, oldest first; at most `MAX_IDLE`.
     idle: Vec<Idle<P::Conn>>,
+    /// Unused TLS tickets by (partition, port, ticket), oldest first.
+    tickets: Vec<(String, u16, Ticket)>,
 }
 
 const MAX_IDLE: usize = 6;
+const MAX_TICKETS: usize = 16;
 /// Servers and NATs drop quiet connections without saying so.
 const IDLE_SECONDS: i64 = 30;
 
@@ -292,6 +295,7 @@ impl<P: Platform> Client<P> {
             cache: HttpCache::default(),
             partition: None,
             idle: Vec::new(),
+            tickets: Vec::new(),
         }
     }
 
@@ -470,16 +474,43 @@ impl<P: Platform> Client<P> {
         self.exchange(conn, url, body, extra).map_err(|f| f.error)
     }
 
+    /// A ticket for this host within the current partition, removed.
+    fn take_ticket(&mut self, url: &Url) -> Option<Ticket> {
+        let partition = self.partition.as_deref()?;
+        let now = self.platform.now()?;
+        let i = self.tickets.iter().rposition(|(p, port, t)| {
+            p == partition && *port == url.port && t.usable(&url.host, now)
+        })?;
+        Some(self.tickets.remove(i).2)
+    }
+
+    /// Keeps what `stream` received; nothing while the partition is unknown.
+    fn keep_tickets(&mut self, port: u16, stream: &mut Stream<P::Conn>) {
+        let Stream::Tls(t) = stream else {
+            return;
+        };
+        for ticket in t.take_tickets() {
+            let Some(partition) = &self.partition else {
+                return;
+            };
+            if self.tickets.len() >= MAX_TICKETS {
+                self.tickets.remove(0);
+            }
+            self.tickets.push((partition.clone(), port, ticket));
+        }
+    }
+
     fn open(&mut self, url: &Url) -> Result<Idle<P::Conn>, String> {
         let conn = self.platform.connect(&url.host, url.port)?;
         let (stream, security) = if url.is_https() {
             let mut random = [0u8; 96];
             self.platform.random(&mut random);
+            let ticket = self.take_ticket(url);
             let config = Config {
                 roots: &self.roots,
                 now: self.platform.now(),
             };
-            let tls = TlsStream::connect(conn, &url.host, &config, &random)
+            let tls = TlsStream::connect(conn, &url.host, &config, &random, ticket)
                 .map_err(|e: TlsError| e.to_string())?;
             let desc = tls::describe(&tls.info);
             (Stream::Tls(Box::new(tls)), desc)
@@ -634,6 +665,7 @@ impl<P: Platform> Client<P> {
             rest
         };
         let security = conn.security.clone();
+        self.keep_tickets(conn.port, &mut conn.stream);
         if clean {
             if self.idle.len() >= MAX_IDLE {
                 self.idle.remove(0);
