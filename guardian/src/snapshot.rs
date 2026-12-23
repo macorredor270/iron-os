@@ -8,7 +8,9 @@
 //! ```text
 //! header   magic "IRONSNP1", version u32, sequence u32, payload sectors u32,
 //!          @20 creation time, @32 sha256(payload), @64 sha256(header bytes 0..64)
-//! payload  one sector with the MBR partition table, then records: a sector
+//! payload  one sector: partition count u32, then {start u32, sectors u32} of
+//!          each primary and logical partition, and the MBR partition table at
+//!          446; then records (the EBRs of logical partitions among them): a sector
 //!          {lba u64, sectors u32, packed bytes u32} followed by the data, LZ
 //!          compressed unless packed is 0. Zero blocks are not stored.
 //! ```
@@ -35,6 +37,7 @@ const DATA_FLOOR: u64 = SYSTEM_LBA + 8 + 7 * SLOT_SECTORS;
 /// Disk transfer size in sectors (64 KiB) and zero-detection block (4 KiB).
 const CHUNK: u64 = 128;
 const BLOCK: usize = 8 * SECTOR;
+const MAX_PARTITIONS: usize = 32;
 const TABLE: core::ops::Range<usize> = 446..510;
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -52,21 +55,81 @@ fn slot_lba(slot: u64) -> u64 {
     ZONE_LBA + STORE + slot * SLOT
 }
 
-/// The partitions (start, sectors) of an MBR partition table.
-fn regions(table: &[u8]) -> Result<Vec<(u64, u64)>> {
+fn entry_range(entry: &[u8]) -> (u64, u64) {
+    let word = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap()) as u64;
+    (word(8), word(12))
+}
+
+fn is_extended(kind: u8) -> bool {
+    matches!(kind, 0x05 | 0x0f | 0x85)
+}
+
+fn add(regions: &mut Vec<(u64, u64)>, start: u64, count: u64) -> Result<()> {
+    if start < DATA_FLOOR || start + count > disk::sectors() {
+        return Err("partition outside the data area (starts below LBA 63496?)");
+    }
+    if regions.len() == MAX_PARTITIONS {
+        return Err("too many partitions");
+    }
+    regions.push((start, count));
+    Ok(())
+}
+
+/// The primary and logical partitions of an MBR partition table. `ebr` gets
+/// every extended boot record on the way.
+fn partitions(
+    table: &[u8],
+    ebr: &mut dyn FnMut(u64, &[u8; SECTOR]) -> Result<()>,
+) -> Result<Vec<(u64, u64)>> {
     let mut regions = Vec::new();
     for entry in table.chunks_exact(16) {
-        let start = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as u64;
-        let count = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as u64;
+        let (start, count) = entry_range(entry);
         match entry[4] {
             0 => continue,
-            0x05 | 0x0f | 0x85 | 0xee => return Err("extended and GPT partitions not supported"),
-            _ => {}
+            0xee => return Err("GPT disks not supported"),
+            kind if is_extended(kind) => {
+                let mut at = start;
+                // Each link must move forward, so a looping chain cannot hang.
+                loop {
+                    if at < DATA_FLOOR || at >= disk::sectors() {
+                        return Err("extended partition outside the data area");
+                    }
+                    let mut sector = [0u8; SECTOR];
+                    disk::read(at, &mut sector)?;
+                    if sector[510..] != [0x55, 0xaa] {
+                        return Err("damaged extended partition table");
+                    }
+                    ebr(at, &sector)?;
+                    let (offset, length) = entry_range(&sector[446..462]);
+                    if sector[450] != 0 {
+                        add(&mut regions, at + offset, length)?;
+                    }
+                    if !is_extended(sector[466]) {
+                        break;
+                    }
+                    let next = start + entry_range(&sector[462..478]).0;
+                    if next <= at {
+                        return Err("damaged extended partition table");
+                    }
+                    at = next;
+                }
+            }
+            _ => add(&mut regions, start, count)?,
         }
-        if start < DATA_FLOOR || start + count > disk::sectors() {
-            return Err("partition outside the data area (starts below LBA 63496?)");
-        }
-        regions.push((start, count));
+    }
+    Ok(regions)
+}
+
+/// The partition list stored in the first payload sector.
+fn saved_partitions(meta: &[u8; SECTOR]) -> Result<Vec<(u64, u64)>> {
+    let word = |at: usize| u32::from_le_bytes(meta[at..at + 4].try_into().unwrap()) as u64;
+    let count = word(0) as usize;
+    if count > MAX_PARTITIONS {
+        return Err("invalid partition list in the snapshot");
+    }
+    let mut regions = Vec::new();
+    for index in 0..count {
+        add(&mut regions, word(4 + index * 8), word(8 + index * 8))?;
     }
     Ok(regions)
 }
@@ -95,10 +158,23 @@ fn record(emit: &mut Sink, mut lba: u64, data: &[u8]) -> Result<()> {
 fn walk(emit: &mut Sink) -> Result<()> {
     let mut sector = [0u8; SECTOR];
     disk::read(0, &mut sector)?;
-    let regions = regions(&sector[TABLE])?;
+    let mut ebrs = Vec::new();
+    let regions = partitions(&sector[TABLE], &mut |lba, data| {
+        ebrs.push((lba, *data));
+        Ok(())
+    })?;
     let mut meta = [0u8; SECTOR];
+    meta[..4].copy_from_slice(&(regions.len() as u32).to_le_bytes());
+    for (index, (start, count)) in regions.iter().enumerate() {
+        let at = 4 + index * 8;
+        meta[at..at + 4].copy_from_slice(&(*start as u32).to_le_bytes());
+        meta[at + 4..at + 8].copy_from_slice(&(*count as u32).to_le_bytes());
+    }
     meta[TABLE].copy_from_slice(&sector[TABLE]);
     emit(&meta)?;
+    for (lba, data) in ebrs {
+        record(emit, lba, &data)?;
+    }
 
     let zone = store::read_table(ZONE_LBA, ZONE_MAGIC)?;
     disk::read(SYSTEM_LBA, &mut sector)?;
@@ -296,7 +372,7 @@ pub fn restore(sequence: u32) -> Result<()> {
 
     puts("[guardian] restoring (if interrupted, run it again)\n");
     let mut buffer = vec![0u8; CHUNK as usize * SECTOR];
-    for (start, count) in regions(&meta[TABLE])? {
+    for (start, count) in saved_partitions(&meta)? {
         for at in (0..count).step_by(CHUNK as usize) {
             let length = CHUNK.min(count - at) as usize * SECTOR;
             disk::write(start + at, &buffer[..length])?;

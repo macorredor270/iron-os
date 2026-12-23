@@ -4,7 +4,7 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
-- **G3 (primera etapa): instantáneas desde IRON Guardian.** `snapshot create`, `snapshot` y `snapshot restore N confirm` guardan y recuperan el área del sistema y las particiones MBR del disco de arranque dentro de la zona protegida: dos ranuras, verificación SHA-256 antes de escribir y la copia anterior intacta si se interrumpe. Los datos van comprimidos (LZ propio, `guardian/src/lz.rs`). Límite: unos 6 MiB comprimidos; En un disco con Guardian el kernel rechaza también las escrituras en LBA 0–2047 (MBR y Guardian). Prueba: `tools/tests/test-guardian-snapshot.py`.
+- **G3 (primera etapa): instantáneas desde IRON Guardian.** `snapshot create`, `snapshot` y `snapshot restore N confirm` guardan y recuperan el área del sistema y las particiones MBR (primarias y lógicas) del disco de arranque dentro de la zona protegida: dos ranuras, verificación SHA-256 antes de escribir y la copia anterior intacta si se interrumpe. Los datos van comprimidos (LZ propio, `guardian/src/lz.rs`). Límite: unos 6 MiB comprimidos; En un disco con Guardian el kernel rechaza también las escrituras en LBA 0–2047 (MBR y Guardian). Prueba: `tools/tests/test-guardian-snapshot.py`.
 
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
 

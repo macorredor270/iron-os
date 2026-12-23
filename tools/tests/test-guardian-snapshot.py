@@ -23,6 +23,7 @@ spec.loader.exec_module(guardian)
 SECTOR = 512
 ZONE_LBA, SYSTEM_LBA = 2048, 34816
 DATA_LBA, DATA_SECTORS = 65536, 32768
+EBR_LBA, LOGICAL_LBA, LOGICAL_SECTORS = 100_000, 102_048, 4096
 STORE_LBA = ZONE_LBA + 8256
 SLOT = (32768 - 8256) // 2
 
@@ -39,6 +40,10 @@ def write(disk, offset, data):
         image.write(data)
 
 
+def entry(kind, start, sectors):
+    return struct.pack("<B3sB3sII", 0, b"", kind, b"", start, sectors)
+
+
 def state(disk):
     """Everything a snapshot must bring back."""
     table = read(disk, SYSTEM_LBA, 1)
@@ -46,7 +51,8 @@ def state(disk):
     for index in range(2):  # the slots' unused tail is not part of the system
         lba, size = struct.unpack_from("<II", table, 16 + index * 64 + 16)
         kernels += read(disk, lba, 4096)[:size]
-    parts = (read(disk, 0, 1), table + kernels, read(disk, DATA_LBA, DATA_SECTORS))
+    parts = (read(disk, 0, 1), table + kernels, read(disk, DATA_LBA, DATA_SECTORS),
+             read(disk, EBR_LBA, 1), read(disk, LOGICAL_LBA, LOGICAL_SECTORS))
     return [hashlib.sha256(part).hexdigest() for part in parts]
 
 
@@ -75,7 +81,10 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         disk = os.path.join(work, "disk.img")
         shutil.copyfile(guardian.DISK, disk)
-        write(disk, 446, struct.pack("<B3sB3sII", 0, b"", 0x83, b"", DATA_LBA, DATA_SECTORS))
+        write(disk, 446, entry(0x83, DATA_LBA, DATA_SECTORS) + entry(0x05, EBR_LBA, 8192))
+        write(disk, EBR_LBA * SECTOR + 446, entry(0x83, LOGICAL_LBA - EBR_LBA, LOGICAL_SECTORS))
+        write(disk, EBR_LBA * SECTOR + 510, b"\x55\xaa")
+        write(disk, LOGICAL_LBA * SECTOR, noise(5000))
         # Scattered files, including the first and the last sector of the partition.
         for sector, length in ((0, 3000), (1000, 700_000), (20_000, 5), (DATA_SECTORS - 1, 512)):
             write(disk, (DATA_LBA + sector) * SECTOR, noise(length))
@@ -93,6 +102,8 @@ def main():
 
         # Ransomware: data, system area and partition table destroyed.
         write(disk, 446, bytes(64))
+        write(disk, EBR_LBA * SECTOR, noise(SECTOR))
+        write(disk, LOGICAL_LBA * SECTOR, noise(LOGICAL_SECTORS * SECTOR))
         write(disk, DATA_LBA * SECTOR, noise(DATA_SECTORS * SECTOR))
         write(disk, SYSTEM_LBA * SECTOR, noise((8 + 2 * 4096) * SECTOR))
         machine = terminal(disk)
