@@ -141,6 +141,7 @@ fn map_number(number: u64) -> Sys {
         222 => Sys::Mmap,
         226 => Sys::Mprotect,
         233 => Sys::Madvise,
+        165 => Sys::Getrusage,
         260 => Sys::Wait4,
         261 => Sys::Prlimit64,
         278 => Sys::Getrandom,

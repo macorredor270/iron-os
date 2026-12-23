@@ -141,6 +141,7 @@ pub enum Sys {
     Execve,
     Wait4,
     Waitpid,
+    Getrusage,
     Getppid,
     Getpgrp,
     Getpgid,
@@ -2012,6 +2013,7 @@ pub fn dispatch(
         | Sys::Execve
         | Sys::Wait4
         | Sys::Waitpid
+        | Sys::Getrusage
         | Sys::Getppid
         | Sys::Getpgrp
         | Sys::Getpgid

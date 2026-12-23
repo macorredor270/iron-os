@@ -151,6 +151,7 @@ mod nr {
     pub const GETTID: usize = 186;
     pub const EXIT: usize = 60;
     pub const SCHED_YIELD: usize = 24;
+    pub const GETRUSAGE: usize = 98;
     pub const CLONE: usize = 56;
     pub const VFORK: usize = 58;
     pub const EXECVE: usize = 59;
@@ -211,6 +212,7 @@ mod nr {
     pub const GETTID: usize = 224;
     pub const EXIT: usize = 1;
     pub const SCHED_YIELD: usize = 158;
+    pub const GETRUSAGE: usize = 77;
     pub const DUP: usize = 41;
     pub const BRK: usize = 45;
     pub const IOCTL: usize = 54;
@@ -295,6 +297,7 @@ mod nr {
     pub const GETTID: usize = 178;
     pub const EXIT: usize = 93;
     pub const SCHED_YIELD: usize = 124;
+    pub const GETRUSAGE: usize = 165;
     pub const GETPPID: usize = 173;
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
@@ -1172,6 +1175,11 @@ pub fn gettid() -> usize {
     // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
     // integers.
     unsafe { syscall1(nr::GETTID, 0) as usize }
+}
+
+pub fn getrusage(who: isize, usage: &mut [usize; 18]) -> isize {
+    // SAFETY: `struct rusage` is 18 native words and `usage` is writable.
+    unsafe { syscall2(nr::GETRUSAGE, who as usize, usage.as_mut_ptr() as usize) }
 }
 
 pub fn sched_yield() {

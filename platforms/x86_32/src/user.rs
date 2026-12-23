@@ -155,6 +155,7 @@ fn map_number(number: u32) -> Sys {
         78 => Sys::Gettimeofday,
         66 => Sys::Setsid,
         91 => Sys::Munmap,
+        77 => Sys::Getrusage,
         114 => Sys::Wait4,
         120 => Sys::Clone,
         158 => Sys::SchedYield,

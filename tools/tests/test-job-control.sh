@@ -122,6 +122,7 @@ run_case() {
         "TTY-ISIG-FOREGROUND-OK" \
         "TTY-OPTIONS-OK" \
         "THREAD-CLONE-OK" \
+        "RUSAGE-OK" \
         "iron-check h7 ok" \
         "JOB-CONTROL-SHELL-RESUMED" \
         "SHELL-EXPAND-word" \

@@ -268,6 +268,7 @@ fn map_number(number: u64) -> Sys {
         59 => Sys::Execve,
         60 => Sys::Exit,
         61 => Sys::Wait4,
+        98 => Sys::Getrusage,
         62 => Sys::Kill,
         63 => Sys::Uname,
         96 => Sys::Gettimeofday,

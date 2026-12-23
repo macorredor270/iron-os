@@ -1207,6 +1207,12 @@ fn main() -> i32 {
     check_fork_exec_wait();
     let _ = sys::write_all(1, b"[check] posix threads\n");
     check_threads();
+    let mut usage = [0usize; 18];
+    // Word 4 is ru_maxrss; an invalid `who` must be rejected.
+    if sys::getrusage(0, &mut usage) != 0 || usage[4] == 0 || sys::getrusage(7, &mut usage) >= 0 {
+        fail("getrusage");
+    }
+    let _ = sys::write_all(1, b"RUSAGE-OK\n");
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }
