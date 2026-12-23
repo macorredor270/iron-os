@@ -164,6 +164,10 @@ impl LineBuilder {
             TextAlign::Right => (self.hi - used).max(0),
         };
         let mut fragments = fragments;
+        // Containing blocks of this line move with its text.
+        for (_, r) in self.anchors.iter_mut().filter(|a| a.1.y == self.y) {
+            r.x += shift;
+        }
         for f in &mut fragments {
             f.rect.x += shift;
             f.rect.y = if let Some(i) = f.inline_box {
@@ -199,7 +203,8 @@ impl LineBuilder {
         }
         let need_space = self.pending_space && !self.fragments.is_empty();
         self.pending_space = false;
-        if !self.lead.is_empty() {
+        let edged = !self.lead.is_empty();
+        if edged {
             if need_space {
                 self.x += space;
             }
@@ -219,7 +224,7 @@ impl LineBuilder {
             self.x += w;
             return;
         }
-        if need_space && lead == 0 {
+        if need_space && !edged {
             self.x += space;
         }
         self.fragments.push(TextFragment {
