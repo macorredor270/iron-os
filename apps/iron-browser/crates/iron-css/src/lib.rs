@@ -23,6 +23,7 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -444,6 +445,8 @@ pub enum Length {
     Px(i32),
     /// Percentage in thousandths of a percent (`50%` → 50 000).
     Percent(i32),
+    /// `calc()` mixing both: pixels plus thousandths of a percent.
+    Calc(i32, i32),
 }
 
 impl Length {
@@ -453,6 +456,9 @@ impl Length {
             Length::Auto => None,
             Length::Px(px) => Some(px),
             Length::Percent(p) => Some((i64::from(reference) * i64::from(p) / 100_000) as i32),
+            Length::Calc(px, p) => {
+                Some(px.saturating_add((i64::from(reference) * i64::from(p) / 100_000) as i32))
+            }
         }
     }
 }
@@ -472,6 +478,11 @@ fn parse_length(text: &str, em_px: i32, allow_auto: bool) -> Option<Length> {
     if text.eq_ignore_ascii_case("auto") {
         return allow_auto.then_some(Length::Auto);
     }
+    // The token `expand_calc` leaves for a mixed `calc()`.
+    if let Some(rest) = text.strip_prefix('~') {
+        let (px, percent) = rest.split_once('~')?;
+        return Some(Length::Calc(px.parse().ok()?, percent.parse().ok()?));
+    }
     let (value, unit) = parse_number(text)?;
     let unit = unit.to_ascii_lowercase();
     Some(match unit.as_str() {
@@ -482,6 +493,139 @@ fn parse_length(text: &str, em_px: i32, allow_auto: bool) -> Option<Length> {
         "" if value == 0 => Length::Px(0),
         _ => return None,
     })
+}
+
+/// A `calc()` operand in thousandths: pixels, percent, and whether it is a
+/// plain number (the only thing `*` and `/` accept on one side).
+#[derive(Clone, Copy)]
+struct Term {
+    px: i64,
+    percent: i64,
+    number: Option<i64>,
+}
+
+/// Nesting limit of `calc()` parentheses.
+const MAX_CALC_DEPTH: u8 = 16;
+
+fn calc_sum(text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
+    let mut left = calc_product(text, em_px, depth)?;
+    loop {
+        *text = text.trim_start();
+        let sign = match text.as_bytes().first() {
+            Some(b'+') => 1,
+            Some(b'-') => -1,
+            _ => return Some(left),
+        };
+        *text = &text[1..];
+        let right = calc_product(text, em_px, depth)?;
+        if left.number.is_some() != right.number.is_some() {
+            return None;
+        }
+        left.px = left.px.saturating_add(sign * right.px);
+        left.percent = left.percent.saturating_add(sign * right.percent);
+        left.number = left
+            .number
+            .zip(right.number)
+            .map(|(a, b)| a.saturating_add(sign * b));
+    }
+}
+
+fn calc_product(text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
+    let mut left = calc_value(text, em_px, depth)?;
+    loop {
+        *text = text.trim_start();
+        let divide = match text.as_bytes().first() {
+            Some(b'*') => false,
+            Some(b'/') => true,
+            _ => return Some(left),
+        };
+        *text = &text[1..];
+        let mut right = calc_value(text, em_px, depth)?;
+        if !divide && right.number.is_none() {
+            core::mem::swap(&mut left, &mut right);
+        }
+        let factor = right.number?;
+        let apply = |v: i64| {
+            if divide {
+                v.saturating_mul(1000).checked_div(factor)
+            } else {
+                Some(v.saturating_mul(factor) / 1000)
+            }
+        };
+        left.px = apply(left.px)?;
+        left.percent = apply(left.percent)?;
+        left.number = match left.number {
+            Some(n) => Some(apply(n)?),
+            None => None,
+        };
+    }
+}
+
+fn calc_value(text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
+    *text = text.trim_start();
+    let open = if text.starts_with('(') {
+        Some(1)
+    } else {
+        text.get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("calc("))
+            .map(|_| 5)
+    };
+    if let Some(skip) = open {
+        if depth >= MAX_CALC_DEPTH {
+            return None;
+        }
+        *text = &text[skip..];
+        let inner = calc_sum(text, em_px, depth + 1)?;
+        *text = text.trim_start().strip_prefix(')')?;
+        return Some(inner);
+    }
+    let sign_len = usize::from(text.starts_with(['+', '-']));
+    let end = text[sign_len..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '%'))
+        .map_or(text.len(), |i| i + sign_len);
+    let (value, unit) = parse_number(&text[..end])?;
+    *text = &text[end..];
+    let value = i64::from(value);
+    let (mut px, mut percent, mut number) = (0, 0, None);
+    match unit.to_ascii_lowercase().as_str() {
+        "px" => px = value,
+        "em" => px = value.saturating_mul(i64::from(em_px)),
+        "rem" => px = value.saturating_mul(16),
+        "%" => percent = value,
+        "" => number = Some(value),
+        _ => return None,
+    }
+    Some(Term {
+        px,
+        percent,
+        number,
+    })
+}
+
+/// Rewrites every `calc(…)` in `value` as one space-free token that
+/// [`parse_length`] reads, so shorthands keep splitting on whitespace.
+/// `None` if any of them is invalid.
+fn expand_calc(value: &str, em_px: i32) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(found) = lower[at..].find("calc(") {
+        let start = at + found;
+        out.push_str(&value[at..start]);
+        let mut rest = &value[start..];
+        let term = calc_value(&mut rest, em_px, 0)?;
+        if let Some(n) = term.number {
+            out.push_str(&format!("{}", round_milli(n)));
+        } else if term.percent == 0 {
+            out.push_str(&format!("{}px", round_milli(term.px)));
+        } else {
+            let percent = term.percent.clamp(-100_000_000, 100_000_000);
+            out.push_str(&format!("~{}~{percent}", round_milli(term.px)));
+        }
+        at = value.len() - rest.len();
+    }
+    out.push_str(&value[at..]);
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -714,7 +858,7 @@ impl MediaPart {
 fn media_length(text: &str) -> Option<i32> {
     match parse_length(text.trim(), 16, false)? {
         Length::Px(px) => Some(px),
-        Length::Percent(_) | Length::Auto => None,
+        Length::Percent(_) | Length::Calc(..) | Length::Auto => None,
     }
 }
 
@@ -891,12 +1035,15 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
     }
     let text = strip_comments(&text[..cut]);
     let mut rules = Vec::new();
-    parse_rules_into(&text, Vec::new(), &mut rules);
+    parse_rules_into(&text, Vec::new(), 0, &mut rules);
     Stylesheet { rules }
 }
 
+const MAX_MEDIA_DEPTH: u8 = 8;
+const MAX_MEDIA_QUERIES: usize = 64;
+
 /// Parses rules, descending into `@media` blocks. Other at-rules are skipped.
-fn parse_rules_into(text: &str, media: Vec<MediaQuery>, rules: &mut Vec<Rule>) {
+fn parse_rules_into(text: &str, media: Vec<MediaQuery>, depth: u8, rules: &mut Vec<Rule>) {
     let mut pos = 0;
     while pos < text.len() && rules.len() < MAX_RULES {
         let rest = &text[pos..];
@@ -919,8 +1066,14 @@ fn parse_rules_into(text: &str, media: Vec<MediaQuery>, rules: &mut Vec<Rule>) {
                 let prelude = &trimmed[6..b];
                 let body = block_body(trimmed, b, end);
                 pos += end;
-                let nested = merge_media(&media, &parse_media_list(prelude));
-                parse_rules_into(body, nested, rules);
+                // A block past the limits is dropped whole: neither the
+                // stack nor the query product can grow without bound.
+                let inner = parse_media_list(prelude);
+                if depth < MAX_MEDIA_DEPTH
+                    && media.len().max(1).saturating_mul(inner.len()) <= MAX_MEDIA_QUERIES
+                {
+                    parse_rules_into(body, merge_media(&media, &inner), depth + 1, rules);
+                }
                 continue;
             }
             pos += match (brace, semi) {
@@ -1493,6 +1646,10 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 Some(Length::Percent(p)) => {
                     style.line_height =
                         Length::Px((i64::from(style.font_size) * i64::from(p) / 100_000) as i32);
+                }
+                Some(calc @ Length::Calc(..)) => {
+                    let px = calc.resolve(style.font_size).unwrap_or(0);
+                    style.line_height = Length::Px(px.max(0));
                 }
                 Some(Length::Auto) | None => {
                     // A bare number multiplies the element's font size.
@@ -2105,50 +2262,46 @@ fn custom_value<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str>
 ///
 /// Returns `None` when a variable is undefined and has no fallback: the
 /// declaration is then invalid at computed-value time, as CSS requires.
+/// Also `None` past the nesting, count or size limits, so that hostile sheets
+/// (`--b: var(--a)var(--a)` repeated) cannot blow up.
 fn substitute_vars(value: &str, vars: &[(String, String)], depth: u8) -> Option<String> {
-    if depth > 16 {
-        return None;
-    }
-    let Some(start) = value.find("var(") else {
-        return Some(String::from(value));
-    };
-    let bytes = value.as_bytes();
-    let mut i = start + 4;
-    let mut level = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => level += 1,
-            b')' => {
-                level -= 1;
-                if level == 0 {
-                    break;
-                }
-            }
-            _ => {}
+    let mut out = String::from(value);
+    let mut count = 0;
+    while let Some(start) = out.find("var(") {
+        count += 1;
+        if depth > 16 || count > 64 || out.len() > MAX_VALUE {
+            return None;
         }
-        i += 1;
+        let mut level = 0usize;
+        let end = start
+            + 3
+            + out[start + 3..].bytes().position(|b| {
+                match b {
+                    b'(' => level += 1,
+                    b')' => level -= 1,
+                    _ => {}
+                }
+                level == 0
+            })?;
+        let inside = &out[start + 4..end];
+        let (name, fallback) = match inside.split_once(',') {
+            Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
+            None => (inside.trim(), None),
+        };
+        if !name.starts_with("--") || name.len() < 3 {
+            return None;
+        }
+        let replacement = match custom_value(vars, name) {
+            Some(defined) => substitute_vars(defined, vars, depth + 1)?,
+            None => substitute_vars(fallback?, vars, depth + 1)?,
+        };
+        out.replace_range(start..=end, &replacement);
     }
-    if i >= bytes.len() {
-        return None;
-    }
-    let inside = &value[start + 4..i];
-    let (name, fallback) = match inside.split_once(',') {
-        Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
-        None => (inside.trim(), None),
-    };
-    if !name.starts_with("--") || name.len() < 3 {
-        return None;
-    }
-    let replacement = match custom_value(vars, name) {
-        Some(defined) => substitute_vars(defined, vars, depth + 1)?,
-        None => substitute_vars(fallback?, vars, depth + 1)?,
-    };
-    let mut out = String::with_capacity(value.len() + replacement.len());
-    out.push_str(&value[..start]);
-    out.push_str(&replacement);
-    out.push_str(&value[i + 1..]);
-    substitute_vars(&out, vars, depth + 1)
+    (out.len() <= MAX_VALUE).then_some(out)
 }
+
+/// Longest value `var()` expansion may produce.
+const MAX_VALUE: usize = 16 * 1024;
 
 /// Applies one declaration, substituting CSS custom properties first.
 fn apply_declaration(
@@ -2157,13 +2310,26 @@ fn apply_declaration(
     vars: &[(String, String)],
     declaration: &Declaration,
 ) {
-    if declaration.value.contains("var(") {
-        if let Some(value) = substitute_vars(&declaration.value, vars, 0) {
-            apply(style, parent, &declaration.name, &value);
+    let mut value = Cow::Borrowed(declaration.value.as_str());
+    if value.contains("var(") {
+        match substitute_vars(&value, vars, 0) {
+            Some(v) => value = Cow::Owned(v),
+            None => return,
         }
-    } else {
-        apply(style, parent, &declaration.name, &declaration.value);
     }
+    if value.to_ascii_lowercase().contains("calc(") {
+        // In `font-size`, `em` is the parent's.
+        let em = if declaration.name == "font-size" {
+            parent.font_size
+        } else {
+            style.font_size
+        };
+        match expand_calc(&value, em) {
+            Some(v) => value = Cow::Owned(v),
+            None => return,
+        }
+    }
+    apply(style, parent, &declaration.name, &value);
 }
 
 /// Runs the cascade over `doc` with the user-agent sheet and `author` sheets.
@@ -2335,6 +2501,37 @@ mod tests {
         assert_eq!(Length::Percent(50_000).resolve(300), Some(150));
         assert_eq!(parse_length("auto", 16, false), None);
         assert_eq!(parse_length("12", 16, false), None);
+    }
+
+    #[test]
+    fn calc_mixes_units() {
+        assert_eq!(
+            expand_calc("calc(10px + 2px * 3)", 16).as_deref(),
+            Some("16px")
+        );
+        let mixed = expand_calc("calc(100% - (1em + 4px))", 16).unwrap();
+        assert_eq!(
+            parse_length(&mixed, 16, false),
+            Some(Length::Calc(-20, 100_000))
+        );
+        assert_eq!(Length::Calc(-20, 100_000).resolve(300), Some(280));
+        assert_eq!(expand_calc("calc(1px / 0)", 16), None);
+        let deep = "calc(".repeat(100_000);
+        assert_eq!(expand_calc(&deep, 16), None);
+    }
+
+    #[test]
+    fn hostile_var_and_media_are_bounded() {
+        let mut vars = alloc::vec![(String::from("--v0"), "x".repeat(100))];
+        for i in 1..40 {
+            let value = format!("var(--v{0})var(--v{0})", i - 1);
+            if let Some(v) = substitute_vars(&value, &vars, 0) {
+                vars.push((format!("--v{i}"), v));
+            }
+        }
+        assert!(vars.iter().all(|(_, v)| v.len() <= MAX_VALUE));
+        let sheet = "@media screen,print {".repeat(20_000) + "p { color: red }";
+        assert!(parse_stylesheet(&sheet).rules.is_empty());
     }
 
     #[test]

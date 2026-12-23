@@ -154,7 +154,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             };
             let basis = match (s.basis, main_avail) {
                 (Length::Px(px), _) => Some(px),
-                (Length::Percent(_), Some(h)) => s.basis.resolve(h),
+                (Length::Percent(_) | Length::Calc(..), Some(h)) => s.basis.resolve(h),
                 _ => None,
             };
             it.base = match (basis, s.height) {
