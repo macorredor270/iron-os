@@ -263,6 +263,7 @@ pub struct SessionInfo {
 /// Longest a ticket is kept, whatever the server allows.
 const TICKET_MAX_SECONDS: i64 = 7200;
 const EXT_PRE_SHARED_KEY: usize = 41;
+const EXT_COOKIE: u16 = 44;
 
 /// A resumption ticket (RFC 8446 §4.6.1). Memory only, and used once: it is
 /// moved into the handshake that offers it.
@@ -324,11 +325,13 @@ fn ext(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
 }
 
 /// Builds the ClientHello handshake message.
+/// `cookie` is the body of the extension a HelloRetryRequest asked to echo.
 fn client_hello(
     host: &str,
     random: &[u8; 32],
     session_id: &[u8; 32],
     public: &[u8; 32],
+    cookie: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut body = vec![3, 3];
     body.extend_from_slice(random);
@@ -367,6 +370,9 @@ fn client_hello(
     ks.extend_from_slice(public);
     ext(&mut exts, 51, &ks);
     ext(&mut exts, 45, &[1, 1]);
+    if let Some(cookie) = cookie {
+        ext(&mut exts, EXT_COOKIE, cookie);
+    }
     put_u16(&mut body, exts.len());
     body.extend_from_slice(&exts);
     let mut msg = vec![HS_CLIENT_HELLO];
@@ -376,7 +382,8 @@ fn client_hello(
 }
 
 /// Appends `pre_shared_key`, which must be last, with its binder.
-fn offer_psk(hello: &mut Vec<u8>, t: &Ticket, now: i64) {
+/// `before` is the transcript preceding this hello (after a retry request).
+fn offer_psk(hello: &mut Vec<u8>, t: &Ticket, now: i64, before: &[u8]) {
     let h = t.suite.hash();
     let age = ((now - t.received).max(0) as u32)
         .wrapping_mul(1000)
@@ -401,9 +408,52 @@ fn offer_psk(hello: &mut Vec<u8>, t: &Ticket, now: i64) {
     let early = extract(h, &[], &t.psk);
     let key = derive_secret(h, &early, "res binder", &[]);
     let finished = expand_label(h, &key, "finished", &[], hlen(h));
-    let binder = mac(h, &finished, &h.digest(&hello[..cut]));
+    let covered = [before, &hello[..cut]].concat();
+    let binder = mac(h, &finished, &h.digest(&covered));
     let start = hello.len() - binder.len();
     hello[start..].copy_from_slice(&binder);
+}
+
+/// The synthetic message that replaces the first ClientHello in the
+/// transcript after a retry request (RFC 8446 §4.4.1).
+fn message_hash(h: HashAlg, hello: &[u8]) -> Vec<u8> {
+    let mut m = vec![254, 0, 0, hlen(h) as u8];
+    m.extend_from_slice(&h.digest(hello));
+    m
+}
+
+/// Suite and cookie extension of a HelloRetryRequest. X25519 is the only
+/// group offered and its share was already sent, so naming any group is
+/// illegal and the request must carry a cookie to change anything.
+fn parse_hrr(msg: &[u8]) -> Result<(u16, Vec<u8>), TlsError> {
+    let mut c = Cursor { d: &msg[4..] };
+    let version = c.u16()?;
+    c.take(32)?;
+    c.vec8()?;
+    let suite = c.u16()? as u16;
+    c.u8()?;
+    let mut exts = Cursor { d: c.vec16()? };
+    let (mut tls13, mut cookie) = (false, None);
+    while !exts.d.is_empty() {
+        let kind = exts.u16()?;
+        let body = exts.vec16()?;
+        match kind {
+            43 => tls13 = body == [3, 4],
+            44 if body.len() > 2 && cookie.is_none() => cookie = Some(body.to_vec()),
+            51 => {
+                return Err(TlsError::Protocol(if body == [0, 0x1d] {
+                    "grupo ya enviado"
+                } else {
+                    "grupo no ofrecido"
+                }));
+            }
+            _ => return Err(TlsError::Protocol("HelloRetryRequest no válido")),
+        }
+    }
+    match cookie {
+        Some(cookie) if tls13 && version == 0x0303 => Ok((suite, cookie)),
+        _ => Err(TlsError::Protocol("HelloRetryRequest no válido")),
+    }
 }
 
 /// Bounds-checked reader over handshake bytes.
@@ -521,14 +571,14 @@ impl<T: Transport> TlsStream<T> {
         let mut s = Self::new(io);
         s.host = String::from(host);
         s.now = config.now;
-        let ticket = ticket.filter(|t| config.now.is_some_and(|n| t.usable(host, n)));
+        let mut ticket = ticket.filter(|t| config.now.is_some_and(|n| t.usable(host, n)));
         let client_random: [u8; 32] = random[..32].try_into().unwrap();
         let session_id: [u8; 32] = random[32..64].try_into().unwrap();
         let secret: [u8; 32] = random[64..96].try_into().unwrap();
         let public = x25519::public_key(&secret);
-        let mut hello = client_hello(host, &client_random, &session_id, &public);
+        let mut hello = client_hello(host, &client_random, &session_id, &public, None);
         if let Some(t) = &ticket {
-            offer_psk(&mut hello, t, config.now.unwrap_or(t.received));
+            offer_psk(&mut hello, t, config.now.unwrap_or(t.received), &[]);
         }
         let mut transcript = hello.clone();
         let mut rec = vec![CONTENT_HANDSHAKE, 3, 1];
@@ -536,8 +586,35 @@ impl<T: Transport> TlsStream<T> {
         rec.extend_from_slice(&hello);
         s.io.write_all(&rec).map_err(TlsError::Io)?;
 
-        // ServerHello.
-        let sh = s.next_handshake()?;
+        // ServerHello, possibly after one HelloRetryRequest.
+        let mut sh = s.next_handshake()?;
+        let mut retry_suite = None;
+        if sh[0] == HS_SERVER_HELLO && sh.get(6..38) == Some(&HRR_RANDOM[..]) {
+            let (id, cookie) = parse_hrr(&sh)?;
+            let h = Suite::from_id(id)
+                .ok_or(TlsError::Protocol("suite no ofrecida"))?
+                .hash();
+            retry_suite = Some(id);
+            transcript = message_hash(h, &hello);
+            transcript.extend_from_slice(&sh);
+            let mut second =
+                client_hello(host, &client_random, &session_id, &public, Some(&cookie));
+            ticket = ticket.filter(|t| hlen(t.suite.hash()) == hlen(h));
+            if let Some(t) = &ticket {
+                offer_psk(
+                    &mut second,
+                    t,
+                    config.now.unwrap_or(t.received),
+                    &transcript,
+                );
+            }
+            let mut rec = vec![CONTENT_HANDSHAKE, 3, 3];
+            put_u16(&mut rec, second.len());
+            rec.extend_from_slice(&second);
+            s.io.write_all(&rec).map_err(TlsError::Io)?;
+            transcript.extend_from_slice(&second);
+            sh = s.next_handshake()?;
+        }
         if sh[0] != HS_SERVER_HELLO {
             return Err(TlsError::Protocol("se esperaba ServerHello"));
         }
@@ -545,13 +622,14 @@ impl<T: Transport> TlsStream<T> {
         let version = c.u16()?;
         let random = c.take(32)?;
         if random == HRR_RANDOM {
-            return Err(TlsError::Unsupported(
-                "el servidor pide otro grupo de claves (HelloRetryRequest); sólo X25519",
-            ));
+            return Err(TlsError::Protocol("segundo HelloRetryRequest"));
         }
         c.vec8()?;
         let suite =
             Suite::from_id(c.u16()? as u16).ok_or(TlsError::Protocol("suite no ofrecida"))?;
+        if retry_suite.is_some_and(|id| Suite::from_id(id) != Some(suite)) {
+            return Err(TlsError::Protocol("suite cambiada tras el reintento"));
+        }
         c.u8()?;
         let mut exts = Cursor { d: c.vec16()? };
         let (mut tls13, mut server_key, mut resumed) = (false, None, false);
@@ -949,6 +1027,9 @@ pub fn describe(info: &SessionInfo) -> String {
 }
 
 #[cfg(test)]
+mod rfc8448;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{hex, unhex};
@@ -988,8 +1069,8 @@ mod tests {
         assert!(t.usable("a.test", 159));
         assert!(!t.usable("a.test", 160));
         assert!(!t.usable("b.test", 101));
-        let mut hello = client_hello("a.test", &[0; 32], &[0; 32], &[0; 32]);
-        offer_psk(&mut hello, &t, 101);
+        let mut hello = client_hello("a.test", &[0; 32], &[0; 32], &[0; 32], None);
+        offer_psk(&mut hello, &t, 101, &[]);
         let len = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize;
         assert_eq!(len, hello.len() - 4);
         let at = 81;
