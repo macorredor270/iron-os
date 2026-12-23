@@ -7,7 +7,7 @@ All notable changes to IRON OS. Dates are UTC.
 ### Security
 
 - Network hardening: CA `pathLen`/`keyCertSign` checks, truncated TLS/HTTP responses rejected, public-suffix cookie domains refused, bounded ARP table, SYN backlog eviction, RFC 5961 RST checks and CSPRNG initial sequence numbers.
-- Networking: DNS AAAA parsing and connect order (not yet used by the platforms), HTTP keep-alive pool, bounded IPv6 fragment reassembly and IPv6 neighbour expiry.
+- Networking: loopback (`127.0.0.0/8`, `::1`) works without a network card and wire frames claiming it are dropped; the browser resolves A and AAAA with fallback; HTTP keep-alive pool with a 30 s idle limit, bounded IPv6 fragment reassembly and IPv6 neighbour expiry.
 
 - **IRON Browser: sintaxis de google.com y duckduckgo.com.** `iron-js` acepta `in` en inicializadores de `var`, expresiones `async function`, métodos `async` de clase, `do … while` sin `;`, asignación por desestructuración, `new.target` (aproximado como `this.constructor`) y etiquetas en bucles (`break`/`continue`). `iron-css` ya no entra en pánico con un bloque sin cerrar que acaba en un carácter multibyte. Añadidos `eval`, `Function`, `URLSearchParams`, `localStorage`/`sessionStorage` (mientras dura la página), objetos de interfaz (`Element`, `Node`…), `element.style` (sin reflejo en el DOM) y `queueMicrotask`; los `toString` propios de un prototipo ya no quedan tapados. Runner local de test262 (`language`+`built-ins`): 25,5 %. La búsqueda todavía no es usable.
 
