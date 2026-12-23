@@ -1021,6 +1021,12 @@ fn in_font_ch(ctx: &Ctx<'_>, style: Style) -> Style {
     })
 }
 
+/// A table with no rows, cells or caption: its content still shows.
+fn boxless_table(ctx: &Ctx<'_>, table: NodeId) -> bool {
+    let (captions, rows) = table::table_rows(ctx, table);
+    captions.is_empty() && rows.iter().all(|r| r.cells.is_empty())
+}
+
 fn settle(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
@@ -1030,6 +1036,19 @@ fn settle(
     depth: usize,
 ) -> Style {
     let style = in_font_ch(ctx, style);
+    let style = match (style.display, content) {
+        (Display::Table, BlockContent::Element(table)) if boxless_table(ctx, table) => {
+            let block = restyle(&style, |new| new.display = Display::Block);
+            if block.width != Length::Auto {
+                block
+            } else {
+                let (_, max) = content_widths(ctx, node, block.clone(), content, depth + 1);
+                let width = (max - edges_of(&block, cb).0).min(cb - edges_of(&block, cb).0);
+                restyle(&block, |new| new.width = Length::Px(width.max(0)))
+            }
+        }
+        _ => style,
+    };
     let by_content = |l: Length| {
         matches!(
             l,
@@ -1544,6 +1563,7 @@ fn layout_fresh(
     }
     if let (Display::Table, BlockContent::Element(table)) = (style.display, &content)
         && depth < MAX_BLOCK_DEPTH
+        && !boxless_table(ctx, *table)
     {
         let h = layout_table(ctx, *table, &mut lb, cb, depth);
         lb.content.h = match style.height {
