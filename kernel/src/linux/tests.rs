@@ -2121,3 +2121,93 @@ fn sandbox_covers_chown_and_the_16_bit_forms() {
         )
     );
 }
+
+#[test]
+fn a_sandbox_refuses_chown_outside_its_paths_and_changes_nothing() {
+    let (mut user, mut p) = file_setup(8);
+    crate::vfs::with(|fs| fs.write_file("/etc/sandbox-chown", b"x", 0o644).unwrap());
+    p.sandbox = crate::sandbox::Sandbox::parse("[/bin/test]\nwrite = /tmp\n", "/bin/test");
+    let path = put_path(&mut user, 0x40_0000, "/etc/sandbox-chown");
+    let chown = [path, 5, 5, 0, 0, 0];
+    assert_eq!(call(&mut p, &mut user, Sys::Chown, chown), -EPERM);
+    let stat = crate::vfs::with(|fs| {
+        let ino = fs.lookup(crate::vfs::ROOT, "/etc/sandbox-chown", false)?;
+        fs.stat(ino)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!((stat.uid, stat.gid, stat.mode & 0o7777), (0, 0, 0o644));
+}
+
+#[test]
+fn a_passed_descriptor_keeps_its_rights_and_socket_files_need_write() {
+    let (mut user, mut root) = file_setup(8);
+    crate::vfs::with(|fs| fs.write_file("/tmp/scm-secret", b"key", 0o600).unwrap());
+    let mut other = process();
+    other.files = root.files.clone();
+    let cred = alloc::sync::Arc::make_mut(&mut other.cred);
+    (cred.ruid, cred.euid, cred.fsuid) = (1000, 1000, 1000);
+    let path = put_path(&mut user, 0x40_0000, "/tmp/scm-secret");
+    let at_cwd = -100i64 as u64;
+    let fd = call(
+        &mut root,
+        &mut user,
+        Sys::Openat,
+        [at_cwd, path, 0, 0, 0, 0],
+    );
+    assert!(fd >= 0);
+    let open = call(
+        &mut other,
+        &mut user,
+        Sys::Openat,
+        [at_cwd, path, 0, 0, 0, 0],
+    );
+    assert_eq!(open, -EACCES);
+
+    let (pair, header, iov, control, byte) =
+        (0x40_0100, 0x40_0200, 0x40_0300, 0x40_0400, 0x40_0500);
+    assert_eq!(
+        call(&mut root, &mut user, Sys::Socketpair, [1, 1, 0, pair, 0, 0]),
+        0
+    );
+    let mut ends = [0u8; 8];
+    assert!(user.copy_from_user(pair, &mut ends));
+    let end = |at: usize| u64::from(u32::from_le_bytes(ends[at..at + 4].try_into().unwrap()));
+    let words =
+        |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    user.poke(header, &words(&[0, 0, iov, 1, control, 24, 0]));
+    user.poke(iov, &words(&[byte, 1]));
+    // cmsghdr: length 20, SOL_SOCKET and SCM_RIGHTS, then the descriptor.
+    user.poke(control, &words(&[20, 1 | (1 << 32), fd as u64]));
+    let send = [end(0), header, 0, 0, 0, 0];
+    assert_eq!(call(&mut root, &mut user, Sys::Sendmsg, send), 1);
+    user.poke(control, &[0; 24]);
+    let receive = [end(4), header, 0, 0, 0, 0];
+    assert_eq!(call(&mut other, &mut user, Sys::Recvmsg, receive), 1);
+    let mut passed = [0u8; 4];
+    assert!(user.copy_from_user(control + 16, &mut passed));
+    let passed = u64::from(u32::from_le_bytes(passed));
+    let read = [passed, byte, 3, 0, 0, 0];
+    assert_eq!(call(&mut other, &mut user, Sys::Read, read), 3);
+
+    // A socket name made by root with mode 0755 cannot be connected to.
+    let name = 0x40_0600;
+    user.poke(name, b"\x01\x00/tmp/scm.sock\0");
+    let server = call(&mut root, &mut user, Sys::Socket, [1, 1, 0, 0, 0, 0]) as u64;
+    let client = call(&mut other, &mut user, Sys::Socket, [1, 1, 0, 0, 0, 0]) as u64;
+    let bind = [server, name, 16, 0, 0, 0];
+    assert_eq!(call(&mut root, &mut user, Sys::Bind, bind), 0);
+    let listen = [server, 1, 0, 0, 0, 0];
+    assert_eq!(call(&mut root, &mut user, Sys::Listen, listen), 0);
+    let connect = [client, name, 16, 0, 0, 0];
+    assert_eq!(call(&mut other, &mut user, Sys::Connect, connect), -EACCES);
+    assert_eq!(
+        call(
+            &mut root,
+            &mut user,
+            Sys::Connect,
+            [client, name, 16, 0, 0, 0]
+        ),
+        0
+    );
+}

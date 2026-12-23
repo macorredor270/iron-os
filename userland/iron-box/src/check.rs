@@ -1224,6 +1224,37 @@ fn check_scm_rights(ends: &[i32; 2]) {
     }
     let _ = write_end;
     let _ = sys::write_all(1, b"SCM-RIGHTS-OK\n");
+    check_exec_rollback();
+}
+
+/// A set-id `exec` that fails must leave the credentials as they were.
+fn check_exec_rollback() {
+    let path = "/tmp/bad-setuid";
+    // O_WRONLY | O_CREAT, mode set-user-id and owned by root.
+    match sys::openat(-100, path, 0o101, 0o4755) {
+        Ok(fd) => {
+            let _ = sys::write_all(fd, b"\x7fELF, but not one");
+            let _ = sys::close(fd);
+        }
+        Err(_) => fail("rollback file"),
+    }
+    match sys::fork() {
+        Ok(0) => {
+            let failed = sys::setuid(1000) == 0 && sys::execve(path, &[path], &[]) < 0;
+            sys::exit_group(if failed && sys::geteuid() == 1000 {
+                0
+            } else {
+                1
+            });
+        }
+        Ok(child) => {
+            if !matches!(sys::waitpid(child, 0), Ok((_, 0))) {
+                fail("credentials after a failed exec");
+            }
+        }
+        Err(_) => fail("rollback fork"),
+    }
+    let _ = sys::write_all(1, b"CRED-ROLLBACK-OK\n");
 }
 
 fn check_proc() {
