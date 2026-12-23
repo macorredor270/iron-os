@@ -843,3 +843,17 @@ fn transform_moves_and_scales_positioned_boxes() {
     let dump = layout(&doc, &styles, 800, 600).dump();
     assert!(dump.contains("-75") && dump.contains("50"), "{dump}");
 }
+
+#[test]
+fn max_width_order_and_flex_limits() {
+    let doc =
+        iron_html_like("<div class=\"f\"><div class=\"a\">a</div><div class=\"b\">b</div></div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } .f { display: flex; max-width: 300px } \
+         .a { flex: 1; max-width: 73px; order: 2 } .b { flex: 1 }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("300") && dump.contains("73"), "{dump}");
+    assert!(dump.find(".b>") < dump.find(".a>"), "{dump}");
+}

@@ -18,6 +18,7 @@ pub(super) struct FlexItem<'a> {
     /// Flex base size, minimum and final main size (content box).
     base: i32,
     min: i32,
+    max: i32,
     size: i32,
 }
 
@@ -116,6 +117,10 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     }
     flush(&mut text, &mut sources);
     pseudo(true, &mut sources);
+    // Stable: equal `order` keeps document order.
+    sources.sort_by_key(|source| match source {
+        Source::Element(_, s) | Source::Inline(_, s, _) => s.order,
+    });
 
     let main_avail = if column {
         match style.height {
@@ -153,6 +158,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             edges,
             base: 0,
             min: 0,
+            max: i32::MAX,
             size: 0,
         };
         if column {
@@ -199,10 +205,24 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 s.width.resolve(width).map_or(content, |w| content.min(w))
             };
         }
+        let axis = usize::from(column);
+        let bound = |l: Length| match l {
+            Length::Px(px) => Some(px),
+            _ if !column => l.resolve(width),
+            _ => None,
+        };
+        if let Some(max) = bound(s.max_size[axis]) {
+            it.max = max.max(0);
+            it.min = it.min.min(it.max);
+        }
+        if let Some(min) = bound(s.min_size[axis]) {
+            it.min = min;
+            it.max = it.max.max(min);
+        }
         it.base = it.base.max(0);
-        it.min = it.min.max(0);
+        it.min = it.min.max(0).min(it.max);
         // Hypothetical main size: the base, but never below the minimum.
-        it.size = it.base.max(it.min);
+        it.size = it.base.min(it.max).max(it.min);
         items.push(it);
     }
 
@@ -248,7 +268,9 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                     let share = i64::from(free) * total.min(1000) / 1000;
                     for it in its.iter_mut() {
                         let grown = it.base + (share * i64::from(it.style.grow) / total) as i32;
-                        it.size = grown.max(it.min);
+                        // shortcut: what a clamped item leaves is not
+                        // handed to the others.
+                        it.size = grown.min(it.max).max(it.min);
                     }
                 }
             } else if free < 0 {
@@ -261,7 +283,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                         let part =
                             i64::from(-free) * i64::from(it.style.shrink) * i64::from(it.base)
                                 / total;
-                        it.size = (it.base - part as i32).max(it.min);
+                        it.size = (it.base - part as i32).min(it.max).max(it.min);
                     }
                 }
             }

@@ -747,6 +747,18 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
     }
 }
 
+/// `value` kept within the `min-*` / `max-*` of `axis` (0 width, 1 height).
+/// Percentage heights are ignored: the containing height is not known here.
+fn limit(style: &ComputedStyle, axis: usize, value: i32, cb: i32) -> i32 {
+    let bound = |l: Length| match (axis, l) {
+        (0, l) => l.resolve(cb),
+        (_, Length::Px(px)) => Some(px),
+        _ => None,
+    };
+    let value = bound(style.max_size[axis]).map_or(value, |m| value.min(m));
+    bound(style.min_size[axis]).map_or(value, |m| value.max(m))
+}
+
 fn resolve4(values: [Length; 4], cb: i32) -> [Option<i32>; 4] {
     values.map(|l| l.resolve(cb))
 }
@@ -769,7 +781,12 @@ fn layout_block(
     let mut ml = margin[3];
     let mut mr = margin[1];
     let edges = padding.left + padding.right + border.left + border.right;
-    let width = match style.width.resolve(cb) {
+    let specified = style.width.resolve(cb);
+    let stretched = (cb - ml.unwrap_or(0) - mr.unwrap_or(0) - edges).max(0);
+    let wanted = specified.unwrap_or(stretched);
+    let limited = limit(&style, 0, wanted, cb);
+    // A `min-width` / `max-width` that bites behaves like a given width.
+    let width = match (specified.is_some() || limited != wanted).then_some(limited) {
         Some(w) => {
             let free = cb - w - edges;
             match (ml, mr) {
@@ -783,7 +800,7 @@ fn layout_block(
             }
             w
         }
-        None => (cb - ml.unwrap_or(0) - mr.unwrap_or(0) - edges).max(0),
+        None => stretched,
     };
     let margin = Edges {
         top: margin[0].unwrap_or(0),
@@ -958,10 +975,11 @@ fn layout_block(
         }
         cursor + prev_margin - cy
     };
-    lb.content.h = match style.height {
+    let height = match style.height {
         Length::Px(h) => h,
         _ => auto_height.max(0),
     };
+    lb.content.h = limit(&style, 1, height, cb);
     if style.clips && auto_height > lb.content.h {
         // Hidden overflow: the content keeps its layout (links, scroll) and
         // the painter clips it to the padding box.

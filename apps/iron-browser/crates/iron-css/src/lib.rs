@@ -1471,6 +1471,12 @@ pub struct ComputedStyle {
     /// `box-shadow` (one outer shadow; `None` when there is none).
     pub shadow: Option<BoxShadow>,
     pub gradient: Option<Gradient>,
+    /// `min-width`, `min-height`; `auto` when unset.
+    pub min_size: [Length; 2],
+    /// `max-width`, `max-height`; `auto` means `none`.
+    pub max_size: [Length; 2],
+    /// Flex `order`.
+    pub order: i32,
     /// `transform: translate()`; percentages are of the box itself.
     pub translate: [Length; 2],
     /// `transform: scale()` in thousandths.
@@ -1549,6 +1555,9 @@ impl ComputedStyle {
         object_fit: ObjectFit::Fill,
         shadow: None,
         gradient: None,
+        min_size: [Length::Auto; 2],
+        max_size: [Length::Auto; 2],
+        order: 0,
         translate: [Length::Px(0); 2],
         scale: [1000; 2],
         grid_container: false,
@@ -2076,6 +2085,26 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                 };
             }
         }
+        "min-width" | "min-height" | "max-width" | "max-height" => {
+            let parsed = if lower == "none" {
+                Some(Length::Auto)
+            } else {
+                parse_length(value, em, true).filter(|l| !matches!(l, Length::Px(px) if *px < 0))
+            };
+            if let Some(l) = parsed {
+                let axis = usize::from(name.ends_with("height"));
+                if name.starts_with("min") {
+                    style.min_size[axis] = l;
+                } else {
+                    style.max_size[axis] = l;
+                }
+            }
+        }
+        "order" => {
+            if let Ok(n) = lower.trim().parse() {
+                style.order = n;
+            }
+        }
         "width" | "height" => {
             if let Some(l) = parse_length(value, em, true) {
                 let l = match l {
@@ -2258,6 +2287,11 @@ fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, name: &str) 
         "width" => style.width = source.width,
         "border-radius" => style.radius = source.radius,
         "height" => style.height = source.height,
+        "min-width" => style.min_size[0] = source.min_size[0],
+        "min-height" => style.min_size[1] = source.min_size[1],
+        "max-width" => style.max_size[0] = source.max_size[0],
+        "max-height" => style.max_size[1] = source.max_size[1],
+        "order" => style.order = source.order,
         "margin" => style.margin = source.margin,
         "padding" => style.padding = source.padding,
         "border" => style.border = source.border,
