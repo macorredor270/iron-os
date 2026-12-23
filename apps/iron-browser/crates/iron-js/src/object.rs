@@ -203,11 +203,7 @@ fn to_string(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
         Some(Object::Array(_)) => "Array",
         Some(Object::Date { .. }) => "Date",
         Some(Object::RegExp { .. }) => "RegExp",
-        Some(Object::Proxy { target, .. })
-            if matches!(heap.get(*target), Some(Object::Array(_))) =>
-        {
-            "Array"
-        }
+        Some(Object::Proxy { .. }) if heap.is_array_or_proxy(id) => "Array",
         _ if heap.is_error(id) => "Error",
         _ => match heap.primitive_of(id) {
             Some(Value::Str(_)) => "String",
