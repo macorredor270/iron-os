@@ -639,6 +639,7 @@ impl Keyboard {
         let released = code & 0x80 != 0;
         let make = code & 0x7f;
         if extended {
+            let logo = self.logo;
             match make {
                 0x38 => self.alt_gr = !released,
                 0x1d => self.ctrl = !released,
@@ -655,6 +656,13 @@ impl Keyboard {
                 0x1c => self.push(b"\r"),
                 0x35 => self.push(b"/"),
                 _ => {}
+            }
+            // Super alone is reported too (`code` 0), for Super+drag.
+            if (logo == 0) != (self.logo == 0) && CHORDS.load(core::sync::atomic::Ordering::Relaxed)
+            {
+                self.push(b"\x1b[");
+                self.push(&[if self.logo != 0 { b'4' } else { b'0' }]);
+                self.push(b";0u");
             }
             return;
         }
@@ -751,6 +759,19 @@ mod tests {
     extern crate std;
     use std::string::String;
     use std::vec::Vec;
+
+    #[test]
+    fn super_chords_are_reported_only_with_the_screen_open() {
+        use core::sync::atomic::Ordering;
+        // Super down, Shift down, "1", Shift up, Super up.
+        let codes = [0xe0, 0x5b, 0x2a, 0x02, 0x82, 0xaa, 0xe0, 0xdb];
+        let mut keyboard = Keyboard::new(Layout::Us);
+        assert_eq!(typed(&mut keyboard, &codes), "!");
+        CHORDS.store(true, Ordering::Relaxed);
+        let reported = typed(&mut keyboard, &codes);
+        CHORDS.store(false, Ordering::Relaxed);
+        assert_eq!(reported, "\x1b[4;0u\x1b[5;49u\x1b[0;0u");
+    }
 
     fn typed(keyboard: &mut Keyboard, codes: &[u8]) -> String {
         for &code in codes {
