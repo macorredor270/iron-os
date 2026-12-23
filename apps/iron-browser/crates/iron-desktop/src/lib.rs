@@ -43,7 +43,7 @@ pub const TITLE_H: i32 = 24;
 /// Terminal character cell (IRON font at scale 2).
 pub const CELL_W: i32 = 12;
 pub const CELL_H: i32 = 20;
-const TERM_PAD: i32 = 4;
+const TERM_PAD: i32 = GAP_M;
 const TEXT_SCALE: i32 = 2;
 /// Size of the pointer drawn by `gui::draw_pointer`.
 const POINTER_W: i32 = 12;
@@ -64,11 +64,12 @@ const CLIPBOARD_MAX: usize = 16 * 1024;
 /// How long a notification stays, and how many show.
 const NOTICE_MS: u64 = 5000;
 const NOTICES: usize = 4;
-const NOTICE_W: i32 = 360;
+const NOTICE_W: i32 = 640;
 const NOTICE_H: i32 = 32;
-/// The spacing scale.
+/// The spacing scale: every pad and gap is one of these.
 const GAP_S: i32 = 4;
 const GAP_M: i32 = 8;
+const GAP_L: i32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -326,7 +327,12 @@ impl Window {
         selection: Option<((usize, usize), (usize, usize))>,
     ) {
         let (r, b, theme) = (self.rect, cfg.border, &cfg.theme);
-        let edge = if focused { theme.accent } else { theme.muted };
+        // Unfocused borders fade so that the focused one stands out.
+        let edge = if focused {
+            theme.accent
+        } else {
+            mix(theme.muted, theme.background)
+        };
         for e in edges(r, b) {
             damage::fill(c, clip, e, edge);
         }
@@ -339,10 +345,10 @@ impl Window {
         damage::fill(c, clip, bar, theme.surface);
         let fg = if focused { theme.text } else { theme.muted };
         if damage::intersect(bar, clip).is_some() {
-            let max = ((r.w - 2 * TITLE_H - 16) / CELL_W).max(1) as usize;
+            let max = ((r.w - 2 * TITLE_H - GAP_L) / CELL_W).max(1) as usize;
             let y = r.y + b + 2;
             c.draw_text(
-                r.x + b + 8,
+                r.x + b + GAP_M,
                 y,
                 &shorten(&self.title, max),
                 fg,
@@ -375,13 +381,33 @@ impl Window {
                 h: CELL_H,
                 ..cr
             };
-            damage::fill(c, inside, line, theme.surface);
+            damage::fill(c, inside, line, theme.accent);
         }
+        // Lines above a list: where it is, then what the keys do.
+        let header = match self.content {
+            Content::Files(_) => files::HEADER,
+            Content::Settings(_) => settings::HEADER,
+            _ => 0,
+        };
+        let cols = ((cr.w - 2 * TERM_PAD) / CELL_W).max(1) as usize;
         c.paint(&[DisplayItem::Clip { rect: inside }]);
         for (i, row) in self.rows.iter().enumerate() {
             let y = cr.y + TERM_PAD + i as i32 * CELL_H;
             if y < inside.y + inside.h && y + CELL_H > inside.y {
-                c.draw_text(cr.x + TERM_PAD, y, row, theme.text, TEXT_SCALE, false);
+                let chosen = files && self.cursor.is_some_and(|(_, at)| at == i);
+                let fg = if chosen {
+                    theme.background
+                } else if header > 0 && i == header - 1 {
+                    theme.muted
+                } else {
+                    theme.text
+                };
+                let x = cr.x + TERM_PAD;
+                if files {
+                    c.draw_text(x, y, &shorten(row, cols), fg, TEXT_SCALE, false);
+                } else {
+                    c.draw_text(x, y, row, fg, TEXT_SCALE, false);
+                }
             }
         }
         if let Some((from, to)) = selection {
@@ -508,6 +534,17 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
+/// Halfway between two colors.
+fn mix(a: Color, b: Color) -> Color {
+    let half = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) / 2) as u8;
+    Color {
+        r: half(a.r, b.r),
+        g: half(a.g, b.g),
+        b: half(a.b, b.b),
+        ..a
+    }
+}
+
 fn edges(r: Rect, t: i32) -> [Rect; 4] {
     [
         Rect { h: t, ..r },
@@ -534,8 +571,8 @@ fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return String::from(text);
     }
-    let mut s: String = text.chars().take(max.saturating_sub(1)).collect();
-    s.push('…');
+    let mut s: String = text.chars().take(max.saturating_sub(2)).collect();
+    s.push_str("..");
     s
 }
 
@@ -646,10 +683,12 @@ impl Desktop {
     }
 
     fn notices_rect(&self) -> Rect {
+        let w = NOTICE_W.min(self.width - 2 * GAP_L);
         Rect {
-            x: self.width - NOTICE_W - GAP_M,
-            y: self.area().y + GAP_M,
-            w: NOTICE_W,
+            x: self.width - w - GAP_L,
+            // Below the title bar of a tiled window.
+            y: self.area().y + TITLE_H + GAP_L,
+            w,
             h: NOTICES as i32 * (NOTICE_H + GAP_S),
         }
     }
@@ -910,7 +949,8 @@ impl Desktop {
     }
 
     fn popup_rect(&self) -> Rect {
-        let h = (popup::ROWS as i32 + 1) * MENU_ROW + 16;
+        let rows = self.popup.as_ref().map_or(popup::ROWS, Popup::rows);
+        let h = (rows as i32 + 1) * MENU_ROW + GAP_L;
         Rect {
             x: (self.width - POPUP_W) / 2,
             y: (self.height - h) / 2,
@@ -1542,22 +1582,22 @@ impl Desktop {
             items.push((rect, item, label));
             *x += w + gap;
         };
-        let button = |label: &str| text_width(label) + 16;
+        let button = |label: &str| text_width(label) + GAP_L;
         for module in modules {
             match module {
                 Module::Menu => push(
                     &mut x,
-                    logo::WIDTH as i32 + 16,
+                    logo::WIDTH as i32 + GAP_L,
                     BarItem::Menu,
                     String::new(),
-                    6,
+                    GAP_S,
                 ),
                 Module::Workspaces => {
                     for n in 0..WORKSPACES {
                         let label = format!("{}", n + 1);
-                        push(&mut x, button(&label), BarItem::Workspace(n), label, 2);
+                        push(&mut x, button(&label), BarItem::Workspace(n), label, 0);
                     }
-                    x += 4;
+                    x += GAP_S;
                 }
                 Module::Windows => {
                     let mut list: Vec<&Window> = self
@@ -1567,36 +1607,41 @@ impl Desktop {
                         .collect();
                     list.sort_by_key(|w| w.id);
                     let end = x + room;
+                    let boxes = if taskbar { 2 * 22 } else { 0 };
+                    // Shorter titles before a window drops off the bar.
+                    let each = room / (list.len() as i32).max(1);
+                    let fit = (each - boxes - GAP_L - GAP_S) / text_width("x");
+                    let chars = fit.clamp(4, 12) as usize;
                     for w in list {
-                        let label = shorten(&w.title, 12);
-                        let boxes = if taskbar { 2 * 22 } else { 0 };
+                        let label = shorten(&w.title, chars);
                         if x + button(&label) + boxes > end {
                             break;
                         }
-                        let gap = if taskbar { 0 } else { 6 };
+                        let gap = if taskbar { 0 } else { GAP_S };
                         push(&mut x, button(&label), BarItem::Window(w.id), label, gap);
                         if taskbar {
                             let mark = String::from("_");
                             push(&mut x, 22, BarItem::Minimize(w.id), mark, 0);
-                            push(&mut x, 22, BarItem::Close(w.id), String::from("x"), 6);
+                            push(&mut x, 22, BarItem::Close(w.id), String::from("x"), GAP_S);
                         }
                     }
                 }
                 Module::Clock if !self.clock.is_empty() => {
                     let label = self.clock.clone();
-                    push(&mut x, button(&label), BarItem::Clock, label, 6);
+                    push(&mut x, button(&label), BarItem::Clock, label, GAP_S);
                 }
                 Module::Power => {
                     let label = String::from("Salir");
-                    push(&mut x, button(&label), BarItem::Exit, label, 6);
+                    push(&mut x, button(&label), BarItem::Exit, label, GAP_S);
                 }
                 Module::Cpu if self.cpu.is_some() => {
-                    let label = format!("CPU {:>3}%", self.cpu.unwrap_or(0));
-                    push(&mut x, button(&label), BarItem::Cpu, label, 6);
+                    // Fixed width: the bar does not move with the value.
+                    let label = format!("CPU {}%", self.cpu.unwrap_or(0));
+                    push(&mut x, button("CPU 100%"), BarItem::Cpu, label, GAP_S);
                 }
                 Module::Memory if self.memory.is_some() => {
-                    let label = format!("RAM {:>3}%", self.memory.unwrap_or(0));
-                    push(&mut x, button(&label), BarItem::Memory, label, 6);
+                    let label = format!("RAM {}%", self.memory.unwrap_or(0));
+                    push(&mut x, button("RAM 100%"), BarItem::Memory, label, GAP_S);
                 }
                 // No data to show (see `Module`).
                 Module::Clock | Module::Cpu | Module::Memory | Module::Network => {}
@@ -1614,7 +1659,7 @@ impl Desktop {
                 .iter()
                 .map(|g| self.group(g, rect, taskbar, 0).1)
                 .sum();
-            let mut room = (rect.w - fixed - 32).max(0);
+            let mut room = (rect.w - fixed - 2 * GAP_L).max(0);
             let mut placed = groups.map(|g| {
                 let group = self.group(g, rect, taskbar, room);
                 if g.contains(&Module::Windows) {
@@ -1624,9 +1669,9 @@ impl Desktop {
             });
             let [left, center, right] = &placed;
             let starts = [
-                8,
-                ((rect.w - center.1) / 2).max(left.1 + 16),
-                rect.w - right.1 - 2,
+                GAP_M,
+                ((rect.w - center.1) / 2).max(left.1 + GAP_L),
+                rect.w - right.1 - GAP_S,
             ];
             for ((items, _), start) in placed.iter_mut().zip(starts) {
                 for item in items.iter_mut() {
@@ -2120,7 +2165,7 @@ impl Desktop {
         let theme = &self.config.theme;
         let c = &mut self.frame;
         damage::fill(c, clip, r, theme.surface);
-        for e in edges(r, 1) {
+        for e in edges(r, 2) {
             damage::fill(c, clip, e, theme.accent);
         }
         let marks = [
@@ -2139,8 +2184,15 @@ impl Desktop {
                     damage::fill(c, clip, e, theme.text);
                 }
             }
-            icons::draw(c, clip, icon, r.x + 12, y + 4, theme.accent);
-            c.draw_text(r.x + 32, y, label, theme.text, TEXT_SCALE, false);
+            icons::draw(c, clip, icon, r.x + GAP_L, y + GAP_S, theme.accent);
+            c.draw_text(
+                r.x + 2 * GAP_L + GAP_S,
+                y,
+                label,
+                theme.text,
+                TEXT_SCALE,
+                false,
+            );
         }
     }
 
@@ -2159,22 +2211,36 @@ impl Desktop {
         for e in edges(r, 2) {
             damage::fill(c, clip, e, theme.accent);
         }
-        let max = ((r.w - 32) / CELL_W) as usize;
-        c.draw_text(r.x + 16, r.y + 12, &title, theme.text, TEXT_SCALE, true);
+        let max = ((r.w - 2 * GAP_L) / CELL_W) as usize;
+        c.draw_text(
+            r.x + GAP_L,
+            r.y + GAP_M + GAP_S,
+            &title,
+            theme.text,
+            TEXT_SCALE,
+            true,
+        );
         for (i, label) in rows.iter().enumerate() {
             let y = r.y + 8 + (i as i32 + 1) * MENU_ROW;
             let mut fg = theme.text;
             if i == selected {
                 let line = Rect {
-                    x: r.x + 8,
+                    x: r.x + GAP_M,
                     y,
-                    w: r.w - 16,
+                    w: r.w - GAP_L,
                     h: MENU_ROW,
                 };
                 damage::fill(c, clip, line, theme.accent);
                 fg = theme.background;
             }
-            c.draw_text(r.x + 16, y + 4, &shorten(label, max), fg, TEXT_SCALE, false);
+            c.draw_text(
+                r.x + GAP_L,
+                y + GAP_S,
+                &shorten(label, max),
+                fg,
+                TEXT_SCALE,
+                false,
+            );
         }
     }
 

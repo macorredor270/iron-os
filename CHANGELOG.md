@@ -4,6 +4,17 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+### Desktop: look (rendered on the host only)
+
+- `cargo run --example shots -p iron-desktop` draws the desktop at 1920x1080
+  and 1024x768 into `build/desktop-shots/` with made-up data.
+- Fixed from those pictures: text against window borders, clipped
+  notifications and missing ellipsis glyph, window buttons dropping off a
+  narrow bar, faint list selection, oversized power menu, unfocused borders
+  competing with the focused one.
+- One spacing scale (4, 8, 16). Default palette text contrast is 5.4:1 or more;
+  custom themes are not checked.
+
 ### Desktop: settings, notifications, clipboard (compiled only, never run)
 
 - Settings window (Super+,): bar type, gap, corner radius, theme colours,

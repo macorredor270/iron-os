@@ -226,9 +226,9 @@ impl Files {
                 "¿Borrar {}? (s/n)",
                 self.entries.get(self.selected).map_or("", |e| &e.name)
             ),
-            Mode::Browse if self.loading => format!("Cargando… {}", self.entries.len()),
+            Mode::Browse if self.loading => format!("Cargando.. {}", self.entries.len()),
             Mode::Browse if !self.message.is_empty() => self.message.clone(),
-            Mode::Browse => String::from("Intro abrir · n carpeta · r nombre · d borrar"),
+            Mode::Browse => String::from("Intro abre·n nueva·r nombre·d borra"),
         };
         let mut out = alloc::vec![self.path.clone(), help];
         out.extend(

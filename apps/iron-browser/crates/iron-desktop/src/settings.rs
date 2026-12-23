@@ -42,7 +42,7 @@ const ROWS: &[(&str, &str, Kind, &str)] = &[
 ];
 
 /// Lines above the list.
-const HEADER: usize = 1;
+pub const HEADER: usize = 1;
 
 #[derive(Default)]
 pub struct Settings {
