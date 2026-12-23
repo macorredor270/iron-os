@@ -67,7 +67,15 @@ fresh_disk ext4
 printf 'x' > "$WORK/one"
 debugfs -w -R "write $WORK/one /huge" "$DISK" >/dev/null 2>&1
 debugfs -w -R "set_inode_field /huge size 0x7fffffffffff" "$DISK" >/dev/null 2>&1
-reject "inode size larger than the volume"
+reject "inode size beyond the format limit"
+
+# A sparse file longer than the volume is valid and must still mount.
+fresh_disk ext4
+debugfs -w -R "write $WORK/one /sparse" "$DISK" >/dev/null 2>&1
+debugfs -w -R "set_inode_field /sparse size 20971520" "$DISK" >/dev/null 2>&1
+boot mount-ext2
+grep -aqF '[OK] ext2 imported' "$LOG" || fail "sparse file larger than the volume was rejected"
+echo "PASS: sparse file larger than the volume"
 
 for field in "log_block_size 20" "blocks_per_group 0" "blocks_per_group 1000000" \
     "inodes_per_group 0" "inodes_per_group 1000000" "first_data_block 500000" "blocks_count 4000000000"; do
