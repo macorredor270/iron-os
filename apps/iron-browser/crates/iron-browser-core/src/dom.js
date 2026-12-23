@@ -764,11 +764,8 @@
     set adoptedStyleSheets(sheets) {
       sheets = Array.from(sheets);
       var home = this === document ? document.head || document.documentElement : this;
-      this.adoptedStyleSheets.forEach(function (sheet) {
-        if (sheets.indexOf(sheet) < 0) dom.remove.call(sheet.$owner);
-      });
-      // shortcut: a sheet lives in one tree; its rules reach the whole page.
-      sheets.forEach(function (sheet) { if (!sheet.$owner.isConnected) dom.insert.call(home, sheet.$owner, null); });
+      dom.adopt.call(home);
+      sheets.forEach(function (sheet) { dom.adopt.call(home, sheet.$owner); });
       this.$adopted = sheets;
     }
   };

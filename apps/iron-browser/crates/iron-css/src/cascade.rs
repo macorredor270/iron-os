@@ -16,7 +16,7 @@ use crate::color::Color;
 use crate::hints::presentational_hints;
 use crate::media::Environment;
 use crate::selector::{Compound, PseudoClass, PseudoElement, Selector, Specificity};
-use crate::sheet::{Declaration, Rule, SHEET_END, Stylesheet, parse_declarations};
+use crate::sheet::{Declaration, Rule, SHEET_END, SHEET_TREES, Stylesheet, parse_declarations};
 use crate::style::{ComputedStyle, Container, Style};
 use crate::syntax::{call, find_top, is_ident_char, split_outside, step, string};
 use crate::values::{Units, expand_calc, expand_units, find_math};
@@ -103,8 +103,9 @@ enum Level {
     UserAgentImportant,
 }
 
-/// Level, layer, specificity and position: later ones win.
-type Rank = (Level, u32, Specificity, usize);
+/// Level, how far outside the element's shadow tree, layer, specificity and
+/// position: later ones win.
+type Rank = (Level, u8, u32, Specificity, usize);
 type Matched<'a> = Vec<(Rank, &'a Declaration)>;
 
 /// Whether `<meta name="color-scheme">` offers only the dark scheme; the CSS
@@ -125,22 +126,61 @@ fn meta_dark(doc: &Document) -> bool {
         })
 }
 
+/// The attribute of a `<style>` that stands for a constructed sheet: the
+/// number of the node with its text.
+pub const ADOPTS: &str = "iron-adopts";
+
 /// Text of every `<style>` element, in document order, and of `<link>`, where
-/// the browser puts the sheet it downloaded.
+/// the browser puts the sheet it downloaded. Those of shadow trees come last,
+/// each once, however many trees use it.
 pub fn collect_author_css(doc: &Document) -> String {
     let mut css = String::new();
+    // shortcut: trees that share two sheets in a different order get them in
+    // the order of the first one.
+    let mut shared: Vec<(Vec<u32>, String)> = Vec::new();
+    let mut by_source: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut by_text: BTreeMap<String, usize> = BTreeMap::new();
     for node in doc.descendants(Document::ROOT) {
-        if !doc
+        let Some(element) = doc
             .element(node)
-            .is_some_and(|e| matches!(e.tag.as_str(), "style" | "link"))
-        {
+            .filter(|e| matches!(e.tag.as_str(), "style" | "link"))
+        else {
+            continue;
+        };
+        let source = element
+            .attr(ADOPTS)
+            .and_then(|n| n.parse().ok())
+            .filter(|&n| n < doc.len())
+            .map_or(node, NodeId);
+        let text = || {
+            let texts = doc.children(source).iter();
+            texts.filter_map(|&child| match &doc.node(child).kind {
+                NodeKind::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+        };
+        let tree = doc.tree(node);
+        if tree == 0 {
+            css.extend(text());
+            css.push(SHEET_END);
             continue;
         }
-        for &child in doc.children(node) {
-            if let NodeKind::Text(t) = &doc.node(child).kind {
-                css.push_str(t);
-            }
+        let at = *by_source.entry(source).or_insert_with(|| {
+            let text: String = text().collect();
+            *by_text.entry(text.clone()).or_insert_with(|| {
+                shared.push((Vec::new(), text));
+                shared.len() - 1
+            })
+        });
+        shared[at].0.push(tree);
+    }
+    for (trees, text) in shared {
+        css.push(SHEET_TREES);
+        for tree in trees {
+            css.push_str(&format!("{tree},"));
         }
+        css.push(SHEET_TREES);
+        css.push_str(&text);
         css.push(SHEET_END);
     }
     css
@@ -173,7 +213,7 @@ fn parse_content(value: &str, element: &ElementData) -> Option<String> {
     Some(out)
 }
 
-/// (0, id), (1, class), (2, tag) or (3, attribute name).
+/// (0, id), (1, class), (2, tag), (3, attribute name) or (4, "") for a host.
 type Key<'a> = (u8, &'a str);
 
 /// Finds what an element must have for `compound` to match it: at least one
@@ -191,8 +231,18 @@ fn keys<'a>(compound: &'a Compound, out: &mut Vec<Key<'a>>) -> bool {
         out.push((3, attribute.name()));
     } else {
         return compound.pseudos.iter().any(|pseudo| {
-            let PseudoClass::Is { any, .. } = pseudo else {
-                return false;
+            let any: &[Selector] = match pseudo {
+                PseudoClass::Is { any, .. } => any,
+                PseudoClass::Slotted(any) => any,
+                PseudoClass::Host(_) | PseudoClass::HostContext(_) => {
+                    out.push((4, ""));
+                    return true;
+                }
+                PseudoClass::Part(_) => {
+                    out.push((3, "part"));
+                    return true;
+                }
+                _ => return false,
             };
             let start = out.len();
             let all = any
@@ -258,13 +308,14 @@ impl<'a> RuleIndex<'a> {
     }
 
     /// The selectors `element` could match, in rule order.
-    fn candidates(&self, element: &ElementData) -> Vec<(u32, u32)> {
+    fn candidates(&self, element: &ElementData, host: bool) -> Vec<(u32, u32)> {
         let mut out = self.anything.clone();
         // SVG names have capitals; the index is in lower case.
         let tag = element.tag.to_ascii_lowercase();
         let keys = (element.id().map(|id| (0, id)).into_iter())
             .chain(element.classes().map(|class| (1, class)))
             .chain(core::iter::once((2, tag.as_str())))
+            .chain(host.then_some((4, "")))
             .chain(element.attributes.iter().map(|a| (3, a.name.as_str())));
         for key in keys {
             if let Some(bucket) = self.buckets.get(&key) {
@@ -446,7 +497,7 @@ impl Context<'_> {
             .iter()
             .filter(|(r, _)| match origin {
                 true => r.0 == Level::UserAgent,
-                false => (r.0, r.1) < (rank.0, rank.1),
+                false => (r.0, r.1, r.2) < (rank.0, rank.1, rank.2),
             })
             .copied()
             .collect()
@@ -555,14 +606,14 @@ pub fn cascade_sized(
 
         let mut lists: [Matched; 3] = Default::default();
         let mut current = (None, true);
-        let mut best = [None::<Specificity>; 3];
-        let candidates = index.candidates(element);
+        let mut best = [None::<(u8, Specificity)>; 3];
+        let candidates = index.candidates(element, doc.hosted(node) != 0);
         // One more, past the end, to hand over the last rule.
         for (at, i) in candidates.into_iter().chain([(u32::MAX, 0)]) {
             if Some(at) != current.0 {
                 for (list, found) in lists.iter_mut().zip(core::mem::take(&mut best)) {
-                    if let (Some(specificity), Some(rule)) = (found, current.0) {
-                        add_rule(list, &index, rule as usize, specificity);
+                    if let (Some(weight), Some(rule)) = (found, current.0) {
+                        add_rule(list, &index, rule as usize, weight);
                     }
                 }
                 let Some((_, rule)) = index.rules.get(at as usize) else {
@@ -578,7 +629,8 @@ pub fn cascade_sized(
             if !current.1 {
                 continue;
             }
-            let selector: &Selector = &index.rules[at as usize].1.selectors[i as usize];
+            let (level, rule) = index.rules[at as usize];
+            let selector: &Selector = &rule.selectors[i as usize];
             let target = match selector.pseudo {
                 None => 0,
                 Some(PseudoElement::Before) => 1,
@@ -586,8 +638,23 @@ pub fn cascade_sized(
                 Some(PseudoElement::Other) => continue,
             };
             let specificity = selector.specificity();
-            if best[target] < Some(specificity) && selector.matches(doc, node) {
-                best[target] = Some(specificity);
+            if level == Level::UserAgent {
+                if best[target] < Some((1, specificity)) && selector.matches(doc, node) {
+                    best[target] = Some((1, specificity));
+                }
+                continue;
+            }
+            for (tree, outer) in selector.trees_reached(doc, node).into_iter().flatten() {
+                let from_there = match &rule.trees[..] {
+                    [] => tree == 0,
+                    trees => trees.binary_search(&tree).is_ok(),
+                };
+                if from_there
+                    && best[target] < Some((outer, specificity))
+                    && selector.matches_in(doc, node, tree)
+                {
+                    best[target] = Some((outer, specificity));
+                }
             }
         }
 
@@ -601,7 +668,7 @@ pub fn cascade_sized(
             false => (Level::Inline, d),
         }));
         for (i, (level, d)) in own.enumerate() {
-            matched.push(((level, u32::MAX, (0, 0, 0), index.rules.len() + i), d));
+            matched.push(((level, 1, u32::MAX, (0, 0, 0), index.rules.len() + i), d));
         }
         matched.sort_by_key(|(rank, _)| *rank);
 
@@ -660,17 +727,17 @@ fn add_rule<'a>(
     list: &mut Matched<'a>,
     index: &RuleIndex<'a>,
     at: usize,
-    specificity: Specificity,
+    (outer, specificity): (u8, Specificity),
 ) {
     let (level, rule) = index.rules[at];
     for d in &rule.declarations {
-        // Important declarations reverse the order of origins and layers.
-        let (level, layer) = match (level, d.important) {
-            (Level::UserAgent, true) => (Level::UserAgentImportant, 0),
-            (_, true) => (Level::AuthorImportant, u32::MAX - rule.layer),
-            (level, false) => (level, rule.layer),
+        // Important declarations reverse the order of origins, trees and layers.
+        let (level, outer, layer) = match (level, d.important) {
+            (Level::UserAgent, true) => (Level::UserAgentImportant, 1, 0),
+            (_, true) => (Level::AuthorImportant, 2 - outer, u32::MAX - rule.layer),
+            (level, false) => (level, outer, rule.layer),
         };
-        list.push(((level, layer, specificity, at), d));
+        list.push(((level, outer, layer, specificity, at), d));
     }
 }
 

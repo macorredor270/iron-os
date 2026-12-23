@@ -610,3 +610,29 @@ fn elements_that_no_rule_can_match_have_a_style() {
     let map = cascade(&d, &parse_stylesheet("b { color: red }"), &[]);
     assert!(map.get(ids[0]).is_some());
 }
+
+#[test]
+fn shadow_trees_keep_their_rules() {
+    let mut d = iron_html::parse(
+        "<style>p{color:#111} i{color:#777}</style><p>a</p><div><p>b</p><slot><i>c</i></slot></div>",
+    )
+    .unwrap();
+    let find = |d: &Document, tag: &str| -> Vec<NodeId> {
+        let all = d.descendants(Document::ROOT).into_iter();
+        all.filter(|&n| d.element(n).is_some_and(|e| e.tag == tag))
+            .collect()
+    };
+    let (p, host) = (find(&d, "p"), find(&d, "div")[0]);
+    let (slot, i) = (find(&d, "slot")[0], find(&d, "i")[0]);
+    d.set_hosted(host, 7);
+    d.set_tree(p[1], 7);
+    d.set_tree(slot, 7);
+    let css = "\u{2}7,\u{2}p{color:#222} :host{color:#333} ::slotted(i){color:#444;margin:5px}";
+    let css = alloc::format!("{}{css}", collect_author_css(&d));
+    let styles = cascade(&d, &Stylesheet::default(), &[parse_stylesheet(&css)]);
+    let red = |n| styles.get(n).unwrap().color.r;
+    assert_eq!([red(p[0]), red(p[1]), red(host)], [0x11, 0x22, 0x33]);
+    // The page's own rules win over `::slotted()`.
+    assert_eq!(red(i), 0x77);
+    assert_eq!(styles.get(i).unwrap().margin[0], Length::Px(5));
+}
