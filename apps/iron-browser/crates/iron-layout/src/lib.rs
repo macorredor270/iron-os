@@ -145,6 +145,8 @@ pub struct TextStyle {
     pub line_height: i32,
     /// The `<a href>` element this text belongs to, if any.
     pub link: Option<NodeId>,
+    /// Index plus one of the element whose `color` this is; 0 for none.
+    pub owner: u32,
 }
 
 impl TextStyle {
@@ -301,12 +303,14 @@ pub struct Layout {
 struct InlinePaint {
     background: Color,
     link: Option<NodeId>,
+    owner: u32,
 }
 
 impl InlinePaint {
     const NONE: InlinePaint = InlinePaint {
         background: Color::TRANSPARENT,
         link: None,
+        owner: 0,
     };
 }
 
@@ -327,9 +331,13 @@ enum Inline {
         fill: Color,
         open: bool,
         anchor: Option<NodeId>,
+        /// Top and bottom border of the element, on its marker.
+        rules: Option<[(i32, Color); 2]>,
         style: Style,
         paint: InlinePaint,
     },
+    /// A float met after text: it goes beside the current line if it fits.
+    Float(NodeId, usize),
     /// A loaded `<img>`: its natural size and its own style (CSS size).
     Image {
         node: NodeId,
@@ -425,7 +433,10 @@ fn collect_inline(
         NodeKind::Text(t) => out.push(Inline::Text {
             text: t.clone(),
             style: Rc::clone(parent_style),
-            paint,
+            paint: InlinePaint {
+                owner: doc.parent(node).map_or(0, |p| p.0 as u32 + 1),
+                ..paint
+            },
         }),
         NodeKind::Element(e) => {
             let Some(style) = styles.get(node) else {
@@ -436,6 +447,10 @@ fn collect_inline(
             }
             if style.out_of_flow() {
                 push_pending(ctx, node, None);
+                return;
+            }
+            if style.float.is_some() {
+                out.push(Inline::Float(node, 1));
                 return;
             }
             if e.tag == "br" {
@@ -472,6 +487,7 @@ fn collect_inline(
                 } else {
                     paint.link
                 },
+                owner: node.0 as u32 + 1,
             };
             let anchor = (style.position != Position::Static).then_some(node);
             // Outermost first: margin, border, padding.
@@ -486,30 +502,61 @@ fn collect_inline(
                     (px(style.padding[side]).max(0), style.background),
                 ]
             };
-            let space = |(width, fill): (i32, Color), open, anchor| Inline::Space {
+            let color = |side: usize| style.border[side].color.unwrap_or(style.color);
+            let rule = |side: usize| (style.border[side].used_width(), color(side));
+            let rules = (rule(0).0 > 0 || rule(2).0 > 0).then(|| [rule(0), rule(2)]);
+            let space = |(width, fill): (i32, Color), open, anchor, rules| Inline::Space {
                 width,
                 fill,
                 open,
                 anchor,
+                rules,
                 style: Rc::clone(style),
                 paint,
             };
-            if anchor.is_some() {
-                out.push(space((0, Color::TRANSPARENT), true, anchor));
+            // In the monospace grid a side takes whole character cells, so
+            // that text mode keeps its columns.
+            let snap = |side: [(i32, Color); 3]| {
+                let cell = text_style(style, paint, ctx.face).space().max(1);
+                let total: i32 = side.iter().map(|e| e.0).sum();
+                match ctx.face {
+                    Face::Mono => (total + cell / 2).div_euclid(cell) * cell - total,
+                    Face::Sans => 0,
+                }
+            };
+            let marked = anchor.is_some() || rules.is_some();
+            let [margin, border, padding] = edges(3);
+            let extra = snap([margin, border, padding]);
+            if margin.0 != 0 {
+                out.push(space(margin, true, None, None));
             }
-            for edge in edges(3).into_iter().filter(|e| e.0 != 0) {
-                out.push(space(edge, true, None));
+            if marked {
+                out.push(space((0, Color::TRANSPARENT), true, anchor, rules));
+            }
+            for edge in [border, padding].into_iter().filter(|e| e.0 != 0) {
+                out.push(space(edge, true, None, None));
+            }
+            if extra != 0 {
+                out.push(space((extra, Color::TRANSPARENT), true, None, None));
             }
             push_generated(ctx, node, false, paint, out);
             for &child in doc.children(node) {
                 collect_inline(ctx, child, style, paint, out);
             }
             push_generated(ctx, node, true, paint, out);
-            for edge in edges(1).into_iter().rev().filter(|e| e.0 != 0) {
-                out.push(space(edge, false, None));
+            let [margin, border, padding] = edges(1);
+            let extra = snap([margin, border, padding]);
+            if extra != 0 {
+                out.push(space((extra, Color::TRANSPARENT), false, None, None));
             }
-            if anchor.is_some() {
-                out.push(space((0, Color::TRANSPARENT), false, anchor));
+            for edge in [padding, border].into_iter().filter(|e| e.0 != 0) {
+                out.push(space(edge, false, None, None));
+            }
+            if marked {
+                out.push(space((0, Color::TRANSPARENT), false, anchor, rules));
+            }
+            if margin.0 != 0 {
+                out.push(space(margin, false, None, None));
             }
         }
         _ => {}
@@ -562,7 +609,7 @@ fn push_generated(
         if !style.background.is_transparent() {
             paint.background = style.background;
         }
-        *own = paint;
+        *own = InlinePaint { owner: 0, ..paint };
     }
     out.append(&mut items);
     if block && !after {
@@ -577,6 +624,7 @@ fn is_collapsible_whitespace(items: &[Inline]) -> bool {
         }
         Inline::Break(_)
         | Inline::Space { .. }
+        | Inline::Float(..)
         | Inline::Image { .. }
         | Inline::Atomic { .. }
         | Inline::Box { .. } => false,
@@ -596,6 +644,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         run.clear();
     };
     let paint = InlinePaint {
+        owner: 0,
         background: Color::TRANSPARENT,
         link: link_of(ctx, node),
     };
@@ -621,6 +670,15 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
             } else {
                 push_pending(ctx, child, None);
             }
+            continue;
+        }
+        if styles
+            .get(child)
+            .is_some_and(|s| s.float.is_some() && s.display != Display::None)
+            && !run.is_empty()
+            && !is_collapsible_whitespace(&run)
+        {
+            run.push(Inline::Float(child, depth + 1));
             continue;
         }
         let block = styles
@@ -887,7 +945,9 @@ fn definite(style: Style, parent: Option<i32>) -> Style {
         return style;
     };
     let px = |l: Length| match l {
-        Length::Percent(_) | Length::Calc(..) => l.resolve(parent).map_or(l, Length::Px),
+        Length::Percent(_) | Length::Calc(..) | Length::Math(_) => {
+            l.resolve(parent).map_or(l, Length::Px)
+        }
         l => l,
     };
     restyle(&style, |new| {
@@ -957,6 +1017,23 @@ fn floats_bottom(ctx: &Ctx<'_>, clear: u8) -> Option<i32> {
         .filter(|f| clear & (1 << u8::from(f.1)) != 0)
         .map(|f| f.0.y + f.0.h)
         .max()
+}
+
+/// The part of the content box from `x` that no float below `top` covers.
+// shortcut: counts every float still open below `top`, not only those level
+// with the box.
+fn beside_floats(ctx: &Ctx<'_>, x: i32, width: i32, top: i32) -> (i32, i32) {
+    let floats = ctx.floats.borrow();
+    floats
+        .iter()
+        .filter(|f| f.0.y + f.0.h > top)
+        .fold((0, width), |(lo, hi), &(f, right)| {
+            if right {
+                (lo, hi.min(f.x - x))
+            } else {
+                (lo.max(f.x + f.w - x), hi)
+            }
+        })
 }
 
 /// [`layout_cached`] with the floats of outside boxes set aside when they
@@ -1147,7 +1224,7 @@ fn layout_fresh(
     } else if let Some(el) = flex_root {
         layout_flex(ctx, el, &mut lb, depth)
     } else if let Some(items) = inline_items {
-        let (mut lines, h, mut boxes, anchors) =
+        let (mut lines, h, mut boxes, anchors, floats) =
             layout_inline(ctx, items, &style, (cx, cy), width, depth);
         for line in &mut lines {
             line.rect.x += cx;
@@ -1169,6 +1246,12 @@ fn layout_fresh(
         }
         lb.lines = lines;
         lb.children.append(&mut boxes);
+        ctx.floats.borrow_mut().extend(
+            floats
+                .iter()
+                .map(|b| (b.margin_box(), b.style.float == Some(TextAlign::Right))),
+        );
+        lb.children.extend(floats);
         for (anchor, mut rect) in anchors {
             rect.x += cx;
             rect.y += cy;
@@ -1210,17 +1293,35 @@ fn layout_fresh(
                 lb.children.extend(boxes);
                 continue;
             }
+            let (mut at_x, mut room) = (cx, width);
             if let Child::Block(id, _) = child
                 && let Some(s) = ctx.styles.get(*id)
             {
-                // `clear`, and boxes too rigid to narrow beside a float.
-                let own =
-                    s.flex_container || s.grid_container || s.clips || s.display == Display::Table;
-                if let Some(bottom) = floats_bottom(ctx, if own { 3 } else { s.clear })
-                    && bottom > cursor + prev_margin.max(0)
+                // `clear`; a box with its own formatting context narrows to
+                // fit beside floats, and drops below them if it cannot.
+                let mut top = cursor + prev_margin.max(0);
+                if let Some(bottom) = floats_bottom(ctx, s.clear)
+                    && bottom > top
                 {
-                    cursor = bottom.min(MAX_HEIGHT);
-                    prev_margin = 0;
+                    (cursor, prev_margin, top) = (bottom.min(MAX_HEIGHT), 0, bottom);
+                }
+                if (s.flex_container || s.grid_container || s.clips || s.display == Display::Table)
+                    && let Some(bottom) = floats_bottom(ctx, 3)
+                    && bottom > top
+                {
+                    let (lo, hi) = beside_floats(ctx, cx, width, top);
+                    let need = match s.width.resolve(width) {
+                        Some(w) => w + edges_of(s, width).0,
+                        None => {
+                            let content = BlockContent::Element(*id);
+                            content_widths(ctx, Some(*id), Rc::clone(s), content, depth + 1).0
+                        }
+                    };
+                    if need <= hi - lo {
+                        (at_x, room) = (cx + lo, hi - lo);
+                    } else {
+                        (cursor, prev_margin) = (bottom.min(MAX_HEIGHT), 0);
+                    }
                 }
             }
             let child_box = match child {
@@ -1249,9 +1350,9 @@ fn layout_fresh(
                         Some(*id),
                         s,
                         BlockContent::Element(*id),
-                        cx,
+                        at_x,
                         cursor + gap - mt,
-                        width,
+                        room,
                         *d,
                     )
                 }
@@ -1340,6 +1441,7 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
         background: Color::TRANSPARENT,
         line_height: 0,
         link: None,
+        owner: 0,
     };
     let (baseline, _) = first_baseline(lb).unwrap_or((lb.content.y + style.ascent(), scale));
     let ordinal = lb.node.and_then(|n| {
@@ -1424,8 +1526,15 @@ impl Layout {
                 };
                 let dx = moved(style, 0) - moved(&b.style, 0);
                 let dy = moved(style, 1) - moved(&b.style, 1);
+                if b.style.color != style.color {
+                    // Another element's text here may or may not inherit the
+                    // colour, which only the cascade knows: lay out again.
+                    if !only_text_of(b, node) {
+                        return false;
+                    }
+                    recolor(b, style.color);
+                }
                 translate(b, dx, dy);
-                recolor(b, b.style.color, style.color);
                 b.style = Rc::clone(style);
                 true
             }
@@ -1434,19 +1543,26 @@ impl Layout {
     }
 }
 
-/// Replaces an inherited text colour in `b` and everything inside it.
-fn recolor(b: &mut LayoutBox, from: Color, to: Color) {
+/// Gives all the text in `b` and its anonymous children a colour.
+fn recolor(b: &mut LayoutBox, color: Color) {
     for f in b.lines.iter_mut().flat_map(|l| &mut l.fragments) {
-        if f.style.color == from {
-            f.style.color = to;
-        }
+        f.style.color = color;
     }
     for child in &mut b.children {
-        if child.style.color == from {
-            Rc::make_mut(&mut child.style).color = to;
-            recolor(child, from, to);
-        }
+        recolor(child, color);
     }
+}
+
+/// Whether all the text in `b` takes its colour from `node` itself.
+fn only_text_of(b: &LayoutBox, node: NodeId) -> bool {
+    b.marker.is_none()
+        && b.lines
+            .iter()
+            .flat_map(|l| &l.fragments)
+            .all(|f| f.style.owner == node.0 as u32 + 1)
+        && b.children
+            .iter()
+            .all(|c| c.node.is_none() && only_text_of(c, node))
 }
 
 pub fn layout_with_images(

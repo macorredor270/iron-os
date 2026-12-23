@@ -431,7 +431,12 @@ pub fn transition(
 /// Whether going from `a` to `b` resizes anything; if not, only opacity,
 /// colours and `translate` differ and the boxes can be patched in place.
 pub fn needs_layout(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    let mut border = b.border;
+    for (side, old) in border.iter_mut().zip(a.border) {
+        side.color = old.color;
+    }
     let painted = ComputedStyle {
+        border,
         opacity: a.opacity,
         background: a.background,
         color: a.color,

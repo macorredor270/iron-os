@@ -80,6 +80,10 @@ pub trait Loader {
     fn start_fetch(&mut self, _id: u32, url: &str) -> Option<Result<Fetched, String>> {
         Some(self.fetch(url, None))
     }
+    /// `start_fetch` with a method, body and headers (forms, XHR).
+    fn start_post(&mut self, _id: u32, url: &str, post: &Post) -> Option<Result<Fetched, String>> {
+        Some(self.fetch(url, Some(post)))
+    }
     fn poll_fetch(&mut self, _id: u32) -> Option<Result<Fetched, String>> {
         None
     }

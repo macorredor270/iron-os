@@ -6,6 +6,7 @@ All notable changes to IRON OS. Dates are UTC.
 
 ### Added
 
+- Browser: name lookup and TCP connect no longer block (addresses tried 250 ms apart); fixed the clock read on x86-32, which broke certificate dates.
 - **IRON Browser: `await` detiene de verdad.** Las funciones `async` se pausan hasta que la promesa se resuelve (antes devolvían la promesa pendiente), con lo que la puerta de evaluación de los módulos funciona; `for await`, `async function*`, `Symbol.asyncIterator` y `#nombre in obj`.
 - **IRON Browser: `Proxy` y `Reflect`.** `Proxy` con todas las trampas, `revocable` y las invariantes habituales; `Reflect` completo; `Object.preventExtensions` e `isExtensible` dejan de ser falsos.
 - **IRON Browser: módulos ES de verdad.** `iron-js` analiza `import` y `export` (todas las formas estáticas, `import.meta.url`, `import()` con cualquier expresión), sustituyendo la reescritura de texto línea a línea: también los módulos minificados, con enlaces vivos, ciclos, `await` de nivel superior y una caché por página (máximo 64 módulos, contados fuera de la página). Los módulos de otro origen exigen CORS, los ciclos siguen los estados de evaluación de la especificación y `with { type: "json" }` funciona; otros atributos se rechazan.

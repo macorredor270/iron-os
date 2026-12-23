@@ -121,7 +121,11 @@ impl VfsLoader {
     /// Longest the loop may sleep: fetches have deadlines.
     pub(crate) fn wait_limit(&self, busy: bool) -> Option<u64> {
         let waits = || self.fetches.waits();
-        if busy || waits().any(|w| w.0 < 0) {
+        if busy {
+            Some(0)
+        } else if self.fetches.connecting() {
+            Some(50) // staggered connects and DNS retries are timed
+        } else if waits().any(|w| w.0 < 0) {
             Some(0)
         } else {
             waits().next().map(|_| 1000)
@@ -207,7 +211,28 @@ impl Loader for VfsLoader {
             Err(e) => return Some(Err(e)),
         };
         let client = self.client.get_or_insert_with(net::client);
-        self.fetches.start(client, id, parsed);
+        self.fetches.start(client, id, parsed, None);
+        None
+    }
+
+    fn start_post(
+        &mut self,
+        id: u32,
+        url: &str,
+        post: &browser::Post,
+    ) -> Option<Result<browser::Fetched, String>> {
+        let parsed = match self.prepare(url) {
+            Ok(parsed) => parsed,
+            Err(e) => return Some(Err(e)),
+        };
+        let client = self.client.get_or_insert_with(net::client);
+        let post = (
+            post.method.clone(),
+            post.content_type.clone(),
+            post.body.clone(),
+            post.headers.clone(),
+        );
+        self.fetches.start(client, id, parsed, Some(post));
         None
     }
 

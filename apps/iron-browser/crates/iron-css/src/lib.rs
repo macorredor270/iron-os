@@ -520,6 +520,11 @@ pub enum Length {
     /// `calc()`, `min()`, `max()`, `clamp()` that depend on the reference:
     /// pixels plus thousandths of a percent, kept within `[low, high]` px.
     Calc(i32, i32, i32, i32),
+    /// `clamp(low, value, high)` whose bounds depend on the reference too
+    /// (also `min()` / `max()` of two such terms). Each term is pixels and
+    /// hundredths of a percent; small, so `Length` does not grow.
+    // shortcut: flat arguments only, within ±32767 px and 327%.
+    Math([(i16, i16); 3]),
 }
 
 impl Length {
@@ -532,6 +537,15 @@ impl Length {
             Length::Calc(px, p, low, high) => {
                 let v = px.saturating_add((i64::from(reference) * i64::from(p) / 100_000) as i32);
                 Some(v.min(high).max(low))
+            }
+            Length::Math(terms) => {
+                let [low, value, high] = terms.map(|(px, centi)| match (px, centi) {
+                    // An open bound.
+                    (i16::MIN, 0) => i32::MIN,
+                    (i16::MAX, 0) => i32::MAX,
+                    _ => (i64::from(px) + i64::from(reference) * i64::from(centi) / 10_000) as i32,
+                });
+                Some(value.min(high).max(low))
             }
         }
     }
@@ -557,6 +571,13 @@ fn parse_length(text: &str, em_px: i32, allow_auto: bool) -> Option<Length> {
         let mut n = rest.split('~').map(|n| n.parse::<i32>().ok());
         let mut next = || n.next().flatten();
         return Some(Length::Calc(next()?, next()?, next()?, next()?));
+    }
+    // And the one for bounds that depend on a percentage.
+    if let Some(rest) = text.strip_prefix('^') {
+        let mut n = rest.split('^').map(|n| n.parse::<i16>().ok());
+        let mut next = || n.next().flatten();
+        let mut term = || Some((next()?, next()?));
+        return Some(Length::Math([term()?, term()?, term()?]));
     }
     let (value, unit) = parse_number(text)?;
     let unit = unit.to_ascii_lowercase();
@@ -789,6 +810,38 @@ fn find_math(lower: &str, at: usize) -> Option<usize> {
 /// Rewrites every `calc(…)` in `value` as one space-free token that
 /// [`parse_length`] reads, so shorthands keep splitting on whitespace.
 /// `None` if any of them is invalid.
+/// The `^` token for `min()`, `max()` or `clamp()` with more than one
+/// argument that depends on a percentage.
+fn several_percentages(text: &mut &str, em_px: i32) -> Option<String> {
+    let (name, rest) = text.split_once('(')?;
+    let name = name.trim().to_ascii_lowercase();
+    *text = rest;
+    let mut terms = Vec::new();
+    loop {
+        let term = calc_sum(text, em_px, 1)?;
+        if term.number.is_some() || term.bounded() || terms.len() == 3 {
+            return None;
+        }
+        let px = i16::try_from(round_milli(term.px)).ok()?;
+        terms.push((px, i16::try_from(term.percent / 10).ok()?));
+        *text = text.trim_start();
+        if let Some(rest) = text.strip_prefix(',') {
+            *text = rest;
+        } else {
+            *text = text.strip_prefix(')')?;
+            break;
+        }
+    }
+    let (low, high) = ((i16::MIN, 0), (i16::MAX, 0));
+    let [a, b, c] = match (name.as_str(), terms.as_slice()) {
+        ("clamp", &[a, b, c]) => [a, b, c],
+        ("min", &[a, b]) => [low, a, b],
+        ("max", &[a, b]) => [a, b, high],
+        _ => return None,
+    };
+    Some(format!("^{}^{}^{}^{}^{}^{}", a.0, a.1, b.0, b.1, c.0, c.1))
+}
+
 fn expand_calc(value: &str, em_px: i32) -> Option<String> {
     let lower = value.to_ascii_lowercase();
     let mut out = String::new();
@@ -796,7 +849,12 @@ fn expand_calc(value: &str, em_px: i32) -> Option<String> {
     while let Some(start) = find_math(&lower, at) {
         out.push_str(&value[at..start]);
         let mut rest = &value[start..];
-        let term = calc_value(&mut rest, em_px, 0)?;
+        let Some(term) = calc_value(&mut rest, em_px, 0) else {
+            rest = &value[start..];
+            out.push_str(&several_percentages(&mut rest, em_px)?);
+            at = value.len() - rest.len();
+            continue;
+        };
         if let Some(n) = term.number {
             out.push_str(&format!("{}", round_milli(n)));
         } else if term.percent == 0 && !term.bounded() {
@@ -1434,7 +1492,7 @@ impl MediaPart {
 fn media_length(text: &str) -> Option<i32> {
     match parse_length(text.trim(), 16, false)? {
         Length::Px(px) => Some(px),
-        Length::Percent(_) | Length::Calc(..) | Length::Auto => None,
+        Length::Percent(_) | Length::Calc(..) | Length::Math(_) | Length::Auto => None,
     }
 }
 
@@ -2442,7 +2500,7 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
                     style.line_height =
                         Length::Px((i64::from(style.font_size) * i64::from(p) / 100_000) as i32);
                 }
-                Some(calc @ Length::Calc(..)) => {
+                Some(calc @ (Length::Calc(..) | Length::Math(_))) => {
                     let px = calc.resolve(style.font_size).unwrap_or(0);
                     style.line_height = Length::Px(px.max(0));
                 }
@@ -4301,5 +4359,19 @@ mod unterminated_tests {
         let both = parse_length(&both, 16, false).unwrap();
         assert_eq!(both.resolve(1000), Some(300));
         assert_eq!(both.resolve(400), Some(200));
+    }
+}
+
+#[cfg(test)]
+mod math_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_takes_percentages_in_every_argument() {
+        let token = expand_calc("clamp(10%, 300px, 50%)", 16).unwrap();
+        let length = parse_length(&token, 16, false).unwrap();
+        assert_eq!(length.resolve(1000), Some(300));
+        assert_eq!(length.resolve(400), Some(200));
+        assert_eq!(length.resolve(4000), Some(400));
     }
 }
