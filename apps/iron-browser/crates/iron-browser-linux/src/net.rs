@@ -21,6 +21,9 @@ impl std::os::fd::AsRawFd for Tcp {
 }
 
 impl Transport for Tcp {
+    fn descriptor(&self) -> i32 {
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
+    }
     fn ready(&mut self) -> Result<bool, String> {
         self.0.set_nonblocking(true).map_err(|e| e.to_string())?;
         let peeked = self.0.peek(&mut [0]);

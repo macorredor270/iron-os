@@ -104,16 +104,45 @@ mod window;
 pub struct VfsLoader {
     client: Option<iron_net::http::Client<net::IronNet>>,
     sockets: Vec<(u32, JsSocket<net::Sock>)>,
+    fetches: iron_net::http::Batch<net::Sock>,
     /// Console row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
 
 impl VfsLoader {
-    /// Descriptors to wait on for WebSocket data.
-    pub(crate) fn socket_fds(&self) -> impl Iterator<Item = usize> + '_ {
-        self.sockets
-            .iter()
-            .filter_map(|(_, s)| s.connection().map(net::Sock::fd))
+    /// Descriptors to wait on, and whether for writability.
+    pub(crate) fn socket_fds(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let sockets = self.sockets.iter().filter_map(|(_, s)| s.connection());
+        let sockets = sockets.map(|c| (c.fd(), false));
+        let fetches = self.fetches.waits().filter(|w| w.0 >= 0);
+        sockets.chain(fetches.map(|(fd, write)| (fd as usize, write)))
+    }
+
+    /// Longest the loop may sleep: fetches have deadlines.
+    pub(crate) fn wait_limit(&self, busy: bool) -> Option<u64> {
+        let waits = || self.fetches.waits();
+        if busy || waits().any(|w| w.0 < 0) {
+            Some(0)
+        } else {
+            waits().next().map(|_| 1000)
+        }
+    }
+
+    /// Checks that `url` can be fetched and sets up the client.
+    fn prepare(&mut self, url: &str) -> Result<iron_net::url::Url, String> {
+        let parsed =
+            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
+        if let Some(reason) = net::unavailable() {
+            return Err(reason);
+        }
+        let client = self.client.get_or_insert_with(net::client);
+        if parsed.is_https() && client.roots.is_empty() {
+            return Err(format!(
+                "no hay certificados raíz de confianza en {}",
+                net::ROOTS_PATH
+            ));
+        }
+        Ok(parsed)
     }
 
     fn new(status_row: Option<usize>) -> Self {
@@ -121,8 +150,30 @@ impl VfsLoader {
             client: None,
             status_row,
             sockets: Vec::new(),
+            fetches: Default::default(),
         }
     }
+}
+
+/// What the browser gets for a response.
+fn fetched(r: iron_net::http::Response) -> Result<browser::Fetched, String> {
+    let content_type = r.content_type();
+    let text = if content_type.starts_with("text/")
+        || content_type.contains("html")
+        || content_type.contains("xml")
+    {
+        r.text().into_bytes()
+    } else {
+        r.body.clone()
+    };
+    Ok(browser::Fetched {
+        url: r.url.to_string(),
+        status: r.status,
+        content_type,
+        body: text,
+        security: net::describe_security(&r.security),
+        headers: r.headers.clone(),
+    })
 }
 
 impl Loader for VfsLoader {
@@ -139,42 +190,34 @@ impl Loader for VfsLoader {
         url: &str,
         post: Option<&browser::Post>,
     ) -> Result<browser::Fetched, String> {
-        let parsed =
-            iron_net::url::Url::parse(url).ok_or_else(|| format!("dirección no válida: {url}"))?;
-        if let Some(reason) = net::unavailable() {
-            return Err(reason);
-        }
+        let parsed = self.prepare(url)?;
         let client = self.client.get_or_insert_with(net::client);
-        if parsed.is_https() && client.roots.is_empty() {
-            return Err(format!(
-                "no hay certificados raíz de confianza en {}",
-                net::ROOTS_PATH
-            ));
-        }
         let body = post.map(|p| iron_net::http::Body {
             method: &p.method,
             content_type: &p.content_type,
             data: &p.body,
             headers: &p.headers,
         });
-        let r = client.fetch(&parsed, body)?;
-        let content_type = r.content_type();
-        let text = if content_type.starts_with("text/")
-            || content_type.contains("html")
-            || content_type.contains("xml")
-        {
-            r.text().into_bytes()
-        } else {
-            r.body.clone()
+        fetched(client.fetch(&parsed, body)?)
+    }
+
+    fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
+        let parsed = match self.prepare(url) {
+            Ok(parsed) => parsed,
+            Err(e) => return Some(Err(e)),
         };
-        Ok(browser::Fetched {
-            url: r.url.to_string(),
-            status: r.status,
-            content_type,
-            body: text,
-            security: net::describe_security(&r.security),
-            headers: r.headers.clone(),
-        })
+        let client = self.client.get_or_insert_with(net::client);
+        self.fetches.start(client, id, parsed);
+        None
+    }
+
+    fn poll_fetch(&mut self, id: u32) -> Option<Result<browser::Fetched, String>> {
+        let client = self.client.as_mut()?;
+        Some(self.fetches.poll(client, id)?.and_then(fetched))
+    }
+
+    fn cancel_all(&mut self) {
+        self.fetches.clear();
     }
 
     fn cookies(&mut self, url: &str) -> String {
@@ -197,6 +240,8 @@ impl Loader for VfsLoader {
         let parsed = iron_net::url::Url::parse(url);
         let client = self.client.get_or_insert_with(net::client);
         client.set_top_level(parsed.as_ref());
+        // Navigating away: nothing in flight is wanted any more.
+        self.fetches.clear();
     }
 
     fn websocket(
@@ -220,6 +265,12 @@ impl Loader for VfsLoader {
         if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
             // A full queue drops the message.
             let _ = socket.send(false, text.as_bytes());
+        }
+    }
+
+    fn websocket_send_binary(&mut self, id: u32, data: &[u8]) {
+        if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
+            let _ = socket.send(true, data);
         }
     }
 
@@ -369,14 +420,14 @@ fn interactive_with(start: &str, graphical: bool) -> i32 {
         if busy {
             out(&b.screen());
         }
-        let watch = |fd| sys::PollFd {
+        let watch = |fd, write| sys::PollFd {
             fd,
-            events: sys::POLLIN,
+            events: if write { sys::POLLOUT } else { sys::POLLIN },
             revents: 0,
         };
-        let mut fds = Vec::from([watch(0)]);
-        fds.extend(loader.socket_fds().map(|fd| watch(fd as i32)));
-        if sys::ppoll(&mut fds, busy.then_some(0)).is_err() || fds[0].revents == 0 {
+        let mut fds = Vec::from([watch(0, false)]);
+        fds.extend(loader.socket_fds().map(|(fd, w)| watch(fd as i32, w)));
+        if sys::ppoll(&mut fds, loader.wait_limit(busy)).is_err() || fds[0].revents == 0 {
             continue;
         }
         let n = match sys::read(0, &mut buf) {

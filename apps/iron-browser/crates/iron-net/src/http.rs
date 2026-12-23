@@ -7,6 +7,7 @@ use crate::url::Url;
 use crate::websocket::{self, WebSocket};
 use crate::x509::RootStore;
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -1123,6 +1124,70 @@ async fn read_chunked<C: Transport>(
             ));
         }
         pos = start + size + 2;
+    }
+}
+
+/// Requests in flight at once, in all and to one host.
+const MAX_ACTIVE: usize = 16;
+const MAX_PER_HOST: usize = 6;
+
+/// GETs in parallel, keyed by the caller's ids, within those limits.
+pub struct Batch<C: Transport> {
+    active: Vec<(u32, Pending<C>, String)>,
+    queued: VecDeque<(u32, Url)>,
+}
+
+impl<C: Transport> Default for Batch<C> {
+    fn default() -> Self {
+        Self {
+            active: Vec::new(),
+            queued: VecDeque::new(),
+        }
+    }
+}
+
+impl<C: Transport + 'static> Batch<C> {
+    pub fn start<P: Platform<Conn = C>>(&mut self, client: &mut Client<P>, id: u32, url: Url) {
+        self.queued.push_back((id, url));
+        self.fill(client);
+    }
+
+    /// Starts every queued request that has a free slot, oldest first.
+    fn fill<P: Platform<Conn = C>>(&mut self, client: &mut Client<P>) {
+        let mut i = 0;
+        while i < self.queued.len() && self.active.len() < MAX_ACTIVE {
+            let host = &self.queued[i].1.host;
+            if self.active.iter().filter(|a| a.2 == *host).count() >= MAX_PER_HOST {
+                i += 1;
+            } else if let Some((id, url)) = self.queued.remove(i) {
+                let pending = client.start(&url);
+                self.active.push((id, pending, url.host));
+            }
+        }
+    }
+
+    pub fn poll<P: Platform<Conn = C>>(
+        &mut self,
+        client: &mut Client<P>,
+        id: u32,
+    ) -> Option<Result<Response, String>> {
+        self.fill(client);
+        let i = self.active.iter().position(|a| a.0 == id)?;
+        let result = self.active[i].1.poll(client)?;
+        self.active.remove(i);
+        self.fill(client);
+        Some(result)
+    }
+
+    /// Drops everything, closing the connections in flight.
+    pub fn clear(&mut self) {
+        self.active.clear();
+        self.queued.clear();
+    }
+
+    /// (descriptor or -1, wants writability) of each request in flight.
+    pub fn waits(&self) -> impl Iterator<Item = (i32, bool)> + '_ {
+        self.active.iter().map(|a| (a.1.fd(), a.1.wants_write()))
     }
 }
 

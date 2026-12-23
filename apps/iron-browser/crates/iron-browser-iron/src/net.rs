@@ -92,6 +92,12 @@ impl Sock {
 }
 
 impl Transport for Sock {
+    fn connected(&mut self) -> Result<bool, String> {
+        finish(self, 0)
+    }
+    fn descriptor(&self) -> i32 {
+        self.0 as i32
+    }
     fn ready(&mut self) -> Result<bool, String> {
         let mut fds = [sys::PollFd {
             fd: self.0 as i32,
@@ -310,7 +316,8 @@ pub fn resolve(cache: &mut dns::Cache, host: &str) -> Result<Vec<IpAddr>, String
 const CONNECT_MS: u64 = 5000;
 
 /// Opens a TCP connection to `ip`, giving up after `CONNECT_MS`.
-fn open(ip: IpAddr, port: u16) -> Result<Sock, String> {
+/// Opens a non-blocking socket and begins its connect.
+fn dial(ip: IpAddr, port: u16) -> Result<Sock, String> {
     const EINPROGRESS: isize = 115;
     let (addr, len) = sockaddr(ip, port);
     let family = if ip.is_ipv6() { 10 } else { 2 };
@@ -321,34 +328,46 @@ fn open(ip: IpAddr, port: u16) -> Result<Sock, String> {
     // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
     // to live buffers sized as the syscall expects.
     let r = unsafe { sys::syscall3(nr::CONNECT, sock.0, addr.as_ptr() as usize, len) };
-    if r == -EINPROGRESS {
-        let mut fds = [sys::PollFd {
-            fd: sock.0 as i32,
-            events: sys::POLLOUT,
-            revents: 0,
-        }];
-        if sys::ppoll(&mut fds, Some(CONNECT_MS)).unwrap_or(0) == 0 {
-            return Err(String::from("tiempo de espera agotado"));
-        }
-        let (mut error, mut size) = (0i32, 4u32);
-        // SAFETY: SOL_SOCKET/SO_ERROR writes one int; both pointers are live locals.
-        check(unsafe {
-            sys::syscall6(
-                nr::GETSOCKOPT,
-                sock.0,
-                1,
-                4,
-                &mut error as *mut i32 as usize,
-                &mut size as *mut u32 as usize,
-                0,
-            )
-        })?;
-        check(-(error as isize))?;
-    } else {
+    if r != -EINPROGRESS {
         check(r)?;
     }
+    Ok(sock)
+}
+
+/// Waits up to `ms` for a connect begun by `dial`; `false` while in progress.
+fn finish(sock: &Sock, ms: u64) -> Result<bool, String> {
+    let mut fds = [sys::PollFd {
+        fd: sock.0 as i32,
+        events: sys::POLLOUT,
+        revents: 0,
+    }];
+    if sys::ppoll(&mut fds, Some(ms)).unwrap_or(0) == 0 {
+        return Ok(false);
+    }
+    let (mut error, mut size) = (0i32, 4u32);
+    // SAFETY: SOL_SOCKET/SO_ERROR writes one int; both pointers are live locals.
+    check(unsafe {
+        sys::syscall6(
+            nr::GETSOCKOPT,
+            sock.0,
+            1,
+            4,
+            &mut error as *mut i32 as usize,
+            &mut size as *mut u32 as usize,
+            0,
+        )
+    })?;
+    check(-(error as isize))?;
     // F_SETFL: back to blocking reads and writes.
     sys::fcntl(sock.0, 4, 0).map_err(|e| String::from(sys::strerror(e)))?;
+    Ok(true)
+}
+
+fn open(ip: IpAddr, port: u16) -> Result<Sock, String> {
+    let sock = dial(ip, port)?;
+    if !finish(&sock, CONNECT_MS)? {
+        return Err(String::from("tiempo de espera agotado"));
+    }
     Ok(sock)
 }
 
@@ -385,6 +404,13 @@ impl Platform for IronNet {
         let addrs = resolve(&mut self.dns, host)?;
         dns::first_connected(&addrs, |ip| open(ip, port))
             .map_err(|e| format!("no se puede conectar con {host} (puerto {port}): {e}"))
+    }
+
+    fn connect_start(&mut self, host: &str, port: u16) -> Result<Sock, String> {
+        // Only the first address; `Client` falls back to `connect` if it fails.
+        let addrs = resolve(&mut self.dns, host)?;
+        let first = addrs.first().ok_or("sin direcciones")?;
+        dial(*first, port)
     }
 
     fn random(&mut self, buf: &mut [u8]) {

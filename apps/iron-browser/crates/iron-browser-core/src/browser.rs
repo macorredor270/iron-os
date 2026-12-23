@@ -74,6 +74,17 @@ pub trait Loader {
         Err(String::from("WebSocket no disponible"))
     }
     fn websocket_send(&mut self, _id: u32, _text: &str) {}
+    fn websocket_send_binary(&mut self, _id: u32, _data: &[u8]) {}
+    /// Starts a GET of `url`. `Some` is the answer at once (the default);
+    /// `None` means ask `poll_fetch(id)` until it answers.
+    fn start_fetch(&mut self, _id: u32, url: &str) -> Option<Result<Fetched, String>> {
+        Some(self.fetch(url, None))
+    }
+    fn poll_fetch(&mut self, _id: u32) -> Option<Result<Fetched, String>> {
+        None
+    }
+    /// Drops every fetch in flight.
+    fn cancel_all(&mut self) {}
     fn websocket_close(&mut self, _id: u32, _code: u16) {}
     /// `readyState`, `protocol` and the events since the last call, without
     /// blocking.
