@@ -299,14 +299,8 @@ pub(super) fn layout_float(ctx: &Ctx<'_>, id: NodeId, d: usize, width: i32) -> O
         let w = (max.min(width - m[1] - m[3]) - eh).max(0);
         Rc::make_mut(&mut st).width = Length::Px(w + outset(&s, 0, width));
     }
-    Some(layout_block(
-        ctx,
-        Some(id),
-        st,
-        BlockContent::Element(id),
-        0,
-        0,
-        width,
-        d,
-    ))
+    let mut b = layout_block(ctx, Some(id), st, BlockContent::Element(id), 0, 0, width, d);
+    // Auto margins are zero and none takes up the rest of the line.
+    (b.margin.right, b.margin.left) = (m[1], m[3]);
+    Some(b)
 }
