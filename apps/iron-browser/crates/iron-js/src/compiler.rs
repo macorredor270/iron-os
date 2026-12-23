@@ -159,6 +159,18 @@ impl Compiler {
                     self.declare_var_pattern(&declarator.pattern);
                 }
             }
+            // Function and class names too, also inside blocks: a function
+            // compiled earlier must not resolve them as globals.
+            Stmt::Function(function) => {
+                if let Some(name) = &function.name {
+                    self.declare_var(name);
+                }
+            }
+            Stmt::Class(class) => {
+                if let Some(name) = &class.name {
+                    self.declare_var(name);
+                }
+            }
             Stmt::Block(body) => self.hoist_vars(body),
             Stmt::If {
                 consequent,
@@ -400,17 +412,6 @@ impl Compiler {
                     } else {
                         self.declare_pattern_lets(&declarator.pattern);
                     }
-                }
-            }
-        }
-        // Every function name exists before any of the bodies is compiled, or
-        // an earlier one would resolve a later one as a global.
-        if self.scopes.iter().skip(1).any(|scope| scope.is_function) {
-            for statement in body {
-                if let Stmt::Function(function) = statement
-                    && let Some(name) = &function.name
-                {
-                    self.declare_var(name);
                 }
             }
         }

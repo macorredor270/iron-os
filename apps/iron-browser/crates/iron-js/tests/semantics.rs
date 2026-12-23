@@ -317,7 +317,10 @@ fn functions_see_siblings_declared_later() {
     engine
         .eval(
             "(function () { function a() { return b() } if (a() !== 1) throw 'a';\
-             function b() { return 1 } })();",
+             function b() { return 1 } })();\
+             (function () { function f() { return new K().v + g() }\
+             class K { constructor() { this.v = 1 } } { function g() { return 1 } }\
+             if (f() !== 2) throw 'block'; })();",
         )
         .unwrap();
 }
