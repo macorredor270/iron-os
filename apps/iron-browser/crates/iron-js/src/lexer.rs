@@ -327,6 +327,8 @@ pub enum TokenKind {
         cooked: String,
         /// The text as written.
         raw: String,
+        /// Starts with a backtick, not with the `}` of a substitution.
+        head: bool,
         tail: bool,
     },
     /// Operator or punctuation.
@@ -394,7 +396,7 @@ impl<'a> Lexer<'a> {
                 '"' | '\'' => TokenKind::Str(self.read_string(c)?),
                 '`' => {
                     self.bump();
-                    self.lex_template_chunk()?
+                    self.lex_template_chunk(true)?
                 }
                 '0'..='9' => self.number_token()?,
                 '.' if matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) => {
@@ -427,7 +429,7 @@ impl<'a> Lexer<'a> {
                         // A `}` either closes an object literal, or closes a
                         // `${` and hands control back to the template.
                         if self.brace_stack.pop() == Some(b'$') {
-                            self.lex_template_chunk()?
+                            self.lex_template_chunk(false)?
                         } else {
                             TokenKind::Punct(punct)
                         }
@@ -948,7 +950,7 @@ impl<'a> Lexer<'a> {
 
     /// Read a template chunk. `self.pos` is just after the backtick or the `}`
     /// that closes a substitution.
-    fn lex_template_chunk(&mut self) -> Result<TokenKind, JsError> {
+    fn lex_template_chunk(&mut self, head: bool) -> Result<TokenKind, JsError> {
         let mut codepoints = Vec::new();
         let start = self.pos;
         loop {
@@ -963,6 +965,7 @@ impl<'a> Lexer<'a> {
                     return Ok(TokenKind::Template {
                         cooked: crate::units::from_codes(codepoints),
                         raw: self.src[start..end].replace("\r\n", "\n"),
+                        head,
                         tail: true,
                     });
                 }
@@ -973,6 +976,7 @@ impl<'a> Lexer<'a> {
                     return Ok(TokenKind::Template {
                         cooked: crate::units::from_codes(codepoints),
                         raw: self.src[start..end].replace("\r\n", "\n"),
+                        head,
                         tail: false,
                     });
                 }
@@ -1398,18 +1402,21 @@ mod tests {
                 TokenKind::Template {
                     cooked: String::from("a"),
                     raw: String::from("a"),
+                    head: true,
                     tail: false
                 },
                 ident("b"),
                 TokenKind::Template {
                     cooked: String::from("c"),
                     raw: String::from("c"),
+                    head: false,
                     tail: false
                 },
                 ident("d"),
                 TokenKind::Template {
                     cooked: String::from("e"),
                     raw: String::from("e"),
+                    head: false,
                     tail: true
                 },
                 TokenKind::Eof,
@@ -1425,6 +1432,7 @@ mod tests {
                 TokenKind::Template {
                     cooked: String::from("x"),
                     raw: String::from("x"),
+                    head: true,
                     tail: false
                 },
                 punct(Punct::LBrace),
@@ -1437,6 +1445,7 @@ mod tests {
                 TokenKind::Template {
                     cooked: String::from("y"),
                     raw: String::from("y"),
+                    head: false,
                     tail: true
                 },
                 TokenKind::Eof,
@@ -1451,6 +1460,7 @@ mod tests {
             TokenKind::Template {
                 cooked: String::from("a\n`b"),
                 raw: String::from("a\n\\`b"),
+                head: true,
                 tail: true
             }
         );

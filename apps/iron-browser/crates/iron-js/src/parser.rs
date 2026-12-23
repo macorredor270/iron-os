@@ -35,9 +35,6 @@ pub struct Parser {
     /// Set while parsing the init of a `for` head, where `in` is not an
     /// operator but the separator of `for-in`.
     no_in: bool,
-    /// Set while parsing a `${ … }` substitution: the next template chunk
-    /// belongs to the enclosing template, not to a tagged template.
-    in_template: bool,
     /// Set by any `await`. A module that has one is evaluated as asynchronous.
     // shortcut: an `await` inside a function counts too, which only lets later
     // siblings not queue behind that module; track function depth if it matters.
@@ -58,7 +55,6 @@ impl Parser {
             tokens,
             pos: 0,
             no_in: false,
-            in_template: false,
             saw_await: false,
             functions: 0,
             loops: 0,
@@ -1418,7 +1414,7 @@ impl Parser {
                         optional: true,
                     };
                 }
-            } else if matches!(&self.peek().kind, TokenKind::Template { .. }) && !self.in_template {
+            } else if matches!(&self.peek().kind, TokenKind::Template { head: true, .. }) {
                 let template = self.parse_template()?;
                 expr = Expr::TaggedTemplate {
                     tag: Box::new(expr),
@@ -1725,7 +1721,9 @@ impl Parser {
         let mut expressions = Vec::new();
         loop {
             let (cooked, raw, tail) = match self.current_kind() {
-                TokenKind::Template { cooked, raw, tail } => (cooked, raw, tail),
+                TokenKind::Template {
+                    cooked, raw, tail, ..
+                } => (cooked, raw, tail),
                 _ => return Err(self.error("expected a template chunk")),
             };
             self.bump();
@@ -1734,11 +1732,7 @@ impl Parser {
             if tail {
                 break;
             }
-            let saved = self.in_template;
-            self.in_template = true;
-            let expr = self.parse_expression()?;
-            self.in_template = saved;
-            expressions.push(expr);
+            expressions.push(self.parse_expression()?);
         }
         Ok(TemplateLiteral {
             quasis,
