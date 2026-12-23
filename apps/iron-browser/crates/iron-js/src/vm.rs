@@ -3352,11 +3352,14 @@ fn install_core(engine: &mut Engine) {
     engine
         .heap
         .set_prototype(Proto::Generator.id(), Proto::Iterator.id());
+    engine
+        .heap
+        .set_prototype(Proto::ListIterator.id(), Proto::Iterator.id());
     let methods: [(Proto, &str, NativeFn); 12] = [
         (Proto::Function, "call", forwarded),
         (Proto::Function, "apply", forwarded),
         (Proto::Function, "bind", bind),
-        (Proto::Iterator, "next", list_next),
+        (Proto::ListIterator, "next", list_next),
         (Proto::Iterator, "@@iterator", itself),
         (Proto::Generator, "next", generator_next),
         (Proto::Generator, "return", generator_return),

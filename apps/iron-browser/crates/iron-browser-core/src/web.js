@@ -1186,7 +1186,7 @@
         out = new Error(v.message);
         out.name = v.name;
       } else if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet ||
-          v instanceof EventTarget || v.nodeType !== undefined) {
+          v instanceof EventTarget) {
         throw domError('DataCloneError');
       } else {
         out = Array.isArray(v) ? new Array(v.length) : {};

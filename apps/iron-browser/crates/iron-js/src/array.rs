@@ -8,7 +8,7 @@ use alloc::{format, vec};
 use crate::JsError;
 use crate::object::write;
 use crate::stdlib::{argument, constructor, fail, is_callable, list_of, make_array};
-use crate::value::{IterState, Object, Proto, Value, same_value_zero, strict_equals};
+use crate::value::{IterState, ObjId, Object, Proto, Value, same_value_zero, strict_equals};
 use crate::vm::{Engine, NativeFn};
 
 type Res = Result<Value, JsError>;
@@ -363,9 +363,19 @@ fn spreads(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
         return Ok(false);
     }
     Ok(match engine.read(value, "@@isConcatSpreadable")? {
-        Value::Undefined => matches!(value, Value::Object(id) if engine.heap().is_array(*id)),
+        Value::Undefined => {
+            matches!(value, Value::Object(id) if is_array_or_proxy_of_one(engine, *id))
+        }
         chosen => chosen.truthy(),
     })
+}
+
+/// `IsArray`: a proxy is what its target is (reactive lists are proxies).
+fn is_array_or_proxy_of_one(engine: &Engine, mut id: ObjId) -> bool {
+    while let Some(Object::Proxy { target, .. }) = engine.heap().get(id) {
+        id = *target;
+    }
+    engine.heap().is_array(id)
 }
 
 fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
