@@ -645,3 +645,86 @@ fn shadow_trees_keep_their_rules() {
     assert_eq!(red(i), 0x77);
     assert_eq!(styles.get(i).unwrap().margin[0], Length::Px(5));
 }
+
+fn attr(name: &str, value: &str) -> iron_dom::Attribute {
+    iron_dom::Attribute {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+fn styled(d: &Document, css: &str) -> crate::StyleMap {
+    cascade(d, &Stylesheet::default(), &[parse_stylesheet(css)])
+}
+
+#[test]
+fn ancestor_filter_never_rejects_a_match() {
+    let (d, ids) = doc(&[("html", "", ""), ("div", "a", "x y"), ("p", "", "z")]);
+    for selector in [
+        "#a p",
+        ".x > p",
+        "html .y .z",
+        "div:is(.x, .none) p",
+        ":is(#none, div) > p",
+        "div:not(.none) p",
+        "div:has(p) p",
+        ":where(.y) .z",
+    ] {
+        let styles = styled(&d, &alloc::format!("{selector}{{color:#111}}"));
+        assert_eq!(styles.get(ids[2]).unwrap().color.r, 0x11, "{selector}");
+    }
+}
+
+#[test]
+fn root_matches_the_root_of_an_xml_document() {
+    let (d, ids) = doc(&[("feed", "", ""), ("entry", "", "")]);
+    let styles = styled(&d, ":root{color:#111} :root > entry{margin:5px}");
+    assert_eq!(styles.get(ids[0]).unwrap().color.r, 0x11);
+    assert_eq!(styles.get(ids[1]).unwrap().margin[0], Length::Px(5));
+}
+
+#[test]
+fn one_element_is_styled_like_the_whole_page() {
+    let (mut d, ids) = doc(&[("html", "", ""), ("div", "a", ""), ("p", "", "")]);
+    let template = d.append_element(ids[1], "template", Vec::new());
+    let content = d.append_element(template, iron_dom::TEMPLATE_CONTENT, Vec::new());
+    let inside = d.append_element(content, "p", Vec::new());
+    let sheets = [parse_stylesheet(
+        ":root{--c:#123456} #a{font-size:20px;color:var(--c)} \
+         @media (max-width:500px){p{margin:3px}}",
+    )];
+    let ua = Stylesheet::default();
+    let env = crate::Environment {
+        width: 400,
+        height: 300,
+        reduced_motion: false,
+    };
+    let sizes = alloc::collections::BTreeMap::new();
+    let all = crate::cascade_sized(&d, &ua, &sheets, &env, &sizes);
+    let one = crate::cascade_of(&d, &ua, &sheets, &env, &sizes, ids[2]);
+    assert_eq!(all.get(ids[2]), one.get(ids[2]));
+    assert_eq!(one.get(ids[2]).unwrap().color.r, 0x12);
+    assert_eq!(one.get(ids[2]).unwrap().margin[0], Length::Px(3));
+    let none = crate::cascade_of(&d, &ua, &sheets, &env, &sizes, inside);
+    assert!(none.get(inside).is_none());
+}
+
+#[test]
+fn alike_siblings_do_not_share_what_differs() {
+    let (mut d, ids) = doc(&[("html", "", "")]);
+    let p: Vec<NodeId> = [
+        Vec::new(),
+        alloc::vec![attr("style", "color:#222")],
+        alloc::vec![attr("data-k", "1")],
+        Vec::new(),
+    ]
+    .into_iter()
+    .map(|attrs| d.append_element(ids[0], "p", attrs))
+    .collect();
+    let styles = styled(
+        &d,
+        "p{color:#111} p[data-k]{color:#333} p:nth-child(4){color:#444}",
+    );
+    let red: Vec<u8> = p.iter().map(|&n| styles.get(n).unwrap().color.r).collect();
+    assert_eq!(red, [0x11, 0x22, 0x33, 0x44]);
+}

@@ -227,4 +227,43 @@ mod tests {
             assert!(root.is_some(), "{bad}");
         }
     }
+
+    #[test]
+    fn default_namespaces_are_inherited() {
+        for (uri, namespace) in [
+            ("http://www.w3.org/2000/svg", Namespace::Svg),
+            ("http://www.w3.org/1999/xhtml", Namespace::Html),
+        ] {
+            let dom = parse_xml(&alloc::format!("<a xmlns='{uri}'><b/></a>")).unwrap();
+            for id in dom.descendants(Document::ROOT) {
+                if let Some(e) = dom.element(id) {
+                    assert_eq!(e.namespace, namespace, "{uri}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predefined_and_numeric_entities() {
+        let dom = parse_xml("<a t='&quot;&#65;'>&lt;&gt;&amp;&apos;&#x42;</a>").unwrap();
+        assert_eq!(dom.text_content(Document::ROOT), "<>&'B");
+        let a = dom.child_element(Document::ROOT, "a").unwrap();
+        assert_eq!(dom.element(a).unwrap().attr("t"), Some("\"A"));
+    }
+
+    #[test]
+    fn not_well_formed() {
+        for bad in [
+            "<a x='1' x='2'/>",
+            "<a>]]></a>",
+            "<1a/>",
+            "x<a/>",
+            "<a/>x",
+            "<a x='<'/>",
+        ] {
+            let dom = parse_xml(bad).unwrap();
+            let root = dom.child_element(Document::ROOT, "parsererror");
+            assert!(root.is_some(), "{bad}");
+        }
+    }
 }
