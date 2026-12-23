@@ -2488,16 +2488,15 @@ fn function_method(key: &str) -> Option<NativeFn> {
 fn function_call(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
     let rest = args.get(1..).unwrap_or(&[]).to_vec();
-    engine.call_function(this, this_arg, rest)
+    crate::stdlib::call_on(engine, this, this_arg, rest)
 }
 
 fn function_apply(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
-    let rest = match args.get(1) {
-        Some(Value::Object(id)) => engine.heap().array_elements(*id).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    engine.call_function(this, this_arg, rest)
+    let rest = args
+        .get(1)
+        .map_or_else(Vec::new, |list| crate::stdlib::list_of(engine, list));
+    crate::stdlib::call_on(engine, this, this_arg, rest)
 }
 
 fn function_bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {

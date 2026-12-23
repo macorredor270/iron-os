@@ -1044,6 +1044,14 @@ impl Compiler {
                 self.chunk.patch_jump(end);
             }
             Pattern::Array(elements) => {
+                // Any iterable (a `Set`, `map.entries()`) is spread first.
+                let list = self.temporary();
+                self.chunk.push(Op::NewArray);
+                self.chunk.push(Op::GetLocal(source));
+                self.chunk.push(Op::ArrayPushSpread);
+                self.chunk.push(Op::SetLocal(list));
+                self.chunk.push(Op::Pop);
+                let source = list;
                 for (index, element) in elements.iter().enumerate() {
                     let element = match element {
                         Some(element) => element,

@@ -351,3 +351,19 @@ fn object_is() {
         .eval("if (!Object.is(NaN, NaN) || Object.is(0, -0) || !Object.is('a', 'a')) throw 1;")
         .unwrap();
 }
+
+#[test]
+fn array_likes_and_iterables() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits {
+        max_steps: 100_000,
+        max_memory: 100_000,
+    });
+    engine
+        .eval(
+            "var o = {length: 0}; [].push.call(o, 5); if (o.length !== 1 || o[0] !== 5) throw 1;\
+             var r = []; r.push.apply(r, {0: 1, length: 1}); if (r.length !== 1) throw 2;\
+             if (Object.prototype.toString.call([]) !== '[object Array]') throw 3;\
+             var [p, q] = new Set([1, 2]); if (q !== 2) throw 4;",
+        )
+        .unwrap();
+}
