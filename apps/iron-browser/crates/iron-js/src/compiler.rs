@@ -62,6 +62,15 @@ struct LoopContext {
     iterator: Option<(u16, u16)>,
 }
 
+/// A `finally` block and what was around its `try`.
+#[derive(Clone)]
+struct Finalizer {
+    body: Vec<Stmt>,
+    scopes: usize,
+    loops: usize,
+    handler_depth: usize,
+}
+
 enum Resolved {
     Local(u16),
     Outer(u16, u16),
@@ -71,8 +80,8 @@ enum Resolved {
 pub struct Compiler {
     scopes: Vec<Scope>,
     loops: Vec<LoopContext>,
-    /// Bodies of the `finally` blocks that are being compiled.
-    finalizers: Vec<Vec<Stmt>>,
+    /// The `finally` blocks of the `try` statements being compiled.
+    finalizers: Vec<Finalizer>,
     /// Number of exception handlers registered by the code being compiled.
     handler_depth: usize,
     chunk: Chunk,
@@ -887,11 +896,7 @@ impl Compiler {
                         self.chunk.push(Op::Undefined);
                     }
                 }
-                self.close_iterators(0);
-                self.emit_finalizers(0)?;
-                if self.handler_depth > 0 {
-                    self.chunk.push(Op::PopHandlers(self.handler_depth as u16));
-                }
+                self.leave(0, 0, 0)?;
                 self.chunk.push(Op::Return);
                 Ok(())
             }
@@ -904,12 +909,7 @@ impl Compiler {
                 let index = self.find_loop(label.as_deref(), false)?;
                 let finalizer_depth = self.loops[index].finalizer_depth;
                 let handler_depth = self.loops[index].handler_depth;
-                self.close_iterators(index);
-                self.emit_finalizers(finalizer_depth)?;
-                let pop = self.handler_depth.saturating_sub(handler_depth);
-                if pop > 0 {
-                    self.chunk.push(Op::PopHandlers(pop as u16));
-                }
+                self.leave(index, finalizer_depth, handler_depth)?;
                 let layers = self.env_layers.saturating_sub(self.loops[index].env_layers);
                 for _ in 0..layers {
                     self.chunk.push(Op::LoopExit);
@@ -922,12 +922,7 @@ impl Compiler {
                 let index = self.find_loop(label.as_deref(), true)?;
                 let finalizer_depth = self.loops[index].finalizer_depth;
                 let handler_depth = self.loops[index].handler_depth;
-                self.close_iterators(index + 1);
-                self.emit_finalizers(finalizer_depth)?;
-                let pop = self.handler_depth.saturating_sub(handler_depth);
-                if pop > 0 {
-                    self.chunk.push(Op::PopHandlers(pop as u16));
-                }
+                self.leave(index + 1, finalizer_depth, handler_depth)?;
                 let keep = self.loops[index].env_layers + u16::from(self.loops[index].own_env);
                 let layers = self.env_layers.saturating_sub(keep);
                 for _ in 0..layers {
@@ -1664,20 +1659,58 @@ impl Compiler {
         }
     }
 
-    /// Runs `body` with the pending `finally` blocks emitted inline before an
-    /// abrupt completion (`return`, `break`, `continue`).
-    fn emit_finalizers(&mut self, from: usize) -> Result<(), JsError> {
+    fn pop_handlers_to(&mut self, depth: usize) {
+        if self.handler_depth > depth {
+            self.chunk
+                .push(Op::PopHandlers((self.handler_depth - depth) as u16));
+            self.handler_depth = depth;
+        }
+    }
+
+    /// What `return`, `break` and `continue` do before they jump: end the
+    /// iterators of the loops from `loops` on, run the `finally` blocks from
+    /// `finalizers` on and drop the handlers above `handler_depth`.
+    fn leave(
+        &mut self,
+        loops: usize,
+        finalizers: usize,
+        handler_depth: usize,
+    ) -> Result<(), JsError> {
         let saved = self.finalizers.clone();
-        let mut depth = saved.len();
-        while depth > from {
-            depth -= 1;
-            let body = saved[depth].clone();
-            self.finalizers.truncate(depth);
+        let outer_handler_depth = self.handler_depth;
+        let mut inner_loops = Vec::new();
+        for finalizer in saved[finalizers..].iter().rev() {
+            self.finalizers.pop();
+            self.close_iterators(finalizer.loops);
+            self.pop_handlers_to(finalizer.handler_depth);
+            inner_loops.push(self.loops.split_off(finalizer.loops));
+            // The block sees the names around its `try`, not the ones here.
+            // The scopes stay, empty: their environments are still active.
+            let hidden: Vec<_> = self.scopes[finalizer.scopes..]
+                .iter_mut()
+                .map(|scope| {
+                    (
+                        core::mem::take(&mut scope.names),
+                        core::mem::take(&mut scope.lets),
+                        core::mem::take(&mut scope.consts),
+                        scope.with.take(),
+                    )
+                })
+                .collect();
             self.push_block();
-            self.statements(&body)?;
+            self.statements(&finalizer.body)?;
             self.pop_scope();
+            for (scope, names) in self.scopes[finalizer.scopes..].iter_mut().zip(hidden) {
+                (scope.names, scope.lets, scope.consts, scope.with) = names;
+            }
+        }
+        self.close_iterators(loops);
+        self.pop_handlers_to(handler_depth);
+        for mut inner in inner_loops.into_iter().rev() {
+            self.loops.append(&mut inner);
         }
         self.finalizers = saved;
+        self.handler_depth = outer_handler_depth;
         Ok(())
     }
 
@@ -1721,6 +1754,14 @@ impl Compiler {
             return Ok(());
         }
 
+        if let Some(body) = finalizer {
+            self.finalizers.push(Finalizer {
+                body: body.clone(),
+                scopes: self.scopes.len(),
+                loops: self.loops.len(),
+                handler_depth: self.handler_depth,
+            });
+        }
         let finally_position = self.chunk.push(Op::PushFinally(0));
         self.handler_depth += 1;
         let catch_position = handler
@@ -1728,9 +1769,6 @@ impl Compiler {
             .map(|_| self.chunk.push(Op::PushHandler(0)));
         if catch_position.is_some() {
             self.handler_depth += 1;
-        }
-        if let Some(finalizer) = finalizer {
-            self.finalizers.push(finalizer.clone());
         }
         self.push_block();
         self.statements(block)?;
