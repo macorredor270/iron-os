@@ -10,7 +10,7 @@
 //! truthy, and the value of the expression stays on the stack.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 
@@ -21,12 +21,12 @@ use crate::ast::*;
 use crate::bytecode::{Chunk, FunctionProto, Op};
 
 struct Scope {
-    names: Vec<(String, u16)>,
+    names: BTreeMap<String, u16>,
     /// `let`/`const` names whose declaration has not been compiled yet: reading
     /// one may find it in the TDZ. After it, no check is needed.
-    lets: Vec<String>,
+    lets: BTreeSet<String>,
     /// Names nobody may assign after their declaration.
-    consts: Vec<String>,
+    consts: BTreeSet<String>,
     is_function: bool,
     /// This scope is backed by a real environment at run time.
     is_env: bool,
@@ -175,9 +175,9 @@ impl Compiler {
         compiler.source = program.source.clone();
         compiler.strict = strict;
         compiler.scopes.push(Scope {
-            names: Vec::new(),
-            lets: Vec::new(),
-            consts: Vec::new(),
+            names: BTreeMap::new(),
+            lets: BTreeSet::new(),
+            consts: BTreeSet::new(),
             is_function: true,
             is_env: false,
             uses_arguments: false,
@@ -188,7 +188,13 @@ impl Compiler {
         // `Engine::set_global_this`).
         compiler.declare("this");
         compiler.hoist_vars(&program.body);
-        for (name, _) in compiler.scopes[0].names.split_off(1) {
+        let mut hoisted: Vec<(u16, String)> = core::mem::take(&mut compiler.scopes[0].names)
+            .into_iter()
+            .map(|(name, slot)| (slot, name))
+            .collect();
+        hoisted.sort_unstable();
+        compiler.scopes[0].names.insert(String::from("this"), 0);
+        for (_, name) in hoisted.split_off(1) {
             let index = compiler.chunk.string(&name);
             compiler.chunk.push(Op::DeclareGlobal(index));
         }
@@ -214,9 +220,9 @@ impl Compiler {
 
     fn push_block(&mut self) {
         self.scopes.push(Scope {
-            names: Vec::new(),
-            lets: Vec::new(),
-            consts: Vec::new(),
+            names: BTreeMap::new(),
+            lets: BTreeSet::new(),
+            consts: BTreeSet::new(),
             is_function: false,
             is_env: false,
             uses_arguments: false,
@@ -227,10 +233,8 @@ impl Compiler {
     /// Declare a `let`/`const` binding: its slot starts uninitialised.
     fn declare_let(&mut self, name: &str) -> u16 {
         let slot = self.declare(name);
-        if let Some(scope) = self.scopes.last_mut()
-            && !scope.lets.iter().any(|existing| existing == name)
-        {
-            scope.lets.push(String::from(name));
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.lets.insert(String::from(name));
         }
         if !self.let_slots.contains(&slot) {
             self.let_slots.push(slot);
@@ -375,8 +379,8 @@ impl Compiler {
     /// Is `name` a block-scoped binding that may still be in the TDZ?
     fn is_let_binding(&self, name: &str) -> bool {
         for scope in self.scopes.iter().rev() {
-            if scope.names.iter().any(|(own, _)| own == name) {
-                return scope.lets.iter().any(|own| own == name);
+            if scope.names.contains_key(name) {
+                return scope.lets.contains(name);
             }
         }
         false
@@ -385,9 +389,9 @@ impl Compiler {
     /// A scope the VM backs with a new environment (loop iterations).
     fn push_env_block(&mut self) {
         self.scopes.push(Scope {
-            names: Vec::new(),
-            lets: Vec::new(),
-            consts: Vec::new(),
+            names: BTreeMap::new(),
+            lets: BTreeSet::new(),
+            consts: BTreeSet::new(),
             is_function: false,
             is_env: true,
             uses_arguments: false,
@@ -397,9 +401,9 @@ impl Compiler {
 
     fn push_function(&mut self) {
         self.scopes.push(Scope {
-            names: Vec::new(),
-            lets: Vec::new(),
-            consts: Vec::new(),
+            names: BTreeMap::new(),
+            lets: BTreeSet::new(),
+            consts: BTreeSet::new(),
             is_function: true,
             is_env: false,
             uses_arguments: false,
@@ -420,12 +424,12 @@ impl Compiler {
     fn declare_in(&mut self, index: usize, name: &str) -> u16 {
         // `var` hoisting and the parameter list can name the same variable;
         // it is one slot.
-        if let Some((_, slot)) = self.scopes[index].names.iter().find(|(own, _)| own == name) {
+        if let Some(slot) = self.scopes[index].names.get(name) {
             return *slot;
         }
         let slot = self.slot_count;
         self.slot_count += 1;
-        self.scopes[index].names.push((String::from(name), slot));
+        self.scopes[index].names.insert(String::from(name), slot);
         slot
     }
 
@@ -450,12 +454,7 @@ impl Compiler {
     fn resolve(&self, name: &str) -> Resolved {
         let mut hops = 0u16;
         for scope in self.scopes.iter().rev() {
-            if let Some((_, slot)) = scope
-                .names
-                .iter()
-                .rev()
-                .find(|(existing, _)| existing == name)
-            {
+            if let Some(slot) = scope.names.get(name) {
                 return if hops == 0 {
                     Resolved::Local(*slot)
                 } else {
@@ -496,7 +495,7 @@ impl Compiler {
                     break;
                 }
             }
-            if scope.names.iter().any(|(own, _)| own == name) {
+            if scope.names.contains_key(name) {
                 break;
             }
         }
@@ -554,7 +553,7 @@ impl Compiler {
     fn direct_eval(&mut self, args: &[Argument]) -> Result<(), JsError> {
         let mut names: Vec<&str> = Vec::new();
         for scope in &self.scopes[usize::from(self.scopes[0].with.is_none())..] {
-            for (name, _) in &scope.names {
+            for name in scope.names.keys() {
                 if !name.starts_with([' ', '@']) && !names.contains(&name.as_str()) {
                     names.push(name);
                 }
@@ -1146,7 +1145,7 @@ impl Compiler {
         let slots: Vec<u16> = self
             .scopes
             .last()
-            .map(|scope| scope.names.iter().map(|(_, slot)| *slot).collect())
+            .map(|scope| scope.names.values().copied().collect())
             .unwrap_or_default();
         let end = self.slot_count;
         if let Some(spec) = self.chunk.loop_envs.get_mut(spec_index as usize) {
@@ -1232,8 +1231,8 @@ impl Compiler {
         if let Some(resolved) = self.resolve_here(name) {
             self.store_slot(&resolved, name);
             for scope in self.scopes.iter_mut().rev() {
-                if scope.names.iter().any(|(own, _)| own == name) {
-                    scope.lets.retain(|own| own != name);
+                if scope.names.contains_key(name) {
+                    scope.lets.remove(name);
                     break;
                 }
             }
@@ -1258,7 +1257,7 @@ impl Compiler {
     fn resolve_here(&self, name: &str) -> Option<Resolved> {
         let mut hops = 0;
         for scope in self.scopes.iter().rev() {
-            if let Some((_, slot)) = scope.names.iter().rev().find(|(own, _)| own == name) {
+            if let Some(slot) = scope.names.get(name) {
                 return Some(match hops {
                     0 => Resolved::Local(*slot),
                     _ => Resolved::Outer(hops, *slot),
@@ -1876,7 +1875,7 @@ impl Compiler {
                         .scopes
                         .iter_mut()
                         .rev()
-                        .find(|scope| scope.names.iter().any(|(own, _)| own == "arguments"))
+                        .find(|scope| scope.names.contains_key("arguments"))
                 {
                     scope.uses_arguments = true;
                 }
@@ -2671,9 +2670,9 @@ impl Compiler {
         let owner = self
             .scopes
             .iter()
-            .rfind(|scope| scope.names.iter().any(|(own, _)| own == name))
+            .rfind(|scope| scope.names.contains_key(name))
             .or(self.scopes.first());
-        if owner.is_some_and(|scope| scope.consts.iter().any(|own| own == name)) {
+        if owner.is_some_and(|scope| scope.consts.contains(name)) {
             self.chunk.push(Op::ConstAssign);
         } else {
             self.store_slot(resolved, name);
@@ -2913,10 +2912,8 @@ impl Compiler {
                 Some(name) => {
                     // `(a, a)`, or a parameter called `arguments`: the last one
                     // takes the name.
-                    if let Some(scope) = self.scopes.last_mut()
-                        && let Some(entry) = scope.names.iter_mut().find(|(own, _)| own == name)
-                    {
-                        entry.0 = String::from(" hidden");
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.names.remove(name);
                     }
                     self.declare(name)
                 }

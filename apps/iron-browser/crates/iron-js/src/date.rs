@@ -357,10 +357,10 @@ fn from_arguments(engine: &mut Engine, args: &[Value]) -> Result<f64, JsError> {
 pub fn constructor(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
     // Called without `new`, it is the current time as text.
     if engine.new_target.is_none() {
-        return Ok(Value::str(&to_text(engine.now_ms() as f64)));
+        return Ok(Value::str(&to_text(engine.script_ms())));
     }
     let time = match args {
-        [] => engine.now_ms() as f64,
+        [] => engine.script_ms(),
         [value] => {
             let copied = match value {
                 Value::Object(id) => match engine.heap().get(*id) {
@@ -385,7 +385,7 @@ pub fn constructor(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Valu
 }
 
 fn now(engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::Number(engine.now_ms() as f64))
+    Ok(Value::Number(engine.script_ms()))
 }
 
 fn parse_static(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {

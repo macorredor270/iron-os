@@ -517,6 +517,10 @@ pub fn modulo(left: f64, right: f64) -> f64 {
     if a < b {
         return left;
     }
+    let (whole, divisor) = (a as u32, b as u32);
+    if f64::from(whole) == a && f64::from(divisor) == b {
+        return f64::from(whole % divisor).copysign(left);
+    }
     let parts = |value: f64| {
         let bits = value.to_bits();
         let fraction = bits & ((1 << 52) - 1);

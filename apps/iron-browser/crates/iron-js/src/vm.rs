@@ -22,7 +22,7 @@ use crate::bytecode::{Chunk, Constant, LoopEnv, Op};
 use crate::math;
 use crate::units;
 use crate::value::{
-    Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value,
+    Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value, int32,
     loose_equals, strict_equals,
 };
 
@@ -315,6 +315,12 @@ pub struct Engine {
     steps: u64,
     /// Live objects that make the next round of timers collect first.
     collect_at: usize,
+    /// The time while it is held, and how often a script looked at it.
+    held: Option<(u64, u32)>,
+    /// How far the time of scripts is ahead of the host's.
+    ahead: u64,
+    /// Empty stacks of finished calls, to save asking for memory in each one.
+    stacks: Vec<Vec<Value>>,
     /// Modules compiled and their source bytes. Kept here so no script can
     /// reset them.
     modules: (usize, usize),
@@ -371,6 +377,9 @@ impl Engine {
             clock: None,
             steps: 0,
             collect_at: 0,
+            held: None,
+            ahead: 0,
+            stacks: Vec::new(),
             modules: (0, 0),
             depth: 0,
             trace: Vec::new(),
@@ -520,6 +529,39 @@ impl Engine {
         self.clock = Some(clock);
     }
 
+    /// Time stands still for scripts, apart from [`Engine::advance_clock`],
+    /// until [`Engine::release_clock`].
+    pub fn hold_clock(&mut self) {
+        self.held = self.clock.map(|clock| (clock() + self.ahead, 0));
+    }
+
+    pub fn advance_clock(&mut self, by: u64) {
+        if let Some((held, _)) = &mut self.held {
+            *held += by;
+        }
+    }
+
+    /// Follows the host's clock again, without going back.
+    pub fn release_clock(&mut self) {
+        if let Some((held, _)) = self.held.take() {
+            self.ahead = held.saturating_sub(self.now_ms());
+        }
+    }
+
+    /// The time a script sees.
+    pub(crate) fn script_ms(&mut self) -> f64 {
+        let ms = match &mut self.held {
+            Some((held, looks)) => {
+                // A script that waits by looking at the clock has to finish.
+                *looks = looks.wrapping_add(1);
+                *held += u64::from(*looks % 1000 == 0);
+                *held
+            }
+            None => self.now_ms() + self.ahead,
+        };
+        ms as f64
+    }
+
     /// Milliseconds since the host set its clock started.
     pub fn now_ms(&self) -> u64 {
         match self.clock {
@@ -607,7 +649,9 @@ impl Engine {
         match self.run_global(source) {
             Ok(value) => {
                 self.run_microtasks()?;
-                self.sweep_keeping(&value);
+                if self.heap.live_len() > self.collect_at {
+                    self.sweep_keeping(&value);
+                }
                 Ok(value)
             }
             Err(unwind) => Err(self.js_error(unwind)),
@@ -676,7 +720,7 @@ impl Engine {
     }
 
     /// Free every object the script left unreachable. Run automatically after
-    /// each script; safe to call between scripts.
+    /// a script once the heap has grown enough; safe to call between scripts.
     pub fn collect(&mut self) -> usize {
         self.sweep_keeping(&Value::Undefined)
     }
@@ -707,7 +751,8 @@ impl Engine {
             roots.extend(task.child.map(Value::Object));
         }
         let collected = self.heap.collect(&roots);
-        self.collect_at = self.heap.live_len() * 2 + 10_000;
+        // Below the memory limit, so garbage alone never reaches it.
+        self.collect_at = (self.heap.live_len() * 2 + 10_000).min(self.limits.max_memory / 4 * 3);
         collected
     }
 
@@ -1032,7 +1077,7 @@ impl Engine {
                     self.trace.pop();
                     let result = calls
                         .pop()
-                        .map_or(Ok(Value::Undefined), |f| f.finish(value));
+                        .map_or(Ok(Value::Undefined), |f| self.finish(f, value));
                     match result {
                         Ok(value) => {
                             calls
@@ -2029,9 +2074,19 @@ impl Engine {
         }
     }
 
+    /// What a call results in; its stack serves the next one.
+    fn finish(&mut self, mut frame: Box<Frame>, value: Value) -> Result<Value, Unwind> {
+        let mut stack = core::mem::take(&mut frame.stack);
+        if self.stacks.len() < 64 && stack.capacity() <= 256 {
+            stack.clear();
+            self.stacks.push(stack);
+        }
+        frame.finish(value)
+    }
+
     fn complete(&mut self, mut frame: Box<Frame>) -> Result<Value, Unwind> {
         match self.run(&mut frame)? {
-            Exit::Return(value) => frame.finish(value),
+            Exit::Return(value) => self.finish(frame, value),
             _ => Err(broken("this function cannot pause")),
         }
     }
@@ -2204,7 +2259,9 @@ impl Engine {
         if let Some(itself) = proto.itself {
             env.set(itself, Value::Object(id));
         }
-        Ok(Box::new(Frame::new(chunk, env, proto.is_async)))
+        let mut frame = Box::new(Frame::new(chunk, env, proto.is_async));
+        frame.stack = self.stacks.pop().unwrap_or_default();
+        Ok(frame)
     }
 
     // shortcut: every native counts; `new parseInt()` should throw.
@@ -3412,14 +3469,6 @@ fn loop_env(
 fn jump_target(ip: usize, offset: i32) -> Result<usize, Unwind> {
     ip.checked_add_signed(offset as isize)
         .ok_or_else(|| broken("jump before the start of the code"))
-}
-
-fn int32(number: f64) -> i32 {
-    let whole = number as i32;
-    if f64::from(whole) == number {
-        return whole;
-    }
-    Value::Number(number).to_int32(&Heap::default())
 }
 
 fn arithmetic(op: Op, a: f64, b: f64) -> f64 {

@@ -129,15 +129,66 @@ const INDEXED: usize = 12;
 pub struct Props {
     list: Vec<(String, Value, Attr)>,
     /// Where each key is in `list`; empty while the list is short.
-    index: BTreeMap<String, usize>,
+    index: Index,
+}
+
+/// A hash table of positions, probed one after another: 0 is a free place and
+/// [`GONE`] a removed one. Its length is a power of two.
+#[derive(Debug, Clone, Default)]
+struct Index {
+    places: Vec<u32>,
+    /// Places that are not free.
+    used: usize,
+}
+
+const GONE: u32 = u32::MAX;
+
+impl Index {
+    /// The places `key` may be in, in order.
+    fn probe(&self, key: &str) -> impl Iterator<Item = usize> + use<> {
+        let mask = self.places.len().wrapping_sub(1);
+        let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        let start = (hash ^ (hash >> 32)) as usize;
+        (0..=mask).map(move |step| start.wrapping_add(step) & mask)
+    }
+
+    /// The place of `key` and its position in `list`.
+    fn find(&self, key: &str, list: &[(String, Value, Attr)]) -> Option<(usize, usize)> {
+        if self.places.is_empty() {
+            return None;
+        }
+        for place in self.probe(key) {
+            match self.places[place] {
+                0 => return None,
+                GONE => {}
+                found => {
+                    let position = found as usize - 1;
+                    if list[position].0 == key {
+                        return Some((place, position));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Adds a key that is not in the table, which has a free place.
+    fn add(&mut self, key: &str, position: usize) {
+        if let Some(place) = self.probe(key).find(|place| self.places[*place] == 0) {
+            self.places[place] = position as u32 + 1;
+            self.used += 1;
+        }
+    }
 }
 
 impl Props {
     fn position(&self, key: &str) -> Option<usize> {
-        if self.index.is_empty() {
+        if self.index.places.is_empty() {
             self.list.iter().position(|(name, ..)| name == key)
         } else {
-            self.index.get(key).copied()
+            self.index.find(key, &self.list).map(|(_, found)| found)
         }
     }
 
@@ -165,32 +216,41 @@ impl Props {
             return;
         }
         self.list.push((String::from(key), value, attr));
-        if !self.index.is_empty() {
-            self.index.insert(String::from(key), self.list.len() - 1);
-        } else if self.list.len() > INDEXED {
+        if self.list.len() <= INDEXED && self.index.places.is_empty() {
+            return;
+        }
+        // Half of the table stays free, so a search ends soon.
+        if (self.index.used + 1) * 2 > self.index.places.len() {
             self.reindex();
+        } else {
+            self.index.add(key, self.list.len() - 1);
         }
     }
 
     fn remove(&mut self, key: &str) {
-        if let Some(position) = self.position(key) {
-            self.list.remove(position);
-            // The last one removed (a stack, a cache) needs no new index.
-            if position == self.list.len() {
-                self.index.remove(key);
-            } else if !self.index.is_empty() {
-                self.reindex();
-            }
+        let Some(position) = self.position(key) else {
+            return;
+        };
+        // The last one removed (a stack, a cache) needs no new index.
+        let is_last = position + 1 == self.list.len();
+        if is_last && let Some((place, _)) = self.index.find(key, &self.list) {
+            self.index.places[place] = GONE;
+        }
+        self.list.remove(position);
+        if !is_last && !self.index.places.is_empty() {
+            self.reindex();
         }
     }
 
     fn reindex(&mut self) {
-        self.index = self
-            .list
-            .iter()
-            .enumerate()
-            .map(|(position, (name, ..))| (name.clone(), position))
-            .collect();
+        let size = (self.list.len() * 4).next_power_of_two();
+        self.index = Index {
+            places: alloc::vec![0; size],
+            used: 0,
+        };
+        for (position, (name, ..)) in self.list.iter().enumerate() {
+            self.index.add(name, position);
+        }
     }
 }
 
@@ -1275,21 +1335,7 @@ impl Value {
 
     pub fn to_int32(&self, heap: &Heap) -> i32 {
         match self.to_number(heap) {
-            Ok(number) => {
-                if !number.is_finite() {
-                    0
-                } else {
-                    let truncated = crate::math::trunc(number);
-                    let modulo = truncated % 4294967296.0;
-                    if modulo >= 2147483648.0 {
-                        (modulo - 4294967296.0) as i32
-                    } else if modulo < -2147483648.0 {
-                        (modulo + 4294967296.0) as i32
-                    } else {
-                        modulo as i32
-                    }
-                }
-            }
+            Ok(number) => int32(number),
             Err(_) => 0,
         }
     }
@@ -1478,6 +1524,29 @@ pub fn loose_equals(left: &Value, right: &Value, heap: &Heap) -> Result<bool, Js
             heap,
         ),
         _ => Ok(false),
+    }
+}
+
+/// ECMAScript `ToInt32` of a number: its integer part modulo 2^32.
+pub(crate) fn int32(number: f64) -> i32 {
+    let whole = number as i32;
+    if f64::from(whole) == number {
+        return whole;
+    }
+    if number.abs() < 9_223_372_036_854_775_808.0 {
+        return number as i64 as i32;
+    }
+    let bits = number.to_bits();
+    let shift = ((bits >> 52) & 0x7ff) as i32 - 1075;
+    // Nothing left below bit 32, or not a finite number.
+    if !(0..32).contains(&shift) {
+        return 0;
+    }
+    let low = (((bits & ((1 << 52) - 1)) | (1 << 52)) << shift) as i32;
+    if number < 0.0 {
+        low.wrapping_neg()
+    } else {
+        low
     }
 }
 

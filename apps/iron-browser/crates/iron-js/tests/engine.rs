@@ -341,6 +341,7 @@ fn temporary_objects_are_reclaimed_between_scripts() {
     engine
         .eval("var i = 0; var keep = []; while (i < 200) { keep[0] = { a: i, b: [i, i] }; i++ }")
         .unwrap();
+    engine.collect();
     let live = engine.live_objects();
     assert!(
         live < baseline + 40,

@@ -43,3 +43,7 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+# The interpreter's speed is the speed of every page; the rest stays small.
+[profile.release.package.iron-js]
+opt-level = 3
