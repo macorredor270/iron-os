@@ -1,7 +1,7 @@
 //! WebSocket client (RFC 6455) over any [`Transport`]. No extensions.
 //! [`crate::http::Client::websocket`] performs the handshake; then use
 //! `send_text` / `send_binary` / `recv` / `close`, passing the platform for
-//! the masking keys. `recv` blocks in the transport and answers pings itself.
+//! the masking keys. `recv` blocks, `try_recv` does not; both answer pings.
 
 use crate::http::Platform;
 use crate::tls::Transport;
@@ -162,32 +162,64 @@ impl<C: Transport> WebSocket<C> {
         result
     }
 
-    /// Reads until `buf` holds `n` bytes.
-    fn need(&mut self, n: usize) -> Result<(), String> {
+    /// The connection, e.g. to poll its descriptor.
+    pub fn transport(&self) -> &C {
+        &self.stream
+    }
+
+    fn fill(&mut self) -> Result<(), String> {
         let mut chunk = [0u8; 4096];
-        while self.buf.len() < n {
-            let got = self.stream.read(&mut chunk)?;
-            if got == 0 {
-                return Err(String::from("WebSocket cortado sin cierre"));
-            }
-            self.buf.extend_from_slice(&chunk[..got]);
+        let got = self.stream.read(&mut chunk)?;
+        if got == 0 {
+            return Err(String::from("WebSocket cortado sin cierre"));
         }
+        self.buf.extend_from_slice(&chunk[..got]);
         Ok(())
     }
 
-    /// The next complete message. Protocol errors close the connection.
+    /// The next complete message, waiting for it. Protocol errors close.
     pub fn recv<P: Platform>(&mut self, p: &mut P) -> Result<Message, String> {
         loop {
-            self.need(2)?;
+            if let Some(m) = self.parse(p)? {
+                return Ok(m);
+            }
+            self.fill()?;
+        }
+    }
+
+    /// Like `recv`, but `None` instead of waiting. Call until `None`, then
+    /// poll the descriptor: nothing is left buffered at that point.
+    pub fn try_recv<P: Platform>(&mut self, p: &mut P) -> Result<Option<Message>, String> {
+        loop {
+            if let Some(m) = self.parse(p)? {
+                return Ok(Some(m));
+            }
+            if !self.stream.ready()? {
+                return Ok(None);
+            }
+            self.fill()?;
+        }
+    }
+
+    /// Handles buffered frames up to the next complete message.
+    fn parse<P: Platform>(&mut self, p: &mut P) -> Result<Option<Message>, String> {
+        loop {
+            if self.buf.len() < 2 {
+                return Ok(None);
+            }
             let (first, second) = (self.buf[0], self.buf[1]);
             let (fin, opcode) = (first & 0x80 != 0, first & 0x0f);
             let (header, len) = match second & 0x7f {
                 126 => {
-                    self.need(4)?;
+                    if self.buf.len() < 4 {
+                        return Ok(None);
+                    }
                     (4, u16::from_be_bytes([self.buf[2], self.buf[3]]) as u64)
                 }
                 127 => {
-                    self.need(10)?;
+                    if self.buf.len() < 10 {
+                        return Ok(None);
+                    }
                     let mut b = [0u8; 8];
                     b.copy_from_slice(&self.buf[2..10]);
                     (10, u64::from_be_bytes(b))
@@ -203,7 +235,9 @@ impl<C: Transport> WebSocket<C> {
                 return self.fail(p, 1009);
             }
             let end = header + len as usize;
-            self.need(end)?;
+            if self.buf.len() < end {
+                return Ok(None);
+            }
             let data: Vec<u8> = self.buf.drain(..end).skip(header).collect();
             let (kind, data) = match opcode {
                 PING => {
@@ -221,7 +255,7 @@ impl<C: Transport> WebSocket<C> {
                     if !self.closed {
                         let _ = self.close(p, 1000);
                     }
-                    return Ok(Message::Close(code));
+                    return Ok(Some(Message::Close(code)));
                 }
                 TEXT | BINARY if self.partial.is_none() => (opcode, data),
                 CONTINUATION => match self.partial.take() {
@@ -236,17 +270,17 @@ impl<C: Transport> WebSocket<C> {
             if !fin {
                 self.partial = Some((kind, data));
             } else if kind == BINARY {
-                return Ok(Message::Binary(data));
+                return Ok(Some(Message::Binary(data)));
             } else {
                 match String::from_utf8(data) {
-                    Ok(text) => return Ok(Message::Text(text)),
+                    Ok(text) => return Ok(Some(Message::Text(text))),
                     Err(_) => return self.fail(p, 1007),
                 }
             }
         }
     }
 
-    fn fail<P: Platform>(&mut self, p: &mut P, code: u16) -> Result<Message, String> {
+    fn fail<P: Platform>(&mut self, p: &mut P, code: u16) -> Result<Option<Message>, String> {
         if !self.closed {
             let _ = self.close(p, code);
         }
@@ -301,6 +335,8 @@ mod tests {
         let mut ws = WebSocket::new(Fake(input, Vec::new()), Vec::new(), None);
         assert_eq!(ws.recv(&mut Zero), Ok(Message::Text(String::from("hi"))));
         assert_eq!(ws.stream.1, frame(PONG, b"", [0; 4]));
-        assert!(ws.recv(&mut Zero).is_err());
+        assert!(ws.try_recv(&mut Zero).is_err()); // masked server frame
+        let mut ws = WebSocket::new(Fake(Vec::new(), Vec::new()), alloc::vec![0x81], None);
+        assert!(ws.try_recv(&mut Zero).is_err()); // transport ended
     }
 }

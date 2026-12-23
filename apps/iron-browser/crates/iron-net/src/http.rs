@@ -209,7 +209,23 @@ pub enum Stream<C: Transport> {
     Tls(Box<TlsStream<C>>),
 }
 
+impl<C: Transport> Stream<C> {
+    /// The platform connection underneath, e.g. to poll its descriptor.
+    pub fn connection(&self) -> &C {
+        match self {
+            Stream::Plain(c) => c,
+            Stream::Tls(t) => t.transport(),
+        }
+    }
+}
+
 impl<C: Transport> Transport for Stream<C> {
+    fn ready(&mut self) -> Result<bool, String> {
+        match self {
+            Stream::Plain(c) => c.ready(),
+            Stream::Tls(t) => t.ready().map_err(|e| e.to_string()),
+        }
+    }
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
         match self {
             Stream::Plain(c) => c.write_all(data),

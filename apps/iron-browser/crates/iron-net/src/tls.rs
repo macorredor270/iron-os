@@ -23,6 +23,11 @@ pub trait Transport {
     /// Reads at least one byte; `Ok(0)` is end of stream.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, String>;
     fn write_all(&mut self, data: &[u8]) -> Result<(), String>;
+    /// Whether `read` would return at once. Transports that cannot tell say
+    /// yes, and then block.
+    fn ready(&mut self) -> Result<bool, String> {
+        Ok(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -619,6 +624,40 @@ impl<T: Transport> TlsStream<T> {
         }
     }
 
+    /// The underlying connection, e.g. to poll its descriptor.
+    pub fn transport(&self) -> &T {
+        &self.io
+    }
+
+    /// Whether a whole record is already buffered.
+    fn record_buffered(&self) -> bool {
+        self.raw.len() >= 5
+            && self.raw.len() >= 5 + (((self.raw[3] as usize) << 8) | self.raw[4] as usize)
+    }
+
+    /// Whether `read` would return at once: takes what the socket has and
+    /// processes whole records until there is application data.
+    pub fn ready(&mut self) -> Result<bool, TlsError> {
+        loop {
+            if self.closed || self.plain_pos < self.plain.len() {
+                return Ok(true);
+            }
+            if self.record_buffered() {
+                self.process_record()?;
+                continue;
+            }
+            if !self.io.ready().map_err(TlsError::Io)? {
+                return Ok(false);
+            }
+            let mut buf = [0u8; 8192];
+            let n = self.io.read(&mut buf).map_err(TlsError::Io)?;
+            if n == 0 {
+                return Err(TlsError::Io("el servidor cerró la conexión".to_string()));
+            }
+            self.raw.extend_from_slice(&buf[..n]);
+        }
+    }
+
     /// Reads decrypted application data; `Ok(0)` only at close_notify. A bare
     /// TCP close is an error: it may be an attacker truncating the data.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
@@ -626,61 +665,65 @@ impl<T: Transport> TlsStream<T> {
             if self.closed {
                 return Ok(0);
             }
-            let (kind, data) = self.read_record()?;
-            match kind {
-                CONTENT_APPDATA => {
-                    self.plain = data;
-                    self.plain_pos = 0;
-                }
-                CONTENT_ALERT => {
-                    self.closed = true;
-                    if data.get(1) == Some(&0) {
-                        return Ok(0);
-                    }
-                    return Err(TlsError::Alert(data.get(1).copied().unwrap_or(0)));
-                }
-                CONTENT_HANDSHAKE => {
-                    self.hs_buf.extend_from_slice(&data);
-                    while self.hs_buf.len() >= 4 {
-                        let len = ((self.hs_buf[1] as usize) << 16)
-                            | ((self.hs_buf[2] as usize) << 8)
-                            | self.hs_buf[3] as usize;
-                        if len > 1 << 17 {
-                            return Err(TlsError::Protocol(
-                                "mensaje de handshake demasiado grande",
-                            ));
-                        }
-                        if self.hs_buf.len() < 4 + len {
-                            break;
-                        }
-                        let msg: Vec<u8> = self.hs_buf.drain(..4 + len).collect();
-                        match msg[0] {
-                            HS_NEW_SESSION_TICKET => {}
-                            HS_KEY_UPDATE => {
-                                if let Some(p) = &mut self.read_prot {
-                                    p.update();
-                                }
-                                if msg.get(4) == Some(&1) {
-                                    let rec = self
-                                        .write_prot
-                                        .as_mut()
-                                        .unwrap()
-                                        .seal(CONTENT_HANDSHAKE, &[HS_KEY_UPDATE, 0, 0, 1, 0]);
-                                    self.io.write_all(&rec).map_err(TlsError::Io)?;
-                                    self.write_prot.as_mut().unwrap().update();
-                                }
-                            }
-                            _ => return Err(TlsError::Protocol("mensaje de handshake inesperado")),
-                        }
-                    }
-                }
-                _ => return Err(TlsError::Protocol("registro inesperado")),
-            }
+            self.process_record()?;
         }
         let n = buf.len().min(self.plain.len() - self.plain_pos);
         buf[..n].copy_from_slice(&self.plain[self.plain_pos..self.plain_pos + n]);
         self.plain_pos += n;
         Ok(n)
+    }
+
+    /// Reads and handles one record after the handshake.
+    fn process_record(&mut self) -> Result<(), TlsError> {
+        let (kind, data) = self.read_record()?;
+        match kind {
+            CONTENT_APPDATA => {
+                self.plain = data;
+                self.plain_pos = 0;
+            }
+            CONTENT_ALERT => {
+                self.closed = true;
+                if data.get(1) == Some(&0) {
+                    return Ok(());
+                }
+                return Err(TlsError::Alert(data.get(1).copied().unwrap_or(0)));
+            }
+            CONTENT_HANDSHAKE => {
+                self.hs_buf.extend_from_slice(&data);
+                while self.hs_buf.len() >= 4 {
+                    let len = ((self.hs_buf[1] as usize) << 16)
+                        | ((self.hs_buf[2] as usize) << 8)
+                        | self.hs_buf[3] as usize;
+                    if len > 1 << 17 {
+                        return Err(TlsError::Protocol("mensaje de handshake demasiado grande"));
+                    }
+                    if self.hs_buf.len() < 4 + len {
+                        break;
+                    }
+                    let msg: Vec<u8> = self.hs_buf.drain(..4 + len).collect();
+                    match msg[0] {
+                        HS_NEW_SESSION_TICKET => {}
+                        HS_KEY_UPDATE => {
+                            if let Some(p) = &mut self.read_prot {
+                                p.update();
+                            }
+                            if msg.get(4) == Some(&1) {
+                                let rec = self
+                                    .write_prot
+                                    .as_mut()
+                                    .unwrap()
+                                    .seal(CONTENT_HANDSHAKE, &[HS_KEY_UPDATE, 0, 0, 1, 0]);
+                                self.io.write_all(&rec).map_err(TlsError::Io)?;
+                                self.write_prot.as_mut().unwrap().update();
+                            }
+                        }
+                        _ => return Err(TlsError::Protocol("mensaje de handshake inesperado")),
+                    }
+                }
+            }
+            _ => return Err(TlsError::Protocol("registro inesperado")),
+        }
+        Ok(())
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {

@@ -14,7 +14,23 @@ pub const ROOTS_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 pub struct Tcp(TcpStream);
 
+impl std::os::fd::AsRawFd for Tcp {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
 impl Transport for Tcp {
+    fn ready(&mut self) -> Result<bool, String> {
+        self.0.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let peeked = self.0.peek(&mut [0]);
+        self.0.set_nonblocking(false).map_err(|e| e.to_string())?;
+        match peeked {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         self.0.read(buf).map_err(|e| e.to_string())
     }

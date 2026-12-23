@@ -80,7 +80,25 @@ impl Drop for Sock {
     }
 }
 
+impl Sock {
+    /// The descriptor, for `ppoll`.
+    pub fn fd(&self) -> usize {
+        self.0
+    }
+}
+
 impl Transport for Sock {
+    fn ready(&mut self) -> Result<bool, String> {
+        let mut fds = [sys::PollFd {
+            fd: self.0 as i32,
+            events: sys::POLLIN,
+            revents: 0,
+        }];
+        match sys::ppoll(&mut fds, Some(0)) {
+            Ok(n) => Ok(n > 0),
+            Err(e) => Err(String::from(sys::strerror(e))),
+        }
+    }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         sys::read(self.0, buf).map_err(|e| String::from(sys::strerror(e)))
     }
