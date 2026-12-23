@@ -15,21 +15,21 @@ cargo fmt --manifest-path "$ROOT/apps/iron-browser/Cargo.toml" --all --check
 
 cargo test --manifest-path "$ROOT/kernel/Cargo.toml" --target x86_64-unknown-linux-gnu --features alloc
 cargo test --manifest-path "$ROOT/userland/iron-box/Cargo.toml" --target x86_64-unknown-linux-gnu
-"$ROOT/tools/test-native-boot.sh"
-"$ROOT/tools/test-memory.sh"
-"$ROOT/tools/test-interrupts.sh"
-"$ROOT/tools/test-user.sh"
+"$ROOT/tools/tests/test-native-boot.sh"
+"$ROOT/tools/tests/test-memory.sh"
+"$ROOT/tools/tests/test-interrupts.sh"
+"$ROOT/tools/tests/test-user.sh"
 # H9: real host glibc — POSIX threads and the dynamic loader (ld-linux).
-"$ROOT/tools/test-h9-glibc.sh"
+"$ROOT/tools/tests/test-h9-glibc.sh"
 # IRON Browser B1: unit tests, Linux render and the same engine as an IRON OS
 # user process (x86_64, x86_32; AArch64 runs when its QEMU is installed).
-"$ROOT/tools/test-iron-browser.sh" x86_64 x86_32 aarch64
+"$ROOT/tools/tests/test-iron-browser.sh" x86_64 x86_32 aarch64
 # x86 32-bit: own BIOS loader always; GRUB compatibility when installed.
 "$ROOT/platforms/x86_32/test-qemu.sh"
 # Optional compatibility check: boot the x86-64 ELF through an external GRUB.
 # GRUB is only a test harness here; it is never part of IRON OS output.
 if command -v grub-mkrescue >/dev/null; then
-    "$ROOT/tools/test-grub-boot.sh"
+    "$ROOT/tools/tests/test-grub-boot.sh"
 else
     echo "SKIP: GRUB Multiboot2 -> x86-64 (grub-mkrescue not installed)"
 fi
@@ -37,9 +37,9 @@ fi
 "$ROOT/platforms/armv7/build.sh"
 # Guardian (G1): MBR -> Guardian -> IRON OS x86-64/x86-32, password, rescue.
 "$ROOT/guardian/build.sh" >/dev/null
-python3 "$ROOT/tools/test-guardian.py"
+python3 "$ROOT/tools/tests/test-guardian.py"
 # Hito T: USB boot on a PC without serial port, VGA screen and keyboard.
-python3 "$ROOT/tools/test-pc-console.py"
+python3 "$ROOT/tools/tests/test-pc-console.py"
 # Interactive serial tests: x86_64, x86_32 and, when QEMU ARM is installed, AArch64/ARMv7.
-python3 "$ROOT/tools/test-terminal.py"
+python3 "$ROOT/tools/tests/test-terminal.py"
 echo "All boot tests, terminal tests and cross-architecture builds passed (see SKIP lines above, if any)."

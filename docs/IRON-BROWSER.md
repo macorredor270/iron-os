@@ -300,7 +300,7 @@ Escribir `iron-browser` en IRON OS (desde `run iron-browser` en el terminal del 
 - `http://`, `https://`, nombres de dominio y búsquedas usan la red del sistema (sockets del kernel en IRON OS, TCP del host en Linux); si no hay red, muestran el error real.
 - `iron-browser --text <página>` imprime la página como la mostraría la pantalla, y `--dump-layout` da el informe de B1.
 - En Linux, el mismo navegador se abre en el terminal (modo raw mediante `stty`) al ejecutar `iron-browser` sin opciones.
-- `tools/test-iron-browser.sh` arranca IRON OS en QEMU, abre `iron-browser`, pulsa `Tab` y `Enter` para entrar en `iron://demo`, sale con `q` y comprueba las pantallas en el log serie (x86-64 y x86-32).
+- `tools/tests/test-iron-browser.sh` arranca IRON OS en QEMU, abre `iron-browser`, pulsa `Tab` y `Enter` para entrar en `iron://demo`, sale con `q` y comprueba las pantallas en el log serie (x86-64 y x86-32).
 
 ### Limitaciones de B1
 
@@ -317,7 +317,7 @@ cd apps/iron-browser
 cargo test
 cargo run --release -p iron-browser-linux -- fixtures/basic.html --png /tmp/basic.png
 cargo run --release -p iron-browser-linux -- --self-test
-cd ../.. && tools/test-iron-browser.sh          # QEMU x86-64 + x86-32
+cd ../.. && tools/tests/test-iron-browser.sh          # QEMU x86-64 + x86-32
 ```
 
 Desde la raíz del repositorio, `cargo` hereda `target = x86_64-unknown-none` de `.cargo/config.toml`; ejecútalo dentro de `apps/iron-browser/` o pasa `--target x86_64-unknown-linux-gnu`.

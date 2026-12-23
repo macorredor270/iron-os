@@ -367,6 +367,18 @@ fn map_zeroed_in(root: u64, address: u64, length: u64, writable: bool, executabl
 
 /// Copies between kernel and user memory, page by page. `write` checks
 /// user write permission; initial ELF loading bypasses it.
+/// `user_translate` that first materialises a reserved (demand-zero) page, so
+/// kernel accesses see the same memory a user access would.
+fn translate_or_fault(root: u64, address: u64, write: bool) -> Option<u64> {
+    let arch = platform();
+    arch.user_translate(root, address, write).or_else(|| {
+        if !arch.user_fault(root, address, write, false) {
+            return None;
+        }
+        arch.user_translate(root, address, write)
+    })
+}
+
 fn transfer_in(
     root: u64,
     address: u64,
@@ -380,7 +392,7 @@ fn transfer_in(
         let Some(at) = address.checked_add(done as u64) else {
             return false;
         };
-        let Some(physical) = arch.user_translate(root, at, write) else {
+        let Some(physical) = translate_or_fault(root, at, write) else {
             return false;
         };
         let size = ((PAGE - (at & (PAGE - 1))) as usize).min(length - done);
@@ -573,7 +585,7 @@ impl UserSpace for Context {
     }
 
     fn physical_address(&self, address: u64) -> Option<u64> {
-        platform().user_translate(self.root, address, false)
+        translate_or_fault(self.root, address, false)
     }
 
     fn signal_pending(&self) -> bool {
@@ -718,7 +730,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     let mut child_regs = *regs;
     arch.set_syscall_return(&mut child_regs, 0);
     if stack != 0 {
-        if arch.user_translate(child_root, stack - 1, true).is_none() {
+        if translate_or_fault(child_root, stack - 1, true).is_none() {
             if !shares_space {
                 arch.destroy_address_space(child_root);
             }
@@ -747,7 +759,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         return -EFAULT;
     }
     if flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0
-        && (ctid == 0 || arch.user_translate(child_root, ctid, true).is_none())
+        && (ctid == 0 || translate_or_fault(child_root, ctid, true).is_none())
     {
         if !shares_space {
             arch.destroy_address_space(child_root);
@@ -760,7 +772,10 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
             unsafe { core::ptr::copy_nonoverlapping(tid_bytes[offset..].as_ptr(), target, size) }
         })
     {
-        arch.destroy_address_space(child_root);
+        // A thread or vfork child runs on the parent's live address space.
+        if !shares_space {
+            arch.destroy_address_space(child_root);
+        }
         return -EFAULT;
     }
 

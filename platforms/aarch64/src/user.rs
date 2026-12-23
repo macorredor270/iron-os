@@ -294,7 +294,10 @@ impl Platform for Aarch64Platform {
         mm::free_frame(physical);
     }
     fn console_write(&self, bytes: &[u8]) {
-        crate::write_bytes(bytes);
+        // Output post-processing happens in the TTY layer, not here.
+        for &byte in bytes {
+            crate::put_byte(byte);
+        }
     }
     fn uptime_ns(&self) -> u64 {
         interrupts::uptime_ns()

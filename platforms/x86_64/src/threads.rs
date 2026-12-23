@@ -52,12 +52,29 @@ iron_switch_xsave:
     push r13
     push r14
     push r15
-    sub rsp, 4112
+    // XSAVE needs a 64-byte aligned area (832 bytes for x87+SSE+AVX); the
+    // unaligned stack pointer is kept just past it.
+    mov rcx, rsp
+    sub rsp, 896
+    and rsp, -64
+    mov [rsp + 832], rcx
+    // XRSTOR faults unless the rest of the header is zero.
+    xor eax, eax
+    mov [rsp + 512], rax
+    mov [rsp + 520], rax
+    mov [rsp + 528], rax
+    mov [rsp + 536], rax
+    mov [rsp + 544], rax
+    mov [rsp + 552], rax
+    mov [rsp + 560], rax
+    mov [rsp + 568], rax
+    mov eax, 7                  // EDX:EAX = x87 | SSE | AVX
+    xor edx, edx
     xsave64 [rsp]
     mov [rdi], rsp
     mov rsp, rsi
     xrstor64 [rsp]
-    add rsp, 4112
+    mov rsp, [rsp + 832]
     pop r15
     pop r14
     pop r13
@@ -101,14 +118,15 @@ fn prepare_xsave(top: usize, entry: fn(usize), argument: usize) -> usize {
         iron_thread_start as *const () as usize, // return address of iron_switch
     ];
     let registers = top - size_of_val(&frame);
-    let start = registers - 4112;
+    let start = (registers - 896) & !0x3f;
     // SAFETY: the stack memory belongs to the new thread and is unused.
     unsafe {
         core::ptr::copy_nonoverlapping(frame.as_ptr(), registers as *mut usize, frame.len());
-        core::ptr::write_bytes(start as *mut u8, 0, 4112);
+        core::ptr::write_bytes(start as *mut u8, 0, 896);
         (start as *mut u16).write(0x037f);
         ((start + 24) as *mut u32).write(0x1f80);
         ((start + 512) as *mut u64).write(0x7);
+        ((start + 832) as *mut usize).write(registers);
     }
     start
 }
@@ -145,15 +163,15 @@ fn prepare(top: usize, entry: fn(usize), argument: usize) -> usize {
 
 /// Lets user programs use SSE and, when the CPU supports it, AVX: CR0.EM off,
 /// CR0.MP on, CR4.OSFXSR/OSXMMEXCPT on and, if AVX is available, CR4.OSXSAVE
-/// plus XCR0 = x87 | SSE | AVX. FXSAVE still covers the context switch, so
-/// multi-threaded AVX state is not preserved yet (single-threaded glibc can
-/// run; full XSAVE is a later block).
+/// plus XCR0 = x87 | SSE | AVX. [`init`] then switches threads with XSAVE.
 pub fn enable_sse() {
     // SAFETY: control-register setup during boot.
     unsafe {
         let cpuid1 = core::arch::x86_64::__cpuid(1);
         let has_avx = (cpuid1.ecx & (1 << 28)) != 0;
-        let has_osxsave = (cpuid1.ecx & (1 << 27)) != 0;
+        // Bit 26 is XSAVE support; bit 27 (OSXSAVE) only mirrors CR4.OSXSAVE,
+        // which is still clear here.
+        let has_xsave = (cpuid1.ecx & (1 << 26)) != 0;
         asm!(
             "mov {tmp}, cr0",
             "and {tmp}, ~(1 << 2)",
@@ -165,7 +183,7 @@ pub fn enable_sse() {
             tmp = out(reg) _,
             options(nostack)
         );
-        if has_avx && has_osxsave {
+        if has_avx && has_xsave {
             // Enable OSXSAVE so XSETBV works.
             asm!(
                 "mov {tmp}, cr4",

@@ -185,7 +185,7 @@ fn uart_init() {
     }
 }
 
-fn put_byte(byte: u8) {
+pub(crate) fn put_byte(byte: u8) {
     // SAFETY: the PL011 UART registers are device memory at the board's fixed base, accessible
     // by the kernel; offsets are valid PL011 registers.
     unsafe {
@@ -197,16 +197,6 @@ fn put_byte(byte: u8) {
         if spins != 0 {
             mmio_write(UART_DR, byte as u32);
         }
-    }
-}
-
-/// Console output for user processes: `\n` becomes `\r\n` (like a tty).
-pub fn write_bytes(bytes: &[u8]) {
-    for &byte in bytes {
-        if byte == b'\n' {
-            put_byte(b'\r');
-        }
-        put_byte(byte);
     }
 }
 

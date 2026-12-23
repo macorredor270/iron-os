@@ -394,6 +394,22 @@ fn check_mprotect() {
     // aligned for u32.
     unsafe { core::ptr::write_volatile(addr as *mut u32, 0x8765_4321) };
     sys::munmap(addr, 4096).unwrap_or_else(|_| fail("munmap failed"));
+
+    // The kernel writing into a page nobody has touched must fault it in.
+    let fresh =
+        sys::mmap_anon(4096, PROT_READ | PROT_WRITE).unwrap_or_else(|_| fail("mmap failed"));
+    let (r, w) = sys::pipe2(0).unwrap_or_else(|_| fail("pipe2 failed"));
+    if sys::write_all(w, b"lazy").is_err() {
+        fail("pipe write failed");
+    }
+    // SAFETY: a live readable/writable mapping from `mmap_anon`, used only here.
+    let buffer = unsafe { core::slice::from_raw_parts_mut(fresh as *mut u8, 4) };
+    if sys::read(r, buffer) != Ok(4) || buffer != b"lazy" {
+        fail("read into an untouched mapping failed");
+    }
+    let _ = sys::close(r);
+    let _ = sys::close(w);
+    sys::munmap(fresh, 4096).unwrap_or_else(|_| fail("munmap failed"));
 }
 
 fn read_all(fd: usize) -> Vec<u8> {

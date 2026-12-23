@@ -355,12 +355,8 @@ pub(super) fn deliver_pending(
         }
 
         let arch = platform();
-        if arch
-            .user_translate(context.root, action.handler, false)
-            .is_none()
-            || arch
-                .user_translate(context.root, action.restorer, false)
-                .is_none()
+        if super::translate_or_fault(context.root, action.handler, false).is_none()
+            || super::translate_or_fault(context.root, action.restorer, false).is_none()
         {
             finish(128 + 11, 11); // SIGSEGV: invalid handler or restorer address.
         }

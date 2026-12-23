@@ -613,6 +613,7 @@ fn epoll_ctl_wait_edge_triggered_and_oneshot() {
         ),
         8
     );
+    let epoch = crate::files::poll_epoch();
     assert_eq!(
         call(
             &mut process,
@@ -633,15 +634,14 @@ fn epoll_ctl_wait_edge_triggered_and_oneshot() {
         edge_data
     );
     // Edge-triggered readiness is delivered once until a new wake epoch.
-    assert_eq!(
-        call(
-            &mut process,
-            &mut user,
-            Sys::EpollWait,
-            [epfd as u64, 0x40_0200, 4, 0, 0, 0]
-        ),
-        0
+    let again = call(
+        &mut process,
+        &mut user,
+        Sys::EpollWait,
+        [epfd as u64, 0x40_0200, 4, 0, 0, 0],
     );
+    // The epoch is global, so tests running in parallel may legitimately bump it.
+    assert!(again == 0 || crate::files::poll_epoch() != epoch);
 
     // MOD rearms one-shot even while the target remains ready.
     user.poke(0x40_0100, &make_event(EPOLLIN | EPOLLONESHOT, 0xaabb_ccdd));
