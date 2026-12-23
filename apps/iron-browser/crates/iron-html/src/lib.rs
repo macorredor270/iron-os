@@ -242,4 +242,36 @@ mod tests {
             ParseError::TooManyNodes { max: MAX_NODES }
         );
     }
+
+    #[test]
+    fn misnested_and_implied_elements() {
+        for (source, tags, text) in [
+            ("<b>1<p>2</b>3</p>", "html head body b p b", "123"),
+            (
+                "<table>a<tr><td>b</table>",
+                "html head body table tbody tr td",
+                "ab",
+            ),
+            (
+                "<ul><li>a<li>b</ul><p>1<div></div>",
+                "html head body ul li li p div",
+                "ab1",
+            ),
+            ("<h1>a<h2>b", "html head body h1 h2", "ab"),
+            (
+                "<select><option>a<option>b</select>",
+                "html head body select option option",
+                "ab",
+            ),
+        ] {
+            let dom = crate::parse(source).unwrap();
+            let found: Vec<&str> = dom
+                .descendants(iron_dom::Document::ROOT)
+                .into_iter()
+                .filter_map(|id| dom.element(id).map(|e| e.tag.as_str()))
+                .collect();
+            assert_eq!(found.join(" "), tags, "{source}");
+            assert_eq!(dom.text_content(iron_dom::Document::ROOT), text, "{source}");
+        }
+    }
 }
