@@ -895,7 +895,10 @@ enum Dhcp {
 }
 
 struct Stack {
-    dev: Device,
+    /// `None` without a network card: only loopback works.
+    dev: Option<Device>,
+    /// A loopback packet was delivered since the last `poll`.
+    looped: bool,
     ip: Ip,
     mask: Ip,
     gateway: Ip,
@@ -971,22 +974,60 @@ pub fn mark_irq_enabled() {
 }
 
 impl Stack {
+    fn new(dev: Option<Device>, now_ms: fn() -> u64) -> Stack {
+        let mac = dev.as_ref().map_or([0; 6], |d| d.mac);
+        let xid = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ (now_ms() as u32);
+        Stack {
+            dev,
+            looped: false,
+            ip: [0; 4],
+            mask: [0; 4],
+            gateway: [0; 4],
+            dns: [0; 4],
+            arp: Vec::new(),
+            arp_wait: Vec::new(),
+            reassembly: Vec::new(),
+            sockets: Vec::new(),
+            next_port: 49152 + (now_ms() % 10000) as u16,
+            ip_id: 1,
+            dhcp: Dhcp::Discovering {
+                xid,
+                next: 0,
+                tries: 0,
+            },
+            v6: V6::new(mac),
+            now: now_ms,
+            configured: false,
+        }
+    }
+
     fn ether(&mut self, dst: Mac, kind: u16, payload: &[u8]) {
         let mut f = Vec::with_capacity(14 + payload.len());
         f.extend_from_slice(&dst);
-        f.extend_from_slice(&self.dev.mac);
+        f.extend_from_slice(&self.mac());
         f.extend_from_slice(&kind.to_be_bytes());
         f.extend_from_slice(payload);
         while f.len() < 60 {
             f.push(0);
         }
-        self.dev.send(&f);
+        if let Some(dev) = &mut self.dev {
+            dev.send(&f);
+        }
+    }
+
+    fn mac(&self) -> Mac {
+        self.dev.as_ref().map_or([0; 6], |d| d.mac)
+    }
+
+    /// Anything beyond loopback needs a network card.
+    fn require_nic(&self) -> Result<(), i64> {
+        self.dev.as_ref().map(drop).ok_or(ENETDOWN)
     }
 
     fn arp_send(&mut self, op: u16, target_mac: Mac, target_ip: Ip) {
         let mut p = vec![0, 1, 8, 0, 6, 4];
         p.extend_from_slice(&op.to_be_bytes());
-        p.extend_from_slice(&self.dev.mac);
+        p.extend_from_slice(&self.mac());
         p.extend_from_slice(&self.ip);
         p.extend_from_slice(&target_mac);
         p.extend_from_slice(&target_ip);
@@ -1026,10 +1067,11 @@ impl Stack {
                 h.extend_from_slice(payload);
                 if is_loopback(dst) {
                     let mut frame = Vec::with_capacity(14 + h.len());
-                    frame.extend_from_slice(&self.dev.mac);
-                    frame.extend_from_slice(&self.dev.mac);
+                    frame.extend_from_slice(&self.mac());
+                    frame.extend_from_slice(&self.mac());
                     frame.extend_from_slice(&0x0800u16.to_be_bytes());
                     frame.extend_from_slice(&h);
+                    self.looped = true;
                     self.input(&frame);
                     return;
                 }
@@ -1054,10 +1096,11 @@ impl Stack {
                     let mut packet = ipv6_header(src, dst, proto, payload.len() as u16);
                     packet.extend_from_slice(payload);
                     let mut frame = Vec::with_capacity(14 + packet.len());
-                    frame.extend_from_slice(&self.dev.mac);
-                    frame.extend_from_slice(&self.dev.mac);
+                    frame.extend_from_slice(&self.mac());
+                    frame.extend_from_slice(&self.mac());
                     frame.extend_from_slice(&0x86ddu16.to_be_bytes());
                     frame.extend_from_slice(&packet);
+                    self.looped = true;
                     self.input(&frame);
                     return;
                 }
@@ -1347,7 +1390,7 @@ impl Stack {
         b.extend_from_slice(&target);
         b.push(1); // source link-layer address
         b.push(1);
-        b.extend_from_slice(&self.dev.mac);
+        b.extend_from_slice(&self.mac());
         self.icmp6_send(src, solicited_node(target), b);
     }
 
@@ -1356,7 +1399,7 @@ impl Stack {
         b.extend_from_slice(&target);
         b.push(2); // target link-layer address
         b.push(1);
-        b.extend_from_slice(&self.dev.mac);
+        b.extend_from_slice(&self.mac());
         self.icmp6_send(target, to, b);
     }
 
@@ -1377,7 +1420,7 @@ impl Stack {
             let mut b = vec![133, 0, 0, 0, 0, 0, 0, 0];
             b.push(1);
             b.push(1);
-            b.extend_from_slice(&self.dev.mac);
+            b.extend_from_slice(&self.mac());
             let src = self.v6.link_local;
             self.icmp6_send(src, ALL_ROUTERS6, b);
             self.v6.rs_tries += 1;
@@ -1888,8 +1931,10 @@ impl Stack {
         let now = (self.now)();
         self.arp_wait
             .retain(|(_, _, t)| now.saturating_sub(*t) < 3000);
-        self.dhcp_timer(now);
-        self.v6_timers();
+        if self.dev.is_some() {
+            self.dhcp_timer(now);
+            self.v6_timers();
+        }
         for slot in self.sockets.iter_mut() {
             if let Socket::Tcp(t) = slot
                 && let Some(since) = t.orphan_since
@@ -1952,7 +1997,7 @@ impl Stack {
         p[2] = 6;
         p[4..8].copy_from_slice(&xid.to_be_bytes());
         p[10] = 0x80; // broadcast reply
-        p[28..34].copy_from_slice(&self.dev.mac);
+        p[28..34].copy_from_slice(&self.mac());
         p[236..240].copy_from_slice(&[99, 130, 83, 99]);
         p.extend_from_slice(&[53, 1, kind]);
         if let Some((ip, server)) = requested {
@@ -2084,36 +2129,32 @@ pub fn init(
     };
     let dev = Device::new(transport, hal)?;
     let mac = dev.mac;
-    let xid = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ (now_ms() as u32);
-    let mut stack = Stack {
-        dev,
-        ip: [0; 4],
-        mask: [0; 4],
-        gateway: [0; 4],
-        dns: [0; 4],
-        arp: Vec::new(),
-        arp_wait: Vec::new(),
-        reassembly: Vec::new(),
-        sockets: Vec::new(),
-        next_port: 49152 + (now_ms() % 10000) as u16,
-        ip_id: 1,
-        dhcp: Dhcp::Discovering {
-            xid,
-            next: 0,
-            tries: 0,
-        },
-        v6: V6::new(mac),
-        now: now_ms,
-        configured: false,
-    };
+    let mut stack = Stack::new(Some(dev), now_ms);
     stack.dhcp_timer(now_ms());
     *NET.lock() = Some(stack);
     IRQ_DEVICE.store(irq_device, Ordering::Release);
     Ok(mac)
 }
 
-pub fn is_present() -> bool {
-    NET.lock().is_some()
+/// Installs a loopback-only stack when no network card came up.
+fn start_loopback(now_ms: fn() -> u64) {
+    let mut net = NET.lock();
+    if net.is_none() {
+        *net = Some(Stack::new(None, now_ms));
+        crate::sched::spawn("net", thread_main, 0);
+    }
+}
+
+/// A frame from the wire claiming a loopback address: forged, to be dropped.
+fn martian(f: &[u8]) -> bool {
+    let Some((head, p)) = f.split_at_checked(14) else {
+        return false;
+    };
+    match be16(head, 12) {
+        0x0800 if p.len() >= 20 => p[12] == 127 || p[16] == 127,
+        0x86dd if p.len() >= 40 => p[8..24] == LOOPBACK6 || p[24..40] == LOOPBACK6,
+        _ => false,
+    }
 }
 
 /// Processes received frames and timers. Called by the network thread and
@@ -2121,12 +2162,16 @@ pub fn is_present() -> bool {
 pub fn poll() {
     let mut frames = Vec::new();
     let mut configured_now = None;
+    let looped;
     {
         let mut guard = NET.lock();
         let Some(stack) = guard.as_mut() else { return };
         let was = stack.configured;
-        stack.dev.receive(&mut frames);
-        for f in &frames {
+        if let Some(dev) = &mut stack.dev {
+            dev.receive(&mut frames);
+        }
+        looped = core::mem::take(&mut stack.looped);
+        for f in frames.iter().filter(|f| !martian(f)) {
             stack.input(f);
         }
         stack.timers();
@@ -2138,7 +2183,7 @@ pub fn poll() {
             stack.tcp_output(i);
         }
     }
-    if !frames.is_empty() {
+    if looped || !frames.is_empty() {
         // Sockets may have become readable: wake poll/ppoll/epoll waiters.
         crate::files::wake_poll();
     }
@@ -2417,6 +2462,7 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
         _ => Err(EBADF),
     })??;
     if !ip.is_loopback() {
+        with_stack(|s| s.require_nic())??;
         if let Addr::V6(dst) = ip {
             let source = with_stack(|s| s.v6.source_for(dst))?;
             if source.is_none() {
@@ -2524,6 +2570,7 @@ pub fn send(
     if is_udp {
         let (ip, _dport) = udp_dst.ok_or(EDESTADDRREQ)?;
         if !ip.is_loopback() {
+            with_stack(|s| s.require_nic())??;
             if ip.family() == 10 {
                 return Err(ENETUNREACH); // no global IPv6 yet
             }
@@ -2832,10 +2879,13 @@ fn start_net(t: Transport, hal: DmaHal, now_ms: fn() -> u64, log: fn(&str)) {
             set_logger(log);
             crate::sched::spawn("net", thread_main, 0);
         }
-        Err(message) => log_line(
-            log,
-            &["[FAIL] VirtIO network initialization: ", message, "\n"],
-        ),
+        Err(message) => {
+            log_line(
+                log,
+                &["[FAIL] VirtIO network initialization: ", message, "\n"],
+            );
+            start_loopback(now_ms);
+        }
     }
 }
 
@@ -2858,7 +2908,10 @@ pub fn start_pci(hal: DmaHal, now_ms: fn() -> u64, log: fn(&str)) {
                 log("[INFO] Network device without a usable IRQ line: polling\n");
             }
         }
-        None => log("[INFO] No legacy VirtIO network device found\n"),
+        None => {
+            log("[INFO] No legacy VirtIO network device found\n");
+            start_loopback(now_ms);
+        }
     }
 }
 
@@ -2879,7 +2932,10 @@ pub fn start_mmio(slots: &[usize], hal: DmaHal, now_ms: fn() -> u64, log: fn(&st
     }
     match net {
         Some(base) => start_net(Transport::Mmio { base }, hal, now_ms, log),
-        None => log("[INFO] No VirtIO-MMIO network device found\n"),
+        None => {
+            log("[INFO] No VirtIO-MMIO network device found\n");
+            start_loopback(now_ms);
+        }
     }
 }
 
@@ -3144,6 +3200,37 @@ mod tests {
         assert_eq!(put(frag(0, 1, b"01234567")), None);
         assert_eq!(put(frag(0, 1, b"01234567")), None); // overlap: dropped
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn loopback_works_without_a_network_card() {
+        *NET.lock() = Some(Stack::new(None, || 0));
+        for (family, ip) in [(2, Addr::V4(LOOPBACK)), (10, Addr::V6(LOOPBACK6))] {
+            let server = socket(Kind::Stream, family).unwrap();
+            bind(server, ip, 3000).unwrap();
+            listen(server, 4).unwrap();
+            let client = socket(Kind::Stream, family).unwrap();
+            let _ = connect(client, ip, 3000, true);
+            let peer = accept(server, true).unwrap();
+            assert_eq!(send(client, b"ping", None, true), Ok(4));
+            poll();
+            let mut buf = [0; 8];
+            assert!(recv(peer, &mut buf, true).is_ok());
+            assert_eq!(&buf[..4], b"ping");
+        }
+        let udp = socket(Kind::Datagram, 2).unwrap();
+        let remote = Addr::V4([10, 0, 2, 2]);
+        assert_eq!(connect(udp, remote, 53, true), Err(ENETDOWN));
+        *NET.lock() = None;
+    }
+
+    #[test]
+    fn wire_frames_with_loopback_addresses_are_martians() {
+        let mut f = vec![0; 34];
+        f[12] = 8;
+        assert!(!martian(&f));
+        f[26] = 127;
+        assert!(martian(&f));
     }
 
     #[test]
