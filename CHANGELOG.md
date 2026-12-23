@@ -5,6 +5,8 @@ All notable changes to IRON OS. Dates are UTC.
 ## [Unreleased]
 
 - H9.5: the Node.js harness boots QEMU with `-cpu max`; the host Node (V8 with JIT) now runs JavaScript on IRON OS x86-64.
+- H9: `getrusage` on x86-64, i386 and AArch64.
+- H9: `socketpair(AF_UNIX, SOCK_STREAM)` on the three architectures, for child process stdio (not yet run in QEMU).
 
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
 

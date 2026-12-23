@@ -248,6 +248,7 @@ fn map_number(number: u32) -> Sys {
         320 => Sys::Utimensat,
         330 => Sys::Dup3,
         359 => Sys::Socket,
+        360 => Sys::Socketpair,
         361 => Sys::Bind,
         362 => Sys::Connect,
         363 => Sys::Listen,

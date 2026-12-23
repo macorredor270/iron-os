@@ -354,6 +354,7 @@ fn map_number(number: u64) -> Sys {
         280 => Sys::Utimensat,
         292 => Sys::Dup3,
         41 => Sys::Socket,
+        53 => Sys::Socketpair,
         42 => Sys::Connect,
         43 => Sys::Accept,
         49 => Sys::Bind,

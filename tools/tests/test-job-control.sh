@@ -123,6 +123,7 @@ run_case() {
         "TTY-OPTIONS-OK" \
         "THREAD-CLONE-OK" \
         "RUSAGE-OK" \
+        "SOCKETPAIR-OK" \
         "iron-check h7 ok" \
         "JOB-CONTROL-SHELL-RESUMED" \
         "SHELL-EXPAND-word" \

@@ -163,6 +163,7 @@ fn map_number(number: u64) -> Sys {
         53 => Sys::Fchmodat,
         56 => Sys::Openat,
         198 => Sys::Socket,
+        199 => Sys::Socketpair,
         200 => Sys::Bind,
         201 => Sys::Listen,
         202 => Sys::Accept,

@@ -108,6 +108,7 @@ fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool
         pipe: None,
         pty: None,
         pty_master: false,
+        duplex: None,
         socket: Some(Arc::new(SocketHandle { id })),
         fb: None,
         eventfd: None,
@@ -483,6 +484,14 @@ pub fn recvmsg(
 
 pub fn shutdown(process: &mut Process, fd: u64, how: u64) -> i64 {
     result((|| {
+        let file = process.files.lock().get(fd)?;
+        if let Some(send) = &file.duplex {
+            if how == 1 || how == 2 {
+                send.lock().take();
+                wake_poll();
+            }
+            return Ok(0);
+        }
         let (id, _) = socket_of(process, fd)?;
         if how == 1 || how == 2 {
             crate::net::shutdown_write(id);
@@ -501,6 +510,16 @@ pub fn socket_name(
     peer: bool,
 ) -> i64 {
     result((|| {
+        if process.files.lock().get(fd)?.duplex.is_some() {
+            // An unnamed AF_UNIX socket is just its family.
+            return if user.copy_to_user(address, &1u16.to_le_bytes())
+                && user.copy_to_user(length_address, &2u32.to_le_bytes())
+            {
+                Ok(0)
+            } else {
+                Err(EFAULT)
+            };
+        }
         let (id, _) = socket_of(process, fd)?;
         let (local, remote) = crate::net::endpoints(id).ok_or(EBADF)?;
         let (ip, port) = if peer { remote.ok_or(ENOTCONN)? } else { local };
@@ -520,8 +539,22 @@ pub fn getsockopt(
     length_address: u64,
 ) -> i64 {
     result((|| {
-        let (id, _) = socket_of(process, fd)?;
         const SOL_SOCKET: u64 = 1;
+        if process.files.lock().get(fd)?.duplex.is_some() {
+            let v: i32 = match (level, name) {
+                (SOL_SOCKET, 3 | 39) => 1, // SO_TYPE stream, SO_DOMAIN unix
+                (SOL_SOCKET, 4 | 30 | 38) => 0,
+                _ => return Err(ENOPROTOOPT),
+            };
+            return if user.copy_to_user(value, &v.to_le_bytes())
+                && user.copy_to_user(length_address, &4u32.to_le_bytes())
+            {
+                Ok(0)
+            } else {
+                Err(EFAULT)
+            };
+        }
+        let (id, _) = socket_of(process, fd)?;
         let kind = crate::net::kind(id).ok_or(EBADF)?;
         let v: i32 = match (level, name) {
             (SOL_SOCKET, 4) => crate::net::take_error(id) as i32, // SO_ERROR

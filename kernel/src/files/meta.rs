@@ -96,7 +96,11 @@ pub(super) fn stat_open(
     if file.pipe.is_some() {
         let stat = Stat {
             ino: 0,
-            mode: 0o010_600,
+            mode: if file.duplex.is_some() {
+                0o140_600
+            } else {
+                0o010_600
+            },
             links: 1,
             uid: 0,
             gid: 0,

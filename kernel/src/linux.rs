@@ -156,6 +156,7 @@ pub enum Sys {
     Arch(u64),
     // Sockets (H10).
     Socket,
+    Socketpair,
     Bind,
     Listen,
     Accept,
@@ -963,6 +964,7 @@ pub fn dispatch(
         Sys::Pipe => files::pipe(process, user, args[0], 0),
         Sys::Pipe2 => files::pipe(process, user, args[0], args[1]),
         Sys::Socket => files::socket(process, args[0], args[1], args[2]),
+        Sys::Socketpair => files::socketpair(process, user, args[0], args[1], args[3]),
         Sys::Bind => files::bind(process, user, args[0], args[1], args[2]),
         Sys::Listen => files::listen(process, args[0], args[1]),
         Sys::Accept => files::accept(process, user, args[0], args[1], args[2], 0),

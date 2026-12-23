@@ -1213,6 +1213,18 @@ fn main() -> i32 {
         fail("getrusage");
     }
     let _ = sys::write_all(1, b"RUSAGE-OK\n");
+    let mut ends = [0i32; 2];
+    let mut byte = [0u8; 1];
+    if sys::socketpair(&mut ends) != 0
+        || sys::write_all(ends[0] as usize, b"a").is_err()
+        || !matches!(sys::read(ends[1] as usize, &mut byte), Ok(1))
+        || sys::write_all(ends[1] as usize, b"b").is_err()
+        || !matches!(sys::read(ends[0] as usize, &mut byte), Ok(1))
+        || byte != *b"b"
+    {
+        fail("socketpair");
+    }
+    let _ = sys::write_all(1, b"SOCKETPAIR-OK\n");
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }
