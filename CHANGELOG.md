@@ -6,6 +6,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 - **ext2/ext4: integridad y datos corruptos.** Sobrescribir un fichero escribe primero los datos nuevos y solo después libera los antiguos; se validan los tamaños de inodo, la geometría del superbloque, las tablas de inodos, las cabeceras y extents de ext4 y los límites del journal jbd2 (además se interpretan el UUID de las etiquetas, los bloques escapados y varios descriptores por transacción). Regresiones en `tools/tests/test-ext2-corrupt.sh`, todavía sin ejecutar.
 
+- **Memoria de usuario (x86-64, x86-32, AArch64).** Las páginas `PROT_NONE` ya no pierden su marco al desmapear o destruir el proceso y `fork` conserva su contenido; en AArch64 `PROT_NONE` invalida además la TLB. En x86-64 una reserva `mmap` fallida a medias se deshace. Sin probar en QEMU.
+
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
 
 - **Correcciones.** Las llamadas del kernel cargan las páginas reservadas de `mmap` antes de rechazarlas (arregla `clone` de hilos y `read` sobre memoria sin tocar); AVX/XSAVE se activa en x86-64 y el cambio de contexto ya no falla; la consola de AArch64 no duplica el retorno de carro.

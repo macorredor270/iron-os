@@ -19,6 +19,8 @@ cargo test --manifest-path "$ROOT/userland/iron-box/Cargo.toml" --target x86_64-
 "$ROOT/tools/tests/test-memory.sh"
 "$ROOT/tools/tests/test-interrupts.sh"
 "$ROOT/tools/tests/test-user.sh"
+# Corrupt ext2/ext4 images are rejected and a failed overwrite keeps the old file.
+"$ROOT/tools/tests/test-ext2-corrupt.sh"
 # H9: real host glibc — POSIX threads and the dynamic loader (ld-linux).
 "$ROOT/tools/tests/test-h9-glibc.sh"
 # IRON Browser B1: unit tests, Linux render and the same engine as an IRON OS
