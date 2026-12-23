@@ -225,6 +225,24 @@ pub struct Client<P: Platform> {
     pub platform: P,
     pub roots: RootStore,
     pub cookies: CookieJar,
+    /// Keep-alive connections, oldest first; at most `MAX_IDLE`.
+    idle: Vec<Idle<P::Conn>>,
+}
+
+const MAX_IDLE: usize = 6;
+
+struct Idle<C: Transport> {
+    https: bool,
+    host: String,
+    port: u16,
+    stream: Stream<C>,
+    security: String,
+}
+
+struct Failed {
+    /// Nothing came back: a reused connection may simply have been closed.
+    unanswered: bool,
+    error: String,
 }
 
 /// A request body for POST forms.
@@ -244,6 +262,7 @@ impl<P: Platform> Client<P> {
             platform,
             roots,
             cookies: CookieJar::default(),
+            idle: Vec::new(),
         }
     }
 
@@ -286,8 +305,26 @@ impl<P: Platform> Client<P> {
         url: &Url,
         body: Option<(&str, &str, &[u8], &[(String, String)])>,
     ) -> Result<Response, String> {
+        // Only requests that are safe to send twice go on a reused connection.
+        if body.is_none_or(|(m, ..)| matches!(m, "GET" | "HEAD"))
+            && let Some(i) = self
+                .idle
+                .iter()
+                .position(|c| c.https == url.is_https() && c.host == url.host && c.port == url.port)
+        {
+            let conn = self.idle.remove(i);
+            match self.exchange(conn, url, body) {
+                Err(f) if f.unanswered => {}
+                other => return other.map_err(|f| f.error),
+            }
+        }
+        let conn = self.open(url)?;
+        self.exchange(conn, url, body).map_err(|f| f.error)
+    }
+
+    fn open(&mut self, url: &Url) -> Result<Idle<P::Conn>, String> {
         let conn = self.platform.connect(&url.host, url.port)?;
-        let (mut stream, security) = if url.is_https() {
+        let (stream, security) = if url.is_https() {
             let mut random = [0u8; 96];
             self.platform.random(&mut random);
             let config = Config {
@@ -301,9 +338,25 @@ impl<P: Platform> Client<P> {
         } else {
             (Stream::Plain(conn), String::from("sin cifrar (HTTP)"))
         };
+        Ok(Idle {
+            https: url.is_https(),
+            host: url.host.clone(),
+            port: url.port,
+            stream,
+            security,
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        mut conn: Idle<P::Conn>,
+        url: &Url,
+        body: Option<(&str, &str, &[u8], &[(String, String)])>,
+    ) -> Result<Response, Failed> {
+        let stream = &mut conn.stream;
         let method = body.map(|(m, ..)| m).unwrap_or("GET");
         let mut req = format!(
-            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,image/webp,image/svg+xml,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: es-ES,es;q=0.9,en;q=0.6\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,image/webp,image/svg+xml,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: es-ES,es;q=0.9,en;q=0.6\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n",
             url.path,
             url.authority()
         );
@@ -333,7 +386,10 @@ impl<P: Platform> Client<P> {
         if let Some((_, _, data, _)) = body {
             bytes.extend_from_slice(data);
         }
-        stream.write_all(&bytes)?;
+        stream.write_all(&bytes).map_err(|error| Failed {
+            unanswered: true,
+            error,
+        })?;
 
         let mut raw = Vec::new();
         let mut buf = [0u8; 16384];
@@ -341,14 +397,22 @@ impl<P: Platform> Client<P> {
             if let Some(i) = find(&raw, b"\r\n\r\n") {
                 break i;
             }
-            let n = stream.read(&mut buf)?;
+            let fail = |raw: &[u8], error| Failed {
+                unanswered: raw.is_empty(),
+                error,
+            };
+            let n = stream.read(&mut buf).map_err(|e| fail(&raw, e))?;
             if n == 0 {
-                return Err(String::from("respuesta HTTP incompleta"));
+                return Err(fail(&raw, String::from("respuesta HTTP incompleta")));
             }
             raw.extend_from_slice(&buf[..n]);
             if raw.len() > 256 * 1024 {
-                return Err(String::from("cabeceras HTTP demasiado grandes"));
+                return Err(fail(&raw, String::from("cabeceras HTTP demasiado grandes")));
             }
+        };
+        let answered = |error| Failed {
+            unanswered: false,
+            error,
         };
         let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
         let mut lines = head.split("\r\n");
@@ -356,12 +420,12 @@ impl<P: Platform> Client<P> {
         let mut sp = status_line.splitn(3, ' ');
         let version = sp.next().unwrap_or("");
         if !version.starts_with("HTTP/1.") {
-            return Err(format!("respuesta no HTTP: {status_line}"));
+            return Err(answered(format!("respuesta no HTTP: {status_line}")));
         }
         let status: u16 = sp
             .next()
             .and_then(|s| s.parse().ok())
-            .ok_or("código HTTP inválido")?;
+            .ok_or_else(|| answered(String::from("código HTTP inválido")))?;
         let reason = sp.next().unwrap_or("").to_string();
         let mut headers = Vec::new();
         for line in lines {
@@ -386,35 +450,48 @@ impl<P: Platform> Client<P> {
         let length: Option<usize> = get("content-length").and_then(|v| v.parse().ok());
         let no_body =
             method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+        // Reusable only if the body's end is known and nothing follows it.
+        let mut clean = version == "HTTP/1.1"
+            && !get("connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
         let body = if no_body {
+            clean &= status >= 200 && rest.is_empty();
             Vec::new()
         } else if chunked {
-            read_chunked(&mut stream, rest)?
+            let (body, ended) = read_chunked(stream, rest).map_err(answered)?;
+            clean &= ended;
+            body
         } else {
             let want = length.unwrap_or(usize::MAX);
             while rest.len() < want {
-                let n = stream.read(&mut buf)?;
+                let n = stream.read(&mut buf).map_err(answered)?;
                 if n == 0 {
                     if length.is_some() {
-                        return Err(String::from("respuesta HTTP incompleta"));
+                        return Err(answered(String::from("respuesta HTTP incompleta")));
                     }
                     break;
                 }
                 rest.extend_from_slice(&buf[..n]);
                 if rest.len() > MAX_BODY {
-                    return Err(format!(
+                    return Err(answered(format!(
                         "página demasiado grande (más de {} MiB)",
                         MAX_BODY >> 20
-                    ));
+                    )));
                 }
             }
+            clean &= length == Some(rest.len());
             rest.truncate(want.min(rest.len()));
             rest
         };
-        if let Stream::Tls(t) = &mut stream {
+        let security = conn.security.clone();
+        if clean {
+            if self.idle.len() >= MAX_IDLE {
+                self.idle.remove(0);
+            }
+            self.idle.push(conn);
+        } else if let Stream::Tls(t) = &mut conn.stream {
             t.close();
         }
-        let body = decode_body(get("content-encoding").as_deref(), body)?;
+        let body = decode_body(get("content-encoding").as_deref(), body).map_err(answered)?;
         Ok(Response {
             url: url.clone(),
             status,
@@ -433,7 +510,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 fn read_chunked<C: Transport>(
     stream: &mut Stream<C>,
     mut data: Vec<u8>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     let mut buf = [0u8; 16384];
     let mut pos = 0;
@@ -453,7 +530,17 @@ fn read_chunked<C: Transport>(
         let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| String::from("chunk HTTP inválido"))?;
         if size == 0 {
-            return Ok(body);
+            // Consume the trailers up to the blank line.
+            loop {
+                if let Some(i) = find(&data[line_end..], b"\r\n\r\n") {
+                    let ended = line_end + i + 4 == data.len();
+                    return Ok((body, ended));
+                }
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 && data.len() < 256 * 1024 => data.extend_from_slice(&buf[..n]),
+                    _ => return Ok((body, false)),
+                }
+            }
         }
         let start = line_end + 2;
         while data.len() < start + size + 2 {
@@ -529,6 +616,45 @@ mod tests {
         assert_eq!(jar.len(), 0);
         jar.store(&u, "C=1; Domain=shop.co.uk");
         assert_eq!(jar.len(), 1);
+    }
+
+    /// Answers each request with one response; the connection stays open.
+    struct Server(usize);
+    impl Platform for Server {
+        type Conn = Pipe;
+        fn connect(&mut self, _: &str, _: u16) -> Result<Pipe, String> {
+            self.0 += 1;
+            Ok(Pipe(false))
+        }
+        fn random(&mut self, _: &mut [u8]) {}
+        fn now(&self) -> Option<i64> {
+            None
+        }
+    }
+    struct Pipe(bool);
+    impl Transport for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+            let r = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            if !core::mem::take(&mut self.0) {
+                return Ok(0);
+            }
+            buf[..r.len()].copy_from_slice(r);
+            Ok(r.len())
+        }
+        fn write_all(&mut self, _: &[u8]) -> Result<(), String> {
+            self.0 = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn connections_are_reused() {
+        let mut client = Client::new(Server(0), RootStore::from_pem(""));
+        let url = Url::parse("http://a.test/").unwrap();
+        for _ in 0..3 {
+            assert_eq!(client.fetch(&url, None).unwrap().body, b"ok");
+        }
+        assert_eq!(client.platform.0, 1);
     }
 
     #[test]
