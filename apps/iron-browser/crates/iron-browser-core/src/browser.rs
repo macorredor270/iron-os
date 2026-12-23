@@ -92,6 +92,11 @@ pub trait Loader {
     fn poll_fetch(&mut self, _id: u32) -> Option<Result<Fetched, String>> {
         None
     }
+    /// Called between polls while every fetch is still in flight; a front end
+    /// can sleep here until a socket is readable.
+    fn wait_fetch(&mut self) {
+        core::hint::spin_loop();
+    }
     /// Drops every fetch in flight.
     fn cancel_all(&mut self) {}
     fn websocket_close(&mut self, _id: u32, _code: u16) {}
@@ -290,6 +295,54 @@ pub fn classify_input(input: &str) -> Target {
 /// Resolves a link `href` found on the page at `base`.
 /// Images per page, bytes downloaded per page and per image, decoded pixels
 /// per page (64 MiB of RGBA), cached images.
+/// Downloads in flight at once.
+const MAX_PARALLEL: usize = 6;
+
+/// Responses to GETs made ahead of their use, by URL.
+#[derive(Default)]
+pub(crate) struct Prefetched(Vec<(String, Result<Fetched, String>)>);
+
+impl Prefetched {
+    /// Downloads `urls` side by side through `start_fetch`/`poll_fetch`.
+    pub(crate) fn new(loader: &mut dyn Loader, mut urls: Vec<String>) -> Prefetched {
+        let mut seen = alloc::collections::BTreeSet::new();
+        urls.retain(|url| seen.insert(url.clone()));
+        let mut done = Vec::with_capacity(urls.len());
+        let mut flying: Vec<(u32, String)> = Vec::new();
+        let mut rest = urls.into_iter().zip(0x8000_0000u32..).peekable();
+        while rest.peek().is_some() || !flying.is_empty() {
+            while flying.len() < MAX_PARALLEL
+                && let Some((url, id)) = rest.next()
+            {
+                match loader.start_fetch(id, &url) {
+                    Some(result) => done.push((url, result)),
+                    None => flying.push((id, url)),
+                }
+            }
+            let before = done.len();
+            flying.retain(|(id, url)| match loader.poll_fetch(*id) {
+                Some(result) => {
+                    done.push((url.clone(), result));
+                    false
+                }
+                None => true,
+            });
+            if !flying.is_empty() && before == done.len() {
+                loader.wait_fetch();
+            }
+        }
+        Prefetched(done)
+    }
+
+    /// The response for `url`, fetching it now if it was not fetched ahead.
+    pub(crate) fn fetch(&mut self, loader: &mut dyn Loader, url: &str) -> Result<Fetched, String> {
+        match self.0.iter().position(|(own, _)| own == url) {
+            Some(at) => self.0.swap_remove(at).1,
+            None => loader.fetch(url, None),
+        }
+    }
+}
+
 const MAX_IMAGES: usize = 64;
 const MAX_IMAGE_TOTAL: usize = 16 << 20;
 const MAX_IMAGE_BYTES: usize = 4 << 20;
@@ -920,6 +973,24 @@ impl Browser {
             .map_or_else(|| String::from(page), |u| u.to_string());
         let mut out = Vec::new();
         let (mut bytes, mut pixels) = (0usize, 0usize);
+        let ahead = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .filter_map(|id| dom.element(id))
+            .filter(|e| e.tag == "img")
+            .filter_map(image_source)
+            .take(MAX_IMAGES)
+            .filter(|src| !src.starts_with("data:"))
+            .filter_map(|src| match resolve_href(&base, &src) {
+                Target::Network(u) => Some(u),
+                _ => None,
+            })
+            .filter(|u| {
+                let slot = partitioned(&self.url, u);
+                !self.image_cache.iter().any(|(own, _)| *own == slot)
+            })
+            .collect();
+        let mut ahead = Prefetched::new(loader, ahead);
         for id in dom.descendants(Document::ROOT) {
             let Some(e) = dom.element(id) else { continue };
             if out.len() == MAX_IMAGES || bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
@@ -955,7 +1026,7 @@ impl Browser {
                         loader.load(path).ok()
                     } else {
                         loader.progress(&format!("Cargando imagen {key} …"));
-                        match loader.fetch(&key, None) {
+                        match ahead.fetch(loader, &key) {
                             Ok(f) if f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES => {
                                 Some(f.body)
                             }
@@ -1017,6 +1088,23 @@ impl Browser {
         let base = base_href(dom)
             .and_then(|b| Url::parse(page).and_then(|u| u.join(&b)))
             .map_or_else(|| String::from(page), |u| u.to_string());
+        let ahead = dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .filter_map(|id| dom.element(id))
+            .filter(|e| e.tag == "link" && is_screen_stylesheet(e))
+            .filter_map(|e| e.attr("href"))
+            .take(MAX_STYLESHEETS)
+            .filter_map(|href| match resolve_href(&base, href) {
+                Target::Network(u) => Some(u),
+                _ => None,
+            })
+            .filter(|u| {
+                let slot = partitioned(page, u);
+                !self.css_cache.iter().any(|(own, _)| *own == slot)
+            })
+            .collect();
+        let mut ahead = Prefetched::new(loader, ahead);
         let mut total = 0usize;
         let mut count = 0usize;
         for id in dom.descendants(Document::ROOT) {
@@ -1042,7 +1130,7 @@ impl Browser {
                 let css = match target {
                     Target::Network(u) => {
                         loader.progress(&format!("Cargando estilos {u} …"));
-                        match loader.fetch(&u, None) {
+                        match ahead.fetch(loader, &u) {
                             Ok(f) if f.status < 400 && !f.content_type.contains("html") => {
                                 String::from_utf8_lossy(&f.body).into_owned()
                             }

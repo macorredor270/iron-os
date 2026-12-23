@@ -16,6 +16,7 @@
 //! Limits: at most [`MAX_SCRIPTS`] scripts and [`MAX_SOURCE`] bytes of source
 //! per page. A script that fails does not stop the next one.
 
+use crate::browser::Prefetched;
 use crate::websocket;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -985,6 +986,29 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
         if requests.is_empty() {
             return;
         }
+        // The GETs of one round download side by side.
+        let ahead = requests
+            .iter()
+            .filter_map(|request| {
+                let Value::Object(pair) = request else {
+                    return None;
+                };
+                let (Value::Str(url), Value::Str(method)) = (
+                    engine.heap().get_property(*pair, "1"),
+                    engine.heap().get_property(*pair, "2"),
+                ) else {
+                    return None;
+                };
+                match resolve_source(page_url, &url) {
+                    Some(Resolved::Network(url)) if method.eq_ignore_ascii_case("GET") => Some(url),
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut ahead = match loader.as_mut() {
+            Some(loader) => Prefetched::new(&mut **loader, ahead),
+            None => Prefetched::default(),
+        };
         for request in requests {
             let Value::Object(pair) = request else {
                 continue;
@@ -1040,9 +1064,10 @@ fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dy
                         headers: headers.clone(),
                     });
                     let fetched = if supported {
-                        loader
-                            .as_mut()
-                            .and_then(|loader| loader.fetch(&target, post.as_ref()).ok())
+                        loader.as_mut().and_then(|loader| match &post {
+                            Some(post) => loader.fetch(&target, Some(post)).ok(),
+                            None => ahead.fetch(&mut **loader, &target).ok(),
+                        })
                     } else {
                         None
                     };
@@ -1141,6 +1166,7 @@ fn load_script(
     page_url: &str,
     src: &str,
     loader: &mut Option<&mut dyn Loader>,
+    ahead: &mut Prefetched,
 ) -> Result<(String, String), String> {
     let target =
         resolve_source(page_url, src).ok_or_else(|| format!("no se puede resolver {src}"))?;
@@ -1150,7 +1176,14 @@ fn load_script(
     };
     let code = loader
         .as_mut()
-        .and_then(|loader| fetch_script(&mut **loader, &target))
+        .and_then(|loader| match &target {
+            Resolved::Network(url) => ahead
+                .fetch(&mut **loader, url)
+                .ok()
+                .filter(|response| response.status < 400)
+                .map(|response| String::from_utf8_lossy(&response.body).into_owned()),
+            Resolved::File(_) => fetch_script(&mut **loader, &target),
+        })
         .ok_or_else(|| format!("no se pudo cargar {src}"))?;
     Ok((code, base))
 }
@@ -1370,17 +1403,33 @@ fn execute(
     }
     let mut last_cookies = initial_cookies;
 
+    // External scripts download side by side and still run in document order.
+    let ahead = sources
+        .iter()
+        .filter_map(|source| match source {
+            Source::External(src) | Source::ModuleExternal(src) => {
+                match resolve_source(page_url, src) {
+                    Some(Resolved::Network(url)) => Some(url),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    let mut ahead = match loader.as_mut() {
+        Some(loader) => Prefetched::new(&mut **loader, ahead),
+        None => Prefetched::default(),
+    };
+
     let mut total = 0usize;
     for (index, source) in sources.into_iter().enumerate() {
         let loaded = match source {
             Source::Inline(code) => Ok((code, false, String::from(page_url))),
             Source::Module(code) => Ok((code, true, String::from(page_url))),
-            Source::External(src) => {
-                load_script(page_url, &src, &mut loader).map(|(code, base)| (code, false, base))
-            }
-            Source::ModuleExternal(src) => {
-                load_script(page_url, &src, &mut loader).map(|(code, base)| (code, true, base))
-            }
+            Source::External(src) => load_script(page_url, &src, &mut loader, &mut ahead)
+                .map(|(code, base)| (code, false, base)),
+            Source::ModuleExternal(src) => load_script(page_url, &src, &mut loader, &mut ahead)
+                .map(|(code, base)| (code, true, base)),
         };
         let (code, module, base) = match loaded {
             Ok(loaded) => loaded,
