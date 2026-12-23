@@ -44,6 +44,7 @@ pub mod terminal;
 pub mod text;
 #[cfg(feature = "alloc")]
 pub mod tty;
+pub mod usb;
 #[cfg(feature = "alloc")]
 pub mod vfs;
 #[cfg(feature = "alloc")]
@@ -172,6 +173,8 @@ pub trait Console {
 
 pub mod boot_info;
 pub mod crypto;
+#[cfg(feature = "alloc")]
+pub mod e1000;
 pub mod elf;
 #[cfg(feature = "alloc")]
 pub mod exec;

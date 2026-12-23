@@ -109,3 +109,22 @@ pub fn memory_bar(bus: u8, slot: u8, function: u8, index: u8) -> Option<(u64, u6
     }
     Some((base, size))
 }
+
+/// First function of `vendor` whose device id is in `devices`.
+pub fn find_device(vendor: u16, devices: &[u16]) -> Option<(u8, u8, u8)> {
+    for bus in 0..=255u8 {
+        for slot in 0..32u8 {
+            if read(bus, slot, 0, 0) as u16 == 0xffff {
+                continue;
+            }
+            let multi = read(bus, slot, 0, 0x0c) & (1 << 23) != 0;
+            for function in 0..if multi { 8 } else { 1 } {
+                let id = read(bus, slot, function, 0);
+                if id as u16 == vendor && devices.contains(&((id >> 16) as u16)) {
+                    return Some((bus, slot, function));
+                }
+            }
+        }
+    }
+    None
+}
