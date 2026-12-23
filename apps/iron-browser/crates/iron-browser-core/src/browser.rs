@@ -102,6 +102,10 @@ pub trait Loader {
     fn poll_fetch(&mut self, _id: u32) -> Option<Result<Fetched, String>> {
         None
     }
+    /// The clock of `Date`: milliseconds since 1970.
+    fn wall_clock(&self) -> Option<fn() -> u64> {
+        None
+    }
     /// Monotonic milliseconds. Without them, page timers stay still once the
     /// page has loaded.
     fn now_ms(&mut self) -> Option<u64> {

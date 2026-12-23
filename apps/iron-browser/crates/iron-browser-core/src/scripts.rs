@@ -123,7 +123,11 @@ fn describe(engine: &mut Engine, error: &JsError) -> String {
     if let Some(Value::Object(thrown)) = error.thrown
         && let Value::Str(stack) = engine.heap().get_property(thrown, "stack")
     {
-        for line in stack.lines().filter(|line| line.starts_with("    at ")).take(5) {
+        for line in stack
+            .lines()
+            .filter(|line| line.starts_with("    at "))
+            .take(5)
+        {
             message.push_str(&line.replacen("   at", "<", 1));
         }
     }
@@ -1484,6 +1488,10 @@ fn new_page(
         max_steps: 1_000_000_000,
         max_memory: 3_000_000,
     });
+    if let Some(clock) = loader.as_ref().and_then(|loader| loader.wall_clock()) {
+        engine.set_clock(clock);
+        engine.hold_clock();
+    }
     let window = engine.create_object();
     engine.link_global_object(&window);
     engine.set_global_this(window);

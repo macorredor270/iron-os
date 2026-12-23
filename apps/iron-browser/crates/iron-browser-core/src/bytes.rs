@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use iron_js::{Engine, JsError, Value};
 use iron_net::aes::{Aes, AesGcm};
-use iron_net::hmac::{hkdf_expand, hkdf_extract, Hmac};
+use iron_net::hmac::{Hmac, hkdf_expand, hkdf_extract};
 use iron_net::sha2::{Hash, Sha256, Sha384, Sha512};
 
 /// What one derivation may ask of the machine.
@@ -137,7 +137,13 @@ mod tests {
     fn ctr_matches_nist_sp_800_38a() {
         let key = unhex("2b7e151628aed2a6abf7158809cf4f3c");
         let counter = unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
-        let out = ctr(&key, &counter, &unhex("6bc1bee22e409f96e93d7e117393172a"), 128).unwrap();
+        let out = ctr(
+            &key,
+            &counter,
+            &unhex("6bc1bee22e409f96e93d7e117393172a"),
+            128,
+        )
+        .unwrap();
         assert_eq!(hex(&out), "874d6191b620e3261bef6864990db6ce");
     }
 }

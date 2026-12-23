@@ -432,6 +432,14 @@ const NATIVES: &[(&str, Native)] = &[
         Ok(Value::str(&computed(e, id, &name).unwrap_or_default()))
     }),
     ("bytes", crate::bytes::bytes),
+    // `clock(ms)` moves the held time of a load on; `clock()` lets it go.
+    ("clock", |e, _, args| {
+        match args.first() {
+            Some(Value::Number(by)) => e.advance_clock(*by as u64),
+            _ => e.release_clock(),
+        }
+        Ok(Value::Undefined)
+    }),
     ("flush", |e, _, _| {
         e.run_microtasks()?;
         Ok(Value::Undefined)

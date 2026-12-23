@@ -428,6 +428,14 @@ impl Loader for LinuxLoader {
             .is_ok()
     }
 
+    fn wall_clock(&self) -> Option<fn() -> u64> {
+        Some(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |time| time.as_millis() as u64)
+        })
+    }
+
     fn now_ms(&mut self) -> Option<u64> {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let start = START.get_or_init(std::time::Instant::now);

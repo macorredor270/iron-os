@@ -384,7 +384,7 @@
       }
     } else if (handler.call(node, event) === false) event.preventDefault();
   }
-  var flush = w.$iron_dom.flush;
+  var flush = w.$iron_dom.flush, setClock = w.$iron_dom.clock;
 
   class AbortSignal extends EventTarget {
     constructor() {
@@ -1335,6 +1335,7 @@
     if (now !== null && !live) {
       live = true;
       skew = now - clock;
+      setClock();
       timers.forEach(function (t) { t.at += skew; });
     }
     var until = now === null ? HORIZON : now, ran = 0, budget = timers.length + 16;
@@ -1344,6 +1345,7 @@
         if (t.at <= until && (!due || t.at < due.at || (t.at === due.at && t.id < due.id))) due = t;
       });
       if (!due) break;
+      if (now === null && due.at > clock) setClock(due.at - clock);
       clock = now === null ? Math.max(clock, due.at) : now;
       if (due.every) due.at = clock + due.every;
       else clear(due.id);

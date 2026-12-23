@@ -210,6 +210,13 @@ impl Loader for VfsLoader {
         net::random_fill(buffer)
     }
 
+    fn wall_clock(&self) -> Option<fn() -> u64> {
+        Some(|| {
+            sys::clock_gettime(0) // CLOCK_REALTIME
+                .map_or(0, |now| now.sec as u64 * 1000 + now.nsec as u64 / 1_000_000)
+        })
+    }
+
     fn now_ms(&mut self) -> Option<u64> {
         let now = sys::clock_gettime(1).ok()?; // CLOCK_MONOTONIC
         Some(now.sec as u64 * 1000 + now.nsec as u64 / 1_000_000)
