@@ -291,7 +291,7 @@ struct LinuxLoader {
 impl LinuxLoader {
     /// Sleeps until `input` or a WebSocket is readable (not at all if
     /// `busy`). True when `input` is.
-    fn wait(&self, input: RawFd, busy: bool) -> bool {
+    fn wait(&self, input: RawFd, busy: bool, next: Option<u64>) -> bool {
         #[repr(C)]
         struct PollFd {
             fd: i32,
@@ -322,6 +322,13 @@ impl LinuxLoader {
             1000 // fetches have deadlines
         } else {
             -1
+        };
+        // A page timer may be due before anything arrives.
+        let next = next.map_or(-1, |ms| ms.min(60_000) as i32);
+        let timeout = match (timeout, next) {
+            (-1, next) => next,
+            (timeout, -1) => timeout,
+            (timeout, next) => timeout.min(next),
         };
         // SAFETY: `fds` is a live array of `fds.len()` `struct pollfd`.
         unsafe { poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
@@ -419,8 +426,14 @@ impl Loader for LinuxLoader {
             .is_ok()
     }
 
+    fn now_ms(&mut self) -> Option<u64> {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let start = START.get_or_init(std::time::Instant::now);
+        Some(start.elapsed().as_millis() as u64)
+    }
+
     fn wait_fetch(&mut self) {
-        self.wait(-1, false);
+        self.wait(-1, false, None);
     }
 
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
@@ -598,12 +611,13 @@ fn run_interactive(target: &str) -> ExitCode {
     let mut buf = [0u8; 64];
     'outer: loop {
         // Sleep until a key or socket data; no timeout unless events are left.
-        let busy = b.tick(&mut loader);
+        let tick = b.tick(&mut loader);
+        let busy = tick.redrawn;
         if busy {
             let _ = write!(stdout, "{}", b.screen());
             let _ = stdout.flush();
         }
-        if !loader.wait(stdin.as_raw_fd(), busy) {
+        if !loader.wait(stdin.as_raw_fd(), busy, tick.next) {
             continue;
         }
         let n = match stdin.read(&mut buf) {
@@ -688,9 +702,11 @@ fn run_window(target: &str) -> ExitCode {
     'events: loop {
         // Wait for one event, then take every event already queued (mouse
         // motion comes in bursts) before drawing once.
-        let busy = gui.browser.tick(&mut loader);
+        let tick = gui.browser.tick(&mut loader);
+        let busy = tick.redrawn;
         let mut force = busy;
-        let input = display.pending() || loader.wait(display.fd(), busy || shown.is_none());
+        let input =
+            display.pending() || loader.wait(display.fd(), busy || shown.is_none(), tick.next);
         let mut first = input;
         while first || display.pending() {
             first = false;

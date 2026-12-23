@@ -30,7 +30,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use config::{Bar, Chord, Command, Config, Module, WORKSPACES};
 use files::{Files, Request};
-use iron_browser_core::browser::{DirEntry, Fetched, HOME, Key, Loader, Post};
+use iron_browser_core::browser::{DirEntry, Fetched, HOME, Key, Loader, Post, Tick};
 use iron_browser_core::gui::{self, Event, Gui, Hover};
 use iron_layout::Color;
 use iron_paint::{Canvas, DisplayItem, logo};
@@ -784,18 +784,18 @@ impl Desktop {
     }
 
     /// One turn of the event loop of every browser window: page timers and
-    /// sockets. True if one of them redrew.
-    pub fn tick_pages(&mut self, loader: &mut dyn Loader) -> bool {
-        let mut redrawn = false;
+    /// sockets. Says whether one redrew and when the earliest timer is due.
+    pub fn tick_pages(&mut self, loader: &mut dyn Loader) -> Tick {
+        let mut all = Tick::default();
         for window in &mut self.windows {
-            if let Content::Browser(gui) = &mut window.content
-                && gui.browser.tick(loader)
-            {
-                window.dirty = true;
-                redrawn = true;
+            if let Content::Browser(gui) = &mut window.content {
+                let tick = gui.browser.tick(loader);
+                window.dirty |= tick.redrawn;
+                all.redrawn |= tick.redrawn;
+                all.next = all.next.into_iter().chain(tick.next).min();
             }
         }
-        redrawn
+        all
     }
 
     /// Milliseconds until [`Desktop::tick`] has something to do.

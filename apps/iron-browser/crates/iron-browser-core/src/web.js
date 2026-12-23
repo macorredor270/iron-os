@@ -1135,6 +1135,55 @@
     resolvedOptions() { return { locale: this._lang, type: this._ordinal ? 'ordinal' : 'cardinal' }; }
   }
 
+  // ---- timers ----
+  // The load runs on a virtual clock (`$iron_timers(null)`: one round of
+  // everything pending); a live page passes the host's milliseconds.
+  var timers = [], timerIds = 0, clock = 0, live = false;
+  function addTimer(callback, delay, every, args) {
+    delay = Math.max(Number(delay) || 0, 0);
+    if (live) delay = Math.max(delay, 4);
+    var id = ++timerIds;
+    timers.push({ id: id, at: clock + delay, every: every ? Math.max(delay, 4) : 0,
+      callback: callback, args: args });
+    return id;
+  }
+  function clear(id) { timers = timers.filter(function (t) { return t.id !== id; }); }
+  var scheduling = {
+    setTimeout: function (f, delay) { return addTimer(f, delay, false, Array.from(arguments).slice(2)); },
+    setInterval: function (f, delay) { return addTimer(f, delay, true, Array.from(arguments).slice(2)); },
+    requestAnimationFrame: function (f) { return addTimer(f, 16, false, null); },
+    clearTimeout: clear, clearInterval: clear, cancelAnimationFrame: clear
+  };
+  Object.keys(scheduling).forEach(function (name) { w['$iron_' + name] = scheduling[name]; });
+  // Runs what is due; returns how many ran and, live, the wait until the next.
+  w.$iron_timers = function (now) {
+    if (now !== null) {
+      if (!live) timers.forEach(function (t) { t.at = now + Math.max(t.at - clock, 0); });
+      live = true;
+      clock = now;
+    }
+    var due = timers.filter(function (t) { return now === null || t.at <= now; });
+    due.sort(function (a, b) { return a.at - b.at || a.id - b.id; });
+    var ran = 0, failed = null;
+    due.forEach(function (t) {
+      // An earlier callback may have cleared it.
+      if (timers.indexOf(t) < 0) return;
+      if (t.every) t.at = clock + t.every;
+      else clear(t.id);
+      ran += 1;
+      try {
+        if (typeof t.callback === 'function') t.callback.apply(w, t.args || [clock]);
+      } catch (error) { if (!failed) failed = { error: error }; }
+    });
+    if (failed) throw failed.error;
+    var next = -1;
+    timers.forEach(function (t) {
+      var wait = Math.max(t.at - clock, 0);
+      if (next < 0 || wait < next) next = wait;
+    });
+    return [ran, next];
+  };
+
   var classes = {
     TextEncoder: TextEncoder, TextDecoder: TextDecoder, Event: Event, CustomEvent: CustomEvent,
     EventTarget: EventTarget, AbortController: AbortController, AbortSignal: AbortSignal,

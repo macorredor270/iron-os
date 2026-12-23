@@ -43,6 +43,14 @@ pub struct Post {
     pub headers: Vec<(String, String)>,
 }
 
+/// What [`Browser::tick`] did and when it wants to be called again.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Tick {
+    pub redrawn: bool,
+    /// Milliseconds until the next timer; `None` when there is none.
+    pub next: Option<u64>,
+}
+
 /// Reads documents for the browser.
 pub trait Loader {
     /// Reads a local file.
@@ -90,6 +98,11 @@ pub trait Loader {
         Some(self.fetch(url, Some(post)))
     }
     fn poll_fetch(&mut self, _id: u32) -> Option<Result<Fetched, String>> {
+        None
+    }
+    /// Monotonic milliseconds. Without them, page timers stay still once the
+    /// page has loaded.
+    fn now_ms(&mut self) -> Option<u64> {
         None
     }
     /// Called between polls while every fetch is still in flight; a front end
@@ -1419,17 +1432,39 @@ impl Browser {
     }
 
     /// One turn of the page's event loop while nothing is typed or clicked:
-    /// WebSocket messages and due timers. `true` if the page was redrawn.
-    pub fn tick(&mut self, loader: &mut dyn Loader) -> bool {
+    /// WebSocket messages and due timers. Sleep at most `Tick::next`
+    /// milliseconds (and until a socket is readable) before the next call.
+    pub fn tick(&mut self, loader: &mut dyn Loader) -> Tick {
         let Some(engine) = self.js.as_mut() else {
-            return false;
+            return Tick::default();
         };
-        if !crate::scripts::poll_sockets(engine, &mut self.dom, &self.url, loader) {
-            return false;
+        let now = loader.now_ms();
+        let turn = crate::scripts::poll_page(engine, &mut self.dom, &self.url, loader, now);
+        if !turn.ran {
+            return Tick {
+                redrawn: false,
+                next: turn.next,
+            };
+        }
+        if let Some(error) = turn.error {
+            self.message = error.chars().take(120).collect();
+        }
+        if let Some(target) = turn.navigate {
+            let next = resolve_href(&self.url, &target);
+            if matches!(next, Target::Network(_) | Target::File(_)) {
+                self.navigate(next, None, loader, 0);
+                return Tick {
+                    redrawn: true,
+                    next: Some(0),
+                };
+            }
         }
         self.forms = forms::extract(&self.dom);
         self.render();
-        true
+        Tick {
+            redrawn: true,
+            next: turn.next,
+        }
     }
 
     /// A click on any other element; only the page's scripts care.

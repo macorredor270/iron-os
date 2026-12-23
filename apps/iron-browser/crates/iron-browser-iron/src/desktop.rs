@@ -394,8 +394,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
             wait = 0;
         }
         // Pages in browser windows: their timers, sockets and deadlines.
-        let busy = desktop.tick_pages(loader);
-        if let Some(limit) = loader.wait_limit(busy) {
+        let tick = desktop.tick_pages(loader);
+        if let Some(next) = tick.next {
+            wait = wait.min(next);
+        }
+        if let Some(limit) = loader.wait_limit(tick.redrawn) {
             wait = wait.min(limit);
         }
         let _ = sys::ppoll(&mut fds, Some(wait));

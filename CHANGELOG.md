@@ -4,6 +4,7 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- IRON Browser: los temporizadores de la página siguen el reloj real (`requestAnimationFrame` a unos 60 Hz), los navegadores duermen hasta el siguiente y el escritorio atiende sus páginas sin sondear en bucle.
 - **IRON Browser: descargas en paralelo.** Estilos, scripts, imágenes y los GET de `fetch()` bajan de seis en seis (`start_fetch`/`poll_fetch`), sin cambiar el orden de ejecución.
 
 - **IRON Browser: APIs web.** `web.js` sustituye las versiones mínimas de `URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `FormData`, `Blob`, `fetch`, `XMLHttpRequest`, eventos, `AbortController`, `structuredClone`, `crypto` (con entropía de la interfaz, `Loader::random`), `MessageChannel`, `TextEncoder`/`TextDecoder` e `Intl` para inglés y español.

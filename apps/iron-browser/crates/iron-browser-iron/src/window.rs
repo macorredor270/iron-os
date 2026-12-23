@@ -207,7 +207,8 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
     let mut buttons = 0u8;
     loop {
         // Timers and sockets of the page, as in the text browser.
-        let busy = gui.browser.tick(loader);
+        let tick = gui.browser.tick(loader);
+        let busy = tick.redrawn;
         if busy {
             screen.show(&mut gui, &mut canvas);
         }
@@ -228,7 +229,11 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
             events: if write { sys::POLLOUT } else { sys::POLLIN },
             revents: 0,
         }));
-        if sys::ppoll(&mut fds, loader.wait_limit(busy)).is_err() {
+        let wait = match (loader.wait_limit(busy), tick.next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if sys::ppoll(&mut fds, wait).is_err() {
             continue;
         }
         let mut events = Vec::new();

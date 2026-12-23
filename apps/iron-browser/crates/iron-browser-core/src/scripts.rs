@@ -187,7 +187,7 @@ pub fn fire(
     let mut loader = Some(loader);
     pump_fetches(engine, page_url, &mut loader);
     for _ in 0..4 {
-        match engine.run_timers() {
+        match run_timers(engine) {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
@@ -961,19 +961,67 @@ fn socket_event(
     let _ = engine.call_function(emit, Value::Undefined, args);
 }
 
-/// `pump_sockets` for a page at rest.
-pub fn poll_sockets(
+/// One round of the load's virtual timers; how many ran.
+fn run_timers(engine: &mut Engine) -> Result<usize, iron_js::JsError> {
+    let ran = engine.eval("$iron_timers(null)[0]")?;
+    Ok(match ran {
+        Value::Number(ran) => ran as usize,
+        _ => 0,
+    })
+}
+
+/// What a turn of a resting page's event loop did.
+#[derive(Default)]
+pub struct Turn {
+    /// Something ran that may have changed the page.
+    pub ran: bool,
+    /// Milliseconds until the next timer is due.
+    pub next: Option<u64>,
+    pub navigate: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Sockets and, given the host's clock, due timers of a page at rest.
+pub fn poll_page(
     engine: &mut Engine,
     dom: &mut Document,
     page_url: &str,
     loader: &mut dyn Loader,
-) -> bool {
+    now: Option<u64>,
+) -> Turn {
+    let mut turn = Turn::default();
     engine.set_host(core::mem::take(dom));
-    let ran = pump_sockets(engine, page_url, &mut Some(loader));
+    let _ = engine.eval("$iron_navigate = undefined;");
+    turn.ran = pump_sockets(engine, page_url, &mut Some(&mut *loader));
+    if let Some(now) = now {
+        match engine.eval(&format!("$iron_timers({now})")) {
+            Ok(Value::Object(result)) => {
+                let number = |at| match engine.heap().get_property(result, at) {
+                    Value::Number(number) => number,
+                    _ => -1.0,
+                };
+                turn.ran |= number("0") > 0.0;
+                turn.next = (number("1") >= 0.0).then(|| number("1") as u64);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                // Look again soon: the wait is unknown after a throw.
+                turn.ran = true;
+                turn.next = Some(4);
+                turn.error = Some(error.message);
+            }
+        }
+    }
     // Also runs the microtasks the handlers queued.
     let _ = engine.eval("");
+    if turn.ran {
+        pump_fetches(engine, page_url, &mut Some(loader));
+        if let Ok(Value::Str(url)) = engine.eval("$iron_navigate") {
+            turn.navigate = Some(url.to_string());
+        }
+    }
     *dom = engine.take_host::<Document>().unwrap_or_default();
-    ran
+    turn
 }
 
 fn pump_fetches(engine: &mut Engine, page_url: &str, loader: &mut Option<&mut dyn Loader>) {
@@ -1382,6 +1430,20 @@ fn execute(
     if let Err(error) = engine.eval(include_str!("web.js")) {
         report.errors.push(format!("web.js: {}", error.message));
     }
+    // web.js keeps the timers, so they can follow the host's clock.
+    for name in [
+        "setTimeout",
+        "setInterval",
+        "requestAnimationFrame",
+        "clearTimeout",
+        "clearInterval",
+        "cancelAnimationFrame",
+    ] {
+        let function = engine.global_value(&format!("$iron_{name}"));
+        let window = engine.global_value("window");
+        engine.set_property_value(&window, name, function.clone());
+        engine.set_global_value(name, function);
+    }
     let mut seed = [0u8; 32];
     if loader
         .as_mut()
@@ -1488,7 +1550,7 @@ fn execute(
     // Time does not pass for the host: every pending timer is due. Run a few
     // rounds so a callback that schedules another one still gets a turn.
     for _ in 0..4 {
-        match engine.run_timers() {
+        match run_timers(&mut engine) {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
@@ -1904,8 +1966,6 @@ fn install_globals(engine: &mut Engine, dom: &Document, page_url: &str) {
     engine.define_method(&window, "sendBeacon", beacon);
     engine.define_method(&window, "scrollTo", no_op);
     engine.define_method(&window, "matchMedia", match_media);
-    engine.define_method(&window, "requestAnimationFrame", request_animation_frame);
-    engine.define_method(&window, "cancelAnimationFrame", no_op);
     engine.define_method(&window, "getComputedStyle", get_computed_style);
 
     let ready = engine.heap_mut().alloc_array(Vec::new());
@@ -1945,22 +2005,6 @@ fn clock_now(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Valu
 
 fn beacon(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::Bool(true))
-}
-
-fn request_animation_frame(
-    engine: &mut Engine,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let Some(callback) = args.first().cloned() else {
-        return Ok(Value::Number(0.0));
-    };
-    Ok(Value::Number(engine.add_timer(
-        callback,
-        Vec::new(),
-        0,
-        false,
-    )))
 }
 
 fn match_media(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -3315,7 +3359,7 @@ mod external_tests {
         let url = "https://example.test/";
         let (_, engine) = run_live(&mut dom, url, &mut echo);
         let mut engine = engine.unwrap();
-        assert!(poll_sockets(&mut engine, &mut dom, url, &mut echo));
+        assert!(poll_page(&mut engine, &mut dom, url, &mut echo, None).ran);
         let out = first_element(&dom, Document::ROOT, "p").unwrap();
         assert_eq!(dom.text_content(out), "hola");
     }
