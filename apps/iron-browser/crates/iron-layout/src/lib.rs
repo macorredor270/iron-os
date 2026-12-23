@@ -1085,6 +1085,23 @@ fn content_widths(
     v
 }
 
+/// A control that is a block without a width keeps its own, unlike other
+/// blocks, which stretch.
+fn fit_control(ctx: &Ctx<'_>, id: NodeId, style: Style, room: i32, depth: usize) -> Style {
+    let control = ctx
+        .doc
+        .element(id)
+        .is_some_and(|e| matches!(e.tag.as_str(), "input" | "select" | "button" | "textarea"));
+    if !control || style.display != Display::Block || style.width != Length::Auto {
+        return style;
+    }
+    let content = BlockContent::Element(id);
+    let (_, max) = content_widths(ctx, Some(id), style.clone(), content, depth + 1);
+    let (edges, _) = edges_of(&style, room);
+    let width = (max.min(room) - edges).max(0) + outset(&style, 0, room);
+    restyle(&style, |new| new.width = Length::Px(width))
+}
+
 /// `position: relative`: moves the laid-out box by its offsets.
 /// Shifts a placed box by its `position: relative` offsets and its
 /// `transform`.
@@ -1651,6 +1668,7 @@ fn layout_fresh(
                     let s = block_style(ctx, *id);
                     let s = definite(s, definite_height(&style, cb));
                     let s = open_margins(ctx, *id, s, width);
+                    let s = fit_control(ctx, *id, s, room, *d);
                     let mt = s.margin[0].resolve(width).unwrap_or(0);
                     let outside = style.margin_through
                         && cursor == cy

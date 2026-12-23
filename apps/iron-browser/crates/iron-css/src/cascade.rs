@@ -702,6 +702,9 @@ pub fn cascade_sized(
         if is_root && style.dark && style.color == Color::BLACK {
             style.color = Color::WHITE;
         }
+        if let Some(accent) = style.accent {
+            paint_accent(&mut style, element, accent);
+        }
         if element.tag == "html" {
             root_font = style.font_size;
         }
@@ -732,6 +735,21 @@ pub fn cascade_sized(
         out.custom[node.0] = vars;
     }
     out
+}
+
+/// The page's `accent-color` on the parts of a control the user agent draws.
+fn paint_accent(style: &mut ComputedStyle, element: &ElementData, accent: Color) {
+    let kind = element.attr("type").unwrap_or("");
+    let checked = element.tag == "input" && element.attr("checked").is_some();
+    if element.tag == "iron-thumb" {
+        style.background = accent;
+    } else if checked && !style.no_appearance && matches!(kind, "checkbox" | "radio") {
+        style.border.iter_mut().for_each(|side| side.color = Some(accent));
+        match kind {
+            "checkbox" => style.background = accent,
+            _ => style.color = accent,
+        }
+    }
 }
 
 fn add_rule<'a>(
