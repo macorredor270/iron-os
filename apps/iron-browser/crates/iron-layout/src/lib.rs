@@ -1295,8 +1295,9 @@ fn definite(style: Style, parent: Option<i32>) -> Style {
 /// Percentage heights are ignored: the containing height is not known here.
 fn limit(style: &ComputedStyle, axis: usize, value: i32, cb: i32) -> i32 {
     let bound = |l: Length| match (axis, l) {
-        (0, l) => l.resolve(cb),
         (_, Length::Px(px)) => Some(px),
+        // While the content is being measured a percentage has nothing to be of.
+        (0, l) if cb < UNBOUNDED => l.resolve(cb),
         _ => None,
     };
     let out = outset(style, axis, cb);

@@ -234,7 +234,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         let axis = usize::from(column);
         let bound = |l: Length| match l {
             Length::Px(px) => Some(px),
-            _ if !column => l.resolve(width),
+            _ if !column && width < UNBOUNDED => l.resolve(width),
             _ => None,
         };
         let out = outset(&s, axis, width);
@@ -295,8 +295,10 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         let n = line.len() as i32;
         let gaps = gap_main * (n - 1).max(0);
         // Grow or shrink.
+        // A measurement keeps the items' max-content sizes, except a row's
+        // min-content one, where they shrink to their minimums.
         if let Some(avail) = main_avail
-            && !sizing
+            && (!sizing || (!column && width <= 1))
         {
             resolve_flexible(&mut items[line.clone()], avail - gaps, column);
         }
