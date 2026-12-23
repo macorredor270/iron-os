@@ -64,17 +64,16 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         halt();
     };
 
-    // SAFETY: entry.asm identity-maps the first 4 GiB until mm::init.
-    unsafe {
-        iron_core::power::init_acpi(if magic == MULTIBOOT2_MAGIC {
-            boot_info_address.into()
-        } else {
-            0
-        })
-    };
     iron_core::power::set_stop_disks(stop_disks);
     match mm::init(boot) {
         Ok(()) => {
+            // Put the loader's framebuffer console up first: on a machine
+            // without a serial port this is where later failures show.
+            loader_console(mm::multiboot2_info(), mm::map_framebuffer);
+            // SAFETY: map_device mappings are permanent.
+            unsafe {
+                iron_core::power::init_acpi(mm::multiboot2_info(), Some(mm::map_device))
+            };
             if memory_self_test() {
                 serial::write_str(
                     "[OK] Memory self-test passed (frames, HHDM, page mapper, heap)\n",
@@ -84,6 +83,12 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
             }
         }
         Err(message) => {
+            // entry.asm's identity map of the first 4 GiB is still in place.
+            if magic == MULTIBOOT2_MAGIC {
+                loader_console(boot_info_address.into(), |physical, size| {
+                    (physical.checked_add(size)? <= 1 << 32).then_some(physical)
+                });
+            }
             serial::write_str("[FAIL] Memory management disabled: ");
             serial::write_str(message);
             serial::write_str("\n");
@@ -663,24 +668,36 @@ fn start_wall_clock() {
     }
 }
 
+/// The framebuffer the Multiboot2 loader set up, if any.
+fn loader_console(info: u64, map: fn(u64, u64) -> Option<u64>) {
+    if info == 0 {
+        return;
+    }
+    // Before mm::init the pointer is used as it is (identity mapped).
+    let pointer = if mm::multiboot2_info() == 0 {
+        info as usize as *const u8
+    } else {
+        mm::phys_to_virt(info).cast_const()
+    };
+    // SAFETY: the loader's information structure, reserved and mapped.
+    match unsafe { fbcon::register(pointer, map) } {
+        Ok(true) => {
+            serial::write_str("[OK] Framebuffer: loader mode as /dev/fb0 and text console\n")
+        }
+        Ok(false) => {}
+        Err(message) => {
+            serial::write_str("[FAIL] Loader framebuffer: ");
+            serial::write_str(message);
+            serial::write_str("\n");
+        }
+    }
+}
+
 /// B7: QEMU/Bochs display adapter as /dev/fb0 and the PS/2 mouse as
 /// /dev/input/mice.
 fn start_graphics() {
     // The loader's framebuffer wins: with it there is no VGA text to return to.
-    let info = mm::multiboot2_info();
-    let loader = if info == 0 {
-        Ok(false)
-    } else {
-        // SAFETY: the information structure stays reserved and mapped.
-        unsafe { fbcon::register(mm::phys_to_virt(info), mm::map_device) }
-    };
-    if let Err(message) = loader {
-        serial::write_str("[FAIL] Loader framebuffer: ");
-        serial::write_str(message);
-        serial::write_str("\n");
-    }
-    if loader == Ok(true) {
-        serial::write_str("[OK] Framebuffer: loader mode as /dev/fb0 and text console\n");
+    if fbcon::registered() {
         // Unmasked again by `enable_mouse`.
         iron_core::pic::mask_line(1);
         fbcon::keyboard_defaults();

@@ -403,7 +403,7 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
             boot_info.into()
         } else {
             0
-        })
+        }, None)
     };
     match mm::init(boot) {
         Ok(()) => {

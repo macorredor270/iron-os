@@ -1,11 +1,10 @@
 //! Power off and reboot.
 //!
-//! x86: a small ACPI reader (RSDP -> RSDT/XSDT -> FADT -> DSDT `\_S5`), run at
-//! boot while physical memory is still identity mapped, so nothing has to be
-//! mapped later. AArch64: PSCI.
+//! x86: a small ACPI reader (RSDP -> RSDT/XSDT -> FADT -> DSDT `\_S5`, plus
+//! the MADT), run at boot. AArch64: PSCI.
 //!
-//! shortcut: only I/O-port registers are used, tables must be below 4 GiB and
-//! `\_S5` must be a literal package (no AML interpreter).
+//! shortcut: sleep registers must be I/O ports and `\_S5` a literal package
+//! (no AML interpreter); without a mapping function tables must be below 4 GiB.
 
 use crate::sync::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,8 +20,24 @@ pub struct Acpi {
     pub sleep_b: u16,
     pub smi_command: u16,
     pub acpi_enable: u8,
-    /// I/O port and value of the FADT reset register.
-    pub reset: Option<(u16, u8)>,
+    /// FADT reset register and the value to write.
+    pub reset: Option<(Register, u8)>,
+    /// I/O port of the 3.579545 MHz ACPI timer (0: none).
+    pub pm_timer: u16,
+    /// Physical addresses of the IOAPICs in the MADT (0: unused slot).
+    pub ioapics: [u32; 4],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Register {
+    Io(u16),
+    /// Physical when parsed, mapped by `init_acpi`.
+    Memory(u64),
+}
+
+/// The tables read at boot.
+pub fn acpi() -> Option<Acpi> {
+    *ACPI.lock()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,57 +185,110 @@ pub fn parse<'a>(read: &Physical<'a>, multiboot2_info: u64) -> Option<Acpi> {
         Some(root) => (root, 8),
         None => (table(read, u32_at(rsdp, 16)? as u64, b"RSDT")?, 4),
     };
-    let fadt = root[36..].chunks_exact(width).find_map(|entry| {
-        let mut address = [0u8; 8];
-        address[..width].copy_from_slice(entry);
-        table(read, u64::from_le_bytes(address), b"FACP")
-    })?;
+    let find = |signature: &[u8]| {
+        root[36..].chunks_exact(width).find_map(|entry| {
+            let mut address = [0u8; 8];
+            address[..width].copy_from_slice(entry);
+            table(read, u64::from_le_bytes(address), signature)
+        })
+    };
+    let fadt = find(b"FACP")?;
     let dsdt_address = u64_at(fadt, 140)
         .filter(|&address| address != 0)
         .or_else(|| u32_at(fadt, 40).map(u64::from))?;
-    let dsdt = table(read, dsdt_address, b"DSDT")?;
-    let (sleep_a, sleep_b) = sleep_s5(dsdt)?;
+    // Without `\_S5` there is no power off, but the rest is still useful.
+    let sleep = table(read, dsdt_address, b"DSDT").and_then(sleep_s5);
     let port = |at: usize| u32_at(fadt, at).and_then(|value| u16::try_from(value).ok());
     let supports_reset = u32_at(fadt, 112).is_some_and(|flags| flags & (1 << 10) != 0);
-    // Generic address: space 1 is I/O.
-    let reset = (supports_reset && fadt.len() > 128 && fadt[116] == 1)
-        .then(|| Some((u16::try_from(u64_at(fadt, 120)?).ok()?, fadt[128])))
+    // Generic address: space 0 is memory, 1 is I/O.
+    let reset = (supports_reset && fadt.len() > 128)
+        .then(|| {
+            let address = u64_at(fadt, 120).filter(|&address| address != 0)?;
+            let register = match fadt[116] {
+                0 => Register::Memory(address),
+                1 => Register::Io(u16::try_from(address).ok()?),
+                _ => return None,
+            };
+            Some((register, fadt[128]))
+        })
         .flatten();
+    let mut ioapics = [0u32; 4];
+    if let Some(madt) = find(b"APIC") {
+        let (mut offset, mut used) = (44, 0);
+        while offset + 2 <= madt.len() && used < ioapics.len() {
+            let length = madt[offset + 1] as usize;
+            if length < 2 || length > madt.len() - offset {
+                break;
+            }
+            if madt[offset] == 1 && length >= 12 {
+                ioapics[used] = u32_at(madt, offset + 4)?;
+                used += 1;
+            }
+            offset += length;
+        }
+    }
     Some(Acpi {
-        pm1a: port(64).filter(|&value| value != 0)?,
+        pm1a: sleep.and(port(64)).unwrap_or(0),
         pm1b: port(68)?,
-        sleep_a,
-        sleep_b,
+        sleep_a: sleep.map_or(0, |sleep| sleep.0),
+        sleep_b: sleep.map_or(0, |sleep| sleep.1),
+        pm_timer: port(76).unwrap_or(0),
+        ioapics,
         smi_command: port(48)?,
         acpi_enable: *fadt.get(52)?,
         reset,
     })
 }
 
-/// Reads the ACPI tables.
+/// Reads the ACPI tables. `map` makes physical memory readable and returns its
+/// virtual address; without it memory below 4 GiB is used as it is.
 ///
 /// # Safety
-/// Physical memory below 4 GiB must be identity mapped (or paging off).
-pub unsafe fn init_acpi(multiboot2_info: u64) {
+/// Without `map`, that memory must be identity mapped (or paging off). With
+/// it, the mappings must stay valid.
+pub unsafe fn init_acpi(multiboot2_info: u64, map: Option<fn(u64, u64) -> Option<u64>>) {
     let read = |address: u64, length: usize| -> Option<&'static [u8]> {
         let end = address.checked_add(length as u64)?;
-        if address == 0 || end > u32::MAX as u64 {
+        let pointer = match map {
+            Some(map) => map(address, length as u64)? as usize,
+            None if end <= u32::MAX as u64 => address as usize,
+            None => return None,
+        };
+        if address == 0 {
             return None;
         }
-        // SAFETY: identity mapped per the caller's contract; only read.
-        Some(unsafe { core::slice::from_raw_parts(address as usize as *const u8, length) })
+        // SAFETY: mapped per the caller's contract; only read.
+        Some(unsafe { core::slice::from_raw_parts(pointer as *const u8, length) })
     };
-    *ACPI.lock() = parse(&read, multiboot2_info);
+    let mut acpi = parse(&read, multiboot2_info);
+    if let Some(found) = acpi.as_mut()
+        && let Some((Register::Memory(address), value)) = found.reset
+    {
+        found.reset = map
+            .and_then(|map| map(address, 1))
+            .map(|mapped| (Register::Memory(mapped), value));
+    }
+    *ACPI.lock() = acpi;
+}
+
+/// Set while the machine goes down: the VFS refuses new changes, so the final
+/// sync sees files between whole writes, not in the middle of one.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+pub fn writes_stopped() -> bool {
+    STOPPING.load(Ordering::Acquire)
 }
 
 /// Saves and stops the disks, then powers off, restarts or halts. Returns
 /// only if the disks could not be saved (the machine keeps running).
 pub fn execute(action: Action) -> bool {
+    STOPPING.store(true, Ordering::Release);
     let stop = STOP_DISKS.load(Ordering::Acquire);
     if stop != 0 {
         // SAFETY: only `set_stop_disks` writes it, from an `fn() -> bool`.
         let stop: fn() -> bool = unsafe { core::mem::transmute(stop) };
         if !stop() {
+            STOPPING.store(false, Ordering::Release);
             return false;
         }
     }
@@ -237,7 +305,7 @@ fn machine(action: Action) -> ! {
     unsafe {
         core::arch::asm!("cli", options(nomem, nostack));
         match (action, acpi) {
-            (Action::PowerOff, Some(acpi)) => {
+            (Action::PowerOff, Some(acpi)) if acpi.pm1a != 0 => {
                 // SCI_EN clear: ask the firmware to switch ACPI on.
                 if inw(acpi.pm1a) & 1 == 0 && acpi.smi_command != 0 && acpi.acpi_enable != 0 {
                     outb(acpi.smi_command, acpi.acpi_enable);
@@ -256,8 +324,12 @@ fn machine(action: Action) -> ! {
                 }
             }
             (Action::Restart, acpi) => {
-                if let Some((port, value)) = acpi.and_then(|acpi| acpi.reset) {
-                    outb(port, value);
+                match acpi.and_then(|acpi| acpi.reset) {
+                    Some((Register::Io(port), value)) => outb(port, value),
+                    Some((Register::Memory(address), value)) => {
+                        core::ptr::write_volatile(address as usize as *mut u8, value);
+                    }
+                    None => {}
                 }
                 for _ in 0..100_000 {
                     if inb(0x64) & 2 == 0 {

@@ -146,6 +146,12 @@ fn set_graphics(on: bool) {
     }
 }
 
+pub fn registered() -> bool {
+    REGISTERED.load(Ordering::Relaxed)
+}
+
+static REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Registers the loader's framebuffer as `/dev/fb0` and moves the text console
 /// onto it. `Ok(false)` when the loader gave none.
 ///
@@ -211,6 +217,7 @@ pub unsafe fn register(
         });
         set_graphics(false);
     }
+    REGISTERED.store(true, Ordering::Relaxed);
     Ok(true)
 }
 
