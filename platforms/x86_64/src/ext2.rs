@@ -1085,7 +1085,8 @@ impl Ext2 {
             return Err("ext2 block and inode group counts disagree");
         }
         let groups_count = groups_by_blocks;
-        let descriptor_blocks = (groups_count as u64 * desc_size as u64).div_ceil(block_size as u64);
+        let descriptor_blocks =
+            (groups_count as u64 * desc_size as u64).div_ceil(block_size as u64);
         if first_data_block as u64 + 1 + descriptor_blocks > blocks_count as u64 {
             return Err("ext2 group descriptor table exceeds the volume");
         }
@@ -1466,7 +1467,8 @@ impl Ext2 {
         let entries = u16_at(bytes, offset + 2)?;
         let max = u16_at(bytes, offset + 4)?;
         let depth = u16_at(bytes, offset + 6)?;
-        let capacity = bytes.len().saturating_sub(offset + EXTENT_HEADER_BYTES) / EXTENT_ENTRY_BYTES;
+        let capacity =
+            bytes.len().saturating_sub(offset + EXTENT_HEADER_BYTES) / EXTENT_ENTRY_BYTES;
         if entries > max || max as usize > capacity || depth > EXTENT_MAX_DEPTH {
             return Err("ext4 extent header is invalid");
         }
