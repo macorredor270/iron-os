@@ -4,8 +4,10 @@
 //! `this` de la llamada y trabajan sobre el [`Heap`]. Las cadenas se indexan por
 //! carácter (no por unidad UTF-16), igual que el resto del motor.
 
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::JsError;
@@ -524,16 +526,56 @@ fn object_always(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<
     Ok(Value::Bool(true))
 }
 
-fn object_to_string(_engine: &mut Engine, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::str("[object Object]"))
+fn object_to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let tag = match &this {
+        Value::Undefined | Value::Tdz => "Undefined",
+        Value::Null => "Null",
+        Value::Number(_) => "Number",
+        Value::BigInt(_) => "BigInt",
+        Value::Str(_) => "String",
+        Value::Bool(_) => "Boolean",
+        Value::Object(id) => match engine.heap().get(*id) {
+            Some(Object::Array(_)) => "Array",
+            Some(Object::Function { .. }) | Some(Object::Native { .. }) => "Function",
+            Some(Object::Date { .. }) => "Date",
+            Some(Object::Error { .. }) => "Error",
+            _ => "Object",
+        },
+    };
+    Ok(Value::str(&format!("[object {tag}]")))
 }
 
 fn object_value_of(_engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     Ok(this)
 }
 
+// shortcut: arrays, not iterators (no `next()`), like `Map.keys()` here.
+fn array_keys(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let count = list_of(engine, &this).len();
+    let keys = (0..count).map(|i| Value::Number(i as f64)).collect();
+    Ok(make_list_iterator(engine, keys))
+}
+
+fn array_values(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let values = list_of(engine, &this);
+    Ok(make_list_iterator(engine, values))
+}
+
+fn array_entries(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let pairs = list_of(engine, &this)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| make_array(engine, vec![Value::Number(i as f64), v]))
+        .collect();
+    // shortcut: the iterator walks a snapshot, not the live array.
+    Ok(make_list_iterator(engine, pairs))
+}
+
 pub fn array_methods() -> &'static [(&'static str, NativeFn)] {
     &[
+        ("keys", array_keys),
+        ("values", array_values),
+        ("entries", array_entries),
         ("push", array_push),
         ("pop", array_pop),
         ("shift", array_shift),
@@ -1053,6 +1095,7 @@ fn write_json(
 ) -> Result<bool, JsError> {
     match value {
         Value::Undefined | Value::Tdz => Ok(false),
+        Value::BigInt(_) => Err(JsError::new("TypeError: BigInt has no JSON form", 0, 0)),
         Value::Null => {
             out.push_str("null");
             Ok(true)
@@ -1373,6 +1416,27 @@ fn json_parse(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value
 }
 
 // --------------------------------------------------------------- conversión
+
+fn eval(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    match args.first() {
+        Some(Value::Str(source)) => engine.eval_nested(source),
+        other => Ok(other.cloned().unwrap_or(Value::Undefined)),
+    }
+}
+
+/// `Function('a', 'b', 'return a + b')`: compiled in the global scope.
+fn function_constructor(
+    engine: &mut Engine,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let mut parts: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_js_string(engine.heap()))
+        .collect();
+    let body = parts.pop().unwrap_or_default();
+    engine.eval_nested(&format!("(function({}\n) {{\n{body}\n}})", parts.join(",")))
+}
 
 fn parse_int(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let text = text_argument(engine, args, 0).trim().to_string();
@@ -1952,16 +2016,82 @@ fn set_for_each(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Valu
 
 fn fn_call(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let this_arg = argument(args, 0);
-    engine.call_function(this, this_arg, args.get(1..).unwrap_or(&[]).to_vec())
+    call_on(
+        engine,
+        this,
+        this_arg,
+        args.get(1..).unwrap_or(&[]).to_vec(),
+    )
+}
+
+/// The elements of an array, or of anything with a `length` and indices.
+pub(crate) fn list_of(engine: &Engine, value: &Value) -> Vec<Value> {
+    let Value::Object(id) = value else {
+        return Vec::new();
+    };
+    if let Some(elements) = engine.heap().array_elements(*id) {
+        return elements;
+    }
+    let length = match engine.heap().get_property(*id, "length") {
+        Value::Number(length) if length > 0.0 => (length as usize).min(100_000),
+        _ => 0,
+    };
+    (0..length)
+        .map(|i| engine.heap().get_property(*id, &i.to_string()))
+        .collect()
+}
+
+/// `callee.call(this, …)`. Array methods also work on array-likes, as in
+/// `[].push.call(object, item)`: they run on a copy that is written back.
+pub(crate) fn call_on(
+    engine: &mut Engine,
+    callee: Value,
+    this: Value,
+    args: Vec<Value>,
+) -> Result<Value, JsError> {
+    let method = match (&callee, &this) {
+        (Value::Object(callee), Value::Object(target))
+            if engine.heap().array_elements(*target).is_none() =>
+        {
+            match engine.heap().get(*callee) {
+                Some(Object::Native { function, .. }) => array_methods()
+                    .iter()
+                    .find(|(_, known)| *known as usize == *function as usize)
+                    .map(|(name, _)| (*name, *target)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((name, target)) = method else {
+        return engine.call_function(callee, this, args);
+    };
+    let before = list_of(engine, &this);
+    let copy = make_array(engine, before.clone());
+    let result = engine.call_function(callee, copy.clone(), args)?;
+    if matches!(
+        name,
+        "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort"
+    ) {
+        let after = list_of(engine, &copy);
+        for i in after.len()..before.len() {
+            engine.heap_mut().delete_property(target, &i.to_string());
+        }
+        let length = after.len();
+        for (i, item) in after.into_iter().enumerate() {
+            engine.heap_mut().set_property(target, &i.to_string(), item);
+        }
+        engine
+            .heap_mut()
+            .set_property(target, "length", Value::Number(length as f64));
+    }
+    Ok(result)
 }
 
 fn fn_apply(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let this_arg = argument(args, 0);
-    let list = match argument(args, 1) {
-        Value::Object(id) => engine.heap().array_elements(id).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    engine.call_function(this, this_arg, list)
+    let list = list_of(engine, &argument(args, 1));
+    call_on(engine, this, this_arg, list)
 }
 
 fn fn_bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -2552,6 +2682,14 @@ fn number_is_safe_integer(
 fn array_from(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let source = argument(args, 0);
     let mut values = match &source {
+        Value::Object(id)
+            if !matches!(
+                engine.heap().get_property(*id, "@@iterator"),
+                Value::Undefined
+            ) =>
+        {
+            engine.iterate_values(&source)?
+        }
         Value::Object(id) => match engine.heap().get(*id) {
             Some(Object::Array(_)) => engine.heap().array_elements(*id).unwrap_or_default(),
             _ => {
@@ -2688,6 +2826,8 @@ fn string_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Resul
 fn number_constructor(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let number = match args.first() {
         None => 0.0,
+        // The one explicit BigInt to Number conversion.
+        Some(Value::BigInt(big)) => **big as f64,
         Some(value) => value.to_number(engine.heap())?,
     };
     wrap_primitive(engine, &this, Value::Number(number));
@@ -3449,6 +3589,23 @@ fn decode_uri_component(
 
 // ------------------------------------------------------------------ Object
 
+/// `===`, except that `NaN` is itself and the two zeros differ.
+fn object_is(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let (a, b) = (argument(args, 0), argument(args, 1));
+    let same = match (&a, &b) {
+        (Value::Number(a), Value::Number(b)) => {
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+        }
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Object(a), Value::Object(b)) => a == b,
+        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+        _ => false,
+    };
+    let _ = engine;
+    Ok(Value::Bool(same))
+}
+
 fn object_keys(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
     let keys = match argument(args, 0) {
         Value::Object(id) => engine.heap().own_keys(id),
@@ -3754,11 +3911,6 @@ fn atob(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsEr
         }
     }
     Ok(Value::str(String::from_utf8_lossy(&bytes).as_ref()))
-}
-
-fn big_int(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let number = argument(args, 0).to_number(engine.heap())?;
-    Ok(Value::Number(number))
 }
 
 // --------------------------------------------------------------- typed arrays
@@ -4080,6 +4232,7 @@ pub fn install_stdlib(engine: &mut Engine) {
             ("values", object_values),
             ("create", object_create),
             ("assign", object_assign),
+            ("is", object_is),
             ("defineProperty", object_define_property),
             ("freeze", object_freeze),
             ("seal", object_freeze),
@@ -4248,10 +4401,31 @@ pub fn install_stdlib(engine: &mut Engine) {
     for (name, function) in [
         ("btoa", btoa as NativeFn),
         ("atob", atob),
-        ("BigInt", big_int),
+        ("BigInt", crate::bigint::constructor),
     ] {
         let object = native_object(engine, name, function);
         engine.set_global_value(name, object);
+    }
+    if let Value::Object(id) = engine.global_value("BigInt") {
+        use crate::bigint;
+        install(
+            engine,
+            id,
+            &[("asIntN", bigint::as_int_n), ("asUintN", bigint::as_uint_n)],
+        );
+        let prototype = engine.heap_mut().alloc_plain();
+        install(
+            engine,
+            prototype,
+            &[
+                ("toString", bigint::to_string),
+                ("toLocaleString", bigint::to_string),
+                ("valueOf", bigint::value_of),
+            ],
+        );
+        engine
+            .heap_mut()
+            .set_property(id, "prototype", Value::Object(prototype));
     }
     let boolean_constructor_object = native_object(engine, "Boolean", boolean_constructor);
     engine.set_global_value("Boolean", boolean_constructor_object);
@@ -4292,6 +4466,18 @@ pub fn install_stdlib(engine: &mut Engine) {
             continue;
         };
         install(engine, prototype, methods);
+    }
+
+    // `Function` and `Function.prototype.call/apply/bind`.
+    // shortcut: functions do not inherit what a page adds to this prototype;
+    // needs a real [[Prototype]] on function objects.
+    let function_prototype = engine.heap_mut().alloc_plain();
+    install(engine, function_prototype, function_methods());
+    if let Value::Object(id) = native_object(engine, "Function", function_constructor) {
+        engine
+            .heap_mut()
+            .set_property(id, "prototype", Value::Object(function_prototype));
+        engine.set_global_value("Function", Value::Object(id));
     }
 
     // Promise, with its prototype and statics.
@@ -4346,6 +4532,7 @@ pub fn install_stdlib(engine: &mut Engine) {
 
     // Global conversion helpers.
     for (name, function) in [
+        ("eval", eval as NativeFn),
         ("parseInt", parse_int as NativeFn),
         ("parseFloat", parse_float as NativeFn),
         ("isNaN", is_nan as NativeFn),

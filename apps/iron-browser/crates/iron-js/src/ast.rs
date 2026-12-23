@@ -293,6 +293,7 @@ pub struct TemplateLiteral {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Number(f64),
+    BigInt(i128),
     Str(String),
     Bool(bool),
     Null,

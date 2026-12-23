@@ -257,7 +257,11 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, face: Face) 
 /// it shrinks to fit (as `max-width: 100%`, which most sites set).
 pub(super) fn image_size(natural: (i32, i32), style: &ComputedStyle, line: i32) -> (i32, i32) {
     let (nw, nh) = (natural.0.max(1), natural.1.max(1));
-    let (w, h) = match (style.width.resolve(line), style.height.resolve(line)) {
+    let content = |l: Length, axis| {
+        l.resolve(line)
+            .map(|v| (v - outset(&style, axis, line)).max(0))
+    };
+    let (w, h) = match (content(style.width, 0), content(style.height, 1)) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, w * nh / nw),
         (None, Some(h)) => (h * nw / nh, h),
@@ -310,6 +314,31 @@ pub(super) fn layout_inline(
                 b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h), ts);
                 boxes.push(bx);
             }
+            Inline::Box { style, items } => {
+                if depth >= MAX_BLOCK_DEPTH {
+                    continue;
+                }
+                let margin = resolve4(style.margin, width).map(|v| v.unwrap_or(0));
+                let mut st = ComputedStyle {
+                    margin: margin.map(Length::Px),
+                    ..*style
+                };
+                if style.width.resolve(width).is_none() {
+                    let content = BlockContent::Inline(items);
+                    let (_, max) = content_widths(ctx, None, st, content, depth + 1);
+                    let (eh, _) = edges_of(style, width);
+                    let room = (width - margin[1] - margin[3] - eh).max(0);
+                    let w = (max - eh).clamp(0, room);
+                    st.width = Length::Px(w + outset(style, 0, width));
+                }
+                let content = BlockContent::Inline(items);
+                let bx = layout_block(ctx, None, st, content, 0, 0, width, depth + 1);
+                let mb = bx.margin_box();
+                let ascent = first_baseline(&bx).map_or(mb.h, |(y, _)| y - mb.y);
+                let ts = text_style(style, InlinePaint::NONE, face);
+                b.push_box(boxes.len(), mb.w, mb.h, ascent.clamp(0, mb.h), ts);
+                boxes.push(bx);
+            }
             Inline::Break(s) => {
                 b.empty = text_style(s, InlinePaint::NONE, face);
                 b.finish_line();
@@ -357,13 +386,15 @@ fn inline_block(
     if let (Some(chars), None) = (field, style.width.resolve(line)) {
         let (eh, _) = edges_of(&style, line);
         let w = chars.clamp(1, 200) * style.font_size * 55 / 100;
-        st.width = Length::Px(w.min((line - m[1] - m[3] - eh).max(0)));
+        let w = w.min((line - m[1] - m[3] - eh).max(0));
+        st.width = Length::Px(w + outset(&st, 0, line));
     } else if style.width.resolve(line).is_none() {
         let (eh, _) = edges_of(&style, line);
         let (min, max) =
             content_widths(ctx, Some(node), st, BlockContent::Element(node), depth + 1);
         let avail = (line - m[1] - m[3]).max(min);
-        st.width = Length::Px((max.min(avail) - eh).max(0));
+        let w = (max.min(avail) - eh).max(0);
+        st.width = Length::Px(w + outset(&st, 0, line));
     }
     let mut bx = layout_block(
         ctx,

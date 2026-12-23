@@ -197,8 +197,8 @@ fn looks_like_domain(s: &str) -> bool {
 }
 
 /// Search URL for a query. Prefixes choose the engine: `!g` Google,
-/// `!b` Bing, `!w` Wikipedia (es); the default is DuckDuckGo Lite, which
-/// works without JavaScript.
+/// `!b` Bing, `!w` Wikipedia (es), `!d` DuckDuckGo Lite; the default is Brave
+/// Search, which serves its results as plain HTML.
 pub fn search_url(query: &str) -> String {
     let query = query.trim();
     let (base, q) = if let Some(q) = query.strip_prefix("!g ") {
@@ -207,8 +207,10 @@ pub fn search_url(query: &str) -> String {
         ("https://www.bing.com/search?q=", q)
     } else if let Some(q) = query.strip_prefix("!w ") {
         ("https://es.wikipedia.org/w/index.php?search=", q)
+    } else if let Some(q) = query.strip_prefix("!d ") {
+        ("https://lite.duckduckgo.com/lite/?q=", q)
     } else {
-        ("https://lite.duckduckgo.com/lite/?q=", query)
+        ("https://search.brave.com/search?q=", query)
     };
     format!("{base}{}", url::form_encode(q.trim()))
 }
@@ -515,6 +517,7 @@ fn home_page() -> String {
          <p>Pulsa <b>g</b> para escribir una dirección o una búsqueda. \
          <b>Tab</b> recorre los enlaces y <b>Enter</b> los abre.</p>\
          <ul><li><a href='https://es.wikipedia.org/'>Wikipedia</a></li>\
+         <li><a href='https://search.brave.com/'>Brave Search</a></li>\
          <li><a href='https://lite.duckduckgo.com/lite/'>DuckDuckGo Lite</a></li>\
          <li><a href='https://www.google.com/'>Google</a></li>\
          <li><a href='iron://demo'>Página de demostración</a> · <a href='iron://ayuda'>Ayuda y teclas</a></li></ul>\
@@ -535,7 +538,8 @@ fn help_page() -> String {
          <li><b>q</b> o <b>Ctrl-C</b>: salir</li></ul>\
          <h2>Direcciones y búsquedas</h2><ul>\
          <li><b>https://…</b>, <b>http://…</b> o un dominio (<b>wikipedia.org</b>)</li>\
-         <li>Cualquier otro texto busca en DuckDuckGo Lite; <b>!g texto</b> en Google, \
+         <li>Cualquier otro texto busca en Brave Search; <b>!d texto</b> en DuckDuckGo Lite, \
+         <b>!g texto</b> en Google, \
          <b>!b texto</b> en Bing, <b>!w texto</b> en Wikipedia</li>\
          <li><b>/ruta/archivo.html</b>: archivo local (.html como página, el resto como texto)</li>\
          <li><b>iron://inicio</b>, <b>iron://demo</b>, <b>iron://ayuda</b>: páginas internas</li></ul>\
@@ -681,6 +685,8 @@ pub struct Browser {
     image_cache: Vec<(String, Option<Rc<Image>>)>,
     /// What the page's scripts did during the last load (diagnostics).
     pub script_report: crate::scripts::ScriptReport,
+    /// The page's scripts, alive to receive events.
+    js: Option<iron_js::Engine>,
 }
 
 impl Browser {
@@ -724,6 +730,7 @@ impl Browser {
             images: Vec::new(),
             image_cache: Vec::new(),
             script_report: crate::scripts::ScriptReport::default(),
+            js: None,
         };
         b.open(classify_input(start), loader, false);
         b
@@ -795,7 +802,8 @@ impl Browser {
         self.navigate(classify_input(&url), None, loader, 0);
     }
 
-    /// Displays `html` as the page at `url`; follows a short meta refresh.
+    /// Displays `html` as the page at `url`; follows a script navigation or
+    /// a short meta refresh.
     fn show(
         &mut self,
         url: String,
@@ -809,10 +817,14 @@ impl Browser {
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
         // Scripts run once, after parsing and before subresources.
-        let script_report = crate::scripts::run_page(&mut dom, &url, loader);
+        let (script_report, js) = crate::scripts::run_live(&mut dom, &url, loader);
+        self.js = js;
         self.script_report = script_report.clone();
         if hops < 3
-            && let Some(target) = meta_refresh(&dom)
+            && let Some(target) = script_report
+                .navigate
+                .clone()
+                .or_else(|| meta_refresh(&dom))
         {
             let next = resolve_href(&url, &target);
             if matches!(next, Target::Network(_) | Target::File(_)) {
@@ -826,6 +838,9 @@ impl Browser {
             Vec::new()
         };
         self.url = url;
+        if let Some(pushed) = &script_report.pushed {
+            self.push_url(pushed);
+        }
         self.forms = forms::extract(&dom);
         self.dom = dom;
         self.html = html;
@@ -1151,7 +1166,144 @@ impl Browser {
     }
 
     /// Activates form control `c` of form `f`.
+    /// `history.pushState`: the address changes without a load, and only
+    /// within the same origin so a page cannot pose as another.
+    fn push_url(&mut self, pushed: &str) {
+        if let Target::Network(url) = resolve_href(&self.url, pushed)
+            && url.split('/').take(3).eq(self.url.split('/').take(3))
+        {
+            self.url = url;
+        }
+    }
+
+    /// Sends a user event on a form control to the page. `true` when the page
+    /// took it over (`preventDefault` or a navigation of its own).
+    fn page_event(
+        &mut self,
+        f: usize,
+        c: usize,
+        event: &str,
+        key: &str,
+        loader: &mut dyn Loader,
+    ) -> bool {
+        let control = self.forms.get(f).and_then(|form| form.controls.get(c));
+        let Some(mut node) = control.map(|control| control.node()) else {
+            return false;
+        };
+        if event == "submit" {
+            let mut current = Some(node);
+            while let Some(id) = current {
+                if self.dom.element(id).is_some_and(|e| e.tag == "form") {
+                    node = id;
+                    break;
+                }
+                current = self.dom.parent(id);
+            }
+        }
+        self.node_event(node, event, key, loader)
+    }
+
+    /// Fires `event` on a node of the live page; `true` if the default action
+    /// must not happen.
+    fn node_event(
+        &mut self,
+        node: NodeId,
+        event: &str,
+        key: &str,
+        loader: &mut dyn Loader,
+    ) -> bool {
+        if self.js.is_none() || node.0 >= self.dom.len() {
+            return false;
+        }
+        // What the user typed must be visible to `element.value`.
+        for control in self.forms.iter().flat_map(|form| &form.controls) {
+            if let iron_dom::NodeKind::Element(element) =
+                &mut self.dom.node_mut(control.node()).kind
+            {
+                element.remove_attr("value");
+                element.attributes.push(iron_dom::Attribute {
+                    name: "value".into(),
+                    value: control.value.clone(),
+                });
+            }
+        }
+        let Some(engine) = self.js.as_mut() else {
+            return false;
+        };
+        let fired =
+            crate::scripts::fire(engine, &mut self.dom, node, event, key, &self.url, loader);
+        if let Some(error) = fired.errors.first() {
+            self.message = error.chars().take(120).collect();
+        }
+        if let Some(pushed) = &fired.pushed {
+            self.push_url(pushed);
+        }
+        if let Some(target) = fired.navigate {
+            let next = resolve_href(&self.url, &target);
+            if matches!(next, Target::Network(_) | Target::File(_)) {
+                self.navigate(next, None, loader, 0);
+                return true;
+            }
+        }
+        // shortcut: form state is rebuilt from the DOM, so a script that adds
+        // or removes controls can move the focus.
+        self.forms = forms::extract(&self.dom);
+        self.render();
+        fired.prevented
+    }
+
+    /// One typed character (`None` is Backspace), as the page sees it:
+    /// keydown, the edit, input, keyup.
+    fn edit_key(&mut self, f: usize, c: usize, ch: Option<char>, loader: &mut dyn Loader) {
+        let name = ch.map_or_else(|| String::from("Backspace"), String::from);
+        let prevented = self.page_event(f, c, "keydown", &name, loader);
+        if let Some(edit) = &mut self.editing
+            && !prevented
+        {
+            match ch {
+                Some(ch) => edit.value.push(ch),
+                None => {
+                    edit.value.pop();
+                }
+            }
+            let value = edit.value.clone();
+            if let Some(control) = self.forms.get_mut(f).and_then(|x| x.controls.get_mut(c)) {
+                control.value = value;
+                self.page_event(f, c, "input", "", loader);
+            }
+        }
+        self.page_event(f, c, "keyup", &name, loader);
+        // A handler may have rewritten the value.
+        if let Some(edit) = &mut self.editing
+            && self.js.is_some()
+            && let Some(control) = self.forms.get(f).and_then(|x| x.controls.get(c))
+        {
+            edit.value.clone_from(&control.value);
+        }
+    }
+
+    /// A click on any other element; only the page's scripts care.
+    pub fn click_node(&mut self, node: NodeId, loader: &mut dyn Loader) {
+        self.node_event(node, "click", "", loader);
+    }
+
+    /// A click on a link: the page hears it first and may cancel it.
+    pub fn click_link(&mut self, node: Option<NodeId>, href: &str, loader: &mut dyn Loader) {
+        let target = resolve_href(&self.link_base(), href);
+        // Controls are drawn as links; `activate` fires their click.
+        if !matches!(target, Target::Control(..))
+            && let Some(node) = node
+            && self.node_event(node, "click", "", loader)
+        {
+            return;
+        }
+        self.open(target, loader, true);
+    }
+
     fn activate(&mut self, f: usize, c: usize, loader: &mut dyn Loader) {
+        if self.page_event(f, c, "click", "", loader) {
+            return;
+        }
         let Some(control) = self.forms.get(f).and_then(|form| form.controls.get(c)) else {
             return;
         };
@@ -1162,6 +1314,7 @@ impl Browser {
                     control: c,
                     value: control.value.clone(),
                 });
+                self.page_event(f, c, "focus", "", loader);
             }
             Kind::Checkbox => {
                 let ctl = &mut self.forms[f].controls[c];
@@ -1190,6 +1343,9 @@ impl Browser {
 
     /// Submits form `f` (GET query or POST body).
     pub fn submit(&mut self, f: usize, submitter: Option<usize>, loader: &mut dyn Loader) {
+        if self.page_event(f, submitter.unwrap_or(0), "submit", "", loader) {
+            return;
+        }
         let Some(form) = self.forms.get(f) else {
             return;
         };
@@ -1266,23 +1422,38 @@ impl Browser {
     /// Handles one key. Returns `false` when the user quits.
     pub fn handle(&mut self, key: Key, loader: &mut dyn Loader) -> bool {
         if let Some(edit) = &mut self.editing {
+            let (f, c) = (edit.form, edit.control);
             match key {
                 Key::Enter | Key::Tab => {
-                    let (f, c) = (edit.form, edit.control);
                     let value = core::mem::take(&mut edit.value);
                     self.editing = None;
                     self.forms[f].controls[c].value = value;
                     self.render();
+                    let name = if key == Key::Enter { "Enter" } else { "Tab" };
+                    let prevented = self.page_event(f, c, "keydown", name, loader);
+                    if !prevented {
+                        self.page_event(f, c, "change", "", loader);
+                    }
+                    self.page_event(f, c, "keyup", name, loader);
+                    if key == Key::Tab {
+                        self.page_event(f, c, "blur", "", loader);
+                    }
+                    if prevented || self.forms.get(f).and_then(|f| f.controls.get(c)).is_none() {
+                        return true;
+                    }
                     if key == Key::Enter && self.forms[f].controls[c].kind != Kind::TextArea {
                         let button = self.forms[f].default_button();
                         self.submit(f, button, loader);
                     }
                 }
-                Key::Escape | Key::Interrupt => self.editing = None,
-                Key::Backspace => {
-                    edit.value.pop();
+                Key::Escape | Key::Interrupt => {
+                    self.editing = None;
+                    self.page_event(f, c, "blur", "", loader);
                 }
-                Key::Char(ch) if edit.value.chars().count() < 2000 => edit.value.push(ch),
+                Key::Backspace => self.edit_key(f, c, None, loader),
+                Key::Char(ch) if edit.value.chars().count() < 2000 => {
+                    self.edit_key(f, c, Some(ch), loader)
+                }
                 _ => {}
             }
             return true;
@@ -1329,8 +1500,8 @@ impl Browser {
             }
             Key::Enter => {
                 if let Some(link) = self.focus.and_then(|i| self.page.links.get(i)) {
-                    let target = resolve_href(&self.link_base(), &link.href);
-                    self.open(target, loader, true);
+                    let (node, href) = (link.node, link.href.clone());
+                    self.click_link(Some(node), &href, loader);
                 }
             }
             Key::Char('g') | Key::Char('/') => self.input = Some(String::new()),
@@ -1800,10 +1971,7 @@ mod tests {
             .chain([Key::Enter])
             .collect();
         keys(&mut b, &mut l, &typed);
-        assert_eq!(
-            b.url,
-            "https://lite.duckduckgo.com/lite/?q=pan+de+masa+madre"
-        );
+        assert_eq!(b.url, "https://search.brave.com/search?q=pan+de+masa+madre");
         assert!(b.page.plain().contains("Sin conexión a Internet"));
         let typed: Vec<Key> = "ggoogle.com"
             .chars()
@@ -1897,7 +2065,7 @@ mod tests {
             assert!(b.handle(k, &mut w));
         }
         assert_eq!(b.url, "https://www.example/search?q=pan+%C3%B1&btn=Buscar");
-        // The home page search box goes through iron://buscar to DuckDuckGo.
+        // The home page search box goes through iron://buscar to Brave Search.
         let mut b = Browser::new(80, 25, HOME, &mut w);
         let first_field = b
             .page
@@ -1913,7 +2081,7 @@ mod tests {
         {
             assert!(b.handle(k, &mut w));
         }
-        assert_eq!(b.url, "https://lite.duckduckgo.com/lite/?q=rust");
+        assert_eq!(b.url, "https://search.brave.com/search?q=rust");
     }
 
     #[test]
