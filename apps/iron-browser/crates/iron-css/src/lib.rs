@@ -446,8 +446,9 @@ pub enum Length {
     Px(i32),
     /// Percentage in thousandths of a percent (`50%` → 50 000).
     Percent(i32),
-    /// `calc()` mixing both: pixels plus thousandths of a percent.
-    Calc(i32, i32),
+    /// `calc()`, `min()`, `max()`, `clamp()` that depend on the reference:
+    /// pixels plus thousandths of a percent, kept within `[low, high]` px.
+    Calc(i32, i32, i32, i32),
 }
 
 impl Length {
@@ -457,8 +458,9 @@ impl Length {
             Length::Auto => None,
             Length::Px(px) => Some(px),
             Length::Percent(p) => Some((i64::from(reference) * i64::from(p) / 100_000) as i32),
-            Length::Calc(px, p) => {
-                Some(px.saturating_add((i64::from(reference) * i64::from(p) / 100_000) as i32))
+            Length::Calc(px, p, low, high) => {
+                let v = px.saturating_add((i64::from(reference) * i64::from(p) / 100_000) as i32);
+                Some(v.min(high).max(low))
             }
         }
     }
@@ -481,8 +483,9 @@ fn parse_length(text: &str, em_px: i32, allow_auto: bool) -> Option<Length> {
     }
     // The token `expand_calc` leaves for a mixed `calc()`.
     if let Some(rest) = text.strip_prefix('~') {
-        let (px, percent) = rest.split_once('~')?;
-        return Some(Length::Calc(px.parse().ok()?, percent.parse().ok()?));
+        let mut n = rest.split('~').map(|n| n.parse::<i32>().ok());
+        let mut next = || n.next().flatten();
+        return Some(Length::Calc(next()?, next()?, next()?, next()?));
     }
     let (value, unit) = parse_number(text)?;
     let unit = unit.to_ascii_lowercase();
@@ -503,6 +506,70 @@ struct Term {
     px: i64,
     percent: i64,
     number: Option<i64>,
+    /// Bounds in thousandths of a pixel from `min()` / `max()` / `clamp()`.
+    low: i64,
+    high: i64,
+}
+
+impl Term {
+    fn bounded(&self) -> bool {
+        self.low != i64::MIN || self.high != i64::MAX
+    }
+}
+
+/// `min()` / `max()` / `clamp()` after the `(`.
+// shortcut: at most one argument may depend on the containing block (a `%`);
+// `min(50%, 80%)` mixed with pixels is rejected.
+fn calc_function(name: &str, text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
+    let mut args = Vec::new();
+    loop {
+        args.push(calc_sum(text, em_px, depth)?);
+        *text = text.trim_start();
+        if let Some(rest) = text.strip_prefix(',') {
+            *text = rest;
+        } else {
+            *text = text.strip_prefix(')')?;
+            break;
+        }
+        if args.len() >= 16 {
+            return None;
+        }
+    }
+    if args.iter().any(|a| a.number.is_some() || a.bounded()) {
+        return None;
+    }
+    let constant = |a: &Term| (a.percent == 0).then_some(a.px);
+    let mut relative = args.iter().filter(|a| a.percent != 0);
+    let dependent = relative.next().copied();
+    if relative.next().is_some() {
+        return None;
+    }
+    if name == "clamp" {
+        let [low, value, high] = args[..] else {
+            return None;
+        };
+        let (low, high) = (constant(&low)?, constant(&high)?);
+        if value.percent == 0 {
+            return Some(Term {
+                px: value.px.min(high).max(low),
+                ..value
+            });
+        }
+        return Some(Term { low, high, ..value });
+    }
+    let smallest = name == "min";
+    let fixed = args
+        .iter()
+        .filter_map(constant)
+        .reduce(|a, b| if smallest { a.min(b) } else { a.max(b) });
+    let mut out = dependent.or_else(|| args.first().copied())?;
+    match (dependent, fixed) {
+        (Some(_), Some(f)) if smallest => out.high = f,
+        (Some(_), Some(f)) => out.low = f,
+        (None, Some(f)) => out.px = f,
+        _ => {}
+    }
+    Some(out)
 }
 
 /// Nesting limit of `calc()` parentheses.
@@ -519,7 +586,7 @@ fn calc_sum(text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
         };
         *text = &text[1..];
         let right = calc_product(text, em_px, depth)?;
-        if left.number.is_some() != right.number.is_some() {
+        if left.number.is_some() != right.number.is_some() || left.bounded() || right.bounded() {
             return None;
         }
         left.px = left.px.saturating_add(sign * right.px);
@@ -546,6 +613,9 @@ fn calc_product(text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
             core::mem::swap(&mut left, &mut right);
         }
         let factor = right.number?;
+        if left.bounded() {
+            return None;
+        }
         let apply = |v: i64| {
             if divide {
                 v.saturating_mul(1000).checked_div(factor)
@@ -580,6 +650,17 @@ fn calc_value(text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
         *text = text.trim_start().strip_prefix(')')?;
         return Some(inner);
     }
+    for name in ["min", "max", "clamp"] {
+        let n = name.len();
+        if text.get(..n).is_some_and(|p| p.eq_ignore_ascii_case(name)) && text[n..].starts_with('(')
+        {
+            if depth >= MAX_CALC_DEPTH {
+                return None;
+            }
+            *text = &text[n + 1..];
+            return calc_function(name, text, em_px, depth + 1);
+        }
+    }
     let sign_len = usize::from(text.starts_with(['+', '-']));
     let end = text[sign_len..]
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '%'))
@@ -600,7 +681,23 @@ fn calc_value(text: &mut &str, em_px: i32, depth: u8) -> Option<Term> {
         px,
         percent,
         number,
+        low: i64::MIN,
+        high: i64::MAX,
     })
+}
+
+/// Byte index of the next math function at or after `at` in lower-case text.
+fn find_math(lower: &str, at: usize) -> Option<usize> {
+    ["calc(", "min(", "max(", "clamp("]
+        .iter()
+        .filter_map(|name| {
+            lower[at..]
+                .match_indices(name)
+                .map(|(i, _)| at + i)
+                // Not the tail of a longer name such as `minmax(`.
+                .find(|&i| !lower[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-'))
+        })
+        .min()
 }
 
 /// Rewrites every `calc(…)` in `value` as one space-free token that
@@ -610,18 +707,26 @@ fn expand_calc(value: &str, em_px: i32) -> Option<String> {
     let lower = value.to_ascii_lowercase();
     let mut out = String::new();
     let mut at = 0;
-    while let Some(found) = lower[at..].find("calc(") {
-        let start = at + found;
+    while let Some(start) = find_math(&lower, at) {
         out.push_str(&value[at..start]);
         let mut rest = &value[start..];
         let term = calc_value(&mut rest, em_px, 0)?;
         if let Some(n) = term.number {
             out.push_str(&format!("{}", round_milli(n)));
-        } else if term.percent == 0 {
+        } else if term.percent == 0 && !term.bounded() {
             out.push_str(&format!("{}px", round_milli(term.px)));
         } else {
             let percent = term.percent.clamp(-100_000_000, 100_000_000);
-            out.push_str(&format!("~{}~{percent}", round_milli(term.px)));
+            let bound = |v: i64, open: i32| match v {
+                i64::MIN | i64::MAX => open,
+                v => round_milli(v),
+            };
+            out.push_str(&format!(
+                "~{}~{percent}~{}~{}",
+                round_milli(term.px),
+                bound(term.low, i32::MIN),
+                bound(term.high, i32::MAX)
+            ));
         }
         at = value.len() - rest.len();
     }
@@ -2543,7 +2648,7 @@ fn apply_declaration(
             None => return,
         }
     }
-    if value.to_ascii_lowercase().contains("calc(") {
+    if find_math(&value.to_ascii_lowercase(), 0).is_some() {
         // In `font-size`, `em` is the parent's.
         let em = if declaration.name == "font-size" {
             parent.font_size
@@ -2763,9 +2868,20 @@ mod tests {
         let mixed = expand_calc("calc(100% - (1em + 4px))", 16).unwrap();
         assert_eq!(
             parse_length(&mixed, 16, false),
-            Some(Length::Calc(-20, 100_000))
+            Some(Length::Calc(-20, 100_000, i32::MIN, i32::MAX))
         );
-        assert_eq!(Length::Calc(-20, 100_000).resolve(300), Some(280));
+        assert_eq!(
+            parse_length(&mixed, 16, false).unwrap().resolve(300),
+            Some(280)
+        );
+        let capped = expand_calc("min(100%, 600px)", 16).unwrap();
+        let capped = parse_length(&capped, 16, false).unwrap();
+        assert_eq!(capped.resolve(800), Some(600));
+        assert_eq!(capped.resolve(300), Some(300));
+        assert_eq!(
+            expand_calc("clamp(1px, 9px, 5px)", 16).as_deref(),
+            Some("5px")
+        );
         assert_eq!(expand_calc("calc(1px / 0)", 16), None);
         let deep = "calc(".repeat(100_000);
         assert_eq!(expand_calc(&deep, 16), None);
