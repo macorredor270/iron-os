@@ -149,6 +149,16 @@ fn extract(h: HashAlg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
     }
 }
 
+/// A private scalar, erased on every way out of the handshake.
+struct Secret([u8; 32]);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // SAFETY: a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(&mut self.0, [0; 32]) };
+    }
+}
+
 fn expand_label(h: HashAlg, secret: &[u8], label: &str, ctx: &[u8], len: usize) -> Vec<u8> {
     match h {
         HashAlg::Sha384 => hmac::hkdf_expand_label::<Sha384>(secret, label, ctx, len),
@@ -580,8 +590,8 @@ impl<T: Transport> TlsStream<T> {
         let mut ticket = ticket.filter(|t| config.now.is_some_and(|n| t.usable(host, n)));
         let client_random: [u8; 32] = random[..32].try_into().unwrap();
         let session_id: [u8; 32] = random[32..64].try_into().unwrap();
-        let secret: [u8; 32] = random[64..96].try_into().unwrap();
-        let public = x25519::public_key(&secret);
+        let secret = Secret(random[64..96].try_into().unwrap());
+        let public = x25519::public_key(&secret.0);
         let mut share = (0x001d, public.to_vec());
         // Set if a retry asks for a NIST curve.
         let mut nist: Option<(Curve, Vec<u8>)> = None;
@@ -614,7 +624,7 @@ impl<T: Transport> TlsStream<T> {
                 };
                 // Its own scalar, derived from the handshake's secret bytes.
                 let scalar =
-                    expand_label(HashAlg::Sha256, &secret, "nist share", &[], curve.size());
+                    expand_label(HashAlg::Sha256, &secret.0, "nist share", &[], curve.size());
                 let public = ecdh::public_key(curve, &scalar)
                     .ok_or(TlsError::Protocol("escalar ECDHE fuera de rango"))?;
                 share = (group, public);
@@ -696,7 +706,7 @@ impl<T: Transport> TlsStream<T> {
                 let key: [u8; 32] = server_key
                     .try_into()
                     .map_err(|_| TlsError::Protocol("clave X25519 inválida"))?;
-                let shared = x25519::x25519(&secret, &key);
+                let shared = x25519::x25519(&secret.0, &key);
                 if shared.iter().all(|&b| b == 0) {
                     return Err(TlsError::Protocol("clave X25519 inválida"));
                 }

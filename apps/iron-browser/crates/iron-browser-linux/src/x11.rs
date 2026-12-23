@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 
-pub trait Stream: Read + Write {
+pub trait Stream: Read + Write + std::os::fd::AsRawFd {
     fn set_nonblocking(&self, on: bool) -> std::io::Result<()>;
 }
 
@@ -503,6 +503,11 @@ impl Display {
             y += n;
         }
         self.io.flush().map_err(|e| e.to_string())
+    }
+
+    /// The server connection, to poll for events.
+    pub fn fd(&self) -> std::os::fd::RawFd {
+        self.io.as_raw_fd()
     }
 
     /// True when an event can be read without waiting.
