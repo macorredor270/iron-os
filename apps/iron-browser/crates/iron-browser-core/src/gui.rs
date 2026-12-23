@@ -508,7 +508,7 @@ fn item_span(item: &DisplayItem) -> (i32, i32) {
         ),
         DisplayItem::Logo { y, .. } => (*y, iron_paint::logo::HEIGHT as i32),
         DisplayItem::Image { rect, .. } => (rect.y, rect.h),
-        DisplayItem::Clip { rect } => (rect.y, rect.h),
+        DisplayItem::Clip { rect, .. } => (rect.y, rect.h),
         DisplayItem::ClipEnd => (0, 0),
     }
 }
