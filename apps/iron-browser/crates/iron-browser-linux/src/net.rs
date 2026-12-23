@@ -29,7 +29,7 @@ impl Platform for LinuxNet {
     type Conn = Tcp;
 
     fn connect(&mut self, host: &str, port: u16) -> Result<Tcp, String> {
-        let (v6, v4): (Vec<IpAddr>, Vec<IpAddr>) = (host, port)
+        let (v6, v4): (Vec<IpAddr>, Vec<IpAddr>) = (host.trim_matches(['[', ']']), port)
             .to_socket_addrs()
             .map_err(|e| format!("no se encuentra {host}: {e}"))?
             .map(|a| a.ip())

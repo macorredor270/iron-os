@@ -43,11 +43,14 @@ impl Url {
             }
             _ => (authority, port),
         };
-        if host.is_empty()
-            || !host
+        // An IPv6 literal keeps its brackets, as the Host header needs them.
+        let valid = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => v6.parse::<core::net::Ipv6Addr>().is_ok(),
+            None => host
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        {
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'),
+        };
+        if host.is_empty() || !valid {
             return None;
         }
         let path = if path.starts_with('?') {
@@ -228,6 +231,15 @@ pub fn percent_decode(s: &str, plus: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_literal_hosts() {
+        let u = Url::parse("http://[::1]:3000/a").unwrap();
+        assert_eq!((u.host.as_str(), u.port), ("[::1]", 3000));
+        assert_eq!(Url::parse("http://[fe80::1]/").unwrap().port, 80);
+        assert!(Url::parse("http://[zz]/").is_none());
+        assert!(Url::parse("http://::1/").is_none());
+    }
 
     #[test]
     fn parse_and_join() {
