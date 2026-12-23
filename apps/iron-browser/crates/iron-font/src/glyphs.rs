@@ -14,7 +14,10 @@
 //! `¿` and `¡` are `?` and `!` turned around.
 
 use crate::math;
+use crate::symbols::{ACCENTED, ALIASES, SCRIPTS, SYMBOLS};
+use alloc::vec::Vec;
 
+#[derive(Clone, Copy)]
 pub struct Glyph {
     pub advance: u16,
     pub path: &'static str,
@@ -23,7 +26,7 @@ pub struct Glyph {
 pub const FALLBACK_ADVANCE: f32 = 600.0;
 const FALLBACK_PATH: &str = "M 90 0 L 90 700 L 510 700 L 510 0 L 90 0";
 
-const fn g(advance: u16, path: &'static str) -> Glyph {
+pub(crate) const fn g(advance: u16, path: &'static str) -> Glyph {
     Glyph { advance, path }
 }
 
@@ -202,7 +205,7 @@ static ASCII: [Glyph; 95] = [
 ];
 
 /// Other single glyphs (not composed).
-static EXTRA: [(char, Glyph); 26] = [
+static EXTRA: [(char, Glyph); 23] = [
     ('\u{a0}', g(260, "")),
     ('ı', g(200, "M 100 520 L 100 0")),
     ('·', g(220, "D 110 300")),
@@ -231,21 +234,6 @@ static EXTRA: [(char, Glyph); 26] = [
     ),
     ('×', g(620, "M 130 120 L 490 480 M 490 120 L 130 480")),
     ('✓', g(680, "M 90 300 L 260 110 L 600 560")),
-    (
-        '▾',
-        g(
-            560,
-            "M 100 420 L 460 420 L 280 160 L 100 420 M 200 360 L 360 360 M 280 300 L 280 240",
-        ),
-    ),
-    (
-        '▴',
-        g(
-            560,
-            "M 100 160 L 460 160 L 280 420 L 100 160 M 200 220 L 360 220 M 280 280 L 280 340",
-        ),
-    ),
-    ('│', g(300, "M 150 -200 L 150 760")),
     ('÷', g(620, "M 100 300 L 520 300 D 310 500 D 310 100")),
     (
         '€',
@@ -274,7 +262,14 @@ static EXTRA: [(char, Glyph); 26] = [
 ];
 
 /// Marks for composed letters, centred on x = 0 over a lowercase letter.
-pub static MARKS: [(char, &str); 7] = [
+pub static MARKS: [(char, &str); 14] = [
+    ('ˇ', "M -110 730 L 0 610 L 110 730"),
+    ('˘', "A 0 720 110 100 180 360"),
+    ('¯', "M -110 660 L 110 660"),
+    ('˙', "D 0 680"),
+    ('˝', "M -110 590 L -20 740 M 40 590 L 130 740"),
+    ('˛', "A 30 -90 70 90 100 300"),
+    (',', "M 20 -80 L -30 -200"),
     ('´', "M -50 600 L 70 740"),
     ('`', "M 50 600 L -70 740"),
     ('^', "M -120 600 L 0 730 L 120 600"),
@@ -341,6 +336,18 @@ static COMPOSED: [(char, char, char); 50] = [
     ('Ç', 'C', '¸'),
 ];
 
+/// Joiners, variation selectors and skin tones change the character before
+/// them; drawn without them, they take no room.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}')
+        || matches!(c, '\u{feff}' | '\u{1f3fb}'..='\u{1f3ff}')
+}
+
+fn find<T: Copy>(table: &'static [T], c: char, key: impl Fn(&T) -> char) -> Option<&'static T> {
+    let at = table.binary_search_by_key(&c, key).ok()?;
+    table.get(at)
+}
+
 /// The glyph drawn for `c` (for a composed letter, its base).
 pub fn lookup(c: char) -> Option<&'static Glyph> {
     match c {
@@ -351,27 +358,55 @@ pub fn lookup(c: char) -> Option<&'static Glyph> {
             .iter()
             .find(|(k, _)| *k == c)
             .map(|(_, glyph)| glyph)
+            .or_else(|| find(&SYMBOLS, c, |s| s.0).map(|s| &s.1))
+            .or_else(|| find(&ALIASES, c, |a| a.0).and_then(|a| lookup(a.1)))
             .or_else(|| composition(c).and_then(|(base, _)| lookup(base))),
     }
+}
+
+/// Size of a super- or subscript next to its full-size form.
+const SCRIPT_SCALE: f32 = 0.6;
+
+/// Advance width of `c` in font units, and whether it takes any room.
+pub fn advance(c: char) -> Option<f32> {
+    if invisible(c) {
+        return None;
+    }
+    if let Some(&(_, base, _)) = find(&SCRIPTS, c, |s| s.0) {
+        return advance(base).map(|a| a * SCRIPT_SCALE);
+    }
+    Some(lookup(c).map_or(FALLBACK_ADVANCE, |g| f32::from(g.advance)))
 }
 
 fn composition(c: char) -> Option<(char, char)> {
     COMPOSED
         .iter()
         .find(|(k, _, _)| *k == c)
+        .or_else(|| find(&ACCENTED, c, |a| a.0))
         .map(|&(_, base, mark)| (base, mark))
 }
 
 /// Emits the stroke segments of `c` as `(x0, y0, x1, y1)` in font units.
 pub fn strokes(c: char, emit: &mut dyn FnMut(f32, f32, f32, f32)) {
-    if c.is_whitespace() || c == '\u{a0}' {
+    if c.is_whitespace() || c == '\u{a0}' || invisible(c) {
         return;
+    }
+    if let Some(&(_, base, height)) = find(&SCRIPTS, c, |s| s.0) {
+        let (k, up) = (SCRIPT_SCALE, f32::from(height));
+        strokes(base, &mut |x0, y0, x1, y1| {
+            emit(x0 * k, y0 * k + up, x1 * k, y1 * k + up)
+        });
+        return;
+    }
+    if let Some(&(_, same)) = find(&ALIASES, c, |a| a.0) {
+        return strokes(same, emit);
     }
     if let Some((base, mark)) = composition(c) {
         strokes(base, emit);
         let advance = lookup(base).map_or(FALLBACK_ADVANCE, |g| f32::from(g.advance));
         // Over a capital the mark sits higher; the cedilla stays below.
-        let lift = if base.is_uppercase() && mark != '¸' {
+        let tall = base.is_uppercase() || matches!(base, 'b' | 'd' | 'h' | 'l' | 't');
+        let lift = if tall && !matches!(mark, '¸' | '˛' | ',') {
             170.0
         } else {
             0.0
@@ -420,16 +455,24 @@ fn trace(path: &str, emit: &mut dyn FnMut(f32, f32, f32, f32)) {
         .split_ascii_whitespace()
         .filter(|t| t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic());
     let mut pen: Option<(f32, f32)> = None;
+    // The outline since the last `M`, for `Z` to fill.
+    let mut outline: Vec<(f32, f32)> = Vec::new();
     for op in ops {
         // Skip the command letter in the number stream.
         let _ = number();
         match op {
-            "M" => pen = Some((number(), number())),
+            "M" => {
+                let to = (number(), number());
+                outline.clear();
+                outline.push(to);
+                pen = Some(to);
+            }
             "L" => {
                 let (x, y) = (number(), number());
                 if let Some((px, py)) = pen {
                     emit(px, py, x, y);
                 }
+                outline.push((x, y));
                 pen = Some((x, y));
             }
             "D" => {
@@ -452,14 +495,42 @@ fn trace(path: &str, emit: &mut dyn FnMut(f32, f32, f32, f32)) {
                     (cx + rx * math::cos(r), cy + ry * math::sin(r))
                 };
                 let mut previous = point(a0);
+                if op == "E" {
+                    outline.clear();
+                }
+                outline.push(previous);
                 for i in 1..=steps {
                     let next = point(a0 + span * i as f32 / steps as f32);
                     emit(previous.0, previous.1, next.0, next.1);
+                    outline.push(next);
                     previous = next;
                 }
                 pen = Some(previous);
             }
+            "Z" => hatch(&outline, emit),
             _ => {}
         }
+    }
+}
+
+/// Fills a polygon with rows of strokes close enough to touch.
+fn hatch(outline: &[(f32, f32)], emit: &mut dyn FnMut(f32, f32, f32, f32)) {
+    let low = outline.iter().fold(f32::MAX, |m, p| m.min(p.1));
+    let high = outline.iter().fold(f32::MIN, |m, p| m.max(p.1));
+    let mut y = low + 1.0;
+    let mut cuts = Vec::new();
+    while y < high {
+        cuts.clear();
+        for (i, &(x0, y0)) in outline.iter().enumerate() {
+            let (x1, y1) = outline[(i + 1) % outline.len()];
+            if (y0 <= y) != (y1 <= y) {
+                cuts.push(x0 + (x1 - x0) * (y - y0) / (y1 - y0));
+            }
+        }
+        cuts.sort_by(f32::total_cmp);
+        for pair in cuts.chunks_exact(2) {
+            emit(pair[0], y, pair[1], y);
+        }
+        y += 45.0;
     }
 }

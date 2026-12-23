@@ -19,6 +19,7 @@ mod glyphs;
 mod kern;
 pub mod math;
 mod raster;
+mod symbols;
 mod truetype;
 mod var;
 mod webfont;
@@ -56,9 +57,8 @@ pub fn line_metrics(px: i32) -> LineMetrics {
 
 /// Advance width of `c` in font units.
 pub fn advance(c: char, bold: bool) -> f32 {
-    let base = match glyphs::lookup(c) {
-        Some(glyph) => f32::from(glyph.advance),
-        None => glyphs::FALLBACK_ADVANCE,
+    let Some(base) = glyphs::advance(c) else {
+        return 0.0;
     };
     if bold { base + BOLD_EXTRA } else { base }
 }
