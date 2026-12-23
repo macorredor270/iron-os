@@ -1052,8 +1052,8 @@
     'lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play ' +
     'playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup ' +
     'progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select ' +
-    'selectionchange selectstart slotchange stalled submit suspend timeupdate toggle touchcancel touchend ' +
-    'touchmove touchstart transitioncancel transitionend transitionrun transitionstart volumechange waiting ' +
+    'selectionchange selectstart slotchange stalled submit suspend timeupdate toggle ' +
+    'transitioncancel transitionend transitionrun transitionstart volumechange waiting ' +
     'wheel').split(' ');
   var WINDOW_HANDLERS = ('afterprint beforeprint beforeunload hashchange languagechange message messageerror ' +
     'offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload').split(' ');
