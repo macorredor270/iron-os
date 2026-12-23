@@ -48,6 +48,7 @@ pub enum Sys {
     Getgid,
     Getegid,
     Uname,
+    Sysinfo,
     SetTidAddress,
     Futex,
     SchedYield,
@@ -224,6 +225,10 @@ pub trait UserSpace {
     fn random(&mut self) -> u64;
     /// `uname` machine string ("x86_64", "aarch64", "i686").
     fn machine(&self) -> &'static str;
+    /// Usable and free physical memory in bytes, for `sysinfo`.
+    fn memory_bytes(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// Pointer size of the user ABI (8 or 4).
     fn word(&self) -> usize;
     /// Lowest address that user mappings may use and the exclusive limit.
@@ -547,6 +552,29 @@ fn read_timespec_ms(
         .saturating_mul(1000)
         .saturating_add((nanoseconds + 999_999) / 1_000_000);
     Ok(Some(ms))
+}
+
+/// `sysinfo`: uptime and RAM (libuv's `os.totalmem`/`freemem`/`uptime`); load,
+/// swap and process count are zero.
+fn sysinfo(user: &mut dyn UserSpace, address: u64) -> i64 {
+    const UNIT: u64 = 4096;
+    let word = user.word();
+    let (total, free) = user.memory_bytes();
+    let mut data = [0u8; 112];
+    let mut put = |offset: usize, value: u64, size: usize| {
+        data[offset..offset + size].copy_from_slice(&value.to_le_bytes()[..size]);
+    };
+    put(0, user.uptime_ns() / 1_000_000_000, word);
+    // Counted in pages, so 32-bit fields do not overflow.
+    put(4 * word, total / UNIT, word);
+    put(5 * word, free / UNIT, word);
+    put(13 * word, UNIT, 4);
+    let size = if word == 8 { 112 } else { 64 };
+    if user.copy_to_user(address, &data[..size]) {
+        0
+    } else {
+        -EFAULT
+    }
 }
 
 fn uname(user: &mut dyn UserSpace, address: u64) -> i64 {
@@ -1488,6 +1516,7 @@ pub fn dispatch(
         Sys::Gettid => process.pid as i64,
         Sys::Getuid | Sys::Geteuid | Sys::Getgid | Sys::Getegid => 0,
         Sys::Uname => uname(user, args[0]),
+        Sys::Sysinfo => sysinfo(user, args[0]),
         Sys::SetTidAddress => {
             // The address is cleared and its futex woken when the process
             // exits (`process::finish`).
