@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- H9.5: the Node.js harness boots QEMU with `-cpu max`; the host Node (V8 with JIT) now runs JavaScript on IRON OS x86-64.
+
 - **Orden del repositorio.** Las pruebas están en `tools/tests/` (`tools/test-all.sh` sigue siendo la entrada), las capturas sueltas en `docs/screenshots/browser/` y el historial de coordinación en `docs/reports/coordination-log.md`.
 
 - **Correcciones.** Las llamadas del kernel cargan las páginas reservadas de `mmap` antes de rechazarlas (arregla `clone` de hilos y `read` sobre memoria sin tocar); AVX/XSAVE se activa en x86-64 y el cambio de contexto ya no falla; la consola de AArch64 no duplica el retorno de carro.
