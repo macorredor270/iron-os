@@ -336,6 +336,8 @@ enum Child {
     /// An absolutely positioned box met between blocks (its static position
     /// is where the next block would start).
     Abs(NodeId),
+    /// A `::before` / `::after` box of its own.
+    Generated(ComputedStyle, Vec<Inline>),
 }
 
 fn label(doc: &Document, node: NodeId) -> String {
@@ -449,9 +451,26 @@ fn collect_inline(
     }
 }
 
-/// Adds the text of `node`'s `::before` or `::after`.
-// shortcut: generated boxes are text only (no size, position or border of
-// their own) and are not added to flex or grid containers.
+/// The style and content of `node`'s `::before` or `::after`.
+fn generated(ctx: &Ctx<'_>, node: NodeId, after: bool) -> Option<(ComputedStyle, Vec<Inline>)> {
+    let (style, text) = ctx.styles.pseudo(node, after)?;
+    if style.display == Display::None {
+        return None;
+    }
+    let mut items = Vec::new();
+    if !text.is_empty() {
+        items.push(Inline::Text {
+            text: String::from(text),
+            style: *style,
+            paint: InlinePaint::NONE,
+        });
+    }
+    Some((*style, items))
+}
+
+/// Adds the text of `node`'s `::before` or `::after` to an inline run.
+// shortcut: an inline or inline-block pseudo-element is its text only; give it
+// a box when a page needs a sized inline icon.
 fn push_generated(
     ctx: &Ctx<'_>,
     node: NodeId,
@@ -459,26 +478,26 @@ fn push_generated(
     mut paint: InlinePaint,
     out: &mut Vec<Inline>,
 ) {
-    let Some((style, text)) = ctx.styles.pseudo(node, after) else {
+    let Some((style, mut items)) = generated(ctx, node, after) else {
         return;
     };
-    if style.display == Display::None || style.out_of_flow() || text.is_empty() {
+    if style.out_of_flow() {
+        push_pseudo(ctx, node, after, None);
         return;
     }
-    if !style.background.is_transparent() {
-        paint.background = style.background;
-    }
-    let block = is_block(style);
+    let block = is_block(&style);
     if block && after && !out.is_empty() {
-        out.push(Inline::Break(*style));
+        out.push(Inline::Break(style));
     }
-    out.push(Inline::Text {
-        text: String::from(text),
-        style: *style,
-        paint,
-    });
+    if let Some(Inline::Text { paint: own, .. }) = items.first_mut() {
+        if !style.background.is_transparent() {
+            paint.background = style.background;
+        }
+        *own = paint;
+    }
+    out.append(&mut items);
     if block && !after {
-        out.push(Inline::Break(*style));
+        out.push(Inline::Break(style));
     }
 }
 
@@ -507,7 +526,17 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         background: Color::TRANSPARENT,
         link: link_of(doc, node),
     };
-    push_generated(ctx, node, false, paint, &mut run);
+    let container = style.flex_container || style.grid_container;
+    let pseudo = |after: bool, run: &mut Vec<Inline>, out: &mut Vec<Child>| match generated(
+        ctx, node, after,
+    ) {
+        Some((s, items)) if !s.out_of_flow() && (container || is_block(&s)) => {
+            flush(run, out);
+            out.push(Child::Generated(s, items));
+        }
+        _ => push_generated(ctx, node, after, paint, run),
+    };
+    pseudo(false, &mut run, &mut out);
     for &child in doc.children(node) {
         if styles
             .get(child)
@@ -539,7 +568,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
             collect_inline(ctx, child, &style, paint, &mut run);
         }
     }
-    push_generated(ctx, node, true, paint, &mut run);
+    pseudo(true, &mut run, &mut out);
     flush(&mut run, &mut out);
     out
 }
@@ -567,12 +596,29 @@ struct Ctx<'a> {
 struct Pending {
     node: NodeId,
     at: Option<(i32, i32)>,
+    /// The box is `node`'s `::before` (`Some(false)`) or `::after`.
+    pseudo: Option<bool>,
 }
 
 fn push_pending(ctx: &Ctx<'_>, node: NodeId, at: Option<(i32, i32)>) {
     let mut p = ctx.pending.borrow_mut();
     if p.len() < 4096 {
-        p.push(Pending { node, at });
+        p.push(Pending {
+            node,
+            at,
+            pseudo: None,
+        });
+    }
+}
+
+fn push_pseudo(ctx: &Ctx<'_>, node: NodeId, after: bool, at: Option<(i32, i32)>) {
+    let mut p = ctx.pending.borrow_mut();
+    if p.len() < 4096 {
+        p.push(Pending {
+            node,
+            at,
+            pseudo: Some(after),
+        });
     }
 }
 
@@ -807,6 +853,20 @@ fn layout_block(
             }
             let child_box = match child {
                 Child::Abs(_) => continue,
+                Child::Generated(s, items) => {
+                    let mt = s.margin[0].resolve(width).unwrap_or(0);
+                    let gap = collapse(prev_margin, mt);
+                    layout_block(
+                        ctx,
+                        None,
+                        *s,
+                        BlockContent::Inline(items),
+                        cx,
+                        cursor + gap - mt,
+                        width,
+                        depth,
+                    )
+                }
                 Child::Block(id, d) => {
                     let s = ctx
                         .styles

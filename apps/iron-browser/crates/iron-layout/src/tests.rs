@@ -820,3 +820,14 @@ fn generated_content_and_translate_reach_layout() {
     assert!(dump.contains("pre"), "{dump}");
     assert!(dump.contains("-100"), "{dump}");
 }
+
+#[test]
+fn generated_boxes_have_size_without_content() {
+    let doc = iron_html_like("<div class=\"a\">x</div>");
+    let sheet = parse_stylesheet(
+        "div { display: block } .a::after { content: ''; display: block; height: 37px }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("37"), "{dump}");
+}

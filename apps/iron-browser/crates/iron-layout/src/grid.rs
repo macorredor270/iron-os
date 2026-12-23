@@ -13,8 +13,14 @@ const MAX_GRID_ROWS: usize = 64;
 
 /// One grid item: a block or an anonymous run of inline content.
 enum Cell {
-    Block { node: NodeId, depth: usize },
-    Run { items: Vec<Inline> },
+    Block {
+        node: NodeId,
+        depth: usize,
+    },
+    Run {
+        own: Option<ComputedStyle>,
+        items: Vec<Inline>,
+    },
 }
 
 /// Where an item sits in the grid. `col_auto`/`row_auto` mean "let the
@@ -85,8 +91,13 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     for child in classify_children(ctx, node, depth) {
         match child {
             Child::Abs(id) => push_pending(ctx, id, Some((cx, cy))),
-            Child::InlineRun(items) => {
-                cells.push(Cell::Run { items });
+            run @ (Child::InlineRun(_) | Child::Generated(..)) => {
+                let (own, items) = match run {
+                    Child::Generated(s, items) => (Some(s), items),
+                    Child::InlineRun(items) => (None, items),
+                    _ => continue,
+                };
+                cells.push(Cell::Run { own, items });
                 // Text spans the whole grid, in its own row.
                 slots.push(Slot {
                     col: 0,
@@ -179,10 +190,10 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                     *child_depth,
                 )
             }
-            Cell::Run { items } => {
+            Cell::Run { own, items } => {
                 let anon = ComputedStyle {
                     display: Display::Block,
-                    ..ComputedStyle::inherit_from(&style)
+                    ..own.unwrap_or_else(|| ComputedStyle::inherit_from(&style))
                 };
                 layout_block(
                     ctx,

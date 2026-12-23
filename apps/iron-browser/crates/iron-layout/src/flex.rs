@@ -62,6 +62,22 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         }
         text.clear();
     };
+    let pseudo = |after: bool, sources: &mut Vec<Source>| {
+        let Some((s, items)) = generated(ctx, node, after) else {
+            return;
+        };
+        if s.out_of_flow() {
+            push_pseudo(ctx, node, after, Some((cx, cy)));
+            return;
+        }
+        let s = ComputedStyle {
+            display: Display::Block,
+            float: None,
+            ..s
+        };
+        sources.push(Source::Inline(None, s, items));
+    };
+    pseudo(false, &mut sources);
     for &child in doc.children(node) {
         match &doc.node(child).kind {
             NodeKind::Text(_) => collect_inline(ctx, child, &style, paint, &mut text),
@@ -99,6 +115,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         }
     }
     flush(&mut text, &mut sources);
+    pseudo(true, &mut sources);
 
     let main_avail = if column {
         match style.height {
