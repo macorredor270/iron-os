@@ -1070,3 +1070,32 @@ fn line_height_is_split_above_and_below_the_text() {
     };
     assert_eq!(half(60) - half(40), 10);
 }
+
+const FLOATS: &str = "div { display: block } .l { float: left; width: 100px; height: 50px } \
+     .r { float: right; width: 100px; height: 50px } .c { clear: right } \
+     .n { height: 10px } .o { overflow: hidden; height: 10px } .w { width: 300px }";
+
+#[test]
+fn a_later_float_goes_beside_an_earlier_one_at_its_height() {
+    let html = "<div class=\"w\"><div class=\"l\">a</div><div class=\"n\">x</div>\
+                <div class=\"r\">b</div></div>";
+    let r = areas(html, FLOATS, ".r")[0];
+    assert_eq!((r.x, r.y), (200, 10));
+}
+
+#[test]
+fn clear_stacks_floats_and_own_contexts_sit_beside_them() {
+    let html = "<div class=\"w\"><div class=\"r\">a</div><div class=\"r c\">b</div>\
+                <div class=\"o\">x</div></div>";
+    assert_eq!(areas(html, FLOATS, ".c")[0].y, 50);
+    let o = areas(html, FLOATS, ".o")[0];
+    assert_eq!((o.x, o.y, o.w), (0, 0, 200));
+}
+
+#[test]
+fn a_nested_float_goes_beside_an_outer_one() {
+    let html = "<div class=\"w\"><div class=\"l\">a</div><div class=\"n\">\
+                <div class=\"l\">b</div></div></div>";
+    let floats = areas(html, FLOATS, ".l");
+    assert_eq!((floats[1].x, floats[1].y), (100, 0));
+}

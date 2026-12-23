@@ -729,6 +729,7 @@ fn set(
     match name {
         "display" => {
             (style.display, style.flex_container, style.grid_container) = parse_display(lower)?;
+            style.flow_root = lower.split_whitespace().any(|w| w == "flow-root");
         }
         "grid-template-columns" => set_columns(style, value, em),
         "grid-template-rows" => set_rows(style, value, em),
@@ -1208,7 +1209,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
     }
     match name {
         "all" => *style = source.clone(),
-        "display" => copy!(display, flex_container, grid_container),
+        "display" => copy!(display, flex_container, grid_container, flow_root),
         "color" => copy!(color),
         "color-scheme" => copy!(dark),
         "background" => copy!(background, layers, clip_text),
