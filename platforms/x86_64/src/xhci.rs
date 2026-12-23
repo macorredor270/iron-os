@@ -1,5 +1,5 @@
-//! xHCI host controller with HID boot keyboards and mice on the root ports,
-//! polled from one kernel thread. Section numbers refer to the xHCI
+//! xHCI host controller with HID boot keyboards and mice, on the root ports or
+//! behind one USB 2 hub, polled from one kernel thread. Section numbers refer to the xHCI
 //! specification. Every wait is bounded.
 
 use crate::{interrupts, mm, pci, serial};
@@ -128,9 +128,23 @@ struct Pipe {
     errors: u8,
 }
 
+/// Where a device is plugged in.
+#[derive(Clone, Copy)]
+struct Location {
+    /// Root hub port, also that of the hub in between.
+    port: u8,
+    /// Hub slot and hub port.
+    parent: Option<(u8, u8)>,
+    /// Slot context transaction translator fields, for slow devices on a hub.
+    tt: u32,
+}
+
 struct Device {
     slot: u8,
-    port: u8,
+    location: Location,
+    speed: u32,
+    /// Downstream ports, for a hub.
+    hub_ports: u8,
     context: u64,
     input: u64,
     /// Control transfer data.
@@ -192,6 +206,7 @@ struct Controller {
     devices: Vec<Device>,
     /// Disable Slot failed: the controller may still own their memory.
     retired: Vec<Device>,
+    hub_due: u64,
     /// Stops all use after a command the controller never answered.
     dead: bool,
 }
@@ -345,6 +360,7 @@ impl Controller {
             deferred: Vec::new(),
             devices: Vec::new(),
             retired: Vec::new(),
+            hub_due: 0,
             dead: false,
         })
     }
@@ -510,10 +526,18 @@ impl Controller {
         (status & 3 == 3).then_some((status >> 10) & 0xf)
     }
 
-    fn attach(&mut self, port: u8) {
-        let Some(speed) = self.reset_port(port) else {
-            return;
-        };
+    fn attach_root(&mut self, port: u8) {
+        if let Some(speed) = self.reset_port(port) {
+            let location = Location {
+                port,
+                parent: None,
+                tt: 0,
+            };
+            self.attach(location, speed);
+        }
+    }
+
+    fn attach(&mut self, location: Location, speed: u32) {
         // shortcut: a partial allocation is leaked; only when out of memory.
         let (context, input, data, control) = (frame(), frame(), frame(), TransferRing::new());
         let (Some(context), Some(input), Some(data), Some(control)) =
@@ -524,7 +548,9 @@ impl Controller {
         };
         let mut device = Device {
             slot: 0,
-            port,
+            location,
+            speed,
+            hub_ports: 0,
             context,
             input,
             data,
@@ -549,6 +575,9 @@ impl Controller {
         }
         let mut device = Box::new(device);
         if self.configure(&mut device, speed) {
+            if device.hub_ports > 0 {
+                serial::write_str("[OK] USB hub\n");
+            }
             for pipe in &device.pipes {
                 serial::write_str(match pipe.endpoint.kind {
                     HidKind::Keyboard => "[OK] USB HID keyboard\n",
@@ -578,8 +607,10 @@ impl Controller {
         unsafe {
             write_volatile(self.context(device.input, 0).add(1), 3); // slot and EP0
             let slot = self.context(device.input, 1);
-            write_volatile(slot, (speed << 20) | (1 << 27));
-            write_volatile(slot.add(1), u32::from(device.port) << 16);
+            let route = device.location.parent.map_or(0, |(_, port)| port.min(15));
+            write_volatile(slot, u32::from(route) | (speed << 20) | (1 << 27));
+            write_volatile(slot.add(1), u32::from(device.location.port) << 16);
+            write_volatile(slot.add(2), device.location.tt);
             let endpoint = self.context(device.input, 2);
             write_volatile(endpoint.add(1), (3 << 1) | (4 << 3) | (max_packet << 16));
             write_volatile(endpoint.add(2), device.control.physical as u32 | 1);
@@ -619,6 +650,8 @@ impl Controller {
                 return false;
             }
         }
+        // SAFETY: byte 4 of the 8 received is the device class.
+        let hub = unsafe { read_volatile(bytes.add(4)) } == 9;
         if !self.control(device, 0x80, 6, 0x0200, 0, 9) {
             return false;
         }
@@ -629,6 +662,10 @@ impl Controller {
                 read_volatile(bytes.add(5)),
             )
         };
+        if hub {
+            return self.control(device, 0, 9, u16::from(configuration), 0, 0)
+                && self.configure_hub(device);
+        }
         let total = total.min(PAGE as u16);
         // SAFETY: clear before the longer read, so a short answer parses as zeros.
         unsafe { write_bytes(bytes, 0, PAGE) };
@@ -682,7 +719,8 @@ impl Controller {
         // SAFETY: input context.
         unsafe {
             write_volatile(self.context(device.input, 0).add(1), add);
-            write_volatile(self.context(device.input, 1), (speed << 20) | (last << 27));
+            let slot = self.context(device.input, 1);
+            write_volatile(slot, (read_volatile(slot) & !(0x1f << 27)) | (last << 27));
         }
         if self
             .command(device.input, (CONFIGURE_ENDPOINT << 10) | select)
@@ -695,6 +733,171 @@ impl Controller {
             let interface = u16::from(device.pipes[i].endpoint.interface);
             self.control(device, 0x21, 0x0b, 0, interface, 0)
         })
+    }
+
+    /// Powers the ports of a USB 2 hub and tells the controller about it. The
+    /// next `scan_hubs` finds what is plugged in.
+    fn configure_hub(&mut self, device: &mut Device) -> bool {
+        // shortcut: one level and no SuperSpeed hubs (their USB 2 half is what
+        // keyboards and mice use).
+        if device.location.parent.is_some() || device.speed > 3 {
+            return false;
+        }
+        if !self.control(device, 0xa0, 6, 0x2900, 0, 8) {
+            return false;
+        }
+        let bytes = mm::phys_to_virt(device.data);
+        // SAFETY: the 8 bytes of the hub descriptor just received.
+        let (ports, think, power) = unsafe {
+            (
+                read_volatile(bytes.add(2)).min(15),
+                u32::from(read_volatile(bytes.add(3)) >> 5) & 3,
+                u64::from(read_volatile(bytes.add(5))),
+            )
+        };
+        if ports == 0 {
+            return false;
+        }
+        // SAFETY: input context; the slot context still holds the address-time values.
+        unsafe {
+            write_volatile(self.context(device.input, 0).add(1), 1);
+            let slot = self.context(device.input, 1);
+            write_volatile(slot, read_volatile(slot) | (1 << 26));
+            write_volatile(
+                slot.add(1),
+                read_volatile(slot.add(1)) | (u32::from(ports) << 24),
+            );
+            if device.speed == 3 {
+                write_volatile(slot.add(2), think << 16);
+            }
+        }
+        let select = u32::from(device.slot) << 24;
+        if self
+            .command(device.input, (CONFIGURE_ENDPOINT << 10) | select)
+            .is_none()
+        {
+            return false;
+        }
+        // SET_FEATURE(PORT_POWER).
+        for port in 1..=ports {
+            if !self.control(device, 0x23, 3, 8, u16::from(port), 0) {
+                return false;
+            }
+        }
+        delay(power * 2 + 100);
+        device.hub_ports = ports;
+        true
+    }
+
+    /// A control request to the hub in `slot`.
+    fn hub_request(
+        &mut self,
+        slot: u8,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        port: u8,
+    ) -> bool {
+        let Some(index) = self.devices.iter().position(|d| d.slot == slot) else {
+            return false;
+        };
+        let mut hub = self.devices.remove(index);
+        let length = if request_type & 0x80 != 0 { 4 } else { 0 };
+        let done = self.control(
+            &mut hub,
+            request_type,
+            request,
+            value,
+            u16::from(port),
+            length,
+        );
+        self.devices.insert(index, hub);
+        done
+    }
+
+    /// wPortStatus and wPortChange of a hub port.
+    fn hub_status(&mut self, slot: u8, port: u8) -> Option<(u16, u16)> {
+        if !self.hub_request(slot, 0xa3, 0, 0, port) {
+            return None;
+        }
+        let data = self.devices.iter().find(|d| d.slot == slot)?.data;
+        // SAFETY: the 4 status bytes just received.
+        let word = unsafe { read_volatile(mm::phys_to_virt(data) as *const u32) };
+        Some((word as u16, (word >> 16) as u16))
+    }
+
+    /// Connects and disconnects behind hubs.
+    fn scan_hubs(&mut self) {
+        let hubs: Vec<(u8, u8, u32, u8)> = self
+            .devices
+            .iter()
+            .filter(|d| d.hub_ports > 0)
+            .map(|d| (d.slot, d.hub_ports, d.speed, d.location.port))
+            .collect();
+        for (slot, ports, hub_speed, root) in hubs {
+            for port in 1..=ports {
+                if self.dead {
+                    return;
+                }
+                let Some((status, change)) = self.hub_status(slot, port) else {
+                    break;
+                };
+                if change & 1 == 0 {
+                    continue;
+                }
+                // CLEAR_FEATURE(C_PORT_CONNECTION).
+                self.hub_request(slot, 0x23, 1, 16, port);
+                self.detach(|d| d.location.parent == Some((slot, port)));
+                if status & 1 == 0 {
+                    continue;
+                }
+                delay(100); // debounce
+                // SET_FEATURE(PORT_RESET), then wait for C_PORT_RESET.
+                if !self.hub_request(slot, 0x23, 3, 4, port) {
+                    continue;
+                }
+                let done = (0..50).any(|_| {
+                    delay(10);
+                    self.hub_status(slot, port)
+                        .is_some_and(|(_, change)| change & (1 << 4) != 0)
+                });
+                self.hub_request(slot, 0x23, 1, 20, port);
+                delay(10);
+                let Some((status, _)) = self.hub_status(slot, port) else {
+                    break;
+                };
+                if !done || status & 3 != 3 {
+                    continue;
+                }
+                let speed = match status {
+                    s if s & (1 << 9) != 0 => 2,
+                    s if s & (1 << 10) != 0 => 3,
+                    _ => 1,
+                };
+                let tt = if speed < 3 && hub_speed == 3 {
+                    u32::from(slot) | (u32::from(port) << 8)
+                } else {
+                    0
+                };
+                let location = Location {
+                    port: root,
+                    parent: Some((slot, port)),
+                    tt,
+                };
+                self.attach(location, speed);
+            }
+        }
+    }
+
+    /// Releases every matching device, newest (children) first.
+    fn detach(&mut self, matches: impl Fn(&Device) -> bool) {
+        while let Some(index) = self.devices.iter().rposition(&matches) {
+            let mut device = self.devices.remove(index);
+            let mut codes = Vec::new();
+            device.keyboard.release(|b| codes.push(b));
+            self.type_keys(&codes);
+            self.release(device);
+        }
     }
 
     /// Disables the slot and frees its memory, or retires it until the
@@ -856,16 +1059,10 @@ impl Controller {
             }
             write32(register, (status & PORT_KEEP) | CONNECT_CHANGE);
             // A change also means any previous device on this port is gone.
-            if let Some(index) = self.devices.iter().position(|d| d.port == port) {
-                let mut device = self.devices.remove(index);
-                let mut codes = Vec::new();
-                device.keyboard.release(|b| codes.push(b));
-                self.type_keys(&codes);
-                self.release(device);
-            }
+            self.detach(|d| d.location.port == port);
             if status & CONNECTED != 0 {
                 delay(100); // debounce
-                self.attach(port);
+                self.attach_root(port);
             }
         }
     }
@@ -880,6 +1077,10 @@ impl Controller {
             }
         }
         self.scan_ports();
+        if interrupts::uptime_ms() >= self.hub_due {
+            self.scan_hubs();
+            self.hub_due = interrupts::uptime_ms() + 250;
+        }
         self.tick();
         busy
     }
@@ -930,9 +1131,10 @@ pub fn init() {
         let status = read32(register);
         write32(register, (status & PORT_KEEP) | CONNECT_CHANGE);
         if status & CONNECTED != 0 && !controller.dead {
-            controller.attach(port);
+            controller.attach_root(port);
         }
     }
+    controller.scan_hubs();
     serial::write_str("[OK] xHCI controller ready\n");
     CONTROLLER.store(Box::into_raw(controller) as usize, Ordering::Release);
     iron_core::sched::spawn("usb", poll_thread, 0);
