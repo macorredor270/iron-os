@@ -41,6 +41,7 @@ pub mod terminal;
 pub mod text;
 #[cfg(feature = "alloc")]
 pub mod tty;
+pub mod usb;
 #[cfg(feature = "alloc")]
 pub mod vfs;
 #[cfg(feature = "alloc")]
