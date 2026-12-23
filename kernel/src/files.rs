@@ -126,6 +126,10 @@ impl OpenFile {
     fn writable(&self) -> bool {
         matches!(*self.flags.lock() & O_ACCMODE, O_WRONLY | O_RDWR)
     }
+    /// An end of an `AF_UNIX` socket pair: local IPC, never the network.
+    pub(crate) fn is_unix_pair(&self) -> bool {
+        self.duplex.is_some()
+    }
     fn nonblocking(&self) -> bool {
         *self.flags.lock() & O_NONBLOCK != 0
     }
@@ -181,7 +185,7 @@ impl Files {
         files
     }
 
-    fn get(&self, fd: u64) -> Result<Arc<OpenFile>, i64> {
+    pub(crate) fn get(&self, fd: u64) -> Result<Arc<OpenFile>, i64> {
         let fd = fd as i32;
         if fd < 0 {
             return Err(EBADF);
@@ -412,7 +416,7 @@ pub fn openat(
 
 /// `socketpair(AF_UNIX, SOCK_STREAM)`: two pipes crossed over, which is what
 /// libuv needs for the stdio of a child process.
-// shortcut: stream only; `sendto`/`recvfrom` still answer `ENOTSOCK`.
+// shortcut: stream only.
 pub fn socketpair(
     process: &mut Process,
     user: &mut dyn UserSpace,

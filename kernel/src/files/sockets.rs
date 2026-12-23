@@ -227,8 +227,25 @@ pub fn sendto(
     length: u64,
     address: u64,
     address_length: u64,
+    flags: u64,
 ) -> i64 {
     result((|| {
+        let pair = process.files.lock().get(fd)?;
+        if let Some(send) = &pair.duplex {
+            if address != 0 {
+                return Err(EISCONN);
+            }
+            let mut data = vec![0u8; (length as usize).min(MAX_TRANSFER)];
+            if !user.copy_from_user(buffer, &mut data) {
+                return Err(EFAULT);
+            }
+            let pipe = send.lock().as_ref().map(|end| end.pipe().clone());
+            let nonblocking = pair.nonblocking() || flags & MSG_DONTWAIT != 0;
+            return pipe
+                .ok_or(EPIPE)?
+                .write(&data, nonblocking)
+                .map(|n| n as i64);
+        }
         let (id, file) = socket_of(process, fd)?;
         let to = if address != 0 {
             Some(read_sockaddr(user, address, address_length)?)
@@ -251,8 +268,29 @@ pub fn recvfrom(
     length: u64,
     address: u64,
     length_address: u64,
+    flags: u64,
 ) -> i64 {
     result((|| {
+        let pair = process.files.lock().get(fd)?;
+        if pair.duplex.is_some() {
+            if flags & (MSG_OOB | MSG_PEEK) != 0 {
+                return Err(EOPNOTSUPP);
+            }
+            let Some(pipe::PipeEnd::Read(receive)) = &pair.pipe else {
+                return Err(EBADF);
+            };
+            let mut data = vec![0u8; (length as usize).min(pipe::CAPACITY)];
+            let nonblocking = pair.nonblocking() || flags & MSG_DONTWAIT != 0;
+            let n = receive.read(&mut data, nonblocking)?;
+            if !user.copy_to_user(buffer, &data[..n]) {
+                return Err(EFAULT);
+            }
+            // The peer is unnamed: no address to report.
+            if address != 0 && !user.copy_to_user(length_address, &0u32.to_le_bytes()) {
+                return Err(EFAULT);
+            }
+            return Ok(n as i64);
+        }
         let (id, file) = socket_of(process, fd)?;
         let mut data = vec![0u8; (length as usize).min(MAX_TRANSFER)];
         let (n, from) = crate::net::recv(id, &mut data, file.nonblocking())?;

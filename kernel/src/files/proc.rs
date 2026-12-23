@@ -27,16 +27,23 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
             let ns = user.uptime_ns();
             format!("{}.{:02} 0.00\n", ns / 1_000_000_000, ns / 10_000_000 % 100)
         }
-        // One CPU is scheduled; model and times are not measured.
+        // One CPU is scheduled; its model is not reported.
         "/proc/cpuinfo" => String::from("processor\t: 0\n\n"),
-        "/proc/stat" => String::from("cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\n"),
+        "/proc/stat" => {
+            let [busy_user, busy_system, idle] = crate::sched::cpu_ticks().map(user_hz);
+            let line = format!("{busy_user} 0 {busy_system} {idle} 0 0 0 0 0 0");
+            format!("cpu  {line}\ncpu0 {line}\n")
+        }
         "/proc/self/maps" => maps(user),
         "/proc/self/statm" => format!("{rss} {rss} 0 0 0 0 0\n"),
         "/proc/self/stat" => {
             let name = process.executable.rsplit('/').next().unwrap_or("");
-            // Fields 4 to 52; only the fault counts (10, 12) and rss (24) are
-            // known, plus vsize (23) as at least the resident size.
+            // Fields 4 to 52; the fault counts (10, 12), CPU times (14, 15) and
+            // rss (24) are known, plus vsize (23) as at least the resident size.
             let mut fields = [0u64; 49];
+            let (utime, stime) = crate::sched::process_usage();
+            fields[14 - 4] = user_hz(utime);
+            fields[15 - 4] = user_hz(stime);
             fields[10 - 4] = process.minflt;
             fields[12 - 4] = process.majflt;
             fields[23 - 4] = rss * PAGE;
@@ -61,6 +68,15 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
         }
         _ => return None,
     })
+}
+
+/// Scheduler ticks in the 100 Hz unit (`USER_HZ`) of `/proc`.
+fn user_hz(ticks: u64) -> u64 {
+    if ticks == 0 {
+        0
+    } else {
+        ticks.saturating_mul(100) / crate::sched::ticks_per_second()
+    }
 }
 
 /// Adjacent pages with the same rights are one line, as in Linux.

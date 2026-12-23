@@ -103,6 +103,8 @@ struct Scheduler {
     next_id: ThreadId,
     ticks: u64,
     hz: u64,
+    /// System-wide ticks as `[user, system, idle]`, for `/proc/stat`.
+    cpu_ticks: [u64; 3],
 }
 
 /// Snapshot of one thread for `ps`.
@@ -173,6 +175,7 @@ pub fn init(arch: ArchOps, hz: u64) {
         next_id: 1,
         ticks: 0,
         hz,
+        cpu_ticks: [0; 3],
     });
     INITIALIZED.store(true, Ordering::Release);
     let id = spawn("idle", idle_thread, 0);
@@ -294,11 +297,19 @@ fn account_tick(user_mode: bool) {
     let current = scheduler.current;
     let thread = &mut scheduler.threads[current];
     thread.ticks += 1;
+    let kind = if thread.idle {
+        2
+    } else if user_mode {
+        0
+    } else {
+        1
+    };
     if user_mode {
         thread.user_ticks += 1;
     } else {
         thread.system_ticks += 1;
     }
+    scheduler.cpu_ticks[kind] += 1;
     drop(guard);
     if preemption_allowed() {
         schedule();
@@ -351,6 +362,35 @@ pub fn thread_usage(id: ThreadId) -> (u64, u64) {
             .iter()
             .find(|thread| thread.id == id)
             .map_or((0, 0), |thread| (thread.user_ticks, thread.system_ticks))
+    })
+}
+
+/// Ticks since boot as `[user, system, idle]` (one CPU is scheduled).
+pub fn cpu_ticks() -> [u64; 3] {
+    if !is_initialized() {
+        return [0; 3];
+    }
+    with_scheduler(|scheduler| scheduler.cpu_ticks)
+}
+
+/// (user, kernel) ticks of the running process: the live threads sharing its
+/// address space.
+// shortcut: threads that already exited are not counted; keep a per-group total
+// if thread pools that come and go need to be measured.
+pub fn process_usage() -> (u64, u64) {
+    if !is_initialized() {
+        return (0, 0);
+    }
+    with_scheduler(|scheduler| {
+        let current = &scheduler.threads[scheduler.current];
+        let (id, space) = (current.id, current.address_space);
+        scheduler
+            .threads
+            .iter()
+            .filter(|thread| thread.id == id || (space != 0 && thread.address_space == space))
+            .fold((0, 0), |(user, system), thread| {
+                (user + thread.user_ticks, system + thread.system_ticks)
+            })
     })
 }
 
@@ -754,6 +794,7 @@ mod tests {
             next_id: 10,
             ticks: 0,
             hz: 100,
+            cpu_ticks: [0; 3],
         }
     }
 

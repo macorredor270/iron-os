@@ -1000,10 +1000,12 @@ pub fn dispatch(
         Sys::Accept => files::accept(process, user, args[0], args[1], args[2], 0),
         Sys::Accept4 => files::accept(process, user, args[0], args[1], args[2], args[3]),
         Sys::Connect => files::connect(process, user, args[0], args[1], args[2]),
-        Sys::Sendto => files::sendto(process, user, args[0], args[1], args[2], args[4], args[5]),
-        Sys::Recvfrom => {
-            files::recvfrom(process, user, args[0], args[1], args[2], args[4], args[5])
-        }
+        Sys::Sendto => files::sendto(
+            process, user, args[0], args[1], args[2], args[4], args[5], args[3],
+        ),
+        Sys::Recvfrom => files::recvfrom(
+            process, user, args[0], args[1], args[2], args[4], args[5], args[3],
+        ),
         Sys::Sendmsg => files::sendmsg(process, user, args[0], args[1], args[2]),
         Sys::Recvmsg => files::recvmsg(process, user, args[0], args[1], args[2]),
         Sys::Shutdown => files::shutdown(process, args[0], args[1]),

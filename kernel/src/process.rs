@@ -1128,14 +1128,16 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
             return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Getrusage => {
-            // shortcut: SELF reports the calling thread's times and CHILDREN is
-            // zero; sum them per thread group when a program depends on it.
+            // shortcut: CHILDREN is zero; accumulate at `wait4` when needed.
             let value = match args[0] as i32 {
                 who @ -1..=1 => {
                     let mut usage = RUsage::default();
                     if who >= 0 {
-                        (usage.user_ticks, usage.system_ticks) =
-                            sched::thread_usage(sched::current_id());
+                        (usage.user_ticks, usage.system_ticks) = if who == 1 {
+                            sched::thread_usage(sched::current_id())
+                        } else {
+                            sched::process_usage()
+                        };
                         usage.max_rss_kb = context.process.peak_pages.saturating_mul(4);
                         usage.minflt = context.process.minflt;
                         usage.majflt = context.process.majflt;

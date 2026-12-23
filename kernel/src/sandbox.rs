@@ -167,7 +167,16 @@ impl Sandbox {
             | Sys::Getpeername
             | Sys::Setsockopt
             | Sys::Getsockopt => {
-                if !self.network {
+                // Data on an already open `AF_UNIX` pair never leaves the machine.
+                let local = matches!(
+                    sys,
+                    Sys::Sendto | Sys::Recvfrom | Sys::Sendmsg | Sys::Recvmsg
+                ) && process
+                    .files
+                    .lock()
+                    .get(args[0])
+                    .is_ok_and(|file| file.is_unix_pair());
+                if !self.network && !local {
                     return Some(DENIED);
                 }
                 None
