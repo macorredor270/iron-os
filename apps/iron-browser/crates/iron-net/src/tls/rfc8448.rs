@@ -2,6 +2,7 @@
 //! (HelloRetryRequest), extracted mechanically from the RFC text.
 
 use super::*;
+use crate::ec::Curve;
 use crate::{hex, unhex};
 
 const PSK: &str = "\
@@ -76,13 +77,47 @@ fn hello_retry_transcript() {
     assert_eq!(hex(&h.digest(&transcript)), HRR_HASH);
 }
 
-/// The trace asks for P-256, which this client does not offer.
+const P_PRIVATE: &str = "\
+ab5473467e19346ceb0a0414e41da21d4d2445bc3025afe97c4e8dc8d513da39";
+const P_PUBLIC: &str = "\
+04a6da7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d6910cfb\
+83954e76ba7352830534159897e8065780";
+const S_PUBLIC: &str = "\
+04583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3\
+d9c547bc6528c4317d294686093a6cad7d";
+const ECDHE: &str = "\
+c142ce13ca11b5c2233652e63ad3d97844f1621fbfb9de69d547dc8fedeabeb4";
+const HS_SECRET: &str = "\
+ce022e5e6e81e50736d773f2d3adfce8220d049bf510f0dbfac927ef4243b148";
+const SALT: &str = "\
+6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba";
+const C_HS: &str = "\
+158aa7ab8855073582b41d674b4055cabcc534728f659314861b4e08e2011566";
+
+/// The rest of the trace: P-256 key pair, shared secret and schedule.
 #[test]
-fn hello_retry_for_another_group_is_rejected() {
+fn hello_retry_p256_exchange() {
     assert!(matches!(
         parse_hrr(&unhex(HRR)),
-        Err(TlsError::Protocol("grupo no ofrecido"))
+        Ok((_, Some(0x0017), Some(_)))
     ));
+    let private = unhex(P_PRIVATE);
+    let public = crate::ecdh::public_key(Curve::P256, &private).unwrap();
+    assert_eq!(hex(&public), P_PUBLIC);
+    let shared = crate::ecdh::shared(Curve::P256, &private, &unhex(S_PUBLIC)).unwrap();
+    assert_eq!(hex(&shared), ECDHE);
+    let h = HashAlg::Sha256;
+    let early = extract(h, &[], &[0; 32]);
+    let salt = derive_secret(h, &early, "derived", &[]);
+    assert_eq!(hex(&salt), SALT);
+    let secret = extract(h, &salt, &shared);
+    assert_eq!(hex(&secret), HS_SECRET);
+    let mut transcript = message_hash(h, &unhex(HRR_CH1));
+    for m in [HRR, HRR_CH2, HRR_SH] {
+        transcript.extend_from_slice(&unhex(m));
+    }
+    let client = derive_secret(h, &secret, "c hs traffic", &transcript);
+    assert_eq!(hex(&client), C_HS);
 }
 
 #[test]
@@ -93,5 +128,5 @@ fn hello_retry_with_only_a_cookie_is_accepted() {
     body.extend_from_slice(&[0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 9]);
     let mut msg = vec![HS_SERVER_HELLO, 0, 0, body.len() as u8];
     msg.extend_from_slice(&body);
-    assert!(matches!(parse_hrr(&msg), Ok((0x1301, c)) if c == [0, 1, 9]));
+    assert!(matches!(parse_hrr(&msg), Ok((0x1301, None, Some(c))) if c == [0, 1, 9]));
 }
