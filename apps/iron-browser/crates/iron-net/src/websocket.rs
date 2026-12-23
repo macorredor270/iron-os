@@ -171,7 +171,7 @@ impl<C: Transport> WebSocket<C> {
     }
 
     fn fill(&mut self) -> Result<(), String> {
-        let mut chunk = [0u8; 4096];
+        let mut chunk = alloc::vec![0u8; 4096];
         let got = self.stream.read(&mut chunk)?;
         if got == 0 {
             return Err(String::from("WebSocket cortado sin cierre"));

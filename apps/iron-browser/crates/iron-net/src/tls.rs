@@ -727,6 +727,7 @@ impl<T: Transport> TlsStream<T> {
                 // Its own scalar, derived from the handshake's secret bytes.
                 let scalar =
                     expand_label(HashAlg::Sha256, &secret.0, "nist share", &[], curve.size());
+                yield_now(step).await;
                 let public = ecdh::public_key(curve, &scalar)
                     .ok_or(TlsError::Protocol("escalar ECDHE fuera de rango"))?;
                 share = (group, public);
@@ -799,6 +800,8 @@ impl<T: Transport> TlsStream<T> {
             return Err(TlsError::Unsupported("el servidor no habla TLS 1.3"));
         }
         let server_key = server_key.ok_or(TlsError::Protocol("falta key_share"))?;
+        // Key exchange and signatures are long: let the caller run first.
+        yield_now(step).await;
         let shared = match nist.take() {
             Some((curve, mut scalar)) => {
                 let shared = ecdh::shared(curve, &scalar, &server_key);
@@ -972,7 +975,7 @@ impl<T: Transport> TlsStream<T> {
                     };
                 }
             }
-            let mut buf = [0u8; 8192];
+            let mut buf = alloc::vec![0u8; 8192];
             readable(&mut self.io, self.step)
                 .await
                 .map_err(TlsError::Io)?;
@@ -1037,7 +1040,7 @@ impl<T: Transport> TlsStream<T> {
             if !self.io.ready().map_err(TlsError::Io)? {
                 return Ok(false);
             }
-            let mut buf = [0u8; 8192];
+            let mut buf = alloc::vec![0u8; 8192];
             let n = self.io.read(&mut buf).map_err(TlsError::Io)?;
             if n == 0 {
                 return Err(TlsError::Io("el servidor cerró la conexión".to_string()));
