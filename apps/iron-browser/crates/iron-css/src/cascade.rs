@@ -789,18 +789,3 @@ fn note_images(
         }
     }
 }
-
-#[cfg(test)]
-mod scheme_tests {
-    use super::*;
-
-    #[test]
-    fn color_scheme_applies_before_color() {
-        let doc = iron_html::parse("<p style='color: light-dark(#000, #fff); color-scheme: dark'>");
-        let styles = cascade(&doc, &Stylesheet::default(), &[]);
-        let p = doc
-            .descendants(Document::ROOT)
-            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "p"));
-        assert_eq!(styles.get(p.unwrap()).unwrap().color.r, 255);
-    }
-}

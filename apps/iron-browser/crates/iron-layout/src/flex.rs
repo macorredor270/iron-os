@@ -206,7 +206,9 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         } else {
             let measured = || content_widths(ctx, node, s.clone(), content, depth + 1);
             let out = outset(&s, 0, width);
-            it.base = match s.basis.resolve(width).or_else(|| s.width.resolve(width)) {
+            // The width a container wants does not depend on `flex-basis`.
+            let basis = (width < UNBOUNDED).then(|| s.basis.resolve(width));
+            it.base = match basis.flatten().or_else(|| s.width.resolve(width)) {
                 Some(b) => (b - out).max(0),
                 None => measured().1 - edges.0,
             };
@@ -550,7 +552,7 @@ pub(super) fn column_cross(
     let s = &it.style;
     let room = width - it.margin[1] - it.margin[3] - it.edges.0;
     if let Some(w) = s.width.resolve(width) {
-        let w = (w - outset(&s, 0, width)).max(0);
+        let w = (w - outset(s, 0, width)).max(0);
         return w;
     }
     let align = s.align_self.unwrap_or(container.flex.align);

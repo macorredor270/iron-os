@@ -480,7 +480,9 @@ fn block_style(ctx: &Ctx<'_>, node: NodeId) -> Style {
 
 /// The pixels of the picture `node` shows, if it is a loaded one.
 fn natural_size(ctx: &Ctx<'_>, node: NodeId) -> Option<(i32, i32)> {
-    ctx.doc.element(node).filter(|e| e.tag == "img")?;
+    ctx.doc
+        .element(node)
+        .filter(|e| matches!(e.tag.as_str(), "img" | "svg"))?;
     (ctx.images)(node)
 }
 
@@ -586,7 +588,8 @@ fn collect_inline(
             let Some(style) = styles.get(node) else {
                 return;
             };
-            if style.display == Display::None || e.tag == "svg" {
+            let drawn = e.tag != "svg" || (ctx.images)(node).is_some();
+            if style.display == Display::None || !drawn {
                 return;
             }
             if style.display == Display::Contents {
@@ -610,7 +613,7 @@ fn collect_inline(
                 return;
             }
             // In pixels a picture is a box, with its margins and borders.
-            if e.tag == "img"
+            if matches!(e.tag.as_str(), "img" | "svg")
                 && ctx.face == Face::Mono
                 && let Some(natural) = (ctx.images)(node)
             {
@@ -970,6 +973,16 @@ fn settle(
             l,
             Length::MinContent | Length::MaxContent | Length::FitContent
         )
+    };
+    // Without a limit there is nothing to take a percentage of.
+    let relative = matches!(
+        style.width,
+        Length::Percent(_) | Length::Calc(..) | Length::Math(_)
+    );
+    let style = if relative && cb >= UNBOUNDED {
+        restyle(&style, |new| new.width = Length::Auto)
+    } else {
+        style
     };
     let sizes = [style.width, style.min_size[0], style.max_size[0]];
     let heights = [style.height, style.min_size[1], style.max_size[1]];

@@ -207,7 +207,7 @@ impl Flex {
         column: false,
         reverse: false,
         wrap: false,
-            wrap_reverse: false,
+        wrap_reverse: false,
         justify: Justify::Start,
         align: Align::Stretch,
         lines: None,
