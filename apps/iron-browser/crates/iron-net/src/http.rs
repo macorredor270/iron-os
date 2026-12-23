@@ -4,6 +4,7 @@
 use crate::cache::{self, HttpCache, Lookup};
 use crate::tls::{self, Config, TlsError, TlsStream, Transport};
 use crate::url::Url;
+use crate::websocket::{self, WebSocket};
 use crate::x509::RootStore;
 use alloc::boxed::Box;
 use alloc::format;
@@ -202,12 +203,13 @@ impl CookieJar {
     }
 }
 
-enum Stream<C: Transport> {
+/// A plain or TLS connection.
+pub enum Stream<C: Transport> {
     Plain(C),
     Tls(Box<TlsStream<C>>),
 }
 
-impl<C: Transport> Stream<C> {
+impl<C: Transport> Transport for Stream<C> {
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
         match self {
             Stream::Plain(c) => c.write_all(data),
@@ -309,6 +311,76 @@ impl<P: Platform> Client<P> {
             }
         }
         Err(String::from("demasiadas redirecciones"))
+    }
+
+    /// Opens a `ws://` or `wss://` WebSocket. `origin` is the page's origin.
+    pub fn websocket(
+        &mut self,
+        url: &Url,
+        origin: &str,
+        protocols: &[&str],
+    ) -> Result<WebSocket<Stream<P::Conn>>, String> {
+        if !matches!(url.scheme.as_str(), "ws" | "wss")
+            || origin.contains(['\r', '\n'])
+            || protocols
+                .iter()
+                .any(|p| p.is_empty() || p.contains(['\r', '\n', ',', ' ']))
+        {
+            return Err(String::from("petición WebSocket no válida"));
+        }
+        let mut stream = self.open(url)?.stream;
+        let mut nonce = [0u8; 16];
+        self.platform.random(&mut nonce);
+        let key = websocket::base64(&nonce);
+        let mut req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: {origin}\r\n",
+            url.path,
+            url.authority()
+        );
+        if !protocols.is_empty() {
+            req.push_str(&format!(
+                "Sec-WebSocket-Protocol: {}\r\n",
+                protocols.join(", ")
+            ));
+        }
+        if let Some(c) = self.cookies.header_for(url) {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes())?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let end = loop {
+            if let Some(i) = find(&raw, b"\r\n\r\n") {
+                break i;
+            }
+            let n = stream.read(&mut buf)?;
+            if n == 0 || raw.len() > 64 * 1024 {
+                return Err(String::from("respuesta WebSocket incompleta"));
+            }
+            raw.extend_from_slice(&buf[..n]);
+        };
+        let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let switching = lines.next().is_some_and(|l| l.starts_with("HTTP/1.1 101"));
+        let (mut upgraded, mut accepted, mut protocol) = (false, false, None);
+        let mut extended = false; // none was offered
+        for (name, value) in lines.filter_map(|l| l.split_once(':')) {
+            let value = value.trim();
+            match name.trim().to_ascii_lowercase().as_str() {
+                "upgrade" => upgraded = value.eq_ignore_ascii_case("websocket"),
+                "sec-websocket-accept" => accepted = value == websocket::accept_key(&key),
+                "sec-websocket-protocol" => protocol = Some(value.to_string()),
+                "sec-websocket-extensions" => extended = true,
+                "set-cookie" => self.cookies.store(url, value),
+                _ => {}
+            }
+        }
+        let offered = protocol.as_deref().is_none_or(|p| protocols.contains(&p));
+        if !(switching && upgraded && accepted && offered && !extended) {
+            return Err(String::from("el servidor rechazó el WebSocket"));
+        }
+        Ok(WebSocket::new(stream, raw[end + 4..].to_vec(), protocol))
     }
 
     /// One exchange, answered or revalidated by the cache when possible.

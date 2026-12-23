@@ -17,8 +17,8 @@ pub struct Url {
 
 fn default_port(scheme: &str) -> Option<u16> {
     match scheme {
-        "http" => Some(80),
-        "https" => Some(443),
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
         _ => None,
     }
 }
@@ -70,7 +70,7 @@ impl Url {
     }
 
     pub fn is_https(&self) -> bool {
-        self.scheme == "https"
+        matches!(self.scheme.as_str(), "https" | "wss")
     }
 
     /// `host[:port]` as sent in the Host header.
