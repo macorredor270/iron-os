@@ -20,6 +20,7 @@ mod serial;
 mod threads;
 mod user;
 mod virtio_blk;
+mod xhci;
 
 const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 const IRON_BOOT_MAGIC: u32 = 0x4952_4F4E;
@@ -147,6 +148,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         start_wall_clock();
         start_network();
         start_graphics();
+        xhci::init();
     }
 
     // fw_cfg is probed only on the QEMU/Bochs display (a virtual machine).
