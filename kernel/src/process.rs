@@ -302,6 +302,28 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static WAIT_EVENT: AtomicU64 = AtomicU64::new(0);
 static PROCESS_STATE_EVENT: AtomicU64 = AtomicU64::new(0);
 static VFORK_EVENT: AtomicU64 = AtomicU64::new(0);
+/// What `/proc/<pid>` shows of a process.
+pub struct ProcInfo {
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    pub zombie: bool,
+    pub thread_id: ThreadId,
+    pub exe: String,
+    pub cmdline: String,
+    pub dead: (u64, u64),
+    pub children: (u64, u64),
+}
+
+pub fn info(pid: u32) -> Option<ProcInfo> {
+    PROC_TABLE.lock().info(pid)
+}
+
+/// Thread-group leaders, for the `/proc` listing.
+pub fn pids() -> Vec<u32> {
+    PROC_TABLE.lock().leaders()
+}
+
 static PROC_TABLE: SpinLock<ProcTable> = SpinLock::new(ProcTable::new());
 
 fn wait_channel() -> usize {
@@ -845,6 +867,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         },
         cwd: context.process.cwd,
         umask: context.process.umask,
+        proc_cwd: context.process.proc_cwd.clone(),
         executable: context.process.executable.clone(),
         controlling_tty: context.process.controlling_tty,
         signals: {
@@ -1128,15 +1151,20 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
             return complete_syscall(context, regs, sys, args, value);
         }
         Sys::Getrusage => {
-            // shortcut: CHILDREN is zero; accumulate at `wait4` when needed.
             let value = match args[0] as i32 {
                 who @ -1..=1 => {
                     let mut usage = RUsage::default();
-                    if who >= 0 {
+                    let finished = PROC_TABLE.lock().info(context.process.tgid);
+                    if who == -1 {
+                        (usage.user_ticks, usage.system_ticks) =
+                            finished.map_or((0, 0), |info| info.children);
+                    } else {
                         (usage.user_ticks, usage.system_ticks) = if who == 1 {
                             sched::thread_usage(sched::current_id())
                         } else {
-                            sched::process_usage()
+                            let live = sched::process_usage();
+                            let dead = finished.map_or((0, 0), |info| info.dead);
+                            (live.0 + dead.0, live.1 + dead.1)
                         };
                         usage.max_rss_kb = context.process.peak_pages.saturating_mul(4);
                         usage.minflt = context.process.minflt;
@@ -1274,7 +1302,9 @@ fn finish(code: i32, wait_status: i32) -> ! {
         } else {
             // A non-leader thread leaves the group; the leader's zombie entry
             // stays waitable until every thread has gone.
-            PROC_TABLE.lock().exit_thread(pid);
+            let mut table = PROC_TABLE.lock();
+            table.add_dead_time(tgid, usage.user_ticks, usage.system_ticks);
+            table.exit_thread(pid);
         }
     }
     sched::wake(vfork_channel());
@@ -1419,6 +1449,14 @@ fn spawn_process(executable: &str, image: Vec<u8>, args: &[&str], cwd: Ino) -> (
     let launch_ptr = Box::into_raw(launch);
     let tid = sched::without_interrupts(|| {
         PROC_TABLE.lock().register(pid, 0, pid, pid, 0, true, true);
+        // SAFETY: the thread that owns `launch_ptr` has not been spawned yet.
+        let args: Vec<&str> = unsafe { &*launch_ptr }
+            .args
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let exe = args.first().copied().unwrap_or(short);
+        PROC_TABLE.lock().set_image(pid, exe, &args);
         crate::tty::set_foreground_group(pid);
         let tid = sched::spawn(short, start, launch_ptr as usize);
         PROC_TABLE.lock().set_thread_id(pid, tid);

@@ -667,6 +667,8 @@ pub fn init(clock: fn() -> u64) {
         ("/dev/input", 0o755),
         ("/dev/pts", 0o755),
         ("/etc", 0o755),
+        // Contents are synthesised by `files::proc`.
+        ("/proc", 0o555),
         ("/home", 0o755),
         ("/root", 0o700),
         ("/tmp", 0o1777),

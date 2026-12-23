@@ -128,6 +128,7 @@ run_case() {
         "SCM-RIGHTS-OK" \
         "PROC-OK" \
         "INOTIFY-OK" \
+        "LOCAL-IPC-OK" \
         "iron-check h7 ok" \
         "JOB-CONTROL-SHELL-RESUMED" \
         "SHELL-EXPAND-word" \

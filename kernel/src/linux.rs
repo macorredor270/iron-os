@@ -409,6 +409,8 @@ pub struct Process {
     pub files: Arc<SpinLock<Files>>,
     /// Working directory (0 means the root).
     pub cwd: crate::vfs::Ino,
+    /// Set while the working directory is inside `/proc`.
+    pub proc_cwd: Option<String>,
     pub umask: u32,
     /// Path reported by `/proc/self/exe`.
     pub executable: String,

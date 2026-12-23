@@ -10,9 +10,10 @@ use alloc::format;
 // listing of `/proc/self/fd`, and `stat`/`access` answer `ENOENT`; add them
 // with a real procfs when a program needs one.
 pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Option<String> {
+    let path = own(process, path);
     let page_kib = PAGE / 1024;
     let rss = process.resident_pages;
-    Some(match path {
+    Some(match path.as_str() {
         "/proc/meminfo" => {
             let (total, free) = user.memory_bytes();
             format!(
@@ -32,28 +33,38 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
         "/proc/stat" => {
             let [busy_user, busy_system, idle] = crate::sched::cpu_ticks().map(user_hz);
             let line = format!("{busy_user} 0 {busy_system} {idle} 0 0 0 0 0 0");
-            format!("cpu  {line}\ncpu0 {line}\n")
+            let mut text = format!("cpu  {line}\ncpu0 {line}\n");
+            let uptime = user.uptime_ns();
+            if let Some(now) = crate::rtc::now_ns(uptime) {
+                text.push_str(&format!("btime {}\n", (now - uptime) / 1_000_000_000));
+            }
+            text
         }
         "/proc/self/maps" => maps(user),
+        "/proc/self/cmdline" => crate::process::info(process.tgid)?.cmdline,
         "/proc/self/statm" => format!("{rss} {rss} 0 0 0 0 0\n"),
         "/proc/self/stat" => {
             let name = process.executable.rsplit('/').next().unwrap_or("");
             // Fields 4 to 52; the fault counts (10, 12), CPU times (14, 15) and
             // rss (24) are known, plus vsize (23) as at least the resident size.
             let mut fields = [0u64; 49];
-            let (utime, stime) = crate::sched::process_usage();
+            let (mut utime, mut stime) = crate::sched::process_usage();
+            if let Some(info) = crate::process::info(process.tgid) {
+                fields[4 - 4] = info.ppid.into();
+                fields[5 - 4] = info.pgid.into();
+                fields[6 - 4] = info.sid.into();
+                utime += info.dead.0;
+                stime += info.dead.1;
+                fields[16 - 4] = user_hz(info.children.0);
+                fields[17 - 4] = user_hz(info.children.1);
+            }
             fields[14 - 4] = user_hz(utime);
             fields[15 - 4] = user_hz(stime);
             fields[10 - 4] = process.minflt;
             fields[12 - 4] = process.majflt;
             fields[23 - 4] = rss * PAGE;
             fields[24 - 4] = rss;
-            let mut line = format!("{} ({name}) R", process.tgid);
-            for value in fields {
-                line.push_str(&format!(" {value}"));
-            }
-            line.push('\n');
-            line
+            stat_line(process.tgid, name, 'R', &fields)
         }
         "/proc/self/status" => {
             let name = process.executable.rsplit('/').next().unwrap_or("");
@@ -66,8 +77,78 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
                 rss * page_kib
             )
         }
+        other => return other_process(other),
+    })
+}
+
+/// `/proc/<pid>/...` of another process: only what Linux shows to anyone
+/// (plus `exe`, as every account is root). Its memory use is not known here.
+fn other_process(path: &str) -> Option<String> {
+    let (pid, file) = path.strip_prefix("/proc/")?.split_once('/')?;
+    let pid: u32 = pid.parse().ok()?;
+    let info = crate::process::info(pid)?;
+    let name = info.exe.rsplit('/').next().unwrap_or("");
+    let state = if info.zombie { 'Z' } else { 'S' };
+    Some(match file {
+        "cmdline" => info.cmdline.clone(),
+        "statm" => String::from("0 0 0 0 0 0 0\n"),
+        "status" => format!(
+            "Name:\t{name}\nState:\t{state}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\n\
+             Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+            info.ppid
+        ),
+        "stat" => {
+            let (utime, stime) = crate::sched::thread_usage(info.thread_id);
+            let mut fields = [0u64; 49];
+            fields[4 - 4] = info.ppid.into();
+            fields[5 - 4] = info.pgid.into();
+            fields[6 - 4] = info.sid.into();
+            fields[14 - 4] = user_hz(utime + info.dead.0);
+            fields[15 - 4] = user_hz(stime + info.dead.1);
+            fields[16 - 4] = user_hz(info.children.0);
+            fields[17 - 4] = user_hz(info.children.1);
+            stat_line(pid, name, state, &fields)
+        }
         _ => return None,
     })
+}
+
+fn stat_line(pid: u32, name: &str, state: char, fields: &[u64]) -> String {
+    let mut line = format!("{pid} ({name}) {state}");
+    for value in fields {
+        line.push_str(&format!(" {value}"));
+    }
+    line.push('\n');
+    line
+}
+
+/// `/proc/<own pid>` is `/proc/self`.
+fn own(process: &Process, path: &str) -> String {
+    let mine = format!("/proc/{}", process.tgid);
+    match path.strip_prefix(&mine) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("/proc/self{rest}"),
+        _ => String::from(path),
+    }
+}
+
+/// The path a relative name means when it starts inside `/proc`.
+pub(super) fn absolute(process: &Process, dirfd: u64, path: String) -> String {
+    if path.starts_with('/') || path.is_empty() {
+        return path;
+    }
+    let directory = if dirfd as i32 == AT_FDCWD {
+        process.proc_cwd.clone()
+    } else {
+        process.files.lock().get(dirfd).ok().and_then(|file| {
+            // A `/proc` directory keeps its own path in the first line.
+            let listing = file.snapshot.as_ref().filter(|_| file.directory)?;
+            listing.lines().next().map(String::from)
+        })
+    };
+    match directory {
+        Some(directory) => crate::sandbox::normalise(&directory, &path),
+        None => path,
+    }
 }
 
 /// Scheduler ticks in the 100 Hz unit (`USER_HZ`) of `/proc`.
@@ -112,6 +193,14 @@ fn maps(user: &dyn UserSpace) -> String {
 
 /// Target of the `/proc/self` symbolic links.
 pub(super) fn link(process: &Process, path: &str) -> Option<Result<String, i64>> {
+    let path = &own(process, path);
+    if let Some(pid) = path
+        .strip_prefix("/proc/")
+        .and_then(|rest| rest.strip_suffix("/exe"))
+        .and_then(|pid| pid.parse().ok())
+    {
+        return Some(crate::process::info(pid).map(|info| info.exe).ok_or(ENOENT));
+    }
     if path == "/proc/self/exe" {
         return Some(Ok(process.executable.clone()));
     }
@@ -180,15 +269,23 @@ pub(super) fn entry(process: &Process, user: &dyn UserSpace, path: &str) -> Opti
                 .collect(),
         )
     };
-    Some(match path.strip_suffix('/').unwrap_or(path) {
-        "/proc" => list(&[
-            (DT_REG, "cpuinfo"),
-            (DT_REG, "meminfo"),
-            (DT_DIR, "self"),
-            (DT_REG, "stat"),
-            (DT_REG, "uptime"),
-        ]),
+    let path = own(process, path.strip_suffix('/').unwrap_or(path));
+    Some(match path.as_str() {
+        "/proc" => {
+            let mut children: Vec<(u8, String)> = ["cpuinfo", "meminfo", "stat", "uptime"]
+                .iter()
+                .map(|&name| (DT_REG, String::from(name)))
+                .collect();
+            children.push((DT_DIR, String::from("self")));
+            children.extend(
+                crate::process::pids()
+                    .iter()
+                    .map(|pid| (DT_DIR, format!("{pid}"))),
+            );
+            Entry::Directory(children)
+        }
         "/proc/self" => list(&[
+            (DT_REG, "cmdline"),
             (DT_LNK, "exe"),
             (DT_DIR, "fd"),
             (DT_REG, "maps"),
@@ -215,7 +312,20 @@ pub(super) fn entry(process: &Process, user: &dyn UserSpace, path: &str) -> Opti
                 Entry::Link
             }
             // shortcut: builds the content to learn that it exists.
-            None => content(process, user, other).map(|_| Entry::File)?,
+            None => match other.strip_prefix("/proc/").map(|rest| {
+                let (pid, file) = rest.split_once('/').unwrap_or((rest, ""));
+                (pid.parse::<u32>().ok(), file)
+            }) {
+                Some((Some(pid), "")) if crate::process::info(pid).is_some() => list(&[
+                    (DT_REG, "cmdline"),
+                    (DT_LNK, "exe"),
+                    (DT_REG, "stat"),
+                    (DT_REG, "statm"),
+                    (DT_REG, "status"),
+                ]),
+                Some((Some(pid), "exe")) if crate::process::info(pid).is_some() => Entry::Link,
+                _ => content(process, user, other).map(|_| Entry::File)?,
+            },
         },
     })
 }

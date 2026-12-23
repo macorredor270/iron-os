@@ -319,15 +319,20 @@ pub fn openat(
 ) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = proc::absolute(process, dirfd, path);
         let flags = flags as u32;
         let (o_directory, o_nofollow) = arch_flags(user.stat_layout());
         let start = base(process, dirfd, &path)?;
         let umask = process.umask;
         let listing = match proc::entry(process, user, &path) {
             Some(proc::Entry::Directory(children)) => Some(
-                children
-                    .iter()
-                    .map(|(kind, name)| alloc::format!("{kind} {name}\n"))
+                // First line: the directory's path, for relative lookups.
+                core::iter::once(alloc::format!("{path}\n"))
+                    .chain(
+                        children
+                            .iter()
+                            .map(|(kind, name)| alloc::format!("{kind} {name}\n")),
+                    )
                     .collect::<String>(),
             ),
             // Reopening `/proc/self/fd/N` shares the open description.

@@ -160,6 +160,7 @@ pub fn fstatat(
 ) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = super::proc::absolute(process, dirfd, path);
         if path.is_empty() {
             if flags & AT_EMPTY_PATH == 0 {
                 return Err(ENOENT);
@@ -212,6 +213,7 @@ pub fn getdents64(
         let entries = match &file.snapshot {
             Some(listing) => listing
                 .lines()
+                .skip(1)
                 .filter_map(|line| line.split_once(' '))
                 .map(|(kind, name)| (0, kind.parse().unwrap_or(0), String::from(name)))
                 .collect::<Vec<(u64, u8, String)>>(),
@@ -349,6 +351,7 @@ pub fn readlinkat(
 ) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = super::proc::absolute(process, dirfd, path);
         if size == 0 || size as i64 > i32::MAX as i64 {
             return Err(EINVAL);
         }
@@ -377,7 +380,10 @@ pub fn readlinkat(
 
 pub fn getcwd(process: &mut Process, user: &mut dyn UserSpace, address: u64, size: u64) -> i64 {
     result((|| {
-        let path = with_fs(|fs| fs.path_of(cwd(process)))?;
+        let path = match &process.proc_cwd {
+            Some(path) => path.clone(),
+            None => with_fs(|fs| fs.path_of(cwd(process)))?,
+        };
         if (size as usize) < path.len() + 1 {
             return Err(ERANGE);
         }
@@ -394,6 +400,17 @@ pub fn getcwd(process: &mut Process, user: &mut dyn UserSpace, address: u64, siz
 pub fn chdir(process: &mut Process, user: &mut dyn UserSpace, path: u64) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = super::proc::absolute(process, AT_FDCWD as u64, path);
+        if matches!(
+            super::proc::entry(process, user, &path),
+            Some(super::proc::Entry::Directory(_))
+        ) {
+            // The real `/proc` directory stands in wherever an inode is needed.
+            process.cwd = with_fs(|fs| fs.lookup(ROOT, "/proc", true))?;
+            process.proc_cwd = Some(path);
+            return Ok(0);
+        }
+        process.proc_cwd = None;
         let start = cwd(process);
         let ino = with_fs(|fs| {
             let ino = fs.lookup(start, &path, true)?;
@@ -448,6 +465,7 @@ pub fn truncate(process: &mut Process, user: &mut dyn UserSpace, path: u64, leng
 pub fn faccessat(process: &mut Process, user: &mut dyn UserSpace, dirfd: u64, path: u64) -> i64 {
     result((|| {
         let path = read_path(user, path)?;
+        let path = super::proc::absolute(process, dirfd, path);
         if super::proc::entry(process, user, &path).is_some() {
             return Ok(0);
         }

@@ -81,6 +81,12 @@ pub(super) struct ProcEntry {
     /// `siginfo` for each pending signal bit (sender and code).
     pending_info: [linux::SignalInfo; 64],
     continued: bool,
+    exe: alloc::string::String,
+    /// Arguments, NUL-terminated as in `/proc/<pid>/cmdline`.
+    cmdline: alloc::string::String,
+    /// (user, system) ticks of exited threads and of waited-for children.
+    dead: (u64, u64),
+    children: (u64, u64),
 }
 
 pub(super) struct ProcTable {
@@ -104,6 +110,13 @@ impl ProcTable {
         execed: bool,
         vfork_done: bool,
     ) {
+        // A forked child runs its parent's image until it calls `execve`.
+        let (exe, cmdline) = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == ppid)
+            .map(|entry| (entry.exe.clone(), entry.cmdline.clone()))
+            .unwrap_or_default();
         self.entries.push(ProcEntry {
             pid,
             tgid: pid,
@@ -118,6 +131,10 @@ impl ProcTable {
             pending_signals: 0,
             pending_info: [linux::SignalInfo::default(); 64],
             continued: false,
+            exe,
+            cmdline,
+            dead: (0, 0),
+            children: (0, 0),
         });
     }
 
@@ -147,6 +164,10 @@ impl ProcTable {
             pending_signals: 0,
             pending_info: [linux::SignalInfo::default(); 64],
             continued: false,
+            exe: Default::default(),
+            cmdline: Default::default(),
+            dead: (0, 0),
+            children: (0, 0),
         });
     }
 
@@ -600,7 +621,15 @@ impl ProcTable {
     /// Returns a thread ID only for exited children, which must then be joined.
     pub(super) fn consume_wait_event(&mut self, ppid: u32, event: WaitEvent) -> Option<ThreadId> {
         match event {
-            WaitEvent::Exited { pid, .. } => self.reap(ppid, pid),
+            WaitEvent::Exited { pid, rusage, .. } => {
+                let inherited = self.info(pid).map_or((0, 0), |child| child.children);
+                let tid = self.reap(ppid, pid)?;
+                if let Some(parent) = self.entries.iter_mut().find(|entry| entry.pid == ppid) {
+                    parent.children.0 += rusage.user_ticks + inherited.0;
+                    parent.children.1 += rusage.system_ticks + inherited.1;
+                }
+                Some(tid)
+            }
             WaitEvent::Stopped { pid, .. } => {
                 let entry = self.entries.iter_mut().find(|entry| entry.pid == pid)?;
                 match &mut entry.state {
@@ -637,6 +666,46 @@ impl ProcTable {
             .is_none_or(|entry| entry.vfork_done)
     }
 
+    pub(super) fn leaders(&self) -> Vec<u32> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.pid == entry.tgid)
+            .map(|entry| entry.pid)
+            .collect()
+    }
+
+    pub(super) fn set_image(&mut self, pid: u32, exe: &str, args: &[&str]) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.pid == pid) {
+            entry.exe = exe.into();
+            entry.cmdline = args.iter().flat_map(|arg| [*arg, "\0"]).collect();
+        }
+    }
+
+    pub(super) fn add_dead_time(&mut self, tgid: u32, user: u64, system: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.pid == tgid) {
+            entry.dead.0 += user;
+            entry.dead.1 += system;
+        }
+    }
+
+    pub(super) fn info(&self, pid: u32) -> Option<super::ProcInfo> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == pid && entry.pid == entry.tgid)?;
+        Some(super::ProcInfo {
+            ppid: entry.ppid,
+            pgid: entry.pgid,
+            sid: entry.sid,
+            zombie: matches!(entry.state, ProcState::Zombie { .. }),
+            thread_id: entry.thread_id,
+            exe: entry.exe.clone(),
+            cmdline: entry.cmdline.clone(),
+            dead: entry.dead,
+            children: entry.children,
+        })
+    }
+
     pub(super) fn mark_exit(&mut self, pid: u32, exit_code: i32, wait_status: i32, rusage: RUsage) {
         for child in self.entries.iter_mut() {
             if child.ppid == pid {
@@ -654,6 +723,9 @@ impl ProcTable {
                 // The first exit wins: companion threads killed by
                 // `exit_group` must not overwrite the leader's status with
                 // their SIGKILL (128 + 9).
+                let mut rusage = rusage;
+                rusage.user_ticks += self.entries[pos].dead.0;
+                rusage.system_ticks += self.entries[pos].dead.1;
                 self.entries[pos].state = ProcState::Zombie {
                     exit_code,
                     wait_status,

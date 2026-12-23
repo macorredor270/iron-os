@@ -1262,6 +1262,32 @@ fn check_inotify() {
     let _ = sys::write_all(1, b"INOTIFY-OK\n");
 }
 
+/// `send`/`recv` on the pair, CPU accounting queries and `/proc/<pid>`.
+fn check_local_ipc_and_accounting(ends: &[i32; 2]) {
+    let mut byte = [0u8; 1];
+    // A null address makes `sendto` a plain `send`.
+    let data = *b"s";
+    let mut msg_iov = [data.as_ptr() as usize, 1usize];
+    let msg = [0usize, 0, msg_iov.as_mut_ptr() as usize, 1, 0, 0, 0];
+    if sys::sendmsg(ends[0] as usize, &msg, 0) != 1
+        || !matches!(sys::read(ends[1] as usize, &mut byte), Ok(1))
+    {
+        fail("send on a pair");
+    }
+    let mut usage = [0usize; 18];
+    if sys::getrusage(-1, &mut usage) != 0 {
+        fail("getrusage children");
+    }
+    for path in ["/proc/stat", "/proc/1/cmdline"] {
+        let fd = sys::openat(AT_FDCWD, path, 0, 0).unwrap_or_else(|_| fail("open /proc/<pid>"));
+        if !matches!(sys::read(fd, &mut byte), Ok(1)) {
+            fail("read /proc/<pid>");
+        }
+        let _ = sys::close(fd);
+    }
+    let _ = sys::write_all(1, b"LOCAL-IPC-OK\n");
+}
+
 fn main() -> i32 {
     let _ = sys::write_all(1, b"[check] clock_getres\n");
     check_clock_getres();
@@ -1325,6 +1351,7 @@ fn main() -> i32 {
     check_scm_rights(&ends);
     check_proc();
     check_inotify();
+    check_local_ipc_and_accounting(&ends);
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }
