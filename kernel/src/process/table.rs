@@ -1,6 +1,8 @@
 //! The process table: per-process state, wait events and resource usage.
 
 use super::*;
+use crate::cred::Cred;
+use alloc::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProcState {
@@ -63,6 +65,7 @@ impl WaitEvent {
 }
 
 pub(super) struct ProcEntry {
+    cred: Arc<Cred>,
     pid: u32,
     /// Thread group ID; `pid == tgid` marks the group leader, which is the
     /// only waitable entry and the target of `kill(pid)`.
@@ -117,7 +120,9 @@ impl ProcTable {
             .find(|entry| entry.pid == ppid)
             .map(|entry| (entry.exe.clone(), entry.cmdline.clone()))
             .unwrap_or_default();
+        let cred = self.cred_of(ppid);
         self.entries.push(ProcEntry {
+            cred,
             pid,
             tgid: pid,
             ppid,
@@ -150,7 +155,9 @@ impl ProcTable {
         sid: u32,
         thread_id: ThreadId,
     ) {
+        let cred = self.cred_of(tgid);
         self.entries.push(ProcEntry {
+            cred,
             pid,
             tgid,
             ppid,
@@ -221,6 +228,13 @@ impl ProcTable {
         if !(1..=64).contains(&signal) {
             return Err(EINVAL);
         }
+        let sender = info.pid;
+        let caller = self.cred_of(sender);
+        let caller_tgid = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == sender)
+            .map(|entry| entry.tgid);
         let Some(entry) = self.entries.iter_mut().find(|entry| {
             entry.pid == tid
                 && matches!(entry.state, ProcState::Running)
@@ -228,8 +242,14 @@ impl ProcTable {
         }) else {
             return Err(ESRCH);
         };
+        if caller_tgid != Some(entry.tgid) && !caller.may_signal(entry.cred.ruid, entry.cred.suid) {
+            return Err(EPERM);
+        }
         entry.pending_signals |= 1u64 << (signal - 1);
-        entry.pending_info[signal as usize - 1] = info;
+        entry.pending_info[signal as usize - 1] = linux::SignalInfo {
+            uid: caller.ruid,
+            ..info
+        };
         Ok(entry.thread_id)
     }
 
@@ -395,6 +415,18 @@ impl ProcTable {
         // Process-directed signals go to the group leader; its threads share
         // pending signals when they deliver them. Threads are not separate
         // `kill` targets.
+        let caller = self.cred_of(caller_pid);
+        let (_, _, caller_sid) = self.ids(caller_pid);
+        let caller_tgid = self
+            .entries
+            .iter()
+            .find(|entry| entry.pid == caller_pid)
+            .map(|entry| entry.tgid);
+        let info = linux::SignalInfo {
+            uid: caller.ruid,
+            ..info
+        };
+        let mut refused = false;
         let matches_target = |entry: &ProcEntry| match target {
             p if p > 0 => entry.pid == entry.tgid && entry.tgid == p as u32,
             0 => entry.pid == entry.tgid && entry.pgid == caller_pgid,
@@ -404,6 +436,14 @@ impl ProcTable {
         let mut tids = Vec::new();
         for entry in &mut self.entries {
             if matches!(entry.state, ProcState::Zombie { .. }) || !matches_target(entry) {
+                continue;
+            }
+            // SIGCONT may cross users inside one session.
+            if caller_tgid != Some(entry.tgid)
+                && !caller.may_signal(entry.cred.ruid, entry.cred.suid)
+                && !(signal == 18 && entry.sid == caller_sid)
+            {
+                refused = true;
                 continue;
             }
             if signal == 18 {
@@ -436,7 +476,7 @@ impl ProcTable {
             }
         }
         if tids.is_empty() {
-            Err(ESRCH)
+            Err(if refused { EPERM } else { ESRCH })
         } else {
             Ok(tids)
         }
@@ -688,12 +728,27 @@ impl ProcTable {
         }
     }
 
+    pub(super) fn set_cred(&mut self, pid: u32, cred: &Arc<Cred>) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.pid == pid) {
+            entry.cred = cred.clone();
+        }
+    }
+
+    fn cred_of(&self, pid: u32) -> Arc<Cred> {
+        self.entries
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .map(|entry| entry.cred.clone())
+            .unwrap_or_default()
+    }
+
     pub(super) fn info(&self, pid: u32) -> Option<super::ProcInfo> {
         let entry = self
             .entries
             .iter()
             .find(|entry| entry.pid == pid && entry.pid == entry.tgid)?;
         Some(super::ProcInfo {
+            cred: entry.cred.clone(),
             ppid: entry.ppid,
             pgid: entry.pgid,
             sid: entry.sid,

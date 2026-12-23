@@ -61,6 +61,41 @@ impl Cred {
         }
     }
 
+    /// The credentials a program starts with. Set-id bits of the file count
+    /// only when `trusted` (not sandboxed) and without `no_new_privs`.
+    /// ptrace does not exist, so there is no tracer to consider.
+    pub fn exec(&self, mode: u32, uid: u32, gid: u32, trusted: bool) -> Self {
+        let mut new = self.clone();
+        if trusted && !self.no_new_privs {
+            if mode & 0o4000 != 0 {
+                new.euid = uid;
+            }
+            // Without group execute the bit means mandatory locking.
+            if mode & 0o2010 == 0o2010 {
+                new.egid = gid;
+            }
+        }
+        (new.suid, new.fsuid) = (new.euid, new.euid);
+        (new.sgid, new.fsgid) = (new.egid, new.egid);
+        new
+    }
+
+    /// `AT_SECURE`: the program holds ids its caller does not.
+    pub fn secure(&self) -> bool {
+        self.euid != self.ruid || self.egid != self.rgid
+    }
+
+    /// Whether another process's private data (`/proc/<pid>/exe`) is visible.
+    pub fn may_inspect(&self, target: &Self) -> bool {
+        self.is_root()
+            || [target.ruid, target.euid, target.suid]
+                .iter()
+                .all(|&id| id == self.fsuid)
+                && [target.rgid, target.egid, target.sgid]
+                    .iter()
+                    .all(|&id| id == self.fsgid)
+    }
+
     /// Whether a sender with these ids may signal a target (`kill(2)`).
     pub fn may_signal(&self, ruid: u32, suid: u32) -> bool {
         self.is_root()
@@ -220,6 +255,45 @@ mod tests {
             [u64::MAX, 0, u64::MAX, 0, 0, 0],
         );
         assert_eq!(back, Ok([1000, 0, 0, 0]));
+    }
+
+    #[test]
+    fn set_id_on_exec_is_ignored_when_untrusted() {
+        let user = set_ids([0; 4], true, Sys::Setuid, [1000, 0, 0, 0, 0, 0]).unwrap();
+        let mut cred = Cred::default();
+        (cred.ruid, cred.euid, cred.suid, cred.fsuid) = (user[0], user[1], user[2], user[3]);
+        let raised = cred.exec(0o4755, 0, 0, true);
+        assert!(raised.is_root() && raised.secure() && raised.ruid == 1000);
+        assert!(!cred.exec(0o4755, 0, 0, false).is_root());
+        cred.no_new_privs = true;
+        assert!(!cred.exec(0o4755, 0, 0, true).is_root());
+    }
+
+    #[test]
+    fn the_tree_enforces_permissions_for_its_actor() {
+        use crate::vfs::{FileSystem, Node, ROOT};
+        let mut fs = FileSystem::new(|| 0);
+        fs.create(ROOT, "/tmp", Node::Directory(Default::default()), 0o1777)
+            .unwrap();
+        fs.create(ROOT, "/tmp/root", Node::File(Vec::new()), 0o600)
+            .unwrap();
+        fs.actor = Some(Arc::new(Cred {
+            fsuid: 1000,
+            fsgid: 1000,
+            ..Cred::default()
+        }));
+        let other = fs.lookup(ROOT, "/tmp/root", true).unwrap();
+        assert!(fs.access(other, R).is_err());
+        assert!(fs.chmod(other, 0o777).is_err());
+        assert!(fs.chown(other, 1000, KEEP).is_err());
+        assert!(fs.unlink(ROOT, "/tmp/root").is_err()); // sticky
+        let own = fs
+            .create(ROOT, "/tmp/own", Node::File(Vec::new()), 0o4755)
+            .unwrap();
+        assert_eq!(fs.stat(own).unwrap().uid, 1000);
+        fs.write(own, 0, b"x").unwrap();
+        assert_eq!(fs.stat(own).unwrap().mode & 0o4000, 0);
+        assert!(fs.unlink(ROOT, "/tmp/own").is_ok());
     }
 
     #[test]

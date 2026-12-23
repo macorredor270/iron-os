@@ -185,7 +185,9 @@ pub fn fstatat(
                 let file = process.files.lock().get(number.ok_or(ENOENT)?)?;
                 return stat_open(user, address, &file);
             }
-            let bytes = stat_bytes(user.stat_layout(), &super::proc::stat(&kind));
+            let mut stat = super::proc::stat(&kind);
+            (stat.uid, stat.gid) = super::proc::owner(process, &path);
+            let bytes = stat_bytes(user.stat_layout(), &stat);
             return if user.copy_to_user(address, &bytes) {
                 Ok(0)
             } else {

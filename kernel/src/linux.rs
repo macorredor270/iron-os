@@ -1564,7 +1564,11 @@ pub fn dispatch(
         | Sys::Setfsuid
         | Sys::Setfsgid
         | Sys::Getgroups
-        | Sys::Setgroups => crate::cred::syscall(&mut process.cred, user, sys, args),
+        | Sys::Setgroups => {
+            let result = crate::cred::syscall(&mut process.cred, user, sys, args);
+            crate::process::set_cred(process.pid, &process.cred);
+            result
+        }
         Sys::Chown => files::fchownat(process, user, CWD, args[0], args[1], args[2], 0),
         // 0x100 is AT_SYMLINK_NOFOLLOW.
         Sys::Lchown => files::fchownat(process, user, CWD, args[0], args[1], args[2], 0x100),
@@ -1968,6 +1972,7 @@ pub fn dispatch(
             const PR_SET_SECCOMP: u64 = 22;
             const PR_SET_CHILD_SUBREAPER: u64 = 36;
             const PR_SET_NO_NEW_PRIVS: u64 = 38;
+            const PR_GET_NO_NEW_PRIVS: u64 = 39;
             const PR_SET_THP_DISABLE: u64 = 41;
             const PR_SET_VMA: u64 = 0x5356_4d41;
             match args[0] {
@@ -1998,9 +2003,17 @@ pub fn dispatch(
                 PR_SET_PDEATHSIG
                 | PR_SET_DUMPABLE
                 | PR_SET_CHILD_SUBREAPER
-                | PR_SET_NO_NEW_PRIVS
                 | PR_SET_THP_DISABLE
                 | PR_SET_VMA => 0,
+                PR_SET_NO_NEW_PRIVS => {
+                    if args[1] != 1 || args[2..5] != [0; 3] {
+                        -EINVAL
+                    } else {
+                        alloc::sync::Arc::make_mut(&mut process.cred).no_new_privs = true;
+                        0
+                    }
+                }
+                PR_GET_NO_NEW_PRIVS => process.cred.no_new_privs.into(),
                 PR_GET_DUMPABLE => 1,
                 PR_SET_SECCOMP => -EINVAL,
                 _ => -EINVAL,

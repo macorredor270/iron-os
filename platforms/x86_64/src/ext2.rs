@@ -359,6 +359,23 @@ fn crc16(mut crc: u16, data: &[u8]) -> u16 {
     crc
 }
 
+/// Gives an imported entry the owner and mode it has on disk. `chown` drops
+/// set-id bits, so the mode goes last.
+fn import_owner(path: &str, raw: &[u8], mode: u16) -> Result<(), &'static str> {
+    let id = |low: usize, high: usize| {
+        let half = |at: usize| u16_at(raw, at).map(u32::from).unwrap_or(0);
+        half(low) | (half(high) << 16)
+    };
+    let (uid, gid) = (id(2, 120), id(24, 122));
+    iron_core::vfs::with(|tree| {
+        let ino = tree.lookup(iron_core::vfs::ROOT, path, false)?;
+        tree.chown(ino, uid, gid)?;
+        tree.chmod(ino, u32::from(mode & 0o7777))
+    })
+    .ok_or("VFS is not initialized")?
+    .map_err(|_| "could not set imported ownership")
+}
+
 impl Ext2 {
     fn generation(&self, inode: &Inode) -> u32 {
         u32_at(&inode.raw, 100).unwrap_or(0)
@@ -2813,6 +2830,7 @@ impl Ext2 {
                     })
                     .ok_or("VFS is not initialized")?
                     .map_err(|_| "could not create imported directory in VFS")?;
+                    import_owner(&path, &child.raw, child.mode)?;
                     imported += self.import_directory(child_number, &path, depth + 1, visited)?;
                 }
                 EXT2_S_IFREG => {
@@ -2822,6 +2840,7 @@ impl Ext2 {
                     })
                     .ok_or("VFS is not initialized")?
                     .map_err(|_| "could not import file into VFS")?;
+                    import_owner(&path, &child.raw, child.mode)?;
                     imported += 1;
                 }
                 EXT2_S_IFLNK => {
@@ -3107,7 +3126,10 @@ impl Ext2 {
                 Err(_) => return Ok(None),
             };
             let stat = tree.stat(inode).map_err(|_| "could not stat a VFS node")?;
-            let permissions = (stat.mode & 0o7777) as u16;
+            let mut permissions = (stat.mode & 0o7777) as u16;
+            if stat.uid != 0 || stat.gid != 0 {
+                permissions &= 0o1777;
+            }
             Ok(match stat.mode & iron_core::vfs::S_IFMT {
                 iron_core::vfs::S_IFDIR => Some(PersistedNode::Directory(permissions)),
                 iron_core::vfs::S_IFREG => {

@@ -162,6 +162,10 @@ pub fn bind(
     result((|| {
         let (id, _) = socket_of(process, fd)?;
         let (ip, port) = read_sockaddr(user, address, length)?;
+        // Ports below 1024 are root's (0 asks for any free one).
+        if (1..1024).contains(&port) && !process.cred.is_root() {
+            return Err(EACCES);
+        }
         crate::net::bind(id, ip, port).map(|()| 0)
     })())
 }

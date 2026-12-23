@@ -10,6 +10,7 @@ mod exec;
 mod signals;
 mod table;
 
+use crate::cred::Cred;
 use exec::*;
 pub use signals::*;
 use table::*;
@@ -304,6 +305,7 @@ static PROCESS_STATE_EVENT: AtomicU64 = AtomicU64::new(0);
 static VFORK_EVENT: AtomicU64 = AtomicU64::new(0);
 /// What `/proc/<pid>` shows of a process.
 pub struct ProcInfo {
+    pub cred: Arc<Cred>,
     pub ppid: u32,
     pub pgid: u32,
     pub sid: u32,
@@ -313,6 +315,11 @@ pub struct ProcInfo {
     pub cmdline: String,
     pub dead: (u64, u64),
     pub children: (u64, u64),
+}
+
+/// Records a thread's new credentials where other processes look them up.
+pub fn set_cred(pid: u32, cred: &Arc<Cred>) {
+    PROC_TABLE.lock().set_cred(pid, cred);
 }
 
 pub fn info(pid: u32) -> Option<ProcInfo> {
@@ -1402,6 +1409,8 @@ fn start(argument: usize) {
         &["PATH=/bin", "LANG=C.UTF-8", "TERM=vt100", "HOME=/"],
         &mut seed,
         launch.cwd,
+        &Default::default(),
+        &Default::default(),
     ) {
         Ok(loaded) => loaded,
         Err(ENOEXEC) => {
@@ -1487,9 +1496,16 @@ pub fn run(name: &str, image: &[u8]) -> i32 {
 }
 
 /// Reads an executable from VFS (resolving symlinks and checking `+x`).
-fn load_executable(path: &str, cwd: Ino) -> Result<(String, Vec<u8>), i64> {
+fn load_executable(path: &str, cwd: Ino, who: &Arc<Cred>) -> Result<(String, Vec<u8>), i64> {
     vfs::with(|fs| {
-        let ino = fs.lookup(cwd, path, true)?;
+        // Only the search and execute checks act as the caller.
+        fs.actor = (who.fsuid != 0).then(|| who.clone());
+        let found = fs.lookup(cwd, path, true).and_then(|ino| {
+            fs.access(ino, crate::cred::X)?;
+            Ok(ino)
+        });
+        fs.actor = None;
+        let ino = found?;
         let stat = fs.stat(ino)?;
         match &fs.inode(ino)?.node {
             Node::Directory(_) => Err(EISDIR),
@@ -1518,7 +1534,7 @@ fn load_executable(path: &str, cwd: Ino) -> Result<(String, Vec<u8>), i64> {
 /// Resolves and runs an executable at `path` (or `/bin/<name>`) with `args`.
 pub fn run_path(path: &str, args: &[&str], cwd: Ino) -> Result<i32, i64> {
     let initial: Vec<String> = args.iter().map(|&s| String::from(s)).collect();
-    let (resolved, final_args, image) = resolve_program(cwd, path, &initial)?;
+    let (resolved, final_args, image) = resolve_program(cwd, path, &initial, &Default::default())?;
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     Ok(run_with_args(&resolved, image, &arg_refs, cwd))
 }
@@ -1597,20 +1613,21 @@ pub fn try_exec(command: &str, arguments: &str) -> Option<i32> {
     let mut args = Vec::with_capacity(1 + extra.len());
     args.push(String::from(command));
     args.extend(extra);
-    let (resolved, final_args, image) = match resolve_program(cwd, &lookup_path, &args) {
-        Ok(loaded) => loaded,
-        Err(ENOENT) => return None,
-        Err(EISDIR) => {
-            log(command);
-            log(": Is a directory\n");
-            return Some(126);
-        }
-        Err(_) => {
-            log(command);
-            log(": Permission denied\n");
-            return Some(126);
-        }
-    };
+    let (resolved, final_args, image) =
+        match resolve_program(cwd, &lookup_path, &args, &Default::default()) {
+            Ok(loaded) => loaded,
+            Err(ENOENT) => return None,
+            Err(EISDIR) => {
+                log(command);
+                log(": Is a directory\n");
+                return Some(126);
+            }
+            Err(_) => {
+                log(command);
+                log(": Permission denied\n");
+                return Some(126);
+            }
+        };
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     Some(run_with_args(&resolved, image, &arg_refs, cwd))
 }
@@ -1628,23 +1645,24 @@ pub fn command(command: &str, arguments: &str) -> bool {
     };
     let cwd = crate::fileshell::cwd();
     let lookup_path = resolve_command_path(program);
-    let (resolved, final_args, image) = match resolve_program(cwd, &lookup_path, &words) {
-        Ok(loaded) => loaded,
-        Err(ENOENT) => {
-            log("run: ");
-            log(program);
-            log(": No such file or directory\n");
-            list_bin_programs();
-            log("Usage: run <program> [args...]\n");
-            return true;
-        }
-        Err(_) => {
-            log("run: ");
-            log(program);
-            log(": not executable\n");
-            return true;
-        }
-    };
+    let (resolved, final_args, image) =
+        match resolve_program(cwd, &lookup_path, &words, &Default::default()) {
+            Ok(loaded) => loaded,
+            Err(ENOENT) => {
+                log("run: ");
+                log(program);
+                log(": No such file or directory\n");
+                list_bin_programs();
+                log("Usage: run <program> [args...]\n");
+                return true;
+            }
+            Err(_) => {
+                log("run: ");
+                log(program);
+                log(": not executable\n");
+                return true;
+            }
+        };
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     let code = run_with_args(&resolved, image, &arg_refs, cwd);
     log("[exit code ");
