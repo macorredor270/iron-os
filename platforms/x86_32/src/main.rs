@@ -399,11 +399,14 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
 
     // SAFETY: paging is still off.
     unsafe {
-        iron_core::power::init_acpi(if magic == MULTIBOOT2_MAGIC {
-            boot_info.into()
-        } else {
-            0
-        }, None)
+        iron_core::power::init_acpi(
+            if magic == MULTIBOOT2_MAGIC {
+                boot_info.into()
+            } else {
+                0
+            },
+            None,
+        )
     };
     match mm::init(boot) {
         Ok(()) => {

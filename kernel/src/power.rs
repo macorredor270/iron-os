@@ -247,7 +247,7 @@ pub fn parse<'a>(read: &Physical<'a>, multiboot2_info: u64) -> Option<Acpi> {
 /// Without `map`, that memory must be identity mapped (or paging off). With
 /// it, the mappings must stay valid.
 pub unsafe fn init_acpi(multiboot2_info: u64, map: Option<fn(u64, u64) -> Option<u64>>) {
-    let read = |address: u64, length: usize| -> Option<&'static [u8]> {
+    let read = move |address: u64, length: usize| -> Option<&'static [u8]> {
         let end = address.checked_add(length as u64)?;
         let pointer = match map {
             Some(map) => map(address, length as u64)? as usize,

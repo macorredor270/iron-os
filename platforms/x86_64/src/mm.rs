@@ -862,11 +862,7 @@ fn init_heap() -> Result<(), &'static str> {
 /// Without it every store to the framebuffer is a separate bus write.
 pub fn map_framebuffer(physical: u64, size: u64) -> Option<u64> {
     // PTE bit 7 selects PAT entry 4, which nothing else uses.
-    let combining = if enable_write_combining() {
-        1 << 7
-    } else {
-        0
-    };
+    let combining = if enable_write_combining() { 1 << 7 } else { 0 };
     let mut page = physical & !0xfff;
     let end = physical.checked_add(size)?.next_multiple_of(0x1000);
     while page < end {

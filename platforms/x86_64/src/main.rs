@@ -71,9 +71,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
             // without a serial port this is where later failures show.
             loader_console(mm::multiboot2_info(), mm::map_framebuffer);
             // SAFETY: map_device mappings are permanent.
-            unsafe {
-                iron_core::power::init_acpi(mm::multiboot2_info(), Some(mm::map_device))
-            };
+            unsafe { iron_core::power::init_acpi(mm::multiboot2_info(), Some(mm::map_device)) };
             if memory_self_test() {
                 serial::write_str(
                     "[OK] Memory self-test passed (frames, HHDM, page mapper, heap)\n",
