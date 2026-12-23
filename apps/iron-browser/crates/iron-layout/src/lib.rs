@@ -677,7 +677,7 @@ fn content_widths(
 
 /// `position: relative`: moves the laid-out box by its offsets.
 /// Shifts a placed box by its `position: relative` offsets and its
-/// `transform: translate()`.
+/// `transform`.
 // shortcut: not applied to inline-blocks or table parts.
 fn relative(lb: &mut LayoutBox, cb: i32) {
     let own = lb.border_box();
@@ -698,6 +698,52 @@ fn relative(lb: &mut LayoutBox, cb: i32) {
     }
     if dx != 0 || dy != 0 {
         translate(lb, dx, dy);
+    }
+    if lb.style.scale != [1000; 2] {
+        let b = lb.border_box();
+        let center = (b.x + b.w / 2, b.y + b.h / 2);
+        scale_box(lb, center, lb.style.scale.map(|s| s.clamp(0, 10_000)));
+    }
+}
+
+/// `transform: scale()` about `center`, applied to the geometry so that
+/// painting and hit testing agree.
+// shortcut: glyph widths follow the vertical factor.
+fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
+    let size = |v: i32, f: i32| (i64::from(v) * i64::from(f) / 1000) as i32;
+    let rect = |r: &mut Rect| {
+        r.x = center.0 + size(r.x - center.0, scale[0]);
+        r.y = center.1 + size(r.y - center.1, scale[1]);
+        r.w = size(r.w, scale[0]);
+        r.h = size(r.h, scale[1]);
+    };
+    let fragment = |f: &mut TextFragment| {
+        rect(&mut f.rect);
+        if scale.contains(&0) {
+            f.text.clear();
+        } else {
+            f.style.px = size(f.style.px, scale[1]).max(1);
+            f.style.scale = size(f.style.scale, scale[1]).max(1);
+        }
+    };
+    rect(&mut lb.content);
+    for e in [&mut lb.padding, &mut lb.border, &mut lb.margin] {
+        e.top = size(e.top, scale[1]);
+        e.bottom = size(e.bottom, scale[1]);
+        e.left = size(e.left, scale[0]);
+        e.right = size(e.right, scale[0]);
+    }
+    for line in &mut lb.lines {
+        rect(&mut line.rect);
+        line.fragments.iter_mut().for_each(fragment);
+    }
+    match &mut lb.marker {
+        Some(Marker::Square { rect: r, .. }) => rect(r),
+        Some(Marker::Text(f)) => fragment(f),
+        None => {}
+    }
+    for child in &mut lb.children {
+        scale_box(child, center, scale);
     }
 }
 

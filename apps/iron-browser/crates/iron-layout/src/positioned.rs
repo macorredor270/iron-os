@@ -148,6 +148,8 @@ pub(super) fn layout_positioned(
         _ => sy,
     };
     translate(&mut bx, x - mb.x, y - mb.y);
+    // Only the transform: offsets are already applied.
+    relative(&mut bx, cb.w);
     Some(bx)
 }
 

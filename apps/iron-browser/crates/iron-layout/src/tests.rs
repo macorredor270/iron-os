@@ -831,3 +831,15 @@ fn generated_boxes_have_size_without_content() {
     let dump = layout(&doc, &styles, 800, 600).dump();
     assert!(dump.contains("37"), "{dump}");
 }
+
+#[test]
+fn transform_moves_and_scales_positioned_boxes() {
+    let doc = iron_html_like("<div class=\"a\">x</div>");
+    let sheet = parse_stylesheet(
+        ".a { position: absolute; left: 0; top: 0; width: 100px; height: 40px; \
+         transform: translateX(-100%) scale(0.5) }",
+    );
+    let styles = cascade(&doc, &sheet, &[]);
+    let dump = layout(&doc, &styles, 800, 600).dump();
+    assert!(dump.contains("-75") && dump.contains("50"), "{dump}");
+}

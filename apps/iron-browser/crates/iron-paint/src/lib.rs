@@ -19,8 +19,8 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 pub use iron_image::Image;
 use iron_layout::{
-    ADVANCE, ASCENT_PAD, Color, Face, Gradient, Layout, LayoutBox, Marker, ObjectFit, Rect,
-    TextFragment,
+    ADVANCE, ASCENT_PAD, Color, Face, Gradient, Layout, LayoutBox, Marker, ObjectFit, Position,
+    Rect, TextFragment,
 };
 
 /// Largest canvas accepted by the rasterizer, in pixels.
@@ -173,7 +173,6 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
     if alpha == 0 {
         return;
     }
-    let start = list.len();
     if b.style.visible {
         paint_own(list, b, images, alpha);
     }
@@ -183,61 +182,18 @@ fn paint_box(list: &mut Vec<DisplayItem>, b: &LayoutBox, images: Images<'_>, alp
             rect: b.padding_box(),
         });
     }
-    for child in &b.children {
+    // Stable, so boxes without `z-index` keep their tree order.
+    let z = |c: &LayoutBox| {
+        let positioned = c.style.position != Position::Static;
+        c.style.z_index.filter(|_| positioned).unwrap_or(0)
+    };
+    let mut children: Vec<&LayoutBox> = b.children.iter().collect();
+    children.sort_by_key(|c| z(c));
+    for child in children {
         paint_box(list, child, images, alpha);
     }
     if clip {
         list.push(DisplayItem::ClipEnd);
-    }
-    if b.style.scale != [1000; 2] {
-        scale_items(&mut list[start..], b.border_box(), b.style.scale);
-    }
-}
-
-/// `transform: scale()` about the center of `around`.
-// shortcut: paint only (hit testing keeps the unscaled box); logos and text
-// glyph widths follow the vertical factor.
-fn scale_items(items: &mut [DisplayItem], around: Rect, scale: [i32; 2]) {
-    let [sx, sy] = scale.map(|s| i64::from(s.clamp(0, 10_000)));
-    let cx = i64::from(around.x) + i64::from(around.w) / 2;
-    let cy = i64::from(around.y) + i64::from(around.h) / 2;
-    let px = |x: i32| (cx + (i64::from(x) - cx) * sx / 1000) as i32;
-    let py = |y: i32| (cy + (i64::from(y) - cy) * sy / 1000) as i32;
-    let size = |v: i32, f: i64| (i64::from(v) * f / 1000) as i32;
-    for item in items {
-        match item {
-            DisplayItem::Rect { rect, .. }
-            | DisplayItem::Image { rect, .. }
-            | DisplayItem::Shadow { rect, .. }
-            | DisplayItem::RoundRect { rect, .. }
-            | DisplayItem::Clip { rect } => {
-                *rect = Rect {
-                    x: px(rect.x),
-                    y: py(rect.y),
-                    w: size(rect.w, sx),
-                    h: size(rect.h, sy),
-                };
-            }
-            DisplayItem::Text {
-                x,
-                y,
-                scale,
-                px: font,
-                text,
-                ..
-            } => {
-                (*x, *y) = (px(*x), py(*y));
-                if sy == 0 || sx == 0 {
-                    text.clear();
-                } else if *font > 0 {
-                    *font = size(*font, sy).max(1);
-                } else {
-                    *scale = size(*scale, sy).max(1);
-                }
-            }
-            DisplayItem::Logo { x, y, .. } => (*x, *y) = (px(*x), py(*y)),
-            DisplayItem::ClipEnd => {}
-        }
     }
 }
 

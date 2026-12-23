@@ -1361,6 +1361,8 @@ pub enum Position {
     Relative,
     Absolute,
     Fixed,
+    /// Stays in the flow; its offsets only matter while scrolling.
+    Sticky,
 }
 
 /// `justify-content` along the main axis of a flex container.
@@ -1883,7 +1885,8 @@ fn apply(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &
         "position" => {
             style.position = match lower.as_str() {
                 "static" => Position::Static,
-                "relative" | "sticky" => Position::Relative,
+                "relative" => Position::Relative,
+                "sticky" => Position::Sticky,
                 "absolute" => Position::Absolute,
                 "fixed" => Position::Fixed,
                 _ => return,
