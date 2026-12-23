@@ -81,6 +81,10 @@ pub trait Platform: Sync {
     fn initramfs(&self) -> &'static [u8] {
         &[]
     }
+    /// Usable and free physical memory in bytes, for `sysinfo`.
+    fn memory_bytes(&self) -> (u64, u64) {
+        (0, 0)
+    }
     fn create_address_space(&self) -> Option<u64>;
     /// Deep-copies mapped user pages into a fresh address space (`fork`).
     fn clone_address_space(&self, root: u64) -> Option<u64>;
@@ -567,6 +571,9 @@ impl UserSpace for Context {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
+    fn memory_bytes(&self) -> (u64, u64) {
+        platform().memory_bytes()
+    }
     fn machine(&self) -> &'static str {
         platform().abi().machine
     }

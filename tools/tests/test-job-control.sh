@@ -124,6 +124,7 @@ run_case() {
         "THREAD-CLONE-OK" \
         "RUSAGE-OK" \
         "SOCKETPAIR-OK" \
+        "SYSINFO-OK" \
         "iron-check h7 ok" \
         "JOB-CONTROL-SHELL-RESUMED" \
         "SHELL-EXPAND-word" \

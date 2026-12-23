@@ -125,6 +125,7 @@ fn map_number(number: u64) -> Sys {
         156 => Sys::Getsid,
         157 => Sys::Setsid,
         160 => Sys::Uname,
+        179 => Sys::Sysinfo,
         172 => Sys::Getpid,
         173 => Sys::Getppid,
         174 => Sys::Getuid,
@@ -244,6 +245,9 @@ impl Platform for Aarch64Platform {
     }
     fn initramfs(&self) -> &'static [u8] {
         ARCH_INITRAMFS
+    }
+    fn memory_bytes(&self) -> (u64, u64) {
+        (mm::usable_bytes(), mm::free_frame_bytes())
     }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()

@@ -1225,6 +1225,12 @@ fn main() -> i32 {
         fail("socketpair");
     }
     let _ = sys::write_all(1, b"SOCKETPAIR-OK\n");
+    let mut info = [0usize; 14];
+    // Words 4 and 5 are totalram and freeram.
+    if sys::sysinfo(&mut info) != 0 || info[5] == 0 || info[4] < info[5] {
+        fail("sysinfo");
+    }
+    let _ = sys::write_all(1, b"SYSINFO-OK\n");
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0
 }

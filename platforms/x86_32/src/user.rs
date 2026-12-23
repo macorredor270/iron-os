@@ -160,6 +160,7 @@ fn map_number(number: u32) -> Sys {
         120 => Sys::Clone,
         158 => Sys::SchedYield,
         122 => Sys::Uname,
+        116 => Sys::Sysinfo,
         125 => Sys::Mprotect,
         132 => Sys::Getpgid,
         146 => Sys::Writev,
@@ -371,6 +372,9 @@ impl Platform for X86_32Platform {
     }
     fn initramfs(&self) -> &'static [u8] {
         ARCH_INITRAMFS
+    }
+    fn memory_bytes(&self) -> (u64, u64) {
+        (mm::usable_bytes(), mm::free_frame_bytes())
     }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()

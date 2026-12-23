@@ -153,6 +153,7 @@ mod nr {
     pub const SCHED_YIELD: usize = 24;
     pub const GETRUSAGE: usize = 98;
     pub const SOCKETPAIR: usize = 53;
+    pub const SYSINFO: usize = 99;
     pub const CLONE: usize = 56;
     pub const VFORK: usize = 58;
     pub const EXECVE: usize = 59;
@@ -215,6 +216,7 @@ mod nr {
     pub const SCHED_YIELD: usize = 158;
     pub const GETRUSAGE: usize = 77;
     pub const SOCKETPAIR: usize = 360;
+    pub const SYSINFO: usize = 116;
     pub const DUP: usize = 41;
     pub const BRK: usize = 45;
     pub const IOCTL: usize = 54;
@@ -301,6 +303,7 @@ mod nr {
     pub const SCHED_YIELD: usize = 124;
     pub const GETRUSAGE: usize = 165;
     pub const SOCKETPAIR: usize = 199;
+    pub const SYSINFO: usize = 179;
     pub const GETPPID: usize = 173;
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
@@ -1189,6 +1192,12 @@ pub fn getrusage(who: isize, usage: &mut [usize; 18]) -> isize {
 pub fn socketpair(fds: &mut [i32; 2]) -> isize {
     // SAFETY: the kernel writes two `int`s into `fds`.
     unsafe { syscall4(nr::SOCKETPAIR, 1, 1, 0, fds.as_mut_ptr() as usize) }
+}
+
+/// `struct sysinfo`, as native words (14 cover it on every ABI).
+pub fn sysinfo(info: &mut [usize; 14]) -> isize {
+    // SAFETY: the kernel writes at most `size_of_val(info)` bytes (112 or 64).
+    unsafe { syscall1(nr::SYSINFO, info.as_mut_ptr() as usize) }
 }
 
 pub fn sched_yield() {

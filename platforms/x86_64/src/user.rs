@@ -271,6 +271,7 @@ fn map_number(number: u64) -> Sys {
         98 => Sys::Getrusage,
         62 => Sys::Kill,
         63 => Sys::Uname,
+        99 => Sys::Sysinfo,
         96 => Sys::Gettimeofday,
         102 => Sys::Getuid,
         104 => Sys::Getgid,
@@ -445,6 +446,9 @@ impl Platform for X86_64Platform {
     }
     fn initramfs(&self) -> &'static [u8] {
         ARCH_INITRAMFS
+    }
+    fn memory_bytes(&self) -> (u64, u64) {
+        (mm::usable_bytes(), mm::free_frame_bytes())
     }
     fn create_address_space(&self) -> Option<u64> {
         mm::create_address_space()
