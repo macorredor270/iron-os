@@ -38,8 +38,8 @@ pub struct WebSocket<C: Transport> {
     pub protocol: Option<String>,
 }
 
-/// SHA-1, only for the handshake's accept value (not a security primitive).
-fn sha1(data: &[u8]) -> [u8; 20] {
+/// SHA-1, for the handshake's accept value and what a page asks of `crypto.subtle`.
+pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
     let mut m = data.to_vec();
     m.push(0x80);

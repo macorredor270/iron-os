@@ -798,7 +798,7 @@
     var def = element.$def, watched = def && def.watched.indexOf(name) >= 0;
     var old = watched ? getAttr.call(element, name) : null;
     if (value === null) dom.removeAttribute.call(element, name);
-    else dom.setAttribute.call(element, name, value);
+    else dom.setAttribute.call(element, name, name === 'src' ? web.inline(value) : value);
     if (watched) react(element, 'attributeChangedCallback', [name, old, value, null]);
     if (name === 'src' || name === 'href') changedSource(element, name);
   }
@@ -1189,6 +1189,17 @@
   handlers(HTMLElement);
   reflect(HTMLElement, 'text', 'title lang dir accessKey nonce enterKeyHint inputMode autocapitalize');
   reflect(HTMLElement, 'flag', 'hidden inert autofocus');
+  // An ARIA attribute that is not there reads as null.
+  ('role atomic autoComplete busy checked colCount colIndex colSpan current description disabled expanded ' +
+    'hasPopup hidden invalid keyShortcuts label level live modal multiLine multiSelectable orientation placeholder ' +
+    'posInSet pressed readOnly relevant required roleDescription rowCount rowIndex rowSpan selected setSize sort ' +
+    'valueMax valueMin valueNow valueText').split(' ').forEach(function (name) {
+    var attribute = name === 'role' ? name : 'aria-' + name.toLowerCase();
+    var property = name === 'role' ? name : 'aria' + name.charAt(0).toUpperCase() + name.slice(1);
+    Object.defineProperty(Element.prototype, property, { configurable: true, enumerable: true,
+      get: function () { return getAttr.call(this, attribute); },
+      set: function (value) { changeAttr(this, attribute, value === null ? null : String(value)); } });
+  });
   function fireToggle(element, open) {
     var states = { oldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed' };
     dispatch(element, new w.ToggleEvent('beforetoggle', states));

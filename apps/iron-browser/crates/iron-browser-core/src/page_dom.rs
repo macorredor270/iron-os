@@ -431,6 +431,7 @@ const NATIVES: &[(&str, Native)] = &[
         };
         Ok(Value::str(&computed(e, id, &name).unwrap_or_default()))
     }),
+    ("bytes", crate::bytes::bytes),
     ("flush", |e, _, _| {
         e.run_microtasks()?;
         Ok(Value::Undefined)

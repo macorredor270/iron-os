@@ -88,16 +88,64 @@
       return { read: read, written: written };
     }
   }
-  class TextDecoder {
-    constructor(label) {
-      var name = String(label === undefined ? 'utf-8' : label).toLowerCase();
-      if (name !== 'utf-8' && name !== 'utf8') throw new RangeError('unsupported encoding ' + name);
+  // Windows-1252, which every `latin1` label means, differs from it here.
+  var WINDOWS = '\u20ac\x81\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\x8d\u017d\x8f' +
+    '\x90\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\x9d\u017e\u0178';
+  var labels = { 'utf-8': 'utf-8', utf8: 'utf-8', 'unicode-1-1-utf-8': 'utf-8', 'utf-16': 'utf-16le',
+    'utf-16le': 'utf-16le', 'utf-16be': 'utf-16be', 'windows-1252': 'windows-1252', latin1: 'windows-1252',
+    'iso-8859-1': 'windows-1252', ascii: 'windows-1252', 'us-ascii': 'windows-1252', cp1252: 'windows-1252' };
+  // How many bytes at the end start a character that is not whole.
+  function unfinished(bytes) {
+    for (var back = 1; back <= 3 && back <= bytes.length; back += 1) {
+      var b = bytes[bytes.length - back];
+      if ((b & 0xc0) === 0x80) continue;
+      return b >= 0xc2 && b < 0xf5 && back < (b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4) ? back : 0;
     }
-    get encoding() { return 'utf-8'; }
-    decode(data) {
-      if (data === undefined) return '';
-      var text = decodeUtf8(view(data));
-      return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+    return 0;
+  }
+  class TextDecoder {
+    constructor(label, options) {
+      var name = String(label === undefined ? 'utf-8' : label).trim().toLowerCase();
+      if (!has(labels, name)) throw new RangeError('unsupported encoding ' + name);
+      this.encoding = labels[name];
+      this.fatal = !!(options && options.fatal);
+      this.ignoreBOM = !!(options && options.ignoreBOM);
+      this._left = [];
+      this._begun = false;
+    }
+    decode(data, options) {
+      var stream = !!(options && options.stream), text = '', i;
+      var bytes = data === undefined ? new Uint8Array(0) : view(data);
+      if (this._left.length) {
+        var joined = new Uint8Array(this._left.length + bytes.length);
+        joined.set(this._left);
+        joined.set(bytes, this._left.length);
+        bytes = joined;
+      }
+      this._left = [];
+      if (this.encoding === 'windows-1252') {
+        text = toLatin1(bytes).replace(/[\x80-\x9f]/g, function (c) { return WINDOWS[c.charCodeAt(0) - 128]; });
+      } else if (this.encoding === 'utf-8') {
+        var tail = stream ? unfinished(bytes) : 0;
+        if (tail) {
+          this._left = Array.from(bytes.slice(-tail));
+          bytes = bytes.subarray(0, bytes.length - tail);
+        }
+        text = decodeUtf8(bytes);
+        if (this.fatal && text.indexOf('\ufffd') >= 0 && toLatin1(bytes) !== toLatin1(encodeUtf8(text))) {
+          this._begun = false;
+          throw new TypeError('the data is not valid utf-8');
+        }
+      } else {
+        var big = this.encoding === 'utf-16be' ? 0 : 1, units = [];
+        for (i = 0; i + 1 < bytes.length; i += 2) units.push(bytes[i + big] << 8 | bytes[i + 1 - big]);
+        if (i < bytes.length && stream) this._left = [bytes[i]];
+        else if (i < bytes.length) units.push(0xfffd);
+        for (i = 0; i < units.length; i += 4096) text += String.fromCharCode.apply(null, units.slice(i, i + 4096));
+      }
+      if (!this._begun && !this.ignoreBOM && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      this._begun = stream && (this._begun || text !== '');
+      return text;
     }
   }
 
@@ -564,8 +612,13 @@
     static canParse(text, base) {
       try { new URL(text, base); return true; } catch (e) { return false; }
     }
-    static createObjectURL() { throw domError('NotSupportedError', 'object URLs are not supported'); }
-    static revokeObjectURL() {}
+    static createObjectURL(blob) {
+      if (!(blob instanceof Blob)) throw new TypeError('expected a Blob');
+      var url = 'blob:' + new URL(pageUrl()).origin + '/' + crypto.randomUUID();
+      held[url] = blob;
+      return url;
+    }
+    static revokeObjectURL(url) { delete held[url]; }
     get protocol() { return this._protocol; }
     get username() { return this._username; }
     get password() { return this._password; }
@@ -600,6 +653,30 @@
       this._set(parsed);
       this._params._parse(this._query);
     }
+    // A scheme cannot change between the ones the web knows and the rest.
+    set protocol(value) {
+      var name = /^([a-z][a-z0-9+.-]*):?/.exec(String(value).toLowerCase());
+      if (!name || has(special, name[1] + ':') !== has(special, this._protocol)) return;
+      this._protocol = name[1] + ':';
+      if (this._port === special[this._protocol]) this._port = '';
+    }
+    _bare() { return this._opaque || !this._hostname || this._protocol === 'file:'; }
+    set username(value) { if (!this._bare()) this._username = escapeUrl(String(value), PATH_SET); }
+    set password(value) { if (!this._bare()) this._password = escapeUrl(String(value), PATH_SET); }
+    set port(value) {
+      var digits = /^[0-9]*/.exec(String(value))[0];
+      if (this._bare() || (value !== '' && !digits) || Number(digits) > 65535) return;
+      this._port = digits === '' || String(Number(digits)) === special[this._protocol] ? '' : String(Number(digits));
+    }
+    set hostname(value) { this._host(String(value).split(':')[0]); }
+    set host(value) { this._host(String(value)); }
+    _host(text) {
+      if (this._opaque) return;
+      var parsed = parseUrl((has(special, this._protocol) ? this._protocol : 'http:') + '//' + text.split(/[\/?#]/)[0], null);
+      if (!parsed || parsed.username) return;
+      this._hostname = parsed.hostname;
+      if (/:[0-9]+$/.test(text)) this.port = text.slice(text.lastIndexOf(':') + 1);
+    }
     set search(value) {
       var text = String(value);
       if (text.charAt(0) === '?') text = text.slice(1);
@@ -622,6 +699,21 @@
   }
 
   // ---- Blob, File, FormData ----
+  // Blobs by their `blob:` address, and what a `data:` address holds.
+  var held = {};
+  function local(url) {
+    if (has(held, url)) return held[url];
+    var parts = /^data:([^,]*?)(;\s*base64)?,([^]*)$/i.exec(url.split('#')[0]);
+    if (!parts) return null;
+    var bytes = Uint8Array.from(unescape(parts[3]), function (c) { return c.charCodeAt(0); });
+    if (parts[2]) bytes = Uint8Array.from(w.atob(toLatin1(bytes)), function (c) { return c.charCodeAt(0); });
+    return new Blob([bytes], { type: parts[1].charAt(0) === ';' ? 'text/plain' + parts[1] : parts[1] || 'text/plain;charset=US-ASCII' });
+  }
+  // shortcut: the host knows no `blob:` address, so an element gets the data.
+  function inline(url) {
+    var blob = has(held, url) && held[url];
+    return blob ? 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + w.btoa(toLatin1(blob._bytes)) : url;
+  }
   class Blob {
     constructor(parts, options) {
       var chunks = [], size = 0;
@@ -761,6 +853,10 @@
   };
   function extract(body) {
     if (body === null || body === undefined) return { text: null, type: null };
+    if (body instanceof w.ReadableStream) {
+      if (body.locked || body._disturbed) throw new TypeError('the stream is in use');
+      return { text: null, type: null, stream: body };
+    }
     if (body instanceof URLSearchParams) {
       return { text: body.toString(), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
     }
@@ -787,10 +883,12 @@
   var boundaries = 0;
 
   class Body {
-    _init(text) { this._body = text; this.bodyUsed = false; }
+    _init(text, stream) { this._body = text; this._stream = stream || null; this._used = false; }
+    get bodyUsed() { return this._used || !!(this._stream && this._stream._disturbed); }
     _take() {
-      if (this.bodyUsed) return Promise.reject(new TypeError('body already used'));
-      if (this._body !== null) this.bodyUsed = true;
+      if (this.bodyUsed || (this._stream && this._stream.locked)) return Promise.reject(new TypeError('body already used'));
+      if (this._body === null && this._stream) return shared.drain(this._stream);
+      if (this._body !== null) this._used = true;
       return Promise.resolve(this._body === null ? '' : this._body);
     }
     // `_body` is text, or a Uint8Array when the bytes are not text.
@@ -821,6 +919,16 @@
     // A page the URL class cannot read leaves resolution to the host.
     try { return new URL(url, pageUrl()).href; } catch (e) { return String(url); }
   }
+  // What both take from a body for their clone.
+  function share(from, to) {
+    if (from.bodyUsed || (from._stream && from._stream.locked)) throw new TypeError('body already used');
+    to._body = from._body;
+    if (from._body !== null || !from._stream) return to;
+    var pair = from._stream.tee();
+    from._stream = pair[0];
+    to._stream = pair[1];
+    return to;
+  }
   class Request extends Body {
     constructor(input, init) {
       super();
@@ -834,21 +942,20 @@
       this.credentials = init.credentials || (from ? from.credentials : 'same-origin');
       this.mode = init.mode || (from ? from.mode : 'cors');
       this.redirect = init.redirect || 'follow';
-      var body = from ? from._body : null;
+      this.duplex = 'half';
+      var body = from ? from._body : null, stream = from && from._stream;
       if (init.body !== undefined && init.body !== null) {
         var extracted = extract(init.body);
         body = extracted.text;
+        stream = extracted.stream;
         if (extracted.type && !this.headers.has('content-type')) this.headers.set('content-type', extracted.type);
       }
-      if (body !== null && (this.method === 'GET' || this.method === 'HEAD')) {
+      if ((body !== null || stream) && (this.method === 'GET' || this.method === 'HEAD')) {
         throw new TypeError('GET and HEAD requests cannot have a body');
       }
-      this._init(body);
+      this._init(body, body === null ? stream : null);
     }
-    clone() {
-      if (this.bodyUsed) throw new TypeError('body already used');
-      return new Request(this);
-    }
+    clone() { return share(this, new Request(this)); }
   }
   class Response extends Body {
     constructor(body, init) {
@@ -863,17 +970,21 @@
       this.redirected = false;
       var extracted = extract(body === undefined ? null : body);
       if (extracted.type && !this.headers.has('content-type')) this.headers.set('content-type', extracted.type);
-      this._init(extracted.text);
+      this._init(extracted.text, extracted.stream);
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     clone() {
-      if (this.bodyUsed) throw new TypeError('body already used');
-      var copy = new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers });
-      copy._body = this._body;
+      var copy = share(this, new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers }));
       copy.url = this.url;
       copy.type = this.type;
       copy.redirected = this.redirected;
       return copy;
+    }
+    static error() {
+      var response = new Response(null);
+      response.status = 0;
+      response.type = 'error';
+      return response;
     }
     static json(data, init) {
       var response = new Response(JSON.stringify(data), init);
@@ -926,7 +1037,18 @@
         entry.dead = true;
         reject(signal.reason);
       });
-      queue.push(entry);
+      if (/^(blob|data):/i.test(request.url)) {
+        var blob = local(request.url);
+        if (!blob || request.method !== 'GET') return reject(new TypeError('the address holds nothing'));
+        var response = new Response(blob, { headers: { 'content-length': String(blob.size) } });
+        response.url = request.url;
+        return resolve(response);
+      }
+      if (request._body !== null || !request._stream) return queue.push(entry);
+      shared.drain(request._stream).then(function (bytes) {
+        request._body = bytes;
+        if (!entry.dead) queue.push(entry);
+      }, reject);
     });
   }
 
@@ -1170,166 +1292,6 @@
     }
   };
 
-  // ---- Intl, for English and Spanish only ----
-  function language(locales) {
-    var tag = String([].concat(locales || [])[0] || (w.navigator && w.navigator.language) || 'en-US');
-    return /^es\b/i.test(tag) ? 'es' : 'en';
-  }
-  var symbols = { USD: ['$', 'US$'], EUR: ['€', '€'], GBP: ['£', 'GBP'] };
-  class NumberFormat {
-    constructor(locales, options) {
-      var o = options || {};
-      this._lang = language(locales);
-      this._style = o.style || 'decimal';
-      this._currency = o.currency ? String(o.currency).toUpperCase() : null;
-      if (this._style === 'currency' && !this._currency) throw new TypeError('currency is required');
-      var money = this._style === 'currency';
-      var min = o.minimumFractionDigits, max = o.maximumFractionDigits;
-      if (min === undefined) min = money ? Math.min(2, max === undefined ? 2 : max) : 0;
-      if (max === undefined) max = Math.max(min, money ? 2 : this._style === 'percent' ? 0 : 3);
-      this._min = min; this._max = max;
-      this._grouping = o.useGrouping !== false;
-    }
-    format(value) {
-      var n = Number(value), es = this._lang === 'es';
-      if (this._style === 'percent') n *= 100;
-      var negative = n < 0 || Object.is(n, -0);
-      var text;
-      if (n !== n) text = 'NaN';
-      else if (!isFinite(n)) text = '∞';
-      else {
-        var parts = Math.abs(n).toFixed(this._max).split('.');
-        var whole = parts[0], fraction = parts[1] || '';
-        while (fraction.length > this._min && fraction.charAt(fraction.length - 1) === '0') {
-          fraction = fraction.slice(0, -1);
-        }
-        // Spanish leaves four-digit numbers ungrouped.
-        if (this._grouping && whole.length > (es ? 4 : 3)) {
-          whole = whole.replace(/\B(?=(\d{3})+(?!\d))/g, es ? '.' : ',');
-        }
-        text = whole + (fraction ? (es ? ',' : '.') + fraction : '');
-      }
-      if (this._style === 'percent') text += es ? '\u00a0%' : '%';
-      if (this._style === 'currency') {
-        var known = symbols[this._currency];
-        var symbol = known ? known[es && this._currency === 'USD' ? 1 : 0] : this._currency;
-        if (es) text += '\u00a0' + symbol;
-        else text = symbol + (known && symbol.length === 1 ? '' : '\u00a0') + text;
-      }
-      return (negative ? '-' : '') + text;
-    }
-    resolvedOptions() {
-      return { locale: this._lang, style: this._style, currency: this._currency,
-        minimumFractionDigits: this._min, maximumFractionDigits: this._max };
-    }
-  }
-  var months = {
-    en: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
-      'October', 'November', 'December'],
-    es: ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre',
-      'octubre', 'noviembre', 'diciembre']
-  };
-  var days = {
-    en: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
-    es: ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
-  };
-  function two(n) { return (n < 10 ? '0' : '') + n; }
-  // shortcut: only the local time zone and UTC; no `dateStyle`/`timeStyle`.
-  class DateTimeFormat {
-    constructor(locales, options) {
-      this._lang = language(locales);
-      var o = this._options = Object.assign({}, options);
-      if (!o.weekday && !o.year && !o.month && !o.day && !o.hour && !o.minute) {
-        o.year = o.month = o.day = 'numeric';
-      }
-    }
-    format(value) {
-      var date = value === undefined ? new Date() : new Date(value);
-      if (isNaN(date.getTime())) throw new RangeError('Invalid time value');
-      var o = this._options, es = this._lang === 'es', utc = o.timeZone === 'UTC';
-      var get = function (name) { return date[(utc ? 'getUTC' : 'get') + name](); };
-      var year = o.year && (o.year === '2-digit' ? two(get('FullYear') % 100) : String(get('FullYear')));
-      var day = o.day && (o.day === '2-digit' ? two(get('Date')) : String(get('Date')));
-      var month = get('Month'), out = '';
-      if (o.month === 'long' || o.month === 'short') {
-        var name = months[this._lang][month];
-        if (o.month === 'short') name = name.slice(0, 3);
-        if (es) {
-          var join = o.month === 'long' ? ' de ' : ' ';
-          out = [day, name, year].filter(Boolean).join(join);
-        } else {
-          out = [name, day].filter(Boolean).join(' ');
-          if (year) out += (day ? ', ' : ' ') + year;
-        }
-      } else {
-        var number = o.month && (o.month === '2-digit' ? two(month + 1) : String(month + 1));
-        out = (es ? [day, number, year] : [number, day, year]).filter(Boolean).join('/');
-      }
-      if (o.weekday) {
-        var weekday = days[this._lang][get('Day')];
-        if (o.weekday === 'short') weekday = weekday.slice(0, 3);
-        out = out ? weekday + ', ' + out : weekday;
-      }
-      if (o.hour || o.minute) {
-        var hour = get('Hours'), twelve = o.hour12 === undefined ? !es : o.hour12;
-        var time = (twelve ? String(hour % 12 || 12) : two(hour)) + ':' + two(get('Minutes'));
-        if (o.second) time += ':' + two(get('Seconds'));
-        if (twelve) time += es ? (hour < 12 ? '\u00a0a.\u00a0m.' : '\u00a0p.\u00a0m.') : (hour < 12 ? ' AM' : ' PM');
-        out = out ? out + ', ' + time : time;
-      }
-      return out;
-    }
-    resolvedOptions() {
-      return Object.assign({ locale: this._lang, timeZone: 'UTC', calendar: 'gregory' }, this._options);
-    }
-  }
-  var accents = { 'á': 'a', 'é': 'e', 'í': 'i', 'ó': 'o', 'ú': 'u', 'ü': 'u', 'à': 'a', 'è': 'e',
-    'ì': 'i', 'ò': 'o', 'ù': 'u', 'â': 'a', 'ê': 'e', 'ô': 'o', 'ç': 'c', 'ñ': 'n\uffff' };
-  class Collator {
-    constructor(locales, options) {
-      var o = options || {};
-      this._numeric = !!o.numeric;
-      this._base = o.sensitivity === 'base' || o.sensitivity === 'accent';
-      var self = this;
-      this.compare = function (a, b) { return self._compare(String(a), String(b)); };
-    }
-    _compare(a, b) {
-      var plain = function (s) {
-        return s.toLowerCase().replace(/[^\x00-\x7f]/g, function (c) { return accents[c] || c; });
-      };
-      var order = function (x, y) { return x < y ? -1 : x > y ? 1 : 0; };
-      var x = plain(a), y = plain(b), result = 0;
-      if (this._numeric) {
-        var left = x.match(/\d+|\D+/g) || [], right = y.match(/\d+|\D+/g) || [];
-        for (var i = 0; !result && i < Math.min(left.length, right.length); i += 1) {
-          result = /^\d/.test(left[i]) && /^\d/.test(right[i])
-            ? order(Number(left[i]), Number(right[i])) : order(left[i], right[i]);
-        }
-        if (!result) result = order(left.length, right.length);
-      } else result = order(x, y);
-      if (result || this._base) return result;
-      // Lower case before upper, unaccented before accented.
-      return order(a.toLowerCase(), b.toLowerCase()) || order(b, a);
-    }
-  }
-  class PluralRules {
-    constructor(locales, options) {
-      this._lang = language(locales);
-      this._ordinal = !!options && options.type === 'ordinal';
-    }
-    select(value) {
-      var n = Number(value);
-      if (!this._ordinal) return n === 1 ? 'one' : 'other';
-      if (this._lang === 'es') return 'other';
-      var ten = n % 10, hundred = n % 100;
-      if (ten === 1 && hundred !== 11) return 'one';
-      if (ten === 2 && hundred !== 12) return 'two';
-      if (ten === 3 && hundred !== 13) return 'few';
-      return 'other';
-    }
-    resolvedOptions() { return { locale: this._lang, type: this._ordinal ? 'ordinal' : 'cardinal' }; }
-  }
-
   // ---- timers ----
   // The load runs on a virtual clock that jumps from timer to timer; a page
   // at rest follows the host's milliseconds.
@@ -1511,9 +1473,7 @@
     URL: URL, URLSearchParams: URLSearchParams, Blob: Blob, File: File, FormData: FormData,
     Headers: Headers, Request: Request, Response: Response, XMLHttpRequest: XMLHttpRequest,
     MessageChannel: MessageChannel, MessagePort: MessagePort, fetch: fetch,
-    structuredClone: structuredClone, crypto: crypto,
-    Intl: { NumberFormat: NumberFormat, DateTimeFormat: DateTimeFormat, Collator: Collator,
-      PluralRules: PluralRules }
+    structuredClone: structuredClone, crypto: crypto
   }, scheduling);
   // Names a class to `Object.prototype.toString`, and puts it on the window.
   function publish(name, value) {
@@ -1525,6 +1485,6 @@
   }
   Object.keys(classes).forEach(function (name) { publish(name, classes[name]); });
   // What dom.js builds on.
-  w.$iron_web = { dispatch: dispatch, report: report, domError: domError, has: has, publish: publish,
-    pageUrl: absolute };
+  var shared = w.$iron_web = { dispatch: dispatch, report: report, domError: domError, has: has, publish: publish,
+    pageUrl: absolute, Body: Body, local: local, inline: inline };
 })(window);

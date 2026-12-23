@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod browser;
+mod bytes;
 pub mod forms;
 pub mod gui;
 mod page_dom;

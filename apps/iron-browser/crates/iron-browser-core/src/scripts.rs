@@ -924,7 +924,7 @@ pub fn poll_page(
 }
 
 /// Bytes passed from a script as one character each.
-fn latin1_bytes(text: &str) -> Vec<u8> {
+pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
     text.chars().map(|c| c as u8).collect()
 }
 
@@ -1486,6 +1486,8 @@ fn new_page(
     dom::install(&mut engine);
     for (name, code) in [
         ("web.js", include_str!("web.js")),
+        ("web_more.js", include_str!("web_more.js")),
+        ("intl.js", include_str!("intl.js")),
         ("dom.js", include_str!("dom.js")),
         ("prelude", PRELUDE_JS),
     ] {
