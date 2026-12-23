@@ -1121,3 +1121,18 @@ fn a_nested_float_goes_beside_an_outer_one() {
     let floats = areas(html, FLOATS, ".l");
     assert_eq!((floats[1].x, floats[1].y), (100, 0));
 }
+
+#[test]
+fn the_edges_of_an_inline_box_are_not_underlined() {
+    fn walk(b: &LayoutBox) {
+        for f in b.lines.iter().flat_map(|l| &l.fragments) {
+            assert!(!f.text.is_empty() || !f.style.underline, "{f:?}");
+        }
+        b.children.iter().for_each(walk);
+    }
+    let doc = iron_html_like("<div><a href=\"x\"><div>t</div> </a></div>");
+    let sheet =
+        parse_stylesheet("div { display: block } a { padding: 0 6px; text-decoration: underline }");
+    let styles = cascade(&doc, &sheet, &[]);
+    walk(layout(&doc, &styles, 800, 600).root.as_ref().unwrap());
+}

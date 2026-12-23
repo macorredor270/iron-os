@@ -706,6 +706,8 @@ pub(super) fn layout_inline(
             } => {
                 let mut ts = text_style(style, *paint, fonts);
                 ts.background = *fill;
+                // Margins, borders and padding take no text decoration.
+                (ts.underline, ts.strike) = (false, false);
                 let edge = Edge {
                     width: *width,
                     anchor: *anchor,
