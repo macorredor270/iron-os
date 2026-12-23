@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- H11 base, first step (compile-checked only, never run): per-process uid/gid and supplementary groups with the `set*id` calls on x86-64, i386 and AArch64, `chown`, and one Unix permission check in the RAM file tree. Not done yet: set-uid on exec, execute permission on exec, restrictions on `kill`, ports below 1024 and `/proc` between users; so this is not yet a security boundary.
+
 - H9.5: the Node.js harness boots QEMU with `-cpu max`; the host Node (V8 with JIT) now runs JavaScript on IRON OS x86-64.
 - H9: `getrusage` on x86-64, i386 and AArch64.
 - H9: `socketpair(AF_UNIX, SOCK_STREAM)` on the three architectures, for child process stdio (not yet run in QEMU).
