@@ -27,7 +27,11 @@ const BUF: usize = 2048;
 const RX_BUFFERS: usize = 64;
 const MTU: usize = 1500;
 const MSS: usize = 1460;
-const RECV_WINDOW: usize = 65535;
+// shortcut: fixed 256 KiB per socket; size it from free memory if many
+// connections stall the heap.
+const RECV_WINDOW: usize = 1 << 18;
+/// Our window scale (RFC 7323): 65535 << 3 covers `RECV_WINDOW`.
+const WSCALE: u8 = 3;
 /// Maximum number of segments kept beyond `rcv_nxt`.
 const OOO_LIMIT: usize = 64;
 
@@ -443,6 +447,28 @@ fn pseudo_sum6(src: Ipv6, dst: Ipv6, next: u8, length: usize) -> u32 {
 
 /// TCP options this stack emits: MSS + SACK permitted on SYN segments, and up
 /// to two SACK blocks on pure ACKs. The result is always 4-byte aligned.
+/// The window scale option of a SYN, capped at 14 (RFC 7323).
+fn window_scale(mut options: &[u8]) -> Option<u8> {
+    while let Some((&kind, rest)) = options.split_first() {
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            options = rest;
+            continue;
+        }
+        let length = usize::from(*rest.first()?);
+        if length < 2 || length > options.len() {
+            break;
+        }
+        if kind == 3 && length == 3 {
+            return Some(options[2].min(14));
+        }
+        options = &options[length..];
+    }
+    None
+}
+
 fn tcp_options(flags: u8, blocks: &[(u32, u32)]) -> Vec<u8> {
     let mut options = Vec::new();
     if flags & 0x02 != 0 {
@@ -671,10 +697,14 @@ struct Tcp {
     /// Consecutive duplicate ACKs; the third one triggers a fast retransmit.
     dup_acks: u32,
     /// Congestion window and slow-start threshold, in bytes (RFC 5681).
-    // shortcut: no NewReno partial-ACK recovery or fast-recovery inflation;
-    // add them if lossy links show one timeout per lost segment.
+    // shortcut: no fast-recovery window inflation; add it if recovery on
+    // lossy links stalls new data.
     cwnd: usize,
     ssthresh: usize,
+    /// NewReno: `snd_nxt` when loss recovery began, until it is acknowledged.
+    recover: Option<u32>,
+    /// The peer's window scale; `None` if scaling was not negotiated.
+    peer_scale: Option<u8>,
     /// The peer advertised SACK and we may send SACK blocks.
     sack_permitted: bool,
     /// Ranges the peer reports as received, absolute sequence numbers.
@@ -1209,13 +1239,24 @@ impl Stack {
         } else {
             Vec::new()
         };
-        let options = tcp_options(flags, &blocks);
+        let mut options = tcp_options(flags, &blocks);
+        let syn = flags & 0x02 != 0;
+        // A SYN-ACK offers scaling only if the SYN did.
+        if syn && (flags & 0x10 == 0 || t.peer_scale.is_some()) {
+            options.extend_from_slice(&[1, 3, 3, WSCALE]);
+        }
+        // The window in a SYN is never scaled.
+        let shift = if syn || t.peer_scale.is_none() {
+            0
+        } else {
+            WSCALE
+        };
         let buffered = t.received.len()
             + t.out_of_order
                 .iter()
                 .map(|(_, data)| data.len())
                 .sum::<usize>();
-        let window = RECV_WINDOW.saturating_sub(buffered).min(65535) as u16;
+        let window = (RECV_WINDOW.saturating_sub(buffered) >> shift).min(65535) as u16;
         let hlen = 20 + options.len();
         let mut s = Vec::with_capacity(hlen + data.len());
         s.extend_from_slice(&lp.to_be_bytes());
@@ -1783,6 +1824,8 @@ impl Stack {
                     dup_acks: 0,
                     cwnd: 10 * MSS,
                     ssthresh: usize::MAX,
+                    recover: None,
+                    peer_scale: window_scale(&b[20..off]),
                     sack_permitted: peer_sack,
                     sacked: Vec::new(),
                     syn_acked: false,
@@ -1831,7 +1874,7 @@ impl Stack {
             if t.state == TcpState::SynReceived {
                 if flags & 0x10 != 0 && ack == t.snd_nxt {
                     t.snd_una = ack;
-                    t.snd_wnd = wnd;
+                    t.snd_wnd = wnd << t.peer_scale.unwrap_or(0);
                     t.state = TcpState::Established;
                     t.syn_acked = true;
                     t.retries = 0;
@@ -1843,6 +1886,7 @@ impl Stack {
             } else if t.state == TcpState::SynSent {
                 if flags & 0x12 == 0x12 && ack == t.snd_nxt {
                     t.sack_permitted = peer_sack;
+                    t.peer_scale = window_scale(&b[20..off]);
                     t.rcv_nxt = seq.wrapping_add(1);
                     t.snd_una = ack;
                     t.snd_wnd = wnd;
@@ -1879,7 +1923,16 @@ impl Stack {
                         t.snd_una = ack;
                         t.retries = 0;
                         t.dup_acks = 0;
-                        let grow = if t.cwnd < t.ssthresh {
+                        // A partial ACK exposes the next hole: resend it now.
+                        match t.recover {
+                            Some(end) if (ack.wrapping_sub(end) as i32) < 0 => {
+                                fast_retransmit = true;
+                            }
+                            _ => t.recover = None,
+                        }
+                        let grow = if t.recover.is_some() {
+                            0
+                        } else if t.cwnd < t.ssthresh {
                             (acked as usize).min(MSS)
                         } else {
                             (MSS * MSS / t.cwnd).max(1)
@@ -1897,10 +1950,11 @@ impl Stack {
                         fast_retransmit = true;
                         t.ssthresh = (in_flight as usize / 2).max(2 * MSS);
                         t.cwnd = t.ssthresh;
+                        t.recover = Some(t.snd_nxt);
                     } else {
                         t.dup_acks = 0;
                     }
-                    t.snd_wnd = wnd;
+                    t.snd_wnd = wnd << t.peer_scale.unwrap_or(0);
                     // A peer that answers zero-window probes is alive: keep
                     // probing instead of timing the connection out.
                     if wnd == 0 {
@@ -2046,6 +2100,7 @@ impl Stack {
             let una = t.snd_una;
             t.ssthresh = (t.unacked.len() / 2).max(2 * MSS);
             t.cwnd = MSS;
+            t.recover = None;
             if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
                 let flags = if t.state == TcpState::SynSent {
                     0x02
@@ -2637,6 +2692,8 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
             dup_acks: 0,
             cwnd: 10 * MSS,
             ssthresh: usize::MAX,
+            recover: None,
+            peer_scale: None,
             sack_permitted: false,
             sacked: Vec::new(),
             syn_acked: false,
@@ -3098,6 +3155,8 @@ mod tests {
             dup_acks: 0,
             cwnd: 10 * MSS,
             ssthresh: usize::MAX,
+            recover: None,
+            peer_scale: None,
             sack_permitted: false,
             sacked: Vec::new(),
             syn_acked: true,
@@ -3130,6 +3189,13 @@ mod tests {
         assert_eq!(received(&t), b"helloworld");
         assert_eq!(t.rcv_nxt, 110);
         assert!(t.out_of_order.is_empty());
+    }
+
+    #[test]
+    fn window_scale_option() {
+        assert_eq!(window_scale(&[2, 4, 5, 0xb4, 1, 3, 3, 7]), Some(7));
+        assert_eq!(window_scale(&[3, 3, 200]), Some(14));
+        assert_eq!(window_scale(&[3, 3]), None);
     }
 
     #[test]
