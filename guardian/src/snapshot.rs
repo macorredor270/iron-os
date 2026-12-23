@@ -257,6 +257,7 @@ fn verify(slot: u64) -> Result<Header> {
 /// The store must not overlap the protected kernels.
 fn check_store() -> Result<()> {
     let zone = store::read_table(ZONE_LBA, ZONE_MAGIC)?;
+    store::check_layout(&zone)?;
     let overlaps =
         |entry: &store::Entry| entry.lba + (entry.bytes as u64).div_ceil(512) > ZONE_LBA + STORE;
     if zone.iter().any(overlaps) {

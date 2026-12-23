@@ -117,10 +117,24 @@ pub fn find<'a>(entries: &'a [Entry], name: &str) -> Option<&'a Entry> {
     entries.iter().find(|entry| entry.name == name)
 }
 
+/// A disk installed with another slot size has its kernels, and so its snapshot
+/// store, elsewhere: nothing here may write to it.
+pub fn check_layout(zone: &[Entry]) -> Result<(), &'static str> {
+    let in_place = |(slot, entry): (usize, &Entry)| {
+        entry.lba == ZONE_LBA + FIRST_SLOT + slot as u64 * SLOT_SECTORS
+    };
+    if zone.iter().enumerate().all(in_place) {
+        Ok(())
+    } else {
+        Err("disk installed with an older layout: reinstall it")
+    }
+}
+
 /// Copies every protected entry back into the system area and rewrites the
 /// system table. Existing system entries with other names are kept.
 pub fn restore_system() -> Result<usize, &'static str> {
     let zone = read_table(ZONE_LBA, ZONE_MAGIC)?;
+    check_layout(&zone)?;
     let mut system = read_table(SYSTEM_LBA, SYSTEM_MAGIC).unwrap_or_default();
     let mut restored = 0;
     for (slot, protected) in zone.iter().enumerate() {
