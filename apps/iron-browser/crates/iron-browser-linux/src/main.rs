@@ -114,7 +114,24 @@ fn main() -> ExitCode {
         };
         let mut loader = LinuxLoader::new(None);
         let start = std::time::Instant::now();
-        let mut gui = core::gui::Gui::new(1024, 720, &address_of(address), &mut loader);
+        // Then, optionally, WIDTHxHEIGHT and letters pressed with Ctrl.
+        let size = args.get(i + 3).and_then(|s| s.split_once('x'));
+        let (w, h) = size.map_or((1024, 720), |(w, h)| {
+            (w.parse().unwrap_or(1024), h.parse().unwrap_or(720))
+        });
+        let mut gui = core::gui::Gui::new(w, h, &address_of(address), &mut loader);
+        for key in args.iter().skip(i + 4).filter(|k| !k.starts_with('-')) {
+            let command = key
+                .chars()
+                .next()
+                .and_then(|c| core::tabs::Shortcut::with_ctrl(c, c.is_uppercase()));
+            let event = match command {
+                _ if key == "menu" => core::gui::Event::Shortcut(core::tabs::Shortcut::Menu),
+                Some(command) => core::gui::Event::Shortcut(command),
+                None => continue,
+            };
+            gui.handle(event, &mut loader);
+        }
         let frame = gui.frame();
         if let Err(e) = std::fs::write(out, frame.to_png()) {
             return fail(&format!("{out}: {e}"));
@@ -284,6 +301,13 @@ fn address_of(arg: &str) -> String {
     }
 }
 
+fn settings_path() -> Option<std::path::PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
+    Some(config.join("iron-browser/settings"))
+}
+
 /// Files from the file system and web pages through `iron-net`.
 struct LinuxLoader {
     client: Option<iron_net::http::Client<net::LinuxNet>>,
@@ -291,6 +315,8 @@ struct LinuxLoader {
     fetches: iron_net::http::Batch<net::Tcp>,
     /// The URL the client is partitioned for.
     top: String,
+    /// The bits of the active tab in every request id.
+    scope: u32,
     /// Terminal row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
@@ -361,6 +387,7 @@ impl LinuxLoader {
     fn new(status_row: Option<usize>) -> Self {
         Self {
             client: None,
+            scope: 0,
             status_row,
             sockets: Vec::new(),
             fetches: Default::default(),
@@ -391,6 +418,41 @@ fn fetched(r: iron_net::http::Response) -> Result<browser::Fetched, String> {
 }
 
 impl Loader for LinuxLoader {
+    fn scope(&mut self, tab: u32) -> bool {
+        // Engines number their requests from 0; the tab goes above them.
+        self.scope = tab << 20;
+        true
+    }
+
+    fn stored(&mut self) -> Option<String> {
+        std::fs::read_to_string(settings_path()?).ok()
+    }
+
+    fn store(&mut self, text: &str) {
+        let Some(path) = settings_path() else {
+            return;
+        };
+        // Written apart and renamed, so that a crash loses nothing.
+        let new = path.with_extension("new");
+        let saved = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&new, text))
+            .and_then(|()| std::fs::rename(&new, &path));
+        if let Err(e) = saved {
+            eprintln!("iron-browser: {}: {e}", path.display());
+        }
+    }
+
+    fn has_cookies(&mut self) -> bool {
+        true
+    }
+
+    fn clear_cookies(&mut self) {
+        let client = self.client.get_or_insert_with(net::client);
+        client.cookies = Default::default();
+    }
+
     fn list(&mut self, path: &str) -> Option<Vec<core::browser::DirEntry>> {
         let entries = std::fs::read_dir(path).ok()?;
         Some(
@@ -460,7 +522,7 @@ impl Loader for LinuxLoader {
             Err(e) => return Some(Err(e)),
         };
         let client = self.client.get_or_insert_with(net::client);
-        self.fetches.start(client, id, parsed, None);
+        self.fetches.start(client, id ^ self.scope, parsed, None);
         None
     }
 
@@ -481,16 +543,22 @@ impl Loader for LinuxLoader {
             post.body.clone(),
             post.headers.clone(),
         );
-        self.fetches.start(client, id, parsed, Some(post));
+        self.fetches
+            .start(client, id ^ self.scope, parsed, Some(post));
         None
     }
 
     fn poll_fetch(&mut self, id: u32) -> Option<Result<browser::Fetched, String>> {
         let client = self.client.as_mut()?;
-        Some(self.fetches.poll(client, id)?.and_then(fetched))
+        Some(
+            self.fetches
+                .poll(client, id ^ self.scope)?
+                .and_then(fetched),
+        )
     }
 
     fn cancel(&mut self, id: u32) {
+        let id = id ^ self.scope;
         self.fetches.cancel(id);
         if let Some(client) = &mut self.client {
             for (_, socket) in self.sockets.iter_mut().filter(|s| s.0 == id) {
@@ -680,7 +748,26 @@ fn key_of(keysym: u32, state: u16) -> Option<browser::Key> {
     })
 }
 
-/// Graphical browser in an X11 window (B2).
+/// The command of a key with Ctrl or Alt, and F5 and F10.
+fn shortcut_of(sym: u32, state: u16) -> Option<core::tabs::Shortcut> {
+    use core::tabs::Shortcut;
+    let (shift, ctrl, alt) = (state & 1 != 0, state & 4 != 0, state & 8 != 0);
+    match sym {
+        0xff09 | 0xfe20 if ctrl => Some(if shift || sym == 0xfe20 {
+            Shortcut::PrevTab
+        } else {
+            Shortcut::NextTab
+        }),
+        0xff51 if alt => Some(Shortcut::Back),
+        0xff53 if alt => Some(Shortcut::Forward),
+        0xff50 if alt => Some(Shortcut::Home),
+        0xffc2 => Some(Shortcut::Reload),
+        0xffc7 => Some(Shortcut::Menu),
+        _ if ctrl => Shortcut::with_ctrl(char::from_u32(sym)?, shift),
+        _ => None,
+    }
+}
+
 /// Runs of rows that differ between `old` (empty: nothing shown) and `new`.
 fn changed_rows(old: &[u32], new: &[u32], w: usize, h: usize) -> Vec<(usize, usize)> {
     let differs = |y: usize| old.is_empty() || old[y * w..(y + 1) * w] != new[y * w..(y + 1) * w];
@@ -700,6 +787,7 @@ fn changed_rows(old: &[u32], new: &[u32], w: usize, h: usize) -> Vec<(usize, usi
     runs
 }
 
+/// Graphical browser in an X11 window (B2).
 fn run_window(target: &str) -> ExitCode {
     use core::gui::{Event, Gui};
     let mut display = match x11::Display::open() {
@@ -712,6 +800,7 @@ fn run_window(target: &str) -> ExitCode {
     }
     let mut loader = LinuxLoader::new(None);
     let mut gui = Gui::new(w, h, target, &mut loader);
+    gui.releases = true;
     let mut pixels: Vec<u32> = Vec::new();
     // What the window shows (to send only the rows that change).
     let mut on_screen: Vec<u32> = Vec::new();
@@ -748,11 +837,17 @@ fn run_window(target: &str) -> ExitCode {
                 }
                 x11::XEvent::Motion(x, y) => Some(Event::Move(x, y)),
                 x11::XEvent::Button(1, x, y) => Some(Event::Click(x, y)),
+                x11::XEvent::Button(2, x, y) => Some(Event::Middle(x, y)),
+                x11::XEvent::Button(3, x, y) => Some(Event::Context(x, y)),
+                x11::XEvent::Release(1) => Some(Event::Release),
+                x11::XEvent::Release(_) => None,
                 x11::XEvent::Button(4, _, _) => Some(Event::Wheel(-1)),
                 x11::XEvent::Button(5, _, _) => Some(Event::Wheel(1)),
                 x11::XEvent::Button(8, _, _) => Some(Event::Key(browser::Key::Backspace)),
                 x11::XEvent::Button(..) => None,
-                x11::XEvent::Key(sym, state) => key_of(sym, state).map(Event::Key),
+                x11::XEvent::Key(sym, state) => shortcut_of(sym, state)
+                    .map(Event::Shortcut)
+                    .or_else(|| key_of(sym, state).map(Event::Key)),
             };
             if let Some(ev) = ev {
                 let generation = gui.browser.generation;

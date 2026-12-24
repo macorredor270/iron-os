@@ -195,9 +195,56 @@ pub enum Align {
     Center,
 }
 
+/// How lines are broken and drawn under, over and behind text. All inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextExtras {
+    /// `overflow-wrap`: 0 between words only, 1 `break-word`, 2 `anywhere`,
+    /// which also counts for min-content.
+    pub wrap: u8,
+    /// `word-break`, on the same scale (`break-all` is 2).
+    pub word_break: u8,
+    /// `text-wrap: balance`.
+    pub balance: bool,
+    /// `text-decoration-color`; `None` is the text's.
+    pub line_color: Option<Color>,
+    pub line_style: LineStyle,
+    /// `text-decoration-thickness` in pixels; 0 is the font's.
+    pub thickness: i16,
+    /// `text-underline-offset` in pixels.
+    pub offset: i16,
+    /// `text-shadow`: offset and color.
+    // shortcut: the first shadow only, without its blur.
+    pub shadow: Option<(i32, i32, Color)>,
+}
+
+impl TextExtras {
+    pub const NONE: Self = Self {
+        wrap: 0,
+        word_break: 0,
+        balance: false,
+        line_color: None,
+        line_style: LineStyle::Solid,
+        thickness: 0,
+        offset: 0,
+        shadow: None,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineStyle {
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
+}
+
 /// Flex container properties (`display: flex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flex {
+    /// `align-items: baseline`: in a row, first baselines line up.
+    // shortcut: `align-self: baseline` alone is taken as `start`.
+    pub baseline: bool,
     /// `flex-direction: column | column-reverse`.
     pub column: bool,
     /// `row-reverse` / `column-reverse`.
@@ -218,6 +265,7 @@ pub struct Flex {
 
 impl Flex {
     pub const INITIAL: Flex = Flex {
+        baseline: false,
         column: false,
         reverse: false,
         wrap: false,
@@ -330,6 +378,11 @@ pub struct ComputedStyle {
     pub stroke: SvgPaint,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
+    pub text_extras: TextExtras,
+    /// `line-clamp`: lines a block keeps; 0 keeps all.
+    pub line_clamp: u8,
+    /// `column-count` and `column-width` in pixels; 0 is `auto`.
+    pub columns: (u8, i32),
     /// top, right, bottom, left.
     pub margin: [Length; 4],
     pub padding: [Length; 4],
@@ -443,6 +496,8 @@ pub struct ComputedStyle {
     pub clips: bool,
     /// The same across: `overflow-x` other than `visible`.
     pub clips_x: bool,
+    /// `overflow-y: auto | scroll`: layout cuts the box if it is small.
+    pub scrolls: bool,
     /// `clip` or `clip-path` leaves nothing to see (text for screen readers).
     pub clipped_away: bool,
     pub container: Container,
@@ -514,6 +569,9 @@ impl ComputedStyle {
         stroke: SvgPaint::Unset,
         text_align: TextAlign::Left,
         white_space: WhiteSpace::Normal,
+        text_extras: TextExtras::NONE,
+        line_clamp: 0,
+        columns: (0, 0),
         margin: [Length::Px(0); 4],
         padding: [Length::Px(0); 4],
         border: [BORDER_NONE; 4],
@@ -577,6 +635,7 @@ impl ComputedStyle {
         opacity: 255,
         clips: false,
         clips_x: false,
+        scrolls: false,
         clipped_away: false,
         container: Container::None,
         container_names: None,
@@ -610,6 +669,7 @@ impl ComputedStyle {
             stroke: parent.stroke,
             text_align: parent.text_align,
             white_space: parent.white_space,
+            text_extras: parent.text_extras,
             list_style: parent.list_style,
             accent: parent.accent,
             border_collapse: parent.border_collapse,

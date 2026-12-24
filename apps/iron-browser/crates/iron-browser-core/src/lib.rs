@@ -21,6 +21,8 @@ pub mod forms;
 pub mod gui;
 mod page_dom;
 pub mod scripts;
+pub mod settings;
+pub mod tabs;
 pub mod text;
 pub mod websocket;
 
@@ -43,7 +45,7 @@ pub const SELF_TEST_ADDRESS: &str = "iron://self-test";
 pub const SELF_TEST_VIEWPORT: (i32, i32) = (640, 480);
 /// FNV-1a 64 of the self-test framebuffer (chrome + page), fixed by the
 /// `self_test_is_stable` test. Any rendering change must update it.
-pub const SELF_TEST_CHECKSUM: u64 = 0x58c5_d8b8_1d96_61e5;
+pub const SELF_TEST_CHECKSUM: u64 = 0x675a_808c_51ce_ce5f;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -217,7 +219,11 @@ fn compose(
             address: &options.address,
             typing: false,
             can_go_back: false,
+            can_go_forward: false,
             hover: gui::Hover::Nothing,
+            light: false,
+            selected: false,
+            star: None,
         };
         display_list.extend(chrome_items(w, &bar));
     }
@@ -389,7 +395,11 @@ mod tests {
                 address,
                 typing: false,
                 can_go_back: false,
+                can_go_forward: false,
                 hover: gui::Hover::Nothing,
+                light: false,
+                selected: false,
+                star: None,
             };
             let texts = chrome_items(400, &bar).into_iter().filter_map(|i| match i {
                 DisplayItem::Text { text, .. } => Some(text),
@@ -403,7 +413,7 @@ mod tests {
         assert!(long[0].starts_with("iron://una") && long[0].ends_with('…'));
         let page = render(b"<p>x</p>", &Options::new(400, 100, "iron://x")).unwrap();
         assert_eq!(page.canvas.height, 144);
-        assert_eq!(page.canvas.pixel(0, 0), [0x17, 0x1a, 0x21]);
+        assert_eq!(page.canvas.pixel(0, 0), [0x18, 0x1b, 0x21]);
     }
 
     #[test]

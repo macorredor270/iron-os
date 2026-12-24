@@ -34,8 +34,8 @@ use core::cell::{Cell, RefCell};
 pub use iron_css::{
     Align, BackgroundImage, BackgroundLayer, BackgroundSize, Blend, BoxShadow, ClipPath, Color,
     ComputedStyle, Display, Effects, Filter, Gradient, GridTrack, Justify, Layers, Length,
-    ListStyle, MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign, TextTransform,
-    VerticalAlign, WhiteSpace, restyle,
+    LineStyle, ListStyle, MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign,
+    TextExtras, TextTransform, VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 pub use iron_font::{FontBook, FontSet};
@@ -156,6 +156,7 @@ pub struct TextStyle {
     pub bold: bool,
     pub underline: bool,
     pub strike: bool,
+    pub extras: TextExtras,
     /// `object-fit` of the image fragment this style belongs to.
     pub object_fit: ObjectFit,
     pub object_position: [Length; 2],
@@ -533,6 +534,15 @@ fn flat_children(ctx: &Ctx<'_>, node: NodeId) -> Vec<Flat> {
         out.push(Flat::Pseudo(owner, true));
     }
     let mut out = Vec::new();
+    // A closed `<details>` shows its summary and nothing else.
+    let tag = |n| ctx.doc.element(n).map(|e| e.tag.as_str());
+    let closed = ctx.doc.element(node);
+    if closed.is_some_and(|e| e.tag == "details" && e.attr("open").is_none()) {
+        let summary = ctx.doc.children(node).iter().copied();
+        let summary = summary.filter(|&c| tag(c) == Some("summary")).take(1);
+        out.extend(summary.map(|c| Flat::Node(c, node)));
+        return out;
+    }
     // Drawings are not text: one that did not load shows nothing.
     if ctx.doc.element(node).is_none_or(|e| e.tag != "svg") {
         walk(ctx, node, 0, &mut out);
@@ -1278,6 +1288,101 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
     }
 }
 
+/// The number, width and gap of the columns `width` holds, when there are some.
+fn column_boxes(style: &ComputedStyle, width: i32) -> Option<(i32, i32, i32)> {
+    let (count, ideal) = style.columns;
+    if count == 0 && ideal == 0 {
+        return None;
+    }
+    // shortcut: a zero `column-gap` is taken as `normal`, one em.
+    let gap = match style.flex.gap[1] {
+        Length::Px(0) => style.font_size,
+        gap => gap.resolve(width).unwrap_or(0),
+    };
+    let fit = match ideal {
+        0 => i32::from(count),
+        _ => (width.saturating_add(gap) / ideal.saturating_add(gap).max(1)).max(1),
+    };
+    let n = if count == 0 {
+        fit
+    } else {
+        fit.min(count.into())
+    };
+    let room = width.saturating_sub(gap.saturating_mul(n - 1));
+    Some((n, (room / n).max(1), gap))
+}
+
+/// Moves what `b` holds, laid out as one column, into `count` columns `step`
+/// apart, and returns the height they take.
+// shortcut: whole lines, or whole child blocks, move; a lone wrapper is
+// looked into. No `column-span` or rules between columns.
+fn flow_columns(b: &mut LayoutBox, count: i32, step: i32) -> i32 {
+    let top_of_content = b.content.y;
+    if b.lines.is_empty()
+        && let [only] = b.children.as_mut_slice()
+    {
+        only.content.h = flow_columns(only, count, step);
+        let area = only.margin_box();
+        return area.y + area.h - top_of_content;
+    }
+    let spans: Vec<(i32, i32)> = match b.children.is_empty() {
+        true => b.lines.iter().map(|l| (l.rect.y, l.rect.h)).collect(),
+        false => b
+            .children
+            .iter()
+            .map(|c| (c.margin_box().y, c.margin_box().h))
+            .collect(),
+    };
+    let Some(&(top, _)) = spans.first() else {
+        return b.content.h;
+    };
+    // The column and upward shift of each piece when columns are `tall`.
+    let places = |tall: i32| {
+        let (mut column, mut start) = (0, top);
+        spans
+            .iter()
+            .map(|&(y, h)| {
+                if y + h - start > tall && y > start {
+                    (column, start) = (column + 1, y);
+                }
+                (column, top - start)
+            })
+            .collect::<Vec<(i32, i32)>>()
+    };
+    let total = spans.iter().map(|&(y, h)| y + h - top).max().unwrap_or(0);
+    let mut tall = (total / count).max(1);
+    while places(tall).last().is_some_and(|p| p.0 >= count) {
+        tall += (tall / 16).max(1);
+    }
+    let mut bottom = top;
+    for (i, (column, dy)) in places(tall).into_iter().enumerate() {
+        let dx = column * step;
+        bottom = bottom.max(spans[i].0 + dy + spans[i].1);
+        if let Some(child) = b.children.get_mut(i) {
+            translate(child, dx, dy);
+        } else {
+            let line = &mut b.lines[i];
+            line.rect.x += dx;
+            line.rect.y += dy;
+            for f in &mut line.fragments {
+                f.rect.x += dx;
+                f.rect.y += dy;
+            }
+        }
+    }
+    bottom - top_of_content
+}
+
+/// Ends the last line `line-clamp` keeps with `...`.
+fn clamp_mark(line: &mut LineBox, width: i32) {
+    let Some(f) = line.fragments.iter_mut().rfind(|f| f.image.is_none()) else {
+        return;
+    };
+    f.text.push_str("...");
+    f.rect.w = f.style.width(&f.text);
+    ellipsize(line, width);
+}
+
 /// Cuts a line that passes `right` and ends it with `...`.
 fn ellipsize(line: &mut LineBox, right: i32) {
     let fits = |f: &TextFragment| f.rect.x.saturating_add(f.rect.w) <= right;
@@ -1575,6 +1680,7 @@ fn layout_fresh(
                 style: TextStyle {
                     underline: false,
                     strike: false,
+                    extras: TextExtras::NONE,
                     ..text_style(&style, paint, ctx.fonts)
                 },
                 image: Some(el),
@@ -1594,6 +1700,8 @@ fn layout_fresh(
         };
         return lb;
     }
+    let columns = column_boxes(&style, width);
+    let width = columns.map_or(width, |(_, column, _)| column);
     let grid_root = match content {
         BlockContent::Element(el) if style.grid_container && depth < MAX_BLOCK_DEPTH => Some(el),
         _ => None,
@@ -1625,8 +1733,31 @@ fn layout_fresh(
     } else if let Some(el) = flex_root {
         layout_flex(ctx, el, &mut lb, depth)
     } else if let Some(items) = inline_items {
-        let (mut lines, h, mut boxes, anchors, floats) =
-            layout_inline(ctx, items, &style, (cx, cy), width, depth);
+        let mut laid = layout_inline(ctx, items, &style, (cx, cy), width, depth);
+        // Text alone: trying again must not lay out boxes, floats or
+        // positioned content once per width.
+        let plain = laid.2.is_empty() && laid.3.is_empty() && laid.4.is_empty();
+        if style.text_extras.balance && plain && (2..=6).contains(&laid.0.len()) {
+            // The narrowest width that keeps as many lines.
+            let (mut lo, mut hi) = (width / 2, width);
+            while hi - lo > 4 {
+                let mid = (lo + hi) / 2;
+                let trial = layout_inline(ctx, items, &style, (cx, cy), mid, depth);
+                if trial.0.len() > laid.0.len() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            laid = layout_inline(ctx, items, &style, (cx, cy), hi, depth);
+        }
+        let (mut lines, mut h, mut boxes, anchors, floats) = laid;
+        let clamp = usize::from(style.line_clamp);
+        if clamp > 0 && lines.len() > clamp {
+            h = lines[clamp].rect.y;
+            lines.truncate(clamp);
+            clamp_mark(&mut lines[clamp - 1], width);
+        }
         for line in &mut lines {
             line.rect.x += cx;
             line.rect.y += cy;
@@ -1817,6 +1948,12 @@ fn layout_fresh(
             cursor + prev_margin - cy
         }
     };
+    let auto_height = match columns {
+        Some((count, column, gap)) if grid_root.is_none() && flex_root.is_none() => {
+            flow_columns(&mut lb, count, column + gap)
+        }
+        _ => auto_height,
+    };
     let auto_height = match floats_bottom(&ctx.floats.borrow(), 3) {
         Some(bottom) if contains_floats(ctx, node, &style) => auto_height.max(bottom - cy),
         _ => auto_height,
@@ -1842,6 +1979,13 @@ fn layout_fresh(
         _ => auto_height.max(0),
     };
     lb.content.h = limit(&style, 1, height, cb);
+    // A small box that scrolls is cut to its size. One half a screen tall or
+    // more is shown in full, so that the page's scroll still reaches all of it.
+    // shortcut: until the browser scrolls boxes (`Layout::scroll_box`), when
+    // every scrolling box can be cut.
+    if style.scrolls && lb.content.h < ctx.viewport.1 / 2 {
+        lb.style = restyle(&lb.style, |new| new.clips = true);
+    }
     // Single-line controls centre their content, like browsers do.
     if control.is_some_and(|e| matches!(e.tag.as_str(), "input" | "button" | "select"))
         && !style.flex_container
@@ -2005,6 +2149,7 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
     let style = TextStyle {
         underline: false,
         strike: false,
+        extras: TextExtras::NONE,
         line_height: None,
         ..text_style(&lb.style, InlinePaint::NONE, ctx.fonts)
     };
@@ -2166,7 +2311,11 @@ impl Layout {
                     recolor(b, style.color);
                 }
                 translate(b, dx, dy);
+                let cut = b.style.scrolls && b.style.clips && style.scrolls;
                 b.style = Rc::clone(style);
+                if cut {
+                    b.style = restyle(style, |new| new.clips = true);
+                }
                 true
             }
             _ => false,

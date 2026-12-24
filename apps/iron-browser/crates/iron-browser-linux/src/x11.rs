@@ -75,6 +75,7 @@ pub enum XEvent {
     /// keysym and modifier state.
     Key(u32, u16),
     Button(u8, i32, i32),
+    Release(u8),
     Motion(i32, i32),
     Expose,
     Configure(i32, i32),
@@ -406,7 +407,7 @@ impl Display {
     pub fn create_window(&mut self, title: &str, w: u16, h: u16) -> Result<(), String> {
         self.window = self.id();
         // Event mask: KeyPress | ButtonPress | PointerMotion | Exposure | StructureNotify.
-        let mask = 0x1 | 0x4 | 0x40 | 0x8000 | 0x20000;
+        let mask = 0x1 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000;
         let req = Req::new(1, self.depth)
             .u32(self.window)
             .u32(self.root)
@@ -530,6 +531,7 @@ impl Display {
         match p[0] & 0x7f {
             2 => Some(XEvent::Key(self.keysym(p[1], u16le(p, 28)), u16le(p, 28))),
             4 => Some(XEvent::Button(p[1], i16le(24), i16le(26))),
+            5 => Some(XEvent::Release(p[1])),
             6 => Some(XEvent::Motion(i16le(24), i16le(26))),
             12 if u16le(p, 16) == 0 => Some(XEvent::Expose),
             22 => Some(XEvent::Configure(u16le(p, 20) as i32, u16le(p, 22) as i32)),
