@@ -186,7 +186,7 @@ impl Compiler {
             let_slots: Vec::new(),
             has_fields: false,
             evals: Vec::new(),
-            stack: crate::stack_mark(),
+            stack: crate::stack_floor(crate::MAX_NEST_BYTES),
             super_call: false,
             in_field: false,
             eval: false,
@@ -208,8 +208,9 @@ impl Compiler {
         Compiler::compile_with(&program, module.imports, true)
     }
 
-    pub fn compile_program(program: &Program) -> Result<Chunk, JsError> {
-        Compiler::compile_with(program, BTreeMap::new(), has_use_strict(&program.body))
+    pub fn compile_program(program: &Program, stack: usize) -> Result<Chunk, JsError> {
+        let strict = has_use_strict(&program.body);
+        Compiler::compile_in(program, BTreeMap::new(), strict, None, None, stack)
     }
 
     /// The names eval code declares with `var` or a function.
@@ -248,7 +249,8 @@ impl Compiler {
             BTreeMap::new(),
             strict,
             scope,
-            Some((stack, outer_vars)),
+            Some(outer_vars),
+            stack,
         )
     }
 
@@ -257,7 +259,8 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
     ) -> Result<Chunk, JsError> {
-        Compiler::compile_in(program, imports, strict, None, None)
+        let floor = crate::stack_floor(crate::MAX_NEST_BYTES);
+        Compiler::compile_in(program, imports, strict, None, None, floor)
     }
 
     fn compile_in(
@@ -265,9 +268,11 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
         scope: Option<&str>,
-        eval_stack: Option<(usize, bool)>,
+        eval_vars: Option<bool>,
+        stack: usize,
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
+        compiler.stack = stack;
         compiler.imports = imports;
         compiler.source = program.source.clone();
         compiler.evals = program.evals.clone();
@@ -286,9 +291,9 @@ impl Compiler {
         hoisted.sort_unstable();
         compiler.scopes[0].names.insert(String::from("this"), 0);
         let mut declared = hoisted.split_off(1);
-        if !(eval_stack.is_some() && strict) {
+        if !(eval_vars.is_some() && strict) {
             // A function's `eval` has declared them already, see `var_names_of`.
-            let outer_vars = eval_stack.is_some_and(|eval| eval.1);
+            let outer_vars = eval_vars == Some(true);
             for (_, name) in declared.drain(..) {
                 if !outer_vars {
                     let index = compiler.chunk.string(&name);
@@ -303,8 +308,7 @@ impl Compiler {
             compiler.enter_with(true);
         }
         // Eval code keeps what it declares to itself: `let`, and all if strict.
-        compiler.eval = eval_stack.is_some();
-        compiler.stack = eval_stack.map_or(compiler.stack, |eval| eval.0);
+        compiler.eval = eval_vars.is_some();
         for (slot, name) in declared {
             compiler.eval_own.insert(name.clone());
             compiler.scopes[0].names.insert(name, slot);
@@ -2157,7 +2161,7 @@ impl Compiler {
     // ------------------------------------------------------------- expressions
 
     fn descend(&self) -> Result<(), JsError> {
-        if self.stack.abs_diff(crate::stack_mark()) > crate::MAX_NEST_BYTES {
+        if crate::stack_mark() < self.stack {
             return Err(JsError::new(crate::TOO_DEEP, 0, 0));
         }
         Ok(())

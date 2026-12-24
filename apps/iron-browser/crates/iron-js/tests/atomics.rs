@@ -173,3 +173,23 @@ fn sort_writes_elements_only_and_resolvers_take_one_argument() {
     );
     assert_eq!(out, "123,1");
 }
+
+#[test]
+fn typed_fields_are_prototype_getters() {
+    let out = text(
+        "var t = new Uint16Array(4), v = new DataView(t.buffer, 2);
+         Object.defineProperty(t, 'length', { value: 9, configurable: true });
+         var own = t.length; delete t.length; t.set({ length: 2, 0: 5, 1: 6 }, 1);
+         [own, t.length, t.byteLength, v.byteLength, v.byteOffset, t.hasOwnProperty('buffer'), t.join('')].join()",
+    );
+    assert_eq!(out, "9,4,8,6,2,false,0560");
+}
+
+#[test]
+fn time_strings_carry_no_date() {
+    let out = text(
+        "var t = new Temporal.PlainTime(12, 34);
+         [t.equals('1976-11-18T12:34'), t.since('12:34[u-ca=iso8601]').toString()].join()",
+    );
+    assert_eq!(out, "true,PT0S");
+}

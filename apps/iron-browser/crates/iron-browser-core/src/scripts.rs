@@ -1778,6 +1778,10 @@ fn new_page(
     let mut engine = Engine::new(Limits {
         max_steps: 1_000_000_000,
         max_memory: 3_000_000,
+        stack_bytes: loader
+            .as_ref()
+            .and_then(|loader| loader.stack_bytes())
+            .unwrap_or(Limits::default().stack_bytes),
     });
     if let Some(clock) = loader.as_ref().and_then(|loader| loader.wall_clock()) {
         engine.set_clock(clock);
