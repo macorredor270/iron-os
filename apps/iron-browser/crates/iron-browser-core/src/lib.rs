@@ -157,10 +157,14 @@ pub(crate) fn lay_out(
         reduced_motion: false,
     };
     let mut passes = 0;
+    let mut cache = iron_css::RuleCache::default();
+    let mut last = None;
     loop {
-        let styles = first
-            .take()
-            .unwrap_or_else(|| iron_css::cascade_sized(dom, ua, author, &env, known));
+        // Later passes restyle only under containers that changed size.
+        let styles = first.take().unwrap_or_else(|| {
+            let previous = last.as_ref().map(|styles| (dom, styles));
+            iron_css::cascade_after(dom, ua, author, &env, known, previous, &mut cache)
+        });
         let face = iron_layout::Face::Sans;
         let layout = iron_layout::layout_fonts(dom, &styles, (width, height), images, face, fonts);
         let mut found = BTreeMap::new();
@@ -175,6 +179,7 @@ pub(crate) fn lay_out(
         if settled {
             return (styles, layout);
         }
+        last = Some(styles);
     }
 }
 
