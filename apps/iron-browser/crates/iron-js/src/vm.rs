@@ -2968,7 +2968,22 @@ impl Engine {
         else {
             return Err(type_error("not a function"));
         };
-        let (proto, parent, home) = (proto.clone(), env.clone(), *home);
+        let (mut proto, parent, home) = (proto.clone(), env.clone(), *home);
+        if let Some(lazy) = &proto.lazy {
+            let full = match lazy.compiled.get() {
+                Some(full) => full.clone(),
+                None => {
+                    let stack = self.stack_base();
+                    let full = crate::compiler::Compiler::compile_deferred(&proto, lazy, stack)
+                        .map_err(Unwind::Error)?;
+                    lazy.compiled.get_or_init(|| Rc::new(full)).clone()
+                }
+            };
+            if let Some(Object::Function { proto, .. }) = self.heap.get_mut(id) {
+                *proto = full.clone();
+            }
+            proto = full;
+        }
         let chunk = proto.chunk.clone();
         self.charge(CALL_COST)?;
         let mut spare = self.spare.pop();
