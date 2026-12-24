@@ -752,6 +752,9 @@ fn color(s: &str, current: [u8; 3]) -> Option<[u8; 3]> {
     if let Some(c) = hex(&s).or_else(|| named(&s)) {
         return Some(c);
     }
+    if let Some(inner) = s.strip_prefix("hsl(").or_else(|| s.strip_prefix("hsla(")) {
+        return hsl(inner);
+    }
     let inner = s.strip_prefix("rgb(").or_else(|| s.strip_prefix("rgba("))?;
     let parts: Vec<&str> = inner
         .trim_end_matches(')')
@@ -769,6 +772,29 @@ fn color(s: &str, current: [u8; 3]) -> Option<[u8; 3]> {
         }
     };
     Some([ch(parts[0])?, ch(parts[1])?, ch(parts[2])?])
+}
+
+/// The inside of `hsl()`, its alpha ignored as in `rgb()`.
+fn hsl(inner: &str) -> Option<[u8; 3]> {
+    let mut parts = inner
+        .trim_end_matches(')')
+        .split([',', ' '])
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.trim_end_matches("deg")
+                .trim_end_matches('%')
+                .parse::<f64>()
+        });
+    let mut next = || parts.next()?.ok();
+    let (h, sat, light) = (next()?, next()? / 100.0, next()? / 100.0);
+    let (sat, light) = (sat.clamp(0.0, 1.0), light.clamp(0.0, 1.0));
+    let a = sat * light.min(1.0 - light);
+    let channel = |n: f64| {
+        let k = ((n + h / 30.0) % 12.0 + 12.0) % 12.0;
+        let c = light - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+        (c * 255.0 + 0.5) as u8
+    };
+    Some([channel(0.0), channel(8.0), channel(4.0)])
 }
 
 /// Gradients and other painted servers by id: the first stop's colour.
@@ -1373,6 +1399,12 @@ mod tests {
 
     fn px(img: &Image, x: usize, y: usize) -> [u8; 4] {
         img.get(x, y)
+    }
+
+    #[test]
+    fn hsl_colours() {
+        assert_eq!(color("hsl(12, 93%, 43%)", [0; 3]), Some([212, 54, 8]));
+        assert_eq!(color("hsl(240deg 100% 50%)", [0; 3]), Some([0, 0, 255]));
     }
 
     #[test]
