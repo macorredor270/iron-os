@@ -12,7 +12,7 @@ All notable changes to IRON OS. Dates are UTC.
 - **Terminal del escritorio nueva**: colores de 24 bits, historial con la rueda, selección, copiar y pegar, y programas a pantalla completa.
 - **Escritorio: ajustes rápidos con mosaicos**, barra de iconos en Archivos, controles +/- en Ajustes y una animación breve al abrir ventanas, que se puede quitar.
 - **IRON Browser: WebAssembly**, con motor propio (sin SIMD).
-- **IRON Browser: JavaScript** pasa 35.509 de 47.163 casos de test262 (75,3 %). Unir textos dentro de un bucle ya no se vuelve lento, y llegan los ayudantes de iteradores y `DisposableStack`.
+- **IRON Browser: JavaScript** pasa 35.890 de 47.163 casos de test262 (76,1 %). Unir textos dentro de un bucle ya no se vuelve lento, y llegan los ayudantes de iteradores y `DisposableStack`.
 - **x86-64: el sistema ya no se detiene en CPU AMD.** Tras una llamada al sistema, el selector de pila quedaba sin el nivel de usuario y la siguiente interrupción paraba el kernel. Solo se veía con la CPU real (KVM); la prueba del escritorio la usa ahora si está disponible.
 - **La mitad de memoria en reposo.** El kernel devuelve la memoria libre de su montón: con el escritorio a 1024×768 y una terminal, el sistema pasa de unos 43 MB a unos 21, y el escritorio arranca con 28 MB de RAM (antes 48).
 - **Escritorio: aspecto nuevo.** Iconos de color, lanzador solo con aplicaciones reales, barra de tareas de iconos, temas claro y oscuro, y fondo calculado al pintar en vez de guardado.

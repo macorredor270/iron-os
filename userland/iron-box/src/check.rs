@@ -1099,7 +1099,7 @@ fn check_unix98_pty() {
     let mut output = [0u8; 64];
     let count =
         sys::read(master, &mut output).unwrap_or_else(|_| fail("PTY master output read failed"));
-    if &output[..count] != b"PTY-CONTROLLING-TTY-OK\n" {
+    if &output[..count] != b"PTY-CONTROLLING-TTY-OK\r\n" {
         fail("PTY master output mismatch");
     }
 
