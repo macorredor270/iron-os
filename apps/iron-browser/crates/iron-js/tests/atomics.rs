@@ -224,3 +224,14 @@ fn collections_leave_an_endless_iterator_at_the_first_bad_entry() {
     );
     assert_eq!(out, "44,2,2");
 }
+
+#[test]
+fn base64_into_an_array_and_month_strings() {
+    let out = text(
+        "var t = new Uint8Array(4), r = t.setFromBase64('Zm9v YmFy'), h = t.setFromHex('0102');
+         [r.read, r.written, h.written, t.join(' '), Uint8Array.fromBase64('Zm8').toBase64(),
+          new Temporal.PlainYearMonth(1976, 11).equals('1976-11-18'),
+          new Uint8Array([1,2,3]).subarray(-1.5)[0]].join()",
+    );
+    assert_eq!(out, "4,3,2,1 2 111 0,Zm8=,true,3");
+}
