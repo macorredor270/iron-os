@@ -14,7 +14,8 @@ use crate::grid::{
 };
 use crate::style::{
     Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, LineStyle,
-    ListStyle, ObjectFit, Position, SvgPaint, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    ListStyle, MAX_TEXT_SHADOWS, ObjectFit, Position, SvgPaint, TextAlign, TextShadow,
+    TextTransform, VerticalAlign, WhiteSpace,
 };
 use crate::syntax::{bracketed, call, find_top, split_outside, string, words};
 use crate::values::{Length, parse_length, parse_number, parse_size, round_milli};
@@ -240,18 +241,27 @@ fn line_style(word: &str) -> Option<LineStyle> {
     })
 }
 
-/// The first shadow of `text-shadow`: `x y [blur] [color]`, in any order of
-/// color and lengths.
-fn text_shadow(value: &str, em: i32, text: Color) -> Option<(i32, i32, Color)> {
-    let first = *split_outside(value, |c| c == ',').first()?;
-    let (mut at, mut color) = (Vec::new(), text);
-    for word in words(first) {
-        match parse_color(word) {
-            Some(c) => color = c,
-            None => at.push(parse_length(word, em, false)?.resolve(0)?),
+/// `text-shadow`: `x y [blur] [color]`, comma separated, each in any order of
+/// color and lengths. `None` for `none` and what is not understood.
+fn text_shadows(value: &str, em: i32, text: Color) -> Option<Rc<[TextShadow]>> {
+    let one = |item: &str| {
+        let (mut at, mut color) = (Vec::new(), text);
+        for word in words(item) {
+            match parse_color(word) {
+                Some(c) => color = c,
+                None => at.push(parse_length(word, em, false)?.resolve(0)?),
+            }
         }
-    }
-    Some((*at.first()?, *at.get(1)?, color))
+        Some(TextShadow {
+            x: *at.first()?,
+            y: *at.get(1)?,
+            blur: at.get(2).copied().unwrap_or(0).max(0),
+            color,
+        })
+    };
+    let list = split_outside(value, |c| c == ',').into_iter();
+    let list: Option<Vec<TextShadow>> = list.take(MAX_TEXT_SHADOWS).map(one).collect();
+    list.map(Into::into)
 }
 
 /// `None` for `auto`, the container's choice.
@@ -1026,7 +1036,7 @@ fn set(
                 _ => style.text_extras.thickness = px16(px),
             }
         }
-        "text-shadow" => style.text_extras.shadow = text_shadow(lower, em, style.color),
+        "text-shadow" => style.text_extras.shadows = text_shadows(lower, em, style.color),
         "overflow-wrap" | "word-wrap" => {
             style.text_extras.wrap = match first {
                 "normal" => 0,
@@ -1172,10 +1182,14 @@ fn set(
         "place-items" => {
             (style.flex.align, style.flex.justify_items) = (align(first)?, align(last)?)
         }
-        "align-self" => style.align_self = align_self(last)?,
+        "align-self" => {
+            style.align_self = align_self(last)?;
+            style.self_baseline = last == "baseline";
+        }
         "justify-self" => style.justify_self = align_self(last)?,
         "place-self" => {
             (style.align_self, style.justify_self) = (align_self(first)?, align_self(last)?);
+            style.self_baseline = first == "baseline";
         }
         "gap" | "grid-gap" | "row-gap" | "column-gap" | "grid-row-gap" | "grid-column-gap" => {
             let gap = |word: &str| {
@@ -1390,7 +1404,10 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "line-height" => copy!(line_height, line_factor),
         "font-weight" => copy!(bold, weight),
         "text-align" => copy!(text_align),
-        "text-decoration" | "text-decoration-line" => copy!(underline, strike, text_extras),
+        "text-decoration" | "text-decoration-line" => {
+            copy!(underline, strike);
+            style.text_extras = source.text_extras.clone();
+        }
         // shortcut: one struct, so these keywords reset all of them.
         "text-decoration-color"
         | "text-decoration-style"
@@ -1398,7 +1415,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         | "text-underline-offset"
         | "text-shadow"
         | "text-wrap"
-        | "text-wrap-style" => copy!(text_extras),
+        | "text-wrap-style" => style.text_extras = source.text_extras.clone(),
         "overflow-wrap" | "word-wrap" => style.text_extras.wrap = source.text_extras.wrap,
         "word-break" => style.text_extras.word_break = source.text_extras.word_break,
         "line-clamp" | "-webkit-line-clamp" => copy!(line_clamp),
@@ -1507,9 +1524,9 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "flex-grow" => copy!(grow),
         "flex-shrink" => copy!(shrink),
         "flex-basis" => copy!(basis),
-        "align-self" => copy!(align_self),
+        "align-self" => copy!(align_self, self_baseline),
         "justify-self" => copy!(justify_self),
-        "place-self" => copy!(align_self, justify_self),
+        "place-self" => copy!(align_self, self_baseline, justify_self),
         "overflow" => copy!(clips, clips_x, scrolls),
         "overflow-x" => copy!(clips_x),
         "overflow-y" => copy!(clips, scrolls),

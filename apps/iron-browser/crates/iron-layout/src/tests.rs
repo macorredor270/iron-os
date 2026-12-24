@@ -1386,18 +1386,20 @@ fn a_closed_details_shows_only_its_summary() {
 #[test]
 fn text_decoration_details_and_shadow_reach_the_text() {
     let html = "<style>div { text-decoration: underline wavy red 3px; \
-                text-shadow: 1px 2px 4px blue }</style><div>a</div>";
+                text-shadow: 1px 2px 4px blue, 0 0 red }</style><div>a</div>";
     let layout = run(html, 200);
     fn first(b: &LayoutBox) -> Option<TextExtras> {
         let own = b.lines.iter().flat_map(|l| &l.fragments).next();
-        own.map(|f| f.style.extras)
+        own.map(|f| f.style.extras.clone())
             .or_else(|| b.children.iter().find_map(first))
     }
     let extras = first(layout.root.as_ref().unwrap()).unwrap();
     assert_eq!(extras.line_style, LineStyle::Wavy);
     assert_eq!(extras.thickness, 3);
     assert!(extras.line_color.is_some());
-    assert!(matches!(extras.shadow, Some((1, 2, _))));
+    let shadows = extras.shadows.unwrap();
+    assert_eq!(shadows.len(), 2);
+    assert_eq!((shadows[0].x, shadows[0].y, shadows[0].blur), (1, 2, 4));
 }
 
 #[test]
@@ -1466,4 +1468,19 @@ fn a_soft_hyphen_shows_only_where_the_line_breaks() {
     assert_eq!(cut[0].2, "abcdef-", "{cut:?}");
     assert_eq!(cut[1].2, "ghijkl", "{cut:?}");
     assert_eq!(pieces(html, 400)[0].2, "abcdefghijkl");
+}
+
+#[test]
+fn baselines_line_up_in_grid_rows_and_for_one_flex_item() {
+    for css in [
+        ".r { display: grid; grid-template-columns: 100px 100px; align-items: baseline }",
+        ".r { display: flex } .r span { align-self: baseline }",
+    ] {
+        let html = format!(
+            "<style>{css} .b {{ font-size: 48px }}</style>\
+             <div class=\"r\"><span class=\"b\">A</span><span>a</span></div>"
+        );
+        let text = pieces(&html, 400);
+        assert!(text[1].1 > text[0].1, "{css}: {text:?}");
+    }
 }

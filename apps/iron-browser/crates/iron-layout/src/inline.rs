@@ -653,7 +653,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
         bold: style.bold,
         underline: style.underline,
         strike: style.strike,
-        extras: style.text_extras,
+        extras: style.text_extras.clone(),
         object_fit: style.object_fit,
         object_position: style.object_position,
         background: paint.background,

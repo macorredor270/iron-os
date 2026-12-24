@@ -63,22 +63,33 @@ impl Painter<'_> {
             // The inline-block paints itself as a child box.
             return;
         }
-        let extras = f.style.extras;
-        if let Some((dx, dy, color)) = extras.shadow {
-            list.push(DisplayItem::Text {
-                x: f.rect.x + dx,
-                y: text.y + dy,
-                text: f.text.clone(),
-                color,
-                scale: f.style.scale,
-                bold: f.style.bold,
-                px: match f.style.face {
-                    Face::Mono => 0,
-                    Face::Sans => f.style.px.max(1),
-                },
-                font: f.style.font.clone(),
-                spacing: f.style.spacing,
-            });
+        let extras = &f.style.extras;
+        let shadows = extras.shadows.as_deref().unwrap_or_default();
+        // The first shadow is the topmost, so it is painted last.
+        for shadow in shadows.iter().rev() {
+            // A blur is a few faint copies around the offset: nine at most.
+            let r = (shadow.blur / 2).min(MAX_SPREAD);
+            let around: &[(i32, i32)] = if r == 0 { &[(0, 0)] } else { &AROUND };
+            let mut color = shadow.color;
+            if r > 0 {
+                color.a = (u16::from(color.a) / 5) as u8;
+            }
+            for &(across, down) in around {
+                list.push(DisplayItem::Text {
+                    x: f.rect.x + shadow.x + across * r,
+                    y: text.y + shadow.y + down * r,
+                    text: f.text.clone(),
+                    color,
+                    scale: f.style.scale,
+                    bold: f.style.bold,
+                    px: match f.style.face {
+                        Face::Mono => 0,
+                        Face::Sans => f.style.px.max(1),
+                    },
+                    font: f.style.font.clone(),
+                    spacing: f.style.spacing,
+                });
+            }
         }
         list.push(DisplayItem::Text {
             x: f.rect.x,
@@ -832,6 +843,20 @@ fn push_clip(list: &mut Vec<DisplayItem>, b: &LayoutBox) -> bool {
     });
     true
 }
+
+/// The farthest a blurred text shadow spreads its copies.
+const MAX_SPREAD: i32 = 6;
+const AROUND: [(i32, i32); 9] = [
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+    (-1, 0),
+    (0, 0),
+    (1, 0),
+    (-1, 1),
+    (0, 1),
+    (1, 1),
+];
 
 /// Most dots or dashes one line decoration takes.
 const MAX_PIECES: usize = 2048;

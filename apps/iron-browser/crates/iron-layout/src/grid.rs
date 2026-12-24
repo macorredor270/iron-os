@@ -2,6 +2,7 @@
 //! explicit placement, automatic placement in both flows, tracks sized by
 //! their contents and the alignment of tracks and items.
 
+use super::flex::first_baseline;
 use super::*;
 
 use iron_css::{MAX_AREAS, MAX_TRACKS};
@@ -263,6 +264,18 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         false,
     );
 
+    // How far below its area's top the lowest shared baseline of each row is.
+    let baseline = |bx: &LayoutBox| first_baseline(bx).map(|y| y - bx.margin_box().y);
+    let mut lowest = BTreeMap::new();
+    for ((bx, item), slot) in boxes.iter().zip(&items).zip(&slots) {
+        if item.style.on_baseline(&style.flex)
+            && let Some(own) = baseline(bx)
+        {
+            let row = lowest.entry(slot[0]).or_insert(own);
+            *row = own.max(*row);
+        }
+    }
+
     for ((mut bx, item), (slot, place)) in
         boxes.into_iter().zip(&items).zip(slots.iter().zip(&places))
     {
@@ -306,7 +319,12 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             [true, true] => free / 2,
             [true, false] => free,
             [false, true] => 0,
-            _ => aligned(align, free),
+            _ => match lowest.get(&slot[0]) {
+                Some(&row) if item.style.on_baseline(&style.flex) => {
+                    baseline(&bx).map_or(0, |own| row - own)
+                }
+                _ => aligned(align, free),
+            },
         };
         translate(&mut bx, 0, tops[slot[0]] + shift);
         relative(

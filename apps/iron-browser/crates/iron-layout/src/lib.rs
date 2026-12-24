@@ -35,7 +35,7 @@ pub use iron_css::{
     Align, BackgroundImage, BackgroundLayer, BackgroundSize, Blend, BoxShadow, ClipPath, Color,
     ComputedStyle, Display, Effects, Filter, Gradient, GridTrack, Justify, Layers, Length,
     LineStyle, ListStyle, MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign,
-    TextExtras, TextTransform, VerticalAlign, WhiteSpace, restyle,
+    TextExtras, TextShadow, TextTransform, VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 pub use iron_font::{FontBook, FontSet};

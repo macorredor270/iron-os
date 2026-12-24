@@ -196,7 +196,7 @@ pub enum Align {
 }
 
 /// How lines are broken and drawn under, over and behind text. All inherited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextExtras {
     /// `overflow-wrap`: 0 between words only, 1 `break-word`, 2 `anywhere`,
     /// which also counts for min-content.
@@ -212,9 +212,8 @@ pub struct TextExtras {
     pub thickness: i16,
     /// `text-underline-offset` in pixels.
     pub offset: i16,
-    /// `text-shadow`: offset and color.
-    // shortcut: the first shadow only, without its blur.
-    pub shadow: Option<(i32, i32, Color)>,
+    /// `text-shadow`, topmost first.
+    pub shadows: Option<Rc<[TextShadow]>>,
 }
 
 impl TextExtras {
@@ -226,8 +225,19 @@ impl TextExtras {
         line_style: LineStyle::Solid,
         thickness: 0,
         offset: 0,
-        shadow: None,
+        shadows: None,
     };
+}
+
+/// Most shadows one text keeps, which bounds what painting it costs.
+pub const MAX_TEXT_SHADOWS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextShadow {
+    pub x: i32,
+    pub y: i32,
+    pub blur: i32,
+    pub color: Color,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,7 +253,6 @@ pub enum LineStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flex {
     /// `align-items: baseline`: in a row, first baselines line up.
-    // shortcut: `align-self: baseline` alone is taken as `start`.
     pub baseline: bool,
     /// `flex-direction: column | column-reverse`.
     pub column: bool,
@@ -484,6 +493,8 @@ pub struct ComputedStyle {
     /// `flex-basis` (`auto` → use `width`/`height`).
     pub basis: Length,
     pub align_self: Option<Align>,
+    /// `align-self: baseline`.
+    pub self_baseline: bool,
     pub justify_self: Option<Align>,
     /// `float: left | right` (laid out as a shrink-to-fit block).
     pub float: Option<TextAlign>,
@@ -629,6 +640,7 @@ impl ComputedStyle {
         shrink: 1000,
         basis: Length::Auto,
         align_self: None,
+        self_baseline: false,
         justify_self: None,
         float: None,
         visible: true,
@@ -650,6 +662,15 @@ impl ComputedStyle {
     }
 
     /// Initial values with inherited properties taken from `parent`.
+    /// Whether this item lines its first baseline up with its siblings',
+    /// given the container's `align-items`.
+    pub fn on_baseline(&self, items: &Flex) -> bool {
+        match self.align_self {
+            Some(_) => self.self_baseline,
+            None => items.baseline,
+        }
+    }
+
     pub fn inherit_from(parent: &ComputedStyle) -> Self {
         Self {
             color: parent.color,
@@ -669,7 +690,7 @@ impl ComputedStyle {
             stroke: parent.stroke,
             text_align: parent.text_align,
             white_space: parent.white_space,
-            text_extras: parent.text_extras,
+            text_extras: parent.text_extras.clone(),
             list_style: parent.list_style,
             accent: parent.accent,
             border_collapse: parent.border_collapse,
