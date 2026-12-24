@@ -190,17 +190,18 @@ fn partial_repaints(w: i32, h: i32) {
 
 /// Mean microseconds and damaged pixels of `n` rounds of `what` and a frame.
 fn cost(d: &mut Desktop, name: &str, n: u32, mut what: impl FnMut(&mut Desktop, u32)) {
-    let mut pixels = 0u64;
-    let start = std::time::Instant::now();
-    for i in 0..n {
-        what(d, i);
-        pixels += d.frame().1.iter().map(|r| (r.w * r.h) as u64).sum::<u64>();
+    let (mut pixels, mut best) = (0u64, f64::MAX);
+    // The minimum of several batches: other work on the machine only adds.
+    for batch in 0..15 {
+        let start = std::time::Instant::now();
+        pixels = 0;
+        for i in 0..n {
+            what(d, batch * n + i);
+            pixels += d.frame().1.iter().map(|r| (r.w * r.h) as u64).sum::<u64>();
+        }
+        best = best.min(start.elapsed().as_secs_f64() * 1e6 / f64::from(n));
     }
-    println!(
-        "  {name}: {:.1} us, {} px",
-        start.elapsed().as_secs_f64() * 1e6 / f64::from(n),
-        pixels / u64::from(n)
-    );
+    println!("  {name}: {best:.1} us, {} px", pixels / u64::from(n));
 }
 
 fn timings(w: i32, h: i32) {
@@ -221,6 +222,10 @@ fn timings(w: i32, h: i32) {
     cost(&mut d, "idle", 2000, |d, i| {
         d.tick(u64::from(i) * 16);
     });
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines().filter(|l| l.starts_with("VmRSS")) {
+        println!("  {line}");
+    }
     // Shadow: a floating window dragged around. Background: rendered anew.
     chord(&mut d, ' ');
     d.handle(Input::Super(true), &mut Fake);
@@ -230,10 +235,6 @@ fn timings(w: i32, h: i32) {
         d.handle(Input::Move(w / 2 + i % 90, h / 2 + i % 70), &mut Fake);
         d.tick(i as u64 * 200);
     });
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    for line in status.lines().filter(|l| l.starts_with("VmRSS")) {
-        println!("  {line}");
-    }
     cost(&mut d, "background and full redraw", 20, |d, _| {
         d.load_config(SHIPPED.into())
     });

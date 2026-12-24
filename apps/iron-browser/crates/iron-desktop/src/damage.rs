@@ -136,6 +136,44 @@ pub fn changes(width: usize, old: &[u8], new: &[u8]) -> Vec<Rect> {
     out
 }
 
+/// Calls `f` with every part of `from..to` on row `y` that no rectangle of
+/// `holes` covers.
+pub fn spans(holes: &[Rect], y: i32, mut from: i32, to: i32, mut f: impl FnMut(i32, i32)) {
+    while from < to {
+        // The nearest hole on this row that ends to the right of `from`.
+        let next = holes
+            .iter()
+            .filter(|h| y >= h.y && y < h.y + h.h && h.x + h.w > from && h.x < to)
+            .min_by_key(|h| h.x);
+        let Some(hole) = next else {
+            return f(from, to);
+        };
+        if hole.x > from {
+            f(from, hole.x);
+        }
+        from = hole.x + hole.w;
+    }
+}
+
+/// [`blit`] of a screen-sized `src`, leaving out what `holes` will cover.
+pub fn blit_around(dst: &mut Canvas, clip: Rect, src: &Canvas, holes: &[Rect]) {
+    let Some(r) = intersect(clip, bounds(src)).and_then(|r| intersect(r, bounds(dst))) else {
+        return;
+    };
+    for y in r.y..r.y + r.h {
+        spans(holes, y, r.x, r.x + r.w, |a, b| {
+            let part = Rect {
+                x: a,
+                y,
+                w: b - a,
+                h: 1,
+            };
+            let at = span(dst.width, part, y);
+            dst.pixels[at.clone()].copy_from_slice(&src.pixels[at]);
+        });
+    }
+}
+
 /// Coverage of the top-left corner of radius `radius`, row by row: of the
 /// rounded window and of the area inside its `border`, 0..=255.
 pub fn corner_mask(radius: i32, border: i32) -> Vec<(u8, u8)> {

@@ -254,7 +254,7 @@ impl Desktop {
         let c = &mut self.frame;
         for (r, top, floating) in bars {
             if floating {
-                self.shadow.draw(c, clip, r);
+                self.shadow.draw(c, clip, r, &[]);
                 damage::save_corners(c, clip, r, radius, &mut self.corners);
                 damage::fill(c, clip, r, theme.surface);
                 for e in edges(r, 1) {

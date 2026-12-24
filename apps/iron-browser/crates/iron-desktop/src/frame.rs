@@ -114,9 +114,28 @@ impl Desktop {
             radius: [0; 4],
         }]);
         let theme = self.config.theme.clone();
+        // What the windows will paint anyway: their rectangles but for the
+        // rounded corners. Neither background nor shadow is drawn under it.
+        let r = self.config.radius;
+        self.holes.clear();
+        for &i in &stack {
+            let w = self.windows[i].rect;
+            if w.w > 2 * r && w.h > 2 * r {
+                self.holes.push(Rect {
+                    y: w.y + r,
+                    h: w.h - 2 * r,
+                    ..w
+                });
+                self.holes.push(Rect {
+                    x: w.x + r,
+                    w: w.w - 2 * r,
+                    ..w
+                });
+            }
+        }
         let c = &mut self.frame;
         if cover.is_none() {
-            damage::blit(c, clip, &self.wallpaper, 0, 0);
+            damage::blit_around(c, clip, &self.wallpaper, &self.holes);
             if stack.is_empty() {
                 let color = ui::blend(theme.surface, theme.text, 2);
                 Self::compose_mark(c, &self.mark, color, clip);
@@ -135,8 +154,8 @@ impl Desktop {
             .collect();
         tiled.sort_unstable_by_key(|&i| self.windows[i].id);
         for &i in &tiled {
-            self.shadow
-                .draw(&mut self.frame, clip, self.windows[i].rect);
+            let rect = self.windows[i].rect;
+            self.shadow.draw(&mut self.frame, clip, rect, &self.holes);
         }
         let c = &mut self.frame;
         for &i in shown {
@@ -145,7 +164,7 @@ impl Desktop {
                 continue;
             }
             if w.floating || !self.config.tiling {
-                self.shadow.draw(c, clip, w.rect);
+                self.shadow.draw(c, clip, w.rect, &[]);
             }
             damage::save_corners(c, clip, w.rect, self.config.radius, &mut self.corners);
             let selection = self

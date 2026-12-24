@@ -188,6 +188,8 @@ pub struct Desktop {
     shadow: shadow::Shadow,
     /// Corners of the floating taskbar.
     bar_mask: Vec<(u8, u8)>,
+    /// Scratch of [`Desktop::compose`]: what windows paint over anyway.
+    holes: Vec<Rect>,
     /// Scratch copy of a browser canvas, shared by the windows.
     scratch: Vec<u8>,
     /// Scratch for the pixels behind the corners.
@@ -285,6 +287,7 @@ impl Desktop {
             opened: 0,
             mask: damage::corner_mask(config.radius, config.border),
             bar_mask: Vec::new(),
+            holes: Vec::new(),
             shadow: shadow::Shadow::default(),
             config,
             corners: Vec::new(),

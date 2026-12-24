@@ -156,7 +156,7 @@ impl Desktop {
         let theme = &self.config.theme;
         let radius = self.config.radius;
         let c = &mut self.frame;
-        self.shadow.draw(c, clip, r);
+        self.shadow.draw(c, clip, r, &[]);
         ui::card(c, r, radius, theme);
         let grid = popup.is_grid();
         let ask = "¿Seguro? Intro otra vez";

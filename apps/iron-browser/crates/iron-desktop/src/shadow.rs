@@ -52,7 +52,7 @@ impl Shadow {
 
     /// Darkens what is around `rect` inside `clip`. Pixels the box will cover
     /// are skipped, except its rounded corners.
-    pub fn draw(&self, c: &mut Canvas, clip: Rect, rect: Rect) {
+    pub fn draw(&self, c: &mut Canvas, clip: Rect, rect: Rect, holes: &[Rect]) {
         let screen = Rect {
             x: 0,
             y: 0,
@@ -83,17 +83,20 @@ impl Shadow {
             };
             let (end, row) = (seen.x + seen.w, y as usize * c.width);
             for (a, b) in [(seen.x, from.min(end)), (to.max(seen.x), end)] {
-                for x in a..b {
-                    let dx = (left_in - x).max(x - right_in).max(0);
-                    if dx >= self.size {
-                        continue;
+                // Past `size` from the inner box nothing darkens.
+                let a = a.max(left_in - self.size + 1);
+                let b = b.min(right_in + self.size);
+                let table = &self.table[(dy * self.size) as usize..][..self.size as usize];
+                damage::spans(holes, y, a, b, |a, b| {
+                    let bytes = &mut c.pixels[(row + a as usize) * 3..(row + b as usize) * 3];
+                    for (x, px) in (a..b).zip(bytes.as_chunks_mut::<3>().0) {
+                        let dx = (left_in - x).max(x - right_in).max(0);
+                        let dark = 256 - u32::from(table[dx as usize]);
+                        for p in px {
+                            *p = ((u32::from(*p) * dark) >> 8) as u8;
+                        }
                     }
-                    let dark = 255 - u32::from(self.table[(dy * self.size + dx) as usize]);
-                    let i = (row + x as usize) * 3;
-                    for p in &mut c.pixels[i..i + 3] {
-                        *p = (u32::from(*p) * dark / 255) as u8;
-                    }
-                }
+                });
             }
         }
     }
