@@ -2905,6 +2905,16 @@
       return this[slot] || (this[slot] = live(HTMLCollection, function () { return dom.query.call(self, pair[1], false); }));
     });
   });
+  // shortcut: `document.all(name)` cannot be called; `namedItem` does the same.
+  class HTMLAllCollection extends HTMLCollection {}
+  getter(Document, 'all', function () {
+    var self = this;
+    if (this.$all === undefined) {
+      this.$all = live(HTMLAllCollection, function () { return dom.byTag.call(self, '*'); });
+      if (this === document) this.$all = dom.all(this.$all);
+    }
+    return this.$all;
+  });
   class HTMLDocument extends Document {}
   class XMLDocument extends Document {}
   // Another document: a detached tree that says it is one.
@@ -3578,7 +3588,7 @@
     });
   };
 
-  Object.assign(classes, { Node: Node, NodeList: NodeList, HTMLCollection: HTMLCollection, NamedNodeMap: NamedNodeMap,
+  Object.assign(classes, { Node: Node, NodeList: NodeList, HTMLCollection: HTMLCollection, HTMLAllCollection: HTMLAllCollection, NamedNodeMap: NamedNodeMap,
     CharacterData: CharacterData, Text: Text, Comment: Comment, CDATASection: CDATASection, ProcessingInstruction: ProcessingInstruction, DocumentType: DocumentType, Attr: Attr,
     DOMTokenList: DOMTokenList, DOMStringMap: DOMStringMap, CSSStyleDeclaration: CSSStyleDeclaration, CSSRule: CSSRule,
     CSSStyleRule: CSSRule, CSSStyleSheet: CSSStyleSheet, StyleSheet: CSSStyleSheet, DOMRect: DOMRect,

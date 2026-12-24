@@ -22,8 +22,8 @@ use crate::bytecode::{Chunk, Constant, LoopEnv, Op};
 use crate::math;
 use crate::units;
 use crate::value::{
-    Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value, int32,
-    loose_equals, strict_equals,
+    ALL, Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value,
+    int32, loose_equals, strict_equals,
 };
 
 /// Resource limits of an [`Engine`].
@@ -3130,7 +3130,7 @@ impl Engine {
 
     /// `a == b`, running the conversions of the page.
     fn equals(&mut self, mut left: Value, mut right: Value) -> Result<bool, Unwind> {
-        let nullish = |value: &Value| value.is_nullish();
+        let nullish = |value: &Value| value.is_nullish() || matches!(value, Value::Object(ALL));
         if nullish(&left) || nullish(&right) {
             return Ok(nullish(&left) && nullish(&right));
         }

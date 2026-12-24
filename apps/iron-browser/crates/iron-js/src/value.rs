@@ -310,6 +310,10 @@ pub enum Proto {
     ListIterator,
 }
 
+/// The object `document.all` is: it passes for `undefined` in tests, `typeof`
+/// and `==`. Its place is fixed so that [`Value::truthy`] needs no heap.
+pub(crate) const ALL: ObjId = Proto::COUNT;
+
 impl Proto {
     const COUNT: ObjId = 19;
 
@@ -721,13 +725,30 @@ impl Heap {
             symbols: BTreeMap::new(),
             collections: 0,
         };
-        for id in 0..Proto::COUNT {
+        for id in 0..=ALL {
             heap.alloc(Object::Plain(PlainObject {
                 prototype: (id != Proto::Object.id()).then_some(Proto::Object.id()),
                 ..PlainObject::default()
             }));
         }
         heap
+    }
+
+    /// Turns the proxy `id` into the page's `document.all`.
+    pub fn undefined_like(&mut self, id: ObjId) -> Value {
+        if let Some(&Object::Proxy {
+            target,
+            handler,
+            depth,
+        }) = self.get(id)
+        {
+            self.objects[ALL as usize] = Some(Object::Proxy {
+                target,
+                handler,
+                depth,
+            });
+        }
+        Value::Object(ALL)
     }
 
     /// The primitive a `new String`/`new Number`/`new Boolean` wraps.
@@ -790,7 +811,7 @@ impl Heap {
         }
         self.collections = self.collections.wrapping_add(1).max(1);
         let mut marks = alloc::vec![false; self.objects.len()];
-        let mut work: Vec<ObjId> = (0..Proto::COUNT).collect();
+        let mut work: Vec<ObjId> = (0..=ALL).collect();
         let mut envs: Vec<Rc<ScopeEnv>> = Vec::new();
         let mut weak: Vec<ObjId> = Vec::new();
         roots.iter().for_each(|value| push(&mut work, value));
@@ -1481,7 +1502,7 @@ impl Value {
             Value::Number(value) => *value != 0.0 && !value.is_nan(),
             Value::BigInt(value) => !value.is_zero(),
             Value::Str(value) => !value.is_empty(),
-            Value::Object(_) => true,
+            Value::Object(id) => *id != ALL,
         }
     }
 
@@ -1494,6 +1515,7 @@ impl Value {
             Value::Number(_) => "number",
             Value::BigInt(_) => "bigint",
             Value::Str(_) => "string",
+            Value::Object(ALL) => "undefined",
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Function { .. }) | Some(Object::Native { .. }) => "function",
                 Some(Object::Proxy { target, .. }) => Value::Object(*target).typeof_str(heap),

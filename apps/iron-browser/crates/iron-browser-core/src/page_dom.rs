@@ -538,6 +538,12 @@ const NATIVES: &[(&str, Native)] = &[
             document(e).map_or(0.0, |dom| dom.version() as f64),
         ))
     }),
+    ("all", |e, _, args| {
+        Ok(match args.first() {
+            Some(Value::Object(list)) => e.heap_mut().undefined_like(*list),
+            _ => Value::Undefined,
+        })
+    }),
     ("nodeType", node_type),
     ("tag", |e, this, _| {
         let tag = node_of(e, &this)

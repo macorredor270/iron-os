@@ -2811,6 +2811,32 @@ mod external_tests {
     }
 
     #[test]
+    fn document_all_passes_for_undefined() {
+        let mut dom = iron_html::parse(
+            "<body><p id=x></p><script>var all = document.all, seen = [\
+               typeof all, !all, all == null, undefined == all, all === undefined, all == 0,\
+               all === document.all, all.x === document.getElementById('x'),\
+               all.length === document.getElementsByTagName('*').length,\
+               all?.x, all ?? 1, 'all' in document, String(all)].join();</script></body>",
+        )
+        .unwrap();
+        let (report, engine) = run_live(
+            &mut dom,
+            "http://iron.test/",
+            View::default(),
+            &mut Backwards::default(),
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let seen = engine.unwrap().global_value("seen").clone();
+        let Value::Str(seen) = seen else { panic!() };
+        assert_eq!(
+            &*seen,
+            "undefined,true,true,true,false,false,true,true,true,\
+             [object HTMLParagraphElement],[object HTMLAllCollection],true,[object HTMLAllCollection]"
+        );
+    }
+
+    #[test]
     fn a_silent_request_does_not_hold_a_load_without_a_clock() {
         let dom = iron_html::parse("<script>fetch('a'); setInterval(function () {}, 0);</script>");
         let mut dom = dom.unwrap();
