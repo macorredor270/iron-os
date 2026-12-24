@@ -31,6 +31,9 @@ pub(super) struct RUsage {
     pub(super) majflt: u64,
 }
 
+/// Internal wait option: `waitid` without `WEXITED` ignores dead children.
+pub(super) const SKIP_EXITED: u64 = 1 << 32;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WaitEvent {
     Exited {
@@ -60,6 +63,17 @@ impl WaitEvent {
             Self::Exited { status, .. } => status,
             Self::Stopped { signal, .. } => ((signal as i32) << 8) | 0x7f,
             Self::Continued { .. } => 0xffff,
+        }
+    }
+
+    /// `si_code` and `si_status` of the event, as `waitid` reports them.
+    pub(super) fn child_info(self) -> (i32, i32) {
+        match self {
+            Self::Exited { status, .. } if status & 0x7f == 0 => (1, status >> 8 & 0xff),
+            Self::Exited { status, .. } if status & 0x80 != 0 => (3, status & 0x7f),
+            Self::Exited { status, .. } => (2, status & 0x7f),
+            Self::Stopped { signal, .. } => (5, signal as i32),
+            Self::Continued { .. } => (6, 18),
         }
     }
 }
@@ -631,7 +645,7 @@ impl ProcTable {
                     wait_status,
                     rusage,
                     ..
-                } => {
+                } if options & SKIP_EXITED == 0 => {
                     return Ok(Some(WaitEvent::Exited {
                         pid: entry.pid,
                         status: wait_status,
@@ -740,7 +754,7 @@ impl ProcTable {
         }
     }
 
-    fn cred_of(&self, pid: u32) -> Arc<Cred> {
+    pub(super) fn cred_of(&self, pid: u32) -> Arc<Cred> {
         self.entries
             .iter()
             .find(|entry| entry.pid == pid)

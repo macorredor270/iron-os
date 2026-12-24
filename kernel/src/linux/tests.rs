@@ -5,6 +5,9 @@ extern crate std;
 use std::collections::BTreeMap;
 use std::vec::Vec;
 
+/// Held by the tests that read or change the mode of the one console.
+static CONSOLE_MODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Fake user space: a sparse page map plus a captured console.
 #[derive(Default)]
 struct Fake {
@@ -863,6 +866,7 @@ fn futex_validates_words_bitsets_and_shared_keys() {
 
 #[test]
 fn termios_get_set_supports_canonical_and_minimal_raw_modes() {
+    let _mode = CONSOLE_MODE.lock().unwrap_or_else(|e| e.into_inner());
     // The test process is in no process group, so the console must have no owner.
     crate::tty::set_foreground_group(0);
     let mut user = Fake::new(8);
@@ -1744,6 +1748,28 @@ fn files_open_write_read_seek_and_stat() {
             call(&mut p, &mut user, Sys::Read, [fd, 0x40_0300, 64, 0, 0, 0]),
             0
         );
+        // preadv fills its buffers one after another, also without moving it.
+        let mut iov = Vec::new();
+        for (base, length) in [(0x40_0300u64, 3u64), (0x40_0310, 2)] {
+            iov.extend_from_slice(&base.to_le_bytes()[..word]);
+            iov.extend_from_slice(&length.to_le_bytes()[..word]);
+        }
+        user.poke(0x40_0400, &iov);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Preadv, [fd, 0x40_0400, 2, 0, 0, 0]),
+            5
+        );
+        let mut parts = [0u8; 2];
+        user.copy_from_user(0x40_0310, &mut parts);
+        let mut whole = [0u8; 5];
+        call(&mut p, &mut user, Sys::Pread64, [fd, 0x40_0320, 5, 0, 0, 0]);
+        user.copy_from_user(0x40_0320, &mut whole);
+        assert_eq!(parts, whole[3..]);
+        // pwritev puts the same bytes back at the same place.
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Pwritev, [fd, 0x40_0400, 2, 0, 0, 0]),
+            5
+        );
         // dup shares the offset.
         let copy = call(&mut p, &mut user, Sys::Dup, [fd, 0, 0, 0, 0, 0]) as u64;
         assert_eq!(
@@ -2302,6 +2328,7 @@ fn select_reports_only_the_requested_sets() {
 
 #[test]
 fn termios2_matches_termios_and_adds_the_speeds() {
+    let _mode = CONSOLE_MODE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut user, mut p) = file_setup(8);
     let mut get = |request: u64| {
         user.poke(0x40_0000, &[0xaa; 44]);

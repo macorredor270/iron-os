@@ -1784,6 +1784,8 @@ pub fn strerror(errno: i64) -> &'static str {
         ENOENT => "No such file or directory",
         EINTR => "Interrupted system call",
         EIO => "I/O error",
+        E2BIG => "Argument list too long",
+        ENOEXEC => "Exec format error",
         EBADF => "Bad file descriptor",
         ECHILD => "No child processes",
         EAGAIN => "Resource temporarily unavailable",

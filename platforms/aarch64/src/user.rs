@@ -165,6 +165,7 @@ fn map_number(number: u64) -> Sys {
         233 => Sys::Madvise,
         165 => Sys::Getrusage,
         260 => Sys::Wait4,
+        95 => Sys::Waitid,
         261 => Sys::Prlimit64,
         278 => Sys::Getrandom,
         293 => Sys::Rseq,
@@ -210,6 +211,8 @@ fn map_number(number: u64) -> Sys {
         65 => Sys::Readv,
         67 => Sys::Pread64,
         68 => Sys::Pwrite64,
+        69 => Sys::Preadv,
+        70 => Sys::Pwritev,
         82 => Sys::Fsync,
         83 => Sys::Fsync,
         81 => Sys::Fsync, // sync

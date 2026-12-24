@@ -98,6 +98,25 @@ fn wait_options_accept_exit_stop_continue_and_nohang_events() {
 }
 
 #[test]
+fn waitid_reports_how_a_child_ended() {
+    let exited = |status| WaitEvent::Exited {
+        pid: 11,
+        status,
+        tid: 2,
+        rusage: RUsage::default(),
+    };
+    assert_eq!(exited(3 << 8).child_info(), (1, 3));
+    assert_eq!(exited(15).child_info(), (2, 15));
+    assert_eq!(exited(0x80 | 11).child_info(), (3, 11));
+    let stopped = WaitEvent::Stopped {
+        pid: 11,
+        signal: 20,
+    };
+    assert_eq!(stopped.child_info(), (5, 20));
+    assert_eq!(WaitEvent::Continued { pid: 11 }.child_info(), (6, 18));
+}
+
+#[test]
 fn process_table_reports_stopped_and_continued_wait_events_once() {
     let mut table = ProcTable::new();
     table.register(10, 0, 10, 10, 1, true, true);

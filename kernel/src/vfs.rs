@@ -789,7 +789,7 @@ pub fn initramfs_summary() -> Option<crate::initramfs::Summary> {
 static FS: crate::sync::SpinLock<Option<FileSystem>> = crate::sync::SpinLock::new(None);
 
 /// Creates the root file system with the standard layout:
-/// `/bin /dev /etc /home /root /tmp /usr/bin /var`, the device nodes and
+/// `/bin /dev /etc /home /root /tmp /usr /var`, the device nodes and
 /// the contents of the built-in initramfs. Calling it again keeps the existing tree.
 pub fn init(clock: fn() -> u64) {
     let mut guard = FS.lock();
@@ -808,11 +808,13 @@ pub fn init(clock: fn() -> u64) {
         ("/home", 0o755),
         ("/root", 0o700),
         ("/tmp", 0o1777),
-        ("/usr/bin", 0o755),
+        ("/usr", 0o755),
         ("/var/log", 0o755),
     ] {
         let _ = fs.mkdir_all(path, permissions);
     }
+    // One directory of programs: scripts start with `#!/usr/bin/env`.
+    let _ = fs.symlink(ROOT, "/bin", "/usr/bin");
     for (name, device) in [
         ("null", Device::Null),
         ("zero", Device::Zero),

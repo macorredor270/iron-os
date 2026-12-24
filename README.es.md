@@ -16,7 +16,7 @@
 
 ---
 
-> **En desarrollo temprano.** IRON OS arranca en QEMU en x86-64, x86-32 y AArch64, ejecuta programas estáticos de Linux y tiene shell, escritorio gráfico y navegador propio. Todavía no ejecuta Node.js, programas dinámicos ni servidores. No lo uses en producción.
+> **En desarrollo temprano.** IRON OS arranca en QEMU en x86-64, x86-32 y AArch64, ejecuta programas de Linux (en x86-64 también Node.js 26 y npm, aportando el binario) y tiene shell, escritorio gráfico y navegador propio. Todavía no ejecuta Docker ni se ha validado en equipos reales. No lo uses en producción.
 
 <p align="center">
   <img src="docs/screenshots/desktop/x86_64-desktop-and-terminal.png" alt="Escritorio de IRON OS con una terminal y el navegador" width="720">

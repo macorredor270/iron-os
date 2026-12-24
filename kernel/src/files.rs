@@ -1021,6 +1021,7 @@ pub fn vectored(
     fd: u64,
     vector: u64,
     count: u64,
+    at: Option<u64>,
     writing: bool,
 ) -> i64 {
     if count > 1024 {
@@ -1048,10 +1049,11 @@ pub fn vectored(
         if length == 0 {
             continue;
         }
+        let at = at.map(|start| start.saturating_add(total as u64));
         let done = if writing {
-            write(process, user, fd, base, length, None)
+            write(process, user, fd, base, length, at)
         } else {
-            read(process, user, fd, base, length, None)
+            read(process, user, fd, base, length, at)
         };
         if done < 0 {
             return if total > 0 { total } else { done };

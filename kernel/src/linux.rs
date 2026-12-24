@@ -118,6 +118,8 @@ pub enum Sys {
     Readv,
     Pread64,
     Pwrite64,
+    Preadv,
+    Pwritev,
     Lseek,
     /// i386 `_llseek(fd, high, low, result, whence)`.
     Llseek,
@@ -175,6 +177,7 @@ pub enum Sys {
     Clone,
     Execve,
     Wait4,
+    Waitid,
     Waitpid,
     Getrusage,
     Getppid,
@@ -961,9 +964,9 @@ pub fn dispatch(
         Sys::Reboot => reboot(process, args),
         Sys::Read => files::read(process, user, args[0], args[1], args[2], None),
         Sys::Write => files::write(process, user, args[0], args[1], args[2], None),
-        Sys::Readv => files::vectored(process, user, args[0], args[1], args[2], false),
-        Sys::Writev => files::vectored(process, user, args[0], args[1], args[2], true),
-        Sys::Pread64 | Sys::Pwrite64 => {
+        Sys::Readv => files::vectored(process, user, args[0], args[1], args[2], None, false),
+        Sys::Writev => files::vectored(process, user, args[0], args[1], args[2], None, true),
+        Sys::Pread64 | Sys::Pwrite64 | Sys::Preadv | Sys::Pwritev => {
             // i386 passes the 64-bit offset in two registers.
             let offset = if user.word() == 4 {
                 args[3] | (args[4] << 32)
@@ -972,10 +975,16 @@ pub fn dispatch(
             };
             if (offset as i64) < 0 {
                 -EINVAL
-            } else if sys == Sys::Pread64 {
-                files::read(process, user, args[0], args[1], args[2], Some(offset))
             } else {
-                files::write(process, user, args[0], args[1], args[2], Some(offset))
+                let (fd, address, count) = (args[0], args[1], args[2]);
+                match sys {
+                    Sys::Pread64 => files::read(process, user, fd, address, count, Some(offset)),
+                    Sys::Pwrite64 => files::write(process, user, fd, address, count, Some(offset)),
+                    _ => {
+                        let writing = sys == Sys::Pwritev;
+                        files::vectored(process, user, fd, address, count, Some(offset), writing)
+                    }
+                }
             }
         }
         Sys::Close => files::close(process, args[0]),
@@ -2269,6 +2278,7 @@ pub fn dispatch(
         | Sys::Clone
         | Sys::Execve
         | Sys::Wait4
+        | Sys::Waitid
         | Sys::Waitpid
         | Sys::Getrusage
         | Sys::Getppid

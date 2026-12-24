@@ -4,6 +4,8 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **Node.js 26 y `npm` funcionan sin modificar en x86-64.** `tools/tests/test-h9-node.sh` pasa 18 comprobaciones en QEMU: servidores HTTP, sockets, `cluster`, procesos, hilos, archivos, `fs.watch`, TypeScript, SQLite, criptografía y `npm` (`pack`, `install --offline`, `run`). `fetch` HTTPS y `npm ping` llegan a los servidores reales. El kernel gana `sendfile`, `copy_file_range`, `flock` y bloqueos de `fcntl`, `sendmmsg`, `preadv`/`pwritev`, `waitid`, netlink de solo lectura y sockets IPv6 que aceptan IPv4. Hay que aportar el binario de Node: no va en la imagen.
+- **`/usr/bin` es ahora un enlace a `/bin`**, así funcionan los scripts con `#!/usr/bin/env`. La shell ya no falla al lanzar programas con muchas variables de entorno (antes 16 variables y 2 KB) y `utimensat` respeta la hora pedida.
 - **Shell propia nueva.** Sintaxis de bash (funciones, arrays, expansiones, `sh -c`), edición de línea con historial, autocompletado y colores. Aún sin `declare -A`, `=~`, `select` ni `getopts`.
 - **99 comandos propios**, cada uno con su nombre en español y el de Linux (`buscar`/`grep`, `ordenar`/`sort`, `empaquetar`/`tar`…). `ayuda` los lista todos.
 - **`traer` (`curl`) y `conectar` (`ssh`) propios.** SSH con claves Ed25519 (también cifradas con frase) o contraseña, `known_hosts` con nombres cifrados, terminal remota que cambia de tamaño y túneles `-L`. `traer` sigue redirecciones, reanuda descargas (`-C`), sube archivos (`-T`) y descomprime (`--compressed`). La contraseña no se ha probado contra un `sshd` real, y aún no hay copia de archivos por SSH.

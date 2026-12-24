@@ -65,7 +65,7 @@ pub(super) fn read_user_str_array(
         }
         let text = read_user_cstr(user, ptr, MAX_EXEC_STR)?;
         total_bytes += text.len() + 1;
-        if total_bytes > 32 * 1024 {
+        if total_bytes > MAX_EXEC_BYTES {
             return Err(E2BIG);
         }
         items.push(text);
