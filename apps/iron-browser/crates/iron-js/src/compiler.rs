@@ -2804,6 +2804,11 @@ impl Compiler {
                     object, property, ..
                 } => {
                     self.expression(object)?;
+                    if let MemberProperty::Named(name) = property
+                        && name.starts_with("@@#")
+                    {
+                        self.private_check(name);
+                    }
                     self.push_key(property)?;
                     self.expression(value)?;
                     let set = member_ops(object).1.unwrap_or(self.set_prop_op());
@@ -2887,6 +2892,20 @@ impl Compiler {
             }
             _ => Err(JsError::new("invalid assignment target", 0, 0)),
         }
+    }
+
+    /// Throws a `TypeError` unless the object on top has the private member.
+    fn private_check(&mut self, name: &str) {
+        self.chunk.push(Op::Dup);
+        let key = self.chunk.string(name);
+        self.chunk.push(Op::Const(key));
+        self.chunk.push(Op::Swap);
+        self.chunk.push(Op::In);
+        let there = self.chunk.emit_jump(Op::JumpIfTrue(0));
+        // The one instruction that only throws a `TypeError`.
+        self.chunk.push(Op::ConstAssign);
+        self.chunk.patch_jump(there);
+        self.chunk.push(Op::Pop);
     }
 
     /// `a &&= b`, `a ||= b`, `a ??= b`: read the target once and only evaluate

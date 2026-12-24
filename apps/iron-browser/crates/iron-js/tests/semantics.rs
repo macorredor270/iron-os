@@ -876,11 +876,11 @@ fn array_length_private_members_and_species() {
          'use strict';
          var a = [1, 2]; Object.defineProperty(a, 'length', { writable: false });
          thrown(() => { 'use strict'; a.push(3) }); a[5] = 1; a[0] = 9;
-         class C { #x = 1; #m() {} read(o) { return o.#x } write() { this.#m = 1 } }
+         class C { #x = 1; #m() {} read(o) { return o.#x } write() { this.#m = 1 } put(o) { o.#x = 2 } }
          class U extends Uint8Array {}
          [thrown(() => { a.length = -1 }), a.length, a[0], new C().read(new C()),
-          thrown(() => new C().read({})), thrown(() => new C().write()),
+          thrown(() => new C().read({})), thrown(() => new C().write()), thrown(() => new C().put({})),
           new U(3).slice(1) instanceof U, new U(3).map(x => x) instanceof U].join()",
-        "RangeError,2,9,1,TypeError,TypeError,true,true",
+        "RangeError,2,9,1,TypeError,TypeError,TypeError,true,true",
     )]);
 }

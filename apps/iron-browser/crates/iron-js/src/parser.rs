@@ -1022,6 +1022,11 @@ impl Parser {
                     Expr::Ident(String::from("undefined"))
                 };
                 let property = match key.clone() {
+                    // Computed, so that defining a private field is not
+                    // taken for a write to one that must already be there.
+                    PropKey::Ident(name) if name.starts_with("@@#") => {
+                        MemberProperty::Computed(Box::new(Expr::Str(name)))
+                    }
                     PropKey::Ident(name) => MemberProperty::Named(name),
                     PropKey::Str(text) => MemberProperty::Computed(Box::new(Expr::Str(text))),
                     PropKey::Number(n) => MemberProperty::Computed(Box::new(Expr::Number(n))),
