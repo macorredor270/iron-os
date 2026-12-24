@@ -850,6 +850,15 @@ impl Parser {
     }
 
     /// An `else if` chain is read and built in loops, so its length costs no stack.
+    /// A function as the whole clause of an `if` is in a block of its own
+    /// (annex B.3.4).
+    fn parse_if_clause(&mut self) -> Result<Stmt, JsError> {
+        Ok(match self.parse_statement()? {
+            function @ Stmt::Function(_) => Stmt::Block(alloc::vec![function]),
+            other => other,
+        })
+    }
+
     fn parse_if(&mut self) -> Result<Stmt, JsError> {
         let mut arms = Vec::new();
         let mut last = None;
@@ -858,7 +867,7 @@ impl Parser {
             self.expect_punct(Punct::LParen)?;
             let test = self.parse_expression()?;
             self.expect_punct(Punct::RParen)?;
-            arms.push((test, self.parse_statement()?));
+            arms.push((test, self.parse_if_clause()?));
             if !crate::chain_fits(arms.len(), self.stack) {
                 return Err(self.error(crate::TOO_DEEP));
             }
@@ -866,7 +875,7 @@ impl Parser {
                 break;
             }
             if !self.at_kw(Keyword::If) {
-                last = Some(self.parse_statement()?);
+                last = Some(self.parse_if_clause()?);
                 break;
             }
         }

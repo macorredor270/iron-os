@@ -462,3 +462,9 @@ fn generator_prototypes_and_derived_returns() {
     "#;
     engine.eval(source).unwrap();
 }
+
+#[test]
+fn a_function_as_an_if_clause_has_its_own_block() {
+    let source = "eval('let f = 1; if (true) function f() {}; if (f !== 1) throw 0')";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}
