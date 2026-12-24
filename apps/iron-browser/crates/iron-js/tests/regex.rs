@@ -66,3 +66,23 @@ fn protocol_legacy_statics_and_string_properties() {
         "a<1>,bfo,true,<big>x</big>"
     );
 }
+
+/// The protocol methods load on first use, after the page may have removed or
+/// replaced what they would reach for.
+#[test]
+fn replace_ignores_patched_globals() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let out = engine
+        .eval(
+            "const own = /a/; own.exec = function (s) { return RegExp.prototype.exec.call(this, s) };
+             delete Array.prototype[Symbol.iterator]; delete Array.prototype.push;
+             delete Function.prototype.apply; delete String.prototype.slice;
+             delete String.prototype.codePointAt; delete String.prototype.includes;
+             Reflect.apply = Math.max = Math.min = Math.trunc = null;
+             Object.defineProperty(Array.prototype, 0, { set() { throw new Error('seen') } });
+             /a/[Symbol.replace]('1a2', '$`b') + own[Symbol.replace]('1a2', \"$'\")
+               + own[Symbol.replace]('1a2', function () { return 'f' })",
+        )
+        .unwrap();
+    assert_eq!(out.to_js_string(engine.heap()), "11b2122\u{31}f2");
+}
