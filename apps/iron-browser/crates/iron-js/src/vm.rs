@@ -27,6 +27,9 @@ use crate::value::{
     int32, loose_equals, strict_equals,
 };
 
+/// Steps a call costs.
+const CALL_COST: u64 = 8;
+
 /// Most finished frames kept for the next calls.
 const SPARE_FRAMES: usize = 32;
 
@@ -107,6 +110,8 @@ pub struct Frame {
     env: Rc<ScopeEnv>,
     ip: usize,
     stack: Vec<Value>,
+    /// The locals nothing captures, by slot number.
+    regs: Vec<Value>,
     handlers: Vec<Handler>,
     /// What the `finally` block about to start has to continue with.
     pending: Option<Completion>,
@@ -129,6 +134,7 @@ impl Frame {
             env,
             ip: 0,
             stack: Vec::new(),
+            regs: Vec::new(),
             handlers: Vec::new(),
             pending: None,
             completions: Vec::new(),
@@ -144,6 +150,23 @@ impl Frame {
 
     fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or(Value::Undefined)
+    }
+
+    fn reg(&self, slot: u16) -> &Value {
+        self.regs.get(slot as usize).unwrap_or(&Value::Undefined)
+    }
+
+    fn set_reg(&mut self, slot: u16, value: Value) {
+        if let Some(register) = self.regs.get_mut(slot as usize) {
+            *register = value;
+        }
+    }
+
+    /// Replaces the value on top, which must exist.
+    fn replace_top(&mut self, value: Value) {
+        if let Some(top) = self.stack.last_mut() {
+            *top = value;
+        }
     }
 
     fn top(&self) -> Value {
@@ -226,7 +249,7 @@ impl Frame {
     }
 
     fn trace(&self, values: &mut dyn FnMut(&Value), envs: &mut Vec<Rc<ScopeEnv>>) {
-        self.stack.iter().for_each(&mut *values);
+        self.stack.iter().chain(&self.regs).for_each(&mut *values);
         envs.push(self.env.clone());
         envs.extend(self.handlers.iter().map(|handler| handler.env.clone()));
         for completion in self.completions.iter().flatten().chain(&self.pending) {
@@ -1122,10 +1145,49 @@ impl Engine {
         Ok(())
     }
 
+    /// Spends the cost of a stretch of code at once: a loop going round, or a
+    /// function being entered. Straight-line code is bounded by its length.
+    fn charge(&mut self, cost: u64) -> Result<(), Unwind> {
+        self.steps = self.steps.saturating_add(cost);
+        if self.steps > self.limits.max_steps {
+            return Err(broken("execution step limit exceeded"));
+        }
+        Ok(())
+    }
+
+    /// Takes a jump; going backwards costs what will run again.
+    fn jump(&mut self, frame: &mut Frame, offset: i32) -> Result<(), Unwind> {
+        if offset < 0 {
+            self.charge(u64::from(offset.unsigned_abs()))?;
+        }
+        frame.ip = jump_target(frame.ip, offset)?;
+        Ok(())
+    }
+
     fn check_memory(&self) -> Result<(), Unwind> {
         if self.heap.live_len() > self.limits.max_memory {
             return Err(broken("memory limit exceeded"));
         }
+        Ok(())
+    }
+
+    /// Delivers the result of a fused operator: a comparison that a branch is
+    /// waiting for takes it without going through the stack.
+    fn fused(&mut self, chunk: &Chunk, frame: &mut Frame, value: Value) -> Result<(), Unwind> {
+        if let Value::Bool(truth) = value
+            && let Some(&Op::JumpIfFalse(offset)) = chunk.code.get(frame.ip)
+        {
+            if truth && chunk.code.get(frame.ip + 1) == Some(&Op::Pop) {
+                frame.ip += 2;
+                return Ok(());
+            }
+            if !truth {
+                frame.ip += 1;
+                frame.push(value);
+                return self.jump(frame, offset);
+            }
+        }
+        frame.push(value);
         Ok(())
     }
 
@@ -1197,7 +1259,6 @@ impl Engine {
     fn dispatch(&mut self, frame: &mut Frame) -> Result<Exit, Unwind> {
         let chunk = frame.chunk.clone();
         loop {
-            self.count()?;
             let Some(op) = chunk.code.get(frame.ip).copied() else {
                 return Err(broken("execution ran past the end of the code"));
             };
@@ -1235,6 +1296,75 @@ impl Engine {
                     frame.push(value);
                 }
                 Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
+                Op::GetReg(slot) => {
+                    let value = frame.reg(slot).clone();
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
+                Op::SetReg(slot) => frame.set_reg(slot, frame.top()),
+                Op::PopReg(slot) => {
+                    let value = frame.pop();
+                    frame.set_reg(slot, value);
+                    frame.ip += 1;
+                }
+                Op::Bump(slot, step, skip) => {
+                    if let Some(Value::Number(number)) = frame.regs.get_mut(slot as usize) {
+                        *number += f64::from(step);
+                        frame.ip += skip as usize;
+                    } else {
+                        let value = frame.reg(slot).clone();
+                        self.check_tdz(&chunk, frame.ip, &value)?;
+                        frame.push(value);
+                    }
+                }
+                Op::RegConst(slot, index) => {
+                    if let Value::Number(a) = *frame.reg(slot)
+                        && let Some(&Constant::Number(b)) = chunk.constants.get(index as usize)
+                        && let Some(value) = number_op(chunk.code.get(frame.ip + 1), a, b)
+                    {
+                        frame.ip += 2;
+                        self.fused(&chunk, frame, value)?;
+                    } else {
+                        let value = frame.reg(slot).clone();
+                        self.check_tdz(&chunk, frame.ip, &value)?;
+                        frame.push(value);
+                    }
+                }
+                Op::RegOperand(slot) => {
+                    if let Value::Number(b) = *frame.reg(slot)
+                        && let Some(&Value::Number(a)) = frame.stack.last()
+                        && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
+                    {
+                        frame.ip += 1;
+                        frame.replace_top(value);
+                    } else {
+                        let value = frame.reg(slot).clone();
+                        self.check_tdz(&chunk, frame.ip, &value)?;
+                        frame.push(value);
+                    }
+                }
+                Op::ConstOperand(index) => {
+                    let Some(&Constant::Number(b)) = chunk.constants.get(index as usize) else {
+                        return Err(broken("invalid constant"));
+                    };
+                    if let Some(&Value::Number(a)) = frame.stack.last()
+                        && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
+                    {
+                        frame.ip += 1;
+                        frame.replace_top(value);
+                    } else {
+                        frame.push(Value::Number(b));
+                    }
+                }
+                Op::RegReg(first, second) => {
+                    let value = frame.reg(first).clone();
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                    frame.ip += 1;
+                    let value = frame.reg(second).clone();
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
                 Op::SetOuter(hops, slot) => {
                     if let Some(env) = outer_env(&frame.env, hops) {
                         env.set(slot, frame.top());
@@ -1566,20 +1696,20 @@ impl Engine {
                 }
 
                 // -------------------------------------------------- jumps
-                Op::Jump(offset) => frame.ip = jump_target(frame.ip, offset)?,
+                Op::Jump(offset) => self.jump(frame, offset)?,
                 Op::JumpIfFalse(offset) => {
                     if !frame.stack.last().is_some_and(Value::truthy) {
-                        frame.ip = jump_target(frame.ip, offset)?;
+                        self.jump(frame, offset)?;
                     }
                 }
                 Op::JumpIfTrue(offset) => {
                     if frame.stack.last().is_some_and(Value::truthy) {
-                        frame.ip = jump_target(frame.ip, offset)?;
+                        self.jump(frame, offset)?;
                     }
                 }
                 Op::JumpIfNullish(offset) => {
                     if frame.stack.last().is_none_or(Value::is_nullish) {
-                        frame.ip = jump_target(frame.ip, offset)?;
+                        self.jump(frame, offset)?;
                     }
                 }
                 Op::Throw => return Err(Unwind::Throw(frame.pop())),
@@ -1706,6 +1836,11 @@ impl Engine {
                 | Op::Shl
                 | Op::Shr
                 | Op::UShr => {
+                    if let [.., Value::Number(a), Value::Number(b)] = frame.stack[..] {
+                        frame.stack.pop();
+                        frame.replace_top(Value::Number(arithmetic(op, a, b)));
+                        continue;
+                    }
                     let (right, left) = (frame.pop(), frame.pop());
                     if let Value::Str(old) = &left
                         && op == Op::Add
@@ -1716,6 +1851,13 @@ impl Engine {
                     frame.push(value);
                 }
                 Op::Lt | Op::Gt | Op::Le | Op::Ge => {
+                    if let [.., Value::Number(a), Value::Number(b)] = frame.stack[..]
+                        && let Some(value) = number_op(Some(&op), a, b)
+                    {
+                        frame.stack.truncate(frame.stack.len() - 2);
+                        self.fused(&chunk, frame, value)?;
+                        continue;
+                    }
                     let (right, left) = (frame.pop(), frame.pop());
                     let value = self.compare(op, left, right)?;
                     frame.push(Value::Bool(value));
@@ -2224,6 +2366,7 @@ impl Engine {
         {
             env.release();
             frame.stack.clear();
+            frame.regs.clear();
             frame.handlers.clear();
             frame.completions.clear();
             frame.pending = None;
@@ -2375,6 +2518,7 @@ impl Engine {
         };
         let (proto, parent, home) = (proto.clone(), env.clone(), *home);
         let chunk = proto.chunk.clone();
+        self.charge(CALL_COST)?;
         let mut spare = self.spare.pop();
         if let Some(frame) = &mut spare {
             match Rc::get_mut(&mut frame.env) {
@@ -2427,6 +2571,15 @@ impl Engine {
         }
         if let Some(itself) = proto.itself {
             env.set(itself, Value::Object(id));
+        }
+        if !chunk.registers.is_empty() {
+            frame.regs.resize(chunk.n_locals as usize, Value::Undefined);
+            let mut values = frame.env.values.borrow_mut();
+            for &slot in &chunk.registers {
+                if let Some(value) = values.get_mut(slot as usize) {
+                    core::mem::swap(value, &mut frame.regs[slot as usize]);
+                }
+            }
         }
         if frame.stack.capacity() == 0 {
             frame.stack = self.stacks.pop().unwrap_or_default();
@@ -3293,7 +3446,7 @@ impl Engine {
 
     /// `s += x`: empties `s`, which is about to be overwritten, so that its
     /// text has one owner left. Only when nothing can throw before the store.
-    fn release_target(&mut self, frame: &Frame, old: &Text, right: &Value) {
+    fn release_target(&mut self, frame: &mut Frame, old: &Text, right: &Value) {
         if !matches!(right, Value::Str(_) | Value::Number(_) | Value::Bool(_)) {
             return;
         }
@@ -3301,6 +3454,9 @@ impl Engine {
         match frame.chunk.code.get(frame.ip) {
             Some(&Op::SetLocal(slot)) if holds(&frame.env.get(slot)) => {
                 frame.env.set(slot, Value::Undefined);
+            }
+            Some(&(Op::SetReg(slot) | Op::PopReg(slot))) if holds(frame.reg(slot)) => {
+                frame.set_reg(slot, Value::Undefined);
             }
             Some(&Op::SetOuter(hops, slot)) => {
                 if let Some(env) = outer_env(&frame.env, hops)
@@ -3773,6 +3929,33 @@ fn loop_env(
 fn jump_target(ip: usize, offset: i32) -> Result<usize, Unwind> {
     ip.checked_add_signed(offset as isize)
         .ok_or_else(|| broken("jump before the start of the code"))
+}
+
+/// What the binary operator `op` makes of two numbers.
+#[inline]
+fn number_op(op: Option<&Op>, a: f64, b: f64) -> Option<Value> {
+    let op = *op?;
+    Some(match op {
+        Op::Lt => Value::Bool(a < b),
+        Op::Gt => Value::Bool(a > b),
+        Op::Le => Value::Bool(a <= b),
+        Op::Ge => Value::Bool(a >= b),
+        Op::StrictEq | Op::Eq => Value::Bool(a == b),
+        Op::StrictNe | Op::Ne => Value::Bool(a != b),
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::UShr => Value::Number(arithmetic(op, a, b)),
+        _ => return None,
+    })
 }
 
 fn arithmetic(op: Op, a: f64, b: f64) -> f64 {

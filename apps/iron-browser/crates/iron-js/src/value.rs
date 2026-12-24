@@ -1936,7 +1936,8 @@ pub fn array_index(key: &str) -> Option<usize> {
         }
         value = value * 10 + (c as u8 - b'0') as usize;
     }
-    Some(value)
+    // `2**32 - 1` is a name like any other.
+    (value < 0xffff_ffff).then_some(value)
 }
 
 impl Value {

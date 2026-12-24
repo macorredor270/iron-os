@@ -60,6 +60,7 @@ pub(crate) fn native_object(engine: &mut Engine, name: &str, function: NativeFn)
 /// The elements of an array, or of anything with a `length` and indices.
 pub(crate) fn list_of(engine: &mut Engine, value: &Value) -> Result<Vec<Value>, JsError> {
     if let Value::Object(id) = value
+        && !engine.heap().has_extras(*id)
         && let Some(elements) = engine.heap().array_elements(*id)
     {
         return Ok(elements);

@@ -258,6 +258,7 @@ impl Compiler {
         compiler.chunk.push(Op::Return);
         compiler.chunk.n_locals = compiler.slot_count;
         compiler.chunk.let_slots = core::mem::take(&mut compiler.let_slots);
+        compiler.chunk.fuse();
         Ok(compiler.chunk)
     }
 
@@ -3186,6 +3187,8 @@ impl Compiler {
         chunk.n_params = function.params.len() as u16;
         chunk.name = name;
         chunk.at = function.span.start;
+        chunk.allocate_registers();
+        chunk.fuse();
         Ok(FunctionProto {
             chunk: Rc::new(chunk),
             source: self.source.clone(),
