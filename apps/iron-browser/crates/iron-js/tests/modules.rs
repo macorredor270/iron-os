@@ -517,3 +517,16 @@ fn statement_positions_and_strict_literals_are_early_errors() {
     let fine = "'use strict'; '\\u0041\\0'; `\\u{41}\\x41`; if (0) {} l: for (;0;) ;";
     Engine::new(Limits::default()).eval(fine).unwrap();
 }
+
+#[test]
+fn parameters_cannot_pause() {
+    for source in [
+        "async function f(x = await 1) {}",
+        "function* g(x = yield) {}",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+}

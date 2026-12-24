@@ -300,6 +300,24 @@ impl Parser {
         result
     }
 
+    /// The parameters from token `start` may not `await` or `yield`.
+    // shortcut: not looked into when a function inside them might do either.
+    fn check_no_pause(&self, start: usize, generator: bool, is_async: bool) -> Result<(), JsError> {
+        let params = &self.tokens[start..self.pos];
+        let nested = |kind: &TokenKind| {
+            matches!(kind, TokenKind::Keyword(Keyword::Function))
+                || matches!(kind, TokenKind::Ident(name) if name == "async")
+        };
+        let pauses = |kind: &TokenKind| {
+            is_async && matches!(kind, TokenKind::Keyword(Keyword::Await))
+                || generator && matches!(kind, TokenKind::Keyword(Keyword::Yield))
+        };
+        if params.iter().any(|t| pauses(&t.kind)) && !params.iter().any(|t| nested(&t.kind)) {
+            return Err(self.error("parameters can neither `await` nor `yield`"));
+        }
+        Ok(())
+    }
+
     fn function_parts(
         &mut self,
         generator: bool,
@@ -313,7 +331,9 @@ impl Parser {
         let field = core::mem::replace(&mut self.field_value, false);
         let targets = core::mem::take(&mut self.targets);
         let parts = self.within(generator, awaiting, |parser| {
+            let start = parser.pos;
             let params = parser.parse_params()?;
+            parser.check_no_pause(start, generator, is_async)?;
             parser.directive(1);
             let body = parser.parse_body()?;
             parser.check_params(&params, &body, false)?;
