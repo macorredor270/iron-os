@@ -371,8 +371,6 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
-    /// The getters of `length`, `byteLength` and `byteOffset` on typed arrays.
-    pub(crate) typed_fields: [ObjId; 3],
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
@@ -456,7 +454,6 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
-            typed_fields: Default::default(),
             logs: Vec::new(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
@@ -2517,13 +2514,6 @@ impl Engine {
         if key == "prototype" {
             self.ensure_prototype(id);
         }
-        // Loop bounds of typed arrays: no walk through the array itself.
-        if matches!(key, "length" | "byteLength" | "byteOffset")
-            && *receiver == Value::Object(id)
-            && let Some(found) = crate::typed::field_of(self, id, key)
-        {
-            return Ok(found);
-        }
         let found = self.heap.lookup(id, key);
         match found.unwrap_or_else(|| self.heap.find(id, key)) {
             Some((_, Slot::Data(value))) => Ok(value),
@@ -3828,6 +3818,34 @@ impl Engine {
     /// `iterate` for built-ins, which report a `JsError`.
     pub(crate) fn iterate_values(&mut self, source: &Value) -> Result<Vec<Value>, JsError> {
         self.iterate(source).map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// Hands each value of `source` to `each` as it comes; an error there
+    /// closes the iterator, so an endless one is left too.
+    pub(crate) fn each_value(
+        &mut self,
+        source: &Value,
+        mut each: impl FnMut(&mut Engine, Value) -> Result<(), JsError>,
+    ) -> Result<(), JsError> {
+        let iterator = self.make_iter(source).map_err(|u| self.js_error(u))?;
+        // Reachable while `each` runs page code.
+        self.pin(Value::Object(iterator));
+        let pinned = self.pinned.len();
+        let done = loop {
+            let step = self.count().and_then(|()| self.iterator_next(iterator));
+            let value = match step {
+                Ok(Some(value)) => value,
+                Ok(None) => break Ok(()),
+                Err(unwind) => break Err(self.js_error(unwind)),
+            };
+            if let Err(error) = each(self, value) {
+                // The first error is the one reported.
+                let _ = self.iterator_close(iterator);
+                break Err(error);
+            }
+        };
+        self.pinned.remove(pinned - 1);
+        done
     }
 
     /// An iterator over `items`, as `values()` and the like return.

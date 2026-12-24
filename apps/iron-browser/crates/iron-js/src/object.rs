@@ -119,9 +119,8 @@ fn is(_: &mut Engine, _: Value, args: &[Value]) -> Res {
 }
 
 fn from_entries(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
-    let pairs = engine.iterate_values(&argument(args, 0))?;
     let id = engine.heap_mut().alloc_plain();
-    for pair in pairs {
+    engine.each_value(&argument(args, 0), |engine, pair| {
         if !matches!(pair, Value::Object(_)) {
             return fail("TypeError: Iterator value is not an entry object");
         }
@@ -129,7 +128,8 @@ fn from_entries(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         let value = engine.read(&pair, "1")?;
         let key = key_of(engine, &key)?;
         engine.heap_mut().define(id, &key, value, Attr::data());
-    }
+        Ok(())
+    })?;
     Ok(Value::Object(id))
 }
 

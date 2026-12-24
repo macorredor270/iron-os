@@ -973,6 +973,8 @@ fn native_length(name: &str) -> usize {
 /// Heap of objects referenced by [`ObjId`].
 #[derive(Debug)]
 pub struct Heap {
+    /// The built-in getters of `length`, `byteLength` and `byteOffset`.
+    pub(crate) typed_getters: [ObjId; 3],
     /// Bytes ever given to array buffers.
     pub(crate) buffer_bytes: usize,
     pub(crate) objects: Vec<Option<Object>>,
@@ -1008,6 +1010,7 @@ impl Default for Heap {
 impl Heap {
     pub fn new() -> Heap {
         let mut heap = Heap {
+            typed_getters: Default::default(),
             buffer_bytes: 0,
             objects: Vec::new(),
             extras: BTreeMap::new(),
@@ -1472,6 +1475,7 @@ impl Heap {
     /// [`Heap::fast_get`] for a key written in the source.
     pub(crate) fn field(&self, id: ObjId, key: &str, site: &Cell<Hit>) -> Option<Value> {
         match self.get(id)? {
+            Object::Typed(view) => self.typed_field(id, view, key),
             Object::Plain(fields) => self.plain_field(fields, id, key, site),
             Object::Array(elements) if !self.has_extras(id) => {
                 if key == "length" {
@@ -1497,6 +1501,27 @@ impl Heap {
             }
             _ => None,
         }
+    }
+
+    /// `length`, `byteLength` or `byteOffset` of a typed array, read without
+    /// calling anything while the getter it inherits is the built-in one.
+    fn typed_field(&self, id: ObjId, view: &crate::typed::Typed, key: &str) -> Option<Value> {
+        let at = match key {
+            "length" => 0,
+            "byteLength" => 1,
+            "byteOffset" => 2,
+            _ => return None,
+        };
+        if view.kind == crate::typed::Kind::View || self.has_extras(id) {
+            return None;
+        }
+        let concrete = self.plain(view.proto)?;
+        let shared = self.plain(concrete.prototype?)?;
+        let original = Some(Value::Object(self.typed_getters[at]));
+        if concrete.props.position(key).is_some() || shared.getter(key) != original {
+            return None;
+        }
+        Some(Value::Number(view.measure()[at] as f64))
     }
 
     /// Writes slot `hit.slot` of a plain object, if it is writable data.
@@ -1656,6 +1681,7 @@ impl Heap {
                 }
                 (Proto::Array.id(), self.plain(Proto::Array.id())?)
             }
+            Object::Typed(view) => return self.typed_field(id, view, key),
             _ => return None,
         };
         let shape = fields.props.id();
