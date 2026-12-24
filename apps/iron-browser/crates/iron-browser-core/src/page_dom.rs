@@ -67,6 +67,8 @@ pub(crate) struct Host {
     drawn: bool,
     /// Layouts done since the host last handed over control.
     layouts: usize,
+    /// Counts changes to the style sheets.
+    sheet_changes: u64,
 }
 
 /// The document as it is laid out, for scripts that measure it.
@@ -75,6 +77,8 @@ struct Geometry {
     /// The document as it is shown.
     dom: Document,
     styles: StyleMap,
+    /// Which style sheets they come from.
+    sheets: u64,
     laid: Option<Laid>,
 }
 
@@ -1604,6 +1608,7 @@ fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
         of,
         dom,
         styles,
+        sheets: host.sheet_changes,
         laid: None,
     });
     // shortcut: later styles go by the container sizes of the last layout, as
@@ -1628,6 +1633,7 @@ fn make_styles(host: &mut Host, only: Option<NodeId>) -> Option<(Document, Style
     });
     if author.update(&css) {
         *cache = Default::default();
+        host.sheet_changes += 1;
     }
     let author = author.sheets();
     let env = iron_css::Environment {
@@ -1638,7 +1644,14 @@ fn make_styles(host: &mut Host, only: Option<NodeId>) -> Option<(Document, Style
     let sizes = &host.containers;
     let styles = match only {
         Some(id) => iron_css::cascade_of(&dom, agent, author, &env, sizes, id, cache),
-        None => iron_css::cascade_cached(&dom, agent, author, &env, sizes, cache),
+        None => {
+            // The last styles serve for what did not change since.
+            let previous = host.geometry.as_ref().filter(|g| {
+                (g.of.1, g.of.2) == (env.width, env.height) && g.sheets == host.sheet_changes
+            });
+            let previous = previous.map(|g| (&g.dom, &g.styles));
+            iron_css::cascade_after(&dom, agent, author, &env, sizes, previous, cache)
+        }
     };
     Some((dom, styles))
 }
