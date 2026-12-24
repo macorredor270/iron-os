@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 use core::cell::OnceCell;
 use core::cmp::Ordering;
 
+// shortcut: a lone surrogate is kept as a private-use character, so a real
+// U+10F800..10FFFF reads as one; keeping them apart needs another string form.
 const HALVES: u32 = 0x10f800;
 
 fn is_half(c: char) -> bool {
