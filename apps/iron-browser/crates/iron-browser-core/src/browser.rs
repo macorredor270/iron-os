@@ -1596,6 +1596,13 @@ impl Browser {
         }
     }
 
+    /// Tells the page's videos that they are, or are not, out of sight.
+    pub(crate) fn set_hidden(&mut self, hidden: bool) {
+        if let Some(js) = self.js.as_mut() {
+            crate::media::set_hidden(js, hidden);
+        }
+    }
+
     /// The decoded image of `<img>` element `id`, if it was loaded.
     pub fn image(&self, id: NodeId) -> Option<Rc<Image>> {
         if let Some(drawn) = self.js.as_ref().and_then(|js| page_dom::canvas(js, id)) {
@@ -2566,6 +2573,9 @@ impl Browser {
         }
         if self.js.as_mut().is_some_and(page_dom::take_drawn) {
             self.paints += 1;
+        }
+        if self.js.as_mut().is_some_and(crate::media::take_resized) {
+            self.render();
         }
         if let Some(target) = &asked.navigate {
             let next = resolve_href(&self.link_base(), target);

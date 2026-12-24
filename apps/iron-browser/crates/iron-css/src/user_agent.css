@@ -77,6 +77,7 @@ sub, sup { line-height: 0 }
 mark { background: #ffff00; color: #000000 }
 td[nowrap], th[nowrap] { white-space: nowrap }
 img, svg, video, canvas { overflow: clip }
+video { object-fit: contain }
 svg { object-fit: contain }
 svg[preserveAspectRatio="none" i] { object-fit: fill }
 summary::before { content: "\25B8  " }

@@ -240,6 +240,7 @@ fn pump(
     for _ in 0..ROUNDS {
         let mut ran = pump_imports(engine, page_url, loader, errors);
         ran |= pump_pictures(engine, page_url, loader, errors);
+        ran |= pump_media(engine, page_url, loader, errors);
         ran |= pump_scripts(engine, page_url, loader, errors);
         store_cookies(engine, page_url, loader, errors);
         if pump_fetches(engine, page_url, loader, errors) {
@@ -998,6 +999,7 @@ pub fn poll_page(
     loader.top_level(page_url);
     let mut loader = Some(loader);
     turn.ran = pump_sockets(engine, page_url, &mut loader, &mut turn.errors);
+    turn.ran |= pump_media(engine, page_url, &mut loader, &mut turn.errors);
     if pump_fetches(engine, page_url, &mut loader, &mut turn.errors) {
         store_cookies(engine, page_url, &mut loader, &mut turn.errors);
         load_cookies(engine, page_url, &mut loader, &mut turn.errors);
@@ -1161,6 +1163,27 @@ fn pump_pictures(
         call(engine, "$iron_picture_done", vec![element, ok], errors);
     }
     true
+}
+
+/// Brings what `media.js` asked for.
+fn pump_media(
+    engine: &mut Engine,
+    page_url: &str,
+    loader: &mut Option<&mut dyn Loader>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let Some(loader) = loader.as_mut() else {
+        return false;
+    };
+    let done = crate::media::pump(engine, page_url, &mut **loader, wire_id);
+    let any = !done.is_empty();
+    for (node, buffer, ok) in done {
+        let element = dom::element_object(engine, node);
+        let outcome = crate::media::outcome(engine, buffer, ok);
+        let args = vec![element, Value::Number(f64::from(buffer)), outcome];
+        call(engine, "$iron_media_done", args, errors);
+    }
+    any
 }
 
 fn load_picture(
@@ -1771,6 +1794,7 @@ fn new_page(
         ("web.js", include_str!("web.js")),
         ("web_more.js", include_str!("web_more.js")),
         ("intl.js", include_str!("intl.js")),
+        ("media.js", include_str!("media.js")),
         ("dom.js", include_str!("dom.js")),
         ("prelude", PRELUDE_JS),
     ] {

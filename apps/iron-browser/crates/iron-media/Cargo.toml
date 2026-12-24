@@ -1,0 +1,6 @@
+[package]
+name = "iron-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
