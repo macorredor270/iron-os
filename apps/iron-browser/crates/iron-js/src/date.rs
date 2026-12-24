@@ -20,7 +20,7 @@ const MONTHS: [&str; 12] = [
 type Fields = [f64; 7];
 
 /// Days since the epoch to a civil (year, month from 1, day) date.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let day_of_era = z - era * 146_097;
@@ -38,7 +38,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let year_of_era = year - era * 400;
@@ -141,22 +141,6 @@ fn utc_text(time: f64) -> String {
         MONTHS[month as usize],
         year.abs()
     )
-}
-
-// shortcut: en-US without options; needs `Intl.DateTimeFormat` for the rest.
-fn locale_date(time: f64) -> String {
-    let [year, month, day, ..] = fields(time).map(|f| f as i64);
-    format!("{}/{day}/{year}", month + 1)
-}
-
-fn locale_time(time: f64) -> String {
-    let [_, _, _, hours, minutes, seconds, _] = fields(time).map(|f| f as i64);
-    let half = if hours < 12 { "AM" } else { "PM" };
-    format!("{}:{minutes:02}:{seconds:02} {half}", (hours + 11) % 12 + 1)
-}
-
-fn locale_text(time: f64) -> String {
-    format!("{}, {}", locale_date(time), locale_time(time))
 }
 
 /// `Date.parse`: ISO 8601, then the free forms browsers accept.
@@ -496,9 +480,6 @@ text_methods! {
     to_date_string => date_text,
     to_time_string => time_text,
     to_utc_string => utc_text,
-    to_locale_string => locale_text,
-    to_locale_date_string => locale_date,
-    to_locale_time_string => locale_time,
 }
 
 fn to_iso_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
@@ -514,6 +495,21 @@ fn to_json(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, Js
         return Ok(Value::Null);
     }
     to_iso_string(engine, this, args)
+}
+
+fn locale<const SHOW: u8>(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    use crate::intl::date::Show;
+    let time = time_of(engine, &this)?;
+    let (required, defaults) = match SHOW {
+        0 => (Show::All, Show::All),
+        1 => (Show::Date, Show::Date),
+        _ => (Show::Time, Show::Time),
+    };
+    crate::intl::date::date_to_locale_string(engine, time, args, required, defaults)
 }
 
 pub const METHODS: &[(&str, NativeFn)] = &[
@@ -558,7 +554,7 @@ pub const METHODS: &[(&str, NativeFn)] = &[
     ("toGMTString", to_utc_string),
     ("toISOString", to_iso_string),
     ("toJSON", to_json),
-    ("toLocaleString", to_locale_string),
-    ("toLocaleDateString", to_locale_date_string),
-    ("toLocaleTimeString", to_locale_time_string),
+    ("toLocaleString", locale::<0>),
+    ("toLocaleDateString", locale::<1>),
+    ("toLocaleTimeString", locale::<2>),
 ];

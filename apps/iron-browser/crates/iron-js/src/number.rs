@@ -204,45 +204,9 @@ fn to_string(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     signed(value, |value| in_radix(value, radix))
 }
 
-// shortcut: English separators whatever the locale; `Intl` has the others.
 fn to_locale_string(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let value = this_number(engine, &this)?;
-    if !value.is_finite() {
-        return Ok(Value::str(match value {
-            value if value.is_nan() => "NaN",
-            value if value > 0.0 => "∞",
-            _ => "-∞",
-        }));
-    }
-    let (mut least, mut most) = (None, None);
-    if let options @ Value::Object(_) = argument(args, 1) {
-        for (name, slot) in [
-            ("minimumFractionDigits", &mut least),
-            ("maximumFractionDigits", &mut most),
-        ] {
-            let given = engine.read(&options, name)?;
-            *slot = count(engine, &[given], 0.0)?;
-        }
-    }
-    let least = least.unwrap_or(0).min(most.unwrap_or(100));
-    let most = most.unwrap_or(least.max(3));
-    signed(value, |value| {
-        let text = fixed(value, most);
-        let (whole, part) = text.split_once('.').unwrap_or((&text, ""));
-        let mut out = String::new();
-        for (index, digit) in whole.chars().enumerate() {
-            if index > 0 && (whole.len() - index) % 3 == 0 {
-                out.push(',');
-            }
-            out.push(digit);
-        }
-        let kept = part.trim_end_matches('0').len().max(least);
-        if kept > 0 {
-            out.push('.');
-            out.push_str(&part[..kept]);
-        }
-        out
-    })
+    let value = Value::Number(this_number(engine, &this)?);
+    crate::intl::number_to_locale_string(engine, &value, args)
 }
 
 fn primitive<const PROTO: u8>(engine: &mut Engine, this: Value, _: &[Value]) -> Res {

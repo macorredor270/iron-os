@@ -797,10 +797,11 @@ pub fn install_stdlib(engine: &mut Engine) {
     crate::number::install(engine);
     crate::collections::install(engine);
     install_binary(engine);
+    crate::intl::install(engine);
 
     use crate::{bigint, date, json};
     let big: &[(&str, NativeFn)] = &[
-        ("toLocaleString", bigint::to_string),
+        ("toLocaleString", bigint::to_locale_string),
         ("toString", bigint::to_string),
         ("valueOf", bigint::value_of),
     ];

@@ -699,6 +699,10 @@ pub struct Heap {
     pub(crate) objects: Vec<Option<Object>>,
     /// Named properties of arrays, dates and the like, which seldom have any.
     extras: BTreeMap<ObjId, PlainObject>,
+    /// Internal slots of the lazily made built-ins, by object.
+    pub(crate) internals: BTreeMap<ObjId, Rc<dyn core::any::Any>>,
+    /// Their prototypes, by class name.
+    pub(crate) intrinsics: Vec<(&'static str, ObjId)>,
     /// Objects that take no new properties.
     pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
@@ -721,6 +725,8 @@ impl Heap {
             buffer_bytes: 0,
             objects: Vec::new(),
             extras: BTreeMap::new(),
+            internals: BTreeMap::new(),
+            intrinsics: Vec::new(),
             free: Vec::new(),
             sealed: Default::default(),
             symbols: BTreeMap::new(),
@@ -932,6 +938,7 @@ impl Heap {
             }
         }
         self.extras.retain(|id, _| marks[*id as usize]);
+        self.internals.retain(|id, _| marks[*id as usize]);
         collected
     }
 

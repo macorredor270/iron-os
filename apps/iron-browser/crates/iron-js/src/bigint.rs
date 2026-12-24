@@ -690,6 +690,15 @@ pub(crate) fn to_string(
     Ok(Value::str(&to_radix(&number, radix as u32)))
 }
 
+pub(crate) fn to_locale_string(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = value_of(engine, this, &[])?;
+    crate::intl::number_to_locale_string(engine, &value, args)
+}
+
 pub(crate) fn value_of(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
     to_big(engine.heap(), &this).map(value)
 }

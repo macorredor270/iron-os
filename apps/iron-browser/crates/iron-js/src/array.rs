@@ -638,6 +638,26 @@ fn join(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     joined(engine, &this, &separator)
 }
 
+/// Each element says itself, with the same locales and options.
+fn to_locale_string(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let length = length_of(engine, &this)?;
+    let mut out = String::new();
+    for index in 0..length {
+        if index > 0 {
+            out.push(',');
+        }
+        let element = engine.read(&this, &format!("{index}"))?;
+        if !element.is_nullish() {
+            let text = crate::builtin::invoke(engine, &element, "toLocaleString", args.to_vec())?;
+            out.push_str(&engine.text_of(&text)?);
+        }
+        if out.len() > 1 << 24 || index > 1 << 22 {
+            return fail("RangeError: Invalid string length");
+        }
+    }
+    Ok(Value::str(&out))
+}
+
 fn to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
     joined(engine, &this, ",")
 }
@@ -787,5 +807,5 @@ const METHODS: &[(&str, NativeFn)] = &[
     ("toSpliced", to_spliced),
     ("with", with),
     ("toString", to_string),
-    ("toLocaleString", to_string),
+    ("toLocaleString", to_locale_string),
 ];
