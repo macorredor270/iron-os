@@ -92,37 +92,91 @@ fn block_functions_reach_the_function_only_in_sloppy_mode() {
     assert_eq!(out, Value::str("undefined,function,undefined undefined"));
 }
 
-/// Minified sites nest these; a parser that tries twice per level never ends.
+/// Deep or long source answers in time, and is refused rather than overflowing
+/// the stack. IRON OS gives a program 1 MiB.
 #[test]
-fn nesting_parses_in_linear_time() {
-    // The parser recurses per level; the point here is time, not stack.
-    let thread = std::thread::Builder::new().stack_size(64 << 20);
+fn nesting_is_linear_and_bounded_on_a_small_stack() {
+    let thread = std::thread::Builder::new().stack_size(1 << 20);
     thread.spawn(nested_forms).unwrap().join().unwrap();
 }
 
 fn nested_forms() {
     let forms = [
+        ("(", "1", ")"),
         ("(a=", "1", ")"),
         ("async(", "1", ")"),
         ("((a=", "1", ")=>a)"),
         ("async(a=", "1", ")"),
         ("(`${", "1", "}`)"),
-        ("(/[(]/,", "1", ")"),
         ("[a=", "1", "]"),
         ("({a=", "1", "}={})"),
         ("([a,b=", "1", "]=[])"),
+        ("[", "1", "]"),
+        ("{a:", "1", "}"),
+        ("function(){return ", "1", "}"),
+        ("!", "1", ""),
+        ("new ", "Object", ""),
+        ("a=>", "1", ""),
+        ("a**", "1", ""),
+        ("a?1:", "1", ""),
+        ("", "1", "+1"),
+        ("", "a", ".a"),
+        ("", "a", "()"),
     ];
-    for (open, middle, close) in forms {
-        let source = format!(
-            "var a, b, async = x => x; x = {}{middle}{}",
-            open.repeat(300),
-            close.repeat(300)
-        );
+    let check = |source: String| {
         let start = std::time::Instant::now();
-        // What matters is that it answers; deep code may be refused.
-        let _ = Engine::new(Limits::default()).eval(&source);
-        assert!(start.elapsed().as_secs() < 5, "{open}");
+        let caught = format!(
+            "try {{ eval({source:?}) }} catch (e) {{ if (!(e instanceof Error)) throw e }}"
+        );
+        let answer = Engine::new(Limits::default()).eval(&caught);
+        assert!(answer.is_ok(), "{answer:?}");
+        assert!(start.elapsed().as_secs() < 5);
+    };
+    for (open, middle, close) in forms {
+        for depth in [20, 300, 100_000] {
+            let open = open.repeat(depth);
+            let close = close.repeat(depth);
+            check(format!(
+                "var a, b, x, async = y => y; x = {open}{middle}{close}"
+            ));
+        }
     }
+    for (open, middle, close) in [
+        ("{", "", "}"),
+        ("if(0);else ", ";", ""),
+        ("var [", "a", "] = []"),
+        ("a:", ";", ""),
+        ("for(;0;)", "break", ""),
+    ] {
+        for depth in [20, 100_000] {
+            let open = if open == "var [" {
+                format!("var {}", "[".repeat(depth))
+            } else {
+                open.repeat(depth)
+            };
+            let close = if close == "] = []" {
+                format!("{} = []", "]".repeat(depth))
+            } else {
+                close.repeat(depth)
+            };
+            check(format!("{open}{middle}{close}"));
+        }
+    }
+    // What minified bundles do has to be accepted.
+    let bundle = format!(
+        "var s = {}'x'; if (s.length !== 401) throw 1; var o = {}1{}; {}; var f = 0; {}f = 1;",
+        "'x' + ".repeat(400),
+        "{a:[".repeat(8),
+        "]}".repeat(8),
+        "(function(){".repeat(15).to_string() + &"})()".repeat(15),
+        "if (f) {} else ".repeat(150),
+    );
+    Engine::new(Limits::default()).eval(&bundle).unwrap();
+    // `eval` at the bottom of a recursion has less stack left.
+    let deep = "var s = '('.repeat(1e5); function f(n) { if (n) return f.call(null, n - 1); \
+                return [0].map(() => eval(s))[0] } \
+                for (const n of [0, 20, 50, 1000]) try { f(n) } catch (e) { if (!e) throw 1 }";
+    Engine::new(Limits::default()).eval(deep).unwrap();
 }
 
 #[test]
@@ -162,6 +216,21 @@ fn eval_with_arguments_and_closures_share_their_locals() {
              if (f(0) !== 8) throw 'loop';
              function g() { var n = 0; function h() { n++ } h(); return eval('h(), n') }
              if (g() !== 2) throw 'closure';",
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_sloppy_eval_var_stays_in_its_function() {
+    Engine::new(Limits::default())
+        .eval(
+            "var x = 'global';
+             function f(p) { eval('var x = 1; function g() { return x }; var p = 2');
+                 var h = () => eval('x += 1; x'); return [x, g(), h(), x, p].join() }
+             if (f(0) !== '1,1,2,2,2') throw f(0);
+             if (x !== 'global' || typeof g !== 'undefined') throw 'leaked ' + typeof g;
+             eval('var y = 1'); (0, eval)('var z = 1');
+             if (y + z !== 2) throw 'global';",
         )
         .unwrap();
 }
