@@ -15,7 +15,7 @@
 //!          compressed unless packed is 0. Zero blocks are not stored.
 //! ```
 //!
-//! shortcut: about 5 MiB of compressed data per snapshot (what is free in the
+//! shortcut: about 4 MiB of compressed data per snapshot (what is free in the
 //! zone); more needs a bigger kernel-protected area.
 
 use crate::console::{self, put_dec, put_hex_bytes, puts};
@@ -28,11 +28,11 @@ use iron_core::crypto::{constant_time_eq, sha256::Sha256};
 
 const MAGIC: &[u8; 8] = b"IRONSNP1";
 /// Zone sector where the store starts: after two protected kernel slots.
-const STORE: u64 = 12360;
+const STORE: u64 = store::FIRST_SLOT + 2 * store::SLOT_SECTORS;
 const SLOTS: u64 = 2;
 const SLOT: u64 = (store::ZONE_SECTORS - STORE) / SLOTS;
 const PAYLOAD: u64 = SLOT - 1;
-/// Partitions must start above the system area: room for four kernel slots.
+/// Partitions must start above the system area: room for three kernel slots.
 const DATA_FLOOR: u64 = SYSTEM_LBA + 8 + 28672;
 /// Disk transfer size in sectors (64 KiB) and zero-detection block (4 KiB).
 const CHUNK: u64 = 128;
@@ -82,7 +82,7 @@ fn partitions(
     ebr: &mut dyn FnMut(u64, &[u8; SECTOR]) -> Result<()>,
 ) -> Result<Vec<(u64, u64)>> {
     let mut regions = Vec::new();
-    for entry in table.chunks_exact(16) {
+    for entry in table.as_chunks::<16>().0 {
         let (start, count) = entry_range(entry);
         match entry[4] {
             0 => continue,

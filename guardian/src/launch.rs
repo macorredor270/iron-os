@@ -243,9 +243,9 @@ fn has_multiboot2_header(image: &[u8]) -> bool {
 /// Boots a Multiboot2 ELF stored raw at `lba` of the boot disk. It is not
 /// verified against any hash: the operator chooses it at the rescue terminal.
 pub fn boot_sectors(lba: u64, sectors: u64, memory: &[E820]) -> Result<(), &'static str> {
-    // shortcut: 3 MiB, one contiguous image; a filesystem path needs a driver.
+    // shortcut: 4 MiB, one contiguous image; a filesystem path needs a driver.
     if sectors == 0 || sectors > store::SLOT_SECTORS {
-        return Err("image size must be 1 to 6144 sectors");
+        return Err("image size must be 1 to 8192 sectors");
     }
     let mut image = vec![0u8; sectors as usize * SECTOR];
     disk::read(lba, &mut image)?;

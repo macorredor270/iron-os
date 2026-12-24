@@ -311,7 +311,8 @@ guardian_gdt_pointer:
 pub const GUARDIAN_BASE: u64 = 0x0080_0000;
 pub const GUARDIAN_SIZE: u64 = 0x0080_0000;
 
-const HEAP_SIZE: usize = 4 << 20;
+/// Room for one kernel slot and what works on it.
+const HEAP_SIZE: usize = 6 << 20;
 
 #[global_allocator]
 static HEAP: KernelHeap = KernelHeap::new();

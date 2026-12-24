@@ -273,7 +273,7 @@ Objetivo: grabar un USB, arrancar un PC de casa y tener la terminal de IRON OS e
 - **G3. Instantáneas.** Copias del sistema y de los datos que IRON OS no puede borrar; se restauran desde el Guardián. Prueba: se cifra o borra todo y se recupera.
   - ✅ **G3.1 Instantáneas en la zona protegida.** `snapshot create` / `snapshot` (lista) / `snapshot restore N` (verifica y lista lo que se sobrescribirá; con `confirm`, escribe) en el terminal de rescate. Guarda el área del sistema y las particiones MBR primarias y lógicas (desde LBA 63496) del disco de arranque. Cada una con su fecha. Dos ranuras: se sustituye la dañada o la más antigua, la cabecera se escribe al final y todo se verifica con SHA-256 antes de restaurar. Prueba QEMU: `tools/tests/test-guardian-snapshot.py`.
   - ⏳ **G3.2** En un disco con Guardian el kernel rechaza también las escrituras en LBA 0–2047 (MBR y Guardian). Escrito y compilado; falta ejecutar `test-guardian-protection.py`.
-  - ⏳ **G3.3** Capacidad: unos 5 MiB comprimidos (LZ propio) por instantánea. Falta una región mayor protegida por el kernel; también otros discos.
+  - ⏳ **G3.3** Capacidad: unos 4 MiB comprimidos (LZ propio) por instantánea. Falta una región mayor protegida por el kernel; también otros discos.
 - **G4. Guardián en ARM y desde USB protegido.** Raspberry Pi y Oracle (AArch64); medio con protección física de escritura.
 - **Límite conocido:** un disco robado se puede leer; el cifrado llega más adelante.
 

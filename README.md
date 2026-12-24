@@ -66,7 +66,7 @@ IRON Guardian is a password-protected rescue environment that boots before the n
 - Verifies the kernel using SHA-256
 - Holds a protected kernel copy for recovery
 - Enforces disk-region protection inside the kernel
-- Saves and restores snapshots of the system area and data partitions (first stage: about 5 MiB of data)
+- Saves and restores snapshots of the system area and data partitions (first stage: about 4 MiB of data)
 
 ### Graphics and desktop
 
