@@ -1386,7 +1386,10 @@ mod tests {
     #[test]
     fn number_followed_by_identifier_is_an_error() {
         assert!(tokenize("3in x").is_err());
-        assert!(tokenize("1n").is_err());
+        // `1n` is a BigInt; a suffix on a fraction or before a name is not.
+        assert!(tokenize("1n").is_ok());
+        assert!(tokenize("1.5n").is_err());
+        assert!(tokenize("1nx").is_err());
         assert!(tokenize("1e").is_err());
         assert!(tokenize("0x").is_err());
     }

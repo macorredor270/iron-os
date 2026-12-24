@@ -1960,7 +1960,8 @@ impl Parser {
             return Err(self.error("expected a module specifier"));
         };
         self.bump();
-        if !(self.at_ident("with") && !self.at(1).nl_before) {
+        let with = matches!(self.current_kind(), TokenKind::Keyword(Keyword::With));
+        if !(with && !self.at(1).nl_before) {
             return Ok(specifier);
         }
         self.bump();
@@ -2107,10 +2108,20 @@ impl Parser {
                 body.push(statement);
                 return Ok(());
             }
+            // An anonymous function or class is a declaration too: no `;`.
+            let declaration = matches!(
+                self.current_kind(),
+                TokenKind::Keyword(Keyword::Function | Keyword::Class)
+            ) || self.at_ident("async")
+                && matches!(self.at(1).kind, TokenKind::Keyword(Keyword::Function));
             let value = self.parse_assignment()?;
             let slot = property(ident("@@m"), "default");
             links.exports.push((String::from("default"), slot.clone()));
             body.push(assign(slot, value));
+            if declaration {
+                self.eat_punct(Punct::Semicolon);
+                return Ok(());
+            }
             return self.expect_semicolon();
         }
         let statement = self.parse_statement()?;
@@ -2455,13 +2466,16 @@ mod tests {
 
     #[test]
     fn optional_chain_nullish_and_calls() {
+        // The chain as a whole is what `?.` cuts short.
         match first_expr("a?.b?.(1) ?? c") {
             Expr::Binary {
                 op: BinaryOp::Nullish,
                 left,
                 ..
             } => match *left {
-                Expr::Call { optional, .. } => assert!(optional),
+                Expr::Chain(inner) => {
+                    assert!(matches!(*inner, Expr::Call { optional: true, .. }));
+                }
                 _ => panic!("expected an optional call"),
             },
             _ => panic!("expected a nullish expression"),

@@ -482,7 +482,7 @@ fn proxy_traps_reflect_and_invariants() {
     let source = "var log='';var t={a:1};\
         var p=new Proxy(t,{get:function(o,k,r){log+='g';return Reflect.get(o,k,r)+1},\
         has:function(){return true},ownKeys:function(){return ['z']}});\
-        log+=p.a;log+=('q' in p);var r=Proxy.revocable({},{});r.revoke();\
+        var a=p.a;log+=a;log+=('q' in p);var r=Proxy.revocable({},{});r.revoke();\
         try{r.proxy.x}catch(e){log+='R'}\
         Object.defineProperty(t,'f',{value:1});\
         try{Reflect.ownKeys(p)}catch(e){log+='I'}log";
@@ -496,7 +496,7 @@ fn proxy_traps_reflect_and_invariants() {
 fn async_functions_pause_and_iterate() {
     let mut engine = iron_js::Engine::new(iron_js::Limits::default());
     let source = "var log='',go;var gate=new Promise(function(r){go=r});\
-        async function f(){log+='a';log+=await gate;try{await Promise.reject('c')}catch(e){log+=e}}\
+        async function f(){log+='a';var v=await gate;log+=v;try{await Promise.reject('c')}catch(e){log+=e}}\
         async function* g(){yield 'd';yield 'e'}\
         class C{#x; static has(o){return #x in o}}\
         f().then(async function(){for await(const v of g())log+=v;\

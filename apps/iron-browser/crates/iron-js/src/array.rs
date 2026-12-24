@@ -649,9 +649,8 @@ fn keys(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
 }
 
 fn values(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
-    if let Value::Object(id) = this
-        && is_array(engine, &this)
-    {
+    // Live, as the standard's: each step reads `length` and the element anew.
+    if let Value::Object(id) = this {
         let state = Object::Iterator(IterState::Array(id, 0));
         return Ok(Value::Object(engine.heap_mut().alloc(state)));
     }
