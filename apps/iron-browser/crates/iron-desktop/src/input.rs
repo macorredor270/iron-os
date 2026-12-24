@@ -298,8 +298,8 @@ impl Desktop {
         w.float_rect = w.rect;
         let new = w.rect;
         if new != old {
-            self.damage(old);
-            self.damage(new);
+            self.damage(shadow::reach(old));
+            self.damage(shadow::reach(new));
         }
     }
 

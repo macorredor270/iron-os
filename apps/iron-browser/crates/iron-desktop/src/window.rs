@@ -72,6 +72,16 @@ impl Loader for NoLoader {
 }
 
 impl Window {
+    /// The application icon, for the title bar and the taskbar.
+    pub(crate) fn icon(&self) -> &'static icons::Icon {
+        match self.content {
+            Content::Browser(_) => &icons::BROWSER,
+            Content::Terminal(_) => &icons::TERMINAL,
+            Content::Files(_) => &icons::FOLDER,
+            Content::Settings(_) => &icons::GEAR,
+        }
+    }
+
     /// Makes the content fit `rect`.
     pub(crate) fn resize(&mut self, border: i32, relayout: bool) {
         let r = content_rect(self.rect, border);
@@ -317,11 +327,22 @@ impl Window {
             h: TITLE_H,
         };
         damage::fill(c, clip, bar, ui::blend(theme.surface, theme.text, 1));
+        let line = Rect {
+            y: bar.y + bar.h - 1,
+            h: 1,
+            ..bar
+        };
+        damage::fill(c, clip, line, ui::edge(theme));
         let fg = if focused { theme.text } else { theme.muted };
         if damage::intersect(bar, clip).is_some() {
-            let max = r.w - 2 * TITLE_H - GAP_L;
+            let x = bar.x + GAP_L - GAP_S;
+            let y = bar.y + (TITLE_H - icons::SIZE) / 2;
+            let tint = if focused { theme.accent } else { theme.muted };
+            icons::draw(c, clip, self.icon(), x, y, tint);
+            let x = x + icons::SIZE + GAP_M;
+            let max = title_box(r, b, 1).x - x - GAP_M;
             let title = ui::fit(&self.title, max, focused);
-            ui::text(c, r.x + b + GAP_M, bar.y, TITLE_H, &title, fg, focused);
+            ui::text(c, x, bar.y, TITLE_H, &title, fg, focused);
             for (i, icon) in [&icons::CLOSE, &icons::MINIMIZE].into_iter().enumerate() {
                 let at = title_box(r, b, i as i32);
                 let pad = (TITLE_H - icons::SIZE) / 2;

@@ -221,6 +221,18 @@ fn timings(w: i32, h: i32) {
     cost(&mut d, "idle", 2000, |d, i| {
         d.tick(u64::from(i) * 16);
     });
+    // Shadow: a floating window dragged around. Background: rendered anew.
+    chord(&mut d, ' ');
+    d.handle(Input::Super(true), &mut Fake);
+    d.handle(Input::Press(w / 2, h / 2), &mut Fake);
+    cost(&mut d, "drag with shadow", 500, |d, i| {
+        let i = i as i32;
+        d.handle(Input::Move(w / 2 + i % 90, h / 2 + i % 70), &mut Fake);
+        d.tick(i as u64 * 200);
+    });
+    cost(&mut d, "background and full redraw", 20, |d, _| {
+        d.load_config(SHIPPED.into())
+    });
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines().filter(|l| l.starts_with("VmRSS")) {
         println!("  {line}");

@@ -24,6 +24,9 @@ impl Desktop {
             [63, 31, 55, 23, 61, 29, 53, 21],
         ];
         const ONE: i64 = 1 << 16;
+        // Two slanted facets, leaning like the logo, fading in downwards.
+        let (first, second) = (w * 62 / 100, w * 80 / 100);
+        let ink = [theme.text.r, theme.text.g, theme.text.b];
         for y in 0..h {
             // Mostly downwards, slightly to the right.
             let down = i64::from(y) * ONE * 3 / i64::from(h) / 4;
@@ -38,6 +41,15 @@ impl Desktop {
                 wall.pixels[i] = channel(from.r, to.r);
                 wall.pixels[i + 1] = channel(from.g, to.g);
                 wall.pixels[i + 2] = channel(from.b, to.b);
+                let u = x + y * 2 / 5;
+                let seam = u == first || u == second;
+                let lift = i32::from(u > first) * 5 + i32::from(u > second) * 4;
+                let lift = lift + i32::from(seam) * 8;
+                let lift = (i64::from(lift * y / h) * ONE + noise) / ONE;
+                for (p, ink) in wall.pixels[i..i + 3].iter_mut().zip(ink) {
+                    let delta = (i64::from(ink) - i64::from(*p)) * lift / 255;
+                    *p = (i64::from(*p) + delta) as u8;
+                }
             }
         }
         self.wallpaper = wall;
@@ -115,10 +127,25 @@ impl Desktop {
                 ui::text(c, x, ly + lh + GAP_L, CELL_H, hint, theme.muted, false);
             }
         }
-        for &i in stack.iter().skip(cover.unwrap_or(0)) {
+        let shown = &stack[cover.unwrap_or(0)..];
+        let mut tiled: Vec<usize> = shown
+            .iter()
+            .copied()
+            .filter(|&i| !self.floats(&self.windows[i]))
+            .collect();
+        tiled.sort_unstable_by_key(|&i| self.windows[i].id);
+        for &i in &tiled {
+            self.shadow
+                .draw(&mut self.frame, clip, self.windows[i].rect);
+        }
+        let c = &mut self.frame;
+        for &i in shown {
             let w = &self.windows[i];
-            if damage::intersect(w.rect, clip).is_none() {
+            if damage::intersect(shadow::reach(w.rect), clip).is_none() {
                 continue;
+            }
+            if w.floating || !self.config.tiling {
+                self.shadow.draw(c, clip, w.rect);
             }
             damage::save_corners(c, clip, w.rect, self.config.radius, &mut self.corners);
             let selection = self

@@ -24,6 +24,7 @@ mod logo_shape;
 mod notices;
 pub mod popup;
 pub mod settings;
+mod shadow;
 pub mod stats;
 pub mod terminal;
 pub mod tiling;
@@ -42,14 +43,16 @@ use iron_layout::Color;
 use iron_paint::{Canvas, DisplayItem, logo};
 use popup::{Choice, Popup};
 use settings::Settings;
-use ui::{GAP_L, GAP_M, GAP_S, LIST_ROW, Line, Mark, State};
+use ui::{GAP_L, GAP_M, GAP_S, LIST_ROW, Line, Mark, RADIUS_S, State};
 use window::{Content, Window, content_rect, title_box, title_rect};
 
 pub use iron_layout::Rect;
 pub use terminal::Terminal;
 
 /// Height of a window title bar.
-pub const TITLE_H: i32 = 24;
+pub const TITLE_H: i32 = 32;
+/// Margin around the floating taskbar.
+const FLOAT: i32 = 6;
 /// Terminal text size, and its character cell: the fixed-width font is 0.6 em
 /// wide.
 const MONO_PX: i32 = 15;
@@ -80,7 +83,7 @@ const NOTICE_H: i32 = 40;
 /// Height of a launcher row.
 const POPUP_ROW: i32 = 32;
 /// The minimize and close boxes inside a taskbar item.
-const TASK_BOX: i32 = 22;
+const TASK_BOX: i32 = 28;
 /// Distance of the colour swatches from the right edge of the list.
 const SWATCH_X: i32 = 112;
 /// Extra space above a settings heading.
@@ -187,6 +190,9 @@ pub struct Desktop {
     config: Config,
     /// Coverage of a rounded corner (see [`damage::corner_mask`]).
     mask: Vec<(u8, u8)>,
+    shadow: shadow::Shadow,
+    /// Corners of the floating taskbar.
+    bar_mask: Vec<(u8, u8)>,
     /// Scratch copy of a browser canvas, shared by the windows.
     scratch: Vec<u8>,
     /// Scratch for the pixels behind the corners.
@@ -225,9 +231,9 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
-/// The border of a window without focus: faded, so the focused one stands out.
+/// The quiet border of a window without focus: only the focused one has accent.
 fn idle_edge(theme: &config::Theme) -> Color {
-    ui::blend(theme.muted, theme.background, 8)
+    ui::edge(theme)
 }
 
 /// How far drawing a bar item can reach: a taskbar window item also paints
@@ -283,6 +289,8 @@ impl Desktop {
             actions: Vec::new(),
             opened: 0,
             mask: damage::corner_mask(config.radius, config.border),
+            bar_mask: Vec::new(),
+            shadow: shadow::Shadow::default(),
             config,
             corners: Vec::new(),
             scratch: Vec::new(),
@@ -312,6 +320,8 @@ impl Desktop {
 
     pub fn set_config(&mut self, config: Config) {
         self.mask = damage::corner_mask(config.radius, config.border);
+        self.shadow = shadow::Shadow::new(self.config.radius);
+        self.bar_mask = damage::corner_mask(self.bar_radius(), 1);
         self.config = config;
         self.render_wallpaper();
         self.arrange();
@@ -468,13 +478,21 @@ impl Desktop {
         self.damage(self.screen());
     }
 
-    /// The screen without the bars.
+    fn bar_radius(&self) -> i32 {
+        match self.config.radius {
+            0 => 0,
+            r => r + 4,
+        }
+    }
+
+    /// The screen without the bars (and the margin of a floating one).
     fn area(&self) -> Rect {
         let mut area = self.screen();
-        for (r, bar, _) in self.bars() {
-            area.h -= r.h;
+        for (r, bar, taskbar) in self.bars() {
+            let h = r.h + if taskbar { FLOAT } else { 0 };
+            area.h -= h;
             if bar.top {
-                area.y += r.h;
+                area.y += h;
             }
         }
         area
@@ -731,7 +749,7 @@ impl Desktop {
         }
         if floating {
             // It may have been covered.
-            self.damage(rect);
+            self.damage(shadow::reach(rect));
         }
         self.restyle(self.windows.len() - 1);
         self.damage_bars();

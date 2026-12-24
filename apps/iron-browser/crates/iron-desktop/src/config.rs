@@ -156,14 +156,14 @@ impl Default for Config {
             tiling: true,
             gap: 8,
             radius: 8,
-            border: 2,
+            border: 1,
             master: 50,
             taskbar: Bar {
                 top: false,
-                height: 36,
+                height: 44,
                 left: alloc::vec![Menu, Windows],
                 center: Vec::new(),
-                right: alloc::vec![Workspaces, Clock, Power],
+                right: alloc::vec![Workspaces, Cpu, Memory, Clock, Power],
             },
             waybar: Bar {
                 top: true,
