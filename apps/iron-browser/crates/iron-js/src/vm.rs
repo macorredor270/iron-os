@@ -1495,12 +1495,112 @@ impl Engine {
                         frame.push(Value::Bool(value));
                     }
                 }
+                Op::GetGlobal(index) => self.get_global(&chunk, frame, index)?,
+                Op::SetGlobal(index) => self.put_global(&chunk, frame, index)?,
+                Op::ConstProp(index) => self.get_named(&chunk, frame, index)?,
+                Op::GetProp => self.get_prop(frame)?,
+                Op::SetProp | Op::SetPropStrict => {
+                    self.put_prop(frame, matches!(*at, Op::SetPropStrict))?
+                }
+                Op::GetOuter(hops, slot) => {
+                    let value = frame.slot(hops, slot);
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
+                Op::SetOuter(hops, slot) => {
+                    if let Some(env) = outer_env(&frame.env, hops) {
+                        env.set(slot, frame.top());
+                    }
+                }
+                Op::This => frame.push(frame.env.get(0)),
+                Op::Dup => frame.push(frame.top()),
+                Op::Call(count) => {
+                    let args = self.arguments_from(frame, count);
+                    let callee = frame.pop();
+                    if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
+                        return Ok(call);
+                    }
+                }
+                Op::CallMethod(count) => {
+                    let args = self.arguments_from(frame, count);
+                    let (callee, this) = (frame.pop(), frame.pop());
+                    if let Some(call) = self.enter(frame, callee, this, args)? {
+                        return Ok(call);
+                    }
+                }
+                Op::Return => return Ok(Exit::Return(frame.pop())),
                 _ => match self.rare(&chunk, frame, at)? {
                     Exit::Next => {}
                     exit => return Ok(exit),
                 },
             }
         }
+    }
+
+    #[inline(never)]
+    fn get_global(&mut self, chunk: &Chunk, frame: &mut Frame, index: u32) -> Result<(), Unwind> {
+        let name = text(chunk, index)?;
+        let value = match self.cached_global(&name) {
+            Some(value) => value,
+            None => {
+                let Some(value) = self.global(&name)? else {
+                    self.push_missing(None, name.clone());
+                    let message = alloc::format!("{name} is not defined");
+                    return Err(reference_error(&message));
+                };
+                value
+            }
+        };
+        self.last_global = Some(name);
+        self.last_prop = None;
+        frame.push(value);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn put_global(&mut self, chunk: &Chunk, frame: &mut Frame, index: u32) -> Result<(), Unwind> {
+        let name = text(chunk, index)?;
+        let value = frame.top();
+        match self.lexicals.get(&*name) {
+            Some(Value::Tdz) => return Err(uninitialised(&name)),
+            None if self.heap.fast_set(self.global_object, &name, &value) => {}
+            _ => self.set_global(&name, value)?,
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn get_named(&mut self, chunk: &Chunk, frame: &mut Frame, index: u32) -> Result<(), Unwind> {
+        let Some(Constant::Str(name)) = chunk.constants.get(index as usize) else {
+            return Err(broken("invalid constant"));
+        };
+        let object = frame.pop();
+        let value = self.member(&object, &Value::Str(name.clone()))?;
+        frame.push(value);
+        frame.ip += 1;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn get_prop(&mut self, frame: &mut Frame) -> Result<(), Unwind> {
+        let (key, object) = (frame.pop(), frame.pop());
+        let value = self.member(&object, &key)?;
+        frame.push(value);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn put_prop(&mut self, frame: &mut Frame, strict: bool) -> Result<(), Unwind> {
+        let (value, key, object) = (frame.pop(), frame.pop(), frame.pop());
+        let done = self.set_member(&object, &key, value.clone())?;
+        if !done && strict {
+            return Err(type_error(&alloc::format!(
+                "cannot assign to read-only property `{}`",
+                key.to_property_key(&self.heap)
+            )));
+        }
+        frame.push(value);
+        Ok(())
     }
 
     /// The instructions outside the hot loop.
@@ -1511,7 +1611,6 @@ impl Engine {
             Op::Null => frame.push(Value::Null),
             Op::True => frame.push(Value::Bool(true)),
             Op::False => frame.push(Value::Bool(false)),
-            Op::Dup => frame.push(frame.top()),
             Op::Swap => {
                 let (upper, lower) = (frame.pop(), frame.pop());
                 frame.push(upper);
@@ -1524,53 +1623,17 @@ impl Engine {
                 self.check_tdz(chunk, frame.ip, &value)?;
                 frame.push(value);
             }
-            Op::GetOuter(hops, slot) => {
-                let value = frame.slot(hops, slot);
-                self.check_tdz(chunk, frame.ip, &value)?;
-                frame.push(value);
-            }
             Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
-            Op::SetOuter(hops, slot) => {
-                if let Some(env) = outer_env(&frame.env, hops) {
-                    env.set(slot, frame.top());
-                }
-            }
             Op::TdzCheck(index) => {
                 if matches!(frame.stack.last(), Some(Value::Tdz)) {
                     return Err(uninitialised(&text(chunk, index)?));
                 }
             }
             Op::ConstAssign => return Err(type_error("Assignment to constant variable.")),
-            Op::GetGlobal(index) => {
-                let name = text(chunk, index)?;
-                let value = match self.cached_global(&name) {
-                    Some(value) => value,
-                    None => {
-                        let Some(value) = self.global(&name)? else {
-                            self.push_missing(None, name.clone());
-                            let message = alloc::format!("{name} is not defined");
-                            return Err(reference_error(&message));
-                        };
-                        value
-                    }
-                };
-                self.last_global = Some(name);
-                self.last_prop = None;
-                frame.push(value);
-            }
             Op::GetGlobalOrUndefined(index) => {
                 let name = text(chunk, index)?;
                 let value = self.global(&name)?.unwrap_or(Value::Undefined);
                 frame.push(value);
-            }
-            Op::SetGlobal(index) => {
-                let name = text(chunk, index)?;
-                let value = frame.top();
-                match self.lexicals.get(&*name) {
-                    Some(Value::Tdz) => return Err(uninitialised(&name)),
-                    None if self.heap.fast_set(self.global_object, &name, &value) => {}
-                    _ => self.set_global(&name, value)?,
-                }
             }
             Op::DefineGlobal(index) => self.set_global(&text(chunk, index)?, frame.top())?,
             Op::GlobalTdz(index) => {
@@ -1609,31 +1672,6 @@ impl Engine {
             }
 
             // ------------------------------------------------ properties
-            Op::ConstProp(index) => {
-                let Some(Constant::Str(name)) = chunk.constants.get(index as usize) else {
-                    return Err(broken("invalid constant"));
-                };
-                let object = frame.pop();
-                let value = self.member(&object, &Value::Str(name.clone()))?;
-                frame.push(value);
-                frame.ip += 1;
-            }
-            Op::GetProp => {
-                let (key, object) = (frame.pop(), frame.pop());
-                let value = self.member(&object, &key)?;
-                frame.push(value);
-            }
-            Op::SetProp | Op::SetPropStrict => {
-                let (value, key, object) = (frame.pop(), frame.pop(), frame.pop());
-                let done = self.set_member(&object, &key, value.clone())?;
-                if !done && *at == Op::SetPropStrict {
-                    return Err(type_error(&alloc::format!(
-                        "cannot assign to read-only property `{}`",
-                        key.to_property_key(&self.heap)
-                    )));
-                }
-                frame.push(value);
-            }
             Op::Delete(strict) => {
                 let (key, object) = (frame.pop(), frame.pop());
                 let done = match object {
@@ -1790,20 +1828,6 @@ impl Engine {
                 });
                 frame.push(Value::Object(id));
             }
-            Op::Call(count) => {
-                let args = self.arguments_from(frame, count);
-                let callee = frame.pop();
-                if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
-                    return Ok(call);
-                }
-            }
-            Op::CallMethod(count) => {
-                let args = self.arguments_from(frame, count);
-                let (callee, this) = (frame.pop(), frame.pop());
-                if let Some(call) = self.enter(frame, callee, this, args)? {
-                    return Ok(call);
-                }
-            }
             Op::CallSpread => {
                 let args = self.spread(frame);
                 let callee = frame.pop();
@@ -1828,7 +1852,6 @@ impl Engine {
                     Called::Frame(next) => return Ok(Exit::Call(next)),
                 }
             }
-            Op::Return => return Ok(Exit::Return(frame.pop())),
             Op::DefineClass(derived) => {
                 let parent = derived.then(|| frame.pop());
                 let class = frame.top_object()?;
@@ -2078,7 +2101,6 @@ impl Engine {
                 frame.pop();
                 frame.push(Value::Undefined);
             }
-            Op::This => frame.push(frame.env.get(0)),
             // Matched by `dispatch`.
             _ => return Err(broken("instruction out of place")),
         }
