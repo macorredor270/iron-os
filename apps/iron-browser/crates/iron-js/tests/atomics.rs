@@ -217,6 +217,8 @@ fn collections_leave_an_endless_iterator_at_the_first_bad_entry() {
     let out = text(
         "var closed = 0;
          var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false } }, return() { closed++; return {} } } } };
+         var sym = { [Symbol.iterator]() { return { next() { return { value: Symbol(), done: false } } } } };
+         try { new Map(sym) } catch (e) { closed += e instanceof TypeError ? 0 : 1000 }
          for (const make of [() => new Map(it), () => new WeakMap(it), () => new WeakSet(it), () => Object.fromEntries(it)]) {
            try { make() } catch (e) { closed += 10 }
          }
@@ -234,4 +236,14 @@ fn base64_into_an_array_and_month_strings() {
           new Uint8Array([1,2,3]).subarray(-1.5)[0]].join()",
     );
     assert_eq!(out, "4,3,2,1 2 111 0,Zm8=,true,3");
+}
+
+#[test]
+fn array_methods_box_the_receiver_and_from_async_builds_with_its_constructor() {
+    let out = run_jobs(
+        "var out = [Array.prototype.map.call('ab', (c, i, o) => typeof o).join(), Array.prototype.keys.length];
+         function C() { this.made = true }
+         Array.fromAsync.call(C, [1, Promise.resolve(2)]).then(a => out.push(a.made, a.length, a[1]))",
+    );
+    assert_eq!(out, "object,object,0,true,2,2");
 }

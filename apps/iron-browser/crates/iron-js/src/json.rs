@@ -8,6 +8,7 @@ use core::fmt::Write;
 
 use crate::JsError;
 use crate::stdlib::argument;
+use crate::units::Text;
 use crate::value::{Attr, ObjId, Object, Value};
 use crate::vm::{Engine, NativeFn};
 
@@ -18,7 +19,12 @@ type Res = Result<Value, JsError>;
 const MAX_PROXY_LENGTH: usize = 1_000_000;
 const MAX_DEPTH: usize = 200;
 
-pub const STATICS: &[(&str, NativeFn)] = &[("parse", parse), ("stringify", stringify)];
+pub const STATICS: &[(&str, NativeFn)] = &[
+    ("parse", parse),
+    ("stringify", stringify),
+    ("rawJSON", raw_json),
+    ("isRawJSON", is_raw_json),
+];
 
 // ------------------------------------------------------------------ stringify
 
@@ -123,6 +129,10 @@ impl Writer {
             }
             Value::Object(id) => *id,
         };
+        if let Some(text) = raw_text(engine, id) {
+            self.out.push_str(&text);
+            return Ok(true);
+        }
         if let Some(primitive) = engine.heap().primitive_of(id) {
             // `new String('a')` and its family, whose hooks have run already.
             match primitive {
@@ -168,7 +178,6 @@ impl Writer {
                 }
                 first = false;
                 self.new_line();
-                let key = format!("{index}");
                 // A plain element is read without looking it up by name.
                 let stored = match engine.heap().get(id) {
                     Some(Object::Array(elements)) => elements.get(index),
@@ -176,7 +185,15 @@ impl Writer {
                 };
                 let element = match stored {
                     Some(element) if *element != Value::Tdz => element.clone(),
-                    _ => engine.read(&value, &key)?,
+                    _ => engine.read(&value, &format!("{index}"))?,
+                };
+                // Only a hook sees the key, and a primitive has none of its own.
+                let hooked = matches!(element, Value::Object(_) | Value::BigInt(_))
+                    || !matches!(self.replacer, Value::Undefined);
+                let key = if hooked {
+                    format!("{index}")
+                } else {
+                    String::new()
                 };
                 if !self.write(engine, &value, &key, element)? {
                     self.out.push_str("null");
@@ -253,6 +270,59 @@ fn stringify(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
     } else {
         Value::Undefined
     })
+}
+
+// ------------------------------------------------------------------- rawJSON
+
+/// The text of an object made by `JSON.rawJSON`.
+fn raw_text(engine: &Engine, id: ObjId) -> Option<Text> {
+    // Sealed, so that an ordinary object with such a name is not taken for one.
+    if !engine.heap().sealed.contains(&id) {
+        return None;
+    }
+    match engine.heap().get(id) {
+        Some(Object::Plain(plain)) => match plain.props.get("$raw")?.1 {
+            Value::Str(text) => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn raw_json(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
+    let text = engine.text_of(&argument(args, 0))?;
+    let space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let bytes = text.as_bytes();
+    // One primitive, with nothing around it.
+    if bytes
+        .first()
+        .is_none_or(|b| space(b) || matches!(b, b'{' | b'['))
+        || bytes.last().is_some_and(space)
+    {
+        return Err(JsError::new("SyntaxError: not a JSON primitive", 0, 0));
+    }
+    let mut parser = Parser {
+        text: &text,
+        at: 0,
+        depth: 0,
+    };
+    parser.value(engine)?;
+    if parser.at != text.len() {
+        return Err(parser.error());
+    }
+    let id = engine.heap_mut().alloc_plain();
+    let value = Value::str(&text);
+    let heap = engine.heap_mut();
+    heap.set_prototype(id, None);
+    heap.set_hidden_property(id, "$raw", value.clone());
+    heap.define(id, "rawJSON", value, Attr::frozen());
+    heap.sealed.insert(id);
+    Ok(Value::Object(id))
+}
+
+fn is_raw_json(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
+    let raw = matches!(argument(args, 0), Value::Object(id) if raw_text(engine, id).is_some());
+    Ok(Value::Bool(raw))
 }
 
 // ---------------------------------------------------------------------- parse

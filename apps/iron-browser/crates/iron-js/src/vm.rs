@@ -371,6 +371,8 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
+    /// The typed array an array method was just called on for.
+    pub(crate) typed_this: Option<ObjId>,
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
@@ -454,6 +456,7 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
+            typed_this: None,
             logs: Vec::new(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
@@ -1653,6 +1656,12 @@ impl Engine {
                     frame.push(value);
                 }
                 Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
+                Op::ToNumeric if matches!(frame.stack.last(), Some(Value::Number(_))) => {}
+                Op::Inc | Op::Dec if matches!(frame.stack.last(), Some(Value::Number(_))) => {
+                    if let Some(Value::Number(number)) = frame.stack.last_mut() {
+                        *number += if *at == Op::Inc { 1.0 } else { -1.0 };
+                    }
+                }
                 Op::Not => {
                     let truth = frame.stack.last().is_some_and(Value::truthy);
                     frame.replace_top(Value::Bool(!truth));
@@ -2233,15 +2242,15 @@ impl Engine {
                 frame.push(Value::Bool(value));
             }
             Op::Inc | Op::Dec => {
-                let step = if *at == Op::Inc { 1 } else { -1 };
+                let step: i32 = if *at == Op::Inc { 1 } else { -1 };
                 let value = frame.pop();
                 let value = match self.numeric(value)? {
                     Value::BigInt(number) => crate::bigint::value(crate::bigint::binary(
                         &Op::Add,
                         &number,
-                        &step.into(),
+                        &i128::from(step).into(),
                     )?),
-                    Value::Number(number) => Value::Number(number + step as f64),
+                    Value::Number(number) => Value::Number(number + f64::from(step)),
                     other => other,
                 };
                 frame.push(value);
@@ -2968,7 +2977,22 @@ impl Engine {
         else {
             return Err(type_error("not a function"));
         };
-        let (proto, parent, home) = (proto.clone(), env.clone(), *home);
+        let (mut proto, parent, home) = (proto.clone(), env.clone(), *home);
+        if let Some(lazy) = &proto.lazy {
+            let full = match lazy.compiled.get() {
+                Some(full) => full.clone(),
+                None => {
+                    let stack = self.stack_base();
+                    let full = crate::compiler::Compiler::compile_deferred(&proto, lazy, stack)
+                        .map_err(Unwind::Error)?;
+                    lazy.compiled.get_or_init(|| Rc::new(full)).clone()
+                }
+            };
+            if let Some(Object::Function { proto, .. }) = self.heap.get_mut(id) {
+                *proto = full.clone();
+            }
+            proto = full;
+        }
         let chunk = proto.chunk.clone();
         self.charge(CALL_COST)?;
         let mut spare = self.spare.pop();

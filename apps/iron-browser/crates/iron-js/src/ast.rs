@@ -137,6 +137,9 @@ pub struct Function {
     pub is_arrow: bool,
     pub is_async: bool,
     pub is_generator: bool,
+    /// Every name written in it, when its code can wait for the first call:
+    /// more than it takes from around it, never less.
+    pub lazy: Option<Rc<[Rc<str>]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

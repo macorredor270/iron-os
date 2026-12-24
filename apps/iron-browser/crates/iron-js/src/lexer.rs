@@ -378,6 +378,14 @@ pub struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
+    /// A lexer that starts at byte `start`, where a token begins.
+    pub fn starting_at(src: &'a str, start: usize) -> Lexer<'a> {
+        Lexer {
+            pos: start,
+            ..Lexer::new(src)
+        }
+    }
+
     pub fn new(src: &'a str) -> Lexer<'a> {
         Lexer {
             src,
