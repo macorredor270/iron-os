@@ -6,6 +6,7 @@
 //! character again.
 //! shortcut: a page cannot use those private characters for itself.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -157,7 +158,8 @@ fn half(c: char, second: bool) -> char {
 
 struct Data {
     string: String,
-    index: OnceCell<Index>,
+    // Boxed: few strings are ever read by unit.
+    index: OnceCell<Box<Index>>,
 }
 
 /// The text of a string value: shared, and grown in place by its only owner.
@@ -184,7 +186,9 @@ impl Text {
     }
 
     fn index(&self) -> &Index {
-        self.0.index.get_or_init(|| Index::new(&self.0.string))
+        self.0
+            .index
+            .get_or_init(|| Box::new(Index::new(&self.0.string)))
     }
 
     /// The length in UTF-16 units.

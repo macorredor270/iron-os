@@ -438,6 +438,10 @@ impl Chunk {
 
     /// Fuses the common sequences into one instruction.
     pub fn fuse(&mut self) {
+        // Compiled: nothing is looked up again, and every script's chunks stay.
+        (self.strings, self.numbers) = Default::default();
+        self.code.shrink_to_fit();
+        self.constants.shrink_to_fit();
         self.hits = alloc::vec![Site::default(); self.constants.len()];
         for at in 0..self.code.len() {
             let number = |index: u32| {
