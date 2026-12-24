@@ -365,3 +365,32 @@ fn bind_length_name_and_restricted_caller() {
     );
     assert_eq!(out, "1,bound ,,,TypeError");
 }
+
+#[test]
+fn array_methods_on_long_array_likes() {
+    let out = text(
+        "var o = { length: 9007199254740990, 9007199254740989: 'x' }, A = Array.prototype;
+        var r = [A.push.call(o, 1), A.pop.call(o), o.length, A.at.call(o, -1),
+            A.indexOf.call(o, 'x', -5), A.lastIndexOf.call(o, 'x'), A.includes.call(o, 'x', -5),
+            A.some.call({ length: 2 ** 60, 0: 1 }, function () { return true }) ];
+        try { A.map.call(o, String) } catch (e) { r.push(e.name) }
+        r.join()",
+    );
+    assert_eq!(
+        out,
+        "9007199254740991,1,9007199254740990,x,9007199254740989,9007199254740989,true,true,RangeError"
+    );
+}
+
+#[test]
+fn a_second_script_shares_the_global_declarations() {
+    let mut engine = Engine::new(Limits::default());
+    engine.define_native("script", |engine, _, args| {
+        let source = args[0].to_js_string(engine.heap());
+        engine.eval_script(&source)
+    });
+    let value = engine
+        .eval("let a = 1; script('a = 2; let b = 3'); [a, b].join()")
+        .unwrap();
+    assert_eq!(value.to_js_string(engine.heap()), "2,3");
+}

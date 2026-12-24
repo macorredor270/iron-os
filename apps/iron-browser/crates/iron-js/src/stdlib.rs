@@ -166,16 +166,28 @@ fn eval_in(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 
 /// `Function('a', 'b', 'return a + b')`: compiled in the global scope.
 fn make_function(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    dynamic_function(engine, args, "function")
+}
+
+fn make_generator(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    dynamic_function(engine, args, "function*")
+}
+
+fn make_async_generator(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    dynamic_function(engine, args, "async function*")
+}
+
+fn dynamic_function(engine: &mut Engine, args: &[Value], keyword: &str) -> Res {
     let mut parts: Vec<String> = args
         .iter()
         .map(|arg| engine.text_of(arg))
         .collect::<Result<_, _>>()?;
     let body = parts.pop().unwrap_or_default();
     let params = parts.join(",");
-    let source = format!("(function anonymous({params}\n) {{\n{body}\n}})");
+    let source = format!("({keyword} anonymous({params}\n) {{\n{body}\n}})");
     // `AsyncFunction` is this same object: a body that awaits is made async.
     // shortcut: an `async function` constructor of its own, when one is needed.
-    if body.contains("await") && crate::parser::parse(&source).is_err() {
+    if keyword == "function" && body.contains("await") && crate::parser::parse(&source).is_err() {
         return engine.eval_nested(&format!("(async {}", &source[1..]));
     }
     engine.eval_nested(&source)
@@ -926,6 +938,33 @@ pub fn install_stdlib(engine: &mut Engine) {
         &[("toString", function_text)],
         &[],
     );
+    // Not globals: reached only as the `constructor` of such functions.
+    for (kind, name, make) in [
+        (
+            Proto::GeneratorFunction,
+            "GeneratorFunction",
+            make_generator as NativeFn,
+        ),
+        (
+            Proto::AsyncGeneratorFunction,
+            "AsyncGeneratorFunction",
+            make_async_generator,
+        ),
+    ] {
+        let attr = Attr {
+            writable: false,
+            ..Attr::hidden()
+        };
+        let heap = engine.heap_mut();
+        let function = heap.alloc_native(name, make);
+        heap.define(
+            function,
+            "prototype",
+            Value::Object(kind.id()),
+            Attr::frozen(),
+        );
+        heap.define(kind.id(), "constructor", Value::Object(function), attr);
+    }
     for (proto, value) in [
         (Proto::Number, Value::Number(0.0)),
         (Proto::Boolean, Value::Bool(false)),

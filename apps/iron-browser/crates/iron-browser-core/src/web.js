@@ -1409,7 +1409,7 @@
   // until the next. The host calls again until none does, `first` starting a
   // round. A load stops as soon as the page asks the host for something.
   var until = 0, budget = 0;
-  w.$iron_timers = function (now, limit, first) {
+  w.$iron_timers = function (now, limit, first, late) {
     if (now !== null && !live) {
       live = true;
       skew = now - clock;
@@ -1423,7 +1423,8 @@
     var ran = 0, due = null;
     if (budget > 0 && (first || now !== null || !(queue.length || w.$iron_wants()))) {
       timers.forEach(function (t) {
-        if (t.at <= until && (!due || t.at < due.at || (t.at === due.at && t.id < due.id))) due = t;
+        // Only an animation frame has no arguments.
+        if ((t.args || !late) && t.at <= until && (!due || t.at < due.at || (t.at === due.at && t.id < due.id))) due = t;
       });
     }
     if (due) {

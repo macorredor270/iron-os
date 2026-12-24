@@ -597,6 +597,7 @@ pub(super) fn layout_table(
         }
         lb.children.push(LayoutBox {
             node: Some(row.node),
+            order: 0,
             label: label(ctx.doc, row.node),
             style: restyle(&row_styles[r], |new| {
                 new.display = Display::Block;

@@ -425,3 +425,95 @@ fn a_loop_body_is_no_declaration() {
     let asi = "while (0) let\nx = 1";
     assert!(Engine::new(Limits::default()).eval(asi).is_ok());
 }
+
+#[test]
+fn array_patterns_step_and_close() {
+    let mut engine = Engine::new(Limits::default());
+    let source = r#"
+        let log = '', it = { [Symbol.iterator]() { return this },
+            next() { log += 'n'; return { value: 1, done: false } },
+            return() { log += 'r'; return {} } };
+        const o = {};
+        [o[(log += 'k', 'a')], , ...[]] = [1, 2];
+        const [x, y] = it;
+        try { const [z = (() => { throw 1 })()] = { [Symbol.iterator]: () => ({
+            next: () => ({ done: false }), return: () => (log += 't', {}) }) }; } catch {}
+        function* g() { const [a = yield] = { [Symbol.iterator]: () => ({
+            next: () => ({ done: false }), return: () => (log += 'g', {}) }) }; }
+        const paused = g(); paused.next(); paused.return();
+        const [first, ...others] = [1, 2, 3];
+        if (log !== 'knnrtg' || o.a !== 1 || first + others.length !== 3) throw new Error(log);
+    "#;
+    engine.eval(source).unwrap();
+}
+
+#[test]
+fn generator_prototypes_and_derived_returns() {
+    let mut engine = Engine::new(Limits::default());
+    let source = r#"
+        const proto = (f) => Object.getPrototypeOf(f).prototype;
+        function* g() {} async function* a() {}
+        if (typeof proto(g).return !== 'function' || typeof proto(a).next !== 'function'
+            || Object.getPrototypeOf(g.prototype) !== proto(g)) throw new Error('chain');
+        class A extends Object { constructor() { super(); return 1 } }
+        class B { constructor() { return 1 } }
+        new B();
+        try { new A() } catch (e) { if (e instanceof TypeError) 'ok'; else throw e }
+    "#;
+    engine.eval(source).unwrap();
+}
+
+#[test]
+fn a_function_as_an_if_clause_has_its_own_block() {
+    let source = "eval('let f = 1; if (true) function f() {}; if (f !== 1) throw 0')";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}
+
+#[test]
+fn computed_method_names_are_read_only_and_objects_have_no_private_names() {
+    let mut engine = Engine::new(Limits::default());
+    let source = "const s = Symbol('s'); const o = { [s]() {} }; \
+        if (Object.getOwnPropertyDescriptor(o[s], 'name').writable) throw 0";
+    engine.eval(source).unwrap();
+    assert!(engine.eval("({ #m() {} })").is_err());
+    assert!(engine.eval("({ *#m() {} })").is_err());
+}
+
+#[test]
+fn strict_code_creates_no_global_by_writing() {
+    for source in [
+        "'use strict'; nope = 1",
+        "'use strict'; late = (globalThis.late = 1)",
+        "(function () { 'use strict'; [nope] = [1] })()",
+        "(class { static x = (nope += 1) })",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+    let fine =
+        "'use strict'; var a; a = 1; a = a + 1; globalThis.b = 1; b = 2; if (b !== 2) throw 0";
+    Engine::new(Limits::default()).eval(fine).unwrap();
+}
+
+#[test]
+fn statement_positions_and_strict_literals_are_early_errors() {
+    for source in [
+        "if (1) class A {}",
+        "label: let x = 1",
+        "with (o) function f() {}",
+        "'use strict'; with ({}) {}",
+        "'use strict'; 010",
+        "'use strict'; '\\1'",
+        "`\\x1`",
+        "0_1",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+    let fine = "'use strict'; '\\u0041\\0'; `\\u{41}\\x41`; if (0) {} l: for (;0;) ;";
+    Engine::new(Limits::default()).eval(fine).unwrap();
+}

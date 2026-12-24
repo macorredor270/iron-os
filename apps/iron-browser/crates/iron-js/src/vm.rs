@@ -130,6 +130,8 @@ pub struct Frame {
     is_async: bool,
     /// Set by `new`: where `this` is, the result unless it returns an object.
     construct: Option<Rc<ScopeEnv>>,
+    /// That constructor extends a class: it may return no primitive.
+    derived: bool,
 }
 
 impl Frame {
@@ -146,6 +148,7 @@ impl Frame {
             delegate: None,
             is_async,
             construct: None,
+            derived: false,
         }
     }
 
@@ -195,6 +198,11 @@ impl Frame {
     /// What the call results in when the body returned `value`.
     fn finish(&self, value: Value) -> Result<Value, Unwind> {
         match &self.construct {
+            Some(_) if self.derived && !matches!(value, Value::Object(_) | Value::Undefined) => {
+                Err(type_error(
+                    "a derived constructor may only return an object or undefined",
+                ))
+            }
             Some(env) if !matches!(value, Value::Object(_)) => match env.get(0) {
                 Value::Tdz => Err(reference_error("the constructor did not call super()")),
                 this => Ok(this),
@@ -825,6 +833,15 @@ impl Engine {
         }
     }
 
+    /// Another script of the same page, run from a native: it shares the global
+    /// declarations, and no step reset, microtasks or sweep.
+    pub fn eval_script(&mut self, source: &str) -> Result<Value, JsError> {
+        self.nest(1).map_err(|unwind| self.js_error(unwind))?;
+        let run = self.run_global(source);
+        self.depth -= 1;
+        run.map_err(|unwind| self.js_error(unwind))
+    }
+
     /// An indirect `eval`: global scope, inside the running script, so no
     /// step reset, microtasks or sweep.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
@@ -1404,7 +1421,7 @@ impl Engine {
     }
 
     /// Spends one step of the budget.
-    fn count(&mut self) -> Result<(), Unwind> {
+    pub(crate) fn count(&mut self) -> Result<(), Unwind> {
         self.steps += 1;
         if self.steps > self.limits.max_steps {
             return Err(broken("execution step limit exceeded"));
@@ -1771,6 +1788,21 @@ impl Engine {
                         self.put_global(&chunk, frame, index)?;
                     }
                 }
+                Op::SetGlobalStrict(index) => {
+                    if !matches!(
+                        (chunk.hits.get(index as usize), frame.stack.last()),
+                        (Some(site), Some(value))
+                            if self.heap.write_global(
+                                self.global_object,
+                                &site.hit,
+                                self.lexical_stamp,
+                                value,
+                            )
+                    ) {
+                        self.must_resolve(&chunk, index)?;
+                        self.put_global(&chunk, frame, index)?;
+                    }
+                }
                 Op::GetField(index) => {
                     frame.ip += 1;
                     if let Some(&Value::Object(id)) = frame.stack.last()
@@ -1890,9 +1922,15 @@ impl Engine {
         if count <= 1 && self.dense_call(frame, count)? {
             return Ok(None);
         }
-        let count = self.forwarded(frame, count)?;
         if let Some(next) = self.call_simple(frame, count, true)? {
             return Ok(Some(Exit::Call(next)));
+        }
+        let mut count = count;
+        if let Some(left) = self.forwarded(frame, count)? {
+            count = left;
+            if let Some(next) = self.call_simple(frame, count, true)? {
+                return Ok(Some(Exit::Call(next)));
+            }
         }
         let args = self.arguments_from(frame, count);
         let (callee, this) = (frame.pop(), frame.pop());
@@ -1903,22 +1941,22 @@ impl Engine {
 
     /// Turns `f.call(t, …)` and `f.apply(t, list)` on top of `frame`'s stack
     /// into the method call `t.f(…)` they stand for, so that it moves straight
-    /// into its frame. Returns the arguments it then has.
-    fn forwarded(&mut self, frame: &mut Frame, count: u8) -> Result<u8, Unwind> {
+    /// into its frame. Returns the arguments it then has, if it did.
+    fn forwarded(&mut self, frame: &mut Frame, count: u8) -> Result<Option<u8>, Unwind> {
         let Some(at) = frame.stack.len().checked_sub(usize::from(count) + 1) else {
-            return Ok(count);
+            return Ok(None);
         };
         let Some([Value::Object(target), Value::Object(id)]) = at
             .checked_sub(1)
             .and_then(|from| frame.stack.get(from..=at))
         else {
-            return Ok(count);
+            return Ok(None);
         };
         let (target, id) = (*target, *id);
         if (id != self.call_id && id != self.apply_id)
             || !matches!(self.heap.get(target), Some(Object::Function { .. }))
         {
-            return Ok(count);
+            return Ok(None);
         }
         let mut count = count;
         if id == self.apply_id && count > 1 {
@@ -1929,9 +1967,9 @@ impl Engine {
                     Some(items) if items.len() < 255 && !items.contains(&Value::Tdz) => {
                         items.clone()
                     }
-                    _ => return Ok(count),
+                    _ => return Ok(None),
                 },
-                _ => return Ok(count),
+                _ => return Ok(None),
             };
             frame.stack.truncate(at + 2);
             count = 1 + spread.len() as u8;
@@ -1945,7 +1983,7 @@ impl Engine {
             frame.stack.remove(at + 1)
         };
         frame.stack[at] = core::mem::replace(&mut frame.stack[at - 1], this);
-        Ok(count)
+        Ok(Some(count))
     }
 
     #[inline(never)]
@@ -1964,6 +2002,20 @@ impl Engine {
     }
 
     #[inline(never)]
+    fn is_resolvable(&mut self, name: &str) -> Result<bool, Unwind> {
+        // `find` first, so that writing to an accessor does not run its getter.
+        Ok(self.heap.find(self.global_object, name).is_some() || self.global(name)?.is_some())
+    }
+
+    /// Strict code creates no global by writing to it.
+    fn must_resolve(&mut self, chunk: &Chunk, index: u32) -> Result<(), Unwind> {
+        let name = text(chunk, index)?;
+        if self.is_resolvable(&name)? {
+            return Ok(());
+        }
+        Err(reference_error(&alloc::format!("{name} is not defined")))
+    }
+
     fn put_global(&mut self, chunk: &Chunk, frame: &mut Frame, index: u32) -> Result<(), Unwind> {
         let name = text(chunk, index)?;
         let value = frame.top();
@@ -2170,8 +2222,15 @@ impl Engine {
                     None => alloc::format!("{prefix}{}", key.to_property_key(&self.heap)),
                 };
                 if let Value::Object(id) = function {
-                    self.heap
-                        .define(id, "name", Value::str(&name), Attr::hidden());
+                    self.heap.define(
+                        id,
+                        "name",
+                        Value::str(&name),
+                        Attr {
+                            writable: false,
+                            ..Attr::hidden()
+                        },
+                    );
                 }
                 frame.push(key);
                 frame.push(function);
@@ -2393,19 +2452,49 @@ impl Engine {
                 }
                 return Err(Unwind::Throw(thrown));
             }
-            Op::IterTake(count) => {
+            Op::ResolveGlobal(index) => {
+                let name = text(chunk, index)?;
+                let found = self.is_resolvable(&name)?;
+                frame.push(Value::Bool(found));
+            }
+            Op::CheckResolved(index) => {
+                let value = frame.pop();
+                if frame.pop() != Value::Bool(true) {
+                    let name = text(chunk, index)?;
+                    return Err(reference_error(&alloc::format!("{name} is not defined")));
+                }
+                frame.push(value);
+            }
+            Op::DestructureOpen => {
                 let source = frame.pop();
-                let iterator = self.make_iter(&source)?;
-                let mut items = Vec::new();
-                while items.len() < count as usize {
-                    match self.iterator_next(iterator)? {
-                        Some(value) => items.push(value),
-                        None => break,
+                let steps = self.destructure_open(source)?;
+                frame.push(steps);
+            }
+            Op::IterStep(at) => {
+                let Value::Object(steps) = frame.pop() else {
+                    return Err(broken("no iterator"));
+                };
+                let value = match self.heap.get(steps) {
+                    Some(Object::Array(elements)) => elements.get(at as usize).map(Value::filled),
+                    _ => self.iterator_step(steps)?,
+                };
+                frame.push(value.unwrap_or(Value::Undefined));
+            }
+            Op::IterRest(at) => {
+                let Value::Object(steps) = frame.pop() else {
+                    return Err(broken("no iterator"));
+                };
+                let items = match self.heap.array_elements(steps) {
+                    Some(mut elements) => elements.split_off(elements.len().min(at as usize)),
+                    None => {
+                        let mut items = Vec::new();
+                        while let Some(value) = self.iterator_step(steps)? {
+                            self.count()?;
+                            items.push(value);
+                        }
+                        items
                     }
-                }
-                if items.len() == count as usize {
-                    self.iterator_close(iterator)?;
-                }
+                };
                 frame.push(Value::Object(self.heap.alloc_array(items)));
             }
 
@@ -2995,6 +3084,7 @@ impl Engine {
     fn finish(&mut self, mut frame: Box<Frame>, value: Value) -> Result<Value, Unwind> {
         let result = frame.finish(value);
         frame.construct = None;
+        frame.derived = false;
         if self.spare.len() < SPARE_FRAMES && frame.stack.capacity() <= 256 {
             // A closure or generator that still holds the scope keeps it.
             match Rc::get_mut(&mut frame.env) {
@@ -3476,6 +3566,7 @@ impl Engine {
                 // `super()` makes the object.
                 let mut frame = self.activate(id, Value::Tdz, args, Some(target))?;
                 frame.construct = Some(frame.env.clone());
+                frame.derived = true;
                 return Ok(Called::Frame(frame));
             }
             let prototype = match self.get_property(&Value::Object(target), "prototype")? {
@@ -4010,9 +4101,7 @@ impl Engine {
         }
         if let Value::Object(id) = source
             && matches!(self.heap.get(*id), Some(Object::Array(_)))
-            && (self.heap.prototype(*id) == Some(Proto::Array.id()) || self.heap.is_arguments(*id))
-            && self.iterates_as_built()
-            && self.keeps_iterator(*id)
+            && self.is_plain_list(*id)
         {
             let state = IterState::Array(*id, 0);
             return Ok(self.heap.alloc(Object::Iterator(state)));
@@ -4126,6 +4215,40 @@ impl Engine {
             *state = IterState::Done;
         }
         Ok(next)
+    }
+
+    /// `iterator_next`, and a `next` that throws is not followed by `return`.
+    fn iterator_step(&mut self, id: ObjId) -> Result<Option<Value>, Unwind> {
+        let next = self.iterator_next(id);
+        if next.is_err() {
+            self.finish_iterator(id);
+        }
+        next
+    }
+
+    fn destructure_open(&mut self, source: Value) -> Result<Value, Unwind> {
+        let lists = Proto::ListIterator.id();
+        if self.heap.get_property(lists, "next") != self.heap.get_property(lists, "$!next") {
+            // A page's own `next` is called, for arrays and all.
+            let iterator = self.open_iterator(&source)?;
+            let next = self.get_property(&iterator, "next")?;
+            let state = IterState::Object(iterator, next);
+            return Ok(Value::Object(self.heap.alloc(Object::Iterator(state))));
+        }
+        if let Value::Object(id) = source
+            && matches!(self.heap.get(id), Some(Object::Array(_)))
+            && self.is_plain_list(id)
+        {
+            return Ok(source);
+        }
+        Ok(Value::Object(self.make_iter(&source)?))
+    }
+
+    /// Whether an array is iterated by the built-in, unchanged.
+    fn is_plain_list(&self, id: ObjId) -> bool {
+        (self.heap.prototype(id) == Some(Proto::Array.id()) || self.heap.is_arguments(id))
+            && self.iterates_as_built()
+            && self.keeps_iterator(id)
     }
 
     /// Tells an iteration that nobody will ask for more.
@@ -4349,7 +4472,7 @@ impl Engine {
                     env.set(slot, Value::Undefined);
                 }
             }
-            Some(&Op::SetGlobal(index)) => {
+            Some(&(Op::SetGlobal(index) | Op::SetGlobalStrict(index))) => {
                 let Ok(name) = text(&frame.chunk, index) else {
                     return;
                 };
@@ -4769,6 +4892,9 @@ fn install_core(engine: &mut Engine) {
                 .define_accessor(id, name, thrower.clone(), getter, Attr::hidden());
         }
     }
+    let lists = Proto::ListIterator.id();
+    let next = engine.heap.get_property(lists, "next");
+    engine.heap.set_hidden_property(lists, "$!next", next);
     for proto in [Proto::Generator, Proto::AsyncGenerator] {
         crate::stdlib::set_length(engine, proto.id(), &["next"], 1);
     }
@@ -4783,6 +4909,29 @@ fn install_core(engine: &mut Engine) {
         engine
             .heap
             .define(proto.id(), "@@toStringTag", Value::str(tag), attr);
+    }
+    // Their functions' `prototype` objects have these two above them.
+    for (kind, objects, tag) in [
+        (
+            Proto::GeneratorFunction,
+            Proto::Generator,
+            "GeneratorFunction",
+        ),
+        (
+            Proto::AsyncGeneratorFunction,
+            Proto::AsyncGenerator,
+            "AsyncGeneratorFunction",
+        ),
+    ] {
+        let attr = Attr {
+            writable: false,
+            ..Attr::hidden()
+        };
+        let heap = &mut engine.heap;
+        heap.set_prototype(kind.id(), Proto::Function.id());
+        heap.define(kind.id(), "prototype", Value::Object(objects.id()), attr);
+        heap.define(objects.id(), "constructor", Value::Object(kind.id()), attr);
+        heap.define(kind.id(), "@@toStringTag", Value::str(tag), attr);
     }
     let id = |name| match engine.heap.get_property(Proto::Function.id(), name) {
         Value::Object(id) => id,
