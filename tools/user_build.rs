@@ -220,7 +220,7 @@ pub fn pack_arch_initramfs(
         "bin/iron-nettools",
         &nettools_data,
     );
-    for name in ["traer", "curl", "conectar", "ssh"] {
+    for name in ["traer", "curl", "conectar", "ssh", "instalar", "pkg"] {
         cpio_entry(
             &mut archive,
             next_ino(),

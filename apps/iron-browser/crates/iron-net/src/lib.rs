@@ -21,6 +21,7 @@ pub mod ecdh;
 pub mod ed25519;
 pub mod hmac;
 pub mod http;
+pub use iron_image::inflate;
 pub mod rsa;
 pub mod sha2;
 pub mod tls;

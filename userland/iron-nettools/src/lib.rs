@@ -8,5 +8,6 @@ extern crate alloc;
 extern crate std;
 
 pub mod http;
+pub mod pkg;
 pub mod ssh;
 pub mod sshfiles;

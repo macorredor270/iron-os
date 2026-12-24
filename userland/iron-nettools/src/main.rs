@@ -21,6 +21,8 @@ use iron_nettools::ssh::{self, Client, Event};
 use iron_nettools::sshfiles::{self, Known, SshArgs};
 use iron_rt::sys;
 
+mod instalar;
+
 iron_rt::entry!(main);
 
 #[cfg(target_arch = "x86_64")]
@@ -72,8 +74,15 @@ fn main() -> i32 {
                 255
             }
         },
+        "instalar" | "pkg" => match instalar::run(rest) {
+            Ok(()) => 0,
+            Err(e) => {
+                iron_rt::eprintln!("instalar: {e}");
+                1
+            }
+        },
         _ => {
-            iron_rt::eprintln!("uso: iron-nettools traer|conectar ...");
+            iron_rt::eprintln!("uso: iron-nettools traer|conectar|instalar ...");
             2
         }
     }
@@ -448,10 +457,19 @@ fn open_url(url: &Url, roots: &RootStore, deadline: Option<u64>) -> Result<Conn,
 struct Output {
     path: Option<String>,
     fd: Option<usize>,
+    /// Collects the body instead, up to this many bytes.
+    memory: Option<(Vec<u8>, usize)>,
 }
 
 impl Output {
     fn write(&mut self, data: &[u8]) -> Result<(), Failure> {
+        if let Some((body, limit)) = &mut self.memory {
+            if data.len() > *limit - body.len() {
+                return Err((63, "respuesta demasiado grande".to_string()));
+            }
+            body.extend_from_slice(data);
+            return Ok(());
+        }
         let failed = |e| (23, format!("no se puede escribir: {}", sys::strerror(e)));
         let fd = match (self.fd, &self.path) {
             (Some(fd), _) => fd,
@@ -499,19 +517,7 @@ fn body_of(o: &Opts) -> Result<Option<Vec<u8>>, Failure> {
 }
 
 fn fetch(o: &Opts, first: &str, roots: &RootStore) -> Result<(), Failure> {
-    let deadline = o.max_time.filter(|t| *t > 0).map(|t| millis() + t);
     let start = http::parse_url(first)?;
-    let mut url = start.clone();
-    let mut body = body_of(o)?;
-    let mut method = o.method.clone().unwrap_or_else(|| {
-        String::from(if o.head {
-            "HEAD"
-        } else if body.is_some() {
-            "POST"
-        } else {
-            "GET"
-        })
-    });
     let path = if o.remote_name {
         let file = start
             .path
@@ -528,67 +534,85 @@ fn fetch(o: &Opts, first: &str, roots: &RootStore) -> Result<(), Failure> {
     } else {
         o.output.clone().filter(|p| p != "-")
     };
-    let mut out = Output { path, fd: None };
-    let result = (|| {
-        for _ in 0..=50 {
-            let request = http::request(
-                o,
-                &url,
-                &method,
-                body.as_deref(),
-                url.origin() == start.origin(),
-            )?;
-            let mut conn = open_url(&url, roots, deadline)?;
-            if o.verbose {
-                for line in String::from_utf8_lossy(&request).lines() {
-                    iron_rt::eprintln!("> {line}");
-                }
-            }
-            conn.write_all(&request).map_err(|e| (55, e))?;
-            if let Some(body) = &body {
-                conn.write_all(body).map_err(|e| (55, e))?;
-            }
-            let mut response = http::Response::new(&mut conn);
-            let head = response.head()?;
-            if o.verbose {
-                for line in String::from_utf8_lossy(&head.text).lines() {
-                    iron_rt::eprintln!("< {}", ssh::printable(line.as_bytes()));
-                }
-            }
-            if o.include || o.head {
-                out.write(&head.text)?;
-            }
-            if o.follow
-                && matches!(head.status, 301 | 302 | 303 | 307 | 308)
-                && let Some(location) = head.header("location")
-            {
-                let next = url
-                    .join(location)
-                    .ok_or((3, "redirección no válida".to_string()))?;
-                url = http::parse_url(&format!("{}{}", next.origin(), next.path))?;
-                if (head.status == 303 && method != "HEAD")
-                    || (matches!(head.status, 301 | 302) && method == "POST")
-                {
-                    method = String::from("GET");
-                    body = None;
-                }
-                continue;
-            }
-            if o.fail && head.status >= 400 {
-                return Err((22, format!("el servidor respondió {}", head.status)));
-            }
-            if method != "HEAD" {
-                response.body(&head, &mut |data| out.write(data))?;
-            }
-            // An empty body still creates the output file.
-            return out.write(&[]);
-        }
-        Err((47, "demasiadas redirecciones".to_string()))
-    })();
+    let mut out = Output {
+        path,
+        fd: None,
+        memory: None,
+    };
+    let result = transfer(o, start, roots, &mut out);
     if let Some(fd) = out.fd.filter(|fd| *fd > 2) {
         let _ = sys::close(fd);
     }
     result
+}
+
+fn transfer(o: &Opts, start: Url, roots: &RootStore, out: &mut Output) -> Result<(), Failure> {
+    let deadline = o.max_time.filter(|t| *t > 0).map(|t| millis() + t);
+    let mut url = start.clone();
+    let mut body = body_of(o)?;
+    let mut method = o.method.clone().unwrap_or_else(|| {
+        String::from(if o.head {
+            "HEAD"
+        } else if body.is_some() {
+            "POST"
+        } else {
+            "GET"
+        })
+    });
+    for _ in 0..=50 {
+        let request = http::request(
+            o,
+            &url,
+            &method,
+            body.as_deref(),
+            url.origin() == start.origin(),
+        )?;
+        let mut conn = open_url(&url, roots, deadline)?;
+        if o.verbose {
+            for line in String::from_utf8_lossy(&request).lines() {
+                iron_rt::eprintln!("> {line}");
+            }
+        }
+        conn.write_all(&request).map_err(|e| (55, e))?;
+        if let Some(body) = &body {
+            conn.write_all(body).map_err(|e| (55, e))?;
+        }
+        let mut response = http::Response::new(&mut conn);
+        let head = response.head()?;
+        if o.verbose {
+            for line in String::from_utf8_lossy(&head.text).lines() {
+                iron_rt::eprintln!("< {}", ssh::printable(line.as_bytes()));
+            }
+        }
+        if o.include || o.head {
+            out.write(&head.text)?;
+        }
+        if o.follow
+            && matches!(head.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = head.header("location")
+        {
+            let next = url
+                .join(location)
+                .ok_or((3, "redirección no válida".to_string()))?;
+            url = http::parse_url(&format!("{}{}", next.origin(), next.path))?;
+            if (head.status == 303 && method != "HEAD")
+                || (matches!(head.status, 301 | 302) && method == "POST")
+            {
+                method = String::from("GET");
+                body = None;
+            }
+            continue;
+        }
+        if o.fail && head.status >= 400 {
+            return Err((22, format!("el servidor respondió {}", head.status)));
+        }
+        if method != "HEAD" {
+            response.body(&head, &mut |data| out.write(data))?;
+        }
+        // An empty body still creates the output file.
+        return out.write(&[]);
+    }
+    Err((47, "demasiadas redirecciones".to_string()))
 }
 
 fn traer(args: &[&str]) -> i32 {
