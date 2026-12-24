@@ -24,7 +24,10 @@ SECTIONS {
         . = ALIGN(16);
     }
     __payload_end = .;
-    .bss (NOLOAD) : ALIGN(16) { __bss_start = .; *(.bss .bss.* COMMON) __bss_end = .; }
-    . = ALIGN(16); __stack_bottom = .; . += 65536; __stack_top = .;
+    /* The stack is part of the segment: a loader may place its data in any gap. */
+    .bss (NOLOAD) : ALIGN(16) {
+        __bss_start = .; *(.bss .bss.* COMMON) __bss_end = .;
+        . = ALIGN(16); __stack_bottom = .; . += 65536; __stack_top = .;
+    }
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }
 }

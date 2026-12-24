@@ -17,8 +17,11 @@ SECTIONS {
     .text ALIGN(16) : { *(.text .text.*) }
     .rodata ALIGN(16) : { *(.rodata .rodata.*) }
     .data ALIGN(16) : { *(.data .data.*) }
-    .bss (NOLOAD) : ALIGN(16) { __bss_start = .; *(.bss .bss.* COMMON) __bss_end = .; }
-    . = ALIGN(16); __stack_bottom = .; . += 32768; __stack_top = .;
+    /* The stack is part of the segment: a loader may place its data in any gap. */
+    .bss (NOLOAD) : ALIGN(16) {
+        __bss_start = .; *(.bss .bss.* COMMON) __bss_end = .;
+        . = ALIGN(16); __stack_bottom = .; . += 32768; __stack_top = .;
+    }
     /* Read once at boot through the direct map, then its memory is freed. */
     .initramfs ALIGN(0x1000) : { __initramfs_start = .; KEEP(*(.initramfs)) . = ALIGN(0x1000); }
     __kernel_end = .;
