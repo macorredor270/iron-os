@@ -163,6 +163,20 @@ pub(crate) fn pictures(engine: &Engine) -> Vec<(String, Picture)> {
     })
 }
 
+/// Whether the pictures lent to scripts may grow by `image`: a page can ask
+/// for any number of them.
+pub(crate) fn picture_fits(engine: &Engine, image: &Rc<Image>) -> bool {
+    engine.host::<Host>().is_some_and(|host| {
+        let held: BTreeMap<*const Image, usize> = host
+            .images
+            .values()
+            .map(|(i, _)| (Rc::as_ptr(i), i.width * i.height))
+            .chain([(Rc::as_ptr(image), image.width * image.height)])
+            .collect();
+        held.len() <= 512 && held.values().sum::<usize>() <= 2 * CANVAS_PIXELS
+    })
+}
+
 /// What `drawImage` finds for the element `id` from now on.
 pub(crate) fn set_picture(
     engine: &mut Engine,

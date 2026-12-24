@@ -1051,6 +1051,7 @@ fn pump_pictures(
                 url.starts_with("file://") || moved || origin != browser::origin(page_url);
             Some((image?, foreign))
         });
+        let shown = shown.filter(|(image, _)| dom::picture_fits(engine, image));
         let ok = Value::Bool(shown.is_some());
         dom::set_picture(engine, id, downloaded, shown);
         call(engine, "$iron_picture_done", vec![element, ok], errors);
