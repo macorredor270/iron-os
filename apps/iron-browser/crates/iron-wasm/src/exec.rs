@@ -2,11 +2,19 @@
 
 use crate::code::{Code, Op, run_simple};
 use crate::runtime::{Body, Inst, grow_memory};
-use crate::{Func, PAGE, Store, Trap, Val};
+use crate::{Func, PAGE, Store, Trap, Val, ValType, simd};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::RefCell;
+
+/// The value stack and the high halves of the vectors in it, which stays
+/// empty until a function that holds vectors runs.
+#[derive(Default)]
+pub(crate) struct Stacks {
+    pub lo: Vec<u64>,
+    hi: Vec<u64>,
+}
 
 /// A suspended caller.
 pub(crate) struct Frame {
@@ -56,18 +64,18 @@ impl Store {
     }
 
     /// Grows the stack for a frame at `base` and clears its declared locals.
-    fn enter(&mut self, stack: &mut Vec<u64>, code: &Code, base: usize) -> Result<(), Trap> {
+    fn enter(&mut self, stacks: &mut Stacks, code: &Code, base: usize) -> Result<(), Trap> {
         let end = base + code.frame as usize;
         if end > self.limits.stack_slots || self.frames.len() >= self.limits.call_depth {
             return Err(Trap::StackExhausted);
         }
-        if stack.len() < end {
-            stack
-                .try_reserve(end - stack.len())
-                .map_err(|_| Trap::StackExhausted)?;
-            stack.resize(end, 0);
+        let locals = base + code.params as usize..base + code.locals as usize;
+        grow_stack(&mut stacks.lo, end)?;
+        stacks.lo[locals.clone()].fill(0);
+        if code.simd {
+            grow_stack(&mut stacks.hi, end)?;
+            stacks.hi[locals].fill(0);
         }
-        stack[base + code.params as usize..base + code.locals as usize].fill(0);
         self.tick(1)
     }
 
@@ -118,9 +126,17 @@ impl Store {
         let args: Vec<Val> = ty
             .params
             .iter()
-            .zip(&self.stack[base..])
+            .zip(&self.stack.lo[base..])
             .map(|(&t, &v)| Val::from_bits(t, v))
             .collect();
+        if ty
+            .params
+            .iter()
+            .chain(&ty.results)
+            .any(|&t| t == ValType::V128)
+        {
+            return Err(Trap::VectorBoundary);
+        }
         let mut out: Vec<Val> = ty.results.iter().map(|&t| Val::from_bits(t, 0)).collect();
         if self.reentry >= self.limits.reentry {
             return Err(Trap::StackExhausted);
@@ -134,11 +150,11 @@ impl Store {
         self.sp = sp;
         result.map_err(Trap::Host)?;
         let end = base + out.len();
-        if self.stack.len() < end {
-            self.stack.resize(end, 0);
+        if self.stack.lo.len() < end {
+            self.stack.lo.resize(end, 0);
         }
         let types = &self.types[self.funcs[f as usize].ty as usize].results;
-        for ((slot, v), &t) in self.stack[base..].iter_mut().zip(&out).zip(types) {
+        for ((slot, v), &t) in self.stack.lo[base..].iter_mut().zip(&out).zip(types) {
             let foreign =
                 matches!(v, Val::FuncRef(Some(Func(i))) if *i as usize >= self.funcs.len());
             if v.ty() != t || foreign {
@@ -151,7 +167,7 @@ impl Store {
         Ok(())
     }
 
-    fn run(&mut self, stack: &mut Vec<u64>, now: &mut Frame, floor: usize) -> Result<Exit, Trap> {
+    fn run(&mut self, stack: &mut Stacks, now: &mut Frame, floor: usize) -> Result<Exit, Trap> {
         let inst: Rc<Inst> = self.instances[now.inst as usize].clone();
         let (cell, max) = match inst.memories.first() {
             Some(&m) => {
@@ -169,7 +185,12 @@ impl Store {
             let ops = &code.ops[..];
             let base = now.base;
             let mut pc = now.pc;
-            let r = &mut stack[base..base + code.frame as usize];
+            let r = &mut stack.lo[base..base + code.frame as usize];
+            let h: &mut [u64] = if code.simd {
+                &mut stack.hi[base..base + code.frame as usize]
+            } else {
+                &mut []
+            };
 
             macro_rules! call {
                 ($f:expr, $off:expr) => {{
@@ -372,11 +393,70 @@ impl Store {
                         }
                     }
                     Op::ElemDrop { seg } => inst.elem_dropped[seg as usize].set(true),
+                    Op::V { n, d, a, b } => {
+                        let mut mask = 0;
+                        if n == 13 {
+                            if let [Op::Const { v: lo, .. }, Op::Const { v: hi, .. }] =
+                                ops[pc..pc + 2]
+                            {
+                                mask = u128::from(lo) | u128::from(hi) << 64;
+                            }
+                            pc += 2;
+                        }
+                        simd::run(n, d, a, b, r, h, mem, mask)?;
+                    }
+                    Op::ConstHi { d, v } => h[d as usize] = v,
+                    Op::GlobalGetHi { d, g } => {
+                        h[d as usize] = self.globals[inst.globals[g as usize] as usize].2;
+                    }
+                    Op::GlobalSetHi { g, s } => {
+                        self.globals[inst.globals[g as usize] as usize].2 = h[s as usize];
+                    }
+                    Op::VCopy { d, s } => {
+                        r[d as usize] = r[s as usize];
+                        h[d as usize] = h[s as usize];
+                    }
+                    Op::VCopyN { d, s, n } => {
+                        let s = s as usize;
+                        r.copy_within(s..s + n as usize, d as usize);
+                        h.copy_within(s..s + n as usize, d as usize);
+                    }
+                    Op::VSelect { d, b, c } => {
+                        if r[c as usize] as u32 == 0 {
+                            r[d as usize] = r[b as usize];
+                            h[d as usize] = h[b as usize];
+                        }
+                    }
+                    Op::VReturn { s, n } => {
+                        let s = s as usize;
+                        r.copy_within(s..s + n as usize, 0);
+                        h.copy_within(s..s + n as usize, 0);
+                        if self.frames.len() == floor {
+                            return Ok(Exit::Done);
+                        }
+                        let caller = self.frames.pop().expect("above the floor");
+                        let same = caller.inst == now.inst;
+                        *now = caller;
+                        if same {
+                            continue 'frame;
+                        }
+                        return Ok(Exit::Switch);
+                    }
                     other => run_simple(other, r, mem)?,
                 }
             }
         }
     }
+}
+
+fn grow_stack(stack: &mut Vec<u64>, end: usize) -> Result<(), Trap> {
+    if stack.len() < end {
+        stack
+            .try_reserve(end - stack.len())
+            .map_err(|_| Trap::StackExhausted)?;
+        stack.resize(end, 0);
+    }
+    Ok(())
 }
 
 /// The three operands of a bulk instruction.

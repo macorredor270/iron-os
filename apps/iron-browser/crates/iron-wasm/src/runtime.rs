@@ -109,9 +109,10 @@ pub struct Store {
     pub(crate) funcs: Vec<FuncData>,
     pub(crate) memories: Vec<MemData>,
     pub(crate) tables: Vec<TableData>,
-    pub(crate) globals: Vec<(GlobalType, u64)>,
+    /// Type, low half and, for vectors, high half.
+    pub(crate) globals: Vec<(GlobalType, u64, u64)>,
     pub(crate) instances: Vec<Rc<Inst>>,
-    pub(crate) stack: Vec<u64>,
+    pub(crate) stack: crate::exec::Stacks,
     /// First free stack slot, for calls made by host functions.
     pub(crate) sp: usize,
     pub(crate) frames: Vec<crate::exec::Frame>,
@@ -146,7 +147,7 @@ impl Store {
             tables: Vec::new(),
             globals: Vec::new(),
             instances: Vec::new(),
-            stack: Vec::new(),
+            stack: Default::default(),
             sp: 0,
             frames: Vec::new(),
             reentry: 0,
@@ -220,19 +221,27 @@ impl Store {
         {
             return link("argument types do not match the function");
         }
+        if ty
+            .params
+            .iter()
+            .chain(&ty.results)
+            .any(|&t| t == ValType::V128)
+        {
+            return Err(Trap::VectorBoundary.into());
+        }
         let base = self.sp;
         let end = base + args.len().max(ty.results.len());
         if end > self.limits.stack_slots {
             return Err(Trap::StackExhausted.into());
         }
-        if self.stack.len() < end {
-            self.stack.resize(end, 0);
+        if self.stack.lo.len() < end {
+            self.stack.lo.resize(end, 0);
         }
-        for (slot, a) in self.stack[base..].iter_mut().zip(args) {
+        for (slot, a) in self.stack.lo[base..].iter_mut().zip(args) {
             *slot = a.bits();
         }
         self.invoke(f.0, base, context)?;
-        let out = ty.results.iter().zip(&self.stack[base..]);
+        let out = ty.results.iter().zip(&self.stack.lo[base..]);
         Ok(out.map(|(&t, &v)| Val::from_bits(t, v)).collect())
     }
 
@@ -352,20 +361,24 @@ impl Store {
         if v.ty() != ty.ty || !self.owns(v) {
             return link("global value has the wrong type");
         }
-        self.globals.push((ty, v.bits()));
+        self.globals.push((ty, v.bits(), high(v)));
         Ok(Global(self.globals.len() as u32 - 1))
     }
     pub fn global_get(&self, g: Global) -> Val {
-        let (ty, v) = self.globals[g.0 as usize];
-        Val::from_bits(ty.ty, v)
+        let (ty, v, hi) = self.globals[g.0 as usize];
+        match ty.ty {
+            ValType::V128 => Val::V128(u128::from(v) | u128::from(hi) << 64),
+            t => Val::from_bits(t, v),
+        }
     }
     pub fn global_set(&mut self, g: Global, v: Val) -> Result<(), Error> {
         let owned = self.owns(v);
-        let (ty, slot) = &mut self.globals[g.0 as usize];
+        let (ty, slot, hi) = &mut self.globals[g.0 as usize];
         if !owned || !ty.mutable || v.ty() != ty.ty {
             return link("global is immutable or the type differs");
         }
         *slot = v.bits();
+        *hi = high(v);
         Ok(())
     }
 
@@ -412,6 +425,15 @@ impl Store {
             Const::Bits(v) => v,
             Const::Global(g) => self.globals[inst.globals[g as usize] as usize].1,
             Const::Func(f) => u64::from(inst.funcs[f as usize]) + 1,
+            Const::V128(v) => v as u64,
+        }
+    }
+
+    fn constant_high(&self, inst: &Inst, c: Const) -> u64 {
+        match c {
+            Const::Global(g) => self.globals[inst.globals[g as usize] as usize].2,
+            Const::V128(v) => (v >> 64) as u64,
+            _ => 0,
         }
     }
 
@@ -484,8 +506,9 @@ impl Store {
         let imported = inst.globals.len();
         for (&ty, &init) in m.globals[imported..].iter().zip(&m.global_init) {
             let v = self.constant(&inst, init);
+            let hi = self.constant_high(&inst, init);
             inst.globals.push(self.globals.len() as u32);
-            self.globals.push((ty, v));
+            self.globals.push((ty, v, hi));
         }
         let inst = Rc::new(inst);
         self.instances.push(inst.clone());
@@ -523,6 +546,13 @@ impl Store {
             self.call_with(Func(inst.funcs[f as usize]), &[], context)?;
         }
         Ok(Instance(id))
+    }
+}
+
+fn high(v: Val) -> u64 {
+    match v {
+        Val::V128(v) => (v >> 64) as u64,
+        _ => 0,
     }
 }
 

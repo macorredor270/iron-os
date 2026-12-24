@@ -1,9 +1,8 @@
 //! IRON Browser's WebAssembly engine: decoder, validator and interpreter.
 //!
 //! Core specification: MVP, sign extension, non-trapping float conversion,
-//! multi-value, bulk memory, reference types and mutable globals. **SIMD,
-//! threads, exceptions, GC, tail calls and memory64 are not implemented** and
-//! such modules fail to validate.
+//! multi-value, bulk memory, reference types and mutable globals. fixed-width SIMD. **Threads, exceptions, GC, tail calls, relaxed SIMD and
+//! memory64 are not implemented** and such modules fail to validate.
 //!
 //! [`Module::parse`] validates once and compiles to register code with
 //! resolved branch targets; [`Store`] owns everything that has identity at run
@@ -48,6 +47,7 @@ mod decode;
 mod exec;
 mod float;
 mod runtime;
+mod simd;
 
 pub use decode::{
     Export, ExternType, GlobalType, Import, Limits as SizeLimits, MemoryType, Module, TableType,
@@ -71,6 +71,7 @@ pub enum ValType {
     F64,
     FuncRef,
     ExternRef,
+    V128,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,6 +88,8 @@ pub enum Val {
     F64(f64),
     FuncRef(Option<Func>),
     ExternRef(Option<u32>),
+    /// Only globals can hand one to the embedder.
+    V128(u128),
 }
 
 impl Val {
@@ -98,6 +101,7 @@ impl Val {
             Val::F64(_) => ValType::F64,
             Val::FuncRef(_) => ValType::FuncRef,
             Val::ExternRef(_) => ValType::ExternRef,
+            Val::V128(_) => ValType::V128,
         }
     }
 
@@ -110,6 +114,7 @@ impl Val {
             Val::F64(v) => v.to_bits(),
             Val::FuncRef(f) => f.map_or(0, |f| u64::from(f.0) + 1),
             Val::ExternRef(r) => r.map_or(0, |r| u64::from(r) + 1),
+            Val::V128(v) => v as u64,
         }
     }
 
@@ -122,6 +127,7 @@ impl Val {
             ValType::F64 => Val::F64(f64::from_bits(v)),
             ValType::FuncRef => Val::FuncRef(r.map(Func)),
             ValType::ExternRef => Val::ExternRef(r),
+            ValType::V128 => Val::V128(v.into()),
         }
     }
 }
@@ -148,6 +154,8 @@ pub enum Trap {
     StackExhausted,
     /// The fuel ran out or the interrupt hook asked to stop.
     Interrupted,
+    /// A `v128` cannot pass between wasm and the embedder.
+    VectorBoundary,
     Host(HostError),
 }
 
@@ -164,6 +172,7 @@ impl fmt::Display for Trap {
             Trap::InvalidConversion => "invalid conversion to integer",
             Trap::StackExhausted => "call stack exhausted",
             Trap::Interrupted => "execution interrupted",
+            Trap::VectorBoundary => "v128 cannot cross the host boundary",
             Trap::Host(_) => "host function failed",
         })
     }

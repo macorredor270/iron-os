@@ -4,6 +4,7 @@
 use crate::ValType::{self, ExternRef, FuncRef, I32};
 use crate::code::{Code, Op, Simple, simple};
 use crate::decode::{Inner, Reader, Result};
+use crate::simd::{self, Shape};
 use alloc::vec::Vec;
 
 const MAX_HEIGHT: usize = 1 << 16;
@@ -64,6 +65,7 @@ struct Compiler<'m> {
     max: usize,
     /// Operands moved for block and call signatures, to bound compile time.
     work: usize,
+    simd: bool,
 }
 
 fn types(m: &Inner, t: BlockType, results: bool) -> &[ValType] {
@@ -74,6 +76,7 @@ fn types(m: &Inner, t: BlockType, results: bool) -> &[ValType] {
             ValType::I64 => &[ValType::I64],
             ValType::F32 => &[ValType::F32],
             ValType::F64 => &[ValType::F64],
+            ValType::V128 => &[ValType::V128],
             FuncRef => &[FuncRef],
             ExternRef => &[ExternRef],
         },
@@ -100,6 +103,7 @@ impl<'m> Compiler<'m> {
         if self.stack.len() >= MAX_HEIGHT {
             return r.err("operand stack too deep");
         }
+        self.simd |= ty == Some(ValType::V128);
         self.stack.push(Operand { ty, slot });
         self.max = self.max.max(self.stack.len());
         Ok(())
@@ -234,7 +238,7 @@ impl<'m> Compiler<'m> {
                 r.pos += 1;
                 Ok(BlockType::Empty)
             }
-            Some(0x6f | 0x70 | 0x7c..=0x7f) => Ok(BlockType::Value(r.valtype()?)),
+            Some(0x6f | 0x70 | 0x7b..=0x7f) => Ok(BlockType::Value(r.valtype()?)),
             _ => match u32::try_from(r.s33()?) {
                 Ok(i) if (i as usize) < self.m.types.len() => Ok(BlockType::Type(i)),
                 _ => r.err("unknown block type"),
@@ -595,12 +599,18 @@ impl<'m> Compiler<'m> {
                 if opcode == 0x23 {
                     let d = self.push(r, t.ty)?;
                     self.emit(Op::GlobalGet { d, g });
+                    if t.ty == ValType::V128 {
+                        self.emit(Op::GlobalGetHi { d, g });
+                    }
                 } else {
                     if !t.mutable {
                         return r.err("global is immutable");
                     }
                     let s = self.pop(r, t.ty)?;
                     self.emit(Op::GlobalSet { g, s });
+                    if t.ty == ValType::V128 {
+                        self.emit(Op::GlobalSetHi { g, s });
+                    }
                 }
             }
             0x25 => {
@@ -658,6 +668,7 @@ impl<'m> Compiler<'m> {
                 self.emit(Op::RefFunc { d, f });
             }
             0xfc => self.prefixed(r)?,
+            0xfd => self.vector(r)?,
             _ => self.plain(r, u32::from(opcode))?,
         }
         Ok(())
@@ -707,6 +718,121 @@ impl<'m> Compiler<'m> {
                 let v = self.pop(r, t)?;
                 let a = self.pop(r, I32)?;
                 self.emit(make(a, v, off));
+            }
+        }
+        Ok(())
+    }
+
+    fn lane(&self, r: &mut Reader, lanes: u8) -> Result<u32> {
+        let lane = r.byte()?;
+        if lane >= lanes {
+            return r.err("invalid lane index");
+        }
+        Ok(lane.into())
+    }
+
+    fn vector(&mut self, r: &mut Reader) -> Result<()> {
+        use ValType::V128;
+        let sub = r.u32()?;
+        let Some(shape) = simd::shape(sub) else {
+            return r.err("unsupported vector opcode");
+        };
+        let n = sub as u8;
+        match shape {
+            Shape::Const => {
+                let v = r.v128()?;
+                let d = self.push(r, V128)?;
+                self.emit(Op::Const { d, v: v as u64 });
+                self.emit(Op::ConstHi {
+                    d,
+                    v: (v >> 64) as u64,
+                });
+            }
+            Shape::Shuffle => {
+                let mask = r.v128()?;
+                if mask.to_le_bytes().iter().any(|&i| i >= 32) {
+                    return r.err("invalid lane index");
+                }
+                let y = self.pop(r, V128)?;
+                let a = self.pop(r, V128)?;
+                let d = self.push(r, V128)?;
+                self.emit(Op::V { n, d, a, b: y });
+                // The mask, which the interpreter reads and skips.
+                for half in [mask as u64, (mask >> 64) as u64] {
+                    self.emit(Op::Const {
+                        d: u32::MAX,
+                        v: half,
+                    });
+                }
+            }
+            Shape::Unary | Shape::Test => {
+                let a = self.pop(r, V128)?;
+                let out = if matches!(shape, Shape::Test) {
+                    I32
+                } else {
+                    V128
+                };
+                let d = self.push(r, out)?;
+                self.emit(Op::V { n, d, a, b: 0 });
+            }
+            Shape::Splat(t) => {
+                let a = self.pop(r, t)?;
+                let d = self.push(r, V128)?;
+                self.emit(Op::V { n, d, a, b: 0 });
+            }
+            Shape::Extract(t, lanes) => {
+                let b = self.lane(r, lanes)?;
+                let a = self.pop(r, V128)?;
+                let d = self.push(r, t)?;
+                self.emit(Op::V { n, d, a, b });
+            }
+            Shape::Binary | Shape::Shift => {
+                let second = if matches!(shape, Shape::Shift) {
+                    I32
+                } else {
+                    V128
+                };
+                let b = self.pop(r, second)?;
+                let a = self.pop(r, V128)?;
+                let d = self.push(r, V128)?;
+                self.emit(Op::V { n, d, a, b });
+            }
+            Shape::Replace(t, lanes) => {
+                let b = self.lane(r, lanes)?;
+                let d = self.take(r, &[V128, t])?;
+                self.emit(Op::V { n, d, a: d + 1, b });
+                self.push(r, V128)?;
+            }
+            Shape::Ternary => {
+                let d = self.take(r, &[V128; 3])?;
+                self.emit(Op::V {
+                    n,
+                    d,
+                    a: d + 1,
+                    b: d + 2,
+                });
+                self.push(r, V128)?;
+            }
+            Shape::Load(width) => {
+                let b = self.memarg(r, width)?;
+                let a = self.pop(r, I32)?;
+                let d = self.push(r, V128)?;
+                self.emit(Op::V { n, d, a, b });
+            }
+            Shape::Store => {
+                let b = self.memarg(r, 16)?;
+                let a = self.pop(r, V128)?;
+                let d = self.pop(r, I32)?;
+                self.emit(Op::V { n, d, a, b });
+            }
+            Shape::LoadLane(width) | Shape::StoreLane(width) => {
+                let a = self.memarg(r, width)?;
+                let b = self.lane(r, (16 / width) as u8)?;
+                let d = self.take(r, &[I32, V128])?;
+                self.emit(Op::V { n, d, a, b });
+                if matches!(shape, Shape::LoadLane(_)) {
+                    self.push(r, V128)?;
+                }
             }
         }
         Ok(())
@@ -806,7 +932,10 @@ pub(crate) fn function(m: &Inner, ty: u32, locals: Vec<ValType>, r: &mut Reader)
         label: 0,
         max: 0,
         work: 0,
+        simd: false,
     };
+    c.simd =
+        c.locals.contains(&ValType::V128) || m.types[ty as usize].results.contains(&ValType::V128);
     c.frames.push(Frame {
         kind: Kind::Func,
         ty: BlockType::Type(ty),
@@ -830,10 +959,22 @@ pub(crate) fn function(m: &Inner, ty: u32, locals: Vec<ValType>, r: &mut Reader)
     let results = m.types[ty as usize].results.len();
     let locals = c.locals.len() as u32;
     let frame = locals + c.max.max(results) as u32 + 1;
+    if c.simd {
+        for op in &mut c.ops {
+            *op = match *op {
+                Op::Copy { d, s } => Op::VCopy { d, s },
+                Op::CopyN { d, s, n } => Op::VCopyN { d, s, n },
+                Op::Return { s, n } => Op::VReturn { s, n },
+                Op::Select { d, b, c } => Op::VSelect { d, b, c },
+                other => other,
+            };
+        }
+    }
     Ok(Code {
         ops: c.ops,
         params,
         locals,
         frame,
+        simd: c.simd,
     })
 }

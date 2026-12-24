@@ -159,6 +159,7 @@ fn failure(engine: &mut Engine, e: wasm::Error) -> JsError {
     match e {
         wasm::Error::Compile { .. } => error(engine, COMPILE, &e.to_string()),
         wasm::Error::Link(message) => error(engine, LINK, &message),
+        wasm::Error::Trap(t @ Trap::VectorBoundary) => type_error(&t.to_string()),
         wasm::Error::Trap(Trap::Host(e)) => match e.0.downcast::<JsError>() {
             Ok(e) => *e,
             Err(_) => type_error("a host function failed"),
@@ -325,6 +326,7 @@ fn to_val(engine: &mut Engine, value: &Value, ty: ValType) -> Result<Val, JsErro
         }
         ValType::F32 => Val::F32(number(engine, value)? as f32),
         ValType::F64 => Val::F64(number(engine, value)?),
+        ValType::V128 => return Err(type_error("v128 cannot come from JavaScript")),
         ValType::FuncRef => match value {
             Value::Null => Val::FuncRef(None),
             Value::Object(id) if state(engine).functions.contains_key(id) => {
@@ -370,6 +372,8 @@ fn from_val(engine: &mut Engine, value: Val) -> Value {
         Val::I64(v) => bigint::value(i128::from(v)),
         Val::F32(v) => Value::Number(v.into()),
         Val::F64(v) => Value::Number(v),
+        // Refused before it gets here.
+        Val::V128(_) => Value::Undefined,
         Val::FuncRef(None) | Val::ExternRef(None) => Value::Null,
         Val::FuncRef(Some(f)) => wrap(engine, Extern::Func(f)),
         Val::ExternRef(Some(n)) => arg(&state(engine).externrefs, n as usize),
@@ -773,6 +777,9 @@ fn global(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 fn global_get(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     let global = receiver!(engine, args, Global);
     let value = state(engine).store.global_get(global);
+    if matches!(value, Val::V128(_)) {
+        return Err(type_error("v128 cannot go to JavaScript"));
+    }
     Ok(from_val(engine, value))
 }
 

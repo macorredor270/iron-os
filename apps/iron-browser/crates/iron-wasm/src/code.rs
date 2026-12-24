@@ -9,6 +9,8 @@ pub(crate) struct Code {
     pub locals: u32,
     /// Slots the frame needs.
     pub frame: u32,
+    /// Some value is a `v128`: the high stack must follow.
+    pub simd: bool,
 }
 
 pub(crate) trait Slot: Copy {
@@ -265,6 +267,17 @@ macro_rules! ops {
             TableCopy { dt: u32, st: u32, base: u32 },
             TableInit { seg: u32, t: u32, base: u32 },
             ElemDrop { seg: u32 },
+            /// `0xFD n`; the compiler gives `d`, `a` and `b` their meaning.
+            V { n: u8, d: u32, a: u32, b: u32 },
+            /// The high half of a `v128` constant or global, after its low one.
+            ConstHi { d: u32, v: u64 },
+            GlobalGetHi { d: u32, g: u32 },
+            GlobalSetHi { g: u32, s: u32 },
+            // The forms of the moves in functions that hold vectors.
+            VCopy { d: u32, s: u32 },
+            VCopyN { d: u32, s: u32, n: u32 },
+            VReturn { s: u32, n: u32 },
+            VSelect { d: u32, b: u32, c: u32 },
             $($un { d: u32, a: u32 },)*
             $($bn { d: u32, a: u32, b: u32 },)*
             $($ln { d: u32, a: u32, off: u32 },)*
@@ -333,7 +346,7 @@ macro_rules! ops {
 numeric!(ops);
 
 #[inline(always)]
-fn load<const N: usize>(mem: &[u8], addr: u64, off: u32) -> Result<[u8; N], Trap> {
+pub(crate) fn load<const N: usize>(mem: &[u8], addr: u64, off: u32) -> Result<[u8; N], Trap> {
     let at = u64::from(addr as u32) + u64::from(off);
     usize::try_from(at)
         .ok()
@@ -343,7 +356,12 @@ fn load<const N: usize>(mem: &[u8], addr: u64, off: u32) -> Result<[u8; N], Trap
 }
 
 #[inline(always)]
-fn store<const N: usize>(mem: &mut [u8], addr: u64, off: u32, v: [u8; N]) -> Result<(), Trap> {
+pub(crate) fn store<const N: usize>(
+    mem: &mut [u8],
+    addr: u64,
+    off: u32,
+    v: [u8; N],
+) -> Result<(), Trap> {
     let at = u64::from(addr as u32) + u64::from(off);
     let slot = usize::try_from(at)
         .ok()
