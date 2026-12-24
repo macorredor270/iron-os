@@ -30,6 +30,10 @@ pub(crate) struct Deps {
     has: Names,
     /// Some `:has()` depends on more than names.
     has_any: bool,
+    /// One name of each compound with a `:has()`.
+    anchors: Names,
+    /// One of them asks no name: any element may be its subject.
+    anchor_any: bool,
 }
 
 fn lower(name: &str) -> String {
@@ -48,6 +52,15 @@ fn nested(p: &PseudoClass) -> Vec<&Selector> {
         PseudoClass::Has(list) => list.iter().map(|(_, s)| s).collect(),
         _ => Vec::new(),
     }
+}
+
+/// A name an element must have to match `c`.
+fn key(c: &Compound) -> Option<(u8, String)> {
+    let id = c.ids.first().map(|n| (ID, lower(n)));
+    let class = || c.classes.first().map(|n| (CLASS, lower(n)));
+    let attribute = || c.attributes.first().map(|a| (ATTR, lower(a.name())));
+    let tag = || c.tag.as_ref().map(|t| (TAG, lower(t)));
+    id.or_else(class).or_else(attribute).or_else(tag)
 }
 
 fn names(c: &Compound, out: &mut Names) {
@@ -91,7 +104,13 @@ fn names(c: &Compound, out: &mut Names) {
 
 impl Deps {
     pub(crate) fn add(&mut self, selector: &Selector) {
+        self.add_inside(selector, None);
+    }
+
+    /// `outer` names the element that the rightmost compound is on.
+    fn add_inside(&mut self, selector: &Selector, outer: Option<(u8, String)>) {
         for (i, (how, c)) in selector.parts.iter().enumerate() {
+            let own = key(c).or_else(|| outer.clone().filter(|_| i == 0));
             if i > 0 && matches!(how, Combinator::Next | Combinator::Later) {
                 self.structural = true;
                 names(c, &mut self.sibling);
@@ -106,6 +125,12 @@ impl Deps {
                         }
                     }
                     PseudoClass::Has(list) => {
+                        match &own {
+                            Some(key) => {
+                                self.anchors.insert(key.clone());
+                            }
+                            None => self.anchor_any = true,
+                        }
                         for (how, s) in list {
                             self.has_any |= matches!(how, Combinator::Next | Combinator::Later);
                             self.inside_has(s);
@@ -113,8 +138,9 @@ impl Deps {
                     }
                     _ => {}
                 }
+                let same = matches!(p, PseudoClass::Is { .. } | PseudoClass::Not(_));
                 for s in nested(p) {
-                    self.add(s);
+                    self.add_inside(s, own.clone().filter(|_| same));
                 }
             }
         }
@@ -175,12 +201,57 @@ fn is_empty(doc: &Document, node: NodeId) -> bool {
     })
 }
 
+/// The names of one element.
+fn own_names(e: &ElementData) -> Names {
+    changed(&ElementData::default(), e)
+}
+
+fn same_subtree(old: &Document, a: NodeId, new: &Document, b: NodeId) -> bool {
+    old.node(a).kind == new.node(b).kind
+        && old.children(a).len() == new.children(b).len()
+        && (old.children(a).iter().zip(new.children(b)))
+            .all(|(&a, &b)| same_subtree(old, a, new, b))
+}
+
+/// Marks what a `:has()` may answer differently for after a change at `node`:
+/// those above it and their earlier siblings. `false` when that is anything.
+fn mark_subjects(new: &Document, node: NodeId, deps: &Deps, dirty: &mut [bool]) -> bool {
+    if deps.anchor_any {
+        return false;
+    }
+    let anchor = |n: NodeId| {
+        new.element(n)
+            .is_some_and(|e| !own_names(e).is_disjoint(&deps.anchors))
+    };
+    let mut at = Some(node);
+    while let Some(n) = at {
+        at = new.parent(n);
+        let Some(parent) = at else { break };
+        // Later siblings of a subject hang on it through `+` and `~`.
+        let mut after = false;
+        for c in elements(new, parent) {
+            // Earlier siblings only when some `:has()` looks sideways.
+            let subject = anchor(c) && (c == n || deps.has_any && !after);
+            if subject {
+                dirty[c.0] = true;
+                if deps.structural {
+                    elements(new, parent)
+                        .skip_while(|&s| s != c)
+                        .for_each(|s| dirty[s.0] = true);
+                }
+            }
+            after |= c == n;
+        }
+    }
+    true
+}
+
 /// Whether an element of the subtree at `root` is one `:has()` may ask about.
 fn asked(doc: &Document, root: NodeId, has: &Names) -> bool {
     !has.is_empty()
         && doc.descendants(root).into_iter().any(|n| {
             doc.element(n)
-                .is_some_and(|e| !changed(&ElementData::default(), e).is_disjoint(has))
+                .is_some_and(|e| !own_names(e).is_disjoint(has))
         })
 }
 
@@ -210,7 +281,7 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<Vec<b
         {
             dirty[node.0] = true;
             let names = changed(was, is);
-            if has && !names.is_disjoint(&deps.has) {
+            if has && !names.is_disjoint(&deps.has) && !mark_subjects(new, node, deps, &mut dirty) {
                 return None;
             }
             if let Some(parent) = new.parent(node) {
@@ -222,23 +293,33 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<Vec<b
                 }
             }
         }
-        if !elements(old, node).eq(elements(new, node)) {
+        // Generated widgets get new numbers each time: a twin in the same
+        // place changes nothing for the others.
+        let twins = elements(old, node).count() == elements(new, node).count()
+            && (elements(old, node).zip(elements(new, node)))
+                .all(|(a, b)| a == b || same_subtree(old, a, new, b));
+        if twins {
+            for (a, b) in elements(old, node).zip(elements(new, node)) {
+                dirty[b.0] |= a != b;
+            }
+        } else {
             dirty[node.0] |= deps.structural;
             if has {
                 let before: BTreeSet<usize> = elements(old, node).map(|c| c.0).collect();
                 let after: BTreeSet<usize> = elements(new, node).map(|c| c.0).collect();
                 let gone = before.difference(&after);
                 let came = after.difference(&before);
-                if deps.has_any
+                if (deps.has_any
                     || gone.into_iter().any(|&c| asked(old, NodeId(c), &deps.has))
-                    || came.into_iter().any(|&c| asked(new, NodeId(c), &deps.has))
+                    || came.into_iter().any(|&c| asked(new, NodeId(c), &deps.has)))
+                    && !mark_subjects(new, node, deps, &mut dirty)
                 {
                     return None;
                 }
             }
         }
         if (deps.empty || deps.has_any) && is_empty(old, node) != is_empty(new, node) {
-            if deps.has_any {
+            if deps.has_any && !mark_subjects(new, node, deps, &mut dirty) {
                 return None;
             }
             dirty[node.0] = true;
@@ -368,6 +449,8 @@ mod tests {
             "div:has(> :first-child){width:8px} p:has(+ .a){color:red} \
              ol{counter-reset:n} li{counter-increment:n} li::after{content:counter(n)}",
             "div{container-type:inline-size} .a{width:10cqw} @container (min-width:300px){.b{color:red}}",
+            ".a:has(.e){border:2px solid} ul:not(:has(> li)) p{width:2px} .d:has(~ .b) span{color:red} \
+             p:is(.c:has(span)){height:3px} .b:has(:empty) + p{width:9px}",
         ];
         let agent = parse_stylesheet(USER_AGENT_CSS);
         let env = Environment {
@@ -376,9 +459,9 @@ mod tests {
             reduced_motion: false,
         };
         let mut reused = 0;
-        for (mask, seed) in (1..32).flat_map(|mask| (1..5).map(move |seed| (mask, seed))) {
+        for (mask, seed) in (1..64).flat_map(|mask| (1..5).map(move |seed| (mask, seed))) {
             let mut sizes = BTreeMap::new();
-            let author: Vec<_> = (0..5)
+            let author: Vec<_> = (0..6)
                 .filter(|i| mask & (1 << i) != 0)
                 .map(|i| parse_stylesheet(sheets[i]))
                 .collect();
