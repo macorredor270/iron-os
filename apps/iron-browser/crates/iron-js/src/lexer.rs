@@ -806,7 +806,15 @@ impl<'a> Lexer<'a> {
         {
             return Err(self.error("identifier starts immediately after numeric literal"));
         }
-        let text: String = self.src[start..end].chars().filter(|c| *c != '_').collect();
+        // `0_1` and `08_0`: no separators after a leading zero.
+        let written = &self.src[start..end];
+        if written.starts_with('0')
+            && written.contains('_')
+            && written[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_')
+        {
+            return Err(self.error("invalid numeric separator"));
+        }
+        let text: String = written.chars().filter(|c| *c != '_').collect();
         text.parse()
             .map_err(|_| self.error("invalid numeric literal"))
     }
