@@ -30,6 +30,13 @@ pub(crate) struct Vars {
     local: bool,
 }
 
+impl Vars {
+    /// Whether it declares what `other` does, their ancestors aside.
+    pub(crate) fn same_own(&self, other: &Vars) -> bool {
+        self.local == other.local && self.own == other.own
+    }
+}
+
 /// The winning declarations of one element, by name.
 pub(crate) type Winners<'a> = BTreeMap<&'a str, &'a str>;
 
