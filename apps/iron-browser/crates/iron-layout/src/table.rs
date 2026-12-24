@@ -138,6 +138,30 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
                 + side(c.style.margin[1], c.margin.right),
         );
     }
+    // Floats on one row take room from each other and from its line.
+    let floats = || {
+        let floated = lb.children.iter().filter(|c| c.style.float.is_some());
+        floated.map(LayoutBox::margin_box)
+    };
+    let covers = |r: Rect, y: i32| r.y <= y && y < r.y + r.h;
+    for y in floats()
+        .map(|m| m.y)
+        .chain(lb.lines.iter().map(|l| l.rect.y))
+    {
+        let beside: i32 = floats().filter(|&m| covers(m, y)).map(|m| m.w).sum();
+        if beside == 0 {
+            continue;
+        }
+        let text = lb
+            .lines
+            .iter()
+            .filter(|l| covers(l.rect, y))
+            .filter_map(|l| {
+                let (first, last) = (l.fragments.first()?, l.fragments.last()?);
+                Some(last.rect.x + last.rect.w - first.rect.x)
+            });
+        w = w.max(beside + text.max().unwrap_or(0));
+    }
     w
 }
 

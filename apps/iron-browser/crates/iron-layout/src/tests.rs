@@ -339,6 +339,17 @@ fn a_table_clearfix_does_not_widen_a_shrunk_box() {
     assert_eq!(body(&l).children[0].border_box().w, text_width("menu", 2));
 }
 
+#[test]
+fn a_shrunk_box_has_room_for_text_and_the_float_after_it() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"float: left\">uno \
+         <div style=\"float: right\">dos</div></div></body></html>",
+        300,
+    );
+    let outer = &body(&l).children[0];
+    assert!(outer.border_box().w >= text_width("uno", 2) + text_width("dos", 2));
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
