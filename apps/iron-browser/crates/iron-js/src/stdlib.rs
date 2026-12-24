@@ -533,15 +533,18 @@ fn encode_uri<const COMPONENT: bool>(engine: &mut Engine, _: Value, args: &[Valu
 
 /// The byte written as two hexadecimal digits at `at`.
 fn hex(bytes: &[u8], at: usize, digits: usize) -> Option<u32> {
-    let text = core::str::from_utf8(bytes.get(at..at + digits)?).ok()?;
-    if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u32::from_str_radix(text, 16).ok()
+    let digits = bytes.get(at..at + digits)?;
+    digits
+        .iter()
+        .try_fold(0, |n, &b| Some(n << 4 | char::from(b).to_digit(16)?))
 }
 
 fn decode_uri<const COMPONENT: bool>(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
-    let text = text_argument(engine, args, 0)?;
+    // A string is read where it is; anything else is converted.
+    let text = match args.first() {
+        Some(Value::Str(text)) => text.clone(),
+        _ => text_argument(engine, args, 0)?.into(),
+    };
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -958,6 +961,17 @@ fn install_binary(engine: &mut Engine) {
         install(engine, shared, &[(name, method)]);
     }
     install(engine, shared, &typed::METHODS);
+    for name in ["keys", "values", "entries"] {
+        if let Value::Object(method) = engine.heap().get_property(shared, name) {
+            let attr = crate::value::Attr {
+                writable: false,
+                ..crate::value::Attr::hidden()
+            };
+            engine
+                .heap_mut()
+                .define(method, "length", Value::Number(0.0), attr);
+        }
+    }
     let values = engine.heap().get_property(shared, "values");
     let heap = engine.heap_mut();
     heap.set_hidden_property(shared, "@@iterator", values);

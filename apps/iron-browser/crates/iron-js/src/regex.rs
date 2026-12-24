@@ -247,9 +247,13 @@ impl Regex {
                 .fold(0, |map, code| map | 1 << code);
         }
         if let Some(units) = &first {
-            regex.first_ascii = (0..128)
-                .filter(|code| units.iter().any(|unit| regex.accepts(*unit, *code)))
-                .fold(0, |map, code| map | 1 << code);
+            regex.first_ascii = units.iter().fold(0, |map, unit| match *unit {
+                // One letter needs no search, and most patterns start so.
+                Unit::Char(code) => map | u128::from(code < 128) << (code % 128),
+                unit => (0..128)
+                    .filter(|code| regex.accepts(unit, *code))
+                    .fold(map, |map, code| map | 1 << code),
+            });
         }
         regex.first = first;
         Ok(regex)

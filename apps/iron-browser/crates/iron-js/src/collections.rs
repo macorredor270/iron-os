@@ -74,7 +74,7 @@ fn make<const KIND: u8>(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     }
     engine.each_value(&source, |engine, item| {
         let args = if pairs {
-            if !matches!(item, Value::Object(_)) {
+            if !engine.is_object(&item) {
                 return fail("TypeError: Iterator value is not an entry object");
             }
             vec![engine.read(&item, "0")?, engine.read(&item, "1")?]
