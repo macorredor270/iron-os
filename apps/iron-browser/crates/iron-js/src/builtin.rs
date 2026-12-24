@@ -211,3 +211,29 @@ pub(crate) fn invoke(engine: &mut Engine, value: &Value, name: &str, args: Vec<V
     }
     engine.call_function(method, value.clone(), args)
 }
+
+/// What `lazily` in prelude.js asks for: the source of a section by number, or
+/// to have a getter that loads one marked like the other lazy ones.
+fn section(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    const SECTIONS: [&str; 4] = [
+        include_str!("prelude/promise.js"),
+        include_str!("prelude/set.js"),
+        include_str!("prelude/chunks.js"),
+        include_str!("prelude/zip.js"),
+    ];
+    match args.first() {
+        Some(Value::Number(index)) => Ok(SECTIONS
+            .get(*index as usize)
+            .map_or(Value::Undefined, |source| Value::str(source))),
+        Some(Value::Object(getter)) => {
+            remember(engine, "$lazy", *getter);
+            Ok(Value::Undefined)
+        }
+        _ => Ok(Value::Undefined),
+    }
+}
+
+pub(crate) fn install_sections(engine: &mut Engine) {
+    let id = function(engine, "@@section", 1, section);
+    engine.set_global_value("@@section", Value::Object(id));
+}

@@ -31,6 +31,8 @@ pub struct Regex {
     names: Vec<(String, usize)>,
     /// One of these must match the first character of any match.
     first: Option<Vec<Unit>>,
+    /// The ASCII characters that may start a match, when `first` is known.
+    first_ascii: u128,
     /// Starts with `^` without the `m` flag.
     anchored: bool,
     unicode: bool,
@@ -72,6 +74,8 @@ struct Set {
     class: Class,
     negated: bool,
     fold: bool,
+    /// The answers for ASCII, worked out once.
+    ascii: u128,
 }
 
 #[derive(Clone, Debug)]
@@ -220,18 +224,32 @@ impl Regex {
             Node::Concat(items) => matches!(items.first(), Some(Node::Assert(Assert::Start))),
             node => matches!(node, Node::Assert(Assert::Start)),
         };
-        Ok(Regex {
+        let first = first_units(&root);
+        let mut regex = Regex {
             source: escaped(source),
             flags: String::from(flags),
             program,
-            first: first_units(&root),
+            first: None,
+            first_ascii: u128::MAX,
             anchored,
             unicode: parser.unicode,
             slots,
             groups: parser.groups,
             names: parser.names,
             sets: parser.sets,
-        })
+        };
+        for index in 0..regex.sets.len() {
+            regex.sets[index].ascii = (0..128)
+                .filter(|code| regex.in_set(index, *code))
+                .fold(0, |map, code| map | 1 << code);
+        }
+        if let Some(units) = &first {
+            regex.first_ascii = (0..128)
+                .filter(|code| units.iter().any(|unit| regex.accepts(*unit, *code)))
+                .fold(0, |map, code| map | 1 << code);
+        }
+        regex.first = first;
+        Ok(regex)
     }
 
     pub fn source(&self) -> &str {
@@ -284,6 +302,16 @@ impl Regex {
             start += 1;
         }
         while start <= chars.len() {
+            // Past the ASCII characters that cannot start a match, each of
+            // which is a whole step.
+            if !sticky && !self.anchored && self.first.is_some() {
+                while let Some(&c) = chars.get(start)
+                    && c.is_ascii()
+                    && self.first_ascii & (1 << u32::from(c)) == 0
+                {
+                    start += 1;
+                }
+            }
             let possible = match &self.first {
                 Some(units) => vm
                     .next_to(start, false)
@@ -335,17 +363,25 @@ impl Regex {
             Unit::Any => true,
             Unit::Dot => !is_line_end(code),
             Unit::Set(index) => {
-                let set = &self.sets[index];
-                let inside = set.class.contains(code)
-                    || (set.fold
-                        && case_variants(code).into_iter().any(|other| {
-                            other != code
-                                && same_letter(code, other, self.unicode)
-                                && set.class.contains(other)
-                        }));
-                inside != set.negated
+                if code < 128 {
+                    self.sets[index].ascii & (1 << code) != 0
+                } else {
+                    self.in_set(index, code)
+                }
             }
         }
+    }
+
+    fn in_set(&self, index: usize, code: u32) -> bool {
+        let set = &self.sets[index];
+        let inside = set.class.contains(code)
+            || (set.fold
+                && case_variants(code).into_iter().any(|other| {
+                    other != code
+                        && same_letter(code, other, self.unicode)
+                        && set.class.contains(other)
+                }));
+        inside != set.negated
     }
 }
 
@@ -842,6 +878,7 @@ impl Parser {
             class,
             negated,
             fold: self.fold,
+            ascii: 0,
         });
         Node::Unit(Unit::Set(self.sets.len() - 1))
     }
