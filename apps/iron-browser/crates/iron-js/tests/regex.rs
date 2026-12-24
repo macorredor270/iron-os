@@ -86,3 +86,19 @@ fn replace_ignores_patched_globals() {
         .unwrap();
     assert_eq!(out.to_js_string(engine.heap()), "11b2122\u{31}f2");
 }
+
+#[test]
+fn last_index_holds_any_value_and_can_be_read_only() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let out = engine
+        .eval(
+            "const r = /a/g; let asked = 0;
+             r.lastIndex = { valueOf() { asked++; return 1 } };
+             const found = r.exec('aaa'); const fixed = /a/g;
+             Object.defineProperty(fixed, 'lastIndex', { writable: false });
+             let error; try { fixed.exec('a') } catch (e) { error = e.name }
+             [found.index, r.lastIndex, asked, error].join()",
+        )
+        .unwrap();
+    assert_eq!(out.to_js_string(engine.heap()), "1,2,1,TypeError");
+}

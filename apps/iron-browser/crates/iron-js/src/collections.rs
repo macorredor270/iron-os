@@ -72,7 +72,7 @@ fn make<const KIND: u8>(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         engine.heap_mut().set_prototype(*id, *prototype);
         adder = Some(engine.read(&this, if pairs { "set" } else { "add" })?);
     }
-    for item in engine.iterate_values(&source)? {
+    engine.each_value(&source, |engine, item| {
         let args = if pairs {
             if !matches!(item, Value::Object(_)) {
                 return fail("TypeError: Iterator value is not an entry object");
@@ -90,7 +90,8 @@ fn make<const KIND: u8>(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
                 put::<KIND>(engine, &this, argument(&args, 0), value)?;
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(this)
 }
 
