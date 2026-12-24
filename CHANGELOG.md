@@ -7,6 +7,8 @@ All notable changes to IRON OS. Dates are UTC.
 - **IRON Browser: aspecto moderno.** Las páginas usan sus propias tipografías (TTF, OTF, WOFF y WOFF2, también variables; las WOFF2 que necesitan el diccionario estático de Brotli aún no). Cascada, layout y pintado reescritos: capas, transformaciones, filtros, `clip-path`, degradados, sombras, floats en un contexto común, listas, márgenes que colapsan y `color-scheme`. Shadow DOM con estilos aislados.
 - **IRON Browser: barra y páginas propias nuevas.** Barra con iconos y candado, página de inicio con buscador, estado como burbuja y carpetas con miniaturas. IRON Sans gana una variante de ancho fijo para código, símbolos, griego, cirílico y emojis propios de un color.
 - **IRON Browser: JavaScript.** Biblioteca estándar rehecha sobre prototipos reales, cadenas UTF-16, `BigInt` de cualquier tamaño, `eval` directo, workers, IndexedDB, streams y `crypto.subtle`.
+- **IRON Browser: Canvas 2D.** Trazados, degradados, recortes, transformaciones, texto, fotos, píxeles y exportar a PNG; se repinta al cambiar.
+- **IRON Browser: detalles de estilo.** `text-indent`, `position: relative` en elementos en línea, `hsl()` en SVG, degradados hacia transparente, anclas con `%` y `<base>` en archivos locales. La red deja de esperar a los 30 s sin datos.
 - **IRON Browser: TLS 1.2** para los servidores que no tienen 1.3.
 - **Escritorio:** la terminal usa la letra de ancho fijo suavizada en vez de la de píxeles.
 - **Kernel más pequeño.** Los programas van comprimidos dentro del kernel con un formato propio (`tools/pack.rs`, `kernel/src/pack.rs`): la imagen x86-64 pasa de 4,7 a 2,2 MB y vuelve a caber en su ventana de 4 MiB.

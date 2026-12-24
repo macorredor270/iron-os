@@ -14,7 +14,7 @@ y AArch64; no se guardan en el repositorio. Aquí quedan:
 |---------|-----------|
 | `x86_64-desktop.png` | Escritorio recién arrancado (lo usa `tools/make-sample-images.sh`) |
 | `x86_64-browser.png` | Ventana del navegador abierta desde la barra (lo usa `tools/make-sample-images.sh`) |
-| `x86_64-desktop-and-terminal.png` | Escritorio y terminal, lado a lado |
+| `x86_64-desktop-and-terminal.png` | Terminal, página de inicio y carpeta de imágenes en mosaico |
 | `x86_64-browser-window-zoom.png` | Ventana del navegador, ampliada |
 | `linux-desktop-preview.png` | El mismo escritorio dibujado en Linux (`iron-browser --desktop-screenshot`) |
 

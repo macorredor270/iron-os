@@ -1582,9 +1582,18 @@
     get currentSrc() { return this.src; },
     get x() { return box(this)[0]; },
     get y() { return box(this)[1]; },
-    decode: function decode() { return Promise.resolve(); }
+    decode: function decode() {
+      var image = this;
+      return new Promise(function (resolve, reject) {
+        if (!image.$loading && dom.canvas.call(image, 'source')) return resolve();
+        (image.$decoding || (image.$decoding = [])).push([resolve, reject]);
+        fetchPicture(image);
+      });
+    }
   });
   function imageSize(image, name, at) {
+    var decoded = dom.canvas.call(image, 'source');
+    if (decoded) return decoded[at - 2];
     var value = parseInt(getAttr.call(image, name), 10);
     return isNaN(value) ? box(image)[at] : value;
   }
@@ -1631,11 +1640,29 @@
       if (!this.$context) this.$context = new CanvasRenderingContext2D(this);
       return this.$context;
     },
-    toDataURL: function toDataURL() { return 'data:,'; },
-    toBlob: function toBlob(callback) { later(function () { callback(null); }); }
+    // PNG whatever type is asked for, as the standard allows.
+    toDataURL: function toDataURL() {
+      var bytes = pngOf(this);
+      if (!bytes) return 'data:,';
+      var text = '';
+      for (var i = 0; i < bytes.length; i += 8192) text += String.fromCharCode.apply(null, bytes.slice(i, i + 8192));
+      return 'data:image/png;base64,' + w.btoa(text);
+    },
+    toBlob: function toBlob(callback) {
+      if (typeof callback !== 'function') throw new TypeError('toBlob takes a function.');
+      var bytes = pngOf(this);
+      later(function () { callback(bytes && new w.Blob([new Uint8Array(bytes)], { type: 'image/png' })); });
+    }
   });
   reflect(HTMLCanvasElement, 300, 'width');
   reflect(HTMLCanvasElement, 150, 'height');
+
+  function pngOf(canvas) {
+    canvas.getContext('2d').$check();
+    var bytes = dom.canvas.call(canvas, 'png');
+    if (bytes === false) throw new DOMException('The canvas holds cross-origin pixels.', 'SecurityError');
+    return bytes;
+  }
 
   // Paths are flattened here, in device pixels; Rust only paints polygons.
   var TAU = Math.PI * 2;
@@ -1962,17 +1989,23 @@
       var m = s.m, size = pen * f.px * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
       this.$fill(outline(subs, size, 'round', 'round', 10), this.$paint(style));
     }
-    // shortcut: only a canvas can be drawn; pictures of <img> are not lent to scripts.
     drawImage(image, a, b, c, d, e, f, g, h) {
       this.$check();
-      if (!(image instanceof HTMLCanvasElement)) return;
-      var sx = 0, sy = 0, sw = image.width, sh = image.height, dx = a, dy = b, dw = sw, dh = sh;
+      var nw, nh, kx = 1, ky = 1;
+      if (image instanceof HTMLCanvasElement) { nw = image.width; nh = image.height; }
+      else if (image instanceof HTMLImageElement) {
+        var info = !image.$loading && dom.canvas.call(image, 'source');
+        if (!info) return;
+        nw = info[0]; nh = info[1]; kx = info[2] / nw; ky = info[3] / nh;
+      } else throw new TypeError('drawImage takes an image or a canvas.');
+      var sx = 0, sy = 0, sw = nw, sh = nh, dx = a, dy = b, dw = sw, dh = sh;
       if (arguments.length >= 9) { sx = +a; sy = +b; sw = +c; sh = +d; dx = e; dy = f; dw = g; dh = h; }
       else if (arguments.length >= 5) { dw = c; dh = d; }
       if (!finite([sx, sy, sw, sh, dx, dy, dw, dh]) || !sw || !sh || !dw || !dh) return;
       var back = inverse(mul(this.$s.m, [dw / sw, 0, 0, dh / sh, dx - sx * dw / sw, dy - sy * dh / sh]));
       if (!back) return;
-      var paint = [2].concat(back, Math.min(sx, sx + sw), Math.min(sy, sy + sh), Math.abs(sw), Math.abs(sh)).join(' ');
+      var paint = [2].concat(mul([kx, 0, 0, ky, 0, 0], back), Math.min(sx, sx + sw) * kx, Math.min(sy, sy + sh) * ky,
+        Math.abs(sw) * kx, Math.abs(sh) * ky).join(' ');
       this.$fill(this.$rect(dx, dy, dw, dh), paint, 'nonzero', '', image);
     }
     createImageData(w, h) {
@@ -1988,6 +2021,7 @@
       if (h < 0) { y = +y + +h; h = -h; }
       var out = this.createImageData(w, h);
       var bytes = dom.canvas.call(this.canvas, 'get', [x, y, out.width, out.height].join(' '));
+      if (bytes === false) throw new DOMException('The canvas holds cross-origin pixels.', 'SecurityError');
       if (bytes) out.data.set(bytes);
       return out;
     }
@@ -2570,6 +2604,23 @@
   };
   // Images and style sheets are the browser's to bring, once scripts rest:
   // the page hears that they arrived without waiting for it.
+  // An <img> waits for its picture: the event loop brings it and answers.
+  var pictures = [];
+  function fetchPicture(element) {
+    element.$loading = true;
+    if (pictures.indexOf(element) < 0) pictures.push(element);
+  }
+  w.$iron_next_picture = function () { return pictures.shift() || null; };
+  w.$iron_picture_done = function (element, ok) {
+    element.$loading = false;
+    element.$fetched = true;
+    var waiting = element.$decoding || [];
+    element.$decoding = null;
+    waiting.forEach(function (pair) {
+      if (ok) pair[0](); else pair[1](new DOMException('The picture cannot be decoded.', 'EncodingError'));
+    });
+    dispatch(element, new Event(ok ? 'load' : 'error'), true);
+  };
   function loaded(element) {
     element.$loading = true;
     later(function () {
@@ -2580,8 +2631,10 @@
   }
   function changedSource(element, name) {
     var tag = dom.tag.call(element);
+    // A new size empties a canvas at once, drawn on again or not.
+    if (tag === 'canvas' && (name === 'width' || name === 'height') && element.$context) element.$context.$size();
     if (tag === 'script' && name === 'src') runScript(element);
-    else if (tag === 'img' && name === 'src') loaded(element);
+    else if (tag === 'img' && name === 'src') fetchPicture(element);
     else if (((tag === 'link' && name === 'href') || (tag === 'iframe' && name === 'src')) && element.isConnected) loaded(element);
   }
 
@@ -3629,10 +3682,18 @@
     if (step === 0) return advance('interactive');
     if (step === 1) {
       dispatch(document, new Event('DOMContentLoaded', { bubbles: true }), true);
+      // Pictures someone may look at are brought before the window's `load`:
+      // those with a listener, and all of them on a page with a canvas.
+      var draws = !!dom.query.call(document, 'canvas', true);
+      dom.query.call(document, 'img[src],img[srcset]', false).forEach(function (element) {
+        if (!element.$fetched && (draws || element.$ears || hasAttr.call(element, 'onload'))) fetchPicture(element);
+      });
       return;
     }
     advance('complete');
     dom.query.call(document, 'img,iframe,link[rel~=stylesheet]', false).forEach(function (element) {
+      // A picture hears `load` when it arrives.
+      if (dom.tag.call(element) === 'img') return;
       element.$loading = false;
       if (element.$ears || hasAttr.call(element, 'onload')) dispatch(element, new Event('load'), true);
     });

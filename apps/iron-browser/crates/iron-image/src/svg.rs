@@ -1402,12 +1402,6 @@ mod tests {
     }
 
     #[test]
-    fn hsl_colours() {
-        assert_eq!(color("hsl(12, 93%, 43%)", [0; 3]), Some([212, 54, 8]));
-        assert_eq!(color("hsl(240deg 100% 50%)", [0; 3]), Some([0, 0, 255]));
-    }
-
-    #[test]
     fn use_draws_a_plain_shape_moved() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
               <defs><rect id="r" width="5" height="10" fill="red"/></defs>
@@ -1416,6 +1410,12 @@ mod tests {
         let img = decode(svg).unwrap();
         assert_eq!(px(&img, 2, 5)[3], 0);
         assert_eq!(px(&img, 12, 5), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn hsl_colours() {
+        assert_eq!(color("hsl(12, 93%, 43%)", [0; 3]), Some([212, 54, 8]));
+        assert_eq!(color("hsl(240deg 100% 50%)", [0; 3]), Some([0, 0, 255]));
     }
 
     #[test]

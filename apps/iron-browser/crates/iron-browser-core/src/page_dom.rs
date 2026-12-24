@@ -3,6 +3,7 @@
 //! [`iron_dom::Document`] the engine holds while scripts run.
 
 use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -55,6 +56,15 @@ pub(crate) struct Host {
     containers: BTreeMap<usize, (i32, i32)>,
     /// Pictures of the canvases that have a context, by node.
     canvases: BTreeMap<usize, Rc<Image>>,
+    /// Decoded `<img>` pictures, and whether scripts may not read them.
+    images: BTreeMap<usize, (Rc<Image>, bool)>,
+    /// What scripts downloaded, by address, so that it is brought once; the
+    /// painter takes it from here. The flag: a redirect left the origin.
+    pictures: BTreeMap<String, (Option<Rc<Image>>, bool)>,
+    /// Canvases that drew something scripts may not read.
+    tainted: BTreeSet<usize>,
+    /// A canvas got new pixels since the browser last asked.
+    drawn: bool,
     /// Layouts done since the host last handed over control.
     layouts: usize,
 }
@@ -128,6 +138,66 @@ pub(crate) fn take_scroll(engine: &mut Engine) -> Option<i32> {
 /// What the canvas at `id` shows.
 pub(crate) fn canvas(engine: &Engine, id: NodeId) -> Option<Rc<Image>> {
     engine.host::<Host>()?.canvases.get(&id.0).cloned()
+}
+
+/// Whether a canvas changed since the last call.
+pub(crate) fn take_drawn(engine: &mut Engine) -> bool {
+    engine
+        .host_mut::<Host>()
+        .is_some_and(|host| core::mem::take(&mut host.drawn))
+}
+
+pub(crate) type Picture = (Option<Rc<Image>>, bool);
+
+pub(crate) fn picture(engine: &Engine, url: &str) -> Option<Picture> {
+    engine.host::<Host>()?.pictures.get(url).cloned()
+}
+
+/// Every picture scripts downloaded on this page.
+pub(crate) fn pictures(engine: &Engine) -> Vec<(String, Picture)> {
+    engine.host::<Host>().map_or_else(Vec::new, |host| {
+        host.pictures
+            .iter()
+            .map(|(u, p)| (u.clone(), p.clone()))
+            .collect()
+    })
+}
+
+/// Whether the pictures lent to scripts may grow by `image`: a page can ask
+/// for any number of them.
+pub(crate) fn picture_fits(engine: &Engine, image: &Rc<Image>) -> bool {
+    engine.host::<Host>().is_some_and(|host| {
+        let held: BTreeMap<*const Image, usize> = host
+            .images
+            .values()
+            .map(|(i, _)| (Rc::as_ptr(i), i.width * i.height))
+            .chain([(Rc::as_ptr(image), image.width * image.height)])
+            .collect();
+        held.len() <= 512 && held.values().sum::<usize>() <= 2 * CANVAS_PIXELS
+    })
+}
+
+/// What `drawImage` finds for the element `id` from now on.
+pub(crate) fn set_picture(
+    engine: &mut Engine,
+    id: NodeId,
+    downloaded: Option<(String, Picture)>,
+    shown: Option<(Rc<Image>, bool)>,
+) {
+    if let Some(host) = engine.host_mut::<Host>() {
+        match shown {
+            Some(shown) => host.images.insert(id.0, shown),
+            None => host.images.remove(&id.0),
+        };
+        host.pictures.extend(downloaded);
+    }
+}
+
+/// Lends the page's pictures to `drawImage`.
+pub(crate) fn set_images(engine: &mut Engine, images: BTreeMap<usize, (Rc<Image>, bool)>) {
+    if let Some(host) = engine.host_mut::<Host>() {
+        host.images.extend(images);
+    }
 }
 
 /// Pixels all canvases of a page may hold together.
@@ -260,7 +330,9 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
                 return Value::Null;
             };
             host.canvases.remove(&id.0);
+            host.tainted.remove(&id.0);
             let used: usize = host.canvases.values().map(|i| i.width * i.height).sum();
+            host.drawn = true;
             if w > 0 && h > 0 && used + w * h <= CANVAS_PIXELS {
                 host.canvases.insert(id.0, Rc::new(Image::new(w, h)));
             }
@@ -281,8 +353,18 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             let Some(host) = e.host_mut::<Host>() else {
                 return Value::Null;
             };
-            let source = source.and_then(|s| host.canvases.get(&s.0).cloned());
+            let source = source.and_then(|s| {
+                let (image, tainted) = match host.canvases.get(&s.0) {
+                    Some(image) => (image.clone(), host.tainted.contains(&s.0)),
+                    None => host.images.get(&s.0).cloned()?,
+                };
+                if tainted {
+                    host.tainted.insert(id.0);
+                }
+                Some(image)
+            });
             if let Some(img) = host.canvases.get_mut(&id.0) {
+                host.drawn = true;
                 iron_image::canvas::fill(
                     Rc::make_mut(img),
                     &shape,
@@ -307,7 +389,14 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             } else {
                 Vec::new()
             };
-            let Some(img) = e.host_mut::<Host>().and_then(|h| h.canvases.get_mut(&id.0)) else {
+            let Some(host) = e.host_mut::<Host>() else {
+                return Value::Null;
+            };
+            host.drawn |= op == "put";
+            if op == "get" && host.tainted.contains(&id.0) {
+                return Value::Bool(false);
+            }
+            let Some(img) = host.canvases.get_mut(&id.0) else {
                 return Value::Null;
             };
             let img = Rc::make_mut(img);
@@ -333,6 +422,30 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
                 }
             }
             numbers(e, &out)
+        }
+        // The file's bytes, `false` if scripts may not read the pixels.
+        "png" => {
+            let Some(host) = e.host::<Host>() else {
+                return Value::Null;
+            };
+            if host.tainted.contains(&id.0) {
+                return Value::Bool(false);
+            }
+            let Some(img) = host.canvases.get(&id.0) else {
+                return Value::Null;
+            };
+            let png = iron_paint::rgba_png(img.width, img.height, &img.rgba);
+            let bytes: Vec<i32> = png.into_iter().map(i32::from).collect();
+            numbers(e, &bytes)
+        }
+        // Natural size, then the size of the decoded pixels.
+        "source" => {
+            let Some((image, _)) = e.host::<Host>().and_then(|h| h.images.get(&id.0)) else {
+                return Value::Null;
+            };
+            let (w, h) = image.natural();
+            let sizes = [w, h, image.width, image.height].map(|v| v as i32);
+            numbers(e, &sizes)
         }
         _ => Value::Null,
     }
@@ -1428,7 +1541,7 @@ impl Host {
     }
 }
 
-fn view_of(engine: &Engine) -> View {
+pub(crate) fn view_of(engine: &Engine) -> View {
     engine
         .host::<Host>()
         .map(|host| host.view)

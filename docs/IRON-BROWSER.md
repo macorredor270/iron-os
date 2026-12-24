@@ -306,7 +306,8 @@ Escribir `iron-browser` en IRON OS (desde `run iron-browser` en el terminal del 
 
 - Tipografías: las WOFF2 que usan el diccionario estático de Brotli (RFC 7932) no se abren y se ven en IRON Sans.
 - CSS: `content` con imágenes o contadores, `@counter-style`, corte de línea de chino y japonés, y desplazamiento de cajas interiores.
-- JavaScript: sin WebAssembly, `SharedArrayBuffer`, service workers ni `canvas`. El almacenamiento dura lo que la página.
+- JavaScript: sin WebAssembly, `SharedArrayBuffer` ni service workers. El almacenamiento dura lo que la página.
+- Canvas 2D: sin líneas discontinuas, patrones, sombras, modos de mezcla ni filtros; sin WebGL.
 - Multimedia: sin reproducción de vídeo ni audio; los `iframe` están vacíos.
 - Red: sin HTTP/2 ni comprobación previa de CORS.
 
