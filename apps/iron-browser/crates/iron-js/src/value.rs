@@ -954,6 +954,9 @@ pub struct Heap {
     pub(crate) objects: Vec<Option<Object>>,
     /// Named properties of arrays, dates and the like, which seldom have any.
     extras: BTreeMap<ObjId, PlainObject>,
+    /// What the host put behind an object, such as which node it stands for.
+    /// Apart from the properties: page code cannot reach or forge it.
+    pub(crate) handles: BTreeMap<ObjId, u64>,
     /// Internal slots of the lazily made built-ins, by object.
     pub(crate) internals: BTreeMap<ObjId, Rc<dyn core::any::Any>>,
     /// Their prototypes, by class name.
@@ -984,6 +987,7 @@ impl Heap {
             buffer_bytes: 0,
             objects: Vec::new(),
             extras: BTreeMap::new(),
+            handles: BTreeMap::new(),
             internals: BTreeMap::new(),
             intrinsics: Vec::new(),
             free: Vec::new(),
@@ -1211,6 +1215,9 @@ impl Heap {
                 entries.index.retain(|_, place| list.contains_key(place));
             }
         }
+
+        // A freed id is given to another object.
+        self.handles.retain(|id, _| marks[*id as usize]);
 
         let mut collected = 0;
         for (index, slot) in self.objects.iter_mut().enumerate() {
