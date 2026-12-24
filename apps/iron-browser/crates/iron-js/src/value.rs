@@ -285,7 +285,8 @@ impl Shape {
 pub struct Props {
     /// `None` until there is a property.
     shape: Option<Rc<Shape>>,
-    values: Vec<Value>,
+    /// Exactly as many as there are keys: most objects never grow again.
+    values: Box<[Value]>,
 }
 
 /// A hash table of positions, probed one after another: 0 is a free place and
@@ -374,6 +375,13 @@ impl Props {
         self.values.is_empty()
     }
 
+    fn push(&mut self, value: Value) {
+        let mut values = core::mem::take(&mut self.values).into_vec();
+        values.reserve_exact(1);
+        values.push(value);
+        self.values = values.into_boxed_slice();
+    }
+
     /// The shape, made this object's own so that it can change.
     fn own_shape(&mut self) -> Option<&mut Shape> {
         let shape = self.shape.as_mut()?;
@@ -408,14 +416,16 @@ impl Props {
                 }
             }
         }
-        self.values.push(value);
+        self.push(value);
     }
 
     fn remove(&mut self, key: &str) {
         let Some(position) = self.position(key) else {
             return;
         };
-        self.values.remove(position);
+        let mut values = core::mem::take(&mut self.values).into_vec();
+        values.remove(position);
+        self.values = values.into_boxed_slice();
         let Some(shape) = self.own_shape() else {
             return;
         };
@@ -1631,7 +1641,7 @@ impl Heap {
             return false;
         };
         fields.props.shape = Some(added.to.clone());
-        fields.props.values.push(value.clone());
+        fields.props.push(value.clone());
         true
     }
 
