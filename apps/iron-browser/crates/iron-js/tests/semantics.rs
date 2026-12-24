@@ -909,3 +909,23 @@ fn caches_follow_what_changes() {
         ),
     ]);
 }
+
+#[test]
+fn weak_values_live_as_long_as_their_keys() {
+    let mut engine = Engine::new(Limits {
+        max_steps: 1_000_000,
+        max_memory: 200_000,
+    });
+    // A chain: each value is the next key, so only the first is held.
+    engine
+        .eval(
+            "var w=new WeakMap(), head={}; var k=head; \
+             for(var i=0;i<100;i++){var v={i:i}; w.set(k,v); k=v} k=v=null",
+        )
+        .unwrap();
+    engine.collect();
+    let last = engine
+        .eval("var k=head,v; while(v=w.get(k))k=v; k.i")
+        .unwrap();
+    assert_eq!(last.to_js_string(engine.heap()), "99");
+}

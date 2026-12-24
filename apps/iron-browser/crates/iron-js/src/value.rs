@@ -1079,6 +1079,10 @@ impl Heap {
         let mut envs: Vec<Rc<ScopeEnv>> = Vec::new();
         let mut weak: Vec<ObjId> = Vec::new();
         roots.iter().for_each(|value| push(&mut work, value));
+        // The values waiting for a weak key, and how many collections of
+        // `weak` have been read into it.
+        let mut waiting: BTreeMap<ObjId, Vec<ObjId>> = BTreeMap::new();
+        let mut read = 0;
         loop {
             while let Some(id) = work.pop() {
                 let index = id as usize;
@@ -1086,6 +1090,9 @@ impl Heap {
                     continue;
                 }
                 marks[index] = true;
+                if !waiting.is_empty() {
+                    work.extend(waiting.remove(&id).into_iter().flatten());
+                }
                 if let Some(fields) = self.fields(id) {
                     for value in &fields.props.values {
                         push(&mut work, value);
@@ -1161,18 +1168,21 @@ impl Heap {
                 }
                 None => {
                     // The value of a weak key lives as long as the key does.
-                    for id in &weak {
+                    // Each entry is read once, however long their chain.
+                    for id in &weak[read..] {
                         if let Some(Object::Collection { entries, .. }) = self.get(*id) {
                             for (key, value) in entries.list.values() {
-                                if let (Value::Object(key), Value::Object(value)) = (key, value)
-                                    && marks[*key as usize]
-                                    && !marks[*value as usize]
-                                {
-                                    work.push(*value);
+                                if let (Value::Object(key), Value::Object(value)) = (key, value) {
+                                    if marks[*key as usize] {
+                                        work.push(*value);
+                                    } else {
+                                        waiting.entry(*key).or_default().push(*value);
+                                    }
                                 }
                             }
                         }
                     }
+                    read = weak.len();
                     if work.is_empty() {
                         break;
                     }
