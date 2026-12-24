@@ -429,6 +429,7 @@ pub struct Engine {
     last_caught: Option<Value>,
     /// See [`Engine::chars_of`].
     last_text: Option<(Text, Rc<[char]>)>,
+    pub(crate) legacy: crate::strings::Legacy,
     /// Compiled patterns by source and flags: a literal in a loop is compiled once.
     regexes: BTreeMap<(String, String), Rc<crate::regex::Regex>>,
 }
@@ -474,6 +475,7 @@ impl Engine {
             missing: VecDeque::new(),
             last_caught: None,
             last_text: None,
+            legacy: Default::default(),
             regexes: BTreeMap::new(),
         };
         engine.set_global_value("globalThis", Value::Object(global_object));

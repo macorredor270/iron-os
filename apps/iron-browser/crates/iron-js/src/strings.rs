@@ -14,7 +14,7 @@ use crate::array::{integer, position};
 use crate::regex::{Match, Regex};
 use crate::stdlib::{argument, constructor, fail, is_callable, make_array, text_argument};
 use crate::units;
-use crate::value::{ObjId, Object, Proto, Value, is_space};
+use crate::value::{Attr, ObjId, Object, Proto, Value, is_space};
 use crate::vm::{Engine, NativeFn};
 
 type Res = Result<Value, JsError>;
@@ -855,17 +855,78 @@ fn result_of(engine: &mut Engine, regex: &Regex, text: &Text, found: &Match) -> 
     result
 }
 
+/// What the legacy static properties of `RegExp` read.
+#[derive(Default)]
+pub(crate) struct Legacy {
+    /// `%RegExp%`, the only receiver they accept.
+    constructor: ObjId,
+    input: Text,
+    /// The text of the last match, which setting `input` leaves alone.
+    text: Text,
+    found: Option<Match>,
+}
+
+fn remember(engine: &mut Engine, text: Text, found: Match) {
+    engine.legacy.input = text.clone();
+    engine.legacy.text = text;
+    engine.legacy.found = Some(found);
+}
+
+fn check_legacy(engine: &Engine, this: &Value) -> Result<(), JsError> {
+    if matches!(this, Value::Object(id) if *id == engine.legacy.constructor) {
+        return Ok(());
+    }
+    fail("TypeError: this is not the RegExp constructor")
+}
+
+/// `RegExp.$1`, `lastMatch` and the like, each named by its short symbol.
+fn legacy<const WHAT: u8>(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
+    check_legacy(engine, &this)?;
+    let Legacy {
+        input, text, found, ..
+    } = &engine.legacy;
+    if WHAT == b'_' {
+        return Ok(Value::Str(input.clone()));
+    }
+    let range = found.as_ref().and_then(|found| match WHAT {
+        b'&' => Some((found.start, found.end)),
+        b'`' => Some((0, found.start)),
+        b'\'' => Some((found.end, text.units_len())),
+        b'+' => found.groups.last().copied().flatten(),
+        digit => found.group(usize::from(digit - b'0')),
+    });
+    Ok(Value::Str(
+        range.map_or_else(Text::default, |(from, to)| text.slice_units(from, to)),
+    ))
+}
+
+fn set_input(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    check_legacy(engine, &this)?;
+    engine.legacy.input = shared_argument(engine, args)?;
+    Ok(Value::Undefined)
+}
+
 fn exec(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = shared_argument(engine, args)?;
     Ok(match advance(engine, &this, &text)? {
-        Some((regex, found)) => result_of(engine, &regex, &text, &found),
+        Some((regex, found)) => {
+            let result = result_of(engine, &regex, &text, &found);
+            remember(engine, text, found);
+            result
+        }
         None => Value::Null,
     })
 }
 
 fn test(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = shared_argument(engine, args)?;
-    Ok(Value::Bool(advance(engine, &this, &text)?.is_some()))
+    Ok(Value::Bool(match advance(engine, &this, &text)? {
+        Some((_, found)) => {
+            remember(engine, text, found);
+            true
+        }
+        None => false,
+    }))
 }
 
 /// Every match of a global expression from `from`, or just the next one.
@@ -889,14 +950,15 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = shared_argument(engine, args)?;
     let chars = engine.chars_of(&text);
     set_last_index(engine, id, &regex, 0);
-    let found = matches(&regex, &chars, 0);
-    if found.is_empty() {
-        return Ok(Value::Null);
-    }
-    let items = found
+    let mut found = matches(&regex, &chars, 0);
+    let items: Vec<Value> = found
         .iter()
-        .map(|found| self::text(&chars[found.start..found.end]))
+        .map(|found| Value::Str(text.slice_units(found.start, found.end)))
         .collect();
+    let Some(last) = found.pop() else {
+        return Ok(Value::Null);
+    };
+    remember(engine, text, last);
     Ok(make_array(engine, items))
 }
 
@@ -912,13 +974,17 @@ fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = shared_argument(engine, args)?;
     let replacement = Replacement::of(engine, args)?;
     let chars = engine.chars_of(&text);
-    let all = matches(&regex, &chars, if regex.is_global() { 0 } else { from });
+    let mut all = matches(&regex, &chars, if regex.is_global() { 0 } else { from });
     let place = match all.last() {
         Some(found) if !regex.is_global() => found.end,
         _ => 0,
     };
     set_last_index(engine, id, &regex, place);
-    substitute(engine, &text, &chars, &all, regex.names(), &replacement)
+    let result = substitute(engine, &text, &chars, &all, regex.names(), &replacement);
+    if let Some(last) = all.pop() {
+        remember(engine, text, last);
+    }
+    result
 }
 
 fn regex_split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -973,6 +1039,10 @@ fn plain(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 /// The annex B `compile`: the same object with another pattern.
 fn compile(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (id, ..) = regex_of(engine, &this)?;
+    // A subclass instance may not have its pattern changed under it.
+    if engine.heap().prototype(id) != Some(Proto::RegExp.id()) {
+        return fail("TypeError: compile is not for subclasses of RegExp");
+    }
     let (pattern, flags) = (argument(args, 0), argument(args, 1));
     let (source, flags) = match &pattern {
         Value::Object(other)
@@ -1157,8 +1227,6 @@ const METHODS: &[(&str, NativeFn)] = &[
     ("toWellFormed", to_well_formed),
     ("trim", trim::<true, true>),
     ("trimEnd", trim::<false, true>),
-    ("trimLeft", trim::<true, false>),
-    ("trimRight", trim::<false, true>),
     ("trimStart", trim::<true, false>),
     ("valueOf", itself),
     ("@@iterator", iterate),
@@ -1176,6 +1244,41 @@ const REGEX_METHODS: &[(&str, NativeFn)] = &[
     ("@@split", regex_split),
 ];
 
+fn install_legacy(engine: &mut Engine, regexp: ObjId) {
+    engine.legacy.constructor = regexp;
+    let accessors: &[(&[&str], NativeFn)] = &[
+        (&["input", "$_"], legacy::<b'_'>),
+        (&["lastMatch", "$&"], legacy::<b'&'>),
+        (&["lastParen", "$+"], legacy::<b'+'>),
+        (&["leftContext", "$`"], legacy::<b'`'>),
+        (&["rightContext", "$'"], legacy::<b'\''>),
+        (&["$1"], legacy::<b'1'>),
+        (&["$2"], legacy::<b'2'>),
+        (&["$3"], legacy::<b'3'>),
+        (&["$4"], legacy::<b'4'>),
+        (&["$5"], legacy::<b'5'>),
+        (&["$6"], legacy::<b'6'>),
+        (&["$7"], legacy::<b'7'>),
+        (&["$8"], legacy::<b'8'>),
+        (&["$9"], legacy::<b'9'>),
+    ];
+    for (names, code) in accessors {
+        for name in *names {
+            crate::builtin::getter(engine, regexp, name, *code);
+        }
+    }
+    for name in ["input", "$_"] {
+        let setter = crate::builtin::function(engine, &format!("set {name}"), 1, set_input);
+        engine.heap_mut().define_accessor(
+            regexp,
+            name,
+            Value::Object(setter),
+            false,
+            Attr::hidden(),
+        );
+    }
+}
+
 pub(crate) fn install(engine: &mut Engine) {
     let statics: &[(&str, NativeFn)] = &[
         ("fromCharCode", from_char_code),
@@ -1183,7 +1286,7 @@ pub(crate) fn install(engine: &mut Engine) {
         ("raw", raw),
     ];
     constructor(engine, "String", make, Proto::String, METHODS, statics);
-    constructor(
+    let regexp = constructor(
         engine,
         "RegExp",
         make_regexp,
@@ -1191,6 +1294,7 @@ pub(crate) fn install(engine: &mut Engine) {
         REGEX_METHODS,
         &[],
     );
+    install_legacy(engine, regexp);
     let getters: &[(&str, NativeFn)] = &[
         ("source", source),
         ("hasIndices", flag::<b'd'>),

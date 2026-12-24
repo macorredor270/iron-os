@@ -498,7 +498,11 @@
       return parts.join('');
     },
   });
-  function hex(c) { return '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0') }
+  function hex(c) {
+    var code = c.charCodeAt(0);
+    return code < 256 ? '\\x' + code.toString(16).padStart(2, '0')
+      : '\\u' + code.toString(16).padStart(4, '0');
+  }
   add(RegExp, {
     escape(text) {
       if (typeof text !== 'string') throw new TypeError('RegExp.escape needs a string');
@@ -508,6 +512,7 @@
         .replace(/[\n\r\t\v\f]/g, function (c) {
           return { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\v': '\\v', '\f': '\\f' }[c];
         })
+        .replace(/[\s\ud800-\udfff]/g, function (c) { return c === ' ' ? c : hex(c) })
         .replace(/^[0-9A-Za-z]/, hex);
     },
   });
@@ -724,6 +729,8 @@
     Reflect.ownKeys(methods).forEach(function (name) {
       var described = Object.getOwnPropertyDescriptor(methods, name);
       described.enumerable = false;
+      var made = described.value || described.get;
+      Object.defineProperty(made, 'name', { value: made.name, writable: false });
       Object.defineProperty(proto, name, described);
     });
   })();
@@ -736,18 +743,30 @@
       return this.setFullYear(year >= 0 && year <= 99 ? year + 1900 : year);
     },
   });
+  // A method's `name` and `length` as the specification's own functions have them.
+  function named(target, name, value) {
+    Object.defineProperty(value, 'name', { value: name, writable: false, configurable: true });
+    Object.defineProperty(target, name, { value, writable: true, configurable: true });
+  }
   [['anchor', 'a', 'name'], ['big', 'big'], ['blink', 'blink'], ['bold', 'b'], ['fixed', 'tt'],
     ['fontcolor', 'font', 'color'], ['fontsize', 'font', 'size'], ['italics', 'i'],
     ['link', 'a', 'href'], ['small', 'small'], ['strike', 'strike'], ['sub', 'sub'],
     ['sup', 'sup']].forEach(function ([name, element, attribute]) {
-    add(String.prototype, {
-      [name](value) {
-        var extra = attribute
-          ? ' ' + attribute + '="' + String(value).replace(/"/g, '&quot;') + '"' : '';
-        return '<' + element + extra + '>' + this + '</' + element + '>';
-      },
-    });
+    function make(self, value) {
+      'use strict';
+      if (self === null || self === undefined) {
+        throw new TypeError('String.prototype.' + name + ' called on null or undefined');
+      }
+      var text = `${self}`;
+      var extra = attribute ? ' ' + attribute + '="' + `${value}`.replace(/"/g, '&quot;') + '"' : '';
+      return '<' + element + extra + '>' + text + '</' + element + '>';
+    }
+    named(String.prototype, name, attribute
+      ? { m(value) { 'use strict'; return make(this, value) } }.m
+      : { m() { 'use strict'; return make(this) } }.m);
   });
+  add(String.prototype,
+    { trimLeft: String.prototype.trimStart, trimRight: String.prototype.trimEnd });
 
   // The engine answers these for the objects themselves; the accessors are
   // for those who look at the prototypes.
