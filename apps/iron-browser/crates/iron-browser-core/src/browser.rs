@@ -966,8 +966,8 @@ fn decode_dib(data: &[u8]) -> Option<Image> {
         }
     }
     // With 32 bits the fourth byte rules, unless nobody wrote it.
-    if bits == 24 || rgba.chunks_exact(4).all(|p| p[3] == 0) {
-        for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
+    if bits == 24 || rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+        for (i, p) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % width, i / width);
             let clear = mask
                 .is_some_and(|m| m[(height - 1 - y) * mask_row + x / 8] & (0x80 >> (x % 8)) != 0);
