@@ -1350,13 +1350,6 @@ impl<C: Transport + 'static> Batch<C> {
         self.done.retain(|d| d.0 != id);
     }
 
-    /// Drops everything, closing the connections in flight.
-    pub fn clear(&mut self) {
-        self.active.clear();
-        self.queued.clear();
-        self.done.clear();
-    }
-
     pub fn connecting(&self) -> bool {
         self.active.iter().any(|a| a.1.connecting())
     }

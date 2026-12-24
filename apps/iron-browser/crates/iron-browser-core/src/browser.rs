@@ -119,7 +119,6 @@ pub trait Loader {
     fn wait_fetch(&mut self) {
         core::hint::spin_loop();
     }
-    /// Drops every fetch in flight.
     /// Drops the fetch or socket `id` of a page that is going away.
     fn cancel(&mut self, _id: u32) {}
     fn websocket_close(&mut self, _id: u32, _code: u16) {}

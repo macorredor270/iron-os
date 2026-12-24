@@ -481,13 +481,14 @@ impl<'a> LineBuilder<'a> {
         }
     }
 
-    /// Text whose runs of white space count as one space.
+    /// Notes a space before the next word; of several the first one counts.
     fn wait_space(&mut self, ts: &TextStyle) {
         if !self.pending_space {
             (self.pending_space, self.gap) = (true, ts.space());
         }
     }
 
+    /// Text whose runs of white space count as one space.
     fn push_words(&mut self, text: &str, ts: &TextStyle, wraps: bool) {
         let blank = |c: char| c.is_ascii_whitespace();
         let shown = |c: char| match c {
