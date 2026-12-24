@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 use crate::JsError;
 use crate::ast::*;
-use crate::bytecode::{Chunk, FunctionProto, Op};
+use crate::bytecode::{Chunk, FunctionProto, Lazy, Op};
 
 struct Scope {
     names: BTreeMap<String, u16>,
@@ -783,9 +783,9 @@ impl Compiler {
             source.push_str("'new.target':[()=>new.target],");
         }
         for (set, marker) in [
-            (self.strict, "'@strict':[],"),
-            (self.super_call, "'@super':[],"),
-            (self.in_field, "'@field':[],"),
+            (self.strict, "'@strict':0,"),
+            (self.super_call, "'@super':0,"),
+            (self.in_field, "'@field':0,"),
         ] {
             if set {
                 source.push_str(marker);
@@ -804,7 +804,7 @@ impl Compiler {
             source.push_str(&alloc::format!("'@vars':[()=>[{list}]],"));
         }
         if self.binds_arguments {
-            source.push_str("'@arguments':[],");
+            source.push_str("'@arguments':0,");
         }
         source.push_str("})");
         let context = crate::parser::EvalContext {
@@ -2847,6 +2847,7 @@ impl Compiler {
             is_arrow: false,
             is_async: false,
             is_generator: false,
+            lazy: None,
         };
         let fields: Vec<Stmt> = class
             .members
@@ -3297,7 +3298,124 @@ impl Compiler {
 
     // --------------------------------------------------------------- functions
 
+    /// The function without its code, if that can wait for the first call.
+    fn defer_function(&mut self, function: &Function) -> Option<FunctionProto> {
+        let names = function.lazy.as_deref()?;
+        if self.eval
+            || self.fields_first
+            || !self.imports.is_empty()
+            || self.scopes.iter().any(|scope| scope.with.is_some())
+            || matches!(function.name.as_deref(), Some("yield" | "await"))
+        {
+            return None;
+        }
+        let FunctionBody::Block(body) = &function.body else {
+            return None;
+        };
+        let name = self.pending_name.take().or_else(|| function.name.clone());
+        let is_declaration = core::mem::take(&mut self.is_declaration);
+        (self.next_super_call, self.next_field) = (false, false);
+        let mut captured = Vec::new();
+        let mut chunk = Chunk::default();
+        for wanted in names.iter() {
+            // The script's own `const`s are globals that must stay read-only.
+            if !self.scopes.iter().any(|s| s.names.contains_key(&**wanted))
+                && self
+                    .scopes
+                    .first()
+                    .is_some_and(|s| s.consts.contains(&**wanted))
+            {
+                captured.push((String::from(&**wanted), 0, 0, false, true));
+            }
+            // One environment up: the function's own is the first.
+            let mut hops = 1u16;
+            for scope in self.scopes.iter().rev() {
+                if let Some(&slot) = scope.names.get(&**wanted) {
+                    let lexical = scope.lets.contains(&**wanted);
+                    let constant = scope.consts.contains(&**wanted);
+                    captured.push((String::from(&**wanted), hops, slot, lexical, constant));
+                    chunk.code.push(Op::GetOuter(hops, slot));
+                    break;
+                }
+                if scope.is_function || scope.is_env {
+                    hops += 1;
+                }
+            }
+        }
+        let rest = matches!(function.params.last(), Some(Pattern::Rest(_)));
+        let length = function
+            .params
+            .iter()
+            .position(|p| matches!(p, Pattern::Default { .. } | Pattern::Rest(_)))
+            .unwrap_or(function.params.len() - usize::from(rest));
+        chunk.name = name;
+        chunk.at = function.span.start;
+        chunk.n_params = function.params.len() as u16;
+        Some(FunctionProto {
+            chunk: Rc::new(chunk),
+            source: self.source.clone(),
+            span: function.span.clone(),
+            is_arrow: false,
+            is_generator: function.is_generator,
+            is_async: function.is_async,
+            is_class: false,
+            is_derived: false,
+            strict: self.strict || has_use_strict(body),
+            uses_arguments: false,
+            length: length as u16,
+            rest: None,
+            itself: None,
+            lazy: Some(Rc::new(Lazy {
+                names: captured,
+                is_declaration,
+                strict: self.strict,
+                compiled: Default::default(),
+            })),
+        })
+    }
+
+    /// The code of a function `defer_function` left out.
+    pub fn compile_deferred(
+        stub: &FunctionProto,
+        lazy: &Lazy,
+        stack: usize,
+    ) -> Result<FunctionProto, JsError> {
+        let mut function =
+            crate::parser::parse_lazy(&stub.source, stub.span.clone(), lazy.strict, stack)?;
+        function.lazy = None;
+        let mut compiler = Compiler::new();
+        compiler.source = stub.source.clone();
+        compiler.strict = lazy.strict;
+        compiler.stack = stack;
+        compiler.is_declaration = lazy.is_declaration;
+        compiler.pending_name = stub.chunk.name.clone();
+        // The scopes around it, with only the names it may reach: one for each
+        // environment, and the script's, which is never empty of scopes.
+        let levels = lazy.names.iter().map(|n| n.1).max().unwrap_or(0).max(1);
+        for level in (1..=levels).rev() {
+            compiler.push_function();
+            let scope = compiler.scopes.last_mut().expect("just pushed");
+            for (name, _, slot, lexical, constant) in lazy.names.iter().filter(|n| n.1 == level) {
+                scope.names.insert(name.clone(), *slot);
+                if *lexical {
+                    scope.lets.insert(name.clone());
+                }
+                if *constant {
+                    scope.consts.insert(name.clone());
+                }
+            }
+        }
+        if let Some(script) = compiler.scopes.first_mut() {
+            let globals = lazy.names.iter().filter(|n| n.1 == 0);
+            script.consts.extend(globals.map(|n| n.0.clone()));
+        }
+        compiler.compile_function(&function)
+    }
+
     fn compile_function(&mut self, function: &Function) -> Result<FunctionProto, JsError> {
+        if let Some(stub) = self.defer_function(function) {
+            return Ok(stub);
+        }
         let mut name = self.pending_name.take().or_else(|| function.name.clone());
         if name.as_deref() == Some("*default*") {
             name = Some(String::from("default"));
@@ -3453,6 +3571,7 @@ impl Compiler {
         chunk.at = function.span.start;
         chunk.allocate_registers();
         chunk.fuse();
+        chunk.simple = !(function.is_generator || function.is_async || uses_arguments);
         Ok(FunctionProto {
             chunk: Rc::new(chunk),
             source: self.source.clone(),
@@ -3467,6 +3586,7 @@ impl Compiler {
             length: length.unwrap_or(function.params.len() as u16),
             rest,
             itself,
+            lazy: None,
         })
     }
 }
@@ -3547,5 +3667,63 @@ fn nameless(value: &Expr) -> bool {
         Expr::Function(function) => function.name.is_none(),
         Expr::Class(class) => class.name.is_none(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::Constant;
+
+    /// What a deferred function is said to capture covers what its code does.
+    #[test]
+    fn a_stub_captures_what_the_code_reaches() {
+        let pad = "/* ....................................................... */".repeat(4);
+        let source = alloc::format!(
+            "(function () {{ let a; const b = 1; var c, d, unused;
+               function f(x = a) {{ {pad} let c; for (var i of [b]) {{ (() => i + c + d)(); }}
+                 return {{ x, e() {{ return g }} }} }}
+               {{ let g; function h() {{ {pad} return function () {{ return g + a }} }} }}
+             }});"
+        );
+        let stack = crate::stack_floor(crate::MAX_NEST_BYTES);
+        let program = crate::parser::parse_from(&source, stack).unwrap();
+        let mut protos = alloc::vec![Compiler::compile_program(&program, stack).unwrap()];
+        let mut stubs = 0;
+        while let Some(chunk) = protos.pop() {
+            for constant in &chunk.constants {
+                let Constant::Function(proto) = constant else {
+                    continue;
+                };
+                let Some(lazy) = &proto.lazy else {
+                    protos.push((*proto.chunk).clone());
+                    continue;
+                };
+                stubs += 1;
+                let full = Compiler::compile_deferred(proto, lazy, stack).unwrap();
+                let (mut said, mut used) = (BTreeSet::new(), BTreeSet::new());
+                outer_slots(&proto.chunk, 1, &mut said);
+                outer_slots(&full.chunk, 1, &mut used);
+                assert!(said.is_superset(&used), "{said:?} {used:?}");
+                assert!(!used.is_empty());
+                protos.push((*full.chunk).clone());
+            }
+        }
+        assert_eq!(stubs, 2);
+    }
+
+    fn outer_slots(chunk: &Chunk, depth: u16, found: &mut BTreeSet<(u16, u16)>) {
+        for op in &chunk.code {
+            if let Op::GetOuter(hops, slot) | Op::SetOuter(hops, slot) = *op
+                && hops >= depth
+            {
+                found.insert((hops - depth, slot));
+            }
+        }
+        for constant in &chunk.constants {
+            if let Constant::Function(proto) = constant {
+                outer_slots(&proto.chunk, depth + 1, found);
+            }
+        }
     }
 }

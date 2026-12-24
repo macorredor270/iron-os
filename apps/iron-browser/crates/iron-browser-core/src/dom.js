@@ -1357,6 +1357,7 @@
       element.$def = def;
       element.$built = true;
       if (def.tag !== def.name) dom.setAttribute.call(element, 'is', def.name);
+      dom.defined.call(element);
       Object.setPrototypeOf(element, new.target.prototype);
       return element;
     }
@@ -1470,7 +1471,10 @@
     element.$def = def;
     Object.setPrototypeOf(element, def.constructor.prototype);
     upgrading.push(element);
-    try { new def.constructor(); } catch (error) { report(error, def.name); }
+    try {
+      new def.constructor();
+      dom.defined.call(element);
+    } catch (error) { report(error, def.name); }
     upgrading.pop();
     dom.attributes.call(element).forEach(function (pair) {
       if (def.watched.indexOf(pair[0]) >= 0) react(element, 'attributeChangedCallback', [pair[0], null, pair[1], null]);

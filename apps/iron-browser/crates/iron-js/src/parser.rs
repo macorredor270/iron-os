@@ -39,6 +39,43 @@ pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
     Ok(program)
 }
 
+/// The function written at `span` of `source`, which parsed once already as
+/// part of the whole script.
+pub(crate) fn parse_lazy(
+    source: &Rc<str>,
+    span: Range<usize>,
+    strict: bool,
+    stack: usize,
+) -> Result<Function, JsError> {
+    // The lexer stops where the function does; spans stay those of `source`.
+    let upto: Rc<str> = Rc::from(&source[..span.end]);
+    let mut parser = Parser::over(upto, span.start)?;
+    parser.stack = stack;
+    parser.strict = strict;
+    let is_async = parser.at_ident("async");
+    if is_async {
+        parser.bump();
+    }
+    parser.parse_function_expr(is_async)
+}
+
+#[derive(Default)]
+struct Interned(BTreeSet<Rc<str>>);
+
+impl Interned {
+    fn of(&mut self, name: &str) -> Rc<str> {
+        if let Some(found) = self.0.get(name) {
+            return found.clone();
+        }
+        let new: Rc<str> = Rc::from(name);
+        self.0.insert(new.clone());
+        new
+    }
+}
+
+/// Shorter functions are compiled with the code around them.
+const LAZY_BYTES: usize = 200;
+
 /// Direct `eval` code: the class around it may declare its private names and
 /// allow its `super(…)`.
 /// What the code around a direct `eval` lets its source say.
@@ -68,6 +105,10 @@ pub struct Parser {
     source: Rc<str>,
     tokens: Vec<Token>,
     pos: usize,
+    /// Functions `lazy_names` has read: their tokens and the names in them.
+    scanned: Vec<(usize, usize, Rc<[Rc<str>]>)>,
+    /// One copy of each of those names.
+    interned: Interned,
     /// Where the stack was at the start, and how long a chain has grown.
     stack: usize,
     links: usize,
@@ -95,6 +136,9 @@ pub struct Parser {
     functions: usize,
     /// Loops around the current position.
     loops: usize,
+    /// What `break` and `continue` may name here: each enclosing loop
+    /// (`None`, true), `switch` (`None`, false) and label (is it a loop's).
+    targets: Vec<(Option<String>, bool)>,
     /// The first token of the class or object member being parsed.
     member: usize,
     /// Where `yield` is a keyword: in a generator, or in strict code.
@@ -114,7 +158,12 @@ enum Await {
 
 impl Parser {
     pub fn new(src: &str) -> Result<Parser, JsError> {
-        let tokens = crate::lexer::tokenize(src)?;
+        Parser::over(Rc::from(src), 0)
+    }
+
+    /// A parser for `source` from byte `start` on; it is shared, not copied.
+    fn over(source: Rc<str>, start: usize) -> Result<Parser, JsError> {
+        let tokens = crate::lexer::Lexer::starting_at(&source, start).tokenize_all()?;
         let (mut parens, mut open) = (Vec::new(), Vec::new());
         for (i, token) in tokens.iter().enumerate() {
             match token.kind {
@@ -135,9 +184,11 @@ impl Parser {
             links: 0,
             evals: Vec::new(),
             parens,
-            source: Rc::from(src),
+            source,
             tokens,
             pos: 0,
+            scanned: Vec::new(),
+            interned: Interned::default(),
             no_in: false,
             field_value: false,
             private_uses: Vec::new(),
@@ -147,6 +198,7 @@ impl Parser {
             saw_await: false,
             functions: 0,
             loops: 0,
+            targets: Vec::new(),
             member: 0,
             generator: false,
             strict: false,
@@ -239,6 +291,7 @@ impl Parser {
             Await::Name
         };
         let field = core::mem::replace(&mut self.field_value, false);
+        let targets = core::mem::take(&mut self.targets);
         let parts = self.within(generator, awaiting, |parser| {
             let params = parser.parse_params()?;
             parser.directive(1);
@@ -247,6 +300,7 @@ impl Parser {
             Ok((params, body))
         });
         self.field_value = field;
+        self.targets = targets;
         parts
     }
 
@@ -451,12 +505,14 @@ impl Parser {
             TokenKind::Keyword(Keyword::Break) => {
                 self.bump();
                 let label = self.parse_optional_label();
+                self.check_jump(label.as_deref(), false)?;
                 self.expect_semicolon()?;
                 Ok(Stmt::Break(label))
             }
             TokenKind::Keyword(Keyword::Continue) => {
                 self.bump();
                 let label = self.parse_optional_label();
+                self.check_jump(label.as_deref(), true)?;
                 self.expect_semicolon()?;
                 Ok(Stmt::Continue(label))
             }
@@ -467,7 +523,7 @@ impl Parser {
                 self.expect_punct(Punct::LParen)?;
                 let object = self.parse_expression()?;
                 self.expect_punct(Punct::RParen)?;
-                let body = self.parse_loop_body()?;
+                let body = self.parse_repeated_body()?;
                 Ok(Stmt::With {
                     object,
                     body: Box::new(body),
@@ -504,7 +560,21 @@ impl Parser {
                 if matches!(&self.at(1).kind, TokenKind::Punct(Punct::Colon)) {
                     self.bump();
                     self.bump();
-                    let body = self.parse_statement()?;
+                    // `continue` may name it if a loop follows, past other labels.
+                    let mut at = 0;
+                    while matches!(self.at(at).kind, TokenKind::Ident(_))
+                        && matches!(self.at(at + 1).kind, TokenKind::Punct(Punct::Colon))
+                    {
+                        at += 2;
+                    }
+                    let looping = matches!(
+                        self.at(at).kind,
+                        TokenKind::Keyword(Keyword::For | Keyword::While | Keyword::Do)
+                    );
+                    self.targets.push((Some(name.clone()), looping));
+                    let body = self.parse_statement();
+                    self.targets.pop();
+                    let body = body?;
                     if self.strict && matches!(body, Stmt::Function(_)) {
                         return Err(self.error("a label cannot name a function in strict mode"));
                     }
@@ -807,7 +877,9 @@ impl Parser {
             self.bump();
             (Some(self.parse_binding_target()?), None)
         } else {
-            (None, Some(self.parse_postfix()?))
+            let target = self.parse_postfix()?;
+            self.check_target(&target)?;
+            (None, Some(target))
         };
         if !self.at_ident("of") {
             return Err(self.error("expected `of`"));
@@ -890,6 +962,14 @@ impl Parser {
     }
 
     fn parse_loop_body(&mut self) -> Result<Stmt, JsError> {
+        self.targets.push((None, true));
+        let body = self.parse_repeated_body();
+        self.targets.pop();
+        body
+    }
+
+    /// The body of a loop or of `with`.
+    fn parse_repeated_body(&mut self) -> Result<Stmt, JsError> {
         self.loops += 1;
         let body = self.parse_statement();
         self.loops -= 1;
@@ -1163,6 +1243,7 @@ impl Parser {
         self.expect_punct(Punct::LBrace)?;
         let before = self.functions;
         let mut cases = Vec::new();
+        self.targets.push((None, false));
         while !self.at_punct(Punct::RBrace) {
             let test = if self.eat_kw(Keyword::Case) {
                 Some(self.parse_expression()?)
@@ -1184,6 +1265,7 @@ impl Parser {
             }
             cases.push(SwitchCase { test, body });
         }
+        self.targets.pop();
         self.expect_punct(Punct::RBrace)?;
         let lists: Vec<&[Stmt]> = cases.iter().map(|c| c.body.as_slice()).collect();
         self.check_declarations(&lists, false)?;
@@ -1243,6 +1325,7 @@ impl Parser {
                 self.expect_punct(Punct::LBrace)?;
                 let mut body = Vec::new();
                 let context = self.enter_function(true);
+                let targets = core::mem::take(&mut self.targets);
                 while !self.eat_punct(Punct::RBrace) {
                     if self.peek().is_eof() {
                         return Err(self.error("unterminated static block"));
@@ -1250,6 +1333,7 @@ impl Parser {
                     body.push(self.parse_statement()?);
                 }
                 self.leave_function(context);
+                self.targets = targets;
                 members.push(class_initialiser(true, PropKey::Ident(String::new()), body));
                 continue;
             }
@@ -1477,6 +1561,7 @@ impl Parser {
         let parts = self.function_parts(is_generator, is_async);
         self.leave_function(outer);
         let (params, body) = parts?;
+        let lazy = self.lazy_names(start);
         Ok(Function {
             span: self.span_from(start),
             name: Some(name),
@@ -1485,6 +1570,7 @@ impl Parser {
             is_arrow: false,
             is_async,
             is_generator,
+            lazy,
         })
     }
 
@@ -1506,6 +1592,7 @@ impl Parser {
         let parts = self.function_parts(is_generator, is_async);
         self.leave_function(outer);
         let (params, body) = parts?;
+        let lazy = self.lazy_names(start);
         Ok(Function {
             span: self.span_from(start),
             name,
@@ -1514,7 +1601,80 @@ impl Parser {
             is_arrow: false,
             is_async,
             is_generator,
+            lazy,
         })
+    }
+
+    /// The names in the function whose first token is `start`, if it may be
+    /// compiled on its first call: long enough to be worth it, not called where
+    /// it stands, and with nothing that needs the code around it (`eval`,
+    /// private names).
+    fn lazy_names(&mut self, start: usize) -> Option<Rc<[Rc<str>]>> {
+        let span = self.span_from(start);
+        let called_at_once = start.checked_sub(1).is_some_and(|i| {
+            matches!(
+                self.tokens[i].kind,
+                TokenKind::Punct(Punct::LParen | Punct::Not)
+            )
+        });
+        if span.len() < LAZY_BYTES
+            || called_at_once
+            || self.evals.iter().any(|at| span.contains(at))
+            || self.source[span.clone()].contains('#')
+        {
+            return None;
+        }
+        // The functions inside that were scanned already are not scanned again.
+        let mut inside = Vec::new();
+        while self.scanned.last().is_some_and(|child| child.0 >= start) {
+            inside.extend(self.scanned.pop());
+        }
+        inside.sort_unstable_by_key(|child| child.0);
+        let mut names = BTreeSet::new();
+        let mut children = inside.iter().peekable();
+        let mut at = start;
+        while at < self.pos {
+            if let Some(child) = children.next_if(|child| child.0 <= at) {
+                names.extend(child.2.iter().cloned());
+                at = at.max(child.1);
+                continue;
+            }
+            match &self.tokens[at].kind {
+                TokenKind::Ident(name) => {
+                    names.insert(self.interned.of(name));
+                }
+                TokenKind::Keyword(Keyword::Let) => {
+                    names.insert(self.interned.of("let"));
+                }
+                TokenKind::Keyword(Keyword::Yield) => {
+                    names.insert(self.interned.of("yield"));
+                }
+                TokenKind::Keyword(Keyword::Await) => {
+                    names.insert(self.interned.of("await"));
+                }
+                // `import.meta` and `import()` read names of the module's own.
+                TokenKind::Keyword(Keyword::Import) => {
+                    names.insert(self.interned.of("@@meta"));
+                    names.insert(self.interned.of("@@import"));
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        let names: Rc<[Rc<str>]> = names.into_iter().collect();
+        self.scanned.push((start, self.pos, names.clone()));
+        Some(names)
+    }
+
+    fn check_jump(&self, label: Option<&str>, is_continue: bool) -> Result<(), JsError> {
+        let found = self.targets.iter().any(|(name, looping)| match label {
+            Some(label) => name.as_deref() == Some(label) && (*looping || !is_continue),
+            None => name.is_none() && (*looping || !is_continue),
+        });
+        match found {
+            true => Ok(()),
+            false => Err(self.error("`break` or `continue` with nowhere to go")),
+        }
     }
 
     fn parse_method_function(
@@ -1539,6 +1699,7 @@ impl Parser {
             is_arrow: false,
             is_async,
             is_generator,
+            lazy: None,
         })
     }
 
@@ -1569,14 +1730,17 @@ impl Parser {
         } else {
             self.awaiting
         };
-        self.within(self.generator, awaiting, |parser| {
+        let targets = core::mem::take(&mut self.targets);
+        let body = self.within(self.generator, awaiting, |parser| {
             if parser.at_punct(Punct::LBrace) {
                 parser.directive(1);
                 Ok(FunctionBody::Block(parser.parse_body()?))
             } else {
                 Ok(FunctionBody::Expr(Box::new(parser.parse_assignment()?)))
             }
-        })
+        });
+        self.targets = targets;
+        body
     }
 
     /// Whether the `)` matching the `(` here has a `=>` after it, on its line.
@@ -1608,6 +1772,7 @@ impl Parser {
                     is_arrow: true,
                     is_async: false,
                     is_generator: false,
+                    lazy: None,
                 }))));
             }
             // `async x => …`
@@ -1627,6 +1792,7 @@ impl Parser {
                     is_arrow: true,
                     is_async: true,
                     is_generator: false,
+                    lazy: None,
                 }))));
             }
         }
@@ -1657,6 +1823,7 @@ impl Parser {
                 is_arrow: true,
                 is_async,
                 is_generator: false,
+                lazy: None,
             }))));
         }
 
@@ -2526,6 +2693,7 @@ fn class_initialiser(is_static: bool, key: PropKey, body: Vec<Stmt>) -> ClassMem
             is_arrow: false,
             is_async: false,
             is_generator: false,
+            lazy: None,
         }),
     }
 }
@@ -2701,6 +2869,7 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
             is_arrow: true,
             is_async: false,
             is_generator: false,
+            lazy: None,
         };
         prologue.push(Stmt::Expr(call(
             "__export",
@@ -2746,6 +2915,7 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
             is_arrow: false,
             is_async: true,
             is_generator: false,
+            lazy: None,
         },
         requests: links.requests,
         is_async: parser.saw_await,

@@ -118,6 +118,12 @@ pub(crate) fn document_mut(engine: &mut Engine) -> Option<&mut Document> {
     engine.host_mut::<Host>().map(|host| &mut host.dom)
 }
 
+/// The sheets the page's scripts were styled with.
+pub(crate) fn sheets(engine: &Engine) -> Option<&iron_css::PageSheets> {
+    let (_, author, _) = engine.host::<Host>()?.sheets.as_ref()?;
+    Some(author)
+}
+
 /// The fonts to measure text with changed.
 pub(crate) fn set_fonts(engine: &mut Engine, fonts: Rc<iron_font::FontBook>) {
     if let Some(host) = engine.host_mut::<Host>() {
@@ -899,6 +905,14 @@ const NATIVES: &[(&str, Native)] = &[
         let name = attribute_name(e, &this, args);
         if let Some(id) = node_of(e, &this) {
             write_attribute(e, id, &name, None);
+        }
+        Ok(Value::Undefined)
+    }),
+    ("defined", |e, this, _| {
+        if let Some(id) = node_of(e, &this)
+            && let Some(dom) = document_mut(e)
+        {
+            dom.set_defined(id);
         }
         Ok(Value::Undefined)
     }),

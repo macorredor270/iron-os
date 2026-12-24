@@ -72,7 +72,8 @@ pub struct FontFace {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stylesheet {
-    pub rules: Vec<Rule>,
+    /// Shared by the copies of a sheet.
+    pub rules: Rc<Vec<Rule>>,
     pub keyframes: Vec<Keyframes>,
     pub properties: Vec<Property>,
     pub fonts: Vec<FontFace>,
@@ -258,41 +259,65 @@ fn cut(text: &str) -> &str {
     &text[..end]
 }
 
+// shortcut: not collision-proof; a page that makes two of its own sheets
+// collide only keeps its own old style.
+fn fingerprint(text: &str) -> (usize, u64) {
+    let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (words, rest) = text.as_bytes().as_chunks::<8>();
+    let hash = words.iter().fold(0, |h, w| mix(h, u64::from_le_bytes(*w)));
+    (
+        text.len(),
+        rest.iter().fold(hash, |h, &b| mix(h, u64::from(b))),
+    )
+}
+
 /// The author sheets of a page, each one parsed only when it is new.
 #[derive(Default)]
 pub struct PageSheets {
-    parts: Vec<String>,
+    /// The length and hash of each text: a page holds megabytes of CSS, and
+    /// the document has the text already.
+    parts: Vec<(usize, u64)>,
     sheets: Vec<Stylesheet>,
 }
 
 impl PageSheets {
     /// Takes the text of [`crate::collect_author_css`]; whether it changed.
     pub fn update(&mut self, css: &str) -> bool {
+        self.update_from(css, None)
+    }
+
+    /// [`PageSheets::update`] sharing with `other` the rules of the texts both hold.
+    pub fn update_from(&mut self, css: &str, other: Option<&PageSheets>) -> bool {
         let css = cut(css);
-        if self
-            .parts
-            .iter()
-            .map(String::as_str)
-            .eq(css.split(SHEET_END))
-        {
+        let found: Vec<(usize, u64)> = css.split(SHEET_END).map(fingerprint).collect();
+        if self.parts == found {
             return false;
         }
         let parts = core::mem::take(&mut self.parts);
         let sheets = core::mem::take(&mut self.sheets);
-        let mut old: BTreeMap<String, Stylesheet> = parts.into_iter().zip(sheets).collect();
+        let mut old: BTreeMap<(usize, u64), Stylesheet> = parts.into_iter().zip(sheets).collect();
         // The order of a layer depends on every sheet that names one.
         let mut layers = Parser::new();
         let mut layered = Vec::new();
-        for part in css.split(SHEET_END) {
+        for (part, key) in css.split(SHEET_END).zip(found) {
             let named = |w: &[u8]| w.eq_ignore_ascii_case(b"@layer");
             self.sheets.push(if part.as_bytes().windows(6).any(named) {
                 layered.push(self.sheets.len());
                 layers.part(part);
                 core::mem::take(&mut layers.sheet)
             } else {
-                old.remove(part).unwrap_or_else(|| parse_stylesheet(part))
+                let shared = || {
+                    let other = other?;
+                    let at = other.parts.iter().position(|k| *k == key)?;
+                    // A layered one is ranked among the sheets of its page.
+                    let sheet = &other.sheets[at];
+                    Some(sheet.clone())
+                };
+                old.remove(&key)
+                    .or_else(shared)
+                    .unwrap_or_else(|| parse_stylesheet(part))
             });
-            self.parts.push(String::from(part));
+            self.parts.push(key);
         }
         let ranks = layers.ranks();
         for at in layered {
@@ -309,7 +334,7 @@ impl PageSheets {
 impl Stylesheet {
     /// Changes the number of each rule's layer for its order.
     fn rank(&mut self, ranks: &[u32]) {
-        for rule in &mut self.rules {
+        for rule in Rc::make_mut(&mut self.rules) {
             rule.layer = ranks[rule.layer as usize];
         }
     }
@@ -394,7 +419,7 @@ impl Parser {
             && !pending.is_empty()
             && self.sheet.rules.len() < MAX_RULES
         {
-            self.sheet.rules.push(Rule {
+            Rc::make_mut(&mut self.sheet.rules).push(Rule {
                 selectors: Rc::clone(selectors),
                 declarations: core::mem::take(pending),
                 layer: scope.layer as u32,
@@ -655,5 +680,28 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             .iter()
             .any(|w| matches!(*w, "subgrid" | "masonry")),
         name => is_known(name),
+    }
+}
+
+#[cfg(test)]
+mod page_sheets_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_changed_text_counts_as_a_change() {
+        let mut page = PageSheets::default();
+        let text = alloc::format!("a{{color:red}}{SHEET_END}b{{width:1px}}");
+        assert!(page.update(&text));
+        assert!(!page.update(&text));
+        assert!(page.update(&text.replace("1px", "2px")));
+        assert_eq!(page.sheets().len(), 2);
+        let mut copy = PageSheets::default();
+        copy.update_from(&text, Some(&page));
+        let mut again = PageSheets::default();
+        again.update_from(&text, Some(&copy));
+        assert!(Rc::ptr_eq(
+            &copy.sheets()[0].rules,
+            &again.sheets()[0].rules
+        ));
     }
 }

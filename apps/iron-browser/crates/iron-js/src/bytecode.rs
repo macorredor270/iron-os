@@ -318,6 +318,21 @@ pub struct FunctionProto {
     pub rest: Option<u16>,
     /// The slot that holds the function itself, for its own name.
     pub itself: Option<u16>,
+    /// Set while the body is not compiled: `chunk` then only says which names
+    /// around it the body may reach.
+    pub lazy: Option<Rc<Lazy>>,
+}
+
+/// What compiling a function on its first call needs.
+#[derive(Debug, PartialEq)]
+pub struct Lazy {
+    /// (name, environments up from the function's own, slot, `let`, `const`).
+    pub names: Vec<(String, u16, u16, bool, bool)>,
+    /// A declaration: its name is bound around it, not inside.
+    pub is_declaration: bool,
+    /// Whether the code around it is strict.
+    pub strict: bool,
+    pub compiled: core::cell::OnceCell<Rc<FunctionProto>>,
 }
 
 /// Environment a `for (let …)` head creates for each iteration.
@@ -341,6 +356,8 @@ pub struct Chunk {
     /// Slots reserved in the frame environment, parameters included.
     pub n_locals: u16,
     pub n_params: u16,
+    /// Set for a function a call only has to hand its parameters.
+    pub simple: bool,
     pub name: Option<String>,
     /// Where the function starts in its script, in bytes.
     pub at: usize,
@@ -438,6 +455,10 @@ impl Chunk {
 
     /// Fuses the common sequences into one instruction.
     pub fn fuse(&mut self) {
+        // Compiled: nothing is looked up again, and every script's chunks stay.
+        (self.strings, self.numbers) = Default::default();
+        self.code.shrink_to_fit();
+        self.constants.shrink_to_fit();
         self.hits = alloc::vec![Site::default(); self.constants.len()];
         for at in 0..self.code.len() {
             let number = |index: u32| {

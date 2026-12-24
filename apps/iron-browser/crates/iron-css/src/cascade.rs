@@ -391,7 +391,7 @@ fn applying<'a>(
 ) -> Vec<(Level, &'a Rule)> {
     let mut rules = Vec::new();
     for (level, sheet) in sheets {
-        for rule in &sheet.rules {
+        for rule in sheet.rules.iter() {
             // `@container` is asked for each element.
             let applies = rule
                 .conditions
@@ -423,7 +423,8 @@ impl RuleIndex<'_, '_> {
                 out.extend_from_slice(bucket);
             }
         }
-        out.sort_unstable();
+        // Each bucket is in order already, which the stable sort makes use of.
+        out.sort();
         out.dedup();
         out
     }

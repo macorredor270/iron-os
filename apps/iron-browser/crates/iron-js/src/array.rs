@@ -159,13 +159,13 @@ fn species(engine: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> 
     Ok((!plain).then_some(chosen))
 }
 
-/// CreateDataPropertyOrThrow.
-pub(crate) fn create_data(
+/// CreateDataProperty: false when the object refuses.
+pub(crate) fn try_create_data(
     engine: &mut Engine,
     id: crate::value::ObjId,
     key: &str,
     value: Value,
-) -> Result<(), JsError> {
+) -> Result<bool, JsError> {
     let attributes = engine.heap_mut().alloc_plain();
     let heap = engine.heap_mut();
     heap.set_property(attributes, "value", value);
@@ -173,7 +173,17 @@ pub(crate) fn create_data(
         heap.set_property(attributes, name, Value::Bool(true));
     }
     let done = engine.define(id, key, attributes);
-    if !done.map_err(|unwind| engine.js_error(unwind))? {
+    done.map_err(|unwind| engine.js_error(unwind))
+}
+
+/// CreateDataPropertyOrThrow.
+pub(crate) fn create_data(
+    engine: &mut Engine,
+    id: crate::value::ObjId,
+    key: &str,
+    value: Value,
+) -> Result<(), JsError> {
+    if !try_create_data(engine, id, key, value)? {
         return fail(format!("TypeError: cannot define property {key}"));
     }
     Ok(())

@@ -81,6 +81,7 @@ pub enum PseudoClass {
 /// Pseudo-classes about what an element is or how it is being used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    Defined,
     Link,
     Checked,
     Disabled,
@@ -485,7 +486,7 @@ fn state_matches(state: State, e: &ElementData) -> bool {
         // Set by the browser on the control being typed into.
         State::Focus => has("iron-focus"),
         State::Open => matches!(tag, "details" | "dialog" | "select") && has("open"),
-        State::Always => true,
+        State::Always | State::Defined => true,
         State::Never => false,
     }
 }
@@ -533,6 +534,7 @@ fn pseudo_matches(
         PseudoClass::Has(list) => list
             .iter()
             .any(|(how, s)| has_matches(doc, node, *how, s, tree)),
+        PseudoClass::State(State::Defined) => doc.is_defined(node),
         PseudoClass::State(state) => state_matches(*state, e),
         PseudoClass::Host(list) => {
             at_or_above(doc, node, tree) && (list.is_empty() || any_matches(list, doc, node, None))
@@ -745,7 +747,8 @@ fn parse_pseudo(name: &str, argument: Option<&str>, cx: &Context) -> Option<Vec<
             "read-write" => state(State::ReadWrite),
             "placeholder-shown" => state(State::PlaceholderShown),
             "open" => state(State::Open),
-            "defined" | "valid" => state(State::Always),
+            "defined" => state(State::Defined),
+            "valid" => state(State::Always),
             "focus" | "focus-visible" => state(State::Focus),
             "hover"
             | "active"
