@@ -159,6 +159,8 @@ const SHARED: usize = 48;
 /// The empty one is where every kind of object starts, so it takes many more.
 const FAN_OUT: usize = 64;
 const ROOT_FAN_OUT: usize = 4096;
+/// Size of the cache of paths, a power of two.
+const LOOKUPS: usize = 2048;
 /// Size of the property cache, a power of two.
 const CACHE: usize = 1024;
 
@@ -463,6 +465,26 @@ struct Added {
     protos: [(ObjId, u32); 4],
     depth: u8,
     to: Rc<Shape>,
+}
+
+/// How a key is reached from the objects of one shape, however far.
+#[derive(Clone, Copy, Debug, Default)]
+struct Path {
+    shape: u32,
+    /// The prototypes walked, each with its shape.
+    hops: [(ObjId, u32); 8],
+    depth: u8,
+    slot: u32,
+    end: End,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum End {
+    #[default]
+    Data,
+    Accessor,
+    /// No object of the chain has the key.
+    Missing,
 }
 
 /// An entry of the cache for keys that are computed.
@@ -970,6 +992,9 @@ pub struct Heap {
     root: Rc<Shape>,
     /// An inline cache shared by all sites, by shape and key.
     cache: Vec<Cached>,
+    /// Paths by shape and key, for what no instruction caches: deep or missing
+    /// properties, accessors and keys given by name. Made on first use.
+    lookups: RefCell<Vec<(Option<Rc<str>>, Path)>>,
 }
 
 impl Default for Heap {
@@ -991,6 +1016,7 @@ impl Heap {
             symbols: BTreeMap::new(),
             collections: 0,
             root: Rc::new(Shape::new(Vec::new(), true)),
+            lookups: RefCell::default(),
             cache: core::iter::repeat_with(Cached::default)
                 .take(CACHE)
                 .collect(),
@@ -1292,32 +1318,134 @@ impl Heap {
         (*value != Value::Tdz).then_some(value)
     }
 
-    /// Looks `key` of a plain object up, at most two prototypes away.
+    /// The named properties of `id` and its prototype, when only those say
+    /// what `key` is: no proxy, and nothing built in by that name.
+    fn ordinary(&self, id: ObjId, key: &str) -> Option<(&PlainObject, Option<ObjId>)> {
+        match self.get(id)? {
+            Object::Plain(fields) => {
+                // A `new String` has properties its shape does not list.
+                let hidden = beyond_shape(key) && fields.props.position("$prim").is_some();
+                (!hidden).then_some((fields, fields.prototype))
+            }
+            Object::Function { props, .. } | Object::Native { props, .. } => {
+                let parent = props.prototype.unwrap_or(Proto::Function.id());
+                (!matches!(key, "name" | "length" | "prototype")).then_some((props, Some(parent)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `path` still leads from `id` to `key`, and the owner there.
+    fn walk(&self, id: ObjId, key: &str, path: &Path) -> Option<(ObjId, &PlainObject)> {
+        let (mut fields, mut next) = self.ordinary(id, key)?;
+        if fields.props.id() != path.shape {
+            return None;
+        }
+        let mut owner = id;
+        for &(proto, shape) in &path.hops[..usize::from(path.depth)] {
+            if next != Some(proto) {
+                return None;
+            }
+            (fields, next) = self.ordinary(proto, key)?;
+            if fields.props.id() != shape {
+                return None;
+            }
+            owner = proto;
+        }
+        match path.end {
+            End::Missing => next.is_none(),
+            end => fields
+                .props
+                .values
+                .get(path.slot as usize)
+                .is_some_and(|value| (*value == Value::Tdz) == (end == End::Accessor)),
+        }
+        .then_some((owner, fields))
+    }
+
+    /// Where `key` is, from the cache by shape or by searching the chain.
+    fn resolve(&self, id: ObjId, key: &str) -> Option<(Path, ObjId, &PlainObject)> {
+        let (first, mut next) = self.ordinary(id, key)?;
+        let shape = first.props.id();
+        let hash = key
+            .bytes()
+            .fold(shape.wrapping_mul(0x9E37_79B1), |hash, byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            });
+        let place = (hash ^ (hash >> 16)) as usize & (LOOKUPS - 1);
+        if let Some((known, path)) = self.lookups.borrow().get(place)
+            && known.as_deref() == Some(key)
+            && path.shape == shape
+            && let Some((owner, fields)) = self.walk(id, key, path)
+        {
+            return Some((*path, owner, fields));
+        }
+        let mut path = Path {
+            shape,
+            ..Path::default()
+        };
+        let (mut owner, mut fields) = (id, first);
+        loop {
+            if let Some(slot) = fields.props.position(key) {
+                path.slot = slot as u32;
+                path.end = match fields.props.values[slot] {
+                    Value::Tdz => End::Accessor,
+                    _ => End::Data,
+                };
+                break;
+            }
+            let Some(proto) = next else {
+                path.end = End::Missing;
+                break;
+            };
+            let depth = usize::from(path.depth);
+            if depth == path.hops.len() {
+                return None;
+            }
+            (fields, next) = self.ordinary(proto, key)?;
+            owner = proto;
+            path.hops[depth] = (proto, fields.props.id());
+            path.depth += 1;
+        }
+        let mut lookups = self.lookups.borrow_mut();
+        if lookups.is_empty() {
+            lookups.resize_with(LOOKUPS, Default::default);
+        }
+        lookups[place] = (Some(Rc::from(key)), path);
+        Some((path, owner, fields))
+    }
+
+    /// [`Heap::find`] through the cache; `None` when it cannot tell.
+    pub(crate) fn lookup(&self, id: ObjId, key: &str) -> Option<Option<(ObjId, Slot)>> {
+        let (path, owner, fields) = self.resolve(id, key)?;
+        Some(match path.end {
+            End::Data => Some((
+                owner,
+                Slot::Data(fields.props.values[path.slot as usize].clone()),
+            )),
+            End::Accessor => Some((owner, Slot::Accessor(fields.getter(key)))),
+            End::Missing => None,
+        })
+    }
+
+    /// The data `key` of a plain object leads to, and what to remember of it:
+    /// a `Hit` reaches at most two prototypes.
     fn learn(&self, id: ObjId, key: &str) -> Option<(Hit, Value)> {
-        let mut owner = self.plain(id)?;
-        // A `new String` has properties its shape does not list.
-        if beyond_shape(key) && owner.props.position("$prim").is_some() {
+        self.plain(id)?;
+        let (path, _, fields) = self.resolve(id, key)?;
+        if path.end != End::Data {
             return None;
         }
         let mut hit = Hit {
-            shape: owner.props.id(),
+            shape: path.shape,
+            slot: path.slot,
+            depth: path.depth,
             ..Hit::default()
         };
-        loop {
-            if let Some(slot) = owner.props.position(key) {
-                hit.slot = slot as u32;
-                let value = &owner.props.values[slot];
-                return (*value != Value::Tdz).then(|| (hit, value.clone()));
-            }
-            let next = owner.prototype?;
-            let depth = usize::from(hit.depth);
-            if depth == hit.hops.len() {
-                return None;
-            }
-            owner = self.plain(next)?;
-            hit.hops[depth] = (next, owner.props.id());
-            hit.depth += 1;
-        }
+        let reach = hit.hops.len();
+        hit.hops.copy_from_slice(&path.hops[..reach]);
+        let value = fields.props.values[path.slot as usize].clone();
+        (usize::from(path.depth) <= reach).then_some((hit, value))
     }
 
     /// `[[Get]]` of a data property of a plain object, through the cache of an
@@ -1355,6 +1483,14 @@ impl Heap {
                     return None;
                 }
                 self.plain_field(fields, id, key, site)
+            }
+            Object::Function { .. } | Object::Native { .. } => {
+                let (path, _, fields) = self.resolve(id, key)?;
+                match path.end {
+                    End::Data => Some(fields.props.values[path.slot as usize].clone()),
+                    End::Missing if !key.starts_with("@@#") => Some(Value::Undefined),
+                    _ => None,
+                }
             }
             _ => None,
         }
