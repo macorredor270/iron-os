@@ -470,6 +470,16 @@ fn a_line_holding_an_empty_box_has_the_height_of_its_text() {
     assert!(body(&l).children[0].content.h > 0);
 }
 
+#[test]
+fn a_float_is_measured_once_for_each_trial_width() {
+    let l = run(
+        "<body style=margin:0><div style=display:flex;flex-direction:column;align-items:flex-start>\
+         <div><div><div style=float:left;width:10px;height:5px></div></div></div></div></body>",
+        100,
+    );
+    assert_eq!(body(&l).children[0].children[0].content.w, 10);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
