@@ -1874,8 +1874,18 @@ impl Engine {
             && let Some(Object::Array(elements)) = self.heap.get(*id)
             && let Some(value) = elements.get(*number as usize)
             && *number as usize as f64 == *number
+            && *value != Value::Tdz
         {
-            return Ok(value.filled());
+            return Ok(value.clone());
+        }
+        if let (Value::Object(id), Value::Str(name)) = (object, key)
+            && let Some(value) = self.heap.fast_get(*id, name)
+        {
+            if value == Value::Undefined {
+                self.push_missing(Some(object.clone()), name.clone());
+            }
+            self.last_prop = Some(name.clone());
+            return Ok(value);
         }
         let name = match key {
             Value::Str(name) => name.clone(),
@@ -1897,7 +1907,8 @@ impl Engine {
             && let Some(elements) = self.heap.array_mut(*id)
         {
             let index = *number as usize;
-            if let Some(slot) = elements.get_mut(index) {
+            // A hole may hide a setter, here or up the prototypes.
+            if let Some(slot) = elements.get_mut(index).filter(|slot| **slot != Value::Tdz) {
                 *slot = value;
                 return Ok(true);
             }
@@ -1907,6 +1918,11 @@ impl Engine {
             }
         }
         if let Value::Str(name) = key {
+            if let Value::Object(id) = object
+                && self.heap.fast_set(*id, name, &value)
+            {
+                return Ok(true);
+            }
             return self.set_property(object, name, value);
         }
         let key = self.key_of(key)?;
