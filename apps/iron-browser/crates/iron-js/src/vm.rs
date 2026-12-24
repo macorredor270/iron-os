@@ -832,6 +832,15 @@ impl Engine {
         }
     }
 
+    /// Another script of the same page, run from a native: it shares the global
+    /// declarations, and no step reset, microtasks or sweep.
+    pub fn eval_script(&mut self, source: &str) -> Result<Value, JsError> {
+        self.nest(1).map_err(|unwind| self.js_error(unwind))?;
+        let run = self.run_global(source);
+        self.depth -= 1;
+        run.map_err(|unwind| self.js_error(unwind))
+    }
+
     /// An indirect `eval`: global scope, inside the running script, so no
     /// step reset, microtasks or sweep.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
@@ -1411,7 +1420,7 @@ impl Engine {
     }
 
     /// Spends one step of the budget.
-    fn count(&mut self) -> Result<(), Unwind> {
+    pub(crate) fn count(&mut self) -> Result<(), Unwind> {
         self.steps += 1;
         if self.steps > self.limits.max_steps {
             return Err(broken("execution step limit exceeded"));
@@ -1912,9 +1921,15 @@ impl Engine {
         if count <= 1 && self.dense_call(frame, count)? {
             return Ok(None);
         }
-        let count = self.forwarded(frame, count)?;
         if let Some(next) = self.call_simple(frame, count, true)? {
             return Ok(Some(Exit::Call(next)));
+        }
+        let mut count = count;
+        if let Some(left) = self.forwarded(frame, count)? {
+            count = left;
+            if let Some(next) = self.call_simple(frame, count, true)? {
+                return Ok(Some(Exit::Call(next)));
+            }
         }
         let args = self.arguments_from(frame, count);
         let (callee, this) = (frame.pop(), frame.pop());
@@ -1925,22 +1940,22 @@ impl Engine {
 
     /// Turns `f.call(t, …)` and `f.apply(t, list)` on top of `frame`'s stack
     /// into the method call `t.f(…)` they stand for, so that it moves straight
-    /// into its frame. Returns the arguments it then has.
-    fn forwarded(&mut self, frame: &mut Frame, count: u8) -> Result<u8, Unwind> {
+    /// into its frame. Returns the arguments it then has, if it did.
+    fn forwarded(&mut self, frame: &mut Frame, count: u8) -> Result<Option<u8>, Unwind> {
         let Some(at) = frame.stack.len().checked_sub(usize::from(count) + 1) else {
-            return Ok(count);
+            return Ok(None);
         };
         let Some([Value::Object(target), Value::Object(id)]) = at
             .checked_sub(1)
             .and_then(|from| frame.stack.get(from..=at))
         else {
-            return Ok(count);
+            return Ok(None);
         };
         let (target, id) = (*target, *id);
         if (id != self.call_id && id != self.apply_id)
             || !matches!(self.heap.get(target), Some(Object::Function { .. }))
         {
-            return Ok(count);
+            return Ok(None);
         }
         let mut count = count;
         if id == self.apply_id && count > 1 {
@@ -1951,9 +1966,9 @@ impl Engine {
                     Some(items) if items.len() < 255 && !items.contains(&Value::Tdz) => {
                         items.clone()
                     }
-                    _ => return Ok(count),
+                    _ => return Ok(None),
                 },
-                _ => return Ok(count),
+                _ => return Ok(None),
             };
             frame.stack.truncate(at + 2);
             count = 1 + spread.len() as u8;
@@ -1967,7 +1982,7 @@ impl Engine {
             frame.stack.remove(at + 1)
         };
         frame.stack[at] = core::mem::replace(&mut frame.stack[at - 1], this);
-        Ok(count)
+        Ok(Some(count))
     }
 
     #[inline(never)]
@@ -2827,7 +2842,7 @@ impl Engine {
                 self.call_value(getter, receiver.clone(), Vec::new())
             }
             Some(_) => Ok(Value::Undefined),
-            None => match self.last_proxy(id) {
+            None => match self.last_proxy(id).filter(|_| !key.starts_with("@@#")) {
                 Some(proxy) => {
                     self.nest(1)?;
                     let value = self.get_from(proxy, key, receiver);
@@ -2912,7 +2927,7 @@ impl Engine {
             Some((owner, _)) if !self.heap.is_writable(owner, key) => return Ok(false),
             Some(_) => {}
             None => {
-                if let Some(proxy) = self.last_proxy(id) {
+                if let Some(proxy) = self.last_proxy(id).filter(|_| !key.starts_with("@@#")) {
                     self.nest(1)?;
                     let done = self.set_on(proxy, key, value, receiver);
                     self.depth -= 1;
@@ -4867,9 +4882,6 @@ fn install_core(engine: &mut Engine) {
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
     }
-    let lists = Proto::ListIterator.id();
-    let next = engine.heap.get_property(lists, "next");
-    engine.heap.set_hidden_property(lists, "$!next", next);
     let thrower = Value::Object(engine.heap.alloc_native("", restricted));
     for name in ["caller", "arguments"] {
         for getter in [true, false] {
@@ -4879,6 +4891,9 @@ fn install_core(engine: &mut Engine) {
                 .define_accessor(id, name, thrower.clone(), getter, Attr::hidden());
         }
     }
+    let lists = Proto::ListIterator.id();
+    let next = engine.heap.get_property(lists, "next");
+    engine.heap.set_hidden_property(lists, "$!next", next);
     for proto in [Proto::Generator, Proto::AsyncGenerator] {
         crate::stdlib::set_length(engine, proto.id(), &["next"], 1);
     }

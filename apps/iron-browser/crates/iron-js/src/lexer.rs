@@ -649,6 +649,17 @@ impl<'a> Lexer<'a> {
     // ------------------------------------------------------------- identifiers
 
     fn read_ident(&mut self) -> Result<String, JsError> {
+        // Most names are plain ASCII: taken in one piece, allocated once.
+        let rest = &self.src.as_bytes()[self.pos..];
+        let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
+        let len = rest.iter().position(|b| !plain(b)).unwrap_or(rest.len());
+        let goes_on = rest.get(len).is_some_and(|&b| b == b'\\' || !b.is_ascii());
+        if len > 0 && !goes_on && !rest[0].is_ascii_digit() {
+            let out = String::from(&self.src[self.pos..self.pos + len]);
+            self.pos += len;
+            self.column += len as u32;
+            return Ok(out);
+        }
         let mut out = String::new();
         loop {
             match self.peek() {

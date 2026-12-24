@@ -530,3 +530,15 @@ fn parameters_cannot_pause() {
         );
     }
 }
+
+#[test]
+fn proxies_forward_no_private_member() {
+    let source = "class B { constructor() { return new Proxy(this, {}); } }
+        class C extends B { #f = 3; read() { return this.#f; } }
+        if (new C().read() !== 3) throw new Error('field on the proxy');
+        class D { #f = 1; static read(o) { return o.#f; } }
+        let threw = false;
+        try { D.read(new Proxy(new D(), {})); } catch (e) { threw = e instanceof TypeError; }
+        if (!threw) throw new Error('forwarded');";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}

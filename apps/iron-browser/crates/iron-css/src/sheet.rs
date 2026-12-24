@@ -202,6 +202,7 @@ fn unprefixed(name: &str) -> bool {
         "transform",
         "transition",
         "user-select",
+        "will-change",
     ]
     .iter()
     .any(|p| name.starts_with(p))

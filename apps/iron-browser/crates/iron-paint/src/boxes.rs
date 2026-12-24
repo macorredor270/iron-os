@@ -27,9 +27,53 @@ struct Painter<'a> {
     root: Option<&'a LayoutBox>,
 }
 
-/// A positioned box that goes under the content of its stacking context.
-fn negative(b: &LayoutBox) -> bool {
-    b.style.position != Position::Static && b.style.z_index.is_some_and(|z| z < 0)
+/// Whether `b` paints all it holds as one, keeping their `z-index` inside.
+// shortcut: a flex or grid item with a `z-index` but no `position` does not.
+fn context(b: &LayoutBox) -> bool {
+    let s = &b.style;
+    let placed = match s.position {
+        Position::Fixed | Position::Sticky => true,
+        Position::Static => false,
+        _ => s.z_index.is_some(),
+    };
+    placed
+        || s.opacity < 255
+        || s.stacks
+        || s.mask.is_some()
+        || s.effects.as_ref().is_some_and(|e| e.layered())
+}
+
+/// Whether the stacking context around `b` paints it, after the flow or
+/// before it.
+fn lifted(b: &LayoutBox) -> bool {
+    b.style.position != Position::Static || context(b)
+}
+
+fn level(b: &LayoutBox) -> i32 {
+    let placed = b.style.position != Position::Static;
+    b.style.z_index.filter(|_| placed).unwrap_or(0)
+}
+
+/// A lifted box and the boxes between it and its context that clip it.
+type Lifted<'a> = (&'a LayoutBox, Vec<&'a LayoutBox>);
+
+fn gather<'a>(b: &'a LayoutBox, clips: &mut Vec<&'a LayoutBox>, found: &mut Vec<Lifted<'a>>) {
+    for child in &b.children {
+        if lifted(child) {
+            found.push((child, clips.clone()));
+        }
+        if context(child) || child.style.clipped_away {
+            continue;
+        }
+        let clipping = child.style.clips || child.style.clips_x;
+        if clipping {
+            clips.push(child);
+        }
+        gather(child, clips, found);
+        if clipping {
+            clips.pop();
+        }
+    }
 }
 
 fn push_rect(list: &mut Vec<DisplayItem>, rect: Rect, color: Color) {
@@ -169,33 +213,15 @@ impl Painter<'_> {
         });
     }
 
-    /// Whether negative `z-index` boxes inside `b` stay above its background.
-    /// Boxes that clip count, so that what is under them stays clipped.
-    fn holds(&self, b: &LayoutBox) -> bool {
-        let s = &b.style;
-        let placed = match s.position {
-            Position::Fixed | Position::Sticky => true,
-            Position::Static => false,
-            _ => s.z_index.is_some(),
-        };
-        placed
-            || self.root.is_some_and(|root| core::ptr::eq(root, b))
-            || s.opacity < 255
-            || s.stacks
-            || s.effects.as_ref().is_some_and(|e| e.layered())
-            || s.mask.is_some()
-            || s.clips
-            || s.clips_x
-    }
-
-    /// The negative `z-index` boxes that `b` stacks, its own and those
-    /// further down.
-    fn below(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
-        for child in b.paint_order() {
-            if negative(child) {
-                self.tree(list, child);
-            } else if !self.holds(child) && !child.style.clipped_away {
-                self.below(list, child);
+    fn lifted(&self, list: &mut Vec<DisplayItem>, found: &[Lifted<'_>]) {
+        for (b, clips) in found {
+            let mut open = 0;
+            for clip in clips {
+                open += usize::from(push_clip(list, clip));
+            }
+            self.tree(list, b);
+            for _ in 0..open {
+                list.push(DisplayItem::ClipEnd);
             }
         }
     }
@@ -227,9 +253,15 @@ impl Painter<'_> {
             }
             self.own(list, b);
         }
-        if self.holds(b) {
+        let mut found = Vec::new();
+        if context(b) || self.root.is_some_and(|root| core::ptr::eq(root, b)) {
+            gather(b, &mut Vec::new(), &mut found);
+            found.sort_by_key(|(c, _)| (level(c), c.style.position == Position::Sticky, c.order));
+        }
+        let above = found.split_off(found.partition_point(|(c, _)| level(c) < 0));
+        if !found.is_empty() {
             let clip = push_clip(list, b);
-            self.below(list, b);
+            self.lifted(list, &found);
             if clip {
                 list.push(DisplayItem::ClipEnd);
             }
@@ -242,10 +274,11 @@ impl Painter<'_> {
         if floats_within(b) {
             self.around_floats(list, b);
         } else {
-            for child in b.paint_order().into_iter().filter(|c| !negative(c)) {
+            for child in b.children.iter().filter(|c| !lifted(c)) {
                 self.tree(list, child);
             }
         }
+        self.lifted(list, &above);
         let open = usize::from(clip) + usize::from(mask.is_some());
         for _ in 0..open + usize::from(alpha < 255) {
             list.push(DisplayItem::ClipEnd);
@@ -257,14 +290,6 @@ impl Painter<'_> {
     fn around_floats(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
         let mut found = Found::default();
         found.walk(b);
-        let level = |c: &&LayoutBox| {
-            let sticky = c.style.position == Position::Sticky;
-            (c.style.z_index.unwrap_or(0), sticky)
-        };
-        found.positioned.sort_by_key(level);
-        let first = found.positioned.partition_point(|c| level(c).0 < 0);
-        // Those before were painted by their stacking context.
-        let above = &found.positioned[first..];
         for (child, plain) in &found.flow {
             if *plain && child.style.visible {
                 self.own(list, child);
@@ -279,9 +304,6 @@ impl Painter<'_> {
             } else if child.style.visible {
                 self.content(list, child);
             }
-        }
-        for child in above {
-            self.tree(list, child);
         }
     }
 
@@ -608,14 +630,13 @@ struct Found<'a> {
     /// In tree order, and whether each is [`plain`].
     flow: Vec<(&'a LayoutBox, bool)>,
     floats: Vec<&'a LayoutBox>,
-    positioned: Vec<&'a LayoutBox>,
 }
 
 impl<'a> Found<'a> {
     fn walk(&mut self, b: &'a LayoutBox) {
         for child in &b.children {
-            if child.style.position != Position::Static {
-                self.positioned.push(child);
+            if lifted(child) {
+                continue;
             } else if child.style.float.is_some() {
                 self.floats.push(child);
             } else {
