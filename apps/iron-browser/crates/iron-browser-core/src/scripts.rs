@@ -12,6 +12,7 @@
 
 use crate::browser::{self, Fetched, Loader, Post, Prefetched, document_base};
 use crate::page_dom::{self as dom, View};
+use crate::scrollers::Offsets;
 use crate::websocket;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -36,6 +37,8 @@ pub struct Asked {
     pub submit: Option<NodeId>,
     /// `scrollTo()`: the new top of the window.
     pub scroll: Option<i32>,
+    /// `scrollTop =` on a box: where all of them are now.
+    pub boxes: Option<Offsets>,
 }
 
 /// What running a page's scripts produced.
@@ -68,6 +71,8 @@ pub enum Input<'a> {
     Event(NodeId, &'a str, &'a str),
     /// The window scrolled (`false`) or changed its size (`true`).
     View(View, bool),
+    /// The user scrolled the box of a node; where all of them are.
+    Boxes(&'a Offsets, NodeId),
 }
 
 /// Hands `input` to the page and lets it do what follows from it.
@@ -96,6 +101,15 @@ pub fn fire(
             ];
             let go = call(engine, "$iron_fire", args, &mut fired.errors);
             fired.prevented = matches!(go, Value::Bool(false));
+        }
+        Input::Boxes(offsets, target) => {
+            dom::set_boxes(engine, offsets);
+            let args = vec![
+                dom::element_object(engine, target),
+                Value::str("scroll"),
+                Value::str(""),
+            ];
+            call(engine, "$iron_fire", args, &mut fired.errors);
         }
         Input::View(view, resized) => {
             dom::set_view(engine, view);
@@ -187,6 +201,7 @@ fn take_asked(engine: &mut Engine) -> Asked {
         pushed,
         submit: dom::node_of(engine, &submit),
         scroll: dom::take_scroll(engine),
+        boxes: dom::take_boxes(engine),
     }
 }
 
