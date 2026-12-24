@@ -82,6 +82,7 @@ struct Geometry {
     laid: Option<Laid>,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 struct Laid {
     height: i32,
     /// Border and padding boxes by node, in document coordinates.
@@ -1604,19 +1605,61 @@ fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
     }
     host.layouts += 1;
     let (dom, styles) = make_styles(host, None)?;
+    // The boxes stay if nothing they come from changed.
+    let laid = host
+        .geometry
+        .take()
+        .filter(|g| (g.of.1, g.of.2) == (of.1, of.2) && same_boxes(g, &dom, &styles))
+        .and_then(|g| g.laid);
+    let kept = laid.is_some();
+    host.layouts -= usize::from(kept);
     host.geometry = Some(Geometry {
         of,
         dom,
         styles,
         sheets: host.sheet_changes,
-        laid: None,
+        laid,
     });
+    #[cfg(test)]
+    if kept {
+        let kept = host.geometry.as_mut()?.laid.take();
+        lay_out(host);
+        assert!(kept == host.geometry.as_ref()?.laid, "kept boxes are stale");
+    }
     // shortcut: later styles go by the container sizes of the last layout, as
     // scripts mostly read what does not depend on them.
     if host.containers.is_empty() && host.geometry.as_ref()?.styles.uses_containers() {
         lay_out(host);
     }
     host.geometry.as_mut()
+}
+
+/// Whether `dom` with `styles` lays out as what `old` holds.
+fn same_boxes(old: &Geometry, dom: &Document, styles: &StyleMap) -> bool {
+    // Selectors read these and layout does not: the styles say what came of it.
+    let unread = |name: &str| {
+        matches!(name, "class" | "style" | "id" | "role")
+            || name.starts_with("data-")
+            || name.starts_with("aria-")
+    };
+    let same_kind = |a: &NodeKind, b: &NodeKind| match (a, b) {
+        (NodeKind::Element(a), NodeKind::Element(b)) => {
+            let read = |e: &'_ iron_dom::ElementData| {
+                let all = e.attributes.iter().filter(|a| !unread(&a.name));
+                all.map(|a| (a.name.clone(), a.value.clone())).collect()
+            };
+            let (x, y): (Vec<_>, Vec<_>) = (read(a), read(b));
+            a.tag == b.tag && a.namespace == b.namespace && x == y
+        }
+        (a, b) => a == b,
+    };
+    old.dom.quirks == dom.quirks
+        && dom.descendants(Document::ROOT).into_iter().all(|n| {
+            n.0 < old.dom.len()
+                && old.dom.children(n) == dom.children(n)
+                && same_kind(&old.dom.node(n).kind, &dom.node(n).kind)
+                && old.styles.same_layout(styles, n)
+        })
 }
 
 /// The document as it is shown, with the styles of all or of one element.
