@@ -1399,9 +1399,10 @@ fn text_decoration_details_and_shadow_reach_the_text() {
 fn balanced_text_evens_out_its_lines() {
     let text = "<div>aaaa bbbb cccc dddd eeee</div>";
     let second = |css: &str| {
-        pieces(&format!("<style>{css}</style>{text}"), 200)[1]
+        pieces(&format!("<style>{css}</style>{text}"), 260)[1]
             .2
-            .len()
+            .clone()
     };
-    assert!(second("div { text-wrap: balance }") > second(""));
+    assert_eq!(second(""), "eeee");
+    assert_eq!(second("div { text-wrap: balance }"), "dddd eeee");
 }
