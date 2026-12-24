@@ -352,17 +352,21 @@ fn to_spliced(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn with(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let mut values = list_of(engine, &this)?;
+    let length = length_of(engine, &this)?;
     let at = integer(engine, args, 0, 0.0)?;
-    let at = if at < 0.0 {
-        at + values.len() as f64
-    } else {
-        at
-    };
-    if !(0.0..values.len() as f64).contains(&at) {
+    let at = if at < 0.0 { at + length as f64 } else { at };
+    if !(0.0..length as f64).contains(&at) {
         return fail("RangeError: Invalid index");
     }
-    values[at as usize] = argument(args, 1);
+    // The replaced element is never read.
+    let mut values = Vec::new();
+    for index in 0..length {
+        values.push(if index == at as usize {
+            argument(args, 1)
+        } else {
+            item(engine, &this, index)?
+        });
+    }
     Ok(make_array(engine, values))
 }
 

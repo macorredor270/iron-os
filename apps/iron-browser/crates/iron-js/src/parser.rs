@@ -35,9 +35,21 @@ pub fn parse(src: &str) -> Result<Program, JsError> {
 
 /// Direct `eval` code: the class around it may declare its private names and
 /// allow its `super(…)`.
-pub(crate) fn parse_eval(src: &str) -> Result<Program, JsError> {
+/// What the code around a direct `eval` lets its source say.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EvalContext {
+    pub new_target: bool,
+    pub super_property: bool,
+    pub super_call: bool,
+    pub field: bool,
+}
+
+pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
-    parser.super_call = true;
+    parser.new_target = context.new_target;
+    parser.super_property = context.super_property;
+    parser.super_call = context.super_call;
+    parser.field_value = context.field;
     parser.parse_program()
 }
 
@@ -56,6 +68,9 @@ pub struct Parser {
     private_uses: Vec<String>,
     /// Whether `super(…)` is allowed: in a derived constructor and its arrows.
     super_call: bool,
+    /// Whether `super.x` and `new.target` are allowed here.
+    super_property: bool,
+    new_target: bool,
     /// Set by any `await`. A module that has one is evaluated as asynchronous.
     // shortcut: an `await` inside a function counts too, which only lets later
     // siblings not queue behind that module; track function depth if it matters.
@@ -108,6 +123,8 @@ impl Parser {
             field_value: false,
             private_uses: Vec::new(),
             super_call: false,
+            super_property: false,
+            new_target: false,
             saw_await: false,
             functions: 0,
             loops: 0,
@@ -1188,12 +1205,14 @@ impl Parser {
                 self.bump();
                 self.expect_punct(Punct::LBrace)?;
                 let mut body = Vec::new();
+                let context = self.enter_function(true);
                 while !self.eat_punct(Punct::RBrace) {
                     if self.peek().is_eof() {
                         return Err(self.error("unterminated static block"));
                     }
                     body.push(self.parse_statement()?);
                 }
+                self.leave_function(context);
                 members.push(class_initialiser(true, PropKey::Ident(String::new()), body));
                 continue;
             }
@@ -1264,9 +1283,11 @@ impl Parser {
             {
                 let value = if self.eat_punct(Punct::Assign) {
                     let outer = core::mem::replace(&mut self.field_value, true);
-                    let value = self.parse_assignment()?;
+                    let context = self.enter_function(true);
+                    let value = self.parse_assignment();
+                    self.leave_function(context);
                     self.field_value = outer;
-                    value
+                    value?
                 } else {
                     Expr::Ident(String::from("undefined"))
                 };
@@ -1372,6 +1393,19 @@ impl Parser {
         self.tokens[start].span.start..self.tokens[end].span.end
     }
 
+    /// A function that is not an arrow has its own `super` and `new.target`.
+    fn enter_function(&mut self, method: bool) -> (bool, bool, bool) {
+        (
+            core::mem::replace(&mut self.super_call, false),
+            core::mem::replace(&mut self.super_property, method),
+            core::mem::replace(&mut self.new_target, true),
+        )
+    }
+
+    fn leave_function(&mut self, outer: (bool, bool, bool)) {
+        (self.super_call, self.super_property, self.new_target) = outer;
+    }
+
     fn parse_function_decl(&mut self, is_async: bool) -> Result<Function, JsError> {
         let start = self.pos - usize::from(is_async);
         self.expect_kw(Keyword::Function)?;
@@ -1384,9 +1418,9 @@ impl Parser {
             return Err(self.error("a function declaration needs a name"));
         };
         self.check_name(&name, true)?;
-        let outer = core::mem::replace(&mut self.super_call, false);
+        let outer = self.enter_function(false);
         let parts = self.function_parts(is_generator, is_async);
-        self.super_call = outer;
+        self.leave_function(outer);
         let (params, body) = parts?;
         Ok(Function {
             span: self.span_from(start),
@@ -1413,9 +1447,9 @@ impl Parser {
         if let Some(name) = &name {
             self.check_name(name, true)?;
         }
-        let outer = core::mem::replace(&mut self.super_call, false);
+        let outer = self.enter_function(false);
         let parts = self.function_parts(is_generator, is_async);
-        self.super_call = outer;
+        self.leave_function(outer);
         let (params, body) = parts?;
         Ok(Function {
             span: self.span_from(start),
@@ -1435,7 +1469,12 @@ impl Parser {
     ) -> Result<Function, JsError> {
         let start = self.member;
         self.functions += 1;
-        let (params, body) = self.function_parts(is_generator, is_async)?;
+        let call = self.super_call;
+        let outer = self.enter_function(true);
+        self.super_call = call;
+        let parts = self.function_parts(is_generator, is_async);
+        self.leave_function(outer);
+        let (params, body) = parts?;
         self.check_params(&params, &body, true)?;
         Ok(Function {
             span: self.span_from(start),
@@ -2072,6 +2111,9 @@ impl Parser {
                 if self.at_punct(Punct::LParen) && !self.super_call {
                     return Err(self.error("`super()` outside a derived constructor"));
                 }
+                if !self.at_punct(Punct::LParen) && !self.super_property {
+                    return Err(self.error("`super` outside a method"));
+                }
                 Ok(Expr::Super)
             }
             TokenKind::Keyword(Keyword::True) => {
@@ -2167,6 +2209,9 @@ impl Parser {
         if self.eat_punct(Punct::Dot) {
             if self.expect_property_name()? != "target" {
                 return Err(self.error("expected `new.target`"));
+            }
+            if !self.new_target {
+                return Err(self.error("`new.target` outside a function"));
             }
             return Ok(Expr::NewTarget);
         }

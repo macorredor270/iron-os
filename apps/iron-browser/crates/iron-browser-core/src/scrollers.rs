@@ -97,7 +97,12 @@ pub fn around(
 /// Every scrolling box, the topmost and innermost first.
 pub fn all(layout: &Layout, offsets: &Offsets) -> Vec<Scroller> {
     fn walk(b: &LayoutBox, clip: Option<Rect>, offsets: &Offsets, out: &mut Vec<Scroller>) {
-        out.extend(scroller(b, clip, offsets));
+        // What cannot be seen has no bar and takes no wheel; a hidden box may
+        // still hold visible ones, a transparent one may not.
+        if b.style.opacity == 0 || b.style.clipped_away {
+            return;
+        }
+        out.extend(scroller(b, clip, offsets).filter(|_| b.style.visible));
         let inner = if b.style.clips {
             let pad = b.padding_box();
             Some(clip.map_or(pad, |c| cut(c, pad)))
