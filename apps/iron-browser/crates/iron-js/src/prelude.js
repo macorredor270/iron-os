@@ -16,6 +16,33 @@
     return value;
   }
 
+  // ---------------------------------------------------------------- sections
+  // Parts in `prelude/` that are compiled when one of their names is used.
+  var section = global['@@section'], compile = eval, loaded = [];
+  delete global['@@section'];
+  function lazily(index, places, extra) {
+    function load() {
+      if (loaded[index]) return false;
+      loaded[index] = true;
+      // Helpers are looked up here: some are declared further down.
+      compile(section(index))(Object.assign(
+        { add, object, callable, record, step, close }, extra));
+      return true;
+    }
+    places.forEach(function (place) {
+      place[1].forEach(function (key) {
+        var get = function () { if (load()) return this[key] };
+        // Marked, so that describing the property loads it first.
+        section(get);
+        Object.defineProperty(place[0], key, {
+          configurable: true,
+          get,
+          set(value) { load(); this[key] = value },
+        });
+      });
+    });
+  }
+
   // ------------------------------------------------------------------ errors
   function AggregateError(errors, message, options) {
     var error = Reflect.construct(Error, [message, options], new.target || AggregateError);
@@ -167,145 +194,9 @@
   tag(FinalizationRegistry.prototype, 'FinalizationRegistry');
 
   // ---------------------------------------------------------------- promises
-  // The combinators, for any constructor. Strict: `this` is the constructor.
-  (function () {
-    'use strict';
-    var Base = Promise, apply = Reflect.apply, resolved = Promise.resolve,
-      rejected = Promise.reject, keysOf = Reflect.ownKeys,
-      describe = Object.getOwnPropertyDescriptor;
-    function capability(C) {
-      var resolve, reject;
-      var promise = new C((yes, no) => {
-        if (resolve !== undefined || reject !== undefined) {
-          throw new TypeError('the executor was already called');
-        }
-        resolve = yes;
-        reject = no;
-      });
-      callable(resolve);
-      callable(reject);
-      return { promise, resolve, reject };
-    }
-    function combine(C, run) {
-      var made = capability(C), reject = made.reject;
-      try { run(made, callable(C.resolve)) } catch (error) { reject(error) }
-      return made.promise;
-    }
-    // Waits for every value; `handlers` says what each outcome does.
-    function gather(C, resolve, items, made, shape, handlers) {
-      var values = [], left = 1, index = 0;
-      function finish() { if (--left === 0) handlers.end(shape(values), made) }
-      for (const value of items) {
-        const i = index++;
-        values[i] = undefined;
-        const next = apply(resolve, C, [value]);
-        let called = false;
-        const store = (result) => {
-          if (called) return;
-          called = true;
-          values[i] = result;
-          finish();
-        };
-        const once = () => (result) => store(result);
-        left++;
-        next.then(handlers.good(once(), made), handlers.bad(once(), made));
-      }
-      finish();
-    }
-    var done = (values, made) => { var resolve = made.resolve; resolve(values) };
-    var all = { good: (store) => store, bad: (store, made) => made.reject, end: done };
-    var settled = {
-      good: (store) => (value) => store({ status: 'fulfilled', value }),
-      bad: (store) => (reason) => store({ status: 'rejected', reason }),
-      end: done,
-    };
-    // `allSettled` hands one element both outcomes: the first one counts.
-    var any = {
-      good: (store, made) => made.resolve,
-      bad: (store) => store,
-      end: (errors, made) => {
-        var reject = made.reject;
-        reject(new AggregateError(errors, 'All promises were rejected'));
-      },
-    };
-    var same = (values) => values;
-    function keyed(C, source, handlers) {
-      return combine(C, function (made, resolve) {
-        object(source);
-        var keys = [], items = [];
-        for (const key of keysOf(source)) {
-          const found = describe(source, key);
-          if (found && found.enumerable) {
-            keys.push(key);
-            items.push(source[key]);
-          }
-        }
-        gather(C, resolve, items, made, (values) => {
-          var out = Object.create(null);
-          for (var i = 0; i < keys.length; i++) out[keys[i]] = values[i];
-          return out;
-        }, handlers);
-      });
-    }
-    add(Promise, {
-      all(items) {
-        var C = this;
-        return combine(C, (made, resolve) => gather(C, resolve, items, made, same, all));
-      },
-      allSettled(items) {
-        var C = this;
-        return combine(C, (made, resolve) => gather(C, resolve, items, made, same, settled));
-      },
-      any(items) {
-        var C = this;
-        return combine(C, (made, resolve) => gather(C, resolve, items, made, same, any));
-      },
-      race(items) {
-        var C = this;
-        return combine(C, (made, resolve) => {
-          for (const value of items) {
-            apply(resolve, C, [value]).then(made.resolve, made.reject);
-          }
-        });
-      },
-      allKeyed(promises) { return keyed(this, promises, all) },
-      allSettledKeyed(promises) { return keyed(this, promises, settled) },
-      resolve(value) {
-        object(this);
-        var isObject = value !== null && typeof value === 'object';
-        if (this === Base && !(isObject && value instanceof Base && value.constructor !== Base)) {
-          return apply(resolved, this, [value]);
-        }
-        if (isObject && value instanceof Base && value.constructor === this) return value;
-        var made = capability(this), resolve = made.resolve;
-        resolve(value);
-        return made.promise;
-      },
-      reject(reason) {
-        if (this === Base) return apply(rejected, this, [reason]);
-        var made = capability(this), reject = made.reject;
-        reject(reason);
-        return made.promise;
-      },
-      try(callback, ...args) {
-        var made = capability(object(this)), resolve = made.resolve, reject = made.reject;
-        try { resolve(callback(...args)) } catch (error) { reject(error) }
-        return made.promise;
-      },
-      withResolvers() { return capability(this) },
-    });
-    add(Promise.prototype, {
-      finally(done) {
-        var C = object(this).constructor;
-        C = C === undefined ? Base : object(C)[Symbol.species];
-        if (C === undefined || C === null) C = Base;
-        if (typeof done !== 'function') return this.then(done, done);
-        return this.then(
-          (value) => C.resolve(done()).then(() => value),
-          (reason) => C.resolve(done()).then(() => { throw reason }));
-      },
-    });
-  })();
+  lazily(0, [[Promise, ['all', 'allSettled', 'any', 'race', 'allKeyed', 'allSettledKeyed',
+    'resolve', 'reject', 'try', 'withResolvers']], [Promise.prototype, ['finally']]],
+    { resolved: Promise.resolve, rejected: Promise.reject });
 
   // ------------------------------------------------------------- collections
   add(Map, {
@@ -338,104 +229,13 @@
     },
   });
   // The set operations, over `GetSetRecord` and the real methods of `Set`.
-  // Its own scope: `each`, `copy` and `count` are common names.
-  (function () {
-  var SetBase = Set, inSet = Set.prototype.has, addTo = Set.prototype.add,
-    dropFrom = Set.prototype.delete, valuesOf = Set.prototype.values,
-    nextOf = Object.getPrototypeOf(new Set().values()).next,
-    sizeOf = Object.getOwnPropertyDescriptor(Set.prototype, 'size');
-  function count(set) { return sizeOf && sizeOf.get ? sizeOf.get.call(set) : set.size }
-  function other(set, like) {
-    inSet.call(set);
-    object(like);
-    var size = +like.size;
-    if (size !== size) throw new TypeError('size is not a number');
-    size = Math.trunc(size);
-    if (size < 0) throw new RangeError('size is negative');
-    var has = like.has;
-    if (typeof has !== 'function') throw new TypeError('has is not a function');
-    var keys = like.keys;
-    if (typeof keys !== 'function') throw new TypeError('keys is not a function');
-    return { like, size, has, keys };
-  }
-  // Calls `visit` for each value of `set` until it answers false.
-  function each(set, visit) {
-    var it = valuesOf.call(set), item;
-    while (!(item = nextOf.call(it)).done) if (visit(item.value) === false) return false;
-    return true;
-  }
-  function eachKey(rec, visit) {
-    var keys = record(rec.keys.call(rec.like)), item;
-    while ((item = step(keys))) {
-      if (visit(item.value) === false) {
-        close(keys.it);
-        return false;
-      }
-    }
-    return true;
-  }
-  function copy(set) {
-    var out = new SetBase();
-    each(set, function (value) { addTo.call(out, value) });
-    return out;
-  }
-  add(Set.prototype, {
-    union(like) {
-      var rec = other(this, like), keys = record(rec.keys.call(rec.like)), item;
-      var out = copy(this);
-      while ((item = step(keys))) addTo.call(out, item.value);
-      return out;
-    },
-    intersection(like) {
-      var rec = other(this, like), self = this, out = new SetBase();
-      if (count(this) <= rec.size) {
-        each(this, function (value) {
-          if (rec.has.call(rec.like, value)) addTo.call(out, value);
-        });
-      } else {
-        eachKey(rec, function (value) { if (inSet.call(self, value)) addTo.call(out, value) });
-      }
-      return out;
-    },
-    difference(like) {
-      var rec = other(this, like), out = copy(this);
-      if (count(this) <= rec.size) {
-        each(this, function (value) {
-          if (rec.has.call(rec.like, value)) dropFrom.call(out, value);
-        });
-      } else {
-        eachKey(rec, function (value) { dropFrom.call(out, value) });
-      }
-      return out;
-    },
-    symmetricDifference(like) {
-      var rec = other(this, like), self = this, keys = record(rec.keys.call(rec.like)), item;
-      var out = copy(this);
-      while ((item = step(keys))) {
-        if (inSet.call(self, item.value)) dropFrom.call(out, item.value);
-        else addTo.call(out, item.value);
-      }
-      return out;
-    },
-    isSubsetOf(like) {
-      var rec = other(this, like);
-      return count(this) <= rec.size &&
-        each(this, function (value) { return !!rec.has.call(rec.like, value) });
-    },
-    isSupersetOf(like) {
-      var rec = other(this, like), self = this;
-      return count(this) >= rec.size &&
-        eachKey(rec, function (value) { return inSet.call(self, value) });
-    },
-    isDisjointFrom(like) {
-      var rec = other(this, like), self = this;
-      if (count(this) <= rec.size) {
-        return each(this, function (value) { return !rec.has.call(rec.like, value) });
-      }
-      return eachKey(rec, function (value) { return !inSet.call(self, value) });
-    },
+  lazily(1, [[Set.prototype, ['union', 'intersection', 'difference', 'symmetricDifference',
+    'isSubsetOf', 'isSupersetOf', 'isDisjointFrom']]], {
+    SetBase: Set, inSet: Set.prototype.has, addTo: Set.prototype.add,
+    dropFrom: Set.prototype.delete, valuesOf: Set.prototype.values,
+    nextOf: Object.getPrototypeOf(new Set().values()).next,
+    sizeOf: Object.getOwnPropertyDescriptor(Set.prototype, 'size'),
   });
-  })();
   add(Array, {
     async fromAsync(items, callback, self) {
       var out = [], index = 0;
@@ -582,89 +382,7 @@
     }
     return false;
   }
-  // `chunks`, `windows`, `includes` and `join`.
-  function length(value) {
-    if (typeof value !== 'number') throw new TypeError('the size must be a number');
-    if (value !== Math.trunc(value) || Math.abs(value) === Infinity) {
-      throw new TypeError('the size must be an integer');
-    }
-    if (value < 1 || value > 4294967295) {
-      throw new RangeError(value + ' is not a size');
-    }
-    return value;
-  }
-  function* chunked(rec, size) {
-    var chunk = [];
-    for (var item; (item = step(rec));) {
-      chunk.push(item.value);
-      if (chunk.length === size) {
-        yield* emit(chunk, rec.it);
-        chunk = [];
-      }
-    }
-    if (chunk.length) yield chunk;
-  }
-  function* windowed(rec, options) {
-    var held = [], full = false;
-    for (var item; (item = step(rec));) {
-      held.push(item.value);
-      if (held.length > options.size) held.shift();
-      if (held.length === options.size) {
-        full = true;
-        yield* emit(held.slice(), rec.it);
-      }
-    }
-    if (!full && options.partial && held.length) yield held;
-  }
-  // Strict, so that a `null` receiver is not the global object.
-  (function () { 'use strict'; add(prototype, {
-    chunks(size) { return adapt(this, chunked, length, size) },
-    windows(size, undersized = undefined) {
-      return adapt(this, windowed, function () {
-        length(size);
-        if (undersized !== undefined && undersized !== 'only-full' &&
-            undersized !== 'allow-partial') {
-          throw new TypeError('undersized must be "only-full" or "allow-partial"');
-        }
-        return { size, partial: undersized === 'allow-partial' };
-      });
-    },
-    includes(wanted, skipped = undefined) {
-      var it = object(this);
-      var left = guard(it, function () {
-        if (skipped === undefined) return 0;
-        if (typeof skipped !== 'number' ||
-            (skipped !== Math.trunc(skipped) && Math.abs(skipped) !== Infinity)) {
-          throw new TypeError('skippedElements must be an integer');
-        }
-        if (skipped < 0 || (skipped > Number.MAX_SAFE_INTEGER && skipped !== Infinity)) {
-          throw new RangeError('skippedElements is out of range');
-        }
-        return skipped;
-      });
-      var rec = record(it);
-      for (var item; (item = step(rec));) {
-        var value = item.value;
-        if (left > 0) left--;
-        else if (value === wanted || (value !== value && wanted !== wanted)) {
-          close(it);
-          return true;
-        }
-      }
-      return false;
-    },
-    join(separator = undefined) {
-      var it = object(this);
-      var between = guard(it, () => separator === undefined ? ',' : `${separator}`);
-      var rec = record(it), out = '';
-      for (var index = 0, item; (item = step(rec)); index++) {
-        if (index) out += between;
-        var value = item.value;
-        if (value !== undefined && value !== null) out += guard(it, () => `${value}`);
-      }
-      return out;
-    },
-  }); })();
+  lazily(2, [[prototype, ['chunks', 'windows', 'includes', 'join']]], { prototype, adapt, guard, emit });
   Iterator.prototype = prototype;
   add(prototype, {
     constructor: Iterator,
@@ -721,136 +439,7 @@
       return end == null ? { value: undefined, done: true } : end.call(it);
     },
   });
-  // `zip` and `zipKeyed`. Strict, as above.
-  (function () {
-    'use strict';
-    // Closes in reverse order; the first error wins.
-    function closeAll(open) {
-      var failed = false, error;
-      for (var i = open.length - 1; i >= 0; i--) {
-        if (!open[i]) continue;
-        try { close(open[i]) } catch (thrown) {
-          if (!failed) error = thrown;
-          failed = true;
-        }
-      }
-      if (failed) throw error;
-    }
-    function quietly(open) { try { closeAll(open) } catch (ignored) {} }
-    function choose(options) {
-      if (options !== undefined) object(options);
-      var mode = options === undefined ? undefined : options.mode;
-      if (mode === undefined) mode = 'shortest';
-      if (mode !== 'shortest' && mode !== 'longest' && mode !== 'strict') {
-        throw new TypeError('mode must be "shortest", "longest" or "strict"');
-      }
-      var padding;
-      if (mode === 'longest' && options !== undefined) {
-        padding = options.padding;
-        if (padding !== undefined) object(padding);
-      }
-      return { mode, padding };
-    }
-    function zipped(recs, mode, padding, shape) {
-      var count = recs.length, open = recs.map((rec) => rec.it), left = count;
-      function fail(error) { quietly(open); throw error }
-      function body() {
-        return (function* () {
-          while (count) {
-            var results = [];
-            for (var i = 0; i < count; i++) {
-              if (!open[i]) { results.push(padding[i]); continue }
-              var item;
-              try { item = step(recs[i]) } catch (error) { open[i] = null; fail(error) }
-              if (item) { results.push(item.value); continue }
-              open[i] = null;
-              left--;
-              if (mode === 'shortest') return closeAll(open);
-              if (mode === 'strict') {
-                if (i !== 0) fail(new TypeError('the iterators differ in length'));
-                for (var k = 1; k < count; k++) {
-                  var other;
-                  try { other = step(recs[k]) } catch (error) { open[k] = null; fail(error) }
-                  if (other) fail(new TypeError('the iterators differ in length'));
-                  open[k] = null;
-                }
-                return;
-              }
-              if (!left) return;
-              results.push(padding[i]);
-            }
-            var resumed = false;
-            try {
-              yield shape(results);
-              resumed = true;
-            } finally {
-              if (!resumed) closeAll(open);
-            }
-          }
-        })();
-      }
-      return helper(body(), { return() { closeAll(open); return {} } });
-    }
-    add(Iterator, {
-      zip(iterables, options = undefined) {
-        object(iterables);
-        var chosen = choose(options), recs = [], its = [];
-        var input = record(callable(iterables[Symbol.iterator]).call(iterables));
-        for (;;) {
-          var item;
-          try { item = step(input) } catch (error) { quietly(its); throw error }
-          if (!item) break;
-          try {
-            var rec = flattenable(item.value, false);
-          } catch (error) { quietly([input.it, ...its]); throw error }
-          recs.push(rec);
-          its.push(rec.it);
-        }
-        var padding = [];
-        if (chosen.padding !== undefined) {
-          try {
-            var pad = record(callable(chosen.padding[Symbol.iterator]).call(chosen.padding));
-            var more = true;
-            for (var i = 0; i < recs.length; i++) {
-              var value = undefined;
-              if (more) {
-                var next = step(pad);
-                if (next) value = next.value;
-                else more = false;
-              }
-              padding.push(value);
-            }
-            if (more) close(pad.it);
-          } catch (error) { quietly(its); throw error }
-        }
-        return zipped(recs, chosen.mode, padding, (results) => results);
-      },
-      zipKeyed(iterables, options = undefined) {
-        object(iterables);
-        var chosen = choose(options), recs = [], its = [], keys = [], padding = [];
-        try {
-          for (const key of Reflect.ownKeys(iterables)) {
-            const found = Object.getOwnPropertyDescriptor(iterables, key);
-            if (!found || !found.enumerable) continue;
-            const value = iterables[key];
-            if (value === undefined) continue;
-            const rec = flattenable(value, false);
-            keys.push(key);
-            recs.push(rec);
-            its.push(rec.it);
-          }
-          if (chosen.padding !== undefined) {
-            for (const key of keys) padding.push(chosen.padding[key]);
-          }
-        } catch (error) { quietly(its); throw error }
-        return zipped(recs, chosen.mode, padding, (results) => {
-          var out = Object.create(null);
-          for (var i = 0; i < keys.length; i++) out[keys[i]] = results[i];
-          return out;
-        });
-      },
-    });
-  })();
+  lazily(3, [[Iterator, ['zip', 'zipKeyed']]], { flattenable, helper });
   add(Iterator, {
     from(source) {
       var rec = flattenable(source, true);
@@ -924,6 +513,221 @@
   });
 
 
+  // ----------------------------------------------------------------- regexps
+  // The protocol methods as the specification writes them, so that pages can
+  // watch and replace each step; an untouched RegExp takes the native path.
+  (function () {
+    'use strict';
+    var proto = RegExp.prototype, apply = Reflect.apply;
+    var exec = proto.exec, test = proto.test, plain = proto.$plain;
+    var match = proto[Symbol.match], replace = proto[Symbol.replace];
+    var search = proto[Symbol.search], split = proto[Symbol.split];
+    delete proto.$plain;
+
+    function object(value) {
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+        throw new TypeError(String(value) + ' is not an object');
+      }
+      return value;
+    }
+    function untouched(rx) { return plain(rx) && rx.exec === exec }
+    function length(value) {
+      var number = Math.trunc(+value);
+      return number > 0 ? Math.min(number, Number.MAX_SAFE_INTEGER) : 0;
+    }
+    function past(text, index, unicode) {
+      return unicode && text.codePointAt(index) > 0xffff ? index + 2 : index + 1;
+    }
+    function run(rx, text) {
+      var own = rx.exec;
+      if (own === exec || typeof own !== 'function') return apply(exec, rx, [text]);
+      var result = apply(own, rx, [text]);
+      if (result !== null) object(result);
+      return result;
+    }
+    function unicodeIn(flags) { return flags.includes('u') || flags.includes('v') }
+    function species(rx) {
+      var made = rx.constructor;
+      if (made === undefined) return RegExp;
+      var kind = object(made)[Symbol.species];
+      return kind === undefined || kind === null ? RegExp : kind;
+    }
+    function substitute(matched, text, position, captures, groups, template) {
+      return template.replace(/\$([$&`']|\d\d?|<[^>]*>)/g, function (all, what) {
+        if (what === '$') return '$';
+        if (what === '&') return matched;
+        if (what === '`') return text.slice(0, position);
+        if (what === "'") return text.slice(position + matched.length);
+        if (what[0] === '<') {
+          if (groups === undefined) return all;
+          var named = groups[what.slice(1, -1)];
+          return named === undefined ? '' : `${named}`;
+        }
+        var number = +what, rest = '';
+        if (number > captures.length && what.length === 2) {
+          number = +what[0];
+          rest = what[1];
+        }
+        if (number < 1 || number > captures.length) return all;
+        var capture = captures[number - 1];
+        return (capture === undefined ? '' : capture) + rest;
+      });
+    }
+
+    var iterators = new WeakMap();
+    var iterator = Object.create(Object.getPrototypeOf(
+      Object.getPrototypeOf([][Symbol.iterator]())));
+    add(iterator, {
+      next() {
+        var state = iterators.get(object(this));
+        if (state === undefined) throw new TypeError('not a RegExp String Iterator');
+        if (state.done) return { value: undefined, done: true };
+        var found = run(state.rx, state.text);
+        if (found === null) {
+          state.done = true;
+          return { value: undefined, done: true };
+        }
+        if (!state.global) state.done = true;
+        else if (`${found[0]}` === '') {
+          state.rx.lastIndex = past(state.text, length(state.rx.lastIndex), state.unicode);
+        }
+        return { value: found, done: false };
+      },
+    });
+    tag(iterator, 'RegExp String Iterator');
+
+    var methods = {
+      get flags() {
+        var rx = object(this);
+        return (rx.hasIndices ? 'd' : '') + (rx.global ? 'g' : '') + (rx.ignoreCase ? 'i' : '') +
+          (rx.multiline ? 'm' : '') + (rx.dotAll ? 's' : '') + (rx.unicode ? 'u' : '') +
+          (rx.unicodeSets ? 'v' : '') + (rx.sticky ? 'y' : '');
+      },
+      test(string) {
+        var rx = object(this), text = `${string}`;
+        if (rx.exec === exec) return apply(test, rx, [text]);
+        return run(rx, text) !== null;
+      },
+      [Symbol.match](string) {
+        var rx = object(this), text = `${string}`;
+        if (untouched(rx)) return apply(match, rx, [text]);
+        var flags = `${rx.flags}`;
+        if (!flags.includes('g')) return run(rx, text);
+        var unicode = unicodeIn(flags), all = [];
+        rx.lastIndex = 0;
+        for (;;) {
+          var found = run(rx, text);
+          if (found === null) return all.length ? all : null;
+          var matched = `${found[0]}`;
+          all.push(matched);
+          if (matched === '') rx.lastIndex = past(text, length(rx.lastIndex), unicode);
+        }
+      },
+      [Symbol.matchAll](string) {
+        var rx = object(this), text = `${string}`, Kind = species(rx);
+        var flags = `${rx.flags}`;
+        var matcher = new Kind(rx, flags);
+        matcher.lastIndex = length(rx.lastIndex);
+        var made = Object.create(iterator);
+        iterators.set(made, {
+          rx: matcher, text, global: flags.includes('g'), unicode: unicodeIn(flags), done: false,
+        });
+        return made;
+      },
+      [Symbol.replace](string, value) {
+        var rx = object(this), text = `${string}`;
+        if (untouched(rx)) return apply(replace, rx, [text, value]);
+        var functional = typeof value === 'function';
+        if (!functional) value = `${value}`;
+        var flags = `${rx.flags}`, global = flags.includes('g'), unicode = unicodeIn(flags);
+        if (global) rx.lastIndex = 0;
+        var results = [];
+        for (;;) {
+          var found = run(rx, text);
+          if (found === null) break;
+          results.push(found);
+          if (!global) break;
+          if (`${found[0]}` === '') rx.lastIndex = past(text, length(rx.lastIndex), unicode);
+        }
+        var out = '', done = 0;
+        for (var i = 0; i < results.length; i++) {
+          var result = results[i];
+          var count = Math.max(length(result.length) - 1, 0);
+          var matched = `${result[0]}`;
+          var position = Math.max(Math.min(Math.trunc(+result.index) || 0, text.length), 0);
+          var captures = [];
+          for (var n = 1; n <= count; n++) {
+            var capture = result[n];
+            captures.push(capture === undefined ? undefined : `${capture}`);
+          }
+          var groups = result.groups, replacement;
+          if (functional) {
+            var args = [matched, ...captures, position, text];
+            if (groups !== undefined) args.push(groups);
+            replacement = `${apply(value, undefined, args)}`;
+          } else {
+            if (groups === null) throw new TypeError('groups is null');
+            if (groups !== undefined) groups = Object(groups);
+            replacement = substitute(matched, text, position, captures, groups, value);
+          }
+          if (position >= done) {
+            out += text.slice(done, position) + replacement;
+            done = position + matched.length;
+          }
+        }
+        return out + text.slice(done);
+      },
+      [Symbol.search](string) {
+        var rx = object(this), text = `${string}`;
+        if (untouched(rx)) return apply(search, rx, [text]);
+        var before = rx.lastIndex;
+        if (!Object.is(before, 0)) rx.lastIndex = 0;
+        var found = run(rx, text);
+        if (!Object.is(rx.lastIndex, before)) rx.lastIndex = before;
+        return found === null ? -1 : found.index;
+      },
+      [Symbol.split](string, limit) {
+        var rx = object(this), text = `${string}`;
+        if (untouched(rx) && !rx.sticky && rx.constructor === RegExp) {
+          return apply(split, rx, [text, limit]);
+        }
+        var Kind = species(rx), flags = `${rx.flags}`, unicode = unicodeIn(flags);
+        var splitter = new Kind(rx, flags.includes('y') ? flags : flags + 'y');
+        var parts = [];
+        var most = limit === undefined ? 0xffffffff : limit >>> 0;
+        if (most === 0) return parts;
+        var size = text.length;
+        if (size === 0) return run(splitter, text) !== null ? parts : [text];
+        var done = 0, at = 0;
+        while (at < size) {
+          splitter.lastIndex = at;
+          var found = run(splitter, text);
+          var end = found === null ? done : Math.min(length(splitter.lastIndex), size);
+          if (end === done) {
+            at = past(text, at, unicode);
+            continue;
+          }
+          parts.push(text.slice(done, at));
+          if (parts.length === most) return parts;
+          done = end;
+          var count = Math.max(length(found.length) - 1, 0);
+          for (var n = 1; n <= count; n++) {
+            parts.push(found[n]);
+            if (parts.length === most) return parts;
+          }
+          at = done;
+        }
+        parts.push(text.slice(done));
+        return parts;
+      },
+    };
+    Reflect.ownKeys(methods).forEach(function (name) {
+      var described = Object.getOwnPropertyDescriptor(methods, name);
+      described.enumerable = false;
+      Object.defineProperty(proto, name, described);
+    });
+  })();
+
   // ------------------------------------------------------------------ legacy
   add(Date.prototype, {
     getYear() { return this.getFullYear() - 1900 },
@@ -947,9 +751,7 @@
 
   // The engine answers these for the objects themselves; the accessors are
   // for those who look at the prototypes.
-  [[RegExp, 'source', 'flags', 'global', 'ignoreCase', 'multiline', 'sticky', 'unicode',
-    'dotAll', 'hasIndices', 'unicodeSets'],
-  [ArrayBuffer, 'byteLength'],
+  [[ArrayBuffer, 'byteLength'],
   [DataView, 'buffer', 'byteLength', 'byteOffset'],
   [Object.getPrototypeOf(Uint8Array), 'buffer', 'byteLength', 'byteOffset', 'length'],
   ].forEach(function ([kind, ...names]) {
