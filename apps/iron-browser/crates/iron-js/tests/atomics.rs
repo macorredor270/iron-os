@@ -89,3 +89,13 @@ fn run_jobs(source: &str) -> String {
     let value = engine.eval("out.join()").expect("out");
     value.to_js_string(engine.heap())
 }
+
+#[test]
+fn accessor_elements_run_when_copied_and_the_last_index_is_a_name() {
+    let out = run_jobs(
+        "var a = [0, 1, 2]; Object.defineProperty(a, '0', {get() { a.push(4); return 0 }});
+         var b = Object.assign([7], {'4294967295': 1});
+         var out = [a.with(1, 4).join(''), b.length, b['4294967295']];",
+    );
+    assert_eq!(out, "042,1,1");
+}
