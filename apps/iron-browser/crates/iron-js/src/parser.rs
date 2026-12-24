@@ -128,6 +128,8 @@ pub struct Parser {
     field_value: bool,
     /// Private names used and not yet found declared by a class around.
     private_uses: Vec<String>,
+    /// The private names of each class around the current token.
+    private_scopes: Vec<BTreeSet<String>>,
     /// Whether `super(…)` is allowed: in a derived constructor and its arrows.
     super_call: bool,
     /// Whether `super.x` and `new.target` are allowed here.
@@ -198,6 +200,7 @@ impl Parser {
             no_in: false,
             field_value: false,
             private_uses: Vec::new(),
+            private_scopes: Vec::new(),
             super_call: false,
             super_property: false,
             new_target: false,
@@ -1291,8 +1294,59 @@ impl Parser {
 
     // ------------------------------------------------------------------ classes
 
+    /// Gives a class body's private names that an enclosing class also has
+    /// keys of their own, before the body is parsed.
+    // shortcut: one key per class in the source, not per evaluation, and a
+    // shadowed name inside a template or a direct eval keeps the outer key.
+    fn shadow_private_names(&mut self) {
+        let mut depth = 0usize;
+        let mut declared = BTreeSet::new();
+        let mut end = self.pos;
+        while let Some(token) = self.tokens.get(end) {
+            match &token.kind {
+                TokenKind::Punct(Punct::LBrace) => depth += 1,
+                TokenKind::Punct(Punct::RBrace) if depth == 0 => break,
+                TokenKind::Punct(Punct::RBrace) => depth -= 1,
+                TokenKind::Ident(name)
+                    if depth == 0
+                        && name.starts_with("@@#")
+                        && !matches!(
+                            self.tokens[end - 1].kind,
+                            TokenKind::Punct(Punct::Dot | Punct::OptChain)
+                        ) =>
+                {
+                    declared.insert(name.clone());
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        let level = self.private_scopes.len();
+        let mut own = BTreeSet::new();
+        for name in declared {
+            if !self
+                .private_scopes
+                .iter()
+                .any(|outer| outer.contains(&name))
+            {
+                own.insert(name);
+                continue;
+            }
+            let renamed = alloc::format!("{name}#{level}");
+            for token in &mut self.tokens[self.pos..end] {
+                if matches!(&token.kind, TokenKind::Ident(n) if *n == name) {
+                    token.kind = TokenKind::Ident(renamed.clone());
+                }
+            }
+            own.insert(renamed);
+        }
+        self.private_scopes.push(own);
+    }
+
     fn parse_class(&mut self, is_declaration: bool) -> Result<Class, JsError> {
         let start = self.pos;
+        // All of a class is strict code, its name and heritage included.
+        let strict = core::mem::replace(&mut self.strict, true);
         self.bump();
         self.functions += 1;
         let name = if let TokenKind::Ident(n) = self.current_kind() {
@@ -1310,6 +1364,7 @@ impl Parser {
             None
         };
         self.expect_punct(Punct::LBrace)?;
+        self.shadow_private_names();
         // The heritage does not see this class's names.
         let uses = self.private_uses.len();
         let derived = super_class.is_some();
@@ -1471,6 +1526,8 @@ impl Parser {
         let outside = self.private_uses.split_off(uses);
         self.private_uses
             .extend(outside.into_iter().filter(|n| !private.contains_key(n)));
+        self.private_scopes.pop();
+        self.strict = strict;
         self.expect_punct(Punct::RBrace)?;
         Ok(Class {
             span: self.span_from(start),
