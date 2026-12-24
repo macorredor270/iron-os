@@ -51,7 +51,8 @@
   }
 
   // ------------------------------------------------------------------ errors
-  function AggregateError(errors, message, options) {
+  function AggregateError(errors, message) {
+    var options = arguments[2];
     var error = Reflect.construct(Error, [message, options], new.target || AggregateError);
     add(error, { errors: Array.from(errors) });
     return error;

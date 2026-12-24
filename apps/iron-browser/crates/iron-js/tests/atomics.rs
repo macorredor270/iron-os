@@ -330,3 +330,13 @@ fn zone_annotations_are_names_and_symbols_are_no_big_ints() {
     );
     assert_eq!(out, "RangeError,RangeError,1976-11,1976-11,TypeError");
 }
+
+#[test]
+fn built_in_lengths() {
+    let out = text(
+        "[Map, Set, Reflect.apply, Reflect.get, Map.prototype.get, [].keys().next,
+          (function* () {})().next, Object.hasOwn, AggregateError, Date.parse]
+        .map(function (f) { return f.length }).join()",
+    );
+    assert_eq!(out, "0,0,3,2,1,0,1,2,2,1");
+}

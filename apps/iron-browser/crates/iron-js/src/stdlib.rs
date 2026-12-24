@@ -78,6 +78,20 @@ pub(crate) fn install(engine: &mut Engine, target: ObjId, natives: &[(&str, Nati
     }
 }
 
+/// Where a name alone gives the wrong `length`.
+pub(crate) fn set_length(engine: &mut Engine, target: ObjId, names: &[&str], length: u8) {
+    let attr = Attr {
+        writable: false,
+        ..Attr::hidden()
+    };
+    let heap = engine.heap_mut();
+    for name in names {
+        if let Value::Object(method) = heap.get_property(target, name) {
+            heap.define(method, "length", Value::Number(length.into()), attr);
+        }
+    }
+}
+
 /// A property nobody can change.
 pub(crate) fn constant(engine: &mut Engine, target: ObjId, name: &str, value: Value) {
     let attr = Attr {
@@ -925,6 +939,16 @@ pub fn install_stdlib(engine: &mut Engine) {
     crate::intl::install(engine);
     crate::temporal::install(engine);
     crate::atomics::install(engine);
+    if let Value::Object(reflect) = engine.global_value("Reflect") {
+        set_length(engine, reflect, &["apply", "set"], 3);
+        set_length(engine, reflect, &["get", "has"], 2);
+    }
+    set_length(engine, Proto::Number.id(), &["toString"], 1);
+    set_length(engine, Proto::Symbol.id(), &["@@toPrimitive"], 1);
+    for proto in [Proto::Map, Proto::Set] {
+        set_length(engine, proto.id(), &["entries", "values"], 0);
+    }
+    set_length(engine, Proto::Map.id(), &["keys"], 0);
 
     use crate::{bigint, date, json};
     let big: &[(&str, NativeFn)] = &[
@@ -964,6 +988,9 @@ pub fn install_stdlib(engine: &mut Engine) {
         Value::Object(method),
         attr,
     );
+    if let Value::Object(date) = engine.global_value("Date") {
+        set_length(engine, date, &["parse"], 1);
+    }
     constructor(
         engine,
         "Promise",
@@ -980,13 +1007,7 @@ pub fn install_stdlib(engine: &mut Engine) {
         let value = heap.get_property(id, name);
         heap.set_hidden_property(id, kept, value);
     }
-    if let Value::Object(then) = heap.get_property(id, "then") {
-        let attr = Attr {
-            writable: false,
-            ..Attr::hidden()
-        };
-        heap.define(then, "length", Value::Number(2.0), attr);
-    }
+    set_length(engine, id, &["then"], 2);
     crate::collections::species(engine, "Promise");
 
     let id = engine.heap_mut().alloc_plain();
@@ -1045,6 +1066,7 @@ fn install_binary(engine: &mut Engine) {
         install(engine, shared, &[(name, method)]);
     }
     install(engine, shared, &typed::METHODS);
+    set_length(engine, shared, &["set"], 1);
     for name in ["keys", "values", "entries"] {
         if let Value::Object(method) = engine.heap().get_property(shared, name) {
             let attr = crate::value::Attr {

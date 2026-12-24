@@ -4552,6 +4552,9 @@ fn install_core(engine: &mut Engine) {
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
     }
+    for proto in [Proto::Generator, Proto::AsyncGenerator] {
+        crate::stdlib::set_length(engine, proto.id(), &["next"], 1);
+    }
     for (proto, tag) in [
         (Proto::Generator, "Generator"),
         (Proto::AsyncGenerator, "AsyncGenerator"),
