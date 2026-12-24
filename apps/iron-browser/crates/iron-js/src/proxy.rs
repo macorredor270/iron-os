@@ -356,6 +356,11 @@ impl Engine {
     }
 
     pub(crate) fn has(&mut self, id: ObjId, key: &str) -> Res<bool> {
+        // A proxy has no private members of its class, and forwards none.
+        let private = key.starts_with("@@#");
+        if private && self.proxy(id).is_some() {
+            return Ok(self.heap().find(id, key).is_some());
+        }
         let Some((target, handler, trap)) = self.trap(id, "has")? else {
             self.ensure_own_prototype(id, key);
             if let Some(found) = crate::typed::has_element(self, id, key)? {
@@ -364,7 +369,7 @@ impl Engine {
             if self.heap().find(id, key).is_some() {
                 return Ok(true);
             }
-            return match self.last_proxy(id) {
+            return match self.last_proxy(id).filter(|_| !private) {
                 Some(proxy) => self.has(proxy, key),
                 None => Ok(false),
             };

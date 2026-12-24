@@ -1811,7 +1811,8 @@ impl Heap {
             Object::Plain(fields)
             | Object::Function { props: fields, .. }
             | Object::Native { props: fields, .. } => Some(fields),
-            Object::Symbol { .. } | Object::Proxy { .. } => None,
+            Object::Symbol { .. } => None,
+            // A proxy keeps here only the private members defined on it.
             _ => Some(self.extras.entry(id).or_default()),
         }
     }

@@ -2842,7 +2842,7 @@ impl Engine {
                 self.call_value(getter, receiver.clone(), Vec::new())
             }
             Some(_) => Ok(Value::Undefined),
-            None => match self.last_proxy(id) {
+            None => match self.last_proxy(id).filter(|_| !key.starts_with("@@#")) {
                 Some(proxy) => {
                     self.nest(1)?;
                     let value = self.get_from(proxy, key, receiver);
@@ -2927,7 +2927,7 @@ impl Engine {
             Some((owner, _)) if !self.heap.is_writable(owner, key) => return Ok(false),
             Some(_) => {}
             None => {
-                if let Some(proxy) = self.last_proxy(id) {
+                if let Some(proxy) = self.last_proxy(id).filter(|_| !key.starts_with("@@#")) {
                     self.nest(1)?;
                     let done = self.set_on(proxy, key, value, receiver);
                     self.depth -= 1;

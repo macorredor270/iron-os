@@ -1,5 +1,6 @@
 //! Making a value of each type from another, a property bag or a string.
 
+use crate::vm::Hint;
 use alloc::format;
 use alloc::string::String;
 
@@ -48,8 +49,14 @@ fn truncated(engine: &mut Engine, value: &Value) -> Result<i64, JsError> {
 }
 
 /// `M01`…`M12`, maybe with the leap month `L`.
+/// `ToPrimitive` as the string fields of a bag want it: `toString` first.
+fn text_primitive(engine: &mut Engine, value: &Value) -> Result<Value, JsError> {
+    let value = engine.to_primitive(value, Hint::Text);
+    value.map_err(|unwind| engine.js_error(unwind))
+}
+
 fn month_code(engine: &mut Engine, value: &Value) -> Result<(i64, bool), JsError> {
-    let value = engine.primitive_of(value)?;
+    let value = text_primitive(engine, value)?;
     let Value::Str(text) = value else {
         return fail("TypeError: monthCode must be a string");
     };
@@ -105,7 +112,7 @@ pub(crate) fn read_bag(engine: &mut Engine, object: &Value, wants: Wants) -> Res
             }
             "monthCode" => bag.month_code = Some(month_code(engine, &value)?),
             "offset" => {
-                let value = engine.primitive_of(&value)?;
+                let value = text_primitive(engine, &value)?;
                 let Value::Str(text) = value else {
                     return fail("TypeError: offset must be a string");
                 };
@@ -224,15 +231,13 @@ impl Bag {
         if self.month.is_none() && self.month_code.is_none() {
             return missing();
         }
-        // Without a month code, a month and day need their year.
-        if kind == Kind::MonthDay && self.month_code.is_none() && year.is_none() {
-            return missing();
-        }
         let month = self.month()?.unwrap_or(1);
         let day = self.day.unwrap_or(1);
         match kind {
             Kind::MonthDay => {
-                let date = Date::regulate(year.unwrap_or(1972), month, day, reject)?;
+                // Any year does, for its leap rule: the calendar repeats every 400.
+                let year = year.map_or(1972, |year| year.rem_euclid(400));
+                let date = Date::regulate(year, month, day, reject)?;
                 Ok(Date { year: 1972, ..date })
             }
             Kind::YearMonth => Date::regulate(year.unwrap_or(0), month, 1, reject),

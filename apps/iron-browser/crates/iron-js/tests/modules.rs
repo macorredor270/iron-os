@@ -517,3 +517,28 @@ fn statement_positions_and_strict_literals_are_early_errors() {
     let fine = "'use strict'; '\\u0041\\0'; `\\u{41}\\x41`; if (0) {} l: for (;0;) ;";
     Engine::new(Limits::default()).eval(fine).unwrap();
 }
+
+#[test]
+fn parameters_cannot_pause() {
+    for source in [
+        "async function f(x = await 1) {}",
+        "function* g(x = yield) {}",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn proxies_forward_no_private_member() {
+    let source = "class B { constructor() { return new Proxy(this, {}); } }
+        class C extends B { #f = 3; read() { return this.#f; } }
+        if (new C().read() !== 3) throw new Error('field on the proxy');
+        class D { #f = 1; static read(o) { return o.#f; } }
+        let threw = false;
+        try { D.read(new Proxy(new D(), {})); } catch (e) { threw = e instanceof TypeError; }
+        if (!threw) throw new Error('forwarded');";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}
