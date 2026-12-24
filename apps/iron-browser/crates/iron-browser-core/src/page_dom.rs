@@ -55,6 +55,8 @@ pub(crate) struct Host {
     containers: BTreeMap<usize, (i32, i32)>,
     /// Pictures of the canvases that have a context, by node.
     canvases: BTreeMap<usize, Rc<Image>>,
+    /// A canvas got new pixels since the browser last asked.
+    drawn: bool,
     /// Layouts done since the host last handed over control.
     layouts: usize,
 }
@@ -128,6 +130,13 @@ pub(crate) fn take_scroll(engine: &mut Engine) -> Option<i32> {
 /// What the canvas at `id` shows.
 pub(crate) fn canvas(engine: &Engine, id: NodeId) -> Option<Rc<Image>> {
     engine.host::<Host>()?.canvases.get(&id.0).cloned()
+}
+
+/// Whether a canvas changed since the last call.
+pub(crate) fn take_drawn(engine: &mut Engine) -> bool {
+    engine
+        .host_mut::<Host>()
+        .is_some_and(|host| core::mem::take(&mut host.drawn))
 }
 
 /// Pixels all canvases of a page may hold together.
@@ -261,6 +270,7 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             };
             host.canvases.remove(&id.0);
             let used: usize = host.canvases.values().map(|i| i.width * i.height).sum();
+            host.drawn = true;
             if w > 0 && h > 0 && used + w * h <= CANVAS_PIXELS {
                 host.canvases.insert(id.0, Rc::new(Image::new(w, h)));
             }
@@ -283,6 +293,7 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             };
             let source = source.and_then(|s| host.canvases.get(&s.0).cloned());
             if let Some(img) = host.canvases.get_mut(&id.0) {
+                host.drawn = true;
                 iron_image::canvas::fill(
                     Rc::make_mut(img),
                     &shape,
@@ -307,7 +318,11 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             } else {
                 Vec::new()
             };
-            let Some(img) = e.host_mut::<Host>().and_then(|h| h.canvases.get_mut(&id.0)) else {
+            let Some(host) = e.host_mut::<Host>() else {
+                return Value::Null;
+            };
+            host.drawn |= op == "put";
+            let Some(img) = host.canvases.get_mut(&id.0) else {
                 return Value::Null;
             };
             let img = Rc::make_mut(img);

@@ -60,6 +60,8 @@ pub struct Gui {
     mouse: (i32, i32),
     /// Generation, page and edited text the layout was made for.
     laid_out: Option<(u64, u64, Option<String>)>,
+    /// The canvas changes already on screen.
+    painted: u64,
     layout: Option<Layout>,
     /// The presented document the layout was made from.
     dom: iron_dom::Document,
@@ -107,6 +109,7 @@ impl Gui {
             scroll: 0,
             mouse: (-100, -100),
             laid_out: None,
+            painted: 0,
             layout: None,
             dom: iron_dom::Document::default(),
             view: None,
@@ -143,6 +146,9 @@ impl Gui {
     fn relayout(&mut self) {
         let editing = self.browser.editing.as_ref().map(|e| e.value.clone());
         let key = (self.browser.generation, self.browser.loads, editing);
+        if core::mem::replace(&mut self.painted, self.browser.paints) != self.browser.paints {
+            self.viewed = None;
+        }
         if self.laid_out.as_ref() == Some(&key)
             && self
                 .layout

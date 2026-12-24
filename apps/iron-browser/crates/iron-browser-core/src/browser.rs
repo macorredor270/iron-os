@@ -743,27 +743,6 @@ pub fn normalize(path: &str) -> String {
     out
 }
 
-/// `%xx` escapes as UTF-8; a `%` without two hex digits stays.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |k: usize| bytes.get(k).and_then(|&b| (b as char).to_digit(16));
-        match (bytes[i], hex(i + 1), hex(i + 2)) {
-            (b'%', Some(a), Some(b)) => {
-                out.push((a * 16 + b) as u8);
-                i += 3;
-            }
-            (c, ..) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1079,6 +1058,8 @@ pub struct Browser {
     /// Increases whenever the displayed document or its form state changes
     /// (graphical front ends re-run layout then).
     pub generation: u64,
+    /// Canvas changes: the page is painted again without a new layout.
+    pub paints: u64,
     /// Recently fetched external stylesheets (URL, text).
     css_cache: Vec<(String, String)>,
     /// Download and decode `<img>` images (graphical front ends).
@@ -1158,6 +1139,7 @@ impl Browser {
             editing: None,
             message: String::new(),
             generation: 0,
+            paints: 0,
             css_cache: Vec::new(),
             load_images: images,
             images: Vec::new(),
@@ -1358,7 +1340,7 @@ impl Browser {
 
     /// Asks the view for the element with id (or `<a name>`) `name`.
     fn show_anchor(&mut self, name: &str) {
-        let name = &percent_decode(name);
+        let name = &url::percent_decode(name, false);
         let found = self
             .dom
             .descendants(Document::ROOT)
@@ -2062,6 +2044,9 @@ impl Browser {
             self.push_url(pushed);
         }
         self.scroll_page(asked.scroll);
+        if self.js.as_mut().is_some_and(page_dom::take_drawn) {
+            self.paints += 1;
+        }
         if let Some(target) = &asked.navigate {
             let next = resolve_href(&self.link_base(), target);
             if matches!(next, Target::Network(_) | Target::File(_)) {
@@ -2136,10 +2121,13 @@ impl Browser {
         };
         let now = loader.now_ms();
         let (before, generation) = (self.dom.version(), self.generation);
+        let paints = self.paints;
         let turn = scripts::poll_page(engine, &mut self.dom, &self.url, loader, now);
         let left = self.carry_out(turn.asked, &turn.errors, before, false, loader);
         Tick {
-            redrawn: generation != self.generation || self.scroll_to.is_some(),
+            redrawn: generation != self.generation
+                || paints != self.paints
+                || self.scroll_to.is_some(),
             next: if left { Some(0) } else { turn.next },
         }
     }
@@ -3081,7 +3069,14 @@ mod tests {
     }
 
     #[test]
-    fn anchor_names_are_percent_decoded() {
-        assert_eq!(percent_decode("a%20%c3%b1%zz%"), "a ñ%zz%");
+    fn a_canvas_drawn_later_asks_for_paint_only() {
+        let mut f = files();
+        let page = "<canvas id=c></canvas><script>var x = c.getContext('2d');\
+                    setTimeout(function () { x.fillRect(0, 0, 9, 9) }, 0)</script>";
+        f.0.insert(String::from("/www/c.html"), Vec::from(page.as_bytes()));
+        let mut b = Browser::new(60, 10, "/www/c.html", &mut f);
+        let (paints, generation) = (b.paints, b.generation);
+        assert!(b.tick(&mut f).redrawn);
+        assert!(b.paints > paints && b.generation == generation);
     }
 }

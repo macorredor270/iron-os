@@ -2578,6 +2578,8 @@
   }
   function changedSource(element, name) {
     var tag = dom.tag.call(element);
+    // A new size empties a canvas at once, drawn on again or not.
+    if (tag === 'canvas' && (name === 'width' || name === 'height') && element.$context) element.$context.$size();
     if (tag === 'script' && name === 'src') runScript(element);
     else if (tag === 'img' && name === 'src') loaded(element);
     else if (((tag === 'link' && name === 'href') || (tag === 'iframe' && name === 'src')) && element.isConnected) loaded(element);
