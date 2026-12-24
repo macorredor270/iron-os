@@ -147,6 +147,7 @@ impl Frame {
         }
     }
 
+    #[inline(always)]
     fn push(&mut self, value: Value) {
         self.stack.push(value);
     }
@@ -162,17 +163,6 @@ impl Frame {
     fn set_reg(&mut self, slot: u16, value: Value) {
         if let Some(register) = self.regs.get_mut(slot as usize) {
             *register = value;
-        }
-    }
-
-    /// Writes the result of an operator over the number on top, in place when
-    /// it is one too, which skips the drop.
-    #[inline(always)]
-    fn replace_number(&mut self, value: Value) {
-        match (self.stack.last_mut(), value) {
-            (Some(Value::Number(top)), Value::Number(number)) => *top = number,
-            (Some(top), value) => *top = value,
-            (None, _) => {}
         }
     }
 
@@ -1182,23 +1172,50 @@ impl Engine {
         Ok(())
     }
 
-    /// Delivers the result of a fused operator: a comparison that a branch is
-    /// waiting for takes it without going through the stack.
+    /// Delivers a comparison: a branch waiting for it takes it without going
+    /// through the stack.
     #[inline(always)]
-    fn fused(&mut self, chunk: &Chunk, frame: &mut Frame, value: Value) -> Result<(), Unwind> {
-        if let Value::Bool(truth) = value
-            && let Some(&Op::JumpIfFalse(offset)) = chunk.code.get(frame.ip)
-        {
+    fn branch(&mut self, chunk: &Chunk, frame: &mut Frame, truth: bool) -> Result<(), Unwind> {
+        if let Some(&Op::JumpIfFalse(offset)) = chunk.code.get(frame.ip) {
             if truth && matches!(chunk.code.get(frame.ip + 1), Some(Op::Pop)) {
                 frame.ip += 2;
                 return Ok(());
             }
             if !truth {
                 frame.ip += 1;
-                frame.push(value);
+                frame.push(Value::Bool(false));
                 return self.jump(frame, offset);
             }
         }
+        frame.push(Value::Bool(truth));
+        Ok(())
+    }
+
+    /// Pushes a register, which may still be in its dead zone.
+    #[inline(always)]
+    fn push_reg(&mut self, chunk: &Chunk, frame: &mut Frame, slot: u16) -> Result<(), Unwind> {
+        match frame.reg(slot) {
+            &Value::Number(number) => frame.push(Value::Number(number)),
+            value => {
+                let value = value.clone();
+                self.check_tdz(chunk, frame.ip, &value)?;
+                frame.push(value);
+            }
+        }
+        Ok(())
+    }
+
+    /// An arithmetic operator on anything but two numbers.
+    #[cold]
+    #[inline(never)]
+    fn operator(&mut self, frame: &mut Frame, op: Op) -> Result<(), Unwind> {
+        let (right, left) = (frame.pop(), frame.pop());
+        if let Value::Str(old) = &left
+            && matches!(op, Op::Add)
+        {
+            self.release_target(frame, old, &right);
+        }
+        let value = self.binary(op, left, right)?;
         frame.push(value);
         Ok(())
     }
@@ -1271,11 +1288,12 @@ impl Engine {
     fn dispatch(&mut self, frame: &mut Frame) -> Result<Exit, Unwind> {
         let chunk = frame.chunk.clone();
         loop {
-            let Some(op) = chunk.code.get(frame.ip).copied() else {
+            // Matched in place: copying it out would unpack every operand.
+            let Some(at) = chunk.code.get(frame.ip) else {
                 return Err(broken("execution ran past the end of the code"));
             };
             frame.ip += 1;
-            match op {
+            match *at {
                 Op::Const(index) => frame.push(match chunk.constants.get(index as usize) {
                     Some(Constant::Number(number)) => Value::Number(*number),
                     Some(Constant::Str(text)) => Value::Str(text.clone()),
@@ -1308,74 +1326,91 @@ impl Engine {
                     frame.push(value);
                 }
                 Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
-                Op::GetReg(slot) => {
-                    let value = frame.reg(slot).clone();
-                    self.check_tdz(&chunk, frame.ip, &value)?;
-                    frame.push(value);
+                Op::GetReg(slot) => self.push_reg(&chunk, frame, slot)?,
+                Op::SetReg(slot) => {
+                    if let (Some(top), Some(register)) =
+                        (frame.stack.last(), frame.regs.get_mut(slot as usize))
+                    {
+                        match (register, top) {
+                            (Value::Number(old), Value::Number(new)) => *old = *new,
+                            (register, top) => *register = top.clone(),
+                        }
+                    }
                 }
-                Op::SetReg(slot) => frame.set_reg(slot, frame.top()),
                 Op::PopReg(slot) => {
-                    let value = frame.pop();
-                    frame.set_reg(slot, value);
                     frame.ip += 1;
+                    if let (Some(&Value::Number(new)), Some(Value::Number(old))) =
+                        (frame.stack.last(), frame.regs.get_mut(slot as usize))
+                    {
+                        *old = new;
+                        frame.stack.truncate(frame.stack.len() - 1);
+                    } else {
+                        let value = frame.pop();
+                        frame.set_reg(slot, value);
+                    }
                 }
                 Op::Bump(slot, step, skip) => {
                     if let Some(Value::Number(number)) = frame.regs.get_mut(slot as usize) {
                         *number += f64::from(step);
                         frame.ip += skip as usize;
                     } else {
-                        let value = frame.reg(slot).clone();
-                        self.check_tdz(&chunk, frame.ip, &value)?;
-                        frame.push(value);
+                        self.push_reg(&chunk, frame, slot)?;
                     }
                 }
                 Op::RegConst(slot, index) => {
-                    if let Value::Number(a) = *frame.reg(slot)
+                    if let Some(&Value::Number(a)) = frame.regs.get(slot as usize)
                         && let Some(&Constant::Number(b)) = chunk.constants.get(index as usize)
-                        && let Some(value) = number_op(chunk.code.get(frame.ip + 1), a, b)
+                        && let Some(&next) = chunk.code.get(frame.ip + 1)
                     {
                         frame.ip += 2;
-                        self.fused(&chunk, frame, value)?;
+                        match compare_numbers(next, a, b) {
+                            Some(truth) => self.branch(&chunk, frame, truth)?,
+                            None => frame.push(Value::Number(arithmetic(next, a, b))),
+                        }
                     } else {
-                        let value = frame.reg(slot).clone();
-                        self.check_tdz(&chunk, frame.ip, &value)?;
-                        frame.push(value);
+                        self.push_reg(&chunk, frame, slot)?;
                     }
                 }
                 Op::RegOperand(slot) => {
-                    if let Value::Number(b) = *frame.reg(slot)
-                        && let Some(&Value::Number(a)) = frame.stack.last()
-                        && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
+                    if let Some(&Value::Number(b)) = frame.regs.get(slot as usize)
+                        && let Some(Value::Number(a)) = frame.stack.last_mut()
+                        && let Some(&next) = chunk.code.get(frame.ip)
                     {
                         frame.ip += 1;
-                        frame.replace_number(value);
+                        match compare_numbers(next, *a, b) {
+                            Some(truth) => {
+                                frame.stack.truncate(frame.stack.len() - 1);
+                                self.branch(&chunk, frame, truth)?;
+                            }
+                            None => *a = arithmetic(next, *a, b),
+                        }
                     } else {
-                        let value = frame.reg(slot).clone();
-                        self.check_tdz(&chunk, frame.ip, &value)?;
-                        frame.push(value);
+                        self.push_reg(&chunk, frame, slot)?;
                     }
                 }
                 Op::ConstOperand(index) => {
                     let Some(&Constant::Number(b)) = chunk.constants.get(index as usize) else {
                         return Err(broken("invalid constant"));
                     };
-                    if let Some(&Value::Number(a)) = frame.stack.last()
-                        && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
+                    if let Some(Value::Number(a)) = frame.stack.last_mut()
+                        && let Some(&next) = chunk.code.get(frame.ip)
                     {
                         frame.ip += 1;
-                        frame.replace_number(value);
+                        match compare_numbers(next, *a, b) {
+                            Some(truth) => {
+                                frame.stack.truncate(frame.stack.len() - 1);
+                                self.branch(&chunk, frame, truth)?;
+                            }
+                            None => *a = arithmetic(next, *a, b),
+                        }
                     } else {
                         frame.push(Value::Number(b));
                     }
                 }
                 Op::RegReg(first, second) => {
-                    let value = frame.reg(first).clone();
-                    self.check_tdz(&chunk, frame.ip, &value)?;
-                    frame.push(value);
+                    self.push_reg(&chunk, frame, first)?;
                     frame.ip += 1;
-                    let value = frame.reg(second).clone();
-                    self.check_tdz(&chunk, frame.ip, &value)?;
-                    frame.push(value);
+                    self.push_reg(&chunk, frame, second)?;
                 }
                 Op::SetOuter(hops, slot) => {
                     if let Some(env) = outer_env(&frame.env, hops) {
@@ -1473,7 +1508,7 @@ impl Engine {
                 Op::SetProp | Op::SetPropStrict => {
                     let (value, key, object) = (frame.pop(), frame.pop(), frame.pop());
                     let done = self.set_member(&object, &key, value.clone())?;
-                    if !done && op == Op::SetPropStrict {
+                    if !done && *at == Op::SetPropStrict {
                         return Err(type_error(&alloc::format!(
                             "cannot assign to read-only property `{}`",
                             key.to_property_key(&self.heap)
@@ -1582,13 +1617,13 @@ impl Engine {
                     let attr = Attr {
                         enumerable,
                         // A private method cannot be replaced.
-                        writable: !(matches!(op, Op::DefineMethod(_)) && key.starts_with("@@#")),
+                        writable: !(matches!(*at, Op::DefineMethod(_)) && key.starts_with("@@#")),
                         ..Attr::hidden()
                     };
-                    match op {
+                    match *at {
                         Op::DefineMethod(_) => self.heap.define(object, &key, function, attr),
                         _ => {
-                            let getter = matches!(op, Op::DefineGetter(_));
+                            let getter = matches!(*at, Op::DefineGetter(_));
                             self.heap
                                 .define_accessor(object, &key, function, getter, attr);
                         }
@@ -1667,7 +1702,7 @@ impl Engine {
                     }
                 }
                 Op::New(_) | Op::NewSpread => {
-                    let args = match op {
+                    let args = match *at {
                         Op::New(count) => frame.take(count as usize),
                         _ => self.spread(frame),
                     };
@@ -1856,53 +1891,80 @@ impl Engine {
                 }
 
                 // ------------------------------------------------- operators
-                Op::Add
-                | Op::Sub
-                | Op::Mul
-                | Op::Div
-                | Op::Mod
-                | Op::Pow
-                | Op::BitAnd
-                | Op::BitOr
-                | Op::BitXor
-                | Op::Shl
-                | Op::Shr
-                | Op::UShr => {
-                    if let [.., Value::Number(a), Value::Number(b)] = frame.stack[..] {
-                        frame.stack.pop();
-                        frame.replace_number(Value::Number(arithmetic(op, a, b)));
-                        continue;
+                Op::Add => {
+                    if let [.., Value::Number(left), Value::Number(b)] = &mut frame.stack[..] {
+                        let (a, b) = (*left, *b);
+                        *left = a + b;
+                        frame.stack.truncate(frame.stack.len() - 1);
+                    } else {
+                        self.operator(frame, Op::Add)?;
                     }
-                    let (right, left) = (frame.pop(), frame.pop());
-                    if let Value::Str(old) = &left
-                        && op == Op::Add
-                    {
-                        self.release_target(frame, old, &right);
+                }
+                Op::Sub => {
+                    if let [.., Value::Number(left), Value::Number(b)] = &mut frame.stack[..] {
+                        let (a, b) = (*left, *b);
+                        *left = a - b;
+                        frame.stack.truncate(frame.stack.len() - 1);
+                    } else {
+                        self.operator(frame, Op::Sub)?;
                     }
-                    let value = self.binary(op, left, right)?;
-                    frame.push(value);
+                }
+                Op::Mul => {
+                    if let [.., Value::Number(left), Value::Number(b)] = &mut frame.stack[..] {
+                        let (a, b) = (*left, *b);
+                        *left = a * b;
+                        frame.stack.truncate(frame.stack.len() - 1);
+                    } else {
+                        self.operator(frame, Op::Mul)?;
+                    }
+                }
+                Op::Div => {
+                    if let [.., Value::Number(left), Value::Number(b)] = &mut frame.stack[..] {
+                        let (a, b) = (*left, *b);
+                        *left = a / b;
+                        frame.stack.truncate(frame.stack.len() - 1);
+                    } else {
+                        self.operator(frame, Op::Div)?;
+                    }
+                }
+                Op::Mod => {
+                    if let [.., Value::Number(left), Value::Number(b)] = &mut frame.stack[..] {
+                        let (a, b) = (*left, *b);
+                        *left = math::modulo(a, b);
+                        frame.stack.truncate(frame.stack.len() - 1);
+                    } else {
+                        self.operator(frame, Op::Mod)?;
+                    }
+                }
+                Op::Pow | Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                    if let [.., Value::Number(left), Value::Number(b)] = &mut frame.stack[..] {
+                        *left = arithmetic(*at, *left, *b);
+                        frame.stack.truncate(frame.stack.len() - 1);
+                    } else {
+                        self.operator(frame, *at)?;
+                    }
                 }
                 Op::Lt | Op::Gt | Op::Le | Op::Ge => {
                     if let [.., Value::Number(a), Value::Number(b)] = frame.stack[..]
-                        && let Some(value) = number_op(Some(&op), a, b)
+                        && let Some(truth) = compare_numbers(*at, a, b)
                     {
                         frame.stack.truncate(frame.stack.len() - 2);
-                        self.fused(&chunk, frame, value)?;
-                        continue;
+                        self.branch(&chunk, frame, truth)?;
+                    } else {
+                        let (right, left) = (frame.pop(), frame.pop());
+                        let value = self.compare(*at, left, right)?;
+                        frame.push(Value::Bool(value));
                     }
-                    let (right, left) = (frame.pop(), frame.pop());
-                    let value = self.compare(op, left, right)?;
-                    frame.push(Value::Bool(value));
                 }
                 Op::StrictEq | Op::StrictNe => {
                     let (right, left) = (frame.pop(), frame.pop());
                     let equal = strict_equals(&left, &right);
-                    frame.push(Value::Bool(equal == (op == Op::StrictEq)));
+                    frame.push(Value::Bool(equal == (*at == Op::StrictEq)));
                 }
                 Op::Eq | Op::Ne => {
                     let (right, left) = (frame.pop(), frame.pop());
                     let equal = self.equals(left, right)?;
-                    frame.push(Value::Bool(equal == (op == Op::Eq)));
+                    frame.push(Value::Bool(equal == (*at == Op::Eq)));
                 }
                 Op::Instanceof => {
                     let (right, left) = (frame.pop(), frame.pop());
@@ -1910,7 +1972,7 @@ impl Engine {
                     frame.push(Value::Bool(value));
                 }
                 Op::Inc | Op::Dec => {
-                    let step = if op == Op::Inc { 1 } else { -1 };
+                    let step = if *at == Op::Inc { 1 } else { -1 };
                     let value = frame.pop();
                     let value = match self.numeric(value)? {
                         Value::BigInt(number) => crate::bigint::value(crate::bigint::binary(
@@ -1925,7 +1987,7 @@ impl Engine {
                 }
                 Op::Neg | Op::BitNot | Op::Pos | Op::ToNumeric => {
                     let value = frame.pop();
-                    let value = match (op, self.numeric(value)?) {
+                    let value = match (*at, self.numeric(value)?) {
                         (Op::ToNumeric, value) => value,
                         (Op::Pos, Value::BigInt(_)) => {
                             return Err(type_error("cannot convert a BigInt to a number"));
@@ -3997,29 +4059,16 @@ fn jump_target(ip: usize, offset: i32) -> Result<usize, Unwind> {
         .ok_or_else(|| broken("jump before the start of the code"))
 }
 
-/// What the binary operator `op` makes of two numbers.
+/// What the comparison `op` says of two numbers; `None` for other operators.
 #[inline(always)]
-fn number_op(op: Option<&Op>, a: f64, b: f64) -> Option<Value> {
-    let op = *op?;
+fn compare_numbers(op: Op, a: f64, b: f64) -> Option<bool> {
     Some(match op {
-        Op::Lt => Value::Bool(a < b),
-        Op::Gt => Value::Bool(a > b),
-        Op::Le => Value::Bool(a <= b),
-        Op::Ge => Value::Bool(a >= b),
-        Op::StrictEq | Op::Eq => Value::Bool(a == b),
-        Op::StrictNe | Op::Ne => Value::Bool(a != b),
-        Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::Div
-        | Op::Mod
-        | Op::Pow
-        | Op::BitAnd
-        | Op::BitOr
-        | Op::BitXor
-        | Op::Shl
-        | Op::Shr
-        | Op::UShr => Value::Number(arithmetic(op, a, b)),
+        Op::Lt => a < b,
+        Op::Gt => a > b,
+        Op::Le => a <= b,
+        Op::Ge => a >= b,
+        Op::StrictEq | Op::Eq => a == b,
+        Op::StrictNe | Op::Ne => a != b,
         _ => return None,
     })
 }
