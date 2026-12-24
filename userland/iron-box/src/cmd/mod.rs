@@ -1,6 +1,7 @@
 //! Tools beyond the original sixteen. They talk to `iron_rt::sys` directly,
 //! which also works on the Linux host, so tests run them on real files.
 
+pub mod archive;
 pub mod files;
 pub mod regex;
 pub mod system;
@@ -288,4 +289,85 @@ pub fn run(tool: fn(&[&str]) -> i32, help: &str, args: &[&str]) -> i32 {
         return out.finish(args[0], 0);
     }
     tool(args)
+}
+
+#[cfg(test)]
+mod io_tests {
+    extern crate std;
+
+    use super::*;
+    use std::process::Command;
+    use std::{format, fs};
+
+    #[test]
+    fn cp_sort_tar_and_gzip_on_real_files() {
+        let dir = format!("/tmp/ironbox-test-{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(format!("{dir}/src/sub")).unwrap();
+        fs::create_dir(format!("{dir}/out")).unwrap();
+        // Larger than one deflate block, with repeats.
+        let data: std::string::String = (0..20000).map(|i| format!("línea {}\n", i % 97)).collect();
+        fs::write(format!("{dir}/src/sub/a"), &data).unwrap();
+        std::os::unix::fs::symlink("/etc", format!("{dir}/src/link")).unwrap();
+        let p = |s: &str| format!("{dir}/{s}");
+
+        assert_eq!(files::cp(&["cp", "-r", &p("src"), &p("copy")]), 0);
+        assert_eq!(fs::read_to_string(p("copy/sub/a")).unwrap(), data);
+        assert!(fs::symlink_metadata(p("copy/link")).unwrap().is_symlink());
+        assert_eq!(files::cp(&["cp", "-r", &p("src"), &p("src/sub")]), 1);
+
+        fs::write(p("unsorted"), "b\n10\na\n").unwrap();
+        assert_eq!(
+            text::sort(&["sort", "-o", &p("unsorted"), &p("unsorted")]),
+            0
+        );
+        assert_eq!(fs::read_to_string(p("unsorted")).unwrap(), "10\na\nb\n");
+
+        let (archived, out) = (p("x.tar.gz"), p("out"));
+        assert_eq!(
+            archive::tar(&["tar", "czf", &archived, "-C", &dir, "src"]),
+            0
+        );
+        assert_eq!(archive::tar(&["tar", "xzf", &archived, "-C", &out]), 0);
+        assert_eq!(fs::read_to_string(p("out/src/sub/a")).unwrap(), data);
+        // The system gzip and tar agree with ours.
+        let listed = Command::new("tar")
+            .args(["tzf", &archived])
+            .output()
+            .unwrap();
+        assert!(listed.status.success() && listed.stdout.starts_with(b"src/"));
+        assert!(
+            Command::new("gzip")
+                .args(["-9", "-k", &p("src/sub/a")])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut input = Input::open(&p("src/sub/a.gz")).unwrap();
+        let mut got = std::vec::Vec::new();
+        archive::gunzip_to(&mut input, &mut |d| {
+            got.extend_from_slice(d);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, data.as_bytes());
+
+        // A member under an archived link must not escape the destination.
+        fs::create_dir(p("evil")).unwrap();
+        let mut bytes = std::vec::Vec::new();
+        for (name, kind, link) in [
+            ("l", b'2', "../out"),
+            ("l/pwned", b'0', ""),
+            ("../x", b'0', ""),
+        ] {
+            bytes.extend_from_slice(&archive::tar_header(name, 0o644, 0, 0, kind, link).unwrap());
+        }
+        fs::write(p("evil.tar"), bytes).unwrap();
+        assert_eq!(
+            archive::tar(&["tar", "xf", &p("evil.tar"), "-C", &p("evil")]),
+            1
+        );
+        assert!(!fs::exists(p("out/pwned")).unwrap() && !fs::exists(p("x")).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

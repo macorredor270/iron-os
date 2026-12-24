@@ -44,6 +44,10 @@ macro_rules! tool_table {
             ("terminal","tty",system::tty,"nombre de la terminal"), ("ajustarterminal","stty",system::stty,"ajustes de la terminal"),
             ("limite","timeout",system::timeout,"ejecuta con límite de tiempo"), ("persistir","nohup",system::nohup,"ignora el cuelgue"),
             ("calendario","cal",system::cal,"calendario del mes"), ("calcular","expr",system::expr,"evalúa una expresión"),
+            ("huella","sha256sum",archive::sha256sum,"suma SHA-256"), ("huellamd5","md5sum",archive::md5sum,"suma MD5"),
+            ("diferencias","diff",archive::diff,"compara por líneas"), ("cruzar","join",archive::join,"une por un campo común"),
+            ("empaquetar","tar",archive::tar,"crea y extrae archivos tar"), ("comprimir","gzip",archive::gzip,"comprime con gzip"),
+            ("descomprimir","gunzip",archive::gzip,"descomprime gzip"), ("vercomprimido","zcat",archive::gzip,"muestra un gzip"),
             ("ayuda","ayuda",system::ayuda,"esta lista"),
         }
     };
