@@ -53,7 +53,7 @@ macro_rules! entry {
     ($main:path) => {
         #[global_allocator]
         static __IRON_RT_ALLOC: $crate::iron_alloc::SizeClasses<$crate::alloc::GlobalBrk, { 16 << 10 }> =
-            $crate::iron_alloc::SizeClasses::new($crate::alloc::GlobalBrk::new());
+            $crate::iron_alloc::SizeClasses::new($crate::alloc::GlobalBrk::new($crate::alloc::Brk));
 
         #[unsafe(no_mangle)]
         extern "Rust" fn __iron_rt_user_main() -> i32 {
