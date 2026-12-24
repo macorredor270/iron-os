@@ -237,3 +237,13 @@ fn base64_into_an_array_and_month_strings() {
     );
     assert_eq!(out, "4,3,2,1 2 111 0,Zm8=,true,3");
 }
+
+#[test]
+fn array_methods_box_the_receiver_and_from_async_builds_with_its_constructor() {
+    let out = run_jobs(
+        "var out = [Array.prototype.map.call('ab', (c, i, o) => typeof o).join(), Array.prototype.keys.length];
+         function C() { this.made = true }
+         Array.fromAsync.call(C, [1, Promise.resolve(2)]).then(a => out.push(a.made, a.length, a[1]))",
+    );
+    assert_eq!(out, "object,object,0,true,2,2");
+}

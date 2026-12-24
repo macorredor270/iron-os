@@ -21,6 +21,11 @@ fn is_array(engine: &Engine, value: &Value) -> bool {
         if matches!(engine.heap().get(*id), Some(Object::Array(_))))
 }
 
+/// ToObject of the receiver: a primitive gets its wrapper.
+fn boxed(engine: &mut Engine, this: &Value) -> Res {
+    Ok(Value::Object(crate::object::to_object(engine, this)?))
+}
+
 /// Changes the elements of `this`; an array-like gets them written back.
 fn resize<T>(
     engine: &mut Engine,
@@ -48,7 +53,9 @@ fn resize<T>(
     if let Value::Object(id) = this {
         for index in items.len()..before.len() {
             let done = engine.delete(*id, &format!("{index}"));
-            done.map_err(|unwind| engine.js_error(unwind))?;
+            if !done.map_err(|unwind| engine.js_error(unwind))? {
+                return fail(format!("TypeError: cannot delete element {index}"));
+            }
         }
     }
     write(engine, this, "length", Value::Number(items.len() as f64))?;
@@ -255,6 +262,7 @@ fn walk(
     holes: bool,
     mut step: impl FnMut(&Engine, usize, &Value, Value) -> bool,
 ) -> Result<(), JsError> {
+    let this = &boxed(engine, this)?;
     let length = length_of(engine, this)?;
     let function = callback(engine, args)?;
     let receiver = argument(args, 1);
@@ -340,11 +348,13 @@ fn splice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn reverse(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
     resize(engine, &this, |items| items.reverse())?;
     Ok(this)
 }
 
 fn fill(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
     let length = length_of(engine, &this)?;
     let start = position(engine, args, 1, length, 0)?;
     let end = position(engine, args, 2, length, length)?;
@@ -358,6 +368,7 @@ fn fill(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn copy_within(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
     let length = length_of(engine, &this)?;
     let target = position(engine, args, 0, length, 0)?;
     let start = position(engine, args, 1, length, 0)?;
@@ -420,6 +431,7 @@ fn sorted(engine: &mut Engine, values: Vec<Value>, args: &[Value]) -> Result<Vec
 }
 
 fn sort(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
     // A comparator that is no function is refused before anything is read.
     if argument(args, 0) != Value::Undefined {
         callback(engine, args)?;
@@ -689,8 +701,9 @@ fn find<const LAST: bool, const INDEX: bool>(
 }
 
 fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let function = callback(engine, args)?;
+    let this = boxed(engine, &this)?;
     let length = length_of(engine, &this)?;
+    let function = callback(engine, args)?;
     let mut bare = None;
     let place = |count: usize| if RIGHT { length - 1 - count } else { count };
     let mut order = (0..length).map(place);
@@ -950,6 +963,18 @@ pub(crate) fn install(engine: &mut Engine) {
     engine
         .heap_mut()
         .set_hidden_property(id, "@@iterator", values);
+    // Their names would give them the one argument of `Object.entries`.
+    for name in ["keys", "values", "entries"] {
+        if let Value::Object(method) = engine.heap().get_property(id, name) {
+            let attr = crate::value::Attr {
+                writable: false,
+                ..crate::value::Attr::hidden()
+            };
+            engine
+                .heap_mut()
+                .define(method, "length", Value::Number(0.0), attr);
+        }
+    }
     crate::collections::species(engine, "Array");
     if let Value::Object(array) = engine.global_value("Array")
         && let Some(Value::Object(getter)) = engine.heap().getter(array, "@@species")
