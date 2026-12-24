@@ -229,14 +229,26 @@ pub(crate) fn difference(
             date
         };
         let (rounded, up, _) = nudge(start, end, date, rounding)?;
-        if !up {
-            return duration::balance(rounded, 0, largest.min(DAY));
+        let mut result = rounded;
+        if up {
+            // Rounding up may fill the units above; weeks only when asked for.
+            let sign: i64 = if end.epoch() < start.epoch() { -1 } else { 1 };
+            let reached = start.add(rounded, 0, false)?.epoch();
+            for unit in (largest..smallest).rev() {
+                if unit == WEEK && largest != WEEK {
+                    continue;
+                }
+                let mut next = [0; 4];
+                next[..=unit].copy_from_slice(&result[..=unit]);
+                next[unit] += sign;
+                let at = start.add(next, 0, false)?.epoch();
+                if (reached - at).signum() == i128::from(-sign) {
+                    break;
+                }
+                result = next;
+            }
         }
-        // Rounding up may fill a larger unit.
-        let reached = start.add(rounded, 0, false)?;
-        let largest = largest.min(smallest);
-        let (date, time) = split(start, &reached, largest)?;
-        return duration::balance(date, time, largest);
+        return duration::balance(result, 0, largest.min(DAY));
     }
     let step = SIZE[smallest] * increment;
     if largest > DAY || start.zone.is_none() {

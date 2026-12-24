@@ -90,11 +90,18 @@ pub(crate) const MAX_NEST_BYTES: usize = 768 * 1024;
 /// Operators and member accesses in a row: they cost the parser no stack, but
 /// make a tree that deep, which is walked and dropped by recursion.
 pub(crate) const MAX_CHAIN: usize = 5000;
+/// Stack one link of such a chain takes when its tree is walked or dropped.
+const LINK_BYTES: usize = if cfg!(debug_assertions) { 512 } else { 128 };
 pub(crate) const TOO_DEEP: &str = "SyntaxError: code is nested too deeply";
 
 /// The lowest address the stack may reach, `bytes` below here.
 pub(crate) fn stack_floor(bytes: usize) -> usize {
     stack_mark().saturating_sub(bytes)
+}
+
+/// Whether a chain of `links` can be walked without going below `floor`.
+pub(crate) fn chain_fits(links: usize, floor: usize) -> bool {
+    links <= MAX_CHAIN && stack_mark().saturating_sub(links * LINK_BYTES) >= floor
 }
 
 /// Roughly where the stack is now.

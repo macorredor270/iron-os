@@ -255,9 +255,9 @@ fn walk(
     holes: bool,
     mut step: impl FnMut(&Engine, usize, &Value, Value) -> bool,
 ) -> Result<(), JsError> {
+    let length = length_of(engine, this)?;
     let function = callback(engine, args)?;
     let receiver = argument(args, 1);
-    let length = length_of(engine, this)?;
     let mut bare = None;
     for count in 0..length {
         let index = if backwards { length - 1 - count } else { count };
@@ -424,25 +424,47 @@ fn sort(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     if argument(args, 0) != Value::Undefined {
         callback(engine, args)?;
     }
-    let mut values = raw_list(engine, &this)?;
-    let total = values.len();
-    values.retain(|value| *value != Value::Tdz);
-    let mut values = sorted(engine, values, args)?;
-    values.resize(total, Value::Tdz);
-    // A plain array takes them as they are; the rest get each one written,
-    // and `length` is never touched.
-    if let Value::Object(id) = this
-        && !engine.heap().has_extras(id)
+    // A full plain array is taken and put back as it is; anything else is read
+    // and written one element at a time, and `length` is never touched.
+    let plain = |engine: &Engine| match this {
+        Value::Object(id) if !engine.heap().has_extras(id) => match engine.heap().get(id) {
+            Some(Object::Array(items)) if !items.contains(&Value::Tdz) => Some(items.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let length = length_of(engine, &this)?;
+    let taken = plain(engine);
+    let whole = taken.is_some();
+    let values = match taken {
+        Some(values) => values,
+        None => {
+            let mut values = Vec::new();
+            for index in 0..length {
+                if !is_hole(engine, &this, index, &mut None)? {
+                    values.push(item(engine, &this, index)?);
+                }
+            }
+            values
+        }
+    };
+    let values = sorted(engine, values, args)?;
+    // The comparator may have changed the array.
+    if whole
+        && let Value::Object(id) = this
+        && plain(engine).is_some_and(|now| now.len() == values.len())
         && !engine.heap().is_frozen_array(id)
         && let Some(items) = engine.heap_mut().array_mut(id)
     {
         *items = values;
         return Ok(this);
     }
+    let count = values.len();
     for (index, value) in values.into_iter().enumerate() {
-        if value != Value::Tdz {
-            write(engine, &this, &format!("{index}"), value)?;
-        } else if let Value::Object(id) = this {
+        write(engine, &this, &format!("{index}"), value)?;
+    }
+    if let Value::Object(id) = this {
+        for index in count..length {
             let done = engine.delete(id, &format!("{index}"));
             if !done.map_err(|unwind| engine.js_error(unwind))? {
                 return fail(format!("TypeError: cannot delete element {index}"));

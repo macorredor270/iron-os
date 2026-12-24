@@ -162,6 +162,15 @@ pub struct Typed {
 }
 
 impl Typed {
+    /// `length`, `byteLength` and `byteOffset`: zeros once the bytes are gone,
+    /// as a detached buffer has none left.
+    pub(crate) fn measure(&self) -> [usize; 3] {
+        if out_of_bounds(self) {
+            return [0; 3];
+        }
+        [self.len, self.len * self.kind.size(), self.offset]
+    }
+
     pub fn get(&self, index: usize) -> Option<Value> {
         if index >= self.len {
             return None;
@@ -939,35 +948,6 @@ pub(crate) fn kind_name(e: &mut Engine, this: Value, _: &[Value]) -> Result<Valu
     Ok(known.map_or(Value::Undefined, |known| Value::str(known.1)))
 }
 
-/// `length`, `byteLength` and `byteOffset` of a typed array, without copying the view.
-pub(crate) fn measure(e: &Engine, id: ObjId) -> Option<[usize; 3]> {
-    let Some(Object::Typed(view)) = e.heap().get(id) else {
-        return None;
-    };
-    if view.kind == Kind::View {
-        return None;
-    }
-    if detached(e, view.buffer) || out_of_bounds(view) {
-        return Some([0; 3]);
-    }
-    Some([view.len, view.len * view.kind.size(), view.offset])
-}
-
-/// A field of a typed array while its getter is the built-in one.
-pub(crate) fn field_of(e: &Engine, id: ObjId, key: &str) -> Option<Value> {
-    let found = measure(e, id)?;
-    let Some(Object::Typed(view)) = e.heap().get(id) else {
-        return None;
-    };
-    let at = FIELDS.iter().position(|field| *field == key)?;
-    if e.heap().has_extras(id) {
-        return None;
-    }
-    let getter = e.heap().find(view.proto, key)?.0;
-    let original = e.heap().getter(getter, key) == Some(Value::Object(e.typed_fields[at]));
-    original.then(|| Value::Number(found[at] as f64))
-}
-
 pub(crate) const FIELDS: [&str; 4] = ["length", "byteLength", "byteOffset", "buffer"];
 
 /// The getters of `%TypedArray%.prototype` and, with `VIEW`, of `DataView`'s.
@@ -983,12 +963,7 @@ pub(crate) fn field<const F: usize, const VIEW: bool>(
     if F == 3 {
         return Ok(Value::Object(view.buffer));
     }
-    // Gone bytes: 0.
-    let Ok(view) = attached_view(e, &this) else {
-        return Ok(Value::Number(0.0));
-    };
-    let found = [view.len, view.len * view.kind.size(), view.offset][F];
-    Ok(Value::Number(found as f64))
+    Ok(Value::Number(view.measure()[F] as f64))
 }
 
 /// `[[DefineOwnProperty]]` for a key that reads as a number: it names an
