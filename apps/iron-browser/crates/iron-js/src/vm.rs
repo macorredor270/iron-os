@@ -38,6 +38,9 @@ const SPARE_FRAMES: usize = 32;
 pub struct Limits {
     pub max_steps: u64,
     pub max_memory: usize,
+    /// Stack the engine may be using, counted from where the script started,
+    /// before it refuses nested source. The host's thread has to hold it.
+    pub stack_bytes: usize,
 }
 
 impl Default for Limits {
@@ -45,6 +48,7 @@ impl Default for Limits {
         Limits {
             max_steps: 5_000_000,
             max_memory: 100_000,
+            stack_bytes: crate::MAX_NEST_BYTES,
         }
     }
 }
@@ -367,8 +371,8 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
-    /// The getter of `length` on typed arrays.
-    pub(crate) typed_length: ObjId,
+    /// The getters of `length`, `byteLength` and `byteOffset` on typed arrays.
+    pub(crate) typed_fields: [ObjId; 3],
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
@@ -399,7 +403,7 @@ pub struct Engine {
     modules: (usize, usize),
     pub(crate) modules_host: Option<crate::module::Modules>,
     /// Nesting in Rust, and calls in progress.
-    /// The stack mark of the outermost run.
+    /// The stack floor of the outermost run.
     stack: usize,
     depth: usize,
     /// Their code, for `Error.stack`.
@@ -452,7 +456,7 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
-            typed_length: Default::default(),
+            typed_fields: Default::default(),
             logs: Vec::new(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
@@ -495,6 +499,7 @@ impl Engine {
         engine.limits = Limits {
             max_steps: 20_000,
             max_memory: usize::MAX,
+            stack_bytes: limits.stack_bytes,
         };
         if let Err(error) = engine.eval(include_str!("prelude.js")) {
             debug_assert!(false, "prelude.js: {error}");
@@ -781,6 +786,7 @@ impl Engine {
         let program = crate::parser::parse_from(source, stack)?;
         let chunk =
             crate::compiler::Compiler::compile_eval(&program, None, false, false, stack, false)?;
+        drop(program);
         self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
     }
@@ -824,12 +830,13 @@ impl Engine {
             stack,
             outer_vars,
         )?;
+        let names = if outer_vars {
+            crate::compiler::Compiler::var_names_of(&program)
+        } else {
+            Vec::new()
+        };
+        drop(program);
         if has("@vars") {
-            let names = if outer_vars {
-                crate::compiler::Compiler::var_names_of(&program)
-            } else {
-                Vec::new()
-            };
             self.eval_vars(&scope, names)
                 .map_err(|unwind| self.js_error(unwind))?;
         }
@@ -892,18 +899,22 @@ impl Engine {
         }
     }
 
-    /// Where the stack of the running script started, or of this call.
+    /// The stack floor of the running script, or of one starting here.
     fn stack_base(&self) -> usize {
         if self.depth == 0 {
-            crate::stack_mark()
+            crate::stack_floor(self.limits.stack_bytes)
         } else {
             self.stack
         }
     }
 
     fn run_global(&mut self, source: &str) -> Result<Value, Unwind> {
-        let program = crate::parser::parse(source).map_err(Unwind::Error)?;
-        let chunk = crate::compiler::Compiler::compile_program(&program).map_err(Unwind::Error)?;
+        let stack = self.stack_base();
+        // The tree is freed before the script runs.
+        let chunk = {
+            let program = crate::parser::parse_from(source, stack).map_err(Unwind::Error)?;
+            crate::compiler::Compiler::compile_program(&program, stack).map_err(Unwind::Error)?
+        };
         self.run_chunk(chunk)
     }
 
@@ -1335,7 +1346,7 @@ impl Engine {
     /// Runs `base` until it stops, with the calls it makes.
     fn run(&mut self, base: &mut Frame) -> Result<Exit, Unwind> {
         if self.depth == 0 {
-            self.stack = crate::stack_mark();
+            self.stack = crate::stack_floor(self.limits.stack_bytes);
         }
         self.nest(3)?;
         let frames = self.trace.len();
@@ -1650,6 +1661,31 @@ impl Engine {
                     }
                 }
                 Op::This => frame.push(frame.env.get(0)),
+                Op::Undefined => frame.push(Value::Undefined),
+                Op::GetLocal(slot) => {
+                    let value = frame.env.get(slot);
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
+                Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
+                Op::Not => {
+                    let truth = frame.stack.last().is_some_and(Value::truthy);
+                    frame.replace_top(Value::Bool(!truth));
+                }
+                Op::StrictEq | Op::StrictNe => {
+                    let right = frame.pop();
+                    let equal = frame
+                        .stack
+                        .last()
+                        .is_some_and(|left| strict_equals(left, &right));
+                    let truth = equal == (*at == Op::StrictEq);
+                    frame.replace_top(Value::Bool(truth));
+                }
+                Op::JumpIfTrue(offset) => {
+                    if frame.stack.last().is_some_and(Value::truthy) {
+                        self.jump(frame, offset)?;
+                    }
+                }
                 Op::Dup => frame.push(frame.top()),
                 Op::Call(count) => {
                     let args = self.arguments_from(frame, count);
@@ -1774,7 +1810,6 @@ impl Engine {
     #[inline(never)]
     fn rare(&mut self, chunk: &Rc<Chunk>, frame: &mut Frame, at: &Op) -> Result<Exit, Unwind> {
         match *at {
-            Op::Undefined => frame.push(Value::Undefined),
             Op::Null => frame.push(Value::Null),
             Op::True => frame.push(Value::Bool(true)),
             Op::False => frame.push(Value::Bool(false)),
@@ -1785,12 +1820,6 @@ impl Engine {
             }
 
             // ------------------------------------------------- variables
-            Op::GetLocal(slot) => {
-                let value = frame.env.get(slot);
-                self.check_tdz(chunk, frame.ip, &value)?;
-                frame.push(value);
-            }
-            Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
             Op::TdzCheck(index) => {
                 if matches!(frame.stack.last(), Some(Value::Tdz)) {
                     return Err(uninitialised(&text(chunk, index)?));
@@ -2072,11 +2101,6 @@ impl Engine {
                 frame.push(value);
             }
 
-            Op::JumpIfTrue(offset) => {
-                if frame.stack.last().is_some_and(Value::truthy) {
-                    self.jump(frame, offset)?;
-                }
-            }
             Op::JumpIfNullish(offset) => {
                 if frame.stack.last().is_none_or(Value::is_nullish) {
                     self.jump(frame, offset)?;
@@ -2126,15 +2150,27 @@ impl Engine {
                 let Value::Object(iterator) = frame.env.get(slot) else {
                     return Err(broken("no iterator"));
                 };
-                match self.iterator_next(iterator)? {
-                    Some(value) => frame.push(value),
-                    None => frame.ip = jump_target(frame.ip, offset)?,
+                match self.iterator_next(iterator) {
+                    Ok(Some(value)) => frame.push(value),
+                    Ok(None) => frame.ip = jump_target(frame.ip, offset)?,
+                    Err(error) => {
+                        // An iterator whose `next` throws is not returned.
+                        self.finish_iterator(iterator);
+                        return Err(error);
+                    }
                 }
             }
             Op::IterClose(hops, slot) => {
                 if let Value::Object(iterator) = frame.slot(hops, slot) {
                     self.iterator_close(iterator)?;
                 }
+            }
+            Op::IterAbort(slot) => {
+                let thrown = frame.pop();
+                if let Value::Object(iterator) = frame.env.get(slot) {
+                    let _ = self.iterator_close(iterator);
+                }
+                return Err(Unwind::Throw(thrown));
             }
             Op::IterTake(count) => {
                 let source = frame.pop();
@@ -2201,11 +2237,6 @@ impl Engine {
                     self.operator(frame, *at)?;
                 }
             }
-            Op::StrictEq | Op::StrictNe => {
-                let (right, left) = (frame.pop(), frame.pop());
-                let equal = strict_equals(&left, &right);
-                frame.push(Value::Bool(equal == (*at == Op::StrictEq)));
-            }
             Op::Eq | Op::Ne => {
                 let (right, left) = (frame.pop(), frame.pop());
                 let equal = self.equals(left, right)?;
@@ -2258,10 +2289,6 @@ impl Engine {
                     _ => Value::str(&self.text_of(&value)?),
                 };
                 frame.push(value);
-            }
-            Op::Not => {
-                let value = frame.pop();
-                frame.push(Value::Bool(!value.truthy()));
             }
             Op::Typeof => {
                 let value = frame.pop();
@@ -2490,15 +2517,16 @@ impl Engine {
         if key == "prototype" {
             self.ensure_prototype(id);
         }
+        // Loop bounds of typed arrays: no walk through the array itself.
+        if matches!(key, "length" | "byteLength" | "byteOffset")
+            && *receiver == Value::Object(id)
+            && let Some(found) = crate::typed::field_of(self, id, key)
+        {
+            return Ok(found);
+        }
         match self.heap.find(id, key) {
             Some((_, Slot::Data(value))) => Ok(value),
             Some((_, Slot::Accessor(Some(getter)))) => {
-                if getter == Value::Object(self.typed_length)
-                    && let Ok(view) = crate::typed::attached_view(self, receiver)
-                    && view.kind != crate::typed::Kind::View
-                {
-                    return Ok(Value::Number(view.len as f64));
-                }
                 self.call_value(getter, receiver.clone(), Vec::new())
             }
             Some(_) => Ok(Value::Undefined),
@@ -3749,6 +3777,12 @@ impl Engine {
     }
 
     /// Tells an iteration that nobody will ask for more.
+    fn finish_iterator(&mut self, id: ObjId) {
+        if let Some(Object::Iterator(state)) = self.heap.get_mut(id) {
+            *state = IterState::Done;
+        }
+    }
+
     fn iterator_close(&mut self, id: ObjId) -> Result<(), Unwind> {
         let iterator = match self.heap.get(id) {
             Some(Object::Iterator(IterState::Generator(generator))) => {
@@ -3758,6 +3792,8 @@ impl Engine {
             Some(Object::Iterator(IterState::Object(iterator, _))) => iterator.clone(),
             _ => return Ok(()),
         };
+        // Once: a `return()` that throws must not be called again.
+        self.finish_iterator(id);
         self.close(&iterator)
     }
 
@@ -4082,7 +4118,8 @@ impl Engine {
         let regex = self.compiled_regex(pattern, flags)?;
         let id = self.heap.alloc(Object::RegExp {
             regex,
-            last_index: 0,
+            last_index: Value::Number(0.0),
+            fixed: false,
         });
         Ok(Value::Object(id))
     }

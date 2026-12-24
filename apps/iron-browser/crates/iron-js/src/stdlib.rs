@@ -971,10 +971,12 @@ fn install_binary(engine: &mut Engine) {
     for (name, getter) in typed::FIELDS.into_iter().zip(getters) {
         engine.define_getter(&Value::Object(shared), name, getter);
     }
-    // Loops read `length` without calling its getter.
-    if let Some(getter @ Value::Object(id)) = engine.heap().getter(shared, "length") {
-        engine.typed_length = id;
-        engine.pin(getter);
+    // Loops read these without calling their getters.
+    for (at, name) in typed::FIELDS.into_iter().take(3).enumerate() {
+        if let Some(getter @ Value::Object(id)) = engine.heap().getter(shared, name) {
+            engine.typed_fields[at] = id;
+            engine.pin(getter);
+        }
     }
     let base = engine.heap_mut().alloc_native("TypedArray", abstract_class);
     constant(engine, base, "prototype", Value::Object(shared));

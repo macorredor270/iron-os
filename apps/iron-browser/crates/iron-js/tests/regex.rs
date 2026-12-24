@@ -66,3 +66,39 @@ fn protocol_legacy_statics_and_string_properties() {
         "a<1>,bfo,true,<big>x</big>"
     );
 }
+
+/// The protocol methods load on first use, after the page may have removed or
+/// replaced what they would reach for.
+#[test]
+fn replace_ignores_patched_globals() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let out = engine
+        .eval(
+            "const own = /a/; own.exec = function (s) { return RegExp.prototype.exec.call(this, s) };
+             delete Array.prototype[Symbol.iterator]; delete Array.prototype.push;
+             delete Function.prototype.apply; delete String.prototype.slice;
+             delete String.prototype.codePointAt; delete String.prototype.includes;
+             Reflect.apply = Math.max = Math.min = Math.trunc = null;
+             Object.defineProperty(Array.prototype, 0, { set() { throw new Error('seen') } });
+             /a/[Symbol.replace]('1a2', '$`b') + own[Symbol.replace]('1a2', \"$'\")
+               + own[Symbol.replace]('1a2', function () { return 'f' })",
+        )
+        .unwrap();
+    assert_eq!(out.to_js_string(engine.heap()), "11b2122\u{31}f2");
+}
+
+#[test]
+fn last_index_holds_any_value_and_can_be_read_only() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let out = engine
+        .eval(
+            "const r = /a/g; let asked = 0;
+             r.lastIndex = { valueOf() { asked++; return 1 } };
+             const found = r.exec('aaa'); const fixed = /a/g;
+             Object.defineProperty(fixed, 'lastIndex', { writable: false });
+             let error; try { fixed.exec('a') } catch (e) { error = e.name }
+             [found.index, r.lastIndex, asked, error].join()",
+        )
+        .unwrap();
+    assert_eq!(out.to_js_string(engine.heap()), "1,2,1,TypeError");
+}

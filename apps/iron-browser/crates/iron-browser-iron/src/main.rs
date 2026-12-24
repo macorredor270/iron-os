@@ -31,6 +31,7 @@ use iron_browser_core::{self as core_engine, Options};
 use iron_rt::sys;
 
 iron_rt::entry!(main);
+mod stack;
 
 /// Largest document read from a file (same limit as the HTML parser).
 const MAX_FILE: usize = core_engine::html::MAX_INPUT;
@@ -263,6 +264,10 @@ impl Loader for VfsLoader {
     fn random(&mut self, buffer: &mut [u8]) -> bool {
         // getrandom is in the IRON kernel's table too.
         net::random_fill(buffer)
+    }
+
+    fn stack_bytes(&self) -> Option<usize> {
+        stack::budget()
     }
 
     fn wall_clock(&self) -> Option<fn() -> u64> {
@@ -621,6 +626,10 @@ fn run_desktop() -> i32 {
 }
 
 fn main() -> i32 {
+    stack::on_large_stack(run)
+}
+
+extern "C" fn run() -> i32 {
     let name = iron_rt::args().next().unwrap_or("");
     if name.rsplit('/').next() == Some("iron-desktop") || iron_rt::args().any(|a| a == "--desktop")
     {

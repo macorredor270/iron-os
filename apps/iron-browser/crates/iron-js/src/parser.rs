@@ -25,10 +25,10 @@ use crate::lexer::{Keyword, Punct, Token, TokenKind};
 
 /// Parse a whole script.
 pub fn parse(src: &str) -> Result<Program, JsError> {
-    parse_from(src, crate::stack_mark())
+    parse_from(src, crate::stack_floor(crate::MAX_NEST_BYTES))
 }
 
-/// [`parse`], for source met while a script that started at `stack` runs.
+/// [`parse`], for source met while a script runs: `stack` is its floor.
 pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
     parser.stack = stack;
@@ -44,7 +44,7 @@ pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
 /// What the code around a direct `eval` lets its source say.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EvalContext {
-    /// Where the running script's stack started; 0 means here.
+    /// The running script's stack floor; 0 means the default.
     pub stack: usize,
     pub new_target: bool,
     pub super_property: bool,
@@ -131,7 +131,7 @@ impl Parser {
             }
         }
         let mut parser = Parser {
-            stack: crate::stack_mark(),
+            stack: crate::stack_floor(crate::MAX_NEST_BYTES),
             links: 0,
             evals: Vec::new(),
             parens,
@@ -995,8 +995,8 @@ impl Parser {
             let body = self.parse_loop_body()?;
             return Ok(Stmt::For {
                 init: None,
-                test,
-                update,
+                test: test.map(Box::new),
+                update: update.map(Box::new),
                 body: Box::new(body),
                 closures: self.functions > before,
             });
@@ -1032,11 +1032,11 @@ impl Parser {
                 self.expect_punct(Punct::RParen)?;
                 let body = self.parse_loop_body()?;
                 return Ok(Stmt::ForInOf {
-                    left: ForInit::Var(VarDecl {
+                    left: Box::new(ForInit::Var(VarDecl {
                         kind,
                         decls: vec![first_decl],
-                    }),
-                    right,
+                    })),
+                    right: Box::new(right),
                     of,
                     body: Box::new(body),
                     closures: self.functions > before,
@@ -1070,8 +1070,8 @@ impl Parser {
                 self.expect_punct(Punct::RParen)?;
                 let body = self.parse_loop_body()?;
                 return Ok(Stmt::ForInOf {
-                    left: ForInit::Expr(expr),
-                    right,
+                    left: Box::new(ForInit::Expr(expr)),
+                    right: Box::new(right),
                     of,
                     body: Box::new(body),
                     closures: self.functions > before,
@@ -1095,9 +1095,9 @@ impl Parser {
         self.expect_punct(Punct::RParen)?;
         let body = self.parse_loop_body()?;
         Ok(Stmt::For {
-            init: Some(init),
-            test,
-            update,
+            init: Some(Box::new(init)),
+            test: test.map(Box::new),
+            update: update.map(Box::new),
             body: Box::new(body),
             closures: self.functions > before,
         })
@@ -1786,7 +1786,7 @@ impl Parser {
 
     /// Refuses source that would overflow the stack.
     fn descend(&self) -> Result<(), JsError> {
-        if self.stack.abs_diff(crate::stack_mark()) > crate::MAX_NEST_BYTES {
+        if crate::stack_mark() < self.stack {
             return Err(self.error(crate::TOO_DEEP));
         }
         Ok(())
@@ -2126,7 +2126,7 @@ impl Parser {
                 let template = self.parse_template()?;
                 expr = Expr::TaggedTemplate {
                     tag: Box::new(expr),
-                    template,
+                    template: Box::new(template),
                 };
             } else if self.at_punct(Punct::Inc) && !self.peek().nl_before {
                 self.bump();
@@ -2195,13 +2195,14 @@ impl Parser {
                 Ok(Expr::Str(value))
             }
             TokenKind::Regex { pattern, flags } => {
+                let (pattern, flags) = (String::from(pattern), String::from(flags));
                 self.bump();
                 if let Err(why) = crate::regex::Regex::new(&pattern, &flags) {
                     return Err(self.error(&why));
                 }
                 Ok(Expr::Regex { pattern, flags })
             }
-            TokenKind::Template { .. } => Ok(Expr::Template(self.parse_template()?)),
+            TokenKind::Template { .. } => Ok(Expr::Template(Box::new(self.parse_template()?))),
             TokenKind::Ident(name) => {
                 self.check_name(&name, false)?;
                 if self.field_value && name == "arguments" {
@@ -2478,8 +2479,8 @@ impl Parser {
                 _ => return Err(self.error("expected a template chunk")),
             };
             self.bump();
-            quasis.push(cooked);
-            raws.push(raw);
+            quasis.push(cooked.clone().into());
+            raws.push(raw.clone().into());
             if tail {
                 break;
             }
@@ -3005,13 +3006,13 @@ fn var_names(statement: &Stmt, out: &mut Vec<String>) {
             }
         }
         Stmt::For { init, body, .. } => {
-            if let Some(ForInit::Var(d)) = init {
+            if let Some(ForInit::Var(d)) = init.as_deref() {
                 declared(d, out);
             }
             var_names(body, out);
         }
         Stmt::ForInOf { left, body, .. } => {
-            if let ForInit::Var(d) = left {
+            if let ForInit::Var(d) = &**left {
                 declared(d, out);
             }
             var_names(body, out);
@@ -3325,7 +3326,7 @@ mod tests {
         assert_eq!(program.body.len(), 5);
         match &program.body[0] {
             Stmt::For { init, .. } => {
-                assert!(matches!(init, Some(ForInit::Var(_))));
+                assert!(matches!(init.as_deref(), Some(ForInit::Var(_))));
             }
             _ => panic!("expected a classic for"),
         }

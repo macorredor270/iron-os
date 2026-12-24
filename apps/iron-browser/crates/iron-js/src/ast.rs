@@ -58,17 +58,19 @@ pub enum Stmt {
         alternate: Option<Box<Stmt>>,
     },
     For {
-        init: Option<ForInit>,
-        test: Option<Expr>,
-        update: Option<Expr>,
+        // Boxed, as the other large parts: every statement is as big as the
+        // largest, and a page has millions.
+        init: Option<Box<ForInit>>,
+        test: Option<Box<Expr>>,
+        update: Option<Box<Expr>>,
         body: Box<Stmt>,
         /// Whether any function is written inside the loop.
         closures: bool,
     },
     /// `for (x in y)` or `for (x of y)`.
     ForInOf {
-        left: ForInit,
-        right: Expr,
+        left: Box<ForInit>,
+        right: Box<Expr>,
         of: bool,
         body: Box<Stmt>,
         closures: bool,
@@ -373,10 +375,10 @@ pub enum Expr {
         optional: bool,
     },
     Sequence(Vec<Expr>),
-    Template(TemplateLiteral),
+    Template(Box<TemplateLiteral>),
     TaggedTemplate {
         tag: Box<Expr>,
-        template: TemplateLiteral,
+        template: Box<TemplateLiteral>,
     },
     Spread(Box<Expr>),
     Await(Box<Expr>),

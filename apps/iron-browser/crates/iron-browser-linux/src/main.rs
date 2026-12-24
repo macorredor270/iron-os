@@ -36,6 +36,17 @@ fn fail(message: &str) -> ExitCode {
 mod net;
 mod x11;
 
+/// Three quarters of the main thread's stack, which is where scripts run.
+fn stack_budget() -> Option<usize> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    let line = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max stack size"))?;
+    // "unlimited" leaves the engine's default.
+    let bytes: usize = line.split_whitespace().next()?.parse().ok()?;
+    Some((bytes / 4 * 3).min(32 << 20))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dump_scripts = args.iter().any(|a| a == "--dump-scripts");
@@ -513,6 +524,10 @@ impl Loader for LinuxLoader {
         std::fs::File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(buffer))
             .is_ok()
+    }
+
+    fn stack_bytes(&self) -> Option<usize> {
+        stack_budget()
     }
 
     fn wall_clock(&self) -> Option<fn() -> u64> {

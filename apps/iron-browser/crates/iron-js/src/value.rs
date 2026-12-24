@@ -713,7 +713,9 @@ pub enum Object {
     /// A compiled regular expression, with its `lastIndex`.
     RegExp {
         regex: alloc::rc::Rc<crate::regex::Regex>,
-        last_index: usize,
+        last_index: Value,
+        /// `lastIndex` was made read-only by `Object.defineProperty`.
+        fixed: bool,
     },
     /// A `Symbol`: a unique property key, optionally registered with
     /// `Symbol.for`.
@@ -1140,6 +1142,7 @@ impl Heap {
                         }
                     }
                     Some(Object::Buffer { proto, .. }) => work.push(*proto),
+                    Some(Object::RegExp { last_index, .. }) => push(&mut work, last_index),
                     Some(Object::Proxy {
                         target, handler, ..
                     }) => {
@@ -1688,8 +1691,10 @@ impl Heap {
             Object::Symbol { description, .. } if key == "description" => {
                 (Value::str(description), FIXED)
             }
-            Object::RegExp { last_index, .. } => match key {
-                "lastIndex" => (count(*last_index), LENGTH),
+            Object::RegExp {
+                last_index, fixed, ..
+            } => match key {
+                "lastIndex" => (last_index.clone(), if *fixed { FIXED } else { LENGTH }),
                 _ => return None,
             },
             _ => return None,
@@ -1865,6 +1870,11 @@ impl Heap {
                 return;
             }
         }
+        if key == "lastIndex"
+            && let Some(Object::RegExp { fixed, .. }) = self.get_mut(id)
+        {
+            *fixed = !attr.writable;
+        }
         if self.assign_built_in(id, key, &value) {
             return;
         }
@@ -1907,7 +1917,9 @@ impl Heap {
                 }
                 _ => return false,
             },
-            Some(Object::RegExp { last_index, .. }) if key == "lastIndex" => *last_index = number,
+            Some(Object::RegExp { last_index, .. }) if key == "lastIndex" => {
+                *last_index = value.clone();
+            }
             Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
                 let Some(index) = array_index(key) else {
                     return false;
@@ -2044,6 +2056,14 @@ impl Heap {
 
     /// Change the attributes of an existing own property.
     pub fn set_attributes(&mut self, id: ObjId, key: &str, attr: Attr) -> bool {
+        // `lastIndex` is no stored property; its one changeable mark is kept
+        // with the object.
+        if key == "lastIndex"
+            && let Some(Object::RegExp { fixed, .. }) = self.get_mut(id)
+        {
+            *fixed = !attr.writable;
+            return true;
+        }
         let Some(fields) = self.fields_mut(id) else {
             return false;
         };
