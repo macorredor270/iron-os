@@ -207,6 +207,14 @@ impl Engine {
         let desc = self.read_desc(attributes)?;
         let Some((target, handler, trap)) = self.trap(id, "defineProperty")? else {
             self.ensure_own_prototype(id, key);
+            let plain = desc.get.is_none()
+                && desc.set.is_none()
+                && ![desc.configurable, desc.enumerable, desc.writable].contains(&Some(false));
+            match crate::typed::define_element(self, id, key, plain, desc.value.as_ref()) {
+                Ok(Some(done)) => return Ok(done),
+                Ok(None) => {}
+                Err(error) => return Err(error.into()),
+            }
             let current = self.heap().attributes(id, key);
             let exists = current.is_some();
             let was_accessor = self.heap().is_accessor(id, key);

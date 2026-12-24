@@ -912,6 +912,109 @@ pub(crate) fn field<const F: usize>(
     }
 }
 
+/// `[[DefineOwnProperty]]` for a key that reads as a number: it names an
+/// element or nothing. `None` for every other key and object.
+pub(crate) fn define_element(
+    e: &mut Engine,
+    id: ObjId,
+    key: &str,
+    allowed: bool,
+    value: Option<&Value>,
+) -> Result<Option<bool>, JsError> {
+    let Some(Object::Typed(view)) = e.heap().get(id) else {
+        return Ok(None);
+    };
+    let kind = view.kind;
+    if kind == Kind::View || !canonical(e, key)? {
+        return Ok(None);
+    }
+    let target = Value::Object(id);
+    let inside = |e: &Engine| {
+        let view = attached_view(e, &target).ok()?;
+        let index = crate::value::array_index(key).filter(|index| *index < view.len)?;
+        Some((view, index))
+    };
+    if inside(e).is_none() || !allowed {
+        return Ok(Some(false));
+    }
+    if let Some(value) = value {
+        let value = element(e, kind, value)?;
+        // The conversion ran page code: look again.
+        if let Some((view, index)) = inside(e) {
+            view.set(index, &value, e.heap())?;
+        }
+    }
+    Ok(Some(true))
+}
+
+/// Whether `key` is a number as written: the keys a typed array keeps to itself.
+fn canonical(e: &Engine, key: &str) -> Result<bool, JsError> {
+    if !matches!(
+        key.as_bytes().first(),
+        Some(b'0'..=b'9' | b'-' | b'I' | b'N')
+    ) {
+        return Ok(false);
+    }
+    let number = Value::str(key).to_number(e.heap())?;
+    Ok(key == "-0" || Value::Number(number).to_js_string(e.heap()) == key)
+}
+
+/// [[Set]] on or through a typed array; `None` for the ordinary way.
+pub(crate) fn set_element(
+    e: &mut Engine,
+    id: ObjId,
+    key: &str,
+    value: &Value,
+    receiver: &Value,
+) -> Result<Option<bool>, JsError> {
+    if !matches!(
+        key.as_bytes().first(),
+        Some(b'0'..=b'9' | b'-' | b'I' | b'N')
+    ) {
+        return Ok(None);
+    }
+    // Most objects have no typed array in their chain: that is looked at first.
+    let found = e
+        .heap()
+        .chain(id)
+        .find_map(|owner| match e.heap().get(owner) {
+            Some(Object::Typed(view)) if view.kind != Kind::View => Some((owner, view.kind)),
+            _ => None,
+        });
+    let Some((owner, kind)) = found else {
+        return Ok(None);
+    };
+    if crate::value::array_index(key).is_none() && !canonical(e, key)? {
+        return Ok(None);
+    }
+    // An object before the typed array may have the key for itself.
+    let shadowed = e.heap().find(id, key).is_some_and(|(at, _)| at != owner);
+    if shadowed {
+        return Ok(None);
+    }
+    let index = crate::value::array_index(key);
+    let inside = |e: &Engine| {
+        let view = attached_view(e, &Value::Object(owner)).ok()?;
+        let index = index.filter(|index| *index < view.len)?;
+        Some((view, index))
+    };
+    if *receiver == Value::Object(owner) {
+        let value = element(e, kind, value)?;
+        // The conversion ran page code: look again.
+        if let Some((view, index)) = inside(e) {
+            view.set(index, &value, e.heap())?;
+        }
+        return Ok(Some(true));
+    }
+    if inside(e).is_none() {
+        return Ok(Some(true));
+    }
+    match receiver {
+        Value::Object(own) => define_element(e, *own, key, true, Some(value)),
+        _ => Ok(None),
+    }
+}
+
 /// A fresh array of the same kind with the same elements.
 fn duplicate(e: &mut Engine, view: &Typed) -> Result<Value, JsError> {
     let size = view.kind.size();

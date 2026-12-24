@@ -363,6 +363,8 @@ pub struct Engine {
     pub(crate) limits: Limits,
     /// Values the host holds across collections.
     pinned: Vec<Value>,
+    /// `Array` and its `@@species` getter, as built in.
+    pub(crate) array_species: (ObjId, ObjId),
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
@@ -443,6 +445,7 @@ impl Engine {
             global_this: Value::Object(global_object),
             limits,
             pinned: Vec::new(),
+            array_species: Default::default(),
             logs: Vec::new(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
@@ -2527,6 +2530,9 @@ impl Engine {
         }
         if key == "length" && self.heap.is_array(id) {
             self.check_length(&value)?;
+        }
+        if let Some(done) = crate::typed::set_element(self, id, key, &value, receiver)? {
+            return Ok(done);
         }
         match self.heap.find(id, key) {
             Some((owner, Slot::Accessor(_))) => {

@@ -122,3 +122,43 @@ fn more_lazy_sections_and_own_iterators() {
     );
     assert_eq!(out, "1,<big>a</big>,function,ff,7,1");
 }
+
+#[test]
+fn typed_elements_take_only_plain_definitions() {
+    let out = text(
+        "var a = new Uint8Array(2);
+         [Reflect.defineProperty(a, '0', {value: 7}), Reflect.defineProperty(a, '2', {value: 1}),
+          Reflect.defineProperty(a, '-0', {value: 1}),
+          Reflect.defineProperty(a, '1', {value: 1, writable: false}), a[0],
+          Map.groupBy([1, 2, 3], x => x % 2).get(1).join('')].join()",
+    );
+    assert_eq!(out, "true,false,false,false,7,13");
+}
+
+#[test]
+fn species_stack_and_typed_keys() {
+    let out = text(
+        "class A extends Array {}
+         const a = A.from([1, 2, 3]);
+         const t = new Uint8Array(2);
+         t['1.5'] = 7; t['-1'] = 7;
+         const e = new Error('x');
+         [a.map(x => x) instanceof A, a.filter(x => x) instanceof A, a.slice(1) instanceof A,
+          a.concat(4).length, Object.keys(t).join(''), e.hasOwnProperty('stack'),
+          e.stack.startsWith('Error: x'), ({}).stack === undefined].join()",
+    );
+    assert_eq!(out, "true,true,true,4,01,false,true,true");
+}
+
+#[test]
+fn holes_and_redefined_species() {
+    let out = text(
+        "var a = [1, , 3], seen = [];
+         a.forEach((x, i) => { seen.push(i + ':' + x); if (i == 0) Array.prototype[1] = 9 });
+         delete Array.prototype[1];
+         function B(n) { return { made: n } }
+         Object.defineProperty(Array, Symbol.species, { configurable: true, get: () => B });
+         [seen.join(), [1, 2].map(x => x).made, [5].indexOf(5)].join()",
+    );
+    assert_eq!(out, "0:1,1:9,2:3,2,0");
+}
