@@ -1864,6 +1864,32 @@ mod corner_tests {
     }
 
     #[test]
+    fn equal_z_indexes_paint_in_tree_order_relative_or_absolute() {
+        // A backdrop before the content it lies under, as a `::before` and as
+        // an element.
+        let css = "body{margin:0}div{position:relative;display:flex;height:9px}\
+                   .p::before{content:'';position:absolute;inset:0;z-index:1;background:#ff0000}\
+                   b,i{position:absolute;inset:0;z-index:1;background:#ff0000}i{background:#00ff00}\
+                   p{position:relative;z-index:1;margin:0;width:9px;background:#0000ff}";
+        let html = "<body><div class=p><p></p></div><div><b></b><p></p><i></i></div></body>";
+        let doc = iron_html::parse(html).unwrap();
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let styles = iron_css::cascade(&doc, &ua, &[iron_css::parse_stylesheet(css)]);
+        let list = build_display_list(&iron_layout::layout(&doc, &styles, 100, 50));
+        let order: alloc::vec::Vec<_> = list
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Rect { color, .. } if *color != Color::rgb(255, 255, 255) => {
+                    Some((color.r, color.g, color.b))
+                }
+                _ => None,
+            })
+            .collect();
+        let (red, green, blue) = ((255, 0, 0), (0, 255, 0), (0, 0, 255));
+        assert_eq!(order, [red, blue, red, blue, green]);
+    }
+
+    #[test]
     fn rgba_png_keeps_alpha() {
         let png = rgba_png(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
         let back = iron_image::decode(&png).map(|i| i.rgba);

@@ -46,3 +46,30 @@ fn missing_and_extra_arguments_and_this() {
         "1::object,1:2:object,4:5:object"
     );
 }
+
+#[test]
+fn call_and_apply_of_a_function_pass_this_and_the_arguments() {
+    assert_eq!(
+        text(
+            "'use strict'; function f(a,b){return [this,a,b].join(':')}
+             class C { m() { return this } }
+             var holes=[1]; holes[2]=3;
+             [f.call(), f.call(7), f.call(7,1,2,3), f.apply(), f.apply(7), f.apply(7,null),
+              f.apply(7,[1,2]), f.apply(7,holes), f.apply(7,{length:1,0:5}), f.bind(1).call(2),
+              new C().m.call(9)].join(' ')"
+        ),
+        ":: 7:: 7:1:2 :: 7:: 7:: 7:1:2 7:1: 7:5: 1:: 9"
+    );
+}
+
+#[test]
+fn a_sloppy_method_of_a_primitive_sees_it_wrapped() {
+    assert_eq!(
+        text(
+            "String.prototype.kind = function () { return typeof this };
+             function kind() { return typeof this }
+             ['a'.kind(), kind.call(1), kind.apply(true)].join()"
+        ),
+        "object,object,object"
+    );
+}

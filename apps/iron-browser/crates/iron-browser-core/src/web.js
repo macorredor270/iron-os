@@ -1405,35 +1405,40 @@
       Promise.resolve().then(function () { try { f(); } catch (error) { report(error); } });
     }
   };
-  // Runs what is due, earliest first; returns how many ran and the wait until
-  // the next. A load stops as soon as the page asks the host for something.
-  w.$iron_timers = function (now, limit) {
+  // Runs the earliest timer that is due; returns whether one ran and the wait
+  // until the next. The host calls again until none does, `first` starting a
+  // round. A load stops as soon as the page asks the host for something.
+  var until = 0, budget = 0;
+  w.$iron_timers = function (now, limit, first) {
     if (now !== null && !live) {
       live = true;
       skew = now - clock;
       setClock();
       timers.forEach(function (t) { t.at += skew; });
     }
-    var until = now !== null ? now : limit === null || limit === undefined ? HORIZON : clock + limit, ran = 0, budget = timers.length + 16;
-    while (ran < budget) {
-      var due = null;
+    if (first) {
+      until = now !== null ? now : limit === null || limit === undefined ? HORIZON : clock + limit;
+      budget = timers.length + 16;
+    }
+    var ran = 0, due = null;
+    if (budget > 0 && (first || now !== null || !(queue.length || w.$iron_wants()))) {
       timers.forEach(function (t) {
         if (t.at <= until && (!due || t.at < due.at || (t.at === due.at && t.id < due.id))) due = t;
       });
-      if (!due) break;
+    }
+    if (due) {
       if (now === null && due.at > clock) setClock(due.at - clock);
       clock = now === null ? Math.max(clock, due.at) : now;
       if (due.every) due.at = clock + due.every;
       else clear(due.id);
-      ran += 1;
+      budget -= 1;
+      ran = 1;
       try {
         if (typeof due.callback === 'function') due.callback.apply(w, due.args || [clock - skew]);
         else (0, eval)(String(due.callback));
       } catch (error) { report(error, 'timer'); }
       flush();
-      if (now === null && (queue.length || w.$iron_wants())) break;
-    }
-    if (now !== null) clock = now;
+    } else if (now !== null) clock = now;
     var next = -1;
     timers.forEach(function (t) {
       var wait = Math.max(t.at - clock, 0);

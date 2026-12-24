@@ -232,8 +232,14 @@ fn make_symbol(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     };
     let key = format!("@@symbol#{}", engine.next_symbol);
     engine.next_symbol += 1;
-    let symbol = Object::Symbol { key, description };
-    Ok(Value::Object(engine.heap_mut().alloc(symbol)))
+    let symbol = Object::Symbol {
+        key: key.clone(),
+        description,
+    };
+    let id = engine.heap_mut().alloc(symbol);
+    // A property only keeps the key: this leads the collector back.
+    engine.heap_mut().symbols.insert(key, id);
+    Ok(Value::Object(id))
 }
 
 fn symbol_for(engine: &mut Engine, _: Value, args: &[Value]) -> Res {

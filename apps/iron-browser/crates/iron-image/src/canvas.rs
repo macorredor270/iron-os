@@ -146,4 +146,40 @@ mod tests {
         fill(&mut img, &square(4.0), false, &[], true, &|_, _| [0; 4]);
         assert_eq!(img.get(1, 1)[3], 0);
     }
+
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn many_edges_under_a_clip_paint_these_pixels() {
+        // Stars over one another, inside a star: edges start and end on every
+        // line, some outside the picture.
+        let star = |cx: f64, cy: f64, r: f64, n: u32| {
+            (0..n)
+                .map(|i| {
+                    let t = f64::from(i * 7 % n) * core::f64::consts::TAU / f64::from(n);
+                    let r = r * (1.0 + f64::from(i % 3) * 0.25);
+                    (cx + r * libm_cos(t), cy + r * libm_cos(t - 1.5707963))
+                })
+                .collect::<alloc::vec::Vec<_>>()
+        };
+        let polys: alloc::vec::Vec<_> = (0..20)
+            .map(|k| star(f64::from(k * 5), f64::from(k * 3) + 0.3, 17.5, 23))
+            .collect();
+        let clip = alloc::vec![star(48.0, 32.0, 30.0, 17)];
+        let mut img = Image::new(96, 64);
+        for even_odd in [false, true] {
+            let clips = [(clip.clone(), even_odd)];
+            fill(&mut img, &polys, even_odd, &clips, false, &|_, _| {
+                [9, 8, 7, 99]
+            });
+        }
+        let hash = img.rgba.iter().fold(0u64, |h, &b| {
+            h.wrapping_mul(1_099_511_628_211) ^ u64::from(b)
+        });
+        assert_eq!(hash, 3_789_120_842_176_383_225);
+    }
+
+    fn libm_cos(t: f64) -> f64 {
+        extern crate std;
+        std::primitive::f64::cos(t)
+    }
 }

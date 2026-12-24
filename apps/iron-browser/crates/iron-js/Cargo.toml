@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 description = "IRON Browser JavaScript engine, written from scratch (no_std + alloc)"
 
+[features]
+# Collect at every safepoint and never hand a freed slot out again: tests only.
+gc-stress = []
+
 [dependencies]
 iron-wasm = { path = "../iron-wasm" }
 
