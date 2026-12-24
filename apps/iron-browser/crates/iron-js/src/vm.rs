@@ -2150,15 +2150,27 @@ impl Engine {
                 let Value::Object(iterator) = frame.env.get(slot) else {
                     return Err(broken("no iterator"));
                 };
-                match self.iterator_next(iterator)? {
-                    Some(value) => frame.push(value),
-                    None => frame.ip = jump_target(frame.ip, offset)?,
+                match self.iterator_next(iterator) {
+                    Ok(Some(value)) => frame.push(value),
+                    Ok(None) => frame.ip = jump_target(frame.ip, offset)?,
+                    Err(error) => {
+                        // An iterator whose `next` throws is not returned.
+                        self.finish_iterator(iterator);
+                        return Err(error);
+                    }
                 }
             }
             Op::IterClose(hops, slot) => {
                 if let Value::Object(iterator) = frame.slot(hops, slot) {
                     self.iterator_close(iterator)?;
                 }
+            }
+            Op::IterAbort(slot) => {
+                let thrown = frame.pop();
+                if let Value::Object(iterator) = frame.env.get(slot) {
+                    let _ = self.iterator_close(iterator);
+                }
+                return Err(Unwind::Throw(thrown));
             }
             Op::IterTake(count) => {
                 let source = frame.pop();
@@ -3765,6 +3777,12 @@ impl Engine {
     }
 
     /// Tells an iteration that nobody will ask for more.
+    fn finish_iterator(&mut self, id: ObjId) {
+        if let Some(Object::Iterator(state)) = self.heap.get_mut(id) {
+            *state = IterState::Done;
+        }
+    }
+
     fn iterator_close(&mut self, id: ObjId) -> Result<(), Unwind> {
         let iterator = match self.heap.get(id) {
             Some(Object::Iterator(IterState::Generator(generator))) => {
@@ -3774,6 +3792,8 @@ impl Engine {
             Some(Object::Iterator(IterState::Object(iterator, _))) => iterator.clone(),
             _ => return Ok(()),
         };
+        // Once: a `return()` that throws must not be called again.
+        self.finish_iterator(id);
         self.close(&iterator)
     }
 

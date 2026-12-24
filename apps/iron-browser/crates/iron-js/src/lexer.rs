@@ -16,6 +16,7 @@
 //!   tokenizer keeps a brace stack so `}` closing a nested object literal does
 //!   not resume the template too early.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -320,15 +321,15 @@ pub enum TokenKind {
     Str(String),
     /// Regular expression literal; `pattern` keeps its original source text.
     Regex {
-        pattern: String,
-        flags: String,
+        pattern: Box<str>,
+        flags: Box<str>,
     },
     /// Piece of a template literal. `tail` is true for the chunk that ends with
     /// a backtick and false for the one that ends with `${`.
     Template {
-        cooked: String,
+        cooked: Box<str>,
         /// The text as written.
-        raw: String,
+        raw: Box<str>,
         /// Starts with a backtick, not with the `}` of a substitution.
         head: bool,
         tail: bool,
@@ -416,7 +417,10 @@ impl<'a> Lexer<'a> {
                 }
                 '/' if self.allow_regex && !matches!(self.peek_at(1), Some('/') | Some('*')) => {
                     let (pattern, flags) = self.read_regex()?;
-                    TokenKind::Regex { pattern, flags }
+                    TokenKind::Regex {
+                        pattern: pattern.into(),
+                        flags: flags.into(),
+                    }
                 }
                 // shortcut: `#name` is an ordinary property under a hidden
                 // key, so it is not private and `#name in x` does not work.
@@ -1011,8 +1015,8 @@ impl<'a> Lexer<'a> {
                 '`' => {
                     self.bump();
                     return Ok(TokenKind::Template {
-                        cooked: crate::units::from_codes(codepoints),
-                        raw: self.src[start..end].replace("\r\n", "\n"),
+                        cooked: crate::units::from_codes(codepoints).into(),
+                        raw: self.src[start..end].replace("\r\n", "\n").into(),
                         head,
                         tail: true,
                     });
@@ -1022,8 +1026,8 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     self.brace_stack.push(b'$');
                     return Ok(TokenKind::Template {
-                        cooked: crate::units::from_codes(codepoints),
-                        raw: self.src[start..end].replace("\r\n", "\n"),
+                        cooked: crate::units::from_codes(codepoints).into(),
+                        raw: self.src[start..end].replace("\r\n", "\n").into(),
                         head,
                         tail: false,
                     });
@@ -1454,22 +1458,22 @@ mod tests {
             kinds("`a${b}c${d}e`"),
             vec![
                 TokenKind::Template {
-                    cooked: String::from("a"),
-                    raw: String::from("a"),
+                    cooked: String::from("a").into(),
+                    raw: String::from("a").into(),
                     head: true,
                     tail: false
                 },
                 ident("b"),
                 TokenKind::Template {
-                    cooked: String::from("c"),
-                    raw: String::from("c"),
+                    cooked: String::from("c").into(),
+                    raw: String::from("c").into(),
                     head: false,
                     tail: false
                 },
                 ident("d"),
                 TokenKind::Template {
-                    cooked: String::from("e"),
-                    raw: String::from("e"),
+                    cooked: String::from("e").into(),
+                    raw: String::from("e").into(),
                     head: false,
                     tail: true
                 },
@@ -1484,8 +1488,8 @@ mod tests {
             kinds("`x${ {a: 1}.a }y`"),
             vec![
                 TokenKind::Template {
-                    cooked: String::from("x"),
-                    raw: String::from("x"),
+                    cooked: String::from("x").into(),
+                    raw: String::from("x").into(),
                     head: true,
                     tail: false
                 },
@@ -1497,8 +1501,8 @@ mod tests {
                 punct(Punct::Dot),
                 ident("a"),
                 TokenKind::Template {
-                    cooked: String::from("y"),
-                    raw: String::from("y"),
+                    cooked: String::from("y").into(),
+                    raw: String::from("y").into(),
                     head: false,
                     tail: true
                 },
@@ -1512,8 +1516,8 @@ mod tests {
         assert_eq!(
             kinds("`a\n\\`b`")[0],
             TokenKind::Template {
-                cooked: String::from("a\n`b"),
-                raw: String::from("a\n\\`b"),
+                cooked: String::from("a\n`b").into(),
+                raw: String::from("a\n\\`b").into(),
                 head: true,
                 tail: true
             }
@@ -1540,8 +1544,8 @@ mod tests {
                 ident("x"),
                 punct(Punct::Assign),
                 TokenKind::Regex {
-                    pattern: String::from("ab+c"),
-                    flags: String::from("gi")
+                    pattern: String::from("ab+c").into(),
+                    flags: String::from("gi").into()
                 },
                 punct(Punct::Semicolon),
                 TokenKind::Eof
@@ -1552,8 +1556,8 @@ mod tests {
             vec![
                 TokenKind::Keyword(Keyword::Return),
                 TokenKind::Regex {
-                    pattern: String::from("x"),
-                    flags: String::new()
+                    pattern: String::from("x").into(),
+                    flags: String::new().into()
                 },
                 TokenKind::Eof
             ]
@@ -1565,8 +1569,8 @@ mod tests {
                 ident("q"),
                 punct(Punct::Assign),
                 TokenKind::Regex {
-                    pattern: String::from("[/]"),
-                    flags: String::new()
+                    pattern: String::from("[/]").into(),
+                    flags: String::new().into()
                 },
                 TokenKind::Eof
             ]
