@@ -38,7 +38,22 @@ impl Desktop {
     }
 
     /// Draws again everything inside `clip`.
+    /// Composes with the opening window still on its way up.
     pub(crate) fn compose(&mut self, clip: Rect) {
+        let moving = self.opening.and_then(|(id, start)| {
+            let i = self.windows.iter().position(|w| w.id == id)?;
+            Some((i, self.rise(start)))
+        });
+        if let Some((i, by)) = moving {
+            self.windows[i].rect.y += by;
+        }
+        self.compose_still(clip);
+        if let Some((i, by)) = moving {
+            self.windows[i].rect.y -= by;
+        }
+    }
+
+    fn compose_still(&mut self, clip: Rect) {
         let (sw, sh) = (self.width, self.height);
         let stack = self.stack();
         let focused = self.focused();
@@ -139,6 +154,10 @@ impl Desktop {
     /// The screen, and the rectangles that changed since the last call
     /// (empty: nothing to copy).
     pub fn frame(&mut self) -> (&Canvas, Vec<Rect>) {
+        // Anything drawn while a window moves repaints all of it.
+        if let Some((id, _)) = self.opening {
+            self.damage_opening(id);
+        }
         let screen = self.screen();
         let mut titled = false;
         for i in self.stack() {

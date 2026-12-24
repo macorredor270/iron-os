@@ -57,6 +57,8 @@ pub const TITLE_H: i32 = 36;
 const FLOAT: i32 = 10;
 /// How long a panel takes to open.
 const ANIM_MS: u64 = 150;
+/// How far below its place something opening starts.
+const RISE: u64 = 16;
 /// The quick settings panel, its tiles and its round buttons.
 const PANEL_W: i32 = 336;
 const PANEL_H: i32 = 344;
@@ -224,6 +226,8 @@ pub struct Desktop {
     now: u64,
     /// The panel is opening since then; 0 until the clock is next read.
     anim: Option<u64>,
+    /// The window that is opening, and since when.
+    opening: Option<(u32, u64)>,
     wallpaper: wallpaper::Cache,
     relaid: u64,
     hold: bool,
@@ -309,6 +313,7 @@ impl Desktop {
             super_tap: false,
             now: 0,
             anim: None,
+            opening: None,
             wallpaper: Default::default(),
             relaid: 0,
             hold: false,
@@ -344,14 +349,19 @@ impl Desktop {
     /// notifications.
     pub fn tick(&mut self, ms: u64) {
         self.now = ms;
+        let next = |start: u64| match start {
+            0 => Some(ms.max(1)),
+            s if ms >= s + ANIM_MS => None,
+            s => Some(s),
+        };
         if let Some(start) = self.anim {
             self.damage(shadow::reach(self.popup_rect()));
-            self.anim = match start {
-                0 => Some(ms.max(1)),
-                s if ms >= s + ANIM_MS => None,
-                s => Some(s),
-            };
+            self.anim = next(start);
             self.damage(shadow::reach(self.popup_rect()));
+        }
+        if let Some((id, start)) = self.opening {
+            self.damage_opening(id);
+            self.opening = next(start).map(|s| (id, s));
         }
         if self.hold && ms.saturating_sub(self.relaid) >= RELAYOUT_MS {
             (self.hold, self.relaid) = (false, ms);
@@ -385,7 +395,7 @@ impl Desktop {
 
     /// Milliseconds until [`Desktop::tick`] has something to do.
     pub fn pending_ms(&self) -> Option<u64> {
-        if self.anim.is_some() {
+        if self.anim.is_some() || self.opening.is_some() {
             return Some(16);
         }
         let layout = self.hold.then(|| self.relaid + RELAYOUT_MS);
@@ -646,6 +656,24 @@ impl Desktop {
         core::mem::take(&mut self.actions)
     }
 
+    /// Pixels still to rise for something opening since `start`, easing out.
+    fn rise(&self, start: u64) -> i32 {
+        let left = match start {
+            0 => ANIM_MS,
+            s => ANIM_MS.saturating_sub(self.now.saturating_sub(s)),
+        };
+        (RISE * left * left / (ANIM_MS * ANIM_MS)) as i32
+    }
+
+    /// Everywhere the opening window can be on its way up.
+    fn damage_opening(&mut self, id: u32) {
+        if let Some(w) = self.windows.iter().find(|w| w.id == id) {
+            let mut r = shadow::reach(w.rect);
+            r.h += RISE as i32;
+            self.damage(r);
+        }
+    }
+
     fn cascade(&mut self, w: i32, h: i32) -> Rect {
         let k = (self.opened % 6) as i32;
         self.opened += 1;
@@ -663,6 +691,7 @@ impl Desktop {
     fn add(&mut self, title: &str, rect: Rect, content: Content) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
+        self.opening = self.config.animations.then_some((id, 0));
         self.fullscreen = None;
         self.windows.push(Window {
             id,

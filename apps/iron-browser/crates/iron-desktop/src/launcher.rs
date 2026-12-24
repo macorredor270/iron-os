@@ -112,11 +112,7 @@ impl Desktop {
         }
         // Opening: rises into place, easing out.
         if let Some(start) = self.anim {
-            let left = match start {
-                0 => ANIM_MS,
-                s => ANIM_MS.saturating_sub(self.now.saturating_sub(s)),
-            };
-            r.y += (16 * left * left / (ANIM_MS * ANIM_MS)) as i32;
+            r.y += self.rise(start);
         }
         r
     }
