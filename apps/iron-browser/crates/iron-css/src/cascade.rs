@@ -315,6 +315,9 @@ impl Buckets {
         let mut found = Vec::new();
         for (at, (_, rule)) in rules.iter().enumerate() {
             for (i, selector) in rule.selectors.iter().enumerate() {
+                if selector.never() {
+                    continue;
+                }
                 let entry = (at as u32, i as u32);
                 found.clear();
                 let keyed = selector

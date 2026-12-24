@@ -671,10 +671,30 @@ fn ancestor_filter_never_rejects_a_match() {
         "div:not(.none) p",
         "div:has(p) p",
         ":where(.y) .z",
+        "p:is(:where(.x) *)",
+        "p:where(:is(#a, .none) > .z)",
+        ":is(.x) > p:not(:hover)",
+        "p:is(:hover, .z)",
     ] {
         let styles = styled(&d, &alloc::format!("{selector}{{color:#111}}"));
         assert_eq!(styles.get(ids[2]).unwrap().color.r, 0x11, "{selector}");
     }
+}
+
+#[test]
+fn a_new_class_or_id_above_is_seen_by_the_next_cascade() {
+    let (mut d, ids) = doc(&[("html", "", ""), ("div", "", "xy"), ("p", "", "z")]);
+    let css = [parse_stylesheet("p:is(:where(.x) *){color:#111}")];
+    let color = |d: &Document| {
+        let styles = cascade(d, &Stylesheet::default(), &css);
+        styles.get(ids[2]).unwrap().color.r
+    };
+    // `xy` holds the letters of `x` and is another class.
+    assert_eq!(color(&d), 0);
+    if let iron_dom::NodeKind::Element(e) = &mut d.node_mut(ids[1]).kind {
+        e.attributes[0].value = "xy x".into();
+    }
+    assert_eq!(color(&d), 0x11);
 }
 
 #[test]

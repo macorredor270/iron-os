@@ -158,15 +158,35 @@ impl Names {
             .all(|(own, asked)| own & asked == asked)
     }
 
+    /// Adds what `c` asks of the elements above: its own names if it is one
+    /// of them, and what a lone `:is()` or `:where()` in it asks.
+    fn demand(&mut self, c: &Compound, above: bool) {
+        if above {
+            c.tag.iter().for_each(|tag| self.add(0, tag));
+            c.ids.iter().for_each(|id| self.add(1, id));
+            c.classes.iter().for_each(|class| self.add(2, class));
+        }
+        for pseudo in &c.pseudos {
+            if let PseudoClass::Is { any, .. } = pseudo
+                && let [only] = any.as_slice()
+                && let Some((_, subject)) = only.parts.first()
+            {
+                for (own, asked) in self.0.iter_mut().zip(only.above.0) {
+                    *own |= asked;
+                }
+                self.demand(subject, above);
+            }
+        }
+    }
+
     /// What `parts` ask of the elements above the subject; those beside it
     /// have the same ones above.
     fn asked(parts: &[(Combinator, Compound)]) -> Self {
         let mut names = Names::default();
-        for (combinator, c) in parts.iter().skip(1) {
-            if matches!(combinator, Combinator::Descendant | Combinator::Child) {
-                c.tag.iter().for_each(|tag| names.add(0, tag));
-                c.ids.iter().for_each(|id| names.add(1, id));
-                c.classes.iter().for_each(|class| names.add(2, class));
+        for (at, (combinator, c)) in parts.iter().enumerate() {
+            let above = at > 0 && matches!(combinator, Combinator::Descendant | Combinator::Child);
+            if at == 0 || above {
+                names.demand(c, above);
             }
         }
         names
@@ -217,6 +237,18 @@ impl Selector {
             pseudo,
             specificity: s,
         }
+    }
+
+    /// Whether no element can ever match, as with `:hover`, which nothing
+    /// sets here.
+    pub(crate) fn never(&self) -> bool {
+        self.parts.iter().any(|(_, c)| {
+            c.pseudos.iter().any(|pseudo| match pseudo {
+                PseudoClass::State(State::Never) => true,
+                PseudoClass::Is { any, .. } => any.iter().all(Selector::never),
+                _ => false,
+            })
+        })
     }
 
     /// Whether elements with these names above leave it a chance.

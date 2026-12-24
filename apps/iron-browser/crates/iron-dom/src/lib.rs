@@ -70,8 +70,10 @@ impl ElementData {
     }
 
     pub fn has_class(&self, class: &str) -> bool {
-        self.attr("class")
-            .is_some_and(|all| all.split_ascii_whitespace().any(|c| c == class))
+        // Most tests fail, and a search tells faster than splitting does.
+        self.attr("class").is_some_and(|all| {
+            all.contains(class) && all.split_ascii_whitespace().any(|c| c == class)
+        })
     }
 }
 
