@@ -639,9 +639,7 @@ fn collect_inline(
             }
             if style.out_of_flow() {
                 push_pending(ctx, node, None);
-                if !is_block(style) {
-                    out.push(Inline::Static(node, None));
-                }
+                out.push(Inline::Static(node, None));
                 return;
             }
             if style.float.is_some() {
@@ -811,9 +809,7 @@ fn push_generated(
     };
     if style.out_of_flow() {
         push_pseudo(ctx, node, after, None);
-        if !is_block(&style) {
-            out.push(Inline::Static(node, Some(after)));
-        }
+        out.push(Inline::Static(node, Some(after)));
         return;
     }
     // In the monospace grid (text mode) it stays plain text.
@@ -882,7 +878,11 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         if !run.is_empty() && !blank {
             out.push(Child::InlineRun(core::mem::take(run)));
         }
-        run.clear();
+        // A dropped run may still say where a positioned box was written.
+        out.extend(run.drain(..).filter_map(|i| match i {
+            Inline::Static(n, None) => Some(Child::Abs(n)),
+            _ => None,
+        }));
     };
     let paint = InlinePaint {
         owner: 0,
@@ -911,9 +911,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
                 out.push(Child::Abs(child));
             } else {
                 push_pending(ctx, child, None);
-                if own.is_some_and(|s| !is_block(s)) {
-                    run.push(Inline::Static(child, None));
-                }
+                run.push(Inline::Static(child, None));
             }
             continue;
         }
@@ -986,6 +984,9 @@ struct Ctx<'a> {
 struct Pending {
     node: NodeId,
     at: Option<(i32, i32)>,
+    /// The innermost box around it and where that was when `at` was taken:
+    /// `at` moves with it.
+    from: Option<(NodeId, i32, i32)>,
     /// The box is `node`'s `::before` (`Some(false)`) or `::after`.
     pseudo: Option<bool>,
     /// The flex or grid container it was written in: its content size and
@@ -999,6 +1000,7 @@ fn push_pending(ctx: &Ctx<'_>, node: NodeId, at: Option<(i32, i32)>) {
         p.push(Pending {
             node,
             at,
+            from: None,
             within: None,
             pseudo: None,
         });
@@ -1011,6 +1013,7 @@ fn push_pseudo(ctx: &Ctx<'_>, node: NodeId, after: bool, at: Option<(i32, i32)>)
         p.push(Pending {
             node,
             at,
+            from: None,
             within: None,
             pseudo: Some(after),
         });
@@ -1664,6 +1667,7 @@ fn layout_cached(
             .borrow_mut()
             .extend(hit.pending.iter().map(|p| Pending {
                 at: p.at.map(|(px, py)| (px + dx, py + dy)),
+                from: p.from.map(|(n, px, py)| (n, px + dx, py + dy)),
                 ..*p
             }));
         return laid;
@@ -2122,6 +2126,12 @@ fn layout_fresh(
     }
     if style.position != Position::Static || style.stacks {
         place_out_of_flow(ctx, &mut lb, mark, depth, false);
+    }
+    if let Some(n) = node {
+        let at = lb.margin_box();
+        for p in ctx.pending.borrow_mut().iter_mut().skip(mark) {
+            p.from.get_or_insert((n, at.x, at.y));
+        }
     }
     lb
 }
