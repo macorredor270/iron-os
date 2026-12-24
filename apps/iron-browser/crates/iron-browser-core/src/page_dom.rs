@@ -49,6 +49,8 @@ pub(crate) struct Host {
     boxes: Offsets,
     boxes_moved: bool,
     geometry: Option<Geometry>,
+    /// The document of the geometry before.
+    spare: Option<Document>,
     /// The styles of the one element last asked for, and of those above it.
     single: Option<((u64, i32, i32), StyleMap)>,
     /// The layout tree behind [`text_rects`], kept apart from the boxes.
@@ -1783,11 +1785,12 @@ fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
     host.layouts += 1;
     let (dom, styles) = make_styles(host, None)?;
     // The boxes stay if nothing they come from changed.
-    let laid = host
-        .geometry
-        .take()
-        .filter(|g| (g.of.1, g.of.2) == (of.1, of.2) && same_boxes(g, &dom, &styles))
-        .and_then(|g| g.laid);
+    let laid = host.geometry.take().and_then(|g| {
+        let same = (g.of.1, g.of.2) == (of.1, of.2) && same_boxes(&g, &dom, &styles);
+        // The next copy is made over this one.
+        host.spare = Some(g.dom);
+        g.laid.filter(|_| same)
+    });
     let kept = laid.is_some();
     host.layouts -= usize::from(kept);
     host.geometry = Some(Geometry {
@@ -1844,7 +1847,8 @@ fn same_boxes(old: &Geometry, dom: &Document, styles: &StyleMap) -> bool {
 /// The document as it is shown, with the styles of all or of one element.
 fn make_styles(host: &mut Host, only: Option<NodeId>) -> Option<(Document, StyleMap)> {
     // As it is shown: controls are drawn as widgets and shadow trees in place.
-    let mut dom = host.dom.clone();
+    let mut dom = host.spare.take().unwrap_or_default();
+    dom.clone_from(&host.dom);
     let forms = crate::forms::extract(&dom);
     crate::forms::present_widgets(&mut dom, &forms, &|_| true, None);
     flatten_shadows(&mut dom);
