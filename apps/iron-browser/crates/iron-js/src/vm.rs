@@ -326,6 +326,7 @@ pub struct Engine {
     /// Modules compiled and their source bytes. Kept here so no script can
     /// reset them.
     modules: (usize, usize),
+    pub(crate) modules_host: Option<crate::module::Modules>,
     /// Nesting in Rust, and calls in progress.
     depth: usize,
     /// Their code, for `Error.stack`.
@@ -384,6 +385,7 @@ impl Engine {
             ahead: 0,
             stacks: Vec::new(),
             modules: (0, 0),
+            modules_host: None,
             depth: 0,
             trace: Vec::new(),
             call_id: ObjId::MAX,
@@ -686,6 +688,15 @@ impl Engine {
     /// [`crate::parser::Module`]) and list what it imports. The factory is not
     /// rooted: store it before the next `eval`.
     pub fn compile_module(&mut self, source: &str) -> Result<(Value, Vec<String>, bool), JsError> {
+        let (factory, links) = self.compile_linked(source)?;
+        Ok((factory, links.requests, links.is_async))
+    }
+
+    /// [`Engine::compile_module`] with everything a linker resolves names by.
+    pub(crate) fn compile_linked(
+        &mut self,
+        source: &str,
+    ) -> Result<(Value, crate::parser::Linkage), JsError> {
         let (count, bytes) = (
             self.modules.0 + 1,
             self.modules.1.saturating_add(source.len()),
@@ -695,12 +706,18 @@ impl Engine {
         }
         self.modules = (count, bytes);
         let module = crate::parser::parse_module(source)?;
-        let requests = module.requests.clone();
-        let is_async = module.is_async;
+        let links = crate::parser::Linkage {
+            requests: module.requests.clone(),
+            is_async: module.is_async,
+            imports: module.imports.clone(),
+            indirect: module.indirect.clone(),
+            stars: module.stars.clone(),
+            local: module.local.clone(),
+        };
         let chunk = crate::compiler::Compiler::compile_module(module)?;
         self.steps = 0;
         match self.run_chunk(chunk) {
-            Ok(factory) => Ok((factory, requests, is_async)),
+            Ok(factory) => Ok((factory, links)),
             Err(unwind) => Err(self.js_error(unwind)),
         }
     }

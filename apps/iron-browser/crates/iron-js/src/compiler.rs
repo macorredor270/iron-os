@@ -1971,7 +1971,10 @@ impl Compiler {
                     let resolved = self.resolve(name);
                     match self.imports.get(name) {
                         Some((index, export)) if matches!(resolved, Resolved::Global) => {
-                            let mut value = crate::parser::namespace(*index);
+                            let mut value = match export {
+                                Some(_) => crate::parser::namespace(*index),
+                                None => crate::parser::whole(*index),
+                            };
                             if let Some(export) = export {
                                 value = crate::parser::property(value, export);
                             }

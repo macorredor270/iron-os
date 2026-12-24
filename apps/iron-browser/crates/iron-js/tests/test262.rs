@@ -59,81 +59,157 @@ fn describe(engine: &mut iron_js::Engine, error: iron_js::JsError) -> String {
     message.to_js_string(engine.heap()).to_string()
 }
 
-/// `Ok(None)` is a skipped test (modules are not supported).
-fn run(root: &Path, path: &Path) -> Result<Option<()>, String> {
-    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+/// A module's key is its path; `specifier` is relative to the importer.
+fn load(_: &mut iron_js::Engine, specifier: &str, from: &str) -> Result<(String, String), String> {
+    let joined = Path::new(from)
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .join(specifier);
+    let path: PathBuf = joined.components().collect();
+    let source = std::fs::read_to_string(&path).map_err(|_| format!("no module {specifier}"))?;
+    Ok((path.to_string_lossy().into_owned(), source))
+}
+
+struct Test<'a> {
+    root: &'a Path,
+    path: &'a Path,
+    source: String,
+    meta: String,
+    flags: Vec<String>,
+}
+
+impl Test<'_> {
+    fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f == flag)
+    }
+
+    fn field(&self, key: &str) -> &str {
+        self.meta
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .map_or("", str::trim)
+    }
+
+    /// One run in one mode. `exact` also checks when a negative test fails.
+    fn run(&self, strict: bool, exact: bool) -> Result<(), String> {
+        let module = self.has("module");
+        let negative = self.meta.lines().any(|line| line.starts_with("negative:"));
+        let phase = self.field("phase:");
+        // A script that must not parse would say so if it ran.
+        let early = exact && negative && phase == "parse" && !module;
+        let mut harness = String::new();
+        if !self.has("raw") {
+            harness.push_str("function print(s) { console.log(s) }\n");
+            let mut includes = vec!["assert.js".to_string(), "sta.js".to_string()];
+            if self.has("async") {
+                includes.push("doneprintHandle.js".to_string());
+            }
+            includes.extend(list(&self.meta, "includes:"));
+            // The one host hook the engine can honour.
+            harness.push_str("var $262 = { detachArrayBuffer: function (b) { b.transfer() } };\n");
+            for name in includes {
+                let file = self.root.join("harness").join(&name);
+                harness
+                    .push_str(&std::fs::read_to_string(file).map_err(|e| format!("{name}: {e}"))?);
+                harness.push('\n');
+            }
+        }
+        let mut engine = iron_js::Engine::new(iron_js::Limits {
+            max_steps: 6_000_000,
+            max_memory: 600_000,
+        });
+        let name = self.path.to_string_lossy();
+        engine
+            .set_module_loader(load, &name)
+            .map_err(|e| e.to_string())?;
+        let result = if module {
+            engine
+                .eval(&harness)
+                .and_then(|_| engine.eval_module(&name, &self.source))
+        } else {
+            let mut code = String::new();
+            if strict {
+                code.push_str("\"use strict\";\n");
+            }
+            if early {
+                code.push_str("throw '$DONOTEVALUATE';\n");
+            } else {
+                code.push_str(&harness);
+            }
+            code.push_str(&self.source);
+            engine.eval(&code).map(|_| ())
+        };
+        if negative {
+            let kind = self.field("type:");
+            return match result {
+                Ok(()) => Err("negative test did not fail".into()),
+                Err(e) if early && e.thrown.is_some() => {
+                    Err(format!("not an early error: {}", e.message))
+                }
+                Err(e)
+                    if !early
+                        && (phase == "runtime" || (exact && phase == "resolution"))
+                        && !e.message.contains(kind) =>
+                {
+                    Err(format!("wrong error: {}", e.message))
+                }
+                Err(_) => Ok(()),
+            };
+        }
+        result.map_err(|e| describe(&mut engine, e))?;
+        if self.has("async") {
+            let logs = engine.take_logs();
+            if !logs.iter().any(|l| l.contains("Test262:AsyncTestComplete")) {
+                return Err(logs
+                    .first()
+                    .cloned()
+                    .unwrap_or("async never finished".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `P`, `F…` or `O…`: passed as the runner used to count (one mode, any
+/// early error) but not as INTERPRETING.md asks.
+fn run(root: &Path, path: &Path) -> String {
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return "Funreadable".into();
+    };
     let meta = source
         .split_once("/*---")
         .and_then(|(_, rest)| rest.split_once("---*/"))
-        .map_or("", |(meta, _)| meta);
-    let flags = list(meta, "flags:");
-    let has = |flag: &str| flags.iter().any(|f| f == flag);
-    if has("module") {
-        return Ok(None);
-    }
-    let negative = meta.lines().any(|line| line.starts_with("negative:"));
-    let field = |key: &str| {
-        meta.lines()
-            .find_map(|line| line.trim().strip_prefix(key))
-            .map_or("", str::trim)
+        .map_or(String::new(), |(meta, _)| meta.to_string());
+    let flags = list(&meta, "flags:");
+    let test = Test {
+        root,
+        path,
+        source,
+        meta,
+        flags,
     };
-    let mut code = String::new();
-    if has("onlyStrict") {
-        code.push_str("\"use strict\";\n");
+    let first = test.has("onlyStrict");
+    let once = first || ["noStrict", "raw", "module"].iter().any(|f| test.has(f));
+    let mut honest = test.run(first, true);
+    if honest.is_ok() && !once {
+        honest = test
+            .run(true, true)
+            .map_err(|why| format!("strict mode: {why}"));
     }
-    if !has("raw") {
-        code.push_str("function print(s) { console.log(s) }\n");
-        let mut includes = vec!["assert.js".to_string(), "sta.js".to_string()];
-        if has("async") {
-            includes.push("doneprintHandle.js".to_string());
-        }
-        includes.extend(list(meta, "includes:"));
-        // The one host hook the engine can honour.
-        code.push_str("var $262 = { detachArrayBuffer: function (b) { b.transfer() } };\n");
-        for name in includes {
-            let file = root.join("harness").join(&name);
-            code.push_str(&std::fs::read_to_string(file).map_err(|e| format!("{name}: {e}"))?);
-            code.push('\n');
+    match honest {
+        Ok(()) => "P".into(),
+        Err(why) => {
+            let old = !test.has("module") && test.run(first, false).is_ok();
+            format!("{}{why}", if old { "O" } else { "F" })
         }
     }
-    code.push_str(&source);
-    let mut engine = iron_js::Engine::new(iron_js::Limits {
-        max_steps: 6_000_000,
-        max_memory: 600_000,
-    });
-    let result = engine.eval(&code);
-    if negative {
-        return match result {
-            Ok(_) => Err("negative test did not fail".into()),
-            Err(e) if field("phase:") == "runtime" && !e.message.contains(field("type:")) => {
-                Err(format!("wrong error: {}", e.message))
-            }
-            Err(_) => Ok(Some(())),
-        };
-    }
-    result.map_err(|e| describe(&mut engine, e))?;
-    if has("async") {
-        let logs = engine.take_logs();
-        if !logs.iter().any(|l| l.contains("Test262:AsyncTestComplete")) {
-            return Err(logs
-                .first()
-                .cloned()
-                .unwrap_or("async never finished".into()));
-        }
-    }
-    Ok(Some(()))
 }
 
 fn child(root: &Path, list_file: &str, from: usize) {
     let files = std::fs::read_to_string(list_file).unwrap();
     for (index, file) in files.lines().enumerate().skip(from) {
         let outcome = std::panic::catch_unwind(|| run(root, Path::new(file)));
-        let line = match outcome {
-            Ok(Ok(Some(()))) => "P".into(),
-            Ok(Ok(None)) => "S".into(),
-            Ok(Err(why)) => format!("F{}", why.replace('\n', " ")),
-            Err(_) => "Fpanic".into(),
-        };
+        let line = outcome.map_or("Fpanic".into(), |line| line.replace('\n', " "));
         println!("\n@{index} {line}");
         std::io::stdout().flush().unwrap();
     }
@@ -202,7 +278,7 @@ fn test262() {
     }
     let filter = std::env::var("TEST262_FILTER").unwrap_or_default();
     let mut files = Vec::new();
-    for top in ["language", "built-ins"] {
+    for top in ["language", "built-ins", "annexB"] {
         collect(&root.join("test").join(top), &mut files);
     }
     files.retain(|f| f.to_string_lossy().contains(&filter));
@@ -229,14 +305,21 @@ fn test262() {
     let mut folders: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures = String::new();
+    let (mut old_passed, mut old_total) = (0, 0);
     for (file, result) in files.iter().zip(results.iter().flatten()) {
-        if result == "S" {
-            continue;
-        }
         let relative = file.strip_prefix(root.join("test")).unwrap();
         let folder: PathBuf = relative.components().take(2).collect();
         let count = folders.entry(folder.display().to_string()).or_default();
         count.1 += 1;
+        // What the runner counted before: no modules, no annexB, one mode.
+        let module = std::fs::read_to_string(file).is_ok_and(|s| {
+            s.split_once("---*/")
+                .is_some_and(|(meta, _)| list(meta, "flags:").iter().any(|f| f == "module"))
+        });
+        if !module && !relative.starts_with("annexB") {
+            old_total += 1;
+            old_passed += usize::from(result == "P" || result.starts_with('O'));
+        }
         if result == "P" {
             count.0 += 1;
         } else {
@@ -263,5 +346,9 @@ fn test262() {
         println!("{count:6}  {why}");
     }
     let percent = 100.0 * passed as f64 / total.max(1) as f64;
-    println!("test262 language+built-ins: {passed} / {total} ({percent:.1}%)");
+    println!("test262 all, both modes: {passed} / {total} ({percent:.1}%)");
+    let percent = 100.0 * old_passed as f64 / old_total.max(1) as f64;
+    println!(
+        "test262 old count (language+built-ins, one mode): {old_passed} / {old_total} ({percent:.1}%)"
+    );
 }

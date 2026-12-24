@@ -12,7 +12,7 @@
 //! break.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -2007,6 +2007,22 @@ pub struct Module {
     /// Imported binding to (request, export name; `None` is the namespace).
     /// The compiler reads the exporter at every use, so bindings are live.
     pub imports: BTreeMap<String, (usize, Option<String>)>,
+    /// Re-exports: (export name, request, its name; `None` is the namespace).
+    pub indirect: Vec<(String, usize, Option<String>)>,
+    /// Requests of `export * from`.
+    pub stars: Vec<usize>,
+    /// Names this module exports from its own bindings.
+    pub local: Vec<String>,
+}
+
+/// What a [`Module`] tells its linker.
+pub(crate) struct Linkage {
+    pub requests: Vec<String>,
+    pub is_async: bool,
+    pub imports: BTreeMap<String, (usize, Option<String>)>,
+    pub indirect: Vec<(String, usize, Option<String>)>,
+    pub stars: Vec<usize>,
+    pub local: Vec<String>,
 }
 
 #[derive(Default)]
@@ -2015,6 +2031,7 @@ struct Links {
     imports: BTreeMap<String, (usize, Option<String>)>,
     exports: Vec<(String, Expr)>,
     stars: Vec<usize>,
+    indirect: Vec<(String, usize, Option<String>)>,
 }
 
 impl Links {
@@ -2041,7 +2058,16 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
     }
 }
 
-/// `@@m[index]`, where the factory keeps the namespace of each request.
+/// Where the factory keeps the namespace object of a request.
+pub(crate) fn whole(index: usize) -> Expr {
+    Expr::Member {
+        object: Box::new(ident("@@m")),
+        property: MemberProperty::Computed(Box::new(Expr::Number(-(index as f64) - 1.0))),
+        optional: false,
+    }
+}
+
+/// `@@m[index]`, where the factory keeps the bindings of each request.
 pub(crate) fn namespace(index: usize) -> Expr {
     Expr::Member {
         object: Box::new(ident("@@m")),
@@ -2095,6 +2121,27 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
     // Exports first, so that a module in a cycle already sees them; then the
     // dependencies, in order.
     let mut prologue = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut local = Vec::new();
+    let mut declared = BTreeSet::new();
+    body.iter().for_each(|s| declared.extend(declared_names(s)));
+    let mut indirect = links.indirect;
+    for (name, value) in &links.exports {
+        if !names.insert(name.clone()) {
+            return Err(parser.error("duplicate export"));
+        }
+        if indirect.iter().any(|(n, ..)| n == name) {
+            continue;
+        }
+        match value {
+            Expr::Ident(binding) => match links.imports.get(binding) {
+                Some((index, imported)) => indirect.push((name.clone(), *index, imported.clone())),
+                None if declared.contains(binding) => local.push(name.clone()),
+                None => return Err(parser.error("export of an undeclared name")),
+            },
+            _ => local.push(name.clone()),
+        }
+    }
     for (name, value) in links.exports {
         let getter = Function {
             span: 0..0,
@@ -2113,8 +2160,15 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
     for (index, specifier) in links.requests.iter().enumerate() {
         let required = call("__require", alloc::vec![Expr::Str(specifier.clone())]);
         prologue.push(assign(namespace(index), required));
+        // `import * as` and `export * as` want the namespace object itself.
+        if links.imports.values().any(|i| *i == (index, None))
+            || indirect.iter().any(|i| i.1 == index && i.2.is_none())
+        {
+            let args = alloc::vec![Expr::Str(specifier.clone()), Expr::Bool(true)];
+            prologue.push(assign(whole(index), call("__require", args)));
+        }
     }
-    for index in links.stars {
+    for &index in &links.stars {
         prologue.push(Stmt::Expr(call("__star", alloc::vec![namespace(index)])));
     }
     // Linking ends here; the registry says when evaluation may start.
@@ -2146,6 +2200,9 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
         requests: links.requests,
         is_async: parser.saw_await,
         imports: links.imports,
+        indirect,
+        stars: links.stars,
+        local,
     })
 }
 
@@ -2271,7 +2328,10 @@ impl Parser {
             let specifier = self.expect_from()?;
             let index = links.request(specifier);
             match alias {
-                Some(alias) => links.exports.push((alias, namespace(index))),
+                Some(alias) => {
+                    links.indirect.push((alias.clone(), index, None));
+                    links.exports.push((alias, whole(index)));
+                }
                 None => links.stars.push(index),
             }
             return self.expect_semicolon();
@@ -2286,7 +2346,12 @@ impl Parser {
             };
             for (local, exported) in list {
                 let value = match from {
-                    Some(index) => property(namespace(index), &local),
+                    Some(index) => {
+                        links
+                            .indirect
+                            .push((exported.clone(), index, Some(local.clone())));
+                        property(namespace(index), &local)
+                    }
                     None => Expr::Ident(local),
                 };
                 links.exports.push((exported, value));
