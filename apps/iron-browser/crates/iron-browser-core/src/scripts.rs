@@ -2180,6 +2180,25 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_subtree_reaches_custom_elements_scripts_and_shadow_trees() {
+        let source = "<body><script>var r=[];\
+            customElements.define('x-a',class extends HTMLElement{connectedCallback(){r.push('+a')}\
+              disconnectedCallback(){r.push('-a')}});\
+            var d=document.createElement('div');d.innerHTML='<p><span><x-a></x-a></span></p>';\
+            document.body.appendChild(d);d.remove();\
+            var h=document.createElement('div');h.attachShadow({mode:'open'}).innerHTML='<i><x-a></x-a></i>';\
+            document.body.appendChild(h);h.remove();\
+            var w=document.createElement('div'),s=document.createElement('script');s.textContent='r.push(\"s\")';\
+            w.appendChild(document.createElement('p')).appendChild(s);document.body.appendChild(w);\
+            document.title=r.join(' ');</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "iron://test", View::default());
+        let title = dom.descendants(Document::ROOT).into_iter();
+        let mut title = title.filter(|&n| dom.element(n).is_some_and(|e| e.tag == "title"));
+        assert_eq!(dom.text_content(title.next().unwrap()), "+a -a s");
+    }
+
+    #[test]
     fn a_frame_of_the_same_origin_has_the_natives_and_another_has_nothing() {
         let source = "<body><p id='a'></p><iframe id='own'></iframe>\
             <iframe id='far' src='https://other.test/'></iframe>\

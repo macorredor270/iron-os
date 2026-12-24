@@ -943,6 +943,20 @@ const NATIVES: &[(&str, Native)] = &[
             tag == "*" || element.tag.eq_ignore_ascii_case(&tag)
         })
     }),
+    // The elements `dom.js` has to see when a subtree enters or leaves the
+    // document, found in one walk.
+    ("hooked", |e, this, _| {
+        let mut found = Vec::new();
+        if let (Some(root), Some(dom)) = (node_of(e, &this), document(e)) {
+            walk(dom, root, |id| {
+                if dom.element(id).is_some_and(watched) || dom.child_element(id, SHADOW).is_some() {
+                    found.push(id);
+                }
+                true
+            });
+        }
+        Ok(objects(e, &found))
+    }),
     ("byClass", |e, this, args| {
         let names = text_arg(e, args, 0);
         let names: Vec<&str> = names.split_ascii_whitespace().collect();
@@ -1416,17 +1430,18 @@ fn adopt(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsEr
 /// Whether `dom.js` must look at a subtree that enters or leaves the
 /// document: custom elements, and elements that load something.
 fn needs_hook(dom: &Document, id: NodeId) -> bool {
-    let watched = |id: NodeId| {
-        dom.element(id).is_some_and(|e| {
-            e.tag.contains('-') || matches!(e.tag.as_str(), "script" | "link" | "iframe" | "style")
-        })
-    };
-    let mut found = watched(id);
+    let hooks = |id: NodeId| dom.element(id).is_some_and(watched);
+    let mut found = hooks(id);
     walk(dom, id, |id| {
-        found |= watched(id);
+        found |= hooks(id);
         !found
     });
     found
+}
+
+fn watched(element: &ElementData) -> bool {
+    let tag = element.tag.as_str();
+    tag.contains('-') || matches!(tag, "script" | "link" | "iframe" | "style")
 }
 
 /// `insert(child, before)`: the name of the exception to throw, or whether

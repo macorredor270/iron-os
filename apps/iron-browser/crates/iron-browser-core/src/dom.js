@@ -250,14 +250,15 @@
   function clear(node) {
     if (customs > 0 && node.isConnected) dom.childNodes.call(node).forEach(take);
   }
-  // The elements of a subtree, shadow trees included.
-  function eachElement(node, visit) {
+  // The elements of a subtree, shadow trees included. `hooked` leaves out
+  // those that neither load something, are custom nor hold a shadow tree.
+  function eachElement(node, visit, hooked) {
     if (node.nodeType === 1) visit(node);
-    dom.byTag.call(node, '*').forEach(function (element) {
+    (hooked ? dom.hooked.call(node) : dom.byTag.call(node, '*')).forEach(function (element) {
       visit(element);
-      if (shadowOf(element)) eachElement(element.$shadow, visit);
+      if (shadowOf(element)) eachElement(element.$shadow, visit, hooked);
     });
-    if (shadowOf(node)) eachElement(node.$shadow, visit);
+    if (shadowOf(node)) eachElement(node.$shadow, visit, hooked);
   }
   // The shadow root of an element; `<template shadowrootmode>` makes one too.
   function shadowOf(element) {
@@ -281,10 +282,11 @@
         if (!element.$def) upgrade(element);
         else react(element, 'connectedCallback');
       }
-    });
+    }, true);
   }
   function gone(node) {
-    eachElement(node, function (element) { if (element.$def) react(element, 'disconnectedCallback'); });
+    // A customised built-in looks like any other element.
+    eachElement(node, function (element) { if (element.$def) react(element, 'disconnectedCallback'); }, !builtins);
   }
 
   // `append('text', node)` and its family.
@@ -1359,6 +1361,7 @@
 
   // ---- HTMLElement and custom elements ----
   var definitions = new Map(), byConstructor = new Map(), waiting = new Map(), upgrading = [], customs = 0;
+  var builtins = 0;
   class HTMLElement extends Element {
     constructor() {
       var def = byConstructor.get(new.target);
@@ -1513,6 +1516,7 @@
       definitions.set(name, def);
       byConstructor.set(constructor, def);
       customs += 1;
+      if (def.tag !== def.name) builtins += 1;
       eachElement(document, function (element) { if (dom.tag.call(element) === def.tag) upgrade(element); });
       if (waiting.has(name)) { waiting.get(name).resolve(constructor); waiting.delete(name); }
     }
