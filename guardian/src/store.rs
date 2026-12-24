@@ -21,9 +21,9 @@ use iron_core::crypto::{constant_time_eq, hmac, sha256::Sha256};
 pub const ZONE_LBA: u64 = 2048;
 pub const ZONE_SECTORS: u64 = 32768;
 pub const SYSTEM_LBA: u64 = ZONE_LBA + ZONE_SECTORS;
-/// Each kernel slot in the system area: 3 MiB.
-pub const SLOT_SECTORS: u64 = 6144;
-const FIRST_SLOT: u64 = 8;
+/// Each kernel slot in the system area: 4 MiB.
+pub const SLOT_SECTORS: u64 = 8192;
+pub const FIRST_SLOT: u64 = 8;
 pub const ZONE_MAGIC: &[u8; 8] = b"IRONGRD1";
 pub const SYSTEM_MAGIC: &[u8; 8] = b"IRONSYS1";
 const PASSWORD_MAGIC: &[u8; 8] = b"IRONPWD1";
@@ -138,8 +138,8 @@ pub fn restore_system() -> Result<usize, &'static str> {
     let mut system = read_table(SYSTEM_LBA, SYSTEM_MAGIC).unwrap_or_default();
     let mut restored = 0;
     for (slot, protected) in zone.iter().enumerate() {
-        // One buffer per kernel: the Guardian heap is 4 MiB and kernels are
-        // over 1 MiB, so extra copies here ran it out of memory.
+        // One buffer per kernel: the Guardian heap is 6 MiB and kernels are
+        // over 3 MiB, so extra copies here ran it out of memory.
         let mut data = load(protected)?;
         let lba = SYSTEM_LBA + FIRST_SLOT + slot as u64 * SLOT_SECTORS;
         data.resize(data.len().div_ceil(SECTOR) * SECTOR, 0);

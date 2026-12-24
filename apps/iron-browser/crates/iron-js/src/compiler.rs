@@ -245,7 +245,7 @@ impl Compiler {
             compiler.chunk.push(Op::GetGlobal(index));
             compiler.enter_with(true);
         }
-        compiler.statements(&program.body)?;
+        compiler.statements(&program.body).map_err(early)?;
         if let Some(slot) = compiler.program_result {
             compiler.chunk.push(Op::GetLocal(slot));
         } else {
@@ -1306,6 +1306,7 @@ impl Compiler {
 
     /// An expression whose value, when it is a nameless function, takes `name`.
     fn named(&mut self, value: &Expr, name: &str) -> Result<(), JsError> {
+        let name = if name == "*default*" { "default" } else { name };
         self.pending_name = nameless(value).then(|| String::from(name));
         self.expression(value)
     }
@@ -1484,7 +1485,7 @@ impl Compiler {
                                     }
                                     ObjectPatternProp::Rest(_) => continue,
                                 }
-                                self.chunk.push(Op::Delete);
+                                self.chunk.push(Op::Delete(false));
                                 self.chunk.push(Op::Pop);
                             }
                             self.store_binding(name);
@@ -1651,7 +1652,7 @@ impl Compiler {
                                         continue;
                                     }
                                 }
-                                self.chunk.push(Op::Delete);
+                                self.chunk.push(Op::Delete(false));
                                 self.chunk.push(Op::Pop);
                             }
                             self.chunk.push(Op::SetLocal(slot));
@@ -1971,7 +1972,10 @@ impl Compiler {
                     let resolved = self.resolve(name);
                     match self.imports.get(name) {
                         Some((index, export)) if matches!(resolved, Resolved::Global) => {
-                            let mut value = crate::parser::namespace(*index);
+                            let mut value = match export {
+                                Some(_) => crate::parser::namespace(*index),
+                                None => crate::parser::whole(*index),
+                            };
                             if let Some(export) = export {
                                 value = crate::parser::property(value, export);
                             }
@@ -2101,7 +2105,7 @@ impl Compiler {
                     self.expression(object)?;
                     self.leave_chain(*optional, 0)?;
                     self.push_key(property)?;
-                    self.chunk.push(Op::Delete);
+                    self.chunk.push(Op::Delete(self.strict));
                 }
                 Expr::Chain(inner) => {
                     self.expression(&Expr::Chain(Box::new(Expr::Unary {
@@ -2290,48 +2294,13 @@ impl Compiler {
         }
     }
 
-    /// `yield*` in an async generator: a loop over the other iterator.
-    // shortcut: what the caller sends, throws or returns stays here; forward it
-    // if a page needs it.
+    /// `yield*` in an async generator: the machine drives the other iterator.
     fn yield_star_async(&mut self, inner: &Expr) -> Result<(), JsError> {
-        let (iterator, result) = (self.temporary(), self.temporary());
-        let [open, next, done, value] =
-            ["$iron_async_iterator", "next", "done", "value"].map(|name| self.chunk.string(name));
+        let open = self.chunk.string("$iron_async_delegate");
         self.chunk.push(Op::GetGlobal(open));
         self.expression(inner)?;
         self.chunk.push(Op::Call(1));
-        self.chunk.push(Op::SetLocal(iterator));
-        self.chunk.push(Op::Pop);
-        let start = self.chunk.len();
-        for op in [
-            Op::GetLocal(iterator),
-            Op::Dup,
-            Op::Const(next),
-            Op::GetProp,
-            Op::CallMethod(0),
-            Op::Await,
-            Op::SetLocal(result),
-            Op::Const(done),
-            Op::GetProp,
-        ] {
-            self.chunk.push(op);
-        }
-        let end = self.chunk.emit_jump(Op::JumpIfTrue(0));
-        for op in [
-            Op::Pop,
-            Op::GetLocal(result),
-            Op::Const(value),
-            Op::GetProp,
-            Op::Yield,
-            Op::Pop,
-        ] {
-            self.chunk.push(op);
-        }
-        self.chunk.emit_loop(start);
-        self.chunk.patch_jump(end);
-        for op in [Op::Pop, Op::GetLocal(result), Op::Const(value), Op::GetProp] {
-            self.chunk.push(op);
-        }
+        self.chunk.push(Op::AsyncYieldStar);
         Ok(())
     }
 
@@ -2703,6 +2672,9 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(object_slot));
         self.chunk.push(Op::Pop);
         self.push_key(property)?;
+        if matches!(property, MemberProperty::Computed(_)) {
+            self.chunk.push(Op::ToKey);
+        }
         self.chunk.push(Op::SetLocal(key_slot));
         self.chunk.push(Op::Pop);
         self.chunk.push(Op::GetLocal(object_slot));
@@ -2770,7 +2742,8 @@ impl Compiler {
             .iter()
             .rfind(|scope| scope.names.contains_key(name))
             .or(self.scopes.first());
-        if owner.is_some_and(|scope| scope.consts.contains(name)) {
+        let imported = matches!(resolved, Resolved::Global) && self.imports.contains_key(name);
+        if imported || owner.is_some_and(|scope| scope.consts.contains(name)) {
             self.chunk.push(Op::ConstAssign);
         } else {
             self.store_slot(resolved, name);
@@ -2874,6 +2847,9 @@ impl Compiler {
                 self.chunk.push(Op::SetLocal(object_slot));
                 self.chunk.push(Op::Pop);
                 self.push_key(property)?;
+                if matches!(property, MemberProperty::Computed(_)) {
+                    self.chunk.push(Op::ToKey);
+                }
                 self.chunk.push(Op::SetLocal(key_slot));
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
@@ -2947,6 +2923,9 @@ impl Compiler {
                 self.chunk.push(Op::SetLocal(object_slot));
                 self.chunk.push(Op::Pop);
                 self.push_key(property)?;
+                if matches!(property, MemberProperty::Computed(_)) {
+                    self.chunk.push(Op::ToKey);
+                }
                 self.chunk.push(Op::SetLocal(key_slot));
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
@@ -2974,7 +2953,10 @@ impl Compiler {
     // --------------------------------------------------------------- functions
 
     fn compile_function(&mut self, function: &Function) -> Result<FunctionProto, JsError> {
-        let name = self.pending_name.take().or_else(|| function.name.clone());
+        let mut name = self.pending_name.take().or_else(|| function.name.clone());
+        if name.as_deref() == Some("*default*") {
+            name = Some(String::from("default"));
+        }
         let sees_itself = !core::mem::take(&mut self.is_declaration) && !function.is_arrow;
         let fields_first = core::mem::take(&mut self.fields_first);
         let outer_chunk = core::mem::take(&mut self.chunk);
@@ -3164,6 +3146,14 @@ fn binary_op(op: BinaryOp) -> Op {
         // Handled with jumps in `expression`.
         BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Nullish => Op::Add,
     }
+}
+
+/// Whatever the compiler rejects is an early error.
+fn early(mut error: JsError) -> JsError {
+    if !error.message.contains("Error: ") {
+        error.message.insert_str(0, "SyntaxError: ");
+    }
+    error
 }
 
 /// `"use strict"` as the first statement of a body.

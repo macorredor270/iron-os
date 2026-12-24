@@ -10,6 +10,8 @@ pub(crate) mod unix;
 /// referring to it is closed.
 pub struct SocketHandle {
     pub(super) id: usize,
+    /// `AF_INET6`: IPv4 peers are shown as `::ffff:a.b.c.d`.
+    pub(super) v6: bool,
 }
 
 impl Drop for SocketHandle {
@@ -20,6 +22,7 @@ impl Drop for SocketHandle {
 
 pub(super) const AF_INET: u16 = 2;
 pub(super) const AF_INET6: u16 = 10;
+pub(super) const AF_NETLINK: u16 = 16;
 pub(super) const SOCK_STREAM: u64 = 1;
 pub(super) const SOCK_DGRAM: u64 = 2;
 pub(super) const SOCK_TYPE_MASK: u64 = 0xf;
@@ -31,6 +34,13 @@ pub(super) fn socket_of(process: &Process, fd: u64) -> Result<(usize, Arc<OpenFi
     let id = file.socket.as_ref().ok_or(ENOTSOCK)?.id;
     Ok((id, file))
 }
+
+fn is_v6(file: &OpenFile) -> bool {
+    file.socket.as_ref().is_some_and(|socket| socket.v6)
+}
+
+/// Prefix of an IPv4 address written as IPv6 (RFC 4291, `::ffff:a.b.c.d`).
+const V4_MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 
 /// Reads a `sockaddr_in` or `sockaddr_in6` from user memory.
 pub(super) fn read_sockaddr(
@@ -56,6 +66,9 @@ pub(super) fn read_sockaddr(
             }
             let mut ip: crate::net::Ipv6 = [0; 16];
             ip.copy_from_slice(&raw[8..24]);
+            if let Some(v4) = ip.strip_prefix(&V4_MAPPED) {
+                return Ok((crate::net::Addr::V4(v4.try_into().unwrap()), port));
+            }
             Ok((crate::net::Addr::V6(ip), port))
         }
         _ => Err(EAFNOSUPPORT),
@@ -63,24 +76,25 @@ pub(super) fn read_sockaddr(
 }
 
 /// Writes `sockaddr_in` or `sockaddr_in6` into user memory (the caller passes
-/// the buffer size in and gets the real length back).
+/// the buffer size in and gets the real length back). An IPv6 socket (`v6`)
+/// sees IPv4 addresses in their mapped form.
 pub(super) fn write_sockaddr(
     user: &mut dyn UserSpace,
     address: u64,
     length_address: u64,
+    v6: bool,
     addr: crate::net::Addr,
     port: u16,
 ) -> Result<(), i64> {
-    if address == 0 {
-        return Ok(());
-    }
-    let mut len = [0u8; 4];
-    if !user.copy_from_user(length_address, &mut len) {
-        return Err(EFAULT);
-    }
-    let room = u32::from_le_bytes(len) as usize;
     let mut raw = [0u8; 28];
     let size = match addr {
+        crate::net::Addr::V4(ip) if v6 => {
+            raw[0..2].copy_from_slice(&AF_INET6.to_le_bytes());
+            raw[2..4].copy_from_slice(&port.to_be_bytes());
+            raw[8..20].copy_from_slice(&V4_MAPPED);
+            raw[20..24].copy_from_slice(&ip);
+            28usize
+        }
         crate::net::Addr::V4(ip) => {
             raw[0..2].copy_from_slice(&AF_INET.to_le_bytes());
             raw[2..4].copy_from_slice(&port.to_be_bytes());
@@ -95,15 +109,33 @@ pub(super) fn write_sockaddr(
             28usize
         }
     };
-    if !user.copy_to_user(address, &raw[..room.min(size)])
-        || !user.copy_to_user(length_address, &(size as u32).to_le_bytes())
+    write_name(user, address, length_address, &raw[..size])
+}
+
+/// Copies a socket name out, cut to the caller's buffer, and its real length.
+pub(super) fn write_name(
+    user: &mut dyn UserSpace,
+    address: u64,
+    length_address: u64,
+    name: &[u8],
+) -> Result<(), i64> {
+    if address == 0 {
+        return Ok(());
+    }
+    let mut len = [0u8; 4];
+    if !user.copy_from_user(length_address, &mut len) {
+        return Err(EFAULT);
+    }
+    let room = u32::from_le_bytes(len) as usize;
+    if !user.copy_to_user(address, &name[..room.min(name.len())])
+        || !user.copy_to_user(length_address, &(name.len() as u32).to_le_bytes())
     {
         return Err(EFAULT);
     }
     Ok(())
 }
 
-fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool) -> i64 {
+fn add_socket(process: &mut Process, id: usize, v6: bool, nonblocking: bool, cloexec: bool) -> i64 {
     let file = Arc::new(OpenFile {
         owner: (process.cred.fsuid, process.cred.fsgid),
         ino: 0,
@@ -114,12 +146,13 @@ fn add_socket(process: &mut Process, id: usize, nonblocking: bool, cloexec: bool
         duplex: None,
         unix: None,
         snapshot: None,
-        socket: Some(Arc::new(SocketHandle { id })),
+        socket: Some(Arc::new(SocketHandle { id, v6 })),
         fb: None,
         eventfd: None,
         timerfd: None,
         epoll: None,
         inotify: None,
+        netlink: None,
         directory: false,
         offset: SpinLock::new(0),
         flags: SpinLock::new(O_RDWR | if nonblocking { O_NONBLOCK } else { 0 }),
@@ -136,6 +169,9 @@ pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i
         if domain == 1 {
             return unix::socket(process, kind, protocol);
         }
+        if domain == AF_NETLINK as u64 {
+            return netlink::socket(process, kind, protocol);
+        }
         let family = match domain {
             d if d == AF_INET as u64 => AF_INET,
             d if d == AF_INET6 as u64 => AF_INET6,
@@ -150,6 +186,7 @@ pub fn socket(process: &mut Process, domain: u64, kind: u64, protocol: u64) -> i
         Ok(add_socket(
             process,
             id,
+            family == AF_INET6,
             kind & SOCK_NONBLOCK != 0,
             kind & SOCK_CLOEXEC != 0,
         ))
@@ -167,6 +204,9 @@ pub fn bind(
         let local = process.files.lock().get(fd)?;
         if let Some(sock) = &local.unix {
             return unix::bind(process, user, sock, address, length);
+        }
+        if local.netlink.is_some() {
+            return Ok(0); // the port was chosen when it was created
         }
         let (id, _) = socket_of(process, fd)?;
         let (ip, port) = read_sockaddr(user, address, length)?;
@@ -224,7 +264,7 @@ pub fn accept(
         let child = crate::net::accept(id, nonblocking)?;
         if address != 0
             && let Some((ip, port)) = crate::net::endpoints(child).and_then(|(_, peer)| peer)
-            && write_sockaddr(user, address, length_address, ip, port).is_err()
+            && write_sockaddr(user, address, length_address, is_v6(&file), ip, port).is_err()
         {
             crate::net::close(child);
             return Err(EFAULT);
@@ -232,6 +272,7 @@ pub fn accept(
         Ok(add_socket(
             process,
             child,
+            is_v6(&file),
             nonblocking,
             flags & SOCK_CLOEXEC != 0,
         ))
@@ -299,6 +340,13 @@ pub fn sendto(
                 .write(&data, nonblocking)
                 .map(|n| n as i64);
         }
+        if let Some(netlink) = &local.netlink {
+            let mut data = vec![0u8; (length as usize).min(MAX_TRANSFER)];
+            if !user.copy_from_user(buffer, &mut data) {
+                return Err(EFAULT);
+            }
+            return netlink.lock().request(&data).map(|n| n as i64);
+        }
         let (id, file) = socket_of(process, fd)?;
         let to = if address != 0 {
             Some(read_sockaddr(user, address, address_length)?)
@@ -360,6 +408,19 @@ pub fn recvfrom(
             }
             return Ok(n as i64);
         }
+        if let Some(netlink) = &local.netlink {
+            let data = netlink.lock().receive(flags & MSG_PEEK != 0)?;
+            let count = data.len().min(length as usize);
+            if !user.copy_to_user(buffer, &data[..count]) {
+                return Err(EFAULT);
+            }
+            write_name(user, address, length_address, &netlink::KERNEL)?;
+            return Ok(if flags & MSG_TRUNC != 0 {
+                data.len()
+            } else {
+                count
+            } as i64);
+        }
         let (id, file) = socket_of(process, fd)?;
         let mut data = vec![0u8; (length as usize).min(MAX_TRANSFER)];
         let (n, from) = crate::net::recv(id, &mut data, file.nonblocking())?;
@@ -367,7 +428,7 @@ pub fn recvfrom(
             return Err(EFAULT);
         }
         if let Some((ip, port)) = from {
-            write_sockaddr(user, address, length_address, ip, port)?;
+            write_sockaddr(user, address, length_address, is_v6(&file), ip, port)?;
         }
         Ok(n as i64)
     })())
@@ -375,6 +436,7 @@ pub fn recvfrom(
 
 const MSG_OOB: u64 = 1;
 const MSG_PEEK: u64 = 2;
+const MSG_TRUNC: u64 = 0x20;
 const MSG_DONTWAIT: u64 = 0x40;
 const IOV_MAX: usize = 1024;
 const MSG_CTRUNC: i32 = 8;
@@ -666,6 +728,11 @@ pub fn sendmsg(
                 .write_with(&data, nonblocking, &mut rights)
                 .map(|n| n as i64);
         }
+        if let Some(netlink) = &file.netlink {
+            let msg = read_msghdr(user, header)?;
+            let data = gather_iov(user, msg.iov, msg.iovlen)?;
+            return netlink.lock().request(&data).map(|n| n as i64);
+        }
         let (id, file) = socket_of(process, fd)?;
         if flags & MSG_OOB != 0 {
             return Err(EOPNOTSUPP);
@@ -726,6 +793,25 @@ pub fn recvmsg(
             write_rights(process, user, &msg, rights, flags & MSG_CMSG_CLOEXEC != 0)?;
             return Ok(n as i64);
         }
+        if let Some(netlink) = &file.netlink {
+            let msg = read_msghdr(user, header)?;
+            let data = netlink.lock().receive(flags & MSG_PEEK != 0)?;
+            let count = data.len().min(iov_len(user, msg.iov, msg.iovlen)?);
+            scatter_iov(user, msg.iov, msg.iovlen, &data[..count])?;
+            write_name(
+                user,
+                msg.name,
+                msg.header + MSG_NAMELEN as u64,
+                &netlink::KERNEL,
+            )?;
+            let cut = count < data.len();
+            finish_msghdr(user, &msg, if cut { MSG_TRUNC as i32 } else { 0 })?;
+            return Ok(if flags & MSG_TRUNC != 0 {
+                data.len()
+            } else {
+                count
+            } as i64);
+        }
         let (id, file) = socket_of(process, fd)?;
         if flags & (MSG_OOB | MSG_PEEK) != 0 {
             return Err(EOPNOTSUPP);
@@ -742,22 +828,55 @@ pub fn recvmsg(
         if msg.name != 0
             && let Some((ip, port)) = from
         {
-            write_sockaddr(user, msg.name, msg.header + MSG_NAMELEN as u64, ip, port)?;
+            let length_address = msg.header + MSG_NAMELEN as u64;
+            write_sockaddr(user, msg.name, length_address, is_v6(&file), ip, port)?;
         }
-        if msg.control != 0 && msg.controllen != 0 {
-            let zero = 0usize.to_le_bytes();
-            if !user.copy_to_user(
-                msg.header + MSG_CONTROLLEN as u64,
-                &zero[..core::mem::size_of::<usize>()],
-            ) {
-                return Err(EFAULT);
-            }
-        }
-        if !user.copy_to_user(msg.header + MSG_FLAGS as u64, &0i32.to_le_bytes()) {
-            return Err(EFAULT);
-        }
+        finish_msghdr(user, &msg, 0)?;
         Ok(n as i64)
     })())
+}
+
+/// Completes a received `msghdr` that carries no ancillary data.
+fn finish_msghdr(user: &mut dyn UserSpace, msg: &MsgHdr, flags: i32) -> Result<(), i64> {
+    if msg.control != 0
+        && msg.controllen != 0
+        && !user.copy_to_user(msg.header + MSG_CONTROLLEN as u64, &0usize.to_le_bytes())
+    {
+        return Err(EFAULT);
+    }
+    if !user.copy_to_user(msg.header + MSG_FLAGS as u64, &flags.to_le_bytes()) {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
+/// `sendmmsg`: sends up to `count` messages, writing the length of each. An
+/// error is only reported when nothing was sent.
+pub fn sendmmsg(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    headers: u64,
+    count: u64,
+    flags: u64,
+) -> i64 {
+    // `struct mmsghdr` is a msghdr and an int, padded to a word.
+    const STRIDE: u64 = MSGHDR_SIZE as u64 + core::mem::size_of::<usize>() as u64;
+    let mut sent = 0;
+    for index in 0..(count as u32 as u64).min(IOV_MAX as u64) {
+        let header = headers + index * STRIDE;
+        let length = sendmsg(process, user, fd, header, flags);
+        let failed = if length < 0 {
+            length
+        } else if !user.copy_to_user(header + MSGHDR_SIZE as u64, &(length as u32).to_le_bytes()) {
+            -EFAULT
+        } else {
+            sent += 1;
+            continue;
+        };
+        return if sent > 0 { sent } else { failed };
+    }
+    sent
 }
 
 pub fn shutdown(process: &mut Process, fd: u64, how: u64) -> i64 {
@@ -802,10 +921,15 @@ pub fn socket_name(
                 Err(EFAULT)
             };
         }
-        let (id, _) = socket_of(process, fd)?;
+        if let Some(netlink) = &local.netlink {
+            let name = netlink.lock().name();
+            write_name(user, address, length_address, &name)?;
+            return Ok(0);
+        }
+        let (id, file) = socket_of(process, fd)?;
         let (local, remote) = crate::net::endpoints(id).ok_or(EBADF)?;
         let (ip, port) = if peer { remote.ok_or(ENOTCONN)? } else { local };
-        write_sockaddr(user, address, length_address, ip, port)?;
+        write_sockaddr(user, address, length_address, is_v6(&file), ip, port)?;
         Ok(0)
     })())
 }
@@ -843,6 +967,8 @@ pub fn getsockopt(
         let (id, _) = socket_of(process, fd)?;
         let kind = crate::net::kind(id).ok_or(EBADF)?;
         let v: i32 = match (level, name) {
+            (IPPROTO_IPV6, IPV6_V6ONLY) if is_v6(&local) => crate::net::v6only(id) as i32,
+            (SOL_SOCKET, 7 | 8) => 256 * 1024, // SO_SNDBUF, SO_RCVBUF
             (SOL_SOCKET, 4) => crate::net::take_error(id) as i32, // SO_ERROR
             (SOL_SOCKET, 3) => match kind {
                 crate::net::Kind::Stream => 1,
@@ -859,7 +985,7 @@ pub fn getsockopt(
                 crate::net::Kind::Stream => 6,
                 crate::net::Kind::Datagram => 17,
             }, // SO_PROTOCOL
-            (SOL_SOCKET, 39) => crate::net::family(id).unwrap_or(AF_INET) as i32, // SO_DOMAIN
+            (SOL_SOCKET, 39) => (if is_v6(&local) { AF_INET6 } else { AF_INET }) as i32, // SO_DOMAIN
             _ => return Err(ENOPROTOOPT),
         };
         if !user.copy_to_user(value, &v.to_le_bytes())
@@ -871,7 +997,31 @@ pub fn getsockopt(
     })())
 }
 
-/// `setsockopt`: accepted and ignored for common options (no-ops here).
-pub fn setsockopt(process: &mut Process, fd: u64) -> i64 {
-    result(socket_of(process, fd).map(|_| 0))
+const IPPROTO_IPV6: u64 = 41;
+const IPV6_V6ONLY: u64 = 26;
+
+/// `setsockopt`: `IPV6_V6ONLY` has an effect; the rest is accepted and ignored.
+pub fn setsockopt(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    level: u64,
+    name: u64,
+    value: u64,
+) -> i64 {
+    result((|| {
+        let file = process.files.lock().get(fd)?;
+        if file.unix.is_some() || file.duplex.is_some() || file.netlink.is_some() {
+            return Ok(0);
+        }
+        let (id, _) = socket_of(process, fd)?;
+        if (level, name) == (IPPROTO_IPV6, IPV6_V6ONLY) {
+            let mut on = [0u8; 4];
+            if !user.copy_from_user(value, &mut on) {
+                return Err(EFAULT);
+            }
+            crate::net::set_v6only(id, on != [0; 4])?;
+        }
+        Ok(0)
+    })())
 }

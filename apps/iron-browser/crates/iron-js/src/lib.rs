@@ -15,14 +15,18 @@ extern crate std;
 
 mod array;
 pub mod ast;
+mod atomics;
 pub mod bigint;
+mod builtin;
 pub mod bytecode;
 mod collections;
 pub mod compiler;
 mod date;
+mod intl;
 mod json;
 pub mod lexer;
 pub mod math;
+pub mod module;
 mod number;
 mod object;
 pub mod parser;
@@ -31,11 +35,13 @@ pub mod regex;
 mod regex_data;
 pub mod stdlib;
 mod strings;
+mod temporal;
 pub mod typed;
 pub mod units;
 pub mod value;
 pub mod vm;
 mod wasm;
+mod zone;
 
 use alloc::string::String;
 

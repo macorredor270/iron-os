@@ -120,7 +120,7 @@ pub fn clock() -> [u8; 6] {
     }
     // Register B, bit 2: the RTC counts in binary.
     if cmos(0x0b) & 0x04 != 0 {
-        time = time.map(|value| (value / 10) << 4 | value % 10);
+        time = time.map(|value| ((value / 10) << 4) | (value % 10));
     }
     time
 }

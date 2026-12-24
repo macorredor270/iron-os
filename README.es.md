@@ -16,7 +16,7 @@
 
 ---
 
-> **En desarrollo temprano.** IRON OS arranca en QEMU en x86-64, x86-32 y AArch64, ejecuta programas estáticos de Linux y tiene shell, escritorio gráfico y navegador propio. Todavía no ejecuta Node.js, programas dinámicos ni servidores. No lo uses en producción.
+> **En desarrollo temprano.** IRON OS arranca en QEMU en x86-64, x86-32 y AArch64, ejecuta programas de Linux (en x86-64 también Node.js 26 y npm, aportando el binario) y tiene shell, escritorio gráfico y navegador propio. Todavía no ejecuta Docker ni se ha validado en equipos reales. No lo uses en producción.
 
 <p align="center">
   <img src="docs/screenshots/desktop/x86_64-desktop-and-terminal.png" alt="Escritorio de IRON OS con una terminal y el navegador" width="720">
@@ -41,7 +41,7 @@ Hacia los programas ofrece una **interfaz compatible con Linux**: implementa una
 - Red: driver VirtIO y pila IPv4 propios con interrupciones (PIC/GIC), TCP cliente y servidor (`bind`/`listen`/`accept4`), UDP, loopback 127.0.0.1 e IPv6 (loopback y global con NDP/SLAAC), DHCP, DNS, `sendmsg`/`recvmsg`, generador aleatorio ChaCha20 y reloj de tiempo real.
 - Ejecuta programas glibc estáticos sin modificar (probado en x86-32).
 
-**IRON Guardian** — entorno de rescate con contraseña que arranca antes que el sistema. Comprueba el kernel con SHA-256, guarda una copia protegida y puede restaurarla. El propio kernel se niega a escribir en la zona del disco de Guardian. Guarda y restaura instantáneas del sistema y de las particiones de datos (primera etapa: unos 5 MiB de datos).
+**IRON Guardian** — entorno de rescate con contraseña que arranca antes que el sistema. Comprueba el kernel con SHA-256, guarda una copia protegida y puede restaurarla. El propio kernel se niega a escribir en la zona del disco de Guardian. Guarda y restaura instantáneas del sistema y de las particiones de datos (primera etapa: unos 4 MiB de datos).
 
 **Gráficos** — framebuffer (`/dev/fb0`), ratón (`/dev/input/mice`) y un escritorio propio, `iron-desktop`, con ventanas, terminales que ejecutan `/bin/sh` y el navegador.
 

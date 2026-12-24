@@ -3,7 +3,8 @@
 # and the real ld-linux are passed as GRUB modules; Node is third-party and is
 # never part of an IRON OS image. V8 needs getrandom (virtio-rng) before it can
 # create its isolate, and demand-paged anonymous reservations for its code
-# range and pointer table.
+# range and pointer table. After the minimal program, node-real.js checks what
+# real programs use (servers, processes, threads, files, crypto) and npm.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="$ROOT/build/test-h9-node"
@@ -45,6 +46,17 @@ cp "$ROOT/platforms/x86_64/target/x86_64-unknown-none/release/iron" "$OUT/iso/bo
 cp "$node_bin" "$OUT/iso/boot/node"
 cp "$ROOT/tests/linux/hello-node.js" "$OUT/iso/boot/hello-node.js"
 cp "$ld_so" "$OUT/iso/boot/ld-linux-x86-64.so.2"
+cp "$ROOT/tests/linux/node-real.js" "$OUT/iso/boot/node-real.js"
+# The host's npm, with the packages a distribution may keep next to it.
+modules=
+if command -v npm >/dev/null; then
+    npm_modules="$(realpath "$(dirname "$(realpath "$(command -v npm)")")/../..")"
+    for name in npm semver nopt node-gyp; do
+        [ ! -d "$npm_modules/$name" ] || modules="$modules node_modules/$name"
+    done
+    # shellcheck disable=SC2086 # a list of names without spaces
+    tar cf "$OUT/iso/boot/npm.tar" -C "$(dirname "$npm_modules")" $modules
+fi
 gcc -O2 -static -o "$OUT/provision-libs" "$ROOT/tests/linux/provision-libs.c"
 cp "$OUT/provision-libs" "$OUT/iso/boot/provision-libs"
 
@@ -64,6 +76,8 @@ done
     echo '    module2 /boot/node node'
     echo '    module2 /boot/ld-linux-x86-64.so.2 ld-linux-x86-64.so.2'
     echo '    module2 /boot/hello-node.js hello-node.js'
+    echo '    module2 /boot/node-real.js node-real.js'
+    [ -z "$modules" ] || echo '    module2 /boot/npm.tar npm.tar'
     for lib in $libs; do
         [ -f "$lib" ] || continue
         echo "    module2 /boot/$(basename "$lib") $(basename "$lib")"
@@ -75,13 +89,34 @@ done
 grub-mkrescue -o "$OUT/test.iso" "$OUT/iso" >/dev/null 2>&1
 
 log="$ROOT/build/h9-node.log"
-set +e
-(sleep 12; printf 'run provision-libs\r'; sleep 4; \
-    printf 'run node --version\r'; sleep 12; \
-    printf 'run node /bin/hello-node.js\r'; sleep 25) | timeout 90s \
-    qemu-system-x86_64 -machine pc,accel=tcg -cpu max -m 1536M -cdrom "$OUT/test.iso" -boot d \
-    -device virtio-rng-pci -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
-set -e
+accel=tcg
+[ ! -w /dev/kvm ] || accel=kvm
+mkfifo "$OUT/keys"
+: >"$log"
+timeout 600s qemu-system-x86_64 -machine pc,accel=$accel -cpu max -m 1536M \
+    -cdrom "$OUT/test.iso" -boot d -device virtio-rng-pci -display none \
+    -monitor none -serial stdio -no-reboot <"$OUT/keys" >"$log" 2>&1 &
+qemu=$!
+trap 'kill "$qemu" 2>/dev/null || true' EXIT
+exec 3>"$OUT/keys"
+
+# Waits until `$1` has appeared `$2` times in the serial log.
+wait_for() {
+    until [ "$(grep -aoF -- "$1" "$log" | wc -l)" -ge "$2" ]; do
+        kill -0 "$qemu" 2>/dev/null || return 0 # `expect` reports what is missing
+        sleep 0.2
+    done
+}
+wait_for '❯' 1
+count=0
+for command in provision-libs 'node --version' 'node /bin/hello-node.js' 'node /bin/node-real.js'; do
+    printf 'run %s\r' "$command" >&3
+    count=$((count + 1))
+    wait_for '[exit code ' "$count"
+done
+kill "$qemu" 2>/dev/null || true
+wait "$qemu" 2>/dev/null || true
+exec 3>&-
 
 expect "x86_64 loader tree for Node (ld-linux, libc and dependencies)" "$log" \
     "PROVISION: " \
@@ -102,3 +137,12 @@ if ! grep -aqF -- "[exit code 0]" "$node_run"; then
     exit 1
 fi
 echo "PASS: x86_64 Node.js exits cleanly (status 0)"
+expect "x86_64 Node.js runs real programs (servers, processes, threads, files${modules:+, npm})" "$log" \
+    "OK http" \
+    "OK files"
+if ! total="$(grep -aoE 'REAL-NODE [0-9]+/[0-9]+' "$log")" || [ "${total#REAL-NODE }" != "${total##*/}/${total##*/}" ]; then
+    echo "FAIL: x86_64 Node.js real programs: ${total:-no result}" >&2
+    grep -a -A6 '^BAD ' "$log" >&2 || true
+    exit 1
+fi
+echo "PASS: x86_64 Node.js real programs (${total#REAL-NODE })"

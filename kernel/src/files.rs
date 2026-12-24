@@ -10,12 +10,17 @@
 
 extern crate alloc;
 
+mod copy;
 mod events;
+mod locks;
 mod meta;
+mod netlink;
 mod proc;
 mod sockets;
 
+pub use copy::*;
 pub use events::*;
+pub use locks::{fcntl, flock};
 pub use meta::*;
 pub use sockets::*;
 
@@ -91,6 +96,8 @@ pub struct OpenFile {
     /// Contents of a `/proc` file, taken when it was opened.
     snapshot: Option<String>,
     inotify: Option<Arc<crate::inotify::Inotify>>,
+    /// A `NETLINK_ROUTE` socket.
+    netlink: Option<SpinLock<netlink::Netlink>>,
     /// A network socket (H10); closed when the last descriptor goes away.
     socket: Option<Arc<SocketHandle>>,
     /// An `AF_UNIX` socket, from `socket` or `socketpair`.
@@ -111,6 +118,7 @@ pub struct OpenFile {
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        locks::release_file(self);
         if let Some(pty) = &self.pty {
             if self.pty_master {
                 pty.close_master();
@@ -136,6 +144,20 @@ impl OpenFile {
     pub(crate) fn is_unix_pair(&self) -> bool {
         self.duplex.is_some()
     }
+    /// A file of the tree or `/proc`: it has an offset and an end.
+    fn is_regular(&self) -> bool {
+        self.device.is_none()
+            && self.pipe.is_none()
+            && self.pty.is_none()
+            && self.unix.is_none()
+            && self.socket.is_none()
+            && self.eventfd.is_none()
+            && self.timerfd.is_none()
+            && self.epoll.is_none()
+            && self.inotify.is_none()
+            && self.netlink.is_none()
+            && !self.directory
+    }
     fn nonblocking(&self) -> bool {
         *self.flags.lock() & O_NONBLOCK != 0
     }
@@ -151,6 +173,8 @@ struct Slot {
 #[derive(Clone, Default)]
 pub struct Files {
     slots: Vec<Option<Slot>>,
+    /// Owner of the record locks taken through this table.
+    locks: locks::Table,
 }
 
 impl core::fmt::Debug for Files {
@@ -184,6 +208,7 @@ impl Files {
             timerfd: None,
             epoll: None,
             inotify: None,
+            netlink: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_RDWR),
@@ -229,10 +254,13 @@ impl Files {
         if self.slots.len() <= fd {
             self.slots.resize(fd + 1, None);
         }
-        self.slots[fd] = Some(Slot {
+        let old = self.slots[fd].replace(Slot {
             file,
             close_on_exec,
         });
+        if let Some(old) = old {
+            self.locks.closed(&old.file);
+        }
     }
 
     fn close(&mut self, fd: u64) -> Result<(), i64> {
@@ -241,8 +269,10 @@ impl Files {
             return Err(EBADF);
         }
         match self.slots.get_mut(fd as usize) {
-            Some(slot @ Some(_)) => {
-                *slot = None;
+            Some(slot) if slot.is_some() => {
+                if let Some(old) = slot.take() {
+                    self.locks.closed(&old.file);
+                }
                 Ok(())
             }
             _ => Err(EBADF),
@@ -252,8 +282,8 @@ impl Files {
     /// Drops descriptors marked close-on-exec (used by `execve`, H7).
     pub fn close_on_exec(&mut self) {
         for slot in self.slots.iter_mut() {
-            if slot.as_ref().is_some_and(|slot| slot.close_on_exec) {
-                *slot = None;
+            if let Some(old) = slot.take_if(|slot| slot.close_on_exec) {
+                self.locks.closed(&old.file);
             }
         }
     }
@@ -382,6 +412,7 @@ pub fn openat(
                 timerfd: None,
                 epoll: None,
                 inotify: None,
+                netlink: None,
                 directory,
                 offset: SpinLock::new(0),
                 flags: SpinLock::new(flags & O_NONBLOCK),
@@ -470,6 +501,7 @@ pub fn openat(
             timerfd: None,
             epoll: None,
             inotify: None,
+            netlink: None,
             directory,
             offset: SpinLock::new(0),
             flags: SpinLock::new(flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)),
@@ -517,6 +549,7 @@ pub fn socketpair(
                 timerfd: None,
                 epoll: None,
                 inotify: None,
+                netlink: None,
                 directory: false,
                 offset: SpinLock::new(0),
                 flags: SpinLock::new(O_RDWR | (kind & O_NONBLOCK)),
@@ -570,6 +603,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             timerfd: None,
             epoll: None,
             inotify: None,
+            netlink: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(nonblock),
@@ -590,6 +624,7 @@ pub fn pipe(process: &mut Process, user: &mut dyn UserSpace, fds_addr: u64, flag
             timerfd: None,
             epoll: None,
             inotify: None,
+            netlink: None,
             directory: false,
             offset: SpinLock::new(0),
             flags: SpinLock::new(O_WRONLY | nonblock),
@@ -632,6 +667,11 @@ fn read_file(
     let length = length.min(MAX_TRANSFER);
     if file.epoll.is_some() {
         return Err(EINVAL);
+    }
+    if let Some(netlink) = &file.netlink {
+        let mut data = netlink.lock().receive(false)?;
+        data.truncate(length);
+        return Ok(data);
     }
     if let Some(sock) = &file.unix {
         if sock.unconnected() {
@@ -806,6 +846,9 @@ fn write_file(
     if file.epoll.is_some() {
         return Err(EINVAL);
     }
+    if let Some(netlink) = &file.netlink {
+        return netlink.lock().request(data);
+    }
     if let Some(sock) = &file.socket {
         return crate::net::send(sock.id, data, None, file.nonblocking());
     }
@@ -978,6 +1021,7 @@ pub fn vectored(
     fd: u64,
     vector: u64,
     count: u64,
+    at: Option<u64>,
     writing: bool,
 ) -> i64 {
     if count > 1024 {
@@ -1005,10 +1049,11 @@ pub fn vectored(
         if length == 0 {
             continue;
         }
+        let at = at.map(|start| start.saturating_add(total as u64));
         let done = if writing {
-            write(process, user, fd, base, length, None)
+            write(process, user, fd, base, length, at)
         } else {
-            read(process, user, fd, base, length, None)
+            read(process, user, fd, base, length, at)
         };
         if done < 0 {
             return if total > 0 { total } else { done };
@@ -1075,41 +1120,35 @@ pub fn dup3(process: &mut Process, old: u64, new: u64, flags: Option<u64>) -> i6
     })())
 }
 
-pub fn fcntl(process: &mut Process, fd: u64, command: u64, argument: u64) -> i64 {
-    const F_DUPFD: u64 = 0;
-    const F_GETFD: u64 = 1;
-    const F_SETFD: u64 = 2;
-    const F_GETFL: u64 = 3;
-    const F_SETFL: u64 = 4;
-    const F_DUPFD_CLOEXEC: u64 = 1030;
-    const FD_CLOEXEC: u64 = 1;
+pub const FIOCLEX: u64 = 0x5451;
+
+/// `FIONBIO`, `FIOCLEX` and `FIONCLEX`, which every kind of descriptor takes.
+pub fn ioctl_descriptor(
+    process: &Process,
+    user: &mut dyn UserSpace,
+    fd: u64,
+    request: u64,
+    argument: u64,
+) -> i64 {
+    const FIONBIO: u64 = 0x5421;
     result((|| {
-        let file = process.files.lock().get(fd)?;
-        let index = fd as usize;
-        match command {
-            F_DUPFD | F_DUPFD_CLOEXEC => {
-                process
-                    .files
-                    .lock()
-                    .insert(file, command == F_DUPFD_CLOEXEC, argument as usize)
+        let mut files = process.files.lock();
+        let file = files.get(fd)?;
+        if request == FIONBIO {
+            let mut on = [0u8; 4];
+            if !user.copy_from_user(argument, &mut on) {
+                return Err(EFAULT);
             }
-            F_GETFD => Ok(process.files.lock().slots[index]
-                .as_ref()
-                .is_some_and(|slot| slot.close_on_exec) as i64),
-            F_SETFD => {
-                if let Some(slot) = process.files.lock().slots[index].as_mut() {
-                    slot.close_on_exec = argument & FD_CLOEXEC != 0;
-                }
-                Ok(0)
-            }
-            F_GETFL => Ok(*file.flags.lock() as i64),
-            F_SETFL => {
-                let mut flags = file.flags.lock();
-                *flags = (*flags & O_ACCMODE) | (argument as u32 & (O_APPEND | O_NONBLOCK));
-                Ok(0)
-            }
-            _ => Err(EINVAL),
+            let mut flags = file.flags.lock();
+            *flags = if on == [0; 4] {
+                *flags & !O_NONBLOCK
+            } else {
+                *flags | O_NONBLOCK
+            };
+        } else if let Some(slot) = files.slots[fd as usize].as_mut() {
+            slot.close_on_exec = request == FIOCLEX;
         }
+        Ok(0)
     })())
 }
 
@@ -1172,6 +1211,10 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
         } else {
             0
         };
+    }
+    if let Some(netlink) = &file.netlink {
+        let pending = if netlink.lock().pending() { POLLIN } else { 0 };
+        return requested & (pending | POLLOUT);
     }
     if let Some(watcher) = &file.inotify {
         return if watcher.readable() {

@@ -500,8 +500,8 @@ fn native_length(name: &str) -> usize {
         "setHours" | "setUTCHours" | "compareExchange" => 4,
         "setFullYear" | "setUTCFullYear" | "setMinutes" | "setUTCMinutes" | "defineProperty"
         | "stringify" | "Uint8Array" | "Int8Array" | "Uint8ClampedArray" | "Uint16Array"
-        | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array"
-        | "BigInt64Array" | "BigUint64Array" => 3,
+        | "Int16Array" | "Uint32Array" | "Int32Array" | "Float16Array" | "Float32Array"
+        | "Float64Array" | "BigInt64Array" | "BigUint64Array" => 3,
         "apply"
         | "assign"
         | "atan2"
@@ -526,6 +526,7 @@ fn native_length(name: &str) -> usize {
         | "setUint16"
         | "setInt32"
         | "setUint32"
+        | "setFloat16"
         | "setFloat32"
         | "setFloat64"
         | "setBigInt64"
@@ -611,6 +612,7 @@ fn native_length(name: &str) -> usize {
         | "fromCodePoint"
         | "fromEntries"
         | "get"
+        | "getFloat16"
         | "getFloat32"
         | "getFloat64"
         | "getInt16"
@@ -699,6 +701,10 @@ pub struct Heap {
     pub(crate) objects: Vec<Option<Object>>,
     /// Named properties of arrays, dates and the like, which seldom have any.
     extras: BTreeMap<ObjId, PlainObject>,
+    /// Internal slots of the lazily made built-ins, by object.
+    pub(crate) internals: BTreeMap<ObjId, Rc<dyn core::any::Any>>,
+    /// Their prototypes, by class name.
+    pub(crate) intrinsics: Vec<(&'static str, ObjId)>,
     /// Objects that take no new properties.
     pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
@@ -721,6 +727,8 @@ impl Heap {
             buffer_bytes: 0,
             objects: Vec::new(),
             extras: BTreeMap::new(),
+            internals: BTreeMap::new(),
+            intrinsics: Vec::new(),
             free: Vec::new(),
             sealed: Default::default(),
             symbols: BTreeMap::new(),
@@ -932,6 +940,7 @@ impl Heap {
             }
         }
         self.extras.retain(|id, _| marks[*id as usize]);
+        self.internals.retain(|id, _| marks[*id as usize]);
         collected
     }
 
@@ -975,6 +984,19 @@ impl Heap {
     // --------------------------------------------------------- own properties
 
     /// The named properties, whatever the kind of object.
+    /// Writes an own, writable data property; false when `[[Set]]` has to
+    /// do more than that.
+    pub(crate) fn overwrite(&mut self, id: ObjId, key: &str, value: &Value) -> bool {
+        let Some((_, slot, attr)) = self.fields_mut(id).and_then(|f| f.props.get_mut(key)) else {
+            return false;
+        };
+        let plain = attr.writable && !matches!(slot, Value::Tdz);
+        if plain {
+            *slot = value.clone();
+        }
+        plain
+    }
+
     fn fields(&self, id: ObjId) -> Option<&PlainObject> {
         match self.get(id)? {
             Object::Plain(fields)

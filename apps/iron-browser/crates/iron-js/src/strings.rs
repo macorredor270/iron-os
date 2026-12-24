@@ -445,21 +445,21 @@ fn digits(chars: &[char]) -> (&[char], &[char]) {
     (&chars[zeros..end], &chars[end..])
 }
 
-/// The order a reader expects: letters before accents before case.
-fn collate(left: &str, right: &str, numeric: bool) -> Ordering {
+/// The order by letters, by accents and by case.
+pub(crate) fn collate_levels(left: &str, right: &str, numeric: bool) -> [Ordering; 3] {
     let left: Vec<char> = left.chars().collect();
     let right: Vec<char> = right.chars().collect();
     let (mut a, mut b) = (&left[..], &right[..]);
     let (mut accent, mut case) = (Ordering::Equal, Ordering::Equal);
     loop {
         let (Some(first), Some(second)) = (a.first(), b.first()) else {
-            return a.len().cmp(&b.len()).then(accent).then(case);
+            return [a.len().cmp(&b.len()), accent, case];
         };
         if numeric && first.is_ascii_digit() && second.is_ascii_digit() {
             let ((one, a_rest), (two, b_rest)) = (digits(a), digits(b));
             let order = one.len().cmp(&two.len()).then_with(|| one.cmp(two));
             if order.is_ne() {
-                return order;
+                return [order, accent, case];
             }
             (a, b) = (a_rest, b_rest);
             continue;
@@ -467,7 +467,7 @@ fn collate(left: &str, right: &str, numeric: bool) -> Ordering {
         let (one, two) = (weight(*first), weight(*second));
         let order = one.0.cmp(&two.0);
         if order.is_ne() {
-            return order;
+            return [order, accent, case];
         }
         accent = accent.then(one.1.cmp(&two.1));
         case = case.then(one.2.cmp(&two.2));
@@ -478,28 +478,11 @@ fn collate(left: &str, right: &str, numeric: bool) -> Ordering {
 fn locale_compare(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let left = this_text(engine, &this)?;
     let right = text_argument(engine, args, 0)?;
-    let (mut numeric, mut base) = (false, false);
-    if let options @ Value::Object(_) = argument(args, 2) {
-        numeric = engine.read(&options, "numeric")?.truthy();
-        base = engine.read(&options, "sensitivity")? == Value::str("base");
-    }
-    let order = if base {
-        let bare = |text: &str| -> String {
-            let bare = text
-                .chars()
-                .map(|c| decompose(c).map_or(c, |(bare, _)| bare));
-            bare.collect::<String>().to_lowercase()
-        };
-        collate(&bare(&left), &bare(&right), numeric)
-    } else {
-        collate(&left, &right, numeric)
-    };
-    Ok(Value::Number(f64::from(order as i8)))
+    let (locales, options) = (argument(args, 1), argument(args, 2));
+    let order = crate::intl::compare(engine, &locales, &options, &left, &right)?;
+    Ok(Value::Number(order))
 }
 
-// ------------------------------------------------- texts with a pattern object
-
-/// Hands the work to the pattern's own `Symbol.replace` and the like.
 fn delegate(
     engine: &mut Engine,
     this: &Value,

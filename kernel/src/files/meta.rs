@@ -201,8 +201,18 @@ fn stat_open(file: &OpenFile) -> Result<Stat, i64> {
     if file.unix.is_some() {
         return Ok(special(0o140_600, 0));
     }
+    if file.socket.is_some() || file.netlink.is_some() {
+        return Ok(special(0o140_777, 0));
+    }
     if file.pipe.is_some() {
         return Ok(special(0o010_600, 0));
+    }
+    if file.eventfd.is_some()
+        || file.timerfd.is_some()
+        || file.epoll.is_some()
+        || file.inotify.is_some()
+    {
+        return Ok(special(0o600, 0));
     }
     if file.snapshot.is_some() {
         // As on Linux, `/proc` files report size 0.
@@ -655,14 +665,58 @@ pub fn fchmod(process: &mut Process, fd: u64, mode: u64) -> i64 {
     })())
 }
 
+/// The modification time asked of `utimensat`, the second `timespec`. The
+/// outer `None` leaves it alone and the inner one means now.
+fn wanted_time(
+    user: &mut dyn UserSpace,
+    times: u64,
+    wide: bool,
+) -> Result<Option<Option<u64>>, i64> {
+    const UTIME_NOW: i64 = 0x3fff_ffff;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+    if times == 0 {
+        return Ok(Some(None));
+    }
+    let mut raw = [0u8; 16];
+    let (seconds, nanoseconds) = if wide {
+        if !user.copy_from_user(times + 16, &mut raw) {
+            return Err(EFAULT);
+        }
+        // The upper half of `tv_nsec` is padding for 32-bit programs.
+        let low = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+        (i64::from_le_bytes(raw[..8].try_into().unwrap()), low as i64)
+    } else {
+        if !user.copy_from_user(times + 8, &mut raw[..8]) {
+            return Err(EFAULT);
+        }
+        let field = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().unwrap()) as i64;
+        (field(0), field(4))
+    };
+    match nanoseconds {
+        UTIME_NOW => Ok(Some(None)),
+        UTIME_OMIT => Ok(None),
+        // Times before 1970 are kept as 1970.
+        0..=999_999_999 => Ok(Some(Some(
+            (seconds.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(nanoseconds as u64),
+        ))),
+        _ => Err(EINVAL),
+    }
+}
+
+/// `wide`: the times are 64-bit `timespec`s. Access times are not kept.
 pub fn utimensat(
     process: &mut Process,
     user: &mut dyn UserSpace,
     dirfd: u64,
     path: u64,
+    times: u64,
     flags: u64,
+    wide: bool,
 ) -> i64 {
     result((|| {
+        let time = wanted_time(user, times, wide)?;
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
         let ino = if path == 0 {
             let file = process.files.lock().get(dirfd)?;
@@ -675,6 +729,9 @@ pub fn utimensat(
             let start = base(process, dirfd, &path)?;
             with_fs(&process.cred, |fs| fs.lookup(start, &path, follow))?
         };
-        with_fs(&process.cred, |fs| fs.touch(ino)).map(|_| 0)
+        let Some(time) = time else {
+            return Ok(0);
+        };
+        with_fs(&process.cred, |fs| fs.touch(ino, time)).map(|_| 0)
     })())
 }

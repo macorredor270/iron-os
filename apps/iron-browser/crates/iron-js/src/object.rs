@@ -17,6 +17,10 @@ type Res = Result<Value, JsError>;
 /// The object a value acts as: itself, or a wrapper around a primitive.
 pub(crate) fn to_object(engine: &mut Engine, value: &Value) -> Result<ObjId, JsError> {
     let prototype = match value {
+        // A symbol lives in the heap but is a primitive: it gets a wrapper.
+        Value::Object(id) if matches!(engine.heap().get(*id), Some(Object::Symbol { .. })) => {
+            Proto::Symbol
+        }
         Value::Object(id) => return Ok(*id),
         Value::Undefined | Value::Null | Value::Tdz => {
             return fail("TypeError: Cannot convert undefined or null to object");

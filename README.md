@@ -20,7 +20,7 @@
 
 ---
 
-> **Development status:** IRON OS boots and runs in QEMU on x86-64, x86-32 and AArch64. It includes storage, networking, a graphical desktop and a browser that opens real HTTPS pages. Node.js, Docker and production hardware support remain in active development. Do not use it for sensitive or production workloads.
+> **Development status:** IRON OS boots and runs in QEMU on x86-64, x86-32 and AArch64. It includes storage, networking, a graphical desktop and a browser that opens real HTTPS pages. Node.js 26 and npm run on x86-64 with a binary you supply; Docker and production hardware support remain in active development. Do not use it for sensitive or production workloads.
 
 <p align="center">
   <img src="docs/screenshots/desktop/x86_64-desktop-and-terminal.png" alt="IRON OS desktop with terminal and browser" width="720">
@@ -66,7 +66,7 @@ IRON Guardian is a password-protected rescue environment that boots before the n
 - Verifies the kernel using SHA-256
 - Holds a protected kernel copy for recovery
 - Enforces disk-region protection inside the kernel
-- Saves and restores snapshots of the system area and data partitions (first stage: about 5 MiB of data)
+- Saves and restores snapshots of the system area and data partitions (first stage: about 4 MiB of data)
 
 ### Graphics and desktop
 
@@ -173,7 +173,7 @@ iron-os/
 | Kernel, scheduler and process model | Active / implemented for the active architectures |
 | Storage and ext2/ext4 | Implemented over VirtIO, AHCI and NVMe |
 | Networking and server sockets | IPv4 + IPv6 (NDP/SLAAC), interrupt-driven; AAAA pending |
-| Node.js and web tooling | Glibc and ABI work in progress; V8/Node not completed |
+| Node.js and web tooling | Node.js 26 and npm (offline) run unmodified on x86-64 when you supply the binary; installing from the registry and frameworks pending |
 | SSH and Claude Code | Planned |
 | Docker and containers | Planned |
 | Real server and VPS hardware | Planned |

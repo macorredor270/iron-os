@@ -12,7 +12,7 @@
 //! break.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -35,6 +35,8 @@ pub struct Parser {
     /// Set while parsing the init of a `for` head, where `in` is not an
     /// operator but the separator of `for-in`.
     no_in: bool,
+    /// Inside a field initialiser, where `arguments` is an early error.
+    field_value: bool,
     /// Set by any `await`. A module that has one is evaluated as asynchronous.
     // shortcut: an `await` inside a function counts too, which only lets later
     // siblings not queue behind that module; track function depth if it matters.
@@ -68,6 +70,7 @@ impl Parser {
             tokens,
             pos: 0,
             no_in: false,
+            field_value: false,
             saw_await: false,
             functions: 0,
             loops: 0,
@@ -156,11 +159,16 @@ impl Parser {
         } else {
             Await::Name
         };
-        self.within(generator, awaiting, |parser| {
+        let field = core::mem::replace(&mut self.field_value, false);
+        let parts = self.within(generator, awaiting, |parser| {
             let params = parser.parse_params()?;
             parser.directive(1);
-            Ok((params, parser.parse_block()?))
-        })
+            let body = parser.parse_body()?;
+            parser.check_params(&params, &body, false)?;
+            Ok((params, body))
+        });
+        self.field_value = field;
+        parts
     }
 
     pub fn parse_program(&mut self) -> Result<Program, JsError> {
@@ -168,6 +176,7 @@ impl Parser {
         while !self.peek().is_eof() {
             body.push(self.parse_statement()?);
         }
+        self.check_declarations(&[&body], true)?;
         Ok(Program {
             body,
             source: self.source.clone(),
@@ -271,7 +280,7 @@ impl Parser {
     fn expect_property_name(&mut self) -> Result<String, JsError> {
         let kind = self.current_kind();
         match kind {
-            TokenKind::Ident(name) => {
+            TokenKind::Ident(name) | TokenKind::Reserved(name) => {
                 self.bump();
                 Ok(name)
             }
@@ -466,6 +475,80 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, JsError> {
+        let body = self.parse_braces()?;
+        self.check_declarations(&[&body], false)?;
+        Ok(body)
+    }
+
+    /// A function's body, where functions are declared like `var`s.
+    fn parse_body(&mut self) -> Result<Vec<Stmt>, JsError> {
+        let body = self.parse_braces()?;
+        self.check_declarations(&[&body], true)?;
+        Ok(body)
+    }
+
+    /// No lexical name twice in a scope, nor also declared with `var`.
+    fn check_declarations(&self, lists: &[&[Stmt]], function_scope: bool) -> Result<(), JsError> {
+        // Name to whether it is a plain function, which sloppy blocks repeat.
+        let mut lexical: BTreeMap<String, bool> = BTreeMap::new();
+        let mut vars = Vec::new();
+        for statement in lists.iter().flat_map(|list| list.iter()) {
+            let (is_lexical, plain) = match statement {
+                Stmt::Var(d) => (d.kind != VarKind::Var, false),
+                Stmt::Class(_) => (true, false),
+                Stmt::Function(f) => (!function_scope, !f.is_async && !f.is_generator),
+                _ => (false, false),
+            };
+            if !is_lexical {
+                match statement {
+                    Stmt::Function(f) => vars.extend(f.name.clone()),
+                    other => var_names(other, &mut vars),
+                }
+                continue;
+            }
+            for name in declared_names(statement) {
+                if name.starts_with('@') {
+                    continue;
+                }
+                if let Some(was_plain) = lexical.insert(name, plain)
+                    && !(was_plain && plain && !self.strict)
+                {
+                    return Err(self.error("this name is already declared"));
+                }
+            }
+        }
+        if vars.iter().any(|name| lexical.contains_key(name)) {
+            return Err(self.error("this name is already declared"));
+        }
+        Ok(())
+    }
+
+    /// The early errors of a parameter list. `unique` for arrows and methods.
+    fn check_params(&self, params: &[Pattern], body: &[Stmt], unique: bool) -> Result<(), JsError> {
+        let simple = params.iter().all(|p| matches!(p, Pattern::Ident(_)));
+        let directive = matches!(body.first(), Some(Stmt::Expr(Expr::Str(s))) if s == "use strict");
+        if directive && !simple {
+            return Err(self.error("\"use strict\" needs a simple parameter list"));
+        }
+        let mut names = Vec::new();
+        params.iter().for_each(|p| bound(p, &mut names));
+        let mut seen = BTreeSet::new();
+        let repeated = !names.iter().all(|n| seen.insert(n.as_str()));
+        if repeated && (unique || !simple || self.strict || directive) {
+            return Err(self.error("duplicate parameter name"));
+        }
+        let lexical = body.iter().any(|s| {
+            let declares =
+                matches!(s, Stmt::Class(_)) || matches!(s, Stmt::Var(d) if d.kind != VarKind::Var);
+            declares && declared_names(s).iter().any(|n| seen.contains(n.as_str()))
+        });
+        if lexical {
+            return Err(self.error("a parameter is declared again"));
+        }
+        Ok(())
+    }
+
+    fn parse_braces(&mut self) -> Result<Vec<Stmt>, JsError> {
         self.allowing_in(|parser| {
             parser.expect_punct(Punct::LBrace)?;
             let mut body = Vec::new();
@@ -924,6 +1007,8 @@ impl Parser {
             cases.push(SwitchCase { test, body });
         }
         self.expect_punct(Punct::RBrace)?;
+        let lists: Vec<&[Stmt]> = cases.iter().map(|c| c.body.as_slice()).collect();
+        self.check_declarations(&lists, false)?;
         let fresh = self.loops > 0
             && self.functions > before
             && cases.iter().any(|case| case.body.iter().any(is_lexical));
@@ -960,6 +1045,9 @@ impl Parser {
         };
         self.expect_punct(Punct::LBrace)?;
         let mut members = Vec::new();
+        // Private names declared, and whether an accessor may still pair.
+        let mut private: BTreeMap<String, Option<(MethodKind, bool)>> = BTreeMap::new();
+        let mut constructed = false;
         while !self.at_punct(Punct::RBrace) {
             if self.eat_punct(Punct::Semicolon) {
                 continue;
@@ -1011,13 +1099,47 @@ impl Parser {
                 self.bump();
             }
             let key = self.parse_property_key()?;
+            let field = kind == MethodKind::Method
+                && !is_async
+                && !is_generator
+                && !self.at_punct(Punct::LParen);
+            if let PropKey::Ident(n) | PropKey::Str(n) = &key {
+                let special = n == "constructor";
+                let constructor = special && !is_static && !field;
+                let bad = (special && field)
+                    || (constructor && (kind != MethodKind::Method || is_async || is_generator))
+                    || (constructor && constructed)
+                    || (n == "prototype" && is_static)
+                    || n == "@@#constructor";
+                constructed |= constructor;
+                if bad {
+                    return Err(self.error("this class element is not allowed"));
+                }
+            }
+            if let PropKey::Ident(n) = &key
+                && n.starts_with("@@#")
+            {
+                let accessor =
+                    matches!(kind, MethodKind::Get | MethodKind::Set).then_some((kind, is_static));
+                if let Some(before) = private.insert(n.clone(), accessor) {
+                    let paired = matches!((&before, &accessor),
+                        (Some((a, s)), Some((b, t))) if a != b && s == t);
+                    if !paired {
+                        return Err(self.error("this private name is already declared"));
+                    }
+                    private.insert(n.clone(), None);
+                }
+            }
             if kind == MethodKind::Method
                 && !is_async
                 && !is_generator
                 && !self.at_punct(Punct::LParen)
             {
                 let value = if self.eat_punct(Punct::Assign) {
-                    self.parse_assignment()?
+                    let outer = core::mem::replace(&mut self.field_value, true);
+                    let value = self.parse_assignment()?;
+                    self.field_value = outer;
+                    value
                 } else {
                     Expr::Ident(String::from("undefined"))
                 };
@@ -1082,7 +1204,7 @@ impl Parser {
     fn parse_property_key(&mut self) -> Result<PropKey, JsError> {
         let kind = self.current_kind();
         match kind {
-            TokenKind::Ident(name) => {
+            TokenKind::Ident(name) | TokenKind::Reserved(name) => {
                 self.bump();
                 Ok(PropKey::Ident(name))
             }
@@ -1170,6 +1292,7 @@ impl Parser {
         let start = self.member;
         self.functions += 1;
         let (params, body) = self.function_parts(is_generator, is_async)?;
+        self.check_params(&params, &body, true)?;
         Ok(Function {
             span: self.span_from(start),
             name: None,
@@ -1187,6 +1310,9 @@ impl Parser {
         while !self.at_punct(Punct::RParen) {
             if self.eat_punct(Punct::Ellipsis) {
                 params.push(Pattern::Rest(Box::new(self.parse_binding_target()?)));
+                if self.at_punct(Punct::Comma) {
+                    return Err(self.error("a rest parameter comes last"));
+                }
             } else {
                 params.push(self.parse_binding_pattern()?);
             }
@@ -1208,7 +1334,7 @@ impl Parser {
         self.within(self.generator, awaiting, |parser| {
             if parser.at_punct(Punct::LBrace) {
                 parser.directive(1);
-                Ok(FunctionBody::Block(parser.parse_block()?))
+                Ok(FunctionBody::Block(parser.parse_body()?))
             } else {
                 Ok(FunctionBody::Expr(Box::new(parser.parse_assignment()?)))
             }
@@ -1273,6 +1399,11 @@ impl Parser {
             {
                 self.bump();
                 let body = self.parse_arrow_body(is_async)?;
+                if let FunctionBody::Block(statements) = &body {
+                    self.check_params(&params, statements, true)?;
+                } else {
+                    self.check_params(&params, &[], true)?;
+                }
                 return Ok(Some(Expr::Function(Box::new(Function {
                     span: self.span_from(start),
                     name: None,
@@ -1321,6 +1452,9 @@ impl Parser {
                     }
                     if self.eat_punct(Punct::Ellipsis) {
                         elements.push(Some(Pattern::Rest(Box::new(self.parse_binding_target()?))));
+                        if !self.at_punct(Punct::RBracket) {
+                            return Err(self.error("a rest element comes last"));
+                        }
                     } else {
                         elements.push(Some(self.parse_binding_pattern()?));
                     }
@@ -1339,6 +1473,9 @@ impl Parser {
                         if let TokenKind::Ident(name) = self.current_kind() {
                             self.bump();
                             props.push(ObjectPatternProp::Rest(name));
+                            if !self.at_punct(Punct::RBrace) {
+                                return Err(self.error("a rest element comes last"));
+                            }
                         } else {
                             return Err(self.error("a rest pattern needs a name"));
                         }
@@ -1414,6 +1551,7 @@ impl Parser {
             {
                 return Err(self.error("invalid assignment target"));
             }
+            self.check_target(&left)?;
             return Ok(Expr::Assign {
                 op,
                 target: Box::new(left),
@@ -1421,6 +1559,42 @@ impl Parser {
             });
         }
         Ok(left)
+    }
+
+    /// What may be assigned to, down through a destructuring pattern.
+    fn check_target(&self, target: &Expr) -> Result<(), JsError> {
+        match target {
+            Expr::Ident(name) if self.strict && (name == "eval" || name == "arguments") => {
+                Err(self.error("`eval` and `arguments` cannot be assigned"))
+            }
+            Expr::Ident(_) | Expr::Member { .. } => Ok(()),
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                ..
+            } => self.check_target(target),
+            Expr::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    match item {
+                        Some(Expr::Spread(e)) if i + 1 == items.len() => {
+                            if matches!(**e, Expr::Assign { .. }) {
+                                return Err(self.error("a rest element has no default"));
+                            }
+                            self.check_target(e)?;
+                        }
+                        Some(Expr::Spread(_)) => {
+                            return Err(self.error("a rest element comes last"));
+                        }
+                        Some(e) => self.check_target(e)?,
+                        None => {}
+                    }
+                }
+                Ok(())
+            }
+            // Objects are checked by the compiler.
+            Expr::Object(_) => Ok(()),
+            _ => Err(self.error("invalid assignment target")),
+        }
     }
 
     fn assign_op(&self) -> Option<AssignOp> {
@@ -1534,6 +1708,12 @@ impl Parser {
         if let Some(op) = op {
             self.bump();
             let arg = self.parse_unary()?;
+            if op == UnaryOp::Delete
+                && matches!(&arg, Expr::Member { property: MemberProperty::Named(n), .. }
+                    if n.starts_with("@@#"))
+            {
+                return Err(self.error("a private member cannot be deleted"));
+            }
             return Ok(Expr::Unary {
                 op,
                 arg: Box::new(arg),
@@ -1693,10 +1873,16 @@ impl Parser {
             }
             TokenKind::Regex { pattern, flags } => {
                 self.bump();
+                if let Err(why) = crate::regex::Regex::new(&pattern, &flags) {
+                    return Err(self.error(&why));
+                }
                 Ok(Expr::Regex { pattern, flags })
             }
             TokenKind::Template { .. } => Ok(Expr::Template(self.parse_template()?)),
             TokenKind::Ident(name) => {
+                if self.field_value && name == "arguments" {
+                    return Err(self.error("`arguments` in a field initialiser"));
+                }
                 let line_break = self.at(1).nl_before;
                 self.bump();
                 if name == "async" && !line_break && self.at_kw(Keyword::Function) {
@@ -1739,6 +1925,9 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::New) => self.parse_new(),
             TokenKind::Keyword(Keyword::Yield) => {
+                if !self.generator {
+                    return Err(self.error("`yield` is reserved here"));
+                }
                 self.bump();
                 if self.eat_punct(Punct::Star) {
                     return Ok(Expr::YieldStar(Box::new(self.parse_assignment()?)));
@@ -1769,10 +1958,10 @@ impl Parser {
                     return Ok(Expr::Ident(String::from("@@meta")));
                 }
                 self.expect_punct(Punct::LParen)?;
-                let mut args = alloc::vec![self.parse_assignment()?];
+                let mut args = alloc::vec![self.allowing_in(Self::parse_assignment)?];
                 if self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
                     // The options object; the loader checks its `with`.
-                    args.push(self.parse_assignment()?);
+                    args.push(self.allowing_in(Self::parse_assignment)?);
                     self.eat_punct(Punct::Comma);
                 }
                 self.expect_punct(Punct::RParen)?;
@@ -1799,6 +1988,11 @@ impl Parser {
 
     fn parse_new(&mut self) -> Result<Expr, JsError> {
         self.bump();
+        if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Import))
+            && matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
+        {
+            return Err(self.error("`import()` cannot be constructed"));
+        }
         if self.eat_punct(Punct::Dot) {
             if self.expect_property_name()? != "target" {
                 return Err(self.error("expected `new.target`"));
@@ -2007,6 +2201,22 @@ pub struct Module {
     /// Imported binding to (request, export name; `None` is the namespace).
     /// The compiler reads the exporter at every use, so bindings are live.
     pub imports: BTreeMap<String, (usize, Option<String>)>,
+    /// Re-exports: (export name, request, its name; `None` is the namespace).
+    pub indirect: Vec<(String, usize, Option<String>)>,
+    /// Requests of `export * from`.
+    pub stars: Vec<usize>,
+    /// Names this module exports from its own bindings.
+    pub local: Vec<String>,
+}
+
+/// What a [`Module`] tells its linker.
+pub(crate) struct Linkage {
+    pub requests: Vec<String>,
+    pub is_async: bool,
+    pub imports: BTreeMap<String, (usize, Option<String>)>,
+    pub indirect: Vec<(String, usize, Option<String>)>,
+    pub stars: Vec<usize>,
+    pub local: Vec<String>,
 }
 
 #[derive(Default)]
@@ -2015,6 +2225,7 @@ struct Links {
     imports: BTreeMap<String, (usize, Option<String>)>,
     exports: Vec<(String, Expr)>,
     stars: Vec<usize>,
+    indirect: Vec<(String, usize, Option<String>)>,
 }
 
 impl Links {
@@ -2041,7 +2252,16 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
     }
 }
 
-/// `@@m[index]`, where the factory keeps the namespace of each request.
+/// Where the factory keeps the namespace object of a request.
+pub(crate) fn whole(index: usize) -> Expr {
+    Expr::Member {
+        object: Box::new(ident("@@m")),
+        property: MemberProperty::Computed(Box::new(Expr::Number(-(index as f64) - 1.0))),
+        optional: false,
+    }
+}
+
+/// `@@m[index]`, where the factory keeps the bindings of each request.
 pub(crate) fn namespace(index: usize) -> Expr {
     Expr::Member {
         object: Box::new(ident("@@m")),
@@ -2092,9 +2312,43 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
             _ => body.push(parser.parse_statement()?),
         }
     }
+    // At a module's top level a function is a lexical declaration.
+    let mut seen = BTreeMap::new();
+    for statement in &body {
+        let function = matches!(statement, Stmt::Function(_));
+        for name in declared_names(statement) {
+            if seen
+                .insert(name, function)
+                .is_some_and(|was| was || function)
+            {
+                return Err(parser.error("a module declares this name twice"));
+            }
+        }
+    }
     // Exports first, so that a module in a cycle already sees them; then the
     // dependencies, in order.
     let mut prologue = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut local = Vec::new();
+    let mut declared = BTreeSet::new();
+    body.iter().for_each(|s| declared.extend(declared_names(s)));
+    let mut indirect = links.indirect;
+    for (name, value) in &links.exports {
+        if !names.insert(name.clone()) {
+            return Err(parser.error("duplicate export"));
+        }
+        if indirect.iter().any(|(n, ..)| n == name) {
+            continue;
+        }
+        match value {
+            Expr::Ident(binding) => match links.imports.get(binding) {
+                Some((index, imported)) => indirect.push((name.clone(), *index, imported.clone())),
+                None if declared.contains(binding) => local.push(name.clone()),
+                None => return Err(parser.error("export of an undeclared name")),
+            },
+            _ => local.push(name.clone()),
+        }
+    }
     for (name, value) in links.exports {
         let getter = Function {
             span: 0..0,
@@ -2113,8 +2367,15 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
     for (index, specifier) in links.requests.iter().enumerate() {
         let required = call("__require", alloc::vec![Expr::Str(specifier.clone())]);
         prologue.push(assign(namespace(index), required));
+        // `import * as` and `export * as` want the namespace object itself.
+        if links.imports.values().any(|i| *i == (index, None))
+            || indirect.iter().any(|i| i.1 == index && i.2.is_none())
+        {
+            let args = alloc::vec![Expr::Str(specifier.clone()), Expr::Bool(true)];
+            prologue.push(assign(whole(index), call("__require", args)));
+        }
     }
-    for index in links.stars {
+    for &index in &links.stars {
         prologue.push(Stmt::Expr(call("__star", alloc::vec![namespace(index)])));
     }
     // Linking ends here; the registry says when evaluation may start.
@@ -2146,6 +2407,9 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
         requests: links.requests,
         is_async: parser.saw_await,
         imports: links.imports,
+        indirect,
+        stars: links.stars,
+        local,
     })
 }
 
@@ -2271,7 +2535,10 @@ impl Parser {
             let specifier = self.expect_from()?;
             let index = links.request(specifier);
             match alias {
-                Some(alias) => links.exports.push((alias, namespace(index))),
+                Some(alias) => {
+                    links.indirect.push((alias.clone(), index, None));
+                    links.exports.push((alias, whole(index)));
+                }
                 None => links.stars.push(index),
             }
             return self.expect_semicolon();
@@ -2286,7 +2553,12 @@ impl Parser {
             };
             for (local, exported) in list {
                 let value = match from {
-                    Some(index) => property(namespace(index), &local),
+                    Some(index) => {
+                        links
+                            .indirect
+                            .push((exported.clone(), index, Some(local.clone())));
+                        property(namespace(index), &local)
+                    }
                     None => Expr::Ident(local),
                 };
                 links.exports.push((exported, value));
@@ -2320,10 +2592,24 @@ impl Parser {
                 TokenKind::Keyword(Keyword::Function | Keyword::Class)
             ) || self.at_ident("async")
                 && matches!(self.at(1).kind, TokenKind::Keyword(Keyword::Function));
-            let value = self.parse_assignment()?;
-            let slot = property(ident("@@m"), "default");
-            links.exports.push((String::from("default"), slot.clone()));
-            body.push(assign(slot, value));
+            // `*default*` is the binding the specification names it by.
+            let slot = String::from("*default*");
+            links
+                .exports
+                .push((String::from("default"), Expr::Ident(slot.clone())));
+            body.push(match self.parse_assignment()? {
+                Expr::Function(mut f) if declaration && f.name.is_none() => {
+                    f.name = Some(slot);
+                    Stmt::Function(f)
+                }
+                value => Stmt::Var(VarDecl {
+                    kind: VarKind::Const,
+                    decls: alloc::vec![Declarator {
+                        pattern: Pattern::Ident(slot),
+                        init: Some(value),
+                    }],
+                }),
+            });
             if declaration {
                 self.eat_punct(Punct::Semicolon);
                 return Ok(());
@@ -2339,28 +2625,82 @@ impl Parser {
     }
 }
 
+/// The names a pattern binds.
+fn bound(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Ident(name) => out.push(name.clone()),
+        Pattern::Array(items) => items.iter().flatten().for_each(|p| bound(p, out)),
+        Pattern::Object(props) => props.iter().for_each(|prop| match prop {
+            ObjectPatternProp::Key { value, .. } => bound(value, out),
+            ObjectPatternProp::Rest(name) | ObjectPatternProp::Shorthand { name, .. } => {
+                out.push(name.clone())
+            }
+        }),
+        Pattern::Rest(inner) => bound(inner, out),
+        Pattern::Default { target, .. } => bound(target, out),
+    }
+}
+
+/// What `statement` declares with `var`, however deep.
+fn var_names(statement: &Stmt, out: &mut Vec<String>) {
+    let declared = |d: &VarDecl, out: &mut Vec<String>| {
+        if d.kind == VarKind::Var {
+            d.decls.iter().for_each(|d| bound(&d.pattern, out));
+        }
+    };
+    let all = |list: &[Stmt], out: &mut Vec<String>| list.iter().for_each(|s| var_names(s, out));
+    match statement {
+        Stmt::Var(d) => declared(d, out),
+        Stmt::Block(list) | Stmt::FreshBlock(list) => all(list, out),
+        Stmt::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            var_names(consequent, out);
+            if let Some(alternate) = alternate {
+                var_names(alternate, out);
+            }
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(ForInit::Var(d)) = init {
+                declared(d, out);
+            }
+            var_names(body, out);
+        }
+        Stmt::ForInOf { left, body, .. } => {
+            if let ForInit::Var(d) = left {
+                declared(d, out);
+            }
+            var_names(body, out);
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::Labeled { body, .. }
+        | Stmt::With { body, .. } => var_names(body, out),
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            all(block, out);
+            if let Some(handler) = handler {
+                all(&handler.body, out);
+            }
+            if let Some(finalizer) = finalizer {
+                all(finalizer, out);
+            }
+        }
+        Stmt::Switch { cases, .. } => cases.iter().for_each(|c| all(&c.body, out)),
+        _ => {}
+    }
+}
+
 /// Names an `export <declaration>` introduces.
 pub(crate) fn declared_names(statement: &Stmt) -> Vec<String> {
-    fn pattern(p: &Pattern, out: &mut Vec<String>) {
-        match p {
-            Pattern::Ident(name) => out.push(name.clone()),
-            Pattern::Array(items) => items.iter().flatten().for_each(|p| pattern(p, out)),
-            Pattern::Object(props) => props.iter().for_each(|prop| match prop {
-                ObjectPatternProp::Key { value, .. } => pattern(value, out),
-                ObjectPatternProp::Rest(name) | ObjectPatternProp::Shorthand { name, .. } => {
-                    out.push(name.clone())
-                }
-            }),
-            Pattern::Rest(inner) => pattern(inner, out),
-            Pattern::Default { target, .. } => pattern(target, out),
-        }
-    }
     let mut out = Vec::new();
     match statement {
-        Stmt::Var(decl) => decl
-            .decls
-            .iter()
-            .for_each(|d| pattern(&d.pattern, &mut out)),
+        Stmt::Var(decl) => decl.decls.iter().for_each(|d| bound(&d.pattern, &mut out)),
         Stmt::Function(f) => out.extend(f.name.clone()),
         Stmt::Class(c) => out.extend(c.name.clone()),
         _ => {}

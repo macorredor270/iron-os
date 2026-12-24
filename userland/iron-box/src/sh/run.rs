@@ -585,7 +585,7 @@ impl Shell {
             diagnostic(&format!("{program}: command not found"));
             sys::exit_group(127);
         };
-        let error = sys::execve(&path, &arguments, &environment);
+        let error = sys::execve_all(&path, &arguments, &environment);
         diagnostic(&format!("{program}: {}", sys::strerror(error)));
         sys::exit_group(if error == sys::ENOENT { 127 } else { 126 });
     }

@@ -29,8 +29,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 const PAGE: u64 = 4096;
-const MAX_EXEC_ARGS: usize = 256;
-const MAX_EXEC_STR: usize = 4096;
+const MAX_EXEC_ARGS: usize = 4096;
+/// Bytes of all the argument (or environment) strings together: with both
+/// at the limit they still fit the 1 MiB stack of the 32-bit and ARM programs.
+const MAX_EXEC_BYTES: usize = 256 * 1024;
+const MAX_EXEC_STR: usize = 128 * 1024;
 const MAX_SHEBANG_DEPTH: usize = 4;
 
 /// Architecture-opaque snapshot of user-mode registers captured on syscall entry
@@ -1005,20 +1008,96 @@ fn sys_wait(
     options: u64,
     rusage: u64,
 ) -> i64 {
-    const WNOHANG: u64 = 1;
     if let Err(error) = validate_wait_options(options) {
         return -error;
     }
+    let event = match next_wait_event(context, target_pid, options) {
+        Ok(Some(event)) => event,
+        Ok(None) => return 0,
+        Err(error) => return -error,
+    };
+    let wait_status = event.status();
+    // A bad status or rusage pointer must leave an exited child waitable.
+    if wstatus_ptr != 0 && !context.copy_to_user(wstatus_ptr, &wait_status.to_le_bytes()) {
+        return -EFAULT;
+    }
+    if !write_wait_usage(context, event, rusage) {
+        return -EFAULT;
+    }
+    finish_wait(context, event, event.pid() as i64)
+}
+
+/// `waitid(idtype, id, siginfo, options, rusage)`.
+fn sys_waitid(context: &mut Context, args: [u64; 6]) -> i64 {
+    const WNOHANG: u64 = 1;
+    const WSTOPPED: u64 = 2;
+    const WEXITED: u64 = 4;
+    const WCONTINUED: u64 = 8;
+    const WNOWAIT: u64 = 0x0100_0000;
+    let [kind, id, info, options, rusage, _] = args;
+    let events = options & (WSTOPPED | WEXITED | WCONTINUED);
+    if events == 0 || options & !(events | WNOHANG | WNOWAIT) != 0 {
+        return -EINVAL;
+    }
+    // shortcut: no P_PIDFD (3), add it when pidfd_open exists.
+    let target = match (kind, id as i32) {
+        (0, _) => -1,
+        (1, pid) if pid > 0 => pid,
+        (2, group) if group >= 0 => -group,
+        _ => return -EINVAL,
+    };
+    let mut wanted = options & (WNOHANG | WSTOPPED | WCONTINUED);
+    if options & WEXITED == 0 {
+        wanted |= SKIP_EXITED;
+    }
+    let event = match next_wait_event(context, target, wanted) {
+        Ok(event) => event,
+        Err(error) => return -error,
+    };
+    // Without an event the caller sees a zeroed siginfo_t.
+    let mut bytes = [0u8; 128];
+    if let Some(event) = event {
+        const SIGCHLD: i32 = 17;
+        let (code, status) = event.child_info();
+        let uid = PROC_TABLE.lock().cred_of(event.pid()).ruid;
+        let fields = if context.word() == 8 { 16 } else { 12 };
+        for (offset, value) in [
+            (0, SIGCHLD),
+            (8, code),
+            (fields, event.pid() as i32),
+            (fields + 4, uid as i32),
+            (fields + 8, status),
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    if info != 0 && !context.copy_to_user(info, &bytes) {
+        return -EFAULT;
+    }
+    match event {
+        Some(event) if !write_wait_usage(context, event, rusage) => -EFAULT,
+        Some(event) if options & WNOWAIT == 0 => finish_wait(context, event, 0),
+        _ => 0,
+    }
+}
+
+/// Waits for an event of the selected children; `None` only with `WNOHANG`.
+fn next_wait_event(
+    context: &mut Context,
+    target_pid: i32,
+    options: u64,
+) -> Result<Option<WaitEvent>, i64> {
+    const WNOHANG: u64 = 1;
     let parent_pid = context.process.pid;
     let (_, pgid, _) = PROC_TABLE.lock().ids(parent_pid);
-    let event = loop {
+    loop {
         let status = PROC_TABLE
             .lock()
             .find_wait_event(parent_pid, pgid, target_pid, options);
         match status {
-            Err(error) => return -error,
-            Ok(Some(event)) => break event,
-            Ok(None) if options & WNOHANG != 0 => return 0,
+            Err(error) => return Err(error),
+            Ok(Some(event)) => return Ok(Some(event)),
+            Ok(None) if options & WNOHANG != 0 => return Ok(None),
             Ok(None) => {
                 let ready = sched::wait_until_interruptible(
                     wait_channel(),
@@ -1036,37 +1115,36 @@ fn sys_wait(
                     },
                 );
                 if !ready {
-                    return -EINTR;
+                    return Err(EINTR);
                 }
             }
         }
+    }
+}
+
+fn write_wait_usage(context: &mut Context, event: WaitEvent, address: u64) -> bool {
+    if address == 0 {
+        return true;
+    }
+    // Linux reports no child resource usage for stop/continue events.
+    let usage = match event {
+        WaitEvent::Exited { rusage, .. } => rusage,
+        _ => RUsage::default(),
     };
-    let wait_status = event.status();
-    // A bad status or rusage pointer must leave an exited child waitable.
-    if wstatus_ptr != 0 && !context.copy_to_user(wstatus_ptr, &wait_status.to_le_bytes()) {
-        return -EFAULT;
-    }
-    if rusage != 0 {
-        if let WaitEvent::Exited { rusage: usage, .. } = event {
-            let bytes = encode_rusage(usage, context.word(), sched::ticks_per_second());
-            if !context.copy_to_user(rusage, &bytes) {
-                return -EFAULT;
-            }
-        } else {
-            // Linux reports no child resource usage for stop/continue events.
-            let bytes = alloc::vec![0u8; 18 * context.word()];
-            if !context.copy_to_user(rusage, &bytes) {
-                return -EFAULT;
-            }
-        }
-    }
+    let bytes = encode_rusage(usage, context.word(), sched::ticks_per_second());
+    context.copy_to_user(address, &bytes)
+}
+
+/// Consumes an event the caller has already received and returns `value`.
+fn finish_wait(context: &mut Context, event: WaitEvent, value: i64) -> i64 {
+    let parent_pid = context.process.pid;
     let Some(child_tid) = PROC_TABLE.lock().consume_wait_event(parent_pid, event) else {
         return -ECHILD;
     };
     if child_tid != 0 {
         sched::join(child_tid);
     }
-    event.pid() as i64
+    value
 }
 
 fn complete_syscall(
@@ -1173,6 +1251,10 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
             let value = sys_wait(context, args[0] as i32, args[1], args[2], args[3]);
             return complete_syscall(context, regs, sys, args, value);
         }
+        Sys::Waitid => {
+            let value = sys_waitid(context, args);
+            return complete_syscall(context, regs, sys, args, value);
+        }
         Sys::Getrusage => {
             let value = match args[0] as i32 {
                 who @ -1..=1 => {
@@ -1252,7 +1334,10 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
         }
         _ => {}
     }
-    if let Sys::Unknown(number) = sys {
+    // io_uring_setup and clone3: every caller tries them and falls back.
+    if let Sys::Unknown(number) = sys
+        && !matches!(number, 425 | 435)
+    {
         log("[syscall] unimplemented Linux ");
         log(platform().abi().machine);
         log(" syscall ");
