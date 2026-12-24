@@ -624,7 +624,63 @@ fn subarray(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsErro
     let end = bound(e, &argument(args, 1), view.len, view.len)?;
     let offset = view.offset + start * view.kind.size();
     let len = end.saturating_sub(start);
+    if let Some(species) = species(e, &this)? {
+        let args = alloc::vec![
+            Value::Object(view.buffer),
+            Value::Number(offset as f64),
+            Value::Number(len as f64),
+        ];
+        return construct_species(e, species, args, 0);
+    }
     alloc_view(e, view.kind, view.buffer, view.data, offset, len)
+}
+
+/// The constructor the page asked for, when it is not the built-in one.
+fn species(e: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> {
+    let kind = typed(e, this)?.kind;
+    let constructor = e.read(this, "constructor")?;
+    let chosen = match constructor {
+        Value::Undefined => return Ok(None),
+        Value::Object(_) => e.read(&constructor, "@@species")?,
+        _ => return Err(type_error("constructor is not an object")),
+    };
+    let own = KINDS.iter().find(|known| known.0 == kind);
+    let built_in = own.map(|known| e.global_value(known.1));
+    Ok(match chosen {
+        Value::Undefined | Value::Null => None,
+        chosen if Some(&chosen) == built_in.as_ref() => None,
+        chosen => Some(chosen),
+    })
+}
+
+fn construct_species(
+    e: &mut Engine,
+    species: Value,
+    args: Vec<Value>,
+    least: usize,
+) -> Result<Value, JsError> {
+    let made = match e.construct(species, args) {
+        Ok(made) => made,
+        Err(unwind) => return Err(e.js_error(unwind)),
+    };
+    if attached_view(e, &made)?.len < least {
+        return Err(type_error("the new typed array is too short"));
+    }
+    Ok(made)
+}
+
+/// The result of `slice`, `map` and `filter`.
+fn species_from(e: &mut Engine, this: &Value, values: &[Value]) -> Result<Value, JsError> {
+    let Some(species) = species(e, this)? else {
+        return from_values(e, typed(e, this)?.kind, values);
+    };
+    let length = alloc::vec![Value::Number(values.len() as f64)];
+    let made = construct_species(e, species, length, values.len())?;
+    let view = typed(e, &made)?;
+    for (index, value) in values.iter().enumerate() {
+        view.set(index, value, e.heap())?;
+    }
+    Ok(made)
 }
 
 fn slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -632,7 +688,7 @@ fn slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> 
     let start = bound(e, &argument(args, 0), view.len, 0)?;
     let end = bound(e, &argument(args, 1), view.len, view.len)?;
     let values: Vec<Value> = (start..end).filter_map(|i| view.get(i)).collect();
-    from_values(e, view.kind, &values)
+    species_from(e, &this, &values)
 }
 
 fn fill(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -693,7 +749,7 @@ fn map(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
         let call = alloc::vec![value, Value::Number(index as f64), this.clone()];
         out.push(e.call_function(callback.clone(), argument(args, 1), call)?);
     }
-    from_values(e, view.kind, &out)
+    species_from(e, &this, &out)
 }
 
 fn filter(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -708,7 +764,7 @@ fn filter(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError>
             out.push(value);
         }
     }
-    from_values(e, view.kind, &out)
+    species_from(e, &this, &out)
 }
 
 /// The getter behind `Object.prototype.toString.call(new Uint8Array())`.

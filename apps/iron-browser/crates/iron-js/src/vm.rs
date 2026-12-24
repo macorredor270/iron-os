@@ -1345,6 +1345,8 @@ impl Engine {
                     }
                     let attr = Attr {
                         enumerable,
+                        // A private method cannot be replaced.
+                        writable: !(matches!(op, Op::DefineMethod(_)) && key.starts_with("@@#")),
                         ..Attr::hidden()
                     };
                     match op {
@@ -1897,6 +1899,10 @@ impl Engine {
                     self.depth -= 1;
                     value
                 }
+                // Private members are only there on the objects of their class.
+                None if key.starts_with("@@#") => {
+                    Err(type_error("private member is not declared on this object"))
+                }
                 None => Ok(Value::Undefined),
             },
         }
@@ -1931,6 +1937,18 @@ impl Engine {
         }
     }
 
+    /// What may be assigned to the `length` of an array. Kept out of line: it
+    /// is rare, and writing a property is hot.
+    #[cold]
+    #[inline(never)]
+    fn check_length(&mut self, value: &Value) -> Result<(), Unwind> {
+        let length = self.number_of(value)?;
+        if !(0.0..=4294967295.0).contains(&length) || length % 1.0 != 0.0 {
+            return Err(range_error("Invalid array length"));
+        }
+        Ok(())
+    }
+
     /// Writes `key` of `receiver`, unless `id` or a prototype decides otherwise.
     pub(crate) fn set_through(
         &mut self,
@@ -1941,6 +1959,9 @@ impl Engine {
     ) -> Result<bool, Unwind> {
         if key == "prototype" {
             self.ensure_prototype(id);
+        }
+        if key == "length" && self.heap.is_array(id) {
+            self.check_length(&value)?;
         }
         match self.heap.find(id, key) {
             Some((owner, Slot::Accessor(_))) => {
@@ -3583,4 +3604,8 @@ fn arithmetic(op: Op, a: f64, b: f64) -> f64 {
         Op::Shr => f64::from(int32(a) >> shift()),
         _ => f64::from(int32(a) as u32 >> shift()),
     }
+}
+
+fn range_error(message: &str) -> Unwind {
+    JsError::new(alloc::format!("RangeError: {message}"), 0, 0).into()
 }
