@@ -387,6 +387,9 @@ pub struct ComputedStyle {
     pub transition: Timing,
     /// `transform: translate()`; percentages are of the box itself.
     pub translate: [Length; 2],
+    /// A transform is set, even one that moves nothing: it makes a stacking
+    /// context.
+    pub transformed: bool,
     /// `transform: scale()` in thousandths.
     pub scale: [i32; 2],
     /// `display: grid`: children are placed in the columns below.
@@ -538,6 +541,7 @@ impl ComputedStyle {
         animation: Timing::NONE,
         transition: Timing::NONE,
         translate: [Length::Px(0); 2],
+        transformed: false,
         scale: [1000; 2],
         grid_container: false,
         grid_template: None,

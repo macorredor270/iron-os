@@ -137,6 +137,7 @@ impl Painter<'_> {
         placed
             || self.root.is_some_and(|root| core::ptr::eq(root, b))
             || s.opacity < 255
+            || s.transformed
             || s.effects.as_ref().is_some_and(|e| e.layered())
             || s.mask.is_some()
             || s.clips
