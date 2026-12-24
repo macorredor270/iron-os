@@ -87,7 +87,10 @@ fn bench() {
         engine.live_objects()
     );
     let only = std::env::var("BENCH_ONLY").unwrap_or_default();
-    for (name, code) in WORKLOADS.iter().filter(|(name, _)| only.is_empty() || *name == only) {
+    for (name, code) in WORKLOADS
+        .iter()
+        .filter(|(name, _)| only.is_empty() || *name == only)
+    {
         let times = (0..5).map(|_| {
             let mut engine = Engine::new(limits());
             let t = Instant::now();
