@@ -4163,7 +4163,7 @@ impl Engine {
         if let Some(known) = self.regexes.get(&key) {
             return Ok(known.clone());
         }
-        let regex = crate::regex::Regex::new(pattern, flags)
+        let regex = crate::regex::Regex::within(pattern, flags, self.stack_base())
             .map_err(|message| JsError::new(message, 0, 0))?;
         // shortcut: forgets everything when full; an LRU if a page needs more.
         if self.regexes.len() >= 64 {

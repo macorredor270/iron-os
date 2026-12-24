@@ -2361,7 +2361,7 @@ impl Parser {
             TokenKind::Regex { pattern, flags } => {
                 let (pattern, flags) = (String::from(pattern), String::from(flags));
                 self.bump();
-                if let Err(why) = crate::regex::Regex::new(&pattern, &flags) {
+                if let Err(why) = crate::regex::Regex::within(&pattern, &flags, self.stack) {
                     return Err(self.error(&why));
                 }
                 Ok(Expr::Regex { pattern, flags })

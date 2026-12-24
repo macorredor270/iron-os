@@ -119,3 +119,18 @@ fn raw_json_is_written_as_it_is() {
         "[1.50,{\"a\":1.50},2] true false rawJSON true 4"
     );
 }
+
+#[test]
+fn groups_nest_as_far_as_the_stack_allows() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let nested =
+        "var n = function (d) { return new RegExp('('.repeat(d) + 'a' + ')'.repeat(d)); };";
+    engine.eval(nested).unwrap();
+    // Debug frames are several times larger.
+    let depth = if cfg!(debug_assertions) { 100 } else { 500 };
+    let found = engine
+        .eval(&format!("n({depth}).exec('a')[{depth}]"))
+        .unwrap();
+    assert_eq!(found, iron_js::Value::str("a"));
+    assert!(engine.eval("n(100000)").is_err());
+}
