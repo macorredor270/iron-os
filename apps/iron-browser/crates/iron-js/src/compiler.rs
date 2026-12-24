@@ -133,6 +133,10 @@ pub struct Compiler {
     /// initialiser. `next_*` is for the function about to be compiled.
     super_call: bool,
     in_field: bool,
+    /// Compiling `eval` code, and the names it declares for itself, which come
+    /// before those of the code around.
+    eval: bool,
+    eval_own: BTreeSet<String>,
     next_super_call: bool,
     next_field: bool,
     /// The next function creates the fields before anything else.
@@ -177,6 +181,8 @@ impl Compiler {
             has_fields: false,
             super_call: false,
             in_field: false,
+            eval: false,
+            eval_own: BTreeSet::new(),
             next_super_call: false,
             next_field: false,
             fields_first: false,
@@ -265,14 +271,10 @@ impl Compiler {
             compiler.enter_with(true);
         }
         // Eval code keeps what it declares to itself: `let`, and all if strict.
-        if eval {
-            compiler.push_block();
-            if let Some(block) = compiler.scopes.last_mut() {
-                block.names = declared
-                    .into_iter()
-                    .map(|(slot, name)| (name, slot))
-                    .collect();
-            }
+        compiler.eval = eval;
+        for (slot, name) in declared {
+            compiler.eval_own.insert(name.clone());
+            compiler.scopes[0].names.insert(name, slot);
         }
         compiler.statements(&program.body).map_err(early)?;
         if let Some(slot) = compiler.program_result {
@@ -618,6 +620,7 @@ impl Compiler {
         for scope in self.scopes.iter().rev() {
             if let Some(with) = &scope.with
                 && (with.is_eval || !hidden)
+                && !(with.is_eval && self.eval_own.contains(name))
             {
                 found.push(with.clone());
                 if hidden {
@@ -681,7 +684,8 @@ impl Compiler {
     /// a pair of functions that read and write it.
     fn direct_eval(&mut self, args: &[Argument]) -> Result<(), JsError> {
         let mut names: Vec<&str> = Vec::new();
-        for scope in &self.scopes[usize::from(self.scopes[0].with.is_none())..] {
+        let skipped = self.scopes[0].with.is_none() && !self.eval;
+        for scope in &self.scopes[usize::from(skipped)..] {
             for name in scope.names.keys() {
                 if !name.starts_with([' ', '@']) && !names.contains(&name.as_str()) {
                     names.push(name);
@@ -761,10 +765,13 @@ impl Compiler {
             if let Stmt::Class(class) = statement
                 && let Some(name) = &class.name
             {
-                if self.scopes.len() == 1 {
+                if self.scopes.len() == 1 && !self.eval {
                     let index = self.chunk.string(name);
                     self.chunk.push(Op::GlobalTdz(index));
                 } else {
+                    if self.scopes.len() == 1 {
+                        self.eval_own.insert(name.clone());
+                    }
                     self.declare_let(name);
                 }
             }
@@ -781,12 +788,16 @@ impl Compiler {
                         if inside_function && let Pattern::Ident(name) = &declarator.pattern {
                             self.declare_var(name);
                         }
-                    } else if self.scopes.len() == 1 {
+                    } else if self.scopes.len() == 1 && !self.eval {
                         if let Pattern::Ident(name) = &declarator.pattern {
                             let index = self.chunk.string(name);
                             self.chunk.push(Op::GlobalTdz(index));
                         }
                     } else {
+                        if self.scopes.len() == 1 {
+                            let names = crate::parser::declared_names(statement);
+                            self.eval_own.extend(names);
+                        }
                         self.declare_pattern_lets(&declarator.pattern);
                     }
                 }
@@ -837,7 +848,12 @@ impl Compiler {
             .map(|scope| scope.names.remove_entry(name))
             .collect();
         let outer = self.resolve(name);
-        self.store_slot(&outer, name);
+        // In `eval` code the var is one of the code around, behind its `with`.
+        if self.eval {
+            self.store_resolved(&outer, name);
+        } else {
+            self.store_slot(&outer, name);
+        }
         self.chunk.push(Op::Pop);
         for (scope, entry) in self.scopes[function + 1..].iter_mut().zip(hidden) {
             scope.names.extend(entry);
@@ -1455,7 +1471,7 @@ impl Compiler {
     }
 
     fn var_declaration(&mut self, declaration: &VarDecl) -> Result<(), JsError> {
-        if declaration.kind != VarKind::Var && self.scopes.len() > 1 {
+        if declaration.kind != VarKind::Var && (self.scopes.len() > 1 || self.eval) {
             for declarator in &declaration.decls {
                 self.declare_pattern_lets(&declarator.pattern);
             }
@@ -2341,7 +2357,7 @@ impl Compiler {
             }
             Expr::Call { callee, args, .. }
                 if matches!(&**callee, Expr::Ident(name) if name == "eval")
-                    && (self.scopes.len() > 1 || self.scopes[0].with.is_some())
+                    && (self.scopes.len() > 1 || self.scopes[0].with.is_some() || self.eval)
                     && !args.is_empty()
                     && !args.iter().any(|arg| matches!(arg, Argument::Spread(_)))
                     && matches!(self.resolve("eval"), Resolved::Global) =>

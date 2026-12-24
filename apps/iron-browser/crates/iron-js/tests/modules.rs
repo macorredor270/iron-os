@@ -124,3 +124,28 @@ fn nested_forms() {
         assert!(start.elapsed().as_secs() < 5, "{open}");
     }
 }
+
+#[test]
+fn direct_eval_sees_its_caller_and_keeps_its_own() {
+    Engine::new(Limits::default())
+        .eval(
+            "var o = { m() { return eval('super.toString') } };
+             if (o.m() !== Object.prototype.toString) throw 'super';
+             function F() { return eval('new.target') }
+             if (new F() !== F) throw 'new.target';
+             eval('let a = 1'); (0, eval)('const b = 2');
+             if (typeof a !== 'undefined' || typeof b !== 'undefined') throw 'lexical leaked';
+             (function () { 'use strict'; var x = 1; eval('var x = 2'); if (x !== 1) throw 'strict var' })();",
+        )
+        .unwrap();
+    for source in [
+        "eval('super.x')",
+        "eval('new.target')",
+        "(0, eval)('return')",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+}
