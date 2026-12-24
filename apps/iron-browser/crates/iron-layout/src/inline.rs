@@ -16,6 +16,8 @@ pub(super) struct LineBuilder<'a> {
     pending_space: bool,
     /// Metrics for an empty line produced by `<br>`.
     empty: TextStyle,
+    /// Unseen text is on the line, which still has the block's height.
+    strut: bool,
     /// The text before this point does not wrap, nor does a break fit here.
     joined: bool,
     fonts: Fonts<'a>,
@@ -56,6 +58,7 @@ impl<'a> LineBuilder<'a> {
             fragments: Vec::new(),
             x: 0,
             pending_space: false,
+            strut: false,
             joined: false,
             fonts,
             empty,
@@ -192,6 +195,7 @@ impl<'a> LineBuilder<'a> {
 
     fn finish_line(&mut self) {
         let fragments = core::mem::take(&mut self.fragments);
+        self.strut = false;
         let (ascent, descent) = if fragments.is_empty() {
             (self.empty.ascent(), self.empty.descent())
         } else {
@@ -652,6 +656,10 @@ pub(super) fn layout_inline(
             }
         }
         match item {
+            // Text of font-size 0 takes no room and draws nothing, spaces included.
+            Inline::Text { text, style, .. } if style.font_size == 0 => {
+                b.strut |= !text.trim_ascii().is_empty();
+            }
             Inline::Text { text, style, paint } => b.push_text(text, style, *paint),
             Inline::Image {
                 node,
@@ -748,7 +756,7 @@ pub(super) fn layout_inline(
         }
     }
     b.put_lead();
-    if !b.fragments.is_empty() {
+    if !b.fragments.is_empty() || b.strut {
         b.finish_line();
     }
     for bx in waiting {
