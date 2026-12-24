@@ -147,6 +147,8 @@ pub enum Op {
     RegOperand(u16),
     /// `Const(number), <operator>`
     ConstOperand(u32),
+    /// `Const(string), GetProp`
+    ConstProp(u32),
     /// `SetReg, Pop`
     PopReg(u16),
     /// `x++` or `--x` as a statement: the register, the step and how many
@@ -458,6 +460,12 @@ impl Chunk {
                 },
                 Op::Const(index) if number(index) && operator(rest.first()) => {
                     Op::ConstOperand(index)
+                }
+                Op::Const(index)
+                    if rest.first() == Some(&Op::GetProp)
+                        && matches!(self.constants.get(index as usize), Some(Constant::Str(_))) =>
+                {
+                    Op::ConstProp(index)
                 }
                 Op::SetReg(slot) if rest.first() == Some(&Op::Pop) => Op::PopReg(slot),
                 _ => continue,
