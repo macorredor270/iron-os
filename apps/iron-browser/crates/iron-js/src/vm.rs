@@ -2449,7 +2449,7 @@ impl Engine {
             && let Some(Object::Array(elements)) = self.heap.get(*id)
             && let Some(value) = elements.get(*number as usize)
             && *number as usize as f64 == *number
-            && *value != Value::Tdz
+            && !matches!(value, Value::Tdz)
         {
             return Ok(value.clone());
         }
@@ -2493,7 +2493,10 @@ impl Engine {
         {
             let index = *number as usize;
             // A hole may hide a setter, here or up the prototypes.
-            if let Some(slot) = elements.get_mut(index).filter(|slot| **slot != Value::Tdz) {
+            if let Some(slot) = elements
+                .get_mut(index)
+                .filter(|slot| !matches!(slot, Value::Tdz))
+            {
                 *slot = value;
                 return Ok(true);
             }
