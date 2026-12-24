@@ -112,3 +112,7 @@ dependencies = [
 [[package]]
 name = "iron-rt"
 version = "0.1.0"
+
+[[package]]
+name = "iron-wasm"
+version = "0.1.0"

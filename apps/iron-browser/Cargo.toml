@@ -13,6 +13,7 @@ members = [
     "crates/iron-paint",
     "crates/iron-image",
     "crates/iron-js",
+    "crates/iron-wasm",
     "crates/iron-net",
     "crates/iron-browser-core",
     "crates/iron-desktop",
@@ -46,4 +47,8 @@ strip = true
 
 # The interpreter's speed is the speed of every page; the rest stays small.
 [profile.release.package.iron-js]
+opt-level = 3
+
+# Interpreter speed matters as much as for JavaScript.
+[profile.release.package.iron-wasm]
 opt-level = 3
