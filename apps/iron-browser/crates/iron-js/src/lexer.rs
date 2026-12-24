@@ -27,9 +27,9 @@ use crate::JsError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     /// Byte offset of the first byte of the token.
-    pub start: usize,
+    pub start: u32,
     /// Byte offset one past the last byte of the token.
-    pub end: usize,
+    pub end: u32,
     /// 1-based line of the first character.
     pub line: u32,
     /// 1-based column (in characters) of the first character.
@@ -316,20 +316,20 @@ pub enum TokenKind {
     Keyword(Keyword),
     /// Numeric literal, already converted to `f64`.
     Number(f64),
-    BigInt(crate::bigint::Big),
+    BigInt(Box<crate::bigint::Big>),
     /// String literal with its escapes resolved.
     Str(String),
     /// Regular expression literal; `pattern` keeps its original source text.
     Regex {
-        pattern: Box<str>,
-        flags: Box<str>,
+        pattern: Box<String>,
+        flags: Box<String>,
     },
     /// Piece of a template literal. `tail` is true for the chunk that ends with
     /// a backtick and false for the one that ends with `${`.
     Template {
-        cooked: Box<str>,
+        cooked: Box<String>,
         /// The text as written.
-        raw: Box<str>,
+        raw: Box<String>,
         /// Starts with a backtick, not with the `}` of a substitution.
         head: bool,
         tail: bool,
@@ -472,9 +472,11 @@ impl<'a> Lexer<'a> {
             },
         };
 
+        // shortcut: offsets are 32 bits; a script over 4 GB does not fit in
+        // memory anyway.
         let span = Span {
-            start,
-            end: self.pos,
+            start: start as u32,
+            end: self.pos as u32,
             line,
             column,
         };
@@ -513,7 +515,7 @@ impl<'a> Lexer<'a> {
         let legacy = text.len() > 1 && text.starts_with('0') && text.as_bytes()[1].is_ascii_digit();
         match crate::bigint::parse(&text) {
             Some(big) if !legacy && !self.peek().is_some_and(is_ident_start) => {
-                Ok(TokenKind::BigInt(big))
+                Ok(TokenKind::BigInt(Box::new(big)))
             }
             _ => Err(self.error("invalid or too large BigInt literal")),
         }

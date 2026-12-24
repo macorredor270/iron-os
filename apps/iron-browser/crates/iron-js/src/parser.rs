@@ -399,7 +399,7 @@ impl Parser {
         // Spelled with escapes it is only a name, never a contextual keyword.
         let span = &self.peek().span;
         matches!(&self.peek().kind, TokenKind::Ident(n) if n == name)
-            && span.end - span.start == name.len()
+            && (span.end - span.start) as usize == name.len()
     }
 
     /// The token that ends a statement by itself: `;`, `}`, end of input, or a
@@ -1535,7 +1535,7 @@ impl Parser {
     /// The source from token `start` up to here.
     fn span_from(&self, start: usize) -> Range<usize> {
         let end = self.pos.saturating_sub(1).max(start);
-        self.tokens[start].span.start..self.tokens[end].span.end
+        self.tokens[start].span.start as usize..self.tokens[end].span.end as usize
     }
 
     /// A function that is not an arrow has its own `super` and `new.target`.
@@ -2282,7 +2282,7 @@ impl Parser {
                 };
             } else if self.at_punct(Punct::LParen) {
                 if matches!(&expr, Expr::Ident(name) if name == "eval") {
-                    self.evals.push(self.peek().span.start);
+                    self.evals.push(self.peek().span.start as usize);
                 }
                 let args = self.parse_arguments()?;
                 expr = Expr::Call {
@@ -2383,14 +2383,14 @@ impl Parser {
             }
             TokenKind::BigInt(value) => {
                 self.bump();
-                Ok(Expr::BigInt(value))
+                Ok(Expr::BigInt(*value))
             }
             TokenKind::Str(value) => {
                 self.bump();
                 Ok(Expr::Str(value))
             }
             TokenKind::Regex { pattern, flags } => {
-                let (pattern, flags) = (String::from(pattern), String::from(flags));
+                let (pattern, flags) = (*pattern, *flags);
                 self.bump();
                 if let Err(why) = crate::regex::Regex::new(&pattern, &flags) {
                     return Err(self.error(&why));
@@ -2674,8 +2674,8 @@ impl Parser {
                 _ => return Err(self.error("expected a template chunk")),
             };
             self.bump();
-            quasis.push(cooked.clone().into());
-            raws.push(raw.clone().into());
+            quasis.push((*cooked).clone());
+            raws.push((*raw).clone());
             if tail {
                 break;
             }
