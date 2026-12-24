@@ -573,6 +573,7 @@ fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
 /// Properties by their exact name, besides those [`box_sides`] knows.
 pub(crate) const KNOWN: &[&str] = &[
     "-webkit-backdrop-filter",
+    "-webkit-column-break-inside",
     "-webkit-line-clamp",
     "accent-color",
     "align-content",
@@ -609,6 +610,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "bottom",
     "box-shadow",
     "box-sizing",
+    "break-inside",
     "clear",
     "clip",
     "clip-path",
@@ -617,6 +619,9 @@ pub(crate) const KNOWN: &[&str] = &[
     "column-count",
     "column-gap",
     "column-rule",
+    "column-rule-color",
+    "column-rule-style",
+    "column-rule-width",
     "column-span",
     "column-width",
     "columns",
@@ -698,6 +703,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "overflow-wrap",
     "overflow-x",
     "overflow-y",
+    "page-break-inside",
     "place-content",
     "place-items",
     "place-self",
@@ -1083,6 +1089,9 @@ fn set(
             style.columns = found;
         }
         "column-span" => style.column_span = first == "all",
+        "break-inside" | "page-break-inside" | "-webkit-column-break-inside" => {
+            style.avoid_break = first.starts_with("avoid")
+        }
         "column-rule" => {
             let mut rule = BorderSide {
                 visible: false,
@@ -1091,13 +1100,9 @@ fn set(
                 dash: 0,
             };
             for &word in &list {
-                if let Some(kind) = line_style(word) {
+                if line_style(word).is_some() {
                     rule.visible = true;
-                    rule.dash = match kind {
-                        LineStyle::Dashed => 1,
-                        LineStyle::Dotted => 2,
-                        _ => 0,
-                    };
+                    rule.dash = border_dash(word);
                 } else if let Some(color) = parse_color(word) {
                     rule.color = Some(color);
                 } else if let Some(px) = parse_length(word, em, false).and_then(|l| l.resolve(0)) {
@@ -1106,6 +1111,12 @@ fn set(
             }
             style.column_rule = rule;
         }
+        "column-rule-width" => style.column_rule.width = border_width(first, em)?,
+        "column-rule-style" => {
+            style.column_rule.visible = outline_style(first)?;
+            style.column_rule.dash = border_dash(first);
+        }
+        "column-rule-color" => style.column_rule.color = border_color(first)?,
         "line-clamp" | "-webkit-line-clamp" => {
             style.line_clamp = match first {
                 "none" => 0,
@@ -1455,7 +1466,10 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "line-clamp" | "-webkit-line-clamp" => copy!(line_clamp),
         "column-count" | "column-width" | "columns" => copy!(columns),
         "column-span" => copy!(column_span),
-        "column-rule" => copy!(column_rule),
+        "break-inside" | "page-break-inside" | "-webkit-column-break-inside" => copy!(avoid_break),
+        "column-rule" | "column-rule-width" | "column-rule-style" | "column-rule-color" => {
+            copy!(column_rule)
+        }
         "text-transform" => copy!(text_transform),
         "fill" => copy!(fill),
         "stroke" => copy!(stroke),

@@ -1504,3 +1504,64 @@ fn a_spanning_child_takes_all_columns() {
     assert_eq!(at("c").1, at("d").1, "{text:?}");
     assert!(at("c").1 > at("title").1, "{text:?}");
 }
+
+#[test]
+fn nested_spanning_children_are_laid_out_once_each() {
+    // Twice per level would not end in any reasonable time at 40 levels.
+    let deep = "<div><p>a</p><section>".repeat(40) + "x" + &"</section></div>".repeat(40);
+    let html = format!("<style>div {{ columns: 2 }} section {{ column-span: all }}</style>{deep}");
+    assert!(pieces(&html, 800).iter().any(|p| p.2 == "x"));
+}
+
+#[test]
+fn a_positioned_child_of_a_spanning_box_is_placed_once() {
+    let html = "<style>.c { column-count: 2 } .s { column-span: all; position: relative } \
+                .a { position: absolute; top: 0; left: 5px }</style><div class=\"c\"><p>one</p>\
+                <div class=\"s\">span<div class=\"a\">abs</div></div><p>two</p></div>";
+    let text = pieces(html, 300);
+    let abs: Vec<_> = text.iter().filter(|p| p.2 == "abs").collect();
+    assert_eq!(abs.len(), 1, "{text:?}");
+    let span = text.iter().find(|p| p.2 == "span").unwrap();
+    assert_eq!((abs[0].0, abs[0].1), (span.0 + 5, span.1), "{text:?}");
+}
+
+#[test]
+fn a_paragraph_is_split_between_columns_unless_it_must_not() {
+    let css = "div { column-count: 2 } p { margin: 0 }";
+    let text = "<div><p>aaaa bbbb cccc dddd eeee ffff gggg hhhh</p></div>";
+    let split = pieces(&format!("<style>{css}</style>{text}"), 200);
+    assert!(split.iter().any(|p| p.0 > 100), "{split:?}");
+    let kept = format!("<style>{css} p {{ break-inside: avoid }}</style>{text}");
+    let kept = pieces(&kept, 200);
+    assert!(kept.iter().all(|p| p.0 < 100), "{kept:?}");
+}
+
+#[test]
+fn the_column_rule_has_longhands() {
+    use iron_css::BorderSide;
+    let html = "<div style=\"column-count: 2; column-rule-width: 2px; \
+                column-rule-style: dashed; column-rule-color: red\">a</div>";
+    fn first(b: &LayoutBox) -> Option<BorderSide> {
+        let own = (b.style.columns.0 == 2).then_some(b.style.column_rule);
+        own.or_else(|| b.children.iter().find_map(first))
+    }
+    let layout = run(html, 200);
+    let rule = first(layout.root.as_ref().unwrap()).unwrap();
+    assert_eq!((rule.width, rule.visible, rule.dash), (2, true, 3));
+}
+
+#[test]
+fn split_paragraphs_add_no_height_to_the_columns() {
+    let html = "<style>.c { column-count: 3 } p { margin: 15px 0 }</style><div class=\"c\">\
+                <p>aaaa bbbb cccc dddd</p></div><div>after</div>";
+    let text = pieces(html, 240);
+    let lowest = text
+        .iter()
+        .filter(|p| p.2 != "after")
+        .map(|p| p.1)
+        .max()
+        .unwrap();
+    let after = text.iter().find(|p| p.2 == "after").unwrap();
+    // One line, about 20px, and no margin of the paragraph below the lowest.
+    assert!(after.1 - lowest < 30, "{text:?}");
+}

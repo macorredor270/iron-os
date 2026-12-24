@@ -397,6 +397,8 @@ pub struct ComputedStyle {
     pub columns: (u8, i32),
     /// `column-span: all`.
     pub column_span: bool,
+    /// `break-inside: avoid`.
+    pub avoid_break: bool,
     pub column_rule: BorderSide,
     /// top, right, bottom, left.
     pub margin: [Length; 4],
@@ -590,7 +592,11 @@ impl ComputedStyle {
         line_clamp: 0,
         columns: (0, 0),
         column_span: false,
-        column_rule: BORDER_NONE,
+        avoid_break: false,
+        column_rule: BorderSide {
+            width: 3,
+            ..BORDER_NONE
+        },
         margin: [Length::Px(0); 4],
         padding: [Length::Px(0); 4],
         border: [BORDER_NONE; 4],
@@ -669,7 +675,6 @@ impl ComputedStyle {
         matches!(self.position, Position::Absolute | Position::Fixed)
     }
 
-    /// Initial values with inherited properties taken from `parent`.
     /// Whether this item lines its first baseline up with its siblings',
     /// given the container's `align-items`.
     pub fn on_baseline(&self, items: &Flex) -> bool {
@@ -679,6 +684,7 @@ impl ComputedStyle {
         }
     }
 
+    /// Initial values with inherited properties taken from `parent`.
     pub fn inherit_from(parent: &ComputedStyle) -> Self {
         Self {
             color: parent.color,
