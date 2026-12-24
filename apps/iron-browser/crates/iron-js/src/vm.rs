@@ -1937,6 +1937,18 @@ impl Engine {
         }
     }
 
+    /// What may be assigned to the `length` of an array. Kept out of line: it
+    /// is rare, and writing a property is hot.
+    #[cold]
+    #[inline(never)]
+    fn check_length(&mut self, value: &Value) -> Result<(), Unwind> {
+        let length = self.number_of(value)?;
+        if !(0.0..=4294967295.0).contains(&length) || length % 1.0 != 0.0 {
+            return Err(range_error("Invalid array length"));
+        }
+        Ok(())
+    }
+
     /// Writes `key` of `receiver`, unless `id` or a prototype decides otherwise.
     pub(crate) fn set_through(
         &mut self,
@@ -1949,10 +1961,7 @@ impl Engine {
             self.ensure_prototype(id);
         }
         if key == "length" && self.heap.is_array(id) {
-            let length = self.number_of(&value)?;
-            if !(0.0..=4294967295.0).contains(&length) || length % 1.0 != 0.0 {
-                return Err(range_error("Invalid array length"));
-            }
+            self.check_length(&value)?;
         }
         match self.heap.find(id, key) {
             Some((owner, Slot::Accessor(_))) => {
