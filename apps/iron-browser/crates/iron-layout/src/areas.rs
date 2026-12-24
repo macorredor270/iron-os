@@ -151,3 +151,67 @@ fn intersect(a: Rect, b: Rect) -> Rect {
         h: ((a.y.saturating_add(a.h)).min(b.y.saturating_add(b.h)) - y).max(0),
     }
 }
+
+impl LayoutBox {
+    /// `scrollWidth` and `scrollHeight`: the padding box, grown to hold all
+    /// that is inside.
+    // shortcut: end padding after the content is not added.
+    pub fn scroll_size(&self) -> (i32, i32) {
+        fn reach(b: &LayoutBox, most: &mut (i32, i32)) {
+            let grow = |most: &mut (i32, i32), r: Rect| {
+                most.0 = most.0.max(r.x.saturating_add(r.w));
+                most.1 = most.1.max(r.y.saturating_add(r.h));
+            };
+            for f in b.lines.iter().flat_map(|l| &l.fragments) {
+                grow(most, f.rect);
+            }
+            for child in &b.children {
+                if child.style.position == Position::Fixed {
+                    continue;
+                }
+                grow(most, child.border_box());
+                // What a clipping child hides does not count.
+                if !child.style.clips && !child.style.clips_x {
+                    reach(child, most);
+                }
+            }
+        }
+        let own = self.padding_box();
+        let mut most = (own.x + own.w, own.y + own.h);
+        reach(self, &mut most);
+        (most.0 - own.x, most.1 - own.y)
+    }
+
+    /// Scrolls what the box holds by `x`, `y`, kept within its overflow, and
+    /// returns the offsets used. Apply once to a fresh layout.
+    pub fn scroll_content(&mut self, x: i32, y: i32) -> (i32, i32) {
+        let ((w, h), own) = (self.scroll_size(), self.padding_box());
+        let (x, y) = (x.clamp(0, w - own.w), y.clamp(0, h - own.h));
+        for child in &mut self.children {
+            translate(child, -x, -y);
+        }
+        for line in &mut self.lines {
+            line.rect.x -= x;
+            line.rect.y -= y;
+            for f in &mut line.fragments {
+                f.rect.x -= x;
+                f.rect.y -= y;
+            }
+        }
+        (x, y)
+    }
+}
+
+impl Layout {
+    /// [`LayoutBox::scroll_content`] for the box of `node`; `None` without one.
+    pub fn scroll_box(&mut self, node: NodeId, x: i32, y: i32) -> Option<(i32, i32)> {
+        fn find(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
+            if b.node == Some(node) {
+                return Some(b);
+            }
+            b.children.iter_mut().find_map(|c| find(c, node))
+        }
+        let found = find(self.root.as_mut()?, node)?;
+        Some(found.scroll_content(x, y))
+    }
+}

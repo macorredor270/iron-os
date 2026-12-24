@@ -1225,6 +1225,7 @@ fn set(
             // box that scrolls downwards is not cut.
             if name != "overflow-x" {
                 style.clips = matches!(last, "hidden" | "clip");
+                style.scrolls = matches!(last, "auto" | "scroll" | "overlay");
             }
             if name != "overflow-y" {
                 style.clips_x = first != "visible";
@@ -1509,9 +1510,9 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "align-self" => copy!(align_self),
         "justify-self" => copy!(justify_self),
         "place-self" => copy!(align_self, justify_self),
-        "overflow" => copy!(clips, clips_x),
+        "overflow" => copy!(clips, clips_x, scrolls),
         "overflow-x" => copy!(clips_x),
-        "overflow-y" => copy!(clips),
+        "overflow-y" => copy!(clips, scrolls),
         "clip" | "clip-path" => copy!(clipped_away, effects),
         "rotate"
         | "transform-origin"

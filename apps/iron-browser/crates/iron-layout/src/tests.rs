@@ -1435,3 +1435,21 @@ fn a_gradient_takes_stops_in_pixels() {
     let stops = gradient.stops_along(100);
     assert_eq!([0, 1, 2, 3].map(|i| stops[i].1), [0, 5000, 5000, 10000]);
 }
+
+#[test]
+fn a_small_scrolling_box_is_cut_and_can_be_scrolled() {
+    let html = "<style>.s { height: 40px; overflow-y: auto }</style>\
+                <div class=\"s\"><div>a</div><div>b</div><div>c</div><div>d</div></div>";
+    fn scroller(b: &mut LayoutBox) -> Option<&mut LayoutBox> {
+        if b.style.scrolls {
+            return Some(b);
+        }
+        b.children.iter_mut().find_map(scroller)
+    }
+    let mut layout = run(html, 200);
+    let b = scroller(layout.root.as_mut().unwrap()).unwrap();
+    assert!(b.style.clips);
+    let (_, tall) = b.scroll_size();
+    assert!(tall > 40, "{tall}");
+    assert_eq!(b.scroll_content(0, 1000), (0, tall - 40));
+}

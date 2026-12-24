@@ -1979,6 +1979,13 @@ fn layout_fresh(
         _ => auto_height.max(0),
     };
     lb.content.h = limit(&style, 1, height, cb);
+    // A small box that scrolls is cut to its size. One half a screen tall or
+    // more is shown in full, so that the page's scroll still reaches all of it.
+    // shortcut: until the browser scrolls boxes (`Layout::scroll_box`), when
+    // every scrolling box can be cut.
+    if style.scrolls && lb.content.h < ctx.viewport.1 / 2 {
+        lb.style = restyle(&lb.style, |new| new.clips = true);
+    }
     // Single-line controls centre their content, like browsers do.
     if control.is_some_and(|e| matches!(e.tag.as_str(), "input" | "button" | "select"))
         && !style.flex_container
@@ -2304,7 +2311,11 @@ impl Layout {
                     recolor(b, style.color);
                 }
                 translate(b, dx, dy);
+                let cut = b.style.scrolls && b.style.clips && style.scrolls;
                 b.style = Rc::clone(style);
+                if cut {
+                    b.style = restyle(style, |new| new.clips = true);
+                }
                 true
             }
             _ => false,

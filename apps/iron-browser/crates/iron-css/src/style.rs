@@ -496,6 +496,8 @@ pub struct ComputedStyle {
     pub clips: bool,
     /// The same across: `overflow-x` other than `visible`.
     pub clips_x: bool,
+    /// `overflow-y: auto | scroll`: layout cuts the box if it is small.
+    pub scrolls: bool,
     /// `clip` or `clip-path` leaves nothing to see (text for screen readers).
     pub clipped_away: bool,
     pub container: Container,
@@ -633,6 +635,7 @@ impl ComputedStyle {
         opacity: 255,
         clips: false,
         clips_x: false,
+        scrolls: false,
         clipped_away: false,
         container: Container::None,
         container_names: None,
