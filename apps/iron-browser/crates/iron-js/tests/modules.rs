@@ -162,13 +162,18 @@ fn nested_forms() {
             check(format!("{open}{middle}{close}"));
         }
     }
-    // Long chains are not nesting.
+    // Long chains are not nesting. Debug builds take more stack for each link.
+    let (long, wrappers) = if cfg!(debug_assertions) {
+        (1000, 3)
+    } else {
+        (4900, 15)
+    };
     let chains = format!(
         "var n = 4000, x = 0; {}x = -1; if (x !== -1) throw 1; x = {}-2; if (x !== -2) throw 2;\
-         x = 0{}; if (x !== 4000) throw 3;",
-        "if (n === 0) x = 0; else ".repeat(4900),
-        "n === 0 ? 0 : ".repeat(4900),
-        " + 1".repeat(4000),
+         x = 0{}; if (x !== {long}) throw 3;",
+        "if (n === 0) x = 0; else ".repeat(long),
+        "n === 0 ? 0 : ".repeat(long),
+        " + 1".repeat(long),
     );
     Engine::new(Limits::default()).eval(&chains).unwrap();
     // `eval` in a string, a comment or a method costs a function nothing.
@@ -181,7 +186,7 @@ fn nested_forms() {
         "'x' + ".repeat(400),
         "{a:[".repeat(8),
         "]}".repeat(8),
-        "(function(){".repeat(15).to_string() + &"})()".repeat(15),
+        "(function(){".repeat(wrappers) + &"})()".repeat(wrappers),
         "if (f) {} else ".repeat(150),
     );
     Engine::new(Limits::default()).eval(&bundle).unwrap();
@@ -190,6 +195,19 @@ fn nested_forms() {
                 return [0].map(() => eval(s))[0] } \
                 for (const n of [0, 20, 50, 1000]) try { f(n) } catch (e) { if (!e) throw 1 }";
     Engine::new(Limits::default()).eval(deep).unwrap();
+    // And so has a chain, whose tree is walked and dropped by recursion.
+    for chain in [
+        "'if(0);else '.repeat(4900) + ';'",
+        "'0' + '+1'.repeat(4900)",
+        "'0?0:'.repeat(4900) + 0",
+    ] {
+        let deep = format!(
+            "var s = {chain}; function f(n) {{ if (n) return f.call(null, n - 1); \
+             return [0].map(() => eval(s))[0] }} \
+             for (let n = 0; n < 400; n += 5) try {{ f(n) }} catch (e) {{ if (!e) throw 1 }}"
+        );
+        Engine::new(Limits::default()).eval(&deep).unwrap();
+    }
 }
 
 #[test]
@@ -256,7 +274,7 @@ fn a_host_with_more_stack_accepts_more_nesting() {
             stack_bytes: 12 << 20,
             ..Limits::default()
         };
-        let source = format!("{}1{}", "(".repeat(1000), ")".repeat(1000));
+        let source = format!("{}1{}", "(".repeat(400), ")".repeat(400));
         assert!(Engine::new(Limits::default()).eval(&source).is_err());
         Engine::new(limits).eval(&source).unwrap();
     };
