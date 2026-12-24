@@ -909,13 +909,26 @@ fn is_screen_stylesheet(e: &iron_dom::ElementData) -> bool {
 
 /// What the addresses in `dom` are relative to: `<base href>` or `page`.
 pub(crate) fn document_base(dom: &Document, page: &str) -> String {
-    dom.descendants(Document::ROOT)
+    let href = dom
+        .descendants(Document::ROOT)
         .into_iter()
         .filter_map(|id| dom.element(id))
         .filter(|e| e.tag == "base")
-        .find_map(|e| e.attr("href"))
-        .and_then(|href| Url::parse(page)?.join(href))
-        .map_or_else(|| String::from(page), |url| url.to_string())
+        .find_map(|e| e.attr("href"));
+    let joined = href.and_then(|href| match Url::parse(page) {
+        Some(url) => url.join(href).map(|url| url.to_string()),
+        None if page.starts_with("file://") => match resolve_href(page, href) {
+            Target::Network(url) => Some(url),
+            // The slash says the last part is a directory, not a file.
+            Target::File(path) if href.ends_with('/') => {
+                Some(format!("file://{}/", path.trim_end_matches('/')))
+            }
+            Target::File(path) => Some(format!("file://{path}")),
+            _ => None,
+        },
+        None => None,
+    });
+    joined.unwrap_or_else(|| String::from(page))
 }
 
 /// The pictures of `dom`: the address of each `<img>`, the markup of each
@@ -1068,6 +1081,9 @@ pub struct Browser {
     pub loads: u64,
     /// Where the page asked to be scrolled to; the front end takes it.
     pub scroll_to: Option<i32>,
+    /// The element an `#anchor` asked to see; the view, which knows where it
+    /// is, takes it.
+    pub scroll_node: Option<NodeId>,
 }
 
 impl Browser {
@@ -1131,6 +1147,7 @@ impl Browser {
             view,
             loads: 0,
             scroll_to: None,
+            scroll_node: None,
         };
         b.open(classify_input(start), loader, false);
         b
@@ -1188,6 +1205,9 @@ impl Browser {
 
     /// Follows `href` (relative to the page) as a click would.
     pub fn follow(&mut self, href: &str, loader: &mut dyn Loader) {
+        if let Some(name) = href.strip_prefix('#') {
+            return self.show_anchor(name);
+        }
         let target = resolve_href(&self.link_base(), href);
         self.open(target, loader, true);
     }
@@ -1227,6 +1247,7 @@ impl Browser {
         self.loads += 1;
         self.view.scroll = 0;
         self.scroll_to = None;
+        self.scroll_node = None;
         self.load_stylesheets(&mut dom, &url, loader);
         let (report, js) = scripts::run_live(&mut dom, &url, self.view, loader);
         self.js = js;
@@ -1258,6 +1279,12 @@ impl Browser {
         self.pictured = Default::default();
         self.refresh(loader);
         self.scroll_page(asked.scroll);
+        // With scripts, their `load` scrolls to the address's anchor.
+        if self.js.is_none()
+            && let Some((_, name)) = self.url.clone().split_once('#')
+        {
+            self.show_anchor(name);
+        }
         if hops < 3
             && let Some((f, c)) = asked.submit.and_then(|node| self.form_of(node))
         {
@@ -1286,6 +1313,27 @@ impl Browser {
             ..edit
         });
         self.render();
+    }
+
+    pub(crate) fn parent_of(&self, node: NodeId) -> Option<NodeId> {
+        self.dom.parent(node)
+    }
+
+    /// Asks the view for the element with id (or `<a name>`) `name`.
+    fn show_anchor(&mut self, name: &str) {
+        let found = self
+            .dom
+            .descendants(Document::ROOT)
+            .into_iter()
+            .find(|&id| {
+                self.dom.element(id).is_some_and(|e| {
+                    e.id() == Some(name) || e.tag == "a" && e.attr("name") == Some(name)
+                })
+            });
+        if found.is_some() {
+            self.scroll_node = found;
+            self.generation += 1;
+        }
     }
 
     fn scroll_page(&mut self, top: Option<i32>) {
@@ -2069,6 +2117,9 @@ impl Browser {
             && self.node_event(node, "click", "", loader)
         {
             return;
+        }
+        if let Some(name) = href.strip_prefix('#') {
+            return self.show_anchor(name);
         }
         self.open(target, loader, true);
     }
@@ -2965,5 +3016,26 @@ mod tests {
             !text.contains("oculto") && !text.contains("tapado"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn base_href_applies_to_file_pages() {
+        let dom = iron_html::parse("<base href='sub/'>").unwrap();
+        assert_eq!(
+            document_base(&dom, "file:///www/a.html"),
+            "file:///www/sub/"
+        );
+    }
+
+    #[test]
+    fn an_anchor_asks_for_its_element_without_scripts() {
+        let mut f = files();
+        let page = "<a href='#end'>go</a><p id=end>end</p>";
+        f.0.insert(String::from("/www/n.html"), Vec::from(page.as_bytes()));
+        let mut b = Browser::new(60, 10, "/www/n.html", &mut f);
+        assert!(b.scroll_node.is_none());
+        b.click_link(None, "#end", &mut f);
+        let found = b.scroll_node.and_then(|id| b.dom.element(id));
+        assert_eq!(found.and_then(|e| e.id()), Some("end"));
     }
 }
