@@ -198,6 +198,13 @@ fn reaches_corners((outer, radius): Round, rect: Rect) -> bool {
 
 /// How much of pixel (`x`, `y`) lies inside the rounded corners of `rect`.
 fn coverage(rect: Rect, radius: [i32; 4], x: i32, y: i32) -> f32 {
+    // Most pixels are in the cross between the corners: told without floats.
+    let reach = radius.into_iter().fold(0, i32::max);
+    let between =
+        |at: i32, start: i32, length: i32| at >= start + reach && at < start + length - reach;
+    if between(x, rect.x, rect.w) || between(y, rect.y, rect.h) {
+        return 1.0;
+    }
     let half = (rect.w.min(rect.h) / 2).max(0);
     let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
     let (left, top) = (px - rect.x as f32, py - rect.y as f32);
