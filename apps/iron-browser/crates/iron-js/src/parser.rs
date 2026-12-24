@@ -91,7 +91,11 @@ pub(crate) struct EvalContext {
     pub field: bool,
 }
 
-pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsError> {
+pub(crate) fn parse_eval(
+    src: &str,
+    context: EvalContext,
+    declared: &dyn Fn(&str) -> bool,
+) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
     parser.new_target = context.new_target;
     parser.super_property = context.super_property;
@@ -100,7 +104,11 @@ pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsE
     if context.stack != 0 {
         parser.stack = context.stack;
     }
-    parser.parse_program()
+    let program = parser.parse_program()?;
+    if !parser.private_uses.iter().all(|name| declared(name)) {
+        return Err(parser.error("this private name is not declared"));
+    }
+    Ok(program)
 }
 
 pub struct Parser {
@@ -130,6 +138,8 @@ pub struct Parser {
     private_uses: Vec<String>,
     /// The private names of each class around the current token.
     private_scopes: Vec<BTreeSet<String>>,
+    /// Where an assignment expression last began with `yield`.
+    yield_at: usize,
     /// Whether `super(…)` is allowed: in a derived constructor and its arrows.
     super_call: bool,
     /// Whether `super.x` and `new.target` are allowed here.
@@ -201,6 +211,7 @@ impl Parser {
             field_value: false,
             private_uses: Vec::new(),
             private_scopes: Vec::new(),
+            yield_at: usize::MAX,
             super_call: false,
             super_property: false,
             new_target: false,
@@ -2054,6 +2065,9 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, JsError> {
+        if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Yield)) {
+            self.yield_at = self.pos;
+        }
         self.descend()?;
         // `links` ends as the longest chain inside, not the sum of them.
         let outer = core::mem::take(&mut self.links);
@@ -2187,6 +2201,9 @@ impl Parser {
             if let Some(arrow) = self.try_parse_arrow()? {
                 last = arrow;
                 break;
+            }
+            if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Yield)) {
+                self.yield_at = self.pos;
             }
             last = self.parse_binary(1)?;
             peak = peak.max(self.links);
@@ -2513,7 +2530,8 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::New) => self.parse_new(),
             TokenKind::Keyword(Keyword::Yield) => {
-                if !self.generator {
+                // `yield` is a whole assignment expression, never an operand.
+                if !self.generator || self.yield_at != self.pos {
                     return Err(self.error("`yield` is reserved here"));
                 }
                 self.bump();

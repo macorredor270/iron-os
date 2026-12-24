@@ -399,3 +399,13 @@ fn source_and_deferred_import_calls_parse() {
     assert!(engine.eval("new import.defer('a')").is_err());
     assert!(engine.eval("import.other('a')").is_err());
 }
+
+#[test]
+fn yield_is_no_operand_and_eval_needs_a_declared_private_name() {
+    let mut engine = Engine::new(Limits::default());
+    assert!(engine.eval("({ *g() { void yield } })").is_err());
+    assert!(engine.eval("(function* () { a ? yield : yield })").is_ok());
+    let ok = "new class { #a = 1; b = eval('this.#a'); static c = eval('1') }().b";
+    assert!(engine.eval(ok).is_ok());
+    assert!(engine.eval("new class { b = eval('this.#x') }").is_err());
+}

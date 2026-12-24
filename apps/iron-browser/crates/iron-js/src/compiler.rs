@@ -791,6 +791,12 @@ impl Compiler {
                 source.push_str(marker);
             }
         }
+        for scope in &self.scopes {
+            for name in scope.names.keys().filter(|name| name.starts_with("@@#")) {
+                // A "@@" key would be a symbol.
+                source.push_str(&alloc::format!("'@private{}':0,", &name[2..]));
+            }
+        }
         // Innermost first: that one takes the new names.
         let vars: Vec<&str> = self
             .scopes
@@ -811,7 +817,7 @@ impl Compiler {
             new_target: true,
             ..Default::default()
         };
-        let table = crate::parser::parse_eval(&source, context)?;
+        let table = crate::parser::parse_eval(&source, context, &|_| true)?;
         let index = self.chunk.string("$iron_eval");
         self.chunk.push(Op::GetGlobal(index));
         if let Some(Stmt::Expr(table)) = table.body.first() {
@@ -2899,6 +2905,15 @@ impl Compiler {
         // The class's own name, for its members.
         self.push_block();
         let own_slot = class.name.as_ref().map(|name| self.declare(name));
+
+        // A direct `eval` asks which private names it may use.
+        for member in &class.members {
+            if let PropKey::Ident(name) | PropKey::Str(name) = &member.key
+                && name.starts_with("@@#")
+            {
+                self.declare(name);
+            }
+        }
 
         let outer_fields =
             core::mem::replace(&mut self.has_fields, is_derived && !fields.is_empty());
