@@ -79,6 +79,9 @@ dependencies = [
 [[package]]
 name = "iron-js"
 version = "0.1.0"
+dependencies = [
+ "iron-wasm",
+]
 
 [[package]]
 name = "iron-layout"
@@ -111,4 +114,8 @@ dependencies = [
 
 [[package]]
 name = "iron-rt"
+version = "0.1.0"
+
+[[package]]
+name = "iron-wasm"
 version = "0.1.0"
