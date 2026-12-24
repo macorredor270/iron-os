@@ -3341,7 +3341,10 @@ impl Engine {
     fn close(&mut self, iterator: &Value) -> Result<(), Unwind> {
         let method = self.get_property(iterator, "return")?;
         if !method.is_nullish() {
-            self.call_value(method, iterator.clone(), Vec::new())?;
+            let result = self.call_value(method, iterator.clone(), Vec::new())?;
+            if !matches!(result, Value::Object(_)) {
+                return Err(type_error("iterator.return() must give an object"));
+            }
         }
         Ok(())
     }

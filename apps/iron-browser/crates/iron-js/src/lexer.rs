@@ -647,7 +647,15 @@ impl<'a> Lexer<'a> {
                     }
                     self.bump();
                     let cp = self.read_unicode_escape()?;
-                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    let allowed: fn(char) -> bool = if out.is_empty() {
+                        is_ident_start
+                    } else {
+                        is_ident_part
+                    };
+                    let Some(c) = char::from_u32(cp).filter(|c| allowed(*c)) else {
+                        return Err(JsError::new("invalid escape in identifier", line, column));
+                    };
+                    out.push(c);
                 }
                 Some(c) if out.is_empty() && is_ident_start(c) => {
                     self.bump();
@@ -1319,7 +1327,10 @@ fn is_whitespace(c: char) -> bool {
 /// tables are not worth their weight here, and rejecting them would break real
 /// pages.
 fn is_ident_start(c: char) -> bool {
-    c == '$' || c == '_' || c.is_ascii_alphabetic() || ((c as u32) > 0x7f && !is_whitespace(c))
+    c == '$'
+        || c == '_'
+        || c.is_ascii_alphabetic()
+        || ((c as u32) > 0x7f && !is_whitespace(c) && !matches!(c, '\u{200C}' | '\u{200D}'))
 }
 
 fn is_ident_part(c: char) -> bool {
