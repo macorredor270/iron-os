@@ -1016,7 +1016,13 @@ impl Heap {
                     Value::Tdz => return None,
                     value => (value.clone(), Attr::data()),
                 },
-                None if key == "length" => (count(elements.len()), LENGTH),
+                None if key == "length" => {
+                    let writable = self
+                        .extras
+                        .get(&id)
+                        .is_none_or(|fields| fields.props.get("$fixed").is_none());
+                    (count(elements.len()), Attr { writable, ..LENGTH })
+                }
                 None => return None,
             },
             Object::Plain(fields) => {
@@ -1300,6 +1306,14 @@ impl Heap {
             id = *target;
         }
         self.is_array(id)
+    }
+
+    /// `defineProperty(array, "length", { writable: false })`.
+    // shortcut: the array also stops taking new named properties, as `sealed`
+    // is what keeps the dense fast paths away from it.
+    pub(crate) fn fix_length(&mut self, id: ObjId) {
+        self.set_hidden_property(id, "$fixed", Value::Bool(true));
+        self.sealed.insert(id);
     }
 
     /// Arrays freeze as a whole: their elements have no attributes.

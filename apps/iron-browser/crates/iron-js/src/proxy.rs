@@ -262,10 +262,16 @@ impl Engine {
                     }
                 }
                 self.heap_mut().define(id, key, value, attr);
+                if key == "length" && !attr.writable && self.heap().is_array(id) {
+                    self.heap_mut().fix_length(id);
+                }
             } else if !exists || was_accessor {
                 self.heap_mut().define(id, key, Value::Undefined, attr);
             } else {
                 self.heap_mut().set_attributes(id, key, attr);
+                if key == "length" && !attr.writable && self.heap().is_array(id) {
+                    self.heap_mut().fix_length(id);
+                }
             }
             return Ok(true);
         };
