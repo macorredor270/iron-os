@@ -2504,10 +2504,15 @@ impl Compiler {
     ) -> Result<(), JsError> {
         self.push_prop_key(key)?;
         if let PropKey::Ident(name) | PropKey::Str(name) = key {
+            // A private method is called `#name`, without the key's prefix.
+            let name = match name.strip_prefix("@@") {
+                Some(private) if private.starts_with('#') => private,
+                _ => name.as_str(),
+            };
             self.pending_name = Some(match kind {
                 MethodKind::Get => alloc::format!("get {name}"),
                 MethodKind::Set => alloc::format!("set {name}"),
-                _ => name.clone(),
+                _ => String::from(name),
             });
         }
         self.closure(function)?;
