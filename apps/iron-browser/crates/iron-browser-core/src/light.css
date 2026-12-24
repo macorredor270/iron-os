@@ -8,7 +8,16 @@ b, .brand h1 { color: #0f1115 }
 .files a, .actions a, .images a { color: #1b1e25; border-color: #d2d6dd }
 .files small, .foot { color: #525863 }
 .actions a.primary { color: #14161b; border-color: #ff7a1a }
-.choices a { border-color: #d2d6dd; color: #1b1e25 }
-.choices a.on { border-color: #ff7a1a; background: #ffe8d6; color: #0f1115 }
-.field input { background: #fff; border-color: #d2d6dd; color: #1b1e25 }
+.card, .seg { background: #fff; border-color: #d2d6dd }
+.seg { background: #eaecf0 }
+.row, .field.add { border-color: #d2d6dd }
+.row small, .seg a, .recent small, .layout h2, .sites a.add { color: #525863 }
+.seg a.on { background: #fff; color: #0f1115 }
+.switch { background: #b9bec8 }
+.switch.on { background: #ff7a1a }
+.layout nav a, .button, .recent a, .sites a.add span { color: #1b1e25 }
+.layout nav a:hover, .recent a:hover, .remove:hover, .sites a.add span { background: #eaecf0 }
+.button, .field input { border-color: #d2d6dd }
+.field input { background: #fff; color: #1b1e25 }
 .field input[type=submit] { background: #ff7a1a; border-color: #ff7a1a; color: #14161b }
+.sites a.add { background: transparent }

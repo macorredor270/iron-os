@@ -1056,7 +1056,9 @@ impl Gui {
         }
         let page = self.view_height() - 40;
         match key {
-            Key::Char('q') | Key::Interrupt => return false,
+            Key::Interrupt => return false,
+            // Too easy a way to lose several tabs.
+            Key::Char('q') if self.tabs.len() == 1 => return false,
             Key::Down | Key::Char('j') => self.scroll_by(40),
             Key::Up | Key::Char('k') => self.scroll_by(-40),
             Key::PageDown | Key::Char(' ') => self.scroll_by(page),
@@ -1595,8 +1597,8 @@ mod tests {
     #[test]
     fn the_start_page_link_is_where_the_qemu_test_clicks() {
         let mut gui = Gui::new(1024, 768, "iron://inicio", &mut Pages);
-        gui.handle(Event::Click(515, 532), &mut Pages);
-        assert_eq!(gui.browser.url, "iron://demo");
+        gui.handle(Event::Click(846, 354), &mut Pages);
+        assert_eq!(gui.browser.url, "iron://ajustes");
     }
 
     #[test]

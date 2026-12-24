@@ -807,7 +807,7 @@ fn help_page() -> String {
          <b>!g texto</b> en Google, \
          <b>!b texto</b> en Bing, <b>!w texto</b> en Wikipedia</li>\
          <li><b>/ruta/archivo.html</b>: archivo local (.html como página, el resto como texto)</li>\
-         <li><b>iron://ajustes</b>, <b>iron://inicio</b>, <b>iron://demo</b>, <b>iron://ayuda</b>: páginas internas</li></ul>\
+         <li><b>iron://ajustes</b>, <b>iron://inicio</b>, <a href='iron://demo'>iron://demo</a>, <b>iron://ayuda</b>: páginas internas</li></ul>\
          <p><a href='iron://inicio'>Volver al inicio</a></p></body>",
     )
 }
@@ -2049,6 +2049,11 @@ impl Browser {
                     let next = Target::Internal(String::from(settings::PAGE));
                     return self.navigate(next, None, loader, hops);
                 }
+                if let Some((page, name)) = url.split_once('#') {
+                    let page = Target::Internal(String::from(page));
+                    self.navigate(page, None, loader, hops);
+                    return self.show_anchor(name);
+                }
                 let html = match url.as_str() {
                     "iron://" | "iron://inicio" | "iron://home" => {
                         settings::home_page(&self.places.borrow())
@@ -3084,7 +3089,7 @@ mod tests {
         let text = b.page.plain();
         assert!(text.contains('█'));
         assert!(text.contains("IRON Browser"));
-        assert!(b.page.links.iter().any(|l| l.href == "iron://demo"));
+        assert!(b.page.links.iter().any(|l| l.href == "iron://ajustes#accesos"));
         let screen = b.screen();
         assert!(screen.contains(" IRON │ iron://inicio — Inicio"));
         assert!(screen.contains("q salir"));
