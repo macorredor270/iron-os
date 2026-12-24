@@ -488,6 +488,7 @@ pub enum Object {
 pub const MAX_ARRAY: usize = 50_000_000;
 
 /// The `length` the standard gives a built-in function of this name.
+#[cold]
 fn native_length(name: &str) -> usize {
     match name {
         "Date" | "UTC" => 7,
