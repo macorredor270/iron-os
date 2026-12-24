@@ -485,6 +485,16 @@ fn a_space_has_the_width_of_its_own_font() {
     assert_eq!(start("monospace"), start("serif"));
 }
 
+#[test]
+fn an_absolute_inline_box_without_offsets_stays_in_its_place() {
+    let html = "<style>p{position:relative}b{position:absolute}a:after{content:'';position:absolute;width:5px;\
+        height:5px}</style><p style=margin:0>aaaa <b>x</b></p><p style=margin:0><a>aaaa</a></p>";
+    let page = run_sans(html, 400);
+    let at = |p: usize| body(&page).children[p].children[0].border_box().x;
+    assert!(at(0) > body(&page).children[0].content.x + 20);
+    assert!(at(1) > body(&page).children[1].content.x + 20);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }

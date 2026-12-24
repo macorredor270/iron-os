@@ -386,6 +386,9 @@ enum Inline {
         style: Style,
         paint: InlinePaint,
     },
+    /// Where an inline-level out-of-flow box (or `::before`, `::after`) would
+    /// have been: its place when it has no offsets.
+    Static(NodeId, Option<bool>),
     /// A float met after text: it goes beside the current line if it fits.
     Float(NodeId, usize),
     /// A loaded `<img>`: its natural size and its own style (CSS size).
@@ -623,6 +626,9 @@ fn collect_inline(
             }
             if style.out_of_flow() {
                 push_pending(ctx, node, None);
+                if !is_block(style) {
+                    out.push(Inline::Static(node, None));
+                }
                 return;
             }
             if style.float.is_some() {
@@ -792,6 +798,9 @@ fn push_generated(
     };
     if style.out_of_flow() {
         push_pseudo(ctx, node, after, None);
+        if !is_block(&style) {
+            out.push(Inline::Static(node, Some(after)));
+        }
         return;
     }
     // In the monospace grid (text mode) it stays plain text.
@@ -819,12 +828,16 @@ fn push_generated(
 /// even where it is kept.
 fn is_blank(items: &[Inline]) -> bool {
     items.iter().all(
-        |i| matches!(i, Inline::Text { text, .. } if text.chars().all(|c| c.is_ascii_whitespace())),
+        |i| {
+            matches!(i, Inline::Static(..))
+                || matches!(i, Inline::Text { text, .. } if text.chars().all(|c| c.is_ascii_whitespace()))
+        },
     )
 }
 
 fn is_collapsible_whitespace(items: &[Inline]) -> bool {
     items.iter().all(|i| match i {
+        Inline::Static(..) => true,
         Inline::Text { text, style, .. } => {
             style.white_space.collapses()
                 && text.chars().all(|c| {
@@ -885,6 +898,9 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
                 out.push(Child::Abs(child));
             } else {
                 push_pending(ctx, child, None);
+                if own.is_some_and(|s| !is_block(s)) {
+                    run.push(Inline::Static(child, None));
+                }
             }
             continue;
         }

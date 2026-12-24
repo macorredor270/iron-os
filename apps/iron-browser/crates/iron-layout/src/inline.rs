@@ -34,6 +34,8 @@ pub(super) struct LineBuilder<'a> {
     /// Opening edges that go wherever the next word goes.
     lead: Vec<Edge>,
     /// The area covered by each positioned inline.
+    /// `x` and line top of each [`Inline::Static`] met.
+    statics: Vec<((NodeId, Option<bool>), i32, i32)>,
     anchors: Vec<(NodeId, Rect)>,
     /// Inline elements with top or bottom borders still open: where each
     /// starts on this line.
@@ -71,6 +73,7 @@ impl<'a> LineBuilder<'a> {
             lo: 0,
             hi: width,
             lead: Vec::new(),
+            statics: Vec::new(),
             anchors: Vec::new(),
             ruled: Vec::new(),
             segments: Vec::new(),
@@ -238,6 +241,9 @@ impl<'a> LineBuilder<'a> {
         // Containing blocks of this line move with its text.
         for (_, r) in self.anchors.iter_mut().filter(|a| a.1.y == self.y) {
             r.x += shift;
+        }
+        for (_, x, _) in self.statics.iter_mut().filter(|s| s.2 == self.y) {
+            *x += shift;
         }
         for (start, rules, style) in &self.ruled {
             self.segments.push((*start, used, *rules, style.clone()));
@@ -797,6 +803,11 @@ pub(super) fn layout_inline(
                     b.close_edge(edge);
                 }
             }
+            Inline::Static(node, pseudo) => {
+                let gap = b.pending_space && !b.fragments.is_empty();
+                let x = b.x + if gap { b.gap } else { 0 };
+                b.statics.push(((*node, *pseudo), x, b.y));
+            }
             Inline::Float(node, d) => {
                 if depth >= MAX_BLOCK_DEPTH {
                     continue;
@@ -822,6 +833,11 @@ pub(super) fn layout_inline(
         // The last line is closed, so there is nothing left to share it with.
         if let Ok(bx) = b.place_float(bx, origin) {
             floats.push(bx);
+        }
+    }
+    for p in ctx.pending.borrow_mut().iter_mut() {
+        if let Some((_, x, y)) = b.statics.iter().find(|s| s.0 == (p.node, p.pseudo)) {
+            p.at = Some((origin.0 + x, origin.1 + y));
         }
     }
     (b.lines, b.y, boxes, b.anchors, floats)
