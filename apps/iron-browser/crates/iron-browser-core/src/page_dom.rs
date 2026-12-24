@@ -968,7 +968,7 @@ const NATIVES: &[(&str, Native)] = &[
         Ok(Value::str(&computed(e, id, &name).unwrap_or_default()))
     }),
     ("bytes", crate::bytes::bytes),
-    ("media", |e, this, args| {
+    ("player", |e, this, args| {
         Ok(crate::media::call(e, &this, args))
     }),
     // `clock(ms)` moves the held time of a load on; `clock()` lets it go.
@@ -2338,6 +2338,14 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn natives_have_different_names() {
+        let mut names = alloc::collections::BTreeSet::new();
+        for (name, _) in super::NATIVES {
+            assert!(names.insert(name), "{name} is registered twice");
+        }
+    }
+
     #[test]
     fn a_large_drawing_is_read_at_its_natural_size() {
         let svg = br#"<svg width="1000" height="600"/>"#;

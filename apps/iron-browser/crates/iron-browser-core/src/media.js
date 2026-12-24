@@ -40,10 +40,10 @@
     const list = /codecs\s*=\s*(?:"([^"]*)"|([^;\s]*))/i.exec(m[3] || '');
     const codecs = list ? (list[1] || list[2] || '').split(',').map((c) => c.trim()).filter(Boolean) : [];
     const plays = (codec) => /^opus$/i.test(codec) || (box === 'mp4' && /^mp4a\.40\.\d+$/.test(codec)) ||
-      (kind === 'video' && /^(vp9$|vp09\.00\.)/.test(codec) && dom.media('supported', codec));
+      (kind === 'video' && /^(vp9$|vp09\.00\.)/.test(codec) && dom.player('supported', codec));
     let ok = codecs.every(plays);
     // Without codecs a video/mp4 means H.264, which nothing here decodes.
-    if (!codecs.length) ok = kind === 'audio' || (box === 'webm' && dom.media('supported', 'vp9'));
+    if (!codecs.length) ok = kind === 'audio' || (box === 'webm' && dom.player('supported', 'vp9'));
     return { box, codecs: codecs.length, ok };
   }
   function canPlay(type) {
@@ -83,7 +83,7 @@
       if (this.$busy) throw domError('InvalidStateError', 'the SourceBuffer is updating');
     }
     $sync(regroup) {
-      dom.media('set', this.$id, this.$offset, this.$mode === 'sequence' ? 1 : 0, this.$start, this.$end, regroup ? 1 : 0);
+      dom.player('set', this.$id, this.$offset, this.$mode === 'sequence' ? 1 : 0, this.$start, this.$end, regroup ? 1 : 0);
     }
     get updating() { return this.$busy; }
     get mode() { return this.$mode; }
@@ -95,7 +95,7 @@
       this.$mode = mode;
       this.$sync();
     }
-    get timestampOffset() { return this.$mode === 'sequence' && this.$parent ? dom.media('offset', this.$id) : this.$offset; }
+    get timestampOffset() { return this.$mode === 'sequence' && this.$parent ? dom.player('offset', this.$id) : this.$offset; }
     set timestampOffset(value) {
       value = Number(value);
       if (!Number.isFinite(value)) throw new TypeError('timestampOffset is not finite');
@@ -124,7 +124,7 @@
     }
     get buffered() {
       this.$alive();
-      return new TimeRanges(dom.media('buffered', this.$id, this.$parent.$state === 'ended' ? 1 : 0));
+      return new TimeRanges(dom.player('buffered', this.$id, this.$parent.$state === 'ended' ? 1 : 0));
     }
     // Runs `work` as the body of an update: updatestart, work, update, updateend.
     $update(work) {
@@ -148,11 +148,11 @@
       parent.$reopen();
       const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
       // The host takes the bytes now, so the page may reuse its buffer.
-      const out = dom.media('append', this.$id, bytes, element ? element.currentTime : 0);
+      const out = dom.player('append', this.$id, bytes, element ? element.currentTime : 0);
       if (out[0] === 2) throw domError('QuotaExceededError', 'the SourceBuffer is full');
       this.$update(() => {
         if (out[0] !== 0) {
-          dom.media('abort', this.$id);
+          dom.player('abort', this.$id);
           this.$sync();
           this.$done(['error', 'updateend']);
           parent.$end('decode');
@@ -172,7 +172,7 @@
         this.$done(['abort', 'updateend']);
       }
       this.$offset = this.timestampOffset;
-      dom.media('abort', this.$id);
+      dom.player('abort', this.$id);
       this.$start = 0;
       this.$end = Infinity;
       this.$sync();
@@ -187,7 +187,7 @@
       this.$parent.$reopen();
       this.$removing = true;
       this.$update(() => {
-        dom.media('remove', this.$id, start, end);
+        dom.player('remove', this.$id, start, end);
         this.$removing = false;
         this.$done(['update', 'updateend']);
         this.$parent.$changed();
@@ -199,7 +199,7 @@
       this.$idle();
       if (!parsed || !parsed.ok) throw domError('NotSupportedError', 'the type cannot be played');
       this.$parent.$reopen();
-      dom.media('type', this.$id, parsed.box);
+      dom.player('type', this.$id, parsed.box);
     }
   }
   nullHandlers(SourceBuffer, 'updatestart update updateend error abort');
@@ -245,7 +245,7 @@
       const parsed = parseType(type);
       if (!parsed || !parsed.ok) throw domError('NotSupportedError', 'the type cannot be played: ' + type);
       if (this.$state !== 'open') throw domError('InvalidStateError', 'the MediaSource is not open');
-      const id = dom.media('new', parsed.box);
+      const id = dom.player('new', parsed.box);
       if (!id) throw domError('QuotaExceededError', 'too many SourceBuffers');
       const buffer = new SourceBuffer();
       Object.assign(buffer, { $id: id, $parent: this, $busy: false, $task: 0, $mode: 'segments', $offset: 0,
@@ -271,7 +271,7 @@
     }
     $drop(buffer) {
       buffer.$parent = null;
-      dom.media('free', buffer.$id);
+      dom.player('free', buffer.$id);
     }
     endOfStream(error) {
       if (error !== undefined && error !== 'network' && error !== 'decode') throw new TypeError('invalid error');
@@ -316,7 +316,7 @@
       const ended = this.$state === 'ended' ? 1 : 0;
       let all = null;
       this.$list.filter((b) => b.$tracks).forEach((b) => {
-        const r = dom.media('buffered', b.$id, ended);
+        const r = dom.player('buffered', b.$id, ended);
         all = all ? intersect(all, r) : r;
       });
       return all || [];
@@ -400,14 +400,14 @@
   function ranges(el) {
     const m = state(el);
     if (m.source) return m.source.$ranges();
-    return m.own ? dom.media('buffered', m.own, 1) : [];
+    return m.own ? dom.player('buffered', m.own, 1) : [];
   }
   const complete = (m) => (m.source ? m.source.$state === 'ended' : true);
 
   // Whether nobody can see the picture: then it is not decoded.
   function unseen(el, m) {
     if (m.callbacks.length) return false;
-    if (dom.media('hidden')) return true;
+    if (dom.player('hidden')) return true;
     if (!el.isConnected) return false;
     if (now() - m.checked < 500) return m.unseen;
     m.checked = now();
@@ -445,7 +445,7 @@
   // Shows the picture of time `t`; whether more of it is due.
   function picture(el, m, t) {
     if (!m.buffer || (!m.seeking && unseen(el, m))) return { more: false, next: -1 };
-    const out = dom.media.call(el, 'frame', m.buffer, t, m.seeking ? 30 : 4);
+    const out = dom.player.call(el, 'frame', m.buffer, t, m.seeking ? 30 : 4);
     if (out[0] & 4) { el.$fail(3); return { more: false, next: -1 }; }
     if (out[0] & 1) {
       if (out[2] !== m.width || out[3] !== m.height) {
@@ -550,14 +550,14 @@
       source.$attach(el);
       return;
     }
-    m.own = dom.media('new', '');
+    m.own = dom.player('new', '');
     if (!m.own) return fail(el, 4);
     if (/^(blob|data):/i.test(url)) {
       const blob = web.local(url);
       if (!blob) return fail(el, 4);
       blob.arrayBuffer().then((data) => {
         if (m.token !== token) return;
-        const out = dom.media('append', m.own, new Uint8Array(data), 0);
+        const out = dom.player('append', m.own, new Uint8Array(data), 0);
         downloaded(el, m.own, out);
       }).catch(report);
       return;
@@ -591,9 +591,9 @@
         w.clearTimeout(m.timer);
         settle(m, domError('AbortError', 'a new load started'));
         if (m.network !== 0) fire(this, 'emptied');
-        dom.media.call(this, 'detach');
+        dom.player.call(this, 'detach');
         if (m.source) m.source.$detach();
-        if (m.own) dom.media('free', m.own);
+        if (m.own) dom.player('free', m.own);
         const time = clock(m);
         Object.assign(m, { ready: 0, network: 0, paused: true, running: false, time: 0, duration: NaN, width: 0,
           height: 0, buffer: 0, own: 0, source: null, error: null, seeking: false, ended: false, loaded: false,
@@ -649,7 +649,7 @@
       $metadata(buffer, tracks) {
         const m = state(this);
         const video = tracks.find((t) => t[0] === 1);
-        if (video && !dom.media('supported', video[1])) return fail(this, 4);
+        if (video && !dom.player('supported', video[1])) return fail(this, 4);
         m.buffer = buffer;
         if (m.ready) return;
         if (video) {
@@ -668,7 +668,7 @@
         m.seeking = true;
         setClock(m, time, false);
         if (m.ready > 1) m.ready = 1;
-        dom.media.call(this, 'seek');
+        dom.player.call(this, 'seek');
         fire(this, 'seeking');
         later(() => update(this));
       },
