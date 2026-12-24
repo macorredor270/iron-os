@@ -219,9 +219,17 @@ fn mark_subjects(new: &Document, node: NodeId, deps: &Deps, dirty: &mut [bool]) 
     if deps.anchor_any {
         return false;
     }
+    // Without building its names: this runs for every sibling up the tree.
     let anchor = |n: NodeId| {
-        new.element(n)
-            .is_some_and(|e| !own_names(e).is_disjoint(&deps.anchors))
+        new.element(n).is_some_and(|e| {
+            deps.anchors.iter().any(|(kind, name)| match *kind {
+                TAG => e.tag.eq_ignore_ascii_case(name),
+                CLASS => (e.attr("class").unwrap_or("").split_ascii_whitespace())
+                    .any(|c| c.eq_ignore_ascii_case(name)),
+                ID => e.id().is_some_and(|id| id.eq_ignore_ascii_case(name)),
+                _ => (e.attributes.iter()).any(|a| a.name.eq_ignore_ascii_case(name)),
+            })
+        })
     };
     let mut at = Some(node);
     while let Some(n) = at {
@@ -372,7 +380,7 @@ mod tests {
         let node = elements[random.below(elements.len())];
         let other = elements[random.below(elements.len())];
         let body = elements[0];
-        match random.below(8) {
+        match random.below(9) {
             0..=2 => {
                 let (name, value) = match random.below(6) {
                     0 => ("id", String::from(["x", "y"][random.below(2)])),
@@ -411,6 +419,15 @@ mod tests {
                 };
                 if node != body && !under(other) {
                     dom.insert(other, node);
+                }
+            }
+            // A twin takes its place, as regenerated widgets do.
+            7 if node != body && dom.children(node).is_empty() => {
+                if let (Some(parent), Some(e)) = (dom.parent(node), dom.element(node)) {
+                    let (tag, attributes) = (e.tag.clone(), e.attributes.clone());
+                    let twin = dom.append_element(parent, &tag, attributes);
+                    dom.insert_before(parent, twin, Some(node));
+                    dom.detach(node);
                 }
             }
             6 => {

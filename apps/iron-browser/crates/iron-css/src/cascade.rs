@@ -692,6 +692,7 @@ pub fn cascade_of(
 }
 
 /// Of `nodes`, where each comes after the one above it.
+#[allow(clippy::too_many_arguments)]
 fn cascade_nodes(
     doc: &Document,
     user_agent: &Stylesheet,
