@@ -3681,6 +3681,15 @@
   navigator.permissions = { query: function (what) {
     return Promise.resolve(Object.assign(Object.create(EventTarget.prototype), { name: what && what.name, state: 'denied', onchange: null }));
   } };
+  // Only what is true is claimed: decoding is in software.
+  navigator.mediaCapabilities = {
+    decodingInfo: function (config) {
+      var tracks = [config && config.video, config && config.audio].filter(Boolean);
+      if (!tracks.length) return Promise.reject(new TypeError('no audio or video configuration'));
+      var supported = tracks.every(function (t) { return w.MediaSource.isTypeSupported(t.contentType); });
+      return Promise.resolve({ supported: supported, smooth: supported, powerEfficient: false, configuration: config });
+    }
+  };
   navigator.storage = { estimate: function () { return Promise.resolve({ quota: 0, usage: 0 }); },
     persist: function () { return Promise.resolve(false); }, persisted: function () { return Promise.resolve(false); } };
   navigator.geolocation = {
