@@ -16,6 +16,7 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::JsError;
@@ -733,7 +734,8 @@ pub enum Object {
         proto: Rc<FunctionProto>,
         env: Option<Rc<ScopeEnv>>,
         /// The object a method was written in: where `super` starts.
-        home: Option<ObjId>,
+        /// Never object 0, and so two words narrower than an `Option<ObjId>`.
+        home: Option<NonZeroU32>,
         props: PlainObject,
     },
     /// A `Map`, `Set`, `WeakMap` or `WeakSet`, named by its prototype.
@@ -1192,7 +1194,7 @@ impl Heap {
                     }
                     Some(Object::Function { env, home, .. }) => {
                         envs.extend(env.clone());
-                        work.extend(*home);
+                        work.extend(home.map(NonZeroU32::get));
                     }
                     Some(Object::Collection {
                         kind: Proto::WeakMap | Proto::WeakSet,

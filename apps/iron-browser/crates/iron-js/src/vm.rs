@@ -17,6 +17,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::num::NonZeroU32;
 
 use crate::JsError;
 use crate::bytecode::{Chunk, Constant, LoopEnv, Op, PREFIXES};
@@ -2243,7 +2244,7 @@ impl Engine {
                 if let Value::Object(function) = function
                     && let Some(Object::Function { home, .. }) = self.heap.get_mut(function)
                 {
-                    *home = Some(object);
+                    *home = NonZeroU32::new(object);
                 }
                 let attr = Attr {
                     enumerable,
@@ -3315,7 +3316,7 @@ impl Engine {
         if !chunk.simple || proto.is_class || proto.rest.is_some() || proto.itself.is_some() {
             return Ok(None);
         }
-        let (chunk, parent, home) = (chunk.clone(), env.clone(), *home);
+        let (chunk, parent, home) = (chunk.clone(), env.clone(), home.map(NonZeroU32::get));
         let (arrow, strict) = (proto.is_arrow, proto.strict);
         // Sloppy code sees a primitive receiver wrapped, which `activate` does.
         if method
@@ -3426,7 +3427,7 @@ impl Engine {
         else {
             return Err(type_error("not a function"));
         };
-        let (mut proto, parent, home) = (proto.clone(), env.clone(), *home);
+        let (mut proto, parent, home) = (proto.clone(), env.clone(), home.map(NonZeroU32::get));
         if let Some(lazy) = &proto.lazy {
             let full = match lazy.compiled.get() {
                 Some(full) => full.clone(),
@@ -3624,7 +3625,7 @@ impl Engine {
         self.heap
             .define(class, "prototype", Value::Object(prototype), fixed);
         if let Some(Object::Function { home, .. }) = self.heap.get_mut(class) {
-            *home = Some(prototype);
+            *home = NonZeroU32::new(prototype);
         }
         Ok(())
     }
