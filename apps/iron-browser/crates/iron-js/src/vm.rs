@@ -27,6 +27,9 @@ use crate::value::{
     int32, loose_equals, strict_equals,
 };
 
+/// Most finished frames kept for the next calls.
+const SPARE_FRAMES: usize = 32;
+
 /// Resource limits of an [`Engine`].
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -351,6 +354,11 @@ pub struct Engine {
     ahead: u64,
     /// Empty stacks of finished calls, to save asking for memory in each one.
     stacks: Vec<Vec<Value>>,
+    /// Finished calls whose scope no closure kept, ready to be used again:
+    /// a call then asks for no memory beyond its arguments.
+    // Boxed as calls hand them out, so that reuse moves no frame.
+    #[allow(clippy::vec_box)]
+    spare: Vec<Box<Frame>>,
     /// Modules compiled and their source bytes. Kept here so no script can
     /// reset them.
     modules: (usize, usize),
@@ -412,6 +420,7 @@ impl Engine {
             held: None,
             ahead: 0,
             stacks: Vec::new(),
+            spare: Vec::new(),
             modules: (0, 0),
             modules_host: None,
             depth: 0,
@@ -2196,12 +2205,22 @@ impl Engine {
     /// What a call results in; its stack serves the next one.
     #[allow(clippy::boxed_local)] // Unboxing would copy the whole frame.
     fn finish(&mut self, mut frame: Box<Frame>, value: Value) -> Result<Value, Unwind> {
-        let mut stack = core::mem::take(&mut frame.stack);
-        if self.stacks.len() < 64 && stack.capacity() <= 256 {
-            stack.clear();
-            self.stacks.push(stack);
+        let result = frame.finish(value);
+        frame.construct = None;
+        // A closure or generator that still holds the scope keeps it.
+        if self.spare.len() < SPARE_FRAMES
+            && frame.stack.capacity() <= 256
+            && let Some(env) = Rc::get_mut(&mut frame.env)
+        {
+            env.release();
+            frame.stack.clear();
+            frame.handlers.clear();
+            frame.completions.clear();
+            frame.pending = None;
+            frame.delegate = None;
+            self.spare.push(frame);
         }
-        frame.finish(value)
+        result
     }
 
     fn complete(&mut self, mut frame: Box<Frame>) -> Result<Value, Unwind> {
@@ -2346,7 +2365,26 @@ impl Engine {
         };
         let (proto, parent, home) = (proto.clone(), env.clone(), *home);
         let chunk = proto.chunk.clone();
-        let env = ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots);
+        let mut spare = self.spare.pop();
+        if let Some(frame) = &mut spare {
+            match Rc::get_mut(&mut frame.env) {
+                Some(env) => env.reuse(chunk.n_locals, parent.clone(), &chunk.let_slots),
+                None => spare = None,
+            }
+        }
+        let mut frame = match spare {
+            Some(mut frame) => {
+                frame.chunk = chunk.clone();
+                frame.ip = 0;
+                frame.is_async = proto.is_async;
+                frame
+            }
+            None => {
+                let env = ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots);
+                Box::new(Frame::new(chunk.clone(), env, proto.is_async))
+            }
+        };
+        let env = &frame.env;
         env.home.set(home);
         let mut slot = 0;
         if !proto.is_arrow {
@@ -2380,8 +2418,9 @@ impl Engine {
         if let Some(itself) = proto.itself {
             env.set(itself, Value::Object(id));
         }
-        let mut frame = Box::new(Frame::new(chunk, env, proto.is_async));
-        frame.stack = self.stacks.pop().unwrap_or_default();
+        if frame.stack.capacity() == 0 {
+            frame.stack = self.stacks.pop().unwrap_or_default();
+        }
         Ok(frame)
     }
 

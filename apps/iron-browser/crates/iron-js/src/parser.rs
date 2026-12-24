@@ -418,6 +418,9 @@ impl Parser {
                     self.bump();
                     self.bump();
                     let body = self.parse_statement()?;
+                    if self.strict && matches!(body, Stmt::Function(_)) {
+                        return Err(self.error("a label cannot name a function in strict mode"));
+                    }
                     return Ok(Stmt::Labeled {
                         label: name,
                         body: Box::new(body),
@@ -790,7 +793,81 @@ impl Parser {
         self.loops += 1;
         let body = self.parse_statement();
         self.loops -= 1;
-        body
+        let body = body?;
+        let mut inner = &body;
+        while let Stmt::Labeled { body, .. } = inner {
+            inner = body;
+            if matches!(inner, Stmt::Function(_)) {
+                return Err(self.error("a loop body cannot be a function"));
+            }
+        }
+        Ok(body)
+    }
+
+    /// Words strict mode keeps, and the two names it will not bind.
+    fn check_name(&self, name: &str, binding: bool) -> Result<(), JsError> {
+        let reserved = matches!(
+            name,
+            "implements"
+                | "interface"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "static"
+                | "yield"
+                | "let"
+        ) || binding && matches!(name, "eval" | "arguments");
+        if self.strict && reserved {
+            return Err(self.error("this name is reserved in strict mode"));
+        }
+        Ok(())
+    }
+
+    /// `{ if }` is not a shorthand for anything.
+    fn check_shorthand(&self, name: &str) -> Result<(), JsError> {
+        let reserved = [
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "debugger",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "enum",
+            "export",
+            "extends",
+            "false",
+            "finally",
+            "for",
+            "function",
+            "if",
+            "import",
+            "in",
+            "instanceof",
+            "new",
+            "null",
+            "return",
+            "super",
+            "switch",
+            "this",
+            "throw",
+            "true",
+            "try",
+            "typeof",
+            "var",
+            "void",
+            "while",
+            "with",
+        ];
+        if reserved.contains(&name) {
+            return Err(self.error("a reserved word needs a `:`"));
+        }
+        self.check_name(name, false)
     }
 
     fn parse_for(&mut self) -> Result<Stmt, JsError> {
@@ -1249,6 +1326,7 @@ impl Parser {
         } else {
             return Err(self.error("a function declaration needs a name"));
         };
+        self.check_name(&name, true)?;
         let (params, body) = self.function_parts(is_generator, is_async)?;
         Ok(Function {
             span: self.span_from(start),
@@ -1272,6 +1350,9 @@ impl Parser {
         } else {
             None
         };
+        if let Some(name) = &name {
+            self.check_name(name, true)?;
+        }
         let (params, body) = self.function_parts(is_generator, is_async)?;
         Ok(Function {
             span: self.span_from(start),
@@ -1438,6 +1519,7 @@ impl Parser {
     fn parse_binding_target(&mut self) -> Result<Pattern, JsError> {
         match self.current_kind() {
             TokenKind::Ident(name) => {
+                self.check_name(&name, true)?;
                 self.bump();
                 Ok(Pattern::Ident(name))
             }
@@ -1490,6 +1572,7 @@ impl Parser {
                             } else {
                                 None
                             };
+                            self.check_shorthand(&name)?;
                             props.push(ObjectPatternProp::Shorthand { name, default });
                         } else {
                             return Err(self.error("expected `:` in object pattern"));
@@ -1880,6 +1963,7 @@ impl Parser {
             }
             TokenKind::Template { .. } => Ok(Expr::Template(self.parse_template()?)),
             TokenKind::Ident(name) => {
+                self.check_name(&name, false)?;
                 if self.field_value && name == "arguments" {
                     return Err(self.error("`arguments` in a field initialiser"));
                 }
@@ -2110,6 +2194,7 @@ impl Parser {
                             value,
                         });
                     } else {
+                        self.check_shorthand(&name)?;
                         props.push(ObjectProp::Shorthand(name));
                     }
                 } else {
@@ -2626,7 +2711,7 @@ impl Parser {
 }
 
 /// The names a pattern binds.
-fn bound(p: &Pattern, out: &mut Vec<String>) {
+pub(crate) fn bound(p: &Pattern, out: &mut Vec<String>) {
     match p {
         Pattern::Ident(name) => out.push(name.clone()),
         Pattern::Array(items) => items.iter().flatten().for_each(|p| bound(p, out)),
