@@ -122,3 +122,15 @@ fn more_lazy_sections_and_own_iterators() {
     );
     assert_eq!(out, "1,<big>a</big>,function,ff,7,1");
 }
+
+#[test]
+fn typed_elements_take_only_plain_definitions() {
+    let out = text(
+        "var a = new Uint8Array(2);
+         [Reflect.defineProperty(a, '0', {value: 7}), Reflect.defineProperty(a, '2', {value: 1}),
+          Reflect.defineProperty(a, '-0', {value: 1}),
+          Reflect.defineProperty(a, '1', {value: 1, writable: false}), a[0],
+          Map.groupBy([1, 2, 3], x => x % 2).get(1).join('')].join()",
+    );
+    assert_eq!(out, "true,false,false,false,7,13");
+}

@@ -119,35 +119,10 @@
     { resolved: Promise.resolve, rejected: Promise.reject });
 
   // ------------------------------------------------------------- collections
-  add(Map, {
-    groupBy(items, callback) {
-      var groups = new Map(), index = 0;
-      for (var item of items) groups.getOrInsert(callback(item, index++), []).push(item);
-      return groups;
-    },
-  });
-  [Map, WeakMap].forEach(function (kind) {
-    add(kind.prototype, {
-      getOrInsert(key, value) {
-        if (!this.has(key)) this.set(key, value);
-        return this.get(key);
-      },
-      getOrInsertComputed(key, callback) {
-        if (!this.has(key)) this.set(key, callback(key));
-        return this.get(key);
-      },
-    });
-  });
-  add(Object, {
-    groupBy(items, callback) {
-      var groups = Object.create(null), index = 0;
-      for (var item of items) {
-        var key = callback(item, index++);
-        (groups[key] || (groups[key] = [])).push(item);
-      }
-      return groups;
-    },
-  });
+  lazily(8, [[Map, ['groupBy']], [Map.prototype, ['getOrInsert', 'getOrInsertComputed']],
+    [WeakMap.prototype, ['getOrInsert', 'getOrInsertComputed']], [Object, ['groupBy']],
+    [Array, ['fromAsync']]], {});
+
   // The set operations, over `GetSetRecord` and the real methods of `Set`.
   lazily(1, [[Set.prototype, ['union', 'intersection', 'difference', 'symmetricDifference',
     'isSubsetOf', 'isSupersetOf', 'isDisjointFrom']]], {
@@ -156,23 +131,6 @@
     nextOf: Object.getPrototypeOf(new Set().values()).next,
     sizeOf: Object.getOwnPropertyDescriptor(Set.prototype, 'size'),
   });
-  add(Array, {
-    async fromAsync(items, callback, self) {
-      var out = [], index = 0;
-      if (items[Symbol.asyncIterator] || items[Symbol.iterator]) {
-        for await (var item of items) {
-          out.push(callback ? await callback.call(self, item, index++) : item);
-        }
-      } else {
-        for (; index < items.length; index++) {
-          var value = await items[index];
-          out.push(callback ? await callback.call(self, value, index) : value);
-        }
-      }
-      return out;
-    },
-  });
-
   // --------------------------------------------------------------- iterators
   function Iterator() {
     if (new.target === undefined || new.target === Iterator) {

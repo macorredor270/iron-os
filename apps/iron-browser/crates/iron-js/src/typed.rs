@@ -912,6 +912,43 @@ pub(crate) fn field<const F: usize>(
     }
 }
 
+/// `[[DefineOwnProperty]]` for a key that reads as a number: it names an
+/// element or nothing. `None` for every other key and object.
+pub(crate) fn define_element(
+    e: &mut Engine,
+    id: ObjId,
+    key: &str,
+    allowed: bool,
+    value: Option<&Value>,
+) -> Result<Option<bool>, JsError> {
+    let Some(Object::Typed(view)) = e.heap().get(id) else {
+        return Ok(None);
+    };
+    let kind = view.kind;
+    let number = Value::str(key).to_number(e.heap())?;
+    let canonical = key == "-0" || Value::Number(number).to_js_string(e.heap()) == key;
+    if kind == Kind::View || !canonical {
+        return Ok(None);
+    }
+    let target = Value::Object(id);
+    let inside = |e: &Engine| {
+        let view = attached_view(e, &target).ok()?;
+        let index = crate::value::array_index(key).filter(|index| *index < view.len)?;
+        Some((view, index))
+    };
+    if inside(e).is_none() || !allowed {
+        return Ok(Some(false));
+    }
+    if let Some(value) = value {
+        let value = element(e, kind, value)?;
+        // The conversion ran page code: look again.
+        if let Some((view, index)) = inside(e) {
+            view.set(index, &value, e.heap())?;
+        }
+    }
+    Ok(Some(true))
+}
+
 /// A fresh array of the same kind with the same elements.
 fn duplicate(e: &mut Engine, view: &Typed) -> Result<Value, JsError> {
     let size = view.kind.size();
