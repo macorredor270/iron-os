@@ -461,6 +461,15 @@ fn a_measured_box_holds_the_floats_of_its_children() {
     assert_eq!(body(&l).children[0].content.h, 50);
 }
 
+#[test]
+fn a_line_holding_an_empty_box_has_the_height_of_its_text() {
+    let l = run(
+        "<body style=margin:0><div><i style=display:inline-block></i></div></body>",
+        100,
+    );
+    assert!(body(&l).children[0].content.h > 0);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
