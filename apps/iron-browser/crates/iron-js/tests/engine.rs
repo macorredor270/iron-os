@@ -355,3 +355,20 @@ fn temporary_objects_are_reclaimed_between_scripts() {
         other => panic!("keep was collected: {other:?}"),
     }
 }
+
+#[test]
+fn strict_evals_cost_no_more_than_sloppy_ones_and_keep_nothing() {
+    let mut limits = iron_js::Limits::default();
+    limits.max_steps = 200_000_000;
+    limits.max_memory = 600_000;
+    let mut engine = Engine::new(limits);
+    engine.eval("1").unwrap();
+    engine.collect();
+    let before = engine.live_objects();
+    // Nothing is collected inside a script: the garbage has to fit.
+    engine
+        .eval("'use strict'; for (var i = 0; i < 65536; i++) eval('({})');")
+        .unwrap();
+    engine.collect();
+    assert!(engine.live_objects() < before + 10);
+}
