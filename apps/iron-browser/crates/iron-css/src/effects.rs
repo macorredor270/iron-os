@@ -167,7 +167,7 @@ pub(crate) fn parse_rotate(value: &str) -> Option<[i32; 4]> {
 }
 
 /// `filter` and `backdrop-filter`; `None` when a function is unknown.
-pub(crate) fn parse_filters(value: &str, em: i32) -> Option<Vec<Filter>> {
+pub fn parse_filters(value: &str, em: i32) -> Option<Vec<Filter>> {
     let mut filters = Vec::new();
     if value.eq_ignore_ascii_case("none") {
         return Some(filters);
