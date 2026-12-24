@@ -1829,6 +1829,9 @@ impl Engine {
             return Ok(());
         }
         let global = self.global_object;
+        if self.heap.overwrite(global, name, &value) {
+            return Ok(());
+        }
         let done = self.set_property(&Value::Object(global), name, value.clone())?;
         // `var parent = …`: a page's own variable hides what only reads.
         if !done && matches!(self.heap.find(global, name), Some((_, Slot::Accessor(_)))) {
