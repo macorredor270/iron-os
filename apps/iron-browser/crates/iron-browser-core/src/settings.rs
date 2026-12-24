@@ -167,18 +167,23 @@ pub fn home_page(places: &Places) -> String {
             escape_html(name)
         ));
     }
+    if places.settings.shortcuts.len() < MAX_SHORTCUTS {
+        tiles.push_str(&format!(
+            "<a class=add href='{PAGE}#accesos'><span>+</span>Añadir</a>"
+        ));
+    }
     let mut recent = String::new();
     for (url, title) in places.visited.iter().rev().take(5) {
         let title = if title.is_empty() { url } else { title };
         recent.push_str(&format!(
-            "<li><a href='{}'>{} <small>{}</small></a></li>",
+            "<a href='{}'>{} <small>{}</small></a>",
             attribute(url),
             escape_html(title),
             escape_html(url)
         ));
     }
     if !recent.is_empty() {
-        recent = format!("<h2>Visitado hace poco</h2><ul class=files>{recent}</ul>");
+        recent = format!("<div class=head><b>Recientes</b></div><div class=recent>{recent}</div>");
     }
     internal_page(
         "Inicio",
@@ -191,26 +196,22 @@ pub fn home_page(places: &Places) -> String {
              <circle cx=10 cy=10 r=7 fill=none stroke='#8b909a' stroke-width=2.5/>\
              <path d='M15 15 L22 22' stroke='#8b909a' stroke-width=3/></svg>\
              <input name=q size=40 placeholder='Busca en la web'> <input type=submit value=Buscar></form>\
-             <div class=sites>{tiles}</div>\
-             <p class=foot><a href='{PAGE}'>Editar accesos y ajustes</a></p>{recent}\
-             <p class=foot><a href='iron://marcadores'>Marcadores</a> · \
-             <a href='iron://historial'>Historial</a> · <a href='iron://demo'>Demostración</a> · \
-             <a href='iron://ayuda'>Ayuda</a> · versión {}</p></body>",
-            crate::VERSION
+             <div class=head><b>Accesos</b><a href='{PAGE}#accesos'>Editar</a></div>\
+             <div class=sites>{tiles}</div>{recent}</body>"
         ),
     )
 }
 
 /// One row of choices, the current one marked.
 fn choices(key: &str, options: &[(String, String)], current: &str) -> String {
-    let mut out = String::from("<p class=choices>");
+    let mut out = String::from("<span class=seg>");
     for (value, name) in options {
         let class = if value == current { " class=on" } else { "" };
         out.push_str(&format!(
             "<a{class} href='{PAGE}?{key}={value}'>{name}</a> "
         ));
     }
-    out.push_str("</p>");
+    out.push_str("</span>");
     out
 }
 
@@ -218,6 +219,21 @@ fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
     list.iter()
         .map(|&(a, b)| (String::from(a), String::from(b)))
         .collect()
+}
+
+/// A label and what it does at the left, its control at the right.
+fn row(name: &str, about: &str, control: &str) -> String {
+    format!("<div class=row><div><b>{name}</b><small>{about}</small></div>{control}</div>")
+}
+
+/// A yes-or-no setting.
+fn switch(key: &str, on: bool) -> String {
+    let (class, next) = if on {
+        ("switch on", "off")
+    } else {
+        ("switch", "on")
+    };
+    format!("<a class='{class}' href='{PAGE}?{key}={next}'><i></i></a>")
 }
 
 /// `cookies`: the loader has a cookie jar it can empty.
@@ -231,51 +247,89 @@ pub fn page(places: &Places, cookies: bool) -> String {
         .collect();
     let mut shortcuts = String::new();
     for (i, (name, url)) in s.shortcuts.iter().enumerate() {
-        shortcuts.push_str(&format!(
-            "<li><a href='{PAGE}?remove={i}'>{} <small>{} · Quitar</small></a></li>",
-            escape_html(name),
-            escape_html(url)
-        ));
+        let remove = format!(
+            "<a class=remove title=Quitar href='{PAGE}?remove={i}'>\
+             <svg width=14 height=14 viewBox='0 0 24 24'><path d='M5 5 L19 19 M19 5 L5 19' \
+             fill='none' stroke='#8b909a' stroke-width=2.5/></svg></a>"
+        );
+        shortcuts.push_str(&row(&escape_html(name), &escape_html(url), &remove));
     }
     let home = if s.home == HOME { "" } else { &s.home };
-    let cookies = if cookies {
-        format!("<a href='{PAGE}?clear=cookies'>Borrar las cookies</a>")
-    } else {
-        String::new()
-    };
-    let body = format!(
-        "<body><h1>Ajustes</h1>\
-         <h2>Tema</h2>{}\
-         <h2>Buscador</h2>{}\
-         <h2>Tamaño de página en pestañas nuevas</h2>{}\
-         <h2>Página principal</h2>\
-         <form class=field action='{PAGE}'><input name=home size=36 value='{}' \
-         placeholder='Vacío: inicio de IRON'> <input type=submit value=Guardar></form>\
-         <p>Al abrir el navegador</p>{}\
-         <h2>Accesos del inicio</h2><ul class=files>{shortcuts}</ul>\
-         <form class=field action='{PAGE}'><input name=name size=14 placeholder=Nombre> \
-         <input name=url size=26 placeholder='Dirección'> <input type=submit value=Añadir></form>\
-         <h2>Privacidad</h2><p>Guardar historial</p>{}\
-         <p class=choices><a href='{PAGE}?clear=history'>Borrar el historial</a> {cookies}</p>\
-         <p><a href='{HOME}'>Volver al inicio</a></p></body>",
-        choices(
+    let home = format!(
+        "<form class=field action='{PAGE}'><input name=home size=22 value='{}' \
+         placeholder='Inicio de IRON'> <input type=submit value=Guardar></form>",
+        attribute(home)
+    );
+    let button =
+        |query: &str, name: &str| format!("<a class=button href='{PAGE}?clear={query}'>{name}</a>");
+    let mut privacy = row(
+        "Guardar historial",
+        "Las páginas visitadas, mientras el navegador está abierto.",
+        &switch("history", s.keep_history),
+    );
+    privacy.push_str(&row(
+        "Historial",
+        "Olvida las páginas visitadas y las pestañas cerradas.",
+        &button("history", "Borrar"),
+    ));
+    if cookies {
+        privacy.push_str(&row(
+            "Cookies",
+            "Cierra las sesiones abiertas en los sitios.",
+            &button("cookies", "Borrar"),
+        ));
+    }
+    let look = row(
+        "Tema",
+        "Colores del navegador y de sus páginas.",
+        &choices(
             "theme",
             &pairs(&[("dark", "Oscuro"), ("light", "Claro")]),
-            theme
+            theme,
         ),
-        choices("engine", &pairs(&engines), ENGINES[s.engine].0),
-        choices("zoom", &zooms, &format!("{}", s.zoom)),
-        attribute(home),
-        choices(
-            "start",
-            &pairs(&[("iron", "Inicio de IRON"), ("home", "Mi página principal")]),
-            if s.start_home { "home" } else { "iron" }
-        ),
-        choices(
-            "history",
-            &pairs(&[("on", "Sí"), ("off", "No")]),
-            if s.keep_history { "on" } else { "off" }
-        ),
+    ) + &row(
+        "Tamaño de página",
+        "Para las pestañas nuevas.",
+        &choices("zoom", &zooms, &format!("{}", s.zoom)),
+    );
+    let search = row(
+        "Buscador",
+        "Para lo que se escribe en la barra de direcciones.",
+        &choices("engine", &pairs(&engines), ENGINES[s.engine].0),
+    );
+    let start = row("Página principal", "La del botón de inicio.", &home)
+        + &row(
+            "Al abrir el navegador",
+            "Qué se muestra primero.",
+            &choices(
+                "start",
+                &pairs(&[("iron", "Inicio de IRON"), ("home", "Mi página")]),
+                if s.start_home { "home" } else { "iron" },
+            ),
+        );
+    let add = format!(
+        "<form class='field add' action='{PAGE}'><input name=name size=14 placeholder=Nombre> \
+         <input name=url size=24 placeholder='Dirección'> <input type=submit value=Añadir></form>"
+    );
+    let sections = [
+        ("aspecto", "Aspecto", look),
+        ("busqueda", "Búsqueda", search),
+        ("inicio", "Inicio", start),
+        ("accesos", "Accesos", shortcuts + &add),
+        ("privacidad", "Privacidad", privacy),
+    ];
+    let mut nav = String::new();
+    let mut cards = String::new();
+    for (id, name, rows) in sections {
+        nav.push_str(&format!("<a href='#{id}'>{name}</a> "));
+        cards.push_str(&format!(
+            "<h2 id={id}>{name}</h2><div class=card>{rows}</div>"
+        ));
+    }
+    let body = format!(
+        "<body class=settings><h1>Ajustes</h1><div class=layout><nav>{nav}</nav>\
+         <main>{cards}<p class=version>IRON Browser {}</p></main></div></body>",
+        crate::VERSION
     );
     internal_page("Ajustes", &body)
 }

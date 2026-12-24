@@ -209,7 +209,7 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
     let mut buttons = 0u8;
     loop {
         // Timers and sockets of the page, as in the text browser.
-        let tick = gui.browser.tick(loader);
+        let tick = gui.tick(loader);
         let busy = tick.redrawn;
         if busy {
             screen.show(&mut gui, &mut canvas);

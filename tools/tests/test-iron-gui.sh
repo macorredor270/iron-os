@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # B7 graphical browser test: boots IRON OS in QEMU on each architecture with
 # a display adapter and a mouse, runs `iron-browser --window`, moves the
-# QEMU mouse onto the "Página de demostración" link of the start page and
+# QEMU mouse onto the "Editar" link of the start page and
 # clicks it, then presses `b` (back) and `q` on the emulated keyboard, using
 # the QEMU monitor for input and screenshots (screendump).
 #
@@ -57,10 +57,10 @@ run_case() {
         printf 'iron-browser --window\r'
         sleep 12
         monitor "$sock" "screendump $dir/start.ppm"
-        # To the start page link at (416, 456), which a test in gui.rs also
-        # clicks: the pointer starts at (512, 384) and each move counts double.
-        for _ in 1 2 3 4 5 6 7 8; do monitor "$sock" "mouse_move -6 4"; done
-        monitor "$sock" "mouse_move 0 4"
+        # To the "Editar" link of the start page at (846, 354), which a test in
+        # gui.rs also clicks: the pointer starts at (512, 384) and each move counts double.
+        for _ in 1 2 3 4 5 6 7 8; do monitor "$sock" "mouse_move 20 -2"; done
+        monitor "$sock" "mouse_move 7 1"
         sleep 2
         monitor "$sock" "screendump $dir/hover.ppm"
         monitor "$sock" "mouse_button 1"

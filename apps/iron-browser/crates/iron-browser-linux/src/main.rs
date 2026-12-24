@@ -437,7 +437,17 @@ impl Loader for LinuxLoader {
         let saved = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&new, text))
+            .and_then(|()| {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = std::fs::remove_file(&new);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&new)?
+                    .write_all(text.as_bytes())
+            })
             .and_then(|()| std::fs::rename(&new, &path));
         if let Err(e) = saved {
             eprintln!("iron-browser: {}: {e}", path.display());
@@ -517,12 +527,13 @@ impl Loader for LinuxLoader {
     }
 
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
+        let id = id ^ self.scope;
         let parsed = match self.prepare(url) {
             Ok(parsed) => parsed,
             Err(e) => return Some(Err(e)),
         };
         let client = self.client.get_or_insert_with(net::client);
-        self.fetches.start(client, id ^ self.scope, parsed, None);
+        self.fetches.start(client, id, parsed, None);
         None
     }
 
@@ -532,6 +543,7 @@ impl Loader for LinuxLoader {
         url: &str,
         post: &browser::Post,
     ) -> Option<Result<browser::Fetched, String>> {
+        let id = id ^ self.scope;
         let parsed = match self.prepare(url) {
             Ok(parsed) => parsed,
             Err(e) => return Some(Err(e)),
@@ -543,12 +555,12 @@ impl Loader for LinuxLoader {
             post.body.clone(),
             post.headers.clone(),
         );
-        self.fetches
-            .start(client, id ^ self.scope, parsed, Some(post));
+        self.fetches.start(client, id, parsed, Some(post));
         None
     }
 
     fn poll_fetch(&mut self, id: u32) -> Option<Result<browser::Fetched, String>> {
+        let id = id ^ self.scope;
         let client = self.client.as_mut()?;
         Some(
             self.fetches
@@ -601,6 +613,7 @@ impl Loader for LinuxLoader {
         url: &str,
         protocols: &[&str],
     ) -> Result<(), String> {
+        let id = id ^ self.scope;
         const MAX_SOCKETS: usize = 16;
         if self.sockets.len() >= MAX_SOCKETS {
             return Err(String::from("demasiados WebSocket abiertos"));
@@ -612,6 +625,7 @@ impl Loader for LinuxLoader {
     }
 
     fn websocket_send(&mut self, id: u32, text: &str) {
+        let id = id ^ self.scope;
         if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
             // A full queue drops the message.
             let _ = socket.send(false, text.as_bytes());
@@ -619,12 +633,14 @@ impl Loader for LinuxLoader {
     }
 
     fn websocket_send_binary(&mut self, id: u32, data: &[u8]) {
+        let id = id ^ self.scope;
         if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
             let _ = socket.send(true, data);
         }
     }
 
     fn websocket_close(&mut self, id: u32, code: u16) {
+        let id = id ^ self.scope;
         if let Some(client) = &mut self.client
             && let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id)
         {
@@ -633,6 +649,7 @@ impl Loader for LinuxLoader {
     }
 
     fn websocket_poll(&mut self, id: u32) -> (u8, String, Vec<Event>) {
+        let id = id ^ self.scope;
         let found = self.sockets.iter().position(|s| s.0 == id);
         let (Some(i), Some(client)) = (found, &mut self.client) else {
             return (CLOSED, String::new(), Vec::new());
@@ -808,7 +825,7 @@ fn run_window(target: &str) -> ExitCode {
     'events: loop {
         // Wait for one event, then take every event already queued (mouse
         // motion comes in bursts) before drawing once.
-        let tick = gui.browser.tick(&mut loader);
+        let tick = gui.tick(&mut loader);
         let busy = tick.redrawn;
         let mut force = busy;
         let input =
