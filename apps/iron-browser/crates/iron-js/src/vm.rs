@@ -2147,15 +2147,27 @@ impl Engine {
                 let Value::Object(iterator) = frame.env.get(slot) else {
                     return Err(broken("no iterator"));
                 };
-                match self.iterator_next(iterator)? {
-                    Some(value) => frame.push(value),
-                    None => frame.ip = jump_target(frame.ip, offset)?,
+                match self.iterator_next(iterator) {
+                    Ok(Some(value)) => frame.push(value),
+                    Ok(None) => frame.ip = jump_target(frame.ip, offset)?,
+                    Err(error) => {
+                        // An iterator whose `next` throws is not returned.
+                        self.finish_iterator(iterator);
+                        return Err(error);
+                    }
                 }
             }
             Op::IterClose(hops, slot) => {
                 if let Value::Object(iterator) = frame.slot(hops, slot) {
                     self.iterator_close(iterator)?;
                 }
+            }
+            Op::IterAbort(slot) => {
+                let thrown = frame.pop();
+                if let Value::Object(iterator) = frame.env.get(slot) {
+                    let _ = self.iterator_close(iterator);
+                }
+                return Err(Unwind::Throw(thrown));
             }
             Op::IterTake(count) => {
                 let source = frame.pop();
@@ -2502,7 +2514,8 @@ impl Engine {
         if key == "prototype" {
             self.ensure_prototype(id);
         }
-        match self.heap.find(id, key) {
+        let found = self.heap.lookup(id, key);
+        match found.unwrap_or_else(|| self.heap.find(id, key)) {
             Some((_, Slot::Data(value))) => Ok(value),
             Some((_, Slot::Accessor(Some(getter)))) => {
                 self.call_value(getter, receiver.clone(), Vec::new())
@@ -3755,6 +3768,12 @@ impl Engine {
     }
 
     /// Tells an iteration that nobody will ask for more.
+    fn finish_iterator(&mut self, id: ObjId) {
+        if let Some(Object::Iterator(state)) = self.heap.get_mut(id) {
+            *state = IterState::Done;
+        }
+    }
+
     fn iterator_close(&mut self, id: ObjId) -> Result<(), Unwind> {
         let iterator = match self.heap.get(id) {
             Some(Object::Iterator(IterState::Generator(generator))) => {
@@ -3764,6 +3783,8 @@ impl Engine {
             Some(Object::Iterator(IterState::Object(iterator, _))) => iterator.clone(),
             _ => return Ok(()),
         };
+        // Once: a `return()` that throws must not be called again.
+        self.finish_iterator(id);
         self.close(&iterator)
     }
 
@@ -3797,6 +3818,34 @@ impl Engine {
     /// `iterate` for built-ins, which report a `JsError`.
     pub(crate) fn iterate_values(&mut self, source: &Value) -> Result<Vec<Value>, JsError> {
         self.iterate(source).map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// Hands each value of `source` to `each` as it comes; an error there
+    /// closes the iterator, so an endless one is left too.
+    pub(crate) fn each_value(
+        &mut self,
+        source: &Value,
+        mut each: impl FnMut(&mut Engine, Value) -> Result<(), JsError>,
+    ) -> Result<(), JsError> {
+        let iterator = self.make_iter(source).map_err(|u| self.js_error(u))?;
+        // Reachable while `each` runs page code.
+        self.pin(Value::Object(iterator));
+        let pinned = self.pinned.len();
+        let done = loop {
+            let step = self.count().and_then(|()| self.iterator_next(iterator));
+            let value = match step {
+                Ok(Some(value)) => value,
+                Ok(None) => break Ok(()),
+                Err(unwind) => break Err(self.js_error(unwind)),
+            };
+            if let Err(error) = each(self, value) {
+                // The first error is the one reported.
+                let _ = self.iterator_close(iterator);
+                break Err(error);
+            }
+        };
+        self.pinned.remove(pinned - 1);
+        done
     }
 
     /// An iterator over `items`, as `values()` and the like return.
@@ -4088,7 +4137,8 @@ impl Engine {
         let regex = self.compiled_regex(pattern, flags)?;
         let id = self.heap.alloc(Object::RegExp {
             regex,
-            last_index: 0,
+            last_index: Value::Number(0.0),
+            fixed: false,
         });
         Ok(Value::Object(id))
     }

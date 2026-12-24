@@ -2031,6 +2031,26 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_of_the_same_origin_has_the_natives_and_another_has_nothing() {
+        let source = "<body><p id='a'></p><iframe id='own'></iframe>\
+            <iframe id='far' src='https://other.test/'></iframe>\
+            <iframe id='boxed' sandbox='allow-scripts'></iframe><script>\
+            var w=function(id){return document.getElementById(id).contentWindow};\
+            var o=w('own'),r=[o.Array===Array,o.JSON.stringify([1]),typeof o.fetch,typeof o.setTimeout,o.self===o];\
+            ['far','boxed'].forEach(function(id){var f=w(id);r.push(typeof f.Array,typeof f.document,typeof f.fetch,\
+              typeof f.postMessage,document.getElementById(id).contentDocument)});\
+            document.getElementById('a').textContent=r.join(' ');\
+            </script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "https://page.test/", View::default());
+        let far = " undefined undefined undefined function ";
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            format!("true [1] function function true{far}{far}")
+        );
+    }
+
+    #[test]
     fn pictures_compression_xpath_and_the_small_apis_work() {
         let source = "<body><ul id='u'><li class='x'>one</li><li>two</li><li class='x'>three</li></ul><p id='a'></p><script>\
             var r=[],a=document.getElementById('a');\

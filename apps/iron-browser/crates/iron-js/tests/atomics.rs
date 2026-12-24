@@ -211,3 +211,16 @@ fn typed_fields_follow_redefinitions() {
     );
     assert_eq!(out, "6,2,6,0,0,0,3,7,8,9");
 }
+
+#[test]
+fn collections_leave_an_endless_iterator_at_the_first_bad_entry() {
+    let out = text(
+        "var closed = 0;
+         var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false } }, return() { closed++; return {} } } } };
+         for (const make of [() => new Map(it), () => new WeakMap(it), () => new WeakSet(it), () => Object.fromEntries(it)]) {
+           try { make() } catch (e) { closed += 10 }
+         }
+         [closed, new Set([1, 1, 2]).size, Object.fromEntries(new Map([['a', 2]])).a].join()",
+    );
+    assert_eq!(out, "44,2,2");
+}

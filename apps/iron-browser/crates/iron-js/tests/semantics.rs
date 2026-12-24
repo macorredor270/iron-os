@@ -920,6 +920,18 @@ fn caches_follow_what_changes() {
             "var o={n:1}; for(var i=0;i<3;i++){o.n+=2; o.n++} var f=Object.freeze({n:1}); f.n+=1; [o.n,f.n].join()",
             "10,1",
         ),
+        (
+            "var A={get g(){return this.n}}, o=Object.create(Object.create(Object.create(Object.create(A)))); \
+             o.n=1; var r=[]; function f(){return [o.g, o.m].join(':')} r.push(f(),f()); \
+             A.m=2; r.push(f()); delete A.g; r.push(f()); Object.setPrototypeOf(o,null); r.push(f()); r.join()",
+            "1:,1:,1:2,:2,:",
+        ),
+        (
+            "function F(){} var r=[]; function f(){return [F.x, F.call === Math.max.call].join(':')} \
+             r.push(f(),f()); Function.prototype.x=1; r.push(f()); F.x=2; r.push(f()); \
+             delete F.x; delete Function.prototype.x; r.push(f()); r.join()",
+            ":true,:true,1:true,2:true,:true",
+        ),
     ]);
 }
 
