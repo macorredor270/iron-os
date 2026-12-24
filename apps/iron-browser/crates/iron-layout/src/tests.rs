@@ -1535,3 +1535,17 @@ fn a_paragraph_is_split_between_columns_unless_it_must_not() {
     let kept = pieces(&kept, 200);
     assert!(kept.iter().all(|p| p.0 < 100), "{kept:?}");
 }
+
+#[test]
+fn the_column_rule_has_longhands() {
+    use iron_css::BorderSide;
+    let html = "<div style=\"column-count: 2; column-rule-width: 2px; \
+                column-rule-style: dashed; column-rule-color: red\">a</div>";
+    fn first(b: &LayoutBox) -> Option<BorderSide> {
+        let own = (b.style.columns.0 == 2).then_some(b.style.column_rule);
+        own.or_else(|| b.children.iter().find_map(first))
+    }
+    let layout = run(html, 200);
+    let rule = first(layout.root.as_ref().unwrap()).unwrap();
+    assert_eq!((rule.width, rule.visible, rule.dash), (2, true, 3));
+}

@@ -619,6 +619,9 @@ pub(crate) const KNOWN: &[&str] = &[
     "column-count",
     "column-gap",
     "column-rule",
+    "column-rule-color",
+    "column-rule-style",
+    "column-rule-width",
     "column-span",
     "column-width",
     "columns",
@@ -1097,13 +1100,9 @@ fn set(
                 dash: 0,
             };
             for &word in &list {
-                if let Some(kind) = line_style(word) {
+                if line_style(word).is_some() {
                     rule.visible = true;
-                    rule.dash = match kind {
-                        LineStyle::Dashed => 1,
-                        LineStyle::Dotted => 2,
-                        _ => 0,
-                    };
+                    rule.dash = border_dash(word);
                 } else if let Some(color) = parse_color(word) {
                     rule.color = Some(color);
                 } else if let Some(px) = parse_length(word, em, false).and_then(|l| l.resolve(0)) {
@@ -1112,6 +1111,12 @@ fn set(
             }
             style.column_rule = rule;
         }
+        "column-rule-width" => style.column_rule.width = border_width(first, em)?,
+        "column-rule-style" => {
+            style.column_rule.visible = outline_style(first)?;
+            style.column_rule.dash = border_dash(first);
+        }
+        "column-rule-color" => style.column_rule.color = border_color(first)?,
         "line-clamp" | "-webkit-line-clamp" => {
             style.line_clamp = match first {
                 "none" => 0,
@@ -1462,7 +1467,9 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "column-count" | "column-width" | "columns" => copy!(columns),
         "column-span" => copy!(column_span),
         "break-inside" | "page-break-inside" | "-webkit-column-break-inside" => copy!(avoid_break),
-        "column-rule" => copy!(column_rule),
+        "column-rule" | "column-rule-width" | "column-rule-style" | "column-rule-color" => {
+            copy!(column_rule)
+        }
         "text-transform" => copy!(text_transform),
         "fill" => copy!(fill),
         "stroke" => copy!(stroke),

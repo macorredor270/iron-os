@@ -68,7 +68,7 @@ impl Painter<'_> {
         // The first shadow is the topmost, so it is painted last.
         for shadow in shadows.iter().rev() {
             // A blur is a few faint copies around the offset: nine at most.
-            let r = (shadow.blur / 2).min(MAX_SPREAD);
+            let r = ((shadow.blur + 1) / 2).min(MAX_SPREAD);
             let around: &[(i32, i32)] = if r == 0 { &[(0, 0)] } else { &AROUND };
             let mut color = shadow.color;
             if r > 0 {
@@ -76,8 +76,8 @@ impl Painter<'_> {
             }
             for &(across, down) in around {
                 list.push(DisplayItem::Text {
-                    x: f.rect.x + shadow.x + across * r,
-                    y: text.y + shadow.y + down * r,
+                    x: f.rect.x + shadow.x + (across * r + across.signum()) / 2,
+                    y: text.y + shadow.y + (down * r + down.signum()) / 2,
                     text: f.text.clone(),
                     color,
                     scale: f.style.scale,
@@ -813,7 +813,8 @@ fn push_ring(
     }
 }
 
-/// The `column-rule` in the middle of each gap between columns.
+/// The `column-rule` in the middle of each gap, between two columns that
+/// hold something, apart for what each spanning child parts.
 fn column_rules(list: &mut Vec<DisplayItem>, b: &LayoutBox) {
     let rule = b.style.column_rule;
     let wide = rule.used_width();
@@ -824,14 +825,42 @@ fn column_rules(list: &mut Vec<DisplayItem>, b: &LayoutBox) {
     let Some((count, column, gap)) = column_boxes(&b.style, area.w) else {
         return;
     };
+    // Where the columns' content was moved to, as `flow_columns` does.
+    let mut holder = b;
+    while holder.lines.is_empty()
+        && let [only] = holder.children.as_slice()
+        && !only.style.column_span
+    {
+        holder = only;
+    }
+    let pieces: Vec<(Rect, bool)> = match holder.children.is_empty() {
+        true => holder.lines.iter().map(|l| (l.rect, false)).collect(),
+        false => holder
+            .children
+            .iter()
+            .map(|c| (c.margin_box(), c.style.column_span))
+            .collect(),
+    };
     let color = rule.color.unwrap_or(b.style.color);
-    for i in 1..count.min(64) {
-        let side = Rect {
-            x: area.x + i * (column + gap) - (gap + wide) / 2,
-            w: wide,
-            ..area
+    let step = (column + gap).max(1);
+    for part in pieces.split(|p| p.1) {
+        let Some(top) = part.iter().map(|p| p.0.y).min() else {
+            continue;
         };
-        push_side(list, side, color, rule.dash, false);
+        let bottom = part.iter().map(|p| p.0.y + p.0.h).max().unwrap_or(top);
+        // Columns fill from the left, so the last one used says which rules.
+        let used = part.iter().map(|p| (p.0.x - area.x + gap / 2) / step).max();
+        for i in 1..=used.unwrap_or(0).min(count - 1).min(64) {
+            let side = Rect {
+                x: area.x + i * step - (gap + wide) / 2,
+                y: top,
+                w: wide,
+                h: bottom - top,
+            };
+            // shortcut: `push_side` draws dashes as wide as they are long
+            // times `dash`, the same as for borders.
+            push_side(list, side, color, rule.dash, false);
+        }
     }
 }
 
@@ -867,18 +896,20 @@ fn push_clip(list: &mut Vec<DisplayItem>, b: &LayoutBox) -> bool {
     true
 }
 
-/// The farthest a blurred text shadow spreads its copies.
-const MAX_SPREAD: i32 = 6;
+/// The farthest a blurred text shadow spreads its copies: farther than the
+/// strokes are thick, they show as copies.
+const MAX_SPREAD: i32 = 3;
+/// Where the copies go, in halves of the spread: the middle, then two rings.
 const AROUND: [(i32, i32); 9] = [
-    (-1, -1),
-    (0, -1),
-    (1, -1),
-    (-1, 0),
     (0, 0),
-    (1, 0),
-    (-1, 1),
-    (0, 1),
     (1, 1),
+    (-1, 1),
+    (1, -1),
+    (-1, -1),
+    (2, 0),
+    (-2, 0),
+    (0, 2),
+    (0, -2),
 ];
 
 /// Most dots or dashes one line decoration takes.
