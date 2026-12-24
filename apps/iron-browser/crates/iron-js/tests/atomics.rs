@@ -247,3 +247,14 @@ fn array_methods_box_the_receiver_and_from_async_builds_with_its_constructor() {
     );
     assert_eq!(out, "object,object,0,true,2,2");
 }
+
+#[test]
+fn typed_array_methods_refuse_a_data_view() {
+    let out = text(
+        "var v = new DataView(new ArrayBuffer(4)); var P = Object.getPrototypeOf(Int8Array.prototype);
+        [P.fill, P.join, P.reverse, P.set].map(function (m) {
+            try { m.call(v, []); return 'ran'; } catch (e) { return e.name; }
+        }).join() + ',' + v.getUint8(0)",
+    );
+    assert_eq!(out, "TypeError,TypeError,TypeError,TypeError,0");
+}

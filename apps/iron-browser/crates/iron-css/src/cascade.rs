@@ -391,7 +391,7 @@ fn applying<'a>(
 ) -> Vec<(Level, &'a Rule)> {
     let mut rules = Vec::new();
     for (level, sheet) in sheets {
-        for rule in &sheet.rules {
+        for rule in sheet.rules.iter() {
             // `@container` is asked for each element.
             let applies = rule
                 .conditions
