@@ -56,3 +56,32 @@ fn cached_reads_follow_every_change_of_the_chain() {
         assert_eq!(found, Value::str(""), "seed {seed}");
     }
 }
+
+/// The table is not cleared by a collection: an id handed out again has to
+/// fail the checks of what was cached for its last owner.
+#[test]
+fn cached_reads_survive_ids_being_freed_and_reused() {
+    let mut engine = Engine::new(Limits::default());
+    engine
+        .eval(
+            "var make = function (v, deep) {
+               var proto = { k: v }; if (deep) proto = Object.create(proto);
+               return Object.create(proto);
+             };
+             var read = function (o) { return [o.k, o.none].join(); };",
+        )
+        .unwrap();
+    let mut freed = 0;
+    for round in 0..50 {
+        let found = engine
+            .eval(&format!(
+                "var o = []; for (var i = 0; i < 40; i++) o.push(make('r{round}', i % 2));
+                 var bad = o.filter(function (x) {{ return read(x) !== 'r{round},'; }}).length;
+                 o = null; bad"
+            ))
+            .unwrap();
+        assert_eq!(found, Value::Number(0.0), "round {round}");
+        freed += engine.collect();
+    }
+    assert!(freed > 1000, "nothing was freed to be reused: {freed}");
+}
