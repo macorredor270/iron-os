@@ -167,6 +167,9 @@ pub enum Op {
     Bump(u16, i8, u8),
     /// Ends the iterator of a loop left early: `hops` environments up.
     IterClose(u16, u16),
+    /// A throw left the `for…of` whose iterator is in this slot: ends it and
+    /// throws on, whatever `return()` does.
+    IterAbort(u16),
     /// Read a global, `undefined` when there is none (`typeof x`).
     GetGlobalOrUndefined(u32),
     /// Like `SetProp`, but a read-only property is an error (strict mode).
@@ -391,6 +394,7 @@ impl Chunk {
                 | Op::SetOuter(_, slot)
                 | Op::IterClose(_, slot)
                 | Op::IterNext(slot, _)
+                | Op::IterAbort(slot)
                 | Op::ForInNext(slot, _) => keep(slot),
                 _ => {}
             }

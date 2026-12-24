@@ -1295,6 +1295,7 @@ impl Compiler {
         }
         let value = self.temporary();
 
+        let abort = of.then(|| self.guard_iterator());
         self.loops.push(LoopContext {
             label: self.pending_label.take(),
             breaks: Vec::new(),
@@ -1338,6 +1339,9 @@ impl Compiler {
         }
         let unreachable = self.chunk.emit_jump(Op::Jump(0));
         self.close_loop(unreachable, false)?;
+        if let Some(abort) = abort {
+            self.unguard_iterator(abort, iter);
+        }
         self.pop_scope();
         Ok(())
     }
@@ -1742,6 +1746,7 @@ impl Compiler {
         let iter = self.temporary();
         self.chunk.push(Op::SetLocal(iter));
         self.chunk.push(Op::Pop);
+        let abort = of.then(|| self.guard_iterator());
         self.loops.push(LoopContext {
             label: self.pending_label.take(),
             breaks: Vec::new(),
@@ -1785,6 +1790,9 @@ impl Compiler {
         }
         self.chunk.emit_loop(step);
         self.close_loop(done, false)?;
+        if let Some(abort) = abort {
+            self.unguard_iterator(abort, iter);
+        }
         self.pop_scope();
         Ok(())
     }
@@ -1927,8 +1935,26 @@ impl Compiler {
         }
     }
 
+    /// A handler around a `for…of`, so that a throw ends its iterator.
+    fn guard_iterator(&mut self) -> usize {
+        self.handler_depth += 1;
+        self.chunk.push(Op::PushHandler(0))
+    }
+
+    /// The end of the loop `guard_iterator` started, where `break` lands too.
+    fn unguard_iterator(&mut self, guard: usize, iter: u16) {
+        self.handler_depth -= 1;
+        self.chunk.push(Op::PopHandler);
+        let over = self.chunk.emit_jump(Op::Jump(0));
+        let target = self.chunk.len() as u32;
+        if let Op::PushHandler(operand) = &mut self.chunk.code[guard] {
+            *operand = target;
+        }
+        self.chunk.push(Op::IterAbort(iter));
+        self.chunk.patch_jump(over);
+    }
+
     /// Ends the iterators of the loops, from `from` inwards, a jump leaves.
-    // shortcut: an exception that leaves the loop does not end its iterator.
     fn close_iterators(&mut self, from: usize) {
         for (slot, layers) in self.loops[from..]
             .iter()
