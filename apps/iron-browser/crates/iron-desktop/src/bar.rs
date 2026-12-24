@@ -254,8 +254,11 @@ impl Desktop {
     }
 
     pub(crate) fn compose_bars(&mut self, clip: Rect) {
-        let bars: Vec<Rect> = self.bars().into_iter().map(|b| b.0).collect();
-        if !bars.iter().any(|&r| damage::intersect(r, clip).is_some()) {
+        let bars: Vec<(Rect, bool)> = self.bars().into_iter().map(|b| (b.0, b.1.top)).collect();
+        if !bars
+            .iter()
+            .any(|&(r, _)| damage::intersect(r, clip).is_some())
+        {
             return;
         }
         let items = self.bar_items();
@@ -263,8 +266,10 @@ impl Desktop {
         let focused = self.focused().map(|i| self.windows[i].id);
         let theme = &self.config.theme;
         let c = &mut self.frame;
-        for r in bars {
+        for (r, top) in bars {
             damage::fill(c, clip, r, theme.surface);
+            let y = if top { r.y + r.h - 1 } else { r.y };
+            damage::fill(c, clip, Rect { y, h: 1, ..r }, ui::edge(theme));
         }
         for (r, item, label) in items {
             if damage::intersect(item_reach(r), clip).is_none() {
@@ -278,36 +283,43 @@ impl Desktop {
             };
             let minimized =
                 task.is_some_and(|id| self.windows.iter().any(|w| w.id == id && w.minimized));
-            let fg = if active {
-                theme.background
-            } else if minimized {
-                theme.muted
-            } else {
-                theme.text
-            };
+            let fg = if minimized { theme.muted } else { theme.text };
             // One rounded item; in the taskbar it holds its two boxes too.
             let part = matches!(item, BarItem::Minimize(_) | BarItem::Close(_));
             let mut pill = r;
             if task.is_some() && taskbar.is_some_and(|t| contains(t, r.x, r.y)) {
                 pill.w += 2 * TASK_BOX;
             }
-            let hover = self.hover == Some(r);
-            if !part && (active || task.is_some() || hover) {
-                let fill = if active {
-                    theme.accent
-                } else {
-                    ui::blend(theme.surface, theme.text, if hover { 3 } else { 1 })
-                };
-                ui::round(c, pill, self.config.radius, fill, fill);
-            }
-            if part && hover {
-                let fill = ui::blend(theme.surface, theme.text, 4);
-                let fill = if active {
-                    ui::blend(theme.accent, theme.text, 8)
-                } else {
-                    fill
-                };
-                ui::round(c, r, GAP_S, fill, fill);
+            let state = match (active, self.hover == Some(r)) {
+                (true, _) => State::Selected,
+                (false, true) => State::Hover,
+                _ => State::Rest,
+            };
+            let radius = self.config.radius;
+            if part {
+                if self.hover == Some(r) {
+                    let fill = ui::blend(theme.surface, theme.text, 4);
+                    ui::round(c, r, GAP_S, fill, fill);
+                }
+            } else {
+                // Open windows keep a faint back at rest.
+                if task.is_some() && state == State::Rest {
+                    let fill = ui::blend(theme.surface, theme.text, 1);
+                    ui::round(c, pill, radius, fill, fill);
+                }
+                ui::back(c, pill, radius, theme, state);
+                // Running and active indicators.
+                if task.is_some() || active {
+                    let w = if active { GAP_L } else { GAP_S };
+                    let mark = Rect {
+                        x: pill.x + (pill.w - w) / 2,
+                        y: pill.y + pill.h - 3,
+                        w,
+                        h: 3,
+                    };
+                    let tint = if active { theme.accent } else { theme.muted };
+                    damage::fill(c, clip, mark, tint);
+                }
             }
             if item == BarItem::Menu {
                 let y = r.y + (r.h - logo::HEIGHT as i32) / 2;
@@ -338,7 +350,7 @@ impl Desktop {
         }
         let theme = &self.config.theme;
         let c = &mut self.frame;
-        ui::round(c, r, self.config.radius, theme.surface, theme.accent);
+        ui::card(c, r, self.config.radius, theme);
         let marks = [
             &icons::BROWSER,
             &icons::TERMINAL,
@@ -354,8 +366,7 @@ impl Desktop {
                 h: MENU_ROW,
             };
             if self.hover == Some(over) {
-                let fill = ui::blend(theme.surface, theme.text, 2);
-                ui::round(c, over, self.config.radius, fill, fill);
+                ui::row(c, over, self.config.radius, theme, State::Hover);
             }
             let top = y - GAP_S + (MENU_ROW - icons::SIZE) / 2;
             icons::draw(c, clip, icon, r.x + GAP_L, top, theme.accent);

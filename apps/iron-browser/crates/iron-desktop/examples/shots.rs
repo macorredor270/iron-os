@@ -194,12 +194,7 @@ fn cost(d: &mut Desktop, name: &str, n: u32, mut what: impl FnMut(&mut Desktop, 
     let start = std::time::Instant::now();
     for i in 0..n {
         what(d, i);
-        pixels += d
-            .frame()
-            .1
-            .iter()
-            .map(|r| (r.w * r.h) as u64)
-            .sum::<u64>();
+        pixels += d.frame().1.iter().map(|r| (r.w * r.h) as u64).sum::<u64>();
     }
     println!(
         "  {name}: {:.1} us, {} px",

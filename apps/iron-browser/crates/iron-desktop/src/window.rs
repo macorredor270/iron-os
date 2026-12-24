@@ -249,10 +249,9 @@ impl Window {
             }
             let chosen = self.cursor.is_some_and(|(_, at)| at == i);
             if chosen {
-                ui::round(c, row, cfg.radius, theme.accent, theme.accent);
+                ui::row(c, row, cfg.radius, theme, State::Selected);
             }
             let (color, bold) = match line.mark {
-                _ if chosen => (theme.background, false),
                 Mark::Title => (theme.text, true),
                 Mark::Heading => (theme.accent, true),
                 Mark::Help => (theme.muted, false),
@@ -261,8 +260,7 @@ impl Window {
             let mut x = left;
             if let Mark::Row(Some(icon)) = line.mark {
                 let y = row.y + (LIST_ROW - icons::SIZE) / 2;
-                let tint = if chosen { color } else { theme.accent };
-                icons::draw(c, inside, icon, x, y, tint);
+                icons::draw(c, inside, icon, x, y, theme.accent);
                 x += icons::SIZE + GAP_M;
             }
             // Values end at the right edge; labels get the rest.
@@ -286,7 +284,7 @@ impl Window {
                     w: GAP_L,
                     h: GAP_L,
                 };
-                let ring = if chosen { color } else { theme.muted };
+                let ring = if chosen { theme.text } else { theme.muted };
                 ui::round(c, at, GAP_S, swatch, ring);
             }
             ui::text(c, right - value_w, row.y, LIST_ROW, &value, color, false);

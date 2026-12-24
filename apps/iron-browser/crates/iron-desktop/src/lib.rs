@@ -42,7 +42,7 @@ use iron_layout::Color;
 use iron_paint::{Canvas, DisplayItem, logo};
 use popup::{Choice, Popup};
 use settings::Settings;
-use ui::{LIST_ROW, Line, Mark};
+use ui::{GAP_L, GAP_M, GAP_S, LIST_ROW, Line, Mark, State};
 use window::{Content, Window, content_rect, title_box, title_rect};
 
 pub use iron_layout::Rect;
@@ -85,10 +85,6 @@ const TASK_BOX: i32 = 22;
 const SWATCH_X: i32 = 112;
 /// Extra space above a settings heading.
 const HEADING_GAP: i32 = GAP_M;
-/// The spacing scale: every pad and gap is one of these.
-const GAP_S: i32 = 4;
-const GAP_M: i32 = 8;
-const GAP_L: i32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {

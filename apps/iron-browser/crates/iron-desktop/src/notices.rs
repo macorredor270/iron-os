@@ -37,7 +37,14 @@ impl Desktop {
                 h: NOTICE_H,
                 ..at
             };
-            ui::round(c, r, self.config.radius, theme.surface, theme.accent);
+            ui::card(c, r, self.config.radius, theme);
+            let mark = Rect {
+                x: r.x + GAP_M,
+                y: r.y + GAP_M,
+                w: 3,
+                h: r.h - 2 * GAP_M,
+            };
+            ui::round(c, mark, 2, theme.accent, theme.accent);
             let text = ui::fit(text, r.w - 2 * GAP_L, false);
             ui::text(c, r.x + GAP_L, r.y, r.h, &text, theme.text, false);
         }

@@ -97,13 +97,11 @@ impl Desktop {
         let (title, rows, selected) = popup.view();
         let theme = &self.config.theme;
         let c = &mut self.frame;
-        ui::round(c, r, self.config.radius, theme.surface, theme.accent);
+        ui::card(c, r, self.config.radius, theme);
         let x = r.x + GAP_L;
         ui::text(c, x, r.y + GAP_M, POPUP_ROW, &title, theme.text, true);
         for (i, (label, choice)) in rows.iter().enumerate() {
             let y = r.y + GAP_M + (i as i32 + 1) * POPUP_ROW;
-            let mut fg = theme.text;
-            let mut tint = theme.accent;
             if i == selected {
                 let line = Rect {
                     x: r.x + GAP_M,
@@ -111,8 +109,7 @@ impl Desktop {
                     w: r.w - GAP_L,
                     h: POPUP_ROW,
                 };
-                ui::round(c, line, self.config.radius, theme.accent, theme.accent);
-                (fg, tint) = (theme.background, theme.background);
+                ui::row(c, line, self.config.radius, theme, State::Selected);
             }
             let icon = match choice {
                 Choice::Browser => Some(&icons::BROWSER),
@@ -124,11 +121,18 @@ impl Desktop {
             };
             let mut at = x;
             if let Some(icon) = icon {
-                icons::draw(c, clip, icon, at, y + (POPUP_ROW - icons::SIZE) / 2, tint);
+                icons::draw(
+                    c,
+                    clip,
+                    icon,
+                    at,
+                    y + (POPUP_ROW - icons::SIZE) / 2,
+                    theme.accent,
+                );
                 at += icons::SIZE + GAP_M;
             }
             let label = ui::fit(label, r.x + r.w - GAP_L - at, false);
-            ui::text(c, at, y, POPUP_ROW, &label, fg, false);
+            ui::text(c, at, y, POPUP_ROW, &label, theme.text, false);
         }
     }
 }
