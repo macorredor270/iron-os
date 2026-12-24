@@ -162,3 +162,14 @@ fn holes_and_redefined_species() {
     );
     assert_eq!(out, "0:1,1:9,2:3,2,0");
 }
+
+#[test]
+fn sort_writes_elements_only_and_resolvers_take_one_argument() {
+    let out = text(
+        "var a = [3, 1, 2];
+         Object.defineProperty(a, 'length', { writable: false });
+         var n; new Promise(r => { n = r.length });
+         [a.sort().join(''), n].join()",
+    );
+    assert_eq!(out, "123,1");
+}
