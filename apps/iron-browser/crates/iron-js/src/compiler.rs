@@ -791,6 +791,12 @@ impl Compiler {
                 source.push_str(marker);
             }
         }
+        for scope in &self.scopes {
+            for name in scope.names.keys().filter(|name| name.starts_with("@@#")) {
+                // A "@@" key would be a symbol.
+                source.push_str(&alloc::format!("'@private{}':0,", &name[2..]));
+            }
+        }
         // Innermost first: that one takes the new names.
         let vars: Vec<&str> = self
             .scopes
@@ -811,7 +817,7 @@ impl Compiler {
             new_target: true,
             ..Default::default()
         };
-        let table = crate::parser::parse_eval(&source, context)?;
+        let table = crate::parser::parse_eval(&source, context, &|_| true)?;
         let index = self.chunk.string("$iron_eval");
         self.chunk.push(Op::GetGlobal(index));
         if let Some(Stmt::Expr(table)) = table.body.first() {
@@ -2801,7 +2807,10 @@ impl Compiler {
         if let PropKey::Ident(name) | PropKey::Str(name) = key {
             // A private method is called `#name`, without the key's prefix.
             let name = match name.strip_prefix("@@") {
-                Some(private) if private.starts_with('#') => private,
+                // Without what tells a shadowed name from the outer one.
+                Some(private) if private.starts_with('#') => {
+                    &private[..private[1..].find('#').map_or(private.len(), |i| i + 1)]
+                }
                 _ => name.as_str(),
             };
             self.pending_name = Some(match kind {
@@ -2849,8 +2858,23 @@ impl Compiler {
             is_generator: false,
             lazy: None,
         };
-        let fields: Vec<Stmt> = class
-            .members
+        // A computed field name is evaluated once, with the class, and kept
+        // in a local that the initialiser reads.
+        let mut members = class.members.clone();
+        let mut keys = Vec::new();
+        for (index, member) in members.iter_mut().enumerate() {
+            if let (MethodKind::Field | MethodKind::Static, PropKey::Computed(_)) =
+                (member.kind, &member.key)
+                && let FunctionBody::Block(body) = &mut member.function.body
+                && let Some(Stmt::Expr(Expr::Assign { target, .. })) = body.first_mut()
+                && let Expr::Member { property, .. } = &mut **target
+            {
+                let name = alloc::format!("@@key{index}");
+                *property = MemberProperty::Computed(Box::new(Expr::Ident(name.clone())));
+                keys.push((index, name));
+            }
+        }
+        let fields: Vec<Stmt> = members
             .iter()
             .filter(|member| member.kind == MethodKind::Field)
             .filter_map(|member| match &member.function.body {
@@ -2882,6 +2906,15 @@ impl Compiler {
         self.push_block();
         let own_slot = class.name.as_ref().map(|name| self.declare(name));
 
+        // A direct `eval` asks which private names it may use.
+        for member in &class.members {
+            if let PropKey::Ident(name) | PropKey::Str(name) = &member.key
+                && name.starts_with("@@#")
+            {
+                self.declare(name);
+            }
+        }
+
         let outer_fields =
             core::mem::replace(&mut self.has_fields, is_derived && !fields.is_empty());
         self.fields_first = !is_derived && !fields.is_empty();
@@ -2905,20 +2938,16 @@ impl Compiler {
         }
 
         let prototype = self.chunk.string("prototype");
-        if !fields.is_empty() {
-            self.chunk.push(Op::Dup);
-            self.chunk.push(Op::Const(prototype));
-            self.chunk.push(Op::GetProp);
-            self.next_field = true;
-            self.method(
-                MethodKind::Method,
-                &PropKey::Ident("$fields".into()),
-                &function(Vec::new(), fields),
-                false,
-            )?;
-            self.chunk.push(Op::Pop);
-        }
-        for member in &class.members {
+        for (index, member) in members.iter().enumerate() {
+            if let Some((_, name)) = keys.iter().find(|(at, _)| *at == index)
+                && let PropKey::Computed(expr) = &member.key
+            {
+                self.expression(expr)?;
+                self.chunk.push(Op::ToKey);
+                let slot = self.declare(name);
+                self.chunk.push(Op::SetLocal(slot));
+                self.chunk.push(Op::Pop);
+            }
             if matches!(
                 member.kind,
                 MethodKind::Constructor | MethodKind::Field | MethodKind::Static
@@ -2933,8 +2962,21 @@ impl Compiler {
             self.method(member.kind, &member.key, &member.function, false)?;
             self.chunk.push(Op::Pop);
         }
+        if !fields.is_empty() {
+            self.chunk.push(Op::Dup);
+            self.chunk.push(Op::Const(prototype));
+            self.chunk.push(Op::GetProp);
+            self.next_field = true;
+            self.method(
+                MethodKind::Method,
+                &PropKey::Ident("$fields".into()),
+                &function(Vec::new(), fields),
+                false,
+            )?;
+            self.chunk.push(Op::Pop);
+        }
         // Static fields and blocks run last, with the class as `this`.
-        for member in &class.members {
+        for member in &members {
             if member.kind == MethodKind::Static {
                 self.method(
                     MethodKind::Method,

@@ -78,6 +78,20 @@ pub(crate) fn install(engine: &mut Engine, target: ObjId, natives: &[(&str, Nati
     }
 }
 
+/// Where a name alone gives the wrong `length`.
+pub(crate) fn set_length(engine: &mut Engine, target: ObjId, names: &[&str], length: u8) {
+    let attr = Attr {
+        writable: false,
+        ..Attr::hidden()
+    };
+    let heap = engine.heap_mut();
+    for name in names {
+        if let Value::Object(method) = heap.get_property(target, name) {
+            heap.define(method, "length", Value::Number(length.into()), attr);
+        }
+    }
+}
+
 /// A property nobody can change.
 pub(crate) fn constant(engine: &mut Engine, target: ObjId, name: &str, value: Value) {
     let attr = Attr {
@@ -408,6 +422,10 @@ pub(crate) fn thenable_job(engine: &mut Engine, then: Value) -> Value {
         };
         let then = engine.heap().get_property(job, "$then");
         let id = make_promise(engine);
+        // Never seen by the page: its outcome is taken as it is.
+        engine
+            .heap_mut()
+            .set_hidden_property(id, "$plain", Value::Bool(true));
         run_executor(engine, id, then, argument(args, 0));
         Ok(Value::Object(id))
     }
@@ -454,10 +472,8 @@ fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let Some((id, state)) = promise_state(engine, &this) else {
         return fail("TypeError: Promise.prototype.then called on a value that is not a promise");
     };
+    let species = promise_species(engine, &this)?;
     let child = make_promise(engine);
-    if let Some(prototype) = engine.heap().prototype(id) {
-        engine.heap_mut().set_prototype(child, prototype);
-    }
     // Anything but a function counts as missing.
     let [fulfilled, rejected] = [0, 1].map(|index| match argument(args, index) {
         value if is_callable(engine, &value) => value,
@@ -474,7 +490,59 @@ fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     } else {
         engine.queue_microtask(fulfilled, value, Some(child), state, false);
     }
-    Ok(Value::Object(child))
+    let Some(species) = species else {
+        return Ok(Value::Object(child));
+    };
+    // Another constructor's promise follows the outcome of `child`.
+    let executor = engine.heap_mut().alloc_native("", capability_executor);
+    let attr = Attr {
+        writable: false,
+        ..Attr::hidden()
+    };
+    let heap = engine.heap_mut();
+    heap.define(executor, "length", Value::Number(2.0), attr);
+    for name in ["$resolve", "$reject"] {
+        heap.set_hidden_property(executor, name, Value::Undefined);
+    }
+    let made = engine
+        .construct(species, vec![Value::Object(executor)])
+        .map_err(|unwind| engine.js_error(unwind))?;
+    let [resolve, reject] =
+        ["$resolve", "$reject"].map(|name| engine.heap().get_property(executor, name));
+    if !is_callable(engine, &resolve) || !is_callable(engine, &reject) {
+        return fail("TypeError: the promise executor was given no functions");
+    }
+    let unseen = make_promise(engine);
+    register(engine, child, resolve, unseen, reject);
+    Ok(made)
+}
+
+fn capability_executor(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let Value::Object(own) = this else {
+        return fail("TypeError: not a promise executor");
+    };
+    for (index, name) in ["$resolve", "$reject"].into_iter().enumerate() {
+        if engine.heap().get_property(own, name) != Value::Undefined {
+            return fail("TypeError: the executor was already called");
+        }
+        let value = argument(args, index);
+        engine.heap_mut().set_hidden_property(own, name, value);
+    }
+    Ok(Value::Undefined)
+}
+
+/// `SpeciesConstructor(promise, %Promise%)`; `None` for %Promise% itself.
+fn promise_species(engine: &mut Engine, promise: &Value) -> Result<Option<Value>, JsError> {
+    let original = engine.heap().get_property(Proto::Promise.id(), "$Promise");
+    let constructor = engine.read(promise, "constructor")?;
+    if constructor == Value::Undefined || constructor == original {
+        return Ok(None);
+    }
+    if !engine.is_object(&constructor) {
+        return fail("TypeError: the promise's constructor is not an object");
+    }
+    let species = engine.read(&constructor, "@@species")?;
+    Ok((!species.is_nullish() && species != original).then_some(species))
 }
 
 fn promise_catch(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -871,6 +939,16 @@ pub fn install_stdlib(engine: &mut Engine) {
     crate::intl::install(engine);
     crate::temporal::install(engine);
     crate::atomics::install(engine);
+    if let Value::Object(reflect) = engine.global_value("Reflect") {
+        set_length(engine, reflect, &["apply", "set"], 3);
+        set_length(engine, reflect, &["get", "has"], 2);
+    }
+    set_length(engine, Proto::Number.id(), &["toString"], 1);
+    set_length(engine, Proto::Symbol.id(), &["@@toPrimitive"], 1);
+    for proto in [Proto::Map, Proto::Set] {
+        set_length(engine, proto.id(), &["entries", "values"], 0);
+    }
+    set_length(engine, Proto::Map.id(), &["keys"], 0);
 
     use crate::{bigint, date, json};
     let big: &[(&str, NativeFn)] = &[
@@ -910,6 +988,9 @@ pub fn install_stdlib(engine: &mut Engine) {
         Value::Object(method),
         attr,
     );
+    if let Value::Object(date) = engine.global_value("Date") {
+        set_length(engine, date, &["parse"], 1);
+    }
     constructor(
         engine,
         "Promise",
@@ -919,6 +1000,14 @@ pub fn install_stdlib(engine: &mut Engine) {
         &[("reject", promise_reject), ("resolve", promise_resolve)],
     );
     tag(engine, Proto::Promise.id(), "Promise");
+    // Kept apart, to know them after a page replaces the public ones.
+    let heap = engine.heap_mut();
+    let id = Proto::Promise.id();
+    for (kept, name) in [("$then", "then"), ("$Promise", "constructor")] {
+        let value = heap.get_property(id, name);
+        heap.set_hidden_property(id, kept, value);
+    }
+    set_length(engine, id, &["then"], 2);
     crate::collections::species(engine, "Promise");
 
     let id = engine.heap_mut().alloc_plain();
@@ -977,6 +1066,7 @@ fn install_binary(engine: &mut Engine) {
         install(engine, shared, &[(name, method)]);
     }
     install(engine, shared, &typed::METHODS);
+    set_length(engine, shared, &["set"], 1);
     for name in ["keys", "values", "entries"] {
         if let Value::Object(method) = engine.heap().get_property(shared, name) {
             let attr = crate::value::Attr {

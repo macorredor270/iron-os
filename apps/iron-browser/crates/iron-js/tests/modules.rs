@@ -387,3 +387,41 @@ fn a_function_compiled_on_its_first_call_sees_what_it_would_have() {
 fn alloc_source(bad: &str, pad: &str) -> String {
     format!("function never_called() {{ {pad} {bad} }}")
 }
+
+#[test]
+fn source_and_deferred_import_calls_parse() {
+    let mut engine = Engine::new(Limits::default());
+    assert!(
+        engine
+            .eval("() => { import.source('a'); import.defer('a') }")
+            .is_ok()
+    );
+    assert!(engine.eval("new import.defer('a')").is_err());
+    assert!(engine.eval("import.other('a')").is_err());
+}
+
+#[test]
+fn yield_is_no_operand_and_eval_needs_a_declared_private_name() {
+    let mut engine = Engine::new(Limits::default());
+    assert!(engine.eval("({ *g() { void yield } })").is_err());
+    assert!(engine.eval("(function* () { a ? yield : yield })").is_ok());
+    let ok = "new class { #a = 1; b = eval('this.#a'); static c = eval('1') }().b";
+    assert!(engine.eval(ok).is_ok());
+    assert!(engine.eval("new class { b = eval('this.#x') }").is_err());
+}
+
+#[test]
+fn a_loop_body_is_no_declaration() {
+    for source in [
+        "while (0) let x = 1",
+        "do const x = 1; while (0)",
+        "for (;0;) class A {}",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+    let asi = "while (0) let\nx = 1";
+    assert!(Engine::new(Limits::default()).eval(asi).is_ok());
+}
