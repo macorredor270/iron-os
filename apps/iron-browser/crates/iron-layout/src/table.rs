@@ -97,6 +97,14 @@ pub(super) fn table_rows(ctx: &Ctx<'_>, table: NodeId) -> (Vec<NodeId>, Vec<Tabl
     (caps, rows)
 }
 
+/// How wide a line's content is. Borders come last in the list, so the ends
+/// are not the first and last fragments.
+fn span(line: &LineBox) -> i32 {
+    let left = line.fragments.iter().map(|f| f.rect.x).min().unwrap_or(0);
+    let right = line.fragments.iter().map(|f| f.rect.x + f.rect.w).max();
+    right.map_or(0, |right| right - left)
+}
+
 /// Width the content of a laid-out box needs (widest line or child).
 pub(super) fn extent(lb: &LayoutBox) -> i32 {
     if lb.style.display == Display::Table {
@@ -118,9 +126,7 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
     }
     let mut w = 0;
     for line in &lb.lines {
-        if let (Some(first), Some(last)) = (line.fragments.first(), line.fragments.last()) {
-            w = w.max(last.rect.x + last.rect.w - first.rect.x);
-        }
+        w = w.max(span(line));
     }
     for c in lb.children.iter().filter(|c| !c.style.out_of_flow()) {
         let inner = match c.style.width {
@@ -137,6 +143,23 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
                 + c.border.right
                 + side(c.style.margin[1], c.margin.right),
         );
+    }
+    // Floats on one row take room from each other and from its line.
+    let floats = || {
+        let floated = lb.children.iter().filter(|c| c.style.float.is_some());
+        floated.map(LayoutBox::margin_box)
+    };
+    let covers = |r: Rect, y: i32| r.y <= y && y < r.y + r.h;
+    for y in floats()
+        .map(|m| m.y)
+        .chain(lb.lines.iter().map(|l| l.rect.y))
+    {
+        let beside: i32 = floats().filter(|&m| covers(m, y)).map(|m| m.w).sum();
+        if beside == 0 {
+            continue;
+        }
+        let text = lb.lines.iter().filter(|l| covers(l.rect, y)).map(span);
+        w = w.max(beside + text.max().unwrap_or(0));
     }
     w
 }

@@ -1671,6 +1671,26 @@ mod tests {
     }
 
     #[test]
+    fn an_svg_feature_test_succeeds() {
+        let source = "<body><p id='a'></p><script>var s=document.createElementNS('http://www.w3.org/2000/svg','svg');\
+            document.getElementById('a').textContent=typeof s.createSVGRect;</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(dom.text_content(element_with_id(&dom, "a")), "function");
+    }
+
+    #[test]
+    fn math_elements_have_their_own_class() {
+        let source = "<body><p id='a'></p><math id='m'></math><script>\
+            document.getElementById('a').textContent=\
+            document.getElementById('m') instanceof MathMLElement;</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(dom.text_content(element_with_id(&dom, "a")), "true");
+    }
+
+    #[test]
     fn a_range_has_a_rect_per_line() {
         let source = "<body><p id='a'>uno<br>dos</p>\
             <script>var a=document.getElementById('a'),r=document.createRange();\
