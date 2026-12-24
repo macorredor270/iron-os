@@ -186,7 +186,7 @@
         },
         () => {},
         meta,
-        (specifier, options) => dynamic(m.key, specifier, options),
+        (specifier, options, source) => dynamic(m.key, specifier, options, source),
         [],
       );
       if (previous) waits.push(previous);
@@ -229,9 +229,11 @@
     return json ? specifier + '\0json' : specifier;
   }
 
-  function dynamic(referrer, specifier, options) {
+  function dynamic(referrer, specifier, options, source) {
     return new Promise_((done, fail) => {
       const wanted = attributes(`${specifier}`, options);
+      // A JavaScript module has no source phase.
+      if (source) throw new SyntaxError_('no source phase for this module');
       Promise_.resolve().then(() => {
         const found = load(wanted, referrer);
         const m = record(found[0], found[1]);
@@ -240,6 +242,6 @@
     });
   }
 
-  define((specifier, options) => dynamic('', specifier, options));
+  define((specifier, options, source) => dynamic('', specifier, options, source));
   return (key, source) => evaluate(record(key, source));
 })

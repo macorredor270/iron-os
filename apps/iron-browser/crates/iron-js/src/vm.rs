@@ -822,7 +822,9 @@ impl Engine {
             super_call: has("@super"),
             field: has("@field"),
         };
-        let program = crate::parser::parse_eval(source, context)?;
+        let program = crate::parser::parse_eval(source, context, &|name| {
+            has(&alloc::format!("@private{}", &name[2..]))
+        })?;
         let strict = has("@strict") || crate::compiler::has_use_strict(&program.body);
         let outer_vars = has("@vars") && !strict;
         let chunk = crate::compiler::Compiler::compile_eval(
@@ -2459,7 +2461,7 @@ impl Engine {
             return Ok(value.clone());
         }
         if let Value::Str(name) = key
-            && let Some(value) = match object {
+            && let Some(found) = match object {
                 Value::Object(id) => self.heap.fast_get(*id, name),
                 // A method of a primitive string.
                 Value::Str(_) if name.starts_with(|c: char| c.is_ascii_lowercase()) => {
@@ -2471,6 +2473,13 @@ impl Engine {
                 _ => None,
             }
         {
+            let value = match found {
+                Slot::Data(value) => value,
+                Slot::Accessor(Some(getter)) => {
+                    self.call_value(getter, object.clone(), Vec::new())?
+                }
+                Slot::Accessor(None) => Value::Undefined,
+            };
             if value == Value::Undefined {
                 self.push_missing(Some(object.clone()), name.clone());
             }
@@ -3086,9 +3095,13 @@ impl Engine {
                     };
                 }
             }
-            let params = caller.stack.drain(at + 1..).take(chunk.n_params as usize);
-            for (slot, value) in values.iter_mut().skip(first).zip(params) {
-                *slot = value;
+            // Popped one by one: a `drain` costs more than the moves it makes.
+            let params = usize::from(count).min(chunk.n_params as usize);
+            caller.stack.truncate(at + 1 + params);
+            for index in (first..first + params).rev() {
+                if let (Some(value), Some(slot)) = (caller.stack.pop(), values.get_mut(index)) {
+                    *slot = value;
+                }
             }
         }
         caller.stack.truncate(at - usize::from(method));
