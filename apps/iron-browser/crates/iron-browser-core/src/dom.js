@@ -1626,13 +1626,408 @@
   reflect(HTMLScriptElement, 'text', 'type charset crossOrigin integrity referrerPolicy fetchPriority event htmlFor:for');
   reflect(HTMLScriptElement, 'flag', 'defer noModule');
   var HTMLCanvasElement = html('HTMLCanvasElement', 'canvas', {
-    // shortcut: no drawing; pages that ask first use something else.
-    getContext: function getContext() { return null; },
+    getContext: function getContext(kind) {
+      if (String(kind) !== '2d') return null;
+      if (!this.$context) this.$context = new CanvasRenderingContext2D(this);
+      return this.$context;
+    },
     toDataURL: function toDataURL() { return 'data:,'; },
     toBlob: function toBlob(callback) { later(function () { callback(null); }); }
   });
   reflect(HTMLCanvasElement, 300, 'width');
   reflect(HTMLCanvasElement, 150, 'height');
+
+  // Paths are flattened here, in device pixels; Rust only paints polygons.
+  var TAU = Math.PI * 2;
+  function mul(m, n) {
+    return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3],
+      m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+  }
+  function at(m, x, y) { return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; }
+  function inverse(m) {
+    var d = m[0] * m[3] - m[1] * m[2];
+    if (!d) return null;
+    return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d];
+  }
+  function finite(list) { for (var i = 0; i < list.length; i++) if (!isFinite(list[i])) return false; return true; }
+  function join(subs) {
+    return subs.map(function (s) { return s.p.map(function (q) { return q[0] + ' ' + q[1]; }).join(' '); }).join(';');
+  }
+
+  class Path2D {
+    constructor(from) {
+      this.$subs = [];
+      this.$m = [1, 0, 0, 1, 0, 0];
+      // shortcut: no SVG path strings; parse them here when a page needs it.
+      if (from instanceof Path2D) this.addPath(from);
+    }
+    addPath(other) {
+      var subs = this.$subs;
+      other.$subs.forEach(function (s) { subs.push({ p: s.p.slice(), c: s.c }); });
+    }
+    $move(q) { this.$subs.push({ p: [q], c: false }); }
+    $line(q) {
+      var s = this.$subs[this.$subs.length - 1];
+      if (s) s.p.push(q); else this.$move(q);
+    }
+    $last() { var s = this.$subs[this.$subs.length - 1]; return s && s.p[s.p.length - 1]; }
+    $ensure(x, y) { if (!this.$subs.length) this.$move(at(this.$m, x, y)); }
+    moveTo(x, y) { if (finite([x, y])) this.$move(at(this.$m, +x, +y)); }
+    lineTo(x, y) { if (finite([x, y])) this.$line(at(this.$m, +x, +y)); }
+    closePath() {
+      var s = this.$subs[this.$subs.length - 1];
+      if (s) { s.c = true; this.$move(s.p[0]); }
+    }
+    bezierCurveTo(a, b, c, d, x, y) {
+      if (!finite([a, b, c, d, x, y])) return;
+      this.$ensure(a, b);
+      var p = this.$last(), q = at(this.$m, a, b), r = at(this.$m, c, d), s = at(this.$m, x, y);
+      for (var i = 1; i <= 24; i++) {
+        var t = i / 24, u = 1 - t, j = u * u * u, k = 3 * u * u * t, l = 3 * u * t * t, n = t * t * t;
+        this.$line([j * p[0] + k * q[0] + l * r[0] + n * s[0], j * p[1] + k * q[1] + l * r[1] + n * s[1]]);
+      }
+    }
+    quadraticCurveTo(a, b, x, y) {
+      if (!finite([a, b, x, y])) return;
+      this.$ensure(a, b);
+      var p = this.$last(), q = at(this.$m, a, b), s = at(this.$m, x, y);
+      for (var i = 1; i <= 20; i++) {
+        var t = i / 20, u = 1 - t;
+        this.$line([u * u * p[0] + 2 * u * t * q[0] + t * t * s[0], u * u * p[1] + 2 * u * t * q[1] + t * t * s[1]]);
+      }
+    }
+    ellipse(x, y, rx, ry, turn, from, to, back) {
+      if (!finite([x, y, rx, ry, turn, from, to])) return;
+      if (rx < 0 || ry < 0) throw new DOMException('The radius is negative.', 'IndexSizeError');
+      var sweep = to - from;
+      if (!back && sweep >= TAU || back && sweep <= -TAU) sweep = back ? -TAU : TAU;
+      else {
+        sweep %= TAU;
+        if (!back && sweep < 0) sweep += TAU;
+        if (back && sweep > 0) sweep -= TAU;
+      }
+      var m = this.$m, size = Math.max(rx, ry) * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
+      var steps = Math.max(2, Math.min(180, Math.ceil(Math.abs(sweep) * Math.sqrt(size + 1) * 2)));
+      var cos = Math.cos(turn), sin = Math.sin(turn);
+      for (var i = 0; i <= steps; i++) {
+        var t = +from + sweep * i / steps, u = rx * Math.cos(t), v = ry * Math.sin(t);
+        this.$line(at(m, +x + u * cos - v * sin, +y + u * sin + v * cos));
+      }
+    }
+    arc(x, y, r, from, to, back) { this.ellipse(x, y, r, r, 0, from, to, back); }
+    arcTo(x1, y1, x2, y2, r) {
+      if (!finite([x1, y1, x2, y2, r])) return;
+      if (r < 0) throw new DOMException('The radius is negative.', 'IndexSizeError');
+      this.$ensure(x1, y1);
+      var back = inverse(this.$m);
+      if (!back) return;
+      var p = at(back, this.$last()[0], this.$last()[1]);
+      var ax = p[0] - x1, ay = p[1] - y1, bx = x2 - x1, by = y2 - y1;
+      var a = Math.hypot(ax, ay), b = Math.hypot(bx, by);
+      var cross = ax * by - ay * bx;
+      if (!a || !b || !r || Math.abs(cross) < 1e-9) return this.lineTo(x1, y1);
+      var half = Math.acos(Math.max(-1, Math.min(1, (ax * bx + ay * by) / a / b))) / 2;
+      var d = r / Math.tan(half), h = r / Math.sin(half);
+      var mx = ax / a + bx / b, my = ay / a + by / b, n = Math.hypot(mx, my);
+      var cx = x1 + mx / n * h, cy = y1 + my / n * h;
+      this.arc(cx, cy, r, Math.atan2(y1 + ay / a * d - cy, x1 + ax / a * d - cx),
+        Math.atan2(y1 + by / b * d - cy, x1 + bx / b * d - cx), cross > 0);
+    }
+    rect(x, y, w, h) {
+      if (!finite([x, y, w, h])) return;
+      x = +x; y = +y;
+      var m = this.$m;
+      this.$subs.push({ p: [at(m, x, y), at(m, x + +w, y), at(m, x + +w, y + +h), at(m, x, y + +h)], c: true });
+      this.$move(at(m, x, y));
+    }
+    roundRect(x, y, w, h, radii) {
+      if (!finite([x, y, w, h])) return;
+      var list = radii === undefined ? [0] : [].concat(radii);
+      if (!list.length || list.length > 4) throw new RangeError('roundRect takes one to four radii.');
+      var r = list.map(function (v) { return typeof v === 'object' && v ? +v.x : +v; });
+      if (r.some(function (v) { return v < 0; })) throw new RangeError('A radius is negative.');
+      x = +x; y = +y; w = +w; h = +h;
+      if (w < 0) { x += w; w = -w; }
+      if (h < 0) { y += h; h = -h; }
+      var c = [r[0], r.length > 1 ? r[1] : r[0], r.length > 2 ? r[2] : r[0], r.length > 3 ? r[3] : r.length > 1 ? r[1] : r[0]];
+      var k = Math.min(1, w / (c[0] + c[1] || 1), w / (c[2] + c[3] || 1), h / (c[0] + c[3] || 1), h / (c[1] + c[2] || 1));
+      c = c.map(function (v) { return v * k; });
+      var q = Math.PI / 2;
+      this.$move(at(this.$m, x + c[0], y));
+      this.arc(x + w - c[1], y + c[1], c[1], -q, 0);
+      this.arc(x + w - c[2], y + h - c[2], c[2], 0, q);
+      this.arc(x + c[3], y + h - c[3], c[3], q, 2 * q);
+      this.arc(x + c[0], y + c[0], c[0], 2 * q, 3 * q);
+      this.closePath();
+    }
+  }
+
+  // Stroke pieces are convex and all wound the same way, so they add up.
+  function piece(out, pts) {
+    var area = 0;
+    for (var i = 0; i < pts.length; i++) {
+      var a = pts[i], b = pts[(i + 1) % pts.length];
+      area += a[0] * b[1] - b[0] * a[1];
+    }
+    if (area < 0) pts.reverse();
+    out.push({ p: pts });
+  }
+  function disc(out, q, r) {
+    var pts = [];
+    for (var i = 0; i < 16; i++) pts.push([q[0] + r * Math.cos(i * TAU / 16), q[1] + r * Math.sin(i * TAU / 16)]);
+    piece(out, pts);
+  }
+  function outline(subs, width, cap, joint, limit) {
+    var out = [], half = width / 2;
+    subs.forEach(function (s) {
+      var p = s.p.filter(function (q, i) { return !i || q[0] !== s.p[i - 1][0] || q[1] !== s.p[i - 1][1]; });
+      if (s.c && p.length > 1) p.push(p[0]);
+      if (p.length < 2) return;
+      var d = [];
+      for (var i = 0; i + 1 < p.length; i++) {
+        var dx = p[i + 1][0] - p[i][0], dy = p[i + 1][1] - p[i][1], l = Math.hypot(dx, dy) || 1;
+        d.push([dx / l, dy / l]);
+      }
+      d.forEach(function (u, i) {
+        var a = p[i], b = p[i + 1], nx = -u[1] * half, ny = u[0] * half;
+        if (!s.c && cap === 'square') {
+          if (i === 0) a = [a[0] - u[0] * half, a[1] - u[1] * half];
+          if (i === d.length - 1) b = [b[0] + u[0] * half, b[1] + u[1] * half];
+        }
+        piece(out, [[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]]);
+      });
+      if (!s.c && cap === 'round') { disc(out, p[0], half); disc(out, p[p.length - 1], half); }
+      for (var j = s.c ? 0 : 1; j < d.length; j++) {
+        var v = d[j], w = d[(j + d.length - 1) % d.length], q = p[j];
+        var cross = w[0] * v[1] - w[1] * v[0];
+        if (joint === 'round') { disc(out, q, half); continue; }
+        if (!cross) continue;
+        var side = cross > 0 ? -half : half;
+        var e = [q[0] - w[1] * side, q[1] + w[0] * side], f = [q[0] - v[1] * side, q[1] + v[0] * side];
+        var t = ((f[0] - e[0]) * v[1] - (f[1] - e[1]) * v[0]) / cross;
+        var tip = [e[0] + w[0] * t, e[1] + w[1] * t];
+        if (joint === 'miter' && Math.hypot(tip[0] - q[0], tip[1] - q[1]) <= limit * half) piece(out, [q, e, tip, f]);
+        else piece(out, [q, e, f]);
+      }
+    });
+    return out;
+  }
+
+  function color(text) { return dom.canvas.call(null, 'color', text); }
+  class CanvasGradient {
+    constructor(radial, at) { this.$radial = radial; this.$at = at; this.$stops = []; }
+    addColorStop(offset, text) {
+      offset = +offset;
+      if (!(offset >= 0 && offset <= 1)) throw new DOMException('The offset is out of range.', 'IndexSizeError');
+      var c = color(String(text));
+      if (!c) throw new DOMException('Not a colour.', 'SyntaxError');
+      this.$stops.push([offset].concat(c));
+      this.$stops.sort(function (a, b) { return a[0] - b[0]; });
+    }
+  }
+
+  var START = {
+    fill: '#000000', stroke: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10,
+    globalAlpha: 1, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
+    m: [1, 0, 0, 1, 0, 0], clips: ''
+  };
+  class CanvasRenderingContext2D {
+    constructor(canvas) { this.canvas = canvas; this.$size(); }
+    $size() {
+      this.$key = this.canvas.width + 'x' + this.canvas.height;
+      this.$s = Object.assign({}, START);
+      this.$stack = [];
+      this.$path = new Path2D();
+      dom.canvas.call(this.canvas, 'open', this.canvas.width, this.canvas.height);
+    }
+    // A new size empties the canvas and its state.
+    $check() { if (this.$key !== this.canvas.width + 'x' + this.canvas.height) this.$size(); }
+    save() { this.$check(); if (this.$stack.length < 512) this.$stack.push(Object.assign({}, this.$s)); }
+    restore() { this.$check(); if (this.$stack.length) { this.$s = this.$stack.pop(); this.$path.$m = this.$s.m; } }
+    reset() { this.$size(); }
+    $matrix(m) { this.$check(); if (finite(m)) this.$s.m = this.$path.$m = m; }
+    transform(a, b, c, d, e, f) { this.$matrix(mul(this.$s.m, [+a, +b, +c, +d, +e, +f])); }
+    setTransform(a, b, c, d, e, f) {
+      if (a === undefined || typeof a === 'object') {
+        var o = a || {};
+        a = o.a === undefined ? 1 : o.a; b = o.b || 0; c = o.c || 0; d = o.d === undefined ? 1 : o.d; e = o.e || 0; f = o.f || 0;
+      }
+      this.$matrix([+a, +b, +c, +d, +e, +f]);
+    }
+    resetTransform() { this.$matrix([1, 0, 0, 1, 0, 0]); }
+    getTransform() {
+      var m = this.$s.m;
+      return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] };
+    }
+    translate(x, y) { this.transform(1, 0, 0, 1, x, y); }
+    scale(x, y) { this.transform(x, 0, 0, y, 0, 0); }
+    rotate(a) { this.transform(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0); }
+    beginPath() { this.$check(); this.$path = new Path2D(); this.$path.$m = this.$s.m; }
+    $paint(style) {
+      if (style instanceof CanvasGradient) {
+        var back = inverse(this.$s.m);
+        if (!back || !style.$stops.length) return null;
+        return [1].concat(back, style.$radial, style.$at, [].concat.apply([], style.$stops)).join(' ');
+      }
+      return [0].concat(color(style)).join(' ');
+    }
+    $fill(subs, paint, rule, erase, source, alpha) {
+      if (paint === null) return;
+      dom.canvas.call(this.canvas, 'fill', join(subs), paint, alpha === undefined ? this.$s.globalAlpha : alpha,
+        rule || 'nonzero', erase || '', this.$s.clips, source);
+    }
+    // A Path2D is in the canvas's space; the current path is already placed.
+    $subs(path) {
+      if (!(path instanceof Path2D)) return this.$path.$subs;
+      var m = this.$s.m;
+      return path.$subs.map(function (s) { return { p: s.p.map(function (q) { return at(m, q[0], q[1]); }), c: s.c }; });
+    }
+    fill(path, rule) {
+      this.$check();
+      if (typeof path === 'string') rule = path;
+      this.$fill(this.$subs(path), this.$paint(this.$s.fill), rule);
+    }
+    clip(path, rule) {
+      this.$check();
+      if (typeof path === 'string') rule = path;
+      if (this.$s.clips.length < 1e6) this.$s.clips += (rule === 'evenodd' ? 'e' : 'n') + join(this.$subs(path)) + '\n';
+    }
+    $stroke(subs) {
+      var s = this.$s, m = s.m;
+      // shortcut: the pen stays round under uneven scaling and skew.
+      var width = s.lineWidth * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
+      this.$fill(outline(subs, width, s.lineCap, s.lineJoin, s.miterLimit), this.$paint(s.stroke));
+    }
+    stroke(path) { this.$check(); this.$stroke(this.$subs(path)); }
+    $rect(x, y, w, h) {
+      this.$check();
+      var path = new Path2D();
+      path.$m = this.$s.m;
+      path.rect(x, y, w, h);
+      return path.$subs;
+    }
+    fillRect(x, y, w, h) { var r = this.$rect(x, y, w, h); this.$fill(r, this.$paint(this.$s.fill)); }
+    strokeRect(x, y, w, h) { this.$stroke(this.$rect(x, y, w, h).slice(0, 1)); }
+    clearRect(x, y, w, h) { this.$fill(this.$rect(x, y, w, h), '0', 'nonzero', 'erase'); }
+    createLinearGradient(x0, y0, x1, y1) {
+      if (!finite([x0, y0, x1, y1])) throw new TypeError('The gradient line is not finite.');
+      return new CanvasGradient(0, [+x0, +y0, 0, +x1, +y1, 0]);
+    }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) {
+      if (!finite([x0, y0, r0, x1, y1, r1])) throw new TypeError('The gradient circles are not finite.');
+      if (r0 < 0 || r1 < 0) throw new DOMException('The radius is negative.', 'IndexSizeError');
+      return new CanvasGradient(1, [+x0, +y0, +r0, +x1, +y1, +r1]);
+    }
+    // Text uses the browser's own strokes, whatever family the font names.
+    $font() {
+      var size = /([0-9.]+)px/.exec(this.$s.font);
+      return { px: size ? +size[1] : 10, bold: /\b(bold|bolder|[6-9]00)\b/.test(this.$s.font) };
+    }
+    $glyphs(text) {
+      var x = 0;
+      var list = Array.from(String(text).replace(/\s/g, ' ')).slice(0, 2000).map(function (c) {
+        var g = dom.canvas.call(null, 'strokes', c);
+        var out = { x: x, g: g };
+        x += (g[0] || 0) / 1000;
+        return out;
+      });
+      return { list: list, width: x };
+    }
+    measureText(text) {
+      var px = this.$font().px, width = this.$glyphs(text).width * px / 1000;
+      return { width: width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width, actualBoundingBoxAscent: px * 0.72,
+        actualBoundingBoxDescent: px * 0.22, fontBoundingBoxAscent: px * 0.93, fontBoundingBoxDescent: px * 0.27 };
+    }
+    fillText(text, x, y, max) { this.$text(text, x, y, max, this.$s.fill, 0); }
+    strokeText(text, x, y, max) { this.$text(text, x, y, max, this.$s.stroke, 1); }
+    // shortcut: strokeText draws the glyph's line in the stroke style, not its outline.
+    $text(text, x, y, max, style, thin) {
+      this.$check();
+      if (!finite([x, y]) || max !== undefined && !(max > 0)) return;
+      var s = this.$s, f = this.$font(), run = this.$glyphs(text), unit = f.px / 1000;
+      var width = run.width * unit, squeeze = max !== undefined && width > max ? max / width : 1;
+      var shift = { center: 0.5, right: 1, end: 1 }[s.textAlign] || 0;
+      var drop = { top: 0.93, hanging: 0.72, middle: 0.33, bottom: -0.27, ideographic: -0.27 }[s.textBaseline] || 0;
+      var left = x - width * squeeze * shift, base = +y + drop * f.px;
+      var pen = thin ? s.lineWidth / f.px : f.bold ? 0.13 : 0.085;
+      var subs = [];
+      // shortcut: glyph units are taken as thousandths of the size, y down from the baseline.
+      run.list.forEach(function (c) {
+        for (var i = 1; i + 3 < c.g.length; i += 4) {
+          var a = at(s.m, left + (c.x + c.g[i] / 1000) * unit * squeeze, base - c.g[i + 1] / 1000 * unit);
+          var b = at(s.m, left + (c.x + c.g[i + 2] / 1000) * unit * squeeze, base - c.g[i + 3] / 1000 * unit);
+          subs.push({ p: [a, b], c: false });
+        }
+      });
+      var m = s.m, size = pen * f.px * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
+      this.$fill(outline(subs, size, 'round', 'round', 10), this.$paint(style));
+    }
+    // shortcut: only a canvas can be drawn; pictures of <img> are not lent to scripts.
+    drawImage(image, a, b, c, d, e, f, g, h) {
+      this.$check();
+      if (!(image instanceof HTMLCanvasElement)) return;
+      var sx = 0, sy = 0, sw = image.width, sh = image.height, dx = a, dy = b, dw = sw, dh = sh;
+      if (arguments.length >= 9) { sx = +a; sy = +b; sw = +c; sh = +d; dx = e; dy = f; dw = g; dh = h; }
+      else if (arguments.length >= 5) { dw = c; dh = d; }
+      if (!finite([sx, sy, sw, sh, dx, dy, dw, dh]) || !sw || !sh || !dw || !dh) return;
+      var back = inverse(mul(this.$s.m, [dw / sw, 0, 0, dh / sh, dx - sx * dw / sw, dy - sy * dh / sh]));
+      if (!back) return;
+      var paint = [2].concat(back, Math.min(sx, sx + sw), Math.min(sy, sy + sh), Math.abs(sw), Math.abs(sh)).join(' ');
+      this.$fill(this.$rect(dx, dy, dw, dh), paint, 'nonzero', '', image);
+    }
+    createImageData(w, h) {
+      if (typeof w === 'object') { h = w.height; w = w.width; }
+      w = Math.floor(Math.abs(w)); h = Math.floor(Math.abs(h));
+      if (!w || !h) throw new DOMException('The size is zero.', 'IndexSizeError');
+      if (w * h > 4194304) throw new RangeError('The picture is too large.');
+      return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4), colorSpace: 'srgb' };
+    }
+    getImageData(x, y, w, h) {
+      this.$check();
+      if (w < 0) { x = +x + +w; w = -w; }
+      if (h < 0) { y = +y + +h; h = -h; }
+      var out = this.createImageData(w, h);
+      var bytes = dom.canvas.call(this.canvas, 'get', [x, y, out.width, out.height].join(' '));
+      if (bytes) out.data.set(bytes);
+      return out;
+    }
+    putImageData(image, x, y) {
+      this.$check();
+      dom.canvas.call(this.canvas, 'put', [x, y, image.width, image.height].join(' '), Array.prototype.join.call(image.data, ' '));
+    }
+    setLineDash() {}
+    getLineDash() { return []; }
+  }
+  ['fillStyle:fill', 'strokeStyle:stroke'].forEach(function (pair) {
+    var name = pair.split(':')[0], key = pair.split(':')[1];
+    Object.defineProperty(CanvasRenderingContext2D.prototype, name, {
+      get: function () { return this.$s[key]; },
+      set: function (v) { if (v instanceof CanvasGradient || typeof v === 'string' && color(v)) this.$s[key] = v; }
+    });
+  });
+  ['lineWidth', 'miterLimit', 'globalAlpha', 'lineCap', 'lineJoin', 'font', 'textAlign', 'textBaseline'].forEach(function (name) {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, name, {
+      get: function () { return this.$s[name]; },
+      set: function (v) {
+        var old = START[name];
+        if (typeof old === 'number') {
+          v = +v;
+          if (!(isFinite(v) && (name === 'globalAlpha' ? v >= 0 && v <= 1 : v > 0))) return;
+        }
+        this.$s[name] = v;
+      }
+    });
+  });
+  ['moveTo', 'lineTo', 'closePath', 'bezierCurveTo', 'quadraticCurveTo', 'arc', 'arcTo', 'ellipse', 'rect', 'roundRect'].forEach(function (name) {
+    CanvasRenderingContext2D.prototype[name] = function () {
+      this.$check();
+      this.$path.$m = this.$s.m;
+      this.$path[name].apply(this.$path, arguments);
+    };
+  });
+  w.Path2D = Path2D;
+  w.CanvasGradient = CanvasGradient;
+  w.CanvasRenderingContext2D = CanvasRenderingContext2D;
   var HTMLMediaElement = html('HTMLMediaElement', '', {
     canPlayType: function canPlayType() { return ''; },
     load: function load() {},

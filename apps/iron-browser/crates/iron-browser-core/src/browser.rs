@@ -1402,6 +1402,9 @@ impl Browser {
 
     /// The decoded image of `<img>` element `id`, if it was loaded.
     pub fn image(&self, id: NodeId) -> Option<Rc<Image>> {
+        if let Some(drawn) = self.js.as_ref().and_then(|js| page_dom::canvas(js, id)) {
+            return Some(drawn);
+        }
         self.images
             .iter()
             .find(|(n, _)| *n == id)

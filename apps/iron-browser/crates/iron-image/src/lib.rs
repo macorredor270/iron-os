@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod canvas;
 pub mod gif;
 pub mod inflate;
 pub mod jpeg;
