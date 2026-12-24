@@ -92,13 +92,14 @@ fn main() -> ExitCode {
         let mut desktop = iron_desktop::Desktop::new(1024, 768);
         desktop.set_clock("12:00");
         let term = desktop.open_terminal();
+        // The shell's side: what it prints and what its terminal echoes.
         desktop.terminal_output(
             term,
-            b"IRON OS user shell\nType 'help' for commands.\n\x1b[1;36miron\x1b[0m / $ ",
+            b"IRON OS user shell\r\nType 'help' for commands.\r\n\x1b[1;36miron\x1b[0m / $ \
+              ls\r\n\x1b[1;34mbin\x1b[0m  \x1b[32mrun.sh\x1b[0m  \x1b[4mlink\x1b[0m  \x1b[7m rev \x1b[0m\r\n\
+              \x1b[38;5;208m256\x1b[0m \x1b[38;2;160;120;255mtruecolor\x1b[0m \xe6\xbc\xa2\xe5\xad\x97 e\xcc\x81\r\n\
+              \x1b[1;36miron\x1b[0m / $ ",
         );
-        for c in "ls /bin".chars() {
-            desktop.handle(iron_desktop::Input::Key(browser::Key::Char(c)), &mut loader);
-        }
         desktop.open_browser(&address, &mut loader);
         desktop.handle(iron_desktop::Input::Move(700, 400), &mut loader);
         let (frame, _) = desktop.frame();

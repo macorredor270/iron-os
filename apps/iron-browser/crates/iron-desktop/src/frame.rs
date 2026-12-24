@@ -115,11 +115,7 @@ impl Desktop {
                 self.shadow.draw(c, clip, w.rect, &[]);
             }
             damage::save_corners(c, clip, w.rect, self.config.radius, &mut self.corners);
-            let selection = self
-                .selection
-                .filter(|s| s.0 == w.id)
-                .map(|(_, a, b)| (a.min(b), a.max(b)));
-            w.draw(c, clip, &self.config, focused == Some(i), selection);
+            w.draw(c, clip, &self.config, focused == Some(i));
             let edge = window_edge(&theme, focused == Some(i));
             damage::round_corners(c, w.rect, &self.mask, edge, &self.corners);
         }

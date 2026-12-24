@@ -1,11 +1,13 @@
 //! One window: its content, how it is kept up to date and drawn.
 
 use super::*;
+use crate::config::Theme;
+use crate::terminal::{self, Cell, Shape};
 
 pub(crate) enum Content {
     /// Boxed: the browser state is about 1 KiB, a terminal much less.
     Browser(Box<Gui>),
-    Terminal(Terminal),
+    Terminal(Box<Terminal>),
     Files(Files),
     Settings(Settings),
 }
@@ -24,8 +26,8 @@ pub(crate) struct Window {
     /// Browser content. Terminals are drawn straight into the screen.
     pub(crate) canvas: Option<Canvas>,
     /// Terminal rows and cursor as they are on screen.
-    pub(crate) rows: Vec<String>,
-    pub(crate) cursor: Option<(usize, usize)>,
+    pub(crate) rows: Vec<Vec<Cell>>,
+    pub(crate) cursor: Option<(usize, usize, Shape)>,
     pub(crate) dirty: bool,
     /// Lines last drawn by a file or settings window.
     pub(crate) list: Vec<Line>,
@@ -183,13 +185,17 @@ impl Window {
                     Content::Settings(s) => s.view(lines, conf),
                     _ => return,
                 };
-                let cursor = selected.map(|row| (0, row));
+                let cursor = selected.map(|row| (0, row, Shape::Block));
                 if list != self.list || cursor != self.cursor {
                     damage::add(damage, screen, r);
                 }
                 (self.list, self.cursor) = (list, cursor);
             }
             Content::Terminal(t) => {
+                if !t.title.is_empty() && self.title != t.title {
+                    self.title = t.title.clone();
+                    damage::add(damage, screen, title_bar);
+                }
                 let (rows, cursor) = t.view();
                 let cell = |col: usize, row: usize, cols: usize| Rect {
                     x: r.x + TERM_PAD + col as i32 * CELL_W,
@@ -203,21 +209,18 @@ impl Window {
                     }
                 };
                 for i in 0..rows.len().max(self.rows.len()) {
-                    let old = self.rows.get(i).map_or("", String::as_str);
-                    let new = rows.get(i).map_or("", String::as_str);
+                    let old = self.rows.get(i).map_or(&[][..], Vec::as_slice);
+                    let new = rows.get(i).map_or(&[][..], Vec::as_slice);
                     if old != new {
-                        let same = old
-                            .chars()
-                            .zip(new.chars())
-                            .take_while(|(a, b)| a == b)
-                            .count();
-                        let len = old.chars().count().max(new.chars().count());
-                        add(cell(same, i, len - same));
+                        let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+                        // One cell back: a wide character starts there.
+                        let same = same.saturating_sub(1);
+                        add(cell(same, i, old.len().max(new.len()) - same));
                     }
                 }
                 if self.cursor != cursor {
-                    for (col, row) in [self.cursor, cursor].into_iter().flatten() {
-                        add(cell(col, row, 1));
+                    for (col, row, _) in [self.cursor, cursor].into_iter().flatten() {
+                        add(cell(col, row, 2));
                     }
                 }
                 self.rows = rows;
@@ -266,7 +269,7 @@ impl Window {
             if damage::intersect(row, inside).is_none() {
                 continue;
             }
-            let chosen = self.cursor.is_some_and(|(_, at)| at == i);
+            let chosen = self.cursor.is_some_and(|(_, at, _)| at == i);
             if chosen {
                 ui::row(c, row, cfg.radius, theme, State::Selected);
             }
@@ -311,14 +314,7 @@ impl Window {
     }
 
     /// Draws the window into `c`, touching only `clip`.
-    pub(crate) fn draw(
-        &self,
-        c: &mut Canvas,
-        clip: Rect,
-        cfg: &Config,
-        focused: bool,
-        selection: Option<((usize, usize), (usize, usize))>,
-    ) {
+    pub(crate) fn draw(&self, c: &mut Canvas, clip: Rect, cfg: &Config, focused: bool) {
         let (r, b, theme) = (self.rect, cfg.border, &cfg.theme);
         let edge = window_edge(theme, focused);
         for e in edges(r, b) {
@@ -371,41 +367,109 @@ impl Window {
             c.paint(&[DisplayItem::ClipEnd]);
             return;
         }
-        for (i, row) in self.rows.iter().enumerate() {
-            let y = cr.y + TERM_PAD + i as i32 * CELL_H;
-            if y < inside.y + inside.h && y + CELL_H > inside.y {
-                ui::mono(c, cr.x + TERM_PAD, y, row, theme.text);
-            }
-        }
-        if let Some((from, to)) = selection {
-            for row in from.0..=to.0.min(self.rows.len().saturating_sub(1)) {
-                let line = self.rows.get(row).map_or("", String::as_str);
-                let first = if row == from.0 { from.1 } else { 0 };
-                let last = if row == to.0 {
-                    to.1 + 1
-                } else {
-                    line.chars().count()
-                };
-                let part: String = line.chars().take(last).skip(first).collect();
-                let at = Rect {
-                    x: cr.x + TERM_PAD + first as i32 * CELL_W,
-                    y: cr.y + TERM_PAD + row as i32 * CELL_H,
-                    w: text_width(&part),
-                    h: CELL_H,
-                };
-                damage::fill(c, inside, at, theme.accent);
-                ui::mono(c, at.x, at.y, &part, theme.background);
-            }
-        }
-        if let Some((col, row)) = self.cursor {
-            let cursor = Rect {
-                x: cr.x + TERM_PAD + col as i32 * CELL_W,
-                y: cr.y + TERM_PAD + row as i32 * CELL_H + CELL_H - 4,
-                w: CELL_W - 2,
-                h: 3,
-            };
-            damage::fill(c, inside, cursor, theme.accent);
-        }
+        self.draw_cells(c, inside, cr, theme);
         c.paint(&[DisplayItem::ClipEnd]);
     }
+
+    /// The terminal grid: backgrounds, text and cursor.
+    fn draw_cells(&self, c: &mut Canvas, inside: Rect, cr: Rect, theme: &Theme) {
+        let paper = theme.surface;
+        let light = u32::from(paper.r) + u32::from(paper.g) + u32::from(paper.b) > 384;
+        let colour = |v: u32, default: Color| {
+            let hex = |v: u32| Color::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+            let n = v & 0xff_ffff;
+            match v >> 24 {
+                1 if n < 16 => hex(if light { LIGHT } else { DARK }[n as usize]),
+                1 if n < 232 => {
+                    let level = |k: u32| if k == 0 { 0 } else { 55 + 40 * k };
+                    let n = n - 16;
+                    hex(level(n / 36) << 16 | level(n / 6 % 6) << 8 | level(n % 6))
+                }
+                1 => hex((8 + 10 * (n - 232)) * 0x01_01_01),
+                2 => hex(n),
+                _ => default,
+            }
+        };
+        for (y, row) in self.rows.iter().enumerate() {
+            let top = cr.y + TERM_PAD + y as i32 * CELL_H;
+            if top >= inside.y + inside.h || top + CELL_H <= inside.y {
+                continue;
+            }
+            // Backgrounds first: a wide glyph spills into its second cell.
+            let mut looks = Vec::with_capacity(row.len());
+            for (x, cell) in row.iter().enumerate() {
+                let s = cell.style;
+                let mut fg = colour(s.fg, theme.text);
+                let mut bg = colour(s.bg, paper);
+                if s.flags & terminal::REVERSE != 0 {
+                    (fg, bg) = (bg, fg);
+                }
+                if s.flags & terminal::DIM != 0 {
+                    fg = ui::blend(fg, bg, 6);
+                }
+                if s.flags & terminal::SELECTED != 0 {
+                    bg = ui::blend(paper, theme.accent, 5);
+                    fg = theme.text;
+                }
+                if self.cursor == Some((x, y, Shape::Block)) {
+                    (fg, bg) = (paper, theme.accent);
+                }
+                looks.push(fg);
+                if bg != paper {
+                    let at = Rect {
+                        x: cr.x + TERM_PAD + x as i32 * CELL_W,
+                        y: top,
+                        w: CELL_W,
+                        h: CELL_H,
+                    };
+                    damage::fill(c, inside, at, bg);
+                }
+            }
+            let mut glyph = String::new();
+            for (x, (cell, &fg)) in row.iter().zip(&looks).enumerate() {
+                let left = cr.x + TERM_PAD + x as i32 * CELL_W;
+                let flags = cell.style.flags;
+                if flags & terminal::UNDERLINE != 0 {
+                    let line = Rect {
+                        x: left,
+                        y: top + CELL_H - 3,
+                        w: CELL_W,
+                        h: 1,
+                    };
+                    damage::fill(c, inside, line, fg);
+                }
+                if cell.ch != ' ' && cell.ch != '\0' {
+                    glyph.clear();
+                    glyph.push(cell.ch);
+                    if cell.mark != '\0' {
+                        glyph.push(cell.mark);
+                    }
+                    ui::mono(c, left, top, &glyph, fg);
+                    if flags & terminal::BOLD != 0 {
+                        ui::mono(c, left + 1, top, &glyph, fg);
+                    }
+                }
+            }
+        }
+        if let Some((col, row, shape)) = self.cursor {
+            let x = cr.x + TERM_PAD + col as i32 * CELL_W;
+            let y = cr.y + TERM_PAD + row as i32 * CELL_H;
+            let (x, y, w, h) = match shape {
+                Shape::Block => return,
+                Shape::Underline => (x, y + CELL_H - 3, CELL_W, 2),
+                Shape::Bar => (x, y, 2, CELL_H),
+            };
+            damage::fill(c, inside, Rect { x, y, w, h }, theme.accent);
+        }
+    }
 }
+
+/// The 16 named colours on a dark and on a light background.
+const DARK: [u32; 16] = [
+    0x3b4252, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xc8ccd4, 0x6b7386,
+    0xef8b93, 0xb1d99a, 0xf0d399, 0x83c3f7, 0xd799ea, 0x7ccfd9, 0xf2f4f8,
+];
+const LIGHT: [u32; 16] = [
+    0x2e3440, 0xc0353f, 0x3f7d2c, 0x946200, 0x2463c4, 0x8e3fb0, 0x0f7c8a, 0x6b7080, 0x4c5266,
+    0xd1454f, 0x4d9438, 0xa87300, 0x3478dc, 0xa34ec7, 0x14909f, 0x8b909c,
+];
