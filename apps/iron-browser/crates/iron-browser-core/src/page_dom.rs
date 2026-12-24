@@ -13,6 +13,7 @@ use iron_dom::{
     Attribute, Document, ElementData, Namespace, NodeId, NodeKind, SHADOW,
     TEMPLATE_CONTENT as FRAGMENT,
 };
+use iron_image::Image;
 use iron_js::{Engine, JsError, Value};
 use iron_layout::{LayoutBox, Rect};
 
@@ -52,6 +53,8 @@ pub(crate) struct Host {
     sheets: Option<(String, [Stylesheet; 2])>,
     /// Sizes of the boxes that `@container` asks for, in the last layout.
     containers: BTreeMap<usize, (i32, i32)>,
+    /// Pictures of the canvases that have a context, by node.
+    canvases: BTreeMap<usize, Rc<Image>>,
     /// Layouts done since the host last handed over control.
     layouts: usize,
 }
@@ -120,6 +123,219 @@ pub fn set_view(engine: &mut Engine, view: View) {
 /// Where scripts scrolled the page to since the last call.
 pub(crate) fn take_scroll(engine: &mut Engine) -> Option<i32> {
     engine.host_mut::<Host>()?.scrolled.take()
+}
+
+/// What the canvas at `id` shows.
+pub(crate) fn canvas(engine: &Engine, id: NodeId) -> Option<Rc<Image>> {
+    engine.host::<Host>()?.canvases.get(&id.0).cloned()
+}
+
+/// Pixels all canvases of a page may hold together.
+const CANVAS_PIXELS: usize = 4096 * 4096;
+
+fn floats(text: &str) -> Vec<f64> {
+    text.split_ascii_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
+/// `x y x y;x y ...`
+fn polys(text: &str) -> iron_image::canvas::Polys {
+    text.split(';')
+        .map(|sub| {
+            floats(sub)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[x, y]| (x, y))
+                .collect()
+        })
+        .collect()
+}
+
+/// The colour a paint gives at device pixel `(x, y)`. `0 r g b a` is flat;
+/// `1` a gradient and `2` a picture, both after the matrix back to their own
+/// space.
+fn paint_at(p: &[f64], source: Option<&Image>, alpha: f64, x: f64, y: f64) -> [u8; 4] {
+    let n = |i: usize| p.get(i).copied().unwrap_or(0.0);
+    let back = |x: f64, y: f64| (n(1) * x + n(3) * y + n(5), n(2) * x + n(4) * y + n(6));
+    let mut c = [0.0; 4];
+    match n(0) as u8 {
+        0 => c = [n(1), n(2), n(3), n(4)],
+        1 => {
+            let (px, py) = back(x, y);
+            let (x0, y0, r0, x1, y1, r1) = (n(8), n(9), n(10), n(11), n(12), n(13));
+            let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
+            let (qx, qy) = (px - x0, py - y0);
+            let t = if n(7) == 0.0 {
+                let len = dx * dx + dy * dy;
+                (len > 0.0).then(|| (qx * dx + qy * dy) / len)
+            } else {
+                // The largest circle of the family that passes through the point.
+                let a = dx * dx + dy * dy - dr * dr;
+                let b = qx * dx + qy * dy + r0 * dr;
+                let k = qx * qx + qy * qy - r0 * r0;
+                let pick = |t: &f64| r0 + t * dr >= 0.0;
+                if a.abs() < 1e-9 {
+                    Some(k / (2.0 * b)).filter(pick)
+                } else {
+                    let d = b * b - a * k;
+                    (d >= 0.0)
+                        .then(|| iron_font::math::sqrt(d as f32) as f64)
+                        .and_then(|d| {
+                            let (u, v) = ((b + d) / a, (b - d) / a);
+                            [u.max(v), u.min(v)].into_iter().find(pick)
+                        })
+                }
+            };
+            let stops = p.get(14..).unwrap_or_default().as_chunks::<5>().0;
+            if let (Some(t), Some(first)) = (t, stops.first()) {
+                let mut low = first;
+                let mut high = first;
+                for s in stops {
+                    high = s;
+                    if s[0] >= t {
+                        break;
+                    }
+                    low = s;
+                }
+                let span = high[0] - low[0];
+                let f = if span > 0.0 {
+                    ((t - low[0]) / span).clamp(0.0, 1.0)
+                } else {
+                    f64::from(u8::from(t >= high[0]))
+                };
+                for i in 0..4 {
+                    c[i] = low[i + 1] + (high[i + 1] - low[i + 1]) * f;
+                }
+            }
+        }
+        _ => {
+            if let Some(img) = source {
+                let (u, v) = back(x, y);
+                // Kept inside the source rectangle and the picture.
+                let u = u.min(n(7) + n(9) - 0.5).max(n(7)).max(0.0) as usize;
+                let v = v.min(n(8) + n(10) - 0.5).max(n(8)).max(0.0) as usize;
+                let px = img.get(u.min(img.width - 1), v.min(img.height - 1));
+                c = px.map(f64::from);
+            }
+        }
+    }
+    c[3] *= alpha;
+    c.map(|v| v.clamp(0.0, 255.0) as u8)
+}
+
+/// The `canvas` native: `this` is the element, the first argument the job.
+fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
+    let op = text_arg(e, args, 0);
+    let arg = |i: usize| text_arg(e, args, i);
+    if op == "color" {
+        return match iron_css::parse_color(&arg(1)) {
+            Some(c) => numbers(e, &[c.r.into(), c.g.into(), c.b.into(), c.a.into()]),
+            None => Value::Null,
+        };
+    }
+    if op == "strokes" {
+        let mut out = Vec::new();
+        for c in arg(1).chars().take(1) {
+            out.push((iron_font::advance(c, false) * 1000.0) as i32);
+            iron_font::strokes(c, &mut |a, b, c, d| {
+                out.extend([a, b, c, d].map(|v| (v * 1000.0) as i32));
+            });
+        }
+        return numbers(e, &out);
+    }
+    let Some(id) = node_of(e, this) else {
+        return Value::Null;
+    };
+    match op.as_str() {
+        "open" => {
+            let side = |i: usize| {
+                floats(&arg(i))
+                    .first()
+                    .map_or(0, |&v| v.clamp(0.0, 4096.0) as usize)
+            };
+            let (w, h) = (side(1), side(2));
+            let Some(host) = e.host_mut::<Host>() else {
+                return Value::Null;
+            };
+            host.canvases.remove(&id.0);
+            let used: usize = host.canvases.values().map(|i| i.width * i.height).sum();
+            if w > 0 && h > 0 && used + w * h <= CANVAS_PIXELS {
+                host.canvases.insert(id.0, Rc::new(Image::new(w, h)));
+            }
+            Value::Null
+        }
+        "fill" => {
+            let shape = polys(&arg(1));
+            let paint = floats(&arg(2));
+            let alpha = floats(&arg(3)).first().copied().unwrap_or(1.0);
+            let even_odd = arg(4) == "evenodd";
+            let erase = arg(5) == "erase";
+            // One clip per line, its rule first.
+            let clips: Vec<_> = arg(6)
+                .lines()
+                .map(|l| (polys(l.get(1..).unwrap_or("")), l.starts_with('e')))
+                .collect();
+            let source = args.get(7).and_then(|v| node_of(e, v));
+            let Some(host) = e.host_mut::<Host>() else {
+                return Value::Null;
+            };
+            let source = source.and_then(|s| host.canvases.get(&s.0).cloned());
+            if let Some(img) = host.canvases.get_mut(&id.0) {
+                iron_image::canvas::fill(
+                    Rc::make_mut(img),
+                    &shape,
+                    even_odd,
+                    &clips,
+                    erase,
+                    &|x, y| paint_at(&paint, source.as_deref(), alpha, x, y),
+                );
+            }
+            Value::Null
+        }
+        "get" | "put" => {
+            let at: Vec<i64> = floats(&arg(1)).iter().map(|&v| v as i64).collect();
+            let &[x, y, w, h] = at.as_slice() else {
+                return Value::Null;
+            };
+            if w <= 0 || h <= 0 || w.saturating_mul(h) > 1 << 22 {
+                return Value::Null;
+            }
+            let data = if op == "put" {
+                floats(&arg(2))
+            } else {
+                Vec::new()
+            };
+            let Some(img) = e.host_mut::<Host>().and_then(|h| h.canvases.get_mut(&id.0)) else {
+                return Value::Null;
+            };
+            let img = Rc::make_mut(img);
+            let mut out = Vec::new();
+            for i in 0..(w * h) {
+                let (px, py) = (x.saturating_add(i % w), y.saturating_add(i / w));
+                let inside = px >= 0 && py >= 0 && px < img.width as i64 && py < img.height as i64;
+                if op == "get" {
+                    let p = if inside {
+                        img.get(px as usize, py as usize)
+                    } else {
+                        [0; 4]
+                    };
+                    out.extend(p.map(i32::from));
+                } else if let Some(p) = data.get(i as usize * 4..i as usize * 4 + 4)
+                    && inside
+                {
+                    img.set(
+                        px as usize,
+                        py as usize,
+                        [p[0], p[1], p[2], p[3]].map(|v| v as u8),
+                    );
+                }
+            }
+            numbers(e, &out)
+        }
+        _ => Value::Null,
+    }
 }
 
 /// Registers the natives as the global `$iron_dom`, which `dom.js` takes.
@@ -519,6 +735,7 @@ const NATIVES: &[(&str, Native)] = &[
         };
         Ok(numbers(e, &[b.x, b.y, b.w, b.h, p.x, p.y, p.w, p.h]))
     }),
+    ("canvas", |e, this, args| Ok(canvas_call(e, &this, args))),
     ("fromPoint", |e, _, args| {
         let number = |at: usize| match args.get(at) {
             Some(Value::Number(n)) => *n as i32,

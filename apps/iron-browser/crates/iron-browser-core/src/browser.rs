@@ -743,6 +743,27 @@ pub fn normalize(path: &str) -> String {
     out
 }
 
+/// `%xx` escapes as UTF-8; a `%` without two hex digits stays.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |k: usize| bytes.get(k).and_then(|&b| (b as char).to_digit(16));
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(a), Some(b)) => {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1212,7 +1233,20 @@ impl Browser {
             return self.show_anchor(name);
         }
         let target = resolve_href(&self.link_base(), href);
+        self.open_link(target, href, loader);
+    }
+
+    /// Opens `target`; a file path loses the fragment, so it is applied here.
+    fn open_link(&mut self, target: Target, href: &str, loader: &mut dyn Loader) {
+        let anchor = match (&target, href.split_once('#')) {
+            (Target::File(_), Some((_, name))) => Some(name),
+            _ => None,
+        };
         self.open(target, loader, true);
+        // With scripts the page does its own scrolling on load.
+        if let Some(name) = anchor {
+            self.show_anchor(name);
+        }
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -1324,6 +1358,7 @@ impl Browser {
 
     /// Asks the view for the element with id (or `<a name>`) `name`.
     fn show_anchor(&mut self, name: &str) {
+        let name = &percent_decode(name);
         let found = self
             .dom
             .descendants(Document::ROOT)
@@ -1367,6 +1402,9 @@ impl Browser {
 
     /// The decoded image of `<img>` element `id`, if it was loaded.
     pub fn image(&self, id: NodeId) -> Option<Rc<Image>> {
+        if let Some(drawn) = self.js.as_ref().and_then(|js| page_dom::canvas(js, id)) {
+            return Some(drawn);
+        }
         self.images
             .iter()
             .find(|(n, _)| *n == id)
@@ -2124,7 +2162,7 @@ impl Browser {
         if let Some(name) = href.strip_prefix('#') {
             return self.show_anchor(name);
         }
-        self.open(target, loader, true);
+        self.open_link(target, href, loader);
     }
 
     /// Activates form control `c` of form `f`.
@@ -3040,5 +3078,10 @@ mod tests {
         b.click_link(None, "#end", &mut f);
         let found = b.scroll_node.and_then(|id| b.dom.element(id));
         assert_eq!(found.and_then(|e| e.id()), Some("end"));
+    }
+
+    #[test]
+    fn anchor_names_are_percent_decoded() {
+        assert_eq!(percent_decode("a%20%c3%b1%zz%"), "a ñ%zz%");
     }
 }

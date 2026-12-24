@@ -905,7 +905,27 @@ fn fill(img: &mut Image, polys: &[Vec<(f64, f64)>], rgb: [u8; 3], alpha: f64, ev
     if alpha <= 0.0 {
         return;
     }
-    let (w, h) = (img.width, img.height);
+    scan(
+        img.width,
+        img.height,
+        polys,
+        even_odd,
+        &mut |at, coverage| {
+            let a = (f64::from(coverage) * alpha) as f32;
+            crate::canvas::over(&mut img.rgba[at * 4..at * 4 + 4], rgb, a);
+        },
+    );
+}
+
+/// Calls `each` with the index and coverage of every pixel of a `w` x `h`
+/// picture that the polygons touch.
+pub fn scan(
+    w: usize,
+    h: usize,
+    polys: &[Vec<(f64, f64)>],
+    even_odd: bool,
+    each: &mut dyn FnMut(usize, f32),
+) {
     // Edges: (x0, y0, x1, y1, winding) with y0 < y1.
     let mut edges = Vec::new();
     let (mut ymin, mut ymax) = (f64::MAX, f64::MIN);
@@ -981,21 +1001,10 @@ fn fill(img: &mut Image, polys: &[Vec<(f64, f64)>], rgb: [u8; 3], alpha: f64, ev
             }
         }
         for px in cmin..cmax.min(w) {
-            let a = (coverage[px].min(1.0) as f64 * alpha) as f32;
-            if a <= 0.0 {
-                continue;
+            let a = coverage[px].min(1.0);
+            if a > 0.0 {
+                each(py * w + px, a);
             }
-            let i = (py * w + px) * 4;
-            let dst = &mut img.rgba[i..i + 4];
-            let da = dst[3] as f32 / 255.0;
-            let out_a = a + da * (1.0 - a);
-            for k in 0..3 {
-                let src = rgb[k] as f32;
-                let below = dst[k] as f32;
-                dst[k] =
-                    ((src * a + below * da * (1.0 - a)) / out_a.max(1e-6)).clamp(0.0, 255.0) as u8;
-            }
-            dst[3] = (out_a * 255.0 + 0.5) as u8;
         }
     }
 }

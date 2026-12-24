@@ -18,6 +18,7 @@ mod cff;
 mod glyphs;
 mod kern;
 pub mod math;
+pub use glyphs::strokes;
 mod raster;
 mod symbols;
 mod truetype;
