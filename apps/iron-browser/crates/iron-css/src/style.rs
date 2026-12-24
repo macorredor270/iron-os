@@ -320,6 +320,8 @@ pub struct ComputedStyle {
     pub families: Option<Rc<[String]>>,
     /// `letter-spacing`, in thousandths of a pixel.
     pub letter_spacing: i32,
+    /// `text-indent`: where the first line starts.
+    pub text_indent: Length,
     pub underline: bool,
     /// `text-decoration: line-through`.
     pub strike: bool,
@@ -493,6 +495,7 @@ impl ComputedStyle {
         italic: false,
         families: None,
         letter_spacing: 0,
+        text_indent: Length::Px(0),
         underline: false,
         strike: false,
         text_transform: TextTransform::None,
@@ -583,6 +586,7 @@ impl ComputedStyle {
             italic: parent.italic,
             families: parent.families.clone(),
             letter_spacing: parent.letter_spacing,
+            text_indent: parent.text_indent,
             underline: parent.underline,
             strike: parent.strike,
             text_transform: parent.text_transform,

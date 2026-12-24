@@ -100,8 +100,17 @@ pub(super) fn table_rows(ctx: &Ctx<'_>, table: NodeId) -> (Vec<NodeId>, Vec<Tabl
 /// How wide a line's content is. Borders come last in the list, so the ends
 /// are not the first and last fragments.
 fn span(line: &LineBox) -> i32 {
-    let left = line.fragments.iter().map(|f| f.rect.x).min().unwrap_or(0);
-    let right = line.fragments.iter().map(|f| f.rect.x + f.rect.w).max();
+    let left = line
+        .fragments
+        .iter()
+        .map(|f| f.rect.x - f.style.shift[0])
+        .min()
+        .unwrap_or(0);
+    let right = line
+        .fragments
+        .iter()
+        .map(|f| f.rect.x - f.style.shift[0] + f.rect.w)
+        .max();
     right.map_or(0, |right| right - left)
 }
 
@@ -125,8 +134,9 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
             .max(0);
     }
     let mut w = 0;
-    for line in &lb.lines {
-        w = w.max(span(line));
+    let indent = lb.style.text_indent.resolve(0).unwrap_or(0);
+    for (i, line) in lb.lines.iter().enumerate() {
+        w = w.max(span(line) + if i == 0 { indent } else { 0 });
     }
     for c in lb.children.iter().filter(|c| !c.style.out_of_flow()) {
         let inner = match c.style.width {

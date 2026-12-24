@@ -62,6 +62,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         owner: 0,
         background: Color::TRANSPARENT,
         link: link_of(ctx, node),
+        shift: [0; 2],
     };
 
     // Items: element children, and runs of text in anonymous items.

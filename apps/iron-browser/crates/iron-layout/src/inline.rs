@@ -230,6 +230,8 @@ impl<'a> LineBuilder<'a> {
             } else {
                 ascent - f.style.ascent()
             };
+            f.rect.x += f.style.shift[0];
+            f.rect.y += f.style.shift[1];
         }
         // Borders go outside the text, so they do not cover it.
         for (start, end, rules, mut style) in core::mem::take(&mut self.segments) {
@@ -243,8 +245,8 @@ impl<'a> LineBuilder<'a> {
                     style.background = color;
                     fragments.push(TextFragment {
                         rect: Rect {
-                            x: start + shift,
-                            y,
+                            x: start + shift + style.shift[0],
+                            y: y + style.shift[1],
                             w: end - start,
                             h,
                         },
@@ -541,6 +543,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
         },
         link: paint.link,
         owner: paint.owner,
+        shift: paint.shift,
     }
 }
 
@@ -633,6 +636,13 @@ pub(super) fn layout_inline(
         })
         .collect();
     b.start_line();
+    // While the content is measured a percentage has nothing to be of.
+    let indent = match style.text_indent {
+        Length::Px(px) => Some(px),
+        l if width < UNBOUNDED => l.resolve(width),
+        _ => None,
+    };
+    b.x += indent.unwrap_or(0);
     let (mut floats, mut waiting) = (Vec::new(), Vec::new());
     for item in items {
         for bx in core::mem::take(&mut waiting) {

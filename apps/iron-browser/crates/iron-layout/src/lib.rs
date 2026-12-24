@@ -166,6 +166,8 @@ pub struct TextStyle {
     pub link: Option<NodeId>,
     /// Index plus one of the element whose `color` this is; 0 for none.
     pub owner: u32,
+    /// How far `position: relative` inlines move it from its place in the line.
+    pub shift: [i32; 2],
 }
 
 impl TextStyle {
@@ -348,6 +350,7 @@ struct InlinePaint {
     background: Color,
     link: Option<NodeId>,
     owner: u32,
+    shift: [i32; 2],
 }
 
 impl InlinePaint {
@@ -355,6 +358,7 @@ impl InlinePaint {
         background: Color::TRANSPARENT,
         link: None,
         owner: 0,
+        shift: [0; 2],
     };
 }
 
@@ -658,6 +662,7 @@ fn collect_inline(
                 },
                 link: if is_link(e) { Some(node) } else { paint.link },
                 owner: node.0 as u32 + 1,
+                shift: shifted(style, paint.shift),
             };
             if let Some(layers) = style.layers.as_ref().filter(|_| style.clip_text) {
                 let mut fills = ctx.fills.borrow_mut();
@@ -737,6 +742,21 @@ fn collect_inline(
         }
         _ => {}
     }
+}
+
+/// `shift`, moved further by an inline's `position: relative` offsets.
+// shortcut: pixel offsets only, and atomic boxes inside do not follow.
+fn shifted(style: &ComputedStyle, shift: [i32; 2]) -> [i32; 2] {
+    if style.position != Position::Relative {
+        return shift;
+    }
+    let [top, right, bottom, left] = style.offsets.map(|l| match l {
+        Length::Px(px) => Some(px),
+        _ => None,
+    });
+    let x = left.or(right.map(|r| -r)).unwrap_or(0);
+    let y = top.or(bottom.map(|b| -b)).unwrap_or(0);
+    [shift[0] + x, shift[1] + y]
 }
 
 /// The style and content of `node`'s `::before` or `::after`.
@@ -840,6 +860,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
         owner: 0,
         background: Color::TRANSPARENT,
         link: link_of(ctx, node),
+        shift: [0; 2],
     };
     for flat in flat_children(ctx, node) {
         let (child, owner) = match flat {
@@ -1521,6 +1542,7 @@ fn layout_fresh(
             owner: el.0 as u32 + 1,
             background: Color::TRANSPARENT,
             link: link_of(ctx, el),
+            shift: [0; 2],
         };
         lb.lines.push(LineBox {
             rect: lb.content,
@@ -1732,10 +1754,15 @@ fn layout_fresh(
                     )
                 }
                 Child::InlineRun(items) => {
-                    let anon = Rc::new(ComputedStyle {
+                    let mut anon = ComputedStyle {
                         display: Display::Block,
                         ..ComputedStyle::inherit_from(&style)
-                    });
+                    };
+                    // Only the first line of the block is indented.
+                    if i > 1 {
+                        anon.text_indent = Length::Px(0);
+                    }
+                    let anon = Rc::new(anon);
                     layout_block(
                         ctx,
                         None,
