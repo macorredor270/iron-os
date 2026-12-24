@@ -229,7 +229,7 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
             events: if write { sys::POLLOUT } else { sys::POLLIN },
             revents: 0,
         }));
-        let wait = match (loader.wait_limit(busy), tick.next) {
+        let wait = match (loader.rest_limit(busy), tick.next) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };

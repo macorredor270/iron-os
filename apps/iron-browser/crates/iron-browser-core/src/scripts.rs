@@ -13,6 +13,8 @@
 use crate::browser::{self, Fetched, Loader, Post, Prefetched, document_base};
 use crate::page_dom::{self as dom, View};
 use crate::websocket;
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -80,6 +82,10 @@ pub fn fire(
     let now = loader.now_ms();
     let mut loader = Some(loader);
     dom::lend(engine, dom, None);
+    // Another window may have been the last one to use the loader.
+    if let Some(loader) = loader.as_mut() {
+        loader.top_level(page_url);
+    }
     begin(engine, page_url, &mut loader, &mut fired.errors);
     match input {
         Input::Event(target, event, key) => {
@@ -184,6 +190,23 @@ fn take_asked(engine: &mut Engine) -> Asked {
     }
 }
 
+/// An id for the loader that no other page's fetch or socket has; below the
+/// range of `Prefetched`.
+fn wire_id() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff
+}
+
+/// Cancels what the page has in the loader.
+pub(crate) fn leave(engine: &mut Engine, loader: &mut dyn Loader) {
+    let list = call(engine, "$iron_wires", Vec::new(), &mut Vec::new());
+    for wire in texts(engine, &list) {
+        if let Ok(wire) = wire.parse() {
+            loader.cancel(wire);
+        }
+    }
+}
+
 /// Rounds of work a page may chain in one go.
 const ROUNDS: usize = 16;
 /// How long a load waits for what scripts fetch.
@@ -260,13 +283,16 @@ fn settle(
         if timers {
             mark = clock;
         }
-        // Sleep even if timers ran: a chain of them must not spin.
-        if waiting
-            && !pumped
-            && let Some(loader) = loader.as_deref_mut()
-        {
-            loader.wait_fetch();
-        } else if !waiting && !(ran || timers) {
+        // A timer or an observer may have asked for more: send it first.
+        let unsent = call(engine, "$iron_unsent", Vec::new(), errors).truthy();
+        if waiting {
+            // Sleep even if timers ran: a chain of them must not spin.
+            if !(pumped || unsent)
+                && let Some(loader) = loader.as_deref_mut()
+            {
+                loader.wait_fetch();
+            }
+        } else if !(ran || timers || unsent) {
             break;
         }
         // Without a clock the rounds are the only bound.
@@ -817,6 +843,14 @@ fn pump_sockets(
             continue;
         };
         let id = *id as u32;
+        let wire = if &**kind == "open" {
+            let wire = wire_id();
+            let args = vec![Value::Number(f64::from(id)), Value::Number(f64::from(wire))];
+            call(engine, "$iron_ws_wire", args, errors);
+            wire
+        } else {
+            wired(engine, id, errors)
+        };
         match (&**kind, items.get(2)) {
             ("open", Some(Value::Str(url))) => {
                 let protocols = match items.get(3) {
@@ -824,15 +858,15 @@ fn pump_sockets(
                     _ => String::new(),
                 };
                 let protocols: Vec<&str> = protocols.split(',').filter(|p| !p.is_empty()).collect();
-                if loader.websocket(id, page_url, url, &protocols).is_err() {
+                if loader.websocket(wire, page_url, url, &protocols).is_err() {
                     refused.push(id);
                 }
             }
-            ("send", Some(Value::Str(text))) => loader.websocket_send(id, text),
+            ("send", Some(Value::Str(text))) => loader.websocket_send(wire, text),
             ("sendb", Some(Value::Str(raw))) => {
-                loader.websocket_send_binary(id, &latin1_bytes(raw))
+                loader.websocket_send_binary(wire, &latin1_bytes(raw))
             }
-            ("close", Some(Value::Number(code))) => loader.websocket_close(id, *code as u16),
+            ("close", Some(Value::Number(code))) => loader.websocket_close(wire, *code as u16),
             _ => {}
         }
     }
@@ -848,7 +882,7 @@ fn pump_sockets(
         let Ok(id) = id.to_js_string(engine.heap()).parse::<u32>() else {
             continue;
         };
-        let (state, protocol, events) = loader.websocket_poll(id);
+        let (state, protocol, events) = loader.websocket_poll(wired(engine, id, errors));
         for event in events {
             let (kind, data, code) = match event {
                 websocket::Event::Open => ("open", Value::Null, 0),
@@ -868,6 +902,15 @@ fn pump_sockets(
         }
     }
     ran
+}
+
+/// The loader's id of the page's socket `id`.
+fn wired(engine: &mut Engine, id: u32, errors: &mut Vec<String>) -> u32 {
+    let args = vec![Value::Number(f64::from(id))];
+    match call(engine, "$iron_ws_wired", args, errors) {
+        Value::Number(wire) => wire as u32,
+        _ => u32::MAX,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -935,6 +978,7 @@ pub fn poll_page(
 ) -> Turn {
     let mut turn = Turn::default();
     dom::lend(engine, dom, None);
+    loader.top_level(page_url);
     let mut loader = Some(loader);
     turn.ran = pump_sockets(engine, page_url, &mut loader, &mut turn.errors);
     if pump_fetches(engine, page_url, &mut loader, &mut turn.errors) {
@@ -1144,14 +1188,16 @@ fn pump_fetches(
     let mut ran = false;
     for request in take_requests(engine, errors) {
         let id = Value::Number(request.id);
-        match send(page_url, &request, loader) {
+        let wire = wire_id();
+        match send(page_url, &request, wire, loader) {
             Ok((target, Some(result))) => {
                 let method = &request.method;
                 deliver(engine, page_url, id, &target, method, result, errors);
                 ran = true;
             }
             Ok((target, None)) => {
-                let args = vec![id, Value::str(&target), Value::str(&request.method)];
+                let wire = Value::Number(f64::from(wire));
+                let args = vec![id, Value::str(&target), Value::str(&request.method), wire];
                 call(engine, "$iron_flight", args, errors);
             }
             Err(message) => {
@@ -1171,8 +1217,8 @@ fn pump_fetches(
     // Twice: polling one request moves the others on, also those already seen.
     for _ in 0..2 {
         let mut landed = false;
-        for (id, target, method) in flights(engine, errors) {
-            if let Some(result) = loader.poll_fetch(id as u32) {
+        for (id, target, method, wire) in flights(engine, errors) {
+            if let Some(result) = loader.poll_fetch(wire) {
                 let id = Value::Number(id);
                 call(engine, "$iron_landed", vec![id.clone()], errors);
                 deliver(engine, page_url, id, &target, &method, result, errors);
@@ -1186,8 +1232,8 @@ fn pump_fetches(
     ran
 }
 
-/// (id, URL, method) of the requests in flight, oldest first.
-fn flights(engine: &mut Engine, errors: &mut Vec<String>) -> Vec<(f64, String, String)> {
+/// (page id, URL, method, loader id) of the requests in flight, oldest first.
+fn flights(engine: &mut Engine, errors: &mut Vec<String>) -> Vec<(f64, String, String, u32)> {
     let list = call(engine, "$iron_flights", Vec::new(), errors);
     let heap = engine.heap();
     let items = |value: &Value| match value {
@@ -1197,9 +1243,12 @@ fn flights(engine: &mut Engine, errors: &mut Vec<String>) -> Vec<(f64, String, S
     items(&list)
         .iter()
         .filter_map(|flight| match items(flight).as_slice() {
-            [Value::Number(id), Value::Str(url), Value::Str(method)] => {
-                Some((*id, url.to_string(), method.to_string()))
-            }
+            [
+                Value::Number(id),
+                Value::Str(url),
+                Value::Str(method),
+                Value::Number(wire),
+            ] => Some((*id, url.to_string(), method.to_string(), *wire as u32)),
             _ => None,
         })
         .collect()
@@ -1264,6 +1313,7 @@ fn list_of_pairs(engine: &mut Engine, pairs: Vec<Vec<Value>>) -> Value {
 fn send(
     page_url: &str,
     request: &Request,
+    wire: u32,
     loader: &mut Option<&mut dyn Loader>,
 ) -> Result<(String, Option<Result<Fetched, String>>), String> {
     let method = request.method.as_str();
@@ -1279,9 +1329,8 @@ fn send(
             {
                 headers.push((String::from("Origin"), own));
             }
-            let id = request.id as u32;
             let started = if method == "GET" && headers.is_empty() {
-                loader.start_fetch(id, &target)
+                loader.start_fetch(wire, &target)
             } else {
                 let post = Post {
                     method: String::from(method),
@@ -1294,7 +1343,7 @@ fn send(
                     body: request.body.clone(),
                     headers,
                 };
-                loader.start_post(id, &target, &post)
+                loader.start_post(wire, &target, &post)
             };
             Ok((target, started))
         }
@@ -2729,6 +2778,9 @@ mod external_tests {
                 headers: Vec::new(),
             }))
         }
+        fn cancel(&mut self, id: u32) {
+            self.asked.retain(|a| a.0 != id);
+        }
         fn wait_fetch(&mut self) {
             if !self.mute {
                 self.ready.extend(self.asked.pop());
@@ -2765,5 +2817,35 @@ mod external_tests {
         };
         run_live(&mut dom, "http://iron.test/", View::default(), &mut net);
         assert_eq!(net.asked.len(), 1);
+    }
+
+    #[test]
+    fn two_pages_on_one_loader_keep_their_own_fetches() {
+        let page = |path: &str, net: &mut Backwards| {
+            let html = format!(
+                "<script>var seen; fetch('{path}').then(function (r) {{ return r.text(); }})\
+                 .then(function (t) {{ seen = t; }});</script>"
+            );
+            let mut dom = iron_html::parse(&html).unwrap();
+            let (_, engine) = run_live(&mut dom, "http://iron.test/", View::default(), net);
+            (dom, engine.unwrap())
+        };
+        let mut net = Backwards {
+            mute: true,
+            ..Backwards::default()
+        };
+        let (mut first, mut a) = page("a", &mut net);
+        let (mut second, mut b) = page("b", &mut net);
+        let (_, mut gone) = page("c", &mut net);
+        leave(&mut gone, &mut net);
+        assert_eq!(net.asked.len(), 2);
+        net.mute = false;
+        net.wait_fetch();
+        net.wait_fetch();
+        poll_page(&mut b, &mut second, "http://iron.test/", &mut net, None);
+        poll_page(&mut a, &mut first, "http://iron.test/", &mut net, None);
+        for (engine, own) in [(&a, "a"), (&b, "b")] {
+            assert!(matches!(engine.global_value("seen"), Value::Str(s) if s.ends_with(own)));
+        }
     }
 }

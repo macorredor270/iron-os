@@ -1015,7 +1015,8 @@
     });
   };
   var flying = [];
-  w.$iron_flight = function (id, url, method) { flying.push([id, url, method]); };
+  w.$iron_flight = function (id, url, method, wire) { flying.push([id, url, method, wire]); };
+  w.$iron_unsent = function () { return queue.some(function (r) { return !r.dead; }); };
   w.$iron_flights = function () { return flying.slice(); };
   w.$iron_awaited = function () {
     return flying.some(function (f) { return waiting[f[0]] && !waiting[f[0]].dead; });
@@ -1463,6 +1464,13 @@
   ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (name, i) {
     WebSocket[name] = WebSocket.prototype[name] = i;
   });
+  var wires = {};
+  w.$iron_ws_wire = function (id, wire) { wires[id] = wire; };
+  w.$iron_ws_wired = function (id) { return wires[id]; };
+  w.$iron_wires = function () {
+    return flying.map(function (f) { return f[3]; })
+      .concat(Object.keys(sockets).map(function (id) { return wires[id]; }));
+  };
   w.$iron_ws_take = function () { return ops.splice(0); };
   w.$iron_ws_ids = function () { return Object.keys(sockets); };
   w.$iron_ws_event = function (id, type, data, code, state, protocol) {

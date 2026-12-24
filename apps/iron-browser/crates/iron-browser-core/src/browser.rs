@@ -120,15 +120,14 @@ pub trait Loader {
         core::hint::spin_loop();
     }
     /// Drops every fetch in flight.
-    fn cancel_all(&mut self) {}
+    /// Drops the fetch or socket `id` of a page that is going away.
+    fn cancel(&mut self, _id: u32) {}
     fn websocket_close(&mut self, _id: u32, _code: u16) {}
     /// `readyState`, `protocol` and the events since the last call, without
     /// blocking.
     fn websocket_poll(&mut self, _id: u32) -> (u8, String, Vec<crate::websocket::Event>) {
         (crate::websocket::CLOSED, String::new(), Vec::new())
     }
-    /// The page is going away: close every socket.
-    fn websocket_close_all(&mut self) {}
     /// Lists a local folder (`None`: not a folder, or not supported).
     fn list(&mut self, _path: &str) -> Option<Vec<DirEntry>> {
         None
@@ -1265,12 +1264,12 @@ impl Browser {
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
         // Scripts run once parsed and styled, before the pictures.
-        loader.websocket_close_all();
         self.loads += 1;
         self.view.scroll = 0;
         self.scroll_to = None;
         self.scroll_node = None;
         self.load_stylesheets(&mut dom, &url, loader);
+        self.leave(loader);
         let (report, js) = scripts::run_live(&mut dom, &url, self.view, loader);
         self.js = js;
         let asked = report.asked.clone();
@@ -2166,6 +2165,14 @@ impl Browser {
             let control = &mut self.forms[f].controls[c];
             control.value = value;
             control.write(&mut self.dom);
+        }
+    }
+
+    /// Ends the page's scripts, and with them its fetches and sockets: before
+    /// another page, or when its window closes.
+    pub fn leave(&mut self, loader: &mut dyn Loader) {
+        if let Some(mut js) = self.js.take() {
+            scripts::leave(&mut js, loader);
         }
     }
 

@@ -554,6 +554,7 @@ pub struct Desktop {
     height: i32,
     /// In focus order: the last one that shows has the focus.
     windows: Vec<Window>,
+    closed: Vec<Gui>,
     next_id: u32,
     pointer: (i32, i32),
     drag: Option<Drag>,
@@ -655,6 +656,7 @@ impl Desktop {
             width,
             height,
             windows: Vec::new(),
+            closed: Vec::new(),
             next_id: 1,
             pointer: (width / 2, height / 2),
             drag: None,
@@ -791,6 +793,9 @@ impl Desktop {
     /// sockets. Says whether one redrew and when the earliest timer is due.
     pub fn tick_pages(&mut self, loader: &mut dyn Loader) -> Tick {
         let mut all = Tick::default();
+        for mut gui in self.closed.drain(..) {
+            gui.browser.leave(loader);
+        }
         for window in &mut self.windows {
             if let Content::Browser(gui) = &mut window.content {
                 let tick = gui.browser.tick(loader);
@@ -1423,10 +1428,11 @@ impl Desktop {
 
     fn close(&mut self, index: usize) {
         let w = self.windows.remove(index);
-        if let Content::Terminal(t) = &w.content
-            && !t.exited
-        {
-            self.actions.push(Action::Hangup(w.id));
+        match w.content {
+            Content::Terminal(t) if !t.exited => self.actions.push(Action::Hangup(w.id)),
+            // No loader here: `tick_pages` ends its page.
+            Content::Browser(gui) => self.closed.push(*gui),
+            _ => {}
         }
         self.arrange();
     }

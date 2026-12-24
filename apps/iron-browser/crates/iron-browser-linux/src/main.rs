@@ -289,6 +289,8 @@ struct LinuxLoader {
     client: Option<iron_net::http::Client<net::LinuxNet>>,
     sockets: Vec<(u32, JsSocket<net::Tcp>)>,
     fetches: iron_net::http::Batch<net::Tcp>,
+    /// The URL the client is partitioned for.
+    top: String,
     /// Terminal row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
@@ -319,7 +321,9 @@ impl LinuxLoader {
         fds.extend(sockets.map(|c| watch(c.as_raw_fd(), false)));
         let waits = self.fetches.waits();
         fds.extend(waits.map(|(fd, write)| watch(fd, write)));
-        let timeout = if busy || self.fetches.waits().any(|w| w.0 < 0) {
+        // Not while a fetch blocks (`input` < 0): the news is for the pages.
+        let news = input >= 0 && self.fetches.take_news();
+        let timeout = if busy || news || self.fetches.waits().any(|w| w.0 < 0) {
             0
         } else if self.fetches.connecting() {
             50 // connect deadlines do not wait for the socket
@@ -360,6 +364,7 @@ impl LinuxLoader {
             status_row,
             sockets: Vec::new(),
             fetches: Default::default(),
+            top: String::new(),
         }
     }
 }
@@ -485,8 +490,14 @@ impl Loader for LinuxLoader {
         Some(self.fetches.poll(client, id)?.and_then(fetched))
     }
 
-    fn cancel_all(&mut self) {
-        self.fetches.clear();
+    fn cancel(&mut self, id: u32) {
+        self.fetches.cancel(id);
+        if let Some(client) = &mut self.client {
+            for (_, socket) in self.sockets.iter_mut().filter(|s| s.0 == id) {
+                socket.close(&mut client.platform, 1001);
+            }
+        }
+        self.sockets.retain(|s| s.0 != id);
     }
 
     fn cookies(&mut self, url: &str) -> String {
@@ -506,11 +517,13 @@ impl Loader for LinuxLoader {
     }
 
     fn top_level(&mut self, url: &str) {
+        if self.top == url {
+            return;
+        }
+        self.top = String::from(url);
         let parsed = iron_net::url::Url::parse(url);
         let client = self.client.get_or_insert_with(net::client);
         client.set_top_level(parsed.as_ref());
-        // Navigating away: nothing in flight is wanted any more.
-        self.fetches.clear();
     }
 
     fn websocket(
@@ -565,15 +578,6 @@ impl Loader for LinuxLoader {
             self.sockets.remove(i);
         }
         (state, protocol, events)
-    }
-
-    fn websocket_close_all(&mut self) {
-        if let Some(client) = &mut self.client {
-            for (_, socket) in &mut self.sockets {
-                socket.close(&mut client.platform, 1001);
-            }
-        }
-        self.sockets.clear();
     }
 
     fn progress(&mut self, message: &str) {

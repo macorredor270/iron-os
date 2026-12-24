@@ -398,7 +398,7 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         if let Some(next) = tick.next {
             wait = wait.min(next);
         }
-        if let Some(limit) = loader.wait_limit(tick.redrawn) {
+        if let Some(limit) = loader.rest_limit(tick.redrawn) {
             wait = wait.min(limit);
         }
         let _ = sys::ppoll(&mut fds, Some(wait));
