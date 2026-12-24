@@ -511,7 +511,7 @@ pub fn popup(
         zones.push((Hover::Item(i), row));
         // Short details (key names) sit at the right; addresses follow the text.
         let detail_w = iron_font::text_width(detail, SMALL, false);
-        let short = detail_w <= row.w / 3;
+        let short = detail_w <= row.w * 2 / 5;
         let room = row.w - 24 - if short { detail_w + 8 } else { row.w / 2 };
         let main = fit_at(main, room, SMALL);
         let after = row.x + 20 + iron_font::text_width(&main, SMALL, false);

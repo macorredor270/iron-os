@@ -2028,8 +2028,9 @@ impl Browser {
                 }
                 if let Some(query) = url.strip_prefix("iron://ajustes?") {
                     // Only the settings page changes settings: no other may
-                    // link or redirect there.
-                    if self.url == settings::PAGE {
+                    // link or redirect there. (While a page loads `url` is
+                    // still the previous one: its redirects have `hops`.)
+                    if hops == 0 && self.url == settings::PAGE {
                         if query == "clear=cookies" {
                             loader.clear_cookies();
                         }

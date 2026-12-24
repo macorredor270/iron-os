@@ -99,7 +99,7 @@ enum Drag {
     Scroll,
 }
 
-const MENU_WIDTH: i32 = 272;
+const MENU_WIDTH: i32 = 304;
 const ZOOMS: [i32; 10] = [50, 67, 80, 90, 100, 110, 125, 150, 175, 200];
 /// The tab strip and the bar.
 const TOP: i32 = TABS_HEIGHT + CHROME_HEIGHT;
@@ -1688,5 +1688,25 @@ mod tests {
         gui.handle(Event::Key(Key::Down), &mut Pages);
         gui.handle(Event::Key(Key::Enter), &mut Pages);
         assert!(gui.browser.url.ends_with("/a.html") && gui.browser.input.is_none());
+    }
+
+    #[test]
+    fn only_the_settings_page_changes_settings() {
+        struct Evil;
+        impl Loader for Evil {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(b"<script>location.href='iron://ajustes?theme=light'</script>".to_vec())
+            }
+        }
+        let mut gui = Gui::new(640, 400, "/evil.html", &mut Evil);
+        assert!(!gui.browser.places.borrow().light());
+        // Also when the user goes there from the settings.
+        gui.visit("iron://ajustes", &mut Evil);
+        gui.visit("/evil.html", &mut Evil);
+        assert!(!gui.browser.places.borrow().light());
+        gui.visit("iron://ajustes", &mut Evil);
+        gui.browser.follow("iron://ajustes?theme=light", &mut Evil);
+        assert!(gui.browser.places.borrow().light());
+        assert_eq!(gui.browser.url, crate::settings::PAGE);
     }
 }
