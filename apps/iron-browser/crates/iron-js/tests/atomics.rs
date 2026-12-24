@@ -340,3 +340,16 @@ fn built_in_lengths() {
     );
     assert_eq!(out, "0,0,3,2,1,0,1,2,2,1");
 }
+
+#[test]
+fn legacy_accessor_methods_use_the_internal_methods() {
+    let out = text(
+        "var p = new Proxy({}, { defineProperty: function () { throw new RangeError() },
+            getPrototypeOf: function () { return { get x() { return 1 } } } });
+        var r = [p.__lookupGetter__('x').call()];
+        try { p.__defineGetter__('y', Math.abs) } catch (e) { r.push(e.name) }
+        try { Object.freeze({}).__defineSetter__('y', Math.abs) } catch (e) { r.push(e.name) }
+        r.join()",
+    );
+    assert_eq!(out, "1,RangeError,TypeError");
+}
