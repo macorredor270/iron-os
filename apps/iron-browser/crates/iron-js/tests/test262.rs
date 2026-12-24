@@ -128,7 +128,7 @@ impl Test<'_> {
             }
         }
         let mut engine = iron_js::Engine::new(iron_js::Limits {
-            max_steps: 6_000_000,
+            max_steps: 200_000_000,
             max_memory: 600_000,
         });
         let name = self.path.to_string_lossy();

@@ -429,8 +429,12 @@ impl Collator {
                 .filter(|c| !self.ignore_punctuation || c.is_alphanumeric())
                 .collect()
         };
-        let [letters, accent, mut case] =
-            crate::strings::collate_levels(&strip(left), &strip(right), self.numeric);
+        let [letters, accent, mut case] = crate::strings::collate_levels(
+            &strip(left),
+            &strip(right),
+            self.numeric,
+            self.locale.lang == Lang::Es,
+        );
         if self.case_first == "upper" {
             case = case.reverse();
         }
