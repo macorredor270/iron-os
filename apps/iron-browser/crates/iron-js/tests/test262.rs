@@ -59,6 +59,19 @@ fn describe(engine: &mut iron_js::Engine, error: iron_js::JsError) -> String {
     message.to_js_string(engine.heap()).to_string()
 }
 
+/// The name of the constructor of what was thrown.
+fn class_of(engine: &mut iron_js::Engine, error: &iron_js::JsError) -> String {
+    let Some(thrown) = &error.thrown else {
+        return String::new();
+    };
+    let Ok(constructor) = engine.read(thrown, "constructor") else {
+        return String::new();
+    };
+    engine
+        .read(&constructor, "name")
+        .map_or(String::new(), |n| n.to_js_string(engine.heap()))
+}
+
 /// A module's key is its path; `specifier` is relative to the importer.
 fn load(_: &mut iron_js::Engine, specifier: &str, from: &str) -> Result<(String, String), String> {
     let joined = Path::new(from)
@@ -149,7 +162,8 @@ impl Test<'_> {
                 Err(e)
                     if !early
                         && (phase == "runtime" || (exact && phase == "resolution"))
-                        && !e.message.contains(kind) =>
+                        && !e.message.contains(kind)
+                        && !class_of(&mut engine, &e).contains(kind) =>
                 {
                     Err(format!("wrong error: {}", e.message))
                 }

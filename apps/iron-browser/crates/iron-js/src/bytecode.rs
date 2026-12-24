@@ -194,7 +194,8 @@ pub enum Op {
     Not,
     Typeof,
     Void,
-    Delete,
+    /// The flag is strict mode, where a refusal throws.
+    Delete(bool),
     Eq,
     Ne,
     StrictEq,

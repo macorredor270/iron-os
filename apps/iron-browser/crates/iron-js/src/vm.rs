@@ -1266,7 +1266,7 @@ impl Engine {
                     }
                     frame.push(value);
                 }
-                Op::Delete => {
+                Op::Delete(strict) => {
                     let (key, object) = (frame.pop(), frame.pop());
                     let done = match object {
                         Value::Object(id) => {
@@ -1278,6 +1278,9 @@ impl Engine {
                         }
                         _ => true,
                     };
+                    if strict && !done {
+                        return Err(type_error("this property cannot be deleted"));
+                    }
                     frame.push(Value::Bool(done));
                 }
                 Op::In => {

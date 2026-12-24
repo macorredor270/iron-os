@@ -1769,10 +1769,10 @@ impl Parser {
                     return Ok(Expr::Ident(String::from("@@meta")));
                 }
                 self.expect_punct(Punct::LParen)?;
-                let mut args = alloc::vec![self.parse_assignment()?];
+                let mut args = alloc::vec![self.allowing_in(Self::parse_assignment)?];
                 if self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
                     // The options object; the loader checks its `with`.
-                    args.push(self.parse_assignment()?);
+                    args.push(self.allowing_in(Self::parse_assignment)?);
                     self.eat_punct(Punct::Comma);
                 }
                 self.expect_punct(Punct::RParen)?;
@@ -1799,6 +1799,11 @@ impl Parser {
 
     fn parse_new(&mut self) -> Result<Expr, JsError> {
         self.bump();
+        if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Import))
+            && matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
+        {
+            return Err(self.error("`import()` cannot be constructed"));
+        }
         if self.eat_punct(Punct::Dot) {
             if self.expect_property_name()? != "target" {
                 return Err(self.error("expected `new.target`"));
@@ -2118,6 +2123,19 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
             _ => body.push(parser.parse_statement()?),
         }
     }
+    // At a module's top level a function is a lexical declaration.
+    let mut seen = BTreeMap::new();
+    for statement in &body {
+        let function = matches!(statement, Stmt::Function(_));
+        for name in declared_names(statement) {
+            if seen
+                .insert(name, function)
+                .is_some_and(|was| was || function)
+            {
+                return Err(parser.error("a module declares this name twice"));
+            }
+        }
+    }
     // Exports first, so that a module in a cycle already sees them; then the
     // dependencies, in order.
     let mut prologue = Vec::new();
@@ -2385,10 +2403,24 @@ impl Parser {
                 TokenKind::Keyword(Keyword::Function | Keyword::Class)
             ) || self.at_ident("async")
                 && matches!(self.at(1).kind, TokenKind::Keyword(Keyword::Function));
-            let value = self.parse_assignment()?;
-            let slot = property(ident("@@m"), "default");
-            links.exports.push((String::from("default"), slot.clone()));
-            body.push(assign(slot, value));
+            // `*default*` is the binding the specification names it by.
+            let slot = String::from("*default*");
+            links
+                .exports
+                .push((String::from("default"), Expr::Ident(slot.clone())));
+            body.push(match self.parse_assignment()? {
+                Expr::Function(mut f) if declaration && f.name.is_none() => {
+                    f.name = Some(slot);
+                    Stmt::Function(f)
+                }
+                value => Stmt::Var(VarDecl {
+                    kind: VarKind::Const,
+                    decls: alloc::vec![Declarator {
+                        pattern: Pattern::Ident(slot),
+                        init: Some(value),
+                    }],
+                }),
+            });
             if declaration {
                 self.eat_punct(Punct::Semicolon);
                 return Ok(());

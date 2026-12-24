@@ -175,7 +175,8 @@
       let open, fail;
       const gate = new Promise_((yes, no) => { open = yes; fail = no });
       const meta = create(null);
-      m.done = m.factory(
+      const factory = m.factory;
+      m.done = factory(
         (name, get) => { if (m.local.includes(name)) m.getters[name] = get },
         (specifier, whole) => {
           if (specifier === undefined) return gate;
