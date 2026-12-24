@@ -2031,6 +2031,26 @@ mod tests {
     }
 
     #[test]
+    fn defined_holds_for_a_custom_element_only_once_upgraded() {
+        let source = "<head><style>p,x-a,x-b{display:block;height:10px}:not(:defined){height:0}\
+            :not(:defined) + p{height:3px}</style></head><body><p></p><x-a id='a'></x-a><p id='n'></p>\
+            <x-b id='b'></x-b><p id='o'></p><script>\
+            var h=function(i){return document.getElementById(i).offsetHeight},r=[h('a'),h('n'),h('b')];\
+            customElements.define('x-a',class extends HTMLElement{});\
+            r.push(h('a'),h('n'),h('b'),h('o'),document.querySelectorAll(':not(:defined)').length,\
+              document.createElement('x-a').matches(':defined'),document.createElement('x-c').matches(':defined'));\
+            document.title=r.join(' ');</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "iron://test", View::default());
+        let title = dom.descendants(Document::ROOT).into_iter();
+        let mut title = title.filter(|&n| dom.element(n).is_some_and(|e| e.tag == "title"));
+        assert_eq!(
+            dom.text_content(title.next().unwrap()),
+            "0 3 0 10 10 0 3 1 true false"
+        );
+    }
+
+    #[test]
     fn a_frame_of_the_same_origin_has_the_natives_and_another_has_nothing() {
         let source = "<body><p id='a'></p><iframe id='own'></iframe>\
             <iframe id='far' src='https://other.test/'></iframe>\

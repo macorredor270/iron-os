@@ -902,6 +902,14 @@ const NATIVES: &[(&str, Native)] = &[
         }
         Ok(Value::Undefined)
     }),
+    ("defined", |e, this, _| {
+        if let Some(id) = node_of(e, &this)
+            && let Some(dom) = document_mut(e)
+        {
+            dom.set_defined(id);
+        }
+        Ok(Value::Undefined)
+    }),
     ("attributes", |e, this, _| {
         let pairs: Vec<(Value, Value)> = node_of(e, &this)
             .and_then(|id| document(e)?.element(id))
