@@ -146,7 +146,6 @@ pub(crate) fn names() -> impl Iterator<Item = &'static str> {
     ZONES.iter().map(|zone| zone.0)
 }
 
-#[allow(dead_code)] // Temporal
 /// Whether two identifiers name the same zone.
 pub(crate) fn same(a: Zone, b: Zone) -> bool {
     match (a, b) {
@@ -229,7 +228,6 @@ pub(crate) fn offset_at(zone: Zone, epoch_ms: i64) -> i64 {
     standard + if summer { 60 } else { 0 }
 }
 
-#[allow(dead_code)] // Temporal
 /// The next instant after (or the last one before) `epoch_ms` where the offset
 /// changes.
 pub(crate) fn transition(zone: Zone, epoch_ms: i64, next: bool) -> Option<i64> {

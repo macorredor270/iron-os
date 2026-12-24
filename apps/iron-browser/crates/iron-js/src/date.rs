@@ -512,7 +512,13 @@ fn locale<const SHOW: u8>(
     crate::intl::date::date_to_locale_string(engine, time, args, required, defaults)
 }
 
+fn to_temporal_instant(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let time = time_of(engine, &this)?;
+    crate::temporal::date_to_instant(engine, time)
+}
+
 pub const METHODS: &[(&str, NativeFn)] = &[
+    ("toTemporalInstant", to_temporal_instant),
     ("getTime", get_time),
     ("valueOf", get_time),
     ("setTime", set_time),

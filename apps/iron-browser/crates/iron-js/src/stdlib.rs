@@ -798,6 +798,7 @@ pub fn install_stdlib(engine: &mut Engine) {
     crate::collections::install(engine);
     install_binary(engine);
     crate::intl::install(engine);
+    crate::temporal::install(engine);
 
     use crate::{bigint, date, json};
     let big: &[(&str, NativeFn)] = &[
