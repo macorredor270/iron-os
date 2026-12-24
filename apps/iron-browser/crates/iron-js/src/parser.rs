@@ -25,10 +25,10 @@ use crate::lexer::{Keyword, Punct, Token, TokenKind};
 
 /// Parse a whole script.
 pub fn parse(src: &str) -> Result<Program, JsError> {
-    parse_from(src, crate::stack_mark())
+    parse_from(src, crate::stack_floor(crate::MAX_NEST_BYTES))
 }
 
-/// [`parse`], for source met while a script that started at `stack` runs.
+/// [`parse`], for source met while a script runs: `stack` is its floor.
 pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
     parser.stack = stack;
@@ -44,7 +44,7 @@ pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
 /// What the code around a direct `eval` lets its source say.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EvalContext {
-    /// Where the running script's stack started; 0 means here.
+    /// The running script's stack floor; 0 means the default.
     pub stack: usize,
     pub new_target: bool,
     pub super_property: bool,
@@ -131,7 +131,7 @@ impl Parser {
             }
         }
         let mut parser = Parser {
-            stack: crate::stack_mark(),
+            stack: crate::stack_floor(crate::MAX_NEST_BYTES),
             links: 0,
             evals: Vec::new(),
             parens,
@@ -1786,7 +1786,7 @@ impl Parser {
 
     /// Refuses source that would overflow the stack.
     fn descend(&self) -> Result<(), JsError> {
-        if self.stack.abs_diff(crate::stack_mark()) > crate::MAX_NEST_BYTES {
+        if crate::stack_mark() < self.stack {
             return Err(self.error(crate::TOO_DEEP));
         }
         Ok(())

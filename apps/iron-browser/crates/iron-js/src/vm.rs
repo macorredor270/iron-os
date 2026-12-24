@@ -38,6 +38,9 @@ const SPARE_FRAMES: usize = 32;
 pub struct Limits {
     pub max_steps: u64,
     pub max_memory: usize,
+    /// Stack the engine may be using, counted from where the script started,
+    /// before it refuses nested source. The host's thread has to hold it.
+    pub stack_bytes: usize,
 }
 
 impl Default for Limits {
@@ -45,6 +48,7 @@ impl Default for Limits {
         Limits {
             max_steps: 5_000_000,
             max_memory: 100_000,
+            stack_bytes: crate::MAX_NEST_BYTES,
         }
     }
 }
@@ -393,7 +397,7 @@ pub struct Engine {
     modules: (usize, usize),
     pub(crate) modules_host: Option<crate::module::Modules>,
     /// Nesting in Rust, and calls in progress.
-    /// The stack mark of the outermost run.
+    /// The stack floor of the outermost run.
     stack: usize,
     depth: usize,
     /// Their code, for `Error.stack`.
@@ -484,6 +488,7 @@ impl Engine {
         engine.limits = Limits {
             max_steps: 20_000,
             max_memory: usize::MAX,
+            stack_bytes: limits.stack_bytes,
         };
         if let Err(error) = engine.eval(include_str!("prelude.js")) {
             debug_assert!(false, "prelude.js: {error}");
@@ -763,6 +768,7 @@ impl Engine {
         let program = crate::parser::parse_from(source, stack)?;
         let chunk =
             crate::compiler::Compiler::compile_eval(&program, None, false, false, stack, false)?;
+        drop(program);
         self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
     }
@@ -806,12 +812,13 @@ impl Engine {
             stack,
             outer_vars,
         )?;
+        let names = if outer_vars {
+            crate::compiler::Compiler::var_names_of(&program)
+        } else {
+            Vec::new()
+        };
+        drop(program);
         if has("@vars") {
-            let names = if outer_vars {
-                crate::compiler::Compiler::var_names_of(&program)
-            } else {
-                Vec::new()
-            };
             self.eval_vars(&scope, names)
                 .map_err(|unwind| self.js_error(unwind))?;
         }
@@ -874,18 +881,22 @@ impl Engine {
         }
     }
 
-    /// Where the stack of the running script started, or of this call.
+    /// The stack floor of the running script, or of one starting here.
     fn stack_base(&self) -> usize {
         if self.depth == 0 {
-            crate::stack_mark()
+            crate::stack_floor(self.limits.stack_bytes)
         } else {
             self.stack
         }
     }
 
     fn run_global(&mut self, source: &str) -> Result<Value, Unwind> {
-        let program = crate::parser::parse(source).map_err(Unwind::Error)?;
-        let chunk = crate::compiler::Compiler::compile_program(&program).map_err(Unwind::Error)?;
+        let stack = self.stack_base();
+        // The tree is freed before the script runs.
+        let chunk = {
+            let program = crate::parser::parse_from(source, stack).map_err(Unwind::Error)?;
+            crate::compiler::Compiler::compile_program(&program, stack).map_err(Unwind::Error)?
+        };
         self.run_chunk(chunk)
     }
 
@@ -1283,7 +1294,7 @@ impl Engine {
     /// Runs `base` until it stops, with the calls it makes.
     fn run(&mut self, base: &mut Frame) -> Result<Exit, Unwind> {
         if self.depth == 0 {
-            self.stack = crate::stack_mark();
+            self.stack = crate::stack_floor(self.limits.stack_bytes);
         }
         self.nest(3)?;
         let frames = self.trace.len();

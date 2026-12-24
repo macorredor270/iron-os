@@ -122,6 +122,11 @@ pub trait Loader {
     fn wall_clock(&self) -> Option<fn() -> u64> {
         None
     }
+    /// Stack the scripts may use, when the host runs them on more than the
+    /// engine assumes; see `iron_js::Limits::stack_bytes`.
+    fn stack_bytes(&self) -> Option<usize> {
+        None
+    }
     /// Monotonic milliseconds. Without them, page timers stay still once the
     /// page has loaded.
     fn now_ms(&mut self) -> Option<u64> {

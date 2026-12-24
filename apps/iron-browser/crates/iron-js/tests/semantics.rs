@@ -8,6 +8,7 @@ fn eval(source: &str) -> String {
     let mut engine = Engine::new(Limits {
         max_steps: 1_000_000,
         max_memory: 200_000,
+        ..Limits::default()
     });
     match engine.eval(source) {
         Ok(value) => value.to_js_string(engine.heap()).to_string(),
@@ -247,6 +248,7 @@ fn promise_all_waits_for_every_value() {
     let mut engine = Engine::new(Limits {
         max_steps: 1_000_000,
         max_memory: 200_000,
+        ..Limits::default()
     });
     engine
         .eval("var out='';Promise.all([Promise.resolve(1),2,Promise.resolve().then(()=>3)]).then(v=>out=v.join());")
@@ -260,6 +262,7 @@ fn syntax_that_real_sites_use() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     engine
         .eval(
@@ -281,6 +284,7 @@ fn eval_runs_in_the_global_scope() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     engine
         .eval(
@@ -296,6 +300,7 @@ fn function_constructor_and_prototype() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     engine
         .eval(
@@ -313,6 +318,7 @@ fn functions_see_siblings_declared_later() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     engine
         .eval(
@@ -330,6 +336,7 @@ fn super_spread_and_object_rest() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     engine
         .eval(
@@ -346,6 +353,7 @@ fn object_is() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     engine
         .eval("if (!Object.is(NaN, NaN) || Object.is(0, -0) || !Object.is('a', 'a')) throw 1;")
@@ -357,6 +365,7 @@ fn array_likes_and_iterables() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     engine
         .eval(
@@ -373,6 +382,7 @@ fn big_ints_are_their_own_type() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     let value = engine
         .eval(
@@ -394,6 +404,7 @@ fn typed_arrays_share_bytes_and_check_bounds() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     let value = engine
         .eval(
@@ -418,6 +429,7 @@ fn private_fields_and_small_built_ins() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     engine
         .eval(
@@ -437,6 +449,7 @@ fn array_iterators_and_to_string_tags() {
     let mut engine = iron_js::Engine::new(iron_js::Limits {
         max_steps: 100_000,
         max_memory: 100_000,
+        ..Limits::default()
     });
     let value = engine
         .eval(
