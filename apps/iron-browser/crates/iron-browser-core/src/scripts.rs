@@ -676,12 +676,14 @@ struct Script {
 enum Resolved {
     Network(String),
     File(String),
+    /// A `data:` address, whole.
+    Data(String),
 }
 
 impl Resolved {
     fn url(&self) -> String {
         match self {
-            Resolved::Network(url) => url.clone(),
+            Resolved::Network(url) | Resolved::Data(url) => url.clone(),
             Resolved::File(path) => format!("file://{path}"),
         }
     }
@@ -1347,6 +1349,7 @@ fn send(
             };
             Ok((target, started))
         }
+        Resolved::Data(_) => Err(String::from("URL no soportada")),
         Resolved::File(_) if method != "GET" => Err(String::from("solo GET para archivos locales")),
         Resolved::File(_) if origin_of(page_url).is_some() => {
             Err(String::from("una página remota no puede leer archivos"))
@@ -1519,7 +1522,7 @@ fn load_script(
                 .ok()
                 .filter(|response| response.status < 400)
                 .map(|response| String::from_utf8_lossy(&response.body).into_owned()),
-            Resolved::File(_) => fetch_script(&mut **loader, &target),
+            _ => fetch_script(&mut **loader, &target),
         })
         .ok_or_else(|| format!("no se pudo cargar {src}"))?;
     Ok((code, base))
@@ -1649,9 +1652,12 @@ fn module_target(
     let target =
         resolve_source(base, spec).ok_or_else(|| format!("no se puede resolver {spec}"))?;
     let key = match &target {
-        Resolved::Network(url) => url.clone(),
+        Resolved::Network(url) | Resolved::Data(url) => url.clone(),
         Resolved::File(path) => {
-            if base.starts_with("http:") || base.starts_with("https:") {
+            if ["http:", "https:", "data:"]
+                .iter()
+                .any(|s| base.starts_with(s))
+            {
                 return Err(format!("una página remota no puede importar {spec}"));
             }
             format!("file://{path}")
@@ -1857,6 +1863,8 @@ fn fetch_script(loader: &mut dyn Loader, target: &Resolved) -> Option<String> {
             .load(path)
             .ok()
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        Resolved::Data(url) => browser::decode_data_url(url.get(5..)?)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
     }
 }
 
@@ -1864,7 +1872,7 @@ fn fetch_script(loader: &mut dyn Loader, target: &Resolved) -> Option<String> {
 fn resolve_source(page_url: &str, src: &str) -> Option<Resolved> {
     let lower = src.to_ascii_lowercase();
     if lower.starts_with("data:") {
-        return None;
+        return Some(Resolved::Data(String::from(src)));
     }
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return Some(Resolved::Network(String::from(src)));
@@ -2808,6 +2816,31 @@ mod external_tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let engine = engine.unwrap();
         assert!(matches!(engine.global_value("seen"), Value::Str(s) if &*s == "bat"));
+    }
+
+    #[test]
+    fn scripts_and_modules_load_from_data_urls() {
+        let mut dom = iron_html::parse(
+            "<script>var seen = 1</script><script src='data:text/javascript;base64,c2VlbiArPSAx'></script>\
+             <script type=module src='data:text/javascript,import n from \"data:text/javascript,export default 40\"; seen %2B= n'></script>",
+        )
+        .unwrap();
+        let mut net = Backwards::default();
+        let (report, engine) = run_live(&mut dom, "http://iron.test/", View::default(), &mut net);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let engine = engine.unwrap();
+        assert!(matches!(engine.global_value("seen"), Value::Number(n) if n == 42.0));
+    }
+
+    #[test]
+    fn a_data_url_is_no_way_to_local_files() {
+        let mut dom = iron_html::parse(
+            "<script type=module src='data:text/javascript,import \"file:///etc/passwd\"'></script>",
+        )
+        .unwrap();
+        let mut net = Backwards::default();
+        let (report, _) = run_live(&mut dom, "http://iron.test/", View::default(), &mut net);
+        assert!(report.errors[0].contains("remota"), "{:?}", report.errors);
     }
 
     #[test]
