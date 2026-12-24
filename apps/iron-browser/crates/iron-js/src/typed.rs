@@ -925,9 +925,7 @@ pub(crate) fn define_element(
         return Ok(None);
     };
     let kind = view.kind;
-    let number = Value::str(key).to_number(e.heap())?;
-    let canonical = key == "-0" || Value::Number(number).to_js_string(e.heap()) == key;
-    if kind == Kind::View || !canonical {
+    if kind == Kind::View || !canonical(e, key)? {
         return Ok(None);
     }
     let target = Value::Object(id);
@@ -947,6 +945,66 @@ pub(crate) fn define_element(
         }
     }
     Ok(Some(true))
+}
+
+/// Whether `key` is a number as written: the keys a typed array keeps to itself.
+fn canonical(e: &Engine, key: &str) -> Result<bool, JsError> {
+    if !matches!(
+        key.as_bytes().first(),
+        Some(b'0'..=b'9' | b'-' | b'I' | b'N')
+    ) {
+        return Ok(false);
+    }
+    let number = Value::str(key).to_number(e.heap())?;
+    Ok(key == "-0" || Value::Number(number).to_js_string(e.heap()) == key)
+}
+
+/// [[Set]] on or through a typed array; `None` for the ordinary way.
+pub(crate) fn set_element(
+    e: &mut Engine,
+    id: ObjId,
+    key: &str,
+    value: &Value,
+    receiver: &Value,
+) -> Result<Option<bool>, JsError> {
+    if !canonical(e, key)? {
+        return Ok(None);
+    }
+    let mut found = None;
+    for owner in e.heap().chain(id) {
+        match e.heap().get(owner) {
+            Some(Object::Typed(view)) if view.kind != Kind::View => {
+                found = Some((owner, view.kind));
+                break;
+            }
+            _ if e.heap().find(owner, key).is_some_and(|(at, _)| at == owner) => break,
+            _ => {}
+        }
+    }
+    let Some((owner, kind)) = found else {
+        return Ok(None);
+    };
+    let index = crate::value::array_index(key);
+    let inside = |e: &Engine| {
+        let view = attached_view(e, &Value::Object(owner)).ok()?;
+        let index = index.filter(|index| *index < view.len)?;
+        Some((view, index))
+    };
+    if *receiver == Value::Object(owner) {
+        let value = element(e, kind, value)?;
+        // The conversion ran page code: look again.
+        if let Some((view, index)) = inside(e) {
+            view.set(index, &value, e.heap())?;
+        }
+        return Ok(Some(true));
+    }
+    if inside(e).is_none() {
+        return Ok(Some(true));
+    }
+    match receiver {
+        Value::Object(own) => define_element(e, *own, key, true, Some(value)),
+        _ => Ok(None),
+    }
 }
 
 /// A fresh array of the same kind with the same elements.

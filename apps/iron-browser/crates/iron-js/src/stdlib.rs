@@ -684,18 +684,54 @@ const ERRORS: [(&str, NativeFn); 7] = [
 /// Makes plain object `id` an error.
 pub(crate) fn init_error(engine: &mut Engine, id: ObjId, message: Option<&str>) {
     let heap = engine.heap_mut();
-    heap.set_hidden_property(id, "$error", Value::Bool(true));
     if let Some(message) = message {
         heap.set_hidden_property(id, "message", Value::str(message));
     }
     set_stack(engine, id);
 }
 
-fn set_stack(engine: &mut Engine, id: ObjId) {
+fn stack_of(engine: &mut Engine, id: ObjId) -> Value {
     let trace = engine.call_trace();
+    Value::str(&(engine.heap().error_text(id) + &trace))
+}
+
+fn set_stack(engine: &mut Engine, id: ObjId) {
+    let stack = stack_of(engine, id);
     let heap = engine.heap_mut();
-    let stack = Value::str(&(heap.error_text(id) + &trace));
-    heap.set_hidden_property(id, "stack", stack);
+    // The mark of an error holds its stack, which `Error.prototype.stack` reads.
+    heap.set_hidden_property(id, "$error", stack);
+}
+
+fn get_stack(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
+    let Value::Object(id) = this else {
+        return fail("TypeError: the stack getter needs an object");
+    };
+    Ok(match engine.heap().is_error(id) {
+        true => engine.heap().get_property(id, "$error"),
+        false => Value::Undefined,
+    })
+}
+
+fn set_error_stack(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let value = argument(args, 0);
+    let Value::Object(id) = this else {
+        return fail("TypeError: the stack setter needs an object");
+    };
+    let home = engine.global_value("Error");
+    let home = engine.read(&home, "prototype")?;
+    if !matches!(value, Value::Str(_)) || this == home {
+        return fail("TypeError: cannot set this stack");
+    }
+    let own = engine.own_descriptor(id, "stack");
+    if own.map_err(|unwind| engine.js_error(unwind))?.is_none() {
+        crate::array::create_data(engine, id, "stack", value)?;
+    } else {
+        let done = engine.set_property(&this, "stack", value);
+        if !done.map_err(|unwind| engine.js_error(unwind))? {
+            return fail("TypeError: cannot set this stack");
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 fn make_error<const N: usize>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -742,7 +778,8 @@ fn error_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
 
 fn capture_stack(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     if let Some(Value::Object(id)) = args.first() {
-        set_stack(engine, *id);
+        let stack = stack_of(engine, *id);
+        engine.heap_mut().set_hidden_property(*id, "stack", stack);
     }
     Ok(Value::Undefined)
 }
@@ -773,6 +810,19 @@ fn install_errors(engine: &mut Engine) {
                 let statics: &[(&str, NativeFn)] =
                     &[("captureStackTrace", capture_stack), ("isError", is_error)];
                 install(engine, id, statics);
+                for (name, function, getter) in [
+                    ("get stack", get_stack as NativeFn, true),
+                    ("set stack", set_error_stack, false),
+                ] {
+                    let function = native_object(engine, name, function);
+                    engine.heap_mut().define_accessor(
+                        prototype,
+                        "stack",
+                        function,
+                        getter,
+                        crate::value::Attr::hidden(),
+                    );
+                }
             }
         }
     }

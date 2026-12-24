@@ -134,3 +134,18 @@ fn typed_elements_take_only_plain_definitions() {
     );
     assert_eq!(out, "true,false,false,false,7,13");
 }
+
+#[test]
+fn species_stack_and_typed_keys() {
+    let out = text(
+        "class A extends Array {}
+         const a = A.from([1, 2, 3]);
+         const t = new Uint8Array(2);
+         t['1.5'] = 7; t['-1'] = 7;
+         const e = new Error('x');
+         [a.map(x => x) instanceof A, a.filter(x => x) instanceof A, a.slice(1) instanceof A,
+          a.concat(4).length, Object.keys(t).join(''), e.hasOwnProperty('stack'),
+          e.stack.startsWith('Error: x'), ({}).stack === undefined].join()",
+    );
+    assert_eq!(out, "true,true,true,4,01,false,true,true");
+}

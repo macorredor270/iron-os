@@ -103,6 +103,73 @@ fn is_hole(engine: &mut Engine, this: &Value, index: usize) -> Result<bool, JsEr
     }
 }
 
+/// ArraySpeciesCreate: what to build instead of a plain array, if the page asked.
+fn species(engine: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> {
+    if !matches!(this, Value::Object(id) if engine.heap().is_array_or_proxy(*id)) {
+        return Ok(None);
+    }
+    let mut chosen = engine.read(this, "constructor")?;
+    if engine.is_object(&chosen) {
+        chosen = engine.read(&chosen, "@@species")?;
+        if chosen == Value::Null {
+            return Ok(None);
+        }
+    }
+    let plain = chosen == Value::Undefined || chosen == engine.global_value("Array");
+    Ok((!plain).then_some(chosen))
+}
+
+/// CreateDataPropertyOrThrow.
+pub(crate) fn create_data(
+    engine: &mut Engine,
+    id: crate::value::ObjId,
+    key: &str,
+    value: Value,
+) -> Result<(), JsError> {
+    let attributes = engine.heap_mut().alloc_plain();
+    let heap = engine.heap_mut();
+    heap.set_property(attributes, "value", value);
+    for name in ["writable", "enumerable", "configurable"] {
+        heap.set_property(attributes, name, Value::Bool(true));
+    }
+    let done = engine.define(id, key, attributes);
+    if !done.map_err(|unwind| engine.js_error(unwind))? {
+        return fail(format!("TypeError: cannot define property {key}"));
+    }
+    Ok(())
+}
+
+/// The array a method returns, holes left out of one the page builds.
+fn built(
+    engine: &mut Engine,
+    species: Option<Value>,
+    length: usize,
+    values: Vec<Value>,
+    set_length: bool,
+) -> Res {
+    let Some(species) = species else {
+        return Ok(make_array(engine, values));
+    };
+    let made = match engine.construct(species, vec![Value::Number(length as f64)]) {
+        Ok(made) => made,
+        Err(unwind) => return Err(engine.js_error(unwind)),
+    };
+    let count = values.len();
+    for (index, value) in values.into_iter().enumerate() {
+        if value == Value::Tdz {
+            continue;
+        }
+        let Value::Object(id) = made else {
+            return fail("TypeError: the species did not build an object");
+        };
+        create_data(engine, id, &format!("{index}"), value)?;
+    }
+    if set_length {
+        write(engine, &made, "length", Value::Number(count as f64))?;
+    }
+    Ok(made)
+}
+
 /// Like [`list_of`], with the holes of an array.
 fn raw_list(engine: &mut Engine, value: &Value) -> Result<Vec<Value>, JsError> {
     if let Value::Object(id) = value
@@ -232,12 +299,14 @@ fn cut<'a>(
 fn splice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let length = length_of(engine, &this)?;
     let (range, new) = cut(engine, args, length)?;
-    let removed = resize(engine, &this, |items| {
+    let species = species(engine, &this)?;
+    let removed: Vec<Value> = resize(engine, &this, |items| {
         // Converting the arguments may have run page code that shrank it.
         let range = range.start.min(items.len())..range.end.min(items.len());
         items.splice(range, new.iter().cloned()).collect()
     })?;
-    Ok(make_array(engine, removed))
+    let count = removed.len();
+    built(engine, species, count, removed, true)
 }
 
 fn reverse(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
@@ -375,7 +444,8 @@ fn slice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let start = position(engine, args, 0, values.len(), 0)?;
     let end = position(engine, args, 1, values.len(), values.len())?;
     let part = values.get(start..end.max(start)).unwrap_or(&[]).to_vec();
-    Ok(make_array(engine, part))
+    let species = species(engine, &this)?;
+    built(engine, species, part.len(), part, true)
 }
 
 /// Whether `concat` adds the elements of a value instead of the value.
@@ -392,6 +462,7 @@ fn spreads(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
 }
 
 fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let species = species(engine, &this)?;
     let mut values = Vec::new();
     for value in core::iter::once(&this).chain(args) {
         if spreads(engine, value)? {
@@ -400,7 +471,7 @@ fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
             values.push(value.clone());
         }
     }
-    Ok(make_array(engine, values))
+    built(engine, species, 0, values, true)
 }
 
 fn flatten(
@@ -430,6 +501,7 @@ fn flatten(
 fn flat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     // An array that contains itself never ends; no real data nests this much.
     let depth = integer(engine, args, 0, 1.0)?.min(1_000.0);
+    let species = species(engine, &this)?;
     let mut out = Vec::new();
     for value in raw_list(engine, &this)? {
         if value == Value::Tdz {
@@ -437,10 +509,11 @@ fn flat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         }
         flatten(engine, &value, depth, &mut out)?;
     }
-    Ok(make_array(engine, out))
+    built(engine, species, 0, out, false)
 }
 
 fn flat_map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let species = species(engine, &this)?;
     let mut mapped = Vec::new();
     walk(engine, &this, args, false, false, |_, _, _, result| {
         mapped.push(result);
@@ -450,11 +523,12 @@ fn flat_map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     for value in mapped {
         flatten(engine, &value, 1.0, &mut out)?;
     }
-    Ok(make_array(engine, out))
+    built(engine, species, 0, out, false)
 }
 
 fn map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let length = length_of(engine, &this)?;
+    let species = species(engine, &this)?;
     let mut out = vec![Value::Tdz; length];
     walk(engine, &this, args, false, false, |_, index, _, result| {
         if let Some(slot) = out.get_mut(index) {
@@ -462,10 +536,11 @@ fn map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         }
         true
     })?;
-    Ok(make_array(engine, out))
+    built(engine, species, length, out, false)
 }
 
 fn filter(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let species = species(engine, &this)?;
     let mut out = Vec::new();
     walk(engine, &this, args, false, false, |_, _, value, result| {
         if result.truthy() {
@@ -473,7 +548,7 @@ fn filter(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         }
         true
     })?;
-    Ok(make_array(engine, out))
+    built(engine, species, 0, out, false)
 }
 
 // -------------------------------------------------------------------- reading

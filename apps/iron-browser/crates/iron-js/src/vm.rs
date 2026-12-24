@@ -2352,6 +2352,9 @@ impl Engine {
         if key == "length" && self.heap.is_array(id) {
             self.check_length(&value)?;
         }
+        if let Some(done) = crate::typed::set_element(self, id, key, &value, receiver)? {
+            return Ok(done);
+        }
         match self.heap.find(id, key) {
             Some((owner, Slot::Accessor(_))) => {
                 let Some(setter) = self.heap.setter(owner, key) else {
