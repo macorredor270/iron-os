@@ -562,6 +562,9 @@ pub enum Proto {
     /// What arrays and collections iterate with: between their iterators and
     /// `%IteratorPrototype%`.
     ListIterator,
+    /// `%GeneratorFunction.prototype%`, which every `function*` has.
+    GeneratorFunction,
+    AsyncGeneratorFunction,
 }
 
 /// The object `document.all` is: it passes for `undefined` in tests, `typeof`
@@ -569,7 +572,7 @@ pub enum Proto {
 pub(crate) const ALL: ObjId = Proto::COUNT;
 
 impl Proto {
-    const COUNT: ObjId = 19;
+    const COUNT: ObjId = 21;
 
     pub const fn id(self) -> ObjId {
         self as ObjId
@@ -1762,6 +1765,11 @@ impl Heap {
         own.or_else(|| match self.get(id)? {
             Object::Plain(_) | Object::Proxy { .. } => None,
             Object::Array(_) => Some(Proto::Array.id()),
+            Object::Function { proto, .. } if proto.is_generator => Some(if proto.is_async {
+                Proto::AsyncGeneratorFunction.id()
+            } else {
+                Proto::GeneratorFunction.id()
+            }),
             Object::Function { .. } | Object::Native { .. } => Some(Proto::Function.id()),
             Object::Date { .. } => Some(Proto::Date.id()),
             Object::RegExp { .. } => Some(Proto::RegExp.id()),

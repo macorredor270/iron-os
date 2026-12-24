@@ -129,6 +129,8 @@ pub struct Frame {
     is_async: bool,
     /// Set by `new`: where `this` is, the result unless it returns an object.
     construct: Option<Rc<ScopeEnv>>,
+    /// That constructor extends a class: it may return no primitive.
+    derived: bool,
 }
 
 impl Frame {
@@ -145,6 +147,7 @@ impl Frame {
             delegate: None,
             is_async,
             construct: None,
+            derived: false,
         }
     }
 
@@ -194,6 +197,11 @@ impl Frame {
     /// What the call results in when the body returned `value`.
     fn finish(&self, value: Value) -> Result<Value, Unwind> {
         match &self.construct {
+            Some(_) if self.derived && !matches!(value, Value::Object(_) | Value::Undefined) => {
+                Err(type_error(
+                    "a derived constructor may only return an object or undefined",
+                ))
+            }
             Some(env) if !matches!(value, Value::Object(_)) => match env.get(0) {
                 Value::Tdz => Err(reference_error("the constructor did not call super()")),
                 this => Ok(this),
@@ -2846,6 +2854,7 @@ impl Engine {
     fn finish(&mut self, mut frame: Box<Frame>, value: Value) -> Result<Value, Unwind> {
         let result = frame.finish(value);
         frame.construct = None;
+        frame.derived = false;
         if self.spare.len() < SPARE_FRAMES && frame.stack.capacity() <= 256 {
             // A closure or generator that still holds the scope keeps it.
             match Rc::get_mut(&mut frame.env) {
@@ -3312,6 +3321,7 @@ impl Engine {
                 // `super()` makes the object.
                 let mut frame = self.activate(id, Value::Tdz, args, Some(target))?;
                 frame.construct = Some(frame.env.clone());
+                frame.derived = true;
                 return Ok(Called::Frame(frame));
             }
             let prototype = match self.get_property(&Value::Object(target), "prototype")? {
@@ -4612,6 +4622,29 @@ fn install_core(engine: &mut Engine) {
         engine
             .heap
             .define(proto.id(), "@@toStringTag", Value::str(tag), attr);
+    }
+    // Their functions' `prototype` objects have these two above them.
+    for (kind, objects, tag) in [
+        (
+            Proto::GeneratorFunction,
+            Proto::Generator,
+            "GeneratorFunction",
+        ),
+        (
+            Proto::AsyncGeneratorFunction,
+            Proto::AsyncGenerator,
+            "AsyncGeneratorFunction",
+        ),
+    ] {
+        let attr = Attr {
+            writable: false,
+            ..Attr::hidden()
+        };
+        let heap = &mut engine.heap;
+        heap.set_prototype(kind.id(), Proto::Function.id());
+        heap.define(kind.id(), "prototype", Value::Object(objects.id()), attr);
+        heap.define(objects.id(), "constructor", Value::Object(kind.id()), attr);
+        heap.define(kind.id(), "@@toStringTag", Value::str(tag), attr);
     }
     let id = |name| match engine.heap.get_property(Proto::Function.id(), name) {
         Value::Object(id) => id,

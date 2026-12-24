@@ -446,3 +446,19 @@ fn array_patterns_step_and_close() {
     "#;
     engine.eval(source).unwrap();
 }
+
+#[test]
+fn generator_prototypes_and_derived_returns() {
+    let mut engine = Engine::new(Limits::default());
+    let source = r#"
+        const proto = (f) => Object.getPrototypeOf(f).prototype;
+        function* g() {} async function* a() {}
+        if (typeof proto(g).return !== 'function' || typeof proto(a).next !== 'function'
+            || Object.getPrototypeOf(g.prototype) !== proto(g)) throw new Error('chain');
+        class A extends Object { constructor() { super(); return 1 } }
+        class B { constructor() { return 1 } }
+        new B();
+        try { new A() } catch (e) { if (e instanceof TypeError) 'ok'; else throw e }
+    "#;
+    engine.eval(source).unwrap();
+}
