@@ -376,6 +376,8 @@ pub struct ComputedStyle {
     pub clear: u8,
     /// `border-collapse: collapse` (inherited).
     pub border_collapse: bool,
+    /// `table-layout: fixed`.
+    pub table_fixed: bool,
     /// Further items of comma-separated `animation` / `transition` lists.
     pub more_animations: [Timing; 2],
     pub more_transitions: [Timing; 2],
@@ -527,6 +529,7 @@ impl ComputedStyle {
         accent: None,
         clear: 0,
         border_collapse: false,
+        table_fixed: false,
         more_animations: [Timing::NONE; 2],
         more_transitions: [Timing::NONE; 2],
         animation: Timing::NONE,
