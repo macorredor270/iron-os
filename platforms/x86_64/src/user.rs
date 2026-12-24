@@ -207,10 +207,11 @@ const IA32_FS_BASE: u32 = 0xc000_0100;
 /// Enables SYSCALL/SYSRET.
 pub fn init() {
     wrmsr(IA32_EFER, rdmsr(IA32_EFER) | 1);
-    // Kernel CS = 0x08 (SS 0x10); SYSRET user SS = 0x10+8, CS = 0x10+16.
+    // Kernel CS = 0x08 (SS 0x10); SYSRET user SS = base+8, CS = base+16. The base
+    // carries RPL 3: AMD does not force it into SS, and IRETQ would then fault.
     wrmsr(
         IA32_STAR,
-        (0x10u64 << 48) | ((interrupts::KERNEL_CODE as u64) << 32),
+        ((interrupts::USER_DATA as u64 - 8) << 48) | ((interrupts::KERNEL_CODE as u64) << 32),
     );
     wrmsr(IA32_LSTAR, iron_syscall_entry as *const () as u64);
     // Clear IF, TF, DF, AC, NT and IOPL on entry.
