@@ -2158,8 +2158,9 @@ impl Engine {
                             proto.chunk.name.as_deref().unwrap_or("")
                         )));
                     }
-                    let frame = self.activate(id, this, args, None)?;
+                    let mut frame = self.activate(id, this, args, None)?;
                     return if proto.is_generator {
+                        self.run(&mut frame)?;
                         let generator = self.make_generator(id, frame, proto.is_async)?;
                         Ok(Called::Done(generator))
                     } else if proto.is_async {

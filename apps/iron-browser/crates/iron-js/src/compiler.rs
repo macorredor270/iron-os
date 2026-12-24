@@ -3020,6 +3020,12 @@ impl Compiler {
             self.destructure(pattern, slot)?;
         }
         self.binds_arguments = outer_binds;
+        // A generator runs its parameters when called, and stops before the body.
+        if function.is_generator {
+            for op in [Op::Undefined, Op::Yield, Op::Pop] {
+                self.chunk.push(op);
+            }
+        }
 
         let outer_strict = self.strict;
         match &function.body {

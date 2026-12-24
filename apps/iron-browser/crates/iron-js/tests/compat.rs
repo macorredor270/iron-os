@@ -318,3 +318,12 @@ fn var_hoisting_crosses_blocks_without_stealing_parameter_slots() {
         1.0
     );
 }
+
+#[test]
+fn generator_parameters_run_at_the_call() {
+    let code = "var r = []; function* g({a}) { yield a }
+        try { g(null) } catch (e) { r.push(e.name) }
+        var it = g({a: 1}); r.push(it.next(9).value, it.next().done);
+        function* h(x = r.push('p')) { r.push('b') } var i = h(); r.push('c'); i.next(); r.join()";
+    assert_eq!(text(&mut engine(), code), "TypeError,1,true,p,c,b");
+}
