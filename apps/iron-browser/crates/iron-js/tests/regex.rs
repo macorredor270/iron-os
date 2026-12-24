@@ -102,3 +102,20 @@ fn last_index_holds_any_value_and_can_be_read_only() {
         .unwrap();
     assert_eq!(out.to_js_string(engine.heap()), "1,2,1,TypeError");
 }
+
+#[test]
+fn raw_json_is_written_as_it_is() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let out = engine
+        .eval(
+            "const raw = JSON.rawJSON('1.50');
+             let errors = 0; for (const bad of ['', ' 1', '{}', '1 2']) try { JSON.rawJSON(bad) } catch { errors++ }
+             [JSON.stringify([raw, { a: raw }, 2]), JSON.isRawJSON(raw), JSON.isRawJSON({ $raw: 1 }),
+              Object.keys(raw), Object.isFrozen(raw), errors].join(' ')",
+        )
+        .unwrap();
+    assert_eq!(
+        out.to_js_string(engine.heap()),
+        "[1.50,{\"a\":1.50},2] true false rawJSON true 4"
+    );
+}
