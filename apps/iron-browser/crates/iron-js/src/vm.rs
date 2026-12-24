@@ -421,6 +421,8 @@ pub struct Engine {
     last_caught: Option<Value>,
     /// See [`Engine::chars_of`].
     last_text: Option<(Text, Rc<[char]>)>,
+    /// Compiled patterns by source and flags: a literal in a loop is compiled once.
+    regexes: BTreeMap<(String, String), Rc<crate::regex::Regex>>,
 }
 
 impl Engine {
@@ -464,10 +466,12 @@ impl Engine {
             missing: VecDeque::new(),
             last_caught: None,
             last_text: None,
+            regexes: BTreeMap::new(),
         };
         engine.set_global_value("globalThis", Value::Object(global_object));
         install_core(&mut engine);
         crate::stdlib::install_stdlib(&mut engine);
+        crate::builtin::install_sections(&mut engine);
         // Runs under a budget of its own, whatever the page's limits are.
         let limits = engine.limits;
         engine.limits = Limits {
@@ -747,7 +751,9 @@ impl Engine {
     /// An indirect `eval`: global scope, inside the running script, so no
     /// step reset, microtasks or sweep.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
-        self.run_global(source)
+        let program = crate::parser::parse(source)?;
+        let chunk = crate::compiler::Compiler::compile_eval(&program, None, false, false)?;
+        self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
     }
 
@@ -755,12 +761,38 @@ impl Engine {
     // shortcut: its own top-level declarations become globals.
     pub(crate) fn eval_in(&mut self, source: &str, scope: Value) -> Result<Value, JsError> {
         const SCOPE: &str = "$iron_scope";
-        let program = crate::parser::parse_eval(source)?;
-        let binds_arguments = matches!(&scope, Value::Object(id)
-            if self.heap.attributes(*id, "@arguments").is_some());
-        let chunk = crate::compiler::Compiler::compile_eval(&program, SCOPE, binds_arguments)?;
+        let has = |name: &str| match &scope {
+            Value::Object(id) => self.heap.attributes(*id, name).is_some(),
+            _ => false,
+        };
+        // The `this` getter was made by the code around: its environment is
+        // where `super` starts from.
+        let around = match &scope {
+            Value::Object(id) => match self.heap.getter(*id, "this") {
+                Some(Value::Object(getter)) => match self.heap.get(getter) {
+                    Some(Object::Function { env, .. }) => env.clone(),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let context = crate::parser::EvalContext {
+            new_target: has("new.target"),
+            super_property: around.as_ref().is_some_and(|env| home_env(env).is_ok()),
+            super_call: has("@super"),
+            field: has("@field"),
+        };
+        let program = crate::parser::parse_eval(source, context)?;
+        let chunk = crate::compiler::Compiler::compile_eval(
+            &program,
+            Some(SCOPE),
+            has("@strict"),
+            has("@arguments"),
+        )?;
         self.set_global_value(SCOPE, scope);
-        self.run_chunk(chunk)
+        let env = ScopeEnv::new(0, chunk.n_locals, around, &chunk.let_slots);
+        self.run_in(chunk, env)
             .map_err(|unwind| self.js_error(unwind))
     }
 
@@ -810,6 +842,10 @@ impl Engine {
 
     fn run_chunk(&mut self, chunk: Chunk) -> Result<Value, Unwind> {
         let env = ScopeEnv::new(0, chunk.n_locals, None, &chunk.let_slots);
+        self.run_in(chunk, env)
+    }
+
+    fn run_in(&mut self, chunk: Chunk, env: Rc<ScopeEnv>) -> Result<Value, Unwind> {
         env.set(0, self.global_this.clone());
         match self.run(&mut Frame::new(Rc::new(chunk), env, false))? {
             Exit::Return(value) => Ok(value),
@@ -2234,7 +2270,11 @@ impl Engine {
         {
             return chars.clone();
         }
-        let chars: Rc<[char]> = units::units(text).collect();
+        let chars: Rc<[char]> = if text.is_ascii() {
+            text.bytes().map(char::from).collect()
+        } else {
+            units::units(text).collect()
+        };
         if text.len() > 64 {
             self.last_text = Some((text.clone(), chars.clone()));
         }
@@ -3764,13 +3804,32 @@ impl Engine {
 
     /// Compiles a regular expression, reporting the usual `SyntaxError`.
     pub fn make_regex(&mut self, pattern: &str, flags: &str) -> Result<Value, JsError> {
-        let regex = crate::regex::Regex::new(pattern, flags)
-            .map_err(|message| JsError::new(message, 0, 0))?;
+        let regex = self.compiled_regex(pattern, flags)?;
         let id = self.heap.alloc(Object::RegExp {
-            regex: Rc::new(regex),
+            regex,
             last_index: 0,
         });
         Ok(Value::Object(id))
+    }
+
+    pub(crate) fn compiled_regex(
+        &mut self,
+        pattern: &str,
+        flags: &str,
+    ) -> Result<Rc<crate::regex::Regex>, JsError> {
+        let key = (String::from(pattern), String::from(flags));
+        if let Some(known) = self.regexes.get(&key) {
+            return Ok(known.clone());
+        }
+        let regex = crate::regex::Regex::new(pattern, flags)
+            .map_err(|message| JsError::new(message, 0, 0))?;
+        // shortcut: forgets everything when full; an LRU if a page needs more.
+        if self.regexes.len() >= 64 {
+            self.regexes.clear();
+        }
+        let regex = Rc::new(regex);
+        self.regexes.insert(key, regex.clone());
+        Ok(regex)
     }
 
     // ---------------------------------------------------------------- errors

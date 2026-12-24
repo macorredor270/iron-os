@@ -34,6 +34,22 @@ const WORKLOADS: &[(&str, &str)] = &[
         "var re=/(\\d+)-(\\w+)/,s=0; for(var i=0;i<60000;i++){var m=re.exec('id '+i+'-abc'); s+=m[1].length}",
     ),
     (
+        "string-index",
+        "var s='abcdefghij'.repeat(5000),h=0; for(var i=0;i<s.length;i++){h=(h+s.charCodeAt(i)+s[i].length+s.slice(i,i+3).length)|0}",
+    ),
+    (
+        "string-unicode",
+        "var s='añ😀déf'.repeat(3000),h=0; for(var i=0;i<s.length;i++){h=(h+s.charCodeAt(i))|0} for(var i=0;i<2000;i++)h+=s.indexOf('é',i*7)",
+    ),
+    (
+        "split-replace",
+        "var s='alpha, beta, gamma, delta; '.repeat(500),n=0; for(var k=0;k<40;k++){n+=s.split(', ').length+s.replace(/a/g,'A').length+s.replaceAll('beta','B').length+s.split(/[,;] */).join('|').toUpperCase().length}",
+    ),
+    (
+        "regex-long",
+        "var s='lorem ipsum dolor sit amet '.repeat(4000)+'key=value42',n=0; for(var k=0;k<50;k++){n+=/(\\w+)=(\\w+\\d)/.exec(s)[0].length+s.search(/\\d+/)}",
+    ),
+    (
         "classes",
         "class A{#v=1;constructor(x){this.x=x} get v(){return this.#v} sum(){return this.x+this.v}} class B extends A{sum(){return super.sum()+1}} var s=0; for(var i=0;i<100000;i++){s+=new B(i).sum()}",
     ),
