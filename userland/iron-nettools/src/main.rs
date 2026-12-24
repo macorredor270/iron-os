@@ -53,6 +53,31 @@ mod nr {
     pub const GETRANDOM: usize = 278;
 }
 
+#[cfg(target_arch = "x86_64")]
+mod serve {
+    pub const BIND: usize = 49;
+    pub const LISTEN: usize = 50;
+    pub const ACCEPT4: usize = 288;
+    pub const SHUTDOWN: usize = 48;
+    pub const SETSOCKOPT: usize = 54;
+}
+#[cfg(target_arch = "x86")]
+mod serve {
+    pub const BIND: usize = 361;
+    pub const LISTEN: usize = 363;
+    pub const ACCEPT4: usize = 364;
+    pub const SHUTDOWN: usize = 373;
+    pub const SETSOCKOPT: usize = 366;
+}
+#[cfg(target_arch = "aarch64")]
+mod serve {
+    pub const BIND: usize = 200;
+    pub const LISTEN: usize = 201;
+    pub const ACCEPT4: usize = 242;
+    pub const SHUTDOWN: usize = 210;
+    pub const SETSOCKOPT: usize = 208;
+}
+
 const EINTR: i64 = 4;
 const EINPROGRESS: i64 = 115;
 
@@ -349,6 +374,40 @@ fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
         }
     }
     Err(missing())
+}
+
+fn listen(host: &str, port: u16) -> Result<Sock, String> {
+    let ip = *resolve(host)?.first().ok_or("sin dirección")?;
+    let (address, len, domain) = sockaddr(ip, port);
+    let sock = Sock {
+        fd: socket(domain, 1)?,
+        deadline: None,
+        stall: None,
+    };
+    let on = 1u32;
+    // SAFETY: SO_REUSEADDR reads one int; `address` is a live sockaddr of `len` bytes.
+    let r = unsafe {
+        sys::syscall6(
+            serve::SETSOCKOPT,
+            sock.fd,
+            1,
+            2,
+            (&raw const on) as usize,
+            4,
+            0,
+        );
+        match sys::syscall3(serve::BIND, sock.fd, address.as_ptr() as usize, len) {
+            0 => sys::syscall3(serve::LISTEN, sock.fd, 8, 0),
+            e => e,
+        }
+    };
+    if r < 0 {
+        return Err(format!(
+            "no se puede escuchar en {host}:{port}: {}",
+            sys::strerror(-r as i64)
+        ));
+    }
+    Ok(sock)
 }
 
 fn connect(host: &str, port: u16, deadline: Option<u64>) -> Result<Sock, Failure> {
@@ -691,7 +750,8 @@ fn prompt(question: &str, secret: bool) -> Result<Vec<u8>, String> {
     } else {
         None
     };
-    let mut answer = Vec::new();
+    // Reserved up front so a password is never left behind by a reallocation.
+    let mut answer = Vec::with_capacity(1024);
     let result = (|| {
         if secret && saved.is_none() {
             return Err("no se puede ocultar lo escrito".to_string());
@@ -793,6 +853,16 @@ fn conectar(args: &[&str]) -> Result<i32, String> {
     client.transport().stall = None;
     authenticate(&mut client, &a, user, &dir)?;
 
+    // A forwarded connection that goes away must not kill the client.
+    let _ = sys::sigaction(13, 1, 0);
+    let mut listeners = Vec::new();
+    for f in &a.forwards {
+        listeners.push((listen(&f.bind, f.port)?, f));
+    }
+    if a.no_session {
+        return session(&mut client, &listeners, false);
+    }
+
     let tty = sys::tcgetattr(0).is_ok();
     let interactive = tty && a.command.is_empty();
     let (cols, rows) = window_size();
@@ -804,12 +874,33 @@ fn conectar(args: &[&str]) -> Result<i32, String> {
     } else {
         None
     };
-    let status = session(&mut client);
+    let status = session(&mut client, &listeners, true);
     if let Some(saved) = saved {
         let _ = sys::tcsetattr(0, &saved);
     }
     client.disconnect();
     status
+}
+
+/// Reads a private key, asking for its passphrase if it has one.
+fn load_key(path: &str, text: &str) -> Result<[u8; 32], String> {
+    match sshfiles::parse_private_key(text, None) {
+        Err(sshfiles::NEEDS_PASSPHRASE) => {}
+        r => return r.map_err(String::from),
+    }
+    for _ in 0..3 {
+        let mut pass = prompt(&format!("Contraseña de la clave {path}: "), true)?;
+        let seed = sshfiles::parse_private_key(text, Some(&pass));
+        pass.fill(0);
+        core::hint::black_box(&pass);
+        match seed {
+            Err(sshfiles::WRONG_PASSPHRASE) => {
+                iron_rt::eprintln!("conectar: {}", sshfiles::WRONG_PASSPHRASE)
+            }
+            r => return r.map_err(String::from),
+        }
+    }
+    Err(sshfiles::WRONG_PASSPHRASE.to_string())
 }
 
 fn authenticate(
@@ -826,7 +917,7 @@ fn authenticate(
         .unwrap_or_else(|| format!("{dir}/id_ed25519"));
     match read_file(&path) {
         Ok(mut data) => {
-            let seed = sshfiles::parse_private_key(&String::from_utf8_lossy(&data));
+            let seed = load_key(&path, &String::from_utf8_lossy(&data));
             data.fill(0);
             match seed {
                 Ok(mut seed) => {
@@ -857,29 +948,58 @@ fn authenticate(
     Err("no se pudo autenticar".to_string())
 }
 
-fn session(client: &mut Client<Sock>) -> Result<i32, String> {
+/// Ends our side of a connection, so the local peer sees end of file.
+fn shutdown(fd: usize) {
+    // SAFETY: integer-only syscall (SHUT_WR).
+    unsafe { sys::syscall2(serve::SHUTDOWN, fd, 1) };
+}
+
+/// A local connection being forwarded.
+struct Forwarded {
+    sock: Sock,
+    id: u32,
+    reading: bool,
+}
+
+fn session(
+    client: &mut Client<Sock>,
+    listeners: &[(Sock, &sshfiles::Forward)],
+    has_session: bool,
+) -> Result<i32, String> {
     let mut status = 255;
-    let mut input = true;
+    let mut input = has_session;
     let mut chunk = [0u8; 16 * 1024];
+    let mut connections: Vec<Forwarded> = Vec::new();
     loop {
-        if RESIZED.swap(false, Ordering::Relaxed) {
+        if RESIZED.swap(false, Ordering::Relaxed) && has_session {
             let (cols, rows) = window_size();
             client.resize(cols, rows)?;
         }
-        let room = client.writable().min(chunk.len());
-        let fd = client.transport().fd as i32;
-        let mut fds = [
-            sys::PollFd {
-                fd,
-                events: sys::POLLIN,
-                revents: 0,
-            },
-            sys::PollFd {
-                fd: if input && room > 0 { 0 } else { -1 },
-                events: sys::POLLIN,
-                revents: 0,
-            },
-        ];
+        let want = |fd: usize, yes: bool| sys::PollFd {
+            fd: if yes { fd as i32 } else { -1 },
+            events: sys::POLLIN,
+            revents: 0,
+        };
+        let room = client.writable(0).min(chunk.len());
+        let mut fds = Vec::from([
+            want(client.transport().fd, true),
+            want(0, input && room > 0),
+        ]);
+        fds.extend(
+            listeners
+                .iter()
+                .map(|(l, _)| want(l.fd, connections.len() < 32)),
+        );
+        let ready: Vec<bool> = connections
+            .iter()
+            .map(|c| c.reading && client.writable(c.id) > 0)
+            .collect();
+        fds.extend(
+            connections
+                .iter()
+                .zip(&ready)
+                .map(|(c, r)| want(c.sock.fd, *r)),
+        );
         match sys::ppoll(&mut fds, client.buffered().then_some(0)) {
             Ok(_) => {}
             Err(EINTR) => continue,
@@ -889,17 +1009,70 @@ fn session(client: &mut Client<Sock>) -> Result<i32, String> {
             match read_fd(0, &mut chunk[..room]) {
                 Ok(0) | Err(_) => {
                     input = false;
-                    client.eof()?;
+                    client.eof(0)?;
                 }
-                Ok(n) => client.send_data(&chunk[..n])?,
+                Ok(n) => client.send_data(0, &chunk[..n])?,
+            }
+        }
+        let polled = &fds[2 + listeners.len()..];
+        for (c, fd) in connections.iter_mut().zip(polled) {
+            let room = client.writable(c.id).min(chunk.len());
+            if fd.revents == 0 || room == 0 {
+                continue;
+            }
+            match read_fd(c.sock.fd, &mut chunk[..room]) {
+                Ok(0) => {
+                    c.reading = false;
+                    client.eof(c.id)?;
+                }
+                Err(_) => {
+                    c.reading = false;
+                    client.close(c.id)?;
+                }
+                Ok(n) => client.send_data(c.id, &chunk[..n])?,
+            }
+        }
+        for ((listener, f), fd) in listeners.iter().zip(&fds[2..]) {
+            if fd.revents == 0 {
+                continue;
+            }
+            // SAFETY: a null address is not written to.
+            let new = unsafe { sys::syscall6(serve::ACCEPT4, listener.fd, 0, 0, 0, 0, 0) };
+            if new >= 0 {
+                let sock = Sock {
+                    fd: new as usize,
+                    deadline: None,
+                    stall: Some(30_000),
+                };
+                let id = client.open_forward(&f.host, f.host_port)?;
+                connections.push(Forwarded {
+                    sock,
+                    id,
+                    reading: true,
+                });
             }
         }
         if fds[0].revents != 0 || client.buffered() {
             match client.next_event()? {
-                Event::Data(d) => write_fd(1, &d).map_err(error_text)?,
+                Event::Data(0, d) => write_fd(1, &d).map_err(error_text)?,
+                // shortcut: a blocking write, so one stalled local reader
+                // holds the others; queue per connection if that bites.
+                Event::Data(id, d) => {
+                    if let Some(c) = connections.iter_mut().find(|c| c.id == id)
+                        && c.sock.write_all(&d).is_err()
+                    {
+                        client.close(id)?;
+                    }
+                }
                 Event::Stderr(d) => write_fd(2, &d).map_err(error_text)?,
                 Event::Exit(code) => status = code as i32,
-                Event::Closed => return Ok(status),
+                Event::Eof(id) => {
+                    if let Some(c) = connections.iter().find(|c| c.id == id) {
+                        shutdown(c.sock.fd);
+                    }
+                }
+                Event::Closed(0) => return Ok(status),
+                Event::Closed(id) => connections.retain(|c| c.id != id),
                 Event::Idle => {}
             }
         }
