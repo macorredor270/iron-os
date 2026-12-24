@@ -420,12 +420,35 @@ fn sorted(engine: &mut Engine, values: Vec<Value>, args: &[Value]) -> Result<Vec
 }
 
 fn sort(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    // A comparator that is no function is refused before anything is read.
+    if argument(args, 0) != Value::Undefined {
+        callback(engine, args)?;
+    }
     let mut values = raw_list(engine, &this)?;
     let total = values.len();
     values.retain(|value| *value != Value::Tdz);
     let mut values = sorted(engine, values, args)?;
     values.resize(total, Value::Tdz);
-    resize(engine, &this, |items| *items = values)?;
+    // A plain array takes them as they are; the rest get each one written,
+    // and `length` is never touched.
+    if let Value::Object(id) = this
+        && !engine.heap().has_extras(id)
+        && !engine.heap().is_frozen_array(id)
+        && let Some(items) = engine.heap_mut().array_mut(id)
+    {
+        *items = values;
+        return Ok(this);
+    }
+    for (index, value) in values.into_iter().enumerate() {
+        if value != Value::Tdz {
+            write(engine, &this, &format!("{index}"), value)?;
+        } else if let Value::Object(id) = this {
+            let done = engine.delete(id, &format!("{index}"));
+            if !done.map_err(|unwind| engine.js_error(unwind))? {
+                return fail(format!("TypeError: cannot delete element {index}"));
+            }
+        }
+    }
     Ok(this)
 }
 

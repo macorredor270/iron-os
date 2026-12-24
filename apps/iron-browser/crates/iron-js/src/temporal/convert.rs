@@ -444,6 +444,15 @@ pub(crate) fn convert(
         _ => {
             choices(engine, opts, kind, "reject")?;
             let time = if kind == Kind::Date { 0 } else { time };
+            // A time has no date: it gets the one the constructor gives.
+            let date = match kind {
+                Kind::Time => Date {
+                    year: 1970,
+                    month: 1,
+                    day: 1,
+                },
+                _ => date,
+            };
             let mut out = Temporal::new(kind, date, time);
             if kind == Kind::MonthDay {
                 out.date.year = 1972;
