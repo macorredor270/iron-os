@@ -356,6 +356,8 @@ pub struct Engine {
     stacks: Vec<Vec<Value>>,
     /// Finished calls whose scope no closure kept, ready to be used again:
     /// a call then asks for no memory beyond its arguments.
+    // Boxed as calls hand them out, so that reuse moves no frame.
+    #[allow(clippy::vec_box)]
     spare: Vec<Box<Frame>>,
     /// Modules compiled and their source bytes. Kept here so no script can
     /// reset them.

@@ -111,6 +111,8 @@ pub struct Compiler {
     pending_label: Option<String>,
     /// Name for the anonymous function or class about to be compiled.
     pending_name: Option<String>,
+    /// Block functions that are `var`s too, by address.
+    annex: BTreeSet<usize>,
     /// The function about to be compiled is a declaration: its name belongs to
     /// the scope around it.
     is_declaration: bool,
@@ -159,6 +161,7 @@ impl Compiler {
             program_result: None,
             pending_label: None,
             pending_name: None,
+            annex: BTreeSet::new(),
             is_declaration: false,
             chains: Vec::new(),
             strict: false,
@@ -228,6 +231,7 @@ impl Compiler {
         // script it is the page's `window` (set by the host through
         // `Engine::set_global_this`).
         compiler.declare("this");
+        compiler.strict = strict;
         compiler.hoist_vars(&program.body);
         let mut hoisted: Vec<(u16, String)> = core::mem::take(&mut compiler.scopes[0].names)
             .into_iter()
@@ -287,12 +291,36 @@ impl Compiler {
     /// before compiling statements, so a closure compiled earlier still sees
     /// the slot. Nested functions and classes are separate scopes.
     fn hoist_vars(&mut self, body: &[Stmt]) {
+        let mut blocked = lexical_names(body);
         for statement in body {
-            self.hoist_vars_stmt(statement);
+            self.hoist_vars_stmt(statement, &mut blocked, false);
         }
     }
 
-    fn hoist_vars_stmt(&mut self, statement: &Stmt) {
+    /// `blocked` are the lexical names around; a function `nested` in a block
+    /// only becomes a `var` too (annex B.3.3) when none of them is its own.
+    fn hoist_block(&mut self, body: &[Stmt], blocked: &mut Vec<String>) {
+        let outer = blocked.len();
+        blocked.extend(lexical_names(body));
+        let here = blocked.len();
+        for statement in body {
+            if let Stmt::Function(function) = statement {
+                // Its own block's functions do not stand in its way.
+                let own = blocked.split_off(here);
+                self.hoist_vars_stmt(statement, blocked, true);
+                blocked.extend(own);
+                blocked.extend(function.name.clone());
+            }
+        }
+        for statement in body {
+            if !matches!(statement, Stmt::Function(_)) {
+                self.hoist_vars_stmt(statement, blocked, true);
+            }
+        }
+        blocked.truncate(outer);
+    }
+
+    fn hoist_vars_stmt(&mut self, statement: &Stmt, blocked: &mut Vec<String>, nested: bool) {
         match statement {
             Stmt::Var(declaration) if declaration.kind == VarKind::Var => {
                 for declarator in &declaration.decls {
@@ -302,19 +330,27 @@ impl Compiler {
             // Function names too, also inside blocks: a function compiled
             // earlier must not resolve them as globals.
             Stmt::Function(function) => {
-                if let Some(name) = &function.name {
+                let Some(name) = &function.name else { return };
+                if !nested {
                     self.declare_var(name);
+                } else if !self.strict
+                    && !function.is_async
+                    && !function.is_generator
+                    && !blocked.contains(name)
+                {
+                    self.declare_var(name);
+                    self.annex.insert(core::ptr::from_ref(&**function) as usize);
                 }
             }
-            Stmt::Block(body) | Stmt::FreshBlock(body) => self.hoist_vars(body),
+            Stmt::Block(body) | Stmt::FreshBlock(body) => self.hoist_block(body, blocked),
             Stmt::If {
                 consequent,
                 alternate,
                 ..
             } => {
-                self.hoist_vars_stmt(consequent);
+                self.hoist_vars_stmt(consequent, blocked, nested);
                 if let Some(alternate) = alternate {
-                    self.hoist_vars_stmt(alternate);
+                    self.hoist_vars_stmt(alternate, blocked, nested);
                 }
             }
             Stmt::For { init, body, .. } => {
@@ -325,7 +361,16 @@ impl Compiler {
                         self.declare_var_pattern(&declarator.pattern);
                     }
                 }
-                self.hoist_vars_stmt(body);
+                let outer = blocked.len();
+                if let Some(ForInit::Var(d)) = init
+                    && d.kind != VarKind::Var
+                {
+                    d.decls
+                        .iter()
+                        .for_each(|d| crate::parser::bound(&d.pattern, blocked));
+                }
+                self.hoist_vars_stmt(body, blocked, nested);
+                blocked.truncate(outer);
             }
             Stmt::ForInOf { left, body, .. } => {
                 if let ForInit::Var(declaration) = left
@@ -335,23 +380,32 @@ impl Compiler {
                         self.declare_var_pattern(&declarator.pattern);
                     }
                 }
-                self.hoist_vars_stmt(body);
+                let outer = blocked.len();
+                if let ForInit::Var(d) = left
+                    && d.kind != VarKind::Var
+                {
+                    d.decls
+                        .iter()
+                        .for_each(|d| crate::parser::bound(&d.pattern, blocked));
+                }
+                self.hoist_vars_stmt(body, blocked, nested);
+                blocked.truncate(outer);
             }
             Stmt::While { body, .. }
             | Stmt::DoWhile { body, .. }
             | Stmt::Labeled { body, .. }
-            | Stmt::With { body, .. } => self.hoist_vars_stmt(body),
+            | Stmt::With { body, .. } => self.hoist_vars_stmt(body, blocked, nested),
             Stmt::Try {
                 block,
                 handler,
                 finalizer,
             } => {
-                self.hoist_vars(block);
+                self.hoist_block(block, blocked);
                 if let Some(handler) = handler {
-                    self.hoist_vars(&handler.body);
+                    self.hoist_block(&handler.body, blocked);
                 }
                 if let Some(finalizer) = finalizer {
-                    self.hoist_vars(finalizer);
+                    self.hoist_block(finalizer, blocked);
                 }
             }
             Stmt::Switch { cases, .. } => {
@@ -687,18 +741,56 @@ impl Compiler {
                 }
             }
         }
+        // In a block a function has a binding of that block.
+        if self.scopes.last().is_some_and(|scope| !scope.is_function) {
+            for statement in body {
+                if let Stmt::Function(function) = statement
+                    && let Some(name) = &function.name
+                {
+                    self.declare(name);
+                }
+            }
+        }
         for statement in body {
             if matches!(statement, Stmt::Function(_)) {
                 self.statement(statement)?;
             }
         }
         for statement in body {
-            if matches!(statement, Stmt::Function(_)) {
+            if let Stmt::Function(function) = statement {
+                // Where it is written, the `var` of annex B takes its value.
+                if self
+                    .annex
+                    .contains(&(core::ptr::from_ref(&**function) as usize))
+                    && let Some(name) = &function.name
+                {
+                    self.copy_to_var(name);
+                }
                 continue;
             }
             self.statement(statement)?;
         }
         Ok(())
+    }
+
+    fn copy_to_var(&mut self, name: &str) {
+        let inner = self.resolve(name);
+        self.load_plain(&inner, name);
+        let function = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.is_function)
+            .unwrap_or(0);
+        let hidden: Vec<_> = self.scopes[function + 1..]
+            .iter_mut()
+            .map(|scope| scope.names.remove_entry(name))
+            .collect();
+        let outer = self.resolve(name);
+        self.store_slot(&outer, name);
+        self.chunk.push(Op::Pop);
+        for (scope, entry) in self.scopes[function + 1..].iter_mut().zip(hidden) {
+            scope.names.extend(entry);
+        }
     }
 
     fn statement(&mut self, statement: &Stmt) -> Result<(), JsError> {
@@ -3037,7 +3129,10 @@ impl Compiler {
         }
         // Parameters own their slots first; hoisted `var`s come after them.
         if let FunctionBody::Block(body) = &function.body {
+            let strict = self.strict;
+            self.strict = strict || has_use_strict(body);
             self.hoist_vars(body);
+            self.strict = strict;
         }
         let outer_binds = self.binds_arguments;
         self.binds_arguments = self.resolve_here("arguments").is_some()
@@ -3146,6 +3241,16 @@ fn binary_op(op: BinaryOp) -> Op {
         // Handled with jumps in `expression`.
         BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Nullish => Op::Add,
     }
+}
+
+/// The names a statement list declares with `let`, `const` or `class`.
+fn lexical_names(body: &[Stmt]) -> Vec<String> {
+    body.iter()
+        .filter(|s| {
+            matches!(s, Stmt::Class(_)) || matches!(s, Stmt::Var(d) if d.kind != VarKind::Var)
+        })
+        .flat_map(crate::parser::declared_names)
+        .collect()
 }
 
 /// Whatever the compiler rejects is an early error.

@@ -64,3 +64,17 @@ fn early_errors() {
         Engine::new(Limits::default()).eval(source).expect(source);
     }
 }
+
+#[test]
+fn block_functions_reach_the_function_only_in_sloppy_mode() {
+    let mut engine = Engine::new(Limits::default());
+    let out = engine
+        .eval(
+            "(function () { var r = [typeof f]; { function f() {} f = 1 } r.push(typeof f);
+               { let g; { function g() {} } } r.push(typeof g);
+               return r.join() })() + ' ' +
+             (function () { 'use strict'; { function h() {} } return typeof h })()",
+        )
+        .unwrap();
+    assert_eq!(out, Value::str("undefined,function,undefined undefined"));
+}

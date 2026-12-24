@@ -2626,7 +2626,7 @@ impl Parser {
 }
 
 /// The names a pattern binds.
-fn bound(p: &Pattern, out: &mut Vec<String>) {
+pub(crate) fn bound(p: &Pattern, out: &mut Vec<String>) {
     match p {
         Pattern::Ident(name) => out.push(name.clone()),
         Pattern::Array(items) => items.iter().flatten().for_each(|p| bound(p, out)),
