@@ -1376,6 +1376,10 @@ impl Browser {
 
     /// The current document for the graphical view: form controls drawn
     /// as widgets (the one being edited shows its text and a caret).
+    pub(crate) fn script_sheets(&self) -> Option<&iron_css::PageSheets> {
+        crate::page_dom::sheets(self.js.as_ref()?)
+    }
+
     pub fn presented_graphical(&self) -> Document {
         let mut dom = self.dom.clone();
         page_dom::flatten_shadows(&mut dom);

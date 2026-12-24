@@ -72,7 +72,8 @@ pub struct FontFace {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stylesheet {
-    pub rules: Vec<Rule>,
+    /// Shared by the copies of a sheet.
+    pub rules: Rc<Vec<Rule>>,
     pub keyframes: Vec<Keyframes>,
     pub properties: Vec<Property>,
     pub fonts: Vec<FontFace>,
@@ -282,6 +283,11 @@ pub struct PageSheets {
 impl PageSheets {
     /// Takes the text of [`crate::collect_author_css`]; whether it changed.
     pub fn update(&mut self, css: &str) -> bool {
+        self.update_from(css, None)
+    }
+
+    /// [`PageSheets::update`] sharing with `other` the rules of the texts both hold.
+    pub fn update_from(&mut self, css: &str, other: Option<&PageSheets>) -> bool {
         let css = cut(css);
         let found: Vec<(usize, u64)> = css.split(SHEET_END).map(fingerprint).collect();
         if self.parts == found {
@@ -300,7 +306,16 @@ impl PageSheets {
                 layers.part(part);
                 core::mem::take(&mut layers.sheet)
             } else {
-                old.remove(&key).unwrap_or_else(|| parse_stylesheet(part))
+                let shared = || {
+                    let other = other?;
+                    let at = other.parts.iter().position(|k| *k == key)?;
+                    // A layered one is ranked among the sheets of its page.
+                    let sheet = &other.sheets[at];
+                    Some(sheet.clone())
+                };
+                old.remove(&key)
+                    .or_else(shared)
+                    .unwrap_or_else(|| parse_stylesheet(part))
             });
             self.parts.push(key);
         }
@@ -319,7 +334,7 @@ impl PageSheets {
 impl Stylesheet {
     /// Changes the number of each rule's layer for its order.
     fn rank(&mut self, ranks: &[u32]) {
-        for rule in &mut self.rules {
+        for rule in Rc::make_mut(&mut self.rules) {
             rule.layer = ranks[rule.layer as usize];
         }
     }
@@ -404,7 +419,7 @@ impl Parser {
             && !pending.is_empty()
             && self.sheet.rules.len() < MAX_RULES
         {
-            self.sheet.rules.push(Rule {
+            Rc::make_mut(&mut self.sheet.rules).push(Rule {
                 selectors: Rc::clone(selectors),
                 declarations: core::mem::take(pending),
                 layer: scope.layer as u32,
@@ -680,5 +695,13 @@ mod page_sheets_tests {
         assert!(!page.update(&text));
         assert!(page.update(&text.replace("1px", "2px")));
         assert_eq!(page.sheets().len(), 2);
+        let mut copy = PageSheets::default();
+        copy.update_from(&text, Some(&page));
+        let mut again = PageSheets::default();
+        again.update_from(&text, Some(&copy));
+        assert!(Rc::ptr_eq(
+            &copy.sheets()[0].rules,
+            &again.sheets()[0].rules
+        ));
     }
 }

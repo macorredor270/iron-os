@@ -788,7 +788,7 @@ fn page_sheets_match_a_parse_from_scratch() {
     for css in [first, second, first] {
         assert!(page.update(css));
         assert!(!page.update(css));
-        let kept = page.sheets().iter().flat_map(|s| &s.rules);
+        let kept = page.sheets().iter().flat_map(|s| s.rules.iter());
         let whole = parse_stylesheet(css);
         assert!(
             kept.clone()
