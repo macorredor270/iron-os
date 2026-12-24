@@ -978,8 +978,14 @@ pub fn dispatch(
             process.umask = args[0] as u32 & 0o777;
             old as i64
         }
-        // Everything lives in memory: nothing to flush.
-        Sys::Fsync => 0,
+        // Files live in memory; a disk mounted at /mnt is written before returning.
+        Sys::Fsync => {
+            if crate::power::sync_disks() {
+                0
+            } else {
+                -crate::errno::EIO
+            }
+        }
         Sys::Statfs => files::statfs(process, user, args[0], args[1]),
         Sys::Fstatfs => files::fstatfs(process, user, args[0], args[1]),
         // i386 passes the size of its structure before the buffer.

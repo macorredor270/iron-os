@@ -128,6 +128,7 @@ pub fn fstat(process: &mut Process, user: &mut dyn UserSpace, fd: u64, address: 
 
 const CWD: u64 = AT_FDCWD as i64 as u64;
 const PROC_MAGIC: u64 = 0x9fa0;
+const EXT2_MAGIC: u64 = 0xef53;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 
 pub fn statfs(process: &mut Process, user: &mut dyn UserSpace, path: u64, address: u64) -> i64 {
@@ -139,7 +140,10 @@ pub fn statfs(process: &mut Process, user: &mut dyn UserSpace, path: u64, addres
         }
         let start = base(process, CWD, &path)?;
         with_fs(&process.cred, |fs| fs.lookup(start, &path, true))?;
-        statfs_out(user, address, TMPFS_MAGIC)
+        let on_disk = (path == "/mnt" || path.starts_with("/mnt/"))
+            && crate::power::DISK_AT_MNT.load(core::sync::atomic::Ordering::Acquire);
+        let magic = if on_disk { EXT2_MAGIC } else { TMPFS_MAGIC };
+        statfs_out(user, address, magic)
     })())
 }
 
