@@ -347,8 +347,8 @@ impl From<JsError> for Unwind {
 }
 
 /// Most modules one engine compiles, and their total source.
-const MAX_MODULES: usize = 64;
-const MAX_MODULE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MODULES: usize = 2048;
+const MAX_MODULE_BYTES: usize = 32 * 1024 * 1024;
 
 /// JavaScript calls inside each other.
 const MAX_FRAMES: usize = 10_000;
@@ -985,6 +985,15 @@ impl Engine {
 
     /// Free every object the script left unreachable. Run automatically after
     /// a script once the heap has grown enough; safe to call between scripts.
+    /// Collects at a host's task boundary, where nothing runs and all it keeps
+    /// is reachable or pinned. No script collects while it runs, so without
+    /// this the garbage of a resting page's tasks reaches the memory limit.
+    pub fn collect_if_due(&mut self) {
+        if self.depth == 0 && self.heap.live_len() > self.collect_at {
+            self.collect();
+        }
+    }
+
     pub fn collect(&mut self) -> usize {
         self.sweep_keeping(&Value::Undefined)
     }
@@ -1880,6 +1889,7 @@ impl Engine {
         if count <= 1 && self.dense_call(frame, count)? {
             return Ok(None);
         }
+        let count = self.forwarded(frame, count)?;
         if let Some(next) = self.call_simple(frame, count, true)? {
             return Ok(Some(Exit::Call(next)));
         }
@@ -1888,6 +1898,53 @@ impl Engine {
         let (at, held) = (frame.ip - 1, callee.clone());
         self.enter(frame, callee, this, args)
             .map_err(|unwind| self.name_callee(unwind, &held, chunk, at))
+    }
+
+    /// Turns `f.call(t, …)` and `f.apply(t, list)` on top of `frame`'s stack
+    /// into the method call `t.f(…)` they stand for, so that it moves straight
+    /// into its frame. Returns the arguments it then has.
+    fn forwarded(&mut self, frame: &mut Frame, count: u8) -> Result<u8, Unwind> {
+        let Some(at) = frame.stack.len().checked_sub(usize::from(count) + 1) else {
+            return Ok(count);
+        };
+        let Some([Value::Object(target), Value::Object(id)]) = at
+            .checked_sub(1)
+            .and_then(|from| frame.stack.get(from..=at))
+        else {
+            return Ok(count);
+        };
+        let (target, id) = (*target, *id);
+        if (id != self.call_id && id != self.apply_id)
+            || !matches!(self.heap.get(target), Some(Object::Function { .. }))
+        {
+            return Ok(count);
+        }
+        let mut count = count;
+        if id == self.apply_id && count > 1 {
+            // Only a list that can be read without running anything.
+            let spread = match &frame.stack[at + 2] {
+                Value::Undefined | Value::Null => Vec::new(),
+                &Value::Object(list) => match self.heap.dense(list) {
+                    Some(items) if items.len() < 255 && !items.contains(&Value::Tdz) => {
+                        items.clone()
+                    }
+                    _ => return Ok(count),
+                },
+                _ => return Ok(count),
+            };
+            frame.stack.truncate(at + 2);
+            count = 1 + spread.len() as u8;
+            frame.stack.extend(spread);
+        }
+        self.count()?;
+        let this = if count == 0 {
+            Value::Undefined
+        } else {
+            count -= 1;
+            frame.stack.remove(at + 1)
+        };
+        frame.stack[at] = core::mem::replace(&mut frame.stack[at - 1], this);
+        Ok(count)
     }
 
     #[inline(never)]
@@ -3170,6 +3227,17 @@ impl Engine {
         }
         let (chunk, parent, home) = (chunk.clone(), env.clone(), *home);
         let (arrow, strict) = (proto.is_arrow, proto.strict);
+        // Sloppy code sees a primitive receiver wrapped, which `activate` does.
+        if method
+            && !arrow
+            && !strict
+            && !matches!(
+                caller.stack.get(at.wrapping_sub(1)),
+                Some(Value::Object(_) | Value::Undefined | Value::Null)
+            )
+        {
+            return Ok(None);
+        }
         self.charge(CALL_COST)?;
         let mut frame = self.frame_for(&chunk, parent, false);
         let env = &frame.env;
@@ -4611,7 +4679,10 @@ pub(crate) fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<V
     if this.typeof_str(&engine.heap) != "function" {
         return Err(JsError::new("TypeError: bind needs a function", 0, 0));
     }
-    let name = engine.read(&this, "name")?.to_js_string(&engine.heap);
+    let name = match engine.read(&this, "name")? {
+        Value::Str(name) => name.to_string(),
+        _ => String::new(),
+    };
     let bound = engine
         .heap
         .alloc_native(&alloc::format!("bound {name}"), forwarded);
@@ -4630,13 +4701,37 @@ pub(crate) fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<V
     let Value::Object(target) = &target else {
         return Ok(Value::Object(bound));
     };
-    let length = engine.heap.get_property(*target, "length");
-    if let Value::Number(length) = length {
-        let given = args.len().saturating_sub(1) as f64;
-        let left = Value::Number((length - given).max(0.0));
-        engine.heap.set_hidden_property(bound, "$length", left);
-    }
+    // Only a `length` of its own counts, as a whole number.
+    let length = match engine.heap.attributes(*target, "length") {
+        Some(_) => engine.heap.get_property(*target, "length"),
+        None => Value::Undefined,
+    };
+    let given = args.len().saturating_sub(1) as f64;
+    let left = match length {
+        Value::Number(length) => (crate::math::trunc(length) - given).max(0.0),
+        _ => 0.0,
+    };
+    engine
+        .heap
+        .set_hidden_property(bound, "$length", Value::Number(left));
     Ok(Value::Object(bound))
+}
+
+/// `caller` and `arguments` of functions: nothing for plain sloppy code, as
+/// old pages expect, and a `TypeError` for every other function.
+fn restricted(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    if let Value::Object(id) = this
+        && let Some(Object::Function { proto, .. }) = engine.heap.get(id)
+        && !proto.strict
+        && !proto.is_arrow
+    {
+        return Ok(Value::Undefined);
+    }
+    Err(JsError::new(
+        "TypeError: `caller` and `arguments` are not available",
+        0,
+        0,
+    ))
 }
 
 /// The methods the machine itself depends on.
@@ -4663,6 +4758,15 @@ fn install_core(engine: &mut Engine) {
     ];
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
+    }
+    let thrower = Value::Object(engine.heap.alloc_native("", restricted));
+    for name in ["caller", "arguments"] {
+        for getter in [true, false] {
+            let id = Proto::Function.id();
+            engine
+                .heap
+                .define_accessor(id, name, thrower.clone(), getter, Attr::hidden());
+        }
     }
     for proto in [Proto::Generator, Proto::AsyncGenerator] {
         crate::stdlib::set_length(engine, proto.id(), &["next"], 1);

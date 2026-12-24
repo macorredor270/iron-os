@@ -16,8 +16,8 @@ type Res<T> = Result<T, Unwind>;
 #[derive(Default)]
 pub(crate) struct Desc {
     value: Option<Value>,
-    get: Option<Value>,
-    set: Option<Value>,
+    pub(crate) get: Option<Value>,
+    pub(crate) set: Option<Value>,
     pub(crate) writable: Option<bool>,
     pub(crate) enumerable: Option<bool>,
     pub(crate) configurable: Option<bool>,
