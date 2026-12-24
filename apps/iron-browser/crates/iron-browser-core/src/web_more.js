@@ -452,6 +452,20 @@
       });
     }
   }
+  // shortcut: packs once it has the whole input.
+  class CompressionStream extends TransformStream {
+    constructor(format) {
+      if (!['gzip', 'deflate', 'deflate-raw'].includes(format)) throw new TypeError('unsupported format ' + format);
+      let input = '';
+      super({
+        transform(chunk) {
+          if (input.length + chunk.byteLength > 32 << 20) throw new RangeError('too much to compress');
+          input += raw(chunk);
+        },
+        flush(controller) { controller.enqueue(fromRaw(bytes('deflate', format, input))); }
+      });
+    }
+  }
   // A body as a stream, and the bytes of a stream as a body.
   Object.defineProperty(web.Body.prototype, 'body', { configurable: true, enumerable: true, get() {
     if (!this._stream && this._body !== null) {
@@ -476,7 +490,8 @@
   publishAll({ CountQueuingStrategy, ByteLengthQueuingStrategy, ReadableStreamDefaultController,
     ReadableByteStreamController, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStream,
     WritableStreamDefaultController, WritableStreamDefaultWriter, WritableStream,
-    TransformStreamDefaultController, TransformStream, TextDecoderStream, TextEncoderStream, DecompressionStream });
+    TransformStreamDefaultController, TransformStream, TextDecoderStream, TextEncoderStream, DecompressionStream,
+    CompressionStream });
 
   // ---- atob and btoa, with the errors of a browser ----
   for (const name of ['atob', 'btoa']) {
