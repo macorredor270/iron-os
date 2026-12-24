@@ -14,6 +14,8 @@ All notable changes to IRON OS. Dates are UTC.
 - **IRON Browser: cajas e imágenes centradas en la línea** (`vertical-align: middle`), líneas vacías de código con su altura, fondos que ya no se pierden cuando la página trae imágenes grandes y conexiones que se reutilizan por servidor.
 - **IRON Browser: degradados en SVG** (lineales y radiales, con transparencia), y los dibujos SVG grandes ocupan menos memoria: se redibujan solo si se muestran más grandes.
 - **IRON Browser: orden de capas** (`z-index` negativo y cajas con `transform`), los `::before` posicionados ya no se pierden cuando hay `::after`, y los nombres de los iconos de Material ya no salen escritos como palabras.
+- **IRON Browser: las peticiones de una página ya no paran sus scripts**, que siguen mientras llegan las respuestas. En el escritorio, cada ventana del navegador tiene sus propias peticiones y WebSocket: navegar o cerrar una no corta los de las demás.
+- **IRON Browser: `outline`, `isolation`** y capas para `translate`, `scale` y `rotate`; los espacios junto a código en línea miden lo que deben y las curvas SVG grandes salen lisas.
 - **IRON Browser: TLS 1.2** para los servidores que no tienen 1.3.
 - **Escritorio:** la terminal usa la letra de ancho fijo suavizada en vez de la de píxeles.
 - **Kernel más pequeño.** Los programas van comprimidos dentro del kernel con un formato propio (`tools/pack.rs`, `kernel/src/pack.rs`): la imagen x86-64 pasa de 4,7 a 2,2 MB y vuelve a caber en su ventana de 4 MiB.
