@@ -958,6 +958,17 @@ fn install_binary(engine: &mut Engine) {
         install(engine, shared, &[(name, method)]);
     }
     install(engine, shared, &typed::METHODS);
+    for name in ["keys", "values", "entries"] {
+        if let Value::Object(method) = engine.heap().get_property(shared, name) {
+            let attr = crate::value::Attr {
+                writable: false,
+                ..crate::value::Attr::hidden()
+            };
+            engine
+                .heap_mut()
+                .define(method, "length", Value::Number(0.0), attr);
+        }
+    }
     let values = engine.heap().get_property(shared, "values");
     let heap = engine.heap_mut();
     heap.set_hidden_property(shared, "@@iterator", values);

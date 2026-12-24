@@ -63,6 +63,12 @@ fn resize<T>(
 }
 
 pub(crate) fn length_of(engine: &mut Engine, this: &Value) -> Result<usize, JsError> {
+    if let Some(own) = engine.typed_this.take()
+        && *this == Value::Object(own)
+        && let Some(Object::Typed(view)) = engine.heap().get(own)
+    {
+        return Ok(view.measure()[0]);
+    }
     if let Value::Object(id) = this
         && let Some(Object::Array(items)) = engine.heap().get(*id)
     {

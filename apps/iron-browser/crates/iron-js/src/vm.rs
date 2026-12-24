@@ -371,6 +371,8 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
+    /// The typed array an array method was just called on for.
+    pub(crate) typed_this: Option<ObjId>,
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
@@ -454,6 +456,7 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
+            typed_this: None,
             logs: Vec::new(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
