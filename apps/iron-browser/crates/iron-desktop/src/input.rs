@@ -1,6 +1,7 @@
 //! Keyboard, pointer and clipboard.
 
 use super::*;
+use iron_browser_core::tabs::Shortcut;
 
 impl Desktop {
     pub(crate) fn copy(&mut self) {
@@ -125,7 +126,7 @@ impl Desktop {
         };
         if item != self.hover {
             for r in [self.hover, item].into_iter().flatten() {
-                self.damage(item_reach(r));
+                self.damage(r);
             }
             self.hover = item;
         }
@@ -483,11 +484,33 @@ impl Desktop {
             }
             Input::Release(..) => {
                 let dragged = self.drag.take().is_some();
+                if let Some(i) = self.focused() {
+                    self.browser_event(i, Event::Release, loader);
+                }
                 // Lay out what was waiting for the end of the drag, even
                 // if something else ended it first.
                 if core::mem::take(&mut self.hold) || dragged {
                     for i in self.stack() {
                         self.windows[i].resize(border, true);
+                    }
+                }
+            }
+            Input::MiddlePress(x, y) => {
+                self.pointer = (x, y);
+                if self.popup.is_some() {
+                    return;
+                }
+                if self.bars().iter().any(|b| contains(b.0, x, y)) {
+                    let item = self.bar_items().into_iter().find(|i| contains(i.0, x, y));
+                    if let Some((_, BarItem::Window(id), _)) = item
+                        && let Some(i) = self.windows.iter().position(|w| w.id == id)
+                    {
+                        self.close(i);
+                    }
+                } else if let Some(i) = self.window_at(x, y) {
+                    let c = content_rect(self.windows[i].rect, border);
+                    if contains(c, x, y) {
+                        self.browser_event(i, Event::Middle(x - c.x, y - c.y), loader);
                     }
                 }
             }
@@ -503,6 +526,13 @@ impl Desktop {
                 self.pointer = (x, y);
                 if self.super_held && self.popup.is_none() {
                     self.grab(x, y, true);
+                } else if self.popup.is_none()
+                    && let Some(i) = self.window_at(x, y)
+                {
+                    let c = content_rect(self.windows[i].rect, border);
+                    if contains(c, x, y) {
+                        self.browser_event(i, Event::Context(x - c.x, y - c.y), loader);
+                    }
                 }
             }
             Input::Wheel(n) => {
@@ -546,7 +576,16 @@ impl Desktop {
                     self.leader = !self.leader;
                 } else {
                     self.leader = false;
-                    self.shortcut(Chord::Ctrl(byte), loader);
+                    let chord = Chord::Ctrl(byte);
+                    // What the desktop does not use is the browser's.
+                    let letter = char::from(byte.wrapping_add(b'a' - 1));
+                    if self.config.keys.iter().any(|k| k.1 == chord) {
+                        self.shortcut(chord, loader);
+                    } else if let Some(i) = self.focused()
+                        && let Some(s) = Shortcut::with_ctrl(letter, false)
+                    {
+                        self.browser_event(i, Event::Shortcut(s), loader);
+                    }
                 }
             }
             Input::Key(key) => {

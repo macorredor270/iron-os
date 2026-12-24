@@ -7,7 +7,7 @@ use iron_browser_core::browser::Key;
 
 /// Columns and visible rows of the application grid.
 pub const COLS: usize = 5;
-pub const ROWS: usize = 3;
+pub const ROWS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
@@ -52,7 +52,11 @@ impl Popup {
         let filter = self.filter.to_lowercase();
         self.apps
             .iter()
-            .filter(move |e| e.0.to_lowercase().contains(&filter))
+            // Console programs only when searched for.
+            .filter(move |e| {
+                let shown = !filter.is_empty() || !matches!(e.1, Choice::Run(_));
+                shown && e.0.to_lowercase().contains(&filter)
+            })
     }
 
     pub fn is_grid(&self) -> bool {
@@ -147,9 +151,12 @@ mod tests {
 
     #[test]
     fn grid_keys_reach_apps_and_power() {
-        let apps = (0..7).map(|i| (alloc::format!("a{i}"), Choice::Terminal));
+        let mut apps: Vec<_> = (0..7)
+            .map(|i| (alloc::format!("a{i}"), Choice::Terminal))
+            .collect();
+        apps.push((String::from("ls"), Choice::Run(String::from("/bin/ls"))));
         let power = alloc::vec![(String::from("Salir"), Choice::Exit)];
-        let mut p = Popup::new(apps.collect(), power);
+        let mut p = Popup::new(apps, power);
         p.key(Key::Down);
         assert_eq!(p.selected(), 5);
         p.key(Key::Down);
@@ -158,6 +165,7 @@ mod tests {
         assert_eq!(p.key(Key::Enter), Some(Choice::Exit));
         p.key(Key::Up);
         assert_eq!(p.selected(), 6);
+        assert_eq!(p.apps_len(), 7);
         p.key(Key::Char('3'));
         assert_eq!(p.key(Key::Enter), Some(Choice::Terminal));
     }

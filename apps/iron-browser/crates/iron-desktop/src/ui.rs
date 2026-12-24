@@ -3,13 +3,14 @@
 //! cached by the canvas.
 
 use crate::config::Theme;
+use crate::damage;
 use crate::icons::Icon;
 use crate::{CELL_H, MONO_PX};
 use alloc::borrow::Cow;
 use alloc::string::String;
 use iron_font::{FontSet, Run};
 use iron_layout::{Color, Rect};
-use iron_paint::{Canvas, DisplayItem};
+use iron_paint::Canvas;
 
 pub const PX: i32 = 16;
 /// The spacing scale: every pad and gap is one of these.
@@ -98,16 +99,41 @@ pub fn mono(c: &mut Canvas, x: i32, y: i32, text: &str, color: Color) {
     c.draw_run(x, y + (CELL_H - m.ascent - m.descent) / 2, text, color, run);
 }
 
-/// A rounded box with a 1 pixel ring of `edge` (pass `fill` for none).
+/// A rounded box with a 1 pixel ring of `edge` (pass `fill` for none). Flat
+/// parts are plain fills; only the corner pixels are blended.
 pub fn round(c: &mut Canvas, rect: Rect, radius: i32, fill: Color, edge: Color) {
-    c.paint(&[DisplayItem::RoundRect {
-        rect,
-        radius: [radius.min(rect.h / 2).min(rect.w / 2); 4],
-        fill,
-        border: i32::from(edge != fill),
-        border_color: edge,
-        gradient: None,
-    }]);
+    let Rect { x, y, w, h } = rect;
+    let r = radius.min(h / 2).min(w / 2).max(0);
+    let mut put = |x, y, w, h, color| c.fill_rect(Rect { x, y, w, h }, color);
+    put(x, y + r, w, h - 2 * r, fill);
+    put(x + r, y, w - 2 * r, r, fill);
+    put(x + r, y + h - r, w - 2 * r, r, fill);
+    let ring = edge != fill;
+    if ring {
+        put(x + r, y, w - 2 * r, 1, edge);
+        put(x + r, y + h - 1, w - 2 * r, 1, edge);
+        put(x, y + r, 1, h - 2 * r, edge);
+        put(x + w - 1, y + r, 1, h - 2 * r, edge);
+    }
+    for dy in 0..r {
+        for dx in 0..r {
+            let (outer, inner) = damage::coverage(r, 1, dx, dy);
+            if outer == 0 {
+                continue;
+            }
+            let mut color = fill;
+            if ring {
+                let rim = u16::from(outer.saturating_sub(inner));
+                color = blend(fill, edge, rim * 16 / u16::from(outer));
+            }
+            color.a = outer;
+            for px in [x + dx, x + w - 1 - dx] {
+                for py in [y + dy, y + h - 1 - dy] {
+                    put(px, py, 1, 1, color);
+                }
+            }
+        }
+    }
 }
 
 /// `a` moved `part`/16 of the way to `b`.

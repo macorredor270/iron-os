@@ -94,11 +94,11 @@ run_case() {
         monitor "$sock" "screendump $dir/desktop.ppm"
         alive "$dir" "boot"
         # IRON button of the floating taskbar (y 718..762), then "Terminal" in
-        # the launcher grid (cells 104 wide from x 252, y 250..338).
+        # the launcher grid (cells 112 wide from x 232, y 282..390).
         pointer_to "$sock" 60 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 408 294
+        pointer_to "$sock" 400 336
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 6
         monitor "$sock" "screendump $dir/terminal.ppm"
@@ -120,7 +120,7 @@ run_case() {
         pointer_to "$sock" 60 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 304 294
+        pointer_to "$sock" 288 336
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 8
         monitor "$sock" "screendump $dir/browser.ppm"
@@ -130,7 +130,7 @@ run_case() {
         pointer_to "$sock" 60 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 616 294
+        pointer_to "$sock" 624 336
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 10
         monitor "$sock" "screendump $dir/images.ppm"

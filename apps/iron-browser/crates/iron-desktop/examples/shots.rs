@@ -192,7 +192,7 @@ fn partial_repaints(w: i32, h: i32) {
 fn cost(d: &mut Desktop, name: &str, n: u32, mut what: impl FnMut(&mut Desktop, u32)) {
     let (mut pixels, mut best) = (0u64, f64::MAX);
     // The minimum of several batches: other work on the machine only adds.
-    for batch in 0..15 {
+    for batch in 0..5 {
         let start = std::time::Instant::now();
         pixels = 0;
         for i in 0..n {
@@ -271,6 +271,17 @@ fn main() {
         chord(&mut d, ' ');
         d.handle(Input::Move(130, h - 18), &mut Fake);
         save(&mut d, "d-archivos");
+
+        for theme in ["dark", "light"] {
+            let mut d = desktop(w, h, "tareas");
+            let conf = config::set_value(SHIPPED, "tema", "theme", theme);
+            d.load_config(conf);
+            d.open_browser("/inicio.html", &mut Fake);
+            terminal(&mut d);
+            save(&mut d, &format!("t-{theme}-ventanas"));
+            chord(&mut d, 'd');
+            save(&mut d, &format!("t-{theme}-lanzador"));
+        }
 
         let mut d = desktop(w, h, "ambas");
         terminal(&mut d);

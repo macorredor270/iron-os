@@ -155,43 +155,31 @@ pub fn spans(holes: &[Rect], y: i32, mut from: i32, to: i32, mut f: impl FnMut(i
     }
 }
 
-/// [`blit`] of a screen-sized `src`, leaving out what `holes` will cover.
-pub fn blit_around(dst: &mut Canvas, clip: Rect, src: &Canvas, holes: &[Rect]) {
-    let Some(r) = intersect(clip, bounds(src)).and_then(|r| intersect(r, bounds(dst))) else {
-        return;
-    };
-    for y in r.y..r.y + r.h {
-        spans(holes, y, r.x, r.x + r.w, |a, b| {
-            let part = Rect {
-                x: a,
-                y,
-                w: b - a,
-                h: 1,
-            };
-            let at = span(dst.width, part, y);
-            dst.pixels[at.clone()].copy_from_slice(&src.pixels[at]);
-        });
-    }
-}
-
-/// Coverage of the top-left corner of radius `radius`, row by row: of the
-/// rounded window and of the area inside its `border`, 0..=255.
-pub fn corner_mask(radius: i32, border: i32) -> Vec<(u8, u8)> {
+/// Coverage of pixel (`x`, `y`) of a top-left corner of radius `radius`: of the
+/// rounded box and of the area inside its `border`, 0..=255. The curve is a
+/// superellipse, which leaves the straight edges more gently than a circle.
+pub fn coverage(radius: i32, border: i32, x: i32, y: i32) -> (u8, u8) {
     // Distances in eighths of a pixel; 4x4 samples per pixel.
-    let inside = |x: i32, y: i32, r: i32| {
-        let centre = radius * 8;
+    let centre = radius * 8;
+    let inside = |r: i32| {
+        let cube = |v: i32| i64::from(v.max(0)).pow(3);
         let hits = (0..16)
             .filter(|s| {
                 let dx = centre - (x * 8 + 2 * (s % 4) + 1);
                 let dy = centre - (y * 8 + 2 * (s / 4) + 1);
-                r > 0 && dx * dx + dy * dy <= (r * 8) * (r * 8)
+                r > 0 && cube(dx) + cube(dy) <= cube(r * 8)
             })
             .count();
         (hits * 255 / 16) as u8
     };
+    (inside(radius), inside(radius - border))
+}
+
+/// [`coverage`] of a whole corner, row by row.
+pub fn corner_mask(radius: i32, border: i32) -> Vec<(u8, u8)> {
     (0..radius)
         .flat_map(|y| (0..radius).map(move |x| (x, y)))
-        .map(|(x, y)| (inside(x, y, radius), inside(x, y, radius - border)))
+        .map(|(x, y)| coverage(radius, border, x, y))
         .collect()
 }
 

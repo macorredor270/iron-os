@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use iron_layout::Rect;
 use iron_paint::Canvas;
 
-const SPREAD: i32 = 12;
-const DROP: i32 = 4;
+const SPREAD: i32 = 10;
+const DROP: i32 = 3;
 const ALPHA: u32 = 80;
 
 /// Everything the shadow of `r`, and `r` itself, can touch.

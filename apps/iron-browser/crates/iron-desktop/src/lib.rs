@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+mod apps;
 mod bar;
 pub mod config;
 mod damage;
@@ -29,6 +30,7 @@ pub mod stats;
 pub mod terminal;
 pub mod tiling;
 pub mod ui;
+mod wallpaper;
 mod window;
 
 use alloc::boxed::Box;
@@ -63,9 +65,12 @@ const TERM_PAD: i32 = GAP_M;
 const POINTER_W: i32 = 12;
 const POINTER_H: i32 = 16;
 /// An application cell of the launcher, and where the grid starts.
-const APP_W: i32 = 104;
-const APP_H: i32 = 88;
-const APPS_TOP: i32 = 68;
+const APP_W: i32 = 112;
+const APP_H: i32 = 108;
+const APPS_TOP: i32 = 84;
+const APP_ICON: i32 = 64;
+/// Padding of the launcher panel.
+const PANEL: i32 = 24;
 /// Browser windows are laid out at most this often while resizing.
 const RELAYOUT_MS: u64 = 100;
 /// Bytes the clipboard keeps.
@@ -77,8 +82,9 @@ const NOTICE_W: i32 = 480;
 const NOTICE_H: i32 = 40;
 /// Height of a power menu row.
 const POPUP_ROW: i32 = 40;
-/// The minimize and close boxes inside a taskbar item.
-const TASK_BOX: i32 = 28;
+/// Width of a window button in the taskbar, and of the icon in it.
+const TASK_W: i32 = 44;
+const TASK_ICON: i32 = 28;
 /// Distance of the colour swatches from the right edge of the list.
 const SWATCH_X: i32 = 112;
 /// Extra space above a settings heading.
@@ -102,6 +108,8 @@ pub enum Input {
     Super(bool),
     /// Secondary button pressed at (x, y).
     RightPress(i32, i32),
+    /// Middle button pressed at (x, y).
+    MiddlePress(i32, i32),
 }
 
 /// Requests to the host.
@@ -135,8 +143,6 @@ enum BarItem {
     Menu,
     Workspace(usize),
     Window(u32),
-    Minimize(u32),
-    Close(u32),
     Clock,
     Cpu,
     Memory,
@@ -188,6 +194,7 @@ pub struct Desktop {
     shadow: shadow::Shadow,
     /// Corners of the floating taskbar.
     bar_mask: Vec<(u8, u8)>,
+    icons: apps::Icons,
     /// Scratch of [`Desktop::compose`]: what windows paint over anyway.
     holes: Vec<Rect>,
     /// Scratch copy of a browser canvas, shared by the windows.
@@ -208,8 +215,6 @@ pub struct Desktop {
     now: u64,
     relaid: u64,
     hold: bool,
-    /// Wallpaper colour of every screen row, rendered once.
-    wallpaper: Canvas,
     /// Coverage of the large logo, shown on an empty desktop.
     mark: (i32, i32, Vec<u8>),
     /// Text of `desktop.conf`, edited by the settings window.
@@ -228,18 +233,10 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
-/// The quiet border of a window without focus: only the focused one has accent.
-fn idle_edge(theme: &config::Theme) -> Color {
-    ui::edge(theme)
-}
-
-/// How far drawing a bar item can reach: a taskbar window item also paints
-/// behind its two boxes.
-fn item_reach(r: Rect) -> Rect {
-    Rect {
-        w: r.w + 2 * TASK_BOX,
-        ..r
-    }
+/// The subtle rim of a window; the focused one only a little clearer. Depth
+/// comes from the shadow.
+fn window_edge(theme: &config::Theme, focused: bool) -> Color {
+    ui::blend(theme.surface, theme.text, if focused { 4 } else { 2 })
 }
 
 fn edges(r: Rect, t: i32) -> [Rect; 4] {
@@ -287,6 +284,7 @@ impl Desktop {
             opened: 0,
             mask: damage::corner_mask(config.radius, config.border),
             bar_mask: Vec::new(),
+            icons: apps::Icons::default(),
             holes: Vec::new(),
             shadow: shadow::Shadow::default(),
             config,
@@ -303,7 +301,6 @@ impl Desktop {
             relaid: 0,
             hold: false,
             mark: logo_shape::coverage(4),
-            wallpaper: Canvas::new(1, 1, Color::rgb(0, 0, 0)).unwrap_or_else(|_| unreachable!()),
             config_text: String::new(),
             executable: |_| true,
             notices: Vec::new(),
@@ -311,7 +308,6 @@ impl Desktop {
             selection: None,
             hover: None,
         };
-        desktop.render_wallpaper();
         desktop.damage_all();
         desktop
     }
@@ -321,7 +317,6 @@ impl Desktop {
         self.shadow = shadow::Shadow::new(self.config.radius);
         self.bar_mask = damage::corner_mask(self.bar_radius(), 1);
         self.config = config;
-        self.render_wallpaper();
         self.arrange();
     }
 
@@ -350,7 +345,7 @@ impl Desktop {
         }
         for window in &mut self.windows {
             if let Content::Browser(gui) = &mut window.content {
-                let tick = gui.browser.tick(loader);
+                let tick = gui.tick(loader);
                 window.dirty |= tick.redrawn;
                 all.redrawn |= tick.redrawn;
                 all.next = all.next.into_iter().chain(tick.next).min();
@@ -647,7 +642,9 @@ impl Desktop {
     pub fn open_browser(&mut self, address: &str, loader: &mut dyn Loader) -> u32 {
         let rect = self.cascade(900, 620);
         let c = content_rect(rect, self.config.border);
-        let gui = Gui::new(c.w, c.h, address, loader);
+        let mut gui = Gui::new(c.w, c.h, address, loader);
+        // The hosts report when the button comes up.
+        gui.releases = true;
         self.add("Navegador", rect, Content::Browser(Box::new(gui)))
     }
 
@@ -732,6 +729,8 @@ impl Desktop {
             || w.workspace != self.workspace
             || self.fullscreen.is_some_and(|f| f != id);
         self.workspace = w.workspace;
+        // Its pixels were freed: draw them again.
+        w.dirty |= w.minimized;
         w.minimized = false;
         let (rect, floating) = (w.rect, w.floating || !self.config.tiling);
         self.windows.push(w);
@@ -754,6 +753,10 @@ impl Desktop {
     }
 
     fn minimize(&mut self, id: u32) {
+        if let Some(w) = self.window_mut(id) {
+            (w.canvas, w.shown) = (None, None);
+        }
+        self.scratch = Vec::new();
         if let Some(w) = self.window_mut(id) {
             w.minimized = true;
             self.arrange();
@@ -808,11 +811,17 @@ mod tests {
         click(&mut d, cell.x + 10, cell.y + 10);
         assert!(d.popup.is_none());
         assert_eq!(d.take_actions(), [Action::SpawnShell(1)]);
-        click_item(&mut d, BarItem::Minimize(1));
+        // A click on the focused window's button minimises it.
+        click_item(&mut d, BarItem::Window(1));
         assert!(d.stack().is_empty());
         click_item(&mut d, BarItem::Window(1));
         assert_eq!(d.stack().len(), 1);
-        click_item(&mut d, BarItem::Close(1));
+        let button = d
+            .bar_items()
+            .into_iter()
+            .find(|i| i.1 == BarItem::Window(1));
+        let at = button.unwrap().0;
+        d.handle(Input::MiddlePress(at.x + 5, at.y + 5), &mut Pages);
         assert_eq!(d.window_count(), 0);
         click_item(&mut d, BarItem::Exit);
         for _ in 0..2 {
