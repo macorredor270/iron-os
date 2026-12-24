@@ -2100,6 +2100,8 @@
   }
   class SVGSVGElement extends SVGGraphicsElement {
     createSVGPoint() { return new DOMPoint(); }
+    // Feature tests look for it before trusting SVG.
+    createSVGRect() { return new DOMRect(0, 0, 0, 0); }
     getElementById(id) { return dom.getElementById.call(this, String(id)); }
   }
   class SVGGeometryElement extends SVGGraphicsElement {
