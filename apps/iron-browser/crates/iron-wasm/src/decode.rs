@@ -56,6 +56,7 @@ pub struct Export {
 #[derive(Clone, Copy)]
 pub(crate) enum Const {
     Bits(u64),
+    V128(u128),
     Global(u32),
     Func(u32),
 }
@@ -176,6 +177,10 @@ impl<'a> Reader<'a> {
         let lo = self.f32()?;
         Ok(lo | self.f32()? << 32)
     }
+    pub fn v128(&mut self) -> Result<u128> {
+        let lo = self.f64()?;
+        Ok(u128::from(lo) | u128::from(self.f64()?) << 64)
+    }
     /// A vector length. Every element takes at least one byte.
     pub fn count(&mut self) -> Result<usize> {
         let n = self.u32()? as usize;
@@ -197,6 +202,7 @@ impl<'a> Reader<'a> {
             0x7e => ValType::I64,
             0x7d => ValType::F32,
             0x7c => ValType::F64,
+            0x7b => ValType::V128,
             0x70 => ValType::FuncRef,
             0x6f => ValType::ExternRef,
             _ => return self.err("unsupported value type"),
@@ -242,6 +248,12 @@ impl<'a> Reader<'a> {
             0x42 => (Const::Bits(self.i64()? as u64), ValType::I64),
             0x43 => (Const::Bits(self.f32()?), ValType::F32),
             0x44 => (Const::Bits(self.f64()?), ValType::F64),
+            0xfd => {
+                if self.u32()? != 12 {
+                    return self.err("constant expression required");
+                }
+                (Const::V128(self.v128()?), ValType::V128)
+            }
             0xd0 => (Const::Bits(0), self.reftype()?),
             0xd2 => {
                 let f = self.u32()?;
