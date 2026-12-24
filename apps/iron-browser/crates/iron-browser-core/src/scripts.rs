@@ -244,9 +244,9 @@ const ROUNDS: usize = 16;
 const LOAD_WAIT_MS: u64 = 30_000;
 /// ... and how long with no answer at all.
 const LOAD_QUIET_MS: u64 = 10_000;
-/// How long a load spends running timers before the page is shown: an animation
-/// would otherwise play out, frame by frame, before anybody sees it. Waiting for
-/// answers does not count.
+/// How long a load spends running timers before it leaves animation frames for
+/// later: an animation would otherwise play out before anybody sees it. Other
+/// timers still run, as a slow machine needs the content they bring.
 const LOAD_BUSY_MS: u64 = 10_000;
 
 /// Brings what scripts wait for until none is left; whether any did.
@@ -315,14 +315,12 @@ fn settle(
         // Time only jumps to a later timer with nothing in the air: a
         // timeout must not beat the answer it guards.
         let limit = waiting.then(|| clock.saturating_sub(mark));
-        let mut late = false;
         let timers;
         let start = time(loader).unwrap_or(0);
         let mut spent = 0;
         (timers, next) = run_timers(engine, now, limit, errors, &mut || {
             spent = time(loader).unwrap_or(0).saturating_sub(start);
-            late = now.is_none() && busy + spent >= LOAD_BUSY_MS;
-            late
+            now.is_none() && busy + spent >= LOAD_BUSY_MS
         });
         busy += spent;
         if timers {
@@ -337,7 +335,7 @@ fn settle(
             {
                 loader.wait_fetch();
             }
-        } else if late || !(ran || timers || unsent) {
+        } else if !(ran || timers || unsent) {
             break;
         }
         // Without a clock the rounds are the only bound.
@@ -983,7 +981,7 @@ fn socket_event(
 }
 
 /// Runs the timers that are due: whether any was, and the milliseconds until
-/// the next.
+/// the next. Animation frames wait once it is `late`.
 fn run_timers(
     engine: &mut Engine,
     now: Option<u64>,
@@ -997,7 +995,12 @@ fn run_timers(
     // what it dropped can be collected.
     for first in core::iter::once(true).chain(core::iter::repeat(false)) {
         engine.collect_if_due();
-        let args = vec![value(now), value(limit), Value::Bool(first)];
+        let args = vec![
+            value(now),
+            value(limit),
+            Value::Bool(first),
+            Value::Bool(late()),
+        ];
         let Value::Object(result) = call(engine, "$iron_timers", args, errors) else {
             // Look again soon: the wait is unknown after a failure.
             return (ran, Some(4));
@@ -1012,9 +1015,6 @@ fn run_timers(
             return (ran, next);
         }
         ran = true;
-        if late() {
-            return (ran, next);
-        }
     }
     unreachable!("the chain never ends")
 }
@@ -2148,7 +2148,8 @@ mod tests {
         }
         let mut dom = iron_html::parse(
             "<p id='a'>0</p><script src='/slow.js'></script><script>var n=0;(function frame(){\
-             document.getElementById('a').textContent=++n;requestAnimationFrame(frame)})();</script>",
+             document.getElementById('a').textContent=++n;requestAnimationFrame(frame)})();\
+             setTimeout(function(){document.title='late'},200);</script>",
         )
         .unwrap();
         run_live(
@@ -2162,6 +2163,8 @@ mod tests {
             .parse()
             .unwrap();
         assert!((3..8).contains(&frames), "{frames}");
+        // The timer behind twelve frames was not lost with them.
+        assert!(dom.text_content(Document::ROOT).contains("late"));
     }
 
     #[test]
