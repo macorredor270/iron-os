@@ -26,7 +26,6 @@ const SIGHUP: usize = 1;
 const CLOCK_REALTIME: usize = 0;
 const CLOCK_MONOTONIC: usize = 1;
 /// termios local flags the window replaces with its own edit line.
-const ECHO_FLAGS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0040; // ECHO ECHOE ECHOK ECHONL
 /// Interrupt character (VINTR) written to the master for Ctrl-C.
 const CTRL_C: u8 = 0x03;
 const CONFIG: &str = "/etc/iron/desktop.conf";
@@ -61,7 +60,13 @@ fn close_fd(fd: usize) {
     let _ = sys::close(fd);
 }
 
-const SHELL_ENV: [&str; 4] = ["PATH=/bin", "HOME=/root", "TERM=dumb", "IRON_DESKTOP=1"];
+const SHELL_ENV: [&str; 5] = [
+    "PATH=/bin",
+    "HOME=/root",
+    "TERM=xterm-256color",
+    "COLORTERM=truecolor",
+    "IRON_DESKTOP=1",
+];
 
 /// Starts `/bin/sh` on a new PTY, or with pipes when there is none.
 fn spawn_shell(window: u32) -> Result<Shell, String> {
@@ -83,10 +88,6 @@ fn spawn_on_pty(window: u32) -> Result<Shell, String> {
         close_fd(slave);
         err(what, e)
     };
-    // Canonical mode and signals stay; the window echoes and edits.
-    let mut modes = sys::tcgetattr(slave).map_err(|e| fail("tcgetattr", e))?;
-    modes.lflag &= !ECHO_FLAGS;
-    sys::tcsetattr(slave, &modes).map_err(|e| fail("tcsetattr", e))?;
     // vfork: a fork would copy the whole desktop just to run a shell. The
     // child only makes system calls until it execs or exits.
     let pid = sys::vfork();
@@ -426,19 +427,40 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                         after.push((plain.len(), input));
                     }
                 }
+                let mut raw = desktop.raw_keys();
+                if raw {
+                    chords.flush_escape(&mut plain);
+                }
                 // Chords keep their place among the other keys.
                 let mut after = after.into_iter().peekable();
+                let mut typed = Vec::new();
                 for (at, &b) in plain.iter().enumerate() {
                     while let Some((_, chord)) = after.next_if(|c| c.0 <= at) {
+                        if !typed.is_empty() {
+                            inputs.push(Input::Bytes(core::mem::take(&mut typed)));
+                        }
                         inputs.push(chord);
+                    }
+                    let ctrl = matches!(b, 1..=26 if !matches!(b, 3 | 8 | 9 | 10 | 13));
+                    if raw && !(ctrl && desktop.binds_ctrl(b)) {
+                        typed.push(b);
+                        continue;
+                    }
+                    // A shortcut may take the keyboard away from the terminal.
+                    raw = false;
+                    if !typed.is_empty() {
+                        inputs.push(Input::Bytes(core::mem::take(&mut typed)));
                     }
                     // Ctrl plus a letter is a shortcut. The bytes of Ctrl-C,
                     // Backspace, Tab and Enter stay keys.
-                    if matches!(b, 1..=26 if !matches!(b, 3 | 8 | 9 | 10 | 13)) {
+                    if ctrl {
                         inputs.push(Input::Ctrl(b));
                     } else if let Some(key) = decoder.feed(b) {
                         inputs.push(Input::Key(key));
                     }
+                }
+                if !typed.is_empty() {
+                    inputs.push(Input::Bytes(typed));
                 }
                 inputs.extend(after.map(|c| c.1));
             }
@@ -516,8 +538,23 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     }
                 },
                 Action::Write(id, bytes) => {
-                    if let Some(fd) = shells.iter().find(|s| s.window == id).and_then(|s| s.input) {
-                        let _ = sys::write_all(fd, &bytes);
+                    if let Some(s) = shells.iter().find(|s| s.window == id)
+                        && let Some(fd) = s.input
+                    {
+                        if s.pty {
+                            let _ = sys::write_all(fd, &bytes);
+                        } else {
+                            // Pipes have no line discipline: echo and map here.
+                            if bytes.contains(&CTRL_C) {
+                                let _ = sys::kill(s.pid, SIGINT);
+                            }
+                            let line: Vec<u8> = bytes
+                                .iter()
+                                .map(|&b| if b == b'\r' { b'\n' } else { b })
+                                .collect();
+                            desktop.terminal_output(id, &line);
+                            let _ = sys::write_all(fd, &line);
+                        }
                     }
                 }
                 Action::Interrupt(id) => {
