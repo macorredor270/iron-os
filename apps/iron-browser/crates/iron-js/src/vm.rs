@@ -476,6 +476,7 @@ impl Engine {
         engine.set_global_value("globalThis", Value::Object(global_object));
         install_core(&mut engine);
         crate::stdlib::install_stdlib(&mut engine);
+        crate::builtin::install_sections(&mut engine);
         // Runs under a budget of its own, whatever the page's limits are.
         let limits = engine.limits;
         engine.limits = Limits {
