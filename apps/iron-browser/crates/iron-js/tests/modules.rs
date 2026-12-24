@@ -542,3 +542,15 @@ fn proxies_forward_no_private_member() {
         if (!threw) throw new Error('forwarded');";
     Engine::new(Limits::default()).eval(source).unwrap();
 }
+
+#[test]
+fn using_in_loop_heads() {
+    let source = "const log = [];
+        const r = n => ({ name: n, [Symbol.dispose]() { log.push('-' + n) } });
+        for (using x of [r('a'), r('b')]) log.push(x.name);
+        for (using y = r('c'), i = { n: 0, [Symbol.dispose]() {} }; i.n < 2; i.n++) log.push(i.n);
+        { using f = Object.assign(() => {}, { [Symbol.dispose]() {} }); log.push(f.name); }
+        for (const using of ['u']) log.push(using);
+        if (log.join() !== 'a,-a,b,-b,0,1,-c,,u') throw new Error(log.join());";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}
