@@ -884,3 +884,28 @@ fn array_length_private_members_and_species() {
         "RangeError,2,9,1,TypeError,TypeError,TypeError,true,true",
     )]);
 }
+
+#[test]
+fn caches_follow_what_changes() {
+    check(&[
+        (
+            "(()=>{try{var o={a:{}};o.a(Math.abs(1))}catch(e){return e.message.includes('`a`')}})()",
+            "true",
+        ),
+        (
+            "function P(){this.x=1} var a=new P(); var b=new P(); var hit=0; \
+             Object.defineProperty(P.prototype,'x',{set(v){hit=v+1},configurable:true}); \
+             var c=new P(); [a.x,b.x,c.x,hit].join()",
+            "1,1,,2",
+        ),
+        (
+            "var a=[1]; var n=a.push(2); var last=a.pop(); var s=Object.freeze([1]); \
+             try{s.push(2)}catch(e){} [n,last,a.length,s.length,[].pop()].join()",
+            "2,2,1,1,",
+        ),
+        (
+            "var o={n:1}; for(var i=0;i<3;i++){o.n+=2; o.n++} var f=Object.freeze({n:1}); f.n+=1; [o.n,f.n].join()",
+            "10,1",
+        ),
+    ]);
+}

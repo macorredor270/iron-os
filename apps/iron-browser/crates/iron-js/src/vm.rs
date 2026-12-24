@@ -23,8 +23,8 @@ use crate::bytecode::{Chunk, Constant, LoopEnv, Op, PREFIXES};
 use crate::math;
 use crate::units;
 use crate::value::{
-    ALL, Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value,
-    int32, loose_equals, strict_equals,
+    ALL, Attr, Heap, IterState, MAX_ARRAY, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot,
+    Value, int32, loose_equals, strict_equals,
 };
 
 /// Steps a call costs.
@@ -356,6 +356,8 @@ pub struct Engine {
     lexicals: BTreeMap<String, Value>,
     /// Counts the declarations that may hide a global an instruction cached.
     lexical_stamp: u32,
+    /// `Array.prototype.pop` and `push`, by their number of arguments.
+    array_methods: [Option<ObjId>; 2],
     /// Every other global is a property of this object.
     global_object: ObjId,
     /// `this` at the top level of a script and in sloppy functions.
@@ -437,6 +439,7 @@ impl Engine {
             heap,
             lexicals: BTreeMap::new(),
             lexical_stamp: 0,
+            array_methods: [None; 2],
             global_object,
             global_this: Value::Object(global_object),
             limits,
@@ -487,6 +490,13 @@ impl Engine {
             engine.push_log(alloc::format!("error: prelude.js: {error}"));
         }
         crate::wasm::install(&mut engine);
+        engine.array_methods =
+            ["pop", "push"].map(
+                |name| match engine.heap.get_property(Proto::Array.id(), name) {
+                    Value::Object(id) => Some(id),
+                    _ => None,
+                },
+            );
         engine.limits = limits;
         engine
     }
@@ -878,6 +888,13 @@ impl Engine {
             Value::Object(self.global_object),
         ]);
         roots.extend(self.pinned.iter().chain(&self.last_caught).cloned());
+        // Kept, so that no other function takes their place.
+        roots.extend(
+            self.array_methods
+                .iter()
+                .flatten()
+                .map(|id| Value::Object(*id)),
+        );
         roots.extend(self.templates.values().map(|(_, strings)| strings.clone()));
         roots.extend(
             self.symbol_registry
@@ -1422,9 +1439,11 @@ impl Engine {
                 Op::ConstAssign => return Err(type_error("Assignment to constant variable.")),
                 Op::GetGlobal(index) => {
                     if let Some(site) = chunk.hits.get(index as usize)
-                        && let Some(value) =
-                            self.heap
-                                .cached_global(self.global_object, site, self.lexical_stamp)
+                        && let Some(value) = self.heap.cached_global(
+                            self.global_object,
+                            &site.hit,
+                            self.lexical_stamp,
+                        )
                     {
                         frame.push(value.clone());
                         self.last_global = Some(text(&chunk, index)?);
@@ -1452,7 +1471,7 @@ impl Engine {
                         (chunk.hits.get(index as usize), frame.stack.last())
                         && self.heap.write_global(
                             self.global_object,
-                            site,
+                            &site.hit,
                             self.lexical_stamp,
                             value,
                         )
@@ -1513,16 +1532,12 @@ impl Engine {
                             chunk.constants.get(index as usize),
                             chunk.hits.get(index as usize),
                         )
-                        && let Some(value) = self.heap.field(id, name, site)
+                        && let Some(value) = self.heap.field(id, name, &site.hit)
                     {
-                        // Only what cannot be called, or looks it, is told by name.
-                        match value {
-                            Value::Object(_) => self.last_prop = None,
-                            Value::Undefined => {
-                                self.push_missing(Some(object), name.clone());
-                                self.last_prop = Some(name.clone());
-                            }
-                            _ => self.last_prop = Some(name.clone()),
+                        // `name_callee` finds the name if this cannot be called.
+                        self.last_prop = None;
+                        if value == Value::Undefined {
+                            self.push_missing(Some(object), name.clone());
                         }
                         frame.push(value);
                         continue;
@@ -1733,10 +1748,16 @@ impl Engine {
                     }
                 }
                 Op::CallMethod(count) => {
+                    if count <= 1 && self.dense_call(frame, count)? {
+                        continue;
+                    }
                     let args = self.arguments_from(frame, count);
                     let (callee, this) = (frame.pop(), frame.pop());
-                    if let Some(call) = self.enter(frame, callee, this, args)? {
-                        return Ok(call);
+                    let (at, held) = (frame.ip - 1, callee.clone());
+                    match self.enter(frame, callee, this, args) {
+                        Ok(Some(call)) => return Ok(call),
+                        Ok(None) => {}
+                        Err(unwind) => return Err(self.name_callee(unwind, &held, &chunk, at)),
                     }
                 }
                 Op::CallSpread => {
@@ -1749,8 +1770,11 @@ impl Engine {
                 Op::CallMethodSpread => {
                     let args = self.spread(frame);
                     let (callee, this) = (frame.pop(), frame.pop());
-                    if let Some(call) = self.enter(frame, callee, this, args)? {
-                        return Ok(call);
+                    let (at, held) = (frame.ip - 1, callee.clone());
+                    match self.enter(frame, callee, this, args) {
+                        Ok(Some(call)) => return Ok(call),
+                        Ok(None) => {}
+                        Err(unwind) => return Err(self.name_callee(unwind, &held, &chunk, at)),
                     }
                 }
                 Op::New(_) | Op::NewSpread => {
@@ -2099,7 +2123,7 @@ impl Engine {
             && !self.lexicals.contains_key(name)
         {
             self.heap
-                .learn_global(self.global_object, name, site, self.lexical_stamp);
+                .learn_global(self.global_object, name, &site.hit, self.lexical_stamp);
         }
     }
 
@@ -2541,6 +2565,66 @@ impl Engine {
             Exit::Return(value) => self.finish(frame, value),
             _ => Err(broken("this function cannot pause")),
         }
+    }
+
+    /// The error of a method call, with the property it read: the text is
+    /// looked for in the code only once the call has failed.
+    #[cold]
+    fn name_callee(&mut self, unwind: Unwind, callee: &Value, chunk: &Chunk, at: usize) -> Unwind {
+        if self.last_prop.is_some() || callee.typeof_str(&self.heap) == "function" {
+            return unwind;
+        }
+        let mut nested = 0;
+        for at in (1..at).rev() {
+            match chunk.code[at] {
+                Op::CallMethod(_) | Op::CallMethodSpread => nested += 1,
+                Op::GetField(index) if chunk.code[at - 1] == Op::Dup => {
+                    if nested == 0 {
+                        self.last_prop = text(chunk, index).ok();
+                        break;
+                    }
+                    nested -= 1;
+                }
+                _ => {}
+            }
+        }
+        self.not_callable(callee, "a function")
+    }
+
+    /// `push` and `pop` of a plain array, without the arguments of a call;
+    /// false for anything else.
+    fn dense_call(&mut self, frame: &mut Frame, count: u8) -> Result<bool, Unwind> {
+        let Some(at) = frame.stack.len().checked_sub(usize::from(count) + 2) else {
+            return Ok(false);
+        };
+        let (Value::Object(array), Value::Object(callee)) =
+            (&frame.stack[at], &frame.stack[at + 1])
+        else {
+            return Ok(false);
+        };
+        let array = *array;
+        if Some(*callee) != self.array_methods[usize::from(count)] {
+            return Ok(false);
+        }
+        let Some(elements) = self.heap.dense(array) else {
+            return Ok(false);
+        };
+        let result = if count == 1 {
+            if elements.len() >= MAX_ARRAY {
+                return Ok(false);
+            }
+            elements.extend(frame.stack.pop());
+            Value::Number(elements.len() as f64)
+        } else if elements.last() == Some(&Value::Tdz) {
+            // The hole shows what a prototype has there.
+            return Ok(false);
+        } else {
+            elements.pop().unwrap_or(Value::Undefined)
+        };
+        self.count()?;
+        frame.stack.truncate(at);
+        frame.push(result);
+        Ok(true)
     }
 
     fn not_callable(&self, callee: &Value, what: &str) -> Unwind {

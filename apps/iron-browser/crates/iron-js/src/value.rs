@@ -428,6 +428,29 @@ pub struct Hit {
     stamp: u32,
 }
 
+/// What one instruction remembers about the property it names.
+#[derive(Clone, Debug, Default)]
+pub struct Site {
+    pub(crate) hit: Cell<Hit>,
+    added: RefCell<Option<Box<Added>>>,
+}
+
+impl PartialEq for Site {
+    fn eq(&self, other: &Site) -> bool {
+        self.hit == other.hit
+    }
+}
+
+/// A write that adds the property: from which shape, past which prototypes,
+/// none of which has it, to which shape.
+#[derive(Clone, Debug)]
+struct Added {
+    from: u32,
+    protos: [(ObjId, u32); 4],
+    depth: u8,
+    to: Rc<Shape>,
+}
+
 /// An entry of the cache for keys that are computed.
 #[derive(Debug, Default)]
 struct Cached {
@@ -967,6 +990,14 @@ impl Heap {
         heap
     }
 
+    /// The elements of an array that `push` and `pop` may change directly.
+    pub(crate) fn dense(&mut self, id: ObjId) -> Option<&mut Vec<Value>> {
+        if self.has_extras(id) || self.sealed.contains(&id) {
+            return None;
+        }
+        self.array_mut(id)
+    }
+
     /// Turns the proxy `id` into the page's `document.all`.
     pub fn undefined_like(&mut self, id: ObjId) -> Value {
         if let Some(&Object::Proxy {
@@ -1331,24 +1362,85 @@ impl Heap {
         }
     }
 
+    /// Repeats the addition `site` made last, if every shape is the same.
+    fn add_again(&mut self, id: ObjId, site: &Site, value: &Value) -> bool {
+        let added = site.added.borrow();
+        let Some(added) = added.as_deref() else {
+            return false;
+        };
+        let Some(fields) = self.plain(id) else {
+            return false;
+        };
+        if fields.props.id() != added.from {
+            return false;
+        }
+        let mut next = fields.prototype;
+        for &(proto, shape) in &added.protos[..usize::from(added.depth)] {
+            let Some(fields) = self.plain(proto).filter(|_| next == Some(proto)) else {
+                return false;
+            };
+            if fields.props.id() != shape {
+                return false;
+            }
+            next = fields.prototype;
+        }
+        if next.is_some() || self.sealed.contains(&id) {
+            return false;
+        }
+        let Some(Some(Object::Plain(fields))) = self.objects.get_mut(id as usize) else {
+            return false;
+        };
+        fields.props.shape = Some(added.to.clone());
+        fields.props.values.push(value.clone());
+        true
+    }
+
+    /// [`Heap::fast_add`], remembered when the shapes are shared ones.
+    fn add_at(&mut self, id: ObjId, key: &str, site: &Site, value: &Value) -> bool {
+        let Some(fields) = self.plain(id) else {
+            return false;
+        };
+        let from = fields.props.id();
+        let mut next = fields.prototype;
+        let mut protos = [(0, 0); 4];
+        let mut depth = 0;
+        while let Some(proto) = next
+            && depth < protos.len()
+            && let Some(fields) = self.plain(proto)
+        {
+            protos[depth] = (proto, fields.props.id());
+            depth += 1;
+            next = fields.prototype;
+        }
+        if !self.fast_add(id, key, value) {
+            return false;
+        }
+        if next.is_none()
+            && let Some(to) = self.plain(id).and_then(|f| f.props.shape.clone())
+            && to.shared
+        {
+            *site.added.borrow_mut() = Some(Box::new(Added {
+                from,
+                protos,
+                depth: depth as u8,
+                to,
+            }));
+        }
+        true
+    }
+
     /// Writes an own data property of a plain object, or adds it; false leaves
     /// the write to `[[Set]]`.
-    pub(crate) fn set_field(
-        &mut self,
-        id: ObjId,
-        key: &str,
-        site: &Cell<Hit>,
-        value: &Value,
-    ) -> bool {
-        if self.write_slot(id, &site.get(), value) {
+    pub(crate) fn set_field(&mut self, id: ObjId, key: &str, site: &Site, value: &Value) -> bool {
+        if self.write_slot(id, &site.hit.get(), value) || self.add_again(id, site, value) {
             return true;
         }
         match self.learn(id, key) {
             Some((hit, _)) if hit.depth == 0 => {
-                site.set(hit);
+                site.hit.set(hit);
                 self.write_slot(id, &hit, value)
             }
-            _ => self.fast_add(id, key, value),
+            _ => self.add_at(id, key, site, value),
         }
     }
 
