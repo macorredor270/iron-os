@@ -1252,7 +1252,10 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
         }
         _ => {}
     }
-    if let Sys::Unknown(number) = sys {
+    // io_uring_setup and clone3: every caller tries them and falls back.
+    if let Sys::Unknown(number) = sys
+        && !matches!(number, 425 | 435)
+    {
         log("[syscall] unimplemented Linux ");
         log(platform().abi().machine);
         log(" syscall ");

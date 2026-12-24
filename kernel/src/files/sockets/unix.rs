@@ -174,6 +174,7 @@ fn open_file(
         timerfd: None,
         epoll: None,
         inotify: None,
+        netlink: None,
         directory: false,
         offset: SpinLock::new(0),
         flags: SpinLock::new(O_RDWR | if nonblocking { O_NONBLOCK } else { 0 }),

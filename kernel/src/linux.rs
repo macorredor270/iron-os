@@ -159,6 +159,7 @@ pub enum Sys {
     Statfs64,
     Fstatfs64,
     Utimensat,
+    UtimensatTime64,
     // Time and timer foundation (H9), restored after an interrupted edit.
     Nanosleep,
     ClockNanosleep,
@@ -202,6 +203,10 @@ pub enum Sys {
     Sendto,
     Recvfrom,
     Sendmsg,
+    Sendmmsg,
+    Sendfile,
+    CopyFileRange,
+    Flock,
     Recvmsg,
     Shutdown,
     Getsockname,
@@ -1023,7 +1028,10 @@ pub fn dispatch(
         Sys::Dup => files::dup(process, args[0]),
         Sys::Dup2 => files::dup3(process, args[0], args[1], None),
         Sys::Dup3 => files::dup3(process, args[0], args[1], Some(args[2])),
-        Sys::Fcntl => files::fcntl(process, args[0], args[1], args[2]),
+        Sys::Fcntl => files::fcntl(process, user, args[0], args[1], args[2]),
+        Sys::Flock => files::flock(process, args[0], args[1]),
+        Sys::Sendfile => files::sendfile(process, user, args[0], args[1], args[2], args[3]),
+        Sys::CopyFileRange => files::copy_file_range(process, user, args),
         Sys::Truncate => files::truncate(process, user, args[0], args[1]),
         Sys::Ftruncate => files::ftruncate(process, args[0], args[1]),
         Sys::Truncate64 => files::truncate(process, user, args[0], args[1] | (args[2] << 32)),
@@ -1052,7 +1060,10 @@ pub fn dispatch(
         Sys::Statfs64 | Sys::Fstatfs64 if args[1] != 84 => -EINVAL,
         Sys::Statfs64 => files::statfs(process, user, args[0], args[2]),
         Sys::Fstatfs64 => files::fstatfs(process, user, args[0], args[2]),
-        Sys::Utimensat => files::utimensat(process, user, args[0], args[1], args[3]),
+        Sys::Utimensat | Sys::UtimensatTime64 => {
+            let wide = sys == Sys::UtimensatTime64 || user.word() == 8;
+            files::utimensat(process, user, args[0], args[1], args[2], args[3], wide)
+        }
         Sys::Exit | Sys::ExitGroup => {
             let code = args[0] as i32 & 0xff;
             process.exit_code = Some(code);
@@ -1093,11 +1104,14 @@ pub fn dispatch(
             process, user, args[0], args[1], args[2], args[4], args[5], args[3],
         ),
         Sys::Sendmsg => files::sendmsg(process, user, args[0], args[1], args[2]),
+        Sys::Sendmmsg => files::sendmmsg(process, user, args[0], args[1], args[2], args[3]),
         Sys::Recvmsg => files::recvmsg(process, user, args[0], args[1], args[2]),
         Sys::Shutdown => files::shutdown(process, args[0], args[1]),
         Sys::Getsockname => files::socket_name(process, user, args[0], args[1], args[2], false),
         Sys::Getpeername => files::socket_name(process, user, args[0], args[1], args[2], true),
-        Sys::Setsockopt => files::setsockopt(process, args[0]),
+        Sys::Setsockopt => {
+            files::setsockopt(process, user, args[0], args[1], args[2], args[3])
+        },
         Sys::Getsockopt => {
             files::getsockopt(process, user, args[0], args[1], args[2], args[3], args[4])
         }
@@ -1165,6 +1179,8 @@ pub fn dispatch(
             const FIONREAD: u64 = 0x541b;
             if args[1] == FIONREAD {
                 files::ioctl_fionread(process, user, args[0], args[2])
+            } else if matches!(args[1], 0x5421 | 0x5450 | files::FIOCLEX) {
+                files::ioctl_descriptor(process, user, args[0], args[1], args[2])
             } else if !files::is_open(process, args[0]) {
                 -EBADF
             } else if files::is_framebuffer(process, args[0]) {

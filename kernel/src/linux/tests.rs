@@ -2321,3 +2321,225 @@ fn termios2_matches_termios_and_adds_the_speeds() {
     assert_eq!(old[36..], [0xaa; 8]);
     assert_eq!(new[36..40], 38_400u32.to_le_bytes());
 }
+
+#[test]
+fn descriptors_take_fionbio_and_fioclex() {
+    let (mut user, mut p) = file_setup(8);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Pipe, [0x40_0000, 0, 0, 0, 0, 0]),
+        0
+    );
+    let flags = |p: &mut Process, user: &mut _| call(p, user, Sys::Fcntl, [3, 3, 0, 0, 0, 0]);
+    for on in [1u32, 0] {
+        user.poke(0x40_0100, &on.to_le_bytes());
+        assert_eq!(
+            call(
+                &mut p,
+                &mut user,
+                Sys::Ioctl,
+                [3, 0x5421, 0x40_0100, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(flags(&mut p, &mut user) & 0x800 != 0, on == 1);
+    }
+    for (request, expected) in [(0x5451, 1), (0x5450, 0)] {
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Ioctl, [3, request, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Fcntl, [3, 1, 0, 0, 0, 0]),
+            expected
+        );
+    }
+}
+
+#[test]
+fn record_locks_belong_to_the_descriptor_table() {
+    for word in [8usize, 4] {
+        let (mut user, mut p) = file_setup(word);
+        let (_, mut other) = file_setup(word);
+        let name = put_path(&mut user, 0x40_0000, &alloc::format!("/tmp/locks-{word}"));
+        let open = [name, 0x42, 0o644, 0, 0, 0];
+        let fd = call(&mut p, &mut user, Sys::Open, open) as u64;
+        let second = call(&mut p, &mut user, Sys::Open, open) as u64;
+        let theirs = call(&mut other, &mut user, Sys::Open, open) as u64;
+        // F_WRLCK of bytes 10..30: struct flock64 has no padding on x86-32.
+        let (at, get, set) = if word == 8 { (8, 5, 6) } else { (4, 12, 13) };
+        let mut lock = [0u8; 32];
+        lock[0] = 1;
+        lock[at] = 10;
+        lock[at + 8] = 20;
+        let request = |p: &mut Process, user: &mut _, fd, command| {
+            call(p, user, Sys::Fcntl, [fd, command, 0x40_0200, 0, 0, 0])
+        };
+        user.poke(0x40_0200, &lock);
+        assert_eq!(request(&mut p, &mut user, fd, set), 0);
+        assert_eq!(request(&mut other, &mut user, theirs, set), -EAGAIN);
+        assert_eq!(request(&mut other, &mut user, theirs, get), 0);
+        let mut got = [0u8; 32];
+        assert!(user.copy_from_user(0x40_0200, &mut got[..at + 16]));
+        assert_eq!((got[0], got[at], got[at + 8]), (1, 10, 20));
+        // Closing any descriptor of the file drops the locks.
+        user.poke(0x40_0200, &lock);
+        call(&mut p, &mut user, Sys::Close, [second, 0, 0, 0, 0, 0]);
+        assert_eq!(request(&mut other, &mut user, theirs, set), 0);
+        assert_eq!(request(&mut p, &mut user, fd, set), -EAGAIN);
+        drop(other);
+        assert_eq!(request(&mut p, &mut user, fd, set), 0);
+        // `flock` belongs to the open file, so two in one process conflict.
+        let third = call(&mut p, &mut user, Sys::Open, open) as u64;
+        for (fd, operation, expected) in
+            [(fd, 6, 0), (third, 5, -EAGAIN), (fd, 8, 0), (third, 5, 0)]
+        {
+            assert_eq!(
+                call(&mut p, &mut user, Sys::Flock, [fd, operation, 0, 0, 0, 0]),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn copies_between_files_in_the_kernel() {
+    let (mut user, mut p) = file_setup(8);
+    let from = put_path(&mut user, 0x40_0000, "/tmp/copy-from");
+    let to = put_path(&mut user, 0x40_0080, "/tmp/copy-to");
+    let input = call(&mut p, &mut user, Sys::Open, [from, 0x42, 0o644, 0, 0, 0]) as u64;
+    let output = call(&mut p, &mut user, Sys::Open, [to, 0x42, 0o644, 0, 0, 0]) as u64;
+    user.poke(0x40_0200, b"0123456789");
+    call(
+        &mut p,
+        &mut user,
+        Sys::Write,
+        [input, 0x40_0200, 10, 0, 0, 0],
+    );
+    // An explicit offset is advanced and the one of the file is not.
+    user.poke(0x40_0300, &4u64.to_le_bytes());
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::CopyFileRange,
+            [input, 0x40_0300, output, 0, 100, 0]
+        ),
+        6
+    );
+    let mut offset = [0u8; 8];
+    assert!(user.copy_from_user(0x40_0300, &mut offset));
+    assert_eq!(u64::from_le_bytes(offset), 10);
+    // At the end of the file there is nothing left to send.
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Sendfile,
+            [output, input, 0, 100, 0, 0]
+        ),
+        0
+    );
+    call(&mut p, &mut user, Sys::Lseek, [input, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Sendfile,
+            [output, input, 0, 3, 0, 0]
+        ),
+        3
+    );
+    // A file copied onto itself stops at the size it had.
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Sendfile,
+            [input, input, 0, u64::MAX, 0, 0]
+        ),
+        7
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            &mut user,
+            Sys::Pread64,
+            [output, 0x40_0400, 64, 0, 0, 0]
+        ),
+        9
+    );
+    let mut got = [0u8; 9];
+    assert!(user.copy_from_user(0x40_0400, &mut got));
+    assert_eq!(&got, b"456789012");
+}
+
+#[test]
+fn netlink_lists_the_loopback_interface() {
+    let (mut user, mut p) = file_setup(8);
+    let fd = call(&mut p, &mut user, Sys::Socket, [16, 3, 0, 0, 0, 0]) as u64;
+    let mut request = [0u8; 20];
+    request[0] = 20;
+    request[4] = 22; // RTM_GETADDR
+    request[8] = 7; // sequence
+    request[16] = 2; // AF_INET
+    user.poke(0x40_0000, &request);
+    let send = [fd, 0x40_0000, 20, 0, 0, 0];
+    assert_eq!(call(&mut p, &mut user, Sys::Sendto, send), 20);
+    let receive = [fd, 0x40_0100, 1024, 0, 0, 0];
+    let count = call(&mut p, &mut user, Sys::Recvfrom, receive);
+    let mut answer = alloc::vec![0u8; count as usize];
+    assert!(user.copy_from_user(0x40_0100, &mut answer));
+    assert_eq!((answer[4], answer[8]), (20, 7)); // RTM_NEWADDR
+    assert_eq!(&answer[16..18], &[2, 8]); // 127.0.0.1/8
+    assert_eq!(&answer[28..32], &[127, 0, 0, 1]);
+    assert_eq!(answer[answer.len() - 16], 3); // NLMSG_DONE
+    assert_eq!(call(&mut p, &mut user, Sys::Recvfrom, receive), -EAGAIN);
+}
+
+#[test]
+fn utimensat_sets_the_time_and_sockets_have_a_stat() {
+    for (word, sys) in [
+        (8usize, Sys::Utimensat),
+        (4, Sys::Utimensat),
+        (4, Sys::UtimensatTime64),
+    ] {
+        let (mut user, mut p) = file_setup(word);
+        let path = put_path(&mut user, 0x40_0000, "/tmp/times");
+        let fd = call(&mut p, &mut user, Sys::Open, [path, 0x42, 0o644, 0, 0, 0]) as u64;
+        let wide = word == 8 || sys == Sys::UtimensatTime64;
+        let mut set = |nanoseconds: u32| {
+            if wide {
+                user.poke(0x40_0110, &1_000u64.to_le_bytes());
+                user.poke(0x40_0118, &(nanoseconds as u64).to_le_bytes());
+            } else {
+                user.poke(0x40_0108, &1_000u32.to_le_bytes());
+                user.poke(0x40_010c, &nanoseconds.to_le_bytes());
+            }
+            call(&mut p, &mut user, sys, [CWD, path, 0x40_0100, 0, 0, 0])
+        };
+        let modified = || {
+            crate::vfs::with(|fs| {
+                let ino = fs.lookup(crate::vfs::ROOT, "/tmp/times", true)?;
+                Ok::<_, i64>(fs.stat(ino)?.modified)
+            })
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(set(7), 0);
+        assert_eq!(modified(), 1_000_000_000_007);
+        assert_eq!(set(0x3fff_fffe), 0); // UTIME_OMIT
+        assert_eq!(modified(), 1_000_000_000_007);
+        assert_eq!(set(1_000_000_000), -EINVAL);
+        assert_eq!(set(0x3fff_ffff), 0); // UTIME_NOW: the test clock reads 0
+        assert_eq!(modified(), 0);
+        call(&mut p, &mut user, Sys::Close, [fd, 0, 0, 0, 0, 0]);
+    }
+    let (mut user, mut p) = file_setup(8);
+    let fd = call(&mut p, &mut user, Sys::Socket, [16, 3, 0, 0, 0, 0]) as u64;
+    let stat = [fd, 0x40_0400, 0, 0, 0, 0];
+    assert_eq!(call(&mut p, &mut user, Sys::Fstat, stat), 0);
+    let mut raw = [0u8; 28];
+    assert!(user.copy_from_user(0x40_0400, &mut raw));
+    let mode = u32::from_le_bytes(raw[24..28].try_into().unwrap());
+    assert_eq!(mode & 0o170_000, 0o140_000);
+}

@@ -55,3 +55,7 @@ pub const ECONNREFUSED: i64 = 111;
 pub const EINPROGRESS: i64 = 115;
 pub const ENODEV: i64 = 19;
 pub const ETOOMANYREFS: i64 = 109;
+pub const ENOLCK: i64 = 37;
+pub const EOVERFLOW: i64 = 75;
+pub const ESOCKTNOSUPPORT: i64 = 94;
+pub const ENOBUFS: i64 = 105;

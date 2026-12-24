@@ -80,6 +80,13 @@ impl Addr {
         }
     }
 
+    /// Whether a socket bound to this address gets packets sent to `dst`.
+    fn receives(self, v6only: bool, dst: Addr) -> bool {
+        self == dst
+            || self.is_unspecified()
+                && (self.family() == dst.family() || self.family() == 10 && !v6only)
+    }
+
     pub fn family(self) -> u16 {
         match self {
             Addr::V4(_) => 2,
@@ -929,6 +936,8 @@ impl Tcp {
 struct Udp {
     /// Address family of the socket (2 = IPv4, 10 = IPv6).
     family: u16,
+    /// `IPV6_V6ONLY`: an IPv6 socket that refuses IPv4 traffic.
+    v6only: bool,
     local_ip: Addr,
     local_port: u16,
     peer: Option<(Addr, u16)>,
@@ -937,7 +946,7 @@ struct Udp {
 
 /// A TCP socket in listen state: completed handshakes wait here for `accept`.
 struct TcpListener {
-    family: u16,
+    v6only: bool,
     local_ip: Addr,
     local_port: u16,
     backlog: usize,
@@ -953,6 +962,7 @@ enum Socket {
     /// A TCP socket before `connect` or `listen`, with an optional local bind.
     TcpFresh {
         family: u16,
+        v6only: bool,
         local_ip: Addr,
         local_port: u16,
     },
@@ -1357,29 +1367,29 @@ impl Stack {
     }
 
     /// Whether another socket already owns this local address/port for the
-    /// same protocol and family. A wildcard address conflicts with every
-    /// address of its family; IPv4 and IPv6 ports are independent.
-    fn local_conflict(&self, id: usize, ip: Addr, port: u16, tcp: bool) -> bool {
+    /// same protocol. A wildcard address conflicts with every address it
+    /// receives for, which for `::` includes IPv4 unless it is IPv6-only.
+    fn local_conflict(&self, id: usize, ip: Addr, v6only: bool, port: u16, tcp: bool) -> bool {
         self.sockets.iter().enumerate().any(|(i, slot)| {
             if i == id {
                 return false;
             }
-            let (local_ip, local_port, slot_tcp) = match slot {
+            let (local_ip, only, local_port, slot_tcp) = match slot {
                 Socket::Tcp(t) if t.state == TcpState::TimeWait => return false,
-                Socket::Tcp(t) => (t.local_ip, t.local_port, true),
-                Socket::Listener(l) => (l.local_ip, l.local_port, true),
+                Socket::Tcp(t) => (t.local_ip, true, t.local_port, true),
+                Socket::Listener(l) => (l.local_ip, l.v6only, l.local_port, true),
                 Socket::TcpFresh {
+                    v6only,
                     local_ip,
                     local_port,
                     ..
-                } => (*local_ip, *local_port, true),
-                Socket::Udp(u) => (u.local_ip, u.local_port, false),
+                } => (*local_ip, *v6only, *local_port, true),
+                Socket::Udp(u) => (u.local_ip, u.v6only, u.local_port, false),
                 Socket::Free => return false,
             };
             slot_tcp == tcp
                 && local_port == port
-                && local_ip.family() == ip.family()
-                && (local_ip.is_unspecified() || ip.is_unspecified() || local_ip == ip)
+                && (local_ip.receives(only, ip) || ip.receives(v6only, local_ip))
         })
     }
 
@@ -1702,8 +1712,7 @@ impl Stack {
         for s in self.sockets.iter_mut() {
             if let Socket::Udp(u) = s
                 && u.local_port == dport
-                && u.family == dst.family()
-                && (u.local_ip.is_unspecified() || u.local_ip == dst)
+                && u.local_ip.receives(u.v6only, dst)
                 && u.peer.is_none_or(|(ip, port)| ip == src && port == sport)
             {
                 if u.queue.len() < 64 {
@@ -1819,8 +1828,7 @@ impl Stack {
             let listener = self.sockets.iter().position(|s| {
                 matches!(s, Socket::Listener(l)
                     if l.local_port == dport
-                        && l.family == dst.family()
-                        && (l.local_ip == dst || l.local_ip.is_unspecified()))
+                        && l.local_ip.receives(l.v6only, dst))
             });
             if let Some(li) = listener {
                 if flags & 0x12 != 0x02 {
@@ -2546,6 +2554,26 @@ pub fn address() -> Option<(Ip, Ip, Ip)> {
     s.configured.then_some((s.ip, s.gateway, s.dns))
 }
 
+/// The network card, for `NETLINK_ROUTE`: its MAC and every address with its
+/// prefix length. `None` without a card.
+pub fn card() -> Option<(Mac, Vec<(Addr, u8)>)> {
+    let g = NET.lock();
+    let s = g.as_ref()?;
+    let mac = s.dev.as_ref()?.mac;
+    let mut addresses = Vec::new();
+    if s.configured {
+        let prefix = u32::from_be_bytes(s.mask).leading_ones() as u8;
+        addresses.push((Addr::V4(s.ip), prefix));
+    }
+    if s.v6.global_ready
+        && let Some(global) = s.v6.global
+    {
+        addresses.push((Addr::V6(global), 64));
+    }
+    addresses.push((Addr::V6(s.v6.link_local), 64));
+    Some((mac, addresses))
+}
+
 /// Body of the kernel network thread: processes the device, then sleeps until
 /// the next interrupt. The timeout is only a safety net (2 ms while polling).
 pub fn thread_main(_: usize) {
@@ -2594,6 +2622,7 @@ pub fn socket(kind: Kind, family: u16) -> Result<usize, i64> {
         let sock = match kind {
             Kind::Stream => Socket::TcpFresh {
                 family,
+                v6only: false,
                 local_ip: Addr::unspecified(family),
                 local_port: 0,
             },
@@ -2601,6 +2630,7 @@ pub fn socket(kind: Kind, family: u16) -> Result<usize, i64> {
                 let port = s.alloc_port();
                 Socket::Udp(Udp {
                     family,
+                    v6only: false,
                     local_ip: Addr::unspecified(family),
                     local_port: port,
                     peer: None,
@@ -2625,13 +2655,13 @@ pub fn socket(kind: Kind, family: u16) -> Result<usize, i64> {
 /// an ephemeral one; the chosen port is visible through `getsockname`.
 pub fn bind(id: usize, ip: Addr, port: u16) -> Result<(), i64> {
     with_stack(|s| {
-        let (tcp, family) = match s.sockets.get(id) {
-            Some(Socket::TcpFresh { family, .. }) => (true, *family),
-            Some(Socket::Udp(u)) => (false, u.family),
+        let (tcp, family, v6only) = match s.sockets.get(id) {
+            Some(Socket::TcpFresh { family, v6only, .. }) => (true, *family, *v6only),
+            Some(Socket::Udp(u)) => (false, u.family, u.v6only),
             Some(Socket::Listener(_)) | Some(Socket::Tcp(_)) => return Err(EINVAL),
             _ => return Err(EBADF),
         };
-        if ip.family() != family {
+        if !reaches(family, v6only, ip) {
             return Err(EINVAL);
         }
         let local = ip.is_unspecified()
@@ -2643,7 +2673,7 @@ pub fn bind(id: usize, ip: Addr, port: u16) -> Result<(), i64> {
             return Err(EADDRNOTAVAIL);
         }
         let port = if port == 0 { s.alloc_port() } else { port };
-        if s.local_conflict(id, ip, port, tcp) {
+        if s.local_conflict(id, ip, v6only, port, tcp) {
             return Err(EADDRINUSE);
         }
         match s.sockets.get_mut(id) {
@@ -2675,20 +2705,21 @@ pub fn listen(id: usize, backlog: usize) -> Result<(), i64> {
             l.backlog = backlog;
             return Ok(());
         }
-        let (family, ip, port) = match s.sockets.get(id) {
+        let (v6only, ip, port) = match s.sockets.get(id) {
             Some(Socket::TcpFresh {
-                family,
+                v6only,
                 local_ip,
                 local_port,
-            }) => (*family, *local_ip, *local_port),
+                ..
+            }) => (*v6only, *local_ip, *local_port),
             _ => return Err(EINVAL),
         };
         let port = if port == 0 { s.alloc_port() } else { port };
-        if s.local_conflict(id, ip, port, true) {
+        if s.local_conflict(id, ip, v6only, port, true) {
             return Err(EADDRINUSE);
         }
         s.sockets[id] = Socket::Listener(TcpListener {
-            family,
+            v6only,
             local_ip: ip,
             local_port: port,
             backlog,
@@ -2733,6 +2764,50 @@ pub fn accept(id: usize, nonblocking: bool) -> Result<usize, i64> {
     }
 }
 
+/// Whether a socket of `family` can talk to `ip`.
+fn reaches(family: u16, v6only: bool, ip: Addr) -> bool {
+    family == ip.family() || family == 10 && !v6only
+}
+
+/// A socket bound to one address cannot send from it to the other family.
+fn route_from(local: Addr, ip: Addr) -> Result<(), i64> {
+    if local.is_unspecified() || local.family() == ip.family() {
+        Ok(())
+    } else {
+        Err(ENETUNREACH)
+    }
+}
+
+/// `IPV6_V6ONLY`, which can only change before the socket has a port.
+pub fn set_v6only(id: usize, value: bool) -> Result<(), i64> {
+    with_stack(|s| match s.sockets.get_mut(id) {
+        Some(Socket::TcpFresh {
+            family: 10,
+            v6only,
+            local_port: 0,
+            ..
+        }) => {
+            *v6only = value;
+            Ok(())
+        }
+        Some(Socket::Udp(u)) if u.family == 10 => {
+            u.v6only = value;
+            Ok(())
+        }
+        _ => Err(EINVAL),
+    })?
+}
+
+pub fn v6only(id: usize) -> bool {
+    with_stack(|s| match s.sockets.get(id) {
+        Some(Socket::TcpFresh { v6only, .. }) => *v6only,
+        Some(Socket::Listener(l)) => l.v6only,
+        Some(Socket::Udp(u)) => u.v6only,
+        _ => false,
+    })
+    .unwrap_or(false)
+}
+
 /// Waits for DHCP (at most a few seconds) before the first connection.
 fn wait_configured() -> Result<(), i64> {
     if wait(8000, |s| s.configured)? {
@@ -2745,16 +2820,23 @@ fn wait_configured() -> Result<(), i64> {
 pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), i64> {
     let udp = with_stack(|s| match &mut s.sockets.get_mut(id) {
         Some(Socket::Udp(u)) => {
-            if u.family != ip.family() {
+            if !reaches(u.family, u.v6only, ip) {
                 return Err(EINVAL);
             }
+            route_from(u.local_ip, ip)?;
             u.peer = Some((ip, port));
             Ok(true)
         }
-        Some(Socket::TcpFresh { family, .. }) => {
-            if *family != ip.family() {
+        Some(Socket::TcpFresh {
+            family,
+            v6only,
+            local_ip,
+            ..
+        }) => {
+            if !reaches(*family, *v6only, ip) {
                 return Err(EINVAL);
             }
+            route_from(*local_ip, ip)?;
             Ok(false)
         }
         Some(Socket::Tcp(_)) | Some(Socket::Listener(_)) => Err(EISCONN),
@@ -2775,12 +2857,12 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
         return Ok(());
     }
     with_stack(|s| {
-        let (family, bound_ip, bound_port) = match s.sockets.get(id) {
+        let (bound_ip, bound_port) = match s.sockets.get(id) {
             Some(Socket::TcpFresh {
-                family,
                 local_ip,
                 local_port,
-            }) => (*family, *local_ip, *local_port),
+                ..
+            }) => (*local_ip, *local_port),
             _ => return Err(EBADF),
         };
         let local_port = if bound_port != 0 {
@@ -2789,17 +2871,14 @@ pub fn connect(id: usize, ip: Addr, port: u16, nonblocking: bool) -> Result<(), 
             s.alloc_port()
         };
         let local_ip = if ip.is_loopback() {
-            if family == 10 {
+            if ip.family() == 10 {
                 Addr::V6(LOOPBACK6)
             } else {
                 Addr::V4(LOOPBACK)
             }
         } else if !bound_ip.is_unspecified() {
             bound_ip
-        } else if family == 10 {
-            let Addr::V6(dst) = ip else {
-                return Err(EINVAL);
-            };
+        } else if let Addr::V6(dst) = ip {
             Addr::V6(s.v6.source_for(dst).unwrap_or(ANY6))
         } else {
             Addr::V4(s.ip)
@@ -2887,9 +2966,10 @@ pub fn send(
             let Some(Socket::Udp(u)) = s.sockets.get(id) else {
                 return Err(EBADF);
             };
-            if u.family != ip.family() {
+            if !reaches(u.family, u.v6only, ip) {
                 return Err(EINVAL);
             }
+            route_from(u.local_ip, ip)?;
             let (port, peer, local_ip) = (u.local_port, u.peer, u.local_ip);
             let (ip, dport) = to.or(peer).ok_or(EDESTADDRREQ)?;
             let limit = if ip.family() == 10 {
@@ -3079,19 +3159,6 @@ pub fn endpoints(id: usize) -> Option<((Addr, u16), Option<(Addr, u16)>)> {
             local_port,
             ..
         }) => Some((s.present(*local_ip, *local_port), None)),
-        _ => None,
-    })
-    .ok()
-    .flatten()
-}
-
-/// Address family of a socket (`2` = IPv4, `10` = IPv6) for `SO_DOMAIN`.
-pub fn family(id: usize) -> Option<u16> {
-    with_stack(|s| match s.sockets.get(id) {
-        Some(Socket::Tcp(t)) => Some(t.local_ip.family()),
-        Some(Socket::Listener(l)) => Some(l.family),
-        Some(Socket::Udp(u)) => Some(u.family),
-        Some(Socket::TcpFresh { family, .. }) => Some(*family),
         _ => None,
     })
     .ok()
@@ -3744,5 +3811,15 @@ mod tests {
         assert_eq!(v6.neighbors.len(), 1);
         v6.expire(NEIGHBOR_MS);
         assert_eq!(v6.neighbor(peer), None);
+    }
+
+    #[test]
+    fn a_wildcard_ipv6_socket_also_receives_ipv4() {
+        let (any4, any6) = (Addr::unspecified(2), Addr::unspecified(10));
+        let host = Addr::V4([10, 0, 2, 15]);
+        assert!(any6.receives(false, host) && any6.receives(false, Addr::V6(LOOPBACK6)));
+        assert!(!any6.receives(true, host) && any6.receives(true, Addr::V6(LOOPBACK6)));
+        assert!(any4.receives(false, host) && !any4.receives(false, Addr::V6(LOOPBACK6)));
+        assert!(!Addr::V6(LOOPBACK6).receives(false, host));
     }
 }

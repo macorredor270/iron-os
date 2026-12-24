@@ -161,6 +161,7 @@ impl Sandbox {
             | Sys::Sendto
             | Sys::Recvfrom
             | Sys::Sendmsg
+            | Sys::Sendmmsg
             | Sys::Recvmsg
             | Sys::Shutdown
             | Sys::Getsockname
@@ -170,7 +171,7 @@ impl Sandbox {
                 // Data on an already open `AF_UNIX` pair never leaves the machine.
                 let local = matches!(
                     sys,
-                    Sys::Sendto | Sys::Recvfrom | Sys::Sendmsg | Sys::Recvmsg
+                    Sys::Sendto | Sys::Recvfrom | Sys::Sendmsg | Sys::Sendmmsg | Sys::Recvmsg
                 ) && process
                     .files
                     .lock()
@@ -233,7 +234,7 @@ impl Sandbox {
             Sys::Fchmodat => &[(1, true)],
             Sys::Symlink => &[(1, true)],
             Sys::Symlinkat => &[(2, true)],
-            Sys::Utimensat => &[(1, true)],
+            Sys::Utimensat | Sys::UtimensatTime64 => &[(1, true)],
             Sys::Rename => &[(0, true), (1, true)],
             Sys::Renameat | Sys::Renameat2 => &[(1, true), (3, true)],
             _ => return None,

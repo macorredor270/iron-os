@@ -700,12 +700,15 @@ impl FileSystem {
         Ok(())
     }
 
-    pub fn touch(&mut self, ino: Ino) -> Result<()> {
-        if self.owns(ino).is_err() {
-            self.access(ino, W)?;
+    /// Sets the modification time: `time` (owner only), or now if `None`.
+    pub fn touch(&mut self, ino: Ino, time: Option<u64>) -> Result<()> {
+        match self.owns(ino) {
+            Err(error) if time.is_some() => return Err(error),
+            Err(_) => self.access(ino, W)?,
+            Ok(()) => {}
         }
-        let now = (self.clock)();
-        self.inode_mut(ino)?.modified = now;
+        let time = time.unwrap_or_else(self.clock);
+        self.inode_mut(ino)?.modified = time;
         Ok(())
     }
 
