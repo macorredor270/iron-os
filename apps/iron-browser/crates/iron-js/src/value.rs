@@ -975,6 +975,19 @@ impl Heap {
     // --------------------------------------------------------- own properties
 
     /// The named properties, whatever the kind of object.
+    /// Writes an own, writable data property; false when `[[Set]]` has to
+    /// do more than that.
+    pub(crate) fn overwrite(&mut self, id: ObjId, key: &str, value: &Value) -> bool {
+        let Some((_, slot, attr)) = self.fields_mut(id).and_then(|f| f.props.get_mut(key)) else {
+            return false;
+        };
+        let plain = attr.writable && !matches!(slot, Value::Tdz);
+        if plain {
+            *slot = value.clone();
+        }
+        plain
+    }
+
     fn fields(&self, id: ObjId) -> Option<&PlainObject> {
         match self.get(id)? {
             Object::Plain(fields)

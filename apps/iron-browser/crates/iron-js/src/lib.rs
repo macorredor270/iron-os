@@ -23,6 +23,7 @@ mod date;
 mod json;
 pub mod lexer;
 pub mod math;
+pub mod module;
 mod number;
 mod object;
 pub mod parser;
