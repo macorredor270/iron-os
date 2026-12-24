@@ -194,7 +194,7 @@ for arch in "${ARCHES[@]}"; do
         x86_64)
             "$ROOT/tools/build.sh" >/dev/null
             cp "$ROOT/build/iron.img" "$WORK/x86_64.img"
-            run_case x86_64 qemu-system-x86_64 -machine pc,accel=tcg -m 256M -vga std \
+            run_case x86_64 qemu-system-x86_64 -machine pc,accel=kvm:tcg -m 256M -vga std \
                 -drive "file=$WORK/x86_64.img,format=raw,if=ide" -boot c
             ;;
         x86_32)

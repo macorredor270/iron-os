@@ -298,7 +298,10 @@ impl Loader for VfsLoader {
     }
 
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
-        let held = self.kept.iter().position(|k| k.0 == self.scope && k.1 == url);
+        let held = self
+            .kept
+            .iter()
+            .position(|k| k.0 == self.scope && k.1 == url);
         if let Some(at) = held {
             return Some(self.kept.swap_remove(at).2);
         }
