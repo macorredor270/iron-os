@@ -350,7 +350,12 @@
     var keys = [Symbol.match, Symbol.matchAll, Symbol.replace, Symbol.search, Symbol.split];
     var natives = { exec: proto.exec, test: proto.test, plain: plain,
       match: proto[Symbol.match], replace: proto[Symbol.replace],
-      search: proto[Symbol.search], split: proto[Symbol.split] };
+      search: proto[Symbol.search], split: proto[Symbol.split],
+      // What the methods use of the page's globals, before it can patch them.
+      apply: Reflect.apply, max: Math.max, min: Math.min, trunc: Math.trunc,
+      slice: ''.slice, includes: ''.includes, codePointAt: ''.codePointAt,
+      iterator: Object.create(Object.getPrototypeOf(
+        Object.getPrototypeOf([][Symbol.iterator]()))) };
     lazily(9, [[proto, ['test', 'flags'].concat(keys)]], { natives, tag });
   })();
 

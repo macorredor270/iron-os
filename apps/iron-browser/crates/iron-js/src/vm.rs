@@ -371,8 +371,8 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
-    /// The getter of `length` on typed arrays.
-    pub(crate) typed_length: ObjId,
+    /// The getters of `length`, `byteLength` and `byteOffset` on typed arrays.
+    pub(crate) typed_fields: [ObjId; 3],
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
@@ -456,7 +456,7 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
-            typed_length: Default::default(),
+            typed_fields: Default::default(),
             logs: Vec::new(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
@@ -1624,7 +1624,7 @@ impl Engine {
                     {
                         // `name_callee` finds the name if this cannot be called.
                         self.last_prop = None;
-                        if value == Value::Undefined {
+                        if matches!(value, Value::Undefined) {
                             self.push_missing(Some(Value::Object(id)), name.clone());
                         }
                         frame.replace_top(value);
@@ -1661,6 +1661,31 @@ impl Engine {
                     }
                 }
                 Op::This => frame.push(frame.env.get(0)),
+                Op::Undefined => frame.push(Value::Undefined),
+                Op::GetLocal(slot) => {
+                    let value = frame.env.get(slot);
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
+                Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
+                Op::Not => {
+                    let truth = frame.stack.last().is_some_and(Value::truthy);
+                    frame.replace_top(Value::Bool(!truth));
+                }
+                Op::StrictEq | Op::StrictNe => {
+                    let right = frame.pop();
+                    let equal = frame
+                        .stack
+                        .last()
+                        .is_some_and(|left| strict_equals(left, &right));
+                    let truth = equal == (*at == Op::StrictEq);
+                    frame.replace_top(Value::Bool(truth));
+                }
+                Op::JumpIfTrue(offset) => {
+                    if frame.stack.last().is_some_and(Value::truthy) {
+                        self.jump(frame, offset)?;
+                    }
+                }
                 Op::Dup => frame.push(frame.top()),
                 Op::Call(count) => {
                     let args = self.arguments_from(frame, count);
@@ -1670,16 +1695,8 @@ impl Engine {
                     }
                 }
                 Op::CallMethod(count) => {
-                    if count <= 1 && self.dense_call(frame, count)? {
-                        continue;
-                    }
-                    let args = self.arguments_from(frame, count);
-                    let (callee, this) = (frame.pop(), frame.pop());
-                    let (at, held) = (frame.ip - 1, callee.clone());
-                    match self.enter(frame, callee, this, args) {
-                        Ok(Some(call)) => return Ok(call),
-                        Ok(None) => {}
-                        Err(unwind) => return Err(self.name_callee(unwind, &held, &chunk, at)),
+                    if let Some(call) = self.call_method(&chunk, frame, count)? {
+                        return Ok(call);
                     }
                 }
                 Op::Return => return Ok(Exit::Return(frame.pop())),
@@ -1690,6 +1707,24 @@ impl Engine {
                 },
             }
         }
+    }
+
+    /// `CallMethod`, out of the dispatch loop: its error path weighs on it.
+    #[inline(never)]
+    fn call_method(
+        &mut self,
+        chunk: &Chunk,
+        frame: &mut Frame,
+        count: u8,
+    ) -> Result<Option<Exit>, Unwind> {
+        if count <= 1 && self.dense_call(frame, count)? {
+            return Ok(None);
+        }
+        let args = self.arguments_from(frame, count);
+        let (callee, this) = (frame.pop(), frame.pop());
+        let (at, held) = (frame.ip - 1, callee.clone());
+        self.enter(frame, callee, this, args)
+            .map_err(|unwind| self.name_callee(unwind, &held, chunk, at))
     }
 
     #[inline(never)]
@@ -1775,7 +1810,6 @@ impl Engine {
     #[inline(never)]
     fn rare(&mut self, chunk: &Rc<Chunk>, frame: &mut Frame, at: &Op) -> Result<Exit, Unwind> {
         match *at {
-            Op::Undefined => frame.push(Value::Undefined),
             Op::Null => frame.push(Value::Null),
             Op::True => frame.push(Value::Bool(true)),
             Op::False => frame.push(Value::Bool(false)),
@@ -1786,12 +1820,6 @@ impl Engine {
             }
 
             // ------------------------------------------------- variables
-            Op::GetLocal(slot) => {
-                let value = frame.env.get(slot);
-                self.check_tdz(chunk, frame.ip, &value)?;
-                frame.push(value);
-            }
-            Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
             Op::TdzCheck(index) => {
                 if matches!(frame.stack.last(), Some(Value::Tdz)) {
                     return Err(uninitialised(&text(chunk, index)?));
@@ -2073,11 +2101,6 @@ impl Engine {
                 frame.push(value);
             }
 
-            Op::JumpIfTrue(offset) => {
-                if frame.stack.last().is_some_and(Value::truthy) {
-                    self.jump(frame, offset)?;
-                }
-            }
             Op::JumpIfNullish(offset) => {
                 if frame.stack.last().is_none_or(Value::is_nullish) {
                     self.jump(frame, offset)?;
@@ -2202,11 +2225,6 @@ impl Engine {
                     self.operator(frame, *at)?;
                 }
             }
-            Op::StrictEq | Op::StrictNe => {
-                let (right, left) = (frame.pop(), frame.pop());
-                let equal = strict_equals(&left, &right);
-                frame.push(Value::Bool(equal == (*at == Op::StrictEq)));
-            }
             Op::Eq | Op::Ne => {
                 let (right, left) = (frame.pop(), frame.pop());
                 let equal = self.equals(left, right)?;
@@ -2259,10 +2277,6 @@ impl Engine {
                     _ => Value::str(&self.text_of(&value)?),
                 };
                 frame.push(value);
-            }
-            Op::Not => {
-                let value = frame.pop();
-                frame.push(Value::Bool(!value.truthy()));
             }
             Op::Typeof => {
                 let value = frame.pop();
@@ -2491,15 +2505,16 @@ impl Engine {
         if key == "prototype" {
             self.ensure_prototype(id);
         }
+        // Loop bounds of typed arrays: no walk through the array itself.
+        if matches!(key, "length" | "byteLength" | "byteOffset")
+            && *receiver == Value::Object(id)
+            && let Some(found) = crate::typed::field_of(self, id, key)
+        {
+            return Ok(found);
+        }
         match self.heap.find(id, key) {
             Some((_, Slot::Data(value))) => Ok(value),
             Some((_, Slot::Accessor(Some(getter)))) => {
-                if getter == Value::Object(self.typed_length)
-                    && let Ok(view) = crate::typed::attached_view(self, receiver)
-                    && view.kind != crate::typed::Kind::View
-                {
-                    return Ok(Value::Number(view.len as f64));
-                }
                 self.call_value(getter, receiver.clone(), Vec::new())
             }
             Some(_) => Ok(Value::Undefined),

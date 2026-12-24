@@ -66,6 +66,10 @@ const WORKLOADS: &[(&str, &str)] = &[
         "var a=[1,2,3,4,5,6,7,8],s=0; for(var i=0;i<600000;i++){a[i&7]=i; s+=a[(i+1)&7]+a.length}",
     ),
     (
+        "typed",
+        "var t=new Int32Array(1000),s=0; for(var k=0;k<300;k++){for(var i=0;i<t.length;i++){t[i]=i; s+=t[i]+t.byteLength}}",
+    ),
+    (
         "loop",
         "var s=0; for(var i=0;i<2000000;i++){s=(s+i*3)%1000003}",
     ),
