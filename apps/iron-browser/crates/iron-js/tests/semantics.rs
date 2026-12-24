@@ -837,3 +837,18 @@ fn appending_in_place_keeps_other_holders() {
         "a,axax,b,by,c,cdcd1,2,true",
     )]);
 }
+
+#[test]
+fn iterator_helpers_and_disposal() {
+    check(&[(
+        "var closed = 0, order = [];
+         var source = { __proto__: Iterator.prototype, i: 0,
+             next() { return { done: false, value: ++this.i } }, return() { closed++; return {} } };
+         var taken = source.map(x => x * 2).filter(x => x > 2).take(2).toArray();
+         var found = source.some(x => true);
+         var stack = new DisposableStack();
+         stack.defer(() => order.push(1)); stack.defer(() => order.push(2)); stack.dispose();
+         [taken, closed, found, order, stack.disposed, [...Iterator.concat([1], [2])]].join()",
+        "4,6,2,true,2,1,true,1,2",
+    )]);
+}

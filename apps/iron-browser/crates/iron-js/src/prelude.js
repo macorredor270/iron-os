@@ -27,6 +27,108 @@
   add(AggregateError.prototype,
     { constructor: AggregateError, name: 'AggregateError', message: '' });
 
+  // --------------------------------------------------------------- resources
+  for (var name of ['dispose', 'asyncDispose']) {
+    if (!Symbol[name]) Object.defineProperty(Symbol, name, { value: Symbol('Symbol.' + name) });
+  }
+  function SuppressedError(error, suppressed, message) {
+    var made = Reflect.construct(Error, [message], new.target || SuppressedError);
+    add(made, { error, suppressed });
+    return made;
+  }
+  Object.setPrototypeOf(SuppressedError, Error);
+  SuppressedError.prototype = Object.create(Error.prototype);
+  add(SuppressedError.prototype,
+    { constructor: SuppressedError, name: 'SuppressedError', message: '' });
+
+  // Both stacks keep the calls that release what they hold, newest last.
+  function stack(name, async) {
+    var held = new WeakMap();
+    function of(value) {
+      var found = held.get(value);
+      if (!found) throw new TypeError('not a ' + name);
+      return found;
+    }
+    function open(value) {
+      var self = of(value);
+      if (self.done) throw new ReferenceError(name + ' already disposed');
+      return self;
+    }
+    var Stack = { [name]: class {
+      constructor() { held.set(this, { done: false, calls: [] }) }
+      get disposed() { return of(this).done }
+      use(value) {
+        var self = open(this), release;
+        if (value != null) {
+          object(value);
+          if (async) release = value[Symbol.asyncDispose];
+          if (release == null) release = value[Symbol.dispose];
+          callable(release);
+          self.calls.push(() => release.call(value));
+        }
+        return value;
+      }
+      adopt(value, release) {
+        var self = open(this);
+        callable(release);
+        self.calls.push(() => release(value));
+        return value;
+      }
+      defer(release) {
+        var self = open(this);
+        callable(release);
+        self.calls.push(() => release());
+      }
+      move() {
+        var self = open(this), made = new Stack();
+        held.get(made).calls = self.calls;
+        self.calls = [];
+        self.done = true;
+        return made;
+      }
+    } }[name];
+    function drain(self) {
+      var calls = self.done ? [] : self.calls;
+      self.done = true;
+      self.calls = [];
+      return calls;
+    }
+    function chain(failed, error, next) {
+      return { error: failed ? new SuppressedError(next, error) : next };
+    }
+    var method = async ? 'disposeAsync' : 'dispose';
+    var dispose = async ? async function disposeAsync() {
+      var calls = drain(of(this)), failure;
+      while (calls.length) {
+        try { await calls.pop()() } catch (e) {
+          failure = chain(failure, failure && failure.error, e);
+        }
+      }
+      if (failure) throw failure.error;
+    } : function dispose() {
+      var calls = drain(of(this)), failure;
+      while (calls.length) {
+        try { calls.pop()() } catch (e) {
+          failure = chain(failure, failure && failure.error, e);
+        }
+      }
+      if (failure) throw failure.error;
+    };
+    add(Stack.prototype, { [method]: dispose });
+    add(Stack.prototype, { [async ? Symbol.asyncDispose : Symbol.dispose]: dispose });
+    tag(Stack.prototype, name);
+    return Stack;
+  }
+
+  // What `import()` answers without a host that loads modules.
+  Object.defineProperty(global, '@@import', {
+    writable: true,
+    configurable: true,
+    value: async function (specifier) {
+      throw new TypeError('Cannot load module ' + `${specifier}`);
+    },
+  });
+
   // -------------------------------------------------------------------- weak
   class WeakRef {
     #target;
@@ -189,83 +291,196 @@
     if (!(value >= 0)) throw new RangeError(value + ' must be positive');
     return value;
   }
-  function* mapped(items, callback) {
-    var index = 0;
-    for (var item of items) yield callback(item, index++);
+  function object(value) {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+      throw new TypeError(String(value) + ' is not an object');
+    }
+    return value;
   }
-  function* filtered(items, callback) {
-    var index = 0;
-    for (var item of items) if (callback(item, index++)) yield item;
+  // An iterator and its `next`, read once.
+  function record(it) { return { it, next: object(it).next } }
+  function step(rec) {
+    var result = object(rec.next.call(rec.it));
+    return result.done ? null : { value: result.value };
   }
-  function* flat(items, callback) {
-    var index = 0;
-    for (var item of items) yield* callback(item, index++);
+  function close(it) {
+    var end = it.return;
+    if (end != null) object(end.call(it));
   }
-  function* taken(items, left) {
-    if (left === 0) return;
-    for (var item of items) {
-      yield item;
-      if (--left === 0) return;
+  // Runs `use`, closing the iterator if it throws.
+  function guard(it, use) {
+    try { return use() } catch (error) {
+      try { close(it) } catch (ignored) {}
+      throw error;
     }
   }
-  function* dropped(items, left) {
-    for (var item of items) {
-      if (left > 0) left--;
-      else yield item;
+  // A `yield` that closes what is being read if the consumer stops here.
+  function* emit(value, ...open) {
+    var resumed = false;
+    try {
+      yield value;
+      resumed = true;
+    } finally {
+      if (!resumed) open.forEach(function (it) { close(it) });
     }
-  }
-  function* wrapped(iterator) {
-    yield* { [Symbol.iterator]() { return iterator } };
   }
   var prototype = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
+  var helpers = new WeakMap();
+  function state(value) {
+    var found = helpers.get(value);
+    if (!found) throw new TypeError('not an iterator helper');
+    return found;
+  }
+  var helperPrototype = Object.create(prototype);
+  tag(helperPrototype, 'Iterator Helper');
+  add(helperPrototype, {
+    next() {
+      var self = state(this);
+      self.started = true;
+      return self.body.next();
+    },
+    return() {
+      var self = state(this);
+      var result = self.body.return();
+      // A body that never ran has no `finally` to close its source.
+      if (!self.started && self.source) {
+        self.started = true;
+        close(self.source);
+      }
+      return result;
+    },
+  });
+  function helper(body, source) {
+    var made = Object.create(helperPrototype);
+    helpers.set(made, { body, source, started: false });
+    return made;
+  }
+  function* mapped(rec, callback) {
+    for (var index = 0, item; (item = step(rec)); index++) {
+      yield* emit(guard(rec.it, () => callback(item.value, index)), rec.it);
+    }
+  }
+  function* filtered(rec, callback) {
+    for (var index = 0, item; (item = step(rec)); index++) {
+      if (guard(rec.it, () => callback(item.value, index))) yield* emit(item.value, rec.it);
+    }
+  }
+  // What `flatMap` and `Iterator.from` take: an iterable or an iterator.
+  function flattenable(value, strings) {
+    if (!(strings && typeof value === 'string')) object(value);
+    var make = value[Symbol.iterator];
+    return record(make == null ? value : make.call(value));
+  }
+  function* flattened(rec, callback) {
+    for (var index = 0, item; (item = step(rec)); index++) {
+      var inner = guard(rec.it, () => flattenable(callback(item.value, index), false));
+      for (var part; (part = guard(rec.it, () => step(inner)));) {
+        yield* emit(part.value, inner.it, rec.it);
+      }
+    }
+  }
+  function* taken(rec, left) {
+    for (var item; left > 0; left--) {
+      if (!(item = step(rec))) return;
+      yield* emit(item.value, rec.it);
+    }
+    close(rec.it);
+  }
+  function* dropped(rec, left) {
+    for (; left > 0; left--) if (!step(rec)) return;
+    for (var item; (item = step(rec));) yield* emit(item.value, rec.it);
+  }
+  // Checks `this` and the argument before `next` is read.
+  function adapt(source, body, check, argument) {
+    var it = object(source);
+    var checked = guard(it, () => check(argument));
+    return helper(body(record(it), checked), it);
+  }
+  // Calls `visit` for each value until it answers `true`, then closes.
+  function visit(it, callback, use) {
+    object(it);
+    guard(it, () => callable(callback));
+    var rec = record(it);
+    for (var index = 0, item; (item = step(rec)); index++) {
+      if (guard(it, () => use(item.value, index))) {
+        close(it);
+        return true;
+      }
+    }
+    return false;
+  }
   Iterator.prototype = prototype;
   add(prototype, {
     constructor: Iterator,
-    map(callback) { return mapped(this, callable(callback)) },
-    filter(callback) { return filtered(this, callable(callback)) },
-    flatMap(callback) { return flat(this, callable(callback)) },
-    take(limit) { return taken(this, amount(limit)) },
-    drop(limit) { return dropped(this, amount(limit)) },
-    toArray() { return [...this] },
+    map(callback) { return adapt(this, mapped, callable, callback) },
+    filter(callback) { return adapt(this, filtered, callable, callback) },
+    flatMap(callback) { return adapt(this, flattened, callable, callback) },
+    take(limit) { return adapt(this, taken, amount, limit) },
+    drop(limit) { return adapt(this, dropped, amount, limit) },
+    toArray() {
+      var rec = record(object(this)), out = [];
+      for (var item; (item = step(rec));) out.push(item.value);
+      return out;
+    },
     forEach(callback) {
-      var index = 0;
-      callable(callback);
-      for (var item of this) callback(item, index++);
+      visit(this, callback, (value, i) => { callback(value, i) });
     },
     some(callback) {
-      var index = 0;
-      callable(callback);
-      for (var item of this) if (callback(item, index++)) return true;
-      return false;
+      return visit(this, callback, (value, i) => !!callback(value, i));
     },
     every(callback) {
-      var index = 0;
-      callable(callback);
-      for (var item of this) if (!callback(item, index++)) return false;
-      return true;
+      return !visit(this, callback, (value, i) => !callback(value, i));
     },
     find(callback) {
-      var index = 0;
-      callable(callback);
-      for (var item of this) if (callback(item, index++)) return item;
+      var found;
+      visit(this, callback, (value, i) => {
+        if (!callback(value, i)) return false;
+        found = value;
+        return true;
+      });
+      return found;
     },
     reduce(callback, ...start) {
-      var index = 0, some = start.length > 0, total = start[0];
-      callable(callback);
-      for (var item of this) {
-        total = some ? callback(total, item, index) : item;
+      var some = start.length > 0, total = start[0], seen = 0;
+      visit(this, callback, (value, i) => {
+        total = some ? callback(total, value, i) : value;
         some = true;
-        index++;
-      }
+      });
       if (!some) throw new TypeError('Reduce of a done iterator with no initial value');
       return total;
+    },
+    [Symbol.dispose]() {
+      var end = this.return;
+      if (end != null) end.call(this);
+    },
+  });
+  var wrapperPrototype = Object.create(prototype);
+  add(wrapperPrototype, {
+    next() {
+      var rec = state(this).source;
+      return rec.next.call(rec.it);
+    },
+    return() {
+      var it = state(this).source.it, end = it.return;
+      return end == null ? { value: undefined, done: true } : end.call(it);
     },
   });
   add(Iterator, {
     from(source) {
-      var make = source[Symbol.iterator];
-      var iterator = make ? make.call(source) : source;
-      return iterator instanceof Iterator ? iterator : wrapped(iterator);
+      var rec = flattenable(source, true);
+      if (rec.it instanceof Iterator) return rec.it;
+      var made = Object.create(wrapperPrototype);
+      helpers.set(made, { source: rec });
+      return made;
+    },
+    concat(...items) {
+      var sources = items.map((item) => [item, callable(object(item)[Symbol.iterator])]);
+      return helper((function* () {
+        for (var [item, make] of sources) {
+          var rec = record(make.call(item));
+          for (var part; (part = step(rec));) yield* emit(part.value, rec.it);
+        }
+      })());
     },
   });
 
@@ -365,6 +580,9 @@
   add(global, {
     AggregateError,
     FinalizationRegistry,
+    AsyncDisposableStack: stack('AsyncDisposableStack', true),
+    DisposableStack: stack('DisposableStack', false),
+    SuppressedError,
     Iterator,
     WeakRef,
   });
