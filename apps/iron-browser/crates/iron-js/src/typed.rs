@@ -251,8 +251,7 @@ pub(crate) fn bound(
 /// `value` as the element type takes it: `ToNumber` or `ToBigInt`.
 pub(crate) fn element(engine: &mut Engine, kind: Kind, value: &Value) -> Result<Value, JsError> {
     if matches!(kind, Kind::I64 | Kind::U64) {
-        let primitive = engine.primitive_of(value)?;
-        let big = crate::bigint::to_big(engine.heap(), &primitive)?;
+        let big = crate::bigint::to_bigint(engine, value)?;
         return Ok(Value::BigInt(Rc::new(big)));
     }
     Ok(Value::Number(engine.number_of(value)?))
@@ -913,7 +912,59 @@ pub(crate) fn field<const F: usize>(
     }
 }
 
-pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 9] = [
+/// A fresh array of the same kind with the same elements.
+fn duplicate(e: &mut Engine, view: &Typed) -> Result<Value, JsError> {
+    let size = view.kind.size();
+    let bytes = view.data.borrow()[view.offset..view.offset + view.len * size].to_vec();
+    let (buffer, data) = new_buffer(e, bytes)?;
+    alloc_view(e, view.kind, buffer, data, 0, view.len)
+}
+
+fn to_reversed(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let view = attached_view(e, &this)?;
+    let made = duplicate(e, &view)?;
+    reverse(e, made, &[])
+}
+
+fn to_sorted(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let compare = argument(args, 0);
+    if compare != Value::Undefined && !crate::stdlib::is_callable(e, &compare) {
+        return Err(type_error("the comparator must be a function"));
+    }
+    let view = attached_view(e, &this)?;
+    let made = duplicate(e, &view)?;
+    sort(e, made, args)
+}
+
+fn with(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let view = attached_view(e, &this)?;
+    let relative = e.number_of(&argument(args, 0))?;
+    let relative = if relative.is_nan() {
+        0.0
+    } else {
+        crate::math::trunc(relative)
+    };
+    let index = if relative < 0.0 {
+        relative + view.len as f64
+    } else {
+        relative
+    };
+    let value = element(e, view.kind, &argument(args, 1))?;
+    // The conversions ran page code: look at the array again.
+    let now = attached_view(e, &this).map(|view| view.len).unwrap_or(0);
+    if !(index >= 0.0 && index < now.min(view.len) as f64) {
+        return Err(range_error("index is out of range"));
+    }
+    let view = attached_view(e, &this)?;
+    let made = duplicate(e, &view)?;
+    attached_view(e, &made)?.set(index as usize, &value, e.heap())?;
+    Ok(made)
+}
+
+pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 12] = [
+    ("toReversed", to_reversed),
+    ("toSorted", to_sorted),
+    ("with", with),
     ("set", set),
     ("copyWithin", copy_within),
     ("subarray", subarray),

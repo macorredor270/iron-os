@@ -73,18 +73,34 @@ pub(crate) fn length_of(engine: &mut Engine, this: &Value) -> Result<usize, JsEr
 fn item(engine: &mut Engine, this: &Value, index: usize) -> Res {
     if let Value::Object(id) = this
         && let Some(Object::Array(items)) = engine.heap().get(*id)
+        && let Some(value) = items.get(index)
+        && *value != Value::Tdz
+        && !engine.heap().has_extras(*id)
     {
-        return Ok(items.get(index).map_or(Value::Undefined, Value::filled));
+        return Ok(value.clone());
     }
     engine.read(this, &format!("{index}"))
 }
 
-/// Whether nothing was ever stored at `index`, which most methods skip.
-// shortcut: only arrays have holes here; array-likes read as `undefined`.
-fn is_hole(engine: &Engine, this: &Value, index: usize) -> bool {
-    matches!(this, Value::Object(id)
-        if matches!(engine.heap().get(*id), Some(Object::Array(items))
-            if items.get(index).is_none_or(|value| *value == Value::Tdz)))
+/// Whether there is no element at `index`, here or up the prototypes: what
+/// most methods skip.
+fn is_hole(engine: &mut Engine, this: &Value, index: usize) -> Result<bool, JsError> {
+    let Value::Object(id) = this else {
+        return Ok(false);
+    };
+    // A typed array's methods visit every index, detached or not.
+    if matches!(engine.heap().get(*id), Some(Object::Typed(_))) {
+        return Ok(false);
+    }
+    if let Some(Object::Array(items)) = engine.heap().get(*id)
+        && items.get(index).is_some_and(|value| *value != Value::Tdz)
+    {
+        return Ok(false);
+    }
+    match engine.has(*id, &format!("{index}")) {
+        Ok(found) => Ok(!found),
+        Err(unwind) => Err(engine.js_error(unwind)),
+    }
 }
 
 /// Like [`list_of`], with the holes of an array.
@@ -149,7 +165,7 @@ fn walk(
     let length = length_of(engine, this)?;
     for count in 0..length {
         let index = if backwards { length - 1 - count } else { count };
-        if !holes && is_hole(engine, this, index) {
+        if !holes && is_hole(engine, this, index)? {
             continue;
         }
         let value = item(engine, this, index)?;
@@ -524,15 +540,17 @@ fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -
     let mut order = (0..length).map(place);
     let mut total = match args.get(1) {
         Some(value) => value.clone(),
-        None => match order.find(|index| !is_hole(engine, &this, *index)) {
-            Some(first) => item(engine, &this, first)?,
-            None => {
+        None => loop {
+            let Some(index) = order.next() else {
                 return fail("TypeError: Reduce of empty array with no initial value");
+            };
+            if !is_hole(engine, &this, index)? {
+                break item(engine, &this, index)?;
             }
         },
     };
     for index in order {
-        if is_hole(engine, &this, index) {
+        if is_hole(engine, &this, index)? {
             continue;
         }
         let value = item(engine, &this, index)?;
@@ -550,7 +568,7 @@ fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let start = position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
     for index in start..length {
-        if !is_hole(engine, &this, index) && strict_equals(&item(engine, &this, index)?, &needle) {
+        if !is_hole(engine, &this, index)? && strict_equals(&item(engine, &this, index)?, &needle) {
             return Ok(Value::Number(index as f64));
         }
     }
@@ -571,7 +589,7 @@ fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let end = end.clamp(0.0, length as f64) as usize;
     let needle = argument(args, 0);
     for index in (0..end).rev() {
-        if !is_hole(engine, &this, index) && strict_equals(&item(engine, &this, index)?, &needle) {
+        if !is_hole(engine, &this, index)? && strict_equals(&item(engine, &this, index)?, &needle) {
             return Ok(Value::Number(index as f64));
         }
     }
