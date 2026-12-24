@@ -446,6 +446,7 @@ impl<'a> LineBuilder<'a> {
         let space = style.white_space;
         let cased = transform(text, style.text_transform);
         let text = cased.as_deref().unwrap_or(text);
+        let text = icon(text, style).unwrap_or(text);
         if !space.keeps_breaks() {
             return self.push_words(text, &ts, space.wraps());
         }
@@ -516,6 +517,31 @@ impl<'a> LineBuilder<'a> {
 }
 
 /// `text` as `text-transform` shows it, if that changes it.
+/// What stands for the name an icon font would turn into a drawing: a
+/// character like it, or nothing, never the name itself.
+// shortcut: only the common arrows and marks, until icon fonts are drawn.
+fn icon(text: &str, style: &ComputedStyle) -> Option<&'static str> {
+    let families = style.families.as_deref()?;
+    let icons = |f: &String| f.starts_with("material icons") || f.starts_with("material symbols");
+    let name = text.trim();
+    let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    if !families.iter().any(icons) || name.is_empty() || !name.chars().all(named) {
+        return None;
+    }
+    Some(match name {
+        "arrow_drop_down" | "expand_more" | "keyboard_arrow_down" => "\u{25be}",
+        "chevron_right" | "navigate_next" => "\u{203a}",
+        "chevron_left" | "navigate_before" => "\u{2039}",
+        "arrow_forward" => "\u{2192}",
+        "arrow_back" => "\u{2190}",
+        "open_in_new" | "launch" => "\u{2197}",
+        "close" => "\u{d7}",
+        "menu" => "\u{2261}",
+        "check" => "\u{2713}",
+        _ => "",
+    })
+}
+
 fn transform(text: &str, how: TextTransform) -> Option<String> {
     match how {
         TextTransform::None => None,

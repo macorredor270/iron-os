@@ -497,6 +497,15 @@ fn absolute_before_and_after_both_get_a_box() {
     assert_eq!(body(&run(html, 100)).children[0].children.len(), 3);
 }
 
+#[test]
+fn an_icon_font_name_is_not_shown_as_words() {
+    let width = |family| {
+        let html = format!("<span style=\"font-family:'{family}'\">arrow_drop_down</span>");
+        body(&run(&html, 400)).children[0].children[0].content.w
+    };
+    assert!(width("Material Icons") < width("serif"));
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
