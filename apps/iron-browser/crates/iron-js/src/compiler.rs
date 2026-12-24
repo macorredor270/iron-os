@@ -2380,7 +2380,14 @@ impl Compiler {
     fn call(&mut self, callee: &Expr, args: &[Argument], optional: bool) -> Result<(), JsError> {
         if matches!(callee, Expr::Super) {
             self.chunk.push(Op::SuperCtor);
-            self.argument_list(args)?;
+            // The default constructor hands its rest array straight up, so a
+            // patched array iterator is not run. No source can name `@@args`.
+            match args {
+                [Argument::Spread(all @ Expr::Ident(name))] if name == "@@args" => {
+                    self.expression(all)?;
+                }
+                _ => self.argument_list(args)?,
+            }
             self.chunk.push(Op::SuperCall);
             // Fields exist once `super()` has returned.
             if self.has_fields {

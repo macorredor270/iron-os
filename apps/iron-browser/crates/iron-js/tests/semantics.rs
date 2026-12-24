@@ -812,15 +812,16 @@ fn natives_buffers_and_patched_iteration() {
         buffer.resize(8);
         var grown = view.length, moved = buffer.transfer(2);
         Array.prototype[Symbol.iterator] = function* () { yield 42 };
+        class A { constructor(a) { this.a = a } } class B extends A {}
         var [first] = [1];
         [thrown(() => new Math.max()), grown, view.length, buffer.detached,
-         moved.byteLength, first].join()
+         moved.byteLength, first, new B(7).a].join()
     ";
     let mut engine = iron_js::Engine::new(iron_js::Limits::default());
     let value = engine.eval(code).unwrap();
     assert_eq!(
         value.to_js_string(engine.heap()).to_string(),
-        "TypeError,8,0,true,2,42"
+        "TypeError,8,0,true,2,42,7"
     );
 }
 
