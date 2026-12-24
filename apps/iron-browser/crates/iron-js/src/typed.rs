@@ -559,6 +559,22 @@ pub(crate) fn kind_name(e: &mut Engine, this: Value, _: &[Value]) -> Result<Valu
     Ok(known.map_or(Value::Undefined, |known| Value::str(known.1)))
 }
 
+pub(crate) const FIELDS: [&str; 4] = ["length", "byteLength", "byteOffset", "buffer"];
+
+/// The `%TypedArray%.prototype` getters, which refuse anything else.
+pub(crate) fn field<const F: usize>(
+    e: &mut Engine,
+    this: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    match &this {
+        Value::Object(id) if typed(e, &this)?.kind != Kind::View => {
+            Ok(e.heap().get_property(*id, FIELDS[F]))
+        }
+        _ => Err(type_error("not a typed array")),
+    }
+}
+
 pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
     ("set", set),
     ("subarray", subarray),

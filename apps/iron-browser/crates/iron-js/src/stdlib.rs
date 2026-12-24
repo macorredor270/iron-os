@@ -889,6 +889,15 @@ fn install_binary(engine: &mut Engine) {
     let heap = engine.heap_mut();
     heap.set_hidden_property(shared, "@@iterator", values);
     engine.define_getter(&Value::Object(shared), "@@toStringTag", typed::kind_name);
+    let getters: [NativeFn; 4] = [
+        typed::field::<0>,
+        typed::field::<1>,
+        typed::field::<2>,
+        typed::field::<3>,
+    ];
+    for (name, getter) in typed::FIELDS.into_iter().zip(getters) {
+        engine.define_getter(&Value::Object(shared), name, getter);
+    }
     let base = engine.heap_mut().alloc_native("TypedArray", abstract_class);
     constant(engine, base, "prototype", Value::Object(shared));
     let heap = engine.heap_mut();
