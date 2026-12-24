@@ -84,7 +84,7 @@ impl Desktop {
         }
         let c = &mut self.frame;
         if cover.is_none() {
-            wallpaper::draw(c, clip, &theme, &self.holes);
+            wallpaper::draw(c, clip, &theme, &self.holes, &mut self.wallpaper);
             if stack.is_empty() {
                 let color = ui::blend(theme.surface, theme.text, 2);
                 Self::compose_mark(c, &self.mark, color, clip);

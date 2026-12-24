@@ -1,11 +1,21 @@
 //! The desktop background, computed while it is drawn: a vertical gradient and
 //! three rings of the accent rising from below the screen, like heat in iron.
-//! No picture is kept in memory.
+//! No picture is kept in memory, only 24 bytes per row.
+
+use alloc::vec::Vec;
 
 use crate::config::Theme;
 use crate::damage;
 use iron_layout::Rect;
 use iron_paint::Canvas;
+
+/// What a row needs, worked out once per size and theme: where the rings
+/// cross it, in sixteenths of a pixel, and its four tones.
+pub type Line = ([u16; 6], [[u8; 3]; 4]);
+
+/// The screen size and its rows.
+#[derive(Default)]
+pub struct Cache((i32, i32), pub Vec<Line>);
 
 /// Ordered dithering hides the bands of a gradient between close colours.
 const BAYER: [[i32; 8]; 8] = [
@@ -19,20 +29,13 @@ const BAYER: [[i32; 8]; 8] = [
     [63, 31, 55, 23, 61, 29, 53, 21],
 ];
 
-/// Draws the background of a screen as big as `c` inside `clip`, leaving out
-/// what `holes` will cover.
-pub fn draw(c: &mut Canvas, clip: Rect, theme: &Theme, holes: &[Rect]) {
-    let (w, h) = (c.width as i32, c.height as i32);
-    let screen = Rect { x: 0, y: 0, w, h };
-    let Some(r) = damage::intersect(clip, screen) else {
-        return;
-    };
+fn lines(w: i32, h: i32, theme: &Theme) -> Vec<Line> {
     let (from, to) = (theme.background, theme.gradient.unwrap_or(theme.background));
     let ink = theme.accent;
     // The centre of the rings, below the screen, and their radii.
     let (cx, cy) = (i64::from(w) * 82 / 100, i64::from(h) * 125 / 100);
     let radii = [135, 102, 68].map(|p| i64::from(h) * p / 100);
-    for y in r.y..r.y + r.h {
+    let line = |y: i32| {
         // One colour per row and tone, dithered from row to row.
         let noise = BAYER[y as usize % 8][0] * 4;
         let tones = [0, 16, 32, 52].map(|lift| {
@@ -68,22 +71,45 @@ pub fn draw(c: &mut Canvas, clip: Rect, theme: &Theme, holes: &[Rect]) {
                 edges[5 - i] = edges[i].max(if i == 2 { cx * 16 } else { edges[4 - i] });
             }
         }
+        // shortcut: 16 bits hold screens up to 4095 wide.
+        (edges.map(|e| e.min(i64::from(u16::MAX)) as u16), tones)
+    };
+    (0..h).map(line).collect()
+}
+
+/// Draws the background of a screen as big as `c` inside `clip`, leaving out
+/// what `holes` will cover. `cache` is emptied by whoever changes the theme.
+pub fn draw(c: &mut Canvas, clip: Rect, theme: &Theme, holes: &[Rect], cache: &mut Cache) {
+    let (w, h) = (c.width as i32, c.height as i32);
+    let screen = Rect { x: 0, y: 0, w, h };
+    let Some(r) = damage::intersect(clip, screen) else {
+        return;
+    };
+    if cache.0 != (w, h) || cache.1.is_empty() {
+        *cache = Cache((w, h), lines(w, h, theme));
+    }
+    for y in r.y..r.y + r.h {
+        let (edges, tones) = cache.1[y as usize];
+        let edges = edges.map(i32::from);
         let row = y as usize * c.width;
+        let ends = edges.map(|e| e / 16);
         damage::spans(holes, y, r.x, r.x + r.w, |a, b| {
-            let mut start = 0;
-            for (band, tone) in [0usize, 1, 2, 3, 2, 1, 0].into_iter().enumerate() {
-                let end = edges.get(band).map_or(w, |e| (e / 16) as i32);
-                let (from, to) = (a.max(start), b.min(end));
-                if from < to {
-                    fill(c, row, from, to, tones[tone]);
+            // Most runs are a margin inside one band: start there.
+            let mut band = ends.iter().take_while(|&&e| e < a).count();
+            let mut start = a;
+            loop {
+                let tone = [0usize, 1, 2, 3, 2, 1, 0][band];
+                let end = ends.get(band).map_or(w, |&e| e);
+                if start < b.min(end) {
+                    fill(c, row, start, b.min(end), tones[tone]);
+                }
+                if end >= b || band == ends.len() {
+                    break;
                 }
                 // The pixel an edge crosses takes a share of both sides.
-                if let Some(&edge) = edges.get(band)
-                    && edge < i64::from(w) * 16
-                    && (a..b).contains(&end)
-                {
+                if edges[band] < w * 16 {
                     let next = if band < 3 { tone + 1 } else { tone - 1 };
-                    let part = (edge % 16) as u16;
+                    let part = (edges[band] % 16) as u16;
                     let (left, right) = (tones[tone], tones[next]);
                     let at = (row + end as usize) * 3;
                     for k in 0..3 {
@@ -94,6 +120,7 @@ pub fn draw(c: &mut Canvas, clip: Rect, theme: &Theme, holes: &[Rect]) {
                 } else {
                     start = end.max(start);
                 }
+                band += 1;
             }
         });
     }
@@ -103,7 +130,8 @@ pub fn draw(c: &mut Canvas, clip: Rect, theme: &Theme, holes: &[Rect]) {
 /// then copies of what is done, which is far faster than one pixel at a time.
 fn fill(c: &mut Canvas, row: usize, from: i32, to: i32, color: [u8; 3]) {
     let out = &mut c.pixels[(row + from as usize) * 3..(row + to as usize) * 3];
-    let mut done = out.len().min(24);
+    // A short run is cheaper pixel by pixel than through copies.
+    let mut done = out.len().min(96);
     out[..done].as_chunks_mut().0.fill(color);
     while done < out.len() {
         let n = done.min(out.len() - done);

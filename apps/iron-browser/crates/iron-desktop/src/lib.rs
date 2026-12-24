@@ -216,6 +216,7 @@ pub struct Desktop {
     now: u64,
     /// The panel is opening since then; 0 until the clock is next read.
     anim: Option<u64>,
+    wallpaper: wallpaper::Cache,
     relaid: u64,
     hold: bool,
     /// Coverage of the large logo, shown on an empty desktop.
@@ -300,6 +301,7 @@ impl Desktop {
             super_tap: false,
             now: 0,
             anim: None,
+            wallpaper: Default::default(),
             relaid: 0,
             hold: false,
             mark: logo_shape::coverage(4),
@@ -317,6 +319,7 @@ impl Desktop {
 
     pub fn set_config(&mut self, config: Config) {
         self.config = config;
+        self.wallpaper.1.clear();
         self.mask = damage::corner_mask(self.config.radius, self.config.border);
         self.shadow = shadow::Shadow::new(self.config.radius);
         self.bar_mask = damage::corner_mask(self.bar_radius(), 1);
