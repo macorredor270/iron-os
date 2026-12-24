@@ -1725,6 +1725,7 @@ impl Browser {
         // Icons repeat: one drawing serves every copy of its markup.
         let mut drawings: BTreeMap<&str, Rc<Image>> = BTreeMap::new();
         let mut loaded = 0;
+        let mut files = BTreeMap::new();
         for picture in &wanted {
             let (id, src) = picture;
             if bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
@@ -1743,8 +1744,9 @@ impl Browser {
             {
                 Some(image.clone())
             } else if svg {
+                let whole = self.with_used_files(&base, src, &mut files, loader, &mut bytes);
                 bytes += src.len();
-                iron_image::svg::sharp(src.as_bytes()).ok().map(Rc::new)
+                iron_image::svg::sharp(whole.as_bytes()).ok().map(Rc::new)
             } else {
                 self.image_at(&base, src, &mut ahead, loader, &mut bytes)
             };
@@ -1928,6 +1930,66 @@ impl Browser {
 
     /// One image by address, from the cache or the network; adds what it
     /// downloads to `bytes`.
+    /// `drawing` with the files its `<use href="file.svg#id">` ask for brought
+    /// inside. Only files of the page's own origin, as in any browser.
+    /// shortcut: a whole file comes in, so two files sharing an id clash.
+    fn with_used_files(
+        &self,
+        base: &str,
+        drawing: &str,
+        files: &mut BTreeMap<String, Option<String>>,
+        loader: &mut dyn Loader,
+        bytes: &mut usize,
+    ) -> String {
+        let mut out = String::from(drawing);
+        let mut brought = Vec::new();
+        for tag in drawing.split("<use ").skip(1) {
+            let tag = tag.split('>').next().unwrap_or("");
+            let Some(value) = tag
+                .split_once("href=\"")
+                .and_then(|(_, v)| v.split('"').next())
+            else {
+                continue;
+            };
+            let Some((file, id)) = value.split_once('#').filter(|v| !v.0.is_empty()) else {
+                continue;
+            };
+            let key = match resolve_href(base, &file.replace("&amp;", "&")) {
+                Target::Network(u) if origin(&u) == origin(&self.url) => u,
+                Target::File(p) => format!("file://{p}"),
+                _ => continue,
+            };
+            out = out.replace(&format!("href=\"{value}\""), &format!("href=\"#{id}\""));
+            if brought.contains(&key) {
+                continue;
+            }
+            if !files.contains_key(&key) && files.len() < MAX_DRAWINGS {
+                let data = match key.strip_prefix("file://") {
+                    Some(path) => loader.load(path).ok(),
+                    None => loader
+                        .fetch(&key, None)
+                        .ok()
+                        .filter(|f| f.status < 400 && origin(&f.url) == origin(&self.url))
+                        .map(|f| f.body),
+                };
+                let text = data
+                    .filter(|d| d.len() <= MAX_IMAGE_BYTES)
+                    .and_then(|d| String::from_utf8(d).ok())
+                    // Past any XML declaration.
+                    .and_then(|t| t.find("<svg").map(|at| String::from(&t[at..])));
+                files.insert(key.clone(), text);
+            }
+            if let Some(Some(text)) = files.get(&key)
+                && let Some(end) = out.rfind("</svg>")
+            {
+                *bytes += text.len();
+                out.insert_str(end, &format!("<defs>{text}</defs>"));
+                brought.push(key);
+            }
+        }
+        out
+    }
+
     fn image_at(
         &mut self,
         base: &str,
@@ -3453,6 +3515,18 @@ mod tests {
         assert_eq!(img.get(20, 10), [255, 0, 0, 255]);
         let dom = b.presented();
         assert_eq!(dom.element(b.images[0].0).unwrap().tag, "svg");
+    }
+
+    #[test]
+    fn a_shape_used_from_another_file_is_drawn() {
+        let mut f = files();
+        let page = "<svg width=4 height=2 viewBox='0 0 4 2'><use href='i.svg#r'></use></svg>";
+        let icons = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg'>\
+                     <svg id='r' viewBox='0 0 8 4'><rect width='8' height='4' fill='#f00'/></svg></svg>";
+        f.0.insert(String::from("/www/u.html"), Vec::from(page.as_bytes()));
+        f.0.insert(String::from("/www/i.svg"), Vec::from(icons.as_bytes()));
+        let b = Browser::with_images(60, 10, "/www/u.html", &mut f, true);
+        assert_eq!(b.images[0].1.get(2, 1), [255, 0, 0, 255]);
     }
 
     #[test]
