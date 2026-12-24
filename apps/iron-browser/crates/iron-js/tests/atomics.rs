@@ -424,3 +424,14 @@ fn copy_within_fill_and_reverse_on_array_likes() {
     );
     assert_eq!(out, "f,1,01");
 }
+
+#[test]
+fn temporal_bags_read_strings_as_strings_and_month_days_take_any_year() {
+    let out = text(
+        "var code = { toString: function () { return 'M07' }, valueOf: function () { return 0 } };
+        [Temporal.PlainDate.from({ year: 2000, monthCode: code, day: 3 }),
+         Temporal.PlainMonthDay.from({ month: 2, day: 29 }),
+         Temporal.PlainMonthDay.from({ year: -999999, month: 2, day: 29 })].join()",
+    );
+    assert_eq!(out, "2000-07-03,02-29,02-28");
+}
