@@ -217,6 +217,8 @@ fn collections_leave_an_endless_iterator_at_the_first_bad_entry() {
     let out = text(
         "var closed = 0;
          var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false } }, return() { closed++; return {} } } } };
+         var sym = { [Symbol.iterator]() { return { next() { return { value: Symbol(), done: false } } } } };
+         try { new Map(sym) } catch (e) { closed += e instanceof TypeError ? 0 : 1000 }
          for (const make of [() => new Map(it), () => new WeakMap(it), () => new WeakSet(it), () => Object.fromEntries(it)]) {
            try { make() } catch (e) { closed += 10 }
          }
