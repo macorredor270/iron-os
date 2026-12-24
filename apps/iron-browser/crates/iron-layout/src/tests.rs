@@ -490,6 +490,13 @@ fn a_box_aligned_to_the_middle_straddles_the_baseline() {
     assert_eq!(body(&l).children[0].content.h, 40);
 }
 
+#[test]
+fn absolute_before_and_after_both_get_a_box() {
+    let html = "<style>.b{position:relative}\
+        .b:before,.b:after{content:'';position:absolute;inset:0}</style><div class=b>x</div>";
+    assert_eq!(body(&run(html, 100)).children[0].children.len(), 3);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
