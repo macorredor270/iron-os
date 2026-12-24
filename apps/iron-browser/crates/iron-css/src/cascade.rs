@@ -86,6 +86,34 @@ impl StyleMap {
         Some((style, text))
     }
 
+    /// Whether boxes come out as with `other` for `node`: at most what only
+    /// paints differs.
+    pub fn same_layout(&self, other: &StyleMap, node: NodeId) -> bool {
+        // Layout reads neither these; a size or a place is never among them.
+        let unpainted = |style: &ComputedStyle| {
+            let mut style = style.clone();
+            style.color = Color::BLACK;
+            style.background = Color::TRANSPARENT;
+            style.border.iter_mut().for_each(|b| b.color = None);
+            style.outline.color = None;
+            style.opacity = 0;
+            style.shadows = None;
+            style.layers = None;
+            style.accent = None;
+            style
+        };
+        let same = |a: &Style, b: &Style| Rc::ptr_eq(a, b) || unpainted(a) == unpainted(b);
+        let both = |a: Option<&Style>, b: Option<&Style>| match (a, b) {
+            (Some(a), Some(b)) => same(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        both(self.get(node), other.get(node))
+            && [false, true].into_iter().all(|after| {
+                let (a, b) = (self.pseudo(node, after), other.pseudo(node, after));
+                a.map(|p| p.1) == b.map(|p| p.1) && both(a.map(|p| p.0), b.map(|p| p.0))
+            })
+    }
+
     pub fn get(&self, node: NodeId) -> Option<&Style> {
         self.styles.get(node.0).and_then(Option::as_ref)
     }

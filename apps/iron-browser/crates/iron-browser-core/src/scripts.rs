@@ -2750,6 +2750,29 @@ mod external_tests {
         assert!(dom.dump().contains("10 30"), "{}", dom.dump());
     }
 
+    /// Test builds check every kept layout against a fresh one.
+    #[test]
+    fn boxes_are_kept_only_while_nothing_moves_them() {
+        let mut dom = iron_html::parse(
+            "<style>.a{width:10px;color:red}.b{width:10px;color:blue}.c{width:30px}\
+             .h{visibility:hidden}</style><div id=d class=a>x</div><p></p><script>\
+             var d = document.getElementById('d'), seen = [d.offsetWidth];\
+             for (const c of ['b', 'b', 'c', 'c h', 'a']) { d.className = c; seen.push(d.offsetWidth) }\
+             d.setAttribute('data-k', '1'); seen.push(d.offsetWidth);\
+             d.style.opacity = '0.5'; seen.push(d.offsetWidth);\
+             d.style.paddingLeft = '5px'; seen.push(d.offsetWidth);\
+             document.querySelector('p').textContent = seen.join()</script>",
+        )
+        .unwrap();
+        let report = run_page(&mut dom, "http://iron.test/", &mut Silent);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(
+            dom.dump().contains("10,10,10,30,30,10,10,10,15"),
+            "{}",
+            dom.dump()
+        );
+    }
+
     struct Silent;
 
     impl Loader for Silent {

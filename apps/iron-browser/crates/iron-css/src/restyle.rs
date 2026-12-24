@@ -37,6 +37,9 @@ struct Has {
     anchor: Option<(u8, String)>,
     /// The names inside.
     names: Names,
+    /// One name of the element the argument ends on: a subtree put in or
+    /// taken out without it changes no match.
+    last: Option<(u8, String)>,
     /// It depends on more than names.
     any: bool,
     /// It looks at siblings, so the subject may come before the change.
@@ -61,6 +64,10 @@ fn nested(p: &PseudoClass) -> Vec<&Selector> {
     }
 }
 
+fn valued(name: &str, value: &str) -> (u8, String) {
+    (ATTR, lower(&alloc::format!("{name}={value}")))
+}
+
 /// A name an element must have to match `c`.
 fn key(c: &Compound) -> Option<(u8, String)> {
     let id = c.ids.first().map(|n| (ID, lower(n)));
@@ -75,7 +82,11 @@ fn names(c: &Compound, out: &mut Names) {
     out.extend(c.classes.iter().map(|n| (CLASS, lower(n))));
     out.extend(c.ids.iter().map(|n| (ID, lower(n))));
     let attributes = c.attributes.iter();
-    out.extend(attributes.map(|a| (ATTR, lower(a.name()))));
+    // With the value when it asks for one: other values change nothing.
+    out.extend(attributes.map(|a| match a.exact() {
+        Some(value) => valued(a.name(), value),
+        None => (ATTR, lower(a.name())),
+    }));
     for p in &c.pseudos {
         match p {
             // The attributes that states are read from.
@@ -146,6 +157,13 @@ impl Deps {
                             let mut has = Has {
                                 anchor: own.clone(),
                                 names: Names::new(),
+                                last: inner.parts.first().and_then(|(_, c)| {
+                                    let asked = c.attributes.first();
+                                    let asked = asked.and_then(|a| Some((a.name(), a.exact()?)));
+                                    let valued = asked.map(|(n, v)| valued(n, v));
+                                    let classed = !c.ids.is_empty() || !c.classes.is_empty();
+                                    valued.filter(|_| !classed).or_else(|| key(c))
+                                }),
                                 any: sideways,
                                 sideways,
                             };
@@ -204,7 +222,10 @@ fn changed(old: &ElementData, new: &ElementData) -> Names {
             .attributes
             .iter()
             .filter(|a| !(other.attributes.iter()).any(|b| a.name == b.name && a.value == b.value));
-        out.extend(differs.map(|a| (ATTR, lower(&a.name))));
+        for a in differs {
+            out.insert((ATTR, lower(&a.name)));
+            out.insert(valued(&a.name, &a.value));
+        }
     }
     out
 }
@@ -353,7 +374,7 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<Vec<b
                 let after: BTreeSet<usize> = elements(new, node).map(|c| c.0).collect();
                 let mut moved = names_under(old, before.difference(&after));
                 moved.extend(names_under(new, after.difference(&before)));
-                let hit = |h: &Has| h.any || !moved.is_disjoint(&h.names);
+                let hit = |h: &Has| h.any || h.last.as_ref().is_none_or(|n| moved.contains(n));
                 if !mark_subjects(new, node, deps, &mut dirty, hit) {
                     return None;
                 }
@@ -501,7 +522,8 @@ mod tests {
             "div{container-type:inline-size} .a{width:10cqw} @container (min-width:300px){.b{color:red}}",
             ".a:has(.e){border:2px solid} ul:not(:has(> li)) p{width:2px} .d:has(~ .b) span{color:red} \
              p:is(.c:has(span)){height:3px} .b:has(:empty) + p{width:9px} \
-             .c > :has(.e){margin-top:2px} #x :has(~ span) p{height:6px}",
+             .c > :has(.e){margin-top:2px} #x :has(~ span) p{height:6px} \
+             :has(> [data-k='1']) > .d{height:7px} [lang=es] ~ p{width:6px}",
         ];
         let agent = parse_stylesheet(USER_AGENT_CSS);
         let env = Environment {
