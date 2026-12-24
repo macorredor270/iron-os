@@ -211,6 +211,13 @@ impl<'a> LineBuilder<'a> {
                 }
             })
         };
+        // A line holding a box is never shorter than the block's own text.
+        let (ascent, descent) = if fragments.iter().any(|f| f.inline_box.is_some()) {
+            let strut = (self.empty.ascent(), self.empty.descent());
+            (ascent.max(strut.0), descent.max(strut.1))
+        } else {
+            (ascent, descent)
+        };
         let used = fragments.last().map_or(0, |f| f.rect.x + f.rect.w);
         let shift = match self.align {
             TextAlign::Left => 0,
