@@ -435,3 +435,15 @@ fn temporal_bags_read_strings_as_strings_and_month_days_take_any_year() {
     );
     assert_eq!(out, "2000-07-03,02-29,02-28");
 }
+
+#[test]
+fn array_iterators_are_live() {
+    assert_eq!(
+        text(
+            "const a = [1]; const k = a.keys(), e = a.entries(); a.push(2); \
+             const t = new Uint8Array([7]).entries().next().value; \
+             [...k] + '|' + [...e].join(';') + '|' + t + '|' + [...Array.prototype.entries.call('ab')].join(';')"
+        ),
+        "0,1|0,1;1,2|0,7|0,a;1,b"
+    );
+}

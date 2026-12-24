@@ -8,7 +8,7 @@ use alloc::{format, vec};
 use crate::JsError;
 use crate::object::write;
 use crate::stdlib::{argument, constructor, fail, is_callable, list_of, make_array};
-use crate::value::{IterState, Object, Proto, Value, same_value_zero, strict_equals};
+use crate::value::{IterState, Object, Part, Proto, Value, same_value_zero, strict_equals};
 use crate::vm::{Engine, NativeFn};
 
 type Res = Result<Value, JsError>;
@@ -1158,30 +1158,24 @@ fn to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
 }
 
 fn keys(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
-    boxed(engine, &this)?; // null and undefined have no elements
-    let keys = 0..length_of(engine, &this)?;
-    let keys = keys.map(|index| Value::Number(index as f64)).collect();
-    Ok(engine.iterator_over(keys))
+    walker(engine, this, Part::Keys)
 }
 
 fn values(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
-    boxed(engine, &this)?; // null and undefined have no elements
-    // Live, as the standard's: each step reads `length` and the element anew.
-    if let Value::Object(id) = this {
-        let state = Object::Iterator(IterState::Array(id, 0));
-        return Ok(Value::Object(engine.heap_mut().alloc(state)));
-    }
-    let values = list_of(engine, &this)?;
-    Ok(engine.iterator_over(values))
+    walker(engine, this, Part::Values)
 }
 
 fn entries(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
-    boxed(engine, &this)?; // null and undefined have no elements
-    let mut pairs = Vec::new();
-    for (index, value) in list_of(engine, &this)?.into_iter().enumerate() {
-        pairs.push(make_array(engine, vec![Value::Number(index as f64), value]));
-    }
-    Ok(engine.iterator_over(pairs))
+    walker(engine, this, Part::Pairs)
+}
+
+/// Live, as the standard's: each step reads `length` and the element anew.
+fn walker(engine: &mut Engine, this: Value, part: Part) -> Res {
+    let Value::Object(id) = boxed(engine, &this)? else {
+        return fail("TypeError: not an object");
+    };
+    let state = Object::Iterator(IterState::Array(id, 0, part));
+    Ok(Value::Object(engine.heap_mut().alloc(state)))
 }
 
 // ------------------------------------------------------------------- statics
