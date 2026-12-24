@@ -396,6 +396,8 @@ pub struct Engine {
     // Boxed as calls hand them out, so that reuse moves no frame.
     #[allow(clippy::vec_box)]
     spare: Vec<Box<Frame>>,
+    /// What a spare frame holds instead of a scope something else kept.
+    no_env: Rc<ScopeEnv>,
     /// Modules compiled and their source bytes. Kept here so no script can
     /// reset them.
     modules: (usize, usize),
@@ -466,6 +468,7 @@ impl Engine {
             ahead: 0,
             stacks: Vec::new(),
             spare: Vec::new(),
+            no_env: ScopeEnv::new(0, 0, None, &[]),
             modules: (0, 0),
             modules_host: None,
             stack: 0,
@@ -2755,12 +2758,12 @@ impl Engine {
     fn finish(&mut self, mut frame: Box<Frame>, value: Value) -> Result<Value, Unwind> {
         let result = frame.finish(value);
         frame.construct = None;
-        // A closure or generator that still holds the scope keeps it.
-        if self.spare.len() < SPARE_FRAMES
-            && frame.stack.capacity() <= 256
-            && let Some(env) = Rc::get_mut(&mut frame.env)
-        {
-            env.release();
+        if self.spare.len() < SPARE_FRAMES && frame.stack.capacity() <= 256 {
+            // A closure or generator that still holds the scope keeps it.
+            match Rc::get_mut(&mut frame.env) {
+                Some(env) => env.release(),
+                None => frame.env = self.no_env.clone(),
+            }
             frame.stack.clear();
             frame.regs.clear();
             frame.handlers.clear();
@@ -2977,15 +2980,14 @@ impl Engine {
         let (proto, parent, home) = (proto.clone(), env.clone(), *home);
         let chunk = proto.chunk.clone();
         self.charge(CALL_COST)?;
-        let mut spare = self.spare.pop();
-        if let Some(frame) = &mut spare {
-            match Rc::get_mut(&mut frame.env) {
-                Some(env) => env.reuse(chunk.n_locals, parent.clone(), &chunk.let_slots),
-                None => spare = None,
-            }
-        }
-        let mut frame = match spare {
+        let mut frame = match self.spare.pop() {
             Some(mut frame) => {
+                match Rc::get_mut(&mut frame.env) {
+                    Some(env) => env.reuse(chunk.n_locals, parent, &chunk.let_slots),
+                    None => {
+                        frame.env = ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots);
+                    }
+                }
                 frame.chunk = chunk.clone();
                 frame.ip = 0;
                 frame.is_async = proto.is_async;
