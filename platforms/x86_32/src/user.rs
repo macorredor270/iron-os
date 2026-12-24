@@ -190,6 +190,13 @@ fn map_number(number: u32) -> Sys {
         146 => Sys::Writev,
         147 => Sys::Getsid,
         168 => Sys::Poll,
+        142 => Sys::Select,
+        308 => Sys::Pselect6,
+        413 => Sys::Pselect6Time64,
+        191 => Sys::Ugetrlimit,
+        // Handlers installed without SA_SIGINFO return through the old number;
+        // the kernel keeps the frame, so both are the same call.
+        119 => Sys::RtSigreturn,
         173 => Sys::RtSigreturn,
         174 => Sys::RtSigaction,
         175 => Sys::RtSigprocmask,
@@ -342,10 +349,47 @@ fn thread_area(set: bool, address: u64) -> i64 {
 }
 
 /// `int 0x80` from ring 3: EAX = number, EBX, ECX, EDX, ESI, EDI, EBP.
+/// i386 `socketcall`: one number for every socket call, with the arguments in
+/// user memory.
+fn socketcall(call: u64, address: u64) -> Result<(Sys, [u64; 6]), i64> {
+    let (sys, count) = match call {
+        1 => (Sys::Socket, 3),
+        2 => (Sys::Bind, 3),
+        3 => (Sys::Connect, 3),
+        4 => (Sys::Listen, 2),
+        5 => (Sys::Accept4, 3), // accept: flags stay 0
+        6 => (Sys::Getsockname, 3),
+        7 => (Sys::Getpeername, 3),
+        8 => (Sys::Socketpair, 4),
+        9 => (Sys::Sendto, 4), // send: no address
+        10 => (Sys::Recvfrom, 4),
+        11 => (Sys::Sendto, 6),
+        12 => (Sys::Recvfrom, 6),
+        13 => (Sys::Shutdown, 2),
+        14 => (Sys::Setsockopt, 5),
+        15 => (Sys::Getsockopt, 5),
+        16 => (Sys::Sendmsg, 3),
+        17 => (Sys::Recvmsg, 3),
+        18 => (Sys::Accept4, 4),
+        _ => return Err(linux::EINVAL),
+    };
+    let mut raw = [0u8; 24];
+    let read = process::current()
+        .is_some_and(|context| context.copy_from_user(address, &mut raw[..count * 4]));
+    if !read {
+        return Err(linux::EFAULT);
+    }
+    let mut args = [0u64; 6];
+    for (arg, word) in args.iter_mut().zip(raw.as_chunks::<4>().0) {
+        *arg = u32::from_le_bytes(*word) as u64;
+    }
+    Ok((sys, args))
+}
+
 pub fn syscall(frame: &mut Frame) {
-    let sys = map_number(frame.eax);
+    let mut sys = map_number(frame.eax);
     // i386 clone(flags, stack, ptid, tls, ctid) -> canonical [flags, stack, ptid, ctid, tls].
-    let args = if sys == Sys::Clone {
+    let mut args = if sys == Sys::Clone {
         [
             frame.ebx as u64,
             frame.ecx as u64,
@@ -368,7 +412,17 @@ pub fn syscall(frame: &mut Frame) {
     let mut regs = capture_regs(frame, tls);
     // SAFETY: the frame is saved; syscalls may block or be preempted.
     unsafe { asm!("sti", options(nomem, nostack)) };
+    if frame.eax == 102 {
+        match socketcall(args[0], args[1]) {
+            Ok(call) => (sys, args) = call,
+            Err(error) => {
+                frame.eax = -error as u32;
+                sys = Sys::Arch(102);
+            }
+        }
+    }
     match sys {
+        Sys::Arch(102) => {}
         Sys::Arch(243) => frame.eax = thread_area(true, args[0]) as u32,
         Sys::Arch(244) => frame.eax = thread_area(false, args[0]) as u32,
         sys => {

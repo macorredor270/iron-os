@@ -59,7 +59,8 @@ pub const VSTOP: usize = 9;
 pub const VSUSP: usize = 10;
 pub const VLNEXT: usize = 11;
 
-/// The subset of Linux `termios` used by the single console TTY.
+/// The subset of Linux `termios` used by the console and the PTYs. `cflag`
+/// describes a serial line, so programs read it but their changes are ignored.
 ///
 /// The common state stores 32 control-character slots; the supported Linux
 /// `TCGETS`/`TCSETS` ABI currently marshals the 19-byte asm-generic layout.
@@ -111,8 +112,10 @@ impl Termios {
     /// canonical editing, the ECHO family, ISIG, IEXTEN (VLNEXT) and TOSTOP.
     /// VMIN/VTIME are implemented by `read`.
     pub fn supported(self) -> bool {
-        let default = Self::default_console();
-        const IFLAGS: u32 = ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF | IUTF8;
+        // IGNBRK, BRKINT, IGNPAR, PARMRK, INPCK and IMAXBEL: nothing here has
+        // breaks, parity or a full-queue bell to act on.
+        const LINE_FLAGS: u32 = 0x1f | 0x2000;
+        const IFLAGS: u32 = LINE_FLAGS | ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF | IUTF8;
         const OFLAGS: u32 = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
         const LFLAGS: u32 = ISIG
             | ICANON
@@ -125,19 +128,7 @@ impl Termios {
             | ECHOCTL
             | ECHOKE
             | IEXTEN;
-        self.iflag & !IFLAGS == 0
-            && self.oflag & !OFLAGS == 0
-            && self.cflag == default.cflag
-            && self.lflag & !LFLAGS == 0
-            // VMIN/VTIME and VLNEXT may change; other control characters stay
-            // fixed at the console defaults the editor implements.
-            && self
-                .cc
-                .iter()
-                .enumerate()
-                .all(|(index, value)| {
-                    matches!(index, VTIME | VMIN | VLNEXT) || *value == default.cc[index]
-                })
+        self.iflag & !IFLAGS == 0 && self.oflag & !OFLAGS == 0 && self.lflag & !LFLAGS == 0
     }
 }
 
@@ -367,7 +358,7 @@ impl LineDiscipline {
             }
             _ => {}
         }
-        if modes.iexten && byte == modes.lnext {
+        if modes.iexten && byte == modes.lnext && byte != 0 {
             self.literal = true;
             if modes.echo {
                 echo(b"^");
@@ -382,10 +373,10 @@ impl LineDiscipline {
                 self.ready.extend(self.line.drain(..));
                 self.ready.push_back(b'\n');
             }
-            0x08 | 0x7f if byte == modes.erase || byte == 0x08 => {
+            byte if byte == 0x08 || (byte == modes.erase && byte != 0) => {
                 self.erase_last(modes.echo && modes.echo_erase, echo)
             }
-            byte if byte == modes.kill => {
+            byte if byte == modes.kill && byte != 0 => {
                 let visual = modes.echo && (modes.echo_erase || modes.echo_kill);
                 while !self.line.is_empty() {
                     self.erase_last(visual, echo);
@@ -394,7 +385,7 @@ impl LineDiscipline {
                     echo(b"\r\n");
                 }
             }
-            byte if byte == modes.eof => {
+            byte if byte == modes.eof && byte != 0 => {
                 if self.line.is_empty() {
                     self.end_of_file = true;
                 } else {
@@ -536,7 +527,7 @@ pub fn input(bytes: &[u8]) {
             let _ = deliver_tty_signal(signal, settings);
             continue;
         }
-        if settings.iflag & IXON != 0 {
+        if settings.iflag & IXON != 0 && byte != 0 {
             if byte == settings.cc[VSTOP] {
                 FLOW_STOPPED.store(true, Ordering::Release);
                 continue;
@@ -592,8 +583,9 @@ pub fn wait_for_input() {
     sched::wait_until(channel(), raw_pending);
 }
 
-fn signal_number(byte: u8, settings: Termios) -> Option<u32> {
-    if settings.lflag & ISIG == 0 {
+/// The signal a typed byte raises. A control character set to 0 is disabled.
+pub fn signal_number(byte: u8, settings: Termios) -> Option<u32> {
+    if settings.lflag & ISIG == 0 || byte == 0 {
         return None;
     }
     if byte == settings.cc[0] {
@@ -905,6 +897,18 @@ mod tests {
             ..default
         };
         assert!(!unknown_flag.supported());
+        // fish and zsh disable characters, change the erase key and set the
+        // serial-line flags.
+        let mut shell = Termios {
+            iflag: default.iflag | 0x2 | 0x10,
+            cflag: 0,
+            ..default
+        };
+        shell.cc[VSUSP] = 0;
+        shell.cc[0] = 0;
+        assert!(shell.supported());
+        assert_eq!(signal_number(0, shell), None);
+        assert_eq!(signal_number(3, shell), None);
     }
 
     #[test]

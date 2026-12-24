@@ -7,7 +7,7 @@ extern crate alloc;
 use crate::errno::{EAGAIN, EINTR, EIO};
 use crate::sched;
 use crate::sync::SpinLock;
-use crate::tty::{self, ISIG, LineDiscipline, Termios, VMIN, VSUSP, VTIME};
+use crate::tty::{self, LineDiscipline, Termios, VMIN, VTIME};
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -262,37 +262,26 @@ impl Pty {
                     return if written > 0 { Ok(written) } else { Err(EIO) };
                 }
                 let settings = state.termios;
-                if settings.lflag & ISIG != 0 {
-                    let signal = if byte == settings.cc[0] {
-                        Some(2)
-                    } else if byte == settings.cc[1] {
-                        Some(3)
-                    } else if byte == settings.cc[VSUSP] {
-                        Some(20)
-                    } else {
-                        None
-                    };
-                    if let Some(signal) = signal {
-                        if settings.echo() && state.output.len() + 4 <= QUEUE_LIMIT {
-                            let echo: &[u8] = match signal {
-                                2 => b"^C\r\n",
-                                3 => b"^\\\r\n",
-                                _ => b"^Z\r\n",
-                            };
-                            state.output.extend(echo.iter().copied());
-                        }
-                        state.input.clear();
-                        state.discipline.flush();
-                        let pgid = state.foreground_pgid;
-                        drop(state);
-                        if pgid != 0 {
-                            let _ = crate::process::signal_process_group(pgid, signal);
-                        }
-                        sched::wake(self.channel());
-                        crate::files::wake_poll();
-                        written += 1;
-                        break;
+                if let Some(signal) = tty::signal_number(byte, settings) {
+                    if settings.echo() && state.output.len() + 4 <= QUEUE_LIMIT {
+                        let echo: &[u8] = match signal {
+                            2 => b"^C\r\n",
+                            3 => b"^\\\r\n",
+                            _ => b"^Z\r\n",
+                        };
+                        state.output.extend(echo.iter().copied());
                     }
+                    state.input.clear();
+                    state.discipline.flush();
+                    let pgid = state.foreground_pgid;
+                    drop(state);
+                    if pgid != 0 {
+                        let _ = crate::process::signal_process_group(pgid, signal);
+                    }
+                    sched::wake(self.channel());
+                    crate::files::wake_poll();
+                    written += 1;
+                    break;
                 }
                 if settings.canonical() {
                     if state.output.len() >= QUEUE_LIMIT {

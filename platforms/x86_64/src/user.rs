@@ -250,6 +250,8 @@ fn map_number(number: u64) -> Sys {
         3 => Sys::Close,
         5 => Sys::Fstat,
         7 => Sys::Poll,
+        23 => Sys::Select,
+        270 => Sys::Pselect6,
         9 => Sys::Mmap,
         10 => Sys::Mprotect,
         11 => Sys::Munmap,

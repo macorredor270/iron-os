@@ -94,6 +94,7 @@ fn map_number(number: u64) -> Sys {
         63 => Sys::Read,
         64 => Sys::Write,
         66 => Sys::Writev,
+        72 => Sys::Pselect6,
         73 => Sys::Ppoll,
         78 => Sys::Readlinkat,
         79 => Sys::Fstatat,

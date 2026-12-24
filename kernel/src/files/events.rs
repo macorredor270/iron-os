@@ -184,7 +184,7 @@ pub(crate) fn read_timespec_ns(
         .saturating_add(nanoseconds))
 }
 
-pub(super) fn write_timespec_ns(
+pub(crate) fn write_timespec_ns(
     user: &mut dyn UserSpace,
     address: u64,
     ns: u64,
@@ -579,7 +579,12 @@ pub fn epoll_wait(
                 Some((deadline - now).div_ceil(1_000_000).max(1))
             }
         };
-        let _ = sched::wait_until_timeout(poll_channel(), remaining_ms, || poll_epoch() != epoch);
+        if user.signal_pending() {
+            return -EINTR;
+        }
+        let _ = sched::wait_until_timeout(poll_channel(), remaining_ms, || {
+            poll_epoch() != epoch || user.signal_pending()
+        });
     }
 }
 

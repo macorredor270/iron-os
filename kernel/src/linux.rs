@@ -39,6 +39,10 @@ pub enum Sys {
     Ppoll,
     /// i386/arm32 `ppoll_time64`: 64-bit `timespec` on a 32-bit ABI.
     PpollTime64,
+    Select,
+    Pselect6,
+    /// i386 `pselect6_time64`: 64-bit `timespec` on a 32-bit ABI.
+    Pselect6Time64,
     Pipe,
     Pipe2,
     Getpid,
@@ -100,6 +104,8 @@ pub enum Sys {
     SchedGetscheduler,
     Readlinkat,
     Prlimit64,
+    /// i386 `ugetrlimit`: 32-bit limits.
+    Ugetrlimit,
     Fstat,
     /// `newfstatat` / `fstatat64`: only `AT_EMPTY_PATH` on a descriptor.
     Fstatat,
@@ -531,6 +537,60 @@ fn read_timespec_ms(
         .saturating_mul(1000)
         .saturating_add((nanoseconds + 999_999) / 1_000_000);
     Ok(Some(ms))
+}
+
+/// Sleeps until `deadline_ns` of the boot clock. A signal ends the sleep with
+/// `EINTR` and stores the time left at `remaining` (`(address, 64-bit
+/// timespec)`, address 0 to skip it).
+fn sleep_until(user: &mut dyn UserSpace, deadline_ns: u64, remaining: (u64, bool)) -> i64 {
+    static CHANNEL: u8 = 0;
+    loop {
+        let left = deadline_ns.saturating_sub(user.uptime_ns());
+        if left == 0 || !crate::sched::is_initialized() {
+            return 0;
+        }
+        if user.signal_pending() {
+            let (address, force_64) = remaining;
+            if address != 0 && !files::write_timespec_ns(user, address, left, force_64) {
+                return -EFAULT;
+            }
+            return -EINTR;
+        }
+        let _ = crate::sched::wait_until_timeout(
+            &CHANNEL as *const u8 as usize,
+            Some(left.div_ceil(1_000_000)),
+            || user.signal_pending(),
+        );
+    }
+}
+
+/// The `timeval` of `select`, rounded up to milliseconds.
+fn read_timeval_ms(user: &mut dyn UserSpace, address: u64) -> Result<Option<i64>, i64> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let word = user.word();
+    let mut raw = [0u8; 16];
+    if !user.copy_from_user(address, &mut raw[..word * 2]) {
+        return Err(-EFAULT);
+    }
+    let field = |index: usize| {
+        let bytes = &raw[index * word..][..word];
+        if word == 8 {
+            i64::from_le_bytes(bytes.try_into().unwrap())
+        } else {
+            i32::from_le_bytes(bytes.try_into().unwrap()) as i64
+        }
+    };
+    let (seconds, micros) = (field(0), field(1));
+    if seconds < 0 || micros < 0 {
+        return Err(-EINVAL);
+    }
+    Ok(Some(
+        seconds
+            .saturating_mul(1000)
+            .saturating_add((micros.saturating_add(999)) / 1000),
+    ))
 }
 
 /// `sysinfo`: uptime and RAM (libuv's `os.totalmem`/`freemem`/`uptime`); load,
@@ -1073,6 +1133,18 @@ pub fn dispatch(
         }
         Sys::Madvise => madvise(user, args[0], args[1], args[2]),
         Sys::Ioctl => {
+            // Recent glibc uses the `termios2` requests, whose structure only
+            // adds the two line speeds. They are stored nowhere: a console and
+            // a PTY have none.
+            const SPEEDS: [u8; 8] = [0x00, 0x96, 0, 0, 0x00, 0x96, 0, 0]; // 38400
+            let (request, speeds): (u64, &[u8]) = match args[1] {
+                0x802c_542a => (0x5401, &SPEEDS),
+                0x402c_542b => (0x5402, &[]),
+                0x402c_542c => (0x5403, &[]),
+                0x402c_542d => (0x5404, &[]),
+                request => (request, &[]),
+            };
+            let args = [args[0], request, args[2], args[3], args[4], args[5]];
             const TCGETS: u64 = 0x5401;
             const TCSETS: u64 = 0x5402;
             const TCSETSW: u64 = 0x5403;
@@ -1223,6 +1295,7 @@ pub fn dispatch(
                             termios[index * 4..index * 4 + 4].copy_from_slice(&flag.to_le_bytes());
                         }
                         termios[17..36].copy_from_slice(&settings.cc[..19]);
+                        termios.extend_from_slice(speeds);
                         if user.copy_to_user(args[2], &termios) {
                             0
                         } else {
@@ -1254,7 +1327,7 @@ pub fn dispatch(
                         let settings = crate::tty::Termios {
                             iflag: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
                             oflag: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-                            cflag: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                            cflag: crate::tty::Termios::default_console().cflag,
                             lflag: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
                             cc,
                         };
@@ -1312,6 +1385,7 @@ pub fn dispatch(
                             termios[index * 4..index * 4 + 4].copy_from_slice(&flag.to_le_bytes());
                         }
                         termios[17..36].copy_from_slice(&settings.cc[..19]);
+                        termios.extend_from_slice(speeds);
                         if user.copy_to_user(args[2], &termios) {
                             0
                         } else {
@@ -1340,7 +1414,7 @@ pub fn dispatch(
                         let settings = crate::tty::Termios {
                             iflag: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
                             oflag: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-                            cflag: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                            cflag: crate::tty::Termios::default_console().cflag,
                             lflag: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
                             cc,
                         };
@@ -1359,6 +1433,28 @@ pub fn dispatch(
         Sys::Ppoll | Sys::PpollTime64 => {
             match read_timespec_ms(user, args[2], sys == Sys::PpollTime64) {
                 Ok(timeout_ms) => files::poll_fds(process, user, args[0], args[1], timeout_ms),
+                Err(error) => error,
+            }
+        }
+        Sys::Select => match read_timeval_ms(user, args[4]) {
+            Ok(timeout_ms) => files::select_fds(
+                process,
+                user,
+                args[0],
+                [args[1], args[2], args[3]],
+                timeout_ms,
+            ),
+            Err(error) => error,
+        },
+        Sys::Pselect6 | Sys::Pselect6Time64 => {
+            match read_timespec_ms(user, args[4], sys == Sys::Pselect6Time64) {
+                Ok(timeout_ms) => files::select_fds(
+                    process,
+                    user,
+                    args[0],
+                    [args[1], args[2], args[3]],
+                    timeout_ms,
+                ),
                 Err(error) => error,
             }
         }
@@ -1383,7 +1479,8 @@ pub fn dispatch(
         }
         Sys::EpollCreate1 => files::epoll_create1(process, args[0]),
         Sys::EpollCtl => files::epoll_ctl(process, user, args[0], args[1], args[2], args[3]),
-        Sys::EpollWait => files::epoll_wait(
+        // The temporary mask of `epoll_pwait` is applied by the process layer.
+        Sys::EpollWait | Sys::EpollPwait => files::epoll_wait(
             process,
             user,
             args[0],
@@ -1391,20 +1488,6 @@ pub fn dispatch(
             args[2],
             args[3] as i32 as i64,
         ),
-        Sys::EpollPwait => {
-            if args[4] != 0 {
-                -ENOSYS // temporary signal-mask replacement is not implemented
-            } else {
-                files::epoll_wait(
-                    process,
-                    user,
-                    args[0],
-                    args[1],
-                    args[2],
-                    args[3] as i32 as i64,
-                )
-            }
-        }
         Sys::SchedYield => {
             crate::sched::yield_now();
             0
@@ -1609,8 +1692,16 @@ pub fn dispatch(
             const SA_RESETHAND: u64 = 0x8000_0000;
             const SA_SIGINFO: u64 = 0x0000_0004;
             const SA_ONSTACK: u64 = 0x0800_0000;
-            const KNOWN_FLAGS: u64 =
-                SA_RESTORER | SA_RESTART | SA_NODEFER | SA_RESETHAND | SA_SIGINFO | SA_ONSTACK;
+            const SA_NOCLDSTOP: u64 = 0x0000_0001;
+            const SA_INTERRUPT: u64 = 0x2000_0000; // the default behaviour
+            const KNOWN_FLAGS: u64 = SA_RESTORER
+                | SA_RESTART
+                | SA_NODEFER
+                | SA_RESETHAND
+                | SA_SIGINFO
+                | SA_ONSTACK
+                | SA_NOCLDSTOP
+                | SA_INTERRUPT;
             let signal = args[0];
             let size = args[3];
             let word = user.word();
@@ -1895,10 +1986,10 @@ pub fn dispatch(
                 Ok(None) => return Outcome::Return(-EFAULT),
                 Err(error) => return Outcome::Return(error),
             };
-            if requested > 0 {
-                crate::sched::sleep_ms(requested as u64);
-            }
-            0
+            let deadline = user
+                .uptime_ns()
+                .saturating_add((requested as u64).saturating_mul(1_000_000));
+            sleep_until(user, deadline, (args[1], false))
         }
         Sys::ClockNanosleep | Sys::ClockNanosleep64 => {
             const TIMER_ABSTIME: u64 = 1;
@@ -1926,15 +2017,15 @@ pub fn dispatch(
             let Some(now) = now else {
                 return Outcome::Return(-EINVAL);
             };
-            let deadline = if args[1] & TIMER_ABSTIME != 0 {
-                requested as u64
-            } else {
-                now.saturating_add(requested as u64)
-            };
-            if deadline > now {
-                crate::sched::sleep_ms((deadline - now).div_ceil(1_000_000).max(1));
-            }
-            0
+            let absolute = args[1] & TIMER_ABSTIME != 0;
+            let wait = (requested as u64).saturating_sub(if absolute { now } else { 0 });
+            // An absolute sleep reports no remaining time.
+            let remaining = if absolute { 0 } else { args[3] };
+            sleep_until(
+                user,
+                uptime.saturating_add(wait),
+                (remaining, sys == Sys::ClockNanosleep64),
+            )
         }
         Sys::TimerfdCreate => files::timerfd_create(process, args[0], args[1]),
         Sys::TimerfdSettime | Sys::TimerfdSettime64 => files::timerfd_settime(
@@ -2131,6 +2222,19 @@ pub fn dispatch(
                 } else {
                     -EFAULT
                 }
+            }
+        }
+        Sys::Ugetrlimit => {
+            // Only the initial stack limit is modelled, as in `prlimit64`.
+            const RLIMIT_STACK: u64 = 3;
+            let mut limits = [0xffu8; 8]; // hard limit: RLIM_INFINITY
+            limits[..4].copy_from_slice(&(user.stack_size() as u32).to_le_bytes());
+            if args[0] != RLIMIT_STACK {
+                -ENOSYS
+            } else if user.copy_to_user(args[1], &limits) {
+                0
+            } else {
+                -EFAULT
             }
         }
         Sys::Fstat => files::fstat(process, user, args[0], args[1]),

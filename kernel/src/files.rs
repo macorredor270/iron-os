@@ -1239,8 +1239,66 @@ fn file_poll_events(file: Option<&OpenFile>, requested: u16) -> u16 {
     }
 }
 
-/// `poll`/`ppoll`: checks pipe, console, and file readiness, waiting until
-/// at least one descriptor is ready or `timeout_ms` elapses (`None` = wait forever).
+/// One descriptor watched by `poll` or `select`.
+struct Watch {
+    file: Option<Arc<OpenFile>>,
+    /// Events passed to the file, as in `pollfd.events`.
+    events: u16,
+    /// Returned events that count; `select` drops those its sets do not ask for.
+    accept: u16,
+}
+
+/// Waits until a watched descriptor is ready, `timeout_ms` elapses (`None`
+/// waits forever) or a signal must be handled (`EINTR`). Returns the events of
+/// every descriptor.
+fn wait_ready(
+    user: &mut dyn UserSpace,
+    watches: &[Option<Watch>],
+    timeout_ms: Option<u64>,
+) -> Result<Vec<u16>, i64> {
+    let deadline_ns = timeout_ms.map(|ms| {
+        user.uptime_ns()
+            .saturating_add(ms.saturating_mul(1_000_000))
+    });
+    loop {
+        let epoch = poll_epoch();
+        let ready: Vec<u16> = watches
+            .iter()
+            .map(|watch| {
+                watch.as_ref().map_or(0, |watch| {
+                    file_poll_events(watch.file.as_deref(), watch.events) & watch.accept
+                })
+            })
+            .collect();
+        if ready.iter().any(|&events| events != 0)
+            || timeout_ms == Some(0)
+            || !sched::is_initialized()
+        {
+            return Ok(ready);
+        }
+        if user.signal_pending() {
+            return Err(EINTR);
+        }
+        let now = user.uptime_ns();
+        let mut rem_ms = match deadline_ns {
+            None => None,
+            Some(limit) if now >= limit => return Ok(ready),
+            Some(limit) => Some((limit - now).div_ceil(1_000_000).max(1)),
+        };
+        for watch in watches.iter().flatten() {
+            if let Some(timer) = watch.file.as_ref().and_then(|file| file.timerfd.as_ref())
+                && let Some(wait) = timer.wait_ms(now)
+            {
+                rem_ms = Some(rem_ms.map_or(wait, |current| current.min(wait)).max(1));
+            }
+        }
+        let _ = sched::wait_until_timeout(poll_channel(), rem_ms, || {
+            poll_epoch() != epoch || user.signal_pending()
+        });
+    }
+}
+
+/// `poll`/`ppoll`. A missing or negative timeout waits forever.
 pub fn poll_fds(
     process: &mut Process,
     user: &mut dyn UserSpace,
@@ -1251,77 +1309,100 @@ pub fn poll_fds(
     if count > MAX_FILES as u64 {
         return -EINVAL;
     }
-    let count = count as usize;
-    let mut specs = Vec::with_capacity(count);
+    let mut watches = Vec::with_capacity(count as usize);
     for index in 0..count {
         let mut entry = [0u8; 8];
-        if !user.copy_from_user(fds_addr + index as u64 * 8, &mut entry) {
+        if !user.copy_from_user(fds_addr + index * 8, &mut entry) {
             return -EFAULT;
         }
         let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
-        let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
-        let file = if fd < 0 {
-            None
-        } else {
-            Some(process.files.lock().get(fd as u64).ok())
-        };
-        specs.push((fd, events, file));
+        watches.push((fd >= 0).then(|| Watch {
+            file: process.files.lock().get(fd as u64).ok(),
+            events: u16::from_le_bytes(entry[4..6].try_into().unwrap()),
+            accept: u16::MAX,
+        }));
     }
-
-    let timeout = match timeout_ms {
-        None => None,
-        Some(ms) if ms < 0 => None,
-        Some(ms) => Some(ms as u64),
+    let timeout = timeout_ms.and_then(|ms| u64::try_from(ms).ok());
+    let ready = match wait_ready(user, &watches, timeout) {
+        Ok(ready) => ready,
+        Err(error) => return -error,
     };
-    let deadline_ns = timeout.map(|ms| {
-        user.uptime_ns()
-            .saturating_add(ms.saturating_mul(1_000_000))
-    });
-
-    loop {
-        let epoch = poll_epoch();
-        let mut ready = 0i64;
-        for (index, (fd, events, file)) in specs.iter().enumerate() {
-            let revents = if *fd < 0 {
-                0
-            } else {
-                file_poll_events(file.as_ref().and_then(|res| res.as_deref()), *events)
-            };
-            if revents != 0 {
-                ready += 1;
-            }
-            if !user.copy_to_user(fds_addr + index as u64 * 8 + 6, &revents.to_le_bytes()) {
-                return -EFAULT;
-            }
+    for (index, revents) in ready.iter().enumerate() {
+        if !user.copy_to_user(fds_addr + index as u64 * 8 + 6, &revents.to_le_bytes()) {
+            return -EFAULT;
         }
-        if ready > 0 || timeout == Some(0) || !sched::is_initialized() {
-            return ready;
-        }
-        let mut rem_ms = match deadline_ns {
-            None => None,
-            Some(limit) => {
-                let now = user.uptime_ns();
-                if now >= limit {
-                    return 0;
-                }
-                Some((limit - now).div_ceil(1_000_000).max(1))
-            }
-        };
-        let now = user.uptime_ns();
-        for (_, _, file) in &specs {
-            let Some(file) = file.as_ref().and_then(|inner| inner.as_deref()) else {
-                continue;
-            };
-            let Some(timer) = &file.timerfd else {
-                continue;
-            };
-            let Some(wait) = timer.wait_ms(now) else {
-                continue;
-            };
-            rem_ms = Some(rem_ms.map_or(wait, |current| current.min(wait)).max(1));
-        }
-        let _ = sched::wait_until_timeout(poll_channel(), rem_ms, || poll_epoch() != epoch);
     }
+    ready.iter().filter(|&&revents| revents != 0).count() as i64
+}
+
+/// `select`/`pselect6`. `sets` holds the addresses of the read, write and
+/// exception sets (0 when absent).
+/// shortcut: the remaining time is not written back to the caller's timeout,
+/// add it when a program that relies on that Linux detail appears.
+pub fn select_fds(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    count: u64,
+    sets: [u64; 3],
+    timeout_ms: Option<i64>,
+) -> i64 {
+    const POLLPRI: u16 = 0x0002;
+    const REQUEST: [u16; 3] = [POLLIN, POLLOUT, POLLPRI];
+    const ACCEPT: [u16; 3] = [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI];
+    let count = count as u32 as i32;
+    if count < 0 {
+        return -EINVAL;
+    }
+    let count = (count as usize).min(MAX_FILES);
+    let mut bits = [const { Vec::new() }; 3];
+    for (address, bits) in sets.iter().zip(&mut bits) {
+        // The sets are arrays of longs.
+        *bits = vec![0u8; count.div_ceil(user.word() * 8) * user.word()];
+        if *address != 0 && !user.copy_from_user(*address, bits) {
+            return -EFAULT;
+        }
+    }
+    let wants = |set: usize, fd: usize| bits[set][fd / 8] & (1 << (fd % 8)) != 0;
+    let mut watches = Vec::with_capacity(count);
+    for fd in 0..count {
+        let (mut events, mut accept) = (0, 0);
+        for set in (0..3).filter(|&set| wants(set, fd)) {
+            events |= REQUEST[set];
+            accept |= ACCEPT[set];
+        }
+        if events == 0 {
+            watches.push(None);
+            continue;
+        }
+        let file = match process.files.lock().get(fd as u64) {
+            Ok(file) => file,
+            Err(error) => return -error,
+        };
+        watches.push(Some(Watch {
+            file: Some(file),
+            events,
+            accept,
+        }));
+    }
+    let timeout = timeout_ms.and_then(|ms| u64::try_from(ms).ok());
+    let ready = match wait_ready(user, &watches, timeout) {
+        Ok(ready) => ready,
+        Err(error) => return -error,
+    };
+    let mut total = 0;
+    for set in 0..3 {
+        let mut result = vec![0u8; bits[set].len()];
+        for (fd, events) in ready.iter().enumerate() {
+            if wants(set, fd) && events & ACCEPT[set] != 0 {
+                result[fd / 8] |= 1 << (fd % 8);
+                total += 1;
+            }
+        }
+        if sets[set] != 0 && !user.copy_to_user(sets[set], &result) {
+            return -EFAULT;
+        }
+    }
+    total
 }
 
 /// Console descriptor check for terminal ioctls.

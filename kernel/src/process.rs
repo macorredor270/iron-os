@@ -1256,6 +1256,14 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
         log_number(number, false);
         log("\n");
     }
+    let caller_mask = match temporary_mask(context, sys, args) {
+        Ok(None) => None,
+        Ok(Some(mask)) => Some(core::mem::replace(
+            &mut context.process.signals.blocked,
+            mask,
+        )),
+        Err(error) => return complete_syscall(context, regs, sys, args, -error),
+    };
     context.signal_view = Some((
         context.process.pid,
         context.process.signals.blocked,
@@ -1266,9 +1274,66 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
     context.process = process;
     context.signal_view = None;
     match outcome {
-        Outcome::Return(value) => complete_syscall(context, regs, sys, args, value),
+        Outcome::Return(value) => {
+            let Some(caller_mask) = caller_mask else {
+                return complete_syscall(context, regs, sys, args, value);
+            };
+            if value != -linux::EINTR {
+                context.process.signals.blocked = caller_mask;
+                return complete_syscall(context, regs, sys, args, value);
+            }
+            // The handler runs under the temporary mask; its return restores
+            // the caller's own.
+            let frames = context.signal_frames.len();
+            let result = complete_syscall(context, regs, sys, args, value);
+            if context.signal_frames.len() > frames {
+                if let Some(frame) = context.signal_frames.last_mut() {
+                    frame.blocked_mask = caller_mask;
+                }
+            } else {
+                context.process.signals.blocked = caller_mask;
+            }
+            result
+        }
         Outcome::Exit(code) => finish(code, (code & 0xff) << 8),
     }
+}
+
+/// The signal mask that `ppoll`, `pselect6` and `epoll_pwait` install while
+/// they wait, if the caller gave one.
+fn temporary_mask(context: &mut Context, sys: Sys, args: [u64; 6]) -> Result<Option<u64>, i64> {
+    const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+    let (address, size) = match sys {
+        Sys::Ppoll | Sys::PpollTime64 => (args[3], args[4]),
+        Sys::EpollPwait => (args[4], args[5]),
+        // The sixth argument points to an (address, size) pair of longs.
+        Sys::Pselect6 | Sys::Pselect6Time64 if args[5] != 0 => {
+            let word = context.word();
+            let mut raw = [0u8; 16];
+            if !context.copy_from_user(args[5], &mut raw[..word * 2]) {
+                return Err(linux::EFAULT);
+            }
+            let mut pair = [0u64; 2];
+            for (value, bytes) in pair.iter_mut().zip(raw.chunks_exact(word)) {
+                for (index, &byte) in bytes.iter().enumerate() {
+                    *value |= (byte as u64) << (index * 8);
+                }
+            }
+            (pair[0], pair[1])
+        }
+        _ => return Ok(None),
+    };
+    if address == 0 {
+        return Ok(None);
+    }
+    if size != 8 {
+        return Err(linux::EINVAL);
+    }
+    let mut mask = [0u8; 8];
+    if !context.copy_from_user(address, &mut mask) {
+        return Err(linux::EFAULT);
+    }
+    Ok(Some(u64::from_le_bytes(mask) & !UNBLOCKABLE))
 }
 
 /// Wakes a parent whose SIGCHLD was just queued.

@@ -369,6 +369,10 @@ pub(super) fn deliver_pending(
         if action.handler == 1 {
             continue; // SIG_IGN
         }
+        // SA_NOCLDSTOP: no SIGCHLD for a child that stopped or continued.
+        if signal == 17 && matches!(info.code, 5 | 6) && action.flags & 1 != 0 {
+            continue;
+        }
         if action.handler == 0 {
             // Linux's default-ignored signals.
             if matches!(signal, 17 | 18 | 23 | 28 | 29) {

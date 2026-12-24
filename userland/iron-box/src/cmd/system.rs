@@ -548,7 +548,16 @@ pub fn duration_ms(text: &str) -> Option<u64> {
 }
 
 pub fn pause(ms: u64) -> Result<(), i64> {
-    sys::nanosleep((ms / 1000) as i64, (ms % 1000) as i64 * 1_000_000)
+    let now = sys::clock_gettime(1)?;
+    let nanos = now.nsec as i64 + (ms % 1000) as i64 * 1_000_000;
+    let seconds = now.sec as i64 + (ms / 1000) as i64 + nanos / 1_000_000_000;
+    // Stopping and resuming the command (Ctrl-Z, `fg`) ends the call early.
+    loop {
+        match sys::clock_nanosleep(1, sys::TIMER_ABSTIME, seconds, nanos % 1_000_000_000) {
+            Err(sys::EINTR) => {}
+            done => return done,
+        }
+    }
 }
 
 pub fn sleep(a: &[&str]) -> i32 {

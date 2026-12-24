@@ -458,9 +458,8 @@ impl ProcTable {
                 entry.pending_signals |= 1u64 << 17;
                 entry.pending_info[17] = linux::SignalInfo { signal: 18, ..info };
                 tids.push(entry.thread_id);
-            } else if matches!(entry.state, ProcState::Running)
-                || (signal == 9 && matches!(entry.state, ProcState::Stopped { .. }))
-            {
+            } else {
+                // A stopped process keeps the signal pending until SIGCONT.
                 if signal != 0 {
                     if signal == 9 {
                         entry.state = ProcState::Running;
@@ -538,9 +537,8 @@ impl ProcTable {
                 entry.pending_signals |= 1u64 << 17;
                 entry.pending_info[17] = linux::SignalInfo { signal: 18, ..info };
                 tids.push(entry.thread_id);
-            } else if matches!(entry.state, ProcState::Running)
-                || (signal == 9 && matches!(entry.state, ProcState::Stopped { .. }))
-            {
+            } else {
+                // A stopped process keeps the signal pending until SIGCONT.
                 if signal == 9 {
                     entry.state = ProcState::Running;
                 }

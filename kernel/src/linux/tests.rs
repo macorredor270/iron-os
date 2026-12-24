@@ -2243,3 +2243,81 @@ fn a_passed_descriptor_keeps_its_rights_and_socket_files_need_write() {
         0
     );
 }
+
+#[test]
+fn select_reports_only_the_requested_sets() {
+    for word in [8usize, 4] {
+        let (mut user, mut p) = file_setup(word);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Pipe2, [0x40_0000, 0, 0, 0, 0, 0]),
+            0
+        );
+        let (rfd, wfd) = (3u64, 4u64);
+        let (read, write, timeout) = (0x40_0100, 0x40_0200, 0x40_0300);
+        user.poke(timeout, &[0u8; 16]);
+        let sets = [wfd + 1, read, write, 0, timeout, 0];
+        for sys in [Sys::Select, Sys::Pselect6] {
+            // Empty pipe: only the write end is ready.
+            user.poke(read, &[1 << rfd]);
+            user.poke(write, &[1 << wfd]);
+            assert_eq!(call(&mut p, &mut user, sys, sets), 1);
+            let mut set = [0u8; 1];
+            user.copy_from_user(read, &mut set);
+            assert_eq!(set, [0]);
+            user.copy_from_user(write, &mut set);
+            assert_eq!(set, [1 << wfd]);
+        }
+        // With data and no writer (HUP), the read end is readable.
+        user.poke(0x40_0400, b"x");
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Write, [wfd, 0x40_0400, 1, 0, 0, 0]),
+            1
+        );
+        user.poke(read, &[1 << rfd]);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Select, [wfd, read, 0, 0, 0, 0]),
+            1
+        );
+        // Closed descriptor, negative count, bad timeout, unmapped set.
+        user.poke(read, &[1 << 7]);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Select, [8, read, 0, 0, 0, 0]),
+            -EBADF
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Select, [u64::MAX, 0, 0, 0, 0, 0]),
+            -EINVAL
+        );
+        user.poke(timeout, &[0xff; 16]);
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Select, [0, 0, 0, 0, timeout, 0]),
+            -EINVAL
+        );
+        assert_eq!(
+            call(&mut p, &mut user, Sys::Select, [4, 0x90_0000, 0, 0, 0, 0]),
+            -EFAULT
+        );
+    }
+}
+
+#[test]
+fn termios2_matches_termios_and_adds_the_speeds() {
+    let (mut user, mut p) = file_setup(8);
+    let mut get = |request: u64| {
+        user.poke(0x40_0000, &[0xaa; 44]);
+        let result = call(
+            &mut p,
+            &mut user,
+            Sys::Ioctl,
+            [0, request, 0x40_0000, 0, 0, 0],
+        );
+        assert_eq!(result, 0);
+        let mut raw = [0u8; 44];
+        user.copy_from_user(0x40_0000, &mut raw);
+        raw
+    };
+    let (old, new) = (get(0x5401), get(0x802c_542a));
+    assert_eq!(old[..36], new[..36]);
+    assert_eq!(old[36..], [0xaa; 8]);
+    assert_eq!(new[36..40], 38_400u32.to_le_bytes());
+}

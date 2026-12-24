@@ -123,11 +123,17 @@ fn process_table_reports_stopped_and_continued_wait_events_once() {
     );
     assert_eq!(table.find_wait_event(10, 10, -1, 2), Ok(None));
 
+    // `kill %1` on a stopped job: accepted, delivered after SIGCONT.
+    let term = linux::SignalInfo::default();
+    assert!(table.signal_targets(10, 11, 15, term).is_ok());
+    assert!(table.signal_group(10, 15, term).is_ok());
+    assert!(table.is_stopped(11));
     let tids = table
         .signal_targets(10, 11, 18, linux::SignalInfo::default())
         .unwrap();
     assert_eq!(tids, alloc::vec![2]);
     assert!(!table.is_stopped(11));
+    assert!(table.has_unblocked_signals(11, 0, 0));
     assert_eq!(
         table.find_wait_event(10, 10, -1, 8),
         Ok(Some(WaitEvent::Continued { pid: 11 }))
