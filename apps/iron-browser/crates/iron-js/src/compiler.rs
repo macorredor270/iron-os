@@ -36,6 +36,20 @@ struct Scope {
     with: Option<With>,
 }
 
+impl Scope {
+    fn function() -> Self {
+        Scope {
+            names: BTreeMap::new(),
+            lets: BTreeSet::new(),
+            consts: BTreeSet::new(),
+            is_function: true,
+            is_env: false,
+            uses_arguments: false,
+            with: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct With {
     /// The variable that holds the object.
@@ -89,6 +103,8 @@ pub struct Compiler {
     slot_count: u16,
     /// Counter for compiler-generated temporaries.
     temp_counter: u16,
+    /// Compiling parameter initializers where `arguments` is already bound.
+    binds_arguments: bool,
     /// Slot holding the completion value of the script, if it has one.
     program_result: Option<u16>,
     /// Label of the loop about to be compiled (`out: for (…)`).
@@ -118,6 +134,15 @@ pub struct Compiler {
     source: Rc<str>,
 }
 
+/// A parameter, with or without a default, called `arguments`.
+fn is_arguments(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Ident(name) => name == "arguments",
+        Pattern::Default { target, .. } | Pattern::Rest(target) => is_arguments(target),
+        _ => false,
+    }
+}
+
 impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
@@ -138,6 +163,7 @@ impl Compiler {
             chains: Vec::new(),
             strict: false,
             env_layers: 0,
+            binds_arguments: false,
             let_slots: Vec::new(),
             has_fields: false,
             fields_first: false,
@@ -160,7 +186,21 @@ impl Compiler {
 
     /// The code of a direct `eval`. The global `scope` holds an object with
     /// the names it sees.
-    pub fn compile_eval(program: &Program, scope: &str) -> Result<Chunk, JsError> {
+    pub fn compile_eval(
+        program: &Program,
+        scope: &str,
+        binds_arguments: bool,
+    ) -> Result<Chunk, JsError> {
+        // Parameter initializers cannot declare over the `arguments` in scope.
+        if binds_arguments {
+            let mut vars = Compiler::new();
+            vars.scopes.push(Scope::function());
+            vars.hoist_vars(&program.body);
+            if vars.resolve_here("arguments").is_some() {
+                let message = "SyntaxError: `arguments` cannot be declared here";
+                return Err(JsError::new(String::from(message), 0, 0));
+            }
+        }
         let strict = has_use_strict(&program.body);
         Compiler::compile_in(program, BTreeMap::new(), strict, Some(scope))
     }
@@ -183,15 +223,7 @@ impl Compiler {
         compiler.imports = imports;
         compiler.source = program.source.clone();
         compiler.strict = strict;
-        compiler.scopes.push(Scope {
-            names: BTreeMap::new(),
-            lets: BTreeSet::new(),
-            consts: BTreeSet::new(),
-            is_function: true,
-            is_env: false,
-            uses_arguments: false,
-            with: None,
-        });
+        compiler.scopes.push(Scope::function());
         // Slot 0 is `this`, as in a function: at the top level of a classic
         // script it is the page's `window` (set by the host through
         // `Engine::set_global_this`).
@@ -578,6 +610,9 @@ impl Compiler {
                     "{name}:[()=>{name},$iron_v=>{name}=$iron_v],"
                 )),
             }
+        }
+        if self.binds_arguments {
+            source.push_str("'@arguments':[],");
         }
         source.push_str("})");
         let table = crate::parser::parse(&source)?;
@@ -2978,9 +3013,13 @@ impl Compiler {
         if let FunctionBody::Block(body) = &function.body {
             self.hoist_vars(body);
         }
+        let outer_binds = self.binds_arguments;
+        self.binds_arguments = self.resolve_here("arguments").is_some()
+            && (!function.is_arrow || function.params.iter().any(is_arguments));
         for (slot, pattern) in patterns {
             self.destructure(pattern, slot)?;
         }
+        self.binds_arguments = outer_binds;
 
         let outer_strict = self.strict;
         match &function.body {
