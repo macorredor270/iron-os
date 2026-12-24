@@ -1386,18 +1386,20 @@ fn a_closed_details_shows_only_its_summary() {
 #[test]
 fn text_decoration_details_and_shadow_reach_the_text() {
     let html = "<style>div { text-decoration: underline wavy red 3px; \
-                text-shadow: 1px 2px 4px blue }</style><div>a</div>";
+                text-shadow: 1px 2px 4px blue, 0 0 red }</style><div>a</div>";
     let layout = run(html, 200);
     fn first(b: &LayoutBox) -> Option<TextExtras> {
         let own = b.lines.iter().flat_map(|l| &l.fragments).next();
-        own.map(|f| f.style.extras)
+        own.map(|f| f.style.extras.clone())
             .or_else(|| b.children.iter().find_map(first))
     }
     let extras = first(layout.root.as_ref().unwrap()).unwrap();
     assert_eq!(extras.line_style, LineStyle::Wavy);
     assert_eq!(extras.thickness, 3);
     assert!(extras.line_color.is_some());
-    assert!(matches!(extras.shadow, Some((1, 2, _))));
+    let shadows = extras.shadows.unwrap();
+    assert_eq!(shadows.len(), 2);
+    assert_eq!((shadows[0].x, shadows[0].y, shadows[0].blur), (1, 2, 4));
 }
 
 #[test]
@@ -1427,7 +1429,7 @@ fn word_break_normal_does_not_undo_overflow_wrap() {
 #[test]
 fn a_gradient_takes_stops_in_pixels() {
     let html = "<style>div { background: repeating-linear-gradient(45deg, \
-                black 0 5px, white 5px 10px) }</style><div>a</div>";
+                black 0 0.3125em, white 0.3125em calc(0% + 10px)) }</style><div>a</div>";
     fn first(b: &LayoutBox) -> Option<Gradient> {
         let layers = b.style.layers.as_ref().and_then(|l| l.iter().next());
         match layers.map(|l| l.image) {
@@ -1466,4 +1468,39 @@ fn a_soft_hyphen_shows_only_where_the_line_breaks() {
     assert_eq!(cut[0].2, "abcdef-", "{cut:?}");
     assert_eq!(cut[1].2, "ghijkl", "{cut:?}");
     assert_eq!(pieces(html, 400)[0].2, "abcdefghijkl");
+}
+
+#[test]
+fn baselines_line_up_in_grid_rows_and_for_one_flex_item() {
+    for css in [
+        ".r { display: grid; grid-template-columns: 100px 100px; align-items: baseline }",
+        ".r { display: flex } .r span { align-self: baseline }",
+    ] {
+        let html = format!(
+            "<style>{css} .b {{ font-size: 48px }}</style>\
+             <div class=\"r\"><span class=\"b\">A</span><span>a</span></div>"
+        );
+        let text = pieces(&html, 400);
+        assert!(text[1].1 > text[0].1, "{css}: {text:?}");
+    }
+}
+
+#[test]
+fn small_caps_are_smaller_capitals() {
+    let html = "<div style=\"font-variant: small-caps\">Ab cd</div>";
+    let text = pieces(html, 400);
+    let shown: Vec<_> = text.iter().map(|p| p.2.as_str()).collect();
+    assert_eq!(shown, ["A", "B CD"]);
+}
+
+#[test]
+fn a_spanning_child_takes_all_columns() {
+    let html = "<style>.c { column-count: 2 } h1 { column-span: all }</style><div class=\"c\">\
+                <p>a</p><p>b</p><h1>title that is long</h1><p>c</p><p>d</p></div>";
+    let text = pieces(html, 300);
+    let at = |t: &str| text.iter().find(|p| p.2.starts_with(t)).unwrap().clone();
+    assert_eq!(at("a").1, at("b").1, "{text:?}");
+    assert!(at("title").1 > at("a").1, "{text:?}");
+    assert_eq!(at("c").1, at("d").1, "{text:?}");
+    assert!(at("c").1 > at("title").1, "{text:?}");
 }

@@ -196,13 +196,15 @@ pub enum Align {
 }
 
 /// How lines are broken and drawn under, over and behind text. All inherited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextExtras {
     /// `overflow-wrap`: 0 between words only, 1 `break-word`, 2 `anywhere`,
     /// which also counts for min-content.
     pub wrap: u8,
     /// `word-break`, on the same scale (`break-all` is 2).
     pub word_break: u8,
+    /// `font-variant: small-caps`.
+    pub small_caps: bool,
     /// `text-wrap: balance`.
     pub balance: bool,
     /// `text-decoration-color`; `None` is the text's.
@@ -212,22 +214,33 @@ pub struct TextExtras {
     pub thickness: i16,
     /// `text-underline-offset` in pixels.
     pub offset: i16,
-    /// `text-shadow`: offset and color.
-    // shortcut: the first shadow only, without its blur.
-    pub shadow: Option<(i32, i32, Color)>,
+    /// `text-shadow`, topmost first.
+    pub shadows: Option<Rc<[TextShadow]>>,
 }
 
 impl TextExtras {
     pub const NONE: Self = Self {
         wrap: 0,
         word_break: 0,
+        small_caps: false,
         balance: false,
         line_color: None,
         line_style: LineStyle::Solid,
         thickness: 0,
         offset: 0,
-        shadow: None,
+        shadows: None,
     };
+}
+
+/// Most shadows one text keeps, which bounds what painting it costs.
+pub const MAX_TEXT_SHADOWS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextShadow {
+    pub x: i32,
+    pub y: i32,
+    pub blur: i32,
+    pub color: Color,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,7 +256,6 @@ pub enum LineStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flex {
     /// `align-items: baseline`: in a row, first baselines line up.
-    // shortcut: `align-self: baseline` alone is taken as `start`.
     pub baseline: bool,
     /// `flex-direction: column | column-reverse`.
     pub column: bool,
@@ -383,6 +395,9 @@ pub struct ComputedStyle {
     pub line_clamp: u8,
     /// `column-count` and `column-width` in pixels; 0 is `auto`.
     pub columns: (u8, i32),
+    /// `column-span: all`.
+    pub column_span: bool,
+    pub column_rule: BorderSide,
     /// top, right, bottom, left.
     pub margin: [Length; 4],
     pub padding: [Length; 4],
@@ -484,6 +499,8 @@ pub struct ComputedStyle {
     /// `flex-basis` (`auto` → use `width`/`height`).
     pub basis: Length,
     pub align_self: Option<Align>,
+    /// `align-self: baseline`.
+    pub self_baseline: bool,
     pub justify_self: Option<Align>,
     /// `float: left | right` (laid out as a shrink-to-fit block).
     pub float: Option<TextAlign>,
@@ -572,6 +589,8 @@ impl ComputedStyle {
         text_extras: TextExtras::NONE,
         line_clamp: 0,
         columns: (0, 0),
+        column_span: false,
+        column_rule: BORDER_NONE,
         margin: [Length::Px(0); 4],
         padding: [Length::Px(0); 4],
         border: [BORDER_NONE; 4],
@@ -629,6 +648,7 @@ impl ComputedStyle {
         shrink: 1000,
         basis: Length::Auto,
         align_self: None,
+        self_baseline: false,
         justify_self: None,
         float: None,
         visible: true,
@@ -650,6 +670,15 @@ impl ComputedStyle {
     }
 
     /// Initial values with inherited properties taken from `parent`.
+    /// Whether this item lines its first baseline up with its siblings',
+    /// given the container's `align-items`.
+    pub fn on_baseline(&self, items: &Flex) -> bool {
+        match self.align_self {
+            Some(_) => self.self_baseline,
+            None => items.baseline,
+        }
+    }
+
     pub fn inherit_from(parent: &ComputedStyle) -> Self {
         Self {
             color: parent.color,
@@ -669,7 +698,7 @@ impl ComputedStyle {
             stroke: parent.stroke,
             text_align: parent.text_align,
             white_space: parent.white_space,
-            text_extras: parent.text_extras,
+            text_extras: parent.text_extras.clone(),
             list_style: parent.list_style,
             accent: parent.accent,
             border_collapse: parent.border_collapse,

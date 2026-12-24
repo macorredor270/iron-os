@@ -89,11 +89,11 @@ pub(crate) fn collect_urls(value: &str, urls: &mut BTreeMap<u32, String>) {
     }
 }
 
-fn parse_image(text: &str) -> Option<BackgroundImage> {
+fn parse_image(text: &str, em: i32) -> Option<BackgroundImage> {
     if text.eq_ignore_ascii_case("none") {
         return Some(BackgroundImage::None);
     }
-    if let Some(gradient) = parse_gradient(text) {
+    if let Some(gradient) = parse_gradient(text, em) {
         return Some(BackgroundImage::Gradient(gradient));
     }
     // The first of an `image-set()` will do.
@@ -259,7 +259,7 @@ fn shorthand_word(
                 *color = found;
             } else {
                 // An image that cannot be painted leaves the rest in place.
-                match parse_image(word) {
+                match parse_image(word, em) {
                     Some(found) => *image = found,
                     None if word.ends_with(')') => {}
                     None => return None,
@@ -306,7 +306,7 @@ pub(crate) fn apply_layers(style: &mut ComputedStyle, name: &str, value: &str, e
     match part {
         "-image" => {
             out.images = items
-                .map(|item| parse_image(item).unwrap_or(BackgroundImage::None))
+                .map(|item| parse_image(item, em).unwrap_or(BackgroundImage::None))
                 .collect();
         }
         "-size" => {
@@ -350,9 +350,10 @@ pub struct Gradient {
     /// Color and position (thousandths of a percent), in order.
     pub stops: [(Color, i32); MAX_STOPS],
     pub len: u8,
-    /// Which stops are in thousandths of a pixel. With any, the positions are
-    /// as written: [`Gradient::stops_along`] places them.
+    /// Which stops have a pixel part, in `offsets`. With any, the positions
+    /// are as written: [`Gradient::stops_along`] places them.
     pub px: u8,
+    pub offsets: [i16; MAX_STOPS],
     /// `repeating-*`: the stops start again after the last one.
     pub repeating: bool,
 }
@@ -371,12 +372,12 @@ impl Gradient {
         let mut placed = [None; MAX_STOPS];
         for i in 0..n {
             let at = stops[i].1;
-            placed[i] =
-                (at != UNPLACED).then(|| match self.px >> i & 1 {
-                    0 => at,
-                    _ => (i64::from(at) * 100 / i64::from(length.max(1)))
-                        .clamp(-10_000_000, 10_000_000) as i32,
-                });
+            placed[i] = (at != UNPLACED).then(|| match self.px >> i & 1 {
+                0 => at,
+                _ => (i64::from(at)
+                    + i64::from(self.offsets[i]) * 100_000 / i64::from(length.max(1)))
+                .clamp(-10_000_000, 10_000_000) as i32,
+            });
         }
         place(&mut stops[..n], &placed[..n]);
         stops
@@ -515,7 +516,7 @@ fn parse_radial(first: &str) -> Option<Shape> {
     })
 }
 
-fn parse_gradient(value: &str) -> Option<Gradient> {
+fn parse_gradient(value: &str, em: i32) -> Option<Gradient> {
     let lower = value.trim().to_ascii_lowercase();
     let lower = lower.strip_prefix("-webkit-").unwrap_or(&lower);
     let (repeating, text) = match lower.strip_prefix("repeating-") {
@@ -543,6 +544,7 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     };
     let mut colors: Vec<(Color, Option<i32>)> = Vec::new();
     let mut px = 0u8;
+    let mut offsets = [0i16; MAX_STOPS];
     for arg in args.iter().skip(usize::from(shape.is_some() || space)) {
         let words = words(arg);
         let Some(color) = parse_color(words.first()?) else {
@@ -553,21 +555,30 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
             colors.push((color, None));
         }
         for position in &words[1..] {
-            let position = match parse_number(position)? {
-                (n, "%") => n,
-                (0, _) => 0,
-                (n, "px") if conic.is_none() => {
-                    if colors.len() < MAX_STOPS {
-                        px |= 1 << colors.len();
-                    }
-                    n
+            let length = conic
+                .is_none()
+                .then(|| parse_length(position, em, false))
+                .flatten();
+            let position = match (length, parse_number(position)) {
+                (Some(Length::Percent(p)), _) => Some((p, 0)),
+                (Some(Length::Px(n)), _) => Some((0, n)),
+                (Some(Length::Calc(n, p, ..)), _) => Some((p, n)),
+                (_, Some((n, "%"))) => Some((n, 0)),
+                (_, Some((0, _))) => Some((0, 0)),
+                (_, Some((n, "deg"))) if conic.is_some() => {
+                    Some(((i64::from(n) * 100 / 360) as i32, 0))
                 }
-                (n, "deg") if conic.is_some() => (i64::from(n) * 100 / 360) as i32,
-                (n, "turn") if conic.is_some() => n.saturating_mul(100),
-                // shortcut: other units along the line are not resolved.
-                _ => return None,
+                (_, Some((n, "turn"))) if conic.is_some() => Some((n.saturating_mul(100), 0)),
+                // Anything else is left for its neighbours to place.
+                _ => None,
             };
-            colors.push((color, Some(position)));
+            if let Some((_, n)) = position.filter(|p| p.1 != 0)
+                && colors.len() < MAX_STOPS
+            {
+                px |= 1 << colors.len();
+                offsets[colors.len()] = n.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+            }
+            colors.push((color, position.map(|p| p.0)));
         }
     }
     colors.truncate(MAX_STOPS);
@@ -602,6 +613,7 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
         stops,
         len: n as u8,
         px,
+        offsets,
         repeating,
     })
 }

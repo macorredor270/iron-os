@@ -14,7 +14,8 @@ use crate::grid::{
 };
 use crate::style::{
     Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, LineStyle,
-    ListStyle, ObjectFit, Position, SvgPaint, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    ListStyle, MAX_TEXT_SHADOWS, ObjectFit, Position, SvgPaint, TextAlign, TextShadow,
+    TextTransform, VerticalAlign, WhiteSpace,
 };
 use crate::syntax::{bracketed, call, find_top, split_outside, string, words};
 use crate::values::{Length, parse_length, parse_number, parse_size, round_milli};
@@ -240,18 +241,27 @@ fn line_style(word: &str) -> Option<LineStyle> {
     })
 }
 
-/// The first shadow of `text-shadow`: `x y [blur] [color]`, in any order of
-/// color and lengths.
-fn text_shadow(value: &str, em: i32, text: Color) -> Option<(i32, i32, Color)> {
-    let first = *split_outside(value, |c| c == ',').first()?;
-    let (mut at, mut color) = (Vec::new(), text);
-    for word in words(first) {
-        match parse_color(word) {
-            Some(c) => color = c,
-            None => at.push(parse_length(word, em, false)?.resolve(0)?),
+/// `text-shadow`: `x y [blur] [color]`, comma separated, each in any order of
+/// color and lengths. `None` for `none` and what is not understood.
+fn text_shadows(value: &str, em: i32, text: Color) -> Option<Rc<[TextShadow]>> {
+    let one = |item: &str| {
+        let (mut at, mut color) = (Vec::new(), text);
+        for word in words(item) {
+            match parse_color(word) {
+                Some(c) => color = c,
+                None => at.push(parse_length(word, em, false)?.resolve(0)?),
+            }
         }
-    }
-    Some((*at.first()?, *at.get(1)?, color))
+        Some(TextShadow {
+            x: *at.first()?,
+            y: *at.get(1)?,
+            blur: at.get(2).copied().unwrap_or(0).max(0),
+            color,
+        })
+    };
+    let list = split_outside(value, |c| c == ',').into_iter();
+    let list: Option<Vec<TextShadow>> = list.take(MAX_TEXT_SHADOWS).map(one).collect();
+    list.map(Into::into)
 }
 
 /// `None` for `auto`, the container's choice.
@@ -606,6 +616,8 @@ pub(crate) const KNOWN: &[&str] = &[
     "color-scheme",
     "column-count",
     "column-gap",
+    "column-rule",
+    "column-span",
     "column-width",
     "columns",
     "container",
@@ -630,6 +642,8 @@ pub(crate) const KNOWN: &[&str] = &[
     "font-family",
     "font-size",
     "font-style",
+    "font-variant",
+    "font-variant-caps",
     "font-weight",
     "gap",
     "grid",
@@ -1026,7 +1040,7 @@ fn set(
                 _ => style.text_extras.thickness = px16(px),
             }
         }
-        "text-shadow" => style.text_extras.shadow = text_shadow(lower, em, style.color),
+        "text-shadow" => style.text_extras.shadows = text_shadows(lower, em, style.color),
         "overflow-wrap" | "word-wrap" => {
             style.text_extras.wrap = match first {
                 "normal" => 0,
@@ -1042,6 +1056,9 @@ fn set(
                 "break-all" => 2,
                 _ => return None,
             }
+        }
+        "font-variant" | "font-variant-caps" => {
+            style.text_extras.small_caps = list.contains(&"small-caps")
         }
         "text-wrap" | "text-wrap-style" => style.text_extras.balance = list.contains(&"balance"),
         "column-count" | "column-width" | "columns" => {
@@ -1064,6 +1081,30 @@ fn set(
                 }
             }
             style.columns = found;
+        }
+        "column-span" => style.column_span = first == "all",
+        "column-rule" => {
+            let mut rule = BorderSide {
+                visible: false,
+                width: 3,
+                color: None,
+                dash: 0,
+            };
+            for &word in &list {
+                if let Some(kind) = line_style(word) {
+                    rule.visible = true;
+                    rule.dash = match kind {
+                        LineStyle::Dashed => 1,
+                        LineStyle::Dotted => 2,
+                        _ => 0,
+                    };
+                } else if let Some(color) = parse_color(word) {
+                    rule.color = Some(color);
+                } else if let Some(px) = parse_length(word, em, false).and_then(|l| l.resolve(0)) {
+                    rule.width = px.clamp(0, 100);
+                }
+            }
+            style.column_rule = rule;
         }
         "line-clamp" | "-webkit-line-clamp" => {
             style.line_clamp = match first {
@@ -1172,10 +1213,14 @@ fn set(
         "place-items" => {
             (style.flex.align, style.flex.justify_items) = (align(first)?, align(last)?)
         }
-        "align-self" => style.align_self = align_self(last)?,
+        "align-self" => {
+            style.align_self = align_self(last)?;
+            style.self_baseline = last == "baseline";
+        }
         "justify-self" => style.justify_self = align_self(last)?,
         "place-self" => {
             (style.align_self, style.justify_self) = (align_self(first)?, align_self(last)?);
+            style.self_baseline = first == "baseline";
         }
         "gap" | "grid-gap" | "row-gap" | "column-gap" | "grid-row-gap" | "grid-column-gap" => {
             let gap = |word: &str| {
@@ -1390,7 +1435,10 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "line-height" => copy!(line_height, line_factor),
         "font-weight" => copy!(bold, weight),
         "text-align" => copy!(text_align),
-        "text-decoration" | "text-decoration-line" => copy!(underline, strike, text_extras),
+        "text-decoration" | "text-decoration-line" => {
+            copy!(underline, strike);
+            style.text_extras = source.text_extras.clone();
+        }
         // shortcut: one struct, so these keywords reset all of them.
         "text-decoration-color"
         | "text-decoration-style"
@@ -1398,11 +1446,16 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         | "text-underline-offset"
         | "text-shadow"
         | "text-wrap"
-        | "text-wrap-style" => copy!(text_extras),
+        | "text-wrap-style" => style.text_extras = source.text_extras.clone(),
+        "font-variant" | "font-variant-caps" => {
+            style.text_extras.small_caps = source.text_extras.small_caps
+        }
         "overflow-wrap" | "word-wrap" => style.text_extras.wrap = source.text_extras.wrap,
         "word-break" => style.text_extras.word_break = source.text_extras.word_break,
         "line-clamp" | "-webkit-line-clamp" => copy!(line_clamp),
         "column-count" | "column-width" | "columns" => copy!(columns),
+        "column-span" => copy!(column_span),
+        "column-rule" => copy!(column_rule),
         "text-transform" => copy!(text_transform),
         "fill" => copy!(fill),
         "stroke" => copy!(stroke),
@@ -1507,9 +1560,9 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "flex-grow" => copy!(grow),
         "flex-shrink" => copy!(shrink),
         "flex-basis" => copy!(basis),
-        "align-self" => copy!(align_self),
+        "align-self" => copy!(align_self, self_baseline),
         "justify-self" => copy!(justify_self),
-        "place-self" => copy!(align_self, justify_self),
+        "place-self" => copy!(align_self, self_baseline, justify_self),
         "overflow" => copy!(clips, clips_x, scrolls),
         "overflow-x" => copy!(clips_x),
         "overflow-y" => copy!(clips, scrolls),
