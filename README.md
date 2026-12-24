@@ -52,8 +52,8 @@ The project is organized around explicit milestones and three active architectur
 - Pipes, pseudo-terminals, `poll`, `epoll`, `eventfd`, `timerfd` and futexes
 - UTF-8 terminal input/output and shell job control
 - 96 own commands, each with a Spanish and a Linux name (`ayuda` lists them)
-- Own `curl` (`traer`), SSH client (`conectar`) and signed package installer (`instalar`)
-- Unmodified Linux `bash`, `zsh`, `fish`, `curl` and OpenSSH on x86-64
+- Own `curl` (`traer`), SSH client (`conectar`) and signed package installer (`instalar`); packages survive a reboot on a mounted ext2 disk (x86-64)
+- Unmodified Linux `bash`, `zsh`, `fish`, `curl` and OpenSSH on x86-64; `bash` also on x86-32 and AArch64
 - Virtual filesystem, initramfs and live ext2/ext4 volumes
 - VirtIO, AHCI and NVMe block drivers
 - TCP, UDP, loopback, DHCP, DNS and a growing socket implementation
@@ -85,6 +85,7 @@ IRON Browser is a browser engine written from scratch in Rust. It does not use C
 - Native form controls, SVG, PNG, JPEG, GIF and WebP rendering
 - Own HTTP/HTTPS stack, DNS, URL handling and TLS 1.3/1.2
 - Own JavaScript engine: ES modules, promises, DOM bindings, timers, `fetch`/XHR, cookies and simple CORS
+- Own WebAssembly engine with SIMD, software WebGL 1 and VP9 video (no sound yet)
 
 ## Quick start
 

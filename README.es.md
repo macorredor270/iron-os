@@ -34,8 +34,8 @@ Hacia los programas ofrece una **interfaz compatible con Linux**: implementa una
 - Cargador BIOS propio → kernel; en x86 también arranca con GRUB/Multiboot2, en ARM con Device Tree.
 - Gestión de memoria con paginación, planificador expropiativo y un espacio de direcciones por proceso. Un programa que falla solo se mata a sí mismo.
 - Procesos: `fork`, `vfork`, `execve`, `wait4` (con uso de CPU, memoria y page faults), grupos de procesos, sesiones, señales con `siginfo`/`ucontext` y stacks alternativos, tuberías, `poll`/`epoll`, `eventfd`, `timerfd` y futex privados.
-- 96 comandos propios con nombre en español y de Linux (`ayuda` los lista), `curl` (`traer`), cliente SSH (`conectar`) e instalador de paquetes firmados (`instalar`) propios.
-- En x86-64 ejecuta sin modificar `bash`, `zsh`, `fish`, `curl` y OpenSSH de Linux.
+- 96 comandos propios con nombre en español y de Linux (`ayuda` los lista), `curl` (`traer`), cliente SSH (`conectar`) e instalador de paquetes firmados (`instalar`) propios; lo instalado se conserva tras reiniciar en un disco ext2 montado (x86-64).
+- En x86-64 ejecuta sin modificar `bash`, `zsh`, `fish`, `curl` y OpenSSH de Linux; `bash` también en x86-32 y AArch64.
 - Terminal: edición de línea UTF-8 con las opciones extendidas de `termios` (transformaciones de entrada/salida, control de eco, `VLNEXT` e `IXON`), control de trabajos (`Ctrl-Z`, `bg`, `fg`, `Ctrl-C`) y pseudoterminales (`/dev/ptmx`). La shell ejecuta scripts con `if`/`elif`/`else`, `while`/`until`, `for`, `case`, `break` y `continue`.
 - Archivos: sistema de archivos virtual, initramfs y montajes vivos de ext2/ext4 sobre VirtIO, AHCI o NVMe que sobreviven a reinicios (descriptores de 64 bits, checksums de metadatos, directorios indexados y replay jbd2 en ext4).
 - Red: driver VirtIO y pila IPv4 propios con interrupciones (PIC/GIC), TCP cliente y servidor (`bind`/`listen`/`accept4`), UDP, loopback 127.0.0.1 e IPv6 (loopback y global con NDP/SLAAC), DHCP, DNS, `sendmsg`/`recvmsg`, generador aleatorio ChaCha20 y reloj de tiempo real.
@@ -45,7 +45,7 @@ Hacia los programas ofrece una **interfaz compatible con Linux**: implementa una
 
 **Gráficos** — framebuffer (`/dev/fb0`), ratón (`/dev/input/mice`) y un escritorio propio, `iron-desktop`, con ventanas, terminales que ejecutan `/bin/sh` y el navegador.
 
-**IRON Browser** — motor de navegador propio: HTML, CSS (hojas externas, layout de bloque y en línea, tablas, flexbox, floats, posicionamiento, `inline-block` y esquinas redondeadas), tipografías de cada página (TTF, OTF, WOFF y la mayoría de WOFF2) y una propia suavizada (IRON Sans), controles de formulario reales, imágenes PNG, JPEG, GIF, SVG y WebP, TLS 1.3 y 1.2, HTTP y DNS. Abre webs HTTPS reales dentro de IRON OS y en Linux. Su motor JavaScript propio, `iron-js`, ejecuta los scripts de las páginas: eventos del DOM, timers, promesas, `fetch`/`XMLHttpRequest` (GET, POST, PUT, PATCH y DELETE) y módulos ES con imports enlazados.
+**IRON Browser** — motor de navegador propio: HTML, CSS (hojas externas, layout de bloque y en línea, tablas, flexbox, floats, posicionamiento, `inline-block` y esquinas redondeadas), tipografías de cada página (TTF, OTF, WOFF y la mayoría de WOFF2) y una propia suavizada (IRON Sans), controles de formulario reales, imágenes PNG, JPEG, GIF, SVG y WebP, TLS 1.3 y 1.2, HTTP y DNS. Abre webs HTTPS reales dentro de IRON OS y en Linux. Su motor JavaScript propio, `iron-js`, ejecuta los scripts de las páginas: eventos del DOM, timers, promesas, `fetch`/`XMLHttpRequest` (GET, POST, PUT, PATCH y DELETE) y módulos ES con imports enlazados. También tiene WebAssembly con SIMD, WebGL 1 por software y vídeo VP9 (aún sin sonido).
 
 Todo esto lo comprueban tests unitarios y escenarios en QEMU en las tres arquitecturas (`tools/test-all.sh`).
 
