@@ -99,14 +99,14 @@ impl Painter<'_> {
             Face::Mono => 0,
             Face::Sans => stroke,
         };
-        let thick = match extras.thickness {
+        let thick = match i32::from(extras.thickness) {
             0 => stroke,
             t => t.max(1),
         };
         let lines = [
             f.style
                 .underline
-                .then_some(f.style.ascent() + gap + extras.offset),
+                .then_some(f.style.ascent() + gap + i32::from(extras.offset)),
             // About half the height of the small letters.
             f.style.strike.then_some(f.style.ascent() * 2 / 3),
         ];
@@ -833,7 +833,9 @@ fn push_clip(list: &mut Vec<DisplayItem>, b: &LayoutBox) -> bool {
     true
 }
 
-/// The smallest rectangle holding everything the subtree of `b` paints.
+/// Most dots or dashes one line decoration takes.
+const MAX_PIECES: usize = 2048;
+
 /// One underline or line-through, as a row of rectangles.
 fn decoration(list: &mut Vec<DisplayItem>, line: Rect, color: Color, style: LineStyle) {
     let t = line.h;
@@ -854,7 +856,8 @@ fn decoration(list: &mut Vec<DisplayItem>, line: Rect, color: Color, style: Line
     };
     let right = line.x.saturating_add(line.w);
     let pieces = (line.x..right).step_by(step.max(1) as usize);
-    for (i, x) in pieces.enumerate() {
+    // A line wider than any screen stops being dotted there.
+    for (i, x) in pieces.take(MAX_PIECES).enumerate() {
         let rect = Rect {
             x,
             w: dash.min(right - x),
@@ -871,6 +874,7 @@ fn decoration(list: &mut Vec<DisplayItem>, line: Rect, color: Color, style: Line
     }
 }
 
+/// The smallest rectangle holding everything the subtree of `b` paints.
 fn ink(b: &LayoutBox) -> Rect {
     let union = |a: Rect, c: Rect| {
         let (x, y) = (a.x.min(c.x), a.y.min(c.y));

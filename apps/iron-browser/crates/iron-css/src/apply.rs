@@ -224,6 +224,11 @@ fn align(word: &str) -> Option<Align> {
     })
 }
 
+/// Small, so that every text fragment stays small.
+fn px16(px: i32) -> i16 {
+    px.clamp(i16::MIN.into(), i16::MAX.into()) as i16
+}
+
 fn line_style(word: &str) -> Option<LineStyle> {
     Some(match word {
         "solid" => LineStyle::Solid,
@@ -1006,7 +1011,7 @@ fn set(
                     .find_map(|w| line_style(w))
                     .unwrap_or(LineStyle::Solid);
                 let length = |w: &&str| parse_length(w, em, false)?.resolve(0);
-                extras.thickness = list.iter().find_map(length).unwrap_or(0);
+                extras.thickness = list.iter().find_map(length).map_or(0, px16);
             }
         }
         "text-decoration-color" => style.text_extras.line_color = parse_color(value),
@@ -1017,8 +1022,8 @@ fn set(
                 _ => parse_length(value, em, false)?.resolve(em)?,
             };
             match name {
-                "text-underline-offset" => style.text_extras.offset = px,
-                _ => style.text_extras.thickness = px,
+                "text-underline-offset" => style.text_extras.offset = px16(px),
+                _ => style.text_extras.thickness = px16(px),
             }
         }
         "text-shadow" => style.text_extras.shadow = text_shadow(lower, em, style.color),
@@ -1031,7 +1036,7 @@ fn set(
             }
         }
         "word-break" => {
-            style.text_extras.wrap = match first {
+            style.text_extras.word_break = match first {
                 "normal" | "keep-all" => 0,
                 "break-word" => 1,
                 "break-all" => 2,
@@ -1391,11 +1396,10 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         | "text-decoration-thickness"
         | "text-underline-offset"
         | "text-shadow"
-        | "overflow-wrap"
-        | "word-wrap"
-        | "word-break"
         | "text-wrap"
         | "text-wrap-style" => copy!(text_extras),
+        "overflow-wrap" | "word-wrap" => style.text_extras.wrap = source.text_extras.wrap,
+        "word-break" => style.text_extras.word_break = source.text_extras.word_break,
         "line-clamp" | "-webkit-line-clamp" => copy!(line_clamp),
         "column-count" | "column-width" | "columns" => copy!(columns),
         "text-transform" => copy!(text_transform),

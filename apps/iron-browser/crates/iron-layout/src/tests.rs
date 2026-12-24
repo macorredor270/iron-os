@@ -1406,3 +1406,15 @@ fn balanced_text_evens_out_its_lines() {
     assert_eq!(second(""), "eeee");
     assert_eq!(second("div { text-wrap: balance }"), "dddd eeee");
 }
+
+#[test]
+fn word_break_normal_does_not_undo_overflow_wrap() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    for css in [
+        "overflow-wrap: break-word; word-break: normal",
+        "word-break: normal; overflow-wrap: break-word",
+    ] {
+        let html = format!("<style>div {{ {css} }}</style><div>{long}</div>");
+        assert!(pieces(&html, 80).len() > 1, "{css}");
+    }
+}

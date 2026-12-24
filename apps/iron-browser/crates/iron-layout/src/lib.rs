@@ -1308,7 +1308,8 @@ fn column_boxes(style: &ComputedStyle, width: i32) -> Option<(i32, i32, i32)> {
     } else {
         fit.min(count.into())
     };
-    Some((n, ((width - gap * (n - 1)) / n).max(1), gap))
+    let room = width.saturating_sub(gap.saturating_mul(n - 1));
+    Some((n, (room / n).max(1), gap))
 }
 
 /// Moves what `b` holds, laid out as one column, into `count` columns `step`
@@ -1733,7 +1734,10 @@ fn layout_fresh(
         layout_flex(ctx, el, &mut lb, depth)
     } else if let Some(items) = inline_items {
         let mut laid = layout_inline(ctx, items, &style, (cx, cy), width, depth);
-        if style.text_extras.balance && (2..=6).contains(&laid.0.len()) {
+        // Text alone: trying again must not lay out boxes, floats or
+        // positioned content once per width.
+        let plain = laid.2.is_empty() && laid.3.is_empty() && laid.4.is_empty();
+        if style.text_extras.balance && plain && (2..=6).contains(&laid.0.len()) {
             // The narrowest width that keeps as many lines.
             let (mut lo, mut hi) = (width / 2, width);
             while hi - lo > 4 {

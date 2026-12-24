@@ -386,7 +386,7 @@ impl<'a> LineBuilder<'a> {
         let room = self.hi - self.lo;
         // Measuring min-content lays out in a line of no width, where only
         // `anywhere` may break.
-        let allowed = match style.extras.wrap {
+        let allowed = match style.extras.wrap.max(style.extras.word_break) {
             0 => false,
             1 => room > 1,
             _ => true,

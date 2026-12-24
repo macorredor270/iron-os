@@ -198,18 +198,20 @@ pub enum Align {
 /// How lines are broken and drawn under, over and behind text. All inherited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextExtras {
-    /// 0: between words only; 1: `overflow-wrap: break-word`; 2: `anywhere`
-    /// and `word-break: break-all`, which also count for min-content.
+    /// `overflow-wrap`: 0 between words only, 1 `break-word`, 2 `anywhere`,
+    /// which also counts for min-content.
     pub wrap: u8,
+    /// `word-break`, on the same scale (`break-all` is 2).
+    pub word_break: u8,
     /// `text-wrap: balance`.
     pub balance: bool,
     /// `text-decoration-color`; `None` is the text's.
     pub line_color: Option<Color>,
     pub line_style: LineStyle,
     /// `text-decoration-thickness` in pixels; 0 is the font's.
-    pub thickness: i32,
+    pub thickness: i16,
     /// `text-underline-offset` in pixels.
-    pub offset: i32,
+    pub offset: i16,
     /// `text-shadow`: offset and color.
     // shortcut: the first shadow only, without its blur.
     pub shadow: Option<(i32, i32, Color)>,
@@ -218,6 +220,7 @@ pub struct TextExtras {
 impl TextExtras {
     pub const NONE: Self = Self {
         wrap: 0,
+        word_break: 0,
         balance: false,
         line_color: None,
         line_style: LineStyle::Solid,
