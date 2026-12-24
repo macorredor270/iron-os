@@ -440,7 +440,8 @@ pub fn post_process(bytes: &[u8], oflag: u32) -> Vec<u8> {
     out
 }
 
-fn post_process_at(bytes: &[u8], oflag: u32, column: &mut usize) -> Vec<u8> {
+/// [`post_process`] for a terminal which tracks its own column.
+pub fn post_process_at(bytes: &[u8], oflag: u32, column: &mut usize) -> Vec<u8> {
     let post = oflag & OPOST != 0;
     let mut out = Vec::with_capacity(bytes.len() + 8);
     for &byte in bytes {

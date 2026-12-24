@@ -1616,15 +1616,16 @@ fn unix98_pty_open_unlock_termios_and_bidirectional_io() {
     assert!(user.copy_from_user(0x40_0500, &mut received));
     assert_eq!(&received, b"hello\n");
 
-    user.poke(0x40_0600, b"world\r\n");
+    // The slave's ONLCR turns the newline into CR LF.
+    user.poke(0x40_0600, b"world\n");
     assert_eq!(
         call(
             &mut process,
             &mut user,
             Sys::Write,
-            [slave as u64, 0x40_0600, 7, 0, 0, 0]
+            [slave as u64, 0x40_0600, 6, 0, 0, 0]
         ),
-        7
+        6
     );
     assert_eq!(
         call(

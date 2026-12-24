@@ -29,6 +29,8 @@ pub struct WindowSize {
 struct State {
     input: VecDeque<u8>,
     output: VecDeque<u8>,
+    /// Cursor column, for the ONOCR/ONLRET output transformations.
+    column: usize,
     discipline: LineDiscipline,
     termios: Termios,
     foreground_pgid: u32,
@@ -61,6 +63,7 @@ impl Pty {
             state: SpinLock::new(State {
                 input: VecDeque::new(),
                 output: VecDeque::new(),
+                column: 0,
                 discipline: LineDiscipline::new(),
                 termios: Termios::default_console(),
                 foreground_pgid: 0,
@@ -197,7 +200,14 @@ impl Pty {
         {
             ready |= crate::pipe::POLLIN;
         }
-        if requested & crate::pipe::POLLOUT != 0 && state.slave_handles != 0 {
+        // The same queues that make `write_master` wait.
+        let queued = if state.termios.canonical() {
+            state.output.len()
+        } else {
+            state.input.len()
+        };
+        if requested & crate::pipe::POLLOUT != 0 && state.slave_handles != 0 && queued < QUEUE_LIMIT
+        {
             ready |= crate::pipe::POLLOUT;
         }
         if state.slave_handles == 0 {
@@ -478,7 +488,11 @@ impl Pty {
             let available = QUEUE_LIMIT.saturating_sub(state.output.len());
             if available > 0 {
                 let count = available.min(bytes.len());
-                state.output.extend(bytes[..count].iter().copied());
+                // A newline may become two bytes, so the queue can pass its
+                // limit by one write; the next one waits.
+                let oflag = state.termios.oflag;
+                let post = tty::post_process_at(&bytes[..count], oflag, &mut state.column);
+                state.output.extend(post);
                 drop(state);
                 sched::wake(self.channel());
                 crate::files::wake_poll();
@@ -539,7 +553,7 @@ mod tests {
         master.set_termios(canonical, true).unwrap();
         assert_eq!(master.write_master(b"hello\n", true), Ok(6));
         assert_eq!(slave.read_slave(32, true), Ok(b"hello\n".to_vec()));
-        assert_eq!(slave.write_slave(b"world\r\n", true), Ok(7));
+        assert_eq!(slave.write_slave(b"world\n", true), Ok(6));
         assert_eq!(master.read_master(32, true), Ok(b"world\r\n".to_vec()));
         slave.close_slave();
         master.close_master();
@@ -557,6 +571,11 @@ mod tests {
         master.set_termios(settings, true).unwrap();
         assert_eq!(master.write_master(b"raw", true), Ok(3));
         assert_eq!(slave.read_slave(3, true), Ok(b"raw".to_vec()));
+        let out = crate::pipe::POLLOUT;
+        assert_eq!(master.poll_master(out), out);
+        let full = alloc::vec![b'x'; QUEUE_LIMIT];
+        assert_eq!(master.write_master(&full, true), Ok(QUEUE_LIMIT));
+        assert_eq!(master.poll_master(out), 0);
         slave.close_slave();
         master.close_master();
     }

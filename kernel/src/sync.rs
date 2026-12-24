@@ -105,6 +105,8 @@ impl<T> Drop for SpinLockGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::SpinLock;
 
     #[test]
@@ -116,6 +118,11 @@ mod tests {
             assert!(lock.try_lock().is_none());
         }
         assert_eq!(*lock.try_lock().unwrap(), 6);
-        assert!(super::preemption_allowed());
+        // The counter is global: other tests may hold their own locks now, but
+        // a leaked one never lets it reach zero.
+        assert!((0..1_000_000).any(|_| {
+            std::thread::yield_now();
+            super::preemption_allowed()
+        }));
     }
 }
