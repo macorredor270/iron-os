@@ -230,6 +230,12 @@ struct Matrix([f64; 6]);
 impl Matrix {
     const IDENTITY: Matrix = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 
+    /// How much lengths grow under it, both ways averaged.
+    fn scale(&self) -> f64 {
+        let [a, b, c, d, ..] = self.0;
+        sqrt((a * d - b * c).max(b * c - a * d))
+    }
+
     /// `self` applied after `other` (other first).
     fn then(self, next: Matrix) -> Matrix {
         let [a, b, c, d, e, f] = self.0;
@@ -363,9 +369,10 @@ fn cubic(
     p1: (f64, f64),
     p2: (f64, f64),
     p3: (f64, f64),
+    k: f64,
 ) {
     let len = dist(p0, p1) + dist(p1, p2) + dist(p2, p3);
-    let n = ((len / 2.0) as usize).clamp(4, 64);
+    let n = ((len * k / 2.0) as usize).clamp(4, 64);
     for i in 1..=n {
         let t = i as f64 / n as f64;
         let u = 1.0 - t;
@@ -392,6 +399,7 @@ fn arc(
     large: bool,
     sweep: bool,
     p1: (f64, f64),
+    k: f64,
 ) {
     let (mut rx, mut ry) = (rx.abs(), ry.abs());
     if rx == 0.0 || ry == 0.0 || p0 == p1 {
@@ -433,7 +441,7 @@ fn arc(
     } else if !sweep && delta > 0.0 {
         delta -= tau;
     }
-    let n = ((delta.abs() * (rx + ry) / 4.0) as usize).clamp(4, 96);
+    let n = ((delta.abs() * (rx + ry) * k / 4.0) as usize).clamp(4, 96);
     for i in 1..=n {
         let t = a1 + delta * i as f64 / n as f64;
         let (x, y) = (rx * cos(t), ry * sin(t));
@@ -441,7 +449,8 @@ fn arc(
     }
 }
 
-fn parse_path(d: &str) -> Subpaths {
+/// `k` is the pixels in a user unit, which sets how finely curves are cut.
+fn parse_path(d: &str, k: f64) -> Subpaths {
     let mut subs: Subpaths = Vec::new();
     let mut cur: Vec<(f64, f64)> = Vec::new();
     let (mut x, mut y) = (0.0, 0.0);
@@ -574,7 +583,7 @@ fn parse_path(d: &str) -> Subpaths {
                 if cur.is_empty() {
                     cur.push(start);
                 }
-                cubic(&mut cur, start, c1, c2, end);
+                cubic(&mut cur, start, c1, c2, end, k);
                 last_ctrl = Some((c2.0, c2.1, b'C'));
                 (x, y) = end;
             }
@@ -600,7 +609,7 @@ fn parse_path(d: &str) -> Subpaths {
                 if cur.is_empty() {
                     cur.push(start);
                 }
-                cubic(&mut cur, start, c1, c2, end);
+                cubic(&mut cur, start, c1, c2, end, k);
                 last_ctrl = Some((q.0, q.1, b'Q'));
                 (x, y) = end;
             }
@@ -618,6 +627,7 @@ fn parse_path(d: &str) -> Subpaths {
                     args[3] != 0.0,
                     args[4] != 0.0,
                     end,
+                    k,
                 );
                 (x, y) = end;
                 last_ctrl = None;
@@ -632,11 +642,11 @@ fn parse_path(d: &str) -> Subpaths {
     subs
 }
 
-fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Subpaths {
+fn ellipse(cx: f64, cy: f64, rx: f64, ry: f64, k: f64) -> Subpaths {
     if rx <= 0.0 || ry <= 0.0 {
         return Vec::new();
     }
-    let n = ((rx + ry) as usize).clamp(16, 128);
+    let n = (((rx + ry) * k) as usize).clamp(16, 128);
     let pts = (0..n)
         .map(|i| {
             let t = 2.0 * core::f64::consts::PI * i as f64 / n as f64;
@@ -1223,16 +1233,33 @@ fn stroke_polys(subs: &[(Vec<(f64, f64)>, bool)], width: f64) -> Vec<Vec<(f64, f
                 (a.0 - nx, a.1 - ny)
             ]);
         }
-        for &(x, y) in pts {
-            out.push(alloc::vec![
-                (x - hw, y - hw),
-                (x + hw, y - hw),
-                (x + hw, y + hw),
-                (x - hw, y + hw)
-            ]);
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            // A square's corners would stick out of a curve: there the
+            // join is round. At a corner or an end it stays square.
+            let inner = *closed || (i > 0 && i + 1 < n);
+            if inner && straight_on(pts[(i + n - 1) % n], (x, y), pts[(i + 1) % n]) {
+                let at = |j: u32| {
+                    let t = core::f64::consts::PI * f64::from(j) / 6.0;
+                    (x + hw * cos(t), y + hw * sin(t))
+                };
+                out.push((0..12).map(at).collect());
+            } else {
+                out.push(alloc::vec![
+                    (x - hw, y - hw),
+                    (x + hw, y - hw),
+                    (x + hw, y + hw),
+                    (x - hw, y + hw)
+                ]);
+            }
         }
     }
     out.into_iter().map(clockwise).collect()
+}
+
+/// Whether the path turns less than about 25 degrees at `b`.
+fn straight_on(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    let (u, v) = ((b.0 - a.0, b.1 - a.1), (c.0 - b.0, c.1 - b.1));
+    u.0 * v.0 + u.1 * v.1 > 0.9 * dist(a, b) * dist(b, c)
 }
 
 /// `poly` in clockwise order (positive area), so overlapping pieces add up
@@ -1421,7 +1448,7 @@ impl Renderer<'_> {
                 }
                 "path" => {
                     if let Some(d) = e.attr("d") {
-                        self.draw(parse_path(d), m, &st);
+                        self.draw(parse_path(d, m.scale()), m, &st);
                     }
                 }
                 "rect" => {
@@ -1436,8 +1463,14 @@ impl Renderer<'_> {
                         &st,
                     );
                 }
-                "circle" => self.draw(ellipse(num("cx"), num("cy"), num("r"), num("r")), m, &st),
-                "ellipse" => self.draw(ellipse(num("cx"), num("cy"), num("rx"), num("ry")), m, &st),
+                "circle" => {
+                    let r = num("r");
+                    self.draw(ellipse(num("cx"), num("cy"), r, r, m.scale()), m, &st)
+                }
+                "ellipse" => {
+                    let (rx, ry) = (num("rx"), num("ry"));
+                    self.draw(ellipse(num("cx"), num("cy"), rx, ry, m.scale()), m, &st)
+                }
                 "line" => {
                     let pts = alloc::vec![(num("x1"), num("y1")), (num("x2"), num("y2"))];
                     let st = Style {
@@ -1660,6 +1693,12 @@ mod tests {
             .filter(|&(x, y)| (1..255).contains(&px(&img, x, y)[3]))
             .count();
         assert!(partial > 8, "{partial}");
+    }
+
+    #[test]
+    fn a_curve_drawn_large_is_cut_finely() {
+        assert!(ellipse(0.0, 0.0, 5.0, 5.0, 10.0)[0].0.len() >= 100);
+        assert!(parse_path("M0 0C0 5 5 10 10 10", 10.0)[0].0.len() > 60);
     }
 
     #[test]
