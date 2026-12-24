@@ -52,21 +52,22 @@ pub struct Image {
 pub struct Vector {
     source: Vec<u8>,
     natural: (usize, usize),
-    last: RefCell<Option<Rc<Image>>>,
+    /// The last size asked for and its drawing, which may be smaller.
+    last: RefCell<Option<((usize, usize), Rc<Image>)>>,
 }
 
 impl Vector {
     /// The drawing at `width`x`height` pixels, remembering the last one.
     pub fn at(&self, width: usize, height: usize) -> Option<Rc<Image>> {
         let mut last = self.last.borrow_mut();
-        if let Some(image) = last.as_ref()
-            && (image.width, image.height) == (width, height)
+        let size = (width, height);
+        if let Some((of, image)) = last.as_ref()
+            && *of == size
         {
             return Some(image.clone());
         }
-        let size = Some((width, height));
-        let image = Rc::new(svg::render(&self.source, size).ok()?);
-        *last = Some(image.clone());
+        let image = Rc::new(svg::render(&self.source, Some(size)).ok()?);
+        *last = Some((size, image.clone()));
         Some(image)
     }
 }
