@@ -350,8 +350,59 @@ pub struct Gradient {
     /// Color and position (thousandths of a percent), in order.
     pub stops: [(Color, i32); MAX_STOPS],
     pub len: u8,
+    /// Which stops are in thousandths of a pixel. With any, the positions are
+    /// as written: [`Gradient::stops_along`] places them.
+    pub px: u8,
     /// `repeating-*`: the stops start again after the last one.
     pub repeating: bool,
+}
+
+/// Where a stop without a position is stored among pixel stops.
+const UNPLACED: i32 = i32::MIN;
+
+impl Gradient {
+    /// The stops in thousandths of a percent of a line `length` pixels long.
+    pub fn stops_along(&self, length: i32) -> [(Color, i32); MAX_STOPS] {
+        let mut stops = self.stops;
+        if self.px == 0 {
+            return stops;
+        }
+        let n = usize::from(self.len);
+        let mut placed = [None; MAX_STOPS];
+        for i in 0..n {
+            let at = stops[i].1;
+            placed[i] =
+                (at != UNPLACED).then(|| match self.px >> i & 1 {
+                    0 => at,
+                    _ => (i64::from(at) * 100 / i64::from(length.max(1)))
+                        .clamp(-10_000_000, 10_000_000) as i32,
+                });
+        }
+        place(&mut stops[..n], &placed[..n]);
+        stops
+    }
+}
+
+/// Fills in the ends and the unplaced stops, never going backwards.
+fn place(stops: &mut [(Color, i32)], placed: &[Option<i32>]) {
+    let n = stops.len();
+    let at = |i: usize| match placed[i] {
+        Some(position) => Some(position),
+        None if i == 0 => Some(0),
+        None if i == n - 1 => Some(100_000),
+        None => None,
+    };
+    let mut last = i32::MIN;
+    for (i, stop) in stops.iter_mut().enumerate() {
+        let position = at(i).unwrap_or_else(|| {
+            // Spread unplaced stops up to the next placed one.
+            let gap = (i..n).position(|c| at(c).is_some()).unwrap_or(0);
+            let next = at(i + gap).unwrap_or(100_000);
+            last + (next - last) / (gap as i32 + 1)
+        });
+        last = position.max(last);
+        stop.1 = last;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +542,7 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
         parse_radial(first)
     };
     let mut colors: Vec<(Color, Option<i32>)> = Vec::new();
+    let mut px = 0u8;
     for arg in args.iter().skip(usize::from(shape.is_some() || space)) {
         let words = words(arg);
         let Some(color) = parse_color(words.first()?) else {
@@ -504,10 +556,15 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
             let position = match parse_number(position)? {
                 (n, "%") => n,
                 (0, _) => 0,
+                (n, "px") if conic.is_none() => {
+                    if colors.len() < MAX_STOPS {
+                        px |= 1 << colors.len();
+                    }
+                    n
+                }
                 (n, "deg") if conic.is_some() => (i64::from(n) * 100 / 360) as i32,
                 (n, "turn") if conic.is_some() => n.saturating_mul(100),
-                // shortcut: lengths along the line need its size; without
-                // them a pattern would be painted as a wash of colour.
+                // shortcut: other units along the line are not resolved.
                 _ => return None,
             };
             colors.push((color, Some(position)));
@@ -518,19 +575,13 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     if n < 2 {
         return None;
     }
-    colors[0].1.get_or_insert(0);
-    colors[n - 1].1.get_or_insert(100_000);
-    let mut stops = [(Color::TRANSPARENT, 0); MAX_STOPS];
-    let mut last = i32::MIN;
-    for i in 0..n {
-        let position = colors[i].1.unwrap_or_else(|| {
-            // Spread unplaced stops up to the next placed one.
-            let gap = colors[i..].iter().position(|c| c.1.is_some()).unwrap_or(0);
-            let next = colors[i + gap].1.unwrap_or(100_000);
-            last + (next - last) / (gap as i32 + 1)
-        });
-        last = position.max(last);
-        stops[i] = (colors[i].0, last);
+    let mut stops = [(Color::TRANSPARENT, UNPLACED); MAX_STOPS];
+    for (stop, color) in stops.iter_mut().zip(&colors) {
+        *stop = (color.0, color.1.unwrap_or(UNPLACED));
+    }
+    if px == 0 {
+        let placed: Vec<Option<i32>> = colors.iter().map(|c| c.1).collect();
+        place(&mut stops[..n], &placed);
     }
     let default = if linear.is_some() {
         Shape::Linear(0, 1000)
@@ -550,6 +601,7 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
         shape: shape.unwrap_or(default),
         stops,
         len: n as u8,
+        px,
         repeating,
     })
 }
