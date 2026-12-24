@@ -1316,7 +1316,7 @@ impl Engine {
     }
 
     /// Spends one step of the budget.
-    fn count(&mut self) -> Result<(), Unwind> {
+    pub(crate) fn count(&mut self) -> Result<(), Unwind> {
         self.steps += 1;
         if self.steps > self.limits.max_steps {
             return Err(broken("execution step limit exceeded"));
