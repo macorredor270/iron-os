@@ -219,3 +219,18 @@ fn eval_with_arguments_and_closures_share_their_locals() {
         )
         .unwrap();
 }
+
+#[test]
+fn a_sloppy_eval_var_stays_in_its_function() {
+    Engine::new(Limits::default())
+        .eval(
+            "var x = 'global';
+             function f(p) { eval('var x = 1; function g() { return x }; var p = 2');
+                 var h = () => eval('x += 1; x'); return [x, g(), h(), x, p].join() }
+             if (f(0) !== '1,1,2,2,2') throw f(0);
+             if (x !== 'global' || typeof g !== 'undefined') throw 'leaked ' + typeof g;
+             eval('var y = 1'); (0, eval)('var z = 1');
+             if (y + z !== 2) throw 'global';",
+        )
+        .unwrap();
+}

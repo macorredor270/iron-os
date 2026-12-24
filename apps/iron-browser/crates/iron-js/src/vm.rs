@@ -554,6 +554,7 @@ impl Engine {
                 "$iron_async_close",
                 "$iron_eval",
                 "$iron_eval_in",
+                "$iron_eval_vars",
             ]
             .map(String::from),
         );
@@ -764,7 +765,8 @@ impl Engine {
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
         let stack = self.stack_base();
         let program = crate::parser::parse_from(source, stack)?;
-        let chunk = crate::compiler::Compiler::compile_eval(&program, None, false, false, stack)?;
+        let chunk =
+            crate::compiler::Compiler::compile_eval(&program, None, false, false, stack, false)?;
         self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
     }
@@ -798,17 +800,44 @@ impl Engine {
             field: has("@field"),
         };
         let program = crate::parser::parse_eval(source, context)?;
+        let strict = has("@strict") || crate::compiler::has_use_strict(&program.body);
+        let outer_vars = has("@vars") && !strict;
         let chunk = crate::compiler::Compiler::compile_eval(
             &program,
             Some(SCOPE),
-            has("@strict"),
+            strict,
             has("@arguments"),
             stack,
+            outer_vars,
         )?;
+        if has("@vars") {
+            let names = if outer_vars {
+                crate::compiler::Compiler::var_names_of(&program)
+            } else {
+                Vec::new()
+            };
+            self.eval_vars(&scope, names)
+                .map_err(|unwind| self.js_error(unwind))?;
+        }
         self.set_global_value(SCOPE, scope);
         let env = ScopeEnv::new(0, chunk.n_locals, around, &chunk.let_slots);
         self.run_in(chunk, env)
             .map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// Puts the names a function's `eval`s have added on `scope`, and adds
+    /// `names` to them.
+    fn eval_vars(&mut self, scope: &Value, names: Vec<String>) -> Result<(), Unwind> {
+        let vars = self.get_property(scope, "@vars")?;
+        let names = names.into_iter().map(|name| Value::Str(name.into()));
+        let names = Value::Object(self.heap.alloc_array(names.collect()));
+        let helper = self.global_value("$iron_eval_vars");
+        self.call_value(
+            helper,
+            Value::Undefined,
+            alloc::vec![scope.clone(), vars, names],
+        )?;
+        Ok(())
     }
 
     /// Compile an ES module to its factory function (see
