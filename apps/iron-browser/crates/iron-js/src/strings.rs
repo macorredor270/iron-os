@@ -74,6 +74,15 @@ fn sits_at(text: &Text, needle: &str, at: usize) -> bool {
     end <= text.units_len() && *text.slice_units(at, end) == *needle
 }
 
+/// The first argument as text, shared when it is one already, so that what is
+/// cached about it lasts from call to call.
+fn shared_argument(engine: &mut Engine, args: &[Value]) -> Result<Text, JsError> {
+    match args.first() {
+        Some(Value::Str(text)) => Ok(text.clone()),
+        _ => Ok(text_argument(engine, args, 0)?.into()),
+    }
+}
+
 /// The needle of `includes` and company, which cannot be a regular expression.
 fn needle(engine: &mut Engine, args: &[Value]) -> Result<String, JsError> {
     if is_regexp(engine, &argument(args, 0))? {
@@ -807,9 +816,15 @@ fn advance(
 
 /// What `exec` gives: the captures, with `index`, `input` and `groups`.
 fn result_of(engine: &mut Engine, regex: &Regex, text: &Text, found: &Match) -> Value {
-    let chars = engine.chars_of(text);
-    let mut items = vec![self::text(&chars[found.start..found.end])];
-    items.extend(captures(&chars, found));
+    let cut = |(start, end): (usize, usize)| Value::Str(text.slice_units(start, end));
+    let mut items = Vec::with_capacity(found.groups.len() + 1);
+    items.push(cut((found.start, found.end)));
+    items.extend(
+        found
+            .groups
+            .iter()
+            .map(|group| group.map_or(Value::Undefined, cut)),
+    );
     let groups = match regex.names() {
         [] => Value::Undefined,
         names => named(engine, &items[1..], names),
@@ -841,7 +856,7 @@ fn result_of(engine: &mut Engine, regex: &Regex, text: &Text, found: &Match) -> 
 }
 
 fn exec(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let text: Text = text_argument(engine, args, 0)?.into();
+    let text = shared_argument(engine, args)?;
     Ok(match advance(engine, &this, &text)? {
         Some((regex, found)) => result_of(engine, &regex, &text, &found),
         None => Value::Null,
@@ -849,7 +864,7 @@ fn exec(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn test(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let text: Text = text_argument(engine, args, 0)?.into();
+    let text = shared_argument(engine, args)?;
     Ok(Value::Bool(advance(engine, &this, &text)?.is_some()))
 }
 
@@ -871,7 +886,7 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     if !regex.is_global() {
         return exec(engine, this, args);
     }
-    let text: Text = text_argument(engine, args, 0)?.into();
+    let text = shared_argument(engine, args)?;
     let chars = engine.chars_of(&text);
     set_last_index(engine, id, &regex, 0);
     let found = matches(&regex, &chars, 0);
@@ -887,14 +902,14 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn regex_search(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (_, regex, _) = regex_of(engine, &this)?;
-    let text: Text = text_argument(engine, args, 0)?.into();
+    let text = shared_argument(engine, args)?;
     let chars = engine.chars_of(&text);
     found(regex.find_in(&chars, 0).map(|found| found.start))
 }
 
 fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (id, regex, from) = regex_of(engine, &this)?;
-    let text: Text = text_argument(engine, args, 0)?.into();
+    let text = shared_argument(engine, args)?;
     let replacement = Replacement::of(engine, args)?;
     let chars = engine.chars_of(&text);
     let all = matches(&regex, &chars, if regex.is_global() { 0 } else { from });
@@ -908,7 +923,7 @@ fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn regex_split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (_, regex, _) = regex_of(engine, &this)?;
-    let text: Text = text_argument(engine, args, 0)?.into();
+    let text = shared_argument(engine, args)?;
     let limit = limit(engine, args)?;
     let chars = engine.chars_of(&text);
     let mut parts = Vec::new();

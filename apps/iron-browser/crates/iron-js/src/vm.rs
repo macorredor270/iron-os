@@ -2112,7 +2112,11 @@ impl Engine {
         {
             return chars.clone();
         }
-        let chars: Rc<[char]> = units::units(text).collect();
+        let chars: Rc<[char]> = if text.is_ascii() {
+            text.bytes().map(char::from).collect()
+        } else {
+            units::units(text).collect()
+        };
         if text.len() > 64 {
             self.last_text = Some((text.clone(), chars.clone()));
         }
