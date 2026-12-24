@@ -52,9 +52,21 @@ pub use iron_layout::Rect;
 pub use terminal::Terminal;
 
 /// Height of a window title bar.
-pub const TITLE_H: i32 = 32;
+pub const TITLE_H: i32 = 36;
 /// Margin around the floating taskbar.
-const FLOAT: i32 = 6;
+const FLOAT: i32 = 10;
+/// How long a panel takes to open.
+const ANIM_MS: u64 = 150;
+/// How far below its place something opening starts.
+const RISE: u64 = 16;
+/// The quick settings panel, its tiles and its round buttons.
+const PANEL_W: i32 = 336;
+const PANEL_H: i32 = 344;
+const TILES: i32 = 4;
+const TILE_H: i32 = 64;
+const ROUND: i32 = 48;
+/// Width of a button of the file manager's toolbar.
+pub(crate) const TOOL_W: i32 = 40;
 /// Terminal text size, and its character cell: the fixed-width font is 0.6 em
 /// wide.
 const MONO_PX: i32 = 15;
@@ -83,8 +95,8 @@ const NOTICE_H: i32 = 40;
 /// Height of a power menu row.
 const POPUP_ROW: i32 = 40;
 /// Width of a window button in the taskbar, and of the icon in it.
-const TASK_W: i32 = 44;
-const TASK_ICON: i32 = 28;
+const TASK_W: i32 = 48;
+const TASK_ICON: i32 = 32;
 /// Distance of the colour swatches from the right edge of the list.
 const SWATCH_X: i32 = 112;
 /// Extra space above a settings heading.
@@ -212,6 +224,11 @@ pub struct Desktop {
     super_tap: bool,
     /// Milliseconds from the host, and the last browser layout while dragging.
     now: u64,
+    /// The panel is opening since then; 0 until the clock is next read.
+    anim: Option<u64>,
+    /// The window that is opening, and since when.
+    opening: Option<(u32, u64)>,
+    wallpaper: wallpaper::Cache,
     relaid: u64,
     hold: bool,
     /// Coverage of the large logo, shown on an empty desktop.
@@ -295,6 +312,9 @@ impl Desktop {
             super_held: false,
             super_tap: false,
             now: 0,
+            anim: None,
+            opening: None,
+            wallpaper: Default::default(),
             relaid: 0,
             hold: false,
             mark: logo_shape::coverage(4),
@@ -311,10 +331,17 @@ impl Desktop {
     }
 
     pub fn set_config(&mut self, config: Config) {
-        self.mask = damage::corner_mask(config.radius, config.border);
+        self.config = config;
+        self.wallpaper.1.clear();
+        self.mask = damage::corner_mask(self.config.radius, self.config.border);
         self.shadow = shadow::Shadow::new(self.config.radius);
         self.bar_mask = damage::corner_mask(self.bar_radius(), 1);
-        self.config = config;
+        for w in &mut self.windows {
+            if let Content::Browser(gui) = &mut w.content {
+                gui.set_light(self.config.light);
+                w.dirty = true;
+            }
+        }
         self.arrange();
     }
 
@@ -322,6 +349,20 @@ impl Desktop {
     /// notifications.
     pub fn tick(&mut self, ms: u64) {
         self.now = ms;
+        let next = |start: u64| match start {
+            0 => Some(ms.max(1)),
+            s if ms >= s + ANIM_MS => None,
+            s => Some(s),
+        };
+        if let Some(start) = self.anim {
+            self.damage(shadow::reach(self.popup_rect()));
+            self.anim = next(start);
+            self.damage(shadow::reach(self.popup_rect()));
+        }
+        if let Some((id, start)) = self.opening {
+            self.damage_opening(id);
+            self.opening = next(start).map(|s| (id, s));
+        }
         if self.hold && ms.saturating_sub(self.relaid) >= RELAYOUT_MS {
             (self.hold, self.relaid) = (false, ms);
             for i in self.stack() {
@@ -354,6 +395,9 @@ impl Desktop {
 
     /// Milliseconds until [`Desktop::tick`] has something to do.
     pub fn pending_ms(&self) -> Option<u64> {
+        if self.anim.is_some() || self.opening.is_some() {
+            return Some(16);
+        }
         let layout = self.hold.then(|| self.relaid + RELAYOUT_MS);
         let notice = self.notices.iter().map(|n| n.1).min();
         let next = layout.into_iter().chain(notice).min()?;
@@ -472,7 +516,7 @@ impl Desktop {
     fn bar_radius(&self) -> i32 {
         match self.config.radius {
             0 => 0,
-            r => r + 4,
+            r => r + 8,
         }
     }
 
@@ -612,6 +656,24 @@ impl Desktop {
         core::mem::take(&mut self.actions)
     }
 
+    /// Pixels still to rise for something opening since `start`, easing out.
+    fn rise(&self, start: u64) -> i32 {
+        let left = match start {
+            0 => ANIM_MS,
+            s => ANIM_MS.saturating_sub(self.now.saturating_sub(s)),
+        };
+        (RISE * left * left / (ANIM_MS * ANIM_MS)) as i32
+    }
+
+    /// Everywhere the opening window can be on its way up.
+    fn damage_opening(&mut self, id: u32) {
+        if let Some(w) = self.windows.iter().find(|w| w.id == id) {
+            let mut r = shadow::reach(w.rect);
+            r.h += RISE as i32;
+            self.damage(r);
+        }
+    }
+
     fn cascade(&mut self, w: i32, h: i32) -> Rect {
         let k = (self.opened % 6) as i32;
         self.opened += 1;
@@ -629,6 +691,7 @@ impl Desktop {
     fn add(&mut self, title: &str, rect: Rect, content: Content) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
+        self.opening = self.config.animations.then_some((id, 0));
         self.fullscreen = None;
         self.windows.push(Window {
             id,
@@ -657,6 +720,7 @@ impl Desktop {
         let mut gui = Gui::new(c.w, c.h, address, loader);
         // The hosts report when the button comes up.
         gui.releases = true;
+        gui.set_light(self.config.light);
         self.add("Navegador", rect, Content::Browser(Box::new(gui)))
     }
 
@@ -841,6 +905,10 @@ mod tests {
         d.handle(Input::MiddlePress(at.x + 5, at.y + 5), &mut Pages);
         assert_eq!(d.window_count(), 0);
         click_item(&mut d, BarItem::Exit);
+        // Past the four tiles to the first button that leaves.
+        for _ in 0..4 {
+            d.handle(Input::Key(Key::Tab), &mut Pages);
+        }
         for _ in 0..2 {
             d.handle(Input::Key(Key::Enter), &mut Pages);
         }
@@ -886,6 +954,22 @@ mod tests {
                 Action::Write(id, b"\x1b[0n".to_vec())
             ]
         );
+    }
+
+    #[test]
+    fn dock_icons_keep_clear_of_the_workspaces() {
+        let mut d = Desktop::new(1024, 768);
+        d.set_clock("10:24 UTC");
+        d.set_stats(Some(23), Some(41));
+        for _ in 0..12 {
+            d.open_terminal();
+        }
+        let items = d.bar_items();
+        for (i, a) in items.iter().enumerate() {
+            for b in &items[i + 1..] {
+                assert_eq!(damage::intersect(a.0, b.0), None, "{:?} {:?}", a.1, b.1);
+            }
+        }
     }
 
     #[test]

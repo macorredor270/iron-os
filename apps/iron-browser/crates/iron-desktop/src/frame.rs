@@ -38,7 +38,22 @@ impl Desktop {
     }
 
     /// Draws again everything inside `clip`.
+    /// Composes with the opening window still on its way up.
     pub(crate) fn compose(&mut self, clip: Rect) {
+        let moving = self.opening.and_then(|(id, start)| {
+            let i = self.windows.iter().position(|w| w.id == id)?;
+            Some((i, self.rise(start)))
+        });
+        if let Some((i, by)) = moving {
+            self.windows[i].rect.y += by;
+        }
+        self.compose_still(clip);
+        if let Some((i, by)) = moving {
+            self.windows[i].rect.y -= by;
+        }
+    }
+
+    fn compose_still(&mut self, clip: Rect) {
         let (sw, sh) = (self.width, self.height);
         let stack = self.stack();
         let focused = self.focused();
@@ -66,8 +81,9 @@ impl Desktop {
         // rounded corners. Neither background nor shadow is drawn under it.
         let r = self.config.radius;
         self.holes.clear();
-        for &i in &stack {
-            let w = self.windows[i].rect;
+        let dock = self.bars().iter().find(|b| b.2).map(|b| b.0);
+        let dock = dock.map(|rect| (rect, self.bar_radius()));
+        for (w, r) in stack.iter().map(|&i| (self.windows[i].rect, r)).chain(dock) {
             if w.w > 2 * r && w.h > 2 * r {
                 self.holes.push(Rect {
                     y: w.y + r,
@@ -83,7 +99,7 @@ impl Desktop {
         }
         let c = &mut self.frame;
         if cover.is_none() {
-            wallpaper::draw(c, clip, &theme, &self.holes);
+            wallpaper::draw(c, clip, &theme, &self.holes, &mut self.wallpaper);
             if stack.is_empty() {
                 let color = ui::blend(theme.surface, theme.text, 2);
                 Self::compose_mark(c, &self.mark, color, clip);
@@ -138,6 +154,10 @@ impl Desktop {
     /// The screen, and the rectangles that changed since the last call
     /// (empty: nothing to copy).
     pub fn frame(&mut self) -> (&Canvas, Vec<Rect>) {
+        // Anything drawn while a window moves repaints all of it.
+        if let Some((id, _)) = self.opening {
+            self.damage_opening(id);
+        }
         let screen = self.screen();
         let mut titled = false;
         for i in self.stack() {

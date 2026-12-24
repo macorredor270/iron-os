@@ -156,18 +156,17 @@ pub fn spans(holes: &[Rect], y: i32, mut from: i32, to: i32, mut f: impl FnMut(i
 }
 
 /// Coverage of pixel (`x`, `y`) of a top-left corner of radius `radius`: of the
-/// rounded box and of the area inside its `border`, 0..=255. The curve is a
-/// superellipse, which leaves the straight edges more gently than a circle.
+/// rounded box and of the area inside its `border`, 0..=255.
 pub fn coverage(radius: i32, border: i32, x: i32, y: i32) -> (u8, u8) {
     // Distances in eighths of a pixel; 4x4 samples per pixel.
     let centre = radius * 8;
     let inside = |r: i32| {
-        let cube = |v: i32| i64::from(v.max(0)).pow(3);
+        let sq = |v: i32| i64::from(v.max(0)).pow(2);
         let hits = (0..16)
             .filter(|s| {
                 let dx = centre - (x * 8 + 2 * (s % 4) + 1);
                 let dy = centre - (y * 8 + 2 * (s / 4) + 1);
-                r > 0 && cube(dx) + cube(dy) <= cube(r * 8)
+                r > 0 && sq(dx) + sq(dy) <= sq(r * 8)
             })
             .count();
         (hits * 255 / 16) as u8

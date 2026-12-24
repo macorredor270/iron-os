@@ -18,6 +18,16 @@ pub enum Choice {
     Settings,
     /// A program, by path.
     Run(String),
+    /// Dark or light, from the quick settings.
+    Theme,
+    /// Opens the workspace overview.
+    Overview,
+    /// The next kind of bar.
+    Bar,
+    /// Motion on or off.
+    Animations,
+    /// A card of the overview.
+    Workspace(usize),
     Exit,
     Reboot,
     PowerOff,
@@ -63,6 +73,14 @@ impl Popup {
         self.grid
     }
 
+    pub fn is_panel(&self) -> bool {
+        matches!(self.power.first(), Some((_, Choice::Theme)))
+    }
+
+    pub fn is_overview(&self) -> bool {
+        matches!(self.power.first(), Some((_, Choice::Workspace(_))))
+    }
+
     pub fn filter(&self) -> &str {
         &self.filter
     }
@@ -99,7 +117,8 @@ impl Popup {
             None => self.matches().nth(self.selected)?.1.clone(),
             Some(i) => self.power.get(i)?.1.clone(),
         };
-        if self.selected >= count && !self.asking {
+        let leaves = matches!(choice, Choice::Exit | Choice::Reboot | Choice::PowerOff);
+        if leaves && !self.asking {
             self.asking = true;
             return None;
         }

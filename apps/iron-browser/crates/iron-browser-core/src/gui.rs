@@ -247,6 +247,14 @@ impl Gui {
         gui
     }
 
+    /// The theme of the desktop around the window, for the bars and pages of
+    /// the browser. `iron://ajustes` can still change it afterwards.
+    pub fn set_light(&mut self, light: bool) {
+        use crate::tabs::Theme;
+        let theme = if light { Theme::Light } else { Theme::Dark };
+        self.browser.places.borrow_mut().settings.theme = theme;
+    }
+
     pub fn size(&self) -> (i32, i32) {
         (self.width, self.height)
     }

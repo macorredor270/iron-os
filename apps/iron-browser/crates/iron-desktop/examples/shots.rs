@@ -210,6 +210,9 @@ fn timings(w: i32, h: i32) {
     d.open_browser("/inicio.html", &mut Fake);
     terminal(&mut d);
     let id = 2;
+    // Past the opening motion, so the desktop is at rest.
+    d.tick(1000);
+    d.tick(2000);
     d.frame();
     cost(&mut d, "full redraw", 100, |d, _| d.invalidate());
     cost(&mut d, "pointer move", 2000, |d, i| {
@@ -281,6 +284,19 @@ fn main() {
             save(&mut d, &format!("t-{theme}-ventanas"));
             chord(&mut d, 'd');
             save(&mut d, &format!("t-{theme}-lanzador"));
+            // Quick settings and overview, past their opening motion.
+            chord(&mut d, 'd');
+            for (name, x) in [("panel", w - 36), ("escritorios", w - 440)] {
+                d.handle(Input::Press(x, h - 36), &mut Fake);
+                d.handle(Input::Release(8, 8), &mut Fake);
+                d.tick(1000);
+                d.tick(2000);
+                save(&mut d, &format!("t-{theme}-{name}"));
+                d.handle(Input::Press(8, 8), &mut Fake);
+                d.handle(Input::Release(8, 8), &mut Fake);
+            }
+            chord(&mut d, ',');
+            save(&mut d, &format!("t-{theme}-ajustes"));
         }
 
         let mut d = desktop(w, h, "ambas");

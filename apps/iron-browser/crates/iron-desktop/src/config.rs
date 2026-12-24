@@ -78,6 +78,8 @@ pub struct Config {
     pub waybar_on: bool,
     pub tiling: bool,
     pub gap: i32,
+    /// Panels and windows move into place.
+    pub animations: bool,
     pub radius: i32,
     pub border: i32,
     /// Width of the master column, percent.
@@ -85,6 +87,8 @@ pub struct Config {
     pub taskbar: Bar,
     pub waybar: Bar,
     pub theme: Theme,
+    /// `theme = light` was asked for.
+    pub light: bool,
     /// Control byte that starts an `After` shortcut.
     pub leader: u8,
     /// Folder of programs the launcher lists.
@@ -154,15 +158,16 @@ impl Default for Config {
             taskbar_on: true,
             waybar_on: false,
             tiling: true,
-            gap: 12,
-            radius: 14,
+            gap: 16,
+            animations: true,
+            radius: 12,
             border: 1,
             master: 50,
             taskbar: Bar {
                 top: false,
-                height: 44,
-                left: alloc::vec![Menu, Windows],
-                center: Vec::new(),
+                height: 52,
+                left: alloc::vec![Menu],
+                center: alloc::vec![Windows],
                 right: alloc::vec![Workspaces, Cpu, Memory, Clock, Power],
             },
             waybar: Bar {
@@ -173,6 +178,7 @@ impl Default for Config {
                 right: alloc::vec![Cpu, Memory, Network, Power],
             },
             theme: Theme::dark(),
+            light: false,
             leader: 1, // ctrl-a
             keys,
             launcher_dir: String::from("/bin"),
@@ -406,6 +412,7 @@ impl Config {
         // The palette goes first, so a written colour wins wherever it is.
         if get(text, "tema", "theme") == Some("light") {
             c.theme = Theme::light();
+            c.light = true;
         }
         let mut section = "";
         for line in text.lines() {
@@ -438,6 +445,7 @@ impl Config {
                     (self.taskbar_on, self.waybar_on) = (t, w);
                 }
             }
+            ("escritorio", "animaciones") => self.animations = value != "no",
             ("escritorio", "modo") => match value {
                 "mosaico" => self.tiling = true,
                 "flotante" => self.tiling = false,

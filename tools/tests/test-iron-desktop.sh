@@ -93,7 +93,7 @@ run_case() {
         sleep 8
         monitor "$sock" "screendump $dir/desktop.ppm"
         alive "$dir" "boot"
-        # IRON button of the floating taskbar (y 718..762), then "Terminal" in
+        # IRON button of the floating taskbar (y 706..758), then "Terminal" in
         # the launcher grid (cells 112 wide from x 232, y 282..390).
         pointer_to "$sock" 60 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
@@ -140,7 +140,7 @@ run_case() {
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
         # Power menu: "Salir a la consola", then confirm.
-        monitor "$sock" "sendkey ret" "sendkey ret"
+        monitor "$sock" "sendkey tab" "sendkey tab" "sendkey tab" "sendkey tab" "sendkey ret" "sendkey ret"
         sleep 4
         monitor "$sock" "screendump $dir/after.ppm"
         monitor "$sock" "quit"

@@ -37,6 +37,20 @@ const ROWS: &[(&str, &str, Kind, &str, &str)] = &[
         "8",
         "Radio de las esquinas",
     ),
+    (
+        "escritorio",
+        "animaciones",
+        Kind::Choice(&["si", "no"]),
+        "si",
+        "Animaciones",
+    ),
+    (
+        "tema",
+        "theme",
+        Kind::Choice(&["dark", "light"]),
+        "dark",
+        "Tema claro",
+    ),
     ("tema", "fondo", Kind::Text, "#0F1115", "Fondo"),
     ("tema", "degradado", Kind::Text, "#1D2233", "Degradado"),
     ("tema", "superficie", Kind::Text, "#171A21", "Superficie"),
@@ -82,7 +96,12 @@ const ROWS: &[(&str, &str, Kind, &str, &str)] = &[
 pub const HEADINGS: usize = GROUPS.len();
 
 /// First row of each group.
-const GROUPS: [(usize, &str); 4] = [(0, "Barra"), (1, "Ventanas"), (3, "Colores"), (9, "Atajos")];
+const GROUPS: [(usize, &str); 4] = [
+    (0, "Barra"),
+    (1, "Ventanas"),
+    (4, "Colores"),
+    (11, "Atajos"),
+];
 
 /// What the list shows: a heading or the row with that index.
 fn layout() -> impl Iterator<Item = Result<usize, &'static str>> {
@@ -205,9 +224,13 @@ impl Settings {
     }
 
     /// A click selects; on the selected line it acts like Enter.
-    pub fn click(&mut self, line: usize, text: &str) -> Option<String> {
+    pub fn click(&mut self, line: usize, step: Option<char>, text: &str) -> Option<String> {
         let at = self.first + line.checked_sub(HEADER)?;
         let index = layout().nth(at)?.ok()?;
+        if let (Some(c), Kind::Number(..)) = (step, ROWS[index].2) {
+            (self.selected, self.typed) = (index, None);
+            return self.key(Key::Char(c), text);
+        }
         if index == self.selected {
             return self.key(Key::Enter, text);
         }
@@ -222,23 +245,39 @@ impl Settings {
         self.first = self.first.min(at.saturating_sub(1));
         self.first = self.first.max((at + 1).saturating_sub(visible));
         let help = if self.message.is_empty() {
-            "Intro cambia · + y - en los números"
+            ""
         } else {
             &self.message
         };
         let mut out = alloc::vec![Line::new(help, Mark::Help)];
+        let theme = config::Config::parse(text).theme;
         out.extend(layout().skip(self.first).take(visible).map(|l| match l {
             Err(heading) => Line::new(heading, Mark::Heading),
             Ok(row) => {
                 let saved = Self::value(text, row);
+                let (section, key, ..) = ROWS[row];
                 let value = match &self.typed {
                     Some(typed) if row == self.selected => format!("{typed}_"),
-                    _ if ROWS[row].0 == "atajos" => shortcut(&saved),
+                    _ if section == "atajos" => shortcut(&saved),
+                    // A colour is its swatch, not its number.
+                    _ if section == "tema" => String::new(),
                     _ => saved.clone(),
                 };
-                let mark = match ROWS[row].0 {
-                    "tema" => config::parse_color(&saved).map_or(Mark::Row(None), Mark::Swatch),
-                    _ => Mark::Row(None),
+                let color = match key {
+                    "fondo" => Some(theme.background),
+                    "degradado" => Some(theme.gradient.unwrap_or(theme.background)),
+                    "superficie" => Some(theme.surface),
+                    "acento" => Some(theme.accent),
+                    "texto" => Some(theme.text),
+                    "apagado" => Some(theme.muted),
+                    _ => None,
+                };
+                let mark = match color {
+                    _ if key == "theme" => Mark::Switch(saved == "light"),
+                    _ if key == "animaciones" => Mark::Switch(saved != "no"),
+                    _ if matches!(ROWS[row].2, Kind::Number(..)) => Mark::Stepper,
+                    Some(color) => Mark::Swatch(color),
+                    None => Mark::Row(None),
                 };
                 Line {
                     value,

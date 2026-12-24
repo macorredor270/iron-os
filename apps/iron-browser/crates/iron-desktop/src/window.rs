@@ -47,7 +47,7 @@ pub(crate) fn content_rect(window: Rect, border: i32) -> Rect {
 /// The close (`from_right` 0) or minimize (1) box of a title bar.
 pub(crate) fn title_box(window: Rect, border: i32, from_right: i32) -> Rect {
     Rect {
-        x: window.x + window.w - border - (from_right + 1) * TITLE_H,
+        x: window.x + window.w - border - 4 - (from_right + 1) * TITLE_H,
         y: window.y + border,
         w: TITLE_H,
         h: TITLE_H,
@@ -257,8 +257,28 @@ impl Window {
         let theme = &cfg.theme;
         let left = cr.x + GAP_L;
         let right = cr.x + cr.w - GAP_L;
+        let grouped = |l: &Line| {
+            matches!(
+                l.mark,
+                Mark::Row(_) | Mark::Swatch(_) | Mark::Switch(_) | Mark::Stepper
+            )
+        };
+        let card = ui::blend(theme.surface, theme.text, 1);
         for (i, line) in self.list.iter().enumerate() {
             let (top, height) = self.line_box(i);
+            // Rows that follow each other share one rounded card.
+            if grouped(line) && (i == 0 || !grouped(&self.list[i - 1])) {
+                let rows = self.list[i..].iter().take_while(|l| grouped(l)).count() as i32;
+                let group = Rect {
+                    x: cr.x + GAP_M,
+                    y: cr.y + top,
+                    w: cr.w - GAP_L,
+                    h: rows * LIST_ROW,
+                };
+                if damage::intersect(group, inside).is_some() {
+                    ui::round(c, group, cfg.radius, card, card);
+                }
+            }
             // A heading sits at the bottom of its taller box.
             let row = Rect {
                 x: cr.x + GAP_M,
@@ -280,6 +300,48 @@ impl Window {
                 _ => (theme.text, false),
             };
             let mut x = left;
+            if line.mark == Mark::Toolbar {
+                let tools = [
+                    &icons::BACK,
+                    &icons::NEW_FOLDER,
+                    &icons::RENAME,
+                    &icons::TRASH,
+                ];
+                for (n, icon) in tools.into_iter().enumerate() {
+                    let at = Rect {
+                        x: row.x + n as i32 * TOOL_W,
+                        w: TOOL_W - GAP_S,
+                        ..row
+                    };
+                    ui::round(c, at, 8, card, card);
+                    let pad = (at.w - icons::SIZE) / 2;
+                    let y = at.y + (at.h - icons::SIZE) / 2;
+                    icons::draw(c, inside, icon, at.x + pad, y, theme.text);
+                }
+                let at = row.x + 4 * TOOL_W + GAP_M;
+                let prompt = ui::fit(&line.text, right - at, false);
+                ui::text(c, at, row.y, LIST_ROW, &prompt, theme.accent, false);
+                continue;
+            }
+            if line.mark == Mark::Stepper {
+                let text = ui::fit(&line.text, right - left - 112, false);
+                ui::text(c, left, row.y, LIST_ROW, &text, theme.text, false);
+                for (from_right, sign) in [(24, "+"), (88, "−")] {
+                    let at = Rect {
+                        x: right - from_right,
+                        y: row.y + (LIST_ROW - 24) / 2,
+                        w: 24,
+                        h: 24,
+                    };
+                    let fill = ui::blend(theme.surface, theme.text, 3);
+                    ui::round(c, at, 12, fill, fill);
+                    let x = at.x + (at.w - ui::width(sign, true)) / 2;
+                    ui::text(c, x, at.y, at.h, sign, theme.text, true);
+                }
+                let x = right - 44 - ui::width(&line.value, false) / 2;
+                ui::text(c, x, row.y, LIST_ROW, &line.value, theme.text, false);
+                continue;
+            }
             if let Mark::Row(Some(icon)) = line.mark {
                 let y = row.y + (LIST_ROW - icons::SIZE) / 2;
                 icons::draw(c, inside, icon, x, y, theme.accent);
@@ -290,13 +352,16 @@ impl Window {
             let value_w = ui::width(&value, false);
             let swatch_x = right - SWATCH_X;
             let room = match line.mark {
-                _ if line.value.is_empty() => right - x,
+                _ if line.value.is_empty() && !matches!(line.mark, Mark::Switch(_)) => right - x,
                 Mark::Swatch(_) => swatch_x - GAP_M - x,
+                Mark::Switch(_) => right - ui::SWITCH_W - GAP_M - x,
                 _ => right - value_w - GAP_L - x,
             };
             let text = ui::fit(&line.text, room, bold);
             ui::text(c, x, row.y, LIST_ROW, &text, color, bold);
-            if line.value.is_empty() {
+            let switch = right - ui::SWITCH_W;
+            if let Mark::Switch(on) = line.mark {
+                ui::switch(c, switch, row.y + (LIST_ROW - ui::SWITCH_H) / 2, on, theme);
                 continue;
             }
             if let Mark::Swatch(swatch) = line.mark {
@@ -330,16 +395,20 @@ impl Window {
         damage::fill(c, clip, bar, theme.surface);
         let fg = if focused { theme.text } else { theme.muted };
         if damage::intersect(bar, clip).is_some() {
-            let x = bar.x + GAP_L - GAP_S;
-            let y = bar.y + (TITLE_H - icons::SIZE) / 2;
-            let tint = if focused { theme.accent } else { theme.muted };
-            icons::draw(c, clip, self.icon(), x, y, tint);
-            let x = x + icons::SIZE + GAP_M;
-            let max = title_box(r, b, 1).x - x - GAP_M;
-            let title = ui::fit(&self.title, max, focused);
+            let side = 2 * TITLE_H + GAP_M;
+            let title = ui::fit(&self.title, r.w - 2 * side, focused);
+            let x = r.x + (r.w - ui::width(&title, focused)) / 2;
             ui::text(c, x, bar.y, TITLE_H, &title, fg, focused);
             for (i, icon) in [&icons::CLOSE, &icons::MINIMIZE].into_iter().enumerate() {
                 let at = title_box(r, b, i as i32);
+                let circle = Rect {
+                    x: at.x + (at.w - 24) / 2,
+                    y: at.y + (at.h - 24) / 2,
+                    w: 24,
+                    h: 24,
+                };
+                let fill = ui::blend(theme.surface, theme.text, if focused { 2 } else { 1 });
+                ui::round(c, circle, 12, fill, fill);
                 let pad = (TITLE_H - icons::SIZE) / 2;
                 icons::draw(c, clip, icon, at.x + pad, at.y + pad, fg);
             }

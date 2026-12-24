@@ -463,12 +463,22 @@ impl Desktop {
                     let w = &mut self.windows[i];
                     let line = w.line_at(y - c.y);
                     if let Content::Files(files) = &mut w.content {
-                        let request = line.and_then(|n| files.click(n));
+                        let tool = (x - c.x - GAP_M) / TOOL_W;
+                        let request = match line {
+                            Some(1) if x >= c.x + GAP_M => files.tool(tool as usize),
+                            _ => line.and_then(|n| files.click(n)),
+                        };
                         w.dirty = true;
                         return self.files_request(id, request, loader);
                     }
                     if let Content::Settings(s) = &mut w.content {
-                        let text = line.and_then(|n| s.click(n, &self.config_text));
+                        let from_right = c.x + c.w - GAP_L - x;
+                        let step = match from_right {
+                            0..28 => Some('+'),
+                            68..96 => Some('-'),
+                            _ => None,
+                        };
+                        let text = line.and_then(|n| s.click(n, step, &self.config_text));
                         w.dirty = true;
                         return self.save_config(text);
                     }
@@ -623,11 +633,17 @@ impl Desktop {
                         Key::Char(c) => self.shortcut(Chord::After(c), loader),
                         _ => {}
                     }
-                } else if let Some(popup) = &mut self.popup {
+                } else if self.popup.is_some() {
+                    let before = self.popup_rect();
+                    let Some(popup) = &mut self.popup else {
+                        return;
+                    };
                     if key == Key::Escape {
                         self.close_popup();
                     } else {
                         let choice = popup.key(key);
+                        // A search can shrink the panel: clear where it was.
+                        self.damage(shadow::reach(before));
                         self.chosen(choice, loader);
                     }
                 } else {
