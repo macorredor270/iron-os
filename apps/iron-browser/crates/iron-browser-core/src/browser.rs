@@ -407,11 +407,11 @@ fn folder_page(path: &str, mut entries: Vec<DirEntry>) -> String {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     let title = escape_html(&format!("Índice de {path}"));
-    let mut html = format!("<title>{title}</title><body style='margin: 8px'><h1>{title}</h1>");
+    let mut html = format!("<h1>{title}</h1>");
     if path != "/" {
         let parent = &path[..path[..path.len() - 1].rfind('/').map_or(1, |i| i + 1)];
         html.push_str(&format!(
-            "<p><a href=\"{}\">.. (carpeta superior)</a></p>",
+            "<p><a href=\"{}\">← Carpeta superior</a></p>",
             escape_html(parent)
         ));
     }
@@ -420,28 +420,31 @@ fn folder_page(path: &str, mut entries: Vec<DirEntry>) -> String {
         .filter(|e| !e.dir && looks_like_image(&e.name.to_ascii_lowercase(), &[]))
         .collect();
     if !images.is_empty() {
-        html.push_str("<p>");
+        html.push_str("<div class=images>");
         for e in images {
             let href = escape_html(&format!("{path}{}", e.name));
             let name = escape_html(&e.name);
-            html.push_str(&format!("<a href=\"{href}\"><img src=\"{href}\" height=96 alt=\"{name}\" title=\"{name}\"></a> "));
+            html.push_str(&format!(
+                "<a href=\"{href}\"><img src=\"{href}\" alt=\"\">{name}</a> "
+            ));
         }
-        html.push_str("</p>");
+        html.push_str("</div>");
     }
-    html.push_str("<ul>");
+    html.push_str("<ul class=files>");
     for e in &entries {
         let slash = if e.dir { "/" } else { "" };
         let href = escape_html(&format!("{path}{}{slash}", e.name));
         html.push_str(&format!(
-            "<li><a href=\"{href}\">{}{slash}</a></li>",
+            "<li><a href=\"{href}\">{} {}{slash}</a></li>",
+            if e.dir { "📁" } else { "📄" },
             escape_html(&e.name)
         ));
     }
     if entries.is_empty() {
         html.push_str("<li>(carpeta vacía)</li>");
     }
-    html.push_str("</ul></body>");
-    html
+    html.push_str("</ul>");
+    internal_page(&title, &html)
 }
 
 /// Whether a local file is an image: by extension, or by the signature of a

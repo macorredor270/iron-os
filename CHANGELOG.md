@@ -4,6 +4,12 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **IRON Browser: aspecto moderno.** Las páginas usan sus propias tipografías (TTF, OTF, WOFF y WOFF2, también variables; las WOFF2 que necesitan el diccionario estático de Brotli aún no). Cascada, layout y pintado reescritos: capas, transformaciones, filtros, `clip-path`, degradados, sombras, floats en un contexto común, listas, márgenes que colapsan y `color-scheme`. Shadow DOM con estilos aislados.
+- **IRON Browser: barra y páginas propias nuevas.** Barra con iconos y candado, página de inicio con buscador, estado como burbuja y carpetas con miniaturas. IRON Sans gana una variante de ancho fijo para código, símbolos, griego, cirílico y emojis propios de un color.
+- **IRON Browser: JavaScript.** Biblioteca estándar rehecha sobre prototipos reales, cadenas UTF-16, `BigInt` de cualquier tamaño, `eval` directo, workers, IndexedDB, streams y `crypto.subtle`.
+- **IRON Browser: TLS 1.2** para los servidores que no tienen 1.3.
+- **Escritorio:** la terminal usa la letra de ancho fijo suavizada en vez de la de píxeles.
+- **Kernel más pequeño.** Los programas van comprimidos dentro del kernel con un formato propio (`tools/pack.rs`, `kernel/src/pack.rs`): la imagen x86-64 pasa de 4,7 a 2,2 MB y vuelve a caber en su ventana de 4 MiB.
 - IRON Browser: los temporizadores de la página siguen el reloj real (`requestAnimationFrame` a unos 60 Hz), los navegadores duermen hasta el siguiente y el escritorio atiende sus páginas sin sondear en bucle.
 - **IRON Browser: descargas en paralelo.** Estilos, scripts, imágenes y los GET de `fetch()` bajan de seis en seis (`start_fetch`/`poll_fetch`), sin cambiar el orden de ejecución.
 - **IRON Browser: APIs web.** `web.js` sustituye las versiones mínimas de `URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `FormData`, `Blob`, `fetch`, `XMLHttpRequest`, eventos, `AbortController`, `structuredClone`, `crypto` (con entropía de la interfaz, `Loader::random`), `MessageChannel`, `TextEncoder`/`TextDecoder` e `Intl` para inglés y español.
