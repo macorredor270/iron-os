@@ -45,12 +45,25 @@ pub struct Parser {
     loops: usize,
     /// The first token of the class or object member being parsed.
     member: usize,
+    /// Where `yield` is a keyword: in a generator, or in strict code.
+    generator: bool,
+    strict: bool,
+    /// Whether `await` is an operator or a name here.
+    awaiting: Await,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Await {
+    /// The top of a script, where both are accepted.
+    TopLevel,
+    Name,
+    Keyword,
 }
 
 impl Parser {
     pub fn new(src: &str) -> Result<Parser, JsError> {
         let tokens = crate::lexer::tokenize(src)?;
-        Ok(Parser {
+        let mut parser = Parser {
             source: Rc::from(src),
             tokens,
             pos: 0,
@@ -59,6 +72,94 @@ impl Parser {
             functions: 0,
             loops: 0,
             member: 0,
+            generator: false,
+            strict: false,
+            awaiting: Await::TopLevel,
+        };
+        parser.directive(0);
+        Ok(parser)
+    }
+
+    /// `"use strict"` at token `at` makes what follows strict.
+    fn directive(&mut self, at: usize) {
+        if matches!(&self.at(at).kind, TokenKind::Str(text) if text == "use strict") {
+            self.strict = true;
+        }
+    }
+
+    /// Turns a `yield` or `await` that has just become current into a name
+    /// where the context makes it one, and back where it does not.
+    fn classify(&mut self) {
+        let Some(token) = self.tokens.get(self.pos) else {
+            return;
+        };
+        let keyword = match &token.kind {
+            TokenKind::Keyword(k @ (Keyword::Yield | Keyword::Await)) => *k,
+            TokenKind::Ident(name) if name == "yield" => Keyword::Yield,
+            TokenKind::Ident(name) if name == "await" => Keyword::Await,
+            _ => return,
+        };
+        let is_name = match keyword {
+            Keyword::Yield => !self.generator && !self.strict,
+            _ => match self.awaiting {
+                Await::Keyword => false,
+                Await::Name => true,
+                // Only where no operand can follow.
+                Await::TopLevel => matches!(
+                    &self.at(1).kind,
+                    TokenKind::Punct(
+                        Punct::Assign
+                            | Punct::Semicolon
+                            | Punct::RParen
+                            | Punct::Comma
+                            | Punct::Dot
+                            | Punct::Colon
+                            | Punct::RBracket
+                    )
+                ),
+            },
+        };
+        self.tokens[self.pos].kind = if is_name {
+            TokenKind::Ident(String::from(if keyword == Keyword::Yield {
+                "yield"
+            } else {
+                "await"
+            }))
+        } else {
+            TokenKind::Keyword(keyword)
+        };
+    }
+
+    /// Parses a function's parameters and body in its own context.
+    fn within<T>(
+        &mut self,
+        generator: bool,
+        awaiting: Await,
+        parse: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = (self.generator, self.awaiting, self.strict);
+        (self.generator, self.awaiting) = (generator, awaiting);
+        self.classify();
+        let result = parse(self);
+        (self.generator, self.awaiting, self.strict) = outer;
+        self.classify();
+        result
+    }
+
+    fn function_parts(
+        &mut self,
+        generator: bool,
+        is_async: bool,
+    ) -> Result<(Vec<Pattern>, Vec<Stmt>), JsError> {
+        let awaiting = if is_async {
+            Await::Keyword
+        } else {
+            Await::Name
+        };
+        self.within(generator, awaiting, |parser| {
+            let params = parser.parse_params()?;
+            parser.directive(1);
+            Ok((params, parser.parse_block()?))
         })
     }
 
@@ -93,6 +194,7 @@ impl Parser {
         let token = self.peek().clone();
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
+            self.classify();
         }
         token
     }
@@ -371,11 +473,86 @@ impl Parser {
                 if parser.peek().is_eof() {
                     return Err(parser.error("unterminated block"));
                 }
+                if let Some(is_async) = parser.at_using() {
+                    body.extend(parser.parse_using(is_async)?);
+                    break;
+                }
                 body.push(parser.parse_statement()?);
             }
             parser.expect_punct(Punct::RBrace)?;
             Ok(body)
         })
+    }
+
+    /// Whether `using x` or `await using x` starts here; `true` for the latter.
+    fn at_using(&self) -> Option<bool> {
+        let is_async = self.at_kw(Keyword::Await);
+        let at = usize::from(is_async);
+        let (word, name) = (&self.at(at).kind, self.at(at + 1));
+        (matches!(word, TokenKind::Ident(w) if w == "using")
+            && matches!(name.kind, TokenKind::Ident(_))
+            && !name.nl_before
+            && matches!(self.at(at + 2).kind, TokenKind::Punct(Punct::Assign)))
+        .then_some(is_async)
+    }
+
+    /// `using x = value` and the rest of its block, as a `try` that releases
+    /// what was taken through a helper of the prelude.
+    fn parse_using(&mut self, is_async: bool) -> Result<Vec<Stmt>, JsError> {
+        if is_async {
+            self.bump();
+            self.saw_await = true;
+        }
+        self.bump();
+        // One name per block: nested blocks shadow it.
+        let held = "@@held";
+        let mut decls = Vec::new();
+        loop {
+            let pattern = self.parse_binding_target()?;
+            self.expect_punct(Punct::Assign)?;
+            let value = self.parse_assignment()?;
+            decls.push(Declarator {
+                pattern,
+                init: Some(call_on(held, "use", vec![value])),
+            });
+            if !self.eat_punct(Punct::Comma) {
+                break;
+            }
+        }
+        self.eat_punct(Punct::Semicolon);
+        let mut block = vec![Stmt::Var(VarDecl {
+            kind: VarKind::Const,
+            decls,
+        })];
+        while !self.at_punct(Punct::RBrace) && !self.peek().is_eof() {
+            if let Some(nested) = self.at_using() {
+                block.push(Stmt::Block(self.parse_using(nested)?));
+                break;
+            }
+            block.push(self.parse_statement()?);
+        }
+        let done = call_on(held, "done", Vec::new());
+        Ok(vec![
+            Stmt::Var(VarDecl {
+                kind: VarKind::Const,
+                decls: vec![Declarator {
+                    pattern: Pattern::Ident(String::from(held)),
+                    init: Some(call("@@using", vec![Expr::Bool(is_async)])),
+                }],
+            }),
+            Stmt::Try {
+                block,
+                handler: Some(CatchHandler {
+                    param: Some(Pattern::Ident(String::from("@@failure"))),
+                    body: vec![Stmt::Expr(call_on(held, "fail", vec![ident("@@failure")]))],
+                }),
+                finalizer: Some(vec![Stmt::Expr(if is_async {
+                    Expr::Await(Box::new(done))
+                } else {
+                    done
+                })]),
+            },
+        ])
     }
 
     fn parse_var_statement(&mut self, kind: VarKind) -> Result<Stmt, JsError> {
@@ -945,8 +1122,7 @@ impl Parser {
         } else {
             return Err(self.error("a function declaration needs a name"));
         };
-        let params = self.parse_params()?;
-        let body = self.parse_block()?;
+        let (params, body) = self.function_parts(is_generator, is_async)?;
         Ok(Function {
             span: self.span_from(start),
             name: Some(name),
@@ -969,8 +1145,7 @@ impl Parser {
         } else {
             None
         };
-        let params = self.parse_params()?;
-        let body = self.parse_block()?;
+        let (params, body) = self.function_parts(is_generator, is_async)?;
         Ok(Function {
             span: self.span_from(start),
             name,
@@ -989,8 +1164,7 @@ impl Parser {
     ) -> Result<Function, JsError> {
         let start = self.member;
         self.functions += 1;
-        let params = self.parse_params()?;
-        let body = self.parse_block()?;
+        let (params, body) = self.function_parts(is_generator, is_async)?;
         Ok(Function {
             span: self.span_from(start),
             name: None,
@@ -1019,13 +1193,21 @@ impl Parser {
         Ok(params)
     }
 
-    fn parse_arrow_body(&mut self) -> Result<FunctionBody, JsError> {
+    fn parse_arrow_body(&mut self, is_async: bool) -> Result<FunctionBody, JsError> {
         self.functions += 1;
-        if self.at_punct(Punct::LBrace) {
-            Ok(FunctionBody::Block(self.parse_block()?))
+        let awaiting = if is_async {
+            Await::Keyword
         } else {
-            Ok(FunctionBody::Expr(Box::new(self.parse_assignment()?)))
-        }
+            self.awaiting
+        };
+        self.within(self.generator, awaiting, |parser| {
+            if parser.at_punct(Punct::LBrace) {
+                parser.directive(1);
+                Ok(FunctionBody::Block(parser.parse_block()?))
+            } else {
+                Ok(FunctionBody::Expr(Box::new(parser.parse_assignment()?)))
+            }
+        })
     }
 
     /// Recognise an arrow function at the current position, rewinding if the
@@ -1037,7 +1219,7 @@ impl Parser {
             // `x => …`
             if matches!(&self.at(1).kind, TokenKind::Punct(Punct::Arrow)) && !self.at(1).nl_before {
                 self.pos += 2;
-                let body = self.parse_arrow_body()?;
+                let body = self.parse_arrow_body(false)?;
                 return Ok(Some(Expr::Function(Box::new(Function {
                     span: self.span_from(start),
                     name: None,
@@ -1056,7 +1238,7 @@ impl Parser {
                 && !self.at(2).nl_before
             {
                 self.pos += 3;
-                let body = self.parse_arrow_body()?;
+                let body = self.parse_arrow_body(true)?;
                 return Ok(Some(Expr::Function(Box::new(Function {
                     span: self.span_from(start),
                     name: None,
@@ -1085,7 +1267,7 @@ impl Parser {
                 && !self.peek().nl_before
             {
                 self.bump();
-                let body = self.parse_arrow_body()?;
+                let body = self.parse_arrow_body(is_async)?;
                 return Ok(Some(Expr::Function(Box::new(Function {
                     span: self.span_from(start),
                     name: None,
@@ -1863,6 +2045,14 @@ pub(crate) fn namespace(index: usize) -> Expr {
     }
 }
 
+fn call_on(object: &str, method: &str, args: Vec<Expr>) -> Expr {
+    Expr::Call {
+        callee: Box::new(property(ident(object), method)),
+        args: args.into_iter().map(Argument::Expr).collect(),
+        optional: false,
+    }
+}
+
 pub(crate) fn property(object: Expr, name: &str) -> Expr {
     Expr::Member {
         object: Box::new(object),
@@ -1881,6 +2071,8 @@ fn assign(target: Expr, value: Expr) -> Stmt {
 
 pub fn parse_module(src: &str) -> Result<Module, JsError> {
     let mut parser = Parser::new(src)?;
+    (parser.strict, parser.awaiting) = (true, Await::Keyword);
+    parser.classify();
     let mut links = Links::default();
     let mut body = Vec::new();
     while !parser.peek().is_eof() {

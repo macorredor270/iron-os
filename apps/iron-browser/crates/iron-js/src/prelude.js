@@ -120,6 +120,26 @@
     return Stack;
   }
 
+  // What a `using` declaration is compiled to.
+    Object.defineProperty(global, '@@using', {
+    value: function (async) {
+      var held = new (async ? global.AsyncDisposableStack : global.DisposableStack)(), failed = false, error;
+      function after(thrown) {
+        throw failed ? new SuppressedError(thrown, error) : thrown;
+      }
+      function rethrow() { if (failed) throw error }
+      return {
+        use(value) { return held.use(value) },
+        fail(thrown) { failed = true; error = thrown },
+        done() {
+          if (async) return held.disposeAsync().then(rethrow, after);
+          try { held.dispose() } catch (thrown) { after(thrown) }
+          rethrow();
+        },
+      };
+    },
+  });
+
   // What `import()` answers without a host that loads modules.
   Object.defineProperty(global, '@@import', {
     writable: true,

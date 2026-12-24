@@ -852,3 +852,19 @@ fn iterator_helpers_and_disposal() {
         "4,6,2,true,2,1,true,1,2",
     )]);
 }
+
+#[test]
+fn contextual_words_and_using() {
+    check(&[(
+        "var await = 1, yield = 2, order = [];
+         function f(await) { function* g() { yield 3 } return await + g().next().value + yield }
+         function h() {
+             using a = { [Symbol.dispose]() { order.push('a') } };
+             using b = { [Symbol.dispose]() { order.push('b'); throw 'late' } };
+             return 'out';
+         }
+         var caught; try { h() } catch (e) { caught = e }
+         [await, f(4), order, caught].join()",
+        "1,9,b,a,late",
+    )]);
+}
