@@ -373,3 +373,18 @@ fn strict_evals_cost_no_more_than_sloppy_ones_and_keep_nothing() {
     engine.collect();
     assert!(engine.live_objects() < before + 10);
 }
+
+#[test]
+fn json_tells_the_reviver_its_source_and_follows_the_replacer_rules() {
+    assert_eq!(
+        text(
+            "var seen = []; JSON.parse('{\"a\":1.50,\"b\":[1e1]}', function (k, v, c) {
+               seen.push(c.source); if (k === 'a') this.b = [2]; return v; }); String(seen)"
+        ),
+        "1.50,,,"
+    );
+    assert_eq!(
+        text("JSON.stringify({a: 1, undefined: 2}, [undefined, new String('a')], new Number(1))"),
+        "{\n \"a\": 1\n}"
+    );
+}

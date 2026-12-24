@@ -1,6 +1,7 @@
 //! `JSON.parse` and `JSON.stringify`, with every option of the language.
 
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
@@ -82,6 +83,36 @@ impl Writer {
         }
     }
 
+    /// Writes anything that is not an object; false when it has no JSON form.
+    fn write_primitive(&mut self, engine: &Engine, value: Value) -> Result<bool, JsError> {
+        match &value {
+            Value::Undefined | Value::Tdz => Ok(false),
+            Value::BigInt(_) => Err(JsError::new(
+                "TypeError: Do not know how to serialize a BigInt",
+                0,
+                0,
+            )),
+            Value::Number(number) if !number.is_finite() => {
+                self.out.push_str("null");
+                Ok(true)
+            }
+            // A whole number needs no text of its own.
+            Value::Number(number) if *number == (*number as i64) as f64 && number.abs() < 1e15 => {
+                let _ = write!(self.out, "{}", *number as i64);
+                Ok(true)
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {
+                self.out.push_str(&value.to_js_string(engine.heap()));
+                Ok(true)
+            }
+            Value::Str(text) => {
+                write_string(text, &mut self.out);
+                Ok(true)
+            }
+            Value::Object(_) => Ok(false),
+        }
+    }
+
     /// Writes `holder[key]`; false when it has no JSON form.
     fn write(
         &mut self,
@@ -101,45 +132,21 @@ impl Writer {
             let args = vec![Value::str(key), value];
             value = engine.call_function(self.replacer.clone(), holder.clone(), args)?;
         }
-        let id = match &value {
-            Value::Undefined | Value::Tdz => return Ok(false),
-            Value::BigInt(_) => {
-                return Err(JsError::new(
-                    "TypeError: Do not know how to serialize a BigInt",
-                    0,
-                    0,
-                ));
-            }
-            Value::Number(number) if !number.is_finite() => {
-                self.out.push_str("null");
-                return Ok(true);
-            }
-            // A whole number needs no text of its own.
-            Value::Number(number) if *number == (*number as i64) as f64 && number.abs() < 1e15 => {
-                let _ = write!(self.out, "{}", *number as i64);
-                return Ok(true);
-            }
-            Value::Null | Value::Bool(_) | Value::Number(_) => {
-                self.out.push_str(&value.to_js_string(engine.heap()));
-                return Ok(true);
-            }
-            Value::Str(text) => {
-                write_string(text, &mut self.out);
-                return Ok(true);
-            }
-            Value::Object(id) => *id,
+        let Value::Object(id) = value else {
+            return self.write_primitive(engine, value);
         };
         if let Some(text) = raw_text(engine, id) {
             self.out.push_str(&text);
             return Ok(true);
         }
         if let Some(primitive) = engine.heap().primitive_of(id) {
-            // `new String('a')` and its family, whose hooks have run already.
-            match primitive {
-                Value::Str(text) => write_string(&text, &mut self.out),
-                other => self.out.push_str(&other.to_js_string(engine.heap())),
-            }
-            return Ok(true);
+            // `new String('a')` and its family: what they convert to is written.
+            let primitive = match primitive {
+                Value::Str(_) => Value::Str(engine.text_of(&value)?.into()),
+                Value::Number(_) => Value::Number(engine.number_of(&value)?),
+                other => other,
+            };
+            return self.write_primitive(engine, primitive);
         }
         let is_array = match engine.heap().get(id) {
             Some(Object::Array(_)) => !engine.heap().is_arguments(id),
@@ -243,18 +250,37 @@ fn stringify(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
     if replacer.typeof_str(engine.heap()) == "function" {
         writer.replacer = replacer;
     } else if let Value::Object(id) = replacer
-        && let Some(items) = engine.heap().array_elements(id)
+        && engine.heap().is_array_or_proxy(id)
     {
         let mut keys: Vec<String> = Vec::new();
-        for item in items {
-            let key = engine.text_of(&item)?;
-            if !keys.contains(&key) {
-                keys.push(key);
+        let length = crate::array::length_of(engine, &replacer)?.min(MAX_PROXY_LENGTH);
+        for index in 0..length {
+            let item = engine.read(&replacer, &format!("{index}"))?;
+            // Only strings and numbers, plain or wrapped, name a property.
+            let named = match &item {
+                Value::Object(id) => matches!(
+                    engine.heap().primitive_of(*id),
+                    Some(Value::Str(_) | Value::Number(_))
+                ),
+                other => matches!(other, Value::Str(_) | Value::Number(_)),
+            };
+            if named {
+                let key = engine.text_of(&item)?;
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
             }
         }
         writer.allowed = Some(keys);
     }
-    let gap = engine.primitive_of(&argument(args, 2))?;
+    let mut gap = argument(args, 2);
+    if let Value::Object(id) = gap {
+        gap = match engine.heap().primitive_of(id) {
+            Some(Value::Number(_)) => Value::Number(engine.number_of(&gap)?),
+            Some(Value::Str(_)) => Value::Str(engine.text_of(&gap)?.into()),
+            _ => Value::Undefined,
+        };
+    }
     writer.gap = match gap {
         Value::Number(count) => " ".repeat(count.clamp(0.0, 10.0) as usize),
         Value::Str(text) => text.chars().take(10).collect(),
@@ -305,6 +331,7 @@ fn raw_json(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
         text: &text,
         at: 0,
         depth: 0,
+        records: None,
     };
     parser.value(engine)?;
     if parser.at != text.len() {
@@ -331,6 +358,16 @@ struct Parser<'a> {
     text: &'a str,
     at: usize,
     depth: usize,
+    /// What was read where, kept only when there is a reviver to tell.
+    records: Option<Vec<Record<'a>>>,
+}
+
+struct Record<'a> {
+    /// The name in the object around, if it is one.
+    key: String,
+    value: Value,
+    source: &'a str,
+    members: Vec<Record<'a>>,
 }
 
 impl<'a> Parser<'a> {
@@ -480,6 +517,8 @@ impl<'a> Parser<'a> {
 
     fn value(&mut self, engine: &mut Engine) -> Res {
         self.skip_spaces();
+        let start = self.at;
+        let mark = self.records.as_ref().map_or(0, Vec::len);
         let value = match self.peek() {
             Some(b'"') => match self.string()? {
                 Cow::Borrowed(text) => Value::str(text),
@@ -505,6 +544,15 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.error()),
         };
+        if let Some(records) = &mut self.records {
+            let members = records.split_off(mark);
+            records.push(Record {
+                key: String::new(),
+                value: value.clone(),
+                source: &self.text[start..self.at],
+                members,
+            });
+        }
         self.skip_spaces();
         Ok(value)
     }
@@ -538,6 +586,9 @@ impl<'a> Parser<'a> {
                     return Err(self.error());
                 }
                 let value = self.value(engine)?;
+                if let Some(record) = self.records.as_mut().and_then(|list| list.last_mut()) {
+                    record.key = String::from(&*key);
+                }
                 engine.heap_mut().define(id, &key, value, Attr::data());
                 if self.take(b'}') {
                     break;
@@ -552,41 +603,100 @@ impl<'a> Parser<'a> {
 }
 
 /// Runs the reviver from the leaves up; `undefined` removes a member.
-fn revive(engine: &mut Engine, reviver: &Value, holder: &Value, key: &str) -> Res {
+/// `record` is what the text said here, while the value is still the parsed one.
+fn revive(
+    engine: &mut Engine,
+    reviver: &Value,
+    holder: &Value,
+    key: &str,
+    record: Option<&Record>,
+    depth: usize,
+) -> Res {
+    if depth > MAX_DEPTH {
+        return Err(JsError::new("RangeError: JSON nested too deeply", 0, 0));
+    }
     let value = engine.read(holder, key)?;
+    let record = record.filter(|record| same(&record.value, &value));
+    let context = engine.heap_mut().alloc_plain();
     if let Value::Object(id) = value {
-        for name in engine.keys_of(id)? {
-            match revive(engine, reviver, &value, &name)? {
-                Value::Undefined => {
-                    engine.heap_mut().delete_property(id, &name);
-                }
-                new => engine.heap_mut().set_property(id, &name, new),
+        let members = record.map_or(&[][..], |record| &record.members);
+        if engine.heap().is_array_or_proxy(id) {
+            let length = crate::array::length_of(engine, &value)?.min(MAX_PROXY_LENGTH);
+            for index in 0..length {
+                let name = format!("{index}");
+                let member = members.get(index);
+                revive_member(engine, reviver, id, &name, member, depth)?;
+            }
+        } else {
+            // A repeated name keeps the last one, as the object does.
+            let named: BTreeMap<&str, &Record> = members
+                .iter()
+                .map(|member| (member.key.as_str(), member))
+                .collect();
+            for name in engine.keys_of(id)? {
+                let member = named.get(name.as_str()).copied();
+                revive_member(engine, reviver, id, &name, member, depth)?;
             }
         }
+    } else if let Some(record) = record {
+        let source = Value::str(record.source);
+        engine.heap_mut().set_property(context, "source", source);
     }
     engine.call_function(
         reviver.clone(),
         holder.clone(),
-        vec![Value::str(key), value],
+        vec![Value::str(key), value, Value::Object(context)],
     )
+}
+
+fn revive_member(
+    engine: &mut Engine,
+    reviver: &Value,
+    id: ObjId,
+    name: &str,
+    record: Option<&Record>,
+    depth: usize,
+) -> Result<(), JsError> {
+    // A refusal is ignored; an exception is not.
+    match revive(engine, reviver, &Value::Object(id), name, record, depth + 1)? {
+        Value::Undefined => {
+            let done = engine.delete(id, name);
+            done.map_err(|unwind| engine.js_error(unwind))?;
+        }
+        new => {
+            crate::array::try_create_data(engine, id, name, new)?;
+        }
+    }
+    Ok(())
+}
+
+/// `SameValue`, for what a parsed value can be.
+fn same(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+        _ => left == right,
+    }
 }
 
 fn parse(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
     let text = engine.text_of(&argument(args, 0))?;
+    let reviver = argument(args, 1);
+    let revived = reviver.typeof_str(engine.heap()) == "function";
     let mut parser = Parser {
         text: &text,
         at: 0,
         depth: 0,
+        records: revived.then(Vec::new),
     };
     let value = parser.value(engine)?;
     if parser.at != text.len() {
         return Err(parser.error());
     }
-    let reviver = argument(args, 1);
-    if reviver.typeof_str(engine.heap()) != "function" {
+    if !revived {
         return Ok(value);
     }
+    let record = parser.records.and_then(|mut records| records.pop());
     let id = engine.heap_mut().alloc_plain();
     engine.heap_mut().set_property(id, "", value);
-    revive(engine, &reviver, &Value::Object(id), "")
+    revive(engine, &reviver, &Value::Object(id), "", record.as_ref(), 0)
 }
