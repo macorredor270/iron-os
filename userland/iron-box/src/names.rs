@@ -34,6 +34,16 @@ macro_rules! tool_table {
             ("tipo","file",files::file,"tipo de un archivo"), ("arbol","tree",files::tree,"árbol de carpetas"),
             ("cual","which",system::which,"ruta de un programa"),
             ("probar","test",system::test,"evalúa una condición"), ("[","[",system::test,"evalúa una condición"),
+            ("matar","kill",system::kill,"envía una señal"), ("memoria","free",system::free,"memoria libre"),
+            ("encendido","uptime",system::uptime,"tiempo encendido"), ("fecha","date",system::date,"fecha y hora (UTC)"),
+            ("dormir","sleep",system::sleep,"espera"), ("cronometrar","time",system::time,"mide una orden"),
+            ("entorno","env",system::env,"muestra o cambia el entorno"), ("verentorno","printenv",system::env,"muestra variables"),
+            ("identidad","id",system::id,"usuario y grupos"), ("quiensoy","whoami",system::whoami,"nombre de usuario"),
+            ("equipo","hostname",system::hostname,"nombre del equipo"), ("procesadores","nproc",system::nproc,"número de procesadores"),
+            ("limpiar","clear",system::clear,"limpia la pantalla"), ("restaurar","reset",system::reset,"restaura la terminal"),
+            ("terminal","tty",system::tty,"nombre de la terminal"), ("ajustarterminal","stty",system::stty,"ajustes de la terminal"),
+            ("limite","timeout",system::timeout,"ejecuta con límite de tiempo"), ("persistir","nohup",system::nohup,"ignora el cuelgue"),
+            ("calendario","cal",system::cal,"calendario del mes"), ("calcular","expr",system::expr,"evalúa una expresión"),
             ("ayuda","ayuda",system::ayuda,"esta lista"),
         }
     };

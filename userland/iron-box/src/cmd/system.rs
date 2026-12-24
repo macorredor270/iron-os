@@ -246,3 +246,741 @@ pub fn ayuda(a: &[&str]) -> i32 {
     }
     out.finish(a[0], 0)
 }
+
+const SIGNALS: [(&str, usize); 11] = [
+    ("HUP", 1),
+    ("INT", 2),
+    ("QUIT", 3),
+    ("KILL", 9),
+    ("USR1", 10),
+    ("SEGV", 11),
+    ("USR2", 12),
+    ("PIPE", 13),
+    ("TERM", 15),
+    ("CONT", 18),
+    ("STOP", 19),
+];
+
+/// `9`, `KILL` or `SIGKILL`.
+pub fn signal_number(name: &str) -> Option<usize> {
+    if let Ok(n) = name.parse() {
+        return (n <= 64).then_some(n);
+    }
+    let name = name.strip_prefix("SIG").unwrap_or(name);
+    SIGNALS.iter().find(|s| s.0 == name).map(|s| s.1)
+}
+
+pub fn kill(a: &[&str]) -> i32 {
+    let mut args = &a[1..];
+    let mut signal = 15;
+    let spec = match args {
+        ["-l", ..] => {
+            let mut out = Out::new();
+            for (name, n) in SIGNALS {
+                out.line(format!("{n:>2} {name}").as_bytes());
+            }
+            return out.finish(a[0], 0);
+        }
+        ["-s", name, rest @ ..] => {
+            args = rest;
+            Some(*name)
+        }
+        [first, rest @ ..] if first.starts_with('-') && *first != "--" => {
+            args = rest;
+            Some(&first[1..])
+        }
+        _ => None,
+    };
+    if let Some(name) = spec {
+        let Some(n) = signal_number(name) else {
+            warn(a[0], &format!("señal desconocida: {name}"));
+            return 2;
+        };
+        signal = n;
+    }
+    let args = args.strip_prefix(&["--"]).unwrap_or(args);
+    if args.is_empty() {
+        warn(a[0], "uso: kill [-señal] pid...");
+        return 2;
+    }
+    let mut status = 0;
+    for pid in args {
+        match pid.parse::<isize>() {
+            Ok(n) => {
+                if let Err(e) = sys::kill(n, signal) {
+                    status = fail(a[0], pid, e);
+                }
+            }
+            Err(_) => {
+                warn(a[0], &format!("pid no válido: {pid}"));
+                status = 2;
+            }
+        }
+    }
+    status
+}
+
+fn proc_text(cmd: &str, path: &str) -> Result<String, i32> {
+    read_all(path)
+        .map(|d| text(&d))
+        .map_err(|e| fail(cmd, path, e))
+}
+
+/// The number after `Name:` in `/proc/meminfo`, in KiB.
+pub fn meminfo(data: &str, name: &str) -> u64 {
+    data.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn free(a: &[&str]) -> i32 {
+    let o = opts!(a, "hmk");
+    let data = match proc_text(a[0], "/proc/meminfo") {
+        Ok(d) => d,
+        Err(c) => return c,
+    };
+    let show = |kib: u64| {
+        if o.has(b'h') {
+            files::human(kib * 1024)
+        } else if o.has(b'm') {
+            format!("{}", kib / 1024)
+        } else {
+            format!("{kib}")
+        }
+    };
+    let mut out = Out::new();
+    out.line(b"              total        used        free   available");
+    for (label, total, free, available) in [
+        ("Mem:", "MemTotal", "MemFree", "MemAvailable"),
+        ("Swap:", "SwapTotal", "SwapFree", "SwapFree"),
+    ] {
+        let (t, f) = (meminfo(&data, total), meminfo(&data, free));
+        let line = format!(
+            "{label:<8}{:>11} {:>11} {:>11} {:>11}",
+            show(t),
+            show(t.saturating_sub(f)),
+            show(f),
+            show(meminfo(&data, available))
+        );
+        out.line(line.as_bytes());
+    }
+    out.finish(a[0], 0)
+}
+
+pub fn uptime_seconds(cmd: &str) -> Result<u64, i32> {
+    let data = proc_text(cmd, "/proc/uptime")?;
+    let whole = data.split(['.', ' ']).next().unwrap_or("");
+    whole.parse().map_err(|_| {
+        warn(cmd, "/proc/uptime ilegible");
+        1
+    })
+}
+
+pub fn uptime(a: &[&str]) -> i32 {
+    let seconds = match uptime_seconds(a[0]) {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    let (days, hours, minutes) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
+    let mut out = Out::new();
+    let line = format!("encendido {days} días, {hours:02}:{minutes:02}");
+    out.line(line.as_bytes());
+    out.finish(a[0], 0)
+}
+
+/// (year, month 1-12, day) of a day number counted from 1970-01-01.
+pub fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+const MONTHS: [&str; 12] = [
+    "enero",
+    "febrero",
+    "marzo",
+    "abril",
+    "mayo",
+    "junio",
+    "julio",
+    "agosto",
+    "septiembre",
+    "octubre",
+    "noviembre",
+    "diciembre",
+];
+const DAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+
+/// `strftime` subset, always UTC.
+pub fn format_date(seconds: i64, format: &str) -> String {
+    let days = seconds.div_euclid(86400);
+    let rest = seconds.rem_euclid(86400);
+    let (year, month, day) = civil(days);
+    let weekday = (days + 3).rem_euclid(7) as usize;
+    let mut out = String::new();
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let piece = match chars.next() {
+            Some('Y') => format!("{year}"),
+            Some('m') => format!("{month:02}"),
+            Some('d') => format!("{day:02}"),
+            Some('e') => format!("{day:>2}"),
+            Some('H') => format!("{:02}", rest / 3600),
+            Some('M') => format!("{:02}", rest / 60 % 60),
+            Some('S') => format!("{:02}", rest % 60),
+            Some('s') => format!("{seconds}"),
+            Some('F') => format!("{year}-{month:02}-{day:02}"),
+            Some('T') => format!("{:02}:{:02}:{:02}", rest / 3600, rest / 60 % 60, rest % 60),
+            Some('j') => format!("{:03}", days - days_from_civil(year, 1, 1) + 1),
+            Some('a') => String::from(DAYS[weekday]),
+            Some('b') => MONTHS[month as usize - 1].chars().take(3).collect(),
+            Some('B') => String::from(MONTHS[month as usize - 1]),
+            Some('%') => String::from("%"),
+            Some('n') => String::from("\n"),
+            Some(other) => format!("%{other}"),
+            None => String::from("%"),
+        };
+        out.push_str(&piece);
+    }
+    out
+}
+
+fn now() -> i64 {
+    sys::clock_gettime(0).map_or(0, |t| t.sec as i64)
+}
+
+pub fn date(a: &[&str]) -> i32 {
+    let o = opts!(a, "u");
+    let format = match o.args.as_slice() {
+        [] => "%a %e %b %Y %T UTC",
+        [f] if f.starts_with('+') => &f[1..],
+        _ => {
+            warn(a[0], "solo muestra la fecha: date [-u] [+formato]");
+            return 2;
+        }
+    };
+    let mut out = Out::new();
+    out.line(format_date(now(), format).as_bytes());
+    out.finish(a[0], 0)
+}
+
+pub fn cal(a: &[&str]) -> i32 {
+    let (mut year, mut month, _) = civil(now().div_euclid(86400));
+    let numbers: Result<Vec<i64>, _> = a[1..].iter().map(|s| s.parse::<i64>()).collect();
+    match numbers.as_deref() {
+        Ok([]) => {}
+        Ok(&[m, y]) if (1..=12).contains(&m) && (1..=9999).contains(&y) => {
+            (month, year) = (m as u32, y)
+        }
+        _ => {
+            warn(a[0], "uso: cal [mes año]");
+            return 2;
+        }
+    }
+    let first = days_from_civil(year, month, 1);
+    let next = days_from_civil(
+        year + i64::from(month == 12),
+        if month == 12 { 1 } else { month + 1 },
+        1,
+    );
+    let mut out = Out::new();
+    let title = format!("{} {year}", MONTHS[month as usize - 1]);
+    out.line(format!("{title:^20}").trim_end().as_bytes());
+    out.line("lu ma mi ju vi sá do".as_bytes());
+    let mut column = (first + 3).rem_euclid(7);
+    let mut row = "   ".repeat(column as usize);
+    for day in 1..=next - first {
+        row += &format!("{day:>2} ");
+        column += 1;
+        if column == 7 || day == next - first {
+            out.line(row.trim_end().as_bytes());
+            row.clear();
+            column = 0;
+        }
+    }
+    out.finish(a[0], 0)
+}
+
+/// `2`, `0.5`, `3m`, `1h`, `1d` in milliseconds.
+pub fn duration_ms(text: &str) -> Option<u64> {
+    let (digits, unit) = match text.bytes().last()? {
+        b's' => (&text[..text.len() - 1], 1),
+        b'm' => (&text[..text.len() - 1], 60),
+        b'h' => (&text[..text.len() - 1], 3600),
+        b'd' => (&text[..text.len() - 1], 86400),
+        _ => (text, 1),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut ms = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u64>().ok()?.checked_mul(1000)?
+    };
+    let mut place = 100;
+    for c in fraction.chars() {
+        ms += u64::from(c.to_digit(10)?) * place;
+        place /= 10;
+    }
+    ms.checked_mul(unit)
+}
+
+pub fn pause(ms: u64) -> Result<(), i64> {
+    sys::nanosleep((ms / 1000) as i64, (ms % 1000) as i64 * 1_000_000)
+}
+
+pub fn sleep(a: &[&str]) -> i32 {
+    let total: Option<u64> = a[1..]
+        .iter()
+        .try_fold(0u64, |sum, s| sum.checked_add(duration_ms(s)?));
+    let Some(ms) = total.filter(|_| a.len() > 1) else {
+        warn(a[0], "uso: sleep segundos[smhd]...");
+        return 2;
+    };
+    pause(ms).map_or_else(|e| fail(a[0], "nanosleep", e), |()| 0)
+}
+
+fn monotonic_ms() -> u64 {
+    sys::clock_gettime(1).map_or(0, |t| t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000)
+}
+
+pub fn time(a: &[&str]) -> i32 {
+    if a.len() < 2 {
+        warn(a[0], "uso: time orden [argumentos]");
+        return 2;
+    }
+    let start = monotonic_ms();
+    let status = spawn(a[0], &a[1..]);
+    let ms = monotonic_ms().saturating_sub(start);
+    let line = format!("\nreal {}.{:03}s\n", ms / 1000, ms % 1000);
+    let _ = sys::write_all(2, line.as_bytes());
+    status
+}
+
+pub fn timeout(a: &[&str]) -> i32 {
+    let o = opts!(a, "+s:");
+    let signal = signal_number(o.get(b's').unwrap_or("TERM"));
+    let (Some((limit, command)), Some(signal)) = (o.args.split_first(), signal) else {
+        warn(a[0], "uso: timeout [-s señal] tiempo orden");
+        return 125;
+    };
+    let Some(limit) = duration_ms(limit).filter(|_| !command.is_empty()) else {
+        warn(a[0], "uso: timeout [-s señal] tiempo orden");
+        return 125;
+    };
+    let child = match sys::fork() {
+        Ok(0) => sys::exit_group(exec(a[0], command, &environment())),
+        Ok(pid) => pid,
+        Err(e) => return fail(a[0], "fork", e),
+    };
+    let deadline = monotonic_ms().saturating_add(limit);
+    let mut expired = false;
+    loop {
+        match sys::waitpid(child, sys::WNOHANG) {
+            Ok((0, _)) => {}
+            Ok(_) if expired => return 124,
+            Ok((_, status)) => return exit_code(status),
+            Err(e) => return fail(a[0], "waitpid", e),
+        }
+        if !expired && limit != 0 && monotonic_ms() >= deadline {
+            expired = true;
+            if let Err(e) = sys::kill(child, signal) {
+                return fail(a[0], "kill", e);
+            }
+        }
+        let _ = pause(10);
+    }
+}
+
+pub fn nohup(a: &[&str]) -> i32 {
+    if a.len() < 2 {
+        warn(a[0], "uso: nohup orden [argumentos]");
+        return 125;
+    }
+    // SIGHUP ignored (SIG_IGN) stays ignored across execve.
+    if let Err(e) = sys::sigaction(1, 1, 0) {
+        return fail(a[0], "sigaction", e);
+    }
+    if sys::is_tty(1) {
+        let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_APPEND;
+        let opened = sys::openat(AT_FDCWD, "nohup.out", flags, 0o600)
+            .and_then(|fd| sys::dup2(fd, 1).map(|_| ()));
+        if let Err(e) = opened {
+            return fail(a[0], "nohup.out", e);
+        }
+        warn(a[0], "la salida va a nohup.out");
+    }
+    exec(a[0], &a[1..], &environment())
+}
+
+pub fn env(a: &[&str]) -> i32 {
+    let mut env = environment();
+    let mut out = Out::new();
+    // printenv NAME...
+    if a[0].ends_with("printenv") || a[0].ends_with("verentorno") {
+        if a.len() > 1 {
+            let mut status = 0;
+            for name in &a[1..] {
+                match lookup_env(&env, name) {
+                    Some(value) => out.line(value.as_bytes()),
+                    None => status = 1,
+                }
+            }
+            return out.finish(a[0], status);
+        }
+    } else {
+        let mut i = 1;
+        while let Some(&word) = a.get(i) {
+            let name = if word == "-i" {
+                env.clear();
+                None
+            } else if word == "-u" {
+                i += 1;
+                a.get(i).copied()
+            } else if let Some((name, _)) = word.split_once('=') {
+                Some(name)
+            } else {
+                break;
+            };
+            if let Some(name) = name {
+                env.retain(|e| e.split('=').next() != Some(name));
+                if word.contains('=') {
+                    env.push(word);
+                }
+            }
+            i += 1;
+        }
+        if i < a.len() {
+            return exec(a[0], &a[i..], &env);
+        }
+    }
+    for entry in env {
+        out.line(entry.as_bytes());
+    }
+    out.finish(a[0], 0)
+}
+
+/// Name for `id` in `/etc/passwd` or `/etc/group`, else the number.
+fn name_of(database: &str, id: u32) -> String {
+    let data = read_all(database).map(|d| text(&d)).unwrap_or_default();
+    data.lines()
+        .find_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            (fields.nth(1)?.parse() == Ok(id)).then(|| String::from(name))
+        })
+        .unwrap_or_else(|| match id {
+            0 => String::from("root"),
+            _ => format!("{id}"),
+        })
+}
+
+pub fn id(a: &[&str]) -> i32 {
+    let o = opts!(a, "ugGn");
+    let (uid, gid) = (sys::getuid(), sys::getgid());
+    let mut groups = [0u32; 64];
+    let count = sys::getgroups(&mut groups).unwrap_or(0);
+    let mut all: Vec<u32> = [gid].to_vec();
+    all.extend(groups[..count].iter().filter(|&&g| g != gid));
+    let show = |database: &str, n: u32| {
+        if o.has(b'n') {
+            name_of(database, n)
+        } else {
+            format!("{n}")
+        }
+    };
+    let line = if o.has(b'u') {
+        show("/etc/passwd", uid)
+    } else if o.has(b'g') {
+        show("/etc/group", gid)
+    } else if o.has(b'G') {
+        let names: Vec<String> = all.iter().map(|&g| show("/etc/group", g)).collect();
+        names.join(" ")
+    } else {
+        let full = |database: &str, n| format!("{n}({})", name_of(database, n));
+        let groups: Vec<String> = all.iter().map(|&g| full("/etc/group", g)).collect();
+        format!(
+            "uid={} gid={} groups={}",
+            full("/etc/passwd", uid),
+            full("/etc/group", gid),
+            groups.join(",")
+        )
+    };
+    let mut out = Out::new();
+    out.line(line.as_bytes());
+    out.finish(a[0], 0)
+}
+
+pub fn whoami(a: &[&str]) -> i32 {
+    let mut out = Out::new();
+    out.line(name_of("/etc/passwd", sys::geteuid()).as_bytes());
+    out.finish(a[0], 0)
+}
+
+pub fn hostname(a: &[&str]) -> i32 {
+    if a.len() > 1 {
+        warn(a[0], "solo muestra el nombre");
+        return 2;
+    }
+    match sys::uname() {
+        Ok(u) => {
+            let mut out = Out::new();
+            out.line(sys::UtsName::field_str(&u.nodename).as_bytes());
+            out.finish(a[0], 0)
+        }
+        Err(e) => fail(a[0], "uname", e),
+    }
+}
+
+pub fn processors() -> Result<u32, i64> {
+    let mut mask = [0u8; 128];
+    let n = sys::sched_getaffinity(&mut mask)?;
+    Ok(mask.iter().take(n).map(|b| b.count_ones()).sum())
+}
+
+pub fn nproc(a: &[&str]) -> i32 {
+    match processors() {
+        Ok(n) => {
+            let mut out = Out::new();
+            out.line(format!("{n}").as_bytes());
+            out.finish(a[0], 0)
+        }
+        Err(e) => fail(a[0], "sched_getaffinity", e),
+    }
+}
+
+pub fn clear(a: &[&str]) -> i32 {
+    let mut out = Out::new();
+    out.put(b"\x1b[H\x1b[2J\x1b[3J");
+    out.finish(a[0], 0)
+}
+
+const ISIG: u32 = 0o1;
+const ICANON: u32 = 0o2;
+const ECHO: u32 = 0o10;
+const ICRNL: u32 = 0o400;
+const OPOST: u32 = 0o1;
+
+/// Applies one `stty` word; `false` when unknown.
+pub fn stty_word(word: &str, t: &mut sys::Termios) -> bool {
+    let (on, name) = match word.strip_prefix('-') {
+        Some(rest) => (false, rest),
+        None => (true, word),
+    };
+    let set = |flags: &mut u32, bit: u32, on: bool| {
+        *flags = if on { *flags | bit } else { *flags & !bit };
+    };
+    match name {
+        "echo" => set(&mut t.lflag, ECHO, on),
+        "icanon" => set(&mut t.lflag, ICANON, on),
+        "isig" => set(&mut t.lflag, ISIG, on),
+        "icrnl" => set(&mut t.iflag, ICRNL, on),
+        "opost" => set(&mut t.oflag, OPOST, on),
+        "raw" | "cooked" | "sane" => {
+            let cooked = (name != "raw") == on;
+            set(&mut t.lflag, ICANON | ISIG, cooked);
+            set(&mut t.iflag, ICRNL, cooked);
+            set(&mut t.oflag, OPOST, cooked);
+            if name == "sane" {
+                set(&mut t.lflag, ECHO, true);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn stty(a: &[&str]) -> i32 {
+    let mut t = match sys::tcgetattr(0) {
+        Ok(t) => t,
+        Err(e) => return fail(a[0], "stdin", e),
+    };
+    let words = &a[1..];
+    if words.is_empty() || words == ["-a"] {
+        let flag = |on: bool, name: &str| format!("{}{name}", if on { "" } else { "-" });
+        let line = [
+            flag(t.lflag & ECHO != 0, "echo"),
+            flag(t.lflag & ICANON != 0, "icanon"),
+            flag(t.lflag & ISIG != 0, "isig"),
+            flag(t.iflag & ICRNL != 0, "icrnl"),
+            flag(t.oflag & OPOST != 0, "opost"),
+        ]
+        .join(" ");
+        let mut out = Out::new();
+        out.line(line.as_bytes());
+        return out.finish(a[0], 0);
+    }
+    for word in words {
+        if !stty_word(word, &mut t) {
+            warn(a[0], &format!("ajuste no válido: {word}"));
+            return 2;
+        }
+    }
+    sys::tcsetattr(0, &t).map_or_else(|e| fail(a[0], "stdin", e), |()| 0)
+}
+
+pub fn reset(a: &[&str]) -> i32 {
+    if let Ok(mut t) = sys::tcgetattr(0) {
+        stty_word("sane", &mut t);
+        if let Err(e) = sys::tcsetattr(0, &t) {
+            return fail(a[0], "stdin", e);
+        }
+    }
+    let mut out = Out::new();
+    out.put(b"\x1bc\x1b[0m\x1b[?25h");
+    out.finish(a[0], 0)
+}
+
+pub fn tty(a: &[&str]) -> i32 {
+    let mut out = Out::new();
+    if !sys::is_tty(0) {
+        out.line(b"not a tty");
+        return out.finish(a[0], 1);
+    }
+    let name = files::read_link("/proc/self/fd/0").unwrap_or_else(|_| String::from("/dev/tty"));
+    out.line(name.as_bytes());
+    out.finish(a[0], 0)
+}
+
+/// `expr` evaluator: `|`, `&`, comparisons, `+ -`, `* / %`, `:`, parentheses.
+pub fn expression(w: &[&str], at: &mut usize, level: usize) -> Result<String, &'static str> {
+    const LEVELS: [&[&str]; 6] = [
+        &["|"],
+        &["&"],
+        &["=", "!=", "<", "<=", ">", ">="],
+        &["+", "-"],
+        &["*", "/", "%"],
+        &[":"],
+    ];
+    if level == LEVELS.len() {
+        let word = *w.get(*at).ok_or("falta un operando")?;
+        *at += 1;
+        if word != "(" {
+            return Ok(String::from(word));
+        }
+        let value = expression(w, at, 0)?;
+        if w.get(*at) != Some(&")") {
+            return Err("falta )");
+        }
+        *at += 1;
+        return Ok(value);
+    }
+    let mut left = expression(w, at, level + 1)?;
+    while let Some(&op) = w.get(*at).filter(|op| LEVELS[level].contains(op)) {
+        *at += 1;
+        let right = expression(w, at, level + 1)?;
+        let numbers = || Some((left.parse::<i64>().ok()?, right.parse::<i64>().ok()?));
+        let truth = |v: &str| !v.is_empty() && v != "0";
+        left = match level {
+            0 if truth(&left) => left,
+            0 => right,
+            1 if truth(&left) && truth(&right) => left,
+            1 => String::from("0"),
+            2 => {
+                let order = match numbers() {
+                    Some((l, r)) => l.cmp(&r),
+                    None => left.cmp(&right),
+                };
+                let yes = match op {
+                    "=" => order.is_eq(),
+                    "!=" => order.is_ne(),
+                    "<" => order.is_lt(),
+                    "<=" => order.is_le(),
+                    ">" => order.is_gt(),
+                    _ => order.is_ge(),
+                };
+                format!("{}", u8::from(yes))
+            }
+            5 => {
+                let anchored = format!("^{right}");
+                let re = super::regex::Regex::new(anchored.as_bytes(), false, false)
+                    .ok_or("patrón no válido")?;
+                let caps = re.find(left.as_bytes(), 0);
+                if right.contains("\\(") {
+                    caps.and_then(|c| c[1])
+                        .map_or_else(String::new, |(s, e)| text(&left.as_bytes()[s..e]))
+                } else {
+                    format!("{}", caps.and_then(|c| c[0]).map_or(0, |m| m.1))
+                }
+            }
+            _ => {
+                let (l, r) = numbers().ok_or("no es un número entero")?;
+                let value = match op {
+                    "+" => l.checked_add(r),
+                    "-" => l.checked_sub(r),
+                    "*" => l.checked_mul(r),
+                    "/" => l.checked_div(r),
+                    _ => l.checked_rem(r),
+                };
+                format!("{}", value.ok_or("división por cero o desbordamiento")?)
+            }
+        };
+    }
+    Ok(left)
+}
+
+pub fn expr(a: &[&str]) -> i32 {
+    let words = &a[1..];
+    let mut at = 0;
+    let result = expression(words, &mut at, 0).and_then(|v| {
+        if at == words.len() {
+            Ok(v)
+        } else {
+            Err("expresión no válida")
+        }
+    });
+    match result {
+        Ok(value) => {
+            let mut out = Out::new();
+            out.line(value.as_bytes());
+            out.finish(a[0], i32::from(value.is_empty() || value == "0"))
+        }
+        Err(message) => {
+            warn(a[0], message);
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsers() {
+        assert_eq!(
+            format_date(1_735_689_599, "%F %T %a"),
+            "2024-12-31 23:59:59 mar"
+        );
+        assert_eq!(days_from_civil(2024, 12, 31), 20088);
+        assert_eq!(duration_ms("1.5m"), Some(90_000));
+        assert_eq!(duration_ms("."), None);
+        let mut at = 0;
+        let words = ["(", "2", "+", "3", ")", "*", "4"];
+        assert_eq!(expression(&words, &mut at, 0).as_deref(), Ok("20"));
+        let mut at = 0;
+        assert_eq!(super::condition(&["!", "-z", "x"], &mut at, 0), Some(true));
+    }
+}
