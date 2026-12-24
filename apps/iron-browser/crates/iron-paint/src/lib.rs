@@ -1165,6 +1165,25 @@ impl Canvas {
     }
 }
 
+/// `rgba` (straight alpha, `width * height * 4` bytes) as a PNG file.
+pub fn rgba_png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((width * 4 + 1) * height);
+    for row in rgba.chunks_exact(width.max(1) * 4) {
+        raw.push(0); // filter type: None
+        raw.extend_from_slice(row);
+    }
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // colour type RGBA
+    let mut png = Vec::from(PNG_SIGNATURE);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib_stored(&raw));
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
 /// Overlap of two rectangles (`w`/`h` are clamped to zero).
 fn intersect(a: Rect, b: Rect) -> Rect {
     let x = a.x.max(b.x);
@@ -1715,5 +1734,12 @@ mod corner_tests {
             let grey = c.pixel(1, 1)[0];
             assert!((126..=129).contains(&grey), "{side}: {grey}");
         }
+    }
+
+    #[test]
+    fn rgba_png_keeps_alpha() {
+        let png = rgba_png(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let back = iron_image::decode(&png).map(|i| i.rgba);
+        assert_eq!(back, Ok(alloc::vec![1, 2, 3, 4, 5, 6, 7, 8]));
     }
 }

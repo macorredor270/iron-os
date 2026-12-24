@@ -1631,11 +1631,29 @@
       if (!this.$context) this.$context = new CanvasRenderingContext2D(this);
       return this.$context;
     },
-    toDataURL: function toDataURL() { return 'data:,'; },
-    toBlob: function toBlob(callback) { later(function () { callback(null); }); }
+    // PNG whatever type is asked for, as the standard allows.
+    toDataURL: function toDataURL() {
+      var bytes = pngOf(this);
+      if (!bytes) return 'data:,';
+      var text = '';
+      for (var i = 0; i < bytes.length; i += 8192) text += String.fromCharCode.apply(null, bytes.slice(i, i + 8192));
+      return 'data:image/png;base64,' + w.btoa(text);
+    },
+    toBlob: function toBlob(callback) {
+      if (typeof callback !== 'function') throw new TypeError('toBlob takes a function.');
+      var bytes = pngOf(this);
+      later(function () { callback(bytes && new w.Blob([new Uint8Array(bytes)], { type: 'image/png' })); });
+    }
   });
   reflect(HTMLCanvasElement, 300, 'width');
   reflect(HTMLCanvasElement, 150, 'height');
+
+  function pngOf(canvas) {
+    canvas.getContext('2d').$check();
+    var bytes = dom.canvas.call(canvas, 'png');
+    if (bytes === false) throw new DOMException('The canvas holds cross-origin pixels.', 'SecurityError');
+    return bytes;
+  }
 
   // Paths are flattened here, in device pixels; Rust only paints polygons.
   var TAU = Math.PI * 2;

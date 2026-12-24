@@ -374,6 +374,21 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             }
             numbers(e, &out)
         }
+        // The file's bytes, `false` if scripts may not read the pixels.
+        "png" => {
+            let Some(host) = e.host::<Host>() else {
+                return Value::Null;
+            };
+            if host.tainted.contains(&id.0) {
+                return Value::Bool(false);
+            }
+            let Some(img) = host.canvases.get(&id.0) else {
+                return Value::Null;
+            };
+            let png = iron_paint::rgba_png(img.width, img.height, &img.rgba);
+            let bytes: Vec<i32> = png.into_iter().map(i32::from).collect();
+            numbers(e, &bytes)
+        }
         // Natural size, then the size of the decoded pixels.
         "source" => {
             let Some((image, _)) = e.host::<Host>().and_then(|h| h.images.get(&id.0)) else {
