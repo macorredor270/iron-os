@@ -138,6 +138,10 @@ impl Attr {
     }
 
     /// A read-only property that cannot be removed.
+    const fn bits(self) -> u8 {
+        self.writable as u8 | (self.enumerable as u8) << 1 | (self.configurable as u8) << 2
+    }
+
     pub const fn frozen() -> Attr {
         Attr {
             writable: false,
@@ -150,9 +154,11 @@ impl Attr {
 /// Properties past this count get an index; a scan wins below it.
 const INDEXED: usize = 12;
 /// Objects with more properties than this stop sharing their shape.
-const SHARED: usize = 24;
+const SHARED: usize = 48;
 /// Most ways out of a shared shape: past it, objects are being used as maps.
-const FAN_OUT: usize = 32;
+/// The empty one is where every kind of object starts, so it takes many more.
+const FAN_OUT: usize = 64;
+const ROOT_FAN_OUT: usize = 4096;
 /// Size of the property cache, a power of two.
 const CACHE: usize = 1024;
 
@@ -238,20 +244,28 @@ impl Shape {
             return None;
         }
         let mut next = self.next.borrow_mut();
-        let known = next.iter().find(
-            |shape| matches!(shape.keys.last(), Some((name, a)) if &**name == key && *a == attr),
-        );
-        if let Some(shape) = known {
-            return Some(shape.clone());
-        }
-        if next.len() >= FAN_OUT {
+        // In order of the key each adds, to be found by halves.
+        let found = next.binary_search_by(|shape| match shape.keys.last() {
+            Some((name, a)) => (&**name).cmp(key).then(a.bits().cmp(&attr.bits())),
+            None => core::cmp::Ordering::Less,
+        });
+        let at = match found {
+            Ok(at) => return Some(next[at].clone()),
+            Err(at) => at,
+        };
+        let most = if self.keys.is_empty() {
+            ROOT_FAN_OUT
+        } else {
+            FAN_OUT
+        };
+        if next.len() >= most {
             return None;
         }
         let mut keys = Vec::with_capacity(self.keys.len() + 1);
         keys.extend_from_slice(&self.keys);
         keys.push((Rc::from(key), attr));
         let shape = Rc::new(Shape::new(keys, true));
-        next.push(shape.clone());
+        next.insert(at, shape.clone());
         Some(shape)
     }
 
