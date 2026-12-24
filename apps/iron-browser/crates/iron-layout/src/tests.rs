@@ -738,6 +738,15 @@ fn css_line_height_tallens_the_line_box() {
 }
 
 #[test]
+fn text_mode_lines_are_whole_rows() {
+    let html = "<html><body><p style=\"font-size: 16px; line-height: 24px\">hola</p>\
+                <p style=\"font-size: 16px; line-height: 40px\">hola</p></body></html>";
+    let l = run(html, 400);
+    let heights = body(&l).children.iter().map(|p| p.lines[0].rect.h);
+    assert!(heights.eq([20, 40]));
+}
+
+#[test]
 fn inline_blocks_sit_in_the_line_with_their_margins() {
     let html = "<html><body><p><span style=\"display: inline-block; margin: 0 12px; \
                 padding: 4px; background: #eee\">uno</span><span style=\"display: \

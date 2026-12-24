@@ -60,8 +60,8 @@ qemu_case() {
         >"$OUT/self-test-$arch.txt"
     local marker
     for marker in "IRON-BROWSER-SELFTEST-OK" "[exit code 0]" \
-        'IRON │ iron://inicio — Inicio' 'Página de demostración' \
-        'IRON │ iron://demo — IRON Browser — B1' '│Estado B1' 'IRON Browser: hasta pronto.' \
+        'IRON │ iron://inicio — Inicio' '[ Buscar ]' \
+        'IRON │ iron://demo — IRON Browser — B1' '│ESTADO B1' 'IRON Browser: hasta pronto.' \
         'document: /tmp/b.html' 'text "Hola IRON"' 'text "archivo"' 'block <h1#t>' \
         'desde archivo en /tmp'; do
         grep -qF -- "$marker" "$log.txt" || {

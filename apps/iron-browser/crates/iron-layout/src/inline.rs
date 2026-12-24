@@ -594,9 +594,10 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
         object_position: style.object_position,
         background: paint.background,
         line_height: match style.line_height {
-            // Text mode has rows of one height at least.
+            // Text mode has whole rows, one at least.
             Length::Px(px) if fonts.face == Face::Mono => {
-                Some(px.max(LINE * font_scale(style.font_size)))
+                let row = LINE * font_scale(style.font_size);
+                Some(((px + row / 2) / row).max(1) * row)
             }
             Length::Px(px) => Some(px),
             _ => None,
