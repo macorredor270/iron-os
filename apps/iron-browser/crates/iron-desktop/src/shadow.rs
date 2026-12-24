@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use iron_layout::Rect;
 use iron_paint::Canvas;
 
-const SPREAD: i32 = 10;
+const SPREAD: i32 = 8;
 const DROP: i32 = 3;
 const ALPHA: u32 = 80;
 
