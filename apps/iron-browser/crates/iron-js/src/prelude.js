@@ -616,6 +616,39 @@
       return make.call(source);
     },
   });
+  // What async `yield*` drives: a synchronous iterator's values are awaited.
+  Object.defineProperty(global, '$iron_async_delegate', {
+    value: function (source) {
+      var make = source[Symbol.asyncIterator];
+      if (make != null) return object(make.call(source));
+      var sync = object(source[Symbol.iterator]()), next = sync.next;
+      function unwrap(result) {
+        var done = !!object(result).done;
+        return Promise.resolve(result.value).then(function (value) {
+          return { value: value, done: done };
+        });
+      }
+      return {
+        next: async function (value) { return unwrap(next.call(sync, value)) },
+        throw: async function (value) {
+          var method = sync.throw;
+          if (method != null) return unwrap(method.call(sync, value));
+          var end = sync.return;
+          if (end != null) object(end.call(sync));
+          throw new TypeError('the iterator has no `throw`');
+        },
+        return: async function (value) {
+          var method = sync.return;
+          if (method == null) return { value: await value, done: true };
+          return unwrap(method.call(sync, value));
+        },
+      };
+      function object(value) {
+        if (Object(value) !== value) throw new TypeError('not an iterator object');
+        return value;
+      }
+    },
+  });
   // And what it does with one it leaves before the end.
   Object.defineProperty(global, '$iron_async_close', {
     value: function (iterator) {

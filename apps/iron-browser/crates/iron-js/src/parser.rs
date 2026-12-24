@@ -1551,6 +1551,7 @@ impl Parser {
             {
                 return Err(self.error("invalid assignment target"));
             }
+            self.check_target(&left)?;
             return Ok(Expr::Assign {
                 op,
                 target: Box::new(left),
@@ -1558,6 +1559,42 @@ impl Parser {
             });
         }
         Ok(left)
+    }
+
+    /// What may be assigned to, down through a destructuring pattern.
+    fn check_target(&self, target: &Expr) -> Result<(), JsError> {
+        match target {
+            Expr::Ident(name) if self.strict && (name == "eval" || name == "arguments") => {
+                Err(self.error("`eval` and `arguments` cannot be assigned"))
+            }
+            Expr::Ident(_) | Expr::Member { .. } => Ok(()),
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                ..
+            } => self.check_target(target),
+            Expr::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    match item {
+                        Some(Expr::Spread(e)) if i + 1 == items.len() => {
+                            if matches!(**e, Expr::Assign { .. }) {
+                                return Err(self.error("a rest element has no default"));
+                            }
+                            self.check_target(e)?;
+                        }
+                        Some(Expr::Spread(_)) => {
+                            return Err(self.error("a rest element comes last"));
+                        }
+                        Some(e) => self.check_target(e)?,
+                        None => {}
+                    }
+                }
+                Ok(())
+            }
+            // Objects are checked by the compiler.
+            Expr::Object(_) => Ok(()),
+            _ => Err(self.error("invalid assignment target")),
+        }
     }
 
     fn assign_op(&self) -> Option<AssignOp> {
@@ -1888,6 +1925,9 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::New) => self.parse_new(),
             TokenKind::Keyword(Keyword::Yield) => {
+                if !self.generator {
+                    return Err(self.error("`yield` is reserved here"));
+                }
                 self.bump();
                 if self.eat_punct(Punct::Star) {
                     return Ok(Expr::YieldStar(Box::new(self.parse_assignment()?)));

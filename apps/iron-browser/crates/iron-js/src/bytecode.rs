@@ -92,6 +92,10 @@ pub enum Op {
     ConstAssign,
     /// Suspend the running generator, yielding the value on top.
     Yield,
+    /// `[iterator] -> [result]`: `yield*` in an async generator.
+    AsyncYieldStar,
+    /// An object used as a key becomes its string.
+    ToKey,
     /// `await`: unwrap a promise (its value, or its rejection as a throw).
     Await,
     /// Enter the iteration environment described by the constant table.

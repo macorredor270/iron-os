@@ -2294,48 +2294,13 @@ impl Compiler {
         }
     }
 
-    /// `yield*` in an async generator: a loop over the other iterator.
-    // shortcut: what the caller sends, throws or returns stays here; forward it
-    // if a page needs it.
+    /// `yield*` in an async generator: the machine drives the other iterator.
     fn yield_star_async(&mut self, inner: &Expr) -> Result<(), JsError> {
-        let (iterator, result) = (self.temporary(), self.temporary());
-        let [open, next, done, value] =
-            ["$iron_async_iterator", "next", "done", "value"].map(|name| self.chunk.string(name));
+        let open = self.chunk.string("$iron_async_delegate");
         self.chunk.push(Op::GetGlobal(open));
         self.expression(inner)?;
         self.chunk.push(Op::Call(1));
-        self.chunk.push(Op::SetLocal(iterator));
-        self.chunk.push(Op::Pop);
-        let start = self.chunk.len();
-        for op in [
-            Op::GetLocal(iterator),
-            Op::Dup,
-            Op::Const(next),
-            Op::GetProp,
-            Op::CallMethod(0),
-            Op::Await,
-            Op::SetLocal(result),
-            Op::Const(done),
-            Op::GetProp,
-        ] {
-            self.chunk.push(op);
-        }
-        let end = self.chunk.emit_jump(Op::JumpIfTrue(0));
-        for op in [
-            Op::Pop,
-            Op::GetLocal(result),
-            Op::Const(value),
-            Op::GetProp,
-            Op::Yield,
-            Op::Pop,
-        ] {
-            self.chunk.push(op);
-        }
-        self.chunk.emit_loop(start);
-        self.chunk.patch_jump(end);
-        for op in [Op::Pop, Op::GetLocal(result), Op::Const(value), Op::GetProp] {
-            self.chunk.push(op);
-        }
+        self.chunk.push(Op::AsyncYieldStar);
         Ok(())
     }
 
@@ -2707,6 +2672,9 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(object_slot));
         self.chunk.push(Op::Pop);
         self.push_key(property)?;
+        if matches!(property, MemberProperty::Computed(_)) {
+            self.chunk.push(Op::ToKey);
+        }
         self.chunk.push(Op::SetLocal(key_slot));
         self.chunk.push(Op::Pop);
         self.chunk.push(Op::GetLocal(object_slot));
@@ -2879,6 +2847,9 @@ impl Compiler {
                 self.chunk.push(Op::SetLocal(object_slot));
                 self.chunk.push(Op::Pop);
                 self.push_key(property)?;
+                if matches!(property, MemberProperty::Computed(_)) {
+                    self.chunk.push(Op::ToKey);
+                }
                 self.chunk.push(Op::SetLocal(key_slot));
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
@@ -2952,6 +2923,9 @@ impl Compiler {
                 self.chunk.push(Op::SetLocal(object_slot));
                 self.chunk.push(Op::Pop);
                 self.push_key(property)?;
+                if matches!(property, MemberProperty::Computed(_)) {
+                    self.chunk.push(Op::ToKey);
+                }
                 self.chunk.push(Op::SetLocal(key_slot));
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));

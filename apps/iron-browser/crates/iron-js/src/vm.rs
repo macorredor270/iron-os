@@ -70,6 +70,33 @@ impl Completion {
     }
 }
 
+/// What a `yield*` is paused for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wait {
+    /// A synchronous generator, at a `yield`.
+    Sync,
+    /// An asynchronous one, at a `yield`.
+    Yielded,
+    /// The answer of `next` or `throw`.
+    Next,
+    /// The answer of `return`.
+    Return,
+    /// The value being returned.
+    Value,
+}
+
+/// How an asynchronous `yield*` is left.
+enum Ended {
+    With(Resume),
+    Failed(Unwind),
+}
+
+impl From<Unwind> for Ended {
+    fn from(unwind: Unwind) -> Ended {
+        Ended::Failed(unwind)
+    }
+}
+
 /// One activation of a function: everything needed to go on running it.
 #[derive(Debug)]
 pub struct Frame {
@@ -84,7 +111,8 @@ pub struct Frame {
     // shortcut: `break` out of a `finally` leaves its entry behind.
     completions: Vec<Option<Completion>>,
     /// The iterator `yield*` forwards to, and its `next`.
-    delegate: Option<(Value, Value)>,
+    /// The iterator `yield*` forwards to, its `next` and a [`Wait`].
+    delegate: Option<(Value, Value, Wait)>,
     /// `await` pauses it.
     is_async: bool,
     /// Set by `new`: where `this` is, the result unless it returns an object.
@@ -201,7 +229,7 @@ impl Frame {
         for completion in self.completions.iter().flatten().chain(&self.pending) {
             values(completion.value());
         }
-        if let Some((iterator, next)) = &self.delegate {
+        if let Some((iterator, next, _)) = &self.delegate {
             values(iterator);
             values(next);
         }
@@ -1607,12 +1635,27 @@ impl Engine {
                     let first = Resume::Next(Value::Undefined);
                     match self.step_delegate(&iterator, &next, first)? {
                         Delegated::Yield(value) => {
-                            frame.delegate = Some((iterator, next));
+                            frame.delegate = Some((iterator, next, Wait::Sync));
                             return Ok(Exit::Yield(value));
                         }
                         Delegated::Done(
                             Resume::Next(value) | Resume::Return(value) | Resume::Throw(value),
                         ) => frame.push(value),
+                    }
+                }
+                Op::AsyncYieldStar => {
+                    let iterator = frame.pop();
+                    let next = self.get_property(&iterator, "next")?;
+                    let result =
+                        self.call_value(next.clone(), iterator.clone(), vec![Value::Undefined])?;
+                    frame.delegate = Some((iterator, next, Wait::Next));
+                    return Ok(Exit::Await(self.promise_of(result)));
+                }
+                Op::ToKey => {
+                    if matches!(frame.top(), Value::Object(_)) {
+                        let key = frame.pop();
+                        let key = self.key_of(&key)?;
+                        frame.push(Value::str(&key));
                     }
                 }
                 Op::Await => {
@@ -2498,7 +2541,21 @@ impl Engine {
 
     /// Goes on with a paused frame.
     fn resume(&mut self, frame: &mut Frame, mut input: Resume) -> Result<Exit, Unwind> {
-        if let Some((iterator, next)) = frame.delegate.clone() {
+        if let Some((iterator, next, wait)) = frame.delegate.clone()
+            && wait != Wait::Sync
+        {
+            match self.step_async_delegate(&iterator, &next, wait, input) {
+                Ok((exit, wait)) => {
+                    frame.delegate = Some((iterator, next, wait));
+                    return Ok(exit);
+                }
+                Err(Ended::With(result)) => input = result,
+                Err(Ended::Failed(unwind)) if is_fatal_limit(&unwind) => return Err(unwind),
+                Err(Ended::Failed(unwind)) => input = Resume::Throw(self.thrown(unwind)),
+            }
+            frame.delegate = None;
+        }
+        if let Some((iterator, next, _)) = frame.delegate.clone() {
             match self.step_delegate(&iterator, &next, input) {
                 Ok(Delegated::Yield(value)) => return Ok(Exit::Yield(value)),
                 Ok(Delegated::Done(result)) => input = result,
@@ -2560,6 +2617,47 @@ impl Engine {
             (true, false) => Delegated::Done(Resume::Next(value)),
             (true, true) => Delegated::Done(Resume::Return(value)),
         })
+    }
+
+    /// One turn of an asynchronous `yield*`: pause again, or end it.
+    fn step_async_delegate(
+        &mut self,
+        iterator: &Value,
+        next: &Value,
+        wait: Wait,
+        input: Resume,
+    ) -> Result<(Exit, Wait), Ended> {
+        let (method, value, then) = match (wait, input) {
+            (Wait::Yielded, Resume::Next(value)) => (next.clone(), value, Wait::Next),
+            (Wait::Yielded, Resume::Throw(value)) => {
+                let method = self.get_property(iterator, "throw")?;
+                if method.is_nullish() {
+                    self.close(iterator)?;
+                    return Err(type_error("the iterator has no `throw`").into());
+                }
+                (method, value, Wait::Next)
+            }
+            (Wait::Yielded, Resume::Return(value)) => {
+                let method = self.get_property(iterator, "return")?;
+                if method.is_nullish() {
+                    let value = Exit::Await(self.promise_of(value));
+                    return Ok((value, Wait::Value));
+                }
+                (method, value, Wait::Return)
+            }
+            (Wait::Value, Resume::Next(value)) => return Err(Ended::With(Resume::Return(value))),
+            (_, Resume::Next(result)) => {
+                let (value, done) = self.open_result(&result)?;
+                return match done {
+                    false => Ok((Exit::Yield(value), Wait::Yielded)),
+                    true if wait == Wait::Return => Err(Ended::With(Resume::Return(value))),
+                    true => Err(Ended::With(Resume::Next(value))),
+                };
+            }
+            (_, other) => return Err(Ended::With(other)),
+        };
+        let result = self.call_value(method, iterator.clone(), vec![value])?;
+        Ok((Exit::Await(self.promise_of(result)), then))
     }
 
     /// The value of an iterator's answer, and whether it is the last.
