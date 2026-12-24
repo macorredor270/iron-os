@@ -52,9 +52,9 @@ pub use iron_layout::Rect;
 pub use terminal::Terminal;
 
 /// Height of a window title bar.
-pub const TITLE_H: i32 = 32;
+pub const TITLE_H: i32 = 36;
 /// Margin around the floating taskbar.
-const FLOAT: i32 = 6;
+const FLOAT: i32 = 10;
 /// Terminal text size, and its character cell: the fixed-width font is 0.6 em
 /// wide.
 const MONO_PX: i32 = 15;
@@ -83,8 +83,8 @@ const NOTICE_H: i32 = 40;
 /// Height of a power menu row.
 const POPUP_ROW: i32 = 40;
 /// Width of a window button in the taskbar, and of the icon in it.
-const TASK_W: i32 = 44;
-const TASK_ICON: i32 = 28;
+const TASK_W: i32 = 48;
+const TASK_ICON: i32 = 32;
 /// Distance of the colour swatches from the right edge of the list.
 const SWATCH_X: i32 = 112;
 /// Extra space above a settings heading.
@@ -315,6 +315,12 @@ impl Desktop {
     pub fn set_config(&mut self, config: Config) {
         self.mask = damage::corner_mask(config.radius, config.border);
         self.shadow = shadow::Shadow::new(self.config.radius);
+        for w in &mut self.windows {
+            if let Content::Browser(gui) = &mut w.content {
+                gui.set_light(self.config.light);
+                w.dirty = true;
+            }
+        }
         self.bar_mask = damage::corner_mask(self.bar_radius(), 1);
         self.config = config;
         self.arrange();
@@ -474,7 +480,7 @@ impl Desktop {
     fn bar_radius(&self) -> i32 {
         match self.config.radius {
             0 => 0,
-            r => r + 4,
+            r => r + 8,
         }
     }
 
@@ -645,6 +651,7 @@ impl Desktop {
         let mut gui = Gui::new(c.w, c.h, address, loader);
         // The hosts report when the button comes up.
         gui.releases = true;
+        gui.set_light(self.config.light);
         self.add("Navegador", rect, Content::Browser(Box::new(gui)))
     }
 

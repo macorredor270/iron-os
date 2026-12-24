@@ -45,7 +45,7 @@ pub(crate) fn content_rect(window: Rect, border: i32) -> Rect {
 /// The close (`from_right` 0) or minimize (1) box of a title bar.
 pub(crate) fn title_box(window: Rect, border: i32, from_right: i32) -> Rect {
     Rect {
-        x: window.x + window.w - border - (from_right + 1) * TITLE_H,
+        x: window.x + window.w - border - 4 - (from_right + 1) * TITLE_H,
         y: window.y + border,
         w: TITLE_H,
         h: TITLE_H,
@@ -334,16 +334,20 @@ impl Window {
         damage::fill(c, clip, bar, theme.surface);
         let fg = if focused { theme.text } else { theme.muted };
         if damage::intersect(bar, clip).is_some() {
-            let x = bar.x + GAP_L - GAP_S;
-            let y = bar.y + (TITLE_H - icons::SIZE) / 2;
-            let tint = if focused { theme.accent } else { theme.muted };
-            icons::draw(c, clip, self.icon(), x, y, tint);
-            let x = x + icons::SIZE + GAP_M;
-            let max = title_box(r, b, 1).x - x - GAP_M;
-            let title = ui::fit(&self.title, max, focused);
+            let side = 2 * TITLE_H + GAP_M;
+            let title = ui::fit(&self.title, r.w - 2 * side, focused);
+            let x = r.x + (r.w - ui::width(&title, focused)) / 2;
             ui::text(c, x, bar.y, TITLE_H, &title, fg, focused);
             for (i, icon) in [&icons::CLOSE, &icons::MINIMIZE].into_iter().enumerate() {
                 let at = title_box(r, b, i as i32);
+                let circle = Rect {
+                    x: at.x + (at.w - 24) / 2,
+                    y: at.y + (at.h - 24) / 2,
+                    w: 24,
+                    h: 24,
+                };
+                let fill = ui::blend(theme.surface, theme.text, if focused { 2 } else { 1 });
+                ui::round(c, circle, 12, fill, fill);
                 let pad = (TITLE_H - icons::SIZE) / 2;
                 icons::draw(c, clip, icon, at.x + pad, at.y + pad, fg);
             }

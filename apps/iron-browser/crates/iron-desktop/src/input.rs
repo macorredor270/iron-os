@@ -595,11 +595,17 @@ impl Desktop {
                         Key::Char(c) => self.shortcut(Chord::After(c), loader),
                         _ => {}
                     }
-                } else if let Some(popup) = &mut self.popup {
+                } else if self.popup.is_some() {
+                    let before = self.popup_rect();
+                    let Some(popup) = &mut self.popup else {
+                        return;
+                    };
                     if key == Key::Escape {
                         self.close_popup();
                     } else {
                         let choice = popup.key(key);
+                        // A search can shrink the panel: clear where it was.
+                        self.damage(shadow::reach(before));
                         self.chosen(choice, loader);
                     }
                 } else {

@@ -52,16 +52,23 @@ impl Desktop {
     }
 
     pub(crate) fn popup_rect(&self) -> Rect {
-        let (w, h) = match &self.popup {
-            Some(p) if !p.is_grid() => (300, (p.power().len() as i32 + 1) * POPUP_ROW + GAP_L),
-            _ => (
-                popup::COLS as i32 * APP_W + 2 * PANEL,
-                popup::ROWS as i32 * APP_H + APPS_TOP + 72,
-            ),
+        let tall = |rows: i32| rows * APP_H + APPS_TOP + 72;
+        let (w, h, most) = match &self.popup {
+            Some(p) if !p.is_grid() => {
+                let h = (p.power().len() as i32 + 1) * POPUP_ROW + GAP_L;
+                (300, h, h)
+            }
+            Some(p) => {
+                let rows = p.apps_len().div_ceil(popup::COLS).clamp(1, popup::ROWS) as i32;
+                let w = popup::COLS as i32 * APP_W + 2 * PANEL;
+                (w, tall(rows), tall(popup::ROWS as i32))
+            }
+            None => (0, 0, 0),
         };
         Rect {
             x: (self.width - w) / 2,
-            y: (self.height - h) / 2,
+            // The top stays put while a search changes the height.
+            y: (self.height - most) / 2,
             w,
             h,
         }
