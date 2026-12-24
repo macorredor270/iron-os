@@ -329,6 +329,16 @@ fn a_flex_row_inside_a_flex_item_can_shrink_to_its_words() {
     assert!(body(&l).children[0].children[0].border_box().w <= 300);
 }
 
+#[test]
+fn a_table_clearfix_does_not_widen_a_shrunk_box() {
+    let l = run(
+        "<html><head><style>div::after { content: \"\"; display: table; clear: both }</style></head>\
+         <body style=\"margin: 0\"><div style=\"float: left\">menu</div></body></html>",
+        300,
+    );
+    assert_eq!(body(&l).children[0].border_box().w, text_width("menu", 2));
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }

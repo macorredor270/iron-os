@@ -224,6 +224,15 @@ impl FontBook {
 }
 
 impl FontSet {
+    /// Fixed-width IRON Sans, for text outside pages.
+    pub const MONO: FontSet = FontSet {
+        id: u32::MAX,
+        members: Vec::new(),
+        bold: false,
+        italic: false,
+        mono: true,
+    };
+
     fn member(&self, c: char) -> Option<&Member> {
         self.members
             .iter()
