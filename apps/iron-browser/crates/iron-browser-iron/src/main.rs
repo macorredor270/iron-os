@@ -109,6 +109,8 @@ pub struct VfsLoader {
     top: String,
     /// The bits of the active tab in every request id.
     scope: u32,
+    /// Answers brought ahead: the tab (as its scope), address and answer.
+    kept: Vec<(u32, String, Result<browser::Fetched, String>)>,
     /// Console row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
@@ -162,6 +164,7 @@ impl VfsLoader {
         Self {
             client: None,
             scope: 0,
+            kept: Vec::new(),
             status_row,
             sockets: Vec::new(),
             fetches: Default::default(),
@@ -286,7 +289,19 @@ impl Loader for VfsLoader {
         let _ = sys::ppoll(&mut fds, self.wait_limit(false));
     }
 
+    fn keep(&mut self, url: &str, result: Result<browser::Fetched, String>) {
+        self.kept.push((self.scope, url.into(), result));
+    }
+
+    fn forget(&mut self) {
+        self.kept.retain(|k| k.0 != self.scope);
+    }
+
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
+        let held = self.kept.iter().position(|k| k.0 == self.scope && k.1 == url);
+        if let Some(at) = held {
+            return Some(self.kept.swap_remove(at).2);
+        }
         let id = id ^ self.scope;
         let parsed = match self.prepare(url) {
             Ok(parsed) => parsed,

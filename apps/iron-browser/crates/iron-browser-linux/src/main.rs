@@ -317,6 +317,8 @@ struct LinuxLoader {
     top: String,
     /// The bits of the active tab in every request id.
     scope: u32,
+    /// Answers brought ahead: the tab (as its scope), address and answer.
+    kept: Vec<(u32, String, Result<browser::Fetched, String>)>,
     /// Terminal row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
@@ -388,6 +390,7 @@ impl LinuxLoader {
         Self {
             client: None,
             scope: 0,
+            kept: Vec::new(),
             status_row,
             sockets: Vec::new(),
             fetches: Default::default(),
@@ -526,7 +529,22 @@ impl Loader for LinuxLoader {
         self.wait(-1, false, None);
     }
 
+    fn keep(&mut self, url: &str, result: Result<browser::Fetched, String>) {
+        self.kept.push((self.scope, url.into(), result));
+    }
+
+    fn forget(&mut self) {
+        self.kept.retain(|k| k.0 != self.scope);
+    }
+
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
+        let held = self
+            .kept
+            .iter()
+            .position(|k| k.0 == self.scope && k.1 == url);
+        if let Some(at) = held {
+            return Some(self.kept.swap_remove(at).2);
+        }
         let id = id ^ self.scope;
         let parsed = match self.prepare(url) {
             Ok(parsed) => parsed,
@@ -860,6 +878,8 @@ fn run_window(target: &str) -> ExitCode {
                 x11::XEvent::Release(_) => None,
                 x11::XEvent::Button(4, _, _) => Some(Event::Wheel(-1)),
                 x11::XEvent::Button(5, _, _) => Some(Event::Wheel(1)),
+                x11::XEvent::Button(6, _, _) => Some(Event::Sideways(-1)),
+                x11::XEvent::Button(7, _, _) => Some(Event::Sideways(1)),
                 x11::XEvent::Button(8, _, _) => Some(Event::Key(browser::Key::Backspace)),
                 x11::XEvent::Button(..) => None,
                 x11::XEvent::Key(sym, state) => shortcut_of(sym, state)

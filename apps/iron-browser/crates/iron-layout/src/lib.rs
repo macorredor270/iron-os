@@ -2096,11 +2096,8 @@ fn layout_fresh(
         _ => auto_height.max(0),
     };
     lb.content.h = limit(&style, 1, height, cb);
-    // A small box that scrolls is cut to its size. One half a screen tall or
-    // more is shown in full, so that the page's scroll still reaches all of it.
-    // shortcut: until the browser scrolls boxes (`Layout::scroll_box`), when
-    // every scrolling box can be cut.
-    if style.scrolls && lb.content.h < ctx.viewport.1 / 2 {
+    // A box that scrolls is cut to its size; the browser scrolls what it holds.
+    if style.scrolls {
         lb.style = restyle(&lb.style, |new| new.clips = true);
     }
     // Single-line controls centre their content, like browsers do.

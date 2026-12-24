@@ -4,6 +4,7 @@
 //! provide a [`Loader`] (files and, where the platform has networking,
 //! HTTP/HTTPS through `iron-net`) and feed terminal bytes to [`KeyDecoder`].
 
+use crate::scrollers::Offsets;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
@@ -100,6 +101,11 @@ pub trait Loader {
     fn start_fetch(&mut self, _id: u32, url: &str) -> Option<Result<Fetched, String>> {
         Some(self.fetch(url, None))
     }
+    /// Holds an answer brought ahead of its page: the tab's next GET of `url`
+    /// takes it from here. Loaders whose `start_fetch` never waits need not.
+    fn keep(&mut self, _url: &str, _result: Result<Fetched, String>) {}
+    /// Drops the answers of the tab that nobody took.
+    fn forget(&mut self) {}
     /// `start_fetch` with a method, body and headers (forms, XHR).
     fn start_post(&mut self, _id: u32, url: &str, post: &Post) -> Option<Result<Fetched, String>> {
         Some(self.fetch(url, Some(post)))
@@ -356,6 +362,24 @@ pub(crate) fn fetch_now(
         loader.wait_fetch();
     }
 }
+
+/// A page that has arrived and waits for its sheets, scripts and pictures, so
+/// that showing it, in the order it always had, does not wait for the network.
+// shortcut: what only shows up while showing still blocks (`@import`, fonts,
+// backgrounds, modules' imports, what scripts add). Bringing those in without
+// blocking needs `show` cut into steps that can stop and go on: styles, then
+// each script in order, then pictures.
+struct Arriving {
+    page: Result<Fetched, String>,
+    queue: Vec<String>,
+    flying: Vec<(u32, String)>,
+    next_id: u32,
+}
+
+/// The first of the ids of the requests made for an arriving page.
+const AHEAD_ID: u32 = 0x4000_0000;
+/// More are fetched when the page is shown, as before.
+const MAX_AHEAD: usize = 48;
 
 /// Responses to GETs made ahead of their use, by URL.
 #[derive(Default)]
@@ -874,8 +898,9 @@ fn plain_text_page(path: &str, data: &[u8]) -> String {
     )
 }
 
-/// A favicon: any picture the decoders know, also a PNG inside an `.ico`.
-// shortcut: the bitmap kind of `.ico` keeps the letter; `iron-image` has no BMP.
+/// A favicon: any picture the decoders know, also inside an `.ico`.
+// shortcut: of the bitmap kind of `.ico` only 24 and 32 bits; palettes keep
+// the letter.
 fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
     let number = |at: usize| {
         let bytes = data.get(at..at + 4)?;
@@ -883,11 +908,23 @@ fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
     };
     let data = if data.starts_with(&[0, 0, 1, 0]) {
         let count = usize::from(*data.get(4)?).min(16);
-        (0..count).find_map(|i| {
+        let entry = |i: usize| {
             let (len, at) = (number(14 + 16 * i)?, number(18 + 16 * i)?);
-            let entry = data.get(at..at.checked_add(len)?)?;
-            entry.starts_with(b"\x89PNG").then_some(entry)
-        })?
+            data.get(at..at.checked_add(len)?)
+        };
+        let png = (0..count)
+            .filter_map(entry)
+            .find(|e| e.starts_with(b"\x89PNG"));
+        match png {
+            Some(png) => png,
+            None => {
+                return (0..count)
+                    .filter_map(entry)
+                    .filter_map(decode_dib)
+                    .max_by_key(|i| i.width)
+                    .map(Rc::new);
+            }
+        }
     } else {
         data
     };
@@ -897,6 +934,53 @@ fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
         iron_image::decode(data).ok()?
     };
     Some(Rc::new(image))
+}
+
+/// An uncompressed 24 or 32 bit bitmap as `.ico` files hold them: a header
+/// that says twice the height, the colors from the bottom row up and then one
+/// bit per pixel that says which are see-through.
+fn decode_dib(data: &[u8]) -> Option<Image> {
+    let short = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+    let long = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let header = long(0)? as usize;
+    let (width, doubled) = (long(4)? as usize, long(8)? as usize);
+    let (bits, height) = (usize::from(short(14)?), doubled / 2);
+    if !(40..=124).contains(&header)
+        || !(1..=256).contains(&width)
+        || !(1..=256).contains(&height)
+        || !matches!(bits, 24 | 32)
+        || long(16)? != 0
+        || long(32)? != 0
+    {
+        return None;
+    }
+    let row = (width * bits).div_ceil(32) * 4;
+    let mask_row = width.div_ceil(32) * 4;
+    let colors = data.get(header..header + row * height)?;
+    // Some leave the mask out.
+    let mask = data.get(header + row * height..header + (row + mask_row) * height);
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for line in colors.chunks_exact(row).rev() {
+        for p in line[..width * bits / 8].chunks_exact(bits / 8) {
+            rgba.extend([p[2], p[1], p[0], p.get(3).copied().unwrap_or(255)]);
+        }
+    }
+    // With 32 bits the fourth byte rules, unless nobody wrote it.
+    if bits == 24 || rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+        for (i, p) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % width, i / width);
+            let clear = mask
+                .is_some_and(|m| m[(height - 1 - y) * mask_row + x / 8] & (0x80 >> (x % 8)) != 0);
+            p[3] = if clear { 0 } else { 255 };
+        }
+    }
+    Some(Image {
+        width,
+        height,
+        rgba,
+        density: 1,
+        vector: None,
+    })
 }
 
 /// `<meta http-equiv="refresh" content="N; url=…">` with a short delay.
@@ -1142,6 +1226,8 @@ pub struct Browser {
     /// The element an `#anchor` asked to see; the view, which knows where it
     /// is, takes it.
     pub scroll_node: Option<NodeId>,
+    /// How far the boxes that scroll by themselves are scrolled.
+    pub boxes: Offsets,
     /// History, bookmarks and theme, shared with the other tabs.
     pub places: SharedPlaces,
     /// Links with `target=_blank` ask for a tab instead of being followed.
@@ -1152,6 +1238,7 @@ pub struct Browser {
     pub new_tab: Option<String>,
     /// The address being waited for.
     pending: Option<String>,
+    arriving: Option<Arriving>,
     /// The site whose picture is being fetched.
     icon: Option<String>,
 }
@@ -1202,6 +1289,7 @@ impl Browser {
             tab: 0,
             new_tab: None,
             pending: None,
+            arriving: None,
             icon: None,
             cols: cols.clamp(20, 400),
             rows: rows.clamp(5, 200),
@@ -1241,6 +1329,7 @@ impl Browser {
             loads: 0,
             scroll_to: None,
             scroll_node: None,
+            boxes: Offsets::new(),
         };
         b.open(classify_input(start), loader, false);
         b
@@ -1384,6 +1473,7 @@ impl Browser {
         self.view.scroll = 0;
         self.scroll_to = None;
         self.scroll_node = None;
+        self.boxes.clear();
         self.load_stylesheets(&mut dom, &url, loader);
         self.leave(loader);
         let (report, js) = scripts::run_live(&mut dom, &url, self.view, loader);
@@ -2242,6 +2332,67 @@ impl Browser {
         }
     }
 
+    /// What the page at `url` will ask for that is not cached yet.
+    fn ahead_of(&self, url: &str, html: &[u8]) -> Vec<String> {
+        let Ok(dom) = iron_html::parse(&String::from_utf8_lossy(html)) else {
+            return Vec::new();
+        };
+        let base = document_base(&dom, url);
+        let mut out: Vec<String> = Vec::new();
+        for id in dom.descendants(Document::ROOT) {
+            let Some(e) = dom.element(id) else {
+                continue;
+            };
+            let (address, cache) = match e.tag.as_str() {
+                "link" if is_screen_stylesheet(e) => (e.attr("href"), Some(&self.css_cache)),
+                "script" => (e.attr("src"), None),
+                "img" => (e.attr("src"), None),
+                _ => continue,
+            };
+            let Some(Target::Network(u)) = address.map(|a| resolve_href(&base, a)) else {
+                continue;
+            };
+            let slot = partitioned(url, &u);
+            let cached = cache.is_some_and(|c| c.iter().any(|(own, _)| *own == slot))
+                || e.tag == "img" && self.image_cache.iter().any(|(own, _)| *own == slot);
+            if !cached && !out.contains(&u) && out.len() < MAX_AHEAD {
+                out.push(u);
+            }
+        }
+        out
+    }
+
+    /// Takes what has come for the arriving page and asks for more; `true`
+    /// when there is nothing left to wait for.
+    fn gather(&mut self, arriving: &mut Arriving, loader: &mut dyn Loader) -> bool {
+        arriving
+            .flying
+            .retain(|(id, url)| match loader.poll_fetch(*id) {
+                Some(result) => {
+                    loader.keep(url, result);
+                    false
+                }
+                None => true,
+            });
+        let Ok(page) = &arriving.page else {
+            return true;
+        };
+        // They are asked for in the name of the page that wants them.
+        loader.top_level(&page.url);
+        while arriving.flying.len() < MAX_PARALLEL
+            && let Some(url) = arriving.queue.pop()
+        {
+            let id = arriving.next_id;
+            arriving.next_id += 1;
+            match loader.start_fetch(id, &url) {
+                Some(result) => loader.keep(&url, result),
+                None => arriving.flying.push((id, url)),
+            }
+        }
+        loader.top_level(&self.url);
+        arriving.flying.is_empty()
+    }
+
     /// The address a tab is waiting for.
     pub fn loading(&self) -> Option<&str> {
         self.pending.as_deref()
@@ -2263,6 +2414,10 @@ impl Browser {
             return;
         }
         loader.cancel(PAGE_ID);
+        for (id, _) in self.arriving.take().map_or(Vec::new(), |a| a.flying) {
+            loader.cancel(id);
+        }
+        loader.forget();
         loader.top_level(&self.url);
         // `open` moved the page's source to the history: take it back.
         if self.html.is_empty()
@@ -2362,6 +2517,13 @@ impl Browser {
         self.page_input(Input::Event(node, event, key), loader)
     }
 
+    /// The user scrolled the box of `node`.
+    pub fn scroll_box(&mut self, node: NodeId, to: (i32, i32), loader: &mut dyn Loader) {
+        self.boxes.insert(node.0, to);
+        self.paints += 1;
+        self.page_input(Input::Boxes(&self.boxes.clone(), node), loader);
+    }
+
     fn page_input(&mut self, input: Input<'_>, loader: &mut dyn Loader) -> bool {
         let Some(engine) = self.js.as_mut() else {
             return false;
@@ -2398,6 +2560,10 @@ impl Browser {
             self.push_url(pushed);
         }
         self.scroll_page(asked.scroll);
+        if let Some(boxes) = asked.boxes {
+            self.boxes = boxes;
+            self.paints += 1;
+        }
         if self.js.as_mut().is_some_and(page_dom::take_drawn) {
             self.paints += 1;
         }
@@ -2490,11 +2656,35 @@ impl Browser {
             next: Some(0),
         };
         if let Some(url) = self.pending.take() {
-            let Some(result) = loader.poll_fetch(PAGE_ID) else {
-                self.pending = Some(url);
-                return Tick::default();
+            let mut arriving = match self.arriving.take() {
+                Some(arriving) => arriving,
+                None => {
+                    let Some(page) = loader.poll_fetch(PAGE_ID) else {
+                        self.pending = Some(url);
+                        return Tick::default();
+                    };
+                    let mut queue = match &page {
+                        Ok(f) if f.content_type.to_ascii_lowercase().contains("html") => {
+                            self.ahead_of(&f.url, &f.body)
+                        }
+                        _ => Vec::new(),
+                    };
+                    queue.reverse();
+                    Arriving {
+                        page,
+                        queue,
+                        flying: Vec::new(),
+                        next_id: AHEAD_ID,
+                    }
+                }
             };
-            self.arrive(url, result, loader, 0);
+            if !self.gather(&mut arriving, loader) {
+                self.pending = Some(url);
+                self.arriving = Some(arriving);
+                return Tick::default();
+            }
+            self.arrive(url, arriving.page, loader, 0);
+            loader.forget();
             self.paints += 1;
             return done;
         }
@@ -2933,6 +3123,25 @@ fn partitioned(page: &str, resource: &str) -> String {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+
+    #[test]
+    fn an_icon_bitmap_is_read_and_a_short_one_refused() {
+        // 2x1 at 24 bits: blue, red; the mask hides the second.
+        let mut dib = Vec::new();
+        for v in [40u32, 2, 2] {
+            dib.extend(v.to_le_bytes());
+        }
+        dib.extend([1, 0, 24, 0]);
+        dib.resize(40, 0);
+        dib.extend([255, 0, 0, 0, 0, 255, 0, 0]);
+        dib.extend([0x40, 0, 0, 0]);
+        let image = decode_dib(&dib).unwrap();
+        assert_eq!(image.rgba, [0, 0, 255, 255, 255, 0, 0, 0]);
+        assert!(decode_dib(&dib[..46]).is_none());
+        dib[4] = 0;
+        dib[5] = 8;
+        assert!(decode_dib(&dib).is_none());
+    }
 
     struct Files(BTreeMap<String, Vec<u8>>);
 

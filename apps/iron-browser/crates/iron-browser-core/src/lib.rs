@@ -21,7 +21,8 @@ pub mod forms;
 pub mod gui;
 mod page_dom;
 pub mod scripts;
-pub mod settings;
+pub mod scrollers;
+mod settings;
 pub mod tabs;
 pub mod text;
 pub mod websocket;
@@ -224,7 +225,7 @@ fn compose(
             light: false,
             selected: false,
             star: None,
-            loading: false,
+            loading: None,
         };
         display_list.extend(chrome_items(w, &bar));
     }
@@ -401,7 +402,7 @@ mod tests {
                 light: false,
                 selected: false,
                 star: None,
-                loading: false,
+                loading: None,
             };
             let texts = chrome_items(400, &bar).into_iter().filter_map(|i| match i {
                 DisplayItem::Text { text, .. } => Some(text),

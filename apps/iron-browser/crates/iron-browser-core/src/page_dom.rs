@@ -2,6 +2,7 @@
 //! classes of `dom.js`. Each takes the node as `this`; the tree itself is an
 //! [`iron_dom::Document`] the engine holds while scripts run.
 
+use crate::scrollers::Offsets;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -43,6 +44,9 @@ pub(crate) struct Host {
     pub view: View,
     /// Where a script scrolled the page to.
     scrolled: Option<i32>,
+    /// The offsets of the boxes that scroll, and whether a script moved one.
+    boxes: Offsets,
+    boxes_moved: bool,
     geometry: Option<Geometry>,
     /// The styles of the one element last asked for, and of those above it.
     single: Option<((u64, i32, i32), StyleMap)>,
@@ -88,7 +92,11 @@ struct Laid {
     /// Border and padding boxes by node, in document coordinates.
     boxes: BTreeMap<usize, (Rect, Rect)>,
     areas: Vec<(NodeId, Rect)>,
+    /// For each box that clips: its offset, scroll size and how far it goes.
+    scrollers: BTreeMap<usize, Scrolled>,
 }
+
+type Scrolled = ((i32, i32), (i32, i32), (i32, i32));
 
 /// Layouts one task may force before it gets the last one again.
 // shortcut: a page that alternates writes and reads sees old sizes past
@@ -133,6 +141,22 @@ pub fn set_view(engine: &mut Engine, view: View) {
     if let Some(host) = engine.host_mut::<Host>() {
         host.view = view;
     }
+}
+
+/// Takes the offsets of the boxes the user scrolled.
+pub(crate) fn set_boxes(engine: &mut Engine, offsets: &Offsets) {
+    if let Some(host) = engine.host_mut::<Host>() {
+        host.boxes = offsets.clone();
+        if let Some(geometry) = &mut host.geometry {
+            geometry.laid = None;
+        }
+    }
+}
+
+/// The offsets of the boxes, if a script changed one since the last call.
+pub(crate) fn take_boxes(engine: &mut Engine) -> Option<Offsets> {
+    let host = engine.host_mut::<Host>()?;
+    core::mem::take(&mut host.boxes_moved).then(|| host.boxes.clone())
 }
 
 /// Where scripts scrolled the page to since the last call.
@@ -840,6 +864,30 @@ const NATIVES: &[(&str, Native)] = &[
             host.scrolled = Some(*y as i32);
         }
         Ok(Value::Undefined)
+    }),
+    ("scroller", |e, this, args| {
+        // [x, y, scrollWidth, scrollHeight]; with a position, goes there first.
+        let Some(id) = node_of(e, &this) else {
+            return Ok(Value::Null);
+        };
+        let found = |e: &mut Engine| geometry(e)?.scrollers.get(&id.0).copied();
+        let Some((mut at, size, max)) = found(e) else {
+            return Ok(Value::Null);
+        };
+        if let (Some(&Value::Number(x)), Some(&Value::Number(y))) = (args.first(), args.get(1)) {
+            let to = ((x as i32).clamp(0, max.0), (y as i32).clamp(0, max.1));
+            if to != at
+                && let Some(host) = e.host_mut::<Host>()
+            {
+                at = to;
+                host.boxes.insert(id.0, to);
+                host.boxes_moved = true;
+                if let Some(geometry) = &mut host.geometry {
+                    geometry.laid = None;
+                }
+            }
+        }
+        Ok(numbers(e, &[at.0, at.1, size.0, size.1]))
     }),
     ("textRects", |e, this, args| {
         let Some(id) = node_of(e, &this) else {
@@ -1707,7 +1755,7 @@ fn lay_out(host: &mut Host) -> Option<()> {
     // shortcut: images are not loaded yet when scripts run, so one without
     // `width` and `height` measures nothing.
     let images = &iron_layout::no_images;
-    let layout = if geometry.styles.uses_containers() {
+    let mut layout = if geometry.styles.uses_containers() {
         let (agent, author, _) = host.sheets.as_ref()?;
         let made = core::mem::take(&mut geometry.styles);
         let (styles, layout) = crate::lay_out(
@@ -1727,6 +1775,22 @@ fn lay_out(host: &mut Host) -> Option<()> {
         let size = (width, height);
         iron_layout::layout_fonts(dom, &geometry.styles, size, images, face, &host.fonts)
     };
+    fn measure(b: &LayoutBox, out: &mut BTreeMap<usize, Scrolled>) {
+        if let Some(node) = b.node.filter(|_| b.style.clips) {
+            let (size, pad) = (b.scroll_size(), b.padding_box());
+            let max = ((size.0 - pad.w).max(0), (size.1 - pad.h).max(0));
+            out.insert(node.0, ((0, 0), size, max));
+        }
+        b.children.iter().for_each(|c| measure(c, out));
+    }
+    let mut scrollers = BTreeMap::new();
+    if let Some(root) = &layout.root {
+        measure(root, &mut scrollers);
+    }
+    crate::scrollers::apply(&mut layout, &mut host.boxes);
+    for (node, scroller) in &mut scrollers {
+        scroller.0 = host.boxes.get(node).copied().unwrap_or_default();
+    }
     let mut boxes = BTreeMap::new();
     if let Some(root) = &layout.root {
         collect_boxes(root, &mut boxes);
@@ -1737,6 +1801,7 @@ fn lay_out(host: &mut Host) -> Option<()> {
         height: layout.height,
         boxes,
         areas: layout.box_areas(),
+        scrollers,
     });
     Some(())
 }

@@ -820,6 +820,14 @@
     return found;
   }
   function isViewport(element) { return element === document.documentElement || element === document.body; }
+  function scrollBox(element, x, y) {
+    var before = dom.scroller.call(element);
+    if (!before) return;
+    var after = dom.scroller.call(element, Math.round(Number(x) || 0), Math.round(Number(y) || 0));
+    if (after[0] !== before[0] || after[1] !== before[1]) {
+      later(function () { dispatch(element, new Event('scroll')); });
+    }
+  }
   function scrollPage(y) {
     y = Math.max(0, Math.min(Math.round(Number(y) || 0), dom.pageHeight() - dom.view()[1]));
     if (y === scrollTop()) return;
@@ -960,9 +968,11 @@
     get clientHeight() { return this === document.documentElement ? dom.view()[1] : box(this)[7]; }
     get clientLeft() { var b = box(this); return b[4] - b[0]; }
     get clientTop() { var b = box(this); return b[5] - b[1]; }
-    get scrollWidth() { return isViewport(this) ? dom.view()[0] : box(this)[6]; }
+    get scrollWidth() { return isViewport(this) ? dom.view()[0] : (dom.scroller.call(this) || [0, 0, box(this)[6]])[2]; }
     get scrollHeight() {
       if (isViewport(this)) return Math.max(dom.pageHeight(), dom.view()[1]);
+      var own = dom.scroller.call(this);
+      if (own) return own[3];
       var b = box(this), bottom = b[5] + b[7];
       dom.children.call(this).forEach(function (child) {
         var c = dom.rect.call(child);
@@ -970,14 +980,13 @@
       });
       return bottom - b[5];
     }
-    get scrollTop() { return isViewport(this) ? scrollTop() : this.$scrollTop || 0; }
+    get scrollTop() { return isViewport(this) ? scrollTop() : (dom.scroller.call(this) || [0, 0])[1]; }
     set scrollTop(y) {
       if (isViewport(this)) scrollPage(y);
-      // shortcut: boxes that scroll by themselves are drawn from their top.
-      else this.$scrollTop = Math.max(0, Math.min(Number(y) || 0, this.scrollHeight - this.clientHeight));
+      else scrollBox(this, this.scrollLeft, y);
     }
-    get scrollLeft() { return this.$scrollLeft || 0; }
-    set scrollLeft(x) { this.$scrollLeft = Math.max(0, Math.min(Number(x) || 0, this.scrollWidth - this.clientWidth)); }
+    get scrollLeft() { return (dom.scroller.call(this) || [0])[0]; }
+    set scrollLeft(x) { scrollBox(this, x, this.scrollTop); }
     scrollTo(x, y) {
       var to = typeof x === 'object' && x ? x : { left: x, top: y };
       if (to.top !== undefined) this.scrollTop = to.top;
@@ -994,6 +1003,12 @@
         if (b[1] >= view[2] && b[1] + b[3] <= view[2] + view[1]) return;
         block = b[1] < view[2] ? 'start' : 'end';
       }
+      for (var up = this.parentElement; up && !isViewport(up); up = up.parentElement) {
+        if (dom.computed.call(up, 'overflow-y') === 'visible') continue;
+        var inner = box(this), outer = box(up);
+        up.scrollTop += block === 'end' ? inner[1] + inner[3] - outer[5] - outer[7] : inner[1] - outer[5];
+      }
+      b = box(this);
       scrollPage(block === 'end' ? b[1] + b[3] - view[1] : block === 'center' ? b[1] - (view[1] - b[3]) / 2 : b[1]);
     }
     checkVisibility() { return !!dom.rect.call(this) && dom.computed.call(this, 'visibility') === 'visible'; }
@@ -3735,6 +3750,7 @@
   w.$iron_fire = function (target, type, key) {
     if (type === 'focus') { moveFocus(target, true); return true; }
     if (type === 'blur') { if (focused === target) moveFocus(null, true); return true; }
+    if (type === 'scroll') return dispatch(target, new Event('scroll'), true);
     var init = { bubbles: true, cancelable: true, composed: true, view: w };
     if (type === 'click') {
       var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : new DOMRect();
