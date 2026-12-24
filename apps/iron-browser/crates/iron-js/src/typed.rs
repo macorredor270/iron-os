@@ -118,6 +118,8 @@ pub struct Typed {
     pub offset: usize,
     /// In elements.
     pub len: usize,
+    /// The length asked for; `None` follows a resizable buffer.
+    pub fixed: Option<usize>,
     pub buffer: ObjId,
     pub proto: ObjId,
 }
@@ -258,6 +260,7 @@ fn alloc_view(
             kind,
             offset,
             len,
+            fixed: Some(len),
             buffer,
             proto,
         })));
@@ -289,20 +292,30 @@ fn window(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let offset = index_of(engine, &argument(args, 1))?;
+    attached(engine, buffer)?;
     let total = data.borrow().len();
+    let tracking =
+        matches!(argument(args, 2), Value::Undefined) && max_of(engine, buffer).is_some();
     let rest = total
         .checked_sub(offset)
         .filter(|_| offset % kind.size() == 0)
         .ok_or_else(|| range_error("invalid byte offset"))?;
     let len = match argument(args, 2) {
-        Value::Undefined if rest % kind.size() == 0 => rest / kind.size(),
+        Value::Undefined if tracking || rest % kind.size() == 0 => rest / kind.size(),
         Value::Undefined => return Err(range_error("invalid buffer length")),
         value => index_of(engine, &value)?,
     };
     if len.checked_mul(kind.size()).is_none_or(|n| n > rest) {
         return Err(range_error("invalid length"));
     }
-    alloc_view(engine, kind, buffer, data, offset, len)
+    let made = alloc_view(engine, kind, buffer, data, offset, len)?;
+    if tracking
+        && let Value::Object(id) = made
+        && let Some(Object::Typed(view)) = engine.heap_mut().get_mut(id)
+    {
+        view.fixed = None;
+    }
+    Ok(made)
 }
 
 fn construct(engine: &mut Engine, kind: Kind, args: &[Value]) -> Result<Value, JsError> {
@@ -350,8 +363,142 @@ constructors!(c0 U8, c1 U8Clamped, c2 I8, c3 U16, c4 I16, c5 U32, c6 I32, c7 F32
 
 pub(crate) fn array_buffer(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
     let len = index_of(e, &argument(args, 0))?;
+    let max = match argument(args, 1) {
+        Value::Object(options) => match e.read(&Value::Object(options), "maxByteLength")? {
+            Value::Undefined => None,
+            max => Some(index_of(e, &max)?),
+        },
+        _ => None,
+    };
+    if max.is_some_and(|max| len > max || max > MAX_BUFFER) {
+        return Err(range_error("invalid maxByteLength"));
+    }
     let bytes = zeros(len)?;
-    new_buffer(e, bytes).map(|(id, _)| Value::Object(id))
+    let (id, _) = new_buffer(e, bytes)?;
+    if let Some(max) = max {
+        set_max(e, id, max);
+    }
+    Ok(Value::Object(id))
+}
+
+fn set_max(e: &mut Engine, buffer: ObjId, max: usize) {
+    e.heap_mut()
+        .set_hidden_property(buffer, "$max", Value::Number(max as f64));
+}
+
+/// The `maxByteLength` of a resizable buffer.
+fn max_of(e: &Engine, buffer: ObjId) -> Option<usize> {
+    match e.heap().get_property(buffer, "$max") {
+        Value::Number(max) => Some(max as usize),
+        _ => None,
+    }
+}
+
+fn detached(e: &Engine, buffer: ObjId) -> bool {
+    e.heap().get_property(buffer, "$detached") != Value::Undefined
+}
+
+fn attached(e: &Engine, buffer: ObjId) -> Result<(), JsError> {
+    if detached(e, buffer) {
+        return Err(type_error("the ArrayBuffer is detached"));
+    }
+    Ok(())
+}
+
+fn buffer_of(e: &Engine, this: &Value) -> Result<(ObjId, Bytes), JsError> {
+    if let Value::Object(id) = this
+        && let Some(Object::Buffer { data, .. }) = e.heap().get(*id)
+    {
+        return Ok((*id, data.clone()));
+    }
+    Err(type_error("not an ArrayBuffer"))
+}
+
+/// Gives the views of `buffer` the length its new size leaves them.
+// shortcut: walks the whole heap, as resizing and detaching are rare.
+fn refit(e: &mut Engine, buffer: ObjId) {
+    for slot in e.heap_mut().objects.iter_mut() {
+        if let Some(Object::Typed(view)) = slot
+            && view.buffer == buffer
+        {
+            let total = view.data.borrow().len();
+            let size = view.kind.size();
+            view.len = match (total.checked_sub(view.offset), view.fixed) {
+                (Some(rest), Some(len)) if len * size <= rest => len,
+                (Some(rest), None) => rest / size,
+                _ => 0,
+            };
+        }
+    }
+}
+
+pub(crate) fn resize(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let (id, data) = buffer_of(e, &this)?;
+    let max = max_of(e, id).ok_or_else(|| type_error("the ArrayBuffer is not resizable"))?;
+    let len = index_of(e, &argument(args, 0))?;
+    attached(e, id)?;
+    if len > max {
+        return Err(range_error("larger than maxByteLength"));
+    }
+    let old = data.borrow().len();
+    let total = e
+        .heap()
+        .buffer_bytes
+        .saturating_add(len.saturating_sub(old));
+    if total > MAX_TOTAL {
+        return Err(range_error("array buffer too large"));
+    }
+    e.heap_mut().buffer_bytes = total;
+    data.borrow_mut().resize(len, 0);
+    refit(e, id);
+    Ok(Value::Undefined)
+}
+
+/// `transfer`, and with `FIXED` `transferToFixedLength`.
+pub(crate) fn transfer<const FIXED: bool>(
+    e: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let (id, data) = buffer_of(e, &this)?;
+    let len = match argument(args, 0) {
+        Value::Undefined => data.borrow().len(),
+        value => index_of(e, &value)?,
+    };
+    attached(e, id)?;
+    let max = max_of(e, id).filter(|_| !FIXED);
+    if max.is_some_and(|max| len > max) {
+        return Err(range_error("larger than maxByteLength"));
+    }
+    let mut bytes = zeros(len)?;
+    let kept = len.min(data.borrow().len());
+    bytes[..kept].copy_from_slice(&data.borrow()[..kept]);
+    let (made, _) = new_buffer(e, bytes)?;
+    if let Some(max) = max {
+        set_max(e, made, max);
+    }
+    *data.borrow_mut() = Vec::new();
+    e.heap_mut()
+        .set_hidden_property(id, "$detached", Value::Bool(true));
+    refit(e, id);
+    Ok(Value::Object(made))
+}
+
+pub(crate) fn is_detached(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let (id, _) = buffer_of(e, &this)?;
+    Ok(Value::Bool(detached(e, id)))
+}
+
+pub(crate) fn resizable(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let (id, _) = buffer_of(e, &this)?;
+    Ok(Value::Bool(max_of(e, id).is_some()))
+}
+
+pub(crate) fn max_byte_length(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let (id, data) = buffer_of(e, &this)?;
+    let max = max_of(e, id).unwrap_or_else(|| data.borrow().len());
+    let max = if detached(e, id) { 0 } else { max };
+    Ok(Value::Number(max as f64))
 }
 
 pub(crate) fn is_view(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -366,6 +513,7 @@ pub(crate) fn buffer_slice(e: &mut Engine, this: Value, args: &[Value]) -> Resul
         return Err(type_error("not an ArrayBuffer"));
     };
     let data = data.clone();
+    attached(e, id)?;
     let len = data.borrow().len();
     let start = bound(e, &argument(args, 0), len, 0)?;
     let end = bound(e, &argument(args, 1), len, len)?;

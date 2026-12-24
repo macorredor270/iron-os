@@ -269,6 +269,8 @@ pub struct Chunk {
     pub let_slots: Vec<u16>,
     /// Where each string constant is.
     strings: BTreeMap<Rc<str>, u32>,
+    /// Where each number constant is, by its bits: `-0` is not `0`.
+    numbers: BTreeMap<u64, u32>,
 }
 
 impl Chunk {
@@ -292,22 +294,19 @@ impl Chunk {
         self.code.is_empty()
     }
 
-    /// Add a numeric constant, reusing an existing one.
     pub fn big_int(&mut self, value: crate::bigint::Big) -> u32 {
         self.constants.push(Constant::BigInt(value));
         (self.constants.len() - 1) as u32
     }
 
+    /// Add a numeric constant, reusing an existing one.
     pub fn number(&mut self, value: f64) -> u32 {
-        for (index, constant) in self.constants.iter().enumerate() {
-            if let Constant::Number(existing) = constant
-                && *existing == value
-            {
-                return index as u32;
-            }
+        let next = self.constants.len() as u32;
+        let index = *self.numbers.entry(value.to_bits()).or_insert(next);
+        if index == next {
+            self.constants.push(Constant::Number(value));
         }
-        self.constants.push(Constant::Number(value));
-        (self.constants.len() - 1) as u32
+        index
     }
 
     /// Add a string constant, reusing an existing one.
