@@ -2265,4 +2265,28 @@ mod tests {
         );
         assert_eq!(scrollers::all(&layout, &Default::default()).len(), 1);
     }
+
+    #[test]
+    fn what_nobody_sees_does_not_blur_what_is_behind() {
+        let page = "<div style='opacity:0;backdrop-filter:blur(8px)'>a</div>\
+            <div style='visibility:hidden;backdrop-filter:blur(8px)'>b</div>";
+        let dom = iron_html::parse(page).unwrap();
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let fonts = Default::default();
+        let mut known = BTreeMap::new();
+        let (_, layout) = crate::lay_out(
+            &dom,
+            &ua,
+            &[],
+            (400, 300),
+            &|_| None,
+            &fonts,
+            &mut known,
+            None,
+        );
+        let blurs = iron_paint::build_display_list(&layout).iter().any(
+            |item| matches!(item, DisplayItem::Layer { effect, .. } if !effect.backdrop.is_empty()),
+        );
+        assert!(!blurs);
+    }
 }
