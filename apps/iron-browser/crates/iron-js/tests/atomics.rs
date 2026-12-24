@@ -58,3 +58,14 @@ fn array_holes_set_records_and_big_int_conversion() {
     );
     assert_eq!(out, "p3,2,7,0.0,1");
 }
+
+#[test]
+fn typed_copies_and_new_iterator_helpers() {
+    let out = text(
+        "var a = new Int8Array([3,1,2]);
+         [a.toSorted().join(''), a.toReversed().join(''), a.with(-1, 9).join(''), a.join(''),
+          [1,2,3].values().chunks(2).toArray().join('/'), [1,2].values().includes(2),
+          [1,null].values().join('-')].join()",
+    );
+    assert_eq!(out, "123,213,319,312,1,2/3,true,1-");
+}
