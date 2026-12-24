@@ -16,6 +16,10 @@ pub const PX: i32 = 16;
 pub const GAP_S: i32 = 4;
 pub const GAP_M: i32 = 8;
 pub const GAP_L: i32 = 16;
+/// Radius of small controls; windows and cards take `radio` from the config.
+pub const RADIUS_S: i32 = 6;
+/// Secondary text: labels under icons.
+pub const TEXT_S: i32 = 13;
 /// Height of a line in a file or settings list.
 pub const LIST_ROW: i32 = 28;
 
