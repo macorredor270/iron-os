@@ -109,7 +109,7 @@ run_case() {
     sed -i 's/\x1b\[[0-9;]*m//g' "$log"
 
     for marker in \
-        "IRON OS user shell" \
+        "para ver los comandos" \
         "SCRIPT-CLI-OK" \
         "[1] Stopped iron-check" \
         "[1] iron-check &" \

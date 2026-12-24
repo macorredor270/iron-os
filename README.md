@@ -51,7 +51,7 @@ The project is organized around explicit milestones and three active architectur
 - `siginfo`, alternate signal stacks and thread-directed signals
 - Pipes, pseudo-terminals, `poll`, `epoll`, `eventfd`, `timerfd` and futexes
 - UTF-8 terminal input/output and shell job control
-- 96 own commands, each with a Spanish and a Linux name (`ayuda` lists them)
+- 99 own commands, each with a Spanish and a Linux name (`ayuda` lists them)
 - Own `curl` (`traer`), SSH client (`conectar`) and signed package installer (`instalar`); packages survive a reboot on a mounted ext2 disk (x86-64)
 - Unmodified Linux `bash`, `zsh`, `fish`, `curl` and OpenSSH on x86-64; `bash` also on x86-32 and AArch64
 - Virtual filesystem, initramfs and live ext2/ext4 volumes

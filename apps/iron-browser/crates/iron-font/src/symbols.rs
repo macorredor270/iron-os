@@ -3,7 +3,7 @@
 use crate::glyphs::{Glyph, g};
 
 /// Sorted by character.
-pub(crate) static SYMBOLS: [(char, Glyph); 322] = [
+pub(crate) static SYMBOLS: [(char, Glyph); 323] = [
     (
         '\u{a2}',
         g(560, "A 300 260 200 260 45 315 M 290 640 L 290 -120"),
@@ -1382,6 +1382,7 @@ pub(crate) static SYMBOLS: [(char, Glyph); 322] = [
             "M 500 700 L 500 180 M 530 700 L 530 180 D 515 20 D 530 20",
         ),
     ), // ❗
+    ('\u{276f}', g(600, "M 170 560 L 430 280 L 170 0")),           // ❯
     (
         '\u{279c}',
         g(860, "M 70 300 L 790 300 M 560 530 L 790 300 L 560 70"),

@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Rows and columns of the terminal on `fd`.
-fn window(fd: usize) -> (usize, usize) {
+pub fn window(fd: usize) -> (usize, usize) {
     const TIOCGWINSZ: usize = 0x5413;
     let mut size = [0u16; 4];
     let got = sys::ioctl(fd, TIOCGWINSZ, size.as_mut_ptr() as usize);

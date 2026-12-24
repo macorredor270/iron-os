@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod awk;
+pub mod fetch;
 pub mod files;
 pub mod live;
 pub mod regex;

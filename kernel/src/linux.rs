@@ -2163,7 +2163,7 @@ pub fn dispatch(
                 -EINVAL
             } else {
                 let mut raw = [0u8; 8];
-                raw[0] = 0x0f;
+                raw[0] = 1; // Only the boot processor runs programs.
                 if user.copy_to_user(args[2], &raw) {
                     8
                 } else {

@@ -53,6 +53,7 @@ macro_rules! tool_table {
             ("matartodos","killall",live::killall,"señal por nombre"), ("discos","df",live::df,"espacio de los discos"),
             ("sincronizar","sync",live::sync,"escribe lo pendiente"),
             ("procesartexto","awk",awk::awk,"lenguaje para procesar texto"),
+            ("ficha","fastfetch",fetch::ficha,"resumen del equipo"),
             ("ayuda","ayuda",system::ayuda,"esta lista"),
         }
     };

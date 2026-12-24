@@ -507,7 +507,14 @@ impl Window {
                     };
                     damage::fill(c, inside, line, fg);
                 }
-                if cell.ch != ' ' && cell.ch != '\0' {
+                if let Some(part) = block(cell.ch) {
+                    let part = Rect {
+                        x: left + part.x,
+                        y: top + part.y,
+                        ..part
+                    };
+                    damage::fill(c, inside, part, fg);
+                } else if cell.ch != ' ' && cell.ch != '\0' {
                     glyph.clear();
                     glyph.push(cell.ch);
                     if cell.mark != '\0' {
@@ -533,6 +540,22 @@ impl Window {
     }
 }
 
+/// The part of a cell a block element covers. They are filled instead of taken
+/// from the font so that drawings made of blocks have no gaps.
+fn block(ch: char) -> Option<Rect> {
+    let n = ch as i32;
+    let (y, w, h) = match ch {
+        '▀' => (0, CELL_W, CELL_H / 2),
+        '▁'..='█' => {
+            let h = CELL_H * (n - 0x2580) / 8;
+            (CELL_H - h, CELL_W, h)
+        }
+        '▉'..='▏' => (0, (CELL_W * (0x2590 - n) / 8).max(1), CELL_H),
+        _ => return None,
+    };
+    Some(Rect { x: 0, y, w, h })
+}
+
 /// The 16 named colours on a dark and on a light background.
 const DARK: [u32; 16] = [
     0x3b4252, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xc8ccd4, 0x6b7386,
@@ -542,3 +565,18 @@ const LIGHT: [u32; 16] = [
     0x2e3440, 0xc0353f, 0x3f7d2c, 0x946200, 0x2463c4, 0x8e3fb0, 0x0f7c8a, 0x6b7080, 0x4c5266,
     0xd1454f, 0x4d9438, 0xa87300, 0x3478dc, 0xa34ec7, 0x14909f, 0x8b909c,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_fill_their_cells() {
+        let size = |ch| block(ch).map(|r| (r.y, r.w, r.h));
+        assert_eq!(size('█'), Some((0, CELL_W, CELL_H)));
+        let (top, bottom) = (block('▀').unwrap(), block('▄').unwrap());
+        assert_eq!((top.h, bottom.y + bottom.h), (bottom.y, CELL_H));
+        assert_eq!(size('▏').map(|s| s.1), Some((CELL_W / 8).max(1)));
+        assert_eq!(size('a'), None);
+    }
+}

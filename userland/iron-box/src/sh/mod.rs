@@ -8,6 +8,7 @@ mod run;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests;
 
+use crate::cmd::{fetch, live, system};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
@@ -21,6 +22,8 @@ use parser::{INCOMPLETE, Node, assignment};
 static TRAPPED: AtomicUsize = AtomicUsize::new(0);
 
 const MAX_SCRIPT_BYTES: usize = 1 << 20;
+/// Commands slower than this show their time in the prompt.
+const SLOW_MS: u64 = 2000;
 
 extern "C" fn on_signal(signal: usize) {
     TRAPPED.fetch_or(1 << signal, Ordering::SeqCst);
@@ -317,7 +320,8 @@ impl Shell {
         }
     }
 
-    fn prompt(&self) -> String {
+    /// A line with where we are and how the last command went, and `❯` below.
+    fn prompt(&self, took: u64) -> String {
         let mut path = cwd();
         let home = self.get("HOME").unwrap_or_default();
         if home.len() > 1
@@ -331,14 +335,26 @@ impl Shell {
             let tail: String = path.chars().rev().take(37).collect();
             path = format!("...{}", tail.chars().rev().collect::<String>());
         }
+        // The first code is for the 16-colour console, which ignores the rest.
         let mut out = format!(
-            "\x1b[1;36miron\x1b[0m \x1b[1;34m{}\x1b[0m ",
+            "\n\x1b[1;93;38;5;208m{}\x1b[0m \x1b[1;94m{}\x1b[0m",
+            editor::escape(&system::user_name()),
             editor::escape(&path)
         );
-        if self.status != 0 {
-            out.push_str(&format!("\x1b[1;31m[{}]\x1b[0m ", self.status));
+        if took >= SLOW_MS {
+            out.push_str(&format!(
+                "  \x1b[90m{},{} s\x1b[0m",
+                took / 1000,
+                took / 100 % 10
+            ));
         }
-        out.push_str(if sys::geteuid() == 0 { "# " } else { "$ " });
+        let arrow = if self.status == 0 {
+            "93;38;5;208"
+        } else {
+            out.push_str(&format!("  \x1b[91m✗ {}\x1b[0m", self.status));
+            "91"
+        };
+        out.push_str(&format!("\n\x1b[1;{arrow}m❯\x1b[0m "));
         out
     }
 
@@ -348,9 +364,18 @@ impl Shell {
             let home = self.get("HOME").unwrap_or_default();
             editor::History::load(Some(format!("{home}/.iron_history")))
         });
-        if !quiet {
+        if self.modes.is_some() {
+            // Only the first shell of a terminal shows the card.
+            let level: u32 = self.get("SHLVL").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if level == 0 {
+                write(1, &fetch::summary(live::window(1).1));
+            }
+            let _ = self.set("SHLVL", &level.saturating_add(1).to_string());
+            self.export("SHLVL");
+        } else if !quiet {
             write(1, "IRON OS user shell\nType 'help' for commands.\n");
         }
+        let mut took = 0;
         let mut pending = String::new();
         loop {
             self.reap();
@@ -358,7 +383,7 @@ impl Shell {
             self.flow = None;
             if let (Some(history), Some(modes)) = (history.as_mut(), self.modes.as_ref()) {
                 let prompt = if pending.is_empty() {
-                    self.prompt()
+                    self.prompt(core::mem::take(&mut took))
                 } else {
                     String::from("> ")
                 };
@@ -434,7 +459,9 @@ impl Shell {
             if let Some(history) = history.as_mut() {
                 history.add(&text);
             }
+            let start = system::monotonic_ms();
             self.source(&text);
+            took = system::monotonic_ms().saturating_sub(start);
         }
     }
 }

@@ -750,6 +750,14 @@ fn edit(prompt: &str, history: &mut History, context: &Context) -> Result<Input,
     let mut typed = String::new();
     let mut search: Option<(String, usize)> = None;
     let columns = columns();
+    // Only the last line of the prompt is redrawn with every key.
+    let (header, prompt) = prompt.rsplit_once('\n').unwrap_or(("", prompt));
+    let head = || {
+        if !header.is_empty() {
+            put(header);
+            put("\n");
+        }
+    };
     let draw = |line: &Line, suggestion: &str| {
         put(&render(
             prompt,
@@ -759,6 +767,7 @@ fn edit(prompt: &str, history: &mut History, context: &Context) -> Result<Input,
             columns,
         ));
     };
+    head();
     draw(&line, "");
     loop {
         let key = match next_key() {
@@ -842,7 +851,10 @@ fn edit(prompt: &str, history: &mut History, context: &Context) -> Result<Input,
                 put(&render("(search ''): ", &line, "", &[], columns));
                 continue;
             }
-            Key::Clear => put("\x1b[H\x1b[2J"),
+            Key::Clear => {
+                put("\x1b[H\x1b[2J");
+                head();
+            }
             Key::Tab => {
                 let choices = complete(&mut line, context);
                 if !choices.is_empty() {
@@ -866,6 +878,7 @@ fn edit(prompt: &str, history: &mut History, context: &Context) -> Result<Input,
                         list.push('\n');
                     }
                     put(&list);
+                    head();
                 }
             }
             other => {

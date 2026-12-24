@@ -571,7 +571,7 @@ pub fn sleep(a: &[&str]) -> i32 {
     pause(ms).map_or_else(|e| fail(a[0], "nanosleep", e), |()| 0)
 }
 
-fn monotonic_ms() -> u64 {
+pub fn monotonic_ms() -> u64 {
     sys::clock_gettime(1).map_or(0, |t| t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000)
 }
 
@@ -742,9 +742,13 @@ pub fn id(a: &[&str]) -> i32 {
     out.finish(a[0], 0)
 }
 
+pub fn user_name() -> String {
+    name_of("/etc/passwd", sys::geteuid())
+}
+
 pub fn whoami(a: &[&str]) -> i32 {
     let mut out = Out::new();
-    out.line(name_of("/etc/passwd", sys::geteuid()).as_bytes());
+    out.line(user_name().as_bytes());
     out.finish(a[0], 0)
 }
 

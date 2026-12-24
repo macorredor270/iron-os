@@ -25,7 +25,7 @@ expect() {
 FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\recho hola rust ñ😀\rmkdir -p /tmp/h6/sub\rtouch /tmp/h6/uno.txt\rln -s uno.txt /tmp/h6/enlace\rstat /tmp/h6/enlace\rmv /tmp/h6/uno.txt /tmp/h6/sub\rls -l /tmp/h6/sub\rironbox ls /tmp/h6\rrm -r /tmp/h6\rls /tmp/h6\rrun true\rrun false\rrun uname -m\r'
 FILES_MARKERS=(
     "[OK] initramfs:"
-    "204 links"
+    "206 links"
     'PRETTY_NAME="IRON OS 0.1.0"'
     "iron /usr/share/iron ❯ pwd"
     "/usr/share/iron"
@@ -75,7 +75,7 @@ set +e
     -display none -monitor none -serial stdio -no-reboot >"$log" 2>&1
 set -e
 expect "x86_64 user-space shell: commands, pipelines and redirections" "$log" \
-    "IRON OS user shell" "USER-SHELL-OK" "PIPE-OK" "REDIR-OK"
+    "para ver los comandos" "USER-SHELL-OK" "PIPE-OK" "REDIR-OK"
 
 # x86 32-bit: /bin i386 Rust tools + assembly tests (native loader, Atom N270).
 "$ROOT/platforms/x86_32/build.sh" >/dev/null
