@@ -1784,9 +1784,15 @@ impl Engine {
         if count <= 1 && self.dense_call(frame, count)? {
             return Ok(None);
         }
-        let count = self.forwarded(frame, count)?;
         if let Some(next) = self.call_simple(frame, count, true)? {
             return Ok(Some(Exit::Call(next)));
+        }
+        let mut count = count;
+        if let Some(left) = self.forwarded(frame, count)? {
+            count = left;
+            if let Some(next) = self.call_simple(frame, count, true)? {
+                return Ok(Some(Exit::Call(next)));
+            }
         }
         let args = self.arguments_from(frame, count);
         let (callee, this) = (frame.pop(), frame.pop());
@@ -1797,22 +1803,22 @@ impl Engine {
 
     /// Turns `f.call(t, …)` and `f.apply(t, list)` on top of `frame`'s stack
     /// into the method call `t.f(…)` they stand for, so that it moves straight
-    /// into its frame. Returns the arguments it then has.
-    fn forwarded(&mut self, frame: &mut Frame, count: u8) -> Result<u8, Unwind> {
+    /// into its frame. Returns the arguments it then has, if it did.
+    fn forwarded(&mut self, frame: &mut Frame, count: u8) -> Result<Option<u8>, Unwind> {
         let Some(at) = frame.stack.len().checked_sub(usize::from(count) + 1) else {
-            return Ok(count);
+            return Ok(None);
         };
         let Some([Value::Object(target), Value::Object(id)]) = at
             .checked_sub(1)
             .and_then(|from| frame.stack.get(from..=at))
         else {
-            return Ok(count);
+            return Ok(None);
         };
         let (target, id) = (*target, *id);
         if (id != self.call_id && id != self.apply_id)
             || !matches!(self.heap.get(target), Some(Object::Function { .. }))
         {
-            return Ok(count);
+            return Ok(None);
         }
         let mut count = count;
         if id == self.apply_id && count > 1 {
@@ -1823,9 +1829,9 @@ impl Engine {
                     Some(items) if items.len() < 255 && !items.contains(&Value::Tdz) => {
                         items.clone()
                     }
-                    _ => return Ok(count),
+                    _ => return Ok(None),
                 },
-                _ => return Ok(count),
+                _ => return Ok(None),
             };
             frame.stack.truncate(at + 2);
             count = 1 + spread.len() as u8;
@@ -1839,7 +1845,7 @@ impl Engine {
             frame.stack.remove(at + 1)
         };
         frame.stack[at] = core::mem::replace(&mut frame.stack[at - 1], this);
-        Ok(count)
+        Ok(Some(count))
     }
 
     #[inline(never)]
