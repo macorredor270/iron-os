@@ -23,7 +23,7 @@ const MAX_TEXT: usize = 1 << 27;
 
 fn this_text(engine: &mut Engine, this: &Value) -> Result<Rc<str>, JsError> {
     match this {
-        Value::Str(text) => Ok(text.clone().shared()),
+        Value::Str(text) => Ok(text.clone()),
         Value::Undefined | Value::Null | Value::Tdz => {
             fail("TypeError: String.prototype method called on null or undefined")
         }
@@ -200,7 +200,7 @@ fn split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let parts: Vec<Value> = if limit == 0 {
         Vec::new()
     } else if matches!(argument(args, 0), Value::Undefined) {
-        vec![Value::Str(text.into())]
+        vec![Value::Str(text)]
     } else if separator.is_empty() {
         let mut buffer = [0; 4];
         units::units(&text)
@@ -251,7 +251,7 @@ fn pad<const START: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> R
     };
     let missing = wanted - units::count(&text) as f64;
     if missing <= 0.0 || filler.is_empty() {
-        return Ok(Value::Str(text.into()));
+        return Ok(Value::Str(text));
     }
     if missing > MAX_TEXT as f64 {
         return fail("RangeError: Invalid string length");
@@ -385,7 +385,7 @@ fn normalize(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         }
     };
     if text.is_ascii() {
-        return Ok(Value::Str(text.into()));
+        return Ok(Value::Str(text));
     }
     let mut out: Vec<char> = Vec::with_capacity(text.len());
     let mut push = |c: char| match decompose(c) {
@@ -542,7 +542,7 @@ fn with_pattern<const HOW: u8>(engine: &mut Engine, this: Value, args: &[Value])
     };
     let regex = engine.make_regex(&source, flags)?;
     let method = engine.read(&regex, key)?;
-    engine.call_function(method, regex, vec![Value::Str(text.into())])
+    engine.call_function(method, regex, vec![Value::Str(text)])
 }
 
 fn check_global(engine: &Engine, args: &[Value], method: &str) -> Result<(), JsError> {
@@ -611,7 +611,7 @@ fn substitute(
     replacement: &Replacement,
 ) -> Res {
     if matches.is_empty() {
-        return Ok(Value::Str(text.clone().into()));
+        return Ok(Value::Str(text.clone()));
     }
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
@@ -624,7 +624,7 @@ fn substitute(
                 let mut args = vec![self::text(&chars[found.start..found.end])];
                 args.extend(captures(chars, found));
                 args.push(Value::Number(found.start as f64));
-                args.push(Value::Str(text.clone().into()));
+                args.push(Value::Str(text.clone()));
                 if !names.is_empty() {
                     args.push(named(engine, &args[1..], names));
                 }
@@ -777,7 +777,7 @@ fn result_of(engine: &mut Engine, regex: &Regex, text: &Rc<str>, found: &Match) 
     };
     let result = make_array(engine, items);
     engine.set_property_value(&result, "index", Value::Number(found.start as f64));
-    engine.set_property_value(&result, "input", Value::Str(text.clone().into()));
+    engine.set_property_value(&result, "input", Value::Str(text.clone()));
     engine.set_property_value(&result, "groups", groups);
     if regex.flags().contains('d') {
         let mut places = Vec::new();
