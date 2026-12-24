@@ -217,6 +217,7 @@ fn map_number(number: u32) -> Sys {
         266 => Sys::ClockGetres,
         270 => Sys::Tgkill,
         300 => Sys::Fstatat,
+        383 => Sys::Statx,
         305 => Sys::Readlinkat,
         309 => Sys::Ppoll,
         311 => Sys::SetRobustList,

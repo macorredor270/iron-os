@@ -97,6 +97,7 @@ fn map_number(number: u64) -> Sys {
         73 => Sys::Ppoll,
         78 => Sys::Readlinkat,
         79 => Sys::Fstatat,
+        291 => Sys::Statx,
         80 => Sys::Fstat,
         93 => Sys::Exit,
         94 => Sys::ExitGroup,

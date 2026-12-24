@@ -330,6 +330,7 @@ fn map_number(number: u64) -> Sys {
         231 => Sys::ExitGroup,
         234 => Sys::Tgkill,
         262 => Sys::Fstatat,
+        332 => Sys::Statx,
         267 => Sys::Readlinkat,
         273 => Sys::SetRobustList,
         302 => Sys::Prlimit64,

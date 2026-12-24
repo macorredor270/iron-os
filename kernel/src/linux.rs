@@ -101,6 +101,7 @@ pub enum Sys {
     Fstat,
     /// `newfstatat` / `fstatat64`: only `AT_EMPTY_PATH` on a descriptor.
     Fstatat,
+    Statx,
     // Files (H6). `*at` forms take a directory descriptor first; the old
     // forms are the same call relative to the working directory.
     Open,
@@ -282,65 +283,6 @@ pub enum StatLayout {
     Generic64,
     /// i386 `struct stat64` (96 bytes).
     I386Stat64,
-}
-
-/// Fills a `struct stat` describing a character device (the console).
-pub(crate) fn console_stat(layout: StatLayout) -> Vec<u8> {
-    const S_IFCHR: u32 = 0o020_000;
-    let mode = S_IFCHR | 0o620;
-    let rdev: u64 = 136 << 8; // /dev/pts/0
-    let mut out = Vec::new();
-    let mut put = |bytes: &[u8]| out.extend_from_slice(bytes);
-    match layout {
-        StatLayout::X86_64 => {
-            put(&0x16u64.to_le_bytes()); // st_dev
-            put(&3u64.to_le_bytes()); // st_ino
-            put(&1u64.to_le_bytes()); // st_nlink
-            put(&mode.to_le_bytes());
-            put(&0u32.to_le_bytes()); // uid
-            put(&0u32.to_le_bytes()); // gid
-            put(&0u32.to_le_bytes()); // pad
-            put(&rdev.to_le_bytes());
-            put(&0u64.to_le_bytes()); // size
-            put(&1024u64.to_le_bytes()); // blksize
-            put(&0u64.to_le_bytes()); // blocks
-            put(&[0u8; 48]); // atime, mtime, ctime
-            put(&[0u8; 24]);
-        }
-        StatLayout::Generic64 => {
-            put(&0x16u64.to_le_bytes());
-            put(&3u64.to_le_bytes());
-            put(&mode.to_le_bytes());
-            put(&1u32.to_le_bytes()); // nlink
-            put(&0u32.to_le_bytes());
-            put(&0u32.to_le_bytes());
-            put(&rdev.to_le_bytes());
-            put(&0u64.to_le_bytes()); // pad
-            put(&0u64.to_le_bytes()); // size
-            put(&1024u32.to_le_bytes()); // blksize
-            put(&0u32.to_le_bytes());
-            put(&0u64.to_le_bytes()); // blocks
-            put(&[0u8; 48]);
-            put(&[0u8; 8]);
-        }
-        StatLayout::I386Stat64 => {
-            put(&0x16u64.to_le_bytes()); // st_dev
-            put(&[0u8; 4]); // pad
-            put(&3u32.to_le_bytes()); // __st_ino
-            put(&mode.to_le_bytes());
-            put(&1u32.to_le_bytes()); // nlink
-            put(&0u32.to_le_bytes());
-            put(&0u32.to_le_bytes());
-            put(&rdev.to_le_bytes());
-            put(&[0u8; 4]); // pad
-            put(&0u64.to_le_bytes()); // size
-            put(&1024u32.to_le_bytes()); // blksize
-            put(&0u64.to_le_bytes()); // blocks
-            put(&[0u8; 24]); // times
-            put(&3u64.to_le_bytes()); // st_ino (64-bit)
-        }
-    }
-    out
 }
 
 /// Linux signal disposition as passed to `rt_sigaction` (one 64-bit mask).
@@ -2171,6 +2113,9 @@ pub fn dispatch(
         }
         Sys::Fstat => files::fstat(process, user, args[0], args[1]),
         Sys::Fstatat => files::fstatat(process, user, args[0], args[1], args[2], args[3]),
+        Sys::Statx => files::statx(
+            process, user, args[0], args[1], args[2], args[3], args[4],
+        ),
         Sys::Fork
         | Sys::Vfork
         | Sys::Clone

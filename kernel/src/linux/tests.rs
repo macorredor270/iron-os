@@ -1755,6 +1755,20 @@ fn files_open_write_read_seek_and_stat() {
         assert_eq!(u32::from_le_bytes(mode), 0o100_644);
         assert_eq!(u64::from_le_bytes(size), 7);
 
+        // statx has one layout for every ABI: mode at 28, size at 40.
+        let empty = put_path(&mut user, 0x40_0600, "");
+        for (dirfd, path, flags) in [(CWD, name, 0), (fd, empty, 0x1000)] {
+            let args = [dirfd, path, flags, 0x7ff, 0x40_1000, 0];
+            assert_eq!(call(&mut p, &mut user, Sys::Statx, args), 0);
+            let mut mode = [0u8; 2];
+            user.copy_from_user(0x40_1000 + 28, &mut mode);
+            user.copy_from_user(0x40_1000 + 40, &mut size);
+            assert_eq!(u16::from_le_bytes(mode), 0o100_644);
+            assert_eq!(u64::from_le_bytes(size), 7);
+        }
+        let reserved = [CWD, name, 0, 0x8000_0000, 0x40_1000, 0];
+        assert_eq!(call(&mut p, &mut user, Sys::Statx, reserved), -EINVAL);
+
         let missing = put_path(&mut user, 0x40_0400, "no-existe");
         assert_eq!(
             call(

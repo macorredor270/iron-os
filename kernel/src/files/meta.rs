@@ -71,10 +71,46 @@ pub fn stat_bytes(layout: StatLayout, stat: &Stat) -> Vec<u8> {
     out
 }
 
-pub(super) fn copy_stat(user: &mut dyn UserSpace, address: u64, ino: Ino) -> Result<i64, i64> {
-    let stat = vfs::with(|fs| fs.stat(ino)).unwrap_or(Err(ENOSYS))?;
-    let bytes = stat_bytes(user.stat_layout(), &stat);
-    if user.copy_to_user(address, &bytes) {
+/// Encodes `struct statx`; only the basic fields are filled in.
+fn statx_bytes(stat: &Stat) -> Vec<u8> {
+    const STATX_BASIC_STATS: u32 = 0x7ff;
+    let seconds = stat.modified / 1_000_000_000;
+    let nanoseconds = (stat.modified % 1_000_000_000) as u32;
+    let major = (stat.rdev >> 8) as u32 & 0xfff;
+    let minor = stat.rdev as u32 & 0xff | (stat.rdev >> 12) as u32 & 0xf_ff00;
+    let mut out = Vec::new();
+    let mut put = |bytes: &[u8]| out.extend_from_slice(bytes);
+    put(&STATX_BASIC_STATS.to_le_bytes());
+    put(&4096u32.to_le_bytes());
+    put(&0u64.to_le_bytes()); // stx_attributes
+    put(&stat.links.to_le_bytes());
+    put(&stat.uid.to_le_bytes());
+    put(&stat.gid.to_le_bytes());
+    put(&stat.mode.to_le_bytes()); // 16-bit mode and padding
+    put(&stat.ino.to_le_bytes());
+    put(&stat.size.to_le_bytes());
+    put(&stat.size.div_ceil(512).to_le_bytes());
+    put(&0u64.to_le_bytes()); // stx_attributes_mask
+    for known in [true, false, true, true] {
+        // atime, btime (not kept, absent from the mask), ctime, mtime
+        put(&if known { seconds } else { 0 }.to_le_bytes());
+        put(&if known { nanoseconds } else { 0 }.to_le_bytes());
+        put(&0u32.to_le_bytes());
+    }
+    put(&major.to_le_bytes());
+    put(&minor.to_le_bytes());
+    put(&0u32.to_le_bytes()); // stx_dev_major
+    put(&1u32.to_le_bytes()); // stx_dev_minor
+    out.resize(256, 0);
+    out
+}
+
+fn stat_inode(ino: Ino) -> Result<Stat, i64> {
+    vfs::with(|fs| fs.stat(ino)).unwrap_or(Err(ENOSYS))
+}
+
+fn copy_out(user: &mut dyn UserSpace, address: u64, bytes: &[u8]) -> Result<i64, i64> {
+    if user.copy_to_user(address, bytes) {
         Ok(0)
     } else {
         Err(EFAULT)
@@ -84,70 +120,86 @@ pub(super) fn copy_stat(user: &mut dyn UserSpace, address: u64, ino: Ino) -> Res
 pub fn fstat(process: &mut Process, user: &mut dyn UserSpace, fd: u64, address: u64) -> i64 {
     result((|| {
         let file = process.files.lock().get(fd)?;
-        stat_open(user, address, &file)
+        let stat = stat_open(&file)?;
+        let bytes = stat_bytes(user.stat_layout(), &stat);
+        copy_out(user, address, &bytes)
     })())
 }
 
 /// Stat of an open file; pipes and the console work without a VFS entry.
-pub(super) fn stat_open(
-    user: &mut dyn UserSpace,
-    address: u64,
-    file: &OpenFile,
-) -> Result<i64, i64> {
-    if file.pipe.is_some() || file.unix.is_some() {
-        let stat = Stat {
-            ino: 0,
-            mode: if file.unix.is_some() {
-                0o140_600
-            } else {
-                0o010_600
-            },
-            links: 1,
-            uid: file.owner.0,
-            gid: file.owner.1,
-            size: 0,
-            rdev: 0,
-            modified: 0,
-        };
-        let bytes = stat_bytes(user.stat_layout(), &stat);
-        return if user.copy_to_user(address, &bytes) {
-            Ok(0)
-        } else {
-            Err(EFAULT)
-        };
+fn stat_open(file: &OpenFile) -> Result<Stat, i64> {
+    let special = |mode, rdev| Stat {
+        ino: 0,
+        mode,
+        links: 1,
+        uid: file.owner.0,
+        gid: file.owner.1,
+        size: 0,
+        rdev,
+        modified: 0,
+    };
+    if file.unix.is_some() {
+        return Ok(special(0o140_600, 0));
+    }
+    if file.pipe.is_some() {
+        return Ok(special(0o010_600, 0));
     }
     if file.snapshot.is_some() {
         // As on Linux, `/proc` files report size 0.
-        let stat = Stat {
-            ino: 0,
-            mode: if file.directory { 0o040_555 } else { 0o100_444 },
-            links: 1,
-            uid: file.owner.0,
-            gid: file.owner.1,
-            size: 0,
-            rdev: 0,
-            modified: 0,
-        };
-        let bytes = stat_bytes(user.stat_layout(), &stat);
-        return if user.copy_to_user(address, &bytes) {
-            Ok(0)
-        } else {
-            Err(EFAULT)
-        };
+        let mode = if file.directory { 0o040_555 } else { 0o100_444 };
+        return Ok(special(mode, 0));
     }
     if file.device == Some(Device::Console) {
         let console = vfs::with(|fs| fs.lookup(ROOT, "/dev/console", true).ok()).flatten();
-        if let Some(ino) = console {
-            return copy_stat(user, address, ino);
-        }
-        let bytes = crate::linux::console_stat(user.stat_layout());
-        return if user.copy_to_user(address, &bytes) {
-            Ok(0)
-        } else {
-            Err(EFAULT)
+        return match console {
+            Some(ino) => stat_inode(ino),
+            None => Ok(special(0o020_620, 136 << 8)), // /dev/pts/0
         };
     }
-    copy_stat(user, address, file.ino)
+    stat_inode(file.ino)
+}
+
+fn stat_at(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    flags: u64,
+) -> Result<Stat, i64> {
+    let path = read_path(user, path)?;
+    let path = super::proc::absolute(process, dirfd, path);
+    if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Err(ENOENT);
+        }
+        if dirfd as i32 == AT_FDCWD {
+            return stat_inode(cwd(process));
+        }
+        let file = process.files.lock().get(dirfd)?;
+        return stat_open(&file);
+    }
+    if let Some(kind) = super::proc::entry(process, user, &path) {
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        if follow && matches!(kind, super::proc::Entry::Link) {
+            if path == "/proc/self/exe" {
+                let ino = with_fs(&process.cred, |fs| {
+                    fs.lookup(ROOT, &process.executable, true)
+                })?;
+                return stat_inode(ino);
+            }
+            let number = path.rsplit('/').next().and_then(|n| n.parse().ok());
+            let file = process.files.lock().get(number.ok_or(ENOENT)?)?;
+            return stat_open(&file);
+        }
+        let mut stat = super::proc::stat(&kind);
+        (stat.uid, stat.gid) = super::proc::owner(process, &path);
+        return Ok(stat);
+    }
+    let start = base(process, dirfd, &path)?;
+    let ino = with_fs(&process.cred, |fs| {
+        fs.lookup(start, &path, flags & AT_SYMLINK_NOFOLLOW == 0)
+    })?;
+    stat_inode(ino)
 }
 
 /// `fstatat`/`newfstatat`/`fstatat64`, and `stat`/`lstat` (dirfd = AT_FDCWD).
@@ -160,45 +212,30 @@ pub fn fstatat(
     flags: u64,
 ) -> i64 {
     result((|| {
-        let path = read_path(user, path)?;
-        let path = super::proc::absolute(process, dirfd, path);
-        if path.is_empty() {
-            if flags & AT_EMPTY_PATH == 0 {
-                return Err(ENOENT);
-            }
-            if dirfd as i32 == AT_FDCWD {
-                return copy_stat(user, address, cwd(process));
-            }
-            let file = process.files.lock().get(dirfd)?;
-            return stat_open(user, address, &file);
-        }
-        if let Some(kind) = super::proc::entry(process, user, &path) {
-            let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-            if follow && matches!(kind, super::proc::Entry::Link) {
-                if path == "/proc/self/exe" {
-                    let ino = with_fs(&process.cred, |fs| {
-                        fs.lookup(ROOT, &process.executable, true)
-                    })?;
-                    return copy_stat(user, address, ino);
-                }
-                let number = path.rsplit('/').next().and_then(|n| n.parse().ok());
-                let file = process.files.lock().get(number.ok_or(ENOENT)?)?;
-                return stat_open(user, address, &file);
-            }
-            let mut stat = super::proc::stat(&kind);
-            (stat.uid, stat.gid) = super::proc::owner(process, &path);
-            let bytes = stat_bytes(user.stat_layout(), &stat);
-            return if user.copy_to_user(address, &bytes) {
-                Ok(0)
-            } else {
-                Err(EFAULT)
-            };
-        }
-        let start = base(process, dirfd, &path)?;
-        let ino = with_fs(&process.cred, |fs| {
-            fs.lookup(start, &path, flags & AT_SYMLINK_NOFOLLOW == 0)
-        })?;
-        copy_stat(user, address, ino)
+        let stat = stat_at(process, user, dirfd, path, flags)?;
+        let bytes = stat_bytes(user.stat_layout(), &stat);
+        copy_out(user, address, &bytes)
+    })())
+}
+
+/// `statx`: 32-bit glibc uses it for every `stat` call.
+pub fn statx(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    dirfd: u64,
+    path: u64,
+    flags: u64,
+    mask: u64,
+    address: u64,
+) -> i64 {
+    const STATX_RESERVED: u64 = 0x8000_0000;
+    const AT_STATX_SYNC_TYPE: u64 = 0x6000;
+    if mask & STATX_RESERVED != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
+        return -EINVAL;
+    }
+    result((|| {
+        let stat = stat_at(process, user, dirfd, path, flags)?;
+        copy_out(user, address, &statx_bytes(&stat))
     })())
 }
 
