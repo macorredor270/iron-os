@@ -2268,13 +2268,17 @@ impl Engine {
         Ok(frame)
     }
 
-    // shortcut: every native counts; `new parseInt()` should throw.
     pub(crate) fn is_constructor(&self, value: &Value) -> bool {
         let Value::Object(id) = value else {
             return false;
         };
         match self.heap.get(*id) {
-            Some(Object::Native { .. }) => true,
+            // A built-in class is a native with a `prototype` (`Proxy` has
+            // none); a bound function is what its target is.
+            Some(Object::Native { name, props, .. }) => match props.props.get("$target") {
+                Some((_, target, _)) => self.is_constructor(target),
+                None => props.props.get("prototype").is_some() || name == "Proxy",
+            },
             Some(Object::Function { proto, home, .. }) => {
                 proto.is_class
                     || !(proto.is_arrow || proto.is_generator || proto.is_async || home.is_some())
@@ -2796,7 +2800,6 @@ impl Engine {
     }
 
     /// The state of an iteration over `source`.
-    // shortcut: a page's own `Array.prototype[Symbol.iterator]` is not used.
     pub(crate) fn make_iter(&mut self, source: &Value) -> Result<ObjId, Unwind> {
         self.check_memory()?;
         if let Value::Str(text) = source {
@@ -2807,6 +2810,7 @@ impl Engine {
         if let Value::Object(id) = source
             && matches!(self.heap.get(*id), Some(Object::Array(_)))
             && (self.heap.prototype(*id) == Some(Proto::Array.id()) || self.heap.is_arguments(*id))
+            && self.iterates_as_built()
         {
             let state = IterState::Array(*id, 0);
             return Ok(self.heap.alloc(Object::Iterator(state)));
@@ -2828,6 +2832,12 @@ impl Engine {
             }
         };
         Ok(self.heap.alloc(Object::Iterator(state)))
+    }
+
+    /// Whether `Array.prototype[Symbol.iterator]` is still `values`.
+    fn iterates_as_built(&self) -> bool {
+        let array = Proto::Array.id();
+        self.heap.get_property(array, "@@iterator") == self.heap.get_property(array, "$!values")
     }
 
     /// Whether the engine can step it without going through its `next`.

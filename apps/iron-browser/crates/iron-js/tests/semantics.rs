@@ -803,3 +803,23 @@ fn closures_share_scopes_across_a_collection() {
         iron_js::Value::str("2,5")
     );
 }
+
+#[test]
+fn natives_buffers_and_patched_iteration() {
+    let code = "
+        function thrown(f) { try { f(); return 'none' } catch (e) { return e.name } }
+        var buffer = new ArrayBuffer(4, { maxByteLength: 8 }), view = new Uint8Array(buffer);
+        buffer.resize(8);
+        var grown = view.length, moved = buffer.transfer(2);
+        Array.prototype[Symbol.iterator] = function* () { yield 42 };
+        var [first] = [1];
+        [thrown(() => new Math.max()), grown, view.length, buffer.detached,
+         moved.byteLength, first].join()
+    ";
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let value = engine.eval(code).unwrap();
+    assert_eq!(
+        value.to_js_string(engine.heap()).to_string(),
+        "TypeError,8,0,true,2,42"
+    );
+}

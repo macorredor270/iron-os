@@ -919,7 +919,20 @@ fn install_binary(engine: &mut Engine) {
     }
     let object = Proto::Object.id();
     let buffer = new_prototype(engine, object);
-    install(engine, buffer, &[("slice", typed::buffer_slice)]);
+    install(
+        engine,
+        buffer,
+        &[
+            ("slice", typed::buffer_slice),
+            ("resize", typed::resize),
+            ("transfer", typed::transfer::<false>),
+            ("transferToFixedLength", typed::transfer::<true>),
+        ],
+    );
+    let object_of_buffer = Value::Object(buffer);
+    engine.define_getter(&object_of_buffer, "detached", typed::is_detached);
+    engine.define_getter(&object_of_buffer, "resizable", typed::resizable);
+    engine.define_getter(&object_of_buffer, "maxByteLength", typed::max_byte_length);
     tag(engine, buffer, "ArrayBuffer");
     let statics: &[(&str, NativeFn)] = &[("isView", typed::is_view)];
     constructor_over(engine, "ArrayBuffer", typed::array_buffer, buffer, statics);

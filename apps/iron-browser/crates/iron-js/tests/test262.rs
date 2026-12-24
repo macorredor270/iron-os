@@ -88,6 +88,8 @@ fn run(root: &Path, path: &Path) -> Result<Option<()>, String> {
             includes.push("doneprintHandle.js".to_string());
         }
         includes.extend(list(meta, "includes:"));
+        // The one host hook the engine can honour.
+        code.push_str("var $262 = { detachArrayBuffer: function (b) { b.transfer() } };\n");
         for name in includes {
             let file = root.join("harness").join(&name);
             code.push_str(&std::fs::read_to_string(file).map_err(|e| format!("{name}: {e}"))?);
