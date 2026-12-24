@@ -19,6 +19,7 @@ mod apply;
 mod background;
 mod cascade;
 mod color;
+mod counters;
 mod effects;
 pub use effects::{Blend, ClipPath, Effects, Filter};
 mod grid;

@@ -13,6 +13,7 @@ use iron_dom::{Document, ElementData, NodeId, NodeKind, TEMPLATE_CONTENT};
 use crate::apply::{apply, copy_property, font_parts, is_known};
 use crate::background::{BackgroundImage, collect_urls};
 use crate::color::Color;
+use crate::counters::{CALL, PART};
 use crate::hints::presentational_hints;
 use crate::media::Environment;
 use crate::selector::{Compound, Names, PseudoClass, PseudoElement, Selector, Specificity};
@@ -78,6 +79,19 @@ impl StyleMap {
 
     pub fn get(&self, node: NodeId) -> Option<&Style> {
         self.styles.get(node.0).and_then(Option::as_ref)
+    }
+
+    pub(crate) fn pseudo_texts(&self) -> impl Iterator<Item = &str> {
+        self.pseudo.values().map(|(_, text)| text.as_str())
+    }
+
+    pub(crate) fn pseudo_mut(
+        &mut self,
+        node: NodeId,
+        after: bool,
+    ) -> Option<(&ComputedStyle, &mut String)> {
+        let (style, text) = self.pseudo.get_mut(&(node.0, after))?;
+        Some((style, text))
     }
 
     /// Mutable access to every computed style (used by presentation modes
@@ -187,7 +201,7 @@ pub fn collect_author_css(doc: &Document) -> String {
 }
 
 /// The text of a `content` value. `None` when no box is generated.
-// shortcut: images, counters and quotes leave an empty text.
+// shortcut: images and quotes leave an empty text.
 fn parse_content(value: &str, element: &ElementData) -> Option<String> {
     // What follows `/` is for screen readers.
     let value = &value[..find_top(value, 0, b"/").unwrap_or(value.len())];
@@ -202,12 +216,30 @@ fn parse_content(value: &str, element: &ElementData) -> Option<String> {
         // Strings may follow each other without a space.
         let mut rest = word;
         while let Some((text, tail)) = string(rest) {
-            out.push_str(&text);
+            out.extend(text.chars().filter(|&c| c != CALL));
             rest = tail;
         }
         if let Some(inner) = call(rest, "attr") {
             let name = inner.split([',', ' ']).next().unwrap_or("");
             out.push_str(element.attr(name).unwrap_or(""));
+        }
+        for (function, nested) in [("counter", false), ("counters", true)] {
+            let Some(inner) = call(rest, function) else {
+                continue;
+            };
+            let mut args = split_outside(inner, |c| c == ',').into_iter();
+            let name = args.next().unwrap_or("");
+            let separator = nested.then(|| args.next().and_then(string).map(|s| s.0));
+            let list = args.next().unwrap_or("decimal").to_ascii_lowercase();
+            out.push(CALL);
+            out.push_str(name);
+            out.push(PART);
+            out.push_str(&list);
+            if let Some(separator) = separator {
+                out.push(PART);
+                out.push_str(&separator.unwrap_or_default());
+            }
+            out.push(CALL);
         }
     }
     Some(out)
@@ -795,6 +827,7 @@ fn cascade_nodes(
         out.styles[node.0] = Some(style);
         out.custom[node.0] = vars;
     }
+    crate::counters::number(doc, &mut out);
     out
 }
 

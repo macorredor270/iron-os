@@ -378,6 +378,8 @@ pub struct ComputedStyle {
     pub border_collapse: bool,
     /// `table-layout: fixed`.
     pub table_fixed: bool,
+    /// `counter-reset`, `counter-increment` and `counter-set`, as written.
+    pub counters: [Option<Rc<str>>; 3],
     /// Further items of comma-separated `animation` / `transition` lists.
     pub more_animations: [Timing; 2],
     pub more_transitions: [Timing; 2],
@@ -530,6 +532,7 @@ impl ComputedStyle {
         clear: 0,
         border_collapse: false,
         table_fixed: false,
+        counters: [None, None, None],
         more_animations: [Timing::NONE; 2],
         more_transitions: [Timing::NONE; 2],
         animation: Timing::NONE,
