@@ -24,6 +24,7 @@ pub mod scripts;
 pub mod scrollers;
 mod settings;
 pub mod tabs;
+mod webgl;
 pub mod text;
 pub mod websocket;
 

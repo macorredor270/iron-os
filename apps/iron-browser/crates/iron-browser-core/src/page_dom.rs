@@ -2,6 +2,7 @@
 //! classes of `dom.js`. Each takes the node as `this`; the tree itself is an
 //! [`iron_dom::Document`] the engine holds while scripts run.
 
+use crate::webgl;
 use crate::scrollers::Offsets;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
@@ -59,16 +60,18 @@ pub(crate) struct Host {
     /// Sizes of the boxes that `@container` asks for, in the last layout.
     containers: BTreeMap<usize, (i32, i32)>,
     /// Pictures of the canvases that have a context, by node.
-    canvases: BTreeMap<usize, Rc<Image>>,
+    pub(crate) canvases: BTreeMap<usize, Rc<Image>>,
+    /// The canvases with a WebGL context, which `canvases` then lacks.
+    pub(crate) gl: BTreeMap<usize, webgl::Gl>,
     /// Decoded `<img>` pictures, and whether scripts may not read them.
     images: BTreeMap<usize, (Rc<Image>, bool)>,
     /// What scripts downloaded, by address, so that it is brought once; the
     /// painter takes it from here. The flag: a redirect left the origin.
     pictures: BTreeMap<String, (Option<Rc<Image>>, bool)>,
     /// Canvases that drew something scripts may not read.
-    tainted: BTreeSet<usize>,
+    pub(crate) tainted: BTreeSet<usize>,
     /// A canvas got new pixels since the browser last asked.
-    drawn: bool,
+    pub(crate) drawn: bool,
     /// Layouts done since the host last handed over control.
     layouts: usize,
     /// Counts changes to the style sheets.
@@ -166,14 +169,22 @@ pub(crate) fn take_scroll(engine: &mut Engine) -> Option<i32> {
 
 /// What the canvas at `id` shows.
 pub(crate) fn canvas(engine: &Engine, id: NodeId) -> Option<Rc<Image>> {
-    engine.host::<Host>()?.canvases.get(&id.0).cloned()
+    let host = engine.host::<Host>()?;
+    match host.gl.get(&id.0) {
+        Some(gl) => Some(gl.picture()),
+        None => host.canvases.get(&id.0).cloned(),
+    }
 }
 
 /// Whether a canvas changed since the last call.
 pub(crate) fn take_drawn(engine: &mut Engine) -> bool {
-    engine
-        .host_mut::<Host>()
-        .is_some_and(|host| core::mem::take(&mut host.drawn))
+    engine.host_mut::<Host>().is_some_and(|host| {
+        let shown = host
+            .gl
+            .values_mut()
+            .fold(false, |any, gl| gl.present() | any);
+        core::mem::take(&mut host.drawn) | shown
+    })
 }
 
 pub(crate) type Picture = (Option<Rc<Image>>, bool);
@@ -238,7 +249,7 @@ pub(crate) fn set_images(engine: &mut Engine, images: BTreeMap<usize, (Rc<Image>
 }
 
 /// Pixels all canvases of a page may hold together.
-const CANVAS_PIXELS: usize = 4096 * 4096;
+pub(crate) const CANVAS_PIXELS: usize = 4096 * 4096;
 
 fn floats(text: &str) -> Vec<f64> {
     text.split_ascii_whitespace()
@@ -391,13 +402,7 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
                 return Value::Null;
             };
             let source = source.and_then(|s| {
-                let (image, tainted) = match host.canvases.get(&s.0) {
-                    Some(image) => (image.clone(), host.tainted.contains(&s.0)),
-                    None => {
-                        let (image, tainted) = host.images.get(&s.0)?;
-                        (readable(image), *tainted)
-                    }
-                };
+                let (image, tainted) = host.source(s.0)?;
                 if tainted {
                     host.tainted.insert(id.0);
                 }
@@ -471,7 +476,7 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             if host.tainted.contains(&id.0) {
                 return Value::Bool(false);
             }
-            let Some(img) = host.canvases.get(&id.0) else {
+            let Some((img, _)) = host.source(id.0) else {
                 return Value::Null;
             };
             let png = iron_paint::rgba_png(img.width, img.height, &img.rgba);
@@ -489,6 +494,23 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             numbers(e, &sizes)
         }
         _ => Value::Null,
+    }
+}
+
+impl Host {
+    /// The pixels `drawImage` and `texImage2D` take from an element, and
+    /// whether scripts may not read them.
+    pub(crate) fn source(&self, id: usize) -> Option<(Rc<Image>, bool)> {
+        if let Some(gl) = self.gl.get(&id) {
+            return Some((gl.picture(), false));
+        }
+        match self.canvases.get(&id) {
+            Some(image) => Some((image.clone(), self.tainted.contains(&id))),
+            None => self
+                .images
+                .get(&id)
+                .map(|(image, tainted)| (readable(image), *tainted)),
+        }
     }
 }
 
@@ -920,6 +942,7 @@ const NATIVES: &[(&str, Native)] = &[
         Ok(numbers(e, &[b.x, b.y, b.w, b.h, p.x, p.y, p.w, p.h]))
     }),
     ("canvas", |e, this, args| Ok(canvas_call(e, &this, args))),
+    ("gl", |e, this, args| Ok(webgl::call(e, &this, args))),
     ("fromPoint", |e, _, args| {
         let number = |at: usize| match args.get(at) {
             Some(Value::Number(n)) => *n as i32,

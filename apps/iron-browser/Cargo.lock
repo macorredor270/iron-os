@@ -9,6 +9,7 @@ dependencies = [
  "iron-css",
  "iron-dom",
  "iron-font",
+ "iron-gl",
  "iron-html",
  "iron-image",
  "iron-js",

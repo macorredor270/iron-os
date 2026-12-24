@@ -766,6 +766,19 @@ impl Context {
         }
     }
 
+    /// `BUFFER_SIZE` or `BUFFER_USAGE` (not kept: `STATIC_DRAW`).
+    pub fn buffer_parameter(&mut self, target: u32, name: u32) -> Option<f64> {
+        let id = self.bound_buffer(target)?;
+        match name {
+            0x8764 => self.buffers.get(&id).map(|b| b.data.len() as f64),
+            0x8765 => Some(35044.0),
+            _ => {
+                self.error(INVALID_ENUM);
+                None
+            }
+        }
+    }
+
     pub fn vertex_attrib_pointer(
         &mut self,
         index: usize,
