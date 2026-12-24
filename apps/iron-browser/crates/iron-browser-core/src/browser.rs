@@ -113,6 +113,11 @@ pub trait Loader {
     fn poll_fetch(&mut self, _id: u32) -> Option<Result<Fetched, String>> {
         None
     }
+    /// A front end that draws between calls to [`Browser::tick`]: a page is
+    /// then shown before its scripts run.
+    fn progressive(&self) -> bool {
+        false
+    }
     /// The clock of `Date`: milliseconds since 1970.
     fn wall_clock(&self) -> Option<fn() -> u64> {
         None
@@ -1166,6 +1171,12 @@ pub struct Editing {
     pub value: String,
 }
 
+/// The scripts [`Browser::show`] left for after the first paint.
+struct Deferred {
+    hops: usize,
+    drawn: bool,
+}
+
 /// The interactive browser state.
 pub struct Browser {
     cols: usize,
@@ -1187,6 +1198,8 @@ pub struct Browser {
     /// Text control being edited.
     pub editing: Option<Editing>,
     pub message: String,
+    /// A page on screen whose scripts have not run yet.
+    deferred: Option<Deferred>,
     /// Increases whenever the displayed document or its form state changes
     /// (graphical front ends re-run layout then).
     pub generation: u64,
@@ -1289,6 +1302,7 @@ impl Browser {
             tab: 0,
             new_tab: None,
             pending: None,
+            deferred: None,
             arriving: None,
             icon: None,
             cols: cols.clamp(20, 400),
@@ -1476,6 +1490,36 @@ impl Browser {
         self.boxes.clear();
         self.load_stylesheets(&mut dom, &url, loader);
         self.leave(loader);
+        if loader.progressive() && html.contains("<script") {
+            // Draw what is there; the second tick from now runs the scripts.
+            self.url = url;
+            self.dom = dom;
+            self.html = html;
+            self.security = security;
+            self.scroll = 0;
+            self.focus = None;
+            self.editing = None;
+            self.images.clear();
+            self.pictured = Default::default();
+            self.refresh(loader);
+            self.deferred = Some(Deferred { hops, drawn: false });
+            return;
+        }
+        self.run_scripts(url, html, security, dom, loader, hops, true);
+    }
+
+    /// The rest of [`Browser::show`]: the scripts, and what they ask.
+    #[allow(clippy::too_many_arguments)]
+    fn run_scripts(
+        &mut self,
+        url: String,
+        html: String,
+        security: String,
+        mut dom: Document,
+        loader: &mut dyn Loader,
+        hops: usize,
+        fresh: bool,
+    ) {
         let (report, js) = scripts::run_live(&mut dom, &url, self.view, loader);
         self.js = js;
         let asked = report.asked.clone();
@@ -1502,8 +1546,10 @@ impl Browser {
         self.scroll = 0;
         self.focus = None;
         self.editing = None;
-        self.images.clear();
-        self.pictured = Default::default();
+        if fresh {
+            self.images.clear();
+            self.pictured = Default::default();
+        }
         self.refresh(loader);
         if !self.security.is_empty() {
             let title = self.page.title.clone();
@@ -2415,7 +2461,10 @@ impl Browser {
 
     /// Whether a tab out of sight still has something to run.
     pub(crate) fn busy(&self) -> bool {
-        self.pending.is_some() || self.icon.is_some() || self.js.is_some()
+        self.pending.is_some()
+            || self.deferred.is_some()
+            || self.icon.is_some()
+            || self.js.is_some()
     }
 
     /// Gives up the load in progress; the page shown stays.
@@ -2648,6 +2697,7 @@ impl Browser {
     /// Ends the page's scripts, and with them its fetches and sockets: before
     /// another page, or when its window closes.
     pub fn leave(&mut self, loader: &mut dyn Loader) {
+        self.deferred = None;
         loader.scope(self.tab);
         self.stop(loader);
         if self.icon.take().is_some() {
@@ -2699,6 +2749,20 @@ impl Browser {
             self.arrive(url, arriving.page, loader, 0);
             loader.forget();
             self.paints += 1;
+            return done;
+        }
+        if let Some(deferred) = &mut self.deferred {
+            if !core::mem::replace(&mut deferred.drawn, true) {
+                return done;
+            }
+            let hops = deferred.hops;
+            self.deferred = None;
+            let url = self.url.clone();
+            let (html, security) = (self.html.clone(), self.security.clone());
+            let dom = core::mem::take(&mut self.dom);
+            loader.top_level(&url);
+            self.run_scripts(url, html, security, dom, loader, hops, false);
+            self.generation += 1;
             return done;
         }
         if self.fetch_icon(loader) {

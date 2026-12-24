@@ -370,6 +370,10 @@ impl Loader for VfsLoader {
         client.cookies.store(&parsed, cookie);
     }
 
+    fn progressive(&self) -> bool {
+        true
+    }
+
     fn top_level(&mut self, url: &str) {
         if self.top == url {
             return;

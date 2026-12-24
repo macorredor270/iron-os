@@ -322,6 +322,8 @@ struct LinuxLoader {
     kept: Vec<(u32, String, Result<browser::Fetched, String>)>,
     /// Terminal row for progress messages (interactive mode).
     status_row: Option<usize>,
+    /// The window draws between turns, so pages show before their scripts run.
+    progressive: bool,
 }
 
 impl LinuxLoader {
@@ -393,6 +395,7 @@ impl LinuxLoader {
             scope: 0,
             kept: Vec::new(),
             status_row,
+            progressive: false,
             sockets: Vec::new(),
             fetches: Default::default(),
             top: String::new(),
@@ -615,6 +618,10 @@ impl Loader for LinuxLoader {
         client.cookies.store(&parsed, cookie);
     }
 
+    fn progressive(&self) -> bool {
+        self.progressive
+    }
+
     fn top_level(&mut self, url: &str) {
         if self.top == url {
             return;
@@ -835,6 +842,7 @@ fn run_window(target: &str) -> ExitCode {
         return fail(&e);
     }
     let mut loader = LinuxLoader::new(None);
+    loader.progressive = true;
     let mut gui = Gui::new(w, h, target, &mut loader);
     gui.releases = true;
     let mut pixels: Vec<u32> = Vec::new();
