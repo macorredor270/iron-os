@@ -9,6 +9,10 @@ use std::io::{IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::process::{Command, ExitCode, Stdio};
 
+#[global_allocator]
+static HEAP: iron_alloc::SizeClasses<std::alloc::System> =
+    iron_alloc::SizeClasses::new(std::alloc::System);
+
 const USAGE: &str = "\
 usage: iron-browser [file.html | iron://page]      interactive text-mode browser
        iron-browser --window [address]             graphical window (X11, also `ssh -X`)

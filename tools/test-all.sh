@@ -7,13 +7,14 @@ node "$ROOT/web/scripts/check.mjs"
 
 # Formatting of every crate.
 for manifest in platforms/x86_64/Cargo.toml kernel/Cargo.toml userland/iron-rt/Cargo.toml \
-    userland/iron-box/Cargo.toml platforms/x86_32/Cargo.toml \
+    userland/iron-alloc/Cargo.toml userland/iron-box/Cargo.toml platforms/x86_32/Cargo.toml \
     platforms/aarch64/Cargo.toml platforms/armv7/Cargo.toml guardian/Cargo.toml; do
     cargo fmt --manifest-path "$ROOT/$manifest" --check
 done
 cargo fmt --manifest-path "$ROOT/apps/iron-browser/Cargo.toml" --all --check
 
 cargo test --manifest-path "$ROOT/kernel/Cargo.toml" --target x86_64-unknown-linux-gnu --features alloc
+cargo test --manifest-path "$ROOT/userland/iron-alloc/Cargo.toml" --target x86_64-unknown-linux-gnu
 cargo test --manifest-path "$ROOT/userland/iron-box/Cargo.toml" --target x86_64-unknown-linux-gnu
 "$ROOT/tools/tests/test-native-boot.sh"
 "$ROOT/tools/tests/test-memory.sh"
