@@ -518,6 +518,8 @@ struct Output {
     fd: Option<usize>,
     /// Collects the body instead, up to this many bytes.
     memory: Option<(Vec<u8>, usize)>,
+    /// Add to the file instead of replacing it (`-C`).
+    append: bool,
 }
 
 impl Output {
@@ -532,10 +534,19 @@ impl Output {
         let failed = |e| (23, format!("no se puede escribir: {}", sys::strerror(e)));
         let fd = match (self.fd, &self.path) {
             (Some(fd), _) => fd,
-            (None, Some(p)) => {
-                sys::openat(-100, p, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC, 0o644)
-                    .map_err(failed)?
-            }
+            (None, Some(p)) => sys::openat(
+                -100,
+                p,
+                sys::O_WRONLY
+                    | sys::O_CREAT
+                    | if self.append {
+                        sys::O_APPEND
+                    } else {
+                        sys::O_TRUNC
+                    },
+                0o644,
+            )
+            .map_err(failed)?,
             (None, None) => 1,
         };
         self.fd = Some(fd);
@@ -597,6 +608,7 @@ fn fetch(o: &Opts, first: &str, roots: &RootStore) -> Result<(), Failure> {
         path,
         fd: None,
         memory: None,
+        append: false,
     };
     let result = transfer(o, start, roots, &mut out);
     if let Some(fd) = out.fd.filter(|fd| *fd > 2) {
@@ -609,8 +621,30 @@ fn transfer(o: &Opts, start: Url, roots: &RootStore, out: &mut Output) -> Result
     let deadline = o.max_time.filter(|t| *t > 0).map(|t| millis() + t);
     let mut url = start.clone();
     let mut body = body_of(o)?;
+    if let Some(file) = &o.upload {
+        let data = if file == "-" {
+            read_all(0)
+        } else {
+            read_file(file)
+        };
+        body = Some(data.map_err(|e| (26, format!("{file}: {e}")))?);
+        if url.path.ends_with('/') && file != "-" {
+            url.path.push_str(file.rsplit('/').next().unwrap_or(file));
+        }
+    }
+    let offset = match o.resume {
+        None => 0,
+        Some(Some(n)) => n,
+        Some(None) => match &out.path {
+            Some(path) => sys::fstatat(-100, path, true).map_or(0, |s| s.size),
+            None => return Err((2, "-C - necesita -o u -O".to_string())),
+        },
+    };
+    out.append = offset > 0;
     let mut method = o.method.clone().unwrap_or_else(|| {
-        String::from(if o.head {
+        String::from(if o.upload.is_some() {
+            "PUT"
+        } else if o.head {
             "HEAD"
         } else if body.is_some() {
             "POST"
@@ -619,13 +653,17 @@ fn transfer(o: &Opts, start: Url, roots: &RootStore, out: &mut Output) -> Result
         })
     });
     for _ in 0..=50 {
-        let request = http::request(
+        let mut request = http::request(
             o,
             &url,
             &method,
             body.as_deref(),
             url.origin() == start.origin(),
         )?;
+        if offset > 0 {
+            request.truncate(request.len() - 2);
+            request.extend_from_slice(format!("Range: bytes={offset}-\r\n\r\n").as_bytes());
+        }
         let mut conn = open_url(&url, roots, deadline)?;
         if o.verbose {
             for line in String::from_utf8_lossy(&request).lines() {
@@ -665,13 +703,62 @@ fn transfer(o: &Opts, start: Url, roots: &RootStore, out: &mut Output) -> Result
         if o.fail && head.status >= 400 {
             return Err((22, format!("el servidor respondió {}", head.status)));
         }
-        if method != "HEAD" {
+        if offset > 0 {
+            let range = head.header("content-range").unwrap_or("");
+            // Everything was already there.
+            if head.status == 416 && range == format!("bytes */{offset}") {
+                return Ok(());
+            }
+            if head.status != 206 || !range.starts_with(&format!("bytes {offset}-")) {
+                return Err((
+                    33,
+                    format!(
+                        "el servidor no permite continuar (respondió {})",
+                        head.status
+                    ),
+                ));
+            }
+        }
+        let coding = head
+            .header("content-encoding")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if method == "HEAD" {
+        } else if o.compressed && matches!(coding.as_str(), "gzip" | "deflate") {
+            let mut packed = Vec::new();
+            response.body(&head, &mut |data| {
+                if data.len() > (64 << 20) - packed.len() {
+                    return Err((63, "respuesta comprimida demasiado grande".to_string()));
+                }
+                packed.extend_from_slice(data);
+                Ok(())
+            })?;
+            out.write(&inflate(&coding, &packed)?)?;
+        } else if o.compressed && !matches!(coding.as_str(), "" | "identity") {
+            return Err((61, format!("codificación no admitida: {coding}")));
+        } else {
             response.body(&head, &mut |data| out.write(data))?;
         }
         // An empty body still creates the output file.
         return out.write(&[]);
     }
     Err((47, "demasiadas redirecciones".to_string()))
+}
+
+fn inflate(coding: &str, packed: &[u8]) -> Result<Vec<u8>, Failure> {
+    use iron_net::inflate::{inflate_gzip, inflate_raw, inflate_zlib};
+    const LIMIT: usize = 128 << 20;
+    let data = match coding {
+        "gzip" => inflate_gzip(packed, LIMIT),
+        // Should be zlib; some servers send bare deflate.
+        _ => inflate_zlib(packed, LIMIT).or_else(|_| inflate_raw(packed, LIMIT).map(|d| d.0)),
+    };
+    data.map_err(|_| {
+        (
+            61,
+            "respuesta comprimida dañada o demasiado grande".to_string(),
+        )
+    })
 }
 
 fn traer(args: &[&str]) -> i32 {

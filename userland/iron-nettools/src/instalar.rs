@@ -154,6 +154,7 @@ fn get(source: &str, limit: usize) -> Result<Vec<u8>> {
         path: None,
         fd: None,
         memory: Some((Vec::new(), limit)),
+        append: false,
     };
     transfer(&o, url, &roots, &mut out).map_err(|e| format!("{source}: {}", e.1))?;
     Ok(out.memory.unwrap_or_default().0)
