@@ -11,11 +11,6 @@ use std::process::Command;
 #[path = "pack.rs"]
 mod pack;
 
-const APPLETS: &[&str] = &[
-    "ls", "cat", "echo", "pwd", "mkdir", "rmdir", "rm", "mv", "ln", "touch", "stat", "uname",
-    "poweroff", "reboot", "true", "false",
-];
-
 fn run(command: &mut Command, what: &str) {
     let status = command
         .status()
@@ -68,6 +63,8 @@ fn emit_rerun_tree(path: &Path) {
         }
     }
 }
+
+include!("../userland/iron-box/src/names.rs");
 
 pub fn emit_rerun(repo_root: &Path) {
     for rel in [
@@ -263,7 +260,15 @@ pub fn pack_arch_initramfs(
         "bin/busybox",
         b"ironbox",
     );
-    for &applet in APPLETS {
+    macro_rules! names {
+        ($(($own:literal, $std:literal, $f:tt $(:: $g:ident)?, $help:literal)),* $(,)?) => {
+            [$($own, $std),*]
+        };
+    }
+    let mut applets: Vec<&str> = tool_table!(names).to_vec();
+    applets.sort_unstable();
+    applets.dedup();
+    for applet in applets {
         cpio_entry(
             &mut archive,
             next_ino(),
