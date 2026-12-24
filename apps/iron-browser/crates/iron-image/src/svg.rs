@@ -2,7 +2,7 @@
 //! (`path`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`),
 //! groups and `<use>`, transforms, inherited presentation attributes and
 //! `style`, simple `<style>` rules (tag, `.class`, `#id`), solid fills and
-//! strokes (gradients drawn with their first stop), `viewBox`, and an
+//! strokes (linear and radial gradients), `viewBox`, and an
 //! anti-aliased scanline rasterizer (non-zero and even-odd rules).
 //!
 //! Not supported: text, filters, masks, clipping paths, patterns, markers.
@@ -679,6 +679,8 @@ fn rect_path(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Subpaths {
 enum Paint {
     None,
     Color([u8; 3]),
+    /// A gradient, by its place in the list of them.
+    Server(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -799,8 +801,161 @@ fn hsl(inner: &str) -> Option<[u8; 3]> {
     Some([channel(0.0), channel(8.0), channel(4.0)])
 }
 
-/// Gradients and other painted servers by id: the first stop's colour.
-type Servers = Vec<(String, [u8; 3])>;
+/// Gradients by id.
+type Servers = Vec<(String, Gradient)>;
+
+#[derive(Debug)]
+struct Gradient {
+    radial: bool,
+    /// `x1 y1 x2 y2`, or `cx cy r fx fy`; a percentage is flagged.
+    coords: [(f64, bool); 5],
+    user_space: bool,
+    transform: Matrix,
+    /// 0 pads, 1 repeats, 2 reflects.
+    spread: u8,
+    /// Offset, then colour and opacity.
+    stops: Vec<(f64, [u8; 3], f64)>,
+}
+
+impl Gradient {
+    /// Colour and opacity at `(x, y)` of the gradient's own space, whose
+    /// coordinates are `c`.
+    fn at(&self, c: [f64; 5], x: f64, y: f64) -> ([u8; 3], f64) {
+        let t = if self.radial {
+            let [cx, cy, r, fx, fy] = c;
+            // A focus outside the circle is brought just inside it.
+            let (mut ox, mut oy) = (fx - cx, fy - cy);
+            let far = sqrt(ox * ox + oy * oy);
+            if far > 0.99 * r {
+                (ox, oy) = (ox * 0.99 * r / far, oy * 0.99 * r / far);
+            }
+            let (dx, dy) = (x - cx - ox, y - cy - oy);
+            let (a, b) = (dx * dx + dy * dy, ox * dx + oy * dy);
+            // The way from the focus to the circle through the point is `s`
+            // times as long as the way to the point.
+            let root = sqrt((b * b - a * (ox * ox + oy * oy - r * r)).max(0.0));
+            if a > 0.0 { a / (root - b) } else { 0.0 }
+        } else {
+            let [x1, y1, x2, y2, _] = c;
+            let (dx, dy) = (x2 - x1, y2 - y1);
+            let long = dx * dx + dy * dy;
+            if long > 0.0 {
+                ((x - x1) * dx + (y - y1) * dy) / long
+            } else {
+                1.0
+            }
+        };
+        let t = match self.spread {
+            1 => t - floor(t),
+            2 => {
+                let t = t - 2.0 * floor(t / 2.0);
+                if t > 1.0 { 2.0 - t } else { t }
+            }
+            _ => t,
+        };
+        let next = self.stops.iter().position(|s| s.0 > t);
+        let (low, high) = match next {
+            Some(0) => (self.stops[0], self.stops[0]),
+            Some(i) => (self.stops[i - 1], self.stops[i]),
+            None => {
+                let last = self.stops[self.stops.len() - 1];
+                (last, last)
+            }
+        };
+        let span = high.0 - low.0;
+        let f = if span > 0.0 { (t - low.0) / span } else { 0.0 };
+        let mix = |a: f64, b: f64| a + (b - a) * f;
+        let rgb = [0, 1, 2].map(|i| round(mix(low.1[i].into(), high.1[i].into())) as u8);
+        (rgb, mix(low.2, high.2))
+    }
+}
+
+/// The gradient `e`, taking what it does not say from those its `href` names.
+fn gradient(root: &Element, e: &Element) -> Option<Gradient> {
+    let mut chain = alloc::vec![e];
+    // Bounded: references may go round in a circle.
+    while chain.len() < 16
+        && let Some(id) = chain[chain.len() - 1]
+            .attr("href")
+            .and_then(|h| h.strip_prefix('#'))
+        && let Some(next) = find_by_id(root, id)
+    {
+        chain.push(next);
+    }
+    let attr = |name: &str| chain.iter().find_map(|g| g.attr(name));
+    let radial = e.name == "radialGradient";
+    let coord = |name: &str, or: (f64, bool)| {
+        let v = attr(name).map(str::trim);
+        let percent = v.is_some_and(|v| v.ends_with('%'));
+        let read = v.and_then(|v| match percent {
+            true => Some(number(v).0 / 100.0),
+            false => length(Some(v)).or_else(|| Some(number(v).0)),
+        });
+        read.map_or(or, |n| (n, percent))
+    };
+    let coords = if radial {
+        let (cx, cy) = (coord("cx", (0.5, true)), coord("cy", (0.5, true)));
+        let r = coord("r", (0.5, true));
+        [cx, cy, r, coord("fx", cx), coord("fy", cy)]
+    } else {
+        let zero = (0.0, true);
+        let x2 = coord("x2", (1.0, true));
+        [
+            coord("x1", zero),
+            coord("y1", zero),
+            x2,
+            coord("y2", zero),
+            zero,
+        ]
+    };
+    let is_stop = |c: &&Node| matches!(c, Node::Element(s) if s.name == "stop");
+    let holder = chain
+        .iter()
+        .find(|g| g.children.iter().any(|c| is_stop(&c)));
+    let mut stops: Vec<(f64, [u8; 3], f64)> = Vec::new();
+    for child in holder.map_or(&[][..], |g| &g.children[..]) {
+        let Node::Element(stop) = child else { continue };
+        if stop.name != "stop" {
+            continue;
+        }
+        let property = |name: &str| {
+            let styled = stop.attr("style").and_then(|style| {
+                style.split(';').rev().find_map(|d| {
+                    let (n, v) = d.split_once(':')?;
+                    (n.trim() == name).then(|| v.trim())
+                })
+            });
+            styled.or_else(|| stop.attr(name))
+        };
+        let share = |v: &str| {
+            let (n, _) = number(v.trim());
+            if v.trim().ends_with('%') {
+                n / 100.0
+            } else {
+                n
+            }
+            .clamp(0.0, 1.0)
+        };
+        let offset = stop.attr("offset").map_or(0.0, share);
+        // Offsets never go back.
+        let offset = stops.last().map_or(offset, |s| offset.max(s.0));
+        let rgb = property("stop-color").and_then(|c| color(c, [0, 0, 0]));
+        let opacity = property("stop-opacity").map_or(1.0, share);
+        stops.push((offset, rgb.unwrap_or([0, 0, 0]), opacity));
+    }
+    (!stops.is_empty()).then(|| Gradient {
+        radial,
+        coords,
+        user_space: attr("gradientUnits") == Some("userSpaceOnUse"),
+        transform: attr("gradientTransform").map_or(Matrix::IDENTITY, parse_transform),
+        spread: match attr("spreadMethod") {
+            Some("repeat") => 1,
+            Some("reflect") => 2,
+            _ => 0,
+        },
+        stops,
+    })
+}
 
 fn paint(v: &str, current: [u8; 3], servers: &Servers) -> Option<Paint> {
     let v = v.trim();
@@ -817,8 +972,8 @@ fn paint(v: &str, current: [u8; 3], servers: &Servers) -> Option<Paint> {
         let fallback = r.split(')').nth(1).map(str::trim).filter(|f| !f.is_empty());
         return servers
             .iter()
-            .find(|(n, _)| n == id)
-            .map(|(_, c)| Paint::Color(*c))
+            .position(|(n, _)| n == id)
+            .map(Paint::Server)
             .or_else(|| fallback.and_then(|f| paint(f, current, servers)));
     }
     color(v, current).map(Paint::Color)
@@ -929,17 +1084,26 @@ fn element_style(e: &Element, parent: &Style, rules: &Rules, servers: &Servers) 
 // ---------------------------------------------------------------------------
 
 /// Fills polygons (device coordinates) into `img` with `rgb` at `alpha`.
-fn fill(img: &mut Image, polys: &[Vec<(f64, f64)>], rgb: [u8; 3], alpha: f64, even_odd: bool) {
+fn fill(
+    img: &mut Image,
+    polys: &[Vec<(f64, f64)>],
+    paint: &dyn Fn(f64, f64) -> ([u8; 3], f64),
+    alpha: f64,
+    even_odd: bool,
+) {
     if alpha <= 0.0 {
         return;
     }
+    let width = img.width;
     scan(
         img.width,
         img.height,
         polys,
         even_odd,
         &mut |at, coverage| {
-            let a = (f64::from(coverage) * alpha) as f32;
+            let (x, y) = ((at % width) as f64 + 0.5, (at / width) as f64 + 0.5);
+            let (rgb, opacity) = paint(x, y);
+            let a = (f64::from(coverage) * alpha * opacity) as f32;
             crate::canvas::over(&mut img.rgba[at * 4..at * 4 + 4], rgb, a);
         },
     );
@@ -1111,34 +1275,19 @@ fn find_by_id<'a>(e: &'a Element, id: &str) -> Option<&'a Element> {
     })
 }
 
-fn collect(e: &Element, rules: &mut Rules, servers: &mut Servers) {
+fn collect(root: &Element, e: &Element, rules: &mut Rules, servers: &mut Servers) {
     if e.name == "style" {
         rules.extend(parse_rules(&e.text()));
     }
-    if e.name == "linearGradient" || e.name == "radialGradient" {
-        let stop = e.children.iter().find_map(|c| match c {
-            Node::Element(s) if s.name == "stop" => {
-                let mut v = s.attr("stop-color").map(String::from);
-                if let Some(style) = s.attr("style") {
-                    for decl in style.split(';') {
-                        if let Some(("stop-color", c)) =
-                            decl.split_once(':').map(|(n, v)| (n.trim(), v))
-                        {
-                            v = Some(c.trim().to_string());
-                        }
-                    }
-                }
-                v.and_then(|v| color(&v, [0, 0, 0]))
-            }
-            _ => None,
-        });
-        if let (Some(id), Some(c)) = (e.attr("id"), stop) {
-            servers.push((id.to_string(), c));
-        }
+    if (e.name == "linearGradient" || e.name == "radialGradient")
+        && let Some(id) = e.attr("id")
+        && let Some(found) = gradient(root, e)
+    {
+        servers.push((id.to_string(), found));
     }
     for c in &e.children {
         if let Node::Element(c) = c {
-            collect(c, rules, servers);
+            collect(root, c, rules, servers);
         }
     }
 }
@@ -1148,35 +1297,74 @@ impl Renderer<'_> {
         if subs.is_empty() || !st.visible {
             return;
         }
-        if let Paint::Color(c) = st.fill {
-            let polys: Vec<Vec<(f64, f64)>> = subs
-                .iter()
-                .map(|(p, _)| p.iter().map(|&(x, y)| m.apply(x, y)).collect())
-                .collect();
-            fill(
-                &mut self.img,
-                &polys,
-                c,
-                st.fill_opacity * st.opacity,
-                st.even_odd,
-            );
-        }
-        if let Paint::Color(c) = st.stroke
-            && st.stroke_width > 0.0
-        {
+        let polys: Vec<Vec<(f64, f64)>> = subs
+            .iter()
+            .map(|(p, _)| p.iter().map(|&(x, y)| m.apply(x, y)).collect())
+            .collect();
+        let alpha = st.fill_opacity * st.opacity;
+        self.paint(st.fill, &subs, m, &polys, alpha, st.even_odd);
+        if st.stroke != Paint::None && st.stroke_width > 0.0 {
             let polys: Vec<Vec<(f64, f64)>> = stroke_polys(&subs, st.stroke_width)
                 .into_iter()
                 .map(|p| p.into_iter().map(|(x, y)| m.apply(x, y)).collect())
                 .collect();
             // Overlapping quads: non-zero so they do not cancel out.
-            fill(
-                &mut self.img,
-                &polys,
-                c,
-                st.stroke_opacity * st.opacity,
-                false,
-            );
+            let alpha = st.stroke_opacity * st.opacity;
+            self.paint(st.stroke, &subs, m, &polys, alpha, false);
         }
+    }
+
+    /// Fills `polys` (in pixels), the outline of the shape `subs` under `m`.
+    fn paint(
+        &mut self,
+        paint: Paint,
+        subs: &[(Vec<(f64, f64)>, bool)],
+        m: Matrix,
+        polys: &[Vec<(f64, f64)>],
+        alpha: f64,
+        even_odd: bool,
+    ) {
+        let index = match paint {
+            Paint::None => return,
+            Paint::Color(c) => {
+                return fill(&mut self.img, polys, &|_, _| (c, 1.0), alpha, even_odd);
+            }
+            Paint::Server(index) => index,
+        };
+        let g = &self.servers[index].1;
+        let (mut units, mut c) = (Matrix::IDENTITY, g.coords.map(|v| v.0));
+        if g.user_space {
+            let (w, h) = self.view;
+            let diagonal = sqrt((w * w + h * h) / 2.0);
+            let whole = match g.radial {
+                true => [w, h, diagonal, w, h],
+                false => [w, h, w, h, 0.0],
+            };
+            for i in 0..5 {
+                if g.coords[i].1 {
+                    c[i] *= whole[i];
+                }
+            }
+        } else {
+            let mut low = (f64::MAX, f64::MAX);
+            let mut high = (f64::MIN, f64::MIN);
+            for &(x, y) in subs.iter().flat_map(|s| &s.0) {
+                low = (low.0.min(x), low.1.min(y));
+                high = (high.0.max(x), high.1.max(y));
+            }
+            units = Matrix([high.0 - low.0, 0.0, 0.0, high.1 - low.1, low.0, low.1]);
+        }
+        // From a pixel back to the gradient's space.
+        let [a, b, cc, d, e, f] = g.transform.then(units).then(m).0;
+        let det = a * d - b * cc;
+        if det == 0.0 || !det.is_finite() {
+            return;
+        }
+        let shade = |x: f64, y: f64| {
+            let (x, y) = (x - e, y - f);
+            g.at(c, (d * x - cc * y) / det, (a * y - b * x) / det)
+        };
+        fill(&mut self.img, polys, &shade, alpha, even_odd);
     }
 
     /// Draws `e`; `used` is the `<use>` that asked for it.
@@ -1388,7 +1576,7 @@ fn draw(data: &[u8], size: Option<(usize, usize)>, dense: bool) -> Result<Image,
     };
     let mut rules = Vec::new();
     let mut servers = Vec::new();
-    collect(&root, &mut rules, &mut servers);
+    collect(&root, &root, &mut rules, &mut servers);
     let mut r = Renderer {
         root: &root,
         rules,
@@ -1504,9 +1692,23 @@ mod tests {
     }
 
     #[test]
+    fn gradients_blend_their_stops_and_follow_references() {
+        let svg = br##"<svg width="100" height="10"><linearGradient id="a">
+            <stop stop-color="#f00"/><stop offset="1" style="stop-color:#f00;stop-opacity:0"/>
+            </linearGradient><radialGradient id="r" href="#a"/>
+            <linearGradient id="b" xlink:href="#a"/>
+            <rect width="100" height="5" fill="url(#b)"/>
+            <rect y="5" width="100" height="5" fill="url(#r)"/></svg>"##;
+        let img = decode(svg).unwrap();
+        assert!(img.get(0, 2)[3] > 240 && img.get(99, 2)[3] < 10);
+        assert!((100..160).contains(&img.get(50, 2)[3]));
+        assert!(img.get(50, 7)[3] > 200 && img.get(0, 7)[3] < 20);
+    }
+
+    #[test]
     fn use_gradients_and_hidden_elements() {
         let svg = br##"<svg width="10" height="10">
-            <defs><linearGradient id="g"><stop offset="0" stop-color="#0f0"/><stop offset="1" stop-color="#000"/></linearGradient>
+            <defs><linearGradient id="g"><stop offset="0" stop-color="#0f0"/><stop offset="1" stop-color="#0f0"/></linearGradient>
             <rect id="r" width="5" height="10"/></defs>
             <use href="#r" fill="url(#g)"/>
             <use xlink:href="#r" x="5" style="fill:#00f"/>
