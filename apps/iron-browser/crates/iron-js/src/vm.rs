@@ -350,6 +350,8 @@ pub struct Engine {
     pub(crate) heap: Heap,
     /// `let`, `const` and classes at the top level of scripts.
     lexicals: BTreeMap<String, Value>,
+    /// Counts the declarations that may hide a global an instruction cached.
+    lexical_stamp: u32,
     /// Every other global is a property of this object.
     global_object: ObjId,
     /// `this` at the top level of a script and in sloppy functions.
@@ -428,6 +430,7 @@ impl Engine {
         let mut engine = Engine {
             heap,
             lexicals: BTreeMap::new(),
+            lexical_stamp: 0,
             global_object,
             global_this: Value::Object(global_object),
             limits,
@@ -1377,11 +1380,22 @@ impl Engine {
                 }
                 Op::ConstAssign => return Err(type_error("Assignment to constant variable.")),
                 Op::GetGlobal(index) => {
+                    if let Some(site) = chunk.hits.get(index as usize)
+                        && let Some(value) =
+                            self.heap
+                                .cached_global(self.global_object, site, self.lexical_stamp)
+                    {
+                        frame.push(value.clone());
+                        self.last_global = Some(text(&chunk, index)?);
+                        self.last_prop = None;
+                        continue;
+                    }
                     let name = text(&chunk, index)?;
                     let Some(value) = self.global(&name)? else {
                         self.push_missing(None, name.clone());
                         return Err(reference_error(&alloc::format!("{name} is not defined")));
                     };
+                    self.cache_global(&chunk, index, &name);
                     self.last_global = Some(name);
                     self.last_prop = None;
                     frame.push(value);
@@ -1392,14 +1406,27 @@ impl Engine {
                     frame.push(value);
                 }
                 Op::SetGlobal(index) => {
+                    if let (Some(site), Some(value)) =
+                        (chunk.hits.get(index as usize), frame.stack.last())
+                        && self.heap.write_global(
+                            self.global_object,
+                            site,
+                            self.lexical_stamp,
+                            value,
+                        )
+                    {
+                        continue;
+                    }
                     let name = text(&chunk, index)?;
                     if self.lexicals.get(&*name) == Some(&Value::Tdz) {
                         return Err(uninitialised(&name));
                     }
                     self.set_global(&name, frame.top())?;
+                    self.cache_global(&chunk, index, &name);
                 }
                 Op::DefineGlobal(index) => self.set_global(&text(&chunk, index)?, frame.top())?,
                 Op::GlobalTdz(index) => {
+                    self.lexical_stamp += 1;
                     self.lexicals
                         .entry(String::from(&*text(&chunk, index)?))
                         .or_insert(Value::Tdz);
@@ -1434,6 +1461,53 @@ impl Engine {
                 }
 
                 // ------------------------------------------------ properties
+                Op::GetField(index) => {
+                    frame.ip += 1;
+                    let object = frame.pop();
+                    if let Value::Object(id) = object
+                        && let (Some(Constant::Str(name)), Some(site)) = (
+                            chunk.constants.get(index as usize),
+                            chunk.hits.get(index as usize),
+                        )
+                        && let Some(value) = self.heap.field(id, name, site)
+                    {
+                        // Only what cannot be called, or looks it, is told by name.
+                        match value {
+                            Value::Object(_) => self.last_prop = None,
+                            Value::Undefined => {
+                                self.push_missing(Some(object), name.clone());
+                                self.last_prop = Some(name.clone());
+                            }
+                            _ => self.last_prop = Some(name.clone()),
+                        }
+                        frame.push(value);
+                        continue;
+                    }
+                    let key = Value::Str(text(&chunk, index)?);
+                    let value = self.member(&object, &key)?;
+                    frame.push(value);
+                }
+                Op::SetField(index, strict) => {
+                    let (value, object) = (frame.pop(), frame.pop());
+                    if let Value::Object(id) = object
+                        && let (Some(Constant::Str(name)), Some(site)) = (
+                            chunk.constants.get(index as usize),
+                            chunk.hits.get(index as usize),
+                        )
+                        && self.heap.set_field(id, name, site, &value)
+                    {
+                        frame.push(value);
+                        continue;
+                    }
+                    let name = text(&chunk, index)?;
+                    if !self.set_property(&object, &name, value.clone())? && strict {
+                        return Err(type_error(&alloc::format!(
+                            "cannot assign to read-only property `{}`",
+                            &*name
+                        )));
+                    }
+                    frame.push(value);
+                }
                 Op::GetProp => {
                     let (key, object) = (frame.pop(), frame.pop());
                     let value = self.member(&object, &key)?;
@@ -1975,6 +2049,15 @@ impl Engine {
 
     // --------------------------------------------------------------- globals
 
+    fn cache_global(&self, chunk: &Chunk, index: u32, name: &str) {
+        if let Some(site) = chunk.hits.get(index as usize)
+            && !self.lexicals.contains_key(name)
+        {
+            self.heap
+                .learn_global(self.global_object, name, site, self.lexical_stamp);
+        }
+    }
+
     /// The value of a global; `None` when nothing declares it.
     fn global(&mut self, name: &str) -> Result<Option<Value>, Unwind> {
         match self.lexicals.get(name) {
@@ -2074,7 +2157,7 @@ impl Engine {
         }
         if let Value::Str(name) = key {
             if let Value::Object(id) = object
-                && (self.heap.fast_set(*id, name, &value) || self.heap.fast_add(*id, name, &value))
+                && self.heap.fast_set(*id, name, &value)
             {
                 return Ok(true);
             }
