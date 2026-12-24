@@ -32,7 +32,7 @@
       loaded[index] = true;
       // Helpers are looked up here: some are declared further down.
       compile(section(index))(Object.assign(
-        { add: fill, object, callable, record, step, close }, extra));
+        { add: fill, define: add, object, callable, record, step, close }, extra));
       return true;
     }
     places.forEach(function (place) {
@@ -64,94 +64,8 @@
   for (var name of ['dispose', 'asyncDispose']) {
     if (!Symbol[name]) Object.defineProperty(Symbol, name, { value: Symbol('Symbol.' + name) });
   }
-  function SuppressedError(error, suppressed, message) {
-    var made = Reflect.construct(Error, [message], new.target || SuppressedError);
-    add(made, { error, suppressed });
-    return made;
-  }
-  Object.setPrototypeOf(SuppressedError, Error);
-  SuppressedError.prototype = Object.create(Error.prototype);
-  add(SuppressedError.prototype,
-    { constructor: SuppressedError, name: 'SuppressedError', message: '' });
-
-  // Both stacks keep the calls that release what they hold, newest last.
-  function stack(name, async) {
-    var held = new WeakMap();
-    function of(value) {
-      var found = held.get(value);
-      if (!found) throw new TypeError('not a ' + name);
-      return found;
-    }
-    function open(value) {
-      var self = of(value);
-      if (self.done) throw new ReferenceError(name + ' already disposed');
-      return self;
-    }
-    var Stack = { [name]: class {
-      constructor() { held.set(this, { done: false, calls: [] }) }
-      get disposed() { return of(this).done }
-      use(value) {
-        var self = open(this), release;
-        if (value != null) {
-          object(value);
-          if (async) release = value[Symbol.asyncDispose];
-          if (release == null) release = value[Symbol.dispose];
-          callable(release);
-          self.calls.push(() => release.call(value));
-        }
-        return value;
-      }
-      adopt(value, release) {
-        var self = open(this);
-        callable(release);
-        self.calls.push(() => release(value));
-        return value;
-      }
-      defer(release) {
-        var self = open(this);
-        callable(release);
-        self.calls.push(() => release());
-      }
-      move() {
-        var self = open(this), made = new Stack();
-        held.get(made).calls = self.calls;
-        self.calls = [];
-        self.done = true;
-        return made;
-      }
-    } }[name];
-    function drain(self) {
-      var calls = self.done ? [] : self.calls;
-      self.done = true;
-      self.calls = [];
-      return calls;
-    }
-    function chain(failed, error, next) {
-      return { error: failed ? new SuppressedError(next, error) : next };
-    }
-    var method = async ? 'disposeAsync' : 'dispose';
-    var dispose = async ? async function disposeAsync() {
-      var calls = drain(of(this)), failure;
-      while (calls.length) {
-        try { await calls.pop()() } catch (e) {
-          failure = chain(failure, failure && failure.error, e);
-        }
-      }
-      if (failure) throw failure.error;
-    } : function dispose() {
-      var calls = drain(of(this)), failure;
-      while (calls.length) {
-        try { calls.pop()() } catch (e) {
-          failure = chain(failure, failure && failure.error, e);
-        }
-      }
-      if (failure) throw failure.error;
-    };
-    add(Stack.prototype, { [method]: dispose });
-    add(Stack.prototype, { [async ? Symbol.asyncDispose : Symbol.dispose]: dispose });
-    tag(Stack.prototype, name);
-    return Stack;
-  }
+  lazily(4, [[global, ['AsyncDisposableStack', 'DisposableStack', 'SuppressedError']]],
+    { global, tag });
 
   Object.defineProperty(Object.getPrototypeOf(Uint8Array), Symbol.species,
     { configurable: true, get() { return this } });
@@ -466,58 +380,8 @@
   });
 
   // ------------------------------------------------------------ bytes, texts
-  function bytes(length, read) {
-    var out = new Uint8Array(length);
-    for (var i = 0; i < length; i++) out[i] = read(i);
-    return out;
-  }
-  add(Uint8Array, {
-    fromBase64(text, options) {
-      if (options && options.alphabet === 'base64url') {
-        text = text.replace(/-/g, '+').replace(/_/g, '/');
-      }
-      try {
-        text = atob(text);
-      } catch (error) {
-        throw new SyntaxError('invalid base64');
-      }
-      return bytes(text.length, function (i) { return text.charCodeAt(i) });
-    },
-    fromHex(text) {
-      if (text.length % 2 || /[^0-9a-f]/i.test(text)) throw new SyntaxError('invalid hex');
-      return bytes(text.length / 2, function (i) { return parseInt(text.substr(i * 2, 2), 16) });
-    },
-  });
-  add(Uint8Array.prototype, {
-    toBase64(options) {
-      var parts = [];
-      for (var byte of this) parts.push(String.fromCharCode(byte));
-      var text = btoa(parts.join(''));
-      if (options && options.alphabet === 'base64url') {
-        text = text.replace(/\+/g, '-').replace(/\//g, '_');
-      }
-      return options && options.omitPadding ? text.replace(/=+$/, '') : text;
-    },
-    toHex() {
-      var parts = [];
-      for (var byte of this) parts.push(byte.toString(16).padStart(2, '0'));
-      return parts.join('');
-    },
-  });
-  function hex(c) { return '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0') }
-  add(RegExp, {
-    escape(text) {
-      if (typeof text !== 'string') throw new TypeError('RegExp.escape needs a string');
-      return text
-        .replace(/[\^$\\.*+?()[\]{}|\/]/g, '\\$&')
-        .replace(/[,\-=<>#&!%:;@~'"` ]/g, hex)
-        .replace(/[\n\r\t\v\f]/g, function (c) {
-          return { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\v': '\\v', '\f': '\\f' }[c];
-        })
-        .replace(/^[0-9A-Za-z]/, hex);
-    },
-  });
-
+  lazily(5, [[Uint8Array, ['fromBase64', 'fromHex']],
+    [Uint8Array.prototype, ['toBase64', 'toHex']], [RegExp, ['escape']]], {});
 
   // ----------------------------------------------------------------- regexps
   // The protocol methods as the specification writes them, so that pages can
@@ -735,25 +599,9 @@
   })();
 
   // ------------------------------------------------------------------ legacy
-  add(Date.prototype, {
-    getYear() { return this.getFullYear() - 1900 },
-    setYear(year) {
-      year = Math.trunc(year);
-      return this.setFullYear(year >= 0 && year <= 99 ? year + 1900 : year);
-    },
-  });
-  [['anchor', 'a', 'name'], ['big', 'big'], ['blink', 'blink'], ['bold', 'b'], ['fixed', 'tt'],
-    ['fontcolor', 'font', 'color'], ['fontsize', 'font', 'size'], ['italics', 'i'],
-    ['link', 'a', 'href'], ['small', 'small'], ['strike', 'strike'], ['sub', 'sub'],
-    ['sup', 'sup']].forEach(function ([name, element, attribute]) {
-    add(String.prototype, {
-      [name](value) {
-        var extra = attribute
-          ? ' ' + attribute + '="' + String(value).replace(/"/g, '&quot;') + '"' : '';
-        return '<' + element + extra + '>' + this + '</' + element + '>';
-      },
-    });
-  });
+  lazily(6, [[Date.prototype, ['getYear', 'setYear']], [String.prototype, ['anchor', 'big',
+    'blink', 'bold', 'fixed', 'fontcolor', 'fontsize', 'italics', 'link', 'small', 'strike',
+    'sub', 'sup']]], {});
 
   // The engine answers these for the objects themselves; the accessors are
   // for those who look at the prototypes.
@@ -779,9 +627,6 @@
   add(global, {
     AggregateError,
     FinalizationRegistry,
-    AsyncDisposableStack: stack('AsyncDisposableStack', true),
-    DisposableStack: stack('DisposableStack', false),
-    SuppressedError,
     Iterator,
     WeakRef,
   });
@@ -844,32 +689,8 @@
     },
   });
   // The rest of `console`; a page that calls a missing method stops there.
-  var log = console.log, now = Date.now, counts = Object.create(null), timers = Object.create(null);
-  var label = function (name) { return name === undefined ? 'default' : String(name); };
-  var elapsed = function (name, rest) {
-    name = label(name);
-    if (name in timers) log.apply(console, [name + ': ' + (now() - timers[name]) + ' ms'].concat(rest));
-  };
-  var extra = {
-    assert: function (ok) {
-      if (!ok) log.apply(console, ['Assertion failed'].concat([].slice.call(arguments, 1)));
-    },
-    clear: function () {},
-    count: function (name) {
-      name = label(name);
-      counts[name] = (counts[name] || 0) + 1;
-      log(name + ': ' + counts[name]);
-    },
-    countReset: function (name) { delete counts[label(name)]; },
-    dir: function (value) { log(value); },
-    dirxml: log,
-    group: log,
-    groupCollapsed: log,
-    groupEnd: function () {},
-    table: function (value) { log(value); },
-    time: function (name) { timers[label(name)] = now(); },
-    timeEnd: function (name) { elapsed(name, []); delete timers[label(name)]; },
-    timeLog: function (name) { elapsed(name, [].slice.call(arguments, 1)); },
-  };
-  Object.keys(extra).forEach(function (name) { console[name] = extra[name]; });
+  var rest = ['assert', 'clear', 'count', 'countReset', 'dir', 'dirxml', 'group',
+    'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd', 'timeLog'];
+  // Placeholders: `lazily` and `fill` only replace what exists.
+  lazily(7, [[console, rest]], {});
 })(globalThis);

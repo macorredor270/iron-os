@@ -3291,6 +3291,7 @@ impl Engine {
             && matches!(self.heap.get(*id), Some(Object::Array(_)))
             && (self.heap.prototype(*id) == Some(Proto::Array.id()) || self.heap.is_arguments(*id))
             && self.iterates_as_built()
+            && self.keeps_iterator(*id)
         {
             let state = IterState::Array(*id, 0);
             return Ok(self.heap.alloc(Object::Iterator(state)));
@@ -3318,6 +3319,13 @@ impl Engine {
     fn iterates_as_built(&self) -> bool {
         let array = Proto::Array.id();
         self.heap.get_property(array, "@@iterator") == self.heap.get_property(array, "$!values")
+    }
+
+    /// Whether the array has no `@@iterator` of its own but the built-in one.
+    fn keeps_iterator(&self, id: ObjId) -> bool {
+        self.heap.attributes(id, "@@iterator").is_none()
+            || self.heap.get_property(id, "@@iterator")
+                == self.heap.get_property(Proto::Array.id(), "$!values")
     }
 
     /// Whether the engine can step it without going through its `next`.
