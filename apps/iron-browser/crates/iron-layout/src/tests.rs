@@ -414,6 +414,19 @@ fn a_reversed_row_wants_only_the_width_of_its_items() {
     assert_eq!(body(&l).children[0].border_box().w, 40);
 }
 
+#[test]
+fn a_fixed_table_keeps_its_columns_whatever_they_hold() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><table style=\"table-layout: fixed; width: 200px; \
+         border-spacing: 0\"><tr><td style=\"width: 50px; padding: 0\">a</td>\
+         <td style=\"padding: 0; white-space: nowrap\">one very long line that never wraps</td>\
+         </tr></table></body></html>",
+        300,
+    );
+    let table = &body(&l).children[0];
+    assert_eq!(table.border_box().w, 200);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }

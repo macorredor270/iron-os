@@ -2095,6 +2095,7 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
             };
             text(if clips { "hidden" } else { "visible" })
         }
+        "table-layout" => text(if style.table_fixed { "fixed" } else { "auto" }),
         "text-align" => text(match style.text_align {
             TextAlign::Left => "start",
             TextAlign::Center => "center",

@@ -264,6 +264,64 @@ pub(super) fn translate_inside(lb: &mut LayoutBox, dx: i32, dy: i32) {
     }
 }
 
+/// The columns of `table-layout: fixed`: what `<col>` says, then the cells of
+/// the first row, then equal shares of the rest. Contents never count.
+fn fixed_columns(
+    ctx: &Ctx<'_>,
+    table: NodeId,
+    first: &[(usize, TableCell)],
+    ncols: usize,
+    room: i32,
+) -> Vec<i32> {
+    let tag = |id: NodeId| ctx.doc.element(id).map(|e| e.tag.as_str());
+    let width = |id: NodeId| ctx.styles.get(id)?.width.resolve(room);
+    let mut cols: Vec<Option<i32>> = alloc::vec![None; ncols];
+    let mut at = 0;
+    for &child in ctx.doc.children(table) {
+        let inside = match tag(child) {
+            Some("colgroup") => ctx.doc.children(child),
+            Some("col") => core::slice::from_ref(&child),
+            _ => continue,
+        };
+        for &col in inside.iter().filter(|&&c| tag(c) == Some("col")) {
+            let span = ctx.doc.element(col).and_then(|e| e.attr("span"));
+            for _ in 0..span
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1usize)
+                .min(ncols)
+            {
+                if let Some(slot) = cols.get_mut(at) {
+                    *slot = width(col);
+                }
+                at += 1;
+            }
+        }
+    }
+    for &(col, cell) in first {
+        let Some(wide) = width(cell.node) else {
+            continue;
+        };
+        let style = ctx.styles.get(cell.node);
+        let edges = style.map_or(0, |s| edges_of(s, room).0 - outset(s, 0, room));
+        let span = cell.colspan as i32;
+        for slot in cols.iter_mut().skip(col).take(cell.colspan) {
+            slot.get_or_insert((wide + edges) / span);
+        }
+    }
+    let used: i32 = cols.iter().flatten().sum();
+    let free = cols.iter().filter(|c| c.is_none()).count() as i32;
+    // With no column left to take it, the spare room goes to all of them.
+    let among = if free == 0 { ncols as i32 } else { free };
+    let share = (room - used).max(0) / among.max(1);
+    cols.iter()
+        .map(|c| match c {
+            Some(w) if free == 0 => w + share,
+            Some(w) => *w,
+            None => share,
+        })
+        .collect()
+}
+
 /// Lays out the rows and cells of `table` inside `lb`, a box sized for a
 /// containing block `cb` wide; returns the content height. Shrinks `lb` to its columns when its width is `auto`.
 pub(super) fn layout_table(
@@ -330,7 +388,10 @@ pub(super) fn layout_table(
     let mut spanning = Vec::new();
     // Columns whose cells give a length do not grow while others can.
     let mut fixed = alloc::vec![false; ncols];
-    for cells in &placed {
+    // Without a width to divide, `table-layout: fixed` works like `auto`.
+    let explicit = style.width != Length::Auto;
+    let by_first_row = style.table_fixed && explicit;
+    for cells in placed.iter().filter(|_| !by_first_row) {
         for &(col, cell) in cells {
             let (lo, hi) = cell_widths(ctx, cell.node, depth + 2);
             if cell.colspan == 1 {
@@ -364,7 +425,6 @@ pub(super) fn layout_table(
     let total_max: i32 = max.iter().sum::<i32>() + spacing;
     // Table content width: explicit, or shrink-to-fit inside the space.
     let available = lb.content.w;
-    let explicit = style.width != Length::Auto;
     let width = if explicit {
         available.max(total_min)
     } else {
@@ -397,6 +457,10 @@ pub(super) fn layout_table(
         for i in 0..ncols {
             cols[i] += (i64::from(max[i] - min[i]) * free / range) as i32;
         }
+    }
+    if by_first_row {
+        let first = placed.first().map_or(&[][..], |cells| &cells[..]);
+        cols = fixed_columns(ctx, table, first, ncols, width - spacing);
     }
     let table_w = if ncols == 0 {
         width.min(available)

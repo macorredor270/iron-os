@@ -641,6 +641,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "row-gap",
     "scale",
     "stroke",
+    "table-layout",
     "text-align",
     "text-decoration",
     "text-decoration-line",
@@ -1088,6 +1089,7 @@ fn set(
             }
         }
         "border-collapse" => style.border_collapse = lower == "collapse",
+        "table-layout" => style.table_fixed = lower == "fixed",
         "accent-color" => style.accent = parse_color(lower),
         "appearance" => style.no_appearance = lower == "none",
         "clear" => {
@@ -1237,6 +1239,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "vertical-align" => copy!(vertical_align),
         "border-spacing" => copy!(border_spacing),
         "border-collapse" => copy!(border_collapse),
+        "table-layout" => copy!(table_fixed),
         "list-style" | "list-style-type" => copy!(list_style),
         "position" => copy!(position),
         "top" => style.offsets[0] = source.offsets[0],
