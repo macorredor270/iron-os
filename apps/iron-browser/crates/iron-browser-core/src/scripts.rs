@@ -1109,7 +1109,7 @@ fn pump_fetches(
         })
         .collect();
     let mut ahead = match loader.as_mut() {
-        Some(loader) => Prefetched::new(&mut **loader, ahead),
+        Some(loader) => Prefetched::cors(&mut **loader, ahead, origin_of(page_url).as_deref()),
         None => Prefetched::default(),
     };
     for request in &requests {
@@ -1163,8 +1163,13 @@ fn answer(
     let loader = loader.as_deref_mut().ok_or("sin red")?;
     match resolve_source(page_url, &request.url).ok_or("URL no soportada")? {
         Resolved::Network(target) => {
-            let simple = method == "GET" && request.headers.is_empty();
-            let response = if simple {
+            let mut headers = request.headers.clone();
+            let own = origin_of(page_url);
+            if let Some(own) = own.filter(|own| origin_of(&target).as_ref() != Some(own)) {
+                headers.push((String::from("Origin"), own));
+            }
+            let plain = method == "GET" && request.headers.is_empty();
+            let response = if plain && (headers.is_empty() || ahead.has(&target)) {
                 ahead.fetch(loader, &target)
             } else {
                 let post = Post {
@@ -1176,7 +1181,7 @@ fn answer(
                         own => String::from(own),
                     },
                     body: request.body.clone(),
-                    headers: request.headers.clone(),
+                    headers,
                 };
                 fetch_now(loader, &target, Some(&post))
             };
@@ -1880,6 +1885,8 @@ mod tests {
                 url: &str,
                 _post: Option<&crate::browser::Post>,
             ) -> Result<crate::browser::Fetched, String> {
+                // A cross-origin request has to name where it comes from.
+                assert!(_post.is_some_and(|p| p.headers.iter().any(|(n, _)| n == "Origin")));
                 Ok(crate::browser::Fetched {
                     url: String::from(url),
                     status: 200,
