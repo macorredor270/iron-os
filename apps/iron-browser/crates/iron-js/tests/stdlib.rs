@@ -152,6 +152,31 @@ fn console_captures_output() {
 }
 
 #[test]
+fn console_has_the_methods_pages_call() {
+    let mut engine = new_engine();
+    eval(
+        &mut engine,
+        "console.assert(true, 'no'); console.assert(false, 'yes');
+         console.count(); console.count(); console.countReset(); console.count();
+         console.group('g'); console.groupEnd(); console.timeEnd('never started');
+         console.time(); console.timeEnd(); console.timeEnd();",
+    );
+    let logs = engine.take_logs();
+    assert_eq!(
+        logs[..5],
+        [
+            "Assertion failed yes",
+            "default: 1",
+            "default: 2",
+            "default: 1",
+            "g"
+        ]
+    );
+    assert_eq!(logs.len(), 6, "{logs:?}");
+    assert!(logs[5].starts_with("default: ") && logs[5].ends_with(" ms"));
+}
+
+#[test]
 fn error_objects_carry_name_and_message() {
     assert_eq!(text("var e = new Error('boom'); e.message"), "boom");
     assert_eq!(text("var e = new Error('boom'); e.name"), "Error");
