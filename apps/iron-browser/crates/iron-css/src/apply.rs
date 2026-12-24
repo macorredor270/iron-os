@@ -740,6 +740,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "visibility",
     "white-space",
     "width",
+    "will-change",
     "word-break",
     "word-wrap",
     "z-index",
@@ -907,6 +908,15 @@ fn set(
             style.effects_mut().rotate = parse_rotate(value)
         }
         "isolation" => style.stacks |= lower == "isolate",
+        "will-change" => {
+            style.stacks |= list.iter().any(|w| {
+                let w = w.trim_end_matches(',');
+                matches!(
+                    w,
+                    "transform" | "opacity" | "filter" | "translate" | "perspective"
+                )
+            });
+        }
         "transform-origin" => style.effects_mut().origin = parse_position(lower, em)?,
         "filter" => style.effects_mut().filter = parse_filters(value, em)?,
         "backdrop-filter" | "-webkit-backdrop-filter" => {
@@ -1601,7 +1611,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "box-sizing" => copy!(border_box),
         "box-shadow" => style.shadows = source.shadows.clone(),
         "outline" => copy!(outline),
-        "isolation" => copy!(stacks),
+        "isolation" | "will-change" => copy!(stacks),
         "outline-width" => style.outline.width = source.outline.width,
         "outline-style" => style.outline.visible = source.outline.visible,
         "outline-color" => style.outline.color = source.outline.color,
