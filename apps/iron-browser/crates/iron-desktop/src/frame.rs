@@ -66,8 +66,9 @@ impl Desktop {
         // rounded corners. Neither background nor shadow is drawn under it.
         let r = self.config.radius;
         self.holes.clear();
-        for &i in &stack {
-            let w = self.windows[i].rect;
+        let dock = self.bars().iter().find(|b| b.2).map(|b| b.0);
+        let dock = dock.map(|rect| (rect, self.bar_radius()));
+        for (w, r) in stack.iter().map(|&i| (self.windows[i].rect, r)).chain(dock) {
             if w.w > 2 * r && w.h > 2 * r {
                 self.holes.push(Rect {
                     y: w.y + r,
