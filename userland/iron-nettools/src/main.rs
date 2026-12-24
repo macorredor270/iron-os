@@ -144,7 +144,10 @@ fn millis() -> u64 {
 }
 
 fn error_text(e: i64) -> String {
-    String::from(sys::strerror(e))
+    match sys::strerror(e) {
+        "Unknown error" => format!("error del sistema {e}"),
+        text => String::from(text),
+    }
 }
 
 /// Waits for `events` on `fd`; `Ok(false)` on timeout.
