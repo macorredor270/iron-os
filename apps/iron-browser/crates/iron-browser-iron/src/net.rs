@@ -76,7 +76,7 @@ fn sockaddr(ip: IpAddr, port: u16) -> ([u8; 28], usize) {
 
 const NONBLOCK: usize = 0o4000;
 /// Longest a send may make no progress.
-const SEND_STALL_MS: u64 = 30_000;
+const STALL_MS: u64 = 30_000;
 
 /// A connected kernel TCP socket.
 pub struct Sock(usize, Option<Box<Dial>>);
@@ -138,6 +138,15 @@ impl Transport for Sock {
         }
     }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        // A blocking socket would wait for a silent server for ever.
+        let mut fds = [sys::PollFd {
+            fd: self.0 as i32,
+            events: sys::POLLIN,
+            revents: 0,
+        }];
+        if sys::ppoll(&mut fds, Some(STALL_MS)) == Ok(0) {
+            return Err(String::from("tiempo de espera agotado"));
+        }
         sys::read(self.0, buf).map_err(|e| String::from(sys::strerror(e)))
     }
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
@@ -157,7 +166,7 @@ impl Transport for Sock {
                 events: sys::POLLOUT,
                 revents: 0,
             }];
-            match sys::ppoll(&mut fds, Some(SEND_STALL_MS)) {
+            match sys::ppoll(&mut fds, Some(STALL_MS)) {
                 Ok(0) => break Err(String::from("tiempo de envío agotado")),
                 Err(e) => break Err(text(e)),
                 Ok(_) => {}

@@ -528,8 +528,8 @@ fn hatch(outline: &[(f32, f32)], emit: &mut dyn FnMut(f32, f32, f32, f32)) {
             }
         }
         cuts.sort_by(f32::total_cmp);
-        for pair in cuts.chunks_exact(2) {
-            emit(pair[0], y, pair[1], y);
+        for &[from, to] in cuts.as_chunks::<2>().0 {
+            emit(from, y, to, y);
         }
         y += 45.0;
     }

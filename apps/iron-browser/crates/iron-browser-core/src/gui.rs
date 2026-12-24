@@ -200,6 +200,20 @@ impl Gui {
         if let Some(top) = self.browser.scroll_to.take() {
             self.scroll = top.clamp(0, self.max_scroll());
         }
+        let (Some(node), Some(layout)) = (self.browser.scroll_node, &self.layout) else {
+            return;
+        };
+        self.browser.scroll_node = None;
+        // An inline element has no box of its own: its block stands for it.
+        let areas = layout.box_areas();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            if let Some(area) = areas.iter().find(|a| a.0 == id) {
+                self.scroll = area.1.y.clamp(0, self.max_scroll());
+                break;
+            }
+            at = self.browser.parent_of(id);
+        }
     }
 
     /// The layout as it looks at the current scroll.
