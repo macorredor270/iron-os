@@ -832,6 +832,15 @@ impl Engine {
         }
     }
 
+    /// Another script of the same page, run from a native: it shares the global
+    /// declarations, and no step reset, microtasks or sweep.
+    pub fn eval_script(&mut self, source: &str) -> Result<Value, JsError> {
+        self.nest(1).map_err(|unwind| self.js_error(unwind))?;
+        let run = self.run_global(source);
+        self.depth -= 1;
+        run.map_err(|unwind| self.js_error(unwind))
+    }
+
     /// An indirect `eval`: global scope, inside the running script, so no
     /// step reset, microtasks or sweep.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
@@ -1411,7 +1420,7 @@ impl Engine {
     }
 
     /// Spends one step of the budget.
-    fn count(&mut self) -> Result<(), Unwind> {
+    pub(crate) fn count(&mut self) -> Result<(), Unwind> {
         self.steps += 1;
         if self.steps > self.limits.max_steps {
             return Err(broken("execution step limit exceeded"));
