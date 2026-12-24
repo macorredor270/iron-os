@@ -880,6 +880,9 @@ fn install_binary(engine: &mut Engine) {
     let shared = new_prototype(engine, Proto::Object.id());
     // The methods that only read work the same as in arrays.
     for (name, method) in typed::SHARED.into_iter().zip(typed::CHECKED) {
+        let heap = engine.heap_mut();
+        let original = heap.get_property(Proto::Array.id(), name);
+        heap.set_hidden_property(Proto::Array.id(), &format!("$!{name}"), original);
         install(engine, shared, &[(name, method)]);
     }
     install(engine, shared, &typed::METHODS);

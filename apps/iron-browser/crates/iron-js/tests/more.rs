@@ -184,3 +184,22 @@ fn timer_callbacks_survive_collection() {
     assert_eq!(engine.run_timers().unwrap(), 1);
     assert_eq!(number(&mut engine, "saved"), 7.0);
 }
+
+#[test]
+fn typed_arrays_do_not_depend_on_a_patched_array() {
+    let mut engine = new_engine();
+    let source = "Array.prototype.includes = function () { return 'patched' }; \
+        delete Array.prototype.join; \
+        const t = new Uint8Array([1, 2]); t.includes(2) + ',' + t.join('-')";
+    assert_eq!(text(&mut engine, source), "true,1-2");
+}
+
+#[test]
+fn a_function_name_and_length_can_be_deleted_and_set_again() {
+    let mut engine = new_engine();
+    let source = "function f(a, b) {} const first = delete f.name && delete f.length; \
+        const gone = Object.hasOwn(f, 'name') || Object.hasOwn(f, 'length'); \
+        Object.defineProperty(f, 'name', { value: 'g' }); \
+        first + ',' + gone + ',' + f.name + ',' + Math.max.length";
+    assert_eq!(text(&mut engine, source), "true,false,g,2");
+}
