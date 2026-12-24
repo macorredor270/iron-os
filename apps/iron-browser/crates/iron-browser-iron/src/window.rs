@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use iron_browser_core::browser::KeyDecoder;
 use iron_browser_core::gui::{Event, Gui};
 use iron_browser_core::paint::Canvas;
+use iron_browser_core::tabs::Shortcut;
 use iron_desktop::keys::{Chords, SUPER};
 use iron_rt::sys;
 
@@ -197,6 +198,7 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
     let (w, h) = (screen.width as i32, screen.height as i32);
     let mut gui = Gui::new(w, h, start, loader);
     gui.draw_pointer = true;
+    gui.releases = true;
     let (mut px, mut py) = (w / 2, h / 2);
     gui.handle(Event::Move(px, py), loader);
     // One canvas for the whole session: the glyph cache stays warm.
@@ -256,7 +258,19 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
                             plain.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                         }
                         for &b in &plain {
-                            if let Some(key) = decoder.feed(b) {
+                            // Control characters are Ctrl chords here.
+                            let chord = match b {
+                                0x04 => Some('d'),
+                                0x06 => Some('f'),
+                                0x0c => Some('l'),
+                                0x12 => Some('r'),
+                                0x14 => Some('t'),
+                                0x17 => Some('w'),
+                                _ => None,
+                            };
+                            if let Some(c) = chord.and_then(|c| Shortcut::with_ctrl(c, false)) {
+                                events.push(Event::Shortcut(c));
+                            } else if let Some(key) = decoder.feed(b) {
                                 events.push(Event::Key(key));
                             }
                         }
@@ -276,13 +290,22 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
                 if wheel != 0 {
                     events.push(Event::Wheel(wheel));
                 }
-                let pressed = p[0] & 1 != 0 && buttons & 1 == 0;
+                // Left, right and middle, in that order.
+                let pressed = p[0] & 7 & !buttons;
+                let released = buttons & !p[0] & 1 != 0;
                 buttons = p[0] & 7;
-                if pressed {
+                if pressed != 0 {
                     px = (px + dx * 2).clamp(0, w - 1);
                     py = (py - dy * 2).clamp(0, h - 1);
                     (dx, dy) = (0, 0);
-                    events.push(Event::Click(px, py));
+                    events.push(match pressed {
+                        p if p & 1 != 0 => Event::Click(px, py),
+                        p if p & 2 != 0 => Event::Context(px, py),
+                        _ => Event::Middle(px, py),
+                    });
+                }
+                if released {
+                    events.push(Event::Release);
                 }
             }
             if dx != 0 || dy != 0 {

@@ -30,4 +30,22 @@ li { margin: 6px 0 }
 .files a { display: block; padding: 10px 16px; color: #d7dae0 }
 .files li:only-child:not(:has(a)) { padding: 10px 16px; color: #8b909a }
 .foot { color: #8b909a; font-size: 14px }
+.files small { color: #9aa0ab; margin-left: 8px; font-size: 13px }
+.problem { max-width: 520px; padding-top: 96px }
+.address { padding: 10px 14px; background: #171a21; border: 1px solid #262b36; border-radius: 8px;
+  overflow-wrap: anywhere; font-size: 14px }
+.actions a { display: inline-block; padding: 6px 18px; margin-right: 8px; border-radius: 8px;
+  border: 1px solid #2f3542; color: #d7dae0 }
+.actions a.primary { background: #ff7a1a; border-color: #ff7a1a; color: #14161b; font-weight: 700 }
+.links { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px }
+@media (min-width: 1500px) { .home { padding-top: 192px } }
 @media (max-width: 520px) { .sites { grid-template-columns: repeat(2, 1fr) } .home { padding-top: 40px } }
+.home .files { text-align: left }
+.home h2 { text-align: left; font-size: 15px; margin: 32px 0 8px }
+.choices a { display: inline-block; padding: 6px 14px; margin: 0 4px 8px 0; border-radius: 8px;
+  border: 1px solid #2f3542; color: #d7dae0 }
+.choices a.on { border-color: #ff7a1a; background: #2a1c12; color: #fff; font-weight: 700 }
+.field input { height: 34px; box-sizing: border-box; padding: 0 10px; border: 1px solid #2f3542;
+  border-radius: 8px; background: #171a21; color: #d7dae0; font-size: 15px }
+.field input[type=submit] { padding: 0 16px; background: #ff7a1a; border-color: #ff7a1a;
+  color: #14161b; font-weight: 700 }
