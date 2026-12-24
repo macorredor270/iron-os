@@ -1685,6 +1685,9 @@ impl Engine {
                 }
                 Op::Dup => frame.push(frame.top()),
                 Op::Call(count) => {
+                    if let Some(next) = self.call_simple(frame, count, false)? {
+                        return Ok(Exit::Call(next));
+                    }
                     let args = self.arguments_from(frame, count);
                     let callee = frame.pop();
                     if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
@@ -1716,6 +1719,9 @@ impl Engine {
     ) -> Result<Option<Exit>, Unwind> {
         if count <= 1 && self.dense_call(frame, count)? {
             return Ok(None);
+        }
+        if let Some(next) = self.call_simple(frame, count, true)? {
+            return Ok(Some(Exit::Call(next)));
         }
         let args = self.arguments_from(frame, count);
         let (callee, this) = (frame.pop(), frame.pop());
@@ -2966,6 +2972,112 @@ impl Engine {
         Ok(result?)
     }
 
+    /// The call on top of `caller`, if it is to a closure that needs nothing
+    /// but its parameters: they move straight from one frame to the other.
+    fn call_simple(
+        &mut self,
+        caller: &mut Frame,
+        count: u8,
+        method: bool,
+    ) -> Result<Option<Box<Frame>>, Unwind> {
+        let Some(at) = caller.stack.len().checked_sub(count as usize + 1) else {
+            return Ok(None);
+        };
+        let Some(&Value::Object(id)) = caller.stack.get(at) else {
+            return Ok(None);
+        };
+        let Some(Object::Function {
+            proto, env, home, ..
+        }) = self.heap.get(id)
+        else {
+            return Ok(None);
+        };
+        let chunk = &proto.chunk;
+        if !chunk.simple || proto.is_class || proto.rest.is_some() || proto.itself.is_some() {
+            return Ok(None);
+        }
+        let (chunk, parent, home) = (chunk.clone(), env.clone(), *home);
+        let (arrow, strict) = (proto.is_arrow, proto.strict);
+        self.charge(CALL_COST)?;
+        let mut frame = self.frame_for(&chunk, parent, false);
+        let env = &frame.env;
+        env.home.set(home);
+        {
+            let mut values = env.values.borrow_mut();
+            let mut first = 0;
+            if !arrow {
+                first = 3;
+                let this = match caller.stack.get(at.wrapping_sub(1)) {
+                    Some(this) if method => this.clone(),
+                    _ => Value::Undefined,
+                };
+                if let Some(slot) = values.first_mut() {
+                    *slot = if this.is_nullish() && !strict {
+                        self.global_this.clone()
+                    } else {
+                        this
+                    };
+                }
+            }
+            let params = caller.stack.drain(at + 1..).take(chunk.n_params as usize);
+            for (slot, value) in values.iter_mut().skip(first).zip(params) {
+                *slot = value;
+            }
+        }
+        caller.stack.truncate(at - usize::from(method));
+        self.enter_registers(&mut frame);
+        Ok(Some(frame))
+    }
+
+    /// A frame for `chunk`, a spare one if there is any.
+    #[inline(always)]
+    fn frame_for(
+        &mut self,
+        chunk: &Rc<Chunk>,
+        parent: Option<Rc<ScopeEnv>>,
+        is_async: bool,
+    ) -> Box<Frame> {
+        match self.spare.pop() {
+            Some(mut frame) => {
+                match Rc::get_mut(&mut frame.env) {
+                    Some(env) => env.reuse(chunk.n_locals, parent, &chunk.let_slots),
+                    None => {
+                        frame.env = ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots);
+                    }
+                }
+                frame.chunk = chunk.clone();
+                frame.ip = 0;
+                frame.is_async = is_async;
+                frame
+            }
+            None => {
+                let env = ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots);
+                Box::new(Frame::new(chunk.clone(), env, is_async))
+            }
+        }
+    }
+
+    /// Moves the locals nothing captures out of the environment, and gives the
+    /// frame a stack.
+    #[inline(always)]
+    fn enter_registers(&mut self, frame: &mut Frame) {
+        let chunk = &frame.chunk;
+        if !chunk.registers.is_empty() {
+            frame
+                .regs
+                .resize_with(chunk.n_locals as usize, || Value::Undefined);
+            let mut values = frame.env.values.borrow_mut();
+            for &slot in &chunk.registers {
+                if let Some(value) = values.get_mut(slot as usize) {
+                    core::mem::swap(value, &mut frame.regs[slot as usize]);
+                }
+            }
+        }
+        if frame.stack.capacity() == 0 {
+            frame.stack = self.stacks.pop().unwrap_or_default();
+        }
+    }
+
     /// The frame of a call to the closure `id`.
     fn activate(
         &mut self,
@@ -2998,24 +3110,7 @@ impl Engine {
         }
         let chunk = proto.chunk.clone();
         self.charge(CALL_COST)?;
-        let mut frame = match self.spare.pop() {
-            Some(mut frame) => {
-                match Rc::get_mut(&mut frame.env) {
-                    Some(env) => env.reuse(chunk.n_locals, parent, &chunk.let_slots),
-                    None => {
-                        frame.env = ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots);
-                    }
-                }
-                frame.chunk = chunk.clone();
-                frame.ip = 0;
-                frame.is_async = proto.is_async;
-                frame
-            }
-            None => {
-                let env = ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots);
-                Box::new(Frame::new(chunk.clone(), env, proto.is_async))
-            }
-        };
+        let mut frame = self.frame_for(&chunk, parent, proto.is_async);
         let env = &frame.env;
         env.home.set(home);
         // One borrow serves the whole set-up.
@@ -3058,19 +3153,8 @@ impl Engine {
         if let Some(itself) = proto.itself {
             set(itself, Value::Object(id));
         }
-        if !chunk.registers.is_empty() {
-            let locals = chunk.n_locals as usize;
-            frame.regs.resize_with(locals, || Value::Undefined);
-            for &slot in &chunk.registers {
-                if let Some(value) = values.get_mut(slot as usize) {
-                    core::mem::swap(value, &mut frame.regs[slot as usize]);
-                }
-            }
-        }
         drop(values);
-        if frame.stack.capacity() == 0 {
-            frame.stack = self.stacks.pop().unwrap_or_default();
-        }
+        self.enter_registers(&mut frame);
         Ok(frame)
     }
 

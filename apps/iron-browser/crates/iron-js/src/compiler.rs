@@ -3571,6 +3571,7 @@ impl Compiler {
         chunk.at = function.span.start;
         chunk.allocate_registers();
         chunk.fuse();
+        chunk.simple = !(function.is_generator || function.is_async || uses_arguments);
         Ok(FunctionProto {
             chunk: Rc::new(chunk),
             source: self.source.clone(),

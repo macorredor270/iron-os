@@ -356,6 +356,8 @@ pub struct Chunk {
     /// Slots reserved in the frame environment, parameters included.
     pub n_locals: u16,
     pub n_params: u16,
+    /// Set for a function a call only has to hand its parameters.
+    pub simple: bool,
     pub name: Option<String>,
     /// Where the function starts in its script, in bytes.
     pub at: usize,
