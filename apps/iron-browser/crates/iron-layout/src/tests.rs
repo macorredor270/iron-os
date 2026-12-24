@@ -1315,3 +1315,43 @@ fn the_edges_of_an_inline_box_are_not_underlined() {
     let styles = cascade(&doc, &sheet, &[]);
     walk(layout(&doc, &styles, 800, 600).root.as_ref().unwrap());
 }
+
+/// Every text fragment of a layout, in tree order, with its place.
+fn pieces(html: &str, width: i32) -> Vec<(i32, i32, String)> {
+    fn walk(b: &LayoutBox, out: &mut Vec<(i32, i32, String)>) {
+        for f in b.lines.iter().flat_map(|l| &l.fragments) {
+            out.push((f.rect.x, f.rect.y, f.text.clone()));
+        }
+        b.children.iter().for_each(|c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    walk(run(html, width).root.as_ref().unwrap(), &mut out);
+    out
+}
+
+#[test]
+fn overflow_wrap_cuts_a_word_wider_than_the_line() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let css = "<style>div { overflow-wrap: break-word }</style>";
+    let cut = pieces(&format!("{css}<div>{long}</div>"), 80);
+    assert!(cut.len() > 1, "{cut:?}");
+    assert_eq!(cut.iter().map(|p| p.2.as_str()).collect::<String>(), long);
+    assert_eq!(pieces(&format!("<div>{long}</div>"), 80).len(), 1);
+}
+
+#[test]
+fn line_clamp_keeps_the_first_lines() {
+    let html = "<style>div { -webkit-line-clamp: 2 }</style>\
+                <div>one two three four five six seven eight nine</div>";
+    let lines = pieces(html, 80);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].2.ends_with("..."), "{lines:?}");
+}
+
+#[test]
+fn a_flex_row_lines_up_first_baselines() {
+    let html = "<style>.r { display: flex; align-items: baseline } .b { font-size: 48px }</style>\
+                <div class=\"r\"><span class=\"b\">A</span><span>a</span></div>";
+    let text = pieces(html, 400);
+    assert!(text[1].1 > text[0].1, "{text:?}");
+}

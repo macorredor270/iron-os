@@ -195,9 +195,53 @@ pub enum Align {
     Center,
 }
 
+/// How lines are broken and drawn under, over and behind text. All inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextExtras {
+    /// 0: between words only; 1: `overflow-wrap: break-word`; 2: `anywhere`
+    /// and `word-break: break-all`, which also count for min-content.
+    pub wrap: u8,
+    /// `text-wrap: balance`.
+    pub balance: bool,
+    /// `text-decoration-color`; `None` is the text's.
+    pub line_color: Option<Color>,
+    pub line_style: LineStyle,
+    /// `text-decoration-thickness` in pixels; 0 is the font's.
+    pub thickness: i32,
+    /// `text-underline-offset` in pixels.
+    pub offset: i32,
+    /// `text-shadow`: offset and color.
+    // shortcut: the first shadow only, without its blur.
+    pub shadow: Option<(i32, i32, Color)>,
+}
+
+impl TextExtras {
+    pub const NONE: Self = Self {
+        wrap: 0,
+        balance: false,
+        line_color: None,
+        line_style: LineStyle::Solid,
+        thickness: 0,
+        offset: 0,
+        shadow: None,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineStyle {
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
+}
+
 /// Flex container properties (`display: flex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flex {
+    /// `align-items: baseline`: in a row, first baselines line up.
+    // shortcut: `align-self: baseline` alone is taken as `start`.
+    pub baseline: bool,
     /// `flex-direction: column | column-reverse`.
     pub column: bool,
     /// `row-reverse` / `column-reverse`.
@@ -218,6 +262,7 @@ pub struct Flex {
 
 impl Flex {
     pub const INITIAL: Flex = Flex {
+        baseline: false,
         column: false,
         reverse: false,
         wrap: false,
@@ -330,6 +375,9 @@ pub struct ComputedStyle {
     pub stroke: SvgPaint,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
+    pub text_extras: TextExtras,
+    /// `line-clamp`: lines a block keeps; 0 keeps all.
+    pub line_clamp: u8,
     /// top, right, bottom, left.
     pub margin: [Length; 4],
     pub padding: [Length; 4],
@@ -514,6 +562,8 @@ impl ComputedStyle {
         stroke: SvgPaint::Unset,
         text_align: TextAlign::Left,
         white_space: WhiteSpace::Normal,
+        text_extras: TextExtras::NONE,
+        line_clamp: 0,
         margin: [Length::Px(0); 4],
         padding: [Length::Px(0); 4],
         border: [BORDER_NONE; 4],
@@ -610,6 +660,7 @@ impl ComputedStyle {
             stroke: parent.stroke,
             text_align: parent.text_align,
             white_space: parent.white_space,
+            text_extras: parent.text_extras,
             list_style: parent.list_style,
             accent: parent.accent,
             border_collapse: parent.border_collapse,

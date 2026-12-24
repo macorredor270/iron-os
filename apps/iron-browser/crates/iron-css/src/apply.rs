@@ -13,8 +13,8 @@ use crate::grid::{
     parse_grid_tracks, parse_named_placement,
 };
 use crate::style::{
-    Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, ListStyle,
-    ObjectFit, Position, SvgPaint, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    Align, BorderSide, BoxShadow, ComputedStyle, Container, Display, GridTrack, Justify, LineStyle,
+    ListStyle, ObjectFit, Position, SvgPaint, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 use crate::syntax::{bracketed, call, find_top, split_outside, string, words};
 use crate::values::{Length, parse_length, parse_number, parse_size, round_milli};
@@ -222,6 +222,31 @@ fn align(word: &str) -> Option<Align> {
         "center" | "anchor-center" => Align::Center,
         _ => return None,
     })
+}
+
+fn line_style(word: &str) -> Option<LineStyle> {
+    Some(match word {
+        "solid" => LineStyle::Solid,
+        "double" => LineStyle::Double,
+        "dotted" => LineStyle::Dotted,
+        "dashed" => LineStyle::Dashed,
+        "wavy" => LineStyle::Wavy,
+        _ => return None,
+    })
+}
+
+/// The first shadow of `text-shadow`: `x y [blur] [color]`, in any order of
+/// color and lengths.
+fn text_shadow(value: &str, em: i32, text: Color) -> Option<(i32, i32, Color)> {
+    let first = *split_outside(value, |c| c == ',').first()?;
+    let (mut at, mut color) = (Vec::new(), text);
+    for word in words(first) {
+        match parse_color(word) {
+            Some(c) => color = c,
+            None => at.push(parse_length(word, em, false)?.resolve(0)?),
+        }
+    }
+    Some((*at.first()?, *at.get(1)?, color))
 }
 
 /// `None` for `auto`, the container's choice.
@@ -533,6 +558,7 @@ fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
 /// Properties by their exact name, besides those [`box_sides`] knows.
 pub(crate) const KNOWN: &[&str] = &[
     "-webkit-backdrop-filter",
+    "-webkit-line-clamp",
     "accent-color",
     "align-content",
     "align-items",
@@ -623,6 +649,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "justify-self",
     "left",
     "letter-spacing",
+    "line-clamp",
     "line-height",
     "list-style",
     "list-style-type",
@@ -646,6 +673,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "outline-style",
     "outline-width",
     "overflow",
+    "overflow-wrap",
     "overflow-x",
     "overflow-y",
     "place-content",
@@ -660,10 +688,17 @@ pub(crate) const KNOWN: &[&str] = &[
     "table-layout",
     "text-align",
     "text-decoration",
+    "text-decoration-color",
     "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-thickness",
     "text-indent",
     "text-overflow",
+    "text-shadow",
     "text-transform",
+    "text-underline-offset",
+    "text-wrap",
+    "text-wrap-style",
     "top",
     "transform",
     "transform-origin",
@@ -677,6 +712,8 @@ pub(crate) const KNOWN: &[&str] = &[
     "visibility",
     "white-space",
     "width",
+    "word-break",
+    "word-wrap",
     "z-index",
 ];
 
@@ -958,6 +995,52 @@ fn set(
         "text-decoration" | "text-decoration-line" => {
             style.underline = list.contains(&"underline");
             style.strike = list.contains(&"line-through");
+            if name == "text-decoration" {
+                let extras = &mut style.text_extras;
+                extras.line_color = list.iter().find_map(|w| parse_color(w));
+                extras.line_style = list
+                    .iter()
+                    .find_map(|w| line_style(w))
+                    .unwrap_or(LineStyle::Solid);
+                let length = |w: &&str| parse_length(w, em, false)?.resolve(0);
+                extras.thickness = list.iter().find_map(length).unwrap_or(0);
+            }
+        }
+        "text-decoration-color" => style.text_extras.line_color = parse_color(value),
+        "text-decoration-style" => style.text_extras.line_style = line_style(first)?,
+        "text-decoration-thickness" | "text-underline-offset" => {
+            let px = match first {
+                "auto" | "from-font" => 0,
+                _ => parse_length(value, em, false)?.resolve(em)?,
+            };
+            match name {
+                "text-underline-offset" => style.text_extras.offset = px,
+                _ => style.text_extras.thickness = px,
+            }
+        }
+        "text-shadow" => style.text_extras.shadow = text_shadow(lower, em, style.color),
+        "overflow-wrap" | "word-wrap" => {
+            style.text_extras.wrap = match first {
+                "normal" => 0,
+                "break-word" => 1,
+                "anywhere" => 2,
+                _ => return None,
+            }
+        }
+        "word-break" => {
+            style.text_extras.wrap = match first {
+                "normal" | "keep-all" => 0,
+                "break-word" => 1,
+                "break-all" => 2,
+                _ => return None,
+            }
+        }
+        "text-wrap" | "text-wrap-style" => style.text_extras.balance = list.contains(&"balance"),
+        "line-clamp" | "-webkit-line-clamp" => {
+            style.line_clamp = match first {
+                "none" => 0,
+                _ => first.parse().ok()?,
+            }
         }
         "fill" | "stroke" => {
             let paint = match lower {
@@ -1052,7 +1135,10 @@ fn set(
             style.flex.lines = justify(first)?;
             style.flex.justify = justify(last)?.unwrap_or(Justify::Start);
         }
-        "align-items" => style.flex.align = align(last)?,
+        "align-items" => {
+            style.flex.align = align(last)?;
+            style.flex.baseline = last == "baseline";
+        }
         "justify-items" => style.flex.justify_items = align(last)?,
         "place-items" => {
             (style.flex.align, style.flex.justify_items) = (align(first)?, align(last)?)
@@ -1274,7 +1360,19 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "line-height" => copy!(line_height, line_factor),
         "font-weight" => copy!(bold, weight),
         "text-align" => copy!(text_align),
-        "text-decoration" | "text-decoration-line" => copy!(underline, strike),
+        "text-decoration" | "text-decoration-line" => copy!(underline, strike, text_extras),
+        // shortcut: one struct, so these keywords reset all of them.
+        "text-decoration-color"
+        | "text-decoration-style"
+        | "text-decoration-thickness"
+        | "text-underline-offset"
+        | "text-shadow"
+        | "overflow-wrap"
+        | "word-wrap"
+        | "word-break"
+        | "text-wrap"
+        | "text-wrap-style" => copy!(text_extras),
+        "line-clamp" | "-webkit-line-clamp" => copy!(line_clamp),
         "text-transform" => copy!(text_transform),
         "fill" => copy!(fill),
         "stroke" => copy!(stroke),
@@ -1362,7 +1460,10 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
             style.flex.lines = source.flex.lines;
             style.flex.justify = source.flex.justify;
         }
-        "align-items" => style.flex.align = source.flex.align,
+        "align-items" => {
+            style.flex.align = source.flex.align;
+            style.flex.baseline = source.flex.baseline;
+        }
         "justify-items" => style.flex.justify_items = source.flex.justify_items,
         "place-items" => {
             style.flex.align = source.flex.align;

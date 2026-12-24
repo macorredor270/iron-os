@@ -34,8 +34,8 @@ use core::cell::{Cell, RefCell};
 pub use iron_css::{
     Align, BackgroundImage, BackgroundLayer, BackgroundSize, Blend, BoxShadow, ClipPath, Color,
     ComputedStyle, Display, Effects, Filter, Gradient, GridTrack, Justify, Layers, Length,
-    ListStyle, MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign, TextTransform,
-    VerticalAlign, WhiteSpace, restyle,
+    LineStyle, ListStyle, MAX_TRACKS, ObjectFit, Position, Shape, Style, StyleMap, TextAlign,
+    TextExtras, TextTransform, VerticalAlign, WhiteSpace, restyle,
 };
 use iron_dom::{Document, NodeId, NodeKind};
 pub use iron_font::{FontBook, FontSet};
@@ -156,6 +156,7 @@ pub struct TextStyle {
     pub bold: bool,
     pub underline: bool,
     pub strike: bool,
+    pub extras: TextExtras,
     /// `object-fit` of the image fragment this style belongs to.
     pub object_fit: ObjectFit,
     pub object_position: [Length; 2],
@@ -1278,6 +1279,16 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
     }
 }
 
+/// Ends the last line `line-clamp` keeps with `...`.
+fn clamp_mark(line: &mut LineBox, width: i32) {
+    let Some(f) = line.fragments.iter_mut().rfind(|f| f.image.is_none()) else {
+        return;
+    };
+    f.text.push_str("...");
+    f.rect.w = f.style.width(&f.text);
+    ellipsize(line, width);
+}
+
 /// Cuts a line that passes `right` and ends it with `...`.
 fn ellipsize(line: &mut LineBox, right: i32) {
     let fits = |f: &TextFragment| f.rect.x.saturating_add(f.rect.w) <= right;
@@ -1575,6 +1586,7 @@ fn layout_fresh(
                 style: TextStyle {
                     underline: false,
                     strike: false,
+                    extras: TextExtras::NONE,
                     ..text_style(&style, paint, ctx.fonts)
                 },
                 image: Some(el),
@@ -1625,8 +1637,28 @@ fn layout_fresh(
     } else if let Some(el) = flex_root {
         layout_flex(ctx, el, &mut lb, depth)
     } else if let Some(items) = inline_items {
-        let (mut lines, h, mut boxes, anchors, floats) =
-            layout_inline(ctx, items, &style, (cx, cy), width, depth);
+        let mut laid = layout_inline(ctx, items, &style, (cx, cy), width, depth);
+        if style.text_extras.balance && (2..=6).contains(&laid.0.len()) {
+            // The narrowest width that keeps as many lines.
+            let (mut lo, mut hi) = (width / 2, width);
+            while hi - lo > 4 {
+                let mid = (lo + hi) / 2;
+                let trial = layout_inline(ctx, items, &style, (cx, cy), mid, depth);
+                if trial.0.len() > laid.0.len() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            laid = layout_inline(ctx, items, &style, (cx, cy), hi, depth);
+        }
+        let (mut lines, mut h, mut boxes, anchors, floats) = laid;
+        let clamp = usize::from(style.line_clamp);
+        if clamp > 0 && lines.len() > clamp {
+            h = lines[clamp].rect.y;
+            lines.truncate(clamp);
+            clamp_mark(&mut lines[clamp - 1], width);
+        }
         for line in &mut lines {
             line.rect.x += cx;
             line.rect.y += cy;
@@ -2005,6 +2037,7 @@ fn marker(ctx: &Ctx<'_>, lb: &LayoutBox) -> Marker {
     let style = TextStyle {
         underline: false,
         strike: false,
+        extras: TextExtras::NONE,
         line_height: None,
         ..text_style(&lb.style, InlinePaint::NONE, ctx.fonts)
     };

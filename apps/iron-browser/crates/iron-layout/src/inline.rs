@@ -380,6 +380,33 @@ impl<'a> LineBuilder<'a> {
         self.x += w;
     }
 
+    /// A word wider than the line, cut into pieces that fit when
+    /// `overflow-wrap` or `word-break` allows it.
+    fn push_breakable(&mut self, word: &str, style: &TextStyle) {
+        let room = self.hi - self.lo;
+        // Measuring min-content lays out in a line of no width, where only
+        // `anywhere` may break.
+        let allowed = match style.extras.wrap {
+            0 => false,
+            1 => room > 1,
+            _ => true,
+        };
+        if !allowed || style.width(word) <= room {
+            return self.push_word(word, style);
+        }
+        let (mut start, mut used) = (0, 0);
+        for (i, c) in word.char_indices() {
+            let w = style.width(c.encode_utf8(&mut [0; 4]));
+            if i > start && used + w > room {
+                self.push_word(&word[start..i], style);
+                self.finish_line();
+                (start, used) = (i, 0);
+            }
+            used += w;
+        }
+        self.push_word(&word[start..], style);
+    }
+
     /// Places an image of `w`×`h` like a word.
     fn push_image(&mut self, node: NodeId, w: i32, h: i32, style: TextStyle) {
         self.put_lead();
@@ -515,7 +542,7 @@ impl<'a> LineBuilder<'a> {
                 for part in word.split('\u{200b}') {
                     let part: String = part.chars().filter_map(shown).collect();
                     if !part.is_empty() {
-                        self.push_word(&part, ts);
+                        self.push_breakable(&part, ts);
                         self.joined = false;
                     }
                 }
@@ -596,6 +623,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
         bold: style.bold,
         underline: style.underline,
         strike: style.strike,
+        extras: style.text_extras,
         object_fit: style.object_fit,
         object_position: style.object_position,
         background: paint.background,
