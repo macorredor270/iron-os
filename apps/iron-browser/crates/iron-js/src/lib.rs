@@ -29,6 +29,7 @@ pub mod parser;
 mod proxy;
 pub mod regex;
 mod regex_data;
+pub mod rope;
 pub mod stdlib;
 mod strings;
 pub mod typed;

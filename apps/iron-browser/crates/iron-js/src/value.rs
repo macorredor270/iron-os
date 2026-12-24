@@ -33,7 +33,7 @@ pub enum Value {
     Bool(bool),
     Number(f64),
     BigInt(Rc<crate::bigint::Big>),
-    Str(Rc<str>),
+    Str(crate::rope::JsStr),
     Object(ObjId),
 }
 
@@ -344,7 +344,7 @@ impl Key {
             Value::Number(value) if value.is_nan() => Key::Number(f64::NAN.to_bits()),
             Value::Number(value) => Key::Number((value + 0.0).to_bits()),
             Value::BigInt(value) => Key::BigInt(value.clone()),
-            Value::Str(value) => Key::Str(value.clone()),
+            Value::Str(value) => Key::Str(value.shared()),
             Value::Object(id) => Key::Object(*id),
         }
     }
@@ -1486,8 +1486,8 @@ pub fn array_index(key: &str) -> Option<usize> {
 impl Value {
     pub fn str(value: &str) -> Value {
         match crate::units::joined(value) {
-            Some(text) => Value::Str(Rc::from(text)),
-            None => Value::Str(Rc::from(value)),
+            Some(text) => Value::Str(Rc::<str>::from(text).into()),
+            None => Value::Str(Rc::<str>::from(value).into()),
         }
     }
 
@@ -1793,13 +1793,13 @@ pub fn loose_equals(left: &Value, right: &Value, heap: &Heap) -> Result<bool, Js
         // An object becomes a primitive (its text, for arrays and plain
         // objects) and the comparison starts again.
         (Value::Object(_), _) => loose_equals(
-            &Value::Str(Rc::from(left.to_js_string(heap).as_str())),
+            &Value::Str(Rc::<str>::from(left.to_js_string(heap).as_str()).into()),
             right,
             heap,
         ),
         (_, Value::Object(_)) => loose_equals(
             left,
-            &Value::Str(Rc::from(right.to_js_string(heap).as_str())),
+            &Value::Str(Rc::<str>::from(right.to_js_string(heap).as_str()).into()),
             heap,
         ),
         _ => Ok(false),

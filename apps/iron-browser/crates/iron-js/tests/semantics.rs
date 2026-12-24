@@ -823,3 +823,14 @@ fn natives_buffers_and_patched_iteration() {
         "TypeError,8,0,true,2,42"
     );
 }
+
+#[test]
+fn long_concatenations() {
+    // Deep enough that joining or dropping by recursion would overflow.
+    check(&[(
+        "var s = '', a; for (var i = 0; i < 5000; i++) { s += 'é'; if (i == 999) a = s }
+         var t = ''; for (var i = 0; i < 2000; i++) t = 'x'.repeat(300) + t;
+         [s.length, a.length, s === 'é'.repeat(5000), a.slice(-1), t.length].join()",
+        "5000,1000,true,é,600000",
+    )]);
+}

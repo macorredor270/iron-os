@@ -1126,7 +1126,7 @@ impl Engine {
             match op {
                 Op::Const(index) => frame.push(match chunk.constants.get(index as usize) {
                     Some(Constant::Number(number)) => Value::Number(*number),
-                    Some(Constant::Str(text)) => Value::Str(text.clone()),
+                    Some(Constant::Str(text)) => Value::Str(text.clone().into()),
                     Some(Constant::BigInt(number)) => crate::bigint::value(number.clone()),
                     _ => return Err(broken("invalid constant")),
                 }),
@@ -1772,14 +1772,14 @@ impl Engine {
         }
         let name = match key {
             Value::Str(name) => name.clone(),
-            _ if object.is_nullish() => Rc::from(key.to_property_key(&self.heap)),
-            _ => Rc::from(self.key_of(key)?),
+            _ if object.is_nullish() => Rc::<str>::from(key.to_property_key(&self.heap)).into(),
+            _ => Rc::<str>::from(self.key_of(key)?).into(),
         };
         let value = self.get_property(object, &name)?;
         if value == Value::Undefined {
-            self.push_missing(Some(object.clone()), name.clone());
+            self.push_missing(Some(object.clone()), name.clone().shared());
         }
-        self.last_prop = Some(name);
+        self.last_prop = Some(name.shared());
         Ok(value)
     }
 
@@ -1821,13 +1821,13 @@ impl Engine {
             Value::Str(text) => {
                 if key == "length" {
                     let count = match &self.last_text {
-                        Some((last, chars)) if Rc::ptr_eq(last, text) => chars.len(),
+                        Some((last, chars)) if Rc::ptr_eq(last, &text.shared()) => chars.len(),
                         _ => units::count(text),
                     };
                     return Ok(Value::Number(count as f64));
                 }
                 if let Some(index) = crate::value::array_index(key) {
-                    let found = self.char_at(text, index);
+                    let found = self.char_at(&text.shared(), index);
                     return Ok(found.map_or(Value::Undefined, character));
                 }
                 Proto::String.id()
@@ -3078,20 +3078,22 @@ impl Engine {
             let left = self.to_primitive(&left, Hint::Default)?;
             let right = self.to_primitive(&right, Hint::Default)?;
             if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
-                // Sized once: growing a long `s += x` would copy it again.
-                let mut joined = match (&left, &right) {
-                    (Value::Str(a), Value::Str(b)) => {
-                        let mut joined = String::with_capacity(a.len() + b.len());
-                        joined.push_str(a);
-                        joined
-                    }
-                    _ => self.text_of(&left)?,
+                let left = match left {
+                    Value::Str(text) => text,
+                    other => self.text_of(&other)?.into(),
                 };
-                match &right {
-                    Value::Str(text) => joined.push_str(text),
-                    _ => joined.push_str(&self.text_of(&right)?),
+                let right = match right {
+                    Value::Str(text) => text,
+                    other => self.text_of(&other)?.into(),
+                };
+                if left.size() + right.size() > 1 << 27 {
+                    return Err(Unwind::from(JsError::new(
+                        "RangeError: string too long",
+                        0,
+                        0,
+                    )));
                 }
-                return Ok(Value::str(&joined));
+                return Ok(Value::Str(crate::rope::JsStr::concat(&left, &right)));
             }
             (left, right)
         } else {
