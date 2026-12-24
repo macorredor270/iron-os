@@ -698,19 +698,46 @@ accessors!(g0 s0 U8, g2 s2 I8, g3 s3 U16, g4 s4 I16, g5 s5 U32, g6 s6 I32, g7 s7
 
 /// `set(array, offset)`.
 fn set(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let target = attached_view(e, &this)?;
+    let target = typed(e, &this)?;
+    if target.kind == Kind::View {
+        return Err(type_error("not a typed array"));
+    }
     let offset = index_of(e, &argument(args, 1))?;
-    // Read first: source and target may share bytes.
-    let values = crate::stdlib::list_of(e, &argument(args, 0))?;
-    if offset
-        .checked_add(values.len())
-        .is_none_or(|n| n > target.len)
+    let target = attached_view(e, &this)?;
+    let source = argument(args, 0);
+    let fits = |count: usize| {
+        offset
+            .checked_add(count)
+            .is_some_and(|end| end <= target.len)
+    };
+    if let Ok(from) = typed(e, &source)
+        && from.kind != Kind::View
     {
+        // Read first: source and target may share bytes.
+        let values = attached_view(e, &source)?.values();
+        if !fits(values.len()) {
+            return Err(range_error("source does not fit"));
+        }
+        for (index, value) in values.iter().enumerate() {
+            let value = element(e, target.kind, value)?;
+            attached_view(e, &this)?.set(offset + index, &value, e.heap())?;
+        }
+        return Ok(Value::Undefined);
+    }
+    if matches!(source, Value::Undefined | Value::Null) {
+        return Err(type_error("cannot convert to object"));
+    }
+    let count = crate::array::length_of(e, &source)?;
+    if !fits(count) {
         return Err(range_error("source does not fit"));
     }
-    for (index, value) in values.iter().enumerate() {
-        let value = element(e, target.kind, value)?;
-        attached_view(e, &this)?.set(offset + index, &value, e.heap())?;
+    // Each one is read, converted and written before the next.
+    for index in 0..count {
+        let value = e.read(&source, &alloc::format!("{index}"))?;
+        let value = element(e, target.kind, &value)?;
+        if let Ok(view) = attached_view(e, &this) {
+            view.set(offset + index, &value, e.heap())?;
+        }
     }
     Ok(Value::Undefined)
 }
@@ -804,8 +831,24 @@ fn slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> 
     let view = attached_view(e, &this)?;
     let start = bound(e, &argument(args, 0), view.len, 0)?;
     let end = bound(e, &argument(args, 1), view.len, view.len)?;
-    let values: Vec<Value> = (start..end).filter_map(|i| view.get(i)).collect();
-    species_from(e, &this, &values)
+    let Some(species) = species(e, &this)? else {
+        let values: Vec<Value> = (start..end).filter_map(|i| view.get(i)).collect();
+        return from_values(e, view.kind, &values);
+    };
+    let count = end.saturating_sub(start);
+    let length = alloc::vec![Value::Number(count as f64)];
+    let made = construct_species(e, species, length, count)?;
+    if count > 0 {
+        // The constructor ran page code: the source is looked at again.
+        let view = attached_view(e, &this)?;
+        let into = typed(e, &made)?;
+        for (at, index) in (start..end.min(view.len)).enumerate() {
+            if let Some(value) = view.get(index) {
+                into.set(at, &value, e.heap())?;
+            }
+        }
+    }
+    Ok(made)
 }
 
 fn fill(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -898,17 +941,129 @@ pub(crate) fn kind_name(e: &mut Engine, this: Value, _: &[Value]) -> Result<Valu
 
 pub(crate) const FIELDS: [&str; 4] = ["length", "byteLength", "byteOffset", "buffer"];
 
-/// The `%TypedArray%.prototype` getters, which refuse anything else.
-pub(crate) fn field<const F: usize>(
+/// The getters of `%TypedArray%.prototype` and, with `VIEW`, of `DataView`'s.
+pub(crate) fn field<const F: usize, const VIEW: bool>(
     e: &mut Engine,
     this: Value,
     _: &[Value],
 ) -> Result<Value, JsError> {
-    match &this {
-        Value::Object(id) if typed(e, &this)?.kind != Kind::View => {
-            Ok(e.heap().get_property(*id, FIELDS[F]))
+    let view = typed(e, &this)?;
+    if (view.kind == Kind::View) != VIEW {
+        return Err(type_error("not a view of the right kind"));
+    }
+    if F == 3 {
+        return Ok(Value::Object(view.buffer));
+    }
+    // Gone bytes: a `DataView` refuses, a typed array answers 0.
+    let view = match attached_view(e, &this) {
+        Ok(view) => view,
+        Err(error) if VIEW => return Err(error),
+        Err(_) => return Ok(Value::Number(0.0)),
+    };
+    let found = [view.len, view.len * view.kind.size(), view.offset][F];
+    Ok(Value::Number(found as f64))
+}
+
+/// `[[DefineOwnProperty]]` for a key that reads as a number: it names an
+/// element or nothing. `None` for every other key and object.
+pub(crate) fn define_element(
+    e: &mut Engine,
+    id: ObjId,
+    key: &str,
+    allowed: bool,
+    value: Option<&Value>,
+) -> Result<Option<bool>, JsError> {
+    let Some(Object::Typed(view)) = e.heap().get(id) else {
+        return Ok(None);
+    };
+    let kind = view.kind;
+    if kind == Kind::View || !canonical(e, key)? {
+        return Ok(None);
+    }
+    let target = Value::Object(id);
+    let inside = |e: &Engine| {
+        let view = attached_view(e, &target).ok()?;
+        let index = crate::value::array_index(key).filter(|index| *index < view.len)?;
+        Some((view, index))
+    };
+    if inside(e).is_none() || !allowed {
+        return Ok(Some(false));
+    }
+    if let Some(value) = value {
+        let value = element(e, kind, value)?;
+        // The conversion ran page code: look again.
+        if let Some((view, index)) = inside(e) {
+            view.set(index, &value, e.heap())?;
         }
-        _ => Err(type_error("not a typed array")),
+    }
+    Ok(Some(true))
+}
+
+/// Whether `key` is a number as written: the keys a typed array keeps to itself.
+fn canonical(e: &Engine, key: &str) -> Result<bool, JsError> {
+    if !matches!(
+        key.as_bytes().first(),
+        Some(b'0'..=b'9' | b'-' | b'I' | b'N')
+    ) {
+        return Ok(false);
+    }
+    let number = Value::str(key).to_number(e.heap())?;
+    Ok(key == "-0" || Value::Number(number).to_js_string(e.heap()) == key)
+}
+
+/// [[Set]] on or through a typed array; `None` for the ordinary way.
+pub(crate) fn set_element(
+    e: &mut Engine,
+    id: ObjId,
+    key: &str,
+    value: &Value,
+    receiver: &Value,
+) -> Result<Option<bool>, JsError> {
+    if !matches!(
+        key.as_bytes().first(),
+        Some(b'0'..=b'9' | b'-' | b'I' | b'N')
+    ) {
+        return Ok(None);
+    }
+    // Most objects have no typed array in their chain: that is looked at first.
+    let found = e
+        .heap()
+        .chain(id)
+        .find_map(|owner| match e.heap().get(owner) {
+            Some(Object::Typed(view)) if view.kind != Kind::View => Some((owner, view.kind)),
+            _ => None,
+        });
+    let Some((owner, kind)) = found else {
+        return Ok(None);
+    };
+    if crate::value::array_index(key).is_none() && !canonical(e, key)? {
+        return Ok(None);
+    }
+    // An object before the typed array may have the key for itself.
+    let shadowed = e.heap().find(id, key).is_some_and(|(at, _)| at != owner);
+    if shadowed {
+        return Ok(None);
+    }
+    let index = crate::value::array_index(key);
+    let inside = |e: &Engine| {
+        let view = attached_view(e, &Value::Object(owner)).ok()?;
+        let index = index.filter(|index| *index < view.len)?;
+        Some((view, index))
+    };
+    if *receiver == Value::Object(owner) {
+        let value = element(e, kind, value)?;
+        // The conversion ran page code: look again.
+        if let Some((view, index)) = inside(e) {
+            view.set(index, &value, e.heap())?;
+        }
+        return Ok(Some(true));
+    }
+    if inside(e).is_none() {
+        return Ok(Some(true));
+    }
+    match receiver {
+        Value::Object(own) => define_element(e, *own, key, true, Some(value)),
+        _ => Ok(None),
     }
 }
 

@@ -39,7 +39,11 @@
       return parts.join('');
     },
   });
-  function hex(c) { return '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0') }
+  function hex(c) {
+    var code = c.charCodeAt(0);
+    return code < 256 ? '\\x' + code.toString(16).padStart(2, '0')
+      : '\\u' + code.toString(16).padStart(4, '0');
+  }
   add(RegExp, {
     escape(text) {
       if (typeof text !== 'string') throw new TypeError('RegExp.escape needs a string');
@@ -49,6 +53,7 @@
         .replace(/[\n\r\t\v\f]/g, function (c) {
           return { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\v': '\\v', '\f': '\\f' }[c];
         })
+        .replace(/[\s\ud800-\udfff]/g, function (c) { return c === ' ' ? c : hex(c) })
         .replace(/^[0-9A-Za-z]/, hex);
     },
   });

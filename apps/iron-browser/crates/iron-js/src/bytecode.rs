@@ -6,13 +6,12 @@
 //! counted in instructions, not bytes.
 
 use crate::units::Text;
-use crate::value::Hit;
+use crate::value::Site;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
 use core::ops::Range;
 
 /// What [`Op::NameFunction`] puts before a name.
@@ -347,7 +346,7 @@ pub struct Chunk {
     /// Slots that move to the frame's registers, as nothing captures them.
     pub registers: Vec<u16>,
     /// Where each constant, as a property name, was last found.
-    pub(crate) hits: Vec<Cell<Hit>>,
+    pub(crate) hits: Vec<Site>,
     /// Where each string constant is.
     strings: BTreeMap<String, u32>,
     /// Where each number constant is, by its bits: `-0` is not `0`.
@@ -435,7 +434,7 @@ impl Chunk {
 
     /// Fuses the common sequences into one instruction.
     pub fn fuse(&mut self) {
-        self.hits = alloc::vec![Cell::default(); self.constants.len()];
+        self.hits = alloc::vec![Site::default(); self.constants.len()];
         for at in 0..self.code.len() {
             let number = |index: u32| {
                 matches!(

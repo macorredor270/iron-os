@@ -643,12 +643,27 @@ fn category(name: &str) -> Option<Class> {
 fn script(name: &str, extensions: bool) -> Option<Class> {
     let (_, _, own, extended) = data::SCRIPTS
         .iter()
-        .find(|(long, short, ..)| *long == name || *short == name)?;
+        .find(|(long, short, ..)| *long == name || *short == name)
+        // The second names two scripts still answer to.
+        .or_else(|| match name {
+            "Qaac" => data::SCRIPTS.iter().find(|script| script.0 == "Coptic"),
+            "Qaai" => data::SCRIPTS.iter().find(|script| script.0 == "Inherited"),
+            _ => None,
+        })?;
     Some(Class::Table(if extensions && !extended.is_empty() {
         extended
     } else {
         own
     }))
+}
+
+/// The library may know a newer Unicode than the tables: nothing they leave
+/// unassigned has a property.
+fn assigned(test: fn(char) -> bool) -> Option<Class> {
+    Some(Class::And(vec![
+        Class::Core(test),
+        Class::Not(Box::new(category("Cn")?)),
+    ]))
 }
 
 /// The class named inside `\p{…}`.
@@ -662,9 +677,9 @@ fn property(text: &str) -> Option<Class> {
         };
     }
     Some(match text {
-        "Alphabetic" | "Alpha" => Class::Core(char::is_alphabetic),
-        "Lowercase" | "Lower" => Class::Core(char::is_lowercase),
-        "Uppercase" | "Upper" => Class::Core(char::is_uppercase),
+        "Alphabetic" | "Alpha" => assigned(char::is_alphabetic)?,
+        "Lowercase" | "Lower" => assigned(char::is_lowercase)?,
+        "Uppercase" | "Upper" => assigned(char::is_uppercase)?,
         "White_Space" | "space" => Class::Core(char::is_whitespace),
         "ASCII" => Class::Ranges(vec![(0, 0x7f)]),
         "Any" => Class::Ranges(vec![(0, 0x10ffff)]),
