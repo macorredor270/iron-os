@@ -454,6 +454,7 @@ Plan original:
   - ✅ **H16.1 Escritorio gráfico propio** (`/bin/iron-desktop`, crate `iron-desktop`): pantalla monocroma con el logo, barra superior (Navegador, Terminal, ventanas abiertas, reloj y Salir), ventanas que se mueven, se enfocan y se cierran, IRON Browser como ventana y ventanas de terminal con `/bin/sh` conectada por tuberías. IRON OS arranca en él con la opción de QEMU `-fw_cfg name=opt/iron/desktop,string=1`; "Salir" vuelve a la consola de texto. `tools/tests/test-iron-desktop.sh` lo prueba con el ratón y el teclado de QEMU en x86-64, x86-32 y AArch64.
   - 🔄 Ajustes, avisos, portapapeles, iconos propios y pulido del escritorio: escritos y compilan en las tres arquitecturas; sin ejecutar en pruebas ni en QEMU. Aspecto revisado solo con imágenes generadas en el equipo anfitrión (1920×1080 y 1024×768). ⏳ copiar texto seleccionado de una página.
   - ✅ Rendimiento del escritorio en framebuffer por software: repintado por rectángulos dañados y unos 4 MB de búferes (antes unos 14 MB).
+  - ✅ Memoria del sistema en reposo con escritorio y una terminal (x86-64, 1024×768): unos 21 MB; arranca con 28 MB de RAM.
   - ⏳ Aspecto nuevo (mosaico, escritorios, barras, `desktop.conf`): con atajos Super, ratón, redimensionado de terminales, medidores, lanzador, gestor de archivos, menú de energía y fondo; compila en las tres arquitecturas y `test-iron-desktop.sh` está adaptado, pero falta ejecutar todas las pruebas.
   - ⏳ **H16.2 Terminal completa** (pseudo-terminales para programas interactivos), USB, audio y hardware físico.
 

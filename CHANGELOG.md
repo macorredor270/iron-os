@@ -4,6 +4,11 @@ All notable changes to IRON OS. Dates are UTC.
 
 ## [Unreleased]
 
+- **x86-64: el sistema ya no se detiene en CPU AMD.** Tras una llamada al sistema, el selector de pila quedaba sin el nivel de usuario y la siguiente interrupción paraba el kernel. Solo se veía con la CPU real (KVM); la prueba del escritorio la usa ahora si está disponible.
+- **La mitad de memoria en reposo.** El kernel devuelve la memoria libre de su montón: con el escritorio a 1024×768 y una terminal, el sistema pasa de unos 43 MB a unos 21, y el escritorio arranca con 28 MB de RAM (antes 48).
+- **Escritorio: aspecto nuevo.** Iconos de color, lanzador solo con aplicaciones reales, barra de tareas de iconos, temas claro y oscuro, y fondo calculado al pintar en vez de guardado.
+- **IRON Browser: cajas con desplazamiento** (rueda, barra y `scrollTop`), texto repartido entre columnas, marca de carga animada e iconos `.ico` de mapa de bits. La hoja, los scripts y las imágenes de la página se piden sin bloquear la interfaz.
+- **IRON Browser: JavaScript.** `ArrayBuffer` redimensionable y transferible, y archivos con muchos números que compilan mucho más rápido. Pasa 34.888 de 47.163 casos de test262 (74,0 %).
 - **IRON Browser: aspecto moderno.** Las páginas usan sus propias tipografías (TTF, OTF, WOFF y WOFF2, también variables; las WOFF2 que necesitan el diccionario estático de Brotli aún no). Cascada, layout y pintado reescritos: capas, transformaciones, filtros, `clip-path`, degradados, sombras, floats en un contexto común, listas, márgenes que colapsan y `color-scheme`. Shadow DOM con estilos aislados.
 - **IRON Browser: barra y páginas propias nuevas.** Barra con iconos y candado, página de inicio con buscador, estado como burbuja y carpetas con miniaturas. IRON Sans gana una variante de ancho fijo para código, símbolos, griego, cirílico y emojis propios de un color.
 - **IRON Browser: JavaScript.** Biblioteca estándar rehecha sobre prototipos reales, cadenas UTF-16, `BigInt` de cualquier tamaño, `eval` directo, workers, IndexedDB, streams y `crypto.subtle`.
