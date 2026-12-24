@@ -387,6 +387,9 @@ impl Prefetched {
 }
 
 pub(crate) const MAX_IMAGES: usize = 64;
+/// Different inline `<svg>`s drawn in a page: they are not downloads, and an
+/// icon-laden page has hundreds.
+const MAX_DRAWINGS: usize = 1024;
 const MAX_IMAGE_TOTAL: usize = 16 << 20;
 pub(crate) const MAX_IMAGE_BYTES: usize = 4 << 20;
 const MAX_IMAGE_PIXELS: usize = 16 << 20;
@@ -1447,16 +1450,27 @@ impl Browser {
         let (mut bytes, mut pixels) = (0usize, 0usize);
         let before = core::mem::take(&mut self.images);
         let mut out = Vec::new();
+        // Icons repeat: one drawing serves every copy of its markup.
+        let mut drawings: BTreeMap<&str, Rc<Image>> = BTreeMap::new();
+        let mut loaded = 0;
         for picture in &wanted {
             let (id, src) = picture;
-            if out.len() == MAX_IMAGES || bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
+            if bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
                 break;
+            }
+            if let Some(image) = drawings.get(src.as_str()) {
+                out.push((*id, image.clone()));
+                continue;
+            }
+            let svg = is_svg(src);
+            if (svg && drawings.len() == MAX_DRAWINGS) || (!svg && loaded == MAX_IMAGES) {
+                continue;
             }
             let same = before.iter().find(|(own, _)| own == id);
             let image = if let Some((_, image)) = same.filter(|_| self.pictured.0.contains(picture))
             {
                 Some(image.clone())
-            } else if is_svg(src) {
+            } else if svg {
                 bytes += src.len();
                 iron_image::svg::sharp(src.as_bytes()).ok().map(Rc::new)
             } else {
@@ -1464,6 +1478,11 @@ impl Browser {
             };
             if let Some(image) = image {
                 pixels += image.width * image.height;
+                if svg {
+                    drawings.insert(src, image.clone());
+                } else {
+                    loaded += 1;
+                }
                 out.push((*id, image));
             }
         }
@@ -2812,6 +2831,19 @@ mod tests {
         assert_eq!(img.get(20, 10), [255, 0, 0, 255]);
         let dom = b.presented();
         assert_eq!(dom.element(b.images[0].0).unwrap().tag, "svg");
+    }
+
+    #[test]
+    fn inline_icons_do_not_run_out_like_downloads() {
+        let mut f = files();
+        let icon = |w| format!("<svg width={w} height=8><rect width=8 height=8 /></svg>");
+        // More drawings than the limit on downloads, and then a repeat.
+        let mut page: String = (1..=70).map(icon).collect();
+        page.push_str(&icon(1));
+        f.0.insert(String::from("/www/i.html"), page.into_bytes());
+        let b = Browser::with_images(60, 10, "/www/i.html", &mut f, true);
+        assert_eq!(b.images.len(), 71);
+        assert!(Rc::ptr_eq(&b.images[0].1, &b.images[70].1));
     }
 
     fn keys(b: &mut Browser, l: &mut Files, keys: &[Key]) {
