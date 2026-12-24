@@ -827,7 +827,9 @@ fn native_length(name: &str) -> usize {
         | "WeakRef"
         | "FinalizationRegistry"
         | "BigInt"
-        | "for" => 1,
+        | "for"
+        | "rawJSON"
+        | "isRawJSON" => 1,
         "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt" | "ceil"
         | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround" | "log" | "log10"
         | "log1p" | "log2" | "round" | "sign" | "sin" | "sinh" | "sqrt" | "tan" | "tanh"

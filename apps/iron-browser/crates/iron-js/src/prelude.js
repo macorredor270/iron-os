@@ -460,12 +460,15 @@
     },
   });
   // Direct `eval`: `table` has a getter and a setter for each name around it.
+  var marker = {};
   Object.defineProperty(global, '$iron_eval', {
     value: function (table, source) {
       if (typeof source !== 'string') return source;
       var scope = Object.create(null);
       Object.keys(table).forEach(function (name) {
-        Object.defineProperty(scope, name, { get: table[name][0], set: table[name][1] });
+        var pair = table[name];
+        // A marker is only looked for: it costs no objects of its own.
+        Object.defineProperty(scope, name, pair ? { get: pair[0], set: pair[1] } : marker);
       });
       return $iron_eval_in(source, scope);
     },
