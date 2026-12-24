@@ -829,6 +829,13 @@ impl Heap {
                     _ => return None,
                 }
             }
+            Object::Function { .. } | Object::Native { .. }
+                if Self::gone(key).is_some_and(|mark| {
+                    self.fields(id).is_some_and(|f| f.props.get(mark).is_some())
+                }) =>
+            {
+                return None;
+            }
             Object::Function { proto, .. } => match key {
                 "length" => (count(proto.length as usize), NAME),
                 "name" => (Value::str(proto.chunk.name.as_deref().unwrap_or("")), NAME),
@@ -864,6 +871,15 @@ impl Heap {
             },
             _ => return None,
         })
+    }
+
+    /// The mark `delete` leaves on a function's built-in `name` or `length`.
+    fn gone(key: &str) -> Option<&'static str> {
+        match key {
+            "name" => Some("$!name"),
+            "length" => Some("$!length"),
+            _ => None,
+        }
     }
 
     fn own(&self, id: ObjId, key: &str) -> Option<Slot> {
@@ -1121,10 +1137,19 @@ impl Heap {
             && let Some(slot) = elements.get_mut(index)
         {
             *slot = Value::Tdz;
-        } else if let Some(fields) = self.fields_mut(id) {
-            fields.props.remove(key);
-            fields.getters.retain(|(name, _)| name != key);
-            fields.setters.retain(|(name, _)| name != key);
+        } else {
+            let function = matches!(
+                self.get(id),
+                Some(Object::Function { .. } | Object::Native { .. })
+            );
+            if let Some(fields) = self.fields_mut(id) {
+                fields.props.remove(key);
+                fields.getters.retain(|(name, _)| name != key);
+                fields.setters.retain(|(name, _)| name != key);
+            }
+            if let Some(mark) = Self::gone(key).filter(|_| function) {
+                self.set_hidden_property(id, mark, Value::Bool(true));
+            }
         }
         true
     }
@@ -1155,7 +1180,10 @@ impl Heap {
                 Some(Object::RegExp { .. }) => &["lastIndex"],
                 _ => &[],
             };
-            names.extend(built_in.iter().map(|name| String::from(*name)));
+            let present = built_in
+                .iter()
+                .filter(|name| self.built_in(id, name).is_some());
+            names.extend(present.map(|name| String::from(*name)));
         }
         let Some(fields) = self.fields(id) else {
             return names;
