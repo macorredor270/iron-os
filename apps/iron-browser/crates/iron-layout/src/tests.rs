@@ -994,7 +994,11 @@ fn z_index_orders_positioned_boxes_around_the_flow() {
         400,
     );
     let parent = &body(&l).children[0];
-    let order: Vec<Option<i32>> = parent.children.iter().map(|c| c.style.z_index).collect();
+    let order: Vec<Option<i32>> = parent
+        .paint_order()
+        .iter()
+        .map(|c| c.style.z_index)
+        .collect();
     // The negative box paints behind the flow; the automatic one and the
     // positive values follow it in ascending order.
     assert_eq!(order, [Some(-1), None, None, Some(1), Some(2)]);

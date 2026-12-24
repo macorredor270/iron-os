@@ -244,8 +244,9 @@ const ROUNDS: usize = 16;
 const LOAD_WAIT_MS: u64 = 30_000;
 /// ... and how long with no answer at all.
 const LOAD_QUIET_MS: u64 = 10_000;
-/// How long a load keeps running timers before the page is shown: an animation
-/// would otherwise play out, frame by frame, before anybody sees it.
+/// How long a load spends running timers before the page is shown: an animation
+/// would otherwise play out, frame by frame, before anybody sees it. Waiting for
+/// answers does not count.
 const LOAD_BUSY_MS: u64 = 10_000;
 
 /// Brings what scripts wait for until none is left; whether any did.
@@ -292,6 +293,7 @@ fn settle(
     let began = time(loader);
     // When an answer last came in, and when a timer last ran.
     let (mut heard, mut mark) = (began.unwrap_or(0), began.unwrap_or(0));
+    let mut busy = 0;
     while rounds < ROUNDS {
         let pumped = pump(engine, page_url, loader, errors);
         let mut ran = pumped;
@@ -315,13 +317,14 @@ fn settle(
         let limit = waiting.then(|| clock.saturating_sub(mark));
         let mut late = false;
         let timers;
+        let start = time(loader).unwrap_or(0);
+        let mut spent = 0;
         (timers, next) = run_timers(engine, now, limit, errors, &mut || {
-            late = now.is_none()
-                && began.is_some_and(|began| {
-                    time(loader).unwrap_or(0).saturating_sub(began) >= LOAD_BUSY_MS
-                });
+            spent = time(loader).unwrap_or(0).saturating_sub(start);
+            late = now.is_none() && busy + spent >= LOAD_BUSY_MS;
             late
         });
+        busy += spent;
         if timers {
             mark = clock;
         }
@@ -2130,11 +2133,13 @@ mod tests {
 
     #[test]
     fn a_load_does_not_wait_for_an_animation_to_end() {
-        /// Each look at the clock is three seconds after the one before.
+        /// Each look at the clock is three seconds after the one before, and
+        /// a script takes a minute to arrive.
         struct Slow(u64);
         impl Loader for Slow {
             fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
-                Err(String::new())
+                self.0 += 60_000;
+                Ok(b"".to_vec())
             }
             fn now_ms(&mut self) -> Option<u64> {
                 self.0 += 3000;
@@ -2142,7 +2147,7 @@ mod tests {
             }
         }
         let mut dom = iron_html::parse(
-            "<p id='a'>0</p><script>var n=0;(function frame(){\
+            "<p id='a'>0</p><script src='/slow.js'></script><script>var n=0;(function frame(){\
              document.getElementById('a').textContent=++n;requestAnimationFrame(frame)})();</script>",
         )
         .unwrap();
@@ -2156,7 +2161,7 @@ mod tests {
             .text_content(element_with_id(&dom, "a"))
             .parse()
             .unwrap();
-        assert!((2..8).contains(&frames), "{frames}");
+        assert!((3..8).contains(&frames), "{frames}");
     }
 
     #[test]
