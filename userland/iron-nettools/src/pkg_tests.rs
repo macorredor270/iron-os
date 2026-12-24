@@ -262,6 +262,7 @@ fn recovery_after_a_cut() {
     );
     for (staged, whole) in [(&b"new"[..], true), (b"half", false)] {
         let mut fs = Mem::default();
+        fs.nodes.insert("/mnt/iron/paquetes".into(), None);
         fs.nodes
             .insert(pending.into(), Some(record.clone().into_bytes()));
         fs.nodes.insert(stage.into(), None);
