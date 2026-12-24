@@ -1,11 +1,13 @@
-//! A small centred list: the application launcher and the power menu.
+//! The application launcher (search field, grid, power actions) and the power
+//! menu.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_browser_core::browser::Key;
 
-/// Rows of the list shown at once.
-pub const ROWS: usize = 8;
+/// Columns and visible rows of the application grid.
+pub const COLS: usize = 5;
+pub const ROWS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
@@ -22,99 +24,141 @@ pub enum Choice {
 }
 
 pub struct Popup {
-    entries: Vec<(String, Choice)>,
+    apps: Vec<(String, Choice)>,
+    /// Always shown, whatever the filter says.
+    power: Vec<(String, Choice)>,
     filter: String,
+    /// Index into the matching apps followed by the power actions.
     selected: usize,
-    /// The power menu asks twice and has no filter.
-    confirm: bool,
+    /// A launcher; otherwise the power menu, a plain list.
+    grid: bool,
+    /// Leaving or switching off waits for a second Enter or click.
     asking: bool,
 }
 
 impl Popup {
-    pub fn new(entries: Vec<(String, Choice)>, confirm: bool) -> Self {
+    pub fn new(apps: Vec<(String, Choice)>, power: Vec<(String, Choice)>) -> Self {
         Popup {
-            entries,
+            grid: !apps.is_empty(),
+            apps,
+            power,
             filter: String::new(),
             selected: 0,
-            confirm,
             asking: false,
         }
     }
 
     fn matches(&self) -> impl Iterator<Item = &(String, Choice)> {
         let filter = self.filter.to_lowercase();
-        self.entries
+        self.apps
             .iter()
             .filter(move |e| e.0.to_lowercase().contains(&filter))
     }
 
-    fn first(&self) -> usize {
-        (self.selected + 1).saturating_sub(ROWS)
+    pub fn is_grid(&self) -> bool {
+        self.grid
     }
 
-    /// The title line, the visible entries and the selected row.
-    /// Lines the box holds: a menu that asks to confirm has no filter, so it
-    /// is as tall as its entries.
-    pub fn rows(&self) -> usize {
-        if self.confirm {
-            self.entries.len()
-        } else {
-            ROWS
-        }
+    pub fn filter(&self) -> &str {
+        &self.filter
     }
 
-    pub fn view(&self) -> (String, Vec<(String, Choice)>, usize) {
-        let title = if self.asking {
-            String::from("¿Seguro? Intro otra vez")
-        } else if self.confirm {
-            String::from("Salir")
-        } else {
-            alloc::format!("Buscar: {}_", self.filter)
-        };
-        let rows = self.matches().skip(self.first()).take(ROWS);
-        let rows = rows.cloned().collect();
-        (title, rows, self.selected - self.first())
+    pub fn asking(&self) -> bool {
+        self.asking
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub fn power(&self) -> &[(String, Choice)] {
+        &self.power
+    }
+
+    /// The apps on the visible rows and the index of the first one.
+    pub fn visible(&self) -> (usize, Vec<&(String, Choice)>) {
+        let count = self.matches().count();
+        let row = self.selected.min(count.saturating_sub(1)) / COLS;
+        let first = row.saturating_sub(ROWS - 1) * COLS;
+        let apps = self.matches().skip(first).take(ROWS * COLS).collect();
+        (first, apps)
+    }
+
+    /// Index of the first power action.
+    pub fn apps_len(&self) -> usize {
+        self.matches().count()
     }
 
     fn choose(&mut self) -> Option<Choice> {
-        let choice = self.matches().nth(self.selected)?.1.clone();
-        if self.confirm && !self.asking {
+        let count = self.matches().count();
+        let choice = match self.selected.checked_sub(count) {
+            None => self.matches().nth(self.selected)?.1.clone(),
+            Some(i) => self.power.get(i)?.1.clone(),
+        };
+        if self.selected >= count && !self.asking {
             self.asking = true;
             return None;
         }
         Some(choice)
     }
 
-    /// A click on visible row `row`.
-    pub fn click(&mut self, row: usize) -> Option<Choice> {
-        let index = self.first() + row;
-        if index >= self.matches().count() {
-            return None;
-        }
+    /// A click on entry `index`.
+    pub fn click(&mut self, index: usize) -> Option<Choice> {
         self.asking &= index == self.selected;
         self.selected = index;
         self.choose()
     }
 
     pub fn key(&mut self, key: Key) -> Option<Choice> {
-        let count = self.matches().count();
-        match key {
+        let apps = self.matches().count();
+        let last = (apps + self.power.len()).saturating_sub(1);
+        let at = self.selected;
+        self.selected = match key {
             Key::Enter => return self.choose(),
-            Key::Up => self.selected = self.selected.saturating_sub(1),
-            Key::Down | Key::Tab => {
-                self.selected = (self.selected + 1).min(count.saturating_sub(1))
-            }
-            Key::Char(c) if !self.confirm && self.filter.len() < 64 => {
+            Key::Up if !self.grid => at.saturating_sub(1),
+            Key::Down if !self.grid => (at + 1).min(last),
+            // From the power actions back to the grid.
+            Key::Up if at >= apps => apps.saturating_sub(1),
+            Key::Up if at >= COLS => at - COLS,
+            Key::Down if at < apps && at + COLS < apps => at + COLS,
+            // A shorter last row, or on to the power actions.
+            Key::Down if at < apps && at / COLS < (apps - 1) / COLS => apps - 1,
+            Key::Down if at < apps => apps.min(last),
+            Key::Tab => (at + 1) % (last + 1),
+            Key::BackTab => at.checked_sub(1).unwrap_or(last),
+            Key::Char(c) if self.grid && self.filter.len() < 64 => {
                 self.filter.push(c);
-                self.selected = 0;
+                0
             }
-            Key::Backspace if !self.confirm => {
+            Key::Backspace if self.grid => {
                 self.filter.pop();
-                self.selected = 0;
+                0
             }
-            _ => return None,
-        }
+            _ => at,
+        };
         self.asking = false;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_keys_reach_apps_and_power() {
+        let apps = (0..7).map(|i| (alloc::format!("a{i}"), Choice::Terminal));
+        let power = alloc::vec![(String::from("Salir"), Choice::Exit)];
+        let mut p = Popup::new(apps.collect(), power);
+        p.key(Key::Down);
+        assert_eq!(p.selected(), 5);
+        p.key(Key::Down);
+        assert_eq!(p.selected(), 7);
+        assert_eq!(p.key(Key::Enter), None);
+        assert_eq!(p.key(Key::Enter), Some(Choice::Exit));
+        p.key(Key::Up);
+        assert_eq!(p.selected(), 6);
+        p.key(Key::Char('3'));
+        assert_eq!(p.key(Key::Enter), Some(Choice::Terminal));
     }
 }

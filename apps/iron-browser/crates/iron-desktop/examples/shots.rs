@@ -230,13 +230,13 @@ fn timings(w: i32, h: i32) {
         d.handle(Input::Move(w / 2 + i % 90, h / 2 + i % 70), &mut Fake);
         d.tick(i as u64 * 200);
     });
-    cost(&mut d, "background and full redraw", 20, |d, _| {
-        d.load_config(SHIPPED.into())
-    });
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines().filter(|l| l.starts_with("VmRSS")) {
         println!("  {line}");
     }
+    cost(&mut d, "background and full redraw", 20, |d, _| {
+        d.load_config(SHIPPED.into())
+    });
 }
 
 fn main() {

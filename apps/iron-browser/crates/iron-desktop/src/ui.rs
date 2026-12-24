@@ -164,3 +164,33 @@ pub fn row(c: &mut Canvas, rect: Rect, radius: i32, theme: &Theme, state: State)
         round(c, mark, 2, theme.accent, theme.accent);
     }
 }
+
+pub fn width_px(text: &str, px: i32) -> i32 {
+    iron_font::text_width(text, px, false)
+}
+
+/// [`fit`] for another size.
+pub fn fit_px(text: &str, max: i32, px: i32) -> Cow<'_, str> {
+    if width_px(text, px) <= max {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::from(text);
+    while !out.is_empty() && width_px(&out, px) + width_px("…", px) > max {
+        out.pop();
+    }
+    out.push('…');
+    Cow::Owned(out)
+}
+
+/// [`text`] in regular weight at another size.
+pub fn text_px(c: &mut Canvas, x: i32, y: i32, h: i32, text: &str, color: Color, px: i32) {
+    let m = iron_font::line_metrics(px);
+    c.draw_sans(
+        x,
+        y + (h - m.ascent - m.descent) / 2,
+        text,
+        color,
+        px,
+        false,
+    );
+}

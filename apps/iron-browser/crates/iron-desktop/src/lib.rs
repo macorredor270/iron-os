@@ -62,15 +62,10 @@ const TERM_PAD: i32 = GAP_M;
 /// Size of the pointer drawn by `gui::draw_pointer`.
 const POINTER_W: i32 = 12;
 const POINTER_H: i32 = 16;
-const MENU_W: i32 = 184;
-const MENU_ROW: i32 = 28;
-const MENU: [(&str, Command); 4] = [
-    ("Navegador", Command::Browser),
-    ("Terminal", Command::Terminal),
-    ("Imágenes", Command::Images),
-    ("Archivos", Command::Files),
-];
-const POPUP_W: i32 = 360;
+/// An application cell of the launcher, and where the grid starts.
+const APP_W: i32 = 104;
+const APP_H: i32 = 88;
+const APPS_TOP: i32 = 68;
 /// Browser windows are laid out at most this often while resizing.
 const RELAYOUT_MS: u64 = 100;
 /// Bytes the clipboard keeps.
@@ -80,8 +75,8 @@ const NOTICE_MS: u64 = 5000;
 const NOTICES: usize = 4;
 const NOTICE_W: i32 = 480;
 const NOTICE_H: i32 = 40;
-/// Height of a launcher row.
-const POPUP_ROW: i32 = 32;
+/// Height of a power menu row.
+const POPUP_ROW: i32 = 40;
 /// The minimize and close boxes inside a taskbar item.
 const TASK_BOX: i32 = 28;
 /// Distance of the colour swatches from the right edge of the list.
@@ -199,14 +194,14 @@ pub struct Desktop {
     corners: Vec<(usize, [u8; 3])>,
     workspace: usize,
     fullscreen: Option<u32>,
-    /// Open menu: the button that opened it and whether its bar is on top.
-    menu: Option<(Rect, bool)>,
     /// The leader was pressed.
     leader: bool,
     popup: Option<Popup>,
     /// Reboot and power off are offered.
     power: bool,
     super_held: bool,
+    /// Super went down and nothing else happened yet: a tap opens the launcher.
+    super_tap: bool,
     /// Milliseconds from the host, and the last browser layout while dragging.
     now: u64,
     relaid: u64,
@@ -296,11 +291,11 @@ impl Desktop {
             scratch: Vec::new(),
             workspace: 0,
             fullscreen: None,
-            menu: None,
             leader: false,
             popup: None,
             power: false,
             super_held: false,
+            super_tap: false,
             now: 0,
             relaid: 0,
             hold: false,
@@ -806,11 +801,10 @@ mod tests {
     fn menu_launches_and_taskbar_controls_windows() {
         let mut d = Desktop::new(1024, 768);
         click_item(&mut d, BarItem::Menu);
-        let m = d.menu_rect().unwrap();
-        // Second row: Terminal.
-        click(&mut d, m.x + 10, m.y + 4 + MENU_ROW + 2);
+        let cell = d.popup_cells()[1].1;
+        click(&mut d, cell.x + 10, cell.y + 10);
+        assert!(d.popup.is_none());
         assert_eq!(d.take_actions(), [Action::SpawnShell(1)]);
-        assert!(d.menu.is_none());
         click_item(&mut d, BarItem::Minimize(1));
         assert!(d.stack().is_empty());
         click_item(&mut d, BarItem::Window(1));

@@ -161,7 +161,6 @@ impl Desktop {
             damage::round_corners(c, w.rect, &self.mask, edge, &self.corners);
         }
         self.compose_bars(clip);
-        self.compose_menu(clip);
         self.compose_popup(clip);
         self.compose_notices(clip);
         self.frame.paint(&[DisplayItem::ClipEnd]);

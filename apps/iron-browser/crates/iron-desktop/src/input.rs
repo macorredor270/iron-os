@@ -110,14 +110,11 @@ impl Desktop {
     }
 
     pub(crate) fn hover_at(&mut self, x: i32, y: i32) {
-        let item = if let Some(menu) = self.menu_rect().filter(|r| contains(*r, x, y)) {
-            let row = (y - menu.y - 4) / MENU_ROW;
-            (0..MENU.len() as i32).contains(&row).then(|| Rect {
-                x: menu.x + GAP_S,
-                y: menu.y + 4 + row * MENU_ROW,
-                w: menu.w - 2 * GAP_S,
-                h: MENU_ROW,
-            })
+        let item = if self.popup.is_some() {
+            self.popup_cells()
+                .into_iter()
+                .find(|c| contains(c.1, x, y))
+                .map(|c| c.1)
         } else if self.bars().iter().any(|b| contains(b.0, x, y)) {
             self.bar_items()
                 .into_iter()
@@ -372,6 +369,17 @@ impl Desktop {
     }
 
     pub fn handle(&mut self, input: Input, loader: &mut dyn Loader) {
+        // Anything done while Super is down makes it a modifier, not a tap.
+        if matches!(
+            input,
+            Input::Key(_)
+                | Input::Chord(..)
+                | Input::Ctrl(_)
+                | Input::Press(..)
+                | Input::RightPress(..)
+        ) {
+            self.super_tap = false;
+        }
         let border = self.config.border;
         match input {
             Input::Move(x, y) => {
@@ -392,18 +400,12 @@ impl Desktop {
                 self.pointer = (x, y);
                 self.unselect();
                 let r = self.popup_rect();
+                let hit = self.popup_cells().into_iter().find(|c| contains(c.1, x, y));
                 if let Some(popup) = &mut self.popup {
                     if !contains(r, x, y) {
                         return self.close_popup();
                     }
-                    let row = (y - r.y - GAP_M) / POPUP_ROW - 1;
-                    let choice = usize::try_from(row).ok().and_then(|n| {
-                        if n < popup::ROWS {
-                            popup.click(n)
-                        } else {
-                            None
-                        }
-                    });
+                    let choice = hit.and_then(|c| popup.click(c.0));
                     return self.chosen(choice, loader);
                 }
                 if self.super_held && self.grab(x, y, false) {
@@ -489,7 +491,14 @@ impl Desktop {
                     }
                 }
             }
-            Input::Super(held) => self.super_held = held,
+            Input::Super(held) => {
+                if held {
+                    self.super_tap |= !self.super_held;
+                } else if core::mem::take(&mut self.super_tap) {
+                    self.run(Command::Launcher, loader);
+                }
+                self.super_held = held;
+            }
             Input::RightPress(x, y) => {
                 self.pointer = (x, y);
                 if self.super_held && self.popup.is_none() {
@@ -554,8 +563,6 @@ impl Desktop {
                         let choice = popup.key(key);
                         self.chosen(choice, loader);
                     }
-                } else if self.menu.is_some() && key == Key::Escape {
-                    self.close_menu();
                 } else {
                     self.key(key, loader);
                 }
