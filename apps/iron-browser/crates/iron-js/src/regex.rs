@@ -1318,7 +1318,7 @@ impl Parser {
                 }
             }
         }
-        (!singles.is_empty() || !strings.is_empty()).then(|| Operand {
+        (!singles.is_empty() || !strings.is_empty()).then_some(Operand {
             class: Class::Ranges(singles),
             strings,
             single: None,
