@@ -20,8 +20,11 @@ pub enum InflateError {
 
 struct Bits<'a> {
     data: &'a [u8],
+    /// The next byte not yet counted in `nbits`.
     pos: usize,
-    bit: u32,
+    /// The unread bits, lowest first. Above `nbits` there may be a copy of
+    /// the bytes from `pos` on, which the next refill ORs in again.
+    bit: u64,
     nbits: u32,
 }
 
@@ -35,31 +38,42 @@ impl<'a> Bits<'a> {
         }
     }
 
-    fn need(&mut self, n: u32) -> Result<(), InflateError> {
-        while self.nbits < n {
-            let byte = *self.data.get(self.pos).ok_or(InflateError::Truncated)?;
-            self.pos += 1;
-            self.bit |= (byte as u32) << self.nbits;
-            self.nbits += 8;
+    /// Buffers at least 56 bits, or all that is left of the input.
+    fn refill(&mut self) {
+        if let Some(word) = self.data.get(self.pos..).and_then(<[u8]>::first_chunk) {
+            self.bit |= u64::from_le_bytes(*word) << self.nbits;
+            self.pos += ((63 - self.nbits) >> 3) as usize;
+            self.nbits |= 56;
+        } else {
+            while self.nbits <= 56 && self.pos < self.data.len() {
+                self.bit |= u64::from(self.data[self.pos]) << self.nbits;
+                self.pos += 1;
+                self.nbits += 8;
+            }
         }
+    }
+
+    fn consume(&mut self, n: u32) -> Result<(), InflateError> {
+        self.nbits = self.nbits.checked_sub(n).ok_or(InflateError::Truncated)?;
+        self.bit >>= n;
         Ok(())
     }
 
+    /// The next `n` bits, at most 16.
     fn bits(&mut self, n: u32) -> Result<u32, InflateError> {
-        if n == 0 {
-            return Ok(0);
+        if self.nbits < n {
+            self.refill();
         }
-        self.need(n)?;
-        let v = self.bit & ((1u32 << n) - 1);
-        self.bit >>= n;
-        self.nbits -= n;
+        let v = self.bit as u32 & ((1u32 << n) - 1);
+        self.consume(n)?;
         Ok(v)
     }
 
     /// Drops the bits left in the current byte.
     fn align(&mut self) {
-        self.bit = 0;
-        self.nbits = 0;
+        let partial = self.nbits & 7;
+        self.bit >>= partial;
+        self.nbits -= partial;
     }
 
     /// Byte offset of the first unread byte (after `align`).
@@ -68,11 +82,17 @@ impl<'a> Bits<'a> {
     }
 }
 
+/// Codes up to this long are decoded with one look in a table.
+const FAST: u32 = 10;
+
 /// Canonical Huffman decoding table: counts per length and the symbols in
-/// code order.
+/// code order, plus a direct table for the short codes.
 struct Huffman {
     counts: [u16; 16],
     symbols: Vec<u16>,
+    /// Indexed by the next `FAST` bits: `symbol << 4 | length`, or 0 where
+    /// the code is longer (or there is none).
+    fast: Vec<u16>,
 }
 
 impl Huffman {
@@ -102,10 +122,37 @@ impl Huffman {
                 offsets[l as usize] += 1;
             }
         }
-        Ok(Self { counts, symbols })
+        let mut fast = alloc::vec![0u16; 1 << FAST];
+        let (mut code, mut index) = (0u32, 0usize);
+        for len in 1..=FAST {
+            for _ in 0..counts[len as usize] {
+                // Codes are sent from their most significant bit.
+                let first = (code.reverse_bits() >> (32 - len)) as usize;
+                let entry = symbols[index] << 4 | len as u16;
+                for slot in fast.iter_mut().skip(first).step_by(1 << len) {
+                    *slot = entry;
+                }
+                code += 1;
+                index += 1;
+            }
+            code <<= 1;
+        }
+        Ok(Self {
+            counts,
+            symbols,
+            fast,
+        })
     }
 
     fn decode(&self, bits: &mut Bits<'_>) -> Result<u16, InflateError> {
+        if bits.nbits < 15 {
+            bits.refill();
+        }
+        let entry = self.fast[bits.bit as usize & ((1 << FAST) - 1)];
+        if entry != 0 {
+            bits.consume(u32::from(entry & 15))?;
+            return Ok(entry >> 4);
+        }
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for len in 1..16 {
             code |= bits.bits(1)? as i32;
@@ -200,7 +247,8 @@ fn dynamic_tables(bits: &mut Bits<'_>) -> Result<(Huffman, Huffman), InflateErro
 /// Decompresses a raw DEFLATE stream; returns the data and the number of
 /// input bytes used.
 pub fn inflate_raw(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), InflateError> {
-    let mut out: Vec<u8> = Vec::new();
+    // Text compresses about four to one; a guess, not a bound.
+    let mut out: Vec<u8> = Vec::with_capacity((data.len() * 4).min(limit).min(1 << 22));
     let mut bits = Bits::new(data);
     loop {
         let last = bits.bits(1)? == 1;
@@ -221,6 +269,7 @@ pub fn inflate_raw(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Inflat
                     return Err(InflateError::TooLarge);
                 }
                 out.extend_from_slice(body);
+                bits = Bits::new(data);
                 bits.pos = p + 4 + len;
             }
             kind @ (1 | 2) => {
@@ -258,10 +307,14 @@ pub fn inflate_raw(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Inflat
                     if out.len() + len > limit {
                         return Err(InflateError::TooLarge);
                     }
+                    // A match longer than its distance repeats itself:
+                    // each pass doubles what there is to copy.
                     let start = out.len() - distance;
-                    for k in 0..len {
-                        let b = out[start + k];
-                        out.push(b);
+                    let mut left = len;
+                    while left > 0 {
+                        let run = left.min(out.len() - start);
+                        out.extend_from_within(start..start + run);
+                        left -= run;
                     }
                 }
             }
@@ -287,17 +340,50 @@ pub fn adler32(data: &[u8]) -> u32 {
     b << 16 | a
 }
 
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
+/// `CRC[k][b]`: the CRC of byte `b` followed by `k` zero bytes.
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut k = 0;
+        while k < 8 {
             crc = if crc & 1 != 0 {
                 0xedb8_8320 ^ (crc >> 1)
             } else {
                 crc >> 1
             };
+            k += 1;
         }
+        t[0][i] = crc;
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 255) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+}
+
+static CRC: [[u32; 256]; 8] = crc_tables();
+
+/// Eight bytes per step ("slicing by 8").
+pub fn crc32(data: &[u8]) -> u32 {
+    let at = |k: usize, b: u64| CRC[k][(b & 255) as usize];
+    let mut crc = 0xffff_ffffu32;
+    let (words, tail) = data.as_chunks::<8>();
+    for word in words {
+        let v = u64::from_le_bytes(*word) ^ u64::from(crc);
+        crc = (0..8).fold(0, |c, k| c ^ at(7 - k, v >> (8 * k)));
+    }
+    for &b in tail {
+        crc = (crc >> 8) ^ at(0, u64::from(crc) ^ u64::from(b));
     }
     !crc
 }
@@ -396,6 +482,32 @@ mod tests {
         let n = bad.len();
         bad[n - 6] ^= 1; // CRC
         assert_eq!(inflate_gzip(&bad, 1 << 20), Err(InflateError::Checksum));
+    }
+
+    #[test]
+    fn every_cut_of_a_stream_is_an_error() {
+        // Up to the four checksum bytes, which `inflate_zlib` may lack.
+        for n in 0..TEXT_ZLIB.len() - 4 {
+            assert!(
+                inflate_zlib(&TEXT_ZLIB[..n], 1 << 20).is_err(),
+                "cut at {n}"
+            );
+        }
+    }
+
+    /// The sliced CRC against the bit-by-bit one, at every tail length.
+    #[test]
+    fn crc_matches_bit_by_bit() {
+        let slow = |data: &[u8]| {
+            !data.iter().fold(!0u32, |crc, &b| {
+                (0..8).fold(crc ^ u32::from(b), |c, _| {
+                    (c >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(c & 1))
+                })
+            })
+        };
+        for n in 0..40 {
+            assert_eq!(crc32(&TEXT[..n]), slow(&TEXT[..n]));
+        }
     }
 
     #[test]

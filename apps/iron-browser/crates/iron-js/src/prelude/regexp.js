@@ -4,17 +4,18 @@
 (function (h) {
   'use strict';
   var add = h.define, tag = h.tag;
-  var proto = RegExp.prototype, apply = Reflect.apply;
-  var { exec, test, plain, match, replace, search, split } = h.natives;
+  var proto = RegExp.prototype;
+  var { exec, test, plain, match, replace, search, split, apply, max, min, trunc,
+    slice, includes, codePointAt, iterator } = h.natives;
 
   var object = h.object;
   function untouched(rx) { return plain(rx) && rx.exec === exec }
   function length(value) {
-    var number = Math.trunc(+value);
-    return number > 0 ? Math.min(number, Number.MAX_SAFE_INTEGER) : 0;
+    var number = trunc(+value);
+    return number > 0 ? min(number, 9007199254740991) : 0;
   }
   function past(text, index, unicode) {
-    return unicode && text.codePointAt(index) > 0xffff ? index + 2 : index + 1;
+    return unicode && apply(codePointAt, text, [index]) > 0xffff ? index + 2 : index + 1;
   }
   function run(rx, text) {
     var own = rx.exec;
@@ -23,7 +24,7 @@
     if (result !== null) object(result);
     return result;
   }
-  function unicodeIn(flags) { return flags.includes('u') || flags.includes('v') }
+  function unicodeIn(flags) { return apply(includes, flags, ['u']) || apply(includes, flags, ['v']) }
   function species(rx) {
     var made = rx.constructor;
     if (made === undefined) return RegExp;
@@ -31,14 +32,14 @@
     return kind === undefined || kind === null ? RegExp : kind;
   }
   function substitute(matched, text, position, captures, groups, template) {
-    return template.replace(/\$([$&`']|\d\d?|<[^>]*>)/g, function (all, what) {
+    return apply(replace, /\$([$&`']|\d\d?|<[^>]*>)/g, [template, function (all, what) {
       if (what === '$') return '$';
       if (what === '&') return matched;
-      if (what === '`') return text.slice(0, position);
-      if (what === "'") return text.slice(position + matched.length);
+      if (what === '`') return apply(slice, text, [0, position]);
+      if (what === "'") return apply(slice, text, [position + matched.length]);
       if (what[0] === '<') {
         if (groups === undefined) return all;
-        var named = groups[what.slice(1, -1)];
+        var named = groups[apply(slice, what, [1, -1])];
         return named === undefined ? '' : `${named}`;
       }
       var number = +what, rest = '';
@@ -49,12 +50,10 @@
       if (number < 1 || number > captures.length) return all;
       var capture = captures[number - 1];
       return (capture === undefined ? '' : capture) + rest;
-    });
+    }]);
   }
 
   var iterators = new WeakMap();
-  var iterator = Object.create(Object.getPrototypeOf(
-    Object.getPrototypeOf([][Symbol.iterator]())));
   add(iterator, {
     next() {
       var state = iterators.get(object(this));
@@ -117,31 +116,35 @@
       if (untouched(rx)) return apply(replace, rx, [text, value]);
       var functional = typeof value === 'function';
       if (!functional) value = `${value}`;
-      var flags = `${rx.flags}`, global = flags.includes('g'), unicode = unicodeIn(flags);
+      var flags = `${rx.flags}`, global = apply(includes, flags, ['g']), unicode = unicodeIn(flags);
       if (global) rx.lastIndex = 0;
-      var results = [];
+      // Lists without a prototype: nothing of the page's runs on the way.
+      var results = { __proto__: null }, total = 0;
       for (;;) {
         var found = run(rx, text);
         if (found === null) break;
-        results.push(found);
+        results[total++] = found;
         if (!global) break;
         if (`${found[0]}` === '') rx.lastIndex = past(text, length(rx.lastIndex), unicode);
       }
       var out = '', done = 0;
-      for (var i = 0; i < results.length; i++) {
+      for (var i = 0; i < total; i++) {
         var result = results[i];
-        var count = Math.max(length(result.length) - 1, 0);
+        var count = max(length(result.length) - 1, 0);
         var matched = `${result[0]}`;
-        var position = Math.max(Math.min(Math.trunc(+result.index) || 0, text.length), 0);
-        var captures = [];
+        var position = max(min(trunc(+result.index) || 0, text.length), 0);
+        var captures = { __proto__: null, length: count };
         for (var n = 1; n <= count; n++) {
           var capture = result[n];
-          captures.push(capture === undefined ? undefined : `${capture}`);
+          captures[n - 1] = capture === undefined ? undefined : `${capture}`;
         }
         var groups = result.groups, replacement;
         if (functional) {
-          var args = [matched, ...captures, position, text];
-          if (groups !== undefined) args.push(groups);
+          var args = { __proto__: null, 0: matched, length: count + 3 };
+          for (var k = 0; k < count; k++) args[k + 1] = captures[k];
+          args[count + 1] = position;
+          args[count + 2] = text;
+          if (groups !== undefined) args[args.length++] = groups;
           replacement = `${apply(value, undefined, args)}`;
         } else {
           if (groups === null) throw new TypeError('groups is null');
@@ -149,11 +152,11 @@
           replacement = substitute(matched, text, position, captures, groups, value);
         }
         if (position >= done) {
-          out += text.slice(done, position) + replacement;
+          out += apply(slice, text, [done, position]) + replacement;
           done = position + matched.length;
         }
       }
-      return out + text.slice(done);
+      return out + apply(slice, text, [done]);
     },
     [Symbol.search](string) {
       var rx = object(this), text = `${string}`;
