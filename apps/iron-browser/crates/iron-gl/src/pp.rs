@@ -197,7 +197,10 @@ impl Pre {
                     ready.push(e);
                 }
                 for b in &m.body {
-                    match params.iter().position(|p| b.kind == Kind::Ident && *p == b.text) {
+                    match params
+                        .iter()
+                        .position(|p| b.kind == Kind::Ident && *p == b.text)
+                    {
                         Some(n) => body.extend(ready[n].iter().cloned()),
                         None => body.push(b.clone()),
                     }
@@ -227,7 +230,9 @@ impl Pre {
             return Err(error(line, "reserved macro name"));
         }
         // Function-like only when the parenthesis touches the name.
-        let after = raw.find(&name.text).map_or("", |p| &raw[p + name.text.len()..]);
+        let after = raw
+            .find(&name.text)
+            .map_or("", |p| &raw[p + name.text.len()..]);
         let mut at = 1;
         let mut params = None;
         if after.starts_with('(') {
@@ -246,7 +251,8 @@ impl Pre {
             params = Some(list);
         }
         let body = rest.get(at..).unwrap_or(&[]).to_vec();
-        self.macros.insert(name.text.clone(), Macro { params, body });
+        self.macros
+            .insert(name.text.clone(), Macro { params, body });
         Ok(())
     }
 

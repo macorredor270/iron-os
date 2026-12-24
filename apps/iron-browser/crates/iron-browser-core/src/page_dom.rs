@@ -2,8 +2,8 @@
 //! classes of `dom.js`. Each takes the node as `this`; the tree itself is an
 //! [`iron_dom::Document`] the engine holds while scripts run.
 
-use crate::webgl;
 use crate::scrollers::Offsets;
+use crate::webgl;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::format;

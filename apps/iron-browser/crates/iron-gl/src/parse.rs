@@ -93,7 +93,13 @@ pub enum Stmt {
     Expr(Expr),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     /// `for` and `while`; `do` when the last field is true.
-    Loop(Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>, bool),
+    Loop(
+        Option<Box<Stmt>>,
+        Option<Expr>,
+        Option<Expr>,
+        Box<Stmt>,
+        bool,
+    ),
     Block(Vec<Stmt>),
     Break(u32),
     Continue(u32),
@@ -111,14 +117,52 @@ pub enum Item {
 }
 
 const TYPES: [&str; 17] = [
-    "void", "float", "int", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "bvec2",
-    "bvec3", "bvec4", "mat2", "mat3", "mat4", "sampler2D",
+    "void",
+    "float",
+    "int",
+    "bool",
+    "vec2",
+    "vec3",
+    "vec4",
+    "ivec2",
+    "ivec3",
+    "ivec4",
+    "bvec2",
+    "bvec3",
+    "bvec4",
+    "mat2",
+    "mat3",
+    "mat4",
+    "sampler2D",
 ];
 
 const RESERVED: [&str; 26] = [
-    "attribute", "const", "uniform", "varying", "break", "continue", "do", "for", "while", "if",
-    "else", "in", "out", "inout", "discard", "return", "struct", "true", "false", "lowp",
-    "mediump", "highp", "precision", "invariant", "switch", "sampler3D",
+    "attribute",
+    "const",
+    "uniform",
+    "varying",
+    "break",
+    "continue",
+    "do",
+    "for",
+    "while",
+    "if",
+    "else",
+    "in",
+    "out",
+    "inout",
+    "discard",
+    "return",
+    "struct",
+    "true",
+    "false",
+    "lowp",
+    "mediump",
+    "highp",
+    "precision",
+    "invariant",
+    "switch",
+    "sampler3D",
 ];
 
 /// Deeper trees than this are refused: they would overflow the stack.
@@ -737,7 +781,9 @@ pub fn parse(tokens: Vec<Token>) -> Result<Vec<Item>> {
         // A function: an optional precision, a type, a name and `(`.
         let skip = usize::from(matches!(p.text(), "lowp" | "mediump" | "highp"));
         let is_function = p.tokens.get(p.at + skip + 2).is_some_and(|t| t.text == "(")
-            && p.tokens.get(p.at + skip).is_some_and(|t| p.is_type(&t.text));
+            && p.tokens
+                .get(p.at + skip)
+                .is_some_and(|t| p.is_type(&t.text));
         if is_function {
             p.precision();
             let ret = p.type_spec()?.name;

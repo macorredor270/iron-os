@@ -8,6 +8,7 @@ use core::cell::RefCell;
 
 use iron_gl::{Attributes, Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Kind};
 use iron_image::Image;
+use iron_js::typed::Bytes;
 use iron_js::{Engine, Object, Value};
 
 use crate::page_dom::{CANVAS_PIXELS, Host, node_of};
@@ -67,7 +68,7 @@ fn text(e: &Engine, args: &[Value], i: usize) -> String {
 
 /// The shared bytes of a typed array, `DataView` or `ArrayBuffer`, and the
 /// part of them it covers.
-fn view(e: &Engine, value: Option<&Value>) -> Option<(Rc<RefCell<Vec<u8>>>, usize, usize)> {
+fn view(e: &Engine, value: Option<&Value>) -> Option<(Bytes, usize, usize)> {
     let Some(&Value::Object(id)) = value else {
         return None;
     };
@@ -309,10 +310,10 @@ fn run(e: &mut Engine, gl: &mut Gl, node: usize, op: &str, args: &[Value]) -> Va
             c.shader_source(u(0), &source);
         }
         "getShaderSource" => {
-            return c.source(u(0)).map_or(Value::Null, |s| Value::str(s));
+            return c.source(u(0)).map_or(Value::Null, Value::str);
         }
         "compile" => c.compile(u(0)),
-        "shaderLog" => return c.shader_log(u(0)).map_or(Value::Null, |s| Value::str(s)),
+        "shaderLog" => return c.shader_log(u(0)).map_or(Value::Null, Value::str),
         "shaderParameter" => return c.shader_parameter(u(0), u(1)).map_or(Value::Null, num),
         "attach" => c.attach(u(0), u(1), b(2)),
         "attached" => {
@@ -325,7 +326,7 @@ fn run(e: &mut Engine, gl: &mut Gl, node: usize, op: &str, args: &[Value]) -> Va
         }
         "link" => c.link_program(u(0)),
         "validate" => c.validate_program(u(0)),
-        "programLog" => return c.program_log(u(0)).map_or(Value::Null, |s| Value::str(s)),
+        "programLog" => return c.program_log(u(0)).map_or(Value::Null, Value::str),
         "programParameter" => return c.program_parameter(u(0), u(1)).map_or(Value::Null, num),
         "activeUniform" | "activeAttrib" => {
             let found = if op == "activeUniform" {
@@ -395,7 +396,13 @@ fn run(e: &mut Engine, gl: &mut Gl, node: usize, op: &str, args: &[Value]) -> Va
                 // Pixels scripts may not read cannot become a texture.
                 Some((_, true)) => return flag(false),
                 Some((image, false)) => {
-                    upload(&mut gl.context, &words, image.width, image.height, &image.rgba);
+                    upload(
+                        &mut gl.context,
+                        &words,
+                        image.width,
+                        image.height,
+                        &image.rgba,
+                    );
                 }
                 None => gl.context.error(INVALID_VALUE),
             }

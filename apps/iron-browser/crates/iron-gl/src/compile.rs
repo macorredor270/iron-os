@@ -422,7 +422,7 @@ impl<'a> Compiler<'a> {
         };
         let p = self.expr(size)?;
         let n = self.constant_int(&p)?;
-        if n < 1 || n > MAX_ARRAY {
+        if !(1..=MAX_ARRAY).contains(&n) {
             return self.error("bad array size");
         }
         let ty = Type::Array(Rc::new(ty), n as u32);
@@ -481,7 +481,10 @@ impl<'a> Compiler<'a> {
             Node::Step(by, post, inner) => {
                 let place = self.expr(inner)?;
                 self.writable(&place)?;
-                if !matches!(place.ty, Type::Vec(Base::Float | Base::Int, _) | Type::Mat(_)) {
+                if !matches!(
+                    place.ty,
+                    Type::Vec(Base::Float | Base::Int, _) | Type::Mat(_)
+                ) {
                     return self.error("'++' : wrong operand type");
                 }
                 let mut old = self.load(&place)?;
@@ -671,8 +674,7 @@ impl<'a> Compiler<'a> {
             self.code[branch] = Op::If(taken, other as u32);
             self.code[other] = Op::Else(end as u32);
             // Both sides known: keep the result a constant.
-            if pure
-                && let (Some(&l), Some(&r)) = (self.values.get(&left), self.values.get(&right))
+            if pure && let (Some(&l), Some(&r)) = (self.values.get(&left), self.values.get(&right))
             {
                 let kind = if op == "&&" { Bin::And } else { Bin::Or };
                 return Ok(value(BOOL, vec![self.constant(vm::bin(kind, l, r))?]));
@@ -981,7 +983,8 @@ impl<'a> Compiler<'a> {
             (false, true) => &[3, 4],
             (false, false) => &[2],
         };
-        let coords_ok = matches!(args.get(1), Some((Type::Vec(Base::Float, n), _)) if sizes.contains(n));
+        let coords_ok =
+            matches!(args.get(1), Some((Type::Vec(Base::Float, n), _)) if sizes.contains(n));
         let extra_ok = match args.get(2) {
             None => !explicit,
             Some((t, _)) => *t == FLOAT && (explicit || self.fragment),
@@ -1380,7 +1383,10 @@ impl<'a> Compiler<'a> {
     fn declare(&mut self, d: &'a Declaration) -> Result<()> {
         self.line = d.line;
         let base = self.resolve(&d.ty)?;
-        if matches!(d.qualifier, Qualifier::Attribute | Qualifier::Uniform | Qualifier::Varying) {
+        if matches!(
+            d.qualifier,
+            Qualifier::Attribute | Qualifier::Uniform | Qualifier::Varying
+        ) {
             return self.error("this qualifier is only allowed outside functions");
         }
         for n in &d.names {
@@ -1595,9 +1601,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let main = (0..self.functions.len()).find(|&i| self.functions[i].name == "main");
-        let Some(main) = main.filter(|&i| {
-            self.functions[i].params.is_empty() && self.functions[i].ret == "void"
-        }) else {
+        let Some(main) = main
+            .filter(|&i| self.functions[i].params.is_empty() && self.functions[i].ret == "void")
+        else {
             return self.error("missing main()");
         };
         self.line = self.functions[main].line;

@@ -81,7 +81,8 @@ pub fn sin(x: f32) -> f32 {
     // Reduced in f64 so that large angles (running time) stay smooth.
     let x = f64::from(x);
     let turns = x / (2.0 * PI);
-    let mut r = (x - (turns + if turns < 0.0 { -0.5 } else { 0.5 }) as i64 as f64 * 2.0 * PI) as f32;
+    let mut r =
+        (x - (turns + if turns < 0.0 { -0.5 } else { 0.5 }) as i64 as f64 * 2.0 * PI) as f32;
     let half = core::f32::consts::FRAC_PI_2;
     if r > half {
         r = core::f32::consts::PI - r;
@@ -114,9 +115,7 @@ pub fn atan(x: f32) -> f32 {
     }
     let z2 = z * z;
     let p = z
-        * (1.0
-            + z2 * (-1.0 / 3.0
-                + z2 * (0.2 + z2 * (-1.0 / 7.0 + z2 * (1.0 / 9.0 - z2 / 11.0)))));
+        * (1.0 + z2 * (-1.0 / 3.0 + z2 * (0.2 + z2 * (-1.0 / 7.0 + z2 * (1.0 / 9.0 - z2 / 11.0)))));
     let r = base + p;
     if x < 0.0 { -r } else { r }
 }

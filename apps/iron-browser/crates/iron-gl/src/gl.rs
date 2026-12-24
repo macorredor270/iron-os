@@ -250,11 +250,7 @@ fn component(raw: &[u8], ty: u32, normalized: bool) -> f32 {
         0x1403 => (f32::from(u16::from_le_bytes([raw[0], raw[1]])), 65535.0),
         _ => return f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
     };
-    if normalized {
-        (v / max).max(-1.0)
-    } else {
-        v
-    }
+    if normalized { (v / max).max(-1.0) } else { v }
 }
 
 fn splat(regs: &mut [Reg], at: u32, v: f32) {
@@ -364,12 +360,17 @@ fn link(vs: &Rc<Shader>, fs: &Rc<Shader>, bound: &BTreeMap<String, u32>) -> Resu
     let used: Vec<_> = vs.attributes.iter().filter(|a| a.used).collect();
     // The locations the page chose first, then the lowest free ones.
     for chosen in [true, false] {
-        for a in used.iter().filter(|a| bound.contains_key(&a.name) == chosen) {
+        for a in used
+            .iter()
+            .filter(|a| bound.contains_key(&a.name) == chosen)
+        {
             let n = slots(&a.ty);
-            let at = bound.get(&a.name).map(|&l| l as usize).or_else(|| {
-                (0..=ATTRIBUTES - n).find(|&i| taken[i..i + n].iter().all(|t| !t))
-            });
-            let Some(at) = at.filter(|&i| i + n <= ATTRIBUTES && taken[i..i + n].iter().all(|t| !t))
+            let at = bound
+                .get(&a.name)
+                .map(|&l| l as usize)
+                .or_else(|| (0..=ATTRIBUTES - n).find(|&i| taken[i..i + n].iter().all(|t| !t)));
+            let Some(at) =
+                at.filter(|&i| i + n <= ATTRIBUTES && taken[i..i + n].iter().all(|t| !t))
             else {
                 return Err(format!("no location left for attribute '{}'\n", a.name));
             };
@@ -456,7 +457,9 @@ impl Context {
     fn clear_screen(&mut self) {
         let alpha = if self.attributes.alpha { 0 } else { 255 };
         if let Some(c) = &mut self.screen.color {
-            c.chunks_exact_mut(4)
+            c.as_chunks_mut::<4>()
+                .0
+                .iter_mut()
                 .for_each(|p| p.copy_from_slice(&[0, 0, 0, alpha]));
         }
         if let Some(d) = &mut self.screen.depth {
@@ -586,7 +589,8 @@ impl Context {
         let detach = |c: &mut Context, gone: Attachment| {
             if let Some(f) = c.framebuffers.get_mut(&c.framebuffer) {
                 for a in &mut f.attached {
-                    if *a == gone || matches!((*a, gone), (Attachment::Texture { id: x, .. }, Attachment::Texture { id: y, .. }) if x == y)
+                    if *a == gone
+                        || matches!((*a, gone), (Attachment::Texture { id: x, .. }, Attachment::Texture { id: y, .. }) if x == y)
                     {
                         *a = Attachment::None;
                     }
@@ -795,7 +799,9 @@ impl Context {
             index < ATTRIBUTES && (1..=4).contains(&size) && stride <= 255,
             INVALID_VALUE,
         ) || !self.check(
-            offset % bytes == 0 && stride % bytes == 0 && (self.array_buffer != 0 || offset == 0),
+            offset.is_multiple_of(bytes)
+                && stride.is_multiple_of(bytes)
+                && (self.array_buffer != 0 || offset == 0),
             INVALID_OPERATION,
         ) {
             return;
@@ -1063,7 +1069,11 @@ impl Context {
     /// element, `data` as floats.
     pub fn uniform(&mut self, location: u32, n: usize, integers: bool, matrix: bool, data: &[f32]) {
         let program = self.program;
-        let Some(l) = self.programs.get_mut(&program).and_then(|p| p.linked.as_mut()) else {
+        let Some(l) = self
+            .programs
+            .get_mut(&program)
+            .and_then(|p| p.linked.as_mut())
+        else {
             return self.error(INVALID_OPERATION);
         };
         let Some(u) = l.uniforms.get((location >> 16) as usize) else {
@@ -1082,7 +1092,7 @@ impl Context {
         if !fits || element >= u.len as usize || (count > 1 && !u.array) {
             return self.error(INVALID_OPERATION);
         }
-        if count == 0 || data.len() % n != 0 {
+        if count == 0 || !data.len().is_multiple_of(n) {
             return self.error(INVALID_VALUE);
         }
         if matches!(u.ty, Type::Sampler(_))
@@ -1177,7 +1187,8 @@ impl Context {
         let Some((id, face)) = self.image_target(target) else {
             return;
         };
-        let Some(size) = tex::pixel_size(format, ty).filter(|_| ty != tex::FLOAT || self.float_textures)
+        let Some(size) =
+            tex::pixel_size(format, ty).filter(|_| ty != tex::FLOAT || self.float_textures)
         else {
             return self.error(INVALID_ENUM);
         };
@@ -1201,7 +1212,12 @@ impl Context {
             Texels::Bytes(vec![0; texels * 4])
         };
         if let Some(data) = data
-            && !self.fill(&mut store, data, (width, size, format, ty), [0, 0, width, height])
+            && !self.fill(
+                &mut store,
+                data,
+                (width, size, format, ty),
+                [0, 0, width, height],
+            )
         {
             return;
         }
@@ -1289,7 +1305,12 @@ impl Context {
             )
         {
             let stride = l.width;
-            self.fill(&mut l.data, data, (stride, size, format, ty), [x, y, width, height]);
+            self.fill(
+                &mut l.data,
+                data,
+                (stride, size, format, ty),
+                [x, y, width, height],
+            );
         }
         if let Some(t) = self.textures.get_mut(&id) {
             t.faces[face][level as usize] = Some(l);
@@ -1305,7 +1326,10 @@ impl Context {
         let Some(t) = self.textures.get_mut(&id) else {
             return self.error(INVALID_OPERATION);
         };
-        let wraps = matches!(value, tex::REPEAT | tex::CLAMP_TO_EDGE | tex::MIRRORED_REPEAT);
+        let wraps = matches!(
+            value,
+            tex::REPEAT | tex::CLAMP_TO_EDGE | tex::MIRRORED_REPEAT
+        );
         let filter = matches!(value, tex::NEAREST | tex::LINEAR);
         match name {
             0x2800 if filter => t.mag = value,
@@ -1346,8 +1370,10 @@ impl Context {
         };
         let (w, h) = (base.width, base.height);
         let float = base_is_float(t);
-        if !self.check(w.is_power_of_two() && h.is_power_of_two(), INVALID_OPERATION)
-            || !self.room(w * h * faces * if float { 8 } else { 2 })
+        if !self.check(
+            w.is_power_of_two() && h.is_power_of_two(),
+            INVALID_OPERATION,
+        ) || !self.room(w * h * faces * if float { 8 } else { 2 })
         {
             return;
         }
@@ -1366,7 +1392,10 @@ impl Context {
                 };
                 for y in 0..h {
                     for x in 0..w {
-                        let (x1, y1) = ((2 * x + 1).min(last.width - 1), (2 * y + 1).min(last.height - 1));
+                        let (x1, y1) = (
+                            (2 * x + 1).min(last.width - 1),
+                            (2 * y + 1).min(last.height - 1),
+                        );
                         let four = [(2 * x, 2 * y), (x1, 2 * y), (2 * x, y1), (x1, y1)]
                             .map(|(x, y)| last.data.get(y * last.width + x));
                         data.set(
@@ -1408,7 +1437,11 @@ impl Context {
         };
         let format = match internal {
             Some(f) => f,
-            None => match self.textures.get(&id).and_then(|t| t.level(face, level as usize)) {
+            None => match self
+                .textures
+                .get(&id)
+                .and_then(|t| t.level(face, level as usize))
+            {
                 Some(l) => l.format,
                 None => return self.error(INVALID_OPERATION),
             },
@@ -1419,8 +1452,16 @@ impl Context {
         }
         let data = tex::pack(&pixels, format, tex::UNSIGNED_BYTE);
         // Framebuffer rows are already in texture order.
-        let saved = (self.unpack_flip, self.unpack_premultiply, self.unpack_alignment);
-        (self.unpack_flip, self.unpack_premultiply, self.unpack_alignment) = (false, false, 1);
+        let saved = (
+            self.unpack_flip,
+            self.unpack_premultiply,
+            self.unpack_alignment,
+        );
+        (
+            self.unpack_flip,
+            self.unpack_premultiply,
+            self.unpack_alignment,
+        ) = (false, false, 1);
         match internal {
             Some(f) => self.tex_image(
                 target,
@@ -1444,14 +1485,21 @@ impl Context {
                 &data,
             ),
         }
-        (self.unpack_flip, self.unpack_premultiply, self.unpack_alignment) = saved;
+        (
+            self.unpack_flip,
+            self.unpack_premultiply,
+            self.unpack_alignment,
+        ) = saved;
     }
 
     // Framebuffers.
 
     pub fn bind_framebuffer(&mut self, target: u32, id: u32) {
         if !self.check(target == 0x8D40, INVALID_ENUM)
-            || !self.check(id == 0 || self.framebuffers.contains_key(&id), INVALID_OPERATION)
+            || !self.check(
+                id == 0 || self.framebuffers.contains_key(&id),
+                INVALID_OPERATION,
+            )
         {
             return;
         }
@@ -1460,7 +1508,10 @@ impl Context {
 
     pub fn bind_renderbuffer(&mut self, target: u32, id: u32) {
         if !self.check(target == 0x8D41, INVALID_ENUM)
-            || !self.check(id == 0 || self.renderbuffers.contains_key(&id), INVALID_OPERATION)
+            || !self.check(
+                id == 0 || self.renderbuffers.contains_key(&id),
+                INVALID_OPERATION,
+            )
         {
             return;
         }
@@ -1471,8 +1522,10 @@ impl Context {
         let color = matches!(format, 0x8056 | 0x8057 | 0x8D62);
         let depth = matches!(format, 0x81A5 | 0x84F9);
         let stencil = matches!(format, 0x8D48 | 0x84F9);
-        if !self.check(target == 0x8D41 && (color || depth || stencil), INVALID_ENUM)
-            || !self.check(width <= MAX_SIZE && height <= MAX_SIZE, INVALID_VALUE)
+        if !self.check(
+            target == 0x8D41 && (color || depth || stencil),
+            INVALID_ENUM,
+        ) || !self.check(width <= MAX_SIZE && height <= MAX_SIZE, INVALID_VALUE)
         {
             return;
         }
@@ -1623,7 +1676,9 @@ impl Context {
         let mut t = Target::default();
         match attached[0] {
             Attachment::Texture { id, face } => {
-                let l = self.textures.get_mut(&id)?.faces[face].get_mut(0)?.as_mut()?;
+                let l = self.textures.get_mut(&id)?.faces[face]
+                    .get_mut(0)?
+                    .as_mut()?;
                 (t.width, t.height, t.has_alpha) = (l.width, l.height, l.format == tex::RGBA);
                 if let Texels::Bytes(b) = &mut l.data {
                     t.color = Some(core::mem::take(b));
@@ -1690,7 +1745,12 @@ impl Context {
 
     // Clearing and reading.
 
-    pub fn clear_values(&mut self, color: Option<[f32; 4]>, depth: Option<f32>, stencil: Option<i32>) {
+    pub fn clear_values(
+        &mut self,
+        color: Option<[f32; 4]>,
+        depth: Option<f32>,
+        stencil: Option<i32>,
+    ) {
         if let Some(c) = color {
             self.clear_color = c.map(|v| v.clamp(0.0, 1.0));
         }
@@ -1768,9 +1828,7 @@ impl Context {
         };
         let row = (w * 4).next_multiple_of(align);
         let fits = w == 0 || h == 0 || out.len() >= row * (h - 1) + w * 4;
-        if fits
-            && let Some(color) = &t.color
-        {
+        if fits && let Some(color) = &t.color {
             for j in 0..h {
                 let sy = i64::from(y) + j as i64;
                 if sy < 0 || sy >= t.height as i64 {
@@ -1894,7 +1952,8 @@ impl Context {
 
     pub fn blend_equation(&mut self, rgb: u32, alpha: u32) {
         let minmax = self.minmax;
-        let ok = |e| matches!(e, 0x8006 | 0x800A | 0x800B) || (minmax && matches!(e, 0x8007 | 0x8008));
+        let ok =
+            |e| matches!(e, 0x8006 | 0x800A | 0x800B) || (minmax && matches!(e, 0x8007 | 0x8008));
         if self.check(ok(rgb) && ok(alpha), INVALID_ENUM) {
             self.state.equation = [rgb, alpha];
         }
@@ -2003,7 +2062,10 @@ impl Context {
             return;
         }
         let range = (offset as usize)..(offset as usize).saturating_add(count as usize * size);
-        let Some(raw) = self.buffers.get(&self.array.elements).and_then(|b| b.data.get(range))
+        let Some(raw) = self
+            .buffers
+            .get(&self.array.elements)
+            .and_then(|b| b.data.get(range))
         else {
             return self.error(INVALID_OPERATION);
         };
@@ -2054,7 +2116,10 @@ impl Context {
             }
         }
         // Sampling what is being drawn on is an error.
-        let attached = self.framebuffers.get(&self.framebuffer).map(|f| f.attached[0]);
+        let attached = self
+            .framebuffers
+            .get(&self.framebuffer)
+            .map(|f| f.attached[0]);
         if let Some(Attachment::Texture { id, .. }) = attached {
             let feeds = linked.uniforms.iter().any(|u| {
                 let Type::Sampler(cube) = u.ty else {
@@ -2075,12 +2140,7 @@ impl Context {
         let span = (high - low) as usize + 1;
         let shared = span <= ids.len().saturating_mul(2) + 64;
         let vertices = if shared { span } else { ids.len() };
-        let stride = HEADER
-            + linked
-                .varyings
-                .iter()
-                .map(|v| v.2 as usize)
-                .sum::<usize>();
+        let stride = HEADER + linked.varyings.iter().map(|v| v.2 as usize).sum::<usize>();
         if vertices.saturating_mul(stride) > 1 << 23 {
             return self.error(OUT_OF_MEMORY);
         }
@@ -2090,9 +2150,7 @@ impl Context {
         };
         let mut budget = self.budget;
         if let Some(linked) = self.linked(program) {
-            let unit = |i: usize, kind: usize| {
-                tex::usable(self.textures.get(&self.units[i][kind]))
-            };
+            let unit = |i: usize, kind: usize| tex::usable(self.textures.get(&self.units[i][kind]));
             let textures = Units {
                 flat: core::array::from_fn(|i| unit(i, 0)),
                 cube: core::array::from_fn(|i| unit(i, 1)),
@@ -2138,8 +2196,15 @@ impl Context {
                         break;
                     }
                     *raster.budget -= cost;
-                    if vm::run(&vs.code, &mut regs, &mut stack, mask, &textures, raster.budget)
-                        .is_none()
+                    if vm::run(
+                        &vs.code,
+                        &mut regs,
+                        &mut stack,
+                        mask,
+                        &textures,
+                        raster.budget,
+                    )
+                    .is_none()
                     {
                         break;
                     }
@@ -2149,10 +2214,7 @@ impl Context {
                             v[k] = regs[vs.output as usize + k][i];
                         }
                         v[4] = regs[vs.point_size as usize][i];
-                        let sources = linked
-                            .varyings
-                            .iter()
-                            .flat_map(|&(r, _, n)| r..r + n);
+                        let sources = linked.varyings.iter().flat_map(|&(r, _, n)| r..r + n);
                         for (v, r) in v[HEADER..].iter_mut().zip(sources) {
                             *v = regs[r as usize][i];
                         }
@@ -2162,11 +2224,7 @@ impl Context {
                     break;
                 }
                 assemble(&mut raster, mode, ids, |i| {
-                    let slot = if shared {
-                        (ids[i] - low) as usize
-                    } else {
-                        i
-                    };
+                    let slot = if shared { (ids[i] - low) as usize } else { i };
                     &out[slot * stride..(slot + 1) * stride]
                 });
                 raster.flush();
@@ -2229,12 +2287,7 @@ fn base_is_float(t: &Texture) -> bool {
 }
 
 /// Turns the vertices of a draw into triangles, lines or points.
-fn assemble<'v>(
-    raster: &mut Raster,
-    mode: u32,
-    ids: &[u32],
-    v: impl Fn(usize) -> &'v [f32],
-) {
+fn assemble<'v>(raster: &mut Raster, mode: u32, ids: &[u32], v: impl Fn(usize) -> &'v [f32]) {
     let n = ids.len();
     match mode {
         0 => (0..n).for_each(|i| raster.point(v(i))),

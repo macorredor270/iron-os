@@ -398,10 +398,8 @@ impl Textures for Units<'_> {
                         0x2702 | 0x2703 => {
                             let l = lambda.min(top);
                             let low = l as usize;
-                            let (a, b) = (
-                                from(low, linear),
-                                from((low + 1).min(levels - 1), linear),
-                            );
+                            let (a, b) =
+                                (from(low, linear), from((low + 1).min(levels - 1), linear));
                             let f = l - low as f32;
                             core::array::from_fn(|k| a[k] + (b[k] - a[k]) * f)
                         }

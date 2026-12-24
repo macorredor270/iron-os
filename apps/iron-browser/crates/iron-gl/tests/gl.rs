@@ -79,7 +79,10 @@ fn control_flow_per_lane() {
             gl_FragColor = vec4(sum / 255.0, float(n) / 255.0, 0.0, 1.0);
         }",
     );
-    assert_eq!(out[..4].iter().map(|p| p[0]).collect::<Vec<_>>(), [1, 1, 2, 3]);
+    assert_eq!(
+        out[..4].iter().map(|p| p[0]).collect::<Vec<_>>(),
+        [1, 1, 2, 3]
+    );
     assert!(out.iter().all(|p| p[1] == 23));
 }
 
@@ -98,7 +101,9 @@ fn functions_structs_arrays_and_matrices() {
         void main() {
             Light l = Light(vec3(0.0, 0.5, 1.0), float[0]);
         }"
-    .replace(", float[0]);\n        }", ");
+    .replace(
+        ", float[0]);\n        }",
+        ");
             for (int i = 0; i < N; i++) l.power[i] = float(i) * 0.1;
             int k = int(uv.x * 0.0) + 2;
             float w;
@@ -107,8 +112,12 @@ fn functions_structs_arrays_and_matrices() {
             m[1][0] = 1.0;
             vec3 r = m * vec3(0.0, 0.25, 0.0);
             gl_FragColor = vec4(TWICE(l.power[k]), l.color.x * w, r.x + zero, pick(r.y));
-        }")
-    .replace("Light l = Light(vec3(0.0, 0.5, 1.0));", "Light l; l.color = vec3(0.0, 0.5, 1.0);")
+        }",
+    )
+    .replace(
+        "Light l = Light(vec3(0.0, 0.5, 1.0));",
+        "Light l; l.color = vec3(0.0, 0.5, 1.0);",
+    )
     .as_str());
     assert_eq!(c, [102, 128, 64, 64]);
 }
@@ -145,12 +154,24 @@ fn errors_name_their_line() {
     let mut c = Context::new(1, 1, Attributes::default());
     let s = c.create(Kind::FragmentShader);
     for (source, expected) in [
-        ("precision mediump float;\nvoid main() {\n gl_FragColor = 1.0;\n}", "0:3:"),
+        (
+            "precision mediump float;\nvoid main() {\n gl_FragColor = 1.0;\n}",
+            "0:3:",
+        ),
         ("void main() { float x = 1.0; }", "precision"),
-        ("precision mediump float;\nfloat f(float x) { return f(x); }\nvoid main() { f(1.0); }", "recursion"),
-        ("precision mediump float;\nvoid unused() { nope = 1; }\nvoid main() {}", "nope"),
+        (
+            "precision mediump float;\nfloat f(float x) { return f(x); }\nvoid main() { f(1.0); }",
+            "recursion",
+        ),
+        (
+            "precision mediump float;\nvoid unused() { nope = 1; }\nvoid main() {}",
+            "nope",
+        ),
         ("#define A A A\nvoid main() { A }", "ERROR"),
-        ("precision mediump float; uniform float a[100000]; void main() {}", "array"),
+        (
+            "precision mediump float; uniform float a[100000]; void main() {}",
+            "array",
+        ),
     ] {
         c.shader_source(s, source);
         c.compile(s);
@@ -199,14 +220,23 @@ fn a_triangle_covers_these_pixels() {
         "precision mediump float; void main() { gl_FragColor = vec4(1.0); }",
     );
     // Lower left half; the shared diagonal belongs to one triangle only.
-    attribute(&mut c, p, "p", 2, &[-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0]);
+    attribute(
+        &mut c,
+        p,
+        "p",
+        2,
+        &[-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+    );
     let grid = |c: &mut Context| -> Vec<u8> { pixels(c).iter().map(|p| p[0] / 255).collect() };
     c.draw_arrays(4, 0, 3, 1);
     let lower = grid(&mut c);
     c.clear(COLOR_DEPTH);
     c.draw_arrays(4, 1, 3, 1);
     let upper = grid(&mut c);
-    assert!(lower.iter().zip(&upper).all(|(a, b)| a + b == 1), "{lower:?} {upper:?}");
+    assert!(
+        lower.iter().zip(&upper).all(|(a, b)| a + b == 1),
+        "{lower:?} {upper:?}"
+    );
     #[rustfmt::skip]
     assert_eq!(lower, [
         1, 1, 1, 0,
@@ -218,14 +248,24 @@ fn a_triangle_covers_these_pixels() {
 
 #[test]
 fn depth_blend_scissor_and_stencil() {
-    let mut c = Context::new(2, 2, Attributes { stencil: true, ..Attributes::default() });
+    let mut c = Context::new(
+        2,
+        2,
+        Attributes {
+            stencil: true,
+            ..Attributes::default()
+        },
+    );
     let p = program(
         &mut c,
         "attribute vec2 p; uniform float z; void main() { gl_Position = vec4(p, z, 1.0); }",
         "precision mediump float; uniform vec4 color; void main() { gl_FragColor = color; }",
     );
     attribute(&mut c, p, "p", 2, &[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
-    let (z, color) = (c.uniform_location(p, "z").unwrap(), c.uniform_location(p, "color").unwrap());
+    let (z, color) = (
+        c.uniform_location(p, "z").unwrap(),
+        c.uniform_location(p, "color").unwrap(),
+    );
     let draw = |c: &mut Context, depth: f32, rgba: [f32; 4]| {
         c.uniform(z, 1, false, false, &[depth]);
         c.uniform(color, 4, false, false, &rgba);
@@ -291,7 +331,15 @@ fn textures_and_a_framebuffer() {
     c.draw_arrays(4, 0, 3, 1);
     assert_eq!(c.get_error(), 0);
     let out = pixels(&mut c);
-    assert_eq!(out, [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [9, 9, 9, 255]]);
+    assert_eq!(
+        out,
+        [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [9, 9, 9, 255]
+        ]
+    );
 }
 
 /// `cargo test --release -p iron-gl -- --ignored --nocapture`
@@ -311,7 +359,10 @@ fn benchmark_cube() {
     let (mut positions, mut normals, mut coords, mut indices) = (vec![], vec![], vec![], vec![]);
     for face in 0..6 {
         let (axis, side) = (face / 2, if face % 2 == 0 { 1.0f32 } else { -1.0 });
-        for (i, (a, b)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().enumerate() {
+        for (i, (a, b)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .into_iter()
+            .enumerate()
+        {
             let mut v = [0.0f32; 3];
             v[axis] = side;
             v[(axis + 1) % 3] = a * side;
@@ -335,7 +386,13 @@ fn benchmark_cube() {
     let texture = c.create(Kind::Texture);
     c.bind_texture(0x0DE1, texture);
     let checker: Vec<u8> = (0..64 * 64)
-        .flat_map(|i| if (i / 8 + i / 512) % 2 == 0 { [255, 200, 60, 255] } else { [60, 90, 255, 255] })
+        .flat_map(|i| {
+            if (i / 8 + i / 512) % 2 == 0 {
+                [255, 200, 60, 255]
+            } else {
+                [60, 90, 255, 255]
+            }
+        })
         .collect();
     c.tex_image(0x0DE1, 0, 0x1908, 64, 64, 0x1908, 0x1401, Some(&checker));
     c.generate_mipmap(0x0DE1);
@@ -362,7 +419,10 @@ fn benchmark_cube() {
         std::hint::black_box(c.snapshot());
         c.composited();
     }
-    println!("{:.2} ms per frame", start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames));
+    println!(
+        "{:.2} ms per frame",
+        start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
+    );
     assert_eq!(c.get_error(), 0);
     let covered = pixels(&mut c).iter().filter(|p| p[3] == 255).count();
     println!("{covered} of 90000 pixels covered");

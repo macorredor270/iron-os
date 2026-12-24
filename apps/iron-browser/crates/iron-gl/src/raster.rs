@@ -240,7 +240,10 @@ impl<'a, 'b> Raster<'a, 'b> {
 
     pub fn triangle(&mut self, a: &[f32], b: &[f32], c: &[f32]) {
         let corners = [a, b, c];
-        if corners.iter().any(|v| !v[..4].iter().all(|x| x.is_finite())) {
+        if corners
+            .iter()
+            .any(|v| !v[..4].iter().all(|x| x.is_finite()))
+        {
             return;
         }
         let mut outside = 0u8;
@@ -297,8 +300,13 @@ impl<'a, 'b> Raster<'a, 'b> {
         let size = if v[4] >= 1.0 { v[4].min(1024.0) } else { 1.0 };
         let [x, y, z] = self.window(v);
         let h = size * 0.5;
-        let corners = [[x - h, y - h], [x + h, y - h], [x + h, y + h], [x - h, y + h]]
-            .map(|[x, y]| [x, y, z]);
+        let corners = [
+            [x - h, y - h],
+            [x + h, y - h],
+            [x + h, y + h],
+            [x - h, y + h],
+        ]
+        .map(|[x, y]| [x, y, z]);
         let point = Some([x, y, size]);
         self.set_up([v, v, v], Some([corners[0], corners[1], corners[2]]), point);
         self.set_up([v, v, v], Some([corners[0], corners[2], corners[3]]), point);
@@ -342,22 +350,20 @@ impl<'a, 'b> Raster<'a, 'b> {
 
     /// `screen` overrides the window positions (points and lines, which are
     /// never culled); `point` is then set.
-    fn set_up(
-        &mut self,
-        v: [&[f32]; 3],
-        screen: Option<[[f32; 3]; 3]>,
-        point: Option<[f32; 3]>,
-    ) {
+    fn set_up(&mut self, v: [&[f32]; 3], screen: Option<[[f32; 3]; 3]>, point: Option<[f32; 3]>) {
         let flat = screen.is_some();
         let screen = screen.unwrap_or_else(|| v.map(|v| self.window(v)));
         let fix = |f: f32| math::floor(f * SUB as f32 + 0.5) as i64;
         // Far outside any framebuffer: clipping keeps real vertices close.
-        if screen.iter().any(|p| !(p[0].abs() < 1e6 && p[1].abs() < 1e6)) {
+        if screen
+            .iter()
+            .any(|p| !(p[0].abs() < 1e6 && p[1].abs() < 1e6))
+        {
             return;
         }
         let mut p = screen.map(|p| [fix(p[0]), fix(p[1])]);
-        let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1])
-            - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+        let area =
+            (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
         if area == 0 {
             return;
         }
@@ -539,7 +545,10 @@ impl<'a, 'b> Raster<'a, 'b> {
             }
         }
         for i in 0..LANES {
-            let (x, y) = (bx as f32 + DX[i] as f32 + 0.5, by as f32 + DY[i] as f32 + 0.5);
+            let (x, y) = (
+                bx as f32 + DX[i] as f32 + 0.5,
+                by as f32 + DY[i] as f32 + 0.5,
+            );
             r[f.frag_coord][i] = x;
             r[f.frag_coord + 1][i] = y;
             r[f.frag_coord + 2][i] = z[i];
@@ -635,7 +644,8 @@ impl<'a, 'b> Raster<'a, 'b> {
                 continue;
             }
             if state.blend {
-                let mut dst = [pixel[0], pixel[1], pixel[2], pixel[3]].map(|v| f32::from(v) / 255.0);
+                let mut dst =
+                    [pixel[0], pixel[1], pixel[2], pixel[3]].map(|v| f32::from(v) / 255.0);
                 if !has_alpha {
                     dst[3] = 1.0;
                 }
