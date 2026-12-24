@@ -107,6 +107,7 @@ fn is_hole(engine: &mut Engine, this: &Value, index: usize) -> Result<bool, JsEr
 fn raw_list(engine: &mut Engine, value: &Value) -> Result<Vec<Value>, JsError> {
     if let Value::Object(id) = value
         && let Some(Object::Array(items)) = engine.heap().get(*id)
+        && !engine.heap().has_extras(*id)
     {
         return Ok(items.clone());
     }

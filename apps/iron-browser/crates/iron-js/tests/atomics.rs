@@ -69,3 +69,33 @@ fn typed_copies_and_new_iterator_helpers() {
     );
     assert_eq!(out, "123,213,319,312,1,2/3,true,1-");
 }
+
+#[test]
+fn promise_combinators_zip_and_accessor_length() {
+    let out = run_jobs(
+        "var out = [], a = [0]; Object.defineProperty(a, '4', {get: () => 1});
+         out.push(a.length, Iterator.zip([[1,2,3],[4,5]]).toArray().join('/'));
+         class P extends Promise {}
+         Promise.all([1, Promise.resolve(2)]).then(v => out.push(v.join('')));
+         Promise.any([Promise.reject(3)]).catch(e => out.push(e.errors[0]));
+         out.push(P.resolve(1) instanceof P);",
+    );
+    assert_eq!(out, "5,1,4/2,5,true,12,3");
+}
+
+fn run_jobs(source: &str) -> String {
+    let mut engine = Engine::new(Limits::default());
+    engine.eval(source).expect(source);
+    let value = engine.eval("out.join()").expect("out");
+    value.to_js_string(engine.heap())
+}
+
+#[test]
+fn accessor_elements_run_when_copied_and_the_last_index_is_a_name() {
+    let out = run_jobs(
+        "var a = [0, 1, 2]; Object.defineProperty(a, '0', {get() { a.push(4); return 0 }});
+         var b = Object.assign([7], {'4294967295': 1});
+         var out = [a.with(1, 4).join(''), b.length, b['4294967295']];",
+    );
+    assert_eq!(out, "042,1,1");
+}

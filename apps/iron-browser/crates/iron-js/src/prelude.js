@@ -167,57 +167,145 @@
   tag(FinalizationRegistry.prototype, 'FinalizationRegistry');
 
   // ---------------------------------------------------------------- promises
-  // Settles every item, then calls `done` if none ended the promise.
-  function each(list, good, bad, done) {
-    return new Promise(function (resolve, reject) {
-      var out = [], left = 1;
-      function finish() { if (--left === 0) done(out, resolve, reject) }
-      Array.from(list).forEach(function (item, i) {
+  // The combinators, for any constructor. Strict: `this` is the constructor.
+  (function () {
+    'use strict';
+    var Base = Promise, apply = Reflect.apply, resolved = Promise.resolve,
+      rejected = Promise.reject, keysOf = Reflect.ownKeys,
+      describe = Object.getOwnPropertyDescriptor;
+    function capability(C) {
+      var resolve, reject;
+      var promise = new C((yes, no) => {
+        if (resolve !== undefined || reject !== undefined) {
+          throw new TypeError('the executor was already called');
+        }
+        resolve = yes;
+        reject = no;
+      });
+      callable(resolve);
+      callable(reject);
+      return { promise, resolve, reject };
+    }
+    function combine(C, run) {
+      var made = capability(C), reject = made.reject;
+      try { run(made, callable(C.resolve)) } catch (error) { reject(error) }
+      return made.promise;
+    }
+    // Waits for every value; `handlers` says what each outcome does.
+    function gather(C, resolve, items, made, shape, handlers) {
+      var values = [], left = 1, index = 0;
+      function finish() { if (--left === 0) handlers.end(shape(values), made) }
+      for (const value of items) {
+        const i = index++;
+        values[i] = undefined;
+        const next = apply(resolve, C, [value]);
+        let called = false;
+        const store = (result) => {
+          if (called) return;
+          called = true;
+          values[i] = result;
+          finish();
+        };
+        const once = () => (result) => store(result);
         left++;
-        var store = function (value) { out[i] = value; finish() };
-        Promise.resolve(item).then(good(store, resolve), bad(store, reject));
-      });
+        next.then(handlers.good(once(), made), handlers.bad(once(), made));
+      }
       finish();
+    }
+    var done = (values, made) => { var resolve = made.resolve; resolve(values) };
+    var all = { good: (store) => store, bad: (store, made) => made.reject, end: done };
+    var settled = {
+      good: (store) => (value) => store({ status: 'fulfilled', value }),
+      bad: (store) => (reason) => store({ status: 'rejected', reason }),
+      end: done,
+    };
+    // `allSettled` hands one element both outcomes: the first one counts.
+    var any = {
+      good: (store, made) => made.resolve,
+      bad: (store) => store,
+      end: (errors, made) => {
+        var reject = made.reject;
+        reject(new AggregateError(errors, 'All promises were rejected'));
+      },
+    };
+    var same = (values) => values;
+    function keyed(C, source, handlers) {
+      return combine(C, function (made, resolve) {
+        object(source);
+        var keys = [], items = [];
+        for (const key of keysOf(source)) {
+          const found = describe(source, key);
+          if (found && found.enumerable) {
+            keys.push(key);
+            items.push(source[key]);
+          }
+        }
+        gather(C, resolve, items, made, (values) => {
+          var out = Object.create(null);
+          for (var i = 0; i < keys.length; i++) out[keys[i]] = values[i];
+          return out;
+        }, handlers);
+      });
+    }
+    add(Promise, {
+      all(items) {
+        var C = this;
+        return combine(C, (made, resolve) => gather(C, resolve, items, made, same, all));
+      },
+      allSettled(items) {
+        var C = this;
+        return combine(C, (made, resolve) => gather(C, resolve, items, made, same, settled));
+      },
+      any(items) {
+        var C = this;
+        return combine(C, (made, resolve) => gather(C, resolve, items, made, same, any));
+      },
+      race(items) {
+        var C = this;
+        return combine(C, (made, resolve) => {
+          for (const value of items) {
+            apply(resolve, C, [value]).then(made.resolve, made.reject);
+          }
+        });
+      },
+      allKeyed(promises) { return keyed(this, promises, all) },
+      allSettledKeyed(promises) { return keyed(this, promises, settled) },
+      resolve(value) {
+        object(this);
+        var isObject = value !== null && typeof value === 'object';
+        if (this === Base && !(isObject && value instanceof Base && value.constructor !== Base)) {
+          return apply(resolved, this, [value]);
+        }
+        if (isObject && value instanceof Base && value.constructor === this) return value;
+        var made = capability(this), resolve = made.resolve;
+        resolve(value);
+        return made.promise;
+      },
+      reject(reason) {
+        if (this === Base) return apply(rejected, this, [reason]);
+        var made = capability(this), reject = made.reject;
+        reject(reason);
+        return made.promise;
+      },
+      try(callback, ...args) {
+        var made = capability(object(this)), resolve = made.resolve, reject = made.reject;
+        try { resolve(callback(...args)) } catch (error) { reject(error) }
+        return made.promise;
+      },
+      withResolvers() { return capability(this) },
     });
-  }
-  function keep(store) { return store }
-  function end(store, settle) { return settle }
-  function fulfil(out, resolve) { resolve(out) }
-  add(Promise, {
-    all(list) { return each(list, keep, end, fulfil) },
-    race(list) { return each(list, end, end, function () {}) },
-    any(list) {
-      return each(list, end, keep, function (out, resolve, reject) {
-        reject(new AggregateError(out, 'All promises were rejected'));
-      });
-    },
-    allSettled(list) {
-      return each(list, function (store) {
-        return function (value) { store({ status: 'fulfilled', value: value }) };
-      }, function (store) {
-        return function (reason) { store({ status: 'rejected', reason: reason }) };
-      }, fulfil);
-    },
-    try(callback, ...args) {
-      return new Promise(function (resolve) { resolve(callback(...args)) });
-    },
-    withResolvers() {
-      var made = {};
-      made.promise = new Promise(function (resolve, reject) {
-        made.resolve = resolve;
-        made.reject = reject;
-      });
-      return made;
-    },
-  });
-  add(Promise.prototype, {
-    finally(done) {
-      if (typeof done !== 'function') return this.then(done, done);
-      return this.then(
-        function (value) { return Promise.resolve(done()).then(function () { return value }) },
-        function (reason) { return Promise.resolve(done()).then(function () { throw reason }) });
-    },
-  });
+    add(Promise.prototype, {
+      finally(done) {
+        var C = object(this).constructor;
+        C = C === undefined ? Base : object(C)[Symbol.species];
+        if (C === undefined || C === null) C = Base;
+        if (typeof done !== 'function') return this.then(done, done);
+        return this.then(
+          (value) => C.resolve(done()).then(() => value),
+          (reason) => C.resolve(done()).then(() => { throw reason }));
+      },
+    });
+  })();
 
   // ------------------------------------------------------------- collections
   add(Map, {
@@ -633,6 +721,136 @@
       return end == null ? { value: undefined, done: true } : end.call(it);
     },
   });
+  // `zip` and `zipKeyed`. Strict, as above.
+  (function () {
+    'use strict';
+    // Closes in reverse order; the first error wins.
+    function closeAll(open) {
+      var failed = false, error;
+      for (var i = open.length - 1; i >= 0; i--) {
+        if (!open[i]) continue;
+        try { close(open[i]) } catch (thrown) {
+          if (!failed) error = thrown;
+          failed = true;
+        }
+      }
+      if (failed) throw error;
+    }
+    function quietly(open) { try { closeAll(open) } catch (ignored) {} }
+    function choose(options) {
+      if (options !== undefined) object(options);
+      var mode = options === undefined ? undefined : options.mode;
+      if (mode === undefined) mode = 'shortest';
+      if (mode !== 'shortest' && mode !== 'longest' && mode !== 'strict') {
+        throw new TypeError('mode must be "shortest", "longest" or "strict"');
+      }
+      var padding;
+      if (mode === 'longest' && options !== undefined) {
+        padding = options.padding;
+        if (padding !== undefined) object(padding);
+      }
+      return { mode, padding };
+    }
+    function zipped(recs, mode, padding, shape) {
+      var count = recs.length, open = recs.map((rec) => rec.it), left = count;
+      function fail(error) { quietly(open); throw error }
+      function body() {
+        return (function* () {
+          while (count) {
+            var results = [];
+            for (var i = 0; i < count; i++) {
+              if (!open[i]) { results.push(padding[i]); continue }
+              var item;
+              try { item = step(recs[i]) } catch (error) { open[i] = null; fail(error) }
+              if (item) { results.push(item.value); continue }
+              open[i] = null;
+              left--;
+              if (mode === 'shortest') return closeAll(open);
+              if (mode === 'strict') {
+                if (i !== 0) fail(new TypeError('the iterators differ in length'));
+                for (var k = 1; k < count; k++) {
+                  var other;
+                  try { other = step(recs[k]) } catch (error) { open[k] = null; fail(error) }
+                  if (other) fail(new TypeError('the iterators differ in length'));
+                  open[k] = null;
+                }
+                return;
+              }
+              if (!left) return;
+              results.push(padding[i]);
+            }
+            var resumed = false;
+            try {
+              yield shape(results);
+              resumed = true;
+            } finally {
+              if (!resumed) closeAll(open);
+            }
+          }
+        })();
+      }
+      return helper(body(), { return() { closeAll(open); return {} } });
+    }
+    add(Iterator, {
+      zip(iterables, options = undefined) {
+        object(iterables);
+        var chosen = choose(options), recs = [], its = [];
+        var input = record(callable(iterables[Symbol.iterator]).call(iterables));
+        for (;;) {
+          var item;
+          try { item = step(input) } catch (error) { quietly(its); throw error }
+          if (!item) break;
+          try {
+            var rec = flattenable(item.value, false);
+          } catch (error) { quietly([input.it, ...its]); throw error }
+          recs.push(rec);
+          its.push(rec.it);
+        }
+        var padding = [];
+        if (chosen.padding !== undefined) {
+          try {
+            var pad = record(callable(chosen.padding[Symbol.iterator]).call(chosen.padding));
+            var more = true;
+            for (var i = 0; i < recs.length; i++) {
+              var value = undefined;
+              if (more) {
+                var next = step(pad);
+                if (next) value = next.value;
+                else more = false;
+              }
+              padding.push(value);
+            }
+            if (more) close(pad.it);
+          } catch (error) { quietly(its); throw error }
+        }
+        return zipped(recs, chosen.mode, padding, (results) => results);
+      },
+      zipKeyed(iterables, options = undefined) {
+        object(iterables);
+        var chosen = choose(options), recs = [], its = [], keys = [], padding = [];
+        try {
+          for (const key of Reflect.ownKeys(iterables)) {
+            const found = Object.getOwnPropertyDescriptor(iterables, key);
+            if (!found || !found.enumerable) continue;
+            const value = iterables[key];
+            if (value === undefined) continue;
+            const rec = flattenable(value, false);
+            keys.push(key);
+            recs.push(rec);
+            its.push(rec.it);
+          }
+          if (chosen.padding !== undefined) {
+            for (const key of keys) padding.push(chosen.padding[key]);
+          }
+        } catch (error) { quietly(its); throw error }
+        return zipped(recs, chosen.mode, padding, (results) => {
+          var out = Object.create(null);
+          for (var i = 0; i < keys.length; i++) out[keys[i]] = results[i];
+          return out;
+        });
+      },
+    });
+  })();
   add(Iterator, {
     from(source) {
       var rec = flattenable(source, true);
