@@ -21,7 +21,7 @@ All notable changes to IRON OS. Dates are UTC.
 - **`statx` en las tres arquitecturas.** La glibc de 32 bits lo usa para todo `stat`; sin él, `opendir` fallaba y el programa se cerraba.
 - **Kernel x86-32: AVX** para los programas de usuario, como en x86-64; los programas enlazados con una glibc que lo exige ya no mueren.
 - **Teclado:** una ráfaga de atajos con Super ya no pierde el aviso de tecla soltada (cola de 64 bytes en vez de 16).
-- **IRON Browser: correcciones de JavaScript y estilo.** Atributos de importación (`with { type: … }`), `export default class {}` sin `;`, recorridos vivos de proxies y objetos tipo array, hojas de estilo en `data:`, `:root` en documentos XML y capas negativas dentro de su contexto. test262 (`language` + `built-ins`): 65,1 %. En modo texto el interlineado son filas enteras, y el logo de inicio ya no sale partido.
+- **IRON Browser: correcciones de JavaScript y estilo.** Atributos de importación (`with { type: … }`), `export default class {}` sin `;`, recorridos vivos de proxies y objetos tipo array, hojas de estilo en `data:`, `:root` en documentos XML y capas negativas dentro de su contexto. test262 (`language` + `built-ins`): 70,2 %. En modo texto el interlineado son filas enteras, y el logo de inicio ya no sale partido.
 - **IRON Browser: TLS 1.2** para los servidores que no tienen 1.3.
 - **Escritorio:** la terminal usa la letra de ancho fijo suavizada en vez de la de píxeles.
 - **Kernel más pequeño.** Los programas van comprimidos dentro del kernel con un formato propio (`tools/pack.rs`, `kernel/src/pack.rs`): la imagen x86-64 pasa de 4,7 a 2,2 MB y vuelve a caber en su ventana de 4 MiB.
