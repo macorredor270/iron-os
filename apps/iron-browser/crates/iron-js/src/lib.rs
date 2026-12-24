@@ -90,7 +90,7 @@ pub use vm::{Engine, Limits, NativeFn};
 pub(crate) const MAX_NEST_BYTES: usize = 768 * 1024;
 /// Operators and member accesses in a row: they cost the parser no stack, but
 /// make a tree that deep, which is walked and dropped by recursion.
-pub(crate) const MAX_CHAIN: usize = 3000;
+pub(crate) const MAX_CHAIN: usize = 5000;
 pub(crate) const TOO_DEEP: &str = "SyntaxError: code is nested too deeply";
 
 /// Roughly where the stack is now.

@@ -17,6 +17,8 @@ pub struct Program {
     pub body: Vec<Stmt>,
     /// What it was parsed from, for the text of its functions.
     pub source: Rc<str>,
+    /// Where each direct `eval(` is in the source.
+    pub evals: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
