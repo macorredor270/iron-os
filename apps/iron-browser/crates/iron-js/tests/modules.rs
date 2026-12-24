@@ -66,6 +66,19 @@ fn early_errors() {
 }
 
 #[test]
+fn functions_in_switch_clauses_reach_the_function() {
+    Engine::new(Limits::default())
+        .eval(
+            "function f(n) { var before = typeof g + typeof h;
+               switch (n) { case 1: function g() {} break; default: function h() {} }
+               return before + typeof g + typeof h }
+             if (f(1) !== 'undefinedundefinedfunctionundefined') throw f(1);
+             if (f(2) !== 'undefinedundefinedundefinedfunction') throw f(2);",
+        )
+        .unwrap();
+}
+
+#[test]
 fn block_functions_reach_the_function_only_in_sloppy_mode() {
     let mut engine = Engine::new(Limits::default());
     let out = engine

@@ -129,6 +129,12 @@ pub struct Compiler {
     let_slots: Vec<u16>,
     /// The class being compiled has fields, which its constructor creates.
     has_fields: bool,
+    /// For a direct `eval`: the code around may call `super()`, or is a field
+    /// initialiser. `next_*` is for the function about to be compiled.
+    super_call: bool,
+    in_field: bool,
+    next_super_call: bool,
+    next_field: bool,
     /// The next function creates the fields before anything else.
     fields_first: bool,
     /// A module's imported bindings, read from their exporter at each use.
@@ -169,6 +175,10 @@ impl Compiler {
             binds_arguments: false,
             let_slots: Vec::new(),
             has_fields: false,
+            super_call: false,
+            in_field: false,
+            next_super_call: false,
+            next_field: false,
             fields_first: false,
         }
     }
@@ -191,21 +201,22 @@ impl Compiler {
     /// the names it sees.
     pub fn compile_eval(
         program: &Program,
-        scope: &str,
+        scope: Option<&str>,
+        strict: bool,
         binds_arguments: bool,
     ) -> Result<Chunk, JsError> {
         // Parameter initializers cannot declare over the `arguments` in scope.
         if binds_arguments {
             let mut vars = Compiler::new();
             vars.scopes.push(Scope::function());
-            vars.hoist_vars(&program.body);
+            vars.hoist_vars(&program.body, Vec::new());
             if vars.resolve_here("arguments").is_some() {
                 let message = "SyntaxError: `arguments` cannot be declared here";
                 return Err(JsError::new(String::from(message), 0, 0));
             }
         }
-        let strict = has_use_strict(&program.body);
-        Compiler::compile_in(program, BTreeMap::new(), strict, Some(scope))
+        let strict = strict || has_use_strict(&program.body);
+        Compiler::compile_in(program, BTreeMap::new(), strict, scope, true)
     }
 
     fn compile_with(
@@ -213,7 +224,7 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
     ) -> Result<Chunk, JsError> {
-        Compiler::compile_in(program, imports, strict, None)
+        Compiler::compile_in(program, imports, strict, None, false)
     }
 
     fn compile_in(
@@ -221,6 +232,7 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
         scope: Option<&str>,
+        eval: bool,
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
         compiler.imports = imports;
@@ -232,22 +244,35 @@ impl Compiler {
         // `Engine::set_global_this`).
         compiler.declare("this");
         compiler.strict = strict;
-        compiler.hoist_vars(&program.body);
+        compiler.hoist_vars(&program.body, Vec::new());
         let mut hoisted: Vec<(u16, String)> = core::mem::take(&mut compiler.scopes[0].names)
             .into_iter()
             .map(|(name, slot)| (slot, name))
             .collect();
         hoisted.sort_unstable();
         compiler.scopes[0].names.insert(String::from("this"), 0);
-        for (_, name) in hoisted.split_off(1) {
-            let index = compiler.chunk.string(&name);
-            compiler.chunk.push(Op::DeclareGlobal(index));
+        let mut declared = hoisted.split_off(1);
+        if !(eval && strict) {
+            for (_, name) in declared.drain(..) {
+                let index = compiler.chunk.string(&name);
+                compiler.chunk.push(Op::DeclareGlobal(index));
+            }
         }
-        compiler.slot_count = 1;
+        compiler.slot_count = 1 + declared.len() as u16;
         if let Some(scope) = scope {
             let index = compiler.chunk.string(scope);
             compiler.chunk.push(Op::GetGlobal(index));
             compiler.enter_with(true);
+        }
+        // Eval code keeps what it declares to itself: `let`, and all if strict.
+        if eval {
+            compiler.push_block();
+            if let Some(block) = compiler.scopes.last_mut() {
+                block.names = declared
+                    .into_iter()
+                    .map(|(slot, name)| (name, slot))
+                    .collect();
+            }
         }
         compiler.statements(&program.body).map_err(early)?;
         if let Some(slot) = compiler.program_result {
@@ -290,8 +315,9 @@ impl Compiler {
     /// `var` is function-scoped: declare every declaration in nested blocks
     /// before compiling statements, so a closure compiled earlier still sees
     /// the slot. Nested functions and classes are separate scopes.
-    fn hoist_vars(&mut self, body: &[Stmt]) {
-        let mut blocked = lexical_names(body);
+    /// `blocked`: the parameter names, which annex B leaves alone.
+    fn hoist_vars(&mut self, body: &[Stmt], mut blocked: Vec<String>) {
+        blocked.extend(lexical_names(body));
         for statement in body {
             self.hoist_vars_stmt(statement, &mut blocked, false);
         }
@@ -299,11 +325,14 @@ impl Compiler {
 
     /// `blocked` are the lexical names around; a function `nested` in a block
     /// only becomes a `var` too (annex B.3.3) when none of them is its own.
-    fn hoist_block(&mut self, body: &[Stmt], blocked: &mut Vec<String>) {
+    fn hoist_block(&mut self, parts: &[&[Stmt]], blocked: &mut Vec<String>) {
         let outer = blocked.len();
-        blocked.extend(lexical_names(body));
+        for part in parts {
+            blocked.extend(lexical_names(part));
+        }
+        let body = || parts.iter().copied().flatten();
         let here = blocked.len();
-        for statement in body {
+        for statement in body() {
             if let Stmt::Function(function) = statement {
                 // Its own block's functions do not stand in its way.
                 let own = blocked.split_off(here);
@@ -312,7 +341,7 @@ impl Compiler {
                 blocked.extend(function.name.clone());
             }
         }
-        for statement in body {
+        for statement in body() {
             if !matches!(statement, Stmt::Function(_)) {
                 self.hoist_vars_stmt(statement, blocked, true);
             }
@@ -342,7 +371,7 @@ impl Compiler {
                     self.annex.insert(core::ptr::from_ref(&**function) as usize);
                 }
             }
-            Stmt::Block(body) | Stmt::FreshBlock(body) => self.hoist_block(body, blocked),
+            Stmt::Block(body) | Stmt::FreshBlock(body) => self.hoist_block(&[body], blocked),
             Stmt::If {
                 consequent,
                 alternate,
@@ -400,23 +429,23 @@ impl Compiler {
                 handler,
                 finalizer,
             } => {
-                self.hoist_block(block, blocked);
+                self.hoist_block(&[block], blocked);
                 if let Some(handler) = handler {
                     let outer = blocked.len();
                     if let Some(param @ (Pattern::Array(_) | Pattern::Object(_))) = &handler.param {
                         crate::parser::bound(param, blocked);
                     }
-                    self.hoist_block(&handler.body, blocked);
+                    self.hoist_block(&[&handler.body], blocked);
                     blocked.truncate(outer);
                 }
                 if let Some(finalizer) = finalizer {
-                    self.hoist_block(finalizer, blocked);
+                    self.hoist_block(&[finalizer], blocked);
                 }
             }
             Stmt::Switch { cases, .. } => {
-                for case in cases {
-                    self.hoist_vars(&case.body);
-                }
+                // Its clauses are one block.
+                let parts: Vec<&[Stmt]> = cases.iter().map(|case| &case.body[..]).collect();
+                self.hoist_block(&parts, blocked);
             }
             _ => {}
         }
@@ -670,11 +699,28 @@ impl Compiler {
                 )),
             }
         }
+        let new_target = |scope: &Scope| scope.names.contains_key("new.target");
+        if self.scopes.iter().any(new_target) {
+            source.push_str("'new.target':[()=>new.target],");
+        }
+        for (set, marker) in [
+            (self.strict, "'@strict':[],"),
+            (self.super_call, "'@super':[],"),
+            (self.in_field, "'@field':[],"),
+        ] {
+            if set {
+                source.push_str(marker);
+            }
+        }
         if self.binds_arguments {
             source.push_str("'@arguments':[],");
         }
         source.push_str("})");
-        let table = crate::parser::parse(&source)?;
+        let context = crate::parser::EvalContext {
+            new_target: true,
+            ..Default::default()
+        };
+        let table = crate::parser::parse_eval(&source, context)?;
         let index = self.chunk.string("$iron_eval");
         self.chunk.push(Op::GetGlobal(index));
         if let Some(Stmt::Expr(table)) = table.body.first() {
@@ -2657,6 +2703,7 @@ impl Compiler {
         self.fields_first = !is_derived && !fields.is_empty();
         self.pending_name = name;
         self.is_declaration = true;
+        self.next_super_call = is_derived;
         let mut proto = self.compile_function(constructor)?;
         proto.is_class = true;
         proto.span = class.span.clone();
@@ -2678,6 +2725,7 @@ impl Compiler {
             self.chunk.push(Op::Dup);
             self.chunk.push(Op::Const(prototype));
             self.chunk.push(Op::GetProp);
+            self.next_field = true;
             self.method(
                 MethodKind::Method,
                 &PropKey::Ident("$fields".into()),
@@ -3072,6 +3120,14 @@ impl Compiler {
         self.handler_depth = 0;
         self.env_layers = 0;
         self.slot_count = 0;
+        let outer_eval = (self.super_call, self.in_field);
+        let next = (
+            core::mem::take(&mut self.next_super_call),
+            core::mem::take(&mut self.next_field),
+        );
+        if !function.is_arrow {
+            (self.super_call, self.in_field) = next;
+        }
 
         self.push_function();
         if !function.is_arrow {
@@ -3136,7 +3192,11 @@ impl Compiler {
         if let FunctionBody::Block(body) = &function.body {
             let strict = self.strict;
             self.strict = strict || has_use_strict(body);
-            self.hoist_vars(body);
+            let mut params = Vec::new();
+            for parameter in &function.params {
+                crate::parser::bound(parameter, &mut params);
+            }
+            self.hoist_vars(body, params);
             self.strict = strict;
         }
         let outer_binds = self.binds_arguments;
@@ -3173,6 +3233,7 @@ impl Compiler {
         self.loops = outer_loops;
         self.pending_label = outer_label;
         self.finalizers = outer_finalizers;
+        (self.super_call, self.in_field) = outer_eval;
         self.handler_depth = outer_handler_depth;
         self.env_layers = outer_env_layers;
         self.async_generator = outer_async_generator;
