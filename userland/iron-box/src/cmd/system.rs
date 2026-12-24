@@ -21,7 +21,7 @@ pub fn program(name: &str, env: &[&str]) -> Option<String> {
     if name.contains('/') {
         return Some(String::from(name));
     }
-    let path = lookup_env(env, "PATH").unwrap_or("/bin:/usr/bin");
+    let path = lookup_env(env, "PATH").unwrap_or("/bin:/usr/local/bin");
     path.split(':')
         .map(|d| files::join(if d.is_empty() { "." } else { d }, name))
         .find(|p| {

@@ -490,7 +490,7 @@ pub fn main() -> i32 {
             shell.export(name);
         }
     }
-    for (name, value) in [("PATH", "/bin"), ("HOME", "/root")] {
+    for (name, value) in [("PATH", "/bin:/usr/local/bin"), ("HOME", "/root")] {
         if shell.get(name).is_none() {
             let _ = shell.set(name, value);
             shell.export(name);

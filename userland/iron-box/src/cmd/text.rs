@@ -102,10 +102,13 @@ pub fn wc(a: &[&str]) -> i32 {
     };
     let mut out = Out::new();
     let mut total = [0u64; 4];
+    // A lone count is printed bare, so `$(wc -l < file)` compares as text.
+    let lone = o.args.len() < 2 && pick.iter().filter(|&&p| p).count() == 1;
+    let width = if lone { 0 } else { 7 };
     let row = |out: &mut Out, n: [u64; 4], name: &str| {
         let cols: Vec<String> = (0..4)
             .filter(|&i| pick[i])
-            .map(|i| format!("{:>7}", n[i]))
+            .map(|i| format!("{:>width$}", n[i]))
             .collect();
         let sep = if name == "-" { "" } else { " " };
         let name = if name == "-" { "" } else { name };

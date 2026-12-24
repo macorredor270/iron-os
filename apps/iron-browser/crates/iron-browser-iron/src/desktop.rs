@@ -64,7 +64,7 @@ fn close_fd(fd: usize) {
 }
 
 const SHELL_ENV: [&str; 5] = [
-    "PATH=/bin",
+    "PATH=/bin:/usr/local/bin",
     "HOME=/root",
     "TERM=xterm-256color",
     "COLORTERM=truecolor",

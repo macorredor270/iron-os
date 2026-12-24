@@ -1428,7 +1428,12 @@ fn start(argument: usize) {
         &abi,
         &launch.image,
         &arg_refs,
-        &["PATH=/bin", "LANG=C.UTF-8", "TERM=vt100", "HOME=/"],
+        &[
+            "PATH=/bin:/usr/local/bin",
+            "LANG=C.UTF-8",
+            "TERM=vt100",
+            "HOME=/root",
+        ],
         &mut seed,
         launch.cwd,
         &Default::default(),
