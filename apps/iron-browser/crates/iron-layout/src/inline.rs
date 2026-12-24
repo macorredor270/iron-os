@@ -35,6 +35,8 @@ pub(super) struct LineBuilder<'a> {
     lead: Vec<Edge>,
     /// `x` and line top of each [`Inline::Static`] met.
     statics: Vec<((NodeId, Option<bool>), i32, i32)>,
+    /// Block-level ones written after words: they go under that line.
+    under: Vec<((NodeId, Option<bool>), usize)>,
     /// The area covered by each positioned inline.
     anchors: Vec<(NodeId, Rect)>,
     /// Inline elements with top or bottom borders still open: where each
@@ -74,6 +76,7 @@ impl<'a> LineBuilder<'a> {
             hi: width,
             lead: Vec::new(),
             statics: Vec::new(),
+            under: Vec::new(),
             anchors: Vec::new(),
             ruled: Vec::new(),
             segments: Vec::new(),
@@ -893,7 +896,22 @@ pub(super) fn layout_inline(
             Inline::Static(node, pseudo) => {
                 let gap = b.pending_space && !b.fragments.is_empty();
                 let x = b.x + if gap { b.gap } else { 0 };
-                b.statics.push(((*node, *pseudo), x, b.y));
+                let block = match pseudo {
+                    Some(after) => ctx
+                        .styles
+                        .pseudo(*node, *after)
+                        .is_some_and(|p| is_block(p.0)),
+                    None => ctx.styles.get(*node).is_some_and(|s| is_block(s)),
+                };
+                if !block {
+                    b.statics.push(((*node, *pseudo), x, b.y));
+                } else {
+                    // As a block it would start a line of its own.
+                    b.statics.push(((*node, *pseudo), 0, b.y));
+                    if !b.fragments.is_empty() {
+                        b.under.push(((*node, *pseudo), b.lines.len()));
+                    }
+                }
             }
             Inline::Float(node, d) => {
                 if depth >= MAX_BLOCK_DEPTH {
@@ -920,6 +938,12 @@ pub(super) fn layout_inline(
         // The last line is closed, so there is nothing left to share it with.
         if let Ok(bx) = b.place_float(bx, origin) {
             floats.push(bx);
+        }
+    }
+    for &(key, line) in &b.under {
+        if let Some(s) = b.statics.iter_mut().find(|s| s.0 == key) {
+            let below = b.lines.get(line).map_or(b.y, |l| l.rect.y + l.rect.h);
+            (s.1, s.2) = (0, below);
         }
     }
     for p in ctx.pending.borrow_mut().iter_mut() {

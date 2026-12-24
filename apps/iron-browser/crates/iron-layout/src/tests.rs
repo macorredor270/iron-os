@@ -1569,3 +1569,64 @@ fn split_paragraphs_add_no_height_to_the_columns() {
     // One line, about 20px, and no margin of the paragraph below the lowest.
     assert!(after.1 - lowest < 30, "{text:?}");
 }
+
+#[test]
+fn a_box_without_offsets_stays_where_it_was_written() {
+    let s = "<style>body{margin:0}div{height:20px}i{position:absolute;width:5px;height:5px;background:red;display:block}\
+             b{position:absolute;width:5px;height:5px;background:red}</style>";
+    // (markup around the box, where it belongs)
+    let cases: [(&str, (i32, i32)); 11] = [
+        ("<p style='margin:0;line-height:30px'>x<i></i></p>", (0, 30)),
+        ("<div></div><span><i></i></span>", (0, 20)),
+        (
+            "<div style='margin-left:30px'><span><i></i></span></div>",
+            (30, 0),
+        ),
+        ("<div></div><i></i>", (0, 20)),
+        (
+            "<div style='margin-left:30px'><div></div><i></i></div>",
+            (30, 20),
+        ),
+        (
+            "<div style='display:flex'><div style='width:50px'></div><div><i></i></div></div>",
+            (50, 0),
+        ),
+        (
+            "<div style='display:grid;grid-template-columns:50px 50px'><div></div><div><i></i></div></div>",
+            (50, 0),
+        ),
+        (
+            "<div></div><div style='line-height:0;font-size:0'><span style='display:inline-block;margin-left:40px'><i></i></span></div>",
+            (40, 20),
+        ),
+        (
+            "<table cellspacing=0 cellpadding=0><tr><td style='width:60px'></td><td><i></i></td></tr></table>",
+            (60, 0),
+        ),
+        (
+            "<div style='float:right;width:100px'><i></i></div>",
+            (300, 0),
+        ),
+        ("<div></div><p style='margin:0'><b></b>x</p>", (0, 20)),
+    ];
+    let mut bad = Vec::new();
+    for (html, want) in cases {
+        let l = run_sans(&alloc::format!("{s}{html}"), 400);
+        let mut found = Vec::new();
+        reds(l.root.as_ref().unwrap(), &mut found);
+        let got = found.first().map(|r| (r.x, r.y));
+        if got != Some(want) {
+            bad.push(alloc::format!("{got:?} not {want:?}: {html}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+fn reds(b: &LayoutBox, out: &mut Vec<Rect>) {
+    if b.style.position == Position::Absolute {
+        out.push(b.margin_box());
+    }
+    for c in &b.children {
+        reds(c, out);
+    }
+}
