@@ -4,6 +4,7 @@
 //! provide a [`Loader`] (files and, where the platform has networking,
 //! HTTP/HTTPS through `iron-net`) and feed terminal bytes to [`KeyDecoder`].
 
+use crate::scrollers::Offsets;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
@@ -1142,6 +1143,8 @@ pub struct Browser {
     /// The element an `#anchor` asked to see; the view, which knows where it
     /// is, takes it.
     pub scroll_node: Option<NodeId>,
+    /// How far the boxes that scroll by themselves are scrolled.
+    pub boxes: Offsets,
     /// History, bookmarks and theme, shared with the other tabs.
     pub places: SharedPlaces,
     /// Links with `target=_blank` ask for a tab instead of being followed.
@@ -1241,6 +1244,7 @@ impl Browser {
             loads: 0,
             scroll_to: None,
             scroll_node: None,
+            boxes: Offsets::new(),
         };
         b.open(classify_input(start), loader, false);
         b
@@ -1384,6 +1388,7 @@ impl Browser {
         self.view.scroll = 0;
         self.scroll_to = None;
         self.scroll_node = None;
+        self.boxes.clear();
         self.load_stylesheets(&mut dom, &url, loader);
         self.leave(loader);
         let (report, js) = scripts::run_live(&mut dom, &url, self.view, loader);
@@ -2362,6 +2367,13 @@ impl Browser {
         self.page_input(Input::Event(node, event, key), loader)
     }
 
+    /// The user scrolled the box of `node`.
+    pub fn scroll_box(&mut self, node: NodeId, to: (i32, i32), loader: &mut dyn Loader) {
+        self.boxes.insert(node.0, to);
+        self.paints += 1;
+        self.page_input(Input::Boxes(&self.boxes.clone(), node), loader);
+    }
+
     fn page_input(&mut self, input: Input<'_>, loader: &mut dyn Loader) -> bool {
         let Some(engine) = self.js.as_mut() else {
             return false;
@@ -2398,6 +2410,10 @@ impl Browser {
             self.push_url(pushed);
         }
         self.scroll_page(asked.scroll);
+        if let Some(boxes) = asked.boxes {
+            self.boxes = boxes;
+            self.paints += 1;
+        }
         if self.js.as_mut().is_some_and(page_dom::take_drawn) {
             self.paints += 1;
         }

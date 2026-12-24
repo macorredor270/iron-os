@@ -5,12 +5,14 @@
 //! Front ends only translate their events into [`Event`]s and copy the
 //! [`Canvas`] returned by [`Gui::frame`] to the screen.
 
+use crate::scrollers;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use iron_dom::NodeId;
+use iron_layout::LayoutBox;
 use iron_layout::{Color, Layout, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
@@ -41,6 +43,8 @@ pub enum Event {
     Context(i32, i32),
     /// Wheel: positive scrolls down, in notches.
     Wheel(i32),
+    /// The wheel turned sideways, or with Shift held: positive goes right.
+    Sideways(i32),
     Resize(i32, i32),
     Shortcut(Shortcut),
 }
@@ -345,11 +349,19 @@ impl Gui {
         };
         self.browser.scroll_node = None;
         // An inline element has no box of its own: its block stands for it.
-        let areas = layout.box_areas();
+        fn find(b: &LayoutBox, node: NodeId) -> Option<Rect> {
+            if b.node == Some(node) {
+                return Some(b.border_box());
+            }
+            b.children.iter().find_map(|c| find(c, node))
+        }
         let mut at = Some(node);
         while let Some(id) = at {
-            if let Some(area) = areas.iter().find(|a| a.0 == id) {
-                self.scroll = area.1.y.clamp(0, self.max_scroll());
+            if let Some(rect) = layout.root.as_ref().and_then(|root| find(root, id)) {
+                self.viewed = None;
+                self.sync_view();
+                let rect = self.reveal(&|b| (b.node == Some(id), false), rect);
+                self.scroll = rect.y.clamp(0, self.max_scroll());
                 break;
             }
             at = self.browser.parent_of(id);
@@ -369,10 +381,18 @@ impl Gui {
             return;
         }
         self.viewed = Some(self.scroll);
-        self.view = match &self.layout {
-            Some(layout) if follows => Some(layout.scrolled(self.scroll)),
-            _ => None,
-        };
+        self.view = None;
+        if let Some(layout) = &self.layout {
+            if !self.browser.boxes.is_empty() {
+                let mut moved = layout.clone();
+                scrollers::apply(&mut moved, &mut self.browser.boxes);
+                self.view = Some(moved);
+            }
+            if follows {
+                let from = self.view.as_ref().unwrap_or(layout);
+                self.view = Some(from.scrolled(self.scroll));
+            }
+        }
         let Some(view) = self.view.as_ref().or(self.layout.as_ref()) else {
             return;
         };
@@ -402,6 +422,111 @@ impl Gui {
                 Some(LinkArea { rect, href, node })
             })
             .collect();
+        // A thin thumb on each box that holds more than it shows.
+        // shortcut: it cannot be dragged, only the wheel moves a box.
+        let thumb = |len: i32, max: i32, at: i32| {
+            let size = (len as i64 * len as i64 / (len + max) as i64).max(16) as i32;
+            let size = size.min(len);
+            (((len - size) as i64 * at as i64 / max as i64) as i32, size)
+        };
+        for b in scrollers::all(view, &self.browser.boxes) {
+            let Rect { x, y, w, h } = b.shown;
+            if w < 8 || h < 8 {
+                continue;
+            }
+            let color = Color {
+                a: 160,
+                ..Color::rgb(0x80, 0x80, 0x88)
+            };
+            let mut bar = |rect| self.items.push(DisplayItem::Rect { rect, color });
+            if b.max.1 > 0 {
+                let (from, size) = thumb(h, b.max.1, b.at.1);
+                bar(Rect {
+                    x: x + w - 4,
+                    y: y + from,
+                    w: 3,
+                    h: size,
+                });
+            }
+            if b.max.0 > 0 {
+                let (from, size) = thumb(w, b.max.0, b.at.0);
+                bar(Rect {
+                    x: x + from,
+                    y: y + h - 4,
+                    w: size,
+                    h: 3,
+                });
+            }
+        }
+    }
+
+    /// Moves the innermost box under the pointer that can still go that way;
+    /// `false` leaves the step to the page.
+    fn wheel_box(&mut self, dx: i32, dy: i32, loader: &mut dyn Loader) -> bool {
+        let (x, y) = self.mouse;
+        if y < TOP {
+            return false;
+        }
+        let (x, y) = self.to_page(x, y);
+        let Some(view) = self.view() else {
+            return false;
+        };
+        let room = |at: i32, max: i32, step: i32| step > 0 && at < max || step < 0 && at > 0;
+        let found = scrollers::all(view, &self.browser.boxes)
+            .into_iter()
+            .find(|b| {
+                contains(b.shown, x, y) && (room(b.at.0, b.max.0, dx) || room(b.at.1, b.max.1, dy))
+            });
+        let Some(b) = found else {
+            return false;
+        };
+        let to = (
+            (b.at.0 + dx).clamp(0, b.max.0),
+            (b.at.1 + dy).clamp(0, b.max.1),
+        );
+        self.browser.scroll_box(b.node, to, loader);
+        true
+    }
+
+    /// Scrolls the boxes around what `hit` picks until `target`, where it is
+    /// now, shows, and returns where it is then.
+    fn reveal(&mut self, hit: &dyn Fn(&LayoutBox) -> (bool, bool), target: Rect) -> Rect {
+        let Some(view) = self.view() else {
+            return target;
+        };
+        let mut at = target;
+        for b in scrollers::around(view, &self.browser.boxes, hit).unwrap_or_default() {
+            let step = |from: i32, size: i32, start: i32, len: i32, now: i32, max: i32| {
+                if from >= start && from + size <= start + len {
+                    0
+                } else {
+                    (now + from - start - len / 3).clamp(0, max) - now
+                }
+            };
+            let dx = step(at.x, at.w, b.pad.x, b.pad.w, b.at.0, b.max.0);
+            let dy = step(at.y, at.h, b.pad.y, b.pad.h, b.at.1, b.max.1);
+            if (dx, dy) != (0, 0) {
+                self.browser
+                    .boxes
+                    .insert(b.node.0, (b.at.0 + dx, b.at.1 + dy));
+                self.viewed = None;
+                (at.x, at.y) = (at.x - dx, at.y - dy);
+            }
+        }
+        self.sync_view();
+        at
+    }
+
+    /// `rect` cut to what the boxes around it let see.
+    fn shown(&self, rect: Rect) -> Option<Rect> {
+        let Some(view) = self.view() else {
+            return Some(rect);
+        };
+        let boxes = scrollers::around(view, &self.browser.boxes, &text_at(rect));
+        let Some(clip) = boxes.and_then(|b| b.first().map(|b| b.shown)) else {
+            return Some(rect);
+        };
+        contains(clip, rect.x, rect.y + rect.h / 2).then_some(rect)
     }
 
     /// The topmost element under a point of the window.
@@ -842,7 +967,8 @@ impl Gui {
         } else {
             (find.at as isize + step).rem_euclid(count) as usize
         };
-        if let Some(found) = matches.get(at) {
+        if let Some(&found) = matches.get(at) {
+            let found = self.reveal(&text_at(found), found);
             let seen = self.scroll..self.scroll + self.view_height() - found.h;
             if !seen.contains(&found.y) {
                 self.scroll = (found.y - self.view_height() / 3).clamp(0, self.max_scroll());
@@ -1144,6 +1270,10 @@ impl Gui {
                 self.moved();
             }
             Event::Release => self.drag = None,
+            Event::Sideways(n) => {
+                let step = n * WHEEL_STEP * 100 / self.zoom;
+                self.wheel_box(step, 0, loader);
+            }
             Event::Wheel(n) => {
                 self.menu = None;
                 if (0..TABS_HEIGHT).contains(&self.mouse.1) {
@@ -1151,7 +1281,10 @@ impl Gui {
                     let to = (self.active as i32 + n.signum()).clamp(0, last);
                     self.switch(to as usize, loader);
                 } else {
-                    self.scroll_by(n * WHEEL_STEP * 100 / self.zoom);
+                    let step = n * WHEEL_STEP * 100 / self.zoom;
+                    if !self.wheel_box(0, step, loader) {
+                        self.scroll_by(step);
+                    }
                 }
             }
             Event::Click(x, y) => self.click(x, y, loader),
@@ -1319,7 +1452,9 @@ impl Gui {
         if let Some(find) = &self.find {
             for (i, rect) in self.matches(&find.query).into_iter().enumerate() {
                 let a = if i == find.at { 150 } else { 60 };
-                shade(canvas, rect, chrome::ACCENT, a);
+                if let Some(rect) = self.shown(rect) {
+                    shade(canvas, rect, chrome::ACCENT, a);
+                }
             }
         }
         if let Some(link) = self.focus.and_then(|i| self.links.get(i)) {
@@ -1560,6 +1695,15 @@ pub fn to_xrgb(canvas: &Canvas, out: &mut [u32], stride: usize) {
     }
 }
 
+/// Picks the box with the line of text where `rect` begins.
+fn text_at(rect: Rect) -> impl Fn(&LayoutBox) -> (bool, bool) {
+    move |b| {
+        let mut fragments = b.lines.iter().flat_map(|l| &l.fragments);
+        let here = fragments.any(|f| contains(f.rect, rect.x, rect.y + rect.h / 2));
+        (false, here)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,6 +1723,32 @@ mod tests {
         fn fetch(&mut self, _: &str, _: Option<&crate::browser::Post>) -> Result<Fetched, String> {
             Err(String::from("sin red"))
         }
+    }
+
+    #[test]
+    fn a_box_that_scrolls_takes_the_wheel_before_the_page() {
+        struct Boxed;
+        impl Loader for Boxed {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                let page = "<body style='margin:0'><div style='height:100px;overflow:auto'>                     <div style='height:300px'>dentro</div><p id=fin>aguja</p></div>                     <div style='height:2000px'></div>                     <script>var d=document.querySelector('div');                     d.addEventListener('scroll',function(){document.title=                     d.scrollTop+' '+(d.scrollHeight>300)});</script>";
+                Ok(page.into())
+            }
+        }
+        let mut files = Boxed;
+        let mut gui = Gui::new(800, 600, "/caja.html", &mut files);
+        let at = |gui: &Gui| gui.browser.boxes.values().next().map_or(0, |b| b.1);
+        gui.handle(Event::Move(50, TOP + 30), &mut files);
+        gui.handle(Event::Wheel(1), &mut files);
+        gui.tick(&mut files);
+        assert!(at(&gui) > 0 && gui.scroll == 0);
+        for _ in 0..20 {
+            gui.handle(Event::Wheel(1), &mut files);
+            gui.tick(&mut files);
+        }
+        // At its end the box lets the page go on.
+        assert!(gui.scroll > 0);
+        let title = gui.browser.page.title.clone();
+        assert!(title.ends_with("true"), "{title}");
     }
 
     #[test]

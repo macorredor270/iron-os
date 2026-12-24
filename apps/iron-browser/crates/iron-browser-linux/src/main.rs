@@ -860,6 +860,8 @@ fn run_window(target: &str) -> ExitCode {
                 x11::XEvent::Release(_) => None,
                 x11::XEvent::Button(4, _, _) => Some(Event::Wheel(-1)),
                 x11::XEvent::Button(5, _, _) => Some(Event::Wheel(1)),
+                x11::XEvent::Button(6, _, _) => Some(Event::Sideways(-1)),
+                x11::XEvent::Button(7, _, _) => Some(Event::Sideways(1)),
                 x11::XEvent::Button(8, _, _) => Some(Event::Key(browser::Key::Backspace)),
                 x11::XEvent::Button(..) => None,
                 x11::XEvent::Key(sym, state) => shortcut_of(sym, state)
