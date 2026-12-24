@@ -340,6 +340,10 @@ pub struct ComputedStyle {
     pub object_fit: ObjectFit,
     /// `box-shadow`, topmost first; `None` when there is none.
     pub shadows: Option<Rc<Vec<BoxShadow>>>,
+    /// A ring outside the border box that takes no room, and its distance
+    /// from it.
+    pub outline: BorderSide,
+    pub outline_offset: i32,
     /// `min-width`, `min-height`; `auto` when unset.
     pub min_size: [Length; 2],
     /// `max-width`, `max-height`; `auto` means `none`.
@@ -387,9 +391,9 @@ pub struct ComputedStyle {
     pub transition: Timing,
     /// `transform: translate()`; percentages are of the box itself.
     pub translate: [Length; 2],
-    /// A transform is set, even one that moves nothing: it makes a stacking
-    /// context.
-    pub transformed: bool,
+    /// A transform, even one that moves nothing, or `isolation: isolate`:
+    /// each makes a stacking context.
+    pub stacks: bool,
     /// `transform: scale()` in thousandths.
     pub scale: [i32; 2],
     /// `display: grid`: children are placed in the columns below.
@@ -517,6 +521,8 @@ impl ComputedStyle {
         height: Length::Auto,
         object_fit: ObjectFit::Fill,
         shadows: None,
+        outline: BORDER_NONE,
+        outline_offset: 0,
         min_size: [Length::Auto; 2],
         max_size: [Length::Auto; 2],
         aspect_ratio: None,
@@ -541,7 +547,7 @@ impl ComputedStyle {
         animation: Timing::NONE,
         transition: Timing::NONE,
         translate: [Length::Px(0); 2],
-        transformed: false,
+        stacks: false,
         scale: [1000; 2],
         grid_container: false,
         grid_template: None,
