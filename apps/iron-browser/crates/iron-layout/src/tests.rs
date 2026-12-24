@@ -480,6 +480,16 @@ fn a_float_is_measured_once_for_each_trial_width() {
     assert_eq!(body(&l).children[0].children[0].content.w, 10);
 }
 
+#[test]
+fn a_box_aligned_to_the_middle_straddles_the_baseline() {
+    let l = run(
+        "<body style=margin:0><div><i style=display:inline-block;width:10px;height:40px;\
+         vertical-align:middle></i></div></body>",
+        100,
+    );
+    assert_eq!(body(&l).children[0].content.h, 40);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }

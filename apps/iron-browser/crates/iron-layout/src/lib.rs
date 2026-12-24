@@ -168,6 +168,8 @@ pub struct TextStyle {
     pub owner: u32,
     /// How far `position: relative` inlines move it from its place in the line.
     pub shift: [i32; 2],
+    /// `vertical-align: middle`, for the box or image carrying this style.
+    pub middle: bool,
 }
 
 impl TextStyle {
