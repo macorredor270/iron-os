@@ -450,6 +450,17 @@ fn a_row_measured_for_its_height_shrinks_its_items() {
     assert_eq!(body(&l).children[0].content.h, 60);
 }
 
+#[test]
+fn a_measured_box_holds_the_floats_of_its_children() {
+    let l = run(
+        "<body style=margin:0><div style=display:flex;flex-direction:column>\
+         <div style=overflow:hidden><div><div style=float:left;width:10px;height:50px></div>\
+         </div></div></div></body>",
+        100,
+    );
+    assert_eq!(body(&l).children[0].content.h, 50);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
