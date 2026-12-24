@@ -1166,6 +1166,13 @@ impl Heap {
                     for value in &fields.props.values {
                         push(&mut work, value);
                     }
+                    if !self.symbols.is_empty() {
+                        for (name, ..) in fields.props.iter() {
+                            if name.starts_with("@@") {
+                                work.extend(self.symbols.get(&**name));
+                            }
+                        }
+                    }
                     // Accessors are values too: a getter left unmarked
                     // would be freed and its slot reused, so reading the
                     // property later would call whatever object took it.
@@ -1270,6 +1277,7 @@ impl Heap {
 
         // A freed id is given to another object.
         self.handles.retain(|id, _| marks[*id as usize]);
+        self.symbols.retain(|_, id| marks[*id as usize]);
 
         let mut collected = 0;
         for (index, slot) in self.objects.iter_mut().enumerate() {
@@ -1608,7 +1616,7 @@ impl Heap {
         }
         let mut next = fields.prototype;
         for &(proto, shape) in &added.protos[..usize::from(added.depth)] {
-            let Some(fields) = self.plain(proto).filter(|_| next == Some(proto)) else {
+            let Some(fields) = (next == Some(proto)).then(|| self.plain(proto)).flatten() else {
                 return false;
             };
             if fields.props.id() != shape {

@@ -987,3 +987,16 @@ fn a_long_script_collects_its_garbage() {
         })
     );
 }
+
+#[test]
+fn a_symbol_held_only_as_a_key_survives_a_collection() {
+    let mut engine = Engine::new(Limits::default());
+    engine
+        .eval("var o = {}; (function () { o[Symbol('kept')] = 1 })()")
+        .unwrap();
+    engine.collect();
+    let value = engine
+        .eval("Object.getOwnPropertySymbols(o)[0].description")
+        .map(|value| value.to_js_string(engine.heap()));
+    assert_eq!(value.as_deref(), Ok("kept"));
+}
