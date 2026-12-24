@@ -2380,7 +2380,14 @@ impl Compiler {
     fn call(&mut self, callee: &Expr, args: &[Argument], optional: bool) -> Result<(), JsError> {
         if matches!(callee, Expr::Super) {
             self.chunk.push(Op::SuperCtor);
-            self.argument_list(args)?;
+            // The default constructor hands its rest array straight up, so a
+            // patched array iterator is not run. No source can name `@@args`.
+            match args {
+                [Argument::Spread(all @ Expr::Ident(name))] if name == "@@args" => {
+                    self.expression(all)?;
+                }
+                _ => self.argument_list(args)?,
+            }
             self.chunk.push(Op::SuperCall);
             // Fields exist once `super()` has returned.
             if self.has_fields {
@@ -2497,10 +2504,15 @@ impl Compiler {
     ) -> Result<(), JsError> {
         self.push_prop_key(key)?;
         if let PropKey::Ident(name) | PropKey::Str(name) = key {
+            // A private method is called `#name`, without the key's prefix.
+            let name = match name.strip_prefix("@@") {
+                Some(private) if private.starts_with('#') => private,
+                _ => name.as_str(),
+            };
             self.pending_name = Some(match kind {
                 MethodKind::Get => alloc::format!("get {name}"),
                 MethodKind::Set => alloc::format!("set {name}"),
-                _ => name.clone(),
+                _ => String::from(name),
             });
         }
         self.closure(function)?;

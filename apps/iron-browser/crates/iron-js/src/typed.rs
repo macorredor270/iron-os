@@ -209,6 +209,13 @@ fn typed(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
     }
 }
 
+/// [`typed`] for the methods, which refuse a detached buffer.
+fn attached_view(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
+    let view = typed(engine, this)?;
+    attached(engine, view.buffer)?;
+    Ok(view)
+}
+
 fn prototype(engine: &mut Engine, name: &str) -> Result<ObjId, JsError> {
     if let Value::Object(constructor) = engine.global_value(name)
         && let Value::Object(prototype) = engine.heap().get_property(constructor, "prototype")
@@ -546,6 +553,7 @@ fn view_range(
     if view.kind != Kind::View {
         return Err(type_error("not a DataView"));
     }
+    attached(e, view.buffer)?;
     if at.checked_add(size).is_none_or(|end| end > view.len) {
         return Err(range_error("offset is outside the DataView"));
     }
@@ -594,7 +602,7 @@ accessors!(g0 s0 U8, g2 s2 I8, g3 s3 U16, g4 s4 I16, g5 s5 U32, g6 s6 I32, g7 s7
 
 /// `set(array, offset)`.
 fn set(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let target = typed(e, &this)?;
+    let target = attached_view(e, &this)?;
     let offset = index_of(e, &argument(args, 1))?;
     // Read first: source and target may share bytes.
     let values = crate::stdlib::list_of(e, &argument(args, 0))?;
@@ -620,7 +628,7 @@ fn subarray(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsErro
 }
 
 fn slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let view = typed(e, &this)?;
+    let view = attached_view(e, &this)?;
     let start = bound(e, &argument(args, 0), view.len, 0)?;
     let end = bound(e, &argument(args, 1), view.len, view.len)?;
     let values: Vec<Value> = (start..end).filter_map(|i| view.get(i)).collect();
@@ -628,7 +636,7 @@ fn slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> 
 }
 
 fn fill(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let view = typed(e, &this)?;
+    let view = attached_view(e, &this)?;
     let start = bound(e, &argument(args, 1), view.len, 0)?;
     let end = bound(e, &argument(args, 2), view.len, view.len)?;
     let value = argument(args, 0);
@@ -639,7 +647,7 @@ fn fill(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
 }
 
 fn reverse(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
-    let view = typed(e, &this)?;
+    let view = attached_view(e, &this)?;
     for (index, value) in view.values().iter().rev().enumerate() {
         view.set(index, value, e.heap())?;
     }
@@ -647,7 +655,7 @@ fn reverse(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
 }
 
 fn sort(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let view = typed(e, &this)?;
+    let view = attached_view(e, &this)?;
     let mut values = view.values();
     let compare = argument(args, 0);
     if matches!(compare, Value::Object(_)) {
@@ -678,7 +686,7 @@ fn sort(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
 }
 
 fn map(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let view = typed(e, &this)?;
+    let view = attached_view(e, &this)?;
     let callback = argument(args, 0);
     let mut out = Vec::new();
     for (index, value) in view.values().into_iter().enumerate() {
@@ -689,7 +697,7 @@ fn map(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
 }
 
 fn filter(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let view = typed(e, &this)?;
+    let view = attached_view(e, &this)?;
     let callback = argument(args, 0);
     let mut out = Vec::new();
     for (index, value) in view.values().into_iter().enumerate() {
@@ -739,7 +747,7 @@ pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
 
 /// The array method `SHARED[M]`, on typed arrays only.
 fn shared<const M: usize>(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    if typed(e, &this)?.kind == Kind::View {
+    if attached_view(e, &this)?.kind == Kind::View {
         return Err(type_error("not a typed array"));
     }
     // The original, kept apart because a page may replace the one in `Array`.

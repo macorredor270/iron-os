@@ -812,14 +812,43 @@ fn natives_buffers_and_patched_iteration() {
         buffer.resize(8);
         var grown = view.length, moved = buffer.transfer(2);
         Array.prototype[Symbol.iterator] = function* () { yield 42 };
+        class A { constructor(a) { this.a = a } } class B extends A {}
         var [first] = [1];
         [thrown(() => new Math.max()), grown, view.length, buffer.detached,
-         moved.byteLength, first].join()
+         moved.byteLength, first, new B(7).a].join()
     ";
     let mut engine = iron_js::Engine::new(iron_js::Limits::default());
     let value = engine.eval(code).unwrap();
     assert_eq!(
         value.to_js_string(engine.heap()).to_string(),
-        "TypeError,8,0,true,2,42"
+        "TypeError,8,0,true,2,42,7"
     );
+}
+
+#[test]
+fn appending_in_place_keeps_other_holders() {
+    check(&[(
+        "var g = 'a'; let l = 'b';
+         function f() { let s = 'c'; const kept = s; s += 'd'; s += s;
+             const inner = () => { s += 1 }; inner(); return [kept, s].join() }
+         const k = g, m = l; g += 'x'; l += 'y'; g += g;
+         var h = '\\ud83d'; h += '\\udca9';
+         [k, g, m, l, f(), h.length, h === '\\u{1f4a9}'].join()",
+        "a,axax,b,by,c,cdcd1,2,true",
+    )]);
+}
+
+#[test]
+fn iterator_helpers_and_disposal() {
+    check(&[(
+        "var closed = 0, order = [];
+         var source = { __proto__: Iterator.prototype, i: 0,
+             next() { return { done: false, value: ++this.i } }, return() { closed++; return {} } };
+         var taken = source.map(x => x * 2).filter(x => x > 2).take(2).toArray();
+         var found = source.some(x => true);
+         var stack = new DisposableStack();
+         stack.defer(() => order.push(1)); stack.defer(() => order.push(2)); stack.dispose();
+         [taken, closed, found, order, stack.disposed, [...Iterator.concat([1], [2])]].join()",
+        "4,6,2,true,2,1,true,1,2",
+    )]);
 }

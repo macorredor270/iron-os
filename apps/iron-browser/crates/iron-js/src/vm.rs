@@ -9,6 +9,7 @@
 //! Two limits keep hostile scripts in check: a step budget and a call-depth
 //! limit. Neither can be disabled from JavaScript.
 
+use crate::units::Text;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
@@ -294,7 +295,7 @@ const MAX_DEPTH: usize = 180;
 pub struct Engine {
     pub(crate) heap: Heap,
     /// `let`, `const` and classes at the top level of scripts.
-    lexicals: BTreeMap<Rc<str>, Value>,
+    lexicals: BTreeMap<String, Value>,
     /// Every other global is a property of this object.
     global_object: ObjId,
     /// `this` at the top level of a script and in sloppy functions.
@@ -346,18 +347,18 @@ pub struct Engine {
     /// its DOM here while page scripts run).
     host: Option<Box<dyn Any>>,
     /// Last property read, so "undefined is not a function" can name it.
-    last_prop: Option<Rc<str>>,
+    last_prop: Option<Text>,
     /// Last global read, for "cannot read `x` of undefined" reports.
-    last_global: Option<Rc<str>>,
+    last_global: Option<Text>,
     /// Reads that found nothing, newest last, with the object they were made
     /// on: a page that swallows its error hides which API was missing.
-    missing: VecDeque<(Option<Value>, Rc<str>)>,
+    missing: VecDeque<(Option<Value>, Text)>,
     /// The last exception a `catch` swallowed, for host reports: a page that
     /// fails inside its own `try` ends up reporting a secondary error from the
     /// handler instead.
     last_caught: Option<Value>,
     /// See [`Engine::chars_of`].
-    last_text: Option<(Rc<str>, Rc<[char]>)>,
+    last_text: Option<(Text, Rc<[char]>)>,
 }
 
 impl Engine {
@@ -448,7 +449,7 @@ impl Engine {
             .collect()
     }
 
-    fn push_missing(&mut self, object: Option<Value>, name: Rc<str>) {
+    fn push_missing(&mut self, object: Option<Value>, name: Text) {
         if self.missing.len() >= 8 {
             self.missing.pop_front();
         }
@@ -1191,7 +1192,7 @@ impl Engine {
                 }
                 Op::SetGlobal(index) => {
                     let name = text(&chunk, index)?;
-                    if self.lexicals.get(&name) == Some(&Value::Tdz) {
+                    if self.lexicals.get(&*name) == Some(&Value::Tdz) {
                         return Err(uninitialised(&name));
                     }
                     self.set_global(&name, frame.top())?;
@@ -1199,13 +1200,13 @@ impl Engine {
                 Op::DefineGlobal(index) => self.set_global(&text(&chunk, index)?, frame.top())?,
                 Op::GlobalTdz(index) => {
                     self.lexicals
-                        .entry(text(&chunk, index)?)
+                        .entry(String::from(&*text(&chunk, index)?))
                         .or_insert(Value::Tdz);
                 }
                 Op::DeclareGlobal(index) => {
                     let name = text(&chunk, index)?;
                     let global = self.global_object;
-                    if !self.lexicals.contains_key(&name)
+                    if !self.lexicals.contains_key(&*name)
                         && self.heap.attributes(global, &name).is_none()
                     {
                         self.heap
@@ -1615,6 +1616,11 @@ impl Engine {
                 | Op::Shr
                 | Op::UShr => {
                     let (right, left) = (frame.pop(), frame.pop());
+                    if let Value::Str(old) = &left
+                        && op == Op::Add
+                    {
+                        self.release_target(frame, old, &right);
+                    }
                     let value = self.binary(op, left, right)?;
                     frame.push(value);
                 }
@@ -1779,8 +1785,8 @@ impl Engine {
         }
         let name = match key {
             Value::Str(name) => name.clone(),
-            _ if object.is_nullish() => Rc::from(key.to_property_key(&self.heap)),
-            _ => Rc::from(self.key_of(key)?),
+            _ if object.is_nullish() => Text::from(key.to_property_key(&self.heap)),
+            _ => Text::from(self.key_of(key)?),
         };
         let value = self.get_property(object, &name)?;
         if value == Value::Undefined {
@@ -1828,7 +1834,7 @@ impl Engine {
             Value::Str(text) => {
                 if key == "length" {
                     let count = match &self.last_text {
-                        Some((last, chars)) if Rc::ptr_eq(last, text) => chars.len(),
+                        Some((last, chars)) if Text::ptr_eq(last, text) => chars.len(),
                         _ => units::count(text),
                     };
                     return Ok(Value::Number(count as f64));
@@ -1848,9 +1854,9 @@ impl Engine {
     }
 
     /// The characters of a text. The last one is kept: loops ask for the same.
-    pub(crate) fn chars_of(&mut self, text: &Rc<str>) -> Rc<[char]> {
+    pub(crate) fn chars_of(&mut self, text: &Text) -> Rc<[char]> {
         if let Some((last, chars)) = &self.last_text
-            && Rc::ptr_eq(last, text)
+            && Text::ptr_eq(last, text)
         {
             return chars.clone();
         }
@@ -1861,7 +1867,7 @@ impl Engine {
         chars
     }
 
-    pub(crate) fn char_at(&mut self, text: &Rc<str>, index: usize) -> Option<char> {
+    pub(crate) fn char_at(&mut self, text: &Text, index: usize) -> Option<char> {
         if text.len() <= 64 {
             return units::units(text).nth(index);
         }
@@ -3077,28 +3083,75 @@ impl Engine {
             .to_property_key(&self.heap))
     }
 
+    /// `s += x`: empties `s`, which is about to be overwritten, so that its
+    /// text has one owner left. Only when nothing can throw before the store.
+    fn release_target(&mut self, frame: &Frame, old: &Text, right: &Value) {
+        if !matches!(right, Value::Str(_) | Value::Number(_) | Value::Bool(_)) {
+            return;
+        }
+        let holds = |value: &Value| matches!(value, Value::Str(text) if Text::ptr_eq(text, old));
+        match frame.chunk.code.get(frame.ip) {
+            Some(&Op::SetLocal(slot)) if holds(&frame.env.get(slot)) => {
+                frame.env.set(slot, Value::Undefined);
+            }
+            Some(&Op::SetOuter(hops, slot)) => {
+                if let Some(env) = outer_env(&frame.env, hops)
+                    && holds(&env.get(slot))
+                {
+                    env.set(slot, Value::Undefined);
+                }
+            }
+            Some(&Op::SetGlobal(index)) => {
+                let Ok(name) = text(&frame.chunk, index) else {
+                    return;
+                };
+                if let Some(value) = self.lexicals.get_mut(&*name) {
+                    if holds(value) {
+                        *value = Value::Undefined;
+                    }
+                } else if holds(&self.heap.get_property(self.global_object, &name))
+                    && self.heap.is_writable(self.global_object, &name)
+                {
+                    self.heap
+                        .set_property(self.global_object, &name, Value::Undefined);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn binary(&mut self, op: Op, left: Value, right: Value) -> Result<Value, Unwind> {
         if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
             return Ok(Value::Number(arithmetic(op, *a, *b)));
         }
         let (left, right) = if op == Op::Add {
-            let left = self.to_primitive(&left, Hint::Default)?;
+            // Moved, not copied: the text of `left` must keep a single owner.
+            let left = match left {
+                Value::Object(_) => self.to_primitive(&left, Hint::Default)?,
+                primitive => primitive,
+            };
             let right = self.to_primitive(&right, Hint::Default)?;
             if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
-                // Sized once: growing a long `s += x` would copy it again.
-                let mut joined = match (&left, &right) {
-                    (Value::Str(a), Value::Str(b)) => {
-                        let mut joined = String::with_capacity(a.len() + b.len());
-                        joined.push_str(a);
-                        joined
-                    }
-                    _ => self.text_of(&left)?,
+                // A text with no other owner grows in place (amortised doubling).
+                let mut joined = match left {
+                    Value::Str(a) => a.into_string(match &right {
+                        Value::Str(b) => b.len(),
+                        _ => 0,
+                    }),
+                    other => self.text_of(&other)?,
                 };
+                let seam = joined.len();
                 match &right {
                     Value::Str(text) => joined.push_str(text),
                     _ => joined.push_str(&self.text_of(&right)?),
                 }
-                return Ok(Value::str(&joined));
+                // Two halves of a surrogate pair that meet become one character.
+                if joined.as_bytes().get(seam) == Some(&0xf4)
+                    && let Some(whole) = crate::units::joined(&joined)
+                {
+                    joined = whole;
+                }
+                return Ok(Value::Str(joined.into()));
             }
             (left, right)
         } else {
@@ -3470,7 +3523,7 @@ fn character(c: char) -> Value {
     Value::str(c.encode_utf8(&mut [0; 4]))
 }
 
-fn text(chunk: &Chunk, index: u32) -> Result<Rc<str>, Unwind> {
+fn text(chunk: &Chunk, index: u32) -> Result<Text, Unwind> {
     match chunk.constants.get(index as usize) {
         Some(Constant::Str(text)) => Ok(text.clone()),
         _ => Err(broken("string constant expected")),

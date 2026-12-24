@@ -253,6 +253,14 @@ impl Engine {
                 return Ok(true);
             }
             if let Some(value) = desc.value {
+                if key == "length" && self.heap().is_array(id) {
+                    let length = self.number_of(&value)?;
+                    if !(0.0..=4294967295.0).contains(&length) || length % 1.0 != 0.0 {
+                        return Err(
+                            crate::JsError::new("RangeError: Invalid array length", 0, 0).into(),
+                        );
+                    }
+                }
                 self.heap_mut().define(id, key, value, attr);
             } else if !exists || was_accessor {
                 self.heap_mut().define(id, key, Value::Undefined, attr);
