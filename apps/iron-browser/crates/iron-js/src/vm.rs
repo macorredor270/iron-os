@@ -1067,6 +1067,10 @@ impl Engine {
         }
         if let Value::Object(source) = &value
             && let Value::Number(state) = self.heap.get_property(*source, "$state")
+            // A promise given a `then` of its own is waited for through it.
+            && self
+                .get_property(&value, "then")
+                .is_ok_and(|then| then == self.heap.get_property(Proto::Promise.id(), "$then"))
         {
             let settled = self.heap.get_property(*source, "$value");
             if state == 1.0 {

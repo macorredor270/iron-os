@@ -303,3 +303,17 @@ fn iterator_helpers_see_a_primitive_this() {
     let out = text("try { Iterator.prototype.every.call(1, Boolean); 'ran' } catch (e) { e.name }");
     assert_eq!(out, "TypeError");
 }
+
+#[test]
+fn then_follows_species_and_replaced_then() {
+    let out = run_jobs(
+        "var out=[]; class P extends Promise {}
+        var q = P.resolve(1).then(function (v) { return v + 1 });
+        q.then(function (v) { out.push(q instanceof P, v, Promise.prototype.then.length) });
+        var t = Promise.resolve(); t.then = function (r) { r('own') };
+        new Promise(function (r) { r(t) }).then(function (v) { out.push(v) });
+        var p = Promise.resolve(); p.constructor = null;
+        try { p.then() } catch (e) { out.push(e.name) }",
+    );
+    assert_eq!(out, "TypeError,own,true,2,2");
+}

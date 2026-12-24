@@ -454,10 +454,8 @@ fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let Some((id, state)) = promise_state(engine, &this) else {
         return fail("TypeError: Promise.prototype.then called on a value that is not a promise");
     };
+    let species = promise_species(engine, &this)?;
     let child = make_promise(engine);
-    if let Some(prototype) = engine.heap().prototype(id) {
-        engine.heap_mut().set_prototype(child, prototype);
-    }
     // Anything but a function counts as missing.
     let [fulfilled, rejected] = [0, 1].map(|index| match argument(args, index) {
         value if is_callable(engine, &value) => value,
@@ -474,7 +472,59 @@ fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     } else {
         engine.queue_microtask(fulfilled, value, Some(child), state, false);
     }
-    Ok(Value::Object(child))
+    let Some(species) = species else {
+        return Ok(Value::Object(child));
+    };
+    // Another constructor's promise follows the outcome of `child`.
+    let executor = engine.heap_mut().alloc_native("", capability_executor);
+    let attr = Attr {
+        writable: false,
+        ..Attr::hidden()
+    };
+    let heap = engine.heap_mut();
+    heap.define(executor, "length", Value::Number(2.0), attr);
+    for name in ["$resolve", "$reject"] {
+        heap.set_hidden_property(executor, name, Value::Undefined);
+    }
+    let made = engine
+        .construct(species, vec![Value::Object(executor)])
+        .map_err(|unwind| engine.js_error(unwind))?;
+    let [resolve, reject] =
+        ["$resolve", "$reject"].map(|name| engine.heap().get_property(executor, name));
+    if !is_callable(engine, &resolve) || !is_callable(engine, &reject) {
+        return fail("TypeError: the promise executor was given no functions");
+    }
+    let unseen = make_promise(engine);
+    register(engine, child, resolve, unseen, reject);
+    Ok(made)
+}
+
+fn capability_executor(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let Value::Object(own) = this else {
+        return fail("TypeError: not a promise executor");
+    };
+    for (index, name) in ["$resolve", "$reject"].into_iter().enumerate() {
+        if engine.heap().get_property(own, name) != Value::Undefined {
+            return fail("TypeError: the executor was already called");
+        }
+        let value = argument(args, index);
+        engine.heap_mut().set_hidden_property(own, name, value);
+    }
+    Ok(Value::Undefined)
+}
+
+/// `SpeciesConstructor(promise, %Promise%)`; `None` for %Promise% itself.
+fn promise_species(engine: &mut Engine, promise: &Value) -> Result<Option<Value>, JsError> {
+    let original = engine.heap().get_property(Proto::Promise.id(), "$Promise");
+    let constructor = engine.read(promise, "constructor")?;
+    if constructor == Value::Undefined || constructor == original {
+        return Ok(None);
+    }
+    if !engine.is_object(&constructor) {
+        return fail("TypeError: the promise's constructor is not an object");
+    }
+    let species = engine.read(&constructor, "@@species")?;
+    Ok((!species.is_nullish() && species != original).then_some(species))
 }
 
 fn promise_catch(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -919,6 +969,20 @@ pub fn install_stdlib(engine: &mut Engine) {
         &[("reject", promise_reject), ("resolve", promise_resolve)],
     );
     tag(engine, Proto::Promise.id(), "Promise");
+    // Kept apart, to know them after a page replaces the public ones.
+    let heap = engine.heap_mut();
+    let id = Proto::Promise.id();
+    for (kept, name) in [("$then", "then"), ("$Promise", "constructor")] {
+        let value = heap.get_property(id, name);
+        heap.set_hidden_property(id, kept, value);
+    }
+    if let Value::Object(then) = heap.get_property(id, "then") {
+        let attr = Attr {
+            writable: false,
+            ..Attr::hidden()
+        };
+        heap.define(then, "length", Value::Number(2.0), attr);
+    }
     crate::collections::species(engine, "Promise");
 
     let id = engine.heap_mut().alloc_plain();
