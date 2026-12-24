@@ -1396,8 +1396,8 @@ impl Renderer<'_> {
         fill(&mut self.img, polys, &shade, alpha, even_odd);
     }
 
-    /// Draws `e`; `used` is the `<use>` that asked for it.
-    /// Draws `e`, through the `<mask>` it names if any.
+    /// Draws `e`, through the `<mask>` it names if any; `used` is the `<use>`
+    /// that asked for it.
     // shortcut: the mask's region (`x`, `width`...) is not cut to, and
     // `maskContentUnits="objectBoundingBox"` draws `e` unmasked.
     fn element(&mut self, e: &Element, m: Matrix, parent: &Style, used: Option<&Element>) {

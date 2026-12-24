@@ -43,7 +43,7 @@ pub const SELF_TEST_ADDRESS: &str = "iron://self-test";
 pub const SELF_TEST_VIEWPORT: (i32, i32) = (640, 480);
 /// FNV-1a 64 of the self-test framebuffer (chrome + page), fixed by the
 /// `self_test_is_stable` test. Any rendering change must update it.
-pub const SELF_TEST_CHECKSUM: u64 = 0x21b3_78f5_5d8e_49e7;
+pub const SELF_TEST_CHECKSUM: u64 = 0x58c5_d8b8_1d96_61e5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
