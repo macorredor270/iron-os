@@ -783,9 +783,9 @@ impl Compiler {
             source.push_str("'new.target':[()=>new.target],");
         }
         for (set, marker) in [
-            (self.strict, "'@strict':[],"),
-            (self.super_call, "'@super':[],"),
-            (self.in_field, "'@field':[],"),
+            (self.strict, "'@strict':0,"),
+            (self.super_call, "'@super':0,"),
+            (self.in_field, "'@field':0,"),
         ] {
             if set {
                 source.push_str(marker);
@@ -804,7 +804,7 @@ impl Compiler {
             source.push_str(&alloc::format!("'@vars':[()=>[{list}]],"));
         }
         if self.binds_arguments {
-            source.push_str("'@arguments':[],");
+            source.push_str("'@arguments':0,");
         }
         source.push_str("})");
         let context = crate::parser::EvalContext {
@@ -3582,6 +3582,7 @@ impl Compiler {
         chunk.at = function.span.start;
         chunk.allocate_registers();
         chunk.fuse();
+        chunk.simple = !(function.is_generator || function.is_async || uses_arguments);
         Ok(FunctionProto {
             chunk: Rc::new(chunk),
             source: self.source.clone(),

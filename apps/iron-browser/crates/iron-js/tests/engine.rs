@@ -355,3 +355,36 @@ fn temporary_objects_are_reclaimed_between_scripts() {
         other => panic!("keep was collected: {other:?}"),
     }
 }
+
+#[test]
+fn strict_evals_cost_no_more_than_sloppy_ones_and_keep_nothing() {
+    let mut engine = Engine::new(Limits {
+        max_steps: 200_000_000,
+        max_memory: 600_000,
+        ..Limits::default()
+    });
+    engine.eval("1").unwrap();
+    engine.collect();
+    let before = engine.live_objects();
+    // Nothing is collected inside a script: the garbage has to fit.
+    engine
+        .eval("'use strict'; for (var i = 0; i < 65536; i++) eval('({})');")
+        .unwrap();
+    engine.collect();
+    assert!(engine.live_objects() < before + 10);
+}
+
+#[test]
+fn json_tells_the_reviver_its_source_and_follows_the_replacer_rules() {
+    assert_eq!(
+        text(
+            "var seen = []; JSON.parse('{\"a\":1.50,\"b\":[1e1]}', function (k, v, c) {
+               seen.push(c.source); if (k === 'a') this.b = [2]; return v; }); String(seen)"
+        ),
+        "1.50,,,"
+    );
+    assert_eq!(
+        text("JSON.stringify({a: 1, undefined: 2}, [undefined, new String('a')], new Number(1))"),
+        "{\n \"a\": 1\n}"
+    );
+}

@@ -82,7 +82,7 @@ impl ScopeEnv {
     /// [`ScopeEnv::new`] over a released environment.
     pub(crate) fn reuse(&mut self, end: u16, parent: Option<Rc<ScopeEnv>>, tdz: &[u16]) {
         let values = self.values.get_mut();
-        values.resize(end as usize, Value::Undefined);
+        values.resize_with(end as usize, || Value::Undefined);
         for &slot in tdz {
             if let Some(value) = values.get_mut(slot as usize) {
                 *value = Value::Tdz;
@@ -827,7 +827,9 @@ fn native_length(name: &str) -> usize {
         | "WeakRef"
         | "FinalizationRegistry"
         | "BigInt"
-        | "for" => 1,
+        | "for"
+        | "rawJSON"
+        | "isRawJSON" => 1,
         "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt" | "ceil"
         | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround" | "log" | "log10"
         | "log1p" | "log2" | "round" | "sign" | "sin" | "sinh" | "sqrt" | "tan" | "tanh"

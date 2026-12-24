@@ -111,6 +111,8 @@ pub struct Document {
     /// By node, the shadow tree it belongs to and the one it hosts; 0 is the
     /// page. Only known once the shadow trees are in place.
     trees: Vec<(u32, u32)>,
+    /// The custom elements that have been upgraded.
+    defined: Vec<NodeId>,
 }
 
 // Written out for `clone_from`, which the derived `Clone` does not pass on: a
@@ -143,7 +145,8 @@ clone_fields!(Document {
     quirks,
     version,
     shown,
-    trees
+    trees,
+    defined
 });
 
 impl Clone for NodeKind {
@@ -195,7 +198,25 @@ impl Document {
             version: 0,
             shown: 0,
             trees: Vec::new(),
+            defined: Vec::new(),
         }
+    }
+
+    pub fn set_defined(&mut self, id: NodeId) {
+        if let Err(at) = self.defined.binary_search(&id) {
+            self.defined.insert(at, id);
+            self.touched(id);
+        }
+    }
+
+    /// Whether `:defined` holds: a custom element only once upgraded.
+    pub fn is_defined(&self, id: NodeId) -> bool {
+        let custom = self.element(id).is_some_and(|e| {
+            // `iron-` elements are the browser's own widgets.
+            e.namespace == Namespace::Html
+                && (e.tag.contains('-') && !e.tag.starts_with("iron-") || e.attr("is").is_some())
+        });
+        !custom || self.defined.binary_search(&id).is_ok()
     }
 
     /// The shadow tree `id` belongs to; 0 is the page.

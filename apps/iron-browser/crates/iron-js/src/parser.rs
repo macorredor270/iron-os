@@ -1660,9 +1660,10 @@ impl Parser {
                 TokenKind::Keyword(Keyword::Await) => {
                     names.insert(self.interned.of("await"));
                 }
-                // `import.meta` reads a name of the module's own.
+                // `import.meta` and `import()` read names of the module's own.
                 TokenKind::Keyword(Keyword::Import) => {
                     names.insert(self.interned.of("@@meta"));
+                    names.insert(self.interned.of("@@import"));
                 }
                 _ => {}
             }
