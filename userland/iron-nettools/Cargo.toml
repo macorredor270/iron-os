@@ -19,3 +19,7 @@ strip = true
 [dependencies]
 iron-rt = { path = "../iron-rt" }
 iron-net = { path = "../../apps/iron-browser/crates/iron-net" }
+
+# Clippy style lints this crate deliberately does not follow, and why.
+[lints.clippy]
+unnecessary_cast = "allow" # `Timespec` fields are 32 bits wide on i386

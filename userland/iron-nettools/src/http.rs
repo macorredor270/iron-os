@@ -55,7 +55,9 @@ pub fn parse_args(args: &[&str]) -> Result<Opts, Failure> {
             if !inline.is_empty() {
                 return Ok(inline.to_string());
             }
-            it.next().map(|v| v.to_string()).ok_or((2, format!("{a}: falta el valor")))
+            it.next()
+                .map(|v| v.to_string())
+                .ok_or((2, format!("{a}: falta el valor")))
         };
         if let Some(long) = a.strip_prefix("--") {
             match long {
@@ -77,7 +79,9 @@ pub fn parse_args(args: &[&str]) -> Result<Opts, Failure> {
                 "user" => o.user = Some(value("")?),
                 "max-time" => {
                     let v = value("")?;
-                    let seconds: f64 = v.parse().map_err(|_| (2, "--max-time no válido".to_string()))?;
+                    let seconds: f64 = v
+                        .parse()
+                        .map_err(|_| (2, "--max-time no válido".to_string()))?;
                     o.max_time = Some((seconds.max(0.0) * 1000.0) as u64);
                 }
                 _ => return fail(2, format!("opción desconocida {a}")),
@@ -121,8 +125,16 @@ pub fn parse_args(args: &[&str]) -> Result<Opts, Failure> {
 
 /// Accepts `host/path` as `http://host/path`.
 pub fn parse_url(text: &str) -> Result<Url, Failure> {
-    let full = if text.contains("://") { text.to_string() } else { format!("http://{text}") };
-    let scheme = full.split("://").next().unwrap_or_default().to_ascii_lowercase();
+    let full = if text.contains("://") {
+        text.to_string()
+    } else {
+        format!("http://{text}")
+    };
+    let scheme = full
+        .split("://")
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return fail(1, format!("protocolo no admitido: {scheme}"));
     }
@@ -134,25 +146,44 @@ pub fn parse_url(text: &str) -> Result<Url, Failure> {
 
 /// The request as it goes on the wire. `auth` is false after a redirect to
 /// another origin: credentials stay with the server they were given for.
-pub fn request(o: &Opts, url: &Url, method: &str, body: Option<&[u8]>, auth: bool) -> Result<Vec<u8>, Failure> {
+pub fn request(
+    o: &Opts,
+    url: &Url,
+    method: &str,
+    body: Option<&[u8]>,
+    auth: bool,
+) -> Result<Vec<u8>, Failure> {
     let mut headers: Vec<(String, String)> = Vec::from([
         ("Host".to_string(), url.authority()),
-        ("User-Agent".to_string(), o.agent.clone().unwrap_or_else(|| "traer/1.0 (IRON OS)".to_string())),
+        (
+            "User-Agent".to_string(),
+            o.agent
+                .clone()
+                .unwrap_or_else(|| "traer/1.0 (IRON OS)".to_string()),
+        ),
         ("Accept".to_string(), "*/*".to_string()),
         ("Connection".to_string(), "close".to_string()),
     ]);
     if let (Some(user), true) = (&o.user, auth) {
-        headers.push(("Authorization".to_string(), format!("Basic {}", base64_encode(user.as_bytes()))));
+        headers.push((
+            "Authorization".to_string(),
+            format!("Basic {}", base64_encode(user.as_bytes())),
+        ));
     }
     if let Some(body) = body {
-        headers.push(("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()));
+        headers.push((
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        ));
         headers.push(("Content-Length".to_string(), body.len().to_string()));
     }
     for h in &o.headers {
         let Some((name, value)) = h.split_once(':') else {
             return fail(2, format!("cabecera no válida: {h}"));
         };
-        let secret = ["authorization", "cookie"].iter().any(|s| name.eq_ignore_ascii_case(s));
+        let secret = ["authorization", "cookie"]
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s));
         if secret && !auth {
             continue;
         }
@@ -183,7 +214,10 @@ pub struct Head {
 
 impl Head {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -195,7 +229,10 @@ pub struct Response<'a, T: Transport> {
 
 impl<'a, T: Transport> Response<'a, T> {
     pub fn new(io: &'a mut T) -> Self {
-        Self { io, buf: Vec::new() }
+        Self {
+            io,
+            buf: Vec::new(),
+        }
     }
 
     fn more(&mut self) -> Result<usize, Failure> {
@@ -214,7 +251,10 @@ impl<'a, T: Transport> Response<'a, T> {
                 return fail(56, "línea de respuesta demasiado larga");
             }
             if self.more()? == 0 {
-                return fail(if self.buf.is_empty() { 52 } else { 18 }, "respuesta incompleta del servidor");
+                return fail(
+                    if self.buf.is_empty() { 52 } else { 18 },
+                    "respuesta incompleta del servidor",
+                );
             }
         }
     }
@@ -246,12 +286,20 @@ impl<'a, T: Transport> Response<'a, T> {
             }
             // Interim responses (100 Continue) are followed by the real one.
             if status >= 200 {
-                return Ok(Head { status, text, headers });
+                return Ok(Head {
+                    status,
+                    text,
+                    headers,
+                });
             }
         }
     }
 
-    fn copy(&mut self, mut left: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), Failure>) -> Result<(), Failure> {
+    fn copy(
+        &mut self,
+        mut left: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         while left > 0 {
             if self.buf.is_empty() && self.more()? == 0 {
                 return fail(18, "transferencia cortada");
@@ -264,16 +312,25 @@ impl<'a, T: Transport> Response<'a, T> {
         Ok(())
     }
 
-    pub fn body(&mut self, head: &Head, sink: &mut dyn FnMut(&[u8]) -> Result<(), Failure>) -> Result<(), Failure> {
+    pub fn body(
+        &mut self,
+        head: &Head,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         if head.status == 204 || head.status == 304 {
             return Ok(());
         }
-        if head.header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+        if head
+            .header("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
             loop {
                 let line = self.line()?;
                 let size = core::str::from_utf8(&line)
                     .ok()
-                    .and_then(|l| u64::from_str_radix(l.split(';').next().unwrap_or("").trim(), 16).ok())
+                    .and_then(|l| {
+                        u64::from_str_radix(l.split(';').next().unwrap_or("").trim(), 16).ok()
+                    })
                     .ok_or((56, "fragmento no válido".to_string()))?;
                 if size == 0 {
                     return Ok(());
@@ -285,7 +342,9 @@ impl<'a, T: Transport> Response<'a, T> {
             }
         }
         if let Some(length) = head.header("content-length") {
-            let length = length.parse().map_err(|_| (8, "Content-Length no válido".to_string()))?;
+            let length = length
+                .parse()
+                .map_err(|_| (8, "Content-Length no válido".to_string()))?;
             return self.copy(length, sink);
         }
         loop {
@@ -334,18 +393,38 @@ mod tests {
     fn responses() {
         let chunked = "HTTP/1.1 100 C\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
         assert_eq!(fetch(chunked), Ok((200, b"abc".to_vec())));
-        assert_eq!(fetch("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc"), Err(18));
+        assert_eq!(
+            fetch("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc"),
+            Err(18)
+        );
         assert_eq!(fetch("HTTP/1.0 404 No\r\n\r\nx"), Ok((404, b"x".to_vec())));
         assert_eq!(fetch(""), Err(52));
         assert_eq!(fetch("nonsense\r\n\r\n"), Err(8));
-        assert_eq!(fetch("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), Err(56));
+        assert_eq!(
+            fetch("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"),
+            Err(56)
+        );
     }
 
     #[test]
     fn arguments_and_credentials() {
-        let o = parse_args(&["-sSfL", "-ofile", "-H", "Authorization: t", "-u", "a:b", "--max-time", "2", "h/x"]).unwrap();
+        let o = parse_args(&[
+            "-sSfL",
+            "-ofile",
+            "-H",
+            "Authorization: t",
+            "-u",
+            "a:b",
+            "--max-time",
+            "2",
+            "h/x",
+        ])
+        .unwrap();
         assert!(o.silent && o.follow && o.fail);
-        assert_eq!((o.output.as_deref(), o.max_time), (Some("file"), Some(2000)));
+        assert_eq!(
+            (o.output.as_deref(), o.max_time),
+            (Some("file"), Some(2000))
+        );
         let url = parse_url(&o.urls[0]).unwrap();
         let with = String::from_utf8(request(&o, &url, "GET", None, true).unwrap()).unwrap();
         let without = String::from_utf8(request(&o, &url, "GET", None, false).unwrap()).unwrap();

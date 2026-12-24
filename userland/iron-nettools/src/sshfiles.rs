@@ -18,10 +18,14 @@ pub struct SshArgs {
     pub command: String,
 }
 
-pub const SSH_USAGE: &str = "uso: conectar [-p puerto] [-i clave] [-l usuario] [usuario@]host [orden...]";
+pub const SSH_USAGE: &str =
+    "uso: conectar [-p puerto] [-i clave] [-l usuario] [usuario@]host [orden...]";
 
 pub fn parse_ssh_args(args: &[&str]) -> Result<SshArgs, String> {
-    let mut out = SshArgs { port: 22, ..SshArgs::default() };
+    let mut out = SshArgs {
+        port: 22,
+        ..SshArgs::default()
+    };
     let mut it = args.iter();
     while let Some(&a) = it.next() {
         if !out.host.is_empty() {
@@ -48,9 +52,19 @@ pub fn parse_ssh_args(args: &[&str]) -> Result<SshArgs, String> {
         let mut chars = flag.chars();
         let name = chars.next().ok_or(SSH_USAGE)?;
         let inline = chars.as_str();
-        let value = if inline.is_empty() { *it.next().ok_or(SSH_USAGE)? } else { inline };
+        let value = if inline.is_empty() {
+            *it.next().ok_or(SSH_USAGE)?
+        } else {
+            inline
+        };
         match name {
-            'p' => out.port = value.parse().ok().filter(|p| *p != 0).ok_or("puerto no válido")?,
+            'p' => {
+                out.port = value
+                    .parse()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or("puerto no válido")?
+            }
             'i' => out.identity = Some(value.to_string()),
             'l' => out.user = Some(value.to_string()),
             _ => return Err(format!("opción desconocida -{name}\n{SSH_USAGE}")),
@@ -64,7 +78,11 @@ pub fn parse_ssh_args(args: &[&str]) -> Result<SshArgs, String> {
 
 /// The name a server has in `known_hosts`.
 pub fn host_entry(host: &str, port: u16) -> String {
-    if port == 22 { host.to_string() } else { format!("[{host}]:{port}") }
+    if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -118,9 +136,16 @@ pub fn base64_encode(data: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for c in data.chunks(3) {
-        let n = c.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
         for i in 0..4 {
-            s.push(if i <= c.len() { A[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+            s.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
         }
     }
     s
@@ -155,7 +180,10 @@ pub fn parse_private_key(text: &str) -> Result<[u8; 32], &'static str> {
         }
         let public = p.string().ok_or(BAD)?;
         let secret = p.string().ok_or(BAD)?;
-        let seed: [u8; 32] = secret.get(..32).and_then(|s| s.try_into().ok()).ok_or(BAD)?;
+        let seed: [u8; 32] = secret
+            .get(..32)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(BAD)?;
         if ed25519::public_key(&seed)[..] != *public {
             return Err(BAD);
         }
@@ -173,17 +201,37 @@ mod tests {
     #[test]
     fn arguments() {
         let a = parse_ssh_args(&["-p2222", "-i", "k", "ana@h", "ls", "-l"]).unwrap();
-        assert_eq!((a.port, a.command.as_str(), a.host.as_str()), (2222, "ls -l", "h"));
-        assert_eq!((a.user.as_deref(), a.identity.as_deref()), (Some("ana"), Some("k")));
-        for bad in [&[][..], &["-p"], &["-p", "0", "h"], &["-z", "1", "h"], &["-", "h"], &["@h"], &["u@"]] {
+        assert_eq!(
+            (a.port, a.command.as_str(), a.host.as_str()),
+            (2222, "ls -l", "h")
+        );
+        assert_eq!(
+            (a.user.as_deref(), a.identity.as_deref()),
+            (Some("ana"), Some("k"))
+        );
+        for bad in [
+            &[][..],
+            &["-p"],
+            &["-p", "0", "h"],
+            &["-z", "1", "h"],
+            &["-", "h"],
+            &["@h"],
+            &["u@"],
+        ] {
             assert!(parse_ssh_args(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
     fn known_hosts() {
-        let file = format!("# c\n[h]:2222,other ssh-ed25519 {}\nbroken\nh ssh-ed25519 !!\n", base64_encode(b"key1"));
-        assert_eq!(check_known(&file, &host_entry("h", 2222), b"key1"), Known::Match);
+        let file = format!(
+            "# c\n[h]:2222,other ssh-ed25519 {}\nbroken\nh ssh-ed25519 !!\n",
+            base64_encode(b"key1")
+        );
+        assert_eq!(
+            check_known(&file, &host_entry("h", 2222), b"key1"),
+            Known::Match
+        );
         assert_eq!(check_known(&file, "[h]:2222", b"key2"), Known::Changed);
         assert_eq!(check_known(&file, "h", b"key1"), Known::Unknown);
         let revoked = format!("@revoked h t {}", base64_encode(b"k"));
@@ -192,7 +240,10 @@ mod tests {
 
     #[test]
     fn bad_keys() {
-        for text in ["", "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----"] {
+        for text in [
+            "",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----",
+        ] {
             assert!(parse_private_key(text).is_err());
         }
     }

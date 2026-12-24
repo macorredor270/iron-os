@@ -87,7 +87,12 @@ fn random(buf: &mut [u8]) -> bool {
     while done < buf.len() {
         // SAFETY: getrandom writes at most the remaining length of `buf`.
         let r = unsafe {
-            sys::syscall3(nr::GETRANDOM, buf[done..].as_mut_ptr() as usize, buf.len() - done, 0)
+            sys::syscall3(
+                nr::GETRANDOM,
+                buf[done..].as_mut_ptr() as usize,
+                buf.len() - done,
+                0,
+            )
         };
         if r == -(EINTR as isize) {
             continue;
@@ -112,7 +117,11 @@ fn error_text(e: i64) -> String {
 fn wait(fd: usize, events: i16, timeout: Option<u64>) -> Result<bool, i64> {
     let end = timeout.map(|t| millis().saturating_add(t));
     loop {
-        let mut fds = [sys::PollFd { fd: fd as i32, events, revents: 0 }];
+        let mut fds = [sys::PollFd {
+            fd: fd as i32,
+            events,
+            revents: 0,
+        }];
         match sys::ppoll(&mut fds, end.map(|e| e.saturating_sub(millis()))) {
             Ok(n) => return Ok(n > 0),
             Err(EINTR) => {}
@@ -164,7 +173,10 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 }
 
 fn read_text(path: &str) -> String {
-    read_file(path).ok().and_then(|d| String::from_utf8(d).ok()).unwrap_or_default()
+    read_file(path)
+        .ok()
+        .and_then(|d| String::from_utf8(d).ok())
+        .unwrap_or_default()
 }
 
 // --- network ---
@@ -242,7 +254,11 @@ fn sockaddr(ip: IpAddr, port: u16) -> ([u8; 28], usize, usize) {
 fn socket(domain: usize, kind: usize) -> Result<usize, String> {
     // SAFETY: integer-only syscall.
     let fd = unsafe { sys::syscall3(nr::SOCKET, domain, kind, 0) };
-    if fd < 0 { Err(error_text(-fd as i64)) } else { Ok(fd as usize) }
+    if fd < 0 {
+        Err(error_text(-fd as i64))
+    } else {
+        Ok(fd as usize)
+    }
 }
 
 /// Literal address, `/etc/hosts`, then DNS over UDP.
@@ -268,25 +284,49 @@ fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
     let missing = || format!("no se encuentra {host} (DNS)");
     let server = dns::nameserver(&read_text("/etc/resolv.conf")).ok_or("no hay servidor DNS")?;
     let (address, address_len, _) = sockaddr(IpAddr::from(server), 53);
-    let sock = Sock { fd: socket(2, 2)?, deadline: None, stall: None };
+    let sock = Sock {
+        fd: socket(2, 2)?,
+        deadline: None,
+        stall: None,
+    };
     for v6 in [false, true] {
         let mut id = [0u8; 2];
         if !random(&mut id) {
             return Err("no hay aleatoriedad del sistema".to_string());
         }
         let id = u16::from_le_bytes(id);
-        let query = if v6 { dns::query_aaaa(id, host) } else { dns::query(id, host) };
+        let query = if v6 {
+            dns::query_aaaa(id, host)
+        } else {
+            dns::query(id, host)
+        };
         let query = query.ok_or_else(missing)?;
         'tries: for _ in 0..3 {
             // SAFETY: the query and address buffers are live for the call.
             unsafe {
-                sys::syscall6(nr::SENDTO, sock.fd, query.as_ptr() as usize, query.len(), 0, address.as_ptr() as usize, address_len)
+                sys::syscall6(
+                    nr::SENDTO,
+                    sock.fd,
+                    query.as_ptr() as usize,
+                    query.len(),
+                    0,
+                    address.as_ptr() as usize,
+                    address_len,
+                )
             };
             while wait(sock.fd, sys::POLLIN, Some(2000)).map_err(error_text)? {
                 let mut buf = [0u8; 1500];
                 // SAFETY: receives at most `buf.len()` bytes into `buf`.
                 let n = unsafe {
-                    sys::syscall6(nr::RECVFROM, sock.fd, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0)
+                    sys::syscall6(
+                        nr::RECVFROM,
+                        sock.fd,
+                        buf.as_mut_ptr() as usize,
+                        buf.len(),
+                        0,
+                        0,
+                        0,
+                    )
                 };
                 if n < 0 {
                     break;
@@ -314,10 +354,15 @@ fn connect(host: &str, port: u16, deadline: Option<u64>) -> Result<Sock, Failure
                 continue;
             }
         };
-        let sock = Sock { fd, deadline, stall: Some(30_000) };
+        let sock = Sock {
+            fd,
+            deadline,
+            stall: Some(30_000),
+        };
         let _ = sys::fcntl(fd, 4, 0o4000);
         // SAFETY: `address` is a live sockaddr of `len` bytes.
-        let mut r = unsafe { sys::syscall3(nr::CONNECT, fd, address.as_ptr() as usize, len) } as i64;
+        let mut r =
+            unsafe { sys::syscall3(nr::CONNECT, fd, address.as_ptr() as usize, len) } as i64;
         if r == -EINPROGRESS {
             if sock.wait(sys::POLLOUT).is_err() {
                 last = (28, "tiempo de conexión agotado".to_string());
@@ -327,7 +372,15 @@ fn connect(host: &str, port: u16, deadline: Option<u64>) -> Result<Sock, Failure
             let mut size = 4u32;
             // SAFETY: SO_ERROR writes one int and its size.
             unsafe {
-                sys::syscall6(nr::GETSOCKOPT, fd, 1, 4, (&raw mut error) as usize, (&raw mut size) as usize, 0)
+                sys::syscall6(
+                    nr::GETSOCKOPT,
+                    fd,
+                    1,
+                    4,
+                    (&raw mut error) as usize,
+                    (&raw mut size) as usize,
+                    0,
+                )
             };
             r = -(error as i64);
         }
@@ -335,7 +388,13 @@ fn connect(host: &str, port: u16, deadline: Option<u64>) -> Result<Sock, Failure
         if r == 0 {
             return Ok(sock);
         }
-        last = (7, format!("no se puede conectar a {host}:{port}: {}", sys::strerror(-r)));
+        last = (
+            7,
+            format!(
+                "no se puede conectar a {host}:{port}: {}",
+                sys::strerror(-r)
+            ),
+        );
     }
     Err(last)
 }
@@ -373,7 +432,10 @@ fn open_url(url: &Url, roots: &RootStore, deadline: Option<u64>) -> Result<Conn,
     if !random(&mut seed) {
         return Err((35, "no hay aleatoriedad del sistema".to_string()));
     }
-    let now = sys::clock_gettime(0).ok().map(|t| t.sec as i64).filter(|t| *t > 0);
+    let now = sys::clock_gettime(0)
+        .ok()
+        .map(|t| t.sec as i64)
+        .filter(|t| *t > 0);
     let config = Config { roots, now };
     TlsStream::connect(sock, &url.host, &config, &seed, None)
         .map(|s| Conn::Tls(Box::new(s)))
@@ -393,7 +455,10 @@ impl Output {
         let failed = |e| (23, format!("no se puede escribir: {}", sys::strerror(e)));
         let fd = match (self.fd, &self.path) {
             (Some(fd), _) => fd,
-            (None, Some(p)) => sys::openat(-100, p, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC, 0o644).map_err(failed)?,
+            (None, Some(p)) => {
+                sys::openat(-100, p, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC, 0o644)
+                    .map_err(failed)?
+            }
             (None, None) => 1,
         };
         self.fd = Some(fd);
@@ -417,7 +482,11 @@ fn body_of(o: &Opts) -> Result<Option<Vec<u8>>, Failure> {
         match value.strip_prefix('@') {
             None => body.extend_from_slice(value.as_bytes()),
             Some(path) => {
-                let data = if path == "-" { read_all(0) } else { read_file(path) };
+                let data = if path == "-" {
+                    read_all(0)
+                } else {
+                    read_file(path)
+                };
                 let mut data = data.map_err(|e| (26, format!("{path}: {e}")))?;
                 if text {
                     data.retain(|b| !matches!(b, b'\r' | b'\n' | 0));
@@ -435,10 +504,23 @@ fn fetch(o: &Opts, first: &str, roots: &RootStore) -> Result<(), Failure> {
     let mut url = start.clone();
     let mut body = body_of(o)?;
     let mut method = o.method.clone().unwrap_or_else(|| {
-        String::from(if o.head { "HEAD" } else if body.is_some() { "POST" } else { "GET" })
+        String::from(if o.head {
+            "HEAD"
+        } else if body.is_some() {
+            "POST"
+        } else {
+            "GET"
+        })
     });
     let path = if o.remote_name {
-        let file = start.path.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+        let file = start
+            .path
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
         if file.is_empty() || file == "." || file == ".." {
             return Err((23, "la URL no tiene nombre de fichero".to_string()));
         }
@@ -449,7 +531,13 @@ fn fetch(o: &Opts, first: &str, roots: &RootStore) -> Result<(), Failure> {
     let mut out = Output { path, fd: None };
     let result = (|| {
         for _ in 0..=50 {
-            let request = http::request(o, &url, &method, body.as_deref(), url.origin() == start.origin())?;
+            let request = http::request(
+                o,
+                &url,
+                &method,
+                body.as_deref(),
+                url.origin() == start.origin(),
+            )?;
             let mut conn = open_url(&url, roots, deadline)?;
             if o.verbose {
                 for line in String::from_utf8_lossy(&request).lines() {
@@ -474,9 +562,13 @@ fn fetch(o: &Opts, first: &str, roots: &RootStore) -> Result<(), Failure> {
                 && matches!(head.status, 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = head.header("location")
             {
-                let next = url.join(location).ok_or((3, "redirección no válida".to_string()))?;
+                let next = url
+                    .join(location)
+                    .ok_or((3, "redirección no válida".to_string()))?;
                 url = http::parse_url(&format!("{}{}", next.origin(), next.path))?;
-                if (head.status == 303 && method != "HEAD") || (matches!(head.status, 301 | 302) && method == "POST") {
+                if (head.status == 303 && method != "HEAD")
+                    || (matches!(head.status, 301 | 302) && method == "POST")
+                {
                     method = String::from("GET");
                     body = None;
                 }
@@ -517,7 +609,11 @@ fn traer(args: &[&str]) -> i32 {
     for url in &o.urls {
         TIMED_OUT.store(false, Ordering::Relaxed);
         if let Err((code, message)) = fetch(&o, url, &roots) {
-            status = if TIMED_OUT.load(Ordering::Relaxed) { 28 } else { code };
+            status = if TIMED_OUT.load(Ordering::Relaxed) {
+                28
+            } else {
+                code
+            };
             if !o.silent || o.show_error {
                 iron_rt::eprintln!("traer: ({status}) {message}");
             }
@@ -564,8 +660,13 @@ fn window_size() -> (u32, u32) {
 
 /// Asks on the terminal, even when stdin is redirected.
 fn prompt(question: &str, secret: bool) -> Result<Vec<u8>, String> {
-    let fd = sys::openat(-100, "/dev/tty", sys::O_RDWR, 0).map_err(|_| "no hay terminal para preguntar")?;
-    let saved = if secret { set_terminal(fd, false) } else { None };
+    let fd = sys::openat(-100, "/dev/tty", sys::O_RDWR, 0)
+        .map_err(|_| "no hay terminal para preguntar")?;
+    let saved = if secret {
+        set_terminal(fd, false)
+    } else {
+        None
+    };
     let mut answer = Vec::new();
     let result = (|| {
         if secret && saved.is_none() {
@@ -610,7 +711,10 @@ fn check_host(path: &str, dir: &str, name: &str, blob: &[u8]) -> Result<(), Stri
     let digest: Vec<u8> = <iron_net::sha2::Sha256 as iron_net::sha2::Hash>::digest(blob);
     let fingerprint = sshfiles::base64_encode(&digest);
     let fingerprint = fingerprint.trim_end_matches('=');
-    let kind = ssh::Reader(blob).string().map(ssh::printable).unwrap_or_default();
+    let kind = ssh::Reader(blob)
+        .string()
+        .map(ssh::printable)
+        .unwrap_or_default();
     match sshfiles::check_known(&file, name, blob) {
         Known::Match => Ok(()),
         Known::Changed => Err(format!(
@@ -627,7 +731,11 @@ fn check_host(path: &str, dir: &str, name: &str, blob: &[u8]) -> Result<(), Stri
             let _ = sys::mkdirat(-100, dir, 0o700);
             let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_APPEND;
             let fd = sys::openat(-100, path, flags, 0o600).map_err(error_text)?;
-            let gap = if file.is_empty() || file.ends_with('\n') { "" } else { "\n" };
+            let gap = if file.is_empty() || file.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
             let line = format!("{gap}{name} {kind} {}\n", sshfiles::base64_encode(blob));
             let written = write_fd(fd, line.as_bytes()).map_err(error_text);
             let _ = sys::close(fd);
@@ -638,7 +746,11 @@ fn check_host(path: &str, dir: &str, name: &str, blob: &[u8]) -> Result<(), Stri
 
 fn conectar(args: &[&str]) -> Result<i32, String> {
     let a: SshArgs = sshfiles::parse_ssh_args(args)?;
-    let user = a.user.as_deref().or_else(|| iron_rt::env("USER")).unwrap_or("root");
+    let user = a
+        .user
+        .as_deref()
+        .or_else(|| iron_rt::env("USER"))
+        .unwrap_or("root");
     let home = iron_rt::env("HOME").unwrap_or("/root");
     let dir = format!("{home}/.ssh");
     let known = format!("{dir}/known_hosts");
@@ -647,7 +759,12 @@ fn conectar(args: &[&str]) -> Result<i32, String> {
     let mut sock = connect(&a.host, a.port, None).map_err(|e| e.1)?;
     sock.stall = Some(120_000);
     let mut check = |blob: &[u8]| check_host(&known, &dir, &name, blob);
-    let mut client = Client::connect(sock, random, &sshfiles::known_types(&listed, &name), &mut check)?;
+    let mut client = Client::connect(
+        sock,
+        random,
+        &sshfiles::known_types(&listed, &name),
+        &mut check,
+    )?;
     // Sessions may stay quiet for as long as they like.
     client.transport().stall = None;
     authenticate(&mut client, &a, user, &dir)?;
@@ -671,10 +788,18 @@ fn conectar(args: &[&str]) -> Result<i32, String> {
     status
 }
 
-fn authenticate(client: &mut Client<Sock>, a: &SshArgs, user: &str, dir: &str) -> Result<(), String> {
+fn authenticate(
+    client: &mut Client<Sock>,
+    a: &SshArgs,
+    user: &str,
+    dir: &str,
+) -> Result<(), String> {
     let mut banner = |text: &str| iron_rt::eprint!("{text}");
     client.request_auth()?;
-    let path = a.identity.clone().unwrap_or_else(|| format!("{dir}/id_ed25519"));
+    let path = a
+        .identity
+        .clone()
+        .unwrap_or_else(|| format!("{dir}/id_ed25519"));
     match read_file(&path) {
         Ok(mut data) => {
             let seed = sshfiles::parse_private_key(&String::from_utf8_lossy(&data));
@@ -720,8 +845,16 @@ fn session(client: &mut Client<Sock>) -> Result<i32, String> {
         let room = client.writable().min(chunk.len());
         let fd = client.transport().fd as i32;
         let mut fds = [
-            sys::PollFd { fd, events: sys::POLLIN, revents: 0 },
-            sys::PollFd { fd: if input && room > 0 { 0 } else { -1 }, events: sys::POLLIN, revents: 0 },
+            sys::PollFd {
+                fd,
+                events: sys::POLLIN,
+                revents: 0,
+            },
+            sys::PollFd {
+                fd: if input && room > 0 { 0 } else { -1 },
+                events: sys::POLLIN,
+                revents: 0,
+            },
         ];
         match sys::ppoll(&mut fds, client.buffered().then_some(0)) {
             Ok(_) => {}

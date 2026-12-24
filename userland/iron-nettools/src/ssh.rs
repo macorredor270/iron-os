@@ -45,7 +45,8 @@ impl<'a> Reader<'a> {
         self.take(1).map(|b| b[0])
     }
     pub fn u32(&mut self) -> Option<u32> {
-        self.take(4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        self.take(4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
     pub fn string(&mut self) -> Option<&'a [u8]> {
         let n = self.u32()?;
@@ -87,12 +88,20 @@ enum Cipher {
     None,
     /// K_2 (payload) then K_1 (length).
     Chacha([u8; 64]),
-    Ctr { aes: Aes, counter: u128, mac: Vec<u8> },
+    Ctr {
+        aes: Aes,
+        counter: u128,
+        mac: Vec<u8>,
+    },
 }
 
 impl Cipher {
     fn block(&self) -> usize {
-        if matches!(self, Cipher::Ctr { .. }) { 16 } else { 8 }
+        if matches!(self, Cipher::Ctr { .. }) {
+            16
+        } else {
+            8
+        }
     }
 }
 
@@ -126,10 +135,19 @@ fn poly_tag(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
 }
 
 /// Frames and protects `payload`.
-fn seal(cipher: &mut Cipher, seq: u32, payload: &[u8], random: fn(&mut [u8]) -> bool) -> Result<Vec<u8>> {
+fn seal(
+    cipher: &mut Cipher,
+    seq: u32,
+    payload: &[u8],
+    random: fn(&mut [u8]) -> bool,
+) -> Result<Vec<u8>> {
     let block = cipher.block();
     // chacha20-poly1305 aligns without the length field.
-    let skip = if matches!(cipher, Cipher::Chacha(_)) { 4 } else { 0 };
+    let skip = if matches!(cipher, Cipher::Chacha(_)) {
+        4
+    } else {
+        0
+    };
     let mut pad = block - (5 + payload.len() - skip) % block;
     if pad < 4 {
         pad += block;
@@ -165,10 +183,19 @@ fn seal(cipher: &mut Cipher, seq: u32, payload: &[u8], random: fn(&mut [u8]) -> 
 
 /// Takes one whole packet's payload off the front of `buf`, if it is there.
 /// `first` caches the decrypted first block of a CTR packet.
-fn open(cipher: &mut Cipher, seq: u32, buf: &mut Vec<u8>, first: &mut Option<[u8; 16]>) -> Result<Option<Vec<u8>>> {
+fn open(
+    cipher: &mut Cipher,
+    seq: u32,
+    buf: &mut Vec<u8>,
+    first: &mut Option<[u8; 16]>,
+) -> Result<Option<Vec<u8>>> {
     let bad_len = || "longitud de paquete SSH no válida".to_string();
     let bad_mac = || "paquete SSH alterado (MAC)".to_string();
-    let head = if matches!(cipher, Cipher::Ctr { .. }) { 16 } else { 4 };
+    let head = if matches!(cipher, Cipher::Ctr { .. }) {
+        16
+    } else {
+        4
+    };
     if buf.len() < head {
         return Ok(None);
     }
@@ -190,7 +217,11 @@ fn open(cipher: &mut Cipher, seq: u32, buf: &mut Vec<u8>, first: &mut Option<[u8
         }
     }
     let n = u32::from_be_bytes(len4) as usize;
-    let aligned = if matches!(cipher, Cipher::Chacha(_)) { n } else { n.wrapping_add(4) };
+    let aligned = if matches!(cipher, Cipher::Chacha(_)) {
+        n
+    } else {
+        n.wrapping_add(4)
+    };
     if !(5..=MAX_PACKET).contains(&n) || aligned % cipher.block() != 0 {
         return Err(bad_len());
     }
@@ -256,14 +287,25 @@ fn verify_host(alg: &str, blob: &[u8], sig: &[u8], h: &[u8]) -> Option<bool> {
             let s = rs.string()?;
             kind == alg.as_bytes()
                 && curve == b"nistp256"
-                && ec::verify(ec::Curve::P256, point, &Sha256::digest(h), &r[strip(r)..], &s[strip(s)..])
+                && ec::verify(
+                    ec::Curve::P256,
+                    point,
+                    &Sha256::digest(h),
+                    &r[strip(r)..],
+                    &s[strip(s)..],
+                )
         }
         "rsa-sha2-256" => {
             let e = key.string()?;
             let n = key.string()?;
             let strip = |v: &[u8]| v[v.iter().position(|b| *b != 0).unwrap_or(v.len())..].to_vec();
-            let public = PublicKey { n: strip(n), e: strip(e) };
-            kind == b"ssh-rsa" && public.n.len() >= 256 && public.verify_pkcs1(HashAlg::Sha256, h, body)
+            let public = PublicKey {
+                n: strip(n),
+                e: strip(e),
+            };
+            kind == b"ssh-rsa"
+                && public.n.len() >= 256
+                && public.verify_pkcs1(HashAlg::Sha256, h, body)
         }
         _ => false,
     })
@@ -274,7 +316,12 @@ fn choose<'a>(ours: &[&'a str], theirs: &[u8]) -> Result<&'a str> {
     ours.iter()
         .find(|o| theirs.split(|b| *b == b',').any(|t| t == o.as_bytes()))
         .copied()
-        .ok_or_else(|| format!("sin algoritmo común con el servidor ({})", printable(theirs)))
+        .ok_or_else(|| {
+            format!(
+                "sin algoritmo común con el servidor ({})",
+                printable(theirs)
+            )
+        })
 }
 
 /// Decides whether to trust the server key (`known_hosts`).
@@ -435,7 +482,11 @@ impl<T: Transport> Client<T> {
 
     /// A message of the key exchange; strict mode tolerates nothing else.
     fn kex_message(&mut self, kind: u8, initial: bool) -> Result<Vec<u8>> {
-        let p = if initial && self.strict { self.packet()? } else { self.message()? };
+        let p = if initial && self.strict {
+            self.packet()?
+        } else {
+            self.message()?
+        };
         if p.first() != Some(&kind) {
             return Err("mensaje inesperado durante el intercambio de claves".to_string());
         }
@@ -449,7 +500,11 @@ impl<T: Transport> Client<T> {
         // Known key types first, so a server with several keys shows one we can compare.
         let mut keys = HOST_KEYS;
         keys.sort_by_key(|alg| {
-            let kind = if *alg == "rsa-sha2-256" { "ssh-rsa" } else { alg };
+            let kind = if *alg == "rsa-sha2-256" {
+                "ssh-rsa"
+            } else {
+                alg
+            };
             !self.known_types.iter().any(|k| k == kind)
         });
         let mut cookie = [0u8; 16];
@@ -458,8 +513,23 @@ impl<T: Transport> Client<T> {
         }
         let mut ours = Vec::from([20u8]);
         ours.extend_from_slice(&cookie);
-        let kex_list = if initial { format!("{KEX},kex-strict-c-v00@openssh.com") } else { KEX.to_string() };
-        for list in [&kex_list, &keys.join(","), CIPHERS, CIPHERS, MACS, MACS, "none", "none", "", ""] {
+        let kex_list = if initial {
+            format!("{KEX},kex-strict-c-v00@openssh.com")
+        } else {
+            KEX.to_string()
+        };
+        for list in [
+            &kex_list,
+            &keys.join(","),
+            CIPHERS,
+            CIPHERS,
+            MACS,
+            MACS,
+            "none",
+            "none",
+            "",
+            "",
+        ] {
             put(&mut ours, list.as_bytes());
         }
         ours.extend_from_slice(&[0; 5]);
@@ -493,7 +563,9 @@ impl<T: Transport> Client<T> {
         }
         let guessed = r.u8().ok_or_else(short)? != 0;
         if initial {
-            self.strict = lists[0].split(|b| *b == b',').any(|k| k == b"kex-strict-s-v00@openssh.com");
+            self.strict = lists[0]
+                .split(|b| *b == b',')
+                .any(|k| k == b"kex-strict-s-v00@openssh.com");
             if self.strict && self.rx_seq != 1 {
                 return Err("intercambio de claves estricto violado".to_string());
             }
@@ -511,7 +583,8 @@ impl<T: Transport> Client<T> {
         }
         let first_of = |l: &[u8]| l.split(|b| *b == b',').next().map(<[u8]>::to_vec);
         if guessed
-            && (first_of(lists[0]) != Some(kex_alg.into()) || first_of(lists[1]) != Some(host_alg.into()))
+            && (first_of(lists[0]) != Some(kex_alg.into())
+                || first_of(lists[1]) != Some(host_alg.into()))
         {
             self.packet()?;
         }
@@ -527,7 +600,10 @@ impl<T: Transport> Client<T> {
         let reply = self.kex_message(31, initial)?;
         let mut r = Reader(&reply[1..]);
         let blob = r.string().ok_or_else(short)?;
-        let server: [u8; 32] = r.string().and_then(|s| s.try_into().ok()).ok_or_else(short)?;
+        let server: [u8; 32] = r
+            .string()
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(short)?;
         let sig = r.string().ok_or_else(short)?;
         let mut shared = x25519::x25519(&secret, &server);
         secret.fill(0);
@@ -539,7 +615,15 @@ impl<T: Transport> Client<T> {
         mpint(&mut k, &shared);
         shared.fill(0);
         let mut t = Vec::new();
-        for part in [self.version_client(), self.version.as_bytes(), &ours, &theirs, blob, &public, &server] {
+        for part in [
+            self.version_client(),
+            self.version.as_bytes(),
+            &ours,
+            &theirs,
+            blob,
+            &public,
+            &server,
+        ] {
             put(&mut t, part);
         }
         t.extend_from_slice(&k);
@@ -648,7 +732,12 @@ impl<T: Transport> Client<T> {
         m
     }
 
-    pub fn auth_password(&mut self, user: &str, password: &[u8], banner: &mut dyn FnMut(&str)) -> Result<bool> {
+    pub fn auth_password(
+        &mut self,
+        user: &str,
+        password: &[u8],
+        banner: &mut dyn FnMut(&str),
+    ) -> Result<bool> {
         let mut m = Self::userauth(user, b"password");
         m.push(0);
         put(&mut m, password);
@@ -659,7 +748,12 @@ impl<T: Transport> Client<T> {
         self.auth_reply(banner)
     }
 
-    pub fn auth_key(&mut self, user: &str, seed: &[u8; 32], banner: &mut dyn FnMut(&str)) -> Result<bool> {
+    pub fn auth_key(
+        &mut self,
+        user: &str,
+        seed: &[u8; 32],
+        banner: &mut dyn FnMut(&str),
+    ) -> Result<bool> {
         let mut blob = Vec::new();
         put(&mut blob, b"ssh-ed25519");
         put(&mut blob, &ed25519::public_key(seed));
@@ -693,7 +787,7 @@ impl<T: Transport> Client<T> {
             match m[0] {
                 99 => return Ok(()),
                 100 => return Err("el servidor rechazó la petición".to_string()),
-                80 | 93 => {
+                20 | 80 | 93 => {
                     self.dispatch(m)?;
                 }
                 _ => return Err("respuesta de canal inesperada".to_string()),
@@ -790,19 +884,16 @@ impl<T: Transport> Client<T> {
         }
         let m = match self.pending.pop_front() {
             Some(m) => m,
-            None => {
-                let p = match self.try_packet()? {
-                    Some(p) => p,
-                    None => {
-                        self.fill()?;
-                        match self.try_packet()? {
-                            Some(p) => p,
-                            None => return Ok(Event::Idle),
-                        }
+            None => match self.try_packet()? {
+                Some(p) => p,
+                None => {
+                    self.fill()?;
+                    match self.try_packet()? {
+                        Some(p) => p,
+                        None => return Ok(Event::Idle),
                     }
-                };
-                p
-            }
+                }
+            },
         };
         self.dispatch(m)
     }
@@ -836,7 +927,9 @@ impl<T: Transport> Client<T> {
             }
             93 => {
                 r.u32().ok_or_else(short)?;
-                self.remote_window = self.remote_window.saturating_add(r.u32().ok_or_else(short)?);
+                self.remote_window = self
+                    .remote_window
+                    .saturating_add(r.u32().ok_or_else(short)?);
                 Event::Idle
             }
             kind @ (94 | 95) => {
@@ -851,7 +944,11 @@ impl<T: Transport> Client<T> {
                     self.consumed = 0;
                     self.send(&a)?;
                 }
-                if stderr { Event::Stderr(data) } else { Event::Data(data) }
+                if stderr {
+                    Event::Stderr(data)
+                } else {
+                    Event::Data(data)
+                }
             }
             96 => Event::Idle,
             97 => {
@@ -889,7 +986,10 @@ impl<T: Transport> Client<T> {
 
 fn disconnected(m: &[u8]) -> String {
     let mut r = Reader(m.get(5..).unwrap_or_default());
-    format!("el servidor desconectó: {}", printable(r.string().unwrap_or_default()))
+    format!(
+        "el servidor desconectó: {}",
+        printable(r.string().unwrap_or_default())
+    )
 }
 
 #[cfg(test)]
@@ -904,7 +1004,11 @@ mod tests {
     fn pair(chacha: bool) -> (Cipher, Cipher) {
         let make = || match chacha {
             true => Cipher::Chacha([7; 64]),
-            false => Cipher::Ctr { aes: Aes::new(&[1; 16]), counter: u128::MAX, mac: [2; 32].into() },
+            false => Cipher::Ctr {
+                aes: Aes::new(&[1; 16]),
+                counter: u128::MAX,
+                mac: [2; 32].into(),
+            },
         };
         (make(), make())
     }
@@ -919,7 +1023,10 @@ mod tests {
                 let mut buf = wire[..wire.len() - 1].to_vec();
                 assert_eq!(open(&mut rx, seq, &mut buf, &mut first), Ok(None));
                 buf.push(wire[wire.len() - 1]);
-                assert_eq!(open(&mut rx, seq, &mut buf, &mut first).unwrap().unwrap(), b"hola mundo");
+                assert_eq!(
+                    open(&mut rx, seq, &mut buf, &mut first).unwrap().unwrap(),
+                    b"hola mundo"
+                );
             }
             let mut wire = seal(&mut tx, 3, b"x", zeros).unwrap();
             *wire.last_mut().unwrap() ^= 1;

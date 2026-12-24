@@ -7,7 +7,12 @@ use crate::x25519::{Fe, add, carry, cswap, invert, load, mul, square, store, sub
 const ZERO: Fe = [0; 5];
 const ONE: Fe = [1, 0, 0, 0, 0];
 /// The group order, little-endian limbs.
-const L: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000];
+const L: [u64; 4] = [
+    0x5812631a5cf5d3ed,
+    0x14def9dea2f79cd6,
+    0,
+    0x1000000000000000,
+];
 
 /// Extended coordinates (X:Y:Z:T).
 #[derive(Clone, Copy)]
