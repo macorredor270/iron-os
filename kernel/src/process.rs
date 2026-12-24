@@ -85,6 +85,8 @@ pub trait Platform: Sync {
     fn initramfs(&self) -> &'static [u8] {
         &[]
     }
+    /// Called once, when nothing reads `initramfs` any more.
+    fn release_initramfs(&self) {}
     /// Usable and free physical memory in bytes, for `sysinfo`.
     fn memory_bytes(&self) -> (u64, u64) {
         (0, 0)
@@ -214,6 +216,7 @@ pub fn init(arch: &'static dyn Platform) {
     vfs::init(clock);
     let extra = arch.initramfs();
     let extra_ok = vfs::unpack_initramfs(extra).is_ok();
+    arch.release_initramfs();
     if let Some(count) = vfs::with(|fs| fs.inode_count()) {
         let mut line = String::new();
         let _ = core::fmt::write(

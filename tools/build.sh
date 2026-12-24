@@ -38,7 +38,7 @@ python3 -I "$ROOT/tools/check-multiboot2.py" "$ELF"
 BYTES="$(stat -c '%s' "$KERNEL")"
 SECTORS=$(( (BYTES + 511) / 512 ))
 # The native loader copies the image to 0x100000 (1 MiB). The kernel window
-# (including NOLOAD BSS) stays below USER_START (0x400000 = 4 MiB).
+# (up to the BSS; the packed programs follow it) stays below USER_START (0x400000 = 4 MiB).
 BSS_END="$(llvm-nm "$ELF" | awk '$3 == "__bss_end" { print $1 }')"
 if [[ -z "$BSS_END" ]]; then
     echo "Cannot find __bss_end in $ELF." >&2

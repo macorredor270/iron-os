@@ -10,7 +10,9 @@ use core::arch::{asm, global_asm};
 use iron_core::linux::{self, StatLayout, Sys};
 use iron_core::process::{self, Abi, Platform, UserRegs};
 
-pub static ARCH_INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.pack"));
+#[unsafe(link_section = ".initramfs")]
+static ARCH_INITRAMFS: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.pack"))
+    .len()] = *include_bytes!(concat!(env!("OUT_DIR"), "/initramfs-arch.pack"));
 
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
@@ -475,7 +477,13 @@ impl Platform for X86_64Platform {
         }
     }
     fn initramfs(&self) -> &'static [u8] {
-        ARCH_INITRAMFS
+        let physical = (&raw const ARCH_INITRAMFS) as u64;
+        // SAFETY: linked at its physical address and reserved until
+        // `release_initramfs`; the direct map covers it.
+        unsafe { core::slice::from_raw_parts(mm::phys_to_virt(physical), ARCH_INITRAMFS.len()) }
+    }
+    fn release_initramfs(&self) {
+        mm::release_initramfs();
     }
     fn user_pages(&self, root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
         mm::user_pages(root, start, end, visit);

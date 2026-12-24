@@ -62,6 +62,7 @@ static mut BUILDER: MemoryMapBuilder<MAX_REGIONS> = MemoryMapBuilder::new();
 
 unsafe extern "C" {
     static __kernel_start: u8;
+    static __initramfs_start: u8;
     static __kernel_end: u8;
 }
 
@@ -109,6 +110,15 @@ pub fn free_frame(physical: u64) -> bool {
         .is_some_and(|frames| frames.free(physical).is_ok())
 }
 
+/// Gives the packed programs' memory back once they are unpacked.
+pub fn release_initramfs() {
+    let start = &raw const __initramfs_start as u64;
+    let end = &raw const __kernel_end as u64;
+    for frame in (start..end).step_by(FRAME_SIZE as usize) {
+        free_frame(frame);
+    }
+}
+
 /// Builds the memory map, the frame allocator, the HHDM and the heap.
 /// Returns an error message when memory management cannot be enabled.
 pub fn init(boot: BootInfo) -> Result<(), &'static str> {
@@ -142,9 +152,10 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
         .add(0, FIRST_MIB, MemoryKind::Reserved)
         .map_err(|_| "memory map too large")?;
     let kernel_start = &raw const __kernel_start as u64;
+    let initramfs = &raw const __initramfs_start as u64;
     let kernel_end = &raw const __kernel_end as u64;
     builder
-        .add(kernel_start, kernel_end - kernel_start, MemoryKind::Kernel)
+        .add(kernel_start, initramfs - kernel_start, MemoryKind::Kernel)
         .map_err(|_| "memory map too large")?;
     let map = builder.build().map_err(|_| "memory map too large")?;
     print_map(map.regions());
@@ -165,7 +176,7 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
         .iter()
         .filter(|region| region.is_usable())
         .find_map(|region| {
-            let start = region.base.max(FIRST_MIB).next_multiple_of(FRAME_SIZE);
+            let start = region.base.max(kernel_end).next_multiple_of(FRAME_SIZE);
             let end = region.end()?.min(IDENTITY_LIMIT);
             (start + storage <= end).then_some(start)
         })
@@ -190,6 +201,9 @@ pub fn init(boot: BootInfo) -> Result<(), &'static str> {
     frames
         .reserve_range(bitmap_base, storage)
         .map_err(|_| "bitmap reservation failed")?;
+    frames
+        .reserve_range(initramfs, kernel_end - initramfs)
+        .map_err(|_| "initramfs reservation failed")?;
     *FRAMES.lock() = Some(frames);
     USABLE_BYTES.store(usable, Ordering::Relaxed);
 

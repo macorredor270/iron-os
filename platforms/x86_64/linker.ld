@@ -35,6 +35,15 @@ SECTIONS
         *(.bss .bss.*)
         __bss_end = .;
     } :data
+
+    /* Read once at boot through the direct map, then its memory is freed:
+       it may lie above the 4 MiB supervisor window. */
+    .initramfs ALIGN(0x1000) :
+    {
+        __initramfs_start = .;
+        KEEP(*(.initramfs))
+        . = ALIGN(0x1000);
+    } :data
     __kernel_end = .;
 
     /DISCARD/ :

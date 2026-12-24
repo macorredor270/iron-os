@@ -5,8 +5,8 @@ ENTRY(_start)
 /*
  * Linked at 0x100000 (1 MiB) so IRON OS's BIOS loader (platforms/x86_64/boot/mbr.asm) copies
  * the image above the 1 MiB mark without the conventional-memory 512 KiB
- * limit. The whole image, including BSS and stack, stays in the 0..4 MiB
- * supervisor window (checked by build.sh).
+ * limit. The code, data, BSS and stack stay in the 0..4 MiB supervisor window
+ * (checked by build.sh); the packed programs follow them.
  */
 SECTIONS {
     . = 0x00100000;
@@ -19,6 +19,8 @@ SECTIONS {
     .data ALIGN(16) : { *(.data .data.*) }
     .bss (NOLOAD) : ALIGN(16) { __bss_start = .; *(.bss .bss.* COMMON) __bss_end = .; }
     . = ALIGN(16); __stack_bottom = .; . += 32768; __stack_top = .;
+    /* Read once at boot through the direct map, then its memory is freed. */
+    .initramfs ALIGN(0x1000) : { __initramfs_start = .; KEEP(*(.initramfs)) . = ALIGN(0x1000); }
     __kernel_end = .;
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }
 }
