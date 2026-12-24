@@ -1267,6 +1267,8 @@ const MAX_PER_HOST: usize = 6;
 pub struct Batch<C: Transport> {
     active: Vec<(u32, Pending<C>, String)>,
     queued: VecDeque<(u32, Url, Option<Post>)>,
+    /// Answers nobody has asked for yet.
+    done: Vec<(u32, Result<Response, String>)>,
 }
 
 impl<C: Transport> Default for Batch<C> {
@@ -1274,6 +1276,7 @@ impl<C: Transport> Default for Batch<C> {
         Self {
             active: Vec::new(),
             queued: VecDeque::new(),
+            done: Vec::new(),
         }
     }
 }
@@ -1310,17 +1313,27 @@ impl<C: Transport + 'static> Batch<C> {
         id: u32,
     ) -> Option<Result<Response, String>> {
         self.fill(client);
-        let i = self.active.iter().position(|a| a.0 == id)?;
-        let result = self.active[i].1.poll(client)?;
-        self.active.remove(i);
+        // Every one moves on: an unread socket would wake the sleeper at once.
+        let mut i = 0;
+        while i < self.active.len() {
+            match self.active[i].1.poll(client) {
+                Some(result) => {
+                    let (own, ..) = self.active.remove(i);
+                    self.done.push((own, result));
+                }
+                None => i += 1,
+            }
+        }
         self.fill(client);
-        Some(result)
+        let at = self.done.iter().position(|d| d.0 == id)?;
+        Some(self.done.remove(at).1)
     }
 
     /// Drops everything, closing the connections in flight.
     pub fn clear(&mut self) {
         self.active.clear();
         self.queued.clear();
+        self.done.clear();
     }
 
     pub fn connecting(&self) -> bool {

@@ -1014,6 +1014,13 @@
         headers.get('content-type') || '', headers._pairs(), binary];
     });
   };
+  var flying = [];
+  w.$iron_flight = function (id, url, method) { flying.push([id, url, method]); };
+  w.$iron_flights = function () { return flying.slice(); };
+  w.$iron_awaited = function () {
+    return flying.some(function (f) { return waiting[f[0]] && !waiting[f[0]].dead; });
+  };
+  w.$iron_landed = function (id) { flying = flying.filter(function (f) { return f[0] !== id; }); };
   w.$iron_fetch_resolve = function (id, status, body, url, contentType, headers, binary) {
     var entry = waiting[id];
     delete waiting[id];
@@ -1331,14 +1338,14 @@
   };
   // Runs what is due, earliest first; returns how many ran and the wait until
   // the next. A load stops as soon as the page asks the host for something.
-  w.$iron_timers = function (now) {
+  w.$iron_timers = function (now, limit) {
     if (now !== null && !live) {
       live = true;
       skew = now - clock;
       setClock();
       timers.forEach(function (t) { t.at += skew; });
     }
-    var until = now === null ? HORIZON : now, ran = 0, budget = timers.length + 16;
+    var until = now !== null ? now : limit === null || limit === undefined ? HORIZON : clock + limit, ran = 0, budget = timers.length + 16;
     while (ran < budget) {
       var due = null;
       timers.forEach(function (t) {

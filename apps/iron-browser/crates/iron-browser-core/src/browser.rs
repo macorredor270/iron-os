@@ -348,17 +348,7 @@ pub(crate) struct Prefetched(Vec<(String, Result<Fetched, String>)>);
 
 impl Prefetched {
     /// Downloads `urls` side by side through `start_fetch`/`poll_fetch`.
-    pub(crate) fn new(loader: &mut dyn Loader, urls: Vec<String>) -> Prefetched {
-        Prefetched::cors(loader, urls, None)
-    }
-
-    /// Like [`Prefetched::new`] for a script's requests: those that leave the
-    /// page's `origin` say so, as servers only allow what names itself.
-    pub(crate) fn cors(
-        loader: &mut dyn Loader,
-        mut urls: Vec<String>,
-        origin: Option<&str>,
-    ) -> Prefetched {
+    pub(crate) fn new(loader: &mut dyn Loader, mut urls: Vec<String>) -> Prefetched {
         let mut seen = alloc::collections::BTreeSet::new();
         urls.retain(|url| seen.insert(url.clone()));
         let mut done = Vec::with_capacity(urls.len());
@@ -368,18 +358,7 @@ impl Prefetched {
             while flying.len() < MAX_PARALLEL
                 && let Some((url, id)) = rest.next()
             {
-                let started = match origin {
-                    Some(origin) if Url::parse(&url).is_some_and(|u| u.origin() != origin) => {
-                        let post = Post {
-                            method: String::from("GET"),
-                            content_type: String::new(),
-                            body: Vec::new(),
-                            headers: alloc::vec![(String::from("Origin"), String::from(origin))],
-                        };
-                        loader.start_post(id, &url, &post)
-                    }
-                    _ => loader.start_fetch(id, &url),
-                };
+                let started = loader.start_fetch(id, &url);
                 match started {
                     Some(result) => done.push((url, result)),
                     None => flying.push((id, url)),
@@ -398,10 +377,6 @@ impl Prefetched {
             }
         }
         Prefetched(done)
-    }
-
-    pub(crate) fn has(&self, url: &str) -> bool {
-        self.0.iter().any(|(own, _)| own == url)
     }
 
     /// The response for `url`, fetching it now if it was not fetched ahead.

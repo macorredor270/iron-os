@@ -10,7 +10,7 @@
 //! Limits: at most [`MAX_SCRIPTS`] scripts and [`MAX_SOURCE`] bytes of source
 //! per page. A script that fails does not stop the next one.
 
-use crate::browser::{self, Fetched, Loader, Post, Prefetched, document_base, fetch_now};
+use crate::browser::{self, Fetched, Loader, Post, Prefetched, document_base};
 use crate::page_dom::{self as dom, View};
 use crate::websocket;
 use alloc::format;
@@ -186,6 +186,10 @@ fn take_asked(engine: &mut Engine) -> Asked {
 
 /// Rounds of work a page may chain in one go.
 const ROUNDS: usize = 16;
+/// How long a load waits for what scripts fetch.
+const LOAD_WAIT_MS: u64 = 30_000;
+/// ... and how long with no answer at all.
+const LOAD_QUIET_MS: u64 = 10_000;
 
 /// Brings what scripts wait for until none is left; whether any did.
 fn pump(
@@ -225,17 +229,49 @@ fn settle(
     errors: &mut Vec<String>,
 ) -> Option<u64> {
     let mut next = None;
-    for _ in 0..ROUNDS {
-        let mut ran = pump(engine, page_url, loader, errors);
+    let mut rounds = 0;
+    let time = |loader: &mut Option<&mut dyn Loader>| loader.as_deref_mut()?.now_ms();
+    let began = time(loader);
+    // When an answer last came in, and when a timer last ran.
+    let (mut heard, mut mark) = (began.unwrap_or(0), began.unwrap_or(0));
+    while rounds < ROUNDS {
+        let pumped = pump(engine, page_url, loader, errors);
+        let mut ran = pumped;
         if matches!(engine.global_value("$iron_navigate"), Value::Str(_)) {
             break;
         }
         ran |= call(engine, "$iron_settle", Vec::new(), errors).truthy();
         ran |= pump_sockets(engine, page_url, loader, errors);
+        let clock = time(loader).unwrap_or(0);
+        if pumped {
+            heard = clock;
+        }
+        // A loading page waits for its answers, but not for ever, and not for
+        // one that stays silent (a long poll, an event stream).
+        let waiting = now.is_none()
+            && clock.saturating_sub(began.unwrap_or(0)) < LOAD_WAIT_MS
+            && clock.saturating_sub(heard) < LOAD_QUIET_MS
+            && call(engine, "$iron_awaited", Vec::new(), errors).truthy();
+        // Time only jumps to a later timer with nothing in the air: a
+        // timeout must not beat the answer it guards.
+        let limit = waiting.then(|| clock.saturating_sub(mark));
         let timers;
-        (timers, next) = run_timers(engine, now, errors);
-        if !(ran || timers) {
+        (timers, next) = run_timers(engine, now, limit, errors);
+        if timers {
+            mark = clock;
+        }
+        // Sleep even if timers ran: a chain of them must not spin.
+        if waiting
+            && !pumped
+            && let Some(loader) = loader.as_deref_mut()
+        {
+            loader.wait_fetch();
+        } else if !waiting && !(ran || timers) {
             break;
+        }
+        // Without a clock the rounds are the only bound.
+        if !waiting || began.is_none() {
+            rounds += 1;
         }
     }
     store_cookies(engine, page_url, loader, errors);
@@ -861,10 +897,12 @@ fn socket_event(
 fn run_timers(
     engine: &mut Engine,
     now: Option<u64>,
+    limit: Option<u64>,
     errors: &mut Vec<String>,
 ) -> (bool, Option<u64>) {
-    let now = now.map_or(Value::Null, |now| Value::Number(now as f64));
-    let Value::Object(result) = call(engine, "$iron_timers", vec![now], errors) else {
+    let value = |ms: Option<u64>| ms.map_or(Value::Null, |ms| Value::Number(ms as f64));
+    let args = vec![value(now), value(limit)];
+    let Value::Object(result) = call(engine, "$iron_timers", args, errors) else {
         // Look again soon: the wait is unknown after a failure.
         return (false, Some(4));
     };
@@ -899,9 +937,14 @@ pub fn poll_page(
     dom::lend(engine, dom, None);
     let mut loader = Some(loader);
     turn.ran = pump_sockets(engine, page_url, &mut loader, &mut turn.errors);
+    if pump_fetches(engine, page_url, &mut loader, &mut turn.errors) {
+        store_cookies(engine, page_url, &mut loader, &mut turn.errors);
+        load_cookies(engine, page_url, &mut loader, &mut turn.errors);
+        turn.ran = true;
+    }
     if now.is_some() {
         let timers;
-        (timers, turn.next) = run_timers(engine, now, &mut turn.errors);
+        (timers, turn.next) = run_timers(engine, now, None, &mut turn.errors);
         turn.ran |= timers;
     }
     if turn.ran || !turn.errors.is_empty() {
@@ -1089,56 +1132,121 @@ fn load_picture(
     )
 }
 
+/// Sends what scripts asked for and hands them the answers that are in, one
+/// task each, in the order they were asked; whether there was any. It never
+/// waits: what is in flight stays in the page (`$iron_flights`).
 fn pump_fetches(
     engine: &mut Engine,
     page_url: &str,
     loader: &mut Option<&mut dyn Loader>,
     errors: &mut Vec<String>,
 ) -> bool {
-    let requests = take_requests(engine, errors);
-    if requests.is_empty() {
-        return false;
-    }
-    // The GETs of one round download side by side.
-    let ahead = requests
-        .iter()
-        .filter(|request| request.method == "GET" && request.headers.is_empty())
-        .filter_map(|request| match resolve_source(page_url, &request.url) {
-            Some(Resolved::Network(url)) => Some(url),
-            _ => None,
-        })
-        .collect();
-    let mut ahead = match loader.as_mut() {
-        Some(loader) => Prefetched::cors(&mut **loader, ahead, origin_of(page_url).as_deref()),
-        None => Prefetched::default(),
-    };
-    for request in &requests {
-        match answer(page_url, request, loader, &mut ahead) {
-            Ok(response) => {
-                let (body, binary) = js_body(&response.body);
-                let mut pairs = Vec::new();
-                for (name, value) in &response.headers {
-                    let pair = vec![Value::str(&name.to_ascii_lowercase()), Value::str(value)];
-                    pairs.push(pair);
-                }
-                let args = vec![
-                    Value::Number(request.id),
-                    Value::Number(f64::from(response.status)),
-                    body,
-                    Value::str(&response.url),
-                    Value::str(&response.content_type),
-                    list_of_pairs(engine, pairs),
-                    Value::Bool(binary),
-                ];
-                call(engine, "$iron_fetch_resolve", args, errors);
+    let mut ran = false;
+    for request in take_requests(engine, errors) {
+        let id = Value::Number(request.id);
+        match send(page_url, &request, loader) {
+            Ok((target, Some(result))) => {
+                let method = &request.method;
+                deliver(engine, page_url, id, &target, method, result, errors);
+                ran = true;
+            }
+            Ok((target, None)) => {
+                let args = vec![id, Value::str(&target), Value::str(&request.method)];
+                call(engine, "$iron_flight", args, errors);
             }
             Err(message) => {
-                let args = vec![Value::Number(request.id), Value::str(&message)];
-                call(engine, "$iron_fetch_reject", args, errors);
+                call(
+                    engine,
+                    "$iron_fetch_reject",
+                    vec![id, Value::str(&message)],
+                    errors,
+                );
+                ran = true;
             }
         }
     }
-    true
+    let Some(loader) = loader.as_deref_mut() else {
+        return ran;
+    };
+    // Twice: polling one request moves the others on, also those already seen.
+    for _ in 0..2 {
+        let mut landed = false;
+        for (id, target, method) in flights(engine, errors) {
+            if let Some(result) = loader.poll_fetch(id as u32) {
+                let id = Value::Number(id);
+                call(engine, "$iron_landed", vec![id.clone()], errors);
+                deliver(engine, page_url, id, &target, &method, result, errors);
+                landed = true;
+            }
+        }
+        if landed {
+            return true;
+        }
+    }
+    ran
+}
+
+/// (id, URL, method) of the requests in flight, oldest first.
+fn flights(engine: &mut Engine, errors: &mut Vec<String>) -> Vec<(f64, String, String)> {
+    let list = call(engine, "$iron_flights", Vec::new(), errors);
+    let heap = engine.heap();
+    let items = |value: &Value| match value {
+        Value::Object(id) => heap.array_elements(*id).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    items(&list)
+        .iter()
+        .filter_map(|flight| match items(flight).as_slice() {
+            [Value::Number(id), Value::Str(url), Value::Str(method)] => {
+                Some((*id, url.to_string(), method.to_string()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Settles the promise of request `id` with what came back.
+fn deliver(
+    engine: &mut Engine,
+    page_url: &str,
+    id: Value,
+    target: &str,
+    method: &str,
+    result: Result<Fetched, String>,
+    errors: &mut Vec<String>,
+) {
+    let result = result
+        .map_err(|_| format!("la petición {method} {target} falló"))
+        .and_then(
+            |response| match cors_allows(page_url, target, &response.headers) {
+                true => Ok(response),
+                false => Err(String::from("bloqueado por CORS")),
+            },
+        );
+    match result {
+        Ok(response) => {
+            let (body, binary) = js_body(&response.body);
+            let mut pairs = Vec::new();
+            for (name, value) in &response.headers {
+                let pair = vec![Value::str(&name.to_ascii_lowercase()), Value::str(value)];
+                pairs.push(pair);
+            }
+            let args = vec![
+                id,
+                Value::Number(f64::from(response.status)),
+                body,
+                Value::str(&response.url),
+                Value::str(&response.content_type),
+                list_of_pairs(engine, pairs),
+                Value::Bool(binary),
+            ];
+            call(engine, "$iron_fetch_resolve", args, errors);
+        }
+        Err(message) => {
+            let args = vec![id, Value::str(&message)];
+            call(engine, "$iron_fetch_reject", args, errors);
+        }
+    }
 }
 
 fn list_of_pairs(engine: &mut Engine, pairs: Vec<Vec<Value>>) -> Value {
@@ -1153,12 +1261,11 @@ fn list_of_pairs(engine: &mut Engine, pairs: Vec<Vec<Value>>) -> Value {
 /// Carries out one request.
 // shortcut: a cross-origin request is sent and then judged by its answer,
 // without a preflight; ask with OPTIONS first when servers depend on it.
-fn answer(
+fn send(
     page_url: &str,
     request: &Request,
     loader: &mut Option<&mut dyn Loader>,
-    ahead: &mut Prefetched,
-) -> Result<Fetched, String> {
+) -> Result<(String, Option<Result<Fetched, String>>), String> {
     let method = request.method.as_str();
     let loader = loader.as_deref_mut().ok_or("sin red")?;
     match resolve_source(page_url, &request.url).ok_or("URL no soportada")? {
@@ -1172,9 +1279,9 @@ fn answer(
             {
                 headers.push((String::from("Origin"), own));
             }
-            let plain = method == "GET" && request.headers.is_empty();
-            let response = if plain && (headers.is_empty() || ahead.has(&target)) {
-                ahead.fetch(loader, &target)
+            let id = request.id as u32;
+            let started = if method == "GET" && headers.is_empty() {
+                loader.start_fetch(id, &target)
             } else {
                 let post = Post {
                     method: String::from(method),
@@ -1187,28 +1294,28 @@ fn answer(
                     body: request.body.clone(),
                     headers,
                 };
-                fetch_now(loader, &target, Some(&post))
+                loader.start_post(id, &target, &post)
             };
-            let response = response.map_err(|_| format!("la petición {method} {target} falló"))?;
-            if !cors_allows(page_url, &target, &response.headers) {
-                return Err(String::from("bloqueado por CORS"));
-            }
-            Ok(response)
+            Ok((target, started))
         }
         Resolved::File(_) if method != "GET" => Err(String::from("solo GET para archivos locales")),
         Resolved::File(_) if origin_of(page_url).is_some() => {
             Err(String::from("una página remota no puede leer archivos"))
         }
-        Resolved::File(path) => Ok(Fetched {
-            url: format!("file://{path}"),
-            status: 200,
-            content_type: String::new(),
-            body: loader
-                .load(&path)
-                .map_err(|_| format!("no se pudo leer {path}"))?,
-            security: String::new(),
-            headers: Vec::new(),
-        }),
+        Resolved::File(path) => {
+            let url = format!("file://{path}");
+            let file = Fetched {
+                url: url.clone(),
+                status: 200,
+                content_type: String::new(),
+                body: loader
+                    .load(&path)
+                    .map_err(|_| format!("no se pudo leer {path}"))?,
+                security: String::new(),
+                headers: Vec::new(),
+            };
+            Ok((url, Some(Ok(file))))
+        }
     }
 }
 
@@ -2589,5 +2696,74 @@ mod external_tests {
         fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
             Err(String::from("no files"))
         }
+    }
+
+    /// Answers only when asked to wait, the last request first.
+    #[derive(Default)]
+    struct Backwards {
+        asked: Vec<(u32, String)>,
+        ready: Vec<(u32, String)>,
+        mute: bool,
+    }
+
+    impl Loader for Backwards {
+        fn fetch(&mut self, _: &str, _: Option<&Post>) -> Result<Fetched, String> {
+            Err(String::from("no"))
+        }
+        fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+            Err(String::from("no"))
+        }
+        fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<Fetched, String>> {
+            self.asked.push((id, String::from(url)));
+            None
+        }
+        fn poll_fetch(&mut self, id: u32) -> Option<Result<Fetched, String>> {
+            let at = self.ready.iter().position(|r| r.0 == id)?;
+            let url = self.ready.remove(at).1;
+            Some(Ok(Fetched {
+                body: url.clone().into_bytes(),
+                url,
+                status: 200,
+                content_type: String::new(),
+                security: String::new(),
+                headers: Vec::new(),
+            }))
+        }
+        fn wait_fetch(&mut self) {
+            if !self.mute {
+                self.ready.extend(self.asked.pop());
+            }
+        }
+    }
+
+    #[test]
+    fn answers_land_as_they_arrive_and_before_later_timers() {
+        let url = "http://iron.test/";
+        let dom = iron_html::parse(
+            "<body><script>var seen = '';\
+             ['a', 'b'].forEach(function (n) {\
+               fetch(n).then(function () { seen += n; document.title = seen; });\
+             });\
+             setTimeout(function () { seen += 't'; document.title = seen; }, 5000);\
+             </script></body>",
+        );
+        let mut dom = dom.unwrap();
+        let mut net = Backwards::default();
+        let (report, engine) = run_live(&mut dom, url, View::default(), &mut net);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let engine = engine.unwrap();
+        assert!(matches!(engine.global_value("seen"), Value::Str(s) if &*s == "bat"));
+    }
+
+    #[test]
+    fn a_silent_request_does_not_hold_a_load_without_a_clock() {
+        let dom = iron_html::parse("<script>fetch('a'); setInterval(function () {}, 0);</script>");
+        let mut dom = dom.unwrap();
+        let mut net = Backwards {
+            mute: true,
+            ..Backwards::default()
+        };
+        run_live(&mut dom, "http://iron.test/", View::default(), &mut net);
+        assert_eq!(net.asked.len(), 1);
     }
 }
