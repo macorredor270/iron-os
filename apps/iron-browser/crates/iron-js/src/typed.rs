@@ -587,6 +587,29 @@ pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
 ];
 
 /// The array methods that only read, which typed arrays share.
+/// The array method `SHARED[M]`, on typed arrays only.
+fn shared<const M: usize>(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    if typed(e, &this)?.kind == Kind::View {
+        return Err(type_error("not a typed array"));
+    }
+    let array = prototype(e, "Array")?;
+    // Called directly, so that what a callback throws passes through untouched.
+    if let Value::Object(id) = e.heap().get_property(array, SHARED[M])
+        && let Some(Object::Native { function, .. }) = e.heap().get(id)
+    {
+        let function = *function;
+        return function(e, this, args);
+    }
+    Err(type_error("missing array method"))
+}
+
+macro_rules! shared {
+    ($($index:literal)*) => { [$(shared::<$index>),*] };
+}
+
+pub(crate) const CHECKED: [crate::vm::NativeFn; 19] =
+    shared!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18);
+
 pub(crate) const SHARED: [&str; 19] = [
     "join",
     "indexOf",
