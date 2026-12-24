@@ -782,8 +782,11 @@ fn join_items(engine: &mut Engine, this: &Value, separator: &str) -> Result<Stri
             text.push_str(separator);
         }
         let value = item(engine, this, index)?;
-        if !value.is_nullish() {
-            text.push_str(&engine.text_of(&value)?);
+        match value {
+            // `text_of` would copy a string only to have it copied again.
+            Value::Str(part) => text.push_str(&part),
+            value if !value.is_nullish() => text.push_str(&engine.text_of(&value)?),
+            _ => {}
         }
     }
     Ok(text)
