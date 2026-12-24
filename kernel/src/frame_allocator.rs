@@ -181,6 +181,26 @@ impl<'a> FrameAllocator<'a> {
         Err(FrameError::OutOfMemory)
     }
 
+    /// Allocates `count` physically adjacent frames; returns the first one.
+    pub fn allocate_contiguous(&mut self, count: usize) -> Result<u64, FrameError> {
+        self.sealed = true;
+        let mut run = 0;
+        for index in 0..self.frame_count {
+            if !self.is_managed(index) || self.is_allocated(index) {
+                run = 0;
+                continue;
+            }
+            run += 1;
+            if run == count {
+                let first = index + 1 - count;
+                (first..=index).for_each(|frame| self.set_allocated(frame));
+                self.free_frames -= count;
+                return Ok((self.base_frame + first as u64) * FRAME_SIZE);
+            }
+        }
+        Err(FrameError::OutOfMemory)
+    }
+
     /// Allocates a frame whose whole 4 KiB lies below `limit`. Used for early
     /// page tables, which must sit in memory that is already mapped.
     pub fn allocate_below(&mut self, limit: u64) -> Result<u64, FrameError> {
@@ -287,6 +307,31 @@ pub const fn multiboot_memory_kind(kind: u32) -> MemoryKind {
 mod tests {
     use super::{FRAME_SIZE, FrameAllocator, FrameError, multiboot_memory_kind};
     use crate::memory::{MemoryKind, MemoryRegion};
+
+    #[test]
+    fn contiguous_runs_skip_holes() {
+        let mut bitmap = [0u8; 2];
+        let mut managed = [0u8; 2];
+        let mut allocator = FrameAllocator::new(0, 10, &mut bitmap, &mut managed).unwrap();
+        let usable = MemoryRegion::new(0, 10 * FRAME_SIZE, MemoryKind::Usable).unwrap();
+        allocator.add_usable_region(usable).unwrap();
+        for _ in 0..5 {
+            allocator.allocate().unwrap();
+        }
+        // Free: 1, 3, 5..10.
+        allocator.free(FRAME_SIZE).unwrap();
+        allocator.free(3 * FRAME_SIZE).unwrap();
+        assert_eq!(
+            allocator.allocate_contiguous(6),
+            Err(FrameError::OutOfMemory)
+        );
+        assert_eq!(allocator.free_frames(), 7);
+        assert_eq!(allocator.allocate_contiguous(3), Ok(5 * FRAME_SIZE));
+        assert_eq!(allocator.free_frames(), 4);
+        assert_eq!(allocator.allocate(), Ok(FRAME_SIZE));
+        assert_eq!(allocator.allocate(), Ok(3 * FRAME_SIZE));
+        assert_eq!(allocator.allocate(), Ok(8 * FRAME_SIZE));
+    }
 
     #[test]
     fn allocates_and_frees_frames_without_duplicates() {

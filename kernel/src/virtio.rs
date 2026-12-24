@@ -12,6 +12,8 @@ use core::sync::atomic::{Ordering, fence};
 #[derive(Clone, Copy)]
 pub struct DmaHal {
     pub allocate_frame: fn() -> Option<u64>,
+    /// Physically adjacent frames; returns the first one.
+    pub allocate_contiguous: fn(usize) -> Option<u64>,
     pub phys_to_virt: fn(u64) -> *mut u8,
 }
 
@@ -264,7 +266,7 @@ impl Queue {
         let bytes = used_off + (6 + 8 * n).next_multiple_of(4096);
         let pages = bytes / 4096;
         let base =
-            alloc_contiguous(hal, pages).ok_or("no contiguous DMA memory for a virtqueue")?;
+            (hal.allocate_contiguous)(pages).ok_or("no contiguous DMA memory for a virtqueue")?;
         let virt = (hal.phys_to_virt)(base);
         // SAFETY: freshly allocated frames, reachable through phys_to_virt.
         unsafe { core::ptr::write_bytes(virt, 0, bytes) };
@@ -336,24 +338,6 @@ impl Queue {
     pub fn queue_index(&self) -> u16 {
         self.index
     }
-}
-
-/// Allocates `pages` physically contiguous frames (best effort: the frame
-/// allocator hands out ascending frames on a fresh system).
-pub fn alloc_contiguous(hal: DmaHal, pages: usize) -> Option<u64> {
-    'retry: for _ in 0..16 {
-        let first = (hal.allocate_frame)()?;
-        let mut last = first;
-        for _ in 1..pages {
-            let f = (hal.allocate_frame)()?;
-            if f != last + 4096 {
-                continue 'retry; // the partial run is leaked; rare at boot
-            }
-            last = f;
-        }
-        return Some(first);
-    }
-    None
 }
 
 /// Legacy PCI probing through configuration mechanism #1 (x86).

@@ -539,6 +539,7 @@ fn start_network() {
     let slots: [usize; SLOTS] = core::array::from_fn(|i| base as usize + i * 0x200);
     let hal = iron_core::virtio::DmaHal {
         allocate_frame: mm::allocate_frame,
+        allocate_contiguous: mm::allocate_contiguous,
         phys_to_virt: mm::phys_to_virt,
     };
     // B7: ramfb framebuffer (fw_cfg at 0x09020000) and a VirtIO mouse.
@@ -610,6 +611,7 @@ fn start_network() {
         &slots,
         iron_core::virtio::DmaHal {
             allocate_frame: mm::allocate_frame,
+            allocate_contiguous: mm::allocate_contiguous,
             phys_to_virt: mm::phys_to_virt,
         },
         interrupts::uptime_ms,

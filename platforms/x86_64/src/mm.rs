@@ -98,6 +98,10 @@ pub fn allocate_frame() -> Option<u64> {
     FRAMES.lock().as_mut()?.allocate().ok()
 }
 
+pub fn allocate_contiguous(count: usize) -> Option<u64> {
+    FRAMES.lock().as_mut()?.allocate_contiguous(count).ok()
+}
+
 pub fn free_frame(physical: u64) -> bool {
     FRAMES
         .lock()

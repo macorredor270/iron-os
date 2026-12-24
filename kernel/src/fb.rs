@@ -668,8 +668,8 @@ pub mod ramfb {
         let select = find_file(fw_cfg, "etc/ramfb").ok_or("no ramfb device (fw_cfg etc/ramfb)")?;
         let pitch = WIDTH * 4;
         let pages = (pitch * HEIGHT).div_ceil(4096) as usize;
-        let fb = crate::virtio::alloc_contiguous(hal, pages)
-            .ok_or("no contiguous memory for the framebuffer")?;
+        let fb =
+            (hal.allocate_contiguous)(pages).ok_or("no contiguous memory for the framebuffer")?;
         let virt = (hal.phys_to_virt)(fb);
         // SAFETY: freshly allocated frames.
         unsafe { core::ptr::write_bytes(virt, 0, pages * 4096) };

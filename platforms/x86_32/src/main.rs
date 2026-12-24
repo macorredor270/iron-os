@@ -461,6 +461,7 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
             iron_core::net::start_pci(
                 iron_core::virtio::DmaHal {
                     allocate_frame: mm::allocate_frame,
+                    allocate_contiguous: mm::allocate_contiguous,
                     phys_to_virt: mm::phys_to_virt,
                 },
                 interrupts::uptime_ms,
