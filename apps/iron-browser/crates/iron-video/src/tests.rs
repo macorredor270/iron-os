@@ -15,30 +15,25 @@ fn packets(ivf: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-#[test]
-fn parses_every_header_of_real_streams() {
-    let mut superframes = 0;
-    for (stream, size) in [(SMALL, (65, 37)), (WIDE, (530, 18))] {
-        let mut refs: [Option<header::Reference>; 8] = Default::default();
-        for packet in packets(stream) {
-            let frames = superframe(packet).unwrap();
-            superframes += usize::from(frames.len() > 1);
-            for data in frames {
-                // A one-byte frame is show_existing_frame.
-                if data.len() == 1 {
-                    continue;
-                }
-                let h = header::parse(data, &refs).unwrap();
-                assert_eq!((h.reference.width, h.reference.height), size);
-                for (i, slot) in refs.iter_mut().enumerate() {
-                    if h.refresh & (1 << i) != 0 {
-                        *slot = Some(h.reference);
-                    }
-                }
+/// FNV-1a of the planes of every shown frame.
+fn hash(stream: &[u8]) -> u64 {
+    let mut decoder = Decoder::new();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for packet in packets(stream) {
+        for f in decoder.decode(packet).unwrap() {
+            for &b in f.y.iter().chain(&f.u).chain(&f.v) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
             }
         }
     }
-    assert!(superframes > 0, "no superframe in the test streams");
+    h
+}
+
+// The expected values hash the raw yuv420p output of libvpx-vp9 (ffmpeg).
+#[test]
+fn matches_the_reference_output() {
+    assert_eq!(hash(SMALL), 0xd511_d647_bd7a_e96c);
+    assert_eq!(hash(WIDE), 0x5948_fe2a_2d6b_f730);
 }
 
 #[test]
@@ -49,16 +44,20 @@ fn damaged_input_never_panics() {
             let _ = decoder.decode(&packet[..end]);
         }
         let mut bytes = packet.to_vec();
-        // The headers and the superframe index are all that is read.
+        // Bit flips over the headers, the superframe index and the tile data.
         let n = bytes.len();
-        for i in (0..n.min(32)).chain(n.saturating_sub(34)..n) {
+        for i in (0..n.min(48))
+            .chain((48..n).step_by(17))
+            .chain(n.saturating_sub(34)..n)
+        {
             for bit in 0..8 {
                 bytes[i] ^= 1 << bit;
                 let _ = decoder.decode(&bytes);
                 bytes[i] ^= 1 << bit;
             }
         }
-        decoder.reset();
+        // Carry on with the intact packet, so later ones have references.
+        let _ = decoder.decode(packet);
     }
 }
 

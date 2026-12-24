@@ -1,11 +1,22 @@
-//! The uncompressed frame header (VP9 bitstream specification, section 6.2).
+//! The uncompressed frame header (specification section 6.2) and the state it
+//! carries from one frame to the next.
 
+use crate::tables::LITERAL_TO_TYPE;
 use crate::{Error, MAX_PIXELS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Color {
     pub space: u8,
     pub full_range: bool,
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Self {
+            space: 1,
+            full_range: false,
+        }
+    }
 }
 
 impl Color {
@@ -28,19 +39,94 @@ impl Color {
     }
 }
 
-/// What later headers need from a reference slot.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Reference {
-    pub width: usize,
-    pub height: usize,
+/// Segmentation features.
+pub(crate) const ALT_Q: usize = 0;
+pub(crate) const ALT_LF: usize = 1;
+pub(crate) const REF_FRAME: usize = 2;
+pub(crate) const SKIP: usize = 3;
+
+#[derive(Clone, Default)]
+pub(crate) struct Segmentation {
+    pub enabled: bool,
+    pub update_map: bool,
+    pub temporal_update: bool,
+    pub tree_probs: [u8; 7],
+    pub pred_probs: [u8; 3],
+    pub abs: bool,
+    pub features: [[Option<i16>; 4]; 8],
+}
+
+impl Segmentation {
+    pub fn feature(&self, segment: u8, feature: usize) -> Option<i32> {
+        if !self.enabled {
+            return None;
+        }
+        self.features[usize::from(segment & 7)][feature].map(i32::from)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct LoopFilter {
+    pub level: u8,
+    pub sharpness: u8,
+    pub delta_enabled: bool,
+    pub ref_deltas: [i8; 4],
+    pub mode_deltas: [i8; 2],
+}
+
+/// Header fields that persist across frames.
+#[derive(Default)]
+pub(crate) struct State {
+    pub loop_filter: LoopFilter,
+    pub segmentation: Segmentation,
+    pub sign_bias: [bool; 4],
     pub color: Color,
 }
 
-#[derive(Debug)]
+#[derive(Default)]
 pub(crate) struct Header {
+    pub show_existing: Option<usize>,
+    pub key: bool,
+    pub show: bool,
+    pub error_resilient: bool,
+    pub intra_only: bool,
+    pub reset_context: u8,
+    pub width: usize,
+    pub height: usize,
     /// Slots this frame overwrites, one bit each.
     pub refresh: u8,
-    pub reference: Reference,
+    pub ref_idx: [usize; 3],
+    /// Indexed by reference frame: intra, last, golden, altref.
+    pub sign_bias: [bool; 4],
+    pub high_precision: bool,
+    /// 0 to 3, or 4 when each block chooses.
+    pub interp_filter: u8,
+    pub refresh_context: bool,
+    pub parallel: bool,
+    pub context_idx: usize,
+    pub base_q: u8,
+    pub delta_y_dc: i32,
+    pub delta_uv_dc: i32,
+    pub delta_uv_ac: i32,
+    pub tile_cols_log2: u32,
+    pub tile_rows_log2: u32,
+    pub compressed_size: usize,
+    /// Bytes of the uncompressed header.
+    pub size: usize,
+}
+
+impl Header {
+    pub fn intra(&self) -> bool {
+        self.key || self.intra_only
+    }
+
+    pub fn lossless(&self) -> bool {
+        self.base_q == 0 && self.delta_y_dc == 0 && self.delta_uv_dc == 0 && self.delta_uv_ac == 0
+    }
+
+    pub fn resets_state(&self) -> bool {
+        self.intra() || self.error_resilient
+    }
 }
 
 struct Bits<'a> {
@@ -63,12 +149,26 @@ impl Bits<'_> {
         Ok(self.read(1)? != 0)
     }
 
-    /// Skips `n` bits only when the flag before them is set.
-    fn optional(&mut self, n: u32) -> Result<(), Error> {
-        if self.flag()? {
-            self.read(n)?;
-        }
-        Ok(())
+    /// Magnitude then sign.
+    fn signed(&mut self, n: u32) -> Result<i32, Error> {
+        let v = self.read(n)? as i32;
+        Ok(if self.flag()? { -v } else { v })
+    }
+
+    fn optional_signed(&mut self, n: u32) -> Result<Option<i32>, Error> {
+        Ok(if self.flag()? {
+            Some(self.signed(n)?)
+        } else {
+            None
+        })
+    }
+
+    fn prob(&mut self) -> Result<u8, Error> {
+        Ok(if self.flag()? {
+            self.read(8)? as u8
+        } else {
+            255
+        })
     }
 }
 
@@ -83,8 +183,14 @@ fn sync_code(b: &mut Bits<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn parse(data: &[u8], refs: &[Option<Reference>; 8]) -> Result<Header, Error> {
+/// `refs` holds the size and colour of each filled reference slot.
+pub(crate) fn parse(
+    data: &[u8],
+    refs: &[Option<(usize, usize, Color)>; 8],
+    state: &mut State,
+) -> Result<Header, Error> {
     let b = &mut Bits { data, pos: 0 };
+    let mut h = Header::default();
     if b.read(2)? != 2 {
         return Err(Error::Corrupt);
     }
@@ -92,131 +198,156 @@ pub(crate) fn parse(data: &[u8], refs: &[Option<Reference>; 8]) -> Result<Header
         return Err(Error::Unsupported); // profiles 1 to 3
     }
     if b.flag()? {
-        // show_existing_frame: no pictures are kept, so there is none to show.
-        refs[b.read(3)? as usize].ok_or(Error::Corrupt)?;
-        return Err(Error::Unsupported);
+        h.show_existing = Some(b.read(3)? as usize);
+        return Ok(h);
     }
-    let key = !b.flag()?;
-    let show = b.flag()?;
-    let error_resilient = b.flag()?;
-    let intra_only = !key && !show && b.flag()?;
-    if !key && !error_resilient {
-        b.read(2)?; // reset_frame_context
-    }
-    let mut color = Color {
-        space: 1,
-        full_range: false,
-    };
-    let mut refresh = 0xff;
-    let (width, height) = if key || intra_only {
+    h.key = !b.flag()?;
+    h.show = b.flag()?;
+    h.error_resilient = b.flag()?;
+    h.refresh = 0xff;
+    if h.key {
         sync_code(b)?;
-        if key {
-            color.space = b.read(3)? as u8;
-            if color.space == 7 {
-                return Err(Error::Unsupported); // RGB needs profile 1
-            }
-            color.full_range = b.flag()?;
-        } else {
-            refresh = b.read(8)? as u8;
+        let space = b.read(3)? as u8;
+        if space == 7 {
+            return Err(Error::Unsupported); // RGB needs profile 1
         }
-        size(b)?
+        state.color = Color {
+            space,
+            full_range: b.flag()?,
+        };
+        (h.width, h.height) = size(b)?;
     } else {
-        refresh = b.read(8)? as u8;
-        let mut used = [None; 3];
-        for slot in &mut used {
-            *slot = refs[b.read(3)? as usize];
-            b.read(1)?; // sign bias
+        h.intra_only = !h.show && b.flag()?;
+        if !h.error_resilient {
+            h.reset_context = b.read(2)? as u8;
         }
-        let mut found = None;
-        for slot in used {
-            if b.flag()? {
-                found = Some(slot.ok_or(Error::Corrupt)?);
-                break;
+        if h.intra_only {
+            sync_code(b)?;
+            state.color = Color::default();
+            h.refresh = b.read(8)? as u8;
+            (h.width, h.height) = size(b)?;
+        } else {
+            h.refresh = b.read(8)? as u8;
+            let mut used = [None; 3];
+            for (i, slot) in used.iter_mut().enumerate() {
+                h.ref_idx[i] = b.read(3)? as usize;
+                *slot = refs[h.ref_idx[i]];
+                state.sign_bias[i + 1] = b.flag()?;
             }
+            let mut found = None;
+            for slot in used {
+                if b.flag()? {
+                    found = Some(slot.ok_or(Error::Corrupt)?);
+                    break;
+                }
+            }
+            state.color = used[0].ok_or(Error::Corrupt)?.2;
+            (h.width, h.height) = match found {
+                Some((w, height, _)) => (w, height),
+                None => size(b)?,
+            };
         }
-        color = used[0].ok_or(Error::Corrupt)?.color;
-        match found {
-            Some(r) => (r.width, r.height),
-            None => size(b)?,
-        }
-    };
-    if width * height > MAX_PIXELS {
+    }
+    if h.width.saturating_mul(h.height) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    b.optional(32)?; // render size
-    if !key && !intra_only {
-        b.read(1)?; // high precision motion vectors
-        if !b.flag()? {
-            b.read(2)?; // fixed interpolation filter
-        }
-    }
-    if !error_resilient {
-        b.read(2)?; // refresh_frame_context, parallel decoding
-    }
-    b.read(2)?; // frame_context_idx
-
-    // Loop filter.
-    b.read(9)?;
-    if b.flag()? && b.flag()? {
-        for _ in 0..6 {
-            b.optional(7)?;
-        }
-    }
-    // Quantizer.
-    b.read(8)?;
-    for _ in 0..3 {
-        b.optional(5)?;
-    }
-    // Segmentation.
     if b.flag()? {
-        if b.flag()? {
-            for _ in 0..7 {
-                b.optional(8)?;
+        b.read(32)?; // render size
+    }
+    if !h.intra() {
+        h.high_precision = b.flag()?;
+        h.interp_filter = if b.flag()? {
+            4
+        } else {
+            LITERAL_TO_TYPE[b.read(2)? as usize]
+        };
+    }
+    if h.error_resilient {
+        h.parallel = true;
+    } else {
+        h.refresh_context = b.flag()?;
+        h.parallel = b.flag()?;
+    }
+    h.context_idx = b.read(2)? as usize;
+
+    let lf = &mut state.loop_filter;
+    let seg = &mut state.segmentation;
+    if h.resets_state() {
+        seg.features = Default::default();
+        seg.abs = false;
+        lf.delta_enabled = true;
+        lf.ref_deltas = [1, 0, -1, -1];
+        lf.mode_deltas = [0, 0];
+        state.sign_bias = [false; 4];
+    }
+    h.sign_bias = state.sign_bias;
+
+    lf.level = b.read(6)? as u8;
+    lf.sharpness = b.read(3)? as u8;
+    lf.delta_enabled = b.flag()?;
+    if lf.delta_enabled && b.flag()? {
+        for d in lf.ref_deltas.iter_mut().chain(&mut lf.mode_deltas) {
+            if let Some(v) = b.optional_signed(6)? {
+                *d = v as i8;
             }
-            if b.flag()? {
-                for _ in 0..3 {
-                    b.optional(8)?;
-                }
+        }
+    }
+
+    h.base_q = b.read(8)? as u8;
+    h.delta_y_dc = b.optional_signed(4)?.unwrap_or(0);
+    h.delta_uv_dc = b.optional_signed(4)?.unwrap_or(0);
+    h.delta_uv_ac = b.optional_signed(4)?.unwrap_or(0);
+
+    seg.enabled = b.flag()?;
+    seg.update_map = false;
+    seg.temporal_update = false;
+    if seg.enabled {
+        seg.update_map = b.flag()?;
+        if seg.update_map {
+            for p in &mut seg.tree_probs {
+                *p = b.prob()?;
+            }
+            seg.temporal_update = b.flag()?;
+            for p in &mut seg.pred_probs {
+                *p = if seg.temporal_update { b.prob()? } else { 255 };
             }
         }
         if b.flag()? {
-            b.read(1)?; // absolute or delta
-            for _ in 0..8 {
-                // Value plus sign bits of each feature.
-                for bits in [9, 7, 2, 0] {
-                    b.optional(bits)?;
+            seg.abs = b.flag()?;
+            for segment in &mut seg.features {
+                for (j, feature) in segment.iter_mut().enumerate() {
+                    *feature = None;
+                    if b.flag()? {
+                        let v = b.read([8, 6, 2, 0][j])? as i16;
+                        let negative = j < 2 && b.flag()?;
+                        *feature = Some(if negative { -v } else { v });
+                    }
                 }
             }
         }
     }
+
     // Tiles, in 64x64 superblock columns.
-    let columns = width.div_ceil(64);
-    let mut log2 = 0;
-    while (64 << log2) < columns {
-        log2 += 1;
+    let columns = h.width.div_ceil(64);
+    while (64 << h.tile_cols_log2) < columns {
+        h.tile_cols_log2 += 1;
     }
     let mut max = 0;
     while columns >> (max + 1) >= 4 {
         max += 1;
     }
-    while log2 < max && b.flag()? {
-        log2 += 1;
+    while h.tile_cols_log2 < max && b.flag()? {
+        h.tile_cols_log2 += 1;
     }
-    b.optional(1)?; // tile rows
+    h.tile_rows_log2 = b.read(1)?;
+    if h.tile_rows_log2 != 0 {
+        h.tile_rows_log2 += b.read(1)?;
+    }
 
-    let compressed = b.read(16)? as usize;
-    if compressed == 0 {
+    h.compressed_size = b.read(16)? as usize;
+    h.size = b.pos.div_ceil(8);
+    if h.compressed_size == 0 {
         return Err(Error::Corrupt);
     }
-    if b.pos.div_ceil(8) + compressed > data.len() {
-        return Err(Error::Truncated);
-    }
-    Ok(Header {
-        refresh,
-        reference: Reference {
-            width,
-            height,
-            color,
-        },
-    })
+    Ok(h)
 }

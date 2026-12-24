@@ -1,17 +1,31 @@
-//! VP9 (profile 0, 8-bit 4:2:0): superframe index and uncompressed frame
-//! header of the VP9 bitstream specification, and YUV to RGBA conversion.
-//! Tile data is not decoded: coded frames yield `Error::Unsupported`.
+//! VP9 (profile 0, 8-bit 4:2:0) video decoder, written from the VP9 bitstream
+//! specification, with YUV to RGBA conversion.
 
 #![no_std]
 #![forbid(unsafe_code)]
+// Loops follow the indices of the specification.
+#![allow(clippy::needless_range_loop)]
 
 extern crate alloc;
 
+mod entropy;
 mod header;
+mod loopfilter;
+mod predict;
+mod probs;
+#[allow(clippy::type_complexity)]
+mod tables;
 #[cfg(test)]
 mod tests;
+mod tile;
+mod transform;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use header::Header;
+use predict::{Picture, Plane};
+use probs::Probs;
 
 /// Largest frame accepted, in luma pixels.
 pub const MAX_PIXELS: usize = 4096 * 2304;
@@ -38,9 +52,18 @@ pub struct Frame {
     color: header::Color,
 }
 
+/// Decoding state carried between packets.
 #[derive(Default)]
 pub struct Decoder {
-    refs: [Option<header::Reference>; 8],
+    refs: [Option<Arc<Picture>>; 8],
+    state: header::State,
+    contexts: [Probs; 4],
+    /// Blocks of the last decoded frame, for motion vector prediction.
+    previous: Vec<tile::Mi>,
+    /// Width, height and `show_frame` of the last decoded frame.
+    last: Option<(usize, usize, bool)>,
+    last_key: bool,
+    segments: Vec<u8>,
 }
 
 impl Decoder {
@@ -50,19 +73,155 @@ impl Decoder {
 
     /// Decodes one packet (a frame or a superframe) into the frames to show.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<Frame>, Error> {
+        let mut shown = Vec::new();
         for data in superframe(packet)? {
-            let h = header::parse(data, &self.refs)?;
-            for (i, slot) in self.refs.iter_mut().enumerate() {
-                if h.refresh & (1 << i) != 0 {
-                    *slot = Some(h.reference);
-                }
+            if let Some(picture) = self.frame(data)? {
+                shown.push(Frame::from(&*picture));
             }
         }
-        Err(Error::Unsupported)
+        Ok(shown)
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Decodes one frame and returns its picture if it is to be shown.
+    fn frame(&mut self, data: &[u8]) -> Result<Option<Arc<Picture>>, Error> {
+        let infos =
+            core::array::from_fn(|i| self.refs[i].as_ref().map(|p| (p.width, p.height, p.color)));
+        let h = header::parse(data, &infos, &mut self.state)?;
+        if let Some(slot) = h.show_existing {
+            return self.refs[slot].clone().map(Some).ok_or(Error::Corrupt);
+        }
+        // A frame that fails must not predict the next one.
+        let last = self.last.take();
+        let picture = Arc::new(self.coded_frame(&h, data, last)?);
+        for (i, slot) in self.refs.iter_mut().enumerate() {
+            if h.refresh & (1 << i) != 0 {
+                *slot = Some(picture.clone());
+            }
+        }
+        self.last = Some((h.width, h.height, h.show));
+        self.last_key = h.key;
+        Ok(h.show.then_some(picture))
+    }
+
+    fn coded_frame(
+        &mut self,
+        h: &Header,
+        data: &[u8],
+        last: Option<(usize, usize, bool)>,
+    ) -> Result<Picture, Error> {
+        if h.compressed_size == 0 {
+            return Err(Error::Corrupt);
+        }
+        let (compressed, tiles) = data
+            .get(h.size..)
+            .and_then(|d| d.split_at_checked(h.compressed_size))
+            .ok_or(Error::Truncated)?;
+        let independent = h.intra() || h.error_resilient;
+        if h.key || h.error_resilient || h.reset_context == 3 {
+            self.contexts = Default::default();
+        } else if h.reset_context == 2 {
+            self.contexts[h.context_idx & 3] = Default::default();
+        }
+        let idx = if independent { 0 } else { h.context_idx & 3 };
+        let mut probs = self.contexts[idx].clone();
+        let c = probs::compressed_header(compressed, h, &mut probs)?;
+
+        let (mi_rows, mi_cols) = (h.height.div_ceil(8), h.width.div_ceil(8));
+        let same_size = last.is_some_and(|(w, height, _)| (w, height) == (h.width, h.height));
+        if !same_size || independent || self.segments.len() != mi_rows * mi_cols {
+            self.segments.clear();
+            self.segments.resize(mi_rows * mi_cols, 0);
+        }
+        let use_previous = same_size
+            && last.is_some_and(|(_, _, show)| show)
+            && !independent
+            && self.previous.len() == mi_rows * mi_cols;
+        let refs = h.ref_idx.map(|i| {
+            if h.intra() {
+                None
+            } else {
+                self.refs[i & 7].as_deref()
+            }
+        });
+        let params = tile::Params {
+            h,
+            c: &c,
+            seg: &self.state.segmentation,
+            probs: &probs,
+            refs,
+            prev: use_previous.then_some(&self.previous[..]),
+            prev_segments: &self.segments,
+            mi_rows,
+            mi_cols,
+        };
+        let picture = Picture::new(h.width, h.height, self.state.color);
+        let mut out = tile::Output::new(picture, mi_rows, mi_cols);
+        tile::decode(&params, &mut out, tiles)?;
+        if self.state.loop_filter.level > 0 {
+            loopfilter::apply(
+                &mut out.picture,
+                &out.grid,
+                mi_rows,
+                mi_cols,
+                &self.state.loop_filter,
+                &self.state.segmentation,
+            );
+        }
+
+        if !h.error_resilient && !h.parallel {
+            let mut adapted = self.contexts[idx].clone();
+            if h.intra() {
+                adapted.tx = probs.tx;
+                adapted.skip = probs.skip;
+            }
+            let factor = if !h.intra() && self.last_key {
+                128
+            } else {
+                112
+            };
+            probs::adapt_coefs(&mut adapted, &out.counts, factor);
+            if !h.intra() {
+                probs::adapt_noncoefs(&mut adapted, &out.counts, h, c.tx_mode);
+            }
+            probs = adapted;
+        }
+        if h.refresh_context {
+            self.contexts[idx] = probs;
+        }
+        if self.state.segmentation.enabled && self.state.segmentation.update_map {
+            self.segments.clear();
+            self.segments.extend(out.grid.iter().map(|mi| mi.segment));
+        }
+        self.previous = out.grid;
+        Ok(out.picture)
+    }
+}
+
+impl From<&Picture> for Frame {
+    /// Copies the visible part of a picture.
+    fn from(picture: &Picture) -> Self {
+        let crop = |p: &Plane| {
+            let mut out = Vec::with_capacity(p.width * p.height);
+            for row in p.data.chunks(p.stride).take(p.height) {
+                out.extend_from_slice(&row[..p.width]);
+            }
+            out
+        };
+        let [y, u, v] = &picture.planes;
+        Self {
+            width: picture.width,
+            height: picture.height,
+            y: crop(y),
+            u: crop(u),
+            v: crop(v),
+            y_stride: y.width,
+            uv_stride: u.width,
+            color: picture.color,
+        }
     }
 }
 
