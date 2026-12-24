@@ -13,6 +13,13 @@ pub struct Chords {
 }
 
 impl Chords {
+    /// Releases an Escape typed on its own, which starts no chord.
+    pub fn flush_escape(&mut self, out: &mut Vec<u8>) {
+        if self.held == [0x1b] {
+            out.append(&mut self.held);
+        }
+    }
+
     /// Takes one byte: returns a finished chord, or appends to `out` the
     /// bytes that turned out not to be part of one.
     pub fn feed(&mut self, byte: u8, out: &mut Vec<u8>) -> Option<(u8, char)> {

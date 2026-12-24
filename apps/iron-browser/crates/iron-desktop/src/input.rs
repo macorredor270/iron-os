@@ -12,20 +12,7 @@ impl Desktop {
         let text = match &w.content {
             Content::Browser(gui) => Some(gui.browser.url.clone()),
             Content::Files(f) => f.selection(),
-            Content::Terminal(_) => self.selection.filter(|s| s.0 == w.id).map(|(_, a, b)| {
-                let (from, to) = (a.min(b), a.max(b));
-                let mut out = String::new();
-                for row in from.0..=to.0 {
-                    let line = w.rows.get(row).map_or("", String::as_str);
-                    let first = if row == from.0 { from.1 } else { 0 };
-                    let last = if row == to.0 { to.1 + 1 } else { usize::MAX };
-                    out.extend(line.chars().take(last).skip(first));
-                    if row != to.0 {
-                        out.push('\n');
-                    }
-                }
-                out
-            }),
+            Content::Terminal(t) => Some(t.selected_text()),
             Content::Settings(_) => None,
         };
         let Some(mut text) = text.filter(|t| !t.is_empty()) else {
@@ -54,24 +41,10 @@ impl Desktop {
         let w = &mut self.windows[i];
         match &mut w.content {
             Content::Terminal(t) if !t.exited => {
-                if t.bracketed {
-                    // No escapes: the text cannot end the bracket itself.
-                    let clean: String = text
-                        .chars()
-                        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
-                        .collect();
-                    let bytes = format!("\x1b[200~{clean}\x1b[201~").into_bytes();
-                    self.actions.push(Action::Write(id, bytes));
-                } else {
-                    // Line breaks become spaces: nothing runs by itself.
-                    for c in text.chars() {
-                        let c = if c == '\n' || c == '\t' { ' ' } else { c };
-                        if !c.is_control() {
-                            t.type_char(c);
-                        }
-                    }
-                    w.dirty = true;
-                }
+                let bytes = t.paste(&text);
+                t.scroll = 0;
+                w.dirty = true;
+                self.actions.push(Action::Write(id, bytes));
             }
             Content::Files(f) => {
                 f.paste(&text);
@@ -94,11 +67,34 @@ impl Desktop {
     }
 
     pub(crate) fn unselect(&mut self) {
-        if let Some((id, ..)) = self.selection.take()
-            && let Some(w) = self.windows.iter().find(|w| w.id == id)
+        if let Some(id) = self.selection.take()
+            && let Some(w) = self.window_mut(id)
+            && let Content::Terminal(t) = &mut w.content
         {
-            self.damage(content_rect(w.rect, self.config.border));
+            t.unselect();
+            w.dirty = true;
         }
+    }
+
+    /// Keys for the terminal of window `i`.
+    fn type_bytes(&mut self, i: usize, keys: &[u8]) {
+        self.unselect();
+        let w = &mut self.windows[i];
+        let Content::Terminal(t) = &mut w.content else {
+            return;
+        };
+        let page = t.rows as isize - 1;
+        match keys {
+            b"\x1b[5~" if !t.alternate() => t.scroll_by(page),
+            b"\x1b[6~" if !t.alternate() => t.scroll_by(-page),
+            _ if t.exited => return,
+            _ => {
+                t.scroll = 0;
+                let bytes = t.encode(keys);
+                self.actions.push(Action::Write(w.id, bytes));
+            }
+        }
+        w.dirty = true;
     }
 
     /// The terminal cell of window rectangle `rect` under (x, y).
@@ -273,13 +269,17 @@ impl Desktop {
                 }
             }
             Some(Drag::Select) => {
-                let Some((id, from, _)) = self.selection else {
+                let Some(id) = self.selection else {
                     return;
                 };
                 if let Some(rect) = self.window_mut(id).map(|w| w.rect) {
                     let to = self.cell_at(rect, x, y);
-                    self.selection = Some((id, from, to));
-                    self.damage(content_rect(rect, border));
+                    if let Some(w) = self.window_mut(id)
+                        && let Content::Terminal(t) = &mut w.content
+                    {
+                        t.select_to(to.0, to.1);
+                        w.dirty = true;
+                    }
                 }
             }
             None => {}
@@ -375,6 +375,7 @@ impl Desktop {
             input,
             Input::Key(_)
                 | Input::Chord(..)
+                | Input::Bytes(_)
                 | Input::Ctrl(_)
                 | Input::Press(..)
                 | Input::RightPress(..)
@@ -473,10 +474,19 @@ impl Desktop {
                     }
                     if matches!(w.content, Content::Terminal(_)) {
                         let at = self.cell_at(rect, x, y);
-                        self.selection = Some((id, at, at));
-                        self.drag = Some(Drag::Select);
-                        // The cell under the press shows selected at once.
-                        self.damage(c);
+                        let (when, win, place, n) = self.click;
+                        let again = (win, place) == (id, at) && self.now - when < 400;
+                        let clicks = if again { n % 3 + 1 } else { 1 };
+                        self.click = (self.now, id, at, clicks);
+                        if let Some(w) = self.window_mut(id)
+                            && let Content::Terminal(t) = &mut w.content
+                        {
+                            t.select(at.0, at.1, clicks);
+                            w.dirty = true;
+                            self.selection = Some(id);
+                            // A word or a line stays as it is.
+                            self.drag = (clicks == 1).then_some(Drag::Select);
+                        }
                         return;
                     }
                     self.browser_event(i, Event::Click(x - c.x, y - c.y), loader);
@@ -541,6 +551,12 @@ impl Desktop {
                     return;
                 };
                 match &mut self.windows[i].content {
+                    // A full screen program scrolls with its arrow keys.
+                    Content::Terminal(t) if t.alternate() => {
+                        let key: &[u8] = if n < 0 { b"\x1b[A" } else { b"\x1b[B" };
+                        let keys = key.repeat(n.unsigned_abs().min(8) as usize * 3);
+                        return self.type_bytes(i, &keys);
+                    }
                     Content::Terminal(t) => t.scroll_by(-(n as isize) * 3),
                     Content::Files(f) => f.scroll(n as isize * 3),
                     Content::Settings(s) => s.scroll(n as isize),
@@ -557,6 +573,13 @@ impl Desktop {
                     self.shortcut(chord, loader);
                 } else if mods & keys::SUPER == 0 {
                     // An Alt nobody bound still types its character.
+                    if self.raw_keys()
+                        && let Some(i) = self.focused()
+                    {
+                        let mut keys = alloc::vec![0x1b];
+                        keys.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                        return self.type_bytes(i, &keys);
+                    }
                     let c = if mods & keys::SHIFT != 0 {
                         c.to_ascii_uppercase()
                     } else {
@@ -586,6 +609,11 @@ impl Desktop {
                     {
                         self.browser_event(i, Event::Shortcut(s), loader);
                     }
+                }
+            }
+            Input::Bytes(bytes) => {
+                if let Some(i) = self.focused() {
+                    self.type_bytes(i, &bytes);
                 }
             }
             Input::Key(key) => {
@@ -641,24 +669,28 @@ impl Desktop {
                 self.files_request(id, request, loader);
             }
             Content::Terminal(t) => {
-                match key {
-                    Key::Char(c) if !t.exited => t.type_char(c),
-                    Key::Tab if !t.exited => t.type_char(' '),
-                    Key::Backspace => t.backspace(),
-                    Key::Enter if !t.exited => {
-                        let line = t.enter();
-                        self.actions.push(Action::Write(id, line));
+                let mut utf8 = [0; 4];
+                let keys: &[u8] = match key {
+                    Key::Char(c) => c.encode_utf8(&mut utf8).as_bytes(),
+                    Key::Enter => b"\r",
+                    Key::Tab => b"\t",
+                    Key::BackTab => b"\x1b[Z",
+                    Key::Backspace => b"\x7f",
+                    Key::Escape => b"\x1b",
+                    Key::Up => b"\x1b[A",
+                    Key::Down => b"\x1b[B",
+                    Key::Home => b"\x1b[H",
+                    Key::End => b"\x1b[F",
+                    Key::PageUp => b"\x1b[5~",
+                    Key::PageDown => b"\x1b[6~",
+                    Key::Interrupt => {
+                        if !t.exited {
+                            self.actions.push(Action::Interrupt(id));
+                        }
+                        return;
                     }
-                    Key::Interrupt if !t.exited => {
-                        t.input.clear();
-                        t.feed(b"^C");
-                        self.actions.push(Action::Interrupt(id));
-                    }
-                    Key::PageUp => t.scroll_by(t.rows as isize - 1),
-                    Key::PageDown => t.scroll_by(1 - t.rows as isize),
-                    _ => return,
-                }
-                w.dirty = true;
+                };
+                self.type_bytes(i, keys);
             }
         }
     }

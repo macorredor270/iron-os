@@ -90,9 +90,11 @@ const SWATCH_X: i32 = 112;
 /// Extra space above a settings heading.
 const HEADING_GAP: i32 = GAP_M;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     Key(Key),
+    /// Bytes as typed, for a terminal (see [`Desktop::raw_keys`]).
+    Bytes(Vec<u8>),
     /// Pointer at (x, y) on the screen.
     Move(i32, i32),
     /// Primary button pressed / released at (x, y).
@@ -163,9 +165,6 @@ enum Drag {
     Split,
 }
 
-/// A (row, column) place in a terminal.
-type Place = (usize, usize);
-
 pub struct Desktop {
     width: i32,
     height: i32,
@@ -223,8 +222,10 @@ pub struct Desktop {
     /// Messages and when they go away.
     notices: Vec<(String, u64)>,
     clipboard: String,
-    /// Selected terminal text: window and two (row, column) ends.
-    selection: Option<(u32, Place, Place)>,
+    /// The terminal window with selected text.
+    selection: Option<u32>,
+    /// The last press on a terminal: when, where and how many in a row.
+    click: (u64, u32, (usize, usize), u8),
     /// The bar or menu item under the pointer.
     hover: Option<Rect>,
 }
@@ -254,10 +255,6 @@ fn edges(r: Rect, t: i32) -> [Rect; 4] {
             ..r
         },
     ]
-}
-
-fn text_width(text: &str) -> i32 {
-    text.chars().count() as i32 * CELL_W
 }
 
 impl Desktop {
@@ -306,6 +303,7 @@ impl Desktop {
             notices: Vec::new(),
             clipboard: String::new(),
             selection: None,
+            click: (0, 0, (0, 0), 0),
             hover: None,
         };
         desktop.damage_all();
@@ -591,6 +589,20 @@ impl Desktop {
         }
     }
 
+    /// Whether the keyboard goes untouched to the program of a terminal.
+    pub fn raw_keys(&self) -> bool {
+        self.popup.is_none()
+            && !self.leader
+            && self.focused().is_some_and(
+                |i| matches!(&self.windows[i].content, Content::Terminal(t) if !t.exited),
+            )
+    }
+
+    /// Whether Ctrl plus this control byte is a shortcut of the desktop.
+    pub fn binds_ctrl(&self, byte: u8) -> bool {
+        byte == self.config.leader || self.config.keys.iter().any(|k| k.1 == Chord::Ctrl(byte))
+    }
+
     /// Columns and rows of terminal window `id`.
     pub fn terminal_size(&self, id: u32) -> Option<(u16, u16)> {
         self.windows.iter().find(|w| w.id == id).and_then(|w| {
@@ -663,7 +675,11 @@ impl Desktop {
             24 * CELL_H + 2 * TERM_PAD + TITLE_H + 2 * b,
         );
         // `arrange` sets the real size.
-        let id = self.add("Terminal", rect, Content::Terminal(Terminal::new(72, 24)));
+        let id = self.add(
+            "Terminal",
+            rect,
+            Content::Terminal(Box::new(Terminal::new(72, 24))),
+        );
         self.actions.push(Action::SpawnShell(id));
         id
     }
@@ -679,8 +695,9 @@ impl Desktop {
         {
             t.feed(bytes);
             w.dirty = true;
-            if self.selection.is_some_and(|s| s.0 == id) {
-                self.unselect();
+            if !t.reply.is_empty() {
+                let reply = core::mem::take(&mut t.reply);
+                self.actions.push(Action::Write(id, reply));
             }
         }
     }
@@ -860,15 +877,20 @@ mod tests {
     fn terminal_lines_go_to_the_program() {
         let mut d = Desktop::new(1024, 768);
         let id = d.open_terminal();
-        for key in [Key::Char('l'), Key::Char('s'), Key::Enter, Key::Interrupt] {
+        for key in [Key::Char('l'), Key::Enter, Key::Interrupt] {
             d.handle(Input::Key(key), &mut Pages);
         }
+        d.handle(Input::Bytes(b"\x1b[D".to_vec()), &mut Pages);
+        d.terminal_output(id, b"\x1b[5n");
         assert_eq!(
             d.take_actions(),
             [
                 Action::SpawnShell(id),
-                Action::Write(id, b"ls\n".to_vec()),
-                Action::Interrupt(id)
+                Action::Write(id, b"l".to_vec()),
+                Action::Write(id, b"\r".to_vec()),
+                Action::Interrupt(id),
+                Action::Write(id, b"\x1b[D".to_vec()),
+                Action::Write(id, b"\x1b[0n".to_vec())
             ]
         );
     }

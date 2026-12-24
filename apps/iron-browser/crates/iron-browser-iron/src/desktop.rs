@@ -15,6 +15,7 @@ use iron_browser_core::browser::{DirEntry, KeyDecoder, Loader};
 use iron_desktop::files::Request;
 use iron_desktop::keys::{Chords, SUPER};
 use iron_desktop::stats;
+use iron_desktop::terminal::Outbox;
 use iron_desktop::{Action, Desktop, Input};
 use iron_rt::sys;
 
@@ -26,7 +27,6 @@ const SIGHUP: usize = 1;
 const CLOCK_REALTIME: usize = 0;
 const CLOCK_MONOTONIC: usize = 1;
 /// termios local flags the window replaces with its own edit line.
-const ECHO_FLAGS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0040; // ECHO ECHOE ECHOK ECHONL
 /// Interrupt character (VINTR) written to the master for Ctrl-C.
 const CTRL_C: u8 = 0x03;
 const CONFIG: &str = "/etc/iron/desktop.conf";
@@ -44,6 +44,8 @@ struct Shell {
     pty: bool,
     /// Columns and rows the PTY was told.
     size: (u16, u16),
+    /// Input still to be written.
+    pending: Outbox,
 }
 
 impl Shell {
@@ -61,7 +63,13 @@ fn close_fd(fd: usize) {
     let _ = sys::close(fd);
 }
 
-const SHELL_ENV: [&str; 4] = ["PATH=/bin", "HOME=/root", "TERM=dumb", "IRON_DESKTOP=1"];
+const SHELL_ENV: [&str; 5] = [
+    "PATH=/bin",
+    "HOME=/root",
+    "TERM=xterm-256color",
+    "COLORTERM=truecolor",
+    "IRON_DESKTOP=1",
+];
 
 /// Starts `/bin/sh` on a new PTY, or with pipes when there is none.
 fn spawn_shell(window: u32) -> Result<Shell, String> {
@@ -83,10 +91,6 @@ fn spawn_on_pty(window: u32) -> Result<Shell, String> {
         close_fd(slave);
         err(what, e)
     };
-    // Canonical mode and signals stay; the window echoes and edits.
-    let mut modes = sys::tcgetattr(slave).map_err(|e| fail("tcgetattr", e))?;
-    modes.lflag &= !ECHO_FLAGS;
-    sys::tcsetattr(slave, &modes).map_err(|e| fail("tcsetattr", e))?;
     // vfork: a fork would copy the whole desktop just to run a shell. The
     // child only makes system calls until it execs or exits.
     let pid = sys::vfork();
@@ -121,6 +125,7 @@ fn spawn_on_pty(window: u32) -> Result<Shell, String> {
         output: master,
         pty: true,
         size: (0, 0),
+        pending: Outbox::default(),
     })
 }
 
@@ -159,6 +164,9 @@ fn spawn_on_pipes(window: u32) -> Result<Shell, String> {
     }
     close_fd(in_r);
     close_fd(out_w);
+    // A shell that does not read must not stop the desktop.
+    let flags = sys::fcntl(in_w, sys::F_GETFL, 0).unwrap_or(0);
+    let _ = sys::fcntl(in_w, sys::F_SETFL, flags | sys::O_NONBLOCK);
     let flags = sys::fcntl(out_r, sys::F_GETFL, 0).unwrap_or(0);
     let _ = sys::fcntl(out_r, sys::F_SETFL, flags | sys::O_NONBLOCK);
     Ok(Shell {
@@ -168,7 +176,27 @@ fn spawn_on_pipes(window: u32) -> Result<Shell, String> {
         output: out_r,
         pty: false,
         size: (0, 0),
+        pending: Outbox::default(),
     })
+}
+
+/// Queues input for a shell and writes what fits now.
+fn send(desktop: &mut Desktop, s: &mut Shell, bytes: &[u8]) {
+    if !s.pending.push(bytes) {
+        desktop.notify("La terminal no lee: entrada descartada");
+    }
+    flush(desktop, s);
+}
+
+fn flush(desktop: &mut Desktop, s: &mut Shell) {
+    let Some(fd) = s.input else {
+        return;
+    };
+    if let Err(e) = s.pending.flush(sys::EAGAIN, |b| sys::write(fd, b)) {
+        let what = sys::strerror(e);
+        crate::err(&format!("iron-desktop: terminal {}: {what}\n", s.window));
+        desktop.notify(&format!("No se pudo escribir en la terminal: {what}"));
+    }
 }
 
 /// Tells the PTY the size of its window; the kernel then sends SIGWINCH.
@@ -393,6 +421,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         if let Some(ms) = desktop.pending_ms() {
             wait = wait.min(ms);
         }
+        // The kernel reports a PTY writable even when it is full, so POLLOUT
+        // would spin: retry shortly, and only while something waits.
+        if shells.iter().any(|s| !s.pending.is_empty()) {
+            wait = wait.min(10);
+        }
         // Do not sleep while a folder is still being read.
         if !listings.is_empty() {
             wait = 0;
@@ -426,19 +459,40 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                         after.push((plain.len(), input));
                     }
                 }
+                let mut raw = desktop.raw_keys();
+                if raw {
+                    chords.flush_escape(&mut plain);
+                }
                 // Chords keep their place among the other keys.
                 let mut after = after.into_iter().peekable();
+                let mut typed = Vec::new();
                 for (at, &b) in plain.iter().enumerate() {
                     while let Some((_, chord)) = after.next_if(|c| c.0 <= at) {
+                        if !typed.is_empty() {
+                            inputs.push(Input::Bytes(core::mem::take(&mut typed)));
+                        }
                         inputs.push(chord);
+                    }
+                    let ctrl = matches!(b, 1..=26 if !matches!(b, 3 | 8 | 9 | 10 | 13));
+                    if raw && !(ctrl && desktop.binds_ctrl(b)) {
+                        typed.push(b);
+                        continue;
+                    }
+                    // A shortcut may take the keyboard away from the terminal.
+                    raw = false;
+                    if !typed.is_empty() {
+                        inputs.push(Input::Bytes(core::mem::take(&mut typed)));
                     }
                     // Ctrl plus a letter is a shortcut. The bytes of Ctrl-C,
                     // Backspace, Tab and Enter stay keys.
-                    if matches!(b, 1..=26 if !matches!(b, 3 | 8 | 9 | 10 | 13)) {
+                    if ctrl {
                         inputs.push(Input::Ctrl(b));
                     } else if let Some(key) = decoder.feed(b) {
                         inputs.push(Input::Key(key));
                     }
+                }
+                if !typed.is_empty() {
+                    inputs.push(Input::Bytes(typed));
                 }
                 inputs.extend(after.map(|c| c.1));
             }
@@ -516,21 +570,31 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     }
                 },
                 Action::Write(id, bytes) => {
-                    if let Some(fd) = shells.iter().find(|s| s.window == id).and_then(|s| s.input) {
-                        let _ = sys::write_all(fd, &bytes);
+                    if let Some(s) = shells.iter_mut().find(|s| s.window == id) {
+                        if s.pty {
+                            send(&mut desktop, s, &bytes);
+                        } else {
+                            // Pipes have no line discipline: echo and map here.
+                            if bytes.contains(&CTRL_C) {
+                                let _ = sys::kill(s.pid, SIGINT);
+                            }
+                            let line: Vec<u8> = bytes
+                                .iter()
+                                .map(|&b| if b == b'\r' { b'\n' } else { b })
+                                .collect();
+                            desktop.terminal_output(id, &line);
+                            send(&mut desktop, s, &line);
+                        }
                     }
                 }
                 Action::Interrupt(id) => {
-                    if let Some(s) = shells.iter().find(|s| s.window == id) {
+                    if let Some(s) = shells.iter_mut().find(|s| s.window == id) {
                         // On a PTY the line discipline signals the
                         // foreground job, which may not be the shell.
-                        match s.input.filter(|_| s.pty) {
-                            Some(fd) => {
-                                let _ = sys::write_all(fd, &[CTRL_C]);
-                            }
-                            None => {
-                                let _ = sys::kill(s.pid, SIGINT);
-                            }
+                        if s.pty {
+                            send(&mut desktop, s, &[CTRL_C]);
+                        } else {
+                            let _ = sys::kill(s.pid, SIGINT);
                         }
                     }
                 }
@@ -579,6 +643,12 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                         desktop.notify(&format!("No se guardó la configuración: {e}"));
                     }
                 }
+            }
+        }
+        // What a full PTY left unsent; a hung-up shell takes no more.
+        for s in &mut shells {
+            if !ended.contains(&s.window) {
+                flush(&mut desktop, s);
             }
         }
         // Finished or closed shells: close their pipes and reap them.
