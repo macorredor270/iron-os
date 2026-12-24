@@ -756,6 +756,8 @@ fn inline_block(ctx: &Ctx<'_>, node: NodeId, style: Style, line: i32, depth: usi
     let m = resolve4(style.margin, line).map(|v| v.unwrap_or(0));
     let mut st = restyle(&style, |new| {
         new.display = Display::Block;
+        // Its floats and `clear` stay inside it.
+        new.flow_root = true;
         new.margin = m.map(Length::Px);
     });
     let content = BlockContent::Element(node);
