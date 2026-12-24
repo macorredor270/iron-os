@@ -3,58 +3,6 @@
 use super::*;
 
 impl Desktop {
-    /// The background gradient, drawn once per configuration.
-    /// shortcut: one screen of memory.
-    pub(crate) fn render_wallpaper(&mut self) {
-        let theme = &self.config.theme;
-        let (w, h) = (self.width.max(1), self.height.max(1));
-        let Ok(mut wall) = Canvas::new(w, h, theme.background) else {
-            return;
-        };
-        let (from, to) = (theme.background, theme.gradient.unwrap_or(theme.background));
-        // Ordered dithering hides the bands of a gradient between dark colours.
-        const BAYER: [[i64; 8]; 8] = [
-            [0, 32, 8, 40, 2, 34, 10, 42],
-            [48, 16, 56, 24, 50, 18, 58, 26],
-            [12, 44, 4, 36, 14, 46, 6, 38],
-            [60, 28, 52, 20, 62, 30, 54, 22],
-            [3, 35, 11, 43, 1, 33, 9, 41],
-            [51, 19, 59, 27, 49, 17, 57, 25],
-            [15, 47, 7, 39, 13, 45, 5, 37],
-            [63, 31, 55, 23, 61, 29, 53, 21],
-        ];
-        const ONE: i64 = 1 << 16;
-        // Two slanted facets, leaning like the logo, fading in downwards.
-        let (first, second) = (w * 62 / 100, w * 80 / 100);
-        let ink = [theme.text.r, theme.text.g, theme.text.b];
-        for y in 0..h {
-            // Mostly downwards, slightly to the right.
-            let down = i64::from(y) * ONE * 3 / i64::from(h) / 4;
-            for x in 0..w {
-                let t = down + i64::from(x) * ONE / i64::from(w) / 4;
-                let noise = BAYER[y as usize % 8][x as usize % 8] * ONE / 64;
-                let channel = |a: u8, b: u8| {
-                    let exact = i64::from(a) * ONE + (i64::from(b) - i64::from(a)) * t;
-                    ((exact + noise) / ONE).clamp(0, 255) as u8
-                };
-                let i = (y as usize * wall.width + x as usize) * 3;
-                wall.pixels[i] = channel(from.r, to.r);
-                wall.pixels[i + 1] = channel(from.g, to.g);
-                wall.pixels[i + 2] = channel(from.b, to.b);
-                let u = x + y * 2 / 5;
-                let seam = u == first || u == second;
-                let lift = i32::from(u > first) * 5 + i32::from(u > second) * 4;
-                let lift = lift + i32::from(seam) * 8;
-                let lift = (i64::from(lift * y / h) * ONE + noise) / ONE;
-                for (p, ink) in wall.pixels[i..i + 3].iter_mut().zip(ink) {
-                    let delta = (i64::from(ink) - i64::from(*p)) * lift / 255;
-                    *p = (i64::from(*p) + delta) as u8;
-                }
-            }
-        }
-        self.wallpaper = wall;
-    }
-
     /// The large logo, over the wallpaper, inside `clip`.
     pub(crate) fn compose_mark(
         frame: &mut Canvas,
@@ -114,9 +62,28 @@ impl Desktop {
             radius: [0; 4],
         }]);
         let theme = self.config.theme.clone();
+        // What the windows will paint anyway: their rectangles but for the
+        // rounded corners. Neither background nor shadow is drawn under it.
+        let r = self.config.radius;
+        self.holes.clear();
+        for &i in &stack {
+            let w = self.windows[i].rect;
+            if w.w > 2 * r && w.h > 2 * r {
+                self.holes.push(Rect {
+                    y: w.y + r,
+                    h: w.h - 2 * r,
+                    ..w
+                });
+                self.holes.push(Rect {
+                    x: w.x + r,
+                    w: w.w - 2 * r,
+                    ..w
+                });
+            }
+        }
         let c = &mut self.frame;
         if cover.is_none() {
-            damage::blit(c, clip, &self.wallpaper, 0, 0);
+            wallpaper::draw(c, clip, &theme, &self.holes);
             if stack.is_empty() {
                 let color = ui::blend(theme.surface, theme.text, 2);
                 Self::compose_mark(c, &self.mark, color, clip);
@@ -135,8 +102,8 @@ impl Desktop {
             .collect();
         tiled.sort_unstable_by_key(|&i| self.windows[i].id);
         for &i in &tiled {
-            self.shadow
-                .draw(&mut self.frame, clip, self.windows[i].rect);
+            let rect = self.windows[i].rect;
+            self.shadow.draw(&mut self.frame, clip, rect, &self.holes);
         }
         let c = &mut self.frame;
         for &i in shown {
@@ -145,7 +112,7 @@ impl Desktop {
                 continue;
             }
             if w.floating || !self.config.tiling {
-                self.shadow.draw(c, clip, w.rect);
+                self.shadow.draw(c, clip, w.rect, &[]);
             }
             damage::save_corners(c, clip, w.rect, self.config.radius, &mut self.corners);
             let selection = self
@@ -153,11 +120,7 @@ impl Desktop {
                 .filter(|s| s.0 == w.id)
                 .map(|(_, a, b)| (a.min(b), a.max(b)));
             w.draw(c, clip, &self.config, focused == Some(i), selection);
-            let edge = if focused == Some(i) {
-                theme.accent
-            } else {
-                idle_edge(&theme)
-            };
+            let edge = window_edge(&theme, focused == Some(i));
             damage::round_corners(c, w.rect, &self.mask, edge, &self.corners);
         }
         self.compose_bars(clip);
@@ -171,7 +134,7 @@ impl Desktop {
         let (x, y) = self.pointer;
         self.window_at(x, y).is_some_and(|i| {
             let w = &self.windows[i];
-            matches!(&w.content, Content::Browser(g) if g.hover() == Hover::Link)
+            w.shown.as_ref().is_some_and(|s| s.0 == Hover::Link)
                 && contains(content_rect(w.rect, self.config.border), x, y)
         })
     }

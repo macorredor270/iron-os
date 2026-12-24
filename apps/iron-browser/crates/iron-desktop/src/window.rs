@@ -82,6 +82,15 @@ impl Window {
         }
     }
 
+    pub(crate) fn app(&self) -> apps::App {
+        match self.content {
+            Content::Browser(_) => apps::App::Browser,
+            Content::Terminal(_) => apps::App::Terminal,
+            Content::Files(_) => apps::App::Files,
+            Content::Settings(_) => apps::App::Settings,
+        }
+    }
+
     /// Makes the content fit `rect`.
     pub(crate) fn resize(&mut self, border: i32, relayout: bool) {
         let r = content_rect(self.rect, border);
@@ -311,12 +320,7 @@ impl Window {
         selection: Option<((usize, usize), (usize, usize))>,
     ) {
         let (r, b, theme) = (self.rect, cfg.border, &cfg.theme);
-        // Unfocused borders fade so that the focused one stands out.
-        let edge = if focused {
-            theme.accent
-        } else {
-            idle_edge(theme)
-        };
+        let edge = window_edge(theme, focused);
         for e in edges(r, b) {
             damage::fill(c, clip, e, edge);
         }
@@ -326,13 +330,8 @@ impl Window {
             w: r.w - 2 * b,
             h: TITLE_H,
         };
-        damage::fill(c, clip, bar, ui::blend(theme.surface, theme.text, 1));
-        let line = Rect {
-            y: bar.y + bar.h - 1,
-            h: 1,
-            ..bar
-        };
-        damage::fill(c, clip, line, ui::edge(theme));
+        // The header is one surface with the content.
+        damage::fill(c, clip, bar, theme.surface);
         let fg = if focused { theme.text } else { theme.muted };
         if damage::intersect(bar, clip).is_some() {
             let x = bar.x + GAP_L - GAP_S;

@@ -87,7 +87,12 @@ fn spawn_on_pty(window: u32) -> Result<Shell, String> {
     let mut modes = sys::tcgetattr(slave).map_err(|e| fail("tcgetattr", e))?;
     modes.lflag &= !ECHO_FLAGS;
     sys::tcsetattr(slave, &modes).map_err(|e| fail("tcsetattr", e))?;
-    let pid = sys::fork().map_err(|e| fail("fork", e))?;
+    // vfork: a fork would copy the whole desktop just to run a shell. The
+    // child only makes system calls until it execs or exits.
+    let pid = sys::vfork();
+    if pid < 0 {
+        return Err(fail("vfork", -pid as i64));
+    }
     if pid == 0 {
         // Child: new session, the slave as controlling terminal and as the
         // three standard streams, then the shell.
@@ -131,15 +136,14 @@ fn spawn_on_pipes(window: u32) -> Result<Shell, String> {
             return Err(err("pipe", e));
         }
     };
-    let pid = match sys::fork() {
-        Ok(pid) => pid,
-        Err(e) => {
-            for fd in [in_r, in_w, out_r, out_w] {
-                close_fd(fd);
-            }
-            return Err(err("fork", e));
+    // vfork, as above.
+    let pid = sys::vfork();
+    if pid < 0 {
+        for fd in [in_r, in_w, out_r, out_w] {
+            close_fd(fd);
         }
-    };
+        return Err(err("vfork", -pid as i64));
+    }
     if pid == 0 {
         // Child: pipes as standard streams (dup2 clears close-on-exec), a
         // session of its own, then the shell.
@@ -467,6 +471,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     } else {
                         Input::Release(px, py)
                     });
+                }
+                if p[0] & 4 != 0 && buttons & 4 == 0 {
+                    inputs.push(Input::MiddlePress(px, py));
                 }
                 if right {
                     inputs.push(Input::RightPress(px, py));

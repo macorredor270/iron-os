@@ -24,7 +24,12 @@ impl Desktop {
                     .all(|c| c.is_alphanumeric() || "._-+[".contains(c))
         };
         for p in programs {
-            if !p.dir && plain(&p.name) && (self.executable)(&format!("{dir}/{}", p.name)) {
+            // The browser is already there as an application.
+            if !p.dir
+                && p.name != "iron-browser"
+                && plain(&p.name)
+                && (self.executable)(&format!("{dir}/{}", p.name))
+            {
                 let path = format!("{dir}/{}", p.name);
                 entries.push((p.name, Choice::Run(path)));
             }
@@ -50,7 +55,7 @@ impl Desktop {
         let (w, h) = match &self.popup {
             Some(p) if !p.is_grid() => (300, (p.power().len() as i32 + 1) * POPUP_ROW + GAP_L),
             _ => (
-                popup::COLS as i32 * APP_W + 2 * GAP_L,
+                popup::COLS as i32 * APP_W + 2 * PANEL,
                 popup::ROWS as i32 * APP_H + APPS_TOP + 72,
             ),
         };
@@ -86,7 +91,7 @@ impl Desktop {
         let grid = (0..apps.len()).map(|i| {
             let (col, row) = ((i % popup::COLS) as i32, (i / popup::COLS) as i32);
             let cell = Rect {
-                x: r.x + GAP_L + col * APP_W,
+                x: r.x + PANEL + col * APP_W,
                 y: r.y + APPS_TOP + row * APP_H,
                 w: APP_W,
                 h: APP_H,
@@ -94,11 +99,11 @@ impl Desktop {
             (first + i, cell)
         });
         let n = popup.power().len() as i32;
-        let w = (r.w - 2 * GAP_L - (n - 1) * GAP_M) / n.max(1);
+        let w = (r.w - 2 * PANEL - (n - 1) * GAP_M) / n.max(1);
         let power = (0..n).map(|i| {
             let cell = Rect {
-                x: r.x + GAP_L + i * (w + GAP_M),
-                y: r.y + r.h - GAP_L - 36,
+                x: r.x + PANEL + i * (w + GAP_M),
+                y: r.y + r.h - 20 - 36,
                 w,
                 h: 36,
             };
@@ -156,21 +161,21 @@ impl Desktop {
         let theme = &self.config.theme;
         let radius = self.config.radius;
         let c = &mut self.frame;
-        self.shadow.draw(c, clip, r);
-        ui::card(c, r, radius, theme);
+        self.shadow.draw(c, clip, r, &[]);
+        ui::card(c, r, radius + 8, theme);
         let grid = popup.is_grid();
         let ask = "¿Seguro? Intro otra vez";
         if grid {
             let field = Rect {
-                x: r.x + GAP_L,
-                y: r.y + GAP_L,
-                w: r.w - 2 * GAP_L,
-                h: 40,
+                x: r.x + PANEL,
+                y: r.y + PANEL,
+                w: r.w - 2 * PANEL,
+                h: 44,
             };
             let fill = ui::blend(theme.surface, theme.text, 1);
-            ui::round(c, field, radius, fill, ui::edge(theme));
-            let x = field.x + GAP_M + GAP_S;
-            icons::draw(c, clip, &icons::SEARCH, x, field.y + 12, theme.muted);
+            ui::round(c, field, field.h / 2, fill, fill);
+            let x = field.x + GAP_L;
+            icons::draw(c, clip, &icons::SEARCH, x, field.y + 14, theme.muted);
             let x = x + icons::SIZE + GAP_M;
             let typed = popup.filter();
             let (text, color) = match typed {
@@ -183,9 +188,9 @@ impl Desktop {
             if !typed.is_empty() && !popup.asking() {
                 let caret = Rect {
                     x: x + ui::width(&text, false) + 2,
-                    y: field.y + 11,
+                    y: field.y + 13,
                     w: 2,
-                    h: field.h - 22,
+                    h: field.h - 26,
                 };
                 damage::fill(c, clip, caret, theme.accent);
             }
@@ -227,31 +232,20 @@ impl Desktop {
                 .and_then(|k| apps.get(k))
                 .filter(|_| grid && i < popup.apps_len());
             if let Some((label, choice)) = app {
-                ui::back(c, cell, radius, theme, state);
-                let tile = Rect {
-                    x: cell.x + (cell.w - 48) / 2,
-                    y: cell.y + GAP_M,
-                    w: 48,
-                    h: 48,
+                ui::back(c, cell, radius + 2, theme, state);
+                let app = match choice {
+                    Choice::Browser => apps::App::Browser,
+                    Choice::Terminal => apps::App::Terminal,
+                    Choice::Files => apps::App::Files,
+                    Choice::Images => apps::App::Images,
+                    Choice::Settings => apps::App::Settings,
+                    _ => apps::App::Program,
                 };
-                let fill = ui::blend(theme.surface, theme.text, 2);
-                ui::round(c, tile, radius + 4, fill, ui::edge(theme));
-                let icon = match choice {
-                    Choice::Browser => &icons::BROWSER,
-                    Choice::Files => &icons::FOLDER,
-                    Choice::Images => &icons::IMAGE,
-                    Choice::Settings => &icons::GEAR,
-                    _ => &icons::TERMINAL,
-                };
-                let tint = if matches!(choice, Choice::Run(_)) {
-                    theme.muted
-                } else {
-                    theme.accent
-                };
-                icons::draw_scaled(c, clip, icon, tile.x + 8, tile.y + 8, tint, 2);
+                let x = cell.x + (cell.w - APP_ICON) / 2;
+                self.icons.draw(c, x, cell.y + 10, APP_ICON, app);
                 let label = ui::fit_px(label, cell.w - GAP_M, ui::TEXT_S);
                 let x = cell.x + (cell.w - ui::width_px(&label, ui::TEXT_S)) / 2;
-                ui::text_px(c, x, cell.y + 60, 24, &label, theme.text, ui::TEXT_S);
+                ui::text_px(c, x, cell.y + 80, 22, &label, theme.text, ui::TEXT_S);
                 continue;
             }
             let Some((label, _)) = popup.power().get(i - popup.apps_len()) else {

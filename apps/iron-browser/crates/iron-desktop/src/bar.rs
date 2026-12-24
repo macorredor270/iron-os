@@ -110,36 +110,26 @@ impl Desktop {
                         .collect();
                     list.sort_by_key(|w| w.id);
                     let end = x + room;
-                    let boxes = if taskbar { 2 * TASK_BOX } else { 0 };
-                    // Shorter titles before a window drops off the bar.
-                    let each = room / (list.len() as i32).max(1);
+                    // The taskbar shows icons; the other bar, titles that
+                    // shorten before a window drops off.
                     let mark = icons::SIZE + GAP_M;
-                    let room_for_title =
-                        (each - boxes - mark - GAP_L - GAP_M - GAP_S).clamp(32, 144);
+                    let each = room / (list.len() as i32).max(1);
+                    let title_room = (each - mark - GAP_L - GAP_M - GAP_S).clamp(32, 144);
                     for w in list {
-                        let label = ui::fit(&w.title, room_for_title, false).into_owned();
-                        if x + button(&label) + mark + boxes > end {
+                        let label = if taskbar {
+                            String::new()
+                        } else {
+                            ui::fit(&w.title, title_room, false).into_owned()
+                        };
+                        let width = if taskbar {
+                            TASK_W
+                        } else {
+                            button(&label) + mark
+                        };
+                        if x + width > end {
                             break;
                         }
-                        let gap = if taskbar { 0 } else { GAP_S };
-                        push(
-                            &mut x,
-                            button(&label) + mark,
-                            BarItem::Window(w.id),
-                            label,
-                            gap,
-                        );
-                        if taskbar {
-                            let mark = String::from("_");
-                            push(&mut x, TASK_BOX, BarItem::Minimize(w.id), mark, 0);
-                            push(
-                                &mut x,
-                                TASK_BOX,
-                                BarItem::Close(w.id),
-                                String::from("x"),
-                                GAP_S,
-                            );
-                        }
+                        push(&mut x, width, BarItem::Window(w.id), label, GAP_S);
                     }
                 }
                 Module::Clock if !self.clock.is_empty() => {
@@ -221,11 +211,11 @@ impl Desktop {
         match item {
             BarItem::Menu => self.run(Command::Launcher, loader),
             BarItem::Workspace(n) => self.switch(n),
-            BarItem::Window(id) => self.focus(id),
-            BarItem::Minimize(id) => self.minimize(id),
-            BarItem::Close(id) => {
-                if let Some(i) = self.windows.iter().position(|w| w.id == id) {
-                    self.close(i);
+            BarItem::Window(id) => {
+                if self.focused().map(|i| self.windows[i].id) == Some(id) {
+                    self.minimize(id);
+                } else {
+                    self.focus(id);
                 }
             }
             BarItem::Clock | BarItem::Cpu | BarItem::Memory => {}
@@ -248,13 +238,12 @@ impl Desktop {
         }
         let items = self.bar_items();
         let radius = self.bar_radius();
-        let taskbar = self.bars().into_iter().find(|b| b.2).map(|b| b.0);
         let focused = self.focused().map(|i| self.windows[i].id);
         let theme = &self.config.theme;
         let c = &mut self.frame;
         for (r, top, floating) in bars {
             if floating {
-                self.shadow.draw(c, clip, r);
+                self.shadow.draw(c, clip, r, &[]);
                 damage::save_corners(c, clip, r, radius, &mut self.corners);
                 damage::fill(c, clip, r, theme.surface);
                 for e in edges(r, 1) {
@@ -268,90 +257,67 @@ impl Desktop {
             damage::fill(c, clip, Rect { y, h: 1, ..r }, ui::edge(theme));
         }
         for (r, item, label) in items {
-            if damage::intersect(item_reach(r), clip).is_none() {
+            if damage::intersect(r, clip).is_none() {
                 continue;
             }
             let (active, task) = match item {
                 BarItem::Window(id) => (Some(id) == focused, Some(id)),
-                BarItem::Minimize(id) | BarItem::Close(id) => (Some(id) == focused, None),
                 BarItem::Workspace(n) => (n == self.workspace, None),
                 _ => (false, None),
             };
             let minimized =
                 task.is_some_and(|id| self.windows.iter().any(|w| w.id == id && w.minimized));
             let fg = if minimized { theme.muted } else { theme.text };
-            // One rounded item; in the taskbar it holds its two boxes too.
-            let part = matches!(item, BarItem::Minimize(_) | BarItem::Close(_));
             // A thin bar leaves its indicators clear of the text.
             let inset = if r.h < 40 { 1 } else { 4 };
-            let mut pill = Rect {
+            let pill = Rect {
                 y: r.y + inset,
                 h: r.h - 2 * inset,
                 ..r
             };
-            if task.is_some() && taskbar.is_some_and(|t| contains(t, r.x, r.y)) {
-                pill.w += 2 * TASK_BOX;
-            }
             let state = match (active, self.hover == Some(r)) {
                 (true, _) => State::Selected,
                 (false, true) => State::Hover,
                 _ => State::Rest,
             };
-            let radius = self.config.radius;
-            if part {
-                if self.hover == Some(r) {
-                    let fill = ui::blend(theme.surface, theme.text, 4);
-                    ui::round(
-                        c,
-                        Rect {
-                            y: pill.y,
-                            h: pill.h,
-                            ..r
-                        },
-                        RADIUS_S,
-                        fill,
-                        fill,
-                    );
-                }
-            } else {
-                // Open windows keep a faint back at rest.
-                if task.is_some() && state == State::Rest {
-                    let fill = ui::blend(theme.surface, theme.text, 1);
-                    ui::round(c, pill, radius, fill, fill);
-                }
-                ui::back(c, pill, radius, theme, state);
-                if let BarItem::Workspace(n) = item
-                    && !active
-                    && self.windows.iter().any(|w| w.workspace == n)
-                {
-                    let dot = Rect {
-                        x: pill.x + (pill.w - GAP_S) / 2,
-                        y: pill.y + pill.h - 3,
-                        w: GAP_S,
-                        h: 3,
-                    };
-                    damage::fill(c, clip, dot, theme.muted);
-                }
-                // Running and active indicators.
-                if task.is_some() || active {
-                    let w = if active { GAP_L } else { GAP_S };
-                    let mark = Rect {
-                        x: pill.x + (pill.w - w) / 2,
-                        y: pill.y + pill.h - 3,
-                        w,
-                        h: 3,
-                    };
-                    let tint = if active { theme.accent } else { theme.muted };
-                    damage::fill(c, clip, mark, tint);
-                }
+            ui::back(c, pill, RADIUS_S + 4, theme, state);
+            if let BarItem::Workspace(n) = item
+                && !active
+                && self.windows.iter().any(|w| w.workspace == n)
+            {
+                let dot = Rect {
+                    x: pill.x + (pill.w - GAP_S) / 2,
+                    y: pill.y + pill.h - 3,
+                    w: GAP_S,
+                    h: 3,
+                };
+                damage::fill(c, clip, dot, theme.muted);
+            }
+            // Running and active indicators.
+            if task.is_some() || active {
+                let w = if active { GAP_L } else { GAP_S };
+                let mark = Rect {
+                    x: pill.x + (pill.w - w) / 2,
+                    y: pill.y + pill.h - 3,
+                    w,
+                    h: 3,
+                };
+                let tint = if active { theme.accent } else { theme.muted };
+                damage::fill(c, clip, mark, tint);
+            }
+            if let Some(id) = task
+                && label.is_empty()
+                && let Some(w) = self.windows.iter().find(|w| w.id == id)
+            {
+                let size = TASK_ICON.min(r.h - 10);
+                let x = r.x + (r.w - size) / 2;
+                self.icons
+                    .draw(c, x, r.y + (r.h - size) / 2 - 1, size, w.app());
+                continue;
             }
             if item == BarItem::Menu {
                 let y = r.y + (r.h - logo::HEIGHT as i32) / 2;
                 c.draw_logo(r.x + GAP_M, y, theme.accent);
-                continue;
-            }
-            // Window boxes show on the active item and under the pointer.
-            if part && !active && self.hover != Some(r) {
                 continue;
             }
             let glyph = match item {
@@ -368,15 +334,9 @@ impl Desktop {
                 ui::text(c, x, r.y, r.h, &label, fg, false);
                 continue;
             }
-            let icon = match item {
-                BarItem::Exit => Some(&icons::POWER),
-                BarItem::Minimize(_) => Some(&icons::MINIMIZE),
-                BarItem::Close(_) => Some(&icons::CLOSE),
-                _ => None,
-            };
-            if let Some(icon) = icon {
+            if item == BarItem::Exit {
                 let x = r.x + (r.w - icons::SIZE) / 2;
-                icons::draw(c, clip, icon, x, r.y + (r.h - icons::SIZE) / 2, fg);
+                icons::draw(c, clip, &icons::POWER, x, r.y + (r.h - icons::SIZE) / 2, fg);
                 continue;
             }
             let x = r.x + (r.w - ui::width(&label, false)) / 2;

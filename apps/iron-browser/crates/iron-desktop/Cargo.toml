@@ -9,5 +9,6 @@ edition.workspace = true
 [dependencies]
 iron-browser-core = { path = "../iron-browser-core" }
 iron-font = { path = "../iron-font" }
+iron-image = { path = "../iron-image" }
 iron-layout = { path = "../iron-layout" }
 iron-paint = { path = "../iron-paint" }

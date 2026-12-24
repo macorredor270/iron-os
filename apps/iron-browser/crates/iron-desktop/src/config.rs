@@ -154,8 +154,8 @@ impl Default for Config {
             taskbar_on: true,
             waybar_on: false,
             tiling: true,
-            gap: 8,
-            radius: 8,
+            gap: 12,
+            radius: 14,
             border: 1,
             master: 50,
             taskbar: Bar {
