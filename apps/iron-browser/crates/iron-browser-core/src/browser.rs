@@ -101,6 +101,11 @@ pub trait Loader {
     fn start_fetch(&mut self, _id: u32, url: &str) -> Option<Result<Fetched, String>> {
         Some(self.fetch(url, None))
     }
+    /// Holds an answer brought ahead of its page: the tab's next GET of `url`
+    /// takes it from here. Loaders whose `start_fetch` never waits need not.
+    fn keep(&mut self, _url: &str, _result: Result<Fetched, String>) {}
+    /// Drops the answers of the tab that nobody took.
+    fn forget(&mut self) {}
     /// `start_fetch` with a method, body and headers (forms, XHR).
     fn start_post(&mut self, _id: u32, url: &str, post: &Post) -> Option<Result<Fetched, String>> {
         Some(self.fetch(url, Some(post)))
@@ -357,6 +362,24 @@ pub(crate) fn fetch_now(
         loader.wait_fetch();
     }
 }
+
+/// A page that has arrived and waits for its sheets, scripts and pictures, so
+/// that showing it, in the order it always had, does not wait for the network.
+// shortcut: what only shows up while showing still blocks (`@import`, fonts,
+// backgrounds, modules' imports, what scripts add). Bringing those in without
+// blocking needs `show` cut into steps that can stop and go on: styles, then
+// each script in order, then pictures.
+struct Arriving {
+    page: Result<Fetched, String>,
+    queue: Vec<String>,
+    flying: Vec<(u32, String)>,
+    next_id: u32,
+}
+
+/// The first of the ids of the requests made for an arriving page.
+const AHEAD_ID: u32 = 0x4000_0000;
+/// More are fetched when the page is shown, as before.
+const MAX_AHEAD: usize = 48;
 
 /// Responses to GETs made ahead of their use, by URL.
 #[derive(Default)]
@@ -1155,6 +1178,7 @@ pub struct Browser {
     pub new_tab: Option<String>,
     /// The address being waited for.
     pending: Option<String>,
+    arriving: Option<Arriving>,
     /// The site whose picture is being fetched.
     icon: Option<String>,
 }
@@ -1205,6 +1229,7 @@ impl Browser {
             tab: 0,
             new_tab: None,
             pending: None,
+            arriving: None,
             icon: None,
             cols: cols.clamp(20, 400),
             rows: rows.clamp(5, 200),
@@ -2247,6 +2272,67 @@ impl Browser {
         }
     }
 
+    /// What the page at `url` will ask for that is not cached yet.
+    fn ahead_of(&self, url: &str, html: &[u8]) -> Vec<String> {
+        let Ok(dom) = iron_html::parse(&String::from_utf8_lossy(html)) else {
+            return Vec::new();
+        };
+        let base = document_base(&dom, url);
+        let mut out: Vec<String> = Vec::new();
+        for id in dom.descendants(Document::ROOT) {
+            let Some(e) = dom.element(id) else {
+                continue;
+            };
+            let (address, cache) = match e.tag.as_str() {
+                "link" if is_screen_stylesheet(e) => (e.attr("href"), Some(&self.css_cache)),
+                "script" => (e.attr("src"), None),
+                "img" => (e.attr("src"), None),
+                _ => continue,
+            };
+            let Some(Target::Network(u)) = address.map(|a| resolve_href(&base, a)) else {
+                continue;
+            };
+            let slot = partitioned(url, &u);
+            let cached = cache.is_some_and(|c| c.iter().any(|(own, _)| *own == slot))
+                || e.tag == "img" && self.image_cache.iter().any(|(own, _)| *own == slot);
+            if !cached && !out.contains(&u) && out.len() < MAX_AHEAD {
+                out.push(u);
+            }
+        }
+        out
+    }
+
+    /// Takes what has come for the arriving page and asks for more; `true`
+    /// when there is nothing left to wait for.
+    fn gather(&mut self, arriving: &mut Arriving, loader: &mut dyn Loader) -> bool {
+        arriving
+            .flying
+            .retain(|(id, url)| match loader.poll_fetch(*id) {
+                Some(result) => {
+                    loader.keep(url, result);
+                    false
+                }
+                None => true,
+            });
+        let Ok(page) = &arriving.page else {
+            return true;
+        };
+        // They are asked for in the name of the page that wants them.
+        loader.top_level(&page.url);
+        while arriving.flying.len() < MAX_PARALLEL
+            && let Some(url) = arriving.queue.pop()
+        {
+            let id = arriving.next_id;
+            arriving.next_id += 1;
+            match loader.start_fetch(id, &url) {
+                Some(result) => loader.keep(&url, result),
+                None => arriving.flying.push((id, url)),
+            }
+        }
+        loader.top_level(&self.url);
+        arriving.flying.is_empty()
+    }
+
     /// The address a tab is waiting for.
     pub fn loading(&self) -> Option<&str> {
         self.pending.as_deref()
@@ -2268,6 +2354,10 @@ impl Browser {
             return;
         }
         loader.cancel(PAGE_ID);
+        for (id, _) in self.arriving.take().map_or(Vec::new(), |a| a.flying) {
+            loader.cancel(id);
+        }
+        loader.forget();
         loader.top_level(&self.url);
         // `open` moved the page's source to the history: take it back.
         if self.html.is_empty()
@@ -2506,11 +2596,35 @@ impl Browser {
             next: Some(0),
         };
         if let Some(url) = self.pending.take() {
-            let Some(result) = loader.poll_fetch(PAGE_ID) else {
-                self.pending = Some(url);
-                return Tick::default();
+            let mut arriving = match self.arriving.take() {
+                Some(arriving) => arriving,
+                None => {
+                    let Some(page) = loader.poll_fetch(PAGE_ID) else {
+                        self.pending = Some(url);
+                        return Tick::default();
+                    };
+                    let mut queue = match &page {
+                        Ok(f) if f.content_type.to_ascii_lowercase().contains("html") => {
+                            self.ahead_of(&f.url, &f.body)
+                        }
+                        _ => Vec::new(),
+                    };
+                    queue.reverse();
+                    Arriving {
+                        page,
+                        queue,
+                        flying: Vec::new(),
+                        next_id: AHEAD_ID,
+                    }
+                }
             };
-            self.arrive(url, result, loader, 0);
+            if !self.gather(&mut arriving, loader) {
+                self.pending = Some(url);
+                self.arriving = Some(arriving);
+                return Tick::default();
+            }
+            self.arrive(url, arriving.page, loader, 0);
+            loader.forget();
             self.paints += 1;
             return done;
         }

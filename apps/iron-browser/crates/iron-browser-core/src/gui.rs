@@ -1928,6 +1928,71 @@ mod tests {
     }
 
     #[test]
+    fn a_page_waits_for_its_sheet_and_script_without_blocking() {
+        #[derive(Default)]
+        struct Slow {
+            asked: Vec<(u32, String)>,
+            answers: bool,
+            kept: Vec<(String, Result<Fetched, String>)>,
+            starts: usize,
+        }
+        impl Loader for Slow {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err("no".into())
+            }
+            fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<Fetched, String>> {
+                if let Some(at) = self.kept.iter().position(|k| k.0 == url) {
+                    return Some(self.kept.remove(at).1);
+                }
+                self.starts += 1;
+                self.asked.push((id, url.into()));
+                None
+            }
+            fn keep(&mut self, url: &str, result: Result<Fetched, String>) {
+                self.kept.push((url.into(), result));
+            }
+            fn poll_fetch(&mut self, id: u32) -> Option<Result<Fetched, String>> {
+                let at = self.asked.iter().position(|a| a.0 == id)?;
+                let page = self.asked[at].1.ends_with('/');
+                if !page && !self.answers {
+                    return None;
+                }
+                let url = self.asked.remove(at).1;
+                let (content_type, body) = if page {
+                    (
+                        "text/html",
+                        "<link rel=stylesheet href=a.css><script src=b.js></script>",
+                    )
+                } else if url.ends_with("css") {
+                    ("text/css", "p{}")
+                } else {
+                    ("text/javascript", "document.title='listo'")
+                };
+                Some(Ok(Fetched {
+                    url,
+                    status: 200,
+                    content_type: content_type.into(),
+                    body: body.into(),
+                    security: "TLS".into(),
+                    headers: Vec::new(),
+                }))
+            }
+        }
+        let mut net = Slow::default();
+        let mut gui = Gui::new(800, 600, "iron://inicio", &mut net);
+        gui.browser
+            .open(classify_input("https://a.test/"), &mut net, true);
+        gui.tick(&mut net);
+        assert!(gui.browser.loading().is_some() && gui.browser.page.title != "listo");
+        net.answers = true;
+        gui.tick(&mut net);
+        assert!(gui.browser.loading().is_none());
+        assert_eq!(gui.browser.page.title, "listo");
+        // Page, sheet, script and the site's picture: each once.
+        assert!(net.starts <= 4, "{}", net.starts);
+    }
+
+    #[test]
     fn a_load_waits_without_blocking_and_can_be_stopped() {
         #[derive(Default)]
         struct Slow {
