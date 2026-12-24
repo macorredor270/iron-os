@@ -70,7 +70,7 @@ pub fn is_network_irq(irq: u8) -> bool {
 pub fn mask_line(irq: u8) {
     // SAFETY: 8259 mask registers.
     unsafe {
-        if irq >= 8 && irq < 16 {
+        if (8..16).contains(&irq) {
             outb(0xa1, inb(0xa1) | (1 << (irq - 8)));
         } else if irq < 8 && irq != 2 {
             outb(0x21, inb(0x21) | (1 << irq));

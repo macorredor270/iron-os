@@ -944,6 +944,8 @@ struct TcpListener {
     pending: VecDeque<usize>,
 }
 
+// Nearly every socket is TCP: a box would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 enum Socket {
     Tcp(Tcp),
     Listener(TcpListener),
@@ -1483,7 +1485,7 @@ impl Stack {
                     58 => {
                         let kind = body.first().copied().unwrap_or(0);
                         // Neighbour discovery must arrive with hop limit 255.
-                        if matches!(kind, 133 | 134 | 135 | 136) && p[7] != 255 {
+                        if matches!(kind, 133..=136) && p[7] != 255 {
                             return;
                         }
                         self.icmp6_input(dst, src, body)
@@ -1753,8 +1755,8 @@ impl Stack {
             if kind == 4 && length == 2 {
                 permitted = true;
             }
-            if kind == 5 && length >= 10 && (length - 2) % 8 == 0 {
-                for block in options[2..length].chunks_exact(8) {
+            if kind == 5 && length >= 10 && (length - 2).is_multiple_of(8) {
+                for block in options[2..length].as_chunks::<8>().0 {
                     let left = u32::from_be_bytes(block[0..4].try_into().unwrap());
                     let right = u32::from_be_bytes(block[4..8].try_into().unwrap());
                     if left != right {

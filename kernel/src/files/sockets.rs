@@ -559,8 +559,8 @@ fn read_rights(
         {
             return Err(EINVAL);
         }
-        for raw in header[CMSG_HEADER..length].chunks_exact(4) {
-            let fd = u32::from_le_bytes(raw.try_into().unwrap());
+        for raw in header[CMSG_HEADER..length].as_chunks::<4>().0 {
+            let fd = u32::from_le_bytes(*raw);
             let file = process.files.lock().get(fd as u64)?;
             // shortcut: a socket pair end cannot be passed, which rules out
             // reference cycles without a garbage collector.
@@ -739,10 +739,10 @@ pub fn recvmsg(
         let nonblocking = file.nonblocking() || flags & MSG_DONTWAIT != 0;
         let (n, from) = crate::net::recv(id, &mut data, nonblocking)?;
         scatter_iov(user, msg.iov, msg.iovlen, &data[..n])?;
-        if msg.name != 0 {
-            if let Some((ip, port)) = from {
-                write_sockaddr(user, msg.name, msg.header + MSG_NAMELEN as u64, ip, port)?;
-            }
+        if msg.name != 0
+            && let Some((ip, port)) = from
+        {
+            write_sockaddr(user, msg.name, msg.header + MSG_NAMELEN as u64, ip, port)?;
         }
         if msg.control != 0 && msg.controllen != 0 {
             let zero = 0usize.to_le_bytes();

@@ -181,8 +181,7 @@ fn open_file(
 }
 
 fn install(process: &Process, file: Arc<OpenFile>, cloexec: bool) -> Result<i64, i64> {
-    let fd = process.files.lock().insert(file, cloexec, 0)?;
-    Ok(fd as i64)
+    process.files.lock().insert(file, cloexec, 0)
 }
 
 pub(super) fn socket(process: &Process, kind: u64, protocol: u64) -> Result<i64, i64> {

@@ -1038,7 +1038,7 @@ pub fn dispatch(
             } else if args[2] & PROT_READ == 0 && args[2] != 0 {
                 -ENOSYS // write/execute-only without read not representable yet
             } else {
-                let result = match page_round(args[1]) {
+                match page_round(args[1]) {
                     Some(length)
                         if args[0] >= low
                             && args[0].checked_add(length).is_some_and(|e| e <= high) =>
@@ -1056,8 +1056,7 @@ pub fn dispatch(
                         }
                     }
                     _ => -ENOMEM,
-                };
-                result
+                }
             }
         }
         Sys::Madvise => madvise(user, args[0], args[1], args[2]),

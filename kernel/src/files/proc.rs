@@ -50,7 +50,7 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
             let mut fields = [0u64; 49];
             let (mut utime, mut stime) = crate::sched::process_usage();
             if let Some(info) = crate::process::info(process.tgid) {
-                fields[4 - 4] = info.ppid.into();
+                fields[0] = info.ppid.into();
                 fields[5 - 4] = info.pgid.into();
                 fields[6 - 4] = info.sid.into();
                 utime += info.dead.0;
@@ -125,7 +125,7 @@ fn other_process(path: &str) -> Option<String> {
         "stat" => {
             let (utime, stime) = crate::sched::thread_usage(info.thread_id);
             let mut fields = [0u64; 49];
-            fields[4 - 4] = info.ppid.into();
+            fields[0] = info.ppid.into();
             fields[5 - 4] = info.pgid.into();
             fields[6 - 4] = info.sid.into();
             fields[14 - 4] = user_hz(utime + info.dead.0);
@@ -269,13 +269,14 @@ fn name_of(
             continue;
         }
         let path = format!("{prefix}/{}", entry.name);
-        if entry.ino as u64 == wanted as u64 {
+        if entry.ino == wanted {
             return Some(path);
         }
-        if depth < 32 && fs.is_directory(entry.ino) {
-            if let Some(found) = name_of(fs, entry.ino, &path, wanted, depth + 1) {
-                return Some(found);
-            }
+        if depth < 32
+            && fs.is_directory(entry.ino)
+            && let Some(found) = name_of(fs, entry.ino, &path, wanted, depth + 1)
+        {
+            return Some(found);
         }
     }
     None

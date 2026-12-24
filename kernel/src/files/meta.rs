@@ -263,13 +263,7 @@ pub fn getdents64(
                 .collect::<Vec<(u64, u8, String)>>(),
             None => with_fs(&process.cred, |fs| fs.entries(file.ino))?
                 .into_iter()
-                .map(|entry| {
-                    (
-                        entry.ino as u64,
-                        entry.kind as u8,
-                        String::from(&*entry.name),
-                    )
-                })
+                .map(|entry| (entry.ino, entry.kind as u8, String::from(&*entry.name)))
                 .collect(),
         };
         let mut offset = file.offset.lock();
