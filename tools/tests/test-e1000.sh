@@ -52,6 +52,7 @@ for model in "${MODELS[@]}"; do
     ) | timeout 300s qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
         -drive "file=$WORK/$model.img,format=raw,if=ide" -boot c \
         -netdev user,id=n0 -device "$model,netdev=n0" \
+        -device virtio-rng-pci,disable-modern=on \
         -display none -monitor none -serial stdio -no-reboot \
         -pidfile "$WORK/$model.pid" >"$log" 2>&1 || true
     ok=1

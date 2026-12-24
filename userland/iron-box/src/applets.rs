@@ -979,6 +979,7 @@ mod tests {
                         EntryType::File => sys::DT_REG,
                         EntryType::Symlink => sys::DT_LNK,
                         EntryType::CharDevice => sys::DT_CHR,
+                        EntryType::Socket => sys::DT_SOCK,
                     },
                 })
                 .collect())

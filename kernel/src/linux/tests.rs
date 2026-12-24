@@ -863,6 +863,8 @@ fn futex_validates_words_bitsets_and_shared_keys() {
 
 #[test]
 fn termios_get_set_supports_canonical_and_minimal_raw_modes() {
+    // The test process is in no process group, so the console must have no owner.
+    crate::tty::set_foreground_group(0);
     let mut user = Fake::new(8);
     let mut process = process();
     user.map_anonymous(0x40_0000, 4096, true, false);

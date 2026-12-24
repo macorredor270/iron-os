@@ -31,6 +31,7 @@ boot() { # boot <shell command>...
         -display none -monitor none -serial stdio -no-reboot >"$LOG" 2>&1
     local status=$?
     set -e
+    sed -i 's/\x1b\[[0-9;]*m//g' "$LOG"
     [[ $status -eq 124 || $status -eq 0 ]] || fail "QEMU exit status $status"
 }
 
@@ -41,7 +42,8 @@ fail() {
 }
 
 # Full disk: the overwrite must fail and leave the old content in place.
-fresh_disk ext2 -m 0 -O none,filetype,sparse_super,large_file
+# One inode per block, so that the blocks run out first.
+fresh_disk ext2 -m 0 -i 1024 -O none,filetype,sparse_super,large_file
 printf 'IRON-EXT2-STATE-0001\n' > "$WORK/seed"
 printf 'x' > "$WORK/one"
 debugfs -w -R "write $WORK/seed /hello.txt" "$DISK" >/dev/null 2>&1

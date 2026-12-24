@@ -57,7 +57,10 @@ run_case() {
         printf 'iron-browser --window\r'
         sleep 12
         monitor "$sock" "screendump $dir/start.ppm"
-        for _ in 1 2 3 4 5 6 7 8; do monitor "$sock" "mouse_move -12 9"; done
+        # To the start page link at (416, 456), which a test in gui.rs also
+        # clicks: the pointer starts at (512, 384) and each move counts double.
+        for _ in 1 2 3 4 5 6 7 8; do monitor "$sock" "mouse_move -6 4"; done
+        monitor "$sock" "mouse_move 0 4"
         sleep 2
         monitor "$sock" "screendump $dir/hover.ppm"
         monitor "$sock" "mouse_button 1"

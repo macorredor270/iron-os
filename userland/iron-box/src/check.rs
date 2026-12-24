@@ -1271,7 +1271,7 @@ fn check_exec_rollback() {
     }
     match sys::fork() {
         Ok(0) => {
-            let failed = sys::setuid(1000) == 0 && sys::execve(path, &[path], &[]) < 0;
+            let failed = sys::setuid(1000) == 0 && sys::execve(path, &[path], &[]) == sys::ENOEXEC;
             sys::exit_group(if failed && sys::geteuid() == 1000 {
                 0
             } else {
