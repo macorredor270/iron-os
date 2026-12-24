@@ -46,6 +46,19 @@ pub(crate) fn step(b: &[u8], i: usize) -> usize {
     }
 }
 
+/// The bytes `step` and `nest` treat apart from the rest. The loops below
+/// pass over all the others with one look each.
+const SPECIAL: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = b"\\\"'()[]{}uU/";
+    let mut i = 0;
+    while i < bytes.len() {
+        table[bytes[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
 /// Index of the first byte at or after `from`, outside brackets and strings,
 /// that is one of `wanted`.
 pub(crate) fn find_top(text: &str, from: usize, wanted: &[u8]) -> Option<usize> {
@@ -54,6 +67,10 @@ pub(crate) fn find_top(text: &str, from: usize, wanted: &[u8]) -> Option<usize> 
     while i < b.len() {
         if open.is_empty() && wanted.contains(&b[i]) {
             return Some(i);
+        }
+        if !SPECIAL[usize::from(b[i])] {
+            i += 1;
+            continue;
         }
         nest(&mut open, b[i]);
         i = step(b, i);
@@ -84,6 +101,9 @@ pub(crate) fn block_end(text: &str, open: usize) -> usize {
             return i + 1;
         }
         i = step(b, i);
+        while i < b.len() && !SPECIAL[usize::from(b[i])] {
+            i += 1;
+        }
     }
     b.len()
 }
@@ -118,6 +138,10 @@ pub(crate) fn split_outside(text: &str, separator: impl Fn(char) -> bool) -> Vec
             from = i;
             continue;
         }
+        if !SPECIAL[usize::from(b[i])] {
+            i += 1;
+            continue;
+        }
         nest(&mut open, b[i]);
         i = step(b, i);
     }
@@ -144,7 +168,11 @@ pub(crate) fn strip_comments(text: &str) -> String {
     let (mut i, mut from) = (0, 0);
     while i < b.len() {
         if b[i] != b'/' || b.get(i + 1) != Some(&b'*') {
-            i = step(b, i);
+            i = if SPECIAL[usize::from(b[i])] {
+                step(b, i)
+            } else {
+                i + 1
+            };
             continue;
         }
         out.push_str(&text[from..i]);

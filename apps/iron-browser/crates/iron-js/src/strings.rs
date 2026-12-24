@@ -781,23 +781,44 @@ fn expand(
 
 // -------------------------------------------------------------------- RegExp
 
-/// A regular expression and where its next search starts.
-fn regex_of(engine: &Engine, this: &Value) -> Result<(ObjId, Rc<Regex>, usize), JsError> {
+fn regex_of(engine: &Engine, this: &Value) -> Result<(ObjId, Rc<Regex>), JsError> {
     if let Value::Object(id) = this
-        && let Some(Object::RegExp { regex, last_index }) = engine.heap().get(*id)
+        && let Some(Object::RegExp { regex, .. }) = engine.heap().get(*id)
     {
-        let moves = regex.is_global() || regex.is_sticky();
-        return Ok((*id, regex.clone(), if moves { *last_index } else { 0 }));
+        return Ok((*id, regex.clone()));
     }
     fail("TypeError: this is not a RegExp object")
 }
 
-fn set_last_index(engine: &mut Engine, id: ObjId, regex: &Regex, place: usize) {
+/// Where the next search starts. `lastIndex` holds any value and is converted
+/// each time, though only a global or sticky expression goes by it.
+fn last_index(engine: &mut Engine, id: ObjId, regex: &Regex) -> Result<usize, JsError> {
+    let Some(Object::RegExp { last_index, .. }) = engine.heap().get(id) else {
+        return Ok(0);
+    };
+    let number = engine.number_of(&last_index.clone())?;
+    // `as` takes NaN and the negatives to zero, as `ToLength` does.
+    let moves = regex.is_global() || regex.is_sticky();
+    Ok(if moves { number as usize } else { 0 })
+}
+
+fn set_last_index(
+    engine: &mut Engine,
+    id: ObjId,
+    regex: &Regex,
+    place: usize,
+) -> Result<(), JsError> {
     if (regex.is_global() || regex.is_sticky())
-        && let Some(Object::RegExp { last_index, .. }) = engine.heap_mut().get_mut(id)
+        && let Some(Object::RegExp {
+            last_index, fixed, ..
+        }) = engine.heap_mut().get_mut(id)
     {
-        *last_index = place;
+        if *fixed {
+            return fail("TypeError: Cannot assign to read only property 'lastIndex'");
+        }
+        *last_index = Value::Number(place as f64);
     }
+    Ok(())
 }
 
 /// The next match, leaving `lastIndex` after it.
@@ -806,11 +827,12 @@ fn advance(
     this: &Value,
     text: &Text,
 ) -> Result<Option<(Rc<Regex>, Match)>, JsError> {
-    let (id, regex, from) = regex_of(engine, this)?;
+    let (id, regex) = regex_of(engine, this)?;
+    let from = last_index(engine, id, &regex)?;
     let chars = engine.chars_of(text);
     let found = regex.find_in(&chars, from);
     let place = found.as_ref().map_or(0, |found| found.end);
-    set_last_index(engine, id, &regex, place);
+    set_last_index(engine, id, &regex, place)?;
     Ok(found.map(|found| (regex, found)))
 }
 
@@ -943,13 +965,13 @@ fn matches(regex: &Regex, chars: &[char], mut from: usize) -> Vec<Match> {
 }
 
 fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let (id, regex, _) = regex_of(engine, &this)?;
+    let (id, regex) = regex_of(engine, &this)?;
     if !regex.is_global() {
         return exec(engine, this, args);
     }
     let text = shared_argument(engine, args)?;
     let chars = engine.chars_of(&text);
-    set_last_index(engine, id, &regex, 0);
+    set_last_index(engine, id, &regex, 0)?;
     let mut found = matches(&regex, &chars, 0);
     let items: Vec<Value> = found
         .iter()
@@ -963,23 +985,24 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn regex_search(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let (_, regex, _) = regex_of(engine, &this)?;
+    let (_, regex) = regex_of(engine, &this)?;
     let text = shared_argument(engine, args)?;
     let chars = engine.chars_of(&text);
     found(regex.find_in(&chars, 0).map(|found| found.start))
 }
 
 fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let (id, regex, from) = regex_of(engine, &this)?;
+    let (id, regex) = regex_of(engine, &this)?;
     let text = shared_argument(engine, args)?;
     let replacement = Replacement::of(engine, args)?;
+    let from = last_index(engine, id, &regex)?;
     let chars = engine.chars_of(&text);
     let mut all = matches(&regex, &chars, if regex.is_global() { 0 } else { from });
     let place = match all.last() {
         Some(found) if !regex.is_global() => found.end,
         _ => 0,
     };
-    set_last_index(engine, id, &regex, place);
+    set_last_index(engine, id, &regex, place)?;
     let result = substitute(engine, &text, &chars, &all, regex.names(), &replacement);
     if let Some(last) = all.pop() {
         remember(engine, text, last);
@@ -988,7 +1011,7 @@ fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn regex_split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let (_, regex, _) = regex_of(engine, &this)?;
+    let (_, regex) = regex_of(engine, &this)?;
     let text = shared_argument(engine, args)?;
     let limit = limit(engine, args)?;
     let chars = engine.chars_of(&text);
@@ -1038,7 +1061,7 @@ fn plain(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 
 /// The annex B `compile`: the same object with another pattern.
 fn compile(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let (id, ..) = regex_of(engine, &this)?;
+    let (id, _) = regex_of(engine, &this)?;
     // A subclass instance may not have its pattern changed under it.
     if engine.heap().prototype(id) != Some(Proto::RegExp.id()) {
         return fail("TypeError: compile is not for subclasses of RegExp");

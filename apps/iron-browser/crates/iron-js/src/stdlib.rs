@@ -974,7 +974,7 @@ fn install_binary(engine: &mut Engine) {
     // Loops read these without calling their getters.
     for (at, name) in typed::FIELDS.into_iter().take(3).enumerate() {
         if let Some(getter @ Value::Object(id)) = engine.heap().getter(shared, name) {
-            engine.typed_fields[at] = id;
+            engine.heap_mut().typed_getters[at] = id;
             engine.pin(getter);
         }
     }

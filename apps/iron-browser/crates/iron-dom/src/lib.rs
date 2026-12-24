@@ -18,7 +18,7 @@ pub const SHADOW: &str = "#shadow-root";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Attribute {
     pub name: String,
     pub value: String,
@@ -35,7 +35,7 @@ pub enum Namespace {
     Xml,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ElementData {
     /// Lower-case tag name; SVG ones keep their capitals (`linearGradient`).
     pub tag: String,
@@ -77,7 +77,7 @@ impl ElementData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Document,
     Doctype {
@@ -90,7 +90,7 @@ pub enum NodeKind {
     Comment(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Node {
     pub kind: NodeKind,
     pub parent: Option<NodeId>,
@@ -98,7 +98,7 @@ pub struct Node {
 }
 
 /// A DOM document. Node 0 is always the document node.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Document {
     nodes: Vec<Node>,
     /// The page had no `<!DOCTYPE>`: browsers lay it out in quirks mode
@@ -111,6 +111,68 @@ pub struct Document {
     /// By node, the shadow tree it belongs to and the one it hosts; 0 is the
     /// page. Only known once the shadow trees are in place.
     trees: Vec<(u32, u32)>,
+}
+
+// Written out for `clone_from`, which the derived `Clone` does not pass on: a
+// copy made over an earlier one reuses its strings and lists.
+macro_rules! clone_fields {
+    ($type:ident { $($field:ident),* }) => {
+        impl Clone for $type {
+            fn clone(&self) -> Self {
+                Self { $($field: self.$field.clone()),* }
+            }
+            fn clone_from(&mut self, from: &Self) {
+                $(self.$field.clone_from(&from.$field);)*
+            }
+        }
+    };
+}
+clone_fields!(Attribute { name, value });
+clone_fields!(ElementData {
+    tag,
+    attributes,
+    namespace
+});
+clone_fields!(Node {
+    kind,
+    parent,
+    children
+});
+clone_fields!(Document {
+    nodes,
+    quirks,
+    version,
+    shown,
+    trees
+});
+
+impl Clone for NodeKind {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Document => Self::Document,
+            Self::Doctype {
+                name,
+                public,
+                system,
+            } => Self::Doctype {
+                name: name.clone(),
+                public: public.clone(),
+                system: system.clone(),
+            },
+            Self::Element(e) => Self::Element(e.clone()),
+            Self::Text(t) => Self::Text(t.clone()),
+            Self::Comment(t) => Self::Comment(t.clone()),
+        }
+    }
+    fn clone_from(&mut self, from: &Self) {
+        match (self, from) {
+            (Self::Element(to), Self::Element(from)) => to.clone_from(from),
+            (Self::Text(to), Self::Text(from)) | (Self::Comment(to), Self::Comment(from)) => {
+                to.clone_from(from)
+            }
+            (to, from) => *to = from.clone(),
+        }
+    }
 }
 
 impl Default for Document {
@@ -409,6 +471,35 @@ pub fn push_quoted(out: &mut String, text: &str) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_over_another_is_the_same_as_a_new_one() {
+        let element = |tag: &str| {
+            NodeKind::Element(ElementData {
+                tag: tag.into(),
+                attributes: alloc::vec![Attribute {
+                    name: "a".into(),
+                    value: tag.into()
+                }],
+                namespace: Namespace::Html,
+            })
+        };
+        let mut from = Document::new();
+        let p = from.append(Document::ROOT, element("p"));
+        from.append(p, NodeKind::Text("t".into()));
+        let mut to = Document::new();
+        let x = to.append(Document::ROOT, NodeKind::Text("long text".into()));
+        for _ in 0..3 {
+            to.append(x, element("div"));
+        }
+        to.clone_from(&from);
+        assert_eq!(alloc::format!("{to:?}"), alloc::format!("{from:?}"));
+    }
 }
 
 #[cfg(test)]

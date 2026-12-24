@@ -839,7 +839,7 @@ impl Parser {
             let test = self.parse_expression()?;
             self.expect_punct(Punct::RParen)?;
             arms.push((test, self.parse_statement()?));
-            if arms.len() > crate::MAX_CHAIN {
+            if !crate::chain_fits(arms.len(), self.stack) {
                 return Err(self.error(crate::TOO_DEEP));
             }
             if !self.eat_kw(Keyword::Else) {
@@ -1953,7 +1953,7 @@ impl Parser {
     /// One more node over the last one, in a loop.
     fn link(&mut self) -> Result<(), JsError> {
         self.links += 1;
-        if self.links > crate::MAX_CHAIN {
+        if !crate::chain_fits(self.links, self.stack) {
             return Err(self.error(crate::TOO_DEEP));
         }
         Ok(())
@@ -2083,7 +2083,7 @@ impl Parser {
         let mut peak = self.links;
         let mut arms = Vec::new();
         while self.eat_punct(Punct::Question) {
-            if arms.len() >= crate::MAX_CHAIN {
+            if !crate::chain_fits(arms.len() + 1, self.stack) {
                 return Err(self.error(crate::TOO_DEEP));
             }
             self.links = before;
