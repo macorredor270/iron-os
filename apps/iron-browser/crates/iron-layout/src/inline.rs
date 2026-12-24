@@ -715,7 +715,8 @@ pub(super) fn layout_inline(
         match item {
             // Text of font-size 0 takes no room and draws nothing, spaces included.
             Inline::Text { text, style, .. } if style.font_size == 0 => {
-                b.strut |= !text.trim_ascii().is_empty();
+                // Unless the block's own font has no size either.
+                b.strut |= b.empty.px > 0 && !text.trim_ascii().is_empty();
             }
             Inline::Text { text, style, paint } => b.push_text(text, style, *paint),
             Inline::Image {
