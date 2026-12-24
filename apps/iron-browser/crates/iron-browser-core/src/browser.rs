@@ -947,8 +947,15 @@ fn pictures(dom: &Document, styles: &StyleMap, view: View) -> Vec<(NodeId, Strin
         })
         .collect();
     let mut hidden = BTreeMap::new();
+    // `new Image()` is never in the tree, but a canvas may draw it.
+    let detached = (0..dom.len()).map(NodeId).filter(|&id| {
+        id != Document::ROOT
+            && dom.parent(id).is_none()
+            && dom.element(id).is_some_and(|e| e.tag == "img")
+    });
     nodes
         .into_iter()
+        .chain(detached)
         .filter_map(|id| {
             // Parents come first.
             let above = dom.parent(id).is_some_and(|p| hidden.contains_key(&p));
@@ -1060,6 +1067,8 @@ pub struct Browser {
     pub generation: u64,
     /// Canvas changes: the page is painted again without a new layout.
     pub paints: u64,
+    /// Pictures a redirect brought from another origin.
+    redirected: BTreeSet<String>,
     /// Recently fetched external stylesheets (URL, text).
     css_cache: Vec<(String, String)>,
     /// Download and decode `<img>` images (graphical front ends).
@@ -1140,6 +1149,7 @@ impl Browser {
             message: String::new(),
             generation: 0,
             paints: 0,
+            redirected: BTreeSet::new(),
             css_cache: Vec::new(),
             load_images: images,
             images: Vec::new(),
@@ -1319,6 +1329,7 @@ impl Browser {
         self.load_stylesheets(&mut dom, &url, loader);
         if self.load_images {
             self.fetch_images(&dom, loader);
+            self.lend_images(&dom);
         }
         self.dom = dom;
         // The control being typed into may have moved.
@@ -1479,6 +1490,34 @@ impl Browser {
         self.pictured = (wanted, css);
     }
 
+    /// Hands the decoded pictures to scripts, marking those they may draw
+    /// but not read.
+    fn lend_images(&mut self, dom: &Document) {
+        let base = document_base(dom, &self.url);
+        let images = self
+            .images
+            .iter()
+            .map(|(id, image)| {
+                let src = self.pictured.0.iter().find(|(own, _)| own == id);
+                let tainted = src.is_some_and(|(_, src)| {
+                    !src.starts_with('<') && !src.starts_with("data:") && {
+                        match resolve_href(&base, src) {
+                            Target::Network(u) => {
+                                origin(&u) != origin(&self.url)
+                                    || self.redirected.contains(&partitioned(&self.url, &u))
+                            }
+                            _ => true,
+                        }
+                    }
+                });
+                (id.0, (image.clone(), tainted))
+            })
+            .collect();
+        if let Some(js) = self.js.as_mut() {
+            page_dom::set_images(js, images);
+        }
+    }
+
     /// The fonts of the current page.
     pub fn fonts(&self) -> Rc<FontBook> {
         Rc::clone(&self.fonts)
@@ -1611,7 +1650,12 @@ impl Browser {
                 } else {
                     loader.progress(&format!("Cargando imagen {key} …"));
                     match ahead.fetch(loader, &key) {
-                        Ok(f) if f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES => Some(f.body),
+                        Ok(f) if f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES => {
+                            if origin(&f.url) != origin(&self.url) {
+                                self.redirected.insert(slot.clone());
+                            }
+                            Some(f.body)
+                        }
                         _ => None,
                     }
                 };
@@ -2509,6 +2553,10 @@ fn resolve_href_display(base: &str, href: &str) -> String {
 
 /// The cache key of `resource` as used by `page`: one site cannot tell what
 /// another has already loaded.
+fn origin(url: &str) -> Option<String> {
+    Url::parse(url).map(|u| u.origin())
+}
+
 fn partitioned(page: &str, resource: &str) -> String {
     let site = Url::parse(page).map_or_else(String::new, |u| u.origin());
     format!("{site} {resource}")
@@ -3078,5 +3126,26 @@ mod tests {
         let (paints, generation) = (b.paints, b.generation);
         assert!(b.tick(&mut f).redrawn);
         assert!(b.paints > paints && b.generation == generation);
+    }
+
+    #[test]
+    fn a_new_image_is_among_the_pictures() {
+        let mut f = files();
+        let page = "<script>new Image().src = 'x.png'</script>";
+        f.0.insert(String::from("/www/i.html"), Vec::from(page.as_bytes()));
+        let b = Browser::with_images(60, 10, "/www/i.html", &mut f, true);
+        let view = b.view;
+        let styles = iron_css::cascade_with(
+            &b.dom,
+            &iron_css::parse_stylesheet(""),
+            &[],
+            view.width,
+            view.height,
+        );
+        assert!(
+            pictures(&b.dom, &styles, view)
+                .iter()
+                .any(|(_, s)| s == "x.png")
+        );
     }
 }
