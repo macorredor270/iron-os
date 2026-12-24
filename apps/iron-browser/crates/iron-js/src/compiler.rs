@@ -3318,6 +3318,15 @@ impl Compiler {
         let mut captured = Vec::new();
         let mut chunk = Chunk::default();
         for wanted in names.iter() {
+            // The script's own `const`s are globals that must stay read-only.
+            if !self.scopes.iter().any(|s| s.names.contains_key(&**wanted))
+                && self
+                    .scopes
+                    .first()
+                    .is_some_and(|s| s.consts.contains(&**wanted))
+            {
+                captured.push((String::from(&**wanted), 0, 0, false, true));
+            }
             // One environment up: the function's own is the first.
             let mut hops = 1u16;
             for scope in self.scopes.iter().rev() {
@@ -3382,7 +3391,7 @@ impl Compiler {
         compiler.pending_name = stub.chunk.name.clone();
         // The scopes around it, with only the names it may reach: one for each
         // environment, and the script's, which is never empty of scopes.
-        let levels = lazy.names.iter().map(|n| n.1).max().unwrap_or(1);
+        let levels = lazy.names.iter().map(|n| n.1).max().unwrap_or(0).max(1);
         for level in (1..=levels).rev() {
             compiler.push_function();
             let scope = compiler.scopes.last_mut().expect("just pushed");
@@ -3395,6 +3404,10 @@ impl Compiler {
                     scope.consts.insert(name.clone());
                 }
             }
+        }
+        if let Some(script) = compiler.scopes.first_mut() {
+            let globals = lazy.names.iter().filter(|n| n.1 == 0);
+            script.consts.extend(globals.map(|n| n.0.clone()));
         }
         compiler.compile_function(&function)
     }

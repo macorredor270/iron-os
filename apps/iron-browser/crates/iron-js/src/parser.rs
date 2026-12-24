@@ -877,7 +877,9 @@ impl Parser {
             self.bump();
             (Some(self.parse_binding_target()?), None)
         } else {
-            (None, Some(self.parse_postfix()?))
+            let target = self.parse_postfix()?;
+            self.check_target(&target)?;
+            (None, Some(target))
         };
         if !self.at_ident("of") {
             return Err(self.error("expected `of`"));
@@ -1647,6 +1649,10 @@ impl Parser {
                 }
                 TokenKind::Keyword(Keyword::Await) => {
                     names.insert(self.interned.of("await"));
+                }
+                // `import.meta` reads a name of the module's own.
+                TokenKind::Keyword(Keyword::Import) => {
+                    names.insert(self.interned.of("@@meta"));
                 }
                 _ => {}
             }
