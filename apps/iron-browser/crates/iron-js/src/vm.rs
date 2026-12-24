@@ -1653,6 +1653,12 @@ impl Engine {
                     frame.push(value);
                 }
                 Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
+                Op::ToNumeric if matches!(frame.stack.last(), Some(Value::Number(_))) => {}
+                Op::Inc | Op::Dec if matches!(frame.stack.last(), Some(Value::Number(_))) => {
+                    if let Some(Value::Number(number)) = frame.stack.last_mut() {
+                        *number += if *at == Op::Inc { 1.0 } else { -1.0 };
+                    }
+                }
                 Op::Not => {
                     let truth = frame.stack.last().is_some_and(Value::truthy);
                     frame.replace_top(Value::Bool(!truth));
@@ -2233,15 +2239,15 @@ impl Engine {
                 frame.push(Value::Bool(value));
             }
             Op::Inc | Op::Dec => {
-                let step = if *at == Op::Inc { 1 } else { -1 };
+                let step: i32 = if *at == Op::Inc { 1 } else { -1 };
                 let value = frame.pop();
                 let value = match self.numeric(value)? {
                     Value::BigInt(number) => crate::bigint::value(crate::bigint::binary(
                         &Op::Add,
                         &number,
-                        &step.into(),
+                        &i128::from(step).into(),
                     )?),
-                    Value::Number(number) => Value::Number(number + step as f64),
+                    Value::Number(number) => Value::Number(number + f64::from(step)),
                     other => other,
                 };
                 frame.push(value);
