@@ -427,6 +427,17 @@ fn a_fixed_table_keeps_its_columns_whatever_they_hold() {
     assert_eq!(table.border_box().w, 200);
 }
 
+#[test]
+fn text_of_font_size_zero_takes_no_room() {
+    let l = run(
+        "<body style=margin:0><p style=font-size:0;margin:0>hidden words</p>\
+         <p style=margin:0><span style=font-size:0>hidden</span></p></body>",
+        400,
+    );
+    assert_eq!(body(&l).children[0].content.h, 0);
+    assert!(body(&l).children[1].content.h > 0);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
