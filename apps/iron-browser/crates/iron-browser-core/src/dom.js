@@ -2012,6 +2012,10 @@
         var info = !image.$loading && dom.canvas.call(image, 'source');
         if (!info) return;
         nw = info[0]; nh = info[1]; kx = info[2] / nw; ky = info[3] / nh;
+      } else if (image instanceof classes.HTMLVideoElement) {
+        var shown = image.videoWidth && dom.canvas.call(image, 'source');
+        if (!shown) return;
+        nw = image.videoWidth; nh = image.videoHeight; kx = shown[2] / nw; ky = shown[3] / nh;
       } else throw new TypeError('drawImage takes an image or a canvas.');
       var sx = 0, sy = 0, sw = nw, sh = nh, dx = a, dy = b, dw = sw, dh = sh;
       if (arguments.length >= 9) { sx = +a; sy = +b; sw = +c; sh = +d; dx = e; dy = f; dw = g; dh = h; }
@@ -2078,33 +2082,21 @@
   w.CanvasGradient = CanvasGradient;
   w.CanvasRenderingContext2D = CanvasRenderingContext2D;
   var HTMLMediaElement = html('HTMLMediaElement', '', {
-    canPlayType: function canPlayType() { return ''; },
-    load: function load() {},
-    play: function play() { return Promise.reject(domError('NotSupportedError', 'media cannot be played')); },
-    pause: function pause() {},
-    get paused() { return true; }, get ended() { return false; }, get seeking() { return false; },
-    get duration() { return NaN; }, get readyState() { return 0; }, get networkState() { return 3; },
-    get error() { return null; }, get currentSrc() { return this.src; },
-    get buffered() { return ranges; }, get played() { return ranges; }, get seekable() { return ranges; },
     get textTracks() { return Array.prototype.map.call(this.querySelectorAll('track'), function (each) { return each.track; }); },
     addTextTrack: function addTextTrack(kind, label, language) { return new TextTrack(kind, label || '', language || ''); },
     setMediaKeys: function setMediaKeys(keys) { this.$keys = keys; return Promise.resolve(); },
     get mediaKeys() { return this.$keys || null; }
   });
-  var ranges = { length: 0, start: function () { throw domError('IndexSizeError'); }, end: function () { throw domError('IndexSizeError'); } };
-  [['volume', 1], ['currentTime', 0], ['playbackRate', 1], ['defaultPlaybackRate', 1]].forEach(function (pair) {
-    var slot = '$' + pair[0];
-    getter(HTMLMediaElement, pair[0], function () { return this[slot] === undefined ? pair[1] : this[slot]; },
-      function (value) { this[slot] = Number(value); });
-  });
   reflect(HTMLMediaElement, 'url', 'src');
   reflect(HTMLMediaElement, 'text', 'preload crossOrigin');
   reflect(HTMLMediaElement, 'flag', 'autoplay loop controls muted defaultMuted:muted');
   html('HTMLAudioElement', 'audio', null, HTMLMediaElement);
-  html('HTMLVideoElement', 'video', { get videoWidth() { return 0; }, get videoHeight() { return 0; } }, HTMLMediaElement);
+  html('HTMLVideoElement', 'video', null, HTMLMediaElement);
   reflect(classes.HTMLVideoElement, 'url', 'poster');
   reflect(classes.HTMLVideoElement, 0, 'width height');
   reflect(classes.HTMLVideoElement, 'flag', 'playsInline');
+  w.$iron_media(HTMLMediaElement, classes.HTMLVideoElement);
+  w.$iron_media = undefined;
   // `new Image()`, `new Audio()` and `new Option()`.
   function maker(name, Class, build) {
     var f = function () { if (!new.target) throw new TypeError('use `new`'); return build.apply(null, arguments); };
@@ -2650,6 +2642,7 @@
     if (tag === 'canvas' && (name === 'width' || name === 'height') && element.$context) element.$context.$size();
     if (tag === 'script' && name === 'src') runScript(element);
     else if (tag === 'img' && name === 'src') fetchPicture(element);
+    else if ((tag === 'video' || tag === 'audio') && name === 'src') element.load();
     else if (((tag === 'link' && name === 'href') || (tag === 'iframe' && name === 'src')) && element.isConnected) loaded(element);
   }
 
@@ -3707,6 +3700,7 @@
     if (step === 0) return advance('interactive');
     if (step === 1) {
       dispatch(document, new Event('DOMContentLoaded', { bubbles: true }), true);
+      w.$iron_media_scan();
       // Pictures someone may look at are brought before the window's `load`:
       // those with a listener, and all of them on a page with a canvas.
       var draws = !!dom.query.call(document, 'canvas', true);

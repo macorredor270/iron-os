@@ -1260,6 +1260,7 @@ impl Gui {
             };
             loader.scope(tab.id);
             loader.top_level(browser.top_url());
+            browser.set_hidden(true);
             let waiting = browser.loading().is_some();
             let other = browser.tick(loader);
             tick.redrawn |= waiting && browser.loading().is_none();
@@ -1267,6 +1268,7 @@ impl Gui {
         }
         loader.scope(self.tabs[self.active].id);
         loader.top_level(self.browser.top_url());
+        self.browser.set_hidden(false);
         let own = self.browser.tick(loader);
         tick.redrawn |= own.redrawn;
         tick.next = sooner(tick.next, own.next);

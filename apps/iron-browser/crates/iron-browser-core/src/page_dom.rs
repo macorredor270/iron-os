@@ -61,14 +61,16 @@ pub(crate) struct Host {
     /// Pictures of the canvases that have a context, by node.
     canvases: BTreeMap<usize, Rc<Image>>,
     /// Decoded `<img>` pictures, and whether scripts may not read them.
-    images: BTreeMap<usize, (Rc<Image>, bool)>,
+    pub(crate) images: BTreeMap<usize, (Rc<Image>, bool)>,
     /// What scripts downloaded, by address, so that it is brought once; the
     /// painter takes it from here. The flag: a redirect left the origin.
     pictures: BTreeMap<String, (Option<Rc<Image>>, bool)>,
     /// Canvases that drew something scripts may not read.
     tainted: BTreeSet<usize>,
+    /// The samples and decoders of `<video>`, `<audio>` and MediaSource.
+    pub(crate) media: crate::media::Media,
     /// A canvas got new pixels since the browser last asked.
-    drawn: bool,
+    pub(crate) drawn: bool,
     /// Layouts done since the host last handed over control.
     layouts: usize,
     /// Counts changes to the style sheets.
@@ -166,7 +168,11 @@ pub(crate) fn take_scroll(engine: &mut Engine) -> Option<i32> {
 
 /// What the canvas at `id` shows.
 pub(crate) fn canvas(engine: &Engine, id: NodeId) -> Option<Rc<Image>> {
-    engine.host::<Host>()?.canvases.get(&id.0).cloned()
+    let host = engine.host::<Host>()?;
+    if host.media.shows(id.0) {
+        return host.images.get(&id.0).map(|(image, _)| image.clone());
+    }
+    host.canvases.get(&id.0).cloned()
 }
 
 /// Whether a canvas changed since the last call.
@@ -940,6 +946,9 @@ const NATIVES: &[(&str, Native)] = &[
         Ok(Value::str(&computed(e, id, &name).unwrap_or_default()))
     }),
     ("bytes", crate::bytes::bytes),
+    ("media", |e, this, args| {
+        Ok(crate::media::call(e, &this, args))
+    }),
     // `clock(ms)` moves the held time of a load on; `clock()` lets it go.
     ("clock", |e, _, args| {
         match args.first() {

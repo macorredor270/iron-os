@@ -502,8 +502,9 @@ fn natural_size(ctx: &Ctx<'_>, node: NodeId) -> Option<(i32, i32)> {
     let e = ctx
         .doc
         .element(node)
-        .filter(|e| matches!(e.tag.as_str(), "img" | "svg" | "canvas"))?;
-    let (w, h) = (ctx.images)(node)?;
+        .filter(|e| matches!(e.tag.as_str(), "img" | "svg" | "canvas" | "video"))?;
+    // A video without a picture yet still takes its place.
+    let (w, h) = (ctx.images)(node).or((e.tag == "video").then_some((300, 150)))?;
     let fluid = e.tag == "svg"
         && e.attr("viewBox").is_some()
         && e.attr("width").is_none()
@@ -650,7 +651,7 @@ fn collect_inline(
                 return;
             }
             // In pixels a picture is a box, with its margins and borders.
-            if matches!(e.tag.as_str(), "img" | "svg" | "canvas")
+            if matches!(e.tag.as_str(), "img" | "svg" | "canvas" | "video")
                 && ctx.face == Face::Mono
                 && let Some(natural) = natural_size(ctx, node)
             {

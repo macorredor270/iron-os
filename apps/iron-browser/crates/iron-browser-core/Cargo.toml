@@ -13,3 +13,4 @@ iron-font = { path = "../iron-font" }
 iron-paint = { path = "../iron-paint" }
 iron-image = { path = "../iron-image" }
 iron-js = { path = "../iron-js" }
+iron-media = { path = "../iron-media" }

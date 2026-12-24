@@ -13,6 +13,7 @@ dependencies = [
  "iron-image",
  "iron-js",
  "iron-layout",
+ "iron-media",
  "iron-net",
  "iron-paint",
 ]
@@ -92,6 +93,10 @@ dependencies = [
  "iron-font",
  "iron-html",
 ]
+
+[[package]]
+name = "iron-media"
+version = "0.1.0"
 
 [[package]]
 name = "iron-net"
