@@ -3418,7 +3418,9 @@ impl Compiler {
         }
         // The parser may have let its body go; here it is needed after all.
         let whole;
-        let function = if function.lazy.is_some() {
+        // A shed body keeps at most its directive.
+        let shed = matches!(&function.body, FunctionBody::Block(body) if body.len() <= 1);
+        let function = if function.lazy.is_some() && shed {
             let span = function.span.clone();
             let mut again = crate::parser::parse_lazy(&self.source, span, self.strict, self.stack)?;
             again.lazy = None;
