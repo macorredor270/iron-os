@@ -361,6 +361,16 @@ fn a_clear_inside_an_inline_block_ignores_floats_outside_it() {
     assert!(body(&l).children[1].border_box().h < 100);
 }
 
+#[test]
+fn a_shrunk_box_counts_the_margin_after_a_bordered_span() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"float: left\">\
+         <span style=\"border: 1px solid; margin-right: 30px\">uno</span></div></body></html>",
+        300,
+    );
+    assert!(body(&l).children[0].border_box().w >= text_width("uno", 2) + 32);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
