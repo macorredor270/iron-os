@@ -4512,7 +4512,10 @@ pub(crate) fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<V
     if this.typeof_str(&engine.heap) != "function" {
         return Err(JsError::new("TypeError: bind needs a function", 0, 0));
     }
-    let name = engine.read(&this, "name")?.to_js_string(&engine.heap);
+    let name = match engine.read(&this, "name")? {
+        Value::Str(name) => name.to_string(),
+        _ => String::new(),
+    };
     let bound = engine
         .heap
         .alloc_native(&alloc::format!("bound {name}"), forwarded);
@@ -4531,13 +4534,37 @@ pub(crate) fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<V
     let Value::Object(target) = &target else {
         return Ok(Value::Object(bound));
     };
-    let length = engine.heap.get_property(*target, "length");
-    if let Value::Number(length) = length {
-        let given = args.len().saturating_sub(1) as f64;
-        let left = Value::Number((length - given).max(0.0));
-        engine.heap.set_hidden_property(bound, "$length", left);
-    }
+    // Only a `length` of its own counts, as a whole number.
+    let length = match engine.heap.attributes(*target, "length") {
+        Some(_) => engine.heap.get_property(*target, "length"),
+        None => Value::Undefined,
+    };
+    let given = args.len().saturating_sub(1) as f64;
+    let left = match length {
+        Value::Number(length) => (crate::math::trunc(length) - given).max(0.0),
+        _ => 0.0,
+    };
+    engine
+        .heap
+        .set_hidden_property(bound, "$length", Value::Number(left));
     Ok(Value::Object(bound))
+}
+
+/// `caller` and `arguments` of functions: nothing for plain sloppy code, as
+/// old pages expect, and a `TypeError` for every other function.
+fn restricted(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    if let Value::Object(id) = this
+        && let Some(Object::Function { proto, .. }) = engine.heap.get(id)
+        && !proto.strict
+        && !proto.is_arrow
+    {
+        return Ok(Value::Undefined);
+    }
+    Err(JsError::new(
+        "TypeError: `caller` and `arguments` are not available",
+        0,
+        0,
+    ))
 }
 
 /// The methods the machine itself depends on.
@@ -4564,6 +4591,15 @@ fn install_core(engine: &mut Engine) {
     ];
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
+    }
+    let thrower = Value::Object(engine.heap.alloc_native("", restricted));
+    for name in ["caller", "arguments"] {
+        for getter in [true, false] {
+            let id = Proto::Function.id();
+            engine
+                .heap
+                .define_accessor(id, name, thrower.clone(), getter, Attr::hidden());
+        }
     }
     for proto in [Proto::Generator, Proto::AsyncGenerator] {
         crate::stdlib::set_length(engine, proto.id(), &["next"], 1);

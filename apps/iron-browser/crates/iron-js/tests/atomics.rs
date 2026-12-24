@@ -353,3 +353,15 @@ fn legacy_accessor_methods_use_the_internal_methods() {
     );
     assert_eq!(out, "1,RangeError,TypeError");
 }
+
+#[test]
+fn bind_length_name_and_restricted_caller() {
+    let out = text(
+        "function f(a, b) {} var g = f.bind(null, 1);
+        Object.defineProperty(f, 'name', { value: 5 });
+        var r = [g.length, f.bind().name, f.caller, f.arguments];
+        try { g.caller } catch (e) { r.push(e.name) }
+        r.join()",
+    );
+    assert_eq!(out, "1,bound ,,,TypeError");
+}
