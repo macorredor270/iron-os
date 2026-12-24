@@ -1737,7 +1737,7 @@ fn query(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsEr
 impl Host {
     /// What the styles and boxes of the document depend on.
     fn now(&self) -> (u64, i32, i32) {
-        (self.dom.version(), self.view.width, self.view.height)
+        (self.dom.shown(), self.view.width, self.view.height)
     }
 }
 
@@ -1971,6 +1971,10 @@ fn text_rects(engine: &mut Engine, id: NodeId, (from, to): (usize, usize)) -> Ve
         return Vec::new();
     };
     let dom = &geometry.dom;
+    // A node made since, outside the page, is not in the kept document.
+    if id.0 >= dom.len() {
+        return Vec::new();
+    }
     let mut own = BTreeMap::new();
     index_boxes(root, &mut own);
     // The nearest box that holds the node: its lines have the node's text.
