@@ -2,6 +2,7 @@
 //! Everything is clipped by the canvas clip the caller has set; glyphs are
 //! cached by the canvas.
 
+use crate::config::Theme;
 use crate::icons::Icon;
 use crate::{CELL_H, MONO_PX};
 use alloc::borrow::Cow;
@@ -11,6 +12,14 @@ use iron_layout::{Color, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
 pub const PX: i32 = 16;
+/// The spacing scale: every pad and gap is one of these.
+pub const GAP_S: i32 = 4;
+pub const GAP_M: i32 = 8;
+pub const GAP_L: i32 = 16;
+/// Radius of small controls; windows and cards take `radio` from the config.
+pub const RADIUS_S: i32 = 6;
+/// Secondary text: labels under icons.
+pub const TEXT_S: i32 = 13;
 /// Height of a line in a file or settings list.
 pub const LIST_ROW: i32 = 28;
 
@@ -110,4 +119,78 @@ pub fn blend(a: Color, b: Color, part: u16) -> Color {
         b: mix(a.b, b.b),
         ..a
     }
+}
+
+/// What the pointer and the keyboard are doing to a widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Rest,
+    Hover,
+    /// The current one: active window, keyboard cursor.
+    Selected,
+}
+
+/// The quiet 1 pixel outline of floating surfaces.
+pub fn edge(theme: &Theme) -> Color {
+    blend(theme.surface, theme.text, 3)
+}
+
+/// A floating surface: menus, popups and notices.
+pub fn card(c: &mut Canvas, rect: Rect, radius: i32, theme: &Theme) {
+    round(c, rect, radius, theme.surface, edge(theme));
+}
+
+/// The back of a button or list row. Text on it stays [`Theme::text`]; the
+/// accent only marks the selected one.
+pub fn back(c: &mut Canvas, rect: Rect, radius: i32, theme: &Theme, state: State) {
+    let fill = match state {
+        State::Rest => return,
+        State::Hover => blend(theme.surface, theme.text, 2),
+        State::Selected => blend(theme.surface, theme.accent, 3),
+    };
+    round(c, rect, radius, fill, fill);
+}
+
+/// A list row: [`back`] plus an accent mark at the left of the selected one.
+pub fn row(c: &mut Canvas, rect: Rect, radius: i32, theme: &Theme, state: State) {
+    back(c, rect, radius, theme, state);
+    if state == State::Selected {
+        let mark = Rect {
+            x: rect.x + GAP_S / 2,
+            y: rect.y + GAP_M,
+            w: 3,
+            h: rect.h - 2 * GAP_M,
+        };
+        round(c, mark, 2, theme.accent, theme.accent);
+    }
+}
+
+pub fn width_px(text: &str, px: i32) -> i32 {
+    iron_font::text_width(text, px, false)
+}
+
+/// [`fit`] for another size.
+pub fn fit_px(text: &str, max: i32, px: i32) -> Cow<'_, str> {
+    if width_px(text, px) <= max {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::from(text);
+    while !out.is_empty() && width_px(&out, px) + width_px("…", px) > max {
+        out.pop();
+    }
+    out.push('…');
+    Cow::Owned(out)
+}
+
+/// [`text`] in regular weight at another size.
+pub fn text_px(c: &mut Canvas, x: i32, y: i32, h: i32, text: &str, color: Color, px: i32) {
+    let m = iron_font::line_metrics(px);
+    c.draw_sans(
+        x,
+        y + (h - m.ascent - m.descent) / 2,
+        text,
+        color,
+        px,
+        false,
+    );
 }

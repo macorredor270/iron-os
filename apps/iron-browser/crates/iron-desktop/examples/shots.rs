@@ -188,7 +188,63 @@ fn partial_repaints(w: i32, h: i32) {
     println!("partial repaint {w}x{h}: {ok} of {steps} steps match");
 }
 
+/// Mean microseconds and damaged pixels of `n` rounds of `what` and a frame.
+fn cost(d: &mut Desktop, name: &str, n: u32, mut what: impl FnMut(&mut Desktop, u32)) {
+    let mut pixels = 0u64;
+    let start = std::time::Instant::now();
+    for i in 0..n {
+        what(d, i);
+        pixels += d.frame().1.iter().map(|r| (r.w * r.h) as u64).sum::<u64>();
+    }
+    println!(
+        "  {name}: {:.1} us, {} px",
+        start.elapsed().as_secs_f64() * 1e6 / f64::from(n),
+        pixels / u64::from(n)
+    );
+}
+
+fn timings(w: i32, h: i32) {
+    println!("frame cost {w}x{h}");
+    let mut d = desktop(w, h, "ambas");
+    d.open_browser("/inicio.html", &mut Fake);
+    terminal(&mut d);
+    let id = 2;
+    d.frame();
+    cost(&mut d, "full redraw", 100, |d, _| d.invalidate());
+    cost(&mut d, "pointer move", 2000, |d, i| {
+        let i = i as i32;
+        d.handle(Input::Move(100 + i % 500, 200 + i % 300), &mut Fake);
+    });
+    cost(&mut d, "terminal typing", 1000, |d, i| {
+        d.terminal_output(id, if i % 40 == 39 { b"\r\n" } else { b"a" });
+    });
+    cost(&mut d, "idle", 2000, |d, i| {
+        d.tick(u64::from(i) * 16);
+    });
+    // Shadow: a floating window dragged around. Background: rendered anew.
+    chord(&mut d, ' ');
+    d.handle(Input::Super(true), &mut Fake);
+    d.handle(Input::Press(w / 2, h / 2), &mut Fake);
+    cost(&mut d, "drag with shadow", 500, |d, i| {
+        let i = i as i32;
+        d.handle(Input::Move(w / 2 + i % 90, h / 2 + i % 70), &mut Fake);
+        d.tick(i as u64 * 200);
+    });
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines().filter(|l| l.starts_with("VmRSS")) {
+        println!("  {line}");
+    }
+    cost(&mut d, "background and full redraw", 20, |d, _| {
+        d.load_config(SHIPPED.into())
+    });
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "bench") {
+        timings(1024, 768);
+        timings(1920, 1080);
+        return;
+    }
     for (w, h) in [(1920, 1080), (1024, 768)] {
         partial_repaints(w, h);
         let mut d = desktop(w, h, "tareas");

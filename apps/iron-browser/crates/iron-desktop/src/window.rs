@@ -1,0 +1,412 @@
+//! One window: its content, how it is kept up to date and drawn.
+
+use super::*;
+
+pub(crate) enum Content {
+    /// Boxed: the browser state is about 1 KiB, a terminal much less.
+    Browser(Box<Gui>),
+    Terminal(Terminal),
+    Files(Files),
+    Settings(Settings),
+}
+
+pub(crate) struct Window {
+    pub(crate) id: u32,
+    pub(crate) title: String,
+    /// Outer rectangle (border, title bar and content) as laid out.
+    pub(crate) rect: Rect,
+    /// Where it sits when it floats.
+    pub(crate) float_rect: Rect,
+    pub(crate) workspace: usize,
+    pub(crate) floating: bool,
+    pub(crate) minimized: bool,
+    pub(crate) content: Content,
+    /// Browser content. Terminals are drawn straight into the screen.
+    pub(crate) canvas: Option<Canvas>,
+    /// Terminal rows and cursor as they are on screen.
+    pub(crate) rows: Vec<String>,
+    pub(crate) cursor: Option<(usize, usize)>,
+    pub(crate) dirty: bool,
+    /// Lines last drawn by a file or settings window.
+    pub(crate) list: Vec<Line>,
+    /// Browser state last drawn (hover and status line).
+    pub(crate) shown: Option<(Hover, String)>,
+}
+
+pub(crate) fn content_rect(window: Rect, border: i32) -> Rect {
+    Rect {
+        x: window.x + border,
+        y: window.y + border + TITLE_H,
+        w: (window.w - 2 * border).max(1),
+        h: (window.h - 2 * border - TITLE_H).max(1),
+    }
+}
+
+/// The close (`from_right` 0) or minimize (1) box of a title bar.
+pub(crate) fn title_box(window: Rect, border: i32, from_right: i32) -> Rect {
+    Rect {
+        x: window.x + window.w - border - (from_right + 1) * TITLE_H,
+        y: window.y + border,
+        w: TITLE_H,
+        h: TITLE_H,
+    }
+}
+
+pub(crate) fn title_rect(window: Rect, border: i32) -> Rect {
+    Rect {
+        h: TITLE_H + border,
+        ..window
+    }
+}
+
+/// Browser resizes never load anything.
+pub(crate) struct NoLoader;
+
+impl Loader for NoLoader {
+    fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+        Err(String::new())
+    }
+    fn fetch(&mut self, _: &str, _: Option<&Post>) -> Result<Fetched, String> {
+        Err(String::new())
+    }
+}
+
+impl Window {
+    /// The application icon, for the title bar and the taskbar.
+    pub(crate) fn icon(&self) -> &'static icons::Icon {
+        match self.content {
+            Content::Browser(_) => &icons::BROWSER,
+            Content::Terminal(_) => &icons::TERMINAL,
+            Content::Files(_) => &icons::FOLDER,
+            Content::Settings(_) => &icons::GEAR,
+        }
+    }
+
+    /// Makes the content fit `rect`.
+    pub(crate) fn resize(&mut self, border: i32, relayout: bool) {
+        let r = content_rect(self.rect, border);
+        match &mut self.content {
+            Content::Files(_) | Content::Settings(_) => self.dirty = true,
+            Content::Browser(gui) if relayout => {
+                // The browser has a minimum size of its own.
+                let want = (r.w.clamp(200, 4096), r.h.clamp(150, 4096));
+                if gui.size() != want {
+                    gui.handle(Event::Resize(r.w, r.h), &mut NoLoader);
+                    self.dirty = true;
+                }
+            }
+            Content::Browser(_) => {}
+            Content::Terminal(t) => {
+                let cols = (((r.w - 2 * TERM_PAD) / CELL_W).max(10)) as usize;
+                let rows = (((r.h - 2 * TERM_PAD) / CELL_H).max(3)) as usize;
+                if (t.cols, t.rows) != (cols.max(10), rows.max(3)) {
+                    t.resize(cols, rows);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Brings the content up to date and adds what changed to `damage`.
+    pub(crate) fn update(
+        &mut self,
+        border: i32,
+        screen: Rect,
+        damage: &mut Vec<Rect>,
+        old: &mut Vec<u8>,
+        conf: &str,
+    ) {
+        self.dirty = false;
+        let r = content_rect(self.rect, border);
+        let title_bar = title_rect(self.rect, border);
+        match &mut self.content {
+            Content::Browser(gui) => {
+                let title = if gui.browser.page.title.is_empty() {
+                    &gui.browser.url
+                } else {
+                    &gui.browser.page.title
+                };
+                if self.title != *title {
+                    self.title = title.clone();
+                    // The bars show titles too: the caller damages them.
+                    damage::add(damage, screen, title_bar);
+                }
+                // The window keeps its canvas (and glyph cache); what was
+                // on it is copied aside to find what the repaint changed.
+                let (w, h) = gui.size();
+                let changed = match &mut self.canvas {
+                    Some(c) if (c.width, c.height) == (w as usize, h as usize) => {
+                        old.clear();
+                        old.extend_from_slice(&c.pixels);
+                        gui.frame_into(c);
+                        damage::changes(c.width, old, &c.pixels)
+                    }
+                    slot => {
+                        *slot = Some(gui.frame());
+                        alloc::vec![Rect {
+                            x: 0,
+                            y: 0,
+                            w: r.w,
+                            h: r.h
+                        }]
+                    }
+                };
+                for d in changed {
+                    let d = Rect {
+                        x: r.x + d.x,
+                        y: r.y + d.y,
+                        ..d
+                    };
+                    if let Some(d) = damage::intersect(d, r) {
+                        damage::add(damage, screen, d);
+                    }
+                }
+            }
+            Content::Files(_) | Content::Settings(_) => {
+                // Room for the taller settings headings.
+                let extra = match self.content {
+                    Content::Settings(_) => settings::HEADINGS as i32 * HEADING_GAP,
+                    _ => 0,
+                };
+                let lines = ((r.h - 2 * TERM_PAD - extra) / LIST_ROW).max(3) as usize;
+                let (list, selected) = match &mut self.content {
+                    Content::Files(f) => f.view(lines),
+                    Content::Settings(s) => s.view(lines, conf),
+                    _ => return,
+                };
+                let cursor = selected.map(|row| (0, row));
+                if list != self.list || cursor != self.cursor {
+                    damage::add(damage, screen, r);
+                }
+                (self.list, self.cursor) = (list, cursor);
+            }
+            Content::Terminal(t) => {
+                let (rows, cursor) = t.view();
+                let cell = |col: usize, row: usize, cols: usize| Rect {
+                    x: r.x + TERM_PAD + col as i32 * CELL_W,
+                    y: r.y + TERM_PAD + row as i32 * CELL_H,
+                    w: cols as i32 * CELL_W,
+                    h: CELL_H,
+                };
+                let mut add = |d| {
+                    if let Some(d) = damage::intersect(d, r) {
+                        damage::add(damage, screen, d);
+                    }
+                };
+                for i in 0..rows.len().max(self.rows.len()) {
+                    let old = self.rows.get(i).map_or("", String::as_str);
+                    let new = rows.get(i).map_or("", String::as_str);
+                    if old != new {
+                        let same = old
+                            .chars()
+                            .zip(new.chars())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let len = old.chars().count().max(new.chars().count());
+                        add(cell(same, i, len - same));
+                    }
+                }
+                if self.cursor != cursor {
+                    for (col, row) in [self.cursor, cursor].into_iter().flatten() {
+                        add(cell(col, row, 1));
+                    }
+                }
+                self.rows = rows;
+                self.cursor = cursor;
+            }
+        }
+    }
+
+    /// Where line `i` of a list starts, below the top of the content, and
+    /// how tall it is.
+    pub(crate) fn line_box(&self, i: usize) -> (i32, i32) {
+        let tall = |l: &Line| {
+            LIST_ROW
+                + if l.mark == Mark::Heading {
+                    HEADING_GAP
+                } else {
+                    0
+                }
+        };
+        let top: i32 = self.list.iter().take(i).map(tall).sum();
+        (TERM_PAD + top, self.list.get(i).map_or(LIST_ROW, tall))
+    }
+
+    /// The list line `y` pixels below the top of the content.
+    pub(crate) fn line_at(&self, y: i32) -> Option<usize> {
+        (0..self.list.len()).find(|&i| {
+            let (top, h) = self.line_box(i);
+            y >= top && y < top + h
+        })
+    }
+
+    /// The lines of a file or settings window, inside `cr`.
+    pub(crate) fn draw_list(&self, c: &mut Canvas, inside: Rect, cr: Rect, cfg: &Config) {
+        let theme = &cfg.theme;
+        let left = cr.x + GAP_L;
+        let right = cr.x + cr.w - GAP_L;
+        for (i, line) in self.list.iter().enumerate() {
+            let (top, height) = self.line_box(i);
+            // A heading sits at the bottom of its taller box.
+            let row = Rect {
+                x: cr.x + GAP_M,
+                y: cr.y + top + height - LIST_ROW,
+                w: cr.w - GAP_L,
+                h: LIST_ROW,
+            };
+            if damage::intersect(row, inside).is_none() {
+                continue;
+            }
+            let chosen = self.cursor.is_some_and(|(_, at)| at == i);
+            if chosen {
+                ui::row(c, row, cfg.radius, theme, State::Selected);
+            }
+            let (color, bold) = match line.mark {
+                Mark::Title => (theme.text, true),
+                Mark::Heading => (theme.accent, true),
+                Mark::Help => (theme.muted, false),
+                _ => (theme.text, false),
+            };
+            let mut x = left;
+            if let Mark::Row(Some(icon)) = line.mark {
+                let y = row.y + (LIST_ROW - icons::SIZE) / 2;
+                icons::draw(c, inside, icon, x, y, theme.accent);
+                x += icons::SIZE + GAP_M;
+            }
+            // Values end at the right edge; labels get the rest.
+            let value = ui::fit(&line.value, (right - left) / 2, false);
+            let value_w = ui::width(&value, false);
+            let swatch_x = right - SWATCH_X;
+            let room = match line.mark {
+                _ if line.value.is_empty() => right - x,
+                Mark::Swatch(_) => swatch_x - GAP_M - x,
+                _ => right - value_w - GAP_L - x,
+            };
+            let text = ui::fit(&line.text, room, bold);
+            ui::text(c, x, row.y, LIST_ROW, &text, color, bold);
+            if line.value.is_empty() {
+                continue;
+            }
+            if let Mark::Swatch(swatch) = line.mark {
+                let at = Rect {
+                    x: swatch_x,
+                    y: row.y + (LIST_ROW - GAP_L) / 2,
+                    w: GAP_L,
+                    h: GAP_L,
+                };
+                let ring = if chosen { theme.text } else { theme.muted };
+                ui::round(c, at, GAP_S, swatch, ring);
+            }
+            ui::text(c, right - value_w, row.y, LIST_ROW, &value, color, false);
+        }
+    }
+
+    /// Draws the window into `c`, touching only `clip`.
+    pub(crate) fn draw(
+        &self,
+        c: &mut Canvas,
+        clip: Rect,
+        cfg: &Config,
+        focused: bool,
+        selection: Option<((usize, usize), (usize, usize))>,
+    ) {
+        let (r, b, theme) = (self.rect, cfg.border, &cfg.theme);
+        // Unfocused borders fade so that the focused one stands out.
+        let edge = if focused {
+            theme.accent
+        } else {
+            idle_edge(theme)
+        };
+        for e in edges(r, b) {
+            damage::fill(c, clip, e, edge);
+        }
+        let bar = Rect {
+            x: r.x + b,
+            y: r.y + b,
+            w: r.w - 2 * b,
+            h: TITLE_H,
+        };
+        damage::fill(c, clip, bar, ui::blend(theme.surface, theme.text, 1));
+        let line = Rect {
+            y: bar.y + bar.h - 1,
+            h: 1,
+            ..bar
+        };
+        damage::fill(c, clip, line, ui::edge(theme));
+        let fg = if focused { theme.text } else { theme.muted };
+        if damage::intersect(bar, clip).is_some() {
+            let x = bar.x + GAP_L - GAP_S;
+            let y = bar.y + (TITLE_H - icons::SIZE) / 2;
+            let tint = if focused { theme.accent } else { theme.muted };
+            icons::draw(c, clip, self.icon(), x, y, tint);
+            let x = x + icons::SIZE + GAP_M;
+            let max = title_box(r, b, 1).x - x - GAP_M;
+            let title = ui::fit(&self.title, max, focused);
+            ui::text(c, x, bar.y, TITLE_H, &title, fg, focused);
+            for (i, icon) in [&icons::CLOSE, &icons::MINIMIZE].into_iter().enumerate() {
+                let at = title_box(r, b, i as i32);
+                let pad = (TITLE_H - icons::SIZE) / 2;
+                icons::draw(c, clip, icon, at.x + pad, at.y + pad, fg);
+            }
+        }
+        let cr = content_rect(r, b);
+        let Some(inside) = damage::intersect(cr, clip) else {
+            return;
+        };
+        if let Some(canvas) = &self.canvas {
+            // While a resize waits for its layout the old page is clipped.
+            if (canvas.width as i32) < cr.w || (canvas.height as i32) < cr.h {
+                damage::fill(c, inside, cr, theme.background);
+            }
+            damage::blit(c, inside, canvas, cr.x, cr.y);
+            return;
+        }
+        damage::fill(c, inside, cr, theme.surface);
+        c.paint(&[DisplayItem::Clip {
+            rect: inside,
+            alpha: 255,
+            radius: [0; 4],
+        }]);
+        if matches!(self.content, Content::Files(_) | Content::Settings(_)) {
+            self.draw_list(c, inside, cr, cfg);
+            c.paint(&[DisplayItem::ClipEnd]);
+            return;
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            let y = cr.y + TERM_PAD + i as i32 * CELL_H;
+            if y < inside.y + inside.h && y + CELL_H > inside.y {
+                ui::mono(c, cr.x + TERM_PAD, y, row, theme.text);
+            }
+        }
+        if let Some((from, to)) = selection {
+            for row in from.0..=to.0.min(self.rows.len().saturating_sub(1)) {
+                let line = self.rows.get(row).map_or("", String::as_str);
+                let first = if row == from.0 { from.1 } else { 0 };
+                let last = if row == to.0 {
+                    to.1 + 1
+                } else {
+                    line.chars().count()
+                };
+                let part: String = line.chars().take(last).skip(first).collect();
+                let at = Rect {
+                    x: cr.x + TERM_PAD + first as i32 * CELL_W,
+                    y: cr.y + TERM_PAD + row as i32 * CELL_H,
+                    w: text_width(&part),
+                    h: CELL_H,
+                };
+                damage::fill(c, inside, at, theme.accent);
+                ui::mono(c, at.x, at.y, &part, theme.background);
+            }
+        }
+        if let Some((col, row)) = self.cursor {
+            let cursor = Rect {
+                x: cr.x + TERM_PAD + col as i32 * CELL_W,
+                y: cr.y + TERM_PAD + row as i32 * CELL_H + CELL_H - 4,
+                w: CELL_W - 2,
+                h: 3,
+            };
+            damage::fill(c, inside, cursor, theme.accent);
+        }
+        c.paint(&[DisplayItem::ClipEnd]);
+    }
+}
