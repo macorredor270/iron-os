@@ -32,7 +32,7 @@ pub(super) fn place_out_of_flow(
             keep.push(p);
         } else {
             // A box measured several times: its last static position wins.
-            todo.retain(|q| q.node != p.node);
+            todo.retain(|q| q.node != p.node || q.pseudo != p.pseudo);
             todo.push(p);
         }
     }

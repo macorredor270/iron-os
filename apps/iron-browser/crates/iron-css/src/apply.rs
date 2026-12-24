@@ -812,6 +812,7 @@ fn set(
             style.dark = list.contains(&"dark") && !list.contains(&"light");
         }
         "transform" => {
+            style.transformed = lower != "none";
             let (translate, scale) = parse_transform(value, em)?;
             let matrix = parse_matrix(value);
             (style.translate, style.scale) = (translate, scale);
@@ -1226,7 +1227,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "background" => copy!(background, layers, clip_text),
         "background-color" => copy!(background),
         "background-clip" => copy!(clip_text),
-        "transform" => copy!(translate, scale, effects),
+        "transform" => copy!(translate, scale, transformed, effects),
         "translate" => copy!(translate),
         "scale" => copy!(scale),
         "font-size" => copy!(font_size),

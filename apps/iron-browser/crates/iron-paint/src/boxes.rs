@@ -22,6 +22,13 @@ struct Painter<'a> {
     canvas: Option<&'a LayoutBox>,
     /// See [`Layout::fills`].
     fills: &'a [(u32, Rc<Layers>)],
+    /// The root box, which stacks everything not stacked elsewhere.
+    root: Option<&'a LayoutBox>,
+}
+
+/// A positioned box that goes under the content of its stacking context.
+fn negative(b: &LayoutBox) -> bool {
+    b.style.position != Position::Static && b.style.z_index.is_some_and(|z| z < 0)
 }
 
 fn push_rect(list: &mut Vec<DisplayItem>, rect: Rect, color: Color) {
@@ -118,6 +125,37 @@ impl Painter<'_> {
         });
     }
 
+    /// Whether negative `z-index` boxes inside `b` stay above its background.
+    /// Boxes that clip count, so that what is under them stays clipped.
+    fn holds(&self, b: &LayoutBox) -> bool {
+        let s = &b.style;
+        let placed = match s.position {
+            Position::Fixed | Position::Sticky => true,
+            Position::Static => false,
+            _ => s.z_index.is_some(),
+        };
+        placed
+            || self.root.is_some_and(|root| core::ptr::eq(root, b))
+            || s.opacity < 255
+            || s.transformed
+            || s.effects.as_ref().is_some_and(|e| e.layered())
+            || s.mask.is_some()
+            || s.clips
+            || s.clips_x
+    }
+
+    /// The negative `z-index` boxes that `b` stacks, its own and those
+    /// further down.
+    fn below(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+        for child in b.paint_order() {
+            if negative(child) {
+                self.tree(list, child);
+            } else if !self.holds(child) && !child.style.clipped_away {
+                self.below(list, child);
+            }
+        }
+    }
+
     /// One box and its subtree, with its opacity and mask.
     fn group(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
         // Fully transparent boxes vanish.
@@ -144,13 +182,22 @@ impl Painter<'_> {
                 self.gradient_text(list, layers, b);
             }
             self.own(list, b);
+        }
+        if self.holds(b) {
+            let clip = push_clip(list, b);
+            self.below(list, b);
+            if clip {
+                list.push(DisplayItem::ClipEnd);
+            }
+        }
+        if b.style.visible {
             self.content(list, b);
         }
         let clip = push_clip(list, b);
         if floats_within(b) {
             self.around_floats(list, b);
         } else {
-            for child in b.paint_order() {
+            for child in b.paint_order().into_iter().filter(|c| !negative(c)) {
                 self.tree(list, child);
             }
         }
@@ -170,11 +217,9 @@ impl Painter<'_> {
             (c.style.z_index.unwrap_or(0), sticky)
         };
         found.positioned.sort_by_key(level);
-        let above = found.positioned.partition_point(|c| level(c).0 < 0);
-        let (below, above) = found.positioned.split_at(above);
-        for child in below {
-            self.tree(list, child);
-        }
+        let first = found.positioned.partition_point(|c| level(c).0 < 0);
+        // Those before were painted by their stacking context.
+        let above = &found.positioned[first..];
         for (child, plain) in &found.flow {
             if *plain && child.style.visible {
                 self.own(list, child);
@@ -906,6 +951,7 @@ pub fn build_display_list_with_backgrounds(
         backgrounds,
         canvas: canvas_box(layout),
         fills: &layout.fills,
+        root: layout.root.as_ref(),
     };
     let page = Rect {
         x: 0,
