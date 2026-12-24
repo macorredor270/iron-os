@@ -59,12 +59,13 @@ for arch in "${ARCHES[@]}"; do
     qemu="qemu-system-x86_64"
     cflags=(-O2 -static)
     cpio_arch=x86_64
-    qemu_args=(-machine pc,accel=tcg -m 256M)
+    # The host glibc may use AVX2 (x86-64-v3 distributions).
+    qemu_args=(-machine pc,accel=tcg -cpu max -m 256M)
     if [[ "$arch" == x86_32 ]]; then
         qemu="qemu-system-i386"
         cflags=(-m32 -O2 -static)
         cpio_arch=x86_32
-        qemu_args=(-machine pc,accel=tcg -cpu n270 -m 256M)
+        qemu_args=(-machine pc,accel=tcg -cpu max -m 256M)
         ./platforms/x86_32/build.sh >/dev/null
         kernel="build/x86_32/iron-x86-32.elf"
     else

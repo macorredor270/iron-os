@@ -28,6 +28,10 @@ iron32_enter_user_regs:         /* [esp+4] = *const [u64; 15] */
     xorps xmm5, xmm5
     xorps xmm6, xmm6
     xorps xmm7, xmm7
+    cmp byte ptr [iron32_avx], 0
+    je 2f
+    vzeroall
+2:
     push 0x1f80
     ldmxcsr [esp]
     add esp, 4

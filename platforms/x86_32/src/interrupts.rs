@@ -97,6 +97,8 @@ iron32_isr_common:
     mov ds, ax
     mov es, ax
     mov ebp, esp
+    cmp byte ptr [iron32_avx], 0
+    jne 5f
     and esp, -16                 /* the i686 Rust ABI expects 16-byte alignment */
     sub esp, 512                 /* Rust uses SSE2: save the interrupted x87/SSE state */
     fxsave [esp]
@@ -106,7 +108,7 @@ iron32_isr_common:
     call iron32_interrupt
     add esp, 16
     fxrstor [esp]
-    mov esp, ebp
+6:  mov esp, ebp
     popad
     .byte 0x0f, 0xa9             /* pop gs: reloads the per-process TLS descriptor */
     .byte 0x0f, 0xa1             /* pop fs */
@@ -114,6 +116,26 @@ iron32_isr_common:
     .byte 0x1f                   /* pop ds */
     add esp, 8
     iretd
+
+5:  /* With AVX: XSAVE, whose area is 64-byte aligned with a clean header. */
+    and esp, -64
+    sub esp, 832
+    cld
+    xor eax, eax
+    lea edi, [esp + 512]
+    mov ecx, 16
+    rep stosd
+    mov eax, 7                   /* EDX:EAX = x87 | SSE | AVX */
+    xor edx, edx
+    xsave [esp]
+    sub esp, 12
+    push ebp
+    call iron32_interrupt
+    add esp, 16
+    mov eax, 7
+    xor edx, edx
+    xrstor [esp]
+    jmp 6b
 
     /* Double fault: entered by a hardware task switch on its own stack. */
     .global iron32_double_fault_entry
@@ -133,6 +155,13 @@ iron32_isr_table:
     .endr
     .global iron32_isr_table_end
 iron32_isr_table_end:
+
+    /* 1 once `enable_avx` has set XCR0. */
+    .section .data
+    .global iron32_avx
+iron32_avx:
+    .byte 0
+    .section .text
 "#,
     kernel_data = const KERNEL_DATA,
 );
@@ -140,6 +169,7 @@ iron32_isr_table_end:
 unsafe extern "C" {
     static iron32_isr_table: [u32; 0];
     static iron32_isr_table_end: [u32; 0];
+    static mut iron32_avx: u8;
     fn iron32_double_fault_entry();
 }
 
@@ -284,7 +314,30 @@ pub fn enable_console_interrupts() {
     iron_core::pic::unmask_console();
 }
 
+/// Lets user programs use AVX when the CPU has it. Runs before the first
+/// interrupt is enabled: from then on the entry code saves with XSAVE.
+fn enable_avx() {
+    const XSAVE_AND_AVX: u32 = 1 << 26 | 1 << 28;
+    if core::arch::x86::__cpuid(1).ecx & XSAVE_AND_AVX != XSAVE_AND_AVX {
+        return;
+    }
+    // SAFETY: control-register setup during boot, on a CPU that has both.
+    unsafe {
+        asm!(
+            "mov {tmp}, cr4",
+            "or {tmp}, 1 << 18", // CR4.OSXSAVE
+            "mov cr4, {tmp}",
+            tmp = out(reg) _,
+            options(nostack)
+        );
+        // XCR0 = x87 (bit 0) | SSE (bit 1) | AVX (bit 2).
+        asm!("xsetbv", in("eax") 7u32, in("edx") 0u32, in("ecx") 0u32, options(nostack));
+        iron32_avx = 1;
+    }
+}
+
 pub fn init() -> Result<(), &'static str> {
+    enable_avx();
     load_gdt_and_tasks();
     load_idt();
     pic::mask_legacy_pics();

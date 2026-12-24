@@ -164,6 +164,5 @@ CFG
 # The host glibc may use AVX2 (x86-64-v3 distributions); QEMU's default CPU lacks it.
 QEMU_CPU=(-cpu max)
 glibc_test x86_64 "$ROOT/platforms/x86_64/target/x86_64-unknown-none/release/iron" qemu-system-x86_64 x86_64
-QEMU_CPU=(-cpu n270)
 glibc_test x86_32 "$ROOT/platforms/x86_32/target/i686-unknown-linux-gnu/release/iron-x86-32" \
     qemu-system-i386 i686 -m32
