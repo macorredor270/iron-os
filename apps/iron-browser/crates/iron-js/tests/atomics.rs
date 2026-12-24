@@ -409,3 +409,18 @@ fn shift_unshift_and_splice_write_array_likes_in_place() {
     );
     assert_eq!(out, "z,y,a,2,true,false,u,c,3,TypeError");
 }
+
+#[test]
+fn copy_within_fill_and_reverse_on_array_likes() {
+    let out = text(
+        "var A = Array.prototype, o = { length: 2 ** 53 - 1 };
+        o[2 ** 53 - 3] = 'a';
+        A.copyWithin.call(o, -1, -2); A.fill.call(o, 'f', -1);
+        var r = [o[2 ** 53 - 2], A.reverse.call({ length: 3, 0: 1 })[2]];
+        var b = new ArrayBuffer(4, { maxByteLength: 4 }), t = new Uint8Array(b), seen = [];
+        A.forEach.call(t, function (v, i) { seen.push(i); b.resize(2) });
+        r.push(seen.join(''));
+        r.join()",
+    );
+    assert_eq!(out, "f,1,01");
+}
