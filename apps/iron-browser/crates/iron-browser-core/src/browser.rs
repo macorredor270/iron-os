@@ -1495,6 +1495,9 @@ impl Browser {
             }
         }
         let mut backgrounds = Vec::new();
+        // The style sheets' pictures have pixels of their own, so large ones
+        // in the page do not leave the banners and icons out.
+        pixels = 0;
         for src in &css {
             if bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
                 break;
@@ -2685,6 +2688,21 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn large_images_do_not_starve_backgrounds() {
+        let large = "data:image/svg+xml,<svg viewBox='0 0 2048 2048'/>";
+        let mut f = files();
+        let page = format!(
+            "<style>p{{background-image:url(a.png)}}</style><p>{}</p>",
+            format!("<img src=\"{large}\">").repeat(5)
+        );
+        f.0.insert(String::from("/www/b.html"), page.into_bytes());
+        let png = include_bytes!("../../iron-image/fixtures/rgb.png");
+        f.0.insert(String::from("/www/a.png"), png.to_vec());
+        let b = Browser::with_images(60, 10, "/www/b.html", &mut f, true);
+        assert!(b.background("a.png").is_some());
     }
 
     #[test]
