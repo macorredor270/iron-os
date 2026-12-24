@@ -58,6 +58,9 @@ pub(crate) struct Host {
     canvases: BTreeMap<usize, Rc<Image>>,
     /// Decoded `<img>` pictures, and whether scripts may not read them.
     images: BTreeMap<usize, (Rc<Image>, bool)>,
+    /// What scripts downloaded, by address, so that it is brought once; the
+    /// painter takes it from here. The flag: a redirect left the origin.
+    pictures: BTreeMap<String, (Option<Rc<Image>>, bool)>,
     /// Canvases that drew something scripts may not read.
     tainted: BTreeSet<usize>,
     /// A canvas got new pixels since the browser last asked.
@@ -144,10 +147,56 @@ pub(crate) fn take_drawn(engine: &mut Engine) -> bool {
         .is_some_and(|host| core::mem::take(&mut host.drawn))
 }
 
+pub(crate) type Picture = (Option<Rc<Image>>, bool);
+
+pub(crate) fn picture(engine: &Engine, url: &str) -> Option<Picture> {
+    engine.host::<Host>()?.pictures.get(url).cloned()
+}
+
+/// Every picture scripts downloaded on this page.
+pub(crate) fn pictures(engine: &Engine) -> Vec<(String, Picture)> {
+    engine.host::<Host>().map_or_else(Vec::new, |host| {
+        host.pictures
+            .iter()
+            .map(|(u, p)| (u.clone(), p.clone()))
+            .collect()
+    })
+}
+
+/// Whether the pictures lent to scripts may grow by `image`: a page can ask
+/// for any number of them.
+pub(crate) fn picture_fits(engine: &Engine, image: &Rc<Image>) -> bool {
+    engine.host::<Host>().is_some_and(|host| {
+        let held: BTreeMap<*const Image, usize> = host
+            .images
+            .values()
+            .map(|(i, _)| (Rc::as_ptr(i), i.width * i.height))
+            .chain([(Rc::as_ptr(image), image.width * image.height)])
+            .collect();
+        held.len() <= 512 && held.values().sum::<usize>() <= 2 * CANVAS_PIXELS
+    })
+}
+
+/// What `drawImage` finds for the element `id` from now on.
+pub(crate) fn set_picture(
+    engine: &mut Engine,
+    id: NodeId,
+    downloaded: Option<(String, Picture)>,
+    shown: Option<(Rc<Image>, bool)>,
+) {
+    if let Some(host) = engine.host_mut::<Host>() {
+        match shown {
+            Some(shown) => host.images.insert(id.0, shown),
+            None => host.images.remove(&id.0),
+        };
+        host.pictures.extend(downloaded);
+    }
+}
+
 /// Lends the page's pictures to `drawImage`.
 pub(crate) fn set_images(engine: &mut Engine, images: BTreeMap<usize, (Rc<Image>, bool)>) {
     if let Some(host) = engine.host_mut::<Host>() {
-        host.images = images;
+        host.images.extend(images);
     }
 }
 
@@ -1492,7 +1541,7 @@ impl Host {
     }
 }
 
-fn view_of(engine: &Engine) -> View {
+pub(crate) fn view_of(engine: &Engine) -> View {
     engine
         .host::<Host>()
         .map(|host| host.view)
