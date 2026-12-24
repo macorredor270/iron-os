@@ -359,21 +359,22 @@ mod tests {
         .unwrap();
         let body = &page.layout.root.as_ref().unwrap().children[0];
         let p = &body.children[0];
-        // body margin 8 + p margin 16: parent/child margins do not collapse in B1.
+        // The margins of <p> (16) and body (8) collapse (CSS 2.1, 8.3.1); the
+        // height is one `normal` line of the built-in face.
         assert_eq!(
             p.border_box(),
             Rect {
                 x: 8,
-                y: 24,
+                y: 16,
                 w: 84,
-                h: 20
+                h: 19
             }
         );
         // Background and red glyph pixels are present.
-        assert_eq!(page.canvas.pixel(8, 24), [0, 0, 128]);
+        assert_eq!(page.canvas.pixel(80, 25), [0, 0, 128]);
         assert!(page.canvas.pixels.chunks(3).any(|px| px == [255, 0, 0]));
-        // The canvas grows to the document height (8 + 16 + 20 + 16 + 8).
-        assert_eq!(page.canvas.height, 68);
+        // The canvas grows to the document height (16 + 19 + 16).
+        assert_eq!(page.canvas.height, 51);
     }
 
     #[test]

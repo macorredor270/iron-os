@@ -2850,7 +2850,17 @@ impl Engine {
                 match self.heap.get(array) {
                     Some(Object::Array(elements)) => elements.get(position).map(Value::filled),
                     Some(Object::Typed(view)) => view.get(position),
-                    _ => None,
+                    // A proxy or an array-like goes through its properties.
+                    Some(_) => {
+                        let source = Value::Object(array);
+                        if position < crate::array::length_of(self, &source)? {
+                            let key = alloc::format!("{position}");
+                            Some(self.get_property(&source, &key)?)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
                 }
             }
             IterState::Entries(collection, place, part) => {

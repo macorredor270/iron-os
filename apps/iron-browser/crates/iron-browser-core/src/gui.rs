@@ -752,6 +752,15 @@ mod tests {
         assert_eq!(frame.pixel(50, 100), [0, 0, 0]);
     }
 
+    /// `tools/tests/test-iron-gui.sh` clicks this point in QEMU: move it with
+    /// the start page.
+    #[test]
+    fn the_start_page_link_is_where_the_qemu_test_clicks() {
+        let mut gui = Gui::new(1024, 768, "iron://inicio", &mut Pages);
+        gui.handle(Event::Click(416, 456), &mut Pages);
+        assert_eq!(gui.browser.url, "iron://demo");
+    }
+
     #[test]
     fn a_fixed_element_is_clicked_where_it_is_after_scrolling() {
         struct Fixed;
@@ -765,10 +774,10 @@ mod tests {
                 )
             }
         }
-        let mut gui = Gui::new(800, 600, "https://example.test/", &mut Fixed);
+        let mut gui = Gui::new(800, 600, "/www/fixed.html", &mut Fixed);
         gui.handle(Event::Key(Key::End), &mut Fixed);
         assert!(gui.scroll > 0);
         gui.handle(Event::Click(20, CHROME_HEIGHT + 20), &mut Fixed);
-        assert_eq!(gui.browser.url, "https://example.test/next");
+        assert_eq!(gui.browser.url, "file:///next");
     }
 }

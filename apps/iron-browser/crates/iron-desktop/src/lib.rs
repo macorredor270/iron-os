@@ -2025,6 +2025,8 @@ impl Desktop {
                         let at = self.cell_at(rect, x, y);
                         self.selection = Some((id, at, at));
                         self.drag = Some(Drag::Select);
+                        // The cell under the press shows selected at once.
+                        self.damage(c);
                         return;
                     }
                     self.browser_event(i, Event::Click(x - c.x, y - c.y), loader);
