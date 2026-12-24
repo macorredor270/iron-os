@@ -27,6 +27,7 @@ pub use boxes::{
     build_display_list, build_display_list_with_backgrounds, build_display_list_with_images,
     canvas_background,
 };
+pub use effects::filter_rgba;
 
 /// Largest canvas accepted by the rasterizer, in pixels.
 pub const MAX_PIXELS: usize = 4096 * 4096;
