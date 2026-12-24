@@ -2,6 +2,7 @@
 // shortcut: `length` and `charCodeAt` differ from browsers for characters past
 // U+FFFF; fixing it means storing texts as UTF-16.
 
+use crate::units::Text;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,7 +22,7 @@ type Res = Result<Value, JsError>;
 /// Longest text a method may build.
 const MAX_TEXT: usize = 1 << 27;
 
-fn this_text(engine: &mut Engine, this: &Value) -> Result<Rc<str>, JsError> {
+fn this_text(engine: &mut Engine, this: &Value) -> Result<Text, JsError> {
     match this {
         Value::Str(text) => Ok(text.clone()),
         Value::Undefined | Value::Null | Value::Tdz => {
@@ -604,7 +605,7 @@ impl Replacement {
 /// `text` with every match replaced.
 fn substitute(
     engine: &mut Engine,
-    text: &Rc<str>,
+    text: &Text,
     chars: &[char],
     matches: &[Match],
     names: &[(String, usize)],
@@ -756,7 +757,7 @@ fn set_last_index(engine: &mut Engine, id: ObjId, regex: &Regex, place: usize) {
 fn advance(
     engine: &mut Engine,
     this: &Value,
-    text: &Rc<str>,
+    text: &Text,
 ) -> Result<Option<(Rc<Regex>, Match)>, JsError> {
     let (id, regex, from) = regex_of(engine, this)?;
     let chars = engine.chars_of(text);
@@ -767,7 +768,7 @@ fn advance(
 }
 
 /// What `exec` gives: the captures, with `index`, `input` and `groups`.
-fn result_of(engine: &mut Engine, regex: &Regex, text: &Rc<str>, found: &Match) -> Value {
+fn result_of(engine: &mut Engine, regex: &Regex, text: &Text, found: &Match) -> Value {
     let chars = engine.chars_of(text);
     let mut items = vec![self::text(&chars[found.start..found.end])];
     items.extend(captures(&chars, found));
@@ -802,7 +803,7 @@ fn result_of(engine: &mut Engine, regex: &Regex, text: &Rc<str>, found: &Match) 
 }
 
 fn exec(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let text: Rc<str> = text_argument(engine, args, 0)?.into();
+    let text: Text = text_argument(engine, args, 0)?.into();
     Ok(match advance(engine, &this, &text)? {
         Some((regex, found)) => result_of(engine, &regex, &text, &found),
         None => Value::Null,
@@ -810,7 +811,7 @@ fn exec(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn test(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let text: Rc<str> = text_argument(engine, args, 0)?.into();
+    let text: Text = text_argument(engine, args, 0)?.into();
     Ok(Value::Bool(advance(engine, &this, &text)?.is_some()))
 }
 
@@ -832,7 +833,7 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     if !regex.is_global() {
         return exec(engine, this, args);
     }
-    let text: Rc<str> = text_argument(engine, args, 0)?.into();
+    let text: Text = text_argument(engine, args, 0)?.into();
     let chars = engine.chars_of(&text);
     set_last_index(engine, id, &regex, 0);
     let found = matches(&regex, &chars, 0);
@@ -848,7 +849,7 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn regex_match_all(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (_, regex, from) = regex_of(engine, &this)?;
-    let text: Rc<str> = text_argument(engine, args, 0)?.into();
+    let text: Text = text_argument(engine, args, 0)?.into();
     let chars = engine.chars_of(&text);
     let mut items = Vec::new();
     for found in matches(&regex, &chars, from) {
@@ -859,14 +860,14 @@ fn regex_match_all(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn regex_search(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (_, regex, _) = regex_of(engine, &this)?;
-    let text: Rc<str> = text_argument(engine, args, 0)?.into();
+    let text: Text = text_argument(engine, args, 0)?.into();
     let chars = engine.chars_of(&text);
     found(regex.find_in(&chars, 0).map(|found| found.start))
 }
 
 fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (id, regex, from) = regex_of(engine, &this)?;
-    let text: Rc<str> = text_argument(engine, args, 0)?.into();
+    let text: Text = text_argument(engine, args, 0)?.into();
     let replacement = Replacement::of(engine, args)?;
     let chars = engine.chars_of(&text);
     let all = matches(&regex, &chars, if regex.is_global() { 0 } else { from });
@@ -880,7 +881,7 @@ fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn regex_split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (_, regex, _) = regex_of(engine, &this)?;
-    let text: Rc<str> = text_argument(engine, args, 0)?.into();
+    let text: Text = text_argument(engine, args, 0)?.into();
     let limit = limit(engine, args)?;
     let chars = engine.chars_of(&text);
     let mut parts = Vec::new();

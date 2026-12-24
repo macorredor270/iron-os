@@ -5,6 +5,7 @@
 //! is written for clarity and correctness first. Every jump is relative and
 //! counted in instructions, not bytes.
 
+use crate::units::Text;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -211,7 +212,7 @@ pub enum Op {
 pub enum Constant {
     BigInt(crate::bigint::Big),
     Number(f64),
-    Str(Rc<str>),
+    Str(Text),
     Function(Rc<FunctionProto>),
 }
 
@@ -268,7 +269,7 @@ pub struct Chunk {
     /// Slots that hold `let`/`const` bindings, which start in the TDZ.
     pub let_slots: Vec<u16>,
     /// Where each string constant is.
-    strings: BTreeMap<Rc<str>, u32>,
+    strings: BTreeMap<String, u32>,
     /// Where each number constant is, by its bits: `-0` is not `0`.
     numbers: BTreeMap<u64, u32>,
 }
@@ -314,10 +315,10 @@ impl Chunk {
         if let Some(index) = self.strings.get(value) {
             return *index;
         }
-        let text: Rc<str> = Rc::from(value);
+        let text = Text::from(value);
         let index = self.constants.len() as u32;
-        self.constants.push(Constant::Str(text.clone()));
-        self.strings.insert(text, index);
+        self.constants.push(Constant::Str(text));
+        self.strings.insert(String::from(value), index);
         index
     }
 

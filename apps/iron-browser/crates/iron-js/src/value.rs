@@ -9,6 +9,7 @@
 //! chain. Every function call creates one, so an inner function can write to an
 //! outer variable and the change survives the return of the outer function.
 
+use crate::units::Text;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
@@ -33,7 +34,7 @@ pub enum Value {
     Bool(bool),
     Number(f64),
     BigInt(Rc<crate::bigint::Big>),
-    Str(Rc<str>),
+    Str(Text),
     Object(ObjId),
 }
 
@@ -330,7 +331,7 @@ enum Key {
     Bool(bool),
     Number(u64),
     BigInt(Rc<crate::bigint::Big>),
-    Str(Rc<str>),
+    Str(Text),
     Object(ObjId),
 }
 
@@ -1485,10 +1486,8 @@ pub fn array_index(key: &str) -> Option<usize> {
 
 impl Value {
     pub fn str(value: &str) -> Value {
-        match crate::units::joined(value) {
-            Some(text) => Value::Str(Rc::from(text)),
-            None => Value::Str(Rc::from(value)),
-        }
+        let text = crate::units::joined(value).unwrap_or_else(|| String::from(value));
+        Value::Str(Text::from(text))
     }
 
     pub fn is_nullish(&self) -> bool {
@@ -1793,13 +1792,13 @@ pub fn loose_equals(left: &Value, right: &Value, heap: &Heap) -> Result<bool, Js
         // An object becomes a primitive (its text, for arrays and plain
         // objects) and the comparison starts again.
         (Value::Object(_), _) => loose_equals(
-            &Value::Str(Rc::from(left.to_js_string(heap).as_str())),
+            &Value::Str(Text::from(left.to_js_string(heap).as_str())),
             right,
             heap,
         ),
         (_, Value::Object(_)) => loose_equals(
             left,
-            &Value::Str(Rc::from(right.to_js_string(heap).as_str())),
+            &Value::Str(Text::from(right.to_js_string(heap).as_str())),
             heap,
         ),
         _ => Ok(false),

@@ -823,3 +823,16 @@ fn natives_buffers_and_patched_iteration() {
         "TypeError,8,0,true,2,42"
     );
 }
+
+#[test]
+fn appending_in_place_keeps_other_holders() {
+    check(&[(
+        "var g = 'a'; let l = 'b';
+         function f() { let s = 'c'; const kept = s; s += 'd'; s += s;
+             const inner = () => { s += 1 }; inner(); return [kept, s].join() }
+         const k = g, m = l; g += 'x'; l += 'y'; g += g;
+         var h = '\\ud83d'; h += '\\udca9';
+         [k, g, m, l, f(), h.length, h === '\\u{1f4a9}'].join()",
+        "a,axax,b,by,c,cdcd1,2,true",
+    )]);
+}

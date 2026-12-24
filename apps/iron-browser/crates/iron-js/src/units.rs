@@ -102,3 +102,57 @@ pub fn well_formed(text: &str) -> String {
         .map(|c| if is_half(c) { '\u{fffd}' } else { c })
         .collect()
 }
+
+/// The text of a string value: shared, and grown in place by its only owner.
+/// It derefs to `str`, so that hosts need not know how it is held.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Text(alloc::rc::Rc<String>);
+
+impl Text {
+    pub fn ptr_eq(a: &Text, b: &Text) -> bool {
+        alloc::rc::Rc::ptr_eq(&a.0, &b.0)
+    }
+
+    /// The buffer itself if nobody else holds it, or a copy with room for
+    /// `more` bytes.
+    pub fn into_string(self, more: usize) -> String {
+        alloc::rc::Rc::try_unwrap(self.0).unwrap_or_else(|shared| {
+            let mut copy = String::with_capacity(shared.len() + more);
+            copy.push_str(&shared);
+            copy
+        })
+    }
+}
+
+impl core::ops::Deref for Text {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Text(alloc::rc::Rc::new(text))
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Text::from(String::from(text))
+    }
+}
+
+impl core::fmt::Debug for Text {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl core::fmt::Display for Text {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&**self, f)
+    }
+}
