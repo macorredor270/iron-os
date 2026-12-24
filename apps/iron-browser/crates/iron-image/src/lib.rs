@@ -47,13 +47,16 @@ pub struct Image {
     pub vector: Option<Rc<Vector>>,
 }
 
+/// Width and height in pixels.
+type Size = (usize, usize);
+
 /// An SVG too large to keep drawn at its natural size.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Vector {
     source: Vec<u8>,
-    natural: (usize, usize),
+    natural: Size,
     /// The last size asked for and its drawing, which may be smaller.
-    last: RefCell<Option<((usize, usize), Rc<Image>)>>,
+    last: RefCell<Option<(Size, Rc<Image>)>>,
 }
 
 impl Vector {
