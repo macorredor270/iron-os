@@ -594,10 +594,9 @@ impl Terminal {
         for _ in 0..n.min(self.bottom + 1 - top) {
             if keep && top == 0 && !self.alternate() {
                 let line = Line::pack(&self.screen.lines[0], self.screen.wrapped[0]);
-                let before = self.history.len() as u64 + self.dropped;
                 self.remember(line);
                 // A scrolled back view stays on the same text.
-                if self.scroll > 0 && self.history.len() as u64 + self.dropped > before {
+                if self.scroll > 0 {
                     self.scroll = (self.scroll + 1).min(self.history.len());
                 }
             }
