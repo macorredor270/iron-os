@@ -506,6 +506,19 @@ fn an_icon_font_name_is_not_shown_as_words() {
     assert!(width("Material Icons") < width("serif"));
 }
 
+#[test]
+fn a_space_has_the_width_of_its_own_font() {
+    // The space before the code is the text's, so where the code starts does
+    // not depend on the code's font.
+    let start = |family| {
+        let html = format!("<p>aaa <span style=\"font-family:{family}\">go</span></p>");
+        body(&run(&html, 400)).children[0].children[0].children[1]
+            .content
+            .x
+    };
+    assert_eq!(start("monospace"), start("serif"));
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }

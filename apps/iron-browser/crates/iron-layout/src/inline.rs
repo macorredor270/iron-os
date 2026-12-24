@@ -14,6 +14,8 @@ pub(super) struct LineBuilder<'a> {
     x: i32,
     /// A collapsible space is waiting before the next word.
     pending_space: bool,
+    /// Its width: that of the font it is written in, not of the next word.
+    gap: i32,
     /// Metrics for an empty line produced by `<br>`.
     empty: TextStyle,
     /// Unseen text is on the line, which still has the block's height.
@@ -58,6 +60,7 @@ impl<'a> LineBuilder<'a> {
             fragments: Vec::new(),
             x: 0,
             pending_space: false,
+            gap: 0,
             strut: false,
             joined: false,
             fonts,
@@ -305,7 +308,7 @@ impl<'a> LineBuilder<'a> {
     }
 
     fn push_word(&mut self, word: &str, style: &TextStyle) {
-        let space = style.space();
+        let space = self.gap;
         let w = style.width(word);
         let lead = self.lead_width();
         self.make_room(w + lead);
@@ -375,7 +378,7 @@ impl<'a> LineBuilder<'a> {
     fn push_image(&mut self, node: NodeId, w: i32, h: i32, style: TextStyle) {
         self.put_lead();
         self.make_room(w);
-        let space = style.space();
+        let space = self.gap;
         let need_space = self.pending_space && !self.fragments.is_empty();
         if !self.fragments.is_empty() && self.x + if need_space { space } else { 0 } + w > self.hi {
             self.finish_line();
@@ -408,7 +411,7 @@ impl<'a> LineBuilder<'a> {
     fn push_box(&mut self, index: usize, w: i32, h: i32, ascent: i32, style: TextStyle) {
         self.put_lead();
         self.make_room(w);
-        let space = style.space();
+        let space = self.gap;
         let need_space = self.pending_space && !self.fragments.is_empty();
         if !self.fragments.is_empty() && self.x + if need_space { space } else { 0 } + w > self.hi {
             self.finish_line();
@@ -479,6 +482,12 @@ impl<'a> LineBuilder<'a> {
     }
 
     /// Text whose runs of white space count as one space.
+    fn wait_space(&mut self, ts: &TextStyle) {
+        if !self.pending_space {
+            (self.pending_space, self.gap) = (true, ts.space());
+        }
+    }
+
     fn push_words(&mut self, text: &str, ts: &TextStyle, wraps: bool) {
         let blank = |c: char| c.is_ascii_whitespace();
         let shown = |c: char| match c {
@@ -487,11 +496,15 @@ impl<'a> LineBuilder<'a> {
             '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => None,
             c => Some(c),
         };
-        self.pending_space |= text.starts_with(blank);
+        if text.starts_with(blank) {
+            self.wait_space(ts);
+        }
         let words = text.split(blank).filter(|w| !w.is_empty());
         if wraps {
             for (index, word) in words.enumerate() {
-                self.pending_space |= index > 0;
+                if index > 0 {
+                    self.wait_space(ts);
+                }
                 for part in word.split('\u{200b}') {
                     let part: String = part.chars().filter_map(shown).collect();
                     if !part.is_empty() {
@@ -512,7 +525,9 @@ impl<'a> LineBuilder<'a> {
                 self.unbroken(false, |line| line.push_word(&run, ts));
             }
         }
-        self.pending_space |= text.ends_with(blank);
+        if text.ends_with(blank) {
+            self.wait_space(ts);
+        }
     }
 }
 
