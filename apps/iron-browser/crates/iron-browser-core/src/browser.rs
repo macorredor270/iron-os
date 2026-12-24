@@ -1774,6 +1774,7 @@ impl Browser {
             let key = match resolve_href(&base, href) {
                 Target::Network(u) => u,
                 Target::File(p) => format!("file://{p}"),
+                Target::Unsupported(u) if u.starts_with("data:") => u,
                 _ => continue,
             };
             let Some(css) = self.sheet(page, &key, &mut ahead, loader, 0) else {
@@ -1825,6 +1826,9 @@ impl Browser {
         }
         let css = match address.strip_prefix("file://") {
             Some(path) => loader.load(path).unwrap_or_default(),
+            None if address.starts_with("data:") => {
+                decode_data_url(&address[5..]).unwrap_or_default()
+            }
             None => {
                 loader.progress(&format!("Cargando estilos {address} …"));
                 match ahead.fetch(loader, address) {
@@ -2637,7 +2641,8 @@ mod tests {
         );
         let b = Browser::new(60, 10, "/www/s.html", &mut f);
         let css = iron_css::collect_author_css(&b.presented());
-        assert_eq!(css.trim(), ".hidden { display: none }");
+        // Each sheet ends in a mark for the CSS parser; the replaced ones are empty.
+        assert_eq!(css.replace('\u{1}', "").trim(), ".hidden { display: none }");
         let text: String = b
             .page
             .rows
@@ -2963,7 +2968,9 @@ mod tests {
             .collect();
         keys(&mut b, &mut l, &typed);
         assert_eq!(b.url, "https://google.com/");
-        assert!(b.page.plain().contains("H10"));
+        let text = b.page.plain();
+        assert!(text.contains("Sin conexión a Internet"), "{text}");
+        assert!(text.contains("Dirección: https://google.com/"), "{text}");
         assert!(!b.handle(Key::Char('q'), &mut l));
     }
 
