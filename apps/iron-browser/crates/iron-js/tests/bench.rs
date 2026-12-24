@@ -85,6 +85,7 @@ fn bench() {
     let limits = || Limits {
         max_steps: u64::MAX,
         max_memory: usize::MAX,
+        ..Limits::default()
     };
     let median = |mut t: Vec<f64>| {
         t.sort_by(f64::total_cmp);
@@ -132,6 +133,7 @@ fn memory() {
     let mut engine = Engine::new(Limits {
         max_steps: u64::MAX,
         max_memory: usize::MAX,
+        ..Limits::default()
     });
     engine.eval("var keep=new Array(200000).fill(0)").unwrap();
     let Some(before) = resident() else { return };
