@@ -54,6 +54,18 @@ const WORKLOADS: &[(&str, &str)] = &[
         "class A{#v=1;constructor(x){this.x=x} get v(){return this.#v} sum(){return this.x+this.v}} class B extends A{sum(){return super.sum()+1}} var s=0; for(var i=0;i<100000;i++){s+=new B(i).sum()}",
     ),
     (
+        "objects",
+        "var keep=[]; for(var i=0;i<300000;i++){var o={x:i,y:i+1,z:[i]}; if(i%10==0)keep.push(o)} keep.length",
+    ),
+    (
+        "methods",
+        "function P(x){this.x=x} P.prototype.get=function(){return this.x}; var p=new P(1),s=0; for(var i=0;i<600000;i++){s+=p.get()+p.x}",
+    ),
+    (
+        "indexing",
+        "var a=[1,2,3,4,5,6,7,8],s=0; for(var i=0;i<600000;i++){a[i&7]=i; s+=a[(i+1)&7]+a.length}",
+    ),
+    (
         "loop",
         "var s=0; for(var i=0;i<2000000;i++){s=(s+i*3)%1000003}",
     ),
@@ -101,4 +113,30 @@ fn bench() {
         });
         println!("{name:12} {:8.1} ms", median(times.collect()));
     }
+    memory();
+}
+
+/// Resident bytes, on Linux; elsewhere the memory line is left out.
+fn resident() -> Option<usize> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    Some(statm.split(' ').nth(1)?.parse::<usize>().ok()? * 4096)
+}
+
+/// What 200 000 small objects held by a script cost each.
+fn memory() {
+    const COUNT: usize = 200_000;
+    let mut engine = Engine::new(Limits {
+        max_steps: u64::MAX,
+        max_memory: usize::MAX,
+    });
+    engine.eval("var keep=new Array(200000).fill(0)").unwrap();
+    let Some(before) = resident() else { return };
+    engine
+        .eval("for(var i=0;i<200000;i++)keep[i]={x:i,y:i,z:i}")
+        .unwrap();
+    let after = resident().unwrap_or(before);
+    println!(
+        "small object {:8} bytes",
+        after.saturating_sub(before) / COUNT
+    );
 }

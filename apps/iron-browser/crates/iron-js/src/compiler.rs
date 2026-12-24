@@ -2944,10 +2944,21 @@ impl Compiler {
                     {
                         self.private_check(name);
                     }
-                    self.push_key(property)?;
+                    let named = match property {
+                        MemberProperty::Named(name) if member_ops(object).1.is_none() => {
+                            Some(self.chunk.string(name))
+                        }
+                        _ => {
+                            self.push_key(property)?;
+                            None
+                        }
+                    };
                     self.expression(value)?;
                     let set = member_ops(object).1.unwrap_or(self.set_prop_op());
-                    self.chunk.push(set);
+                    self.chunk.push(match named {
+                        Some(name) => Op::SetField(name, self.strict),
+                        None => set,
+                    });
                 }
                 Expr::Array(_) | Expr::Object(_) => {
                     // The value of the assignment is the whole right side.

@@ -416,16 +416,29 @@ impl Props {
     }
 }
 
-/// Where a property was last found, for objects of one shape and one key.
+/// Where a property was last found, for objects of one shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hit {
+    shape: u32,
+    slot: u32,
+    /// The prototypes walked to the owner, each with its shape.
+    hops: [(ObjId, u32); 2],
+    depth: u8,
+    /// For a global: how many `let`/`const` names there were.
+    stamp: u32,
+}
+
+/// An entry of the cache for keys that are computed.
 #[derive(Debug, Default)]
 struct Cached {
     /// Kept alive, so that no other text takes its address.
     key: Option<Text>,
-    shape: u32,
-    /// The prototypes walked to the owner, each with its shape.
-    hops: [(ObjId, u32); 2],
-    depth: u8,
-    slot: u32,
+    hit: Hit,
+}
+
+/// Whether a plain or array object may have `key` without listing it.
+fn beyond_shape(key: &str) -> bool {
+    key == "length" || key.starts_with(|c: char| c.is_ascii_digit())
 }
 
 fn cache_place(shape: u32, key: &Text) -> usize {
@@ -1204,15 +1217,14 @@ impl Heap {
         }
     }
 
-    /// The cached slot of `key` for `receiver`, a plain object.
-    fn cached<'a>(&'a self, receiver: &'a PlainObject, key: &Text) -> Option<(&'a Value, usize)> {
-        let shape = receiver.props.id();
-        let entry = &self.cache[cache_place(shape, key)];
-        if entry.shape != shape || !entry.key.as_ref().is_some_and(|k| Text::ptr_eq(k, key)) {
+    /// The value `hit` leads to from `receiver`, if nothing changed shape.
+    #[inline]
+    fn follow<'a>(&'a self, receiver: &'a PlainObject, hit: &Hit) -> Option<&'a Value> {
+        if receiver.props.id() != hit.shape {
             return None;
         }
         let mut owner = receiver;
-        for &(id, shape) in &entry.hops[..entry.depth as usize] {
+        for &(id, shape) in &hit.hops[..usize::from(hit.depth)] {
             if owner.prototype != Some(id) {
                 return None;
             }
@@ -1221,86 +1233,225 @@ impl Heap {
                 return None;
             }
         }
-        let value = owner.props.values.get(entry.slot as usize)?;
-        (*value != Value::Tdz).then_some((value, entry.slot as usize))
+        let value = owner.props.values.get(hit.slot as usize)?;
+        (*value != Value::Tdz).then_some(value)
     }
 
-    /// Remembers where `key` of a plain object is, if at most two prototypes up.
-    fn remember(&mut self, id: ObjId, key: &Text) -> Option<Value> {
+    /// Looks `key` of a plain object up, at most two prototypes away.
+    fn learn(&self, id: ObjId, key: &str) -> Option<(Hit, Value)> {
         let mut owner = self.plain(id)?;
-        let shape = owner.props.id();
         // A `new String` has properties its shape does not list.
-        if owner.props.position("$prim").is_some() {
+        if beyond_shape(key) && owner.props.position("$prim").is_some() {
             return None;
         }
-        let mut hops = [(0, 0); 2];
-        let mut depth = 0;
-        let (slot, value) = loop {
+        let mut hit = Hit {
+            shape: owner.props.id(),
+            ..Hit::default()
+        };
+        loop {
             if let Some(slot) = owner.props.position(key) {
-                break (slot, owner.props.values[slot].clone());
+                hit.slot = slot as u32;
+                let value = &owner.props.values[slot];
+                return (*value != Value::Tdz).then(|| (hit, value.clone()));
             }
             let next = owner.prototype?;
-            if depth == hops.len() {
+            let depth = usize::from(hit.depth);
+            if depth == hit.hops.len() {
                 return None;
             }
             owner = self.plain(next)?;
-            hops[depth] = (next, owner.props.id());
-            depth += 1;
-        };
-        if value == Value::Tdz {
-            return None;
+            hit.hops[depth] = (next, owner.props.id());
+            hit.depth += 1;
         }
-        self.cache[cache_place(shape, key)] = Cached {
-            key: Some(key.clone()),
-            shape,
-            hops,
-            depth: depth as u8,
-            slot: slot as u32,
-        };
+    }
+
+    /// `[[Get]]` of a data property of a plain object, through the cache of an
+    /// instruction.
+    #[inline]
+    fn plain_field(
+        &self,
+        fields: &PlainObject,
+        id: ObjId,
+        key: &str,
+        site: &Cell<Hit>,
+    ) -> Option<Value> {
+        if let Some(value) = self.follow(fields, &site.get()) {
+            return Some(value.clone());
+        }
+        let (hit, value) = self.learn(id, key)?;
+        site.set(hit);
         Some(value)
     }
 
-    /// Reads a data property of a plain object or the length of an array, the
-    /// common cases; `None` leaves the read to `[[Get]]`.
-    pub(crate) fn fast_get(&mut self, id: ObjId, key: &Text) -> Option<Value> {
+    /// [`Heap::fast_get`] for a key written in the source.
+    pub(crate) fn field(&self, id: ObjId, key: &str, site: &Cell<Hit>) -> Option<Value> {
         match self.get(id)? {
-            Object::Plain(fields) => match self.cached(fields, key) {
-                Some((value, _)) => Some(value.clone()),
-                None => self.remember(id, key),
-            },
-            Object::Array(elements) if &**key == "length" && !self.has_extras(id) => {
-                Some(Value::Number(elements.len() as f64))
+            Object::Plain(fields) => self.plain_field(fields, id, key, site),
+            Object::Array(elements) if !self.has_extras(id) => {
+                if key == "length" {
+                    return Some(Value::Number(elements.len() as f64));
+                }
+                let id = Proto::Array.id();
+                let fields = self.plain(id)?;
+                if let Some(value) = self.follow(fields, &site.get()) {
+                    return Some(value.clone());
+                }
+                if beyond_shape(key) {
+                    return None;
+                }
+                self.plain_field(fields, id, key, site)
             }
             _ => None,
         }
     }
 
-    /// Writes an own data property of a plain object; false leaves the write
-    /// to `[[Set]]`.
-    pub(crate) fn fast_set(&mut self, id: ObjId, key: &Text, value: &Value) -> bool {
-        let Some(fields) = self.plain(id) else {
+    /// Writes slot `hit.slot` of a plain object, if it is writable data.
+    #[inline]
+    fn write_slot(&mut self, id: ObjId, hit: &Hit, value: &Value) -> bool {
+        let Some(Some(Object::Plain(fields))) = self.objects.get_mut(id as usize) else {
             return false;
         };
-        let slot = match self.cached(fields, key) {
-            Some((_, slot)) if self.cache[cache_place(fields.props.id(), key)].depth == 0 => slot,
-            _ => {
-                if fields.props.position(key).is_none() || self.remember(id, key).is_none() {
-                    return false;
-                }
-                let Some(slot) = self.plain(id).and_then(|f| f.props.position(key)) else {
-                    return false;
-                };
-                slot
-            }
+        let props = &mut fields.props;
+        let Some(shape) = &props.shape else {
+            return false;
         };
+        let slot = hit.slot as usize;
+        if shape.id != hit.shape
+            || hit.depth != 0
+            || !shape.keys.get(slot).is_some_and(|k| k.1.writable)
+        {
+            return false;
+        }
+        match props.values.get_mut(slot) {
+            Some(Value::Tdz) | None => false,
+            Some(held) => {
+                *held = value.clone();
+                true
+            }
+        }
+    }
+
+    /// Writes an own data property of a plain object, or adds it; false leaves
+    /// the write to `[[Set]]`.
+    pub(crate) fn set_field(
+        &mut self,
+        id: ObjId,
+        key: &str,
+        site: &Cell<Hit>,
+        value: &Value,
+    ) -> bool {
+        if self.write_slot(id, &site.get(), value) {
+            return true;
+        }
+        match self.learn(id, key) {
+            Some((hit, _)) if hit.depth == 0 => {
+                site.set(hit);
+                self.write_slot(id, &hit, value)
+            }
+            _ => self.fast_add(id, key, value),
+        }
+    }
+
+    /// Reads a global an instruction has found before.
+    #[inline]
+    pub(crate) fn cached_global(&self, id: ObjId, site: &Cell<Hit>, stamp: u32) -> Option<&Value> {
+        let hit = site.get();
+        if hit.stamp != stamp {
+            return None;
+        }
+        self.follow(self.plain(id)?, &hit)
+    }
+
+    /// Writes a global an instruction has found before.
+    #[inline]
+    pub(crate) fn write_global(
+        &mut self,
+        id: ObjId,
+        site: &Cell<Hit>,
+        stamp: u32,
+        value: &Value,
+    ) -> bool {
+        let hit = site.get();
+        hit.stamp == stamp && self.write_slot(id, &hit, value)
+    }
+
+    /// Remembers an own property of the global object, for a name that no
+    /// `let` or `const` hides.
+    pub(crate) fn learn_global(&self, id: ObjId, key: &str, site: &Cell<Hit>, stamp: u32) {
+        if let Some((mut hit, _)) = self.learn(id, key)
+            && hit.depth == 0
+        {
+            hit.stamp = stamp;
+            site.set(hit);
+        }
+    }
+
+    /// Reads a data property of a plain object or an array, the common cases;
+    /// `None` leaves the read to `[[Get]]`.
+    pub(crate) fn fast_get(&mut self, id: ObjId, key: &Text) -> Option<Value> {
+        let (id, fields) = match self.get(id)? {
+            Object::Plain(fields) => (id, fields),
+            // With nothing but elements, its names are those of `Array.prototype`.
+            Object::Array(elements) if !self.has_extras(id) => {
+                if &**key == "length" {
+                    return Some(Value::Number(elements.len() as f64));
+                }
+                if beyond_shape(key) {
+                    return None;
+                }
+                (Proto::Array.id(), self.plain(Proto::Array.id())?)
+            }
+            _ => return None,
+        };
+        let shape = fields.props.id();
+        let place = cache_place(shape, key);
+        let entry = &self.cache[place];
+        if entry.key.as_ref().is_some_and(|k| Text::ptr_eq(k, key))
+            && let Some(value) = self.follow(fields, &entry.hit)
+        {
+            return Some(value.clone());
+        }
+        let (hit, value) = self.learn(id, key)?;
+        self.cache[place] = Cached {
+            key: Some(key.clone()),
+            hit,
+        };
+        Some(value)
+    }
+
+    /// [`Heap::set_field`] for a computed key: no cache of its own.
+    pub(crate) fn fast_set(&mut self, id: ObjId, key: &str, value: &Value) -> bool {
+        match self.learn(id, key) {
+            Some((hit, _)) if hit.depth == 0 => self.write_slot(id, &hit, value),
+            _ => self.fast_add(id, key, value),
+        }
+    }
+
+    /// Adds a data property to a plain object when nothing up its chain has a
+    /// say; false leaves the write to `[[Set]]`.
+    pub(crate) fn fast_add(&mut self, id: ObjId, key: &str, value: &Value) -> bool {
+        let mut next = Some(id);
+        for _ in 0..16 {
+            let Some(id) = next else { break };
+            let Some(fields) = self.plain(id) else {
+                return false;
+            };
+            if fields.props.position(key).is_some()
+                || (beyond_shape(key) && fields.props.position("$prim").is_some())
+            {
+                return false;
+            }
+            next = fields.prototype;
+        }
+        if next.is_some() || self.sealed.contains(&id) {
+            return false;
+        }
+        let root = self.root.clone();
         let Some(Object::Plain(fields)) = self.get_mut(id) else {
             return false;
         };
-        let writable = fields.props.at(slot).is_some_and(|p| p.2.writable);
-        if writable {
-            fields.props.values[slot] = value.clone();
-        }
-        writable
+        fields.props.put(key, value.clone(), Attr::data(), &root);
+        true
     }
 
     // --------------------------------------------------------- own properties
