@@ -313,6 +313,8 @@ pub fn verify_signature(
 /// Trust anchors (root certificates).
 #[derive(Default)]
 pub struct RootStore {
+    /// Skips chain and name checks (`curl -k`); the handshake signature is still verified.
+    pub accept_any: bool,
     pub roots: Vec<Certificate>,
 }
 
@@ -333,7 +335,10 @@ impl RootStore {
             }
             rest = &body[end..];
         }
-        Self { roots }
+        Self {
+            roots,
+            accept_any: false,
+        }
     }
 
     pub fn len(&self) -> usize {

@@ -1,10 +1,10 @@
 //! X25519 Diffie-Hellman (RFC 7748): Montgomery ladder over GF(2^255 - 19)
 //! with five 51-bit limbs and constant-time conditional swaps.
 
-type Fe = [u64; 5];
+pub(crate) type Fe = [u64; 5];
 const MASK: u64 = (1 << 51) - 1;
 
-fn load(b: &[u8; 32]) -> Fe {
+pub(crate) fn load(b: &[u8; 32]) -> Fe {
     let mut x = [0u64; 4];
     for (i, w) in x.iter_mut().enumerate() {
         let mut c = [0u8; 8];
@@ -20,7 +20,7 @@ fn load(b: &[u8; 32]) -> Fe {
     ]
 }
 
-fn carry(mut a: Fe) -> Fe {
+pub(crate) fn carry(mut a: Fe) -> Fe {
     for _ in 0..2 {
         for i in 0..4 {
             a[i + 1] += a[i] >> 51;
@@ -32,7 +32,7 @@ fn carry(mut a: Fe) -> Fe {
     a
 }
 
-fn store(a: Fe) -> [u8; 32] {
+pub(crate) fn store(a: Fe) -> [u8; 32] {
     let mut a = carry(a);
     // Final reduction: subtract p if a >= p.
     let mut q = (a[0] + 19) >> 51;
@@ -58,7 +58,7 @@ fn store(a: Fe) -> [u8; 32] {
     out
 }
 
-fn add(a: Fe, b: Fe) -> Fe {
+pub(crate) fn add(a: Fe, b: Fe) -> Fe {
     [
         a[0] + b[0],
         a[1] + b[1],
@@ -68,7 +68,7 @@ fn add(a: Fe, b: Fe) -> Fe {
     ]
 }
 
-fn sub(a: Fe, b: Fe) -> Fe {
+pub(crate) fn sub(a: Fe, b: Fe) -> Fe {
     // Add 2p so limbs stay positive.
     carry([
         a[0] + 0xfffffffffffda - b[0],
@@ -79,7 +79,7 @@ fn sub(a: Fe, b: Fe) -> Fe {
     ])
 }
 
-fn mul(a: Fe, b: Fe) -> Fe {
+pub(crate) fn mul(a: Fe, b: Fe) -> Fe {
     let m = |x: u64, y: u64| (x as u128) * (y as u128);
     let b19 = [b[0], b[1] * 19, b[2] * 19, b[3] * 19, b[4] * 19];
     let r0 = m(a[0], b[0]) + m(a[1], b19[4]) + m(a[2], b19[3]) + m(a[3], b19[2]) + m(a[4], b19[1]);
@@ -100,7 +100,7 @@ fn mul(a: Fe, b: Fe) -> Fe {
     carry(out)
 }
 
-fn square(a: Fe) -> Fe {
+pub(crate) fn square(a: Fe) -> Fe {
     mul(a, a)
 }
 
@@ -116,7 +116,7 @@ fn mul_small(a: Fe, k: u64) -> Fe {
     carry(out)
 }
 
-fn invert(z: Fe) -> Fe {
+pub(crate) fn invert(z: Fe) -> Fe {
     // z^(p-2) with p - 2 = 2^255 - 21.
     let pow2k = |mut x: Fe, k: u32| {
         for _ in 0..k {
@@ -138,7 +138,7 @@ fn invert(z: Fe) -> Fe {
     mul(pow2k(z2_250_0, 5), z11)
 }
 
-fn cswap(a: &mut Fe, b: &mut Fe, swap: u64) {
+pub(crate) fn cswap(a: &mut Fe, b: &mut Fe, swap: u64) {
     let mask = 0u64.wrapping_sub(swap);
     for i in 0..5 {
         let t = mask & (a[i] ^ b[i]);

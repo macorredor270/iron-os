@@ -1,0 +1,21 @@
+[package]
+name = "iron-nettools"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "iron-nettools"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[dependencies]
+iron-rt = { path = "../iron-rt" }
+iron-net = { path = "../../apps/iron-browser/crates/iron-net" }

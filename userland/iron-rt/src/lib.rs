@@ -295,3 +295,27 @@ macro_rules! eprintln {
         let _ = writeln!($crate::FdWriter(2), $($arg)*);
     }};
 }
+
+/// Value of an environment variable.
+pub fn env(name: &str) -> Option<&'static str> {
+    let argv = ARGV.load(Ordering::Acquire);
+    if argv.is_null() {
+        return None;
+    }
+    let mut i = argc() + 1;
+    loop {
+        // SAFETY: `envp` follows `argv`'s NULL on the process stack and ends with NULL.
+        let ptr = unsafe { *argv.add(i) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null entry of `envp`.
+        let entry = core::str::from_utf8(unsafe { cstr_bytes(ptr) }).unwrap_or("");
+        if let Some((key, value)) = entry.split_once('=')
+            && key == name
+        {
+            return Some(value);
+        }
+        i += 1;
+    }
+}

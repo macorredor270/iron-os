@@ -999,9 +999,11 @@ impl<T: Transport> TlsStream<T> {
         certs: &[Certificate],
         config: &Config<'_>,
     ) -> Result<(), TlsError> {
-        x509::verify_chain_steps(certs, &self.host, config.roots, config.now, self.step)
+        if !config.roots.accept_any {
+            x509::verify_chain_steps(certs, &self.host, config.roots, config.now, self.step)
             .await
             .map_err(TlsError::Certificate)?;
+        }
         self.not_after = certs.iter().map(|c| c.not_after).min().unwrap_or(0);
         self.info.subject = certs[0]
             .common_name
