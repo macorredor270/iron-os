@@ -5,7 +5,7 @@
 //! strokes (linear and radial gradients), `viewBox`, and an
 //! anti-aliased scanline rasterizer (non-zero and even-odd rules).
 //!
-//! Not supported: text, filters, clipping paths, patterns, markers.
+//! Not supported: filters, clipping paths, patterns, markers.
 
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -704,6 +704,11 @@ struct Style {
     even_odd: bool,
     visible: bool,
     color: [u8; 3],
+    font_size: f64,
+    bold: bool,
+    mono: bool,
+    /// How much of a line of text lies before its `x`: 0, 0.5 or 1.
+    anchor: f64,
 }
 
 impl Style {
@@ -718,6 +723,10 @@ impl Style {
             even_odd: false,
             visible: true,
             color: [0, 0, 0],
+            font_size: 16.0,
+            bold: false,
+            mono: false,
+            anchor: 0.0,
         }
     }
 }
@@ -1034,6 +1043,16 @@ fn apply_property(st: &mut Style, name: &str, value: &str, servers: &Servers) {
         "fill-opacity" => st.fill_opacity = num(value).unwrap_or(1.0).clamp(0.0, 1.0),
         "stroke-opacity" => st.stroke_opacity = num(value).unwrap_or(1.0).clamp(0.0, 1.0),
         "opacity" => st.opacity *= num(value).unwrap_or(1.0).clamp(0.0, 1.0),
+        "font-size" => st.font_size = units(value, st.font_size).unwrap_or(st.font_size),
+        "font-weight" => st.bold = value.starts_with("bold") || num(value) >= Some(600.0),
+        "font-family" => st.mono = value.contains("mono") || value.contains("Courier"),
+        "text-anchor" => {
+            st.anchor = match value {
+                "middle" => 0.5,
+                "end" => 1.0,
+                _ => 0.0,
+            }
+        }
         "fill-rule" => st.even_odd = value == "evenodd",
         "display" if value == "none" => st.visible = false,
         "visibility" => st.visible = value != "hidden" && value != "collapse",
@@ -1055,6 +1074,10 @@ fn element_style(e: &Element, parent: &Style, rules: &Rules, servers: &Servers) 
         "fill-rule",
         "display",
         "visibility",
+        "font-size",
+        "font-family",
+        "font-weight",
+        "text-anchor",
     ] {
         if let Some(v) = e.attr(name) {
             apply_property(&mut st, name, v, servers);
@@ -1279,6 +1302,81 @@ fn clockwise(mut poly: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
 }
 
 // ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// A font-relative length, `em` being the size it is relative to.
+fn units(v: &str, em: f64) -> Option<f64> {
+    let (n, len) = number(v.trim_start());
+    let scale = match v.trim_start().get(len..)?.trim() {
+        "" | "px" => 1.0,
+        "pt" => 4.0 / 3.0,
+        "em" => em,
+        "%" => em / 100.0,
+        _ => return None,
+    };
+    (len > 0).then_some(n * scale)
+}
+
+/// Characters of one style, and where their element puts the first of them.
+struct Span {
+    st: Style,
+    at: [Option<f64>; 2],
+    by: [f64; 2],
+    text: String,
+}
+
+/// Splits `<text>` into spans. `space` says whether a space would be dropped.
+fn spans(
+    e: &Element,
+    st: &Style,
+    rules: &Rules,
+    servers: &Servers,
+    mut next: ([Option<f64>; 2], [f64; 2]),
+    space: &mut bool,
+    out: &mut Vec<Span>,
+) {
+    // shortcut: of a list of positions only the first counts.
+    let first = |name| {
+        let v: &str = e.attr(name)?.split([' ', ',']).find(|v| !v.is_empty())?;
+        units(v, st.font_size)
+    };
+    next.0 = [first("x").or(next.0[0]), first("y").or(next.0[1])];
+    next.1 = [
+        first("dx").unwrap_or(next.1[0]),
+        first("dy").unwrap_or(next.1[1]),
+    ];
+    for child in &e.children {
+        match child {
+            Node::Text(t) => {
+                let mut text = String::new();
+                for c in t.chars() {
+                    let blank = c.is_ascii_whitespace();
+                    if !(blank && *space) {
+                        text.push(if blank { ' ' } else { c });
+                    }
+                    *space = blank;
+                }
+                if !text.is_empty() {
+                    let (at, by) = core::mem::take(&mut next);
+                    let st = st.clone();
+                    out.push(Span { st, at, by, text });
+                }
+            }
+            Node::Element(c) if matches!(c.name.as_str(), "tspan" | "a") => {
+                let st = element_style(c, st, rules, servers);
+                let before = out.len();
+                spans(c, &st, rules, servers, next, space, out);
+                if out.len() > before {
+                    next = Default::default();
+                }
+            }
+            Node::Element(_) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
@@ -1340,6 +1438,73 @@ impl Renderer<'_> {
             // Overlapping quads: non-zero so they do not cancel out.
             let alpha = st.stroke_opacity * st.opacity;
             self.paint(st.stroke, &subs, m, &polys, alpha, false);
+        }
+    }
+
+    /// `<text>` in the built-in typeface, its lines stroked with the fill.
+    // shortcut: no web fonts, kerning, `stroke` or `textPath` on SVG text.
+    fn text(&mut self, e: &Element, m: Matrix, st: &Style) {
+        let mut all = Vec::new();
+        spans(
+            e,
+            st,
+            &self.rules,
+            &self.servers,
+            Default::default(),
+            &mut true,
+            &mut all,
+        );
+        if let Some(last) = all.last_mut() {
+            last.text.truncate(last.text.trim_end_matches(' ').len());
+        }
+        let mut pen = [0.0, 0.0];
+        let mut from = 0;
+        while from < all.len() {
+            // Up to the next absolute position, one anchor shifts it all.
+            let to = (from + 1..all.len())
+                .find(|&i| all[i].at != [None, None])
+                .unwrap_or(all.len());
+            let start = all[from].at[0].unwrap_or(pen[0]) + all[from].by[0];
+            let mut drawn: Vec<(Subpaths, &Style)> = Vec::new();
+            for span in &all[from..to] {
+                for (axis, p) in pen.iter_mut().enumerate() {
+                    *p = span.at[axis].unwrap_or(*p) + span.by[axis];
+                }
+                let em = span.st.font_size / f64::from(iron_font::UNITS);
+                let mut subs: Subpaths = Vec::new();
+                for c in span.text.chars() {
+                    let advance =
+                        iron_font::lines(c, span.st.bold, span.st.mono, &mut |x0, y0, x1, y1| {
+                            let at = |x: f32, y: f32| {
+                                (pen[0] + f64::from(x) * em, pen[1] - f64::from(y) * em)
+                            };
+                            let (a, b) = (at(x0, y0), at(x1, y1));
+                            match subs.last_mut() {
+                                Some((line, _)) if line.last() == Some(&a) => line.push(b),
+                                _ => subs.push((alloc::vec![a, b], false)),
+                            }
+                        });
+                    pen[0] += f64::from(advance) * em;
+                }
+                drawn.push((subs, &span.st));
+            }
+            let shift = (pen[0] - start) * all[from].st.anchor;
+            pen[0] -= shift;
+            for (mut subs, st) in drawn {
+                for (x, _) in subs.iter_mut().flat_map(|s| s.0.iter_mut()) {
+                    *x -= shift;
+                }
+                let lines = Style {
+                    fill: Paint::None,
+                    stroke: st.fill,
+                    stroke_width: st.font_size
+                        * f64::from(iron_font::line_width(st.bold) / iron_font::UNITS),
+                    stroke_opacity: st.fill_opacity,
+                    ..st.clone()
+                };
+                self.draw(subs, m, &lines);
+            }
+            from = to;
         }
     }
 
@@ -1496,6 +1661,7 @@ impl Renderer<'_> {
                         self.element(&t, m, &st, Some(e));
                     }
                 }
+                "text" => self.text(e, m, &st),
                 "path" => {
                     if let Some(d) = e.attr("d") {
                         self.draw(parse_path(d, m.scale()), m, &st);
@@ -1535,7 +1701,7 @@ impl Renderer<'_> {
                         n.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
                     self.draw(alloc::vec![(pts, e.name == "polygon")], m, &st);
                 }
-                // defs, gradients, style, title, text, …: not drawn.
+                // defs, gradients, style, title, …: not drawn.
                 _ => {}
             }
             // An HTML parser does not close `<circle/>` and friends in inline
@@ -1815,6 +1981,32 @@ mod tests {
         let img = decode(svg).unwrap();
         assert_eq!(px(&img, 2, 5), [0, 255, 0, 255]);
         assert_eq!(px(&img, 7, 5), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn text_is_placed_anchored_and_split_into_spans() {
+        // The ink's left, right, top and bottom.
+        let ink = |body: &str| {
+            let svg = alloc::format!("<svg width='200' height='60'>{body}</svg>");
+            let img = super::draw(svg.as_bytes(), None, false).unwrap();
+            let mut b = [200, 0, 60, 0];
+            for (i, p) in img.rgba.as_chunks::<4>().0.iter().enumerate() {
+                if p[3] > 127 {
+                    let (x, y) = (i % img.width, i / img.width);
+                    b = [b[0].min(x), b[1].max(x), b[2].min(y), b[3].max(y)];
+                }
+            }
+            b
+        };
+        let start = ink("<text x='100' y='40' font-size='20'>HH</text>");
+        assert!((100..106).contains(&start[0]) && (38..43).contains(&start[3]));
+        let end = ink("<text x='100' y='40' font-size='20' text-anchor='end'>HH</text>");
+        assert!((95..101).contains(&end[1]));
+        let middle = ink("<text x='100' y='40' font-size='20' text-anchor='middle'> HH </text>");
+        assert!(middle[0] < 90 && middle[1] > 110 && (middle[0] + middle[1]).abs_diff(200) < 4);
+        let span =
+            ink("<text x='10' y='20'>H<tspan dx='50' dy='1em' font-size='20'>H</tspan></text>");
+        assert!(span[1] > 70 && (38..43).contains(&span[3]));
     }
 
     #[test]

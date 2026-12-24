@@ -8,7 +8,7 @@ extern crate alloc;
 
 pub mod canvas;
 pub mod gif;
-pub mod inflate;
+pub use iron_font::inflate;
 pub mod jpeg;
 mod math;
 pub mod png;

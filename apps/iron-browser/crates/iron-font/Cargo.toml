@@ -5,4 +5,3 @@ edition.workspace = true
 description = "IRON Browser fonts: web font decoding and rasterizing, and the IRON Sans typeface (no_std + alloc)"
 
 [dependencies]
-iron-image = { path = "../iron-image" }

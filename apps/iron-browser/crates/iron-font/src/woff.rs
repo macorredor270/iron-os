@@ -56,7 +56,7 @@ pub(crate) fn woff1(data: &[u8]) -> Option<Vec<u8>> {
         }
         let raw = data.get(offset..offset.checked_add(packed)?)?;
         let body = if packed < size {
-            iron_image::inflate::inflate_zlib(raw, size).ok()?
+            crate::inflate::inflate_zlib(raw, size).ok()?
         } else {
             raw.to_vec()
         };

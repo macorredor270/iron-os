@@ -1071,8 +1071,11 @@ pub struct Browser {
     images: Vec<(NodeId, Rc<Image>)>,
     /// The addresses `images` and `backgrounds` were loaded for.
     pictured: (Vec<(NodeId, String)>, Vec<String>),
-    /// Decoded CSS background images of the current page, by their `url()`.
+    /// Decoded CSS background images of the current page, by their resolved
+    /// `url()`.
     backgrounds: Vec<(String, Rc<Image>)>,
+    /// The document base those were resolved against.
+    background_base: String,
     /// Recently fetched images (URL, image or `None` if it failed).
     image_cache: Vec<(String, Option<Rc<Image>>)>,
     /// The fonts of the current page.
@@ -1149,6 +1152,7 @@ impl Browser {
             images: Vec::new(),
             pictured: Default::default(),
             backgrounds: Vec::new(),
+            background_base: String::new(),
             image_cache: Vec::new(),
             fonts: Rc::default(),
             font_cache: Vec::new(),
@@ -1404,9 +1408,11 @@ impl Browser {
     }
 
     pub fn background(&self, url: &str) -> Option<Rc<Image>> {
-        self.backgrounds
-            .iter()
-            .find(|(own, _)| own == url)
+        // One sheet may name a picture by its path and another by its whole
+        // address.
+        let find = |url: &str| self.backgrounds.iter().find(|(own, _)| own == url);
+        find(url)
+            .or_else(|| find(&resolve_href_display(&self.background_base, url)))
             .map(|(_, image)| image.clone())
     }
 
@@ -1493,11 +1499,12 @@ impl Browser {
             }
             if let Some(image) = self.image_at(&base, src, &mut ahead, loader, &mut bytes) {
                 pixels += image.width * image.height;
-                backgrounds.push((src.clone(), image));
+                backgrounds.push((resolve_href_display(&base, src), image));
             }
         }
         self.images = out;
         self.backgrounds = backgrounds;
+        self.background_base = base;
         self.pictured = (wanted, css);
     }
 
@@ -2705,6 +2712,8 @@ mod tests {
         f.0.insert(String::from("/www/a.png"), png.to_vec());
         let b = Browser::with_images(60, 10, "/www/b.html", &mut f, true);
         assert!(b.background("a.png").is_some());
+        // The same picture, named by its whole address.
+        assert!(b.background("file:///www/a.png").is_some());
     }
 
     #[test]

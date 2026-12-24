@@ -19,6 +19,7 @@ mod glyphs;
 mod kern;
 pub mod math;
 pub use glyphs::strokes;
+pub mod inflate;
 mod raster;
 mod symbols;
 mod truetype;
@@ -83,6 +84,28 @@ fn slabs(c: char) -> &'static [[f32; 4]] {
         '1' => &[[140.0, 0.0, 510.0, 0.0]],
         _ => &[],
     }
+}
+
+/// The built-in typeface as lines to stroke: emits the segments of `c` in font
+/// units (baseline at 0, y up) and returns its advance.
+pub fn lines(c: char, bold: bool, mono: bool, emit: &mut dyn FnMut(f32, f32, f32, f32)) -> f32 {
+    let (squeeze, left) = if mono { cell(c) } else { (1.0, 0.0) };
+    glyphs::strokes(c, &mut |x0, y0, x1, y1| {
+        emit(left + x0 * squeeze, y0, left + x1 * squeeze, y1);
+    });
+    if mono {
+        for &[x0, y0, x1, y1] in slabs(c) {
+            emit(x0, y0, x1, y1);
+        }
+        MONO_ADVANCE
+    } else {
+        advance(c, bold)
+    }
+}
+
+/// How wide [`lines`] is drawn, in font units.
+pub fn line_width(bold: bool) -> f32 {
+    if bold { BOLD_STROKE } else { REGULAR_STROKE }
 }
 
 /// Width of `text` set at `px` pixels, rounded up to whole pixels.
