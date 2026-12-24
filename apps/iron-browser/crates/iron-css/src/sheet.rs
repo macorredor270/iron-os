@@ -185,6 +185,7 @@ fn unprefixed(name: &str) -> bool {
         "border-radius",
         "box-shadow",
         "box-sizing",
+        "isolation",
         "outline",
         "outline-color",
         "outline-offset",

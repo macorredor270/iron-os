@@ -617,6 +617,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "grid-template-columns",
     "grid-template-rows",
     "height",
+    "isolation",
     "justify-content",
     "justify-items",
     "justify-self",
@@ -824,7 +825,7 @@ fn set(
             style.dark = list.contains(&"dark") && !list.contains(&"light");
         }
         "transform" => {
-            style.transformed = lower != "none";
+            style.stacks = lower != "none";
             let (translate, scale) = parse_transform(value, em)?;
             let matrix = parse_matrix(value);
             (style.translate, style.scale) = (translate, scale);
@@ -836,7 +837,11 @@ fn set(
                 style.effects_mut().matrix = matrix;
             }
         }
-        "rotate" => style.effects_mut().rotate = parse_rotate(value),
+        "rotate" => {
+            style.stacks |= lower != "none";
+            style.effects_mut().rotate = parse_rotate(value)
+        }
+        "isolation" => style.stacks |= lower == "isolate",
         "transform-origin" => style.effects_mut().origin = parse_position(lower, em)?,
         "filter" => style.effects_mut().filter = parse_filters(value, em)?,
         "backdrop-filter" | "-webkit-backdrop-filter" => {
@@ -846,6 +851,7 @@ fn set(
         // shortcut: these share their fields with `transform`, which matters
         // only to a box that sets both.
         "translate" => {
+            style.stacks |= lower != "none";
             let length = |i: usize| match list.get(i) {
                 Some(&"none") | None => Some(Length::Px(0)),
                 Some(word) => parse_length(word, em, false),
@@ -853,6 +859,7 @@ fn set(
             style.translate = [length(0)?, length(1)?];
         }
         "scale" => {
+            style.stacks |= lower != "none";
             let factor = |word: &str| match parse_number(word) {
                 Some((n, "")) => Some(n),
                 Some((n, "%")) => Some(n / 100),
@@ -1256,7 +1263,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "background" => copy!(background, layers, clip_text),
         "background-color" => copy!(background),
         "background-clip" => copy!(clip_text),
-        "transform" => copy!(translate, scale, transformed, effects),
+        "transform" => copy!(translate, scale, stacks, effects),
         "translate" => copy!(translate),
         "scale" => copy!(scale),
         "font-size" => copy!(font_size),
@@ -1396,6 +1403,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "box-sizing" => copy!(border_box),
         "box-shadow" => style.shadows = source.shadows.clone(),
         "outline" => copy!(outline),
+        "isolation" => copy!(stacks),
         "outline-width" => style.outline.width = source.outline.width,
         "outline-style" => style.outline.visible = source.outline.visible,
         "outline-color" => style.outline.color = source.outline.color,
