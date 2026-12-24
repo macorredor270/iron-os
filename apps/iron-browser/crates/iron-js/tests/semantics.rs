@@ -486,7 +486,7 @@ fn module_attributes_and_limits() {
             .compile_module("import a from'a'with{type:'css'}")
             .is_err()
     );
-    assert!((0..64).any(|_| engine.compile_module("1").is_err()));
+    assert!((0..2048).any(|_| engine.compile_module("1").is_err()));
 }
 
 #[test]

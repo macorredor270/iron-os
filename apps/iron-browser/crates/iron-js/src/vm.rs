@@ -941,6 +941,15 @@ impl Engine {
 
     /// Free every object the script left unreachable. Run automatically after
     /// a script once the heap has grown enough; safe to call between scripts.
+    /// Collects at a host's task boundary, where nothing runs and all it keeps
+    /// is reachable or pinned. No script collects while it runs, so without
+    /// this the garbage of a resting page's tasks reaches the memory limit.
+    pub fn collect_if_due(&mut self) {
+        if self.depth == 0 && self.heap.live_len() > self.collect_at {
+            self.collect();
+        }
+    }
+
     pub fn collect(&mut self) -> usize {
         self.sweep_keeping(&Value::Undefined)
     }
