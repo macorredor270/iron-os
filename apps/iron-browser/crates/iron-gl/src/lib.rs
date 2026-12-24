@@ -7,12 +7,20 @@
 extern crate alloc;
 
 mod compile;
+mod gl;
 mod math;
 mod parse;
 mod pp;
+mod raster;
+mod texture;
 mod vm;
 
 pub use compile::{Base, Shader, Type, Var};
+pub use gl::{
+    Attributes, Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Kind, MAX_SIZE,
+    OUT_OF_MEMORY,
+};
+pub use texture::{pack, pixel_size};
 pub use vm::{LANES, NoTextures, Reg, Stack, Textures, run};
 
 use alloc::string::String;
