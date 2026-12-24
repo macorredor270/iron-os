@@ -28,7 +28,16 @@ pub(super) fn place_out_of_flow(
             .styles
             .get(p.node)
             .is_some_and(|s| s.position == Position::Fixed);
-        if fixed && !root {
+        // A stacking context that is not positioned takes only what paints
+        // under its flow, so that it stays inside it.
+        // shortcut: it also places it, though only transforms should.
+        let style = match p.pseudo {
+            Some(after) => ctx.styles.pseudo(p.node, after).map(|(s, _)| s),
+            None => ctx.styles.get(p.node),
+        };
+        let under = style.and_then(|s| s.z_index).is_some_and(|z| z < 0);
+        let passed = !root && lb.style.position == Position::Static && !under;
+        if fixed && !root || passed {
             keep.push(p);
         } else {
             // A box measured several times: its last static position wins.
