@@ -303,3 +303,40 @@ fn iterator_helpers_see_a_primitive_this() {
     let out = text("try { Iterator.prototype.every.call(1, Boolean); 'ran' } catch (e) { e.name }");
     assert_eq!(out, "TypeError");
 }
+
+#[test]
+fn then_follows_species_and_replaced_then() {
+    let out = run_jobs(
+        "var out=[]; class P extends Promise {}
+        var q = P.resolve(1).then(function (v) { return v + 1 });
+        q.then(function (v) { out.push(q instanceof P, v, Promise.prototype.then.length) });
+        var t = Promise.resolve(); t.then = function (r) { r('own') };
+        new Promise(function (r) { r(t) }).then(function (v) { out.push(v) });
+        var p = Promise.resolve(); p.constructor = null;
+        try { p.then() } catch (e) { out.push(e.name) }",
+    );
+    assert_eq!(out, "TypeError,own,true,2,2");
+}
+
+#[test]
+fn zone_annotations_are_names_and_symbols_are_no_big_ints() {
+    let out = text(
+        "['1976-11[?]', '1976-11[Bad/IANA/00]', '1976-11[America/Sao_Paulo]', '1976-11[Etc/GMT+5]']
+        .map(function (s) {
+            try { return String(Temporal.PlainYearMonth.from(s)) } catch (e) { return e.name }
+        }).join() + ',' + (function () {
+            try { BigInt.asIntN(8, Symbol()) } catch (e) { return e.name }
+        })()",
+    );
+    assert_eq!(out, "RangeError,RangeError,1976-11,1976-11,TypeError");
+}
+
+#[test]
+fn built_in_lengths() {
+    let out = text(
+        "[Map, Set, Reflect.apply, Reflect.get, Map.prototype.get, [].keys().next,
+          (function* () {})().next, Object.hasOwn, AggregateError, Date.parse]
+        .map(function (f) { return f.length }).join()",
+    );
+    assert_eq!(out, "0,0,3,2,1,0,1,2,2,1");
+}

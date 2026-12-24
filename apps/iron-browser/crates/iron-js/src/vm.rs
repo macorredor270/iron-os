@@ -1077,6 +1077,11 @@ impl Engine {
         }
         if let Value::Object(source) = &value
             && let Value::Number(state) = self.heap.get_property(*source, "$state")
+            // A promise given a `then` of its own is waited for through it.
+            && (self.heap.get_property(*source, "$plain") != Value::Undefined
+                || self
+                    .get_property(&value, "then")
+                    .is_ok_and(|then| then == self.heap.get_property(Proto::Promise.id(), "$then")))
         {
             let settled = self.heap.get_property(*source, "$value");
             if state == 1.0 {
@@ -1671,6 +1676,21 @@ impl Engine {
                         self.put_global(&chunk, frame, index)?;
                     }
                 }
+                Op::SetGlobalStrict(index) => {
+                    if !matches!(
+                        (chunk.hits.get(index as usize), frame.stack.last()),
+                        (Some(site), Some(value))
+                            if self.heap.write_global(
+                                self.global_object,
+                                &site.hit,
+                                self.lexical_stamp,
+                                value,
+                            )
+                    ) {
+                        self.must_resolve(&chunk, index)?;
+                        self.put_global(&chunk, frame, index)?;
+                    }
+                }
                 Op::GetField(index) => {
                     frame.ip += 1;
                     if let Some(&Value::Object(id)) = frame.stack.last()
@@ -1813,6 +1833,20 @@ impl Engine {
     }
 
     #[inline(never)]
+    fn is_resolvable(&mut self, name: &str) -> Result<bool, Unwind> {
+        // `find` first, so that writing to an accessor does not run its getter.
+        Ok(self.heap.find(self.global_object, name).is_some() || self.global(name)?.is_some())
+    }
+
+    /// Strict code creates no global by writing to it.
+    fn must_resolve(&mut self, chunk: &Chunk, index: u32) -> Result<(), Unwind> {
+        let name = text(chunk, index)?;
+        if self.is_resolvable(&name)? {
+            return Ok(());
+        }
+        Err(reference_error(&alloc::format!("{name} is not defined")))
+    }
+
     fn put_global(&mut self, chunk: &Chunk, frame: &mut Frame, index: u32) -> Result<(), Unwind> {
         let name = text(chunk, index)?;
         let value = frame.top();
@@ -2249,6 +2283,19 @@ impl Engine {
                 }
                 return Err(Unwind::Throw(thrown));
             }
+            Op::ResolveGlobal(index) => {
+                let name = text(chunk, index)?;
+                let found = self.is_resolvable(&name)?;
+                frame.push(Value::Bool(found));
+            }
+            Op::CheckResolved(index) => {
+                let value = frame.pop();
+                if frame.pop() != Value::Bool(true) {
+                    let name = text(chunk, index)?;
+                    return Err(reference_error(&alloc::format!("{name} is not defined")));
+                }
+                frame.push(value);
+            }
             Op::DestructureOpen => {
                 let source = frame.pop();
                 let steps = self.destructure_open(source)?;
@@ -2488,7 +2535,7 @@ impl Engine {
             return Ok(value.clone());
         }
         if let Value::Str(name) = key
-            && let Some(value) = match object {
+            && let Some(found) = match object {
                 Value::Object(id) => self.heap.fast_get(*id, name),
                 // A method of a primitive string.
                 Value::Str(_) if name.starts_with(|c: char| c.is_ascii_lowercase()) => {
@@ -2500,6 +2547,13 @@ impl Engine {
                 _ => None,
             }
         {
+            let value = match found {
+                Slot::Data(value) => value,
+                Slot::Accessor(Some(getter)) => {
+                    self.call_value(getter, object.clone(), Vec::new())?
+                }
+                Slot::Accessor(None) => Value::Undefined,
+            };
             if value == Value::Undefined {
                 self.push_missing(Some(object.clone()), name.clone());
             }
@@ -3116,9 +3170,13 @@ impl Engine {
                     };
                 }
             }
-            let params = caller.stack.drain(at + 1..).take(chunk.n_params as usize);
-            for (slot, value) in values.iter_mut().skip(first).zip(params) {
-                *slot = value;
+            // Popped one by one: a `drain` costs more than the moves it makes.
+            let params = usize::from(count).min(chunk.n_params as usize);
+            caller.stack.truncate(at + 1 + params);
+            for index in (first..first + params).rev() {
+                if let (Some(value), Some(slot)) = (caller.stack.pop(), values.get_mut(index)) {
+                    *slot = value;
+                }
             }
         }
         caller.stack.truncate(at - usize::from(method));
@@ -4231,7 +4289,7 @@ impl Engine {
                     env.set(slot, Value::Undefined);
                 }
             }
-            Some(&Op::SetGlobal(index)) => {
+            Some(&(Op::SetGlobal(index) | Op::SetGlobalStrict(index))) => {
                 let Ok(name) = text(&frame.chunk, index) else {
                     return;
                 };
@@ -4618,6 +4676,9 @@ fn install_core(engine: &mut Engine) {
     let lists = Proto::ListIterator.id();
     let next = engine.heap.get_property(lists, "next");
     engine.heap.set_hidden_property(lists, "$!next", next);
+    for proto in [Proto::Generator, Proto::AsyncGenerator] {
+        crate::stdlib::set_length(engine, proto.id(), &["next"], 1);
+    }
     for (proto, tag) in [
         (Proto::Generator, "Generator"),
         (Proto::AsyncGenerator, "AsyncGenerator"),

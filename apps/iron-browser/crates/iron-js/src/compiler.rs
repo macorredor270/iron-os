@@ -3202,7 +3202,11 @@ impl Compiler {
             }
             Resolved::Global => {
                 let index = self.chunk.string(name);
-                self.chunk.push(Op::SetGlobal(index));
+                self.chunk.push(if self.strict {
+                    Op::SetGlobalStrict(index)
+                } else {
+                    Op::SetGlobal(index)
+                });
             }
         }
     }
@@ -3211,7 +3215,24 @@ impl Compiler {
         if op == AssignOp::Assign {
             match target {
                 Expr::Ident(name) => {
+                    // The reference is resolved before the value runs; a
+                    // literal or a function cannot change the answer.
+                    let early = (self.strict
+                        && matches!(self.resolve(name), Resolved::Global)
+                        && !self.imports.contains_key(name)
+                        && self.withs(name).is_empty()
+                        && !matches!(
+                            value,
+                            Expr::Number(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Function(_)
+                        ))
+                    .then(|| self.chunk.string(name));
+                    if let Some(index) = early {
+                        self.chunk.push(Op::ResolveGlobal(index));
+                    }
                     self.named(value, name)?;
+                    if let Some(index) = early {
+                        self.chunk.push(Op::CheckResolved(index));
+                    }
                     let resolved = self.resolve(name);
                     self.store_resolved(&resolved, name);
                 }

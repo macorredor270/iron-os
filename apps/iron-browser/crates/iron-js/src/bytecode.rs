@@ -55,6 +55,12 @@ pub enum Op {
     /// Global by name (constant index).
     GetGlobal(u32),
     SetGlobal(u32),
+    /// The same in strict code, where the name must exist.
+    SetGlobalStrict(u32),
+    /// Pushes whether the global exists, before the value for it is made.
+    ResolveGlobal(u32),
+    /// Drops that answer from under the value, or throws if it was no.
+    CheckResolved(u32),
     DefineGlobal(u32),
     /// A script-level `var`: exists as `undefined` until it gets a value.
     DeclareGlobal(u32),

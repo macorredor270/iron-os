@@ -478,3 +478,21 @@ fn computed_method_names_are_read_only_and_objects_have_no_private_names() {
     assert!(engine.eval("({ #m() {} })").is_err());
     assert!(engine.eval("({ *#m() {} })").is_err());
 }
+
+#[test]
+fn strict_code_creates_no_global_by_writing() {
+    for source in [
+        "'use strict'; nope = 1",
+        "'use strict'; late = (globalThis.late = 1)",
+        "(function () { 'use strict'; [nope] = [1] })()",
+        "(class { static x = (nope += 1) })",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+    let fine =
+        "'use strict'; var a; a = 1; a = a + 1; globalThis.b = 1; b = 2; if (b !== 2) throw 0";
+    Engine::new(Limits::default()).eval(fine).unwrap();
+}

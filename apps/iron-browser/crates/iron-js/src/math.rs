@@ -509,12 +509,19 @@ pub fn pow(base: f64, exponent: f64) -> f64 {
 }
 
 /// `a % b` with the sign of the dividend, exactly.
+#[inline(always)]
 pub fn modulo(left: f64, right: f64) -> f64 {
     // Small integers, which is what loops and hashes take the remainder of.
     let (x, y) = (left as i32, right as i32);
     if y > 0 && f64::from(x) == left && f64::from(y) == right {
         return f64::from(x % y).copysign(left);
     }
+    modulo_any(left, right)
+}
+
+/// [`modulo`] of everything else, out of the way of the dispatch loop.
+#[inline(never)]
+fn modulo_any(left: f64, right: f64) -> f64 {
     if right == 0.0 || right.is_nan() || !left.is_finite() {
         return f64::NAN;
     }
