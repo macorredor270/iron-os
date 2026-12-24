@@ -871,6 +871,31 @@ fn plain_text_page(path: &str, data: &[u8]) -> String {
 }
 
 /// `<meta http-equiv="refresh" content="N; url=…">` with a short delay.
+/// A favicon: any picture the decoders know, also a PNG inside an `.ico`.
+// shortcut: the bitmap kind of `.ico` keeps the letter; `iron-image` has no BMP.
+fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
+    let number = |at: usize| {
+        let bytes = data.get(at..at + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize)
+    };
+    let data = if data.starts_with(&[0, 0, 1, 0]) {
+        let count = usize::from(*data.get(4)?).min(16);
+        (0..count).find_map(|i| {
+            let (len, at) = (number(14 + 16 * i)?, number(18 + 16 * i)?);
+            let entry = data.get(at..at.checked_add(len)?)?;
+            entry.starts_with(b"\x89PNG").then_some(entry)
+        })?
+    } else {
+        data
+    };
+    let image = if data.starts_with(b"<") {
+        iron_image::svg::render(data, None).ok()?
+    } else {
+        iron_image::decode(data).ok()?
+    };
+    Some(Rc::new(image))
+}
+
 fn meta_refresh(dom: &Document) -> Option<String> {
     for id in dom.descendants(Document::ROOT) {
         let Some(e) = dom.element(id) else { continue };
@@ -901,6 +926,10 @@ fn meta_refresh(dom: &Document) -> Option<String> {
 
 /// At most this many external sheets per page, each and all together under
 /// these sizes; the last `CSS_CACHE` sheets are kept for back/reload.
+/// Request ids of a tab's own page and picture, above those of its scripts.
+const PAGE_ID: u32 = u32::MAX - 1;
+const ICON_ID: u32 = u32::MAX - 2;
+
 const MAX_STYLESHEETS: usize = 64;
 const MAX_CSS_SHEET: usize = 4 << 20;
 const MAX_CSS_TOTAL: usize = 8 << 20;
@@ -1115,6 +1144,10 @@ pub struct Browser {
     pub tabbed: bool,
     /// The address such a link asked for; the front end takes it.
     pub new_tab: Option<String>,
+    /// The address being waited for.
+    pending: Option<String>,
+    /// The site whose picture is being fetched.
+    icon: Option<String>,
 }
 
 impl Browser {
@@ -1161,6 +1194,8 @@ impl Browser {
             places,
             tabbed: false,
             new_tab: None,
+            pending: None,
+            icon: None,
             cols: cols.clamp(20, 400),
             rows: rows.clamp(5, 200),
             url: String::new(),
@@ -1282,6 +1317,7 @@ impl Browser {
 
     /// Goes back in the history.
     pub fn back(&mut self, loader: &mut dyn Loader) {
+        self.stop(loader);
         self.go_back(loader);
     }
 
@@ -1291,6 +1327,7 @@ impl Browser {
 
     /// Undoes [`Browser::back`].
     pub fn forward(&mut self, loader: &mut dyn Loader) {
+        self.stop(loader);
         let Some(v) = self.ahead.pop() else {
             return;
         };
@@ -1310,6 +1347,7 @@ impl Browser {
 
     /// Reloads the current address.
     pub fn reload(&mut self, loader: &mut dyn Loader) {
+        self.stop(loader);
         let url = self.url.clone();
         self.navigate(classify_input(&url), None, loader, 0);
     }
@@ -1999,6 +2037,7 @@ impl Browser {
             }
             _ => {}
         }
+        self.stop(loader);
         if push && !self.url.is_empty() {
             self.ahead.clear();
             self.history.push(Visited {
@@ -2121,52 +2160,160 @@ impl Browser {
             }
             Target::Network(url) => {
                 loader.progress(&format!("Cargando {url} …"));
-                loader.top_level(&url);
-                match fetch_now(loader, &url, post.as_ref()) {
-                    Ok(f) => {
-                        let ct = f.content_type.to_ascii_lowercase();
-                        let image = (ct.starts_with("image/")
-                            || ct.starts_with("application/octet-stream"))
-                        .then(|| self.image_document(&f.url, &f.body))
-                        .flatten();
-                        let html = if let Some(page) = image {
-                            page
-                        } else if ct.is_empty() || ct.contains("html") || ct.contains("xml") {
-                            String::from_utf8_lossy(&f.body).into_owned()
-                        } else if ct.starts_with("text/") {
-                            plain_text_page(&f.url, &f.body)
-                        } else {
-                            error_page(
-                                &f.url,
-                                &format!(
-                                    "Tipo de contenido no soportado todavía: {ct} ({} bytes).",
-                                    f.body.len()
-                                ),
-                            )
-                        };
-                        let status = f.status;
-                        let security = f.security.clone();
-                        self.show(f.url, html, f.security, loader, hops);
-                        self.message = if status >= 400 {
-                            format!("HTTP {status} · {security}")
-                        } else {
-                            security
-                        };
+                // Only a tab the user drives waits without blocking; a script's
+                // redirect (`hops`) is followed at once.
+                let started = if self.tabbed && hops == 0 {
+                    // The page being left stops before the new site is set.
+                    self.leave(loader);
+                    loader.top_level(&url);
+                    match &post {
+                        Some(post) => loader.start_post(PAGE_ID, &url, post),
+                        None => loader.start_fetch(PAGE_ID, &url),
                     }
-                    Err(e) if e == NO_NETWORK => {
-                        self.show(url.clone(), offline_page(&url), String::new(), loader, hops);
-                    }
-                    Err(e) => self.show(
-                        url.clone(),
-                        error_page(&url, &e),
-                        String::new(),
-                        loader,
-                        hops,
-                    ),
+                } else {
+                    loader.top_level(&url);
+                    Some(fetch_now(loader, &url, post.as_ref()))
+                };
+                match started {
+                    Some(result) => self.arrive(url, result, loader, hops),
+                    None => self.pending = Some(url),
                 }
             }
             Target::Fragment | Target::Control(..) | Target::Unsupported(_) => {}
         }
+    }
+
+    /// Shows what came of asking for `url`.
+    fn arrive(
+        &mut self,
+        url: String,
+        result: Result<Fetched, String>,
+        loader: &mut dyn Loader,
+        hops: usize,
+    ) {
+        match result {
+            Ok(f) => {
+                let ct = f.content_type.to_ascii_lowercase();
+                let image = (ct.starts_with("image/")
+                    || ct.starts_with("application/octet-stream"))
+                .then(|| self.image_document(&f.url, &f.body))
+                .flatten();
+                let html = if let Some(page) = image {
+                    page
+                } else if ct.is_empty() || ct.contains("html") || ct.contains("xml") {
+                    String::from_utf8_lossy(&f.body).into_owned()
+                } else if ct.starts_with("text/") {
+                    plain_text_page(&f.url, &f.body)
+                } else {
+                    error_page(
+                        &f.url,
+                        &format!(
+                            "Tipo de contenido no soportado todavía: {ct} ({} bytes).",
+                            f.body.len()
+                        ),
+                    )
+                };
+                let status = f.status;
+                let security = f.security.clone();
+                self.show(f.url, html, f.security, loader, hops);
+                self.message = if status >= 400 {
+                    format!("HTTP {status} · {security}")
+                } else {
+                    security
+                };
+            }
+            Err(e) if e == NO_NETWORK => {
+                self.show(url.clone(), offline_page(&url), String::new(), loader, hops);
+            }
+            Err(e) => self.show(
+                url.clone(),
+                error_page(&url, &e),
+                String::new(),
+                loader,
+                hops,
+            ),
+        }
+    }
+
+    /// The address a tab is waiting for.
+    pub fn loading(&self) -> Option<&str> {
+        self.pending.as_deref()
+    }
+
+    /// The site the tab's requests belong to.
+    pub(crate) fn top_url(&self) -> &str {
+        self.pending.as_deref().unwrap_or(&self.url)
+    }
+
+    /// Whether a tab out of sight still has something to run.
+    pub(crate) fn busy(&self) -> bool {
+        self.pending.is_some() || self.icon.is_some() || self.js.is_some()
+    }
+
+    /// Gives up the load in progress; the page shown stays.
+    pub fn stop(&mut self, loader: &mut dyn Loader) {
+        if self.pending.take().is_none() {
+            return;
+        }
+        loader.cancel(PAGE_ID);
+        loader.top_level(&self.url);
+        // `open` moved the page's source to the history: take it back.
+        if self.html.is_empty()
+            && self.history.last().is_some_and(|v| v.url == self.url)
+            && let Some(v) = self.history.pop()
+        {
+            self.html = v.html;
+        }
+        self.message.clear();
+    }
+
+    /// Asks for the site's picture, or takes it when it comes; `true` then.
+    fn fetch_icon(&mut self, loader: &mut dyn Loader) -> bool {
+        let (site, result) = if let Some(site) = self.icon.take() {
+            match loader.poll_fetch(ICON_ID) {
+                Some(result) => (site, result),
+                None => {
+                    self.icon = Some(site);
+                    return false;
+                }
+            }
+        } else {
+            let Some(site) = origin(&self.url).filter(|_| {
+                self.tabbed && self.url.starts_with("http") && !self.security.is_empty()
+            }) else {
+                return false;
+            };
+            if self.places.borrow().icon_of(&site).is_some() {
+                return false;
+            }
+            let named = self
+                .dom
+                .descendants(Document::ROOT)
+                .into_iter()
+                .find_map(|id| {
+                    let e = self.dom.element(id)?;
+                    let rel = e.attr("rel")?.to_ascii_lowercase();
+                    (e.tag == "link" && rel.split_whitespace().any(|r| r == "icon"))
+                        .then(|| e.attr("href"))?
+                });
+            let address = match named.map(|href| resolve_href(&self.link_base(), href)) {
+                Some(Target::Network(address)) => address,
+                _ => format!("{}/favicon.ico", site.trim_end_matches('/')),
+            };
+            match loader.start_fetch(ICON_ID, &address) {
+                Some(result) => (site, result),
+                None => {
+                    self.icon = Some(site);
+                    return false;
+                }
+            }
+        };
+        let image = result
+            .ok()
+            .filter(|f| f.status < 400 && f.body.len() <= MAX_IMAGE_BYTES)
+            .and_then(|f| decode_icon(&f.body));
+        self.places.borrow_mut().keep_icon(site, image);
+        true
     }
 
     /// `history.pushState`: the address changes without a load, and only
@@ -2315,6 +2462,10 @@ impl Browser {
     /// Ends the page's scripts, and with them its fetches and sockets: before
     /// another page, or when its window closes.
     pub fn leave(&mut self, loader: &mut dyn Loader) {
+        self.stop(loader);
+        if self.icon.take().is_some() {
+            loader.cancel(ICON_ID);
+        }
         if let Some(mut js) = self.js.take() {
             scripts::leave(&mut js, loader);
         }
@@ -2324,6 +2475,23 @@ impl Browser {
     /// WebSocket messages and due timers. Sleep at most `Tick::next`
     /// milliseconds (and until a socket is readable) before the next call.
     pub fn tick(&mut self, loader: &mut dyn Loader) -> Tick {
+        let done = Tick {
+            redrawn: true,
+            next: Some(0),
+        };
+        if let Some(url) = self.pending.take() {
+            let Some(result) = loader.poll_fetch(PAGE_ID) else {
+                self.pending = Some(url);
+                return Tick::default();
+            };
+            self.arrive(url, result, loader, 0);
+            self.paints += 1;
+            return done;
+        }
+        if self.fetch_icon(loader) {
+            self.paints += 1;
+            return done;
+        }
         let Some(engine) = self.js.as_mut() else {
             return Tick::default();
         };
@@ -2477,6 +2645,7 @@ impl Browser {
                 body: data.into_bytes(),
                 headers: Vec::new(),
             };
+            self.stop(loader);
             self.history.push(Visited {
                 url: self.url.clone(),
                 html: core::mem::take(&mut self.html),
@@ -3089,7 +3258,12 @@ mod tests {
         let text = b.page.plain();
         assert!(text.contains('█'));
         assert!(text.contains("IRON Browser"));
-        assert!(b.page.links.iter().any(|l| l.href == "iron://ajustes#accesos"));
+        assert!(
+            b.page
+                .links
+                .iter()
+                .any(|l| l.href == "iron://ajustes#accesos")
+        );
         let screen = b.screen();
         assert!(screen.contains(" IRON │ iron://inicio — Inicio"));
         assert!(screen.contains("q salir"));

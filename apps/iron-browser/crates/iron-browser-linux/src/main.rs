@@ -808,7 +808,7 @@ fn run_window(target: &str) -> ExitCode {
     'events: loop {
         // Wait for one event, then take every event already queued (mouse
         // motion comes in bursts) before drawing once.
-        let tick = gui.browser.tick(&mut loader);
+        let tick = gui.tick(&mut loader);
         let busy = tick.redrawn;
         let mut force = busy;
         let input =

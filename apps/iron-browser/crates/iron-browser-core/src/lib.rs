@@ -219,6 +219,7 @@ fn compose(
             light: false,
             selected: false,
             star: None,
+            loading: false,
         };
         display_list.extend(chrome_items(w, &bar));
     }
@@ -395,6 +396,7 @@ mod tests {
                 light: false,
                 selected: false,
                 star: None,
+                loading: false,
             };
             let texts = chrome_items(400, &bar).into_iter().filter_map(|i| match i {
                 DisplayItem::Text { text, .. } => Some(text),
