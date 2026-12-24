@@ -1117,7 +1117,9 @@ impl Heap {
     }
 
     pub fn alloc(&mut self, object: Object) -> ObjId {
-        if let Some(id) = self.free.pop() {
+        if !cfg!(feature = "gc-stress")
+            && let Some(id) = self.free.pop()
+        {
             self.sealed.remove(&id);
             self.objects[id as usize] = Some(object);
             return id;
@@ -1134,6 +1136,11 @@ impl Heap {
     /// Mark and sweep. `roots` are the values the host still needs; everything
     /// reachable from them survives, the rest is freed and its slot reused.
     pub fn collect(&mut self, roots: &[Value]) -> usize {
+        self.collect_from(roots, Vec::new())
+    }
+
+    /// [`Heap::collect`], with the environments of running frames as roots too.
+    pub(crate) fn collect_from(&mut self, roots: &[Value], mut envs: Vec<Rc<ScopeEnv>>) -> usize {
         fn push(work: &mut Vec<ObjId>, value: &Value) {
             if let Value::Object(id) = value {
                 work.push(*id);
@@ -1142,7 +1149,6 @@ impl Heap {
         self.collections = self.collections.wrapping_add(1).max(1);
         let mut marks = alloc::vec![false; self.objects.len()];
         let mut work: Vec<ObjId> = (0..=ALL).collect();
-        let mut envs: Vec<Rc<ScopeEnv>> = Vec::new();
         let mut weak: Vec<ObjId> = Vec::new();
         roots.iter().for_each(|value| push(&mut work, value));
         // The values waiting for a weak key, and how many collections of
@@ -1162,6 +1168,13 @@ impl Heap {
                 if let Some(fields) = self.fields(id) {
                     for value in &fields.props.values {
                         push(&mut work, value);
+                    }
+                    if !self.symbols.is_empty() {
+                        for (name, ..) in fields.props.iter() {
+                            if name.starts_with("@@") {
+                                work.extend(self.symbols.get(&**name));
+                            }
+                        }
                     }
                     // Accessors are values too: a getter left unmarked
                     // would be freed and its slot reused, so reading the
@@ -1267,11 +1280,13 @@ impl Heap {
 
         // A freed id is given to another object.
         self.handles.retain(|id, _| marks[*id as usize]);
+        self.symbols.retain(|_, id| marks[*id as usize]);
 
         let mut collected = 0;
         for (index, slot) in self.objects.iter_mut().enumerate() {
             if slot.is_some() && !marks[index] {
                 *slot = None;
+                // Under stress `alloc` leaves it empty, so `get` can tell.
                 self.free.push(index as ObjId);
                 collected += 1;
             }
@@ -1282,7 +1297,17 @@ impl Heap {
         collected
     }
 
+    /// [`Heap::get`] for an id that may be stale on purpose.
+    pub(crate) fn peek(&self, id: ObjId) -> Option<&Object> {
+        self.objects.get(id as usize)?.as_ref()
+    }
+
     pub fn get(&self, id: ObjId) -> Option<&Object> {
+        #[cfg(feature = "gc-stress")]
+        assert!(
+            !matches!(self.objects.get(id as usize), Some(None)),
+            "object {id} was freed while in use"
+        );
         self.objects.get(id as usize).and_then(|slot| slot.as_ref())
     }
 
@@ -1594,7 +1619,7 @@ impl Heap {
         }
         let mut next = fields.prototype;
         for &(proto, shape) in &added.protos[..usize::from(added.depth)] {
-            let Some(fields) = self.plain(proto).filter(|_| next == Some(proto)) else {
+            let Some(fields) = (next == Some(proto)).then(|| self.plain(proto)).flatten() else {
                 return false;
             };
             if fields.props.id() != shape {

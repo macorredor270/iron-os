@@ -59,25 +59,49 @@ pub(super) fn place_out_of_flow(
     } else {
         lb.padding_box()
     };
-    let mut placed: Vec<LayoutBox> = Vec::new();
+    let mut placed: Vec<(Pending, LayoutBox)> = Vec::new();
     for p in todo {
         if let Some(b) = layout_positioned(ctx, p, cb, depth + 1) {
-            placed.push(b);
+            placed.push((p, b));
         }
     }
     // `z-index`: negative boxes paint behind the flow, the rest above it,
-    // ascending and stable for equal values. Relative boxes keep their flow
-    // position, so their `z-index` is not reordered yet.
-    placed.sort_by_key(|b| b.style.z_index.unwrap_or(0));
+    // ascending and stable for equal values. Above zero, one goes before the
+    // relative children of the same value that follow it in the tree.
+    // shortcut: at zero, and against deeper relative boxes, it stays on top.
+    placed.sort_by_key(|(_, b)| b.style.z_index.unwrap_or(0));
     let mut behind = 0;
-    for b in placed {
-        if b.style.z_index.is_some_and(|z| z < 0) {
+    for (p, b) in placed {
+        let z = b.style.z_index;
+        if z.is_some_and(|z| z < 0) {
             lb.children.insert(behind, b);
             behind += 1;
-        } else {
-            lb.children.push(b);
+            continue;
         }
+        let at = lb.children.iter().position(|c| {
+            z.is_some_and(|z| z > 0)
+                && c.style.position == Position::Relative
+                && c.style.z_index == z
+                && c.node.is_some_and(|c| follows(ctx, c, p))
+        });
+        lb.children.insert(at.unwrap_or(lb.children.len()), b);
     }
+}
+
+/// Whether the element `node` comes after the box `p` in tree order.
+fn follows(ctx: &Ctx<'_>, node: NodeId, p: Pending) -> bool {
+    let path = |mut n: NodeId| {
+        let mut path = Vec::new();
+        while let Some(parent) = ctx.doc.parent(n) {
+            path.push(ctx.doc.children(parent).iter().position(|&c| c == n));
+            n = parent;
+        }
+        path.reverse();
+        path
+    };
+    let (mine, theirs) = (path(node), path(p.node));
+    // `::after` follows all that its element holds.
+    mine > theirs && !(p.pseudo == Some(true) && mine.starts_with(&theirs))
 }
 
 /// Lays out the waiting boxes whose containing block is the positioned

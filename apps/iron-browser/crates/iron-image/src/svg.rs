@@ -1175,6 +1175,9 @@ pub fn scan(
     if edges.is_empty() {
         return;
     }
+    // Each line looks only at the edges that reach it.
+    edges.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let (mut next, mut active) = (0, Vec::new());
     let y0 = (floor(ymin).max(0.0)) as usize;
     let y1 = (ceil(ymax).min(h as f64)) as usize;
     let mut coverage = alloc::vec![0f32; w + 1];
@@ -1185,12 +1188,18 @@ pub fn scan(
         for s in 0..SUBSAMPLES {
             let sy = py as f64 + (s as f64 + 0.5) / SUBSAMPLES as f64;
             crossings.clear();
-            for &(x0, ey0, x1, ey1, dir) in &edges {
-                if sy >= ey0 && sy < ey1 {
+            while let Some(&edge) = edges.get(next).filter(|e| e.1 <= sy) {
+                active.push(edge);
+                next += 1;
+            }
+            active.retain(|&(x0, ey0, x1, ey1, dir)| {
+                let on = sy < ey1;
+                if on {
                     let x = x0 + (sy - ey0) * (x1 - x0) / (ey1 - ey0);
                     crossings.push((x, dir));
                 }
-            }
+                on
+            });
             crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
             let mut wind = 0;
             for k in 0..crossings.len() {

@@ -353,13 +353,11 @@ impl Parser {
         self.peek().kind.clone()
     }
 
-    fn bump(&mut self) -> Token {
-        let token = self.peek().clone();
+    fn bump(&mut self) {
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
             self.classify();
         }
-        token
     }
 
     fn error(&self, message: &str) -> JsError {
@@ -2107,7 +2105,7 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, JsError> {
-        if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Yield)) {
+        if matches!(self.peek().kind, TokenKind::Keyword(Keyword::Yield)) {
             self.yield_at = self.pos;
         }
         self.descend()?;
@@ -2244,7 +2242,7 @@ impl Parser {
                 last = arrow;
                 break;
             }
-            if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Yield)) {
+            if matches!(self.peek().kind, TokenKind::Keyword(Keyword::Yield)) {
                 self.yield_at = self.pos;
             }
             last = self.parse_binary(1)?;
@@ -2670,7 +2668,7 @@ impl Parser {
     fn parse_new(&mut self) -> Result<Expr, JsError> {
         self.descend()?;
         self.bump();
-        if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Import))
+        if matches!(self.peek().kind, TokenKind::Keyword(Keyword::Import))
             && (matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
                 || !matches!(&self.at(2).kind, TokenKind::Ident(n) if n == "meta"))
         {
@@ -3159,7 +3157,7 @@ impl Parser {
             return Err(self.error("expected a module specifier"));
         };
         self.bump();
-        let with = matches!(self.current_kind(), TokenKind::Keyword(Keyword::With));
+        let with = matches!(self.peek().kind, TokenKind::Keyword(Keyword::With));
         if !(with && !self.at(1).nl_before) {
             return Ok(specifier);
         }
@@ -3176,7 +3174,7 @@ impl Parser {
             };
             self.expect_punct(Punct::Colon)?;
             if key != "type"
-                || !matches!(self.current_kind(), TokenKind::Str(value) if value == "json")
+                || !matches!(&self.peek().kind, TokenKind::Str(value) if value == "json")
             {
                 return Err(self.error("unsupported import attribute"));
             }
@@ -3223,13 +3221,13 @@ impl Parser {
 
     fn parse_import(&mut self, links: &mut Links) -> Result<(), JsError> {
         self.bump();
-        if matches!(self.current_kind(), TokenKind::Str(_)) {
+        if matches!(self.peek().kind, TokenKind::Str(_)) {
             let specifier = self.module_specifier()?;
             links.request(specifier);
             return self.expect_semicolon();
         }
         let mut bindings = Vec::new();
-        if matches!(self.current_kind(), TokenKind::Ident(_)) {
+        if matches!(self.peek().kind, TokenKind::Ident(_)) {
             bindings.push((self.module_name()?, Some(String::from("default"))));
             self.eat_punct(Punct::Comma);
         }

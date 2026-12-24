@@ -10,7 +10,7 @@ use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::process::{Command, ExitCode, Stdio};
 
 #[global_allocator]
-static HEAP: iron_alloc::SizeClasses<std::alloc::System> =
+static HEAP: iron_alloc::SizeClasses<std::alloc::System, { 256 << 10 }> =
     iron_alloc::SizeClasses::new(std::alloc::System);
 
 const USAGE: &str = "\
