@@ -105,7 +105,7 @@ impl Cipher {
     }
 }
 
-fn ctr_xor(aes: &Aes, counter: &mut u128, data: &mut [u8]) {
+pub(crate) fn ctr_xor(aes: &Aes, counter: &mut u128, data: &mut [u8]) {
     for chunk in data.chunks_mut(16) {
         let mut block = counter.to_be_bytes();
         aes.encrypt_block(&mut block);
@@ -264,6 +264,43 @@ fn open(
     Ok(Some(p))
 }
 
+/// The cipher of one direction; `letters` select IV, key and MAC (RFC 4253 7.2).
+fn new_cipher(name: &str, letters: [u8; 3], k: &[u8], h: &[u8], session: &[u8]) -> Cipher {
+    let derive = |letter: u8, len: usize| {
+        let mut out: Vec<u8> = Vec::new();
+        while out.len() < len {
+            let mut d = Sha256::new();
+            d.update(k);
+            d.update(h);
+            if out.is_empty() {
+                d.update(&[letter]);
+                d.update(session);
+            } else {
+                d.update(&out);
+            }
+            let mut block = [0u8; 32];
+            d.finish_into(&mut block);
+            out.extend_from_slice(&block);
+        }
+        out.truncate(len);
+        out
+    };
+    let [iv, key, mac] = letters;
+    if name == "aes128-ctr" {
+        let mut counter = [0u8; 16];
+        counter.copy_from_slice(&derive(iv, 16));
+        Cipher::Ctr {
+            aes: Aes::new(&derive(key, 16)),
+            counter: u128::from_be_bytes(counter),
+            mac: derive(mac, 32),
+        }
+    } else {
+        let mut full = [0u8; 64];
+        full.copy_from_slice(&derive(key, 64));
+        Cipher::Chacha(full)
+    }
+}
+
 /// Checks the server's signature of the exchange hash.
 fn verify_host(alg: &str, blob: &[u8], sig: &[u8], h: &[u8]) -> Option<bool> {
     let mut key = Reader(blob);
@@ -329,12 +366,25 @@ pub type HostCheck<'a> = &'a mut dyn FnMut(&[u8]) -> Result<()>;
 
 #[derive(Debug)]
 pub enum Event {
-    Data(Vec<u8>),
+    /// Channel 0 is the session; the rest are forwarded connections.
+    Data(u32, Vec<u8>),
     Stderr(Vec<u8>),
     Exit(u32),
-    Closed,
+    Eof(u32),
+    Closed(u32),
     /// Protocol traffic only.
     Idle,
+}
+
+struct Channel {
+    id: u32,
+    remote_id: u32,
+    /// 0 until the server confirms the channel.
+    window: u32,
+    max: u32,
+    consumed: u32,
+    open: bool,
+    close_sent: bool,
 }
 
 pub struct Client<T: Transport> {
@@ -356,10 +406,8 @@ pub struct Client<T: Transport> {
     known_types: Vec<String>,
     /// Messages that arrived while a key exchange we started was pending.
     pending: VecDeque<Vec<u8>>,
-    remote_id: u32,
-    remote_window: u32,
-    remote_max: u32,
-    consumed: u32,
+    channels: Vec<Channel>,
+    next_id: u32,
 }
 
 impl<T: Transport> Client<T> {
@@ -387,10 +435,8 @@ impl<T: Transport> Client<T> {
             host_key: Vec::new(),
             known_types: known_types.iter().map(|s| s.to_string()).collect(),
             pending: VecDeque::new(),
-            remote_id: 0,
-            remote_window: 0,
-            remote_max: 0,
-            consumed: 0,
+            channels: Vec::new(),
+            next_id: 1,
         };
         c.io.write_all(b"SSH-2.0-IRON_1.0\r\n")?;
         for _ in 0..64 {
@@ -642,43 +688,10 @@ impl<T: Transport> Client<T> {
         if initial {
             self.session_id = h.clone();
         }
-        let derive = |letter: u8, len: usize, session: &[u8]| {
-            let mut out: Vec<u8> = Vec::new();
-            while out.len() < len {
-                let mut d = Sha256::new();
-                d.update(&k);
-                d.update(&h);
-                if out.is_empty() {
-                    d.update(&[letter]);
-                    d.update(session);
-                } else {
-                    d.update(&out);
-                }
-                let mut block = [0u8; 32];
-                d.finish_into(&mut block);
-                out.extend_from_slice(&block);
-            }
-            out.truncate(len);
-            out
-        };
         let session = self.session_id.clone();
-        let cipher = |name: &str, iv: u8, key: u8, mac: u8| -> Cipher {
-            if name == "aes128-ctr" {
-                let mut counter = [0u8; 16];
-                counter.copy_from_slice(&derive(iv, 16, &session));
-                Cipher::Ctr {
-                    aes: Aes::new(&derive(key, 16, &session)),
-                    counter: u128::from_be_bytes(counter),
-                    mac: derive(mac, 32, &session),
-                }
-            } else {
-                let mut full = [0u8; 64];
-                full.copy_from_slice(&derive(key, 64, &session));
-                Cipher::Chacha(full)
-            }
-        };
-        let tx = cipher(c_cipher, b'A', b'C', b'E');
-        let rx = cipher(s_cipher, b'B', b'D', b'F');
+        let cipher = |name: &str, letters| new_cipher(name, letters, &k, &h, &session);
+        let tx = cipher(c_cipher, *b"ACE");
+        let rx = cipher(s_cipher, *b"BDF");
         k.fill(0);
         core::hint::black_box(&k);
         self.send(&[21])?;
@@ -738,7 +751,8 @@ impl<T: Transport> Client<T> {
         password: &[u8],
         banner: &mut dyn FnMut(&str),
     ) -> Result<bool> {
-        let mut m = Self::userauth(user, b"password");
+        let mut m = Vec::with_capacity(user.len() + password.len() + 64);
+        m.extend_from_slice(&Self::userauth(user, b"password"));
         m.push(0);
         put(&mut m, password);
         let sent = self.send(&m);
@@ -774,7 +788,7 @@ impl<T: Transport> Client<T> {
 
     fn channel_request(&mut self, name: &[u8], want_reply: bool, extra: &[u8]) -> Result<()> {
         let mut m = Vec::from([98u8]);
-        put_u32(&mut m, self.remote_id);
+        put_u32(&mut m, self.channel(0).map_or(0, |c| c.remote_id));
         put(&mut m, name);
         m.push(want_reply as u8);
         m.extend_from_slice(extra);
@@ -802,23 +816,15 @@ impl<T: Transport> Client<T> {
         for v in [0, WINDOW, CHUNK] {
             put_u32(&mut m, v);
         }
+        self.channels.push(Channel::new(0));
         self.send(&m)?;
-        loop {
+        while !self.channel(0).is_some_and(|c| c.open) {
             let m = self.message()?;
-            match m[0] {
-                91 => {
-                    let mut r = Reader(&m[1..]);
-                    r.u32().ok_or_else(short)?;
-                    self.remote_id = r.u32().ok_or_else(short)?;
-                    self.remote_window = r.u32().ok_or_else(short)?;
-                    self.remote_max = r.u32().ok_or_else(short)?;
-                    break;
-                }
-                92 => return Err("el servidor no abrió la sesión".to_string()),
-                80 => {
-                    self.dispatch(m)?;
-                }
-                _ => return Err("respuesta de canal inesperada".to_string()),
+            if !matches!(m[0], 20 | 80 | 91 | 92) {
+                return Err("respuesta de canal inesperada".to_string());
+            }
+            if let Event::Closed(0) = self.dispatch(m)? {
+                return Err("el servidor no abrió la sesión".to_string());
             }
         }
         if let Some((term, cols, rows)) = pty {
@@ -841,24 +847,66 @@ impl<T: Transport> Client<T> {
         self.expect_success()
     }
 
+    /// Asks the server to connect to `host:port` for a local connection.
+    pub fn open_forward(&mut self, host: &str, port: u16) -> Result<u32> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let mut m = Vec::from([90u8]);
+        put(&mut m, b"direct-tcpip");
+        for v in [id, WINDOW, CHUNK] {
+            put_u32(&mut m, v);
+        }
+        put(&mut m, host.as_bytes());
+        put_u32(&mut m, port.into());
+        put(&mut m, b"127.0.0.1");
+        put_u32(&mut m, 0);
+        self.channels.push(Channel::new(id));
+        self.send(&m)?;
+        Ok(id)
+    }
+
+    fn channel(&mut self, id: u32) -> Option<&mut Channel> {
+        self.channels.iter_mut().find(|c| c.id == id)
+    }
+
     /// How many bytes `send_data` takes now.
-    pub fn writable(&self) -> usize {
-        self.remote_window.min(self.remote_max).min(CHUNK) as usize
+    pub fn writable(&self, id: u32) -> usize {
+        self.channels
+            .iter()
+            .find(|c| c.id == id && c.open && !c.close_sent)
+            .map_or(0, |c| c.window.min(c.max).min(CHUNK) as usize)
     }
 
-    pub fn send_data(&mut self, data: &[u8]) -> Result<()> {
-        debug_assert!(data.len() <= self.writable());
+    pub fn send_data(&mut self, id: u32, data: &[u8]) -> Result<()> {
+        if data.len() > self.writable(id) {
+            return Err("el canal no admite tantos datos".to_string());
+        }
+        let Some(c) = self.channel(id) else {
+            return Ok(());
+        };
+        c.window -= data.len() as u32;
         let mut m = Vec::from([94u8]);
-        put_u32(&mut m, self.remote_id);
+        put_u32(&mut m, c.remote_id);
         put(&mut m, data);
-        self.remote_window = self.remote_window.saturating_sub(data.len() as u32);
         self.send(&m)
     }
 
-    pub fn eof(&mut self) -> Result<()> {
-        let mut m = Vec::from([96u8]);
-        put_u32(&mut m, self.remote_id);
+    fn simple(&mut self, kind: u8, id: u32) -> Result<()> {
+        let Some(c) = self.channel(id).filter(|c| c.open && !c.close_sent) else {
+            return Ok(());
+        };
+        c.close_sent = kind == 97;
+        let mut m = Vec::from([kind]);
+        put_u32(&mut m, c.remote_id);
         self.send(&m)
+    }
+
+    pub fn eof(&mut self, id: u32) -> Result<()> {
+        self.simple(96, id)
+    }
+
+    pub fn close(&mut self, id: u32) -> Result<()> {
+        self.simple(97, id)
     }
 
     pub fn resize(&mut self, cols: u32, rows: u32) -> Result<()> {
@@ -925,37 +973,56 @@ impl<T: Transport> Client<T> {
                 self.send(&f)?;
                 Event::Idle
             }
+            91 => {
+                let id = r.u32().ok_or_else(short)?;
+                let c = self.channel(id).ok_or_else(short)?;
+                c.remote_id = r.u32().ok_or_else(short)?;
+                c.window = r.u32().ok_or_else(short)?;
+                c.max = r.u32().ok_or_else(short)?;
+                c.open = true;
+                Event::Idle
+            }
+            92 => {
+                let id = r.u32().ok_or_else(short)?;
+                self.channels.retain(|c| c.id != id);
+                Event::Closed(id)
+            }
             93 => {
-                r.u32().ok_or_else(short)?;
-                self.remote_window = self
-                    .remote_window
-                    .saturating_add(r.u32().ok_or_else(short)?);
+                let id = r.u32().ok_or_else(short)?;
+                let more = r.u32().ok_or_else(short)?;
+                if let Some(c) = self.channel(id) {
+                    c.window = c.window.saturating_add(more);
+                }
                 Event::Idle
             }
             kind @ (94 | 95) => {
-                r.u32().ok_or_else(short)?;
+                let id = r.u32().ok_or_else(short)?;
                 let stderr = kind == 95 && r.u32().ok_or_else(short)? == 1;
                 let data = r.string().ok_or_else(short)?.to_vec();
-                self.consumed = self.consumed.saturating_add(data.len() as u32);
-                if self.consumed >= WINDOW / 2 {
+                let Some(c) = self.channel(id) else {
+                    return Ok(Event::Idle);
+                };
+                c.consumed = c.consumed.saturating_add(data.len() as u32);
+                let (remote_id, consumed) = (c.remote_id, c.consumed);
+                if consumed >= WINDOW / 2 && !c.close_sent {
+                    c.consumed = 0;
                     let mut a = Vec::from([93u8]);
-                    put_u32(&mut a, self.remote_id);
-                    put_u32(&mut a, self.consumed);
-                    self.consumed = 0;
+                    put_u32(&mut a, remote_id);
+                    put_u32(&mut a, consumed);
                     self.send(&a)?;
                 }
                 if stderr {
                     Event::Stderr(data)
                 } else {
-                    Event::Data(data)
+                    Event::Data(id, data)
                 }
             }
-            96 => Event::Idle,
+            96 => Event::Eof(r.u32().ok_or_else(short)?),
             97 => {
-                let mut c = Vec::from([97u8]);
-                put_u32(&mut c, self.remote_id);
-                let _ = self.send(&c);
-                Event::Closed
+                let id = r.u32().ok_or_else(short)?;
+                self.close(id)?;
+                self.channels.retain(|c| c.id != id);
+                Event::Closed(id)
             }
             98 => {
                 r.u32().ok_or_else(short)?;
@@ -967,7 +1034,7 @@ impl<T: Transport> Client<T> {
                     _ => {
                         if want {
                             let mut f = Vec::from([100u8]);
-                            put_u32(&mut f, self.remote_id);
+                            put_u32(&mut f, self.channel(0).map_or(0, |c| c.remote_id));
                             self.send(&f)?;
                         }
                         Event::Idle
@@ -981,6 +1048,20 @@ impl<T: Transport> Client<T> {
                 Event::Idle
             }
         })
+    }
+}
+
+impl Channel {
+    fn new(id: u32) -> Self {
+        Channel {
+            id,
+            remote_id: 0,
+            window: 0,
+            max: 0,
+            consumed: 0,
+            open: false,
+            close_sent: false,
+        }
     }
 }
 
@@ -1044,5 +1125,186 @@ mod tests {
         assert_eq!(out, [0, 0, 0, 3, 0, 0x80, 1]);
         assert!(Reader(&[0xff; 7]).string().is_none());
         assert_eq!(printable(b"a\x1b[2J\n"), "a[2J\n");
+    }
+
+    /// A minimal server: enough of the protocol for password login and one
+    /// forwarded connection, which the host's sshd cannot offer without root.
+    struct Server {
+        input: Vec<u8>,
+        output: Vec<u8>,
+        rx: Cipher,
+        tx: Cipher,
+        rx_seq: u32,
+        tx_seq: u32,
+        version: Vec<u8>,
+        client_init: Vec<u8>,
+        init: Vec<u8>,
+        pending: Option<(Cipher, Cipher)>,
+    }
+
+    const SEED: [u8; 32] = [3; 32];
+
+    impl Server {
+        fn new() -> Self {
+            let mut init = Vec::from([20u8]);
+            init.extend_from_slice(&[0; 16]);
+            for list in [
+                "curve25519-sha256",
+                "ssh-ed25519",
+                CIPHERS,
+                CIPHERS,
+                MACS,
+                MACS,
+                "none",
+                "none",
+                "",
+                "",
+            ] {
+                put(&mut init, list.as_bytes());
+            }
+            init.extend_from_slice(&[0; 5]);
+            Server {
+                input: Vec::new(),
+                output: b"SSH-2.0-test\r\n".to_vec(),
+                rx: Cipher::None,
+                tx: Cipher::None,
+                rx_seq: 0,
+                tx_seq: 0,
+                version: Vec::new(),
+                client_init: Vec::new(),
+                init,
+                pending: None,
+            }
+        }
+
+        fn reply(&mut self, m: &[u8]) {
+            let p = seal(&mut self.tx, self.tx_seq, m, zeros).unwrap();
+            self.tx_seq += 1;
+            self.output.extend_from_slice(&p);
+        }
+
+        fn handle(&mut self, m: &[u8]) {
+            let mut r = Reader(&m[1..]);
+            match m[0] {
+                20 => {
+                    self.client_init = m.to_vec();
+                    let init = self.init.clone();
+                    self.reply(&init);
+                }
+                30 => {
+                    let client = r.string().unwrap();
+                    let secret = [9; 32];
+                    let public = x25519::public_key(&secret);
+                    let mut k = Vec::new();
+                    mpint(&mut k, &x25519::x25519(&secret, client.try_into().unwrap()));
+                    let mut blob = Vec::new();
+                    put(&mut blob, b"ssh-ed25519");
+                    put(&mut blob, &ed25519::public_key(&SEED));
+                    let mut t = Vec::new();
+                    for part in [
+                        b"SSH-2.0-IRON_1.0".as_slice(),
+                        &self.version,
+                        &self.client_init,
+                        &self.init,
+                        &blob,
+                        client,
+                        &public,
+                    ] {
+                        put(&mut t, part);
+                    }
+                    t.extend_from_slice(&k);
+                    let h = Sha256::digest(&t);
+                    let mut sig = Vec::new();
+                    put(&mut sig, b"ssh-ed25519");
+                    put(&mut sig, &ed25519::sign(&SEED, &h));
+                    let mut out = Vec::from([31u8]);
+                    for part in [&blob[..], &public, &sig] {
+                        put(&mut out, part);
+                    }
+                    self.reply(&out);
+                    self.reply(&[21]);
+                    let cipher =
+                        |letters| new_cipher("chacha20-poly1305@openssh.com", letters, &k, &h, &h);
+                    self.pending = Some((cipher(*b"ACE"), cipher(*b"BDF")));
+                }
+                21 => (self.rx, self.tx) = self.pending.take().unwrap(),
+                5 => self.reply(&[6, 0, 0, 0, 0]),
+                50 => {
+                    for _ in 0..3 {
+                        r.string().unwrap();
+                    }
+                    r.u8().unwrap();
+                    let good = r.string() == Some(b"abre");
+                    match good {
+                        true => self.reply(&[52]),
+                        false => self.reply(&[51, 0, 0, 0, 0, 0]),
+                    }
+                }
+                90 => {
+                    r.string().unwrap();
+                    let id = r.u32().unwrap();
+                    let mut out = Vec::from([91u8]);
+                    for v in [id, 7, 40, 1 << 15] {
+                        put_u32(&mut out, v);
+                    }
+                    self.reply(&out);
+                }
+                94 => {
+                    r.u32().unwrap();
+                    let data = r.string().unwrap();
+                    let mut out = Vec::from([94u8]);
+                    put_u32(&mut out, 1);
+                    put(&mut out, data);
+                    self.reply(&out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Transport for Server {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = buf.len().min(self.output.len());
+            buf[..n].copy_from_slice(&self.output[..n]);
+            self.output.drain(..n);
+            Ok(n)
+        }
+        fn write_all(&mut self, data: &[u8]) -> Result<()> {
+            self.input.extend_from_slice(data);
+            if self.version.is_empty() {
+                let end = self.input.iter().position(|b| *b == b'\n').unwrap();
+                self.input.drain(..=end);
+                self.version = b"SSH-2.0-test".to_vec();
+            }
+            while let Some(m) = open(&mut self.rx, self.rx_seq, &mut self.input, &mut None)? {
+                self.rx_seq += 1;
+                self.handle(&m);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn password_login_and_forward() {
+        let mut seen = Vec::new();
+        let mut check = |blob: &[u8]| {
+            seen = blob.to_vec();
+            Ok(())
+        };
+        let mut c = Client::connect(Server::new(), zeros, &[], &mut check).unwrap();
+        assert!(seen.ends_with(&ed25519::public_key(&SEED)));
+        c.request_auth().unwrap();
+        assert_eq!(c.auth_password("u", b"mala", &mut |_| {}), Ok(false));
+        assert_eq!(c.auth_password("u", b"abre", &mut |_| {}), Ok(true));
+        let id = c.open_forward("h", 80).unwrap();
+        assert_eq!(c.writable(id), 0);
+        assert!(matches!(c.next_event(), Ok(Event::Idle)));
+        assert_eq!(c.writable(id), 40);
+        c.send_data(id, b"ping").unwrap();
+        assert!(matches!(c.next_event(), Ok(Event::Data(1, d)) if d == b"ping"));
+        assert!(c.send_data(id, &[0; 41]).is_err());
+
+        let mut refuse = |_: &[u8]| Err("cambiada".to_string());
+        assert!(Client::connect(Server::new(), zeros, &[], &mut refuse).is_err());
     }
 }

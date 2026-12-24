@@ -66,6 +66,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
     };
 
     iron_core::power::set_stop_disks(stop_disks);
+    iron_core::power::set_sync_disks(|| ext2::poll_live_sync().is_ok());
     match mm::init(boot) {
         Ok(()) => {
             // Put the loader's framebuffer console up first: on a machine

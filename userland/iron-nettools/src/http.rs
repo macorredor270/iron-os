@@ -43,9 +43,24 @@ pub struct Opts {
     pub agent: Option<String>,
     pub user: Option<String>,
     pub max_time: Option<u64>,
+    /// `-T`: the file to PUT.
+    pub upload: Option<String>,
+    /// `-C`: where to resume; `None` in the inner value means the file's size.
+    pub resume: Option<Option<u64>>,
+    pub compressed: bool,
 }
 
-pub const USAGE: &str = "uso: traer [-o fichero|-O] [-LIisSfkv] [-X método] [-H cabecera] [-d datos] [--data-binary datos] [-A agente] [-u usuario:clave] [--max-time s] URL...";
+fn parse_resume(text: &str) -> Result<Option<u64>, Failure> {
+    match text {
+        "-" => Ok(None),
+        n => n
+            .parse()
+            .map(Some)
+            .map_err(|_| (2, "-C: se espera - o un número".to_string())),
+    }
+}
+
+pub const USAGE: &str = "uso: traer [-o fichero|-O] [-LIisSfkv] [-T fichero] [-C -|n] [--compressed] [-X método] [-H cabecera] [-d datos] [--data-binary datos] [-A agente] [-u usuario:clave] [--max-time s] URL...";
 
 pub fn parse_args(args: &[&str]) -> Result<Opts, Failure> {
     let mut o = Opts::default();
@@ -77,6 +92,9 @@ pub fn parse_args(args: &[&str]) -> Result<Opts, Failure> {
                 "data-binary" => o.data.push(Data::Binary(value("")?)),
                 "user-agent" => o.agent = Some(value("")?),
                 "user" => o.user = Some(value("")?),
+                "upload-file" => o.upload = Some(value("")?),
+                "continue-at" => o.resume = Some(parse_resume(&value("")?)?),
+                "compressed" => o.compressed = true,
                 "max-time" => {
                     let v = value("")?;
                     let seconds: f64 = v
@@ -110,9 +128,11 @@ pub fn parse_args(args: &[&str]) -> Result<Opts, Failure> {
                 'd' => o.data.push(Data::Text(value(rest)?)),
                 'A' => o.agent = Some(value(rest)?),
                 'u' => o.user = Some(value(rest)?),
+                'T' => o.upload = Some(value(rest)?),
+                'C' => o.resume = Some(parse_resume(&value(rest)?)?),
                 _ => return fail(2, format!("opción desconocida -{c}")),
             }
-            if "oXHdAu".contains(c) {
+            if "oXHdAuTC".contains(c) {
                 break;
             }
         }
@@ -170,11 +190,16 @@ pub fn request(
             format!("Basic {}", base64_encode(user.as_bytes())),
         ));
     }
+    if o.compressed {
+        headers.push(("Accept-Encoding".to_string(), "gzip, deflate".to_string()));
+    }
     if let Some(body) = body {
-        headers.push((
-            "Content-Type".to_string(),
-            "application/x-www-form-urlencoded".to_string(),
-        ));
+        if o.upload.is_none() {
+            headers.push((
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ));
+        }
         headers.push(("Content-Length".to_string(), body.len().to_string()));
     }
     for h in &o.headers {
@@ -434,5 +459,20 @@ mod tests {
         }
         assert_eq!(parse_url("ftp://h").unwrap_err().0, 1);
         assert_eq!(parse_url("http://h/\r\nX: y").unwrap_err().0, 3);
+    }
+
+    #[test]
+    fn upload_resume_compressed() {
+        let o = parse_args(&["-C", "-", "-Tf", "--compressed", "h/d/"]).unwrap();
+        assert_eq!(
+            (o.upload.as_deref(), o.resume, o.compressed),
+            (Some("f"), Some(None), true)
+        );
+        assert_eq!(parse_args(&["-C100", "h"]).unwrap().resume, Some(Some(100)));
+        assert_eq!(parse_args(&["-C", "x", "h"]).unwrap_err().0, 2);
+        let url = parse_url(&o.urls[0]).unwrap();
+        let sent = String::from_utf8(request(&o, &url, "PUT", Some(b"ab"), true).unwrap()).unwrap();
+        assert!(sent.contains("Accept-Encoding: gzip") && sent.contains("Content-Length: 2"));
+        assert!(!sent.contains("Content-Type"));
     }
 }

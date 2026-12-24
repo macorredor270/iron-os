@@ -103,6 +103,7 @@ pub fn mount_vfs() -> Result<usize, &'static str> {
     let imported = filesystem.import_to_vfs()?;
     *LIVE_SHADOW.lock() = Some(snapshot_mnt()?);
     *MOUNTED_EXT2.lock() = Some(filesystem);
+    iron_core::power::DISK_AT_MNT.store(true, Ordering::Release);
     let generation = LIVE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     iron_core::sched::spawn("ext2-sync", live_sync_thread, generation as usize);
     Ok(imported)
@@ -138,6 +139,7 @@ pub fn unmount_vfs() -> Result<(), &'static str> {
         filesystem.flush()?;
         *guard = None;
     }
+    iron_core::power::DISK_AT_MNT.store(false, Ordering::Release);
     *LIVE_SHADOW.lock() = None;
     Ok(())
 }
@@ -3261,22 +3263,17 @@ impl Ext2 {
 /// only what changed. The snapshot is kept when the pass succeeds, so a failure
 /// is retried instead of silently dropped.
 pub fn poll_live_sync() -> Result<usize, &'static str> {
-    if MOUNTED_EXT2.lock().is_none() {
+    // Held for the whole pass: `fsync` and the thread must not interleave.
+    let guard = MOUNTED_EXT2.lock();
+    let Some(filesystem) = guard.as_ref() else {
         return Ok(0);
-    }
-    let current = snapshot_mnt()?;
-    let changes = {
-        let previous = LIVE_SHADOW.lock();
-        plan_changes(&current, previous.as_ref())
     };
+    let current = snapshot_mnt()?;
+    let changes = plan_changes(&current, LIVE_SHADOW.lock().as_ref());
     if changes.is_empty() {
         return Ok(0);
     }
-    let applied = {
-        let guard = MOUNTED_EXT2.lock();
-        let filesystem = guard.as_ref().ok_or("ext2 is not mounted")?;
-        filesystem.apply_live_changes(&changes)?
-    };
+    let applied = filesystem.apply_live_changes(&changes)?;
     *LIVE_SHADOW.lock() = Some(current);
     Ok(applied)
 }

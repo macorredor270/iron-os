@@ -93,7 +93,11 @@ fn package(name: &str, files: &[(&str, &str, &[u8])]) -> Vec<u8> {
 
 fn put(fs: &mut Mem, tar: &[u8]) -> Result<()> {
     let (m, data) = parse_package(tar, "x86_64")?;
-    install(fs, "", &m, &data)
+    install(fs, &ram(), &m, &data)
+}
+
+fn ram() -> Layout {
+    Layout::new("", false)
 }
 
 #[test]
@@ -163,22 +167,109 @@ fn install_collision_rollback_remove() {
 
     put(&mut fs, &package("a", &[("bin/a", "755", b"9")])).unwrap();
     assert!(!fs.nodes.contains_key("/usr/local/lib/a"));
-    remove(&mut fs, "", "a").unwrap();
+    remove(&mut fs, &ram(), "a").unwrap();
     assert!(!fs.nodes.contains_key("/usr/local/bin/a"));
-    assert!(installed(&mut fs, "").unwrap().is_empty());
+    assert!(installed(&mut fs, &ram()).unwrap().is_empty());
 }
 
 #[test]
 fn signed_index() {
     let seed = [5; 32];
     let keys = [ed25519::public_key(&seed)];
-    let line = b"paquete a 1 any 2 00 a.tar.gz\n";
+    let line = b"caduca 2000000000\npaquete a 1 any 2 00 a.tar.gz b,c\n";
     let sig = ed25519::sign(&seed, line);
-    assert_eq!(parse_index(line, &sig, &keys).unwrap().len(), 1);
+    let index = parse_index(line, &sig, &keys).unwrap();
+    assert_eq!(index.entries[0].needs, ["b", "c"]);
+    assert!(check_fresh(&index, Some(1_800_000_000)).is_ok());
+    assert!(
+        check_fresh(&index, Some(2_000_000_001))
+            .unwrap_err()
+            .contains("caducado")
+    );
+    for unset in [Some(0), None] {
+        assert!(check_fresh(&index, unset).unwrap_err().contains("reloj"));
+    }
+    let undated = b"paquete a 1 any 2 00 a.tar.gz\n";
+    assert!(parse_index(undated, &ed25519::sign(&seed, undated), &keys).is_err());
     assert!(parse_index(line, &sig, &[]).is_err());
     assert!(parse_index(line, &[0; 64], &keys).is_err());
     assert!(parse_index(b"paquete a 2 any 2 00 a.tar.gz\n", &sig, &keys).is_err());
     let evil = b"paquete a 1 any 2 00 ../a\n";
     assert!(parse_index(evil, &ed25519::sign(&seed, evil), &keys).is_err());
     assert!(newer("8.10.1", "8.9") && !newer("1.0", "1.0"));
+}
+
+#[test]
+fn dependencies() {
+    let entry = |name: &str, needs: &[&str]| Entry {
+        name: name.into(),
+        version: "1".into(),
+        arch: "any".into(),
+        size: 0,
+        sha256: String::new(),
+        file: String::new(),
+        needs: needs.iter().map(|n| String::from(*n)).collect(),
+    };
+    let repo = [
+        entry("a", &["b", "c"]),
+        entry("b", &["c"]),
+        entry("c", &[]),
+        entry("x", &["y"]),
+        entry("y", &["x"]),
+    ];
+    let best = |n: &str| repo.iter().find(|e| e.name == n);
+    let order: Vec<&str> = resolve("a", &[], &best)
+        .unwrap()
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(order, ["c", "b", "a"]);
+    assert!(resolve("x", &[], &best).unwrap_err().contains("círculo"));
+    assert!(resolve("z", &[], &best).is_err());
+
+    let mut fs = Mem::default();
+    let needy = Manifest {
+        name: "a".into(),
+        needs: vec!["b".into()],
+        version: "1".into(),
+        arch: "any".into(),
+        ..Manifest::default()
+    };
+    assert!(
+        install(&mut fs, &ram(), &needy, &[])
+            .unwrap_err()
+            .contains("necesita")
+    );
+    put(&mut fs, &package("b", &[("bin/b", "755", b"b")])).unwrap();
+    install(&mut fs, &ram(), &needy, &[]).unwrap();
+    assert!(
+        remove(&mut fs, &ram(), "b")
+            .unwrap_err()
+            .contains("lo necesita a")
+    );
+}
+
+#[test]
+fn recovery_after_a_cut() {
+    let at = Layout::new("", true);
+    let (stage, pending) = (
+        "/mnt/iron/local/.instalar-tmp",
+        "/mnt/iron/paquetes/.pendiente",
+    );
+    let record = format!(
+        "nombre p\nversion 1\narch any\nfichero {} 755 bin/p\n",
+        hex(&Sha256::digest(b"new"))
+    );
+    for (staged, whole) in [(&b"new"[..], true), (b"half", false)] {
+        let mut fs = Mem::default();
+        fs.nodes.insert("/mnt/iron/paquetes".into(), None);
+        fs.nodes
+            .insert(pending.into(), Some(record.clone().into_bytes()));
+        fs.nodes.insert(stage.into(), None);
+        fs.nodes.insert(format!("{stage}/0"), Some(staged.into()));
+        assert_eq!(recover(&mut fs, &at).is_ok(), whole);
+        assert_eq!(fs.nodes.contains_key("/mnt/iron/local/bin/p"), whole);
+        assert_eq!(installed(&mut fs, &at).unwrap().len(), usize::from(whole));
+        assert!(!fs.nodes.contains_key(pending) && !fs.nodes.contains_key(stage));
+    }
 }

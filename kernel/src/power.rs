@@ -57,6 +57,26 @@ pub fn set_stop_disks(stop: fn() -> bool) {
     STOP_DISKS.store(stop as usize, Ordering::Release);
 }
 
+/// `fn() -> bool` behind `fsync`; 0 when nothing but memory holds files.
+static SYNC_DISKS: AtomicUsize = AtomicUsize::new(0);
+/// Whether a disk filesystem is mounted at `/mnt`.
+pub static DISK_AT_MNT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_sync_disks(sync: fn() -> bool) {
+    SYNC_DISKS.store(sync as usize, Ordering::Release);
+}
+
+/// Writes pending changes to disk; false if that failed.
+pub fn sync_disks() -> bool {
+    let sync = SYNC_DISKS.load(Ordering::Acquire);
+    if sync == 0 {
+        return true;
+    }
+    // SAFETY: only `set_sync_disks` writes it, from an `fn() -> bool`.
+    let sync: fn() -> bool = unsafe { core::mem::transmute(sync) };
+    sync()
+}
+
 /// AArch64: PSCI conduit from the Device Tree (`hvc` unless it says `smc`).
 pub fn set_psci_method(method: &[u8]) {
     PSCI_SMC.store(method.starts_with(b"smc"), Ordering::Release);

@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
-for tool in qemu-system-x86_64 python3 openssl curl ssh ssh-keygen sshd; do
+for tool in qemu-system-x86_64 mke2fs e2fsck python3 openssl curl ssh ssh-keygen sshd; do
     command -v "$tool" >/dev/null || { echo "SKIP: $tool is not installed"; exit 0; }
 done
 
@@ -42,7 +42,8 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 UsePAM no
 StrictModes no
-DisableForwarding yes
+AllowTcpForwarding local
+PermitOpen 127.0.0.1:$PORT
 ForceCommand echo SSH-REPLY-\$SSH_ORIGINAL_COMMAND
 EOF
 "$(command -v sshd)" -D -f "$WORK/sshd_config" -E "$WORK/sshd.log" &
@@ -61,39 +62,72 @@ echo WEB-HELLO >hello
 { ls ./*.tar.gz | sed 's,^\./,,'; echo indice; echo indice.firma; } >files
 sed "s/@PORT@/$PORT/g; s/@SSH@/$SSH/g; s/@USER@/$(id -un)/g" \
     "$ROOT/tests/linux/tools-test.sh" >t.sh
-python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1 &
+cp "$ROOT/tests/linux/tools-reboot.sh" r.sh
+python3 -I "$ROOT/tests/linux/web-server.py" "$PORT" >/dev/null 2>&1 &
 PIDS+=($!)
 
 "$ROOT/tools/build.sh" >/dev/null
 cp "$ROOT/build/iron.img" "$WORK/iron.img"
+# The data disk that both boots share.
+truncate -s 96M "$WORK/disk.img"
+mke2fs -q -t ext2 -b 1024 -I 128 -O none,filetype,sparse_super,large_file -F "$WORK/disk.img"
 ACCEL=tcg; [[ -w /dev/kvm ]] && ACCEL=kvm
-: >"$LOG"
-(
-    for _ in $(seq 120); do
-        grep -aq "Network: IPv4" "$LOG" && break
+
+# boot <log> <script> <end marker>: mounts the disk and runs the script.
+boot() {
+    local log="$1" script="$2" end="$3"
+    : >"$log"
+    (
+        for _ in $(seq 120); do
+            grep -aq "Network: IPv4" "$log" && break
+            sleep 1
+        done
         sleep 1
-    done
-    sleep 1
-    printf 'curl -s -o /tmp/t.sh http://10.0.2.2:%s/t.sh\r' "$PORT"
-    sleep 3
-    printf 'sh /tmp/t.sh\r'
-    for _ in $(seq 240); do
-        grep -aq "TOOLS-TEST-END" "$LOG" && break
-        sleep 1
-    done
-    sleep 1
-    kill "$(cat "$WORK/qemu.pid")" 2>/dev/null || true
-) | timeout 400s qemu-system-x86_64 -machine "pc,accel=$ACCEL" -cpu max -m 512M \
-    -drive "file=$WORK/iron.img,format=raw,if=ide" -boot c \
-    -netdev user,id=n0 -device virtio-net-pci,disable-modern=on,netdev=n0 \
-    -device virtio-rng-pci,disable-modern=on -display none -monitor none \
-    -serial stdio -no-reboot -pidfile "$WORK/qemu.pid" >"$LOG" 2>&1 || true
+        printf 'mount-ext2\r'
+        sleep 3
+        printf 'curl -s -o /tmp/t.sh http://10.0.2.2:%s/%s\r' "$PORT" "$script"
+        sleep 3
+        printf 'sh /tmp/t.sh\r'
+        for _ in $(seq 300); do
+            grep -aq "$end" "$log" && break
+            sleep 1
+        done
+        # Let the disk sync finish.
+        sleep 3
+        kill "$(cat "$WORK/qemu.pid")" 2>/dev/null || true
+    ) | timeout 500s qemu-system-x86_64 -machine "pc,accel=$ACCEL" -cpu max -m 512M \
+        -drive "file=$WORK/iron.img,format=raw,if=ide" -boot c \
+        -drive "id=data,if=none,file=$WORK/disk.img,format=raw" \
+        -device virtio-blk-pci,disable-modern=on,drive=data,queue-size=256 \
+        -netdev user,id=n0 -device virtio-net-pci,disable-modern=on,netdev=n0 \
+        -device virtio-rng-pci,disable-modern=on -display none -monitor none \
+        -serial stdio -no-reboot -pidfile "$WORK/qemu.pid" >"$log" 2>&1 || true
+}
+boot "$LOG" t.sh TOOLS-TEST-END
+boot "$LOG.reboot" r.sh REBOOT-TEST-END
+
+# A few requests to public sites, only when asked for.
+if [[ -n "${IRON_TEST_PUBLIC:-}" ]]; then
+    cat >p.sh <<'PUBLIC'
+curl -sSfL -o /dev/null https://example.com && echo PUBLIC-1-OK
+curl -sSfL --compressed -o /dev/null https://www.wikipedia.org && echo PUBLIC-2-OK
+curl -sSfL -o /dev/null http://github.com && echo PUBLIC-3-OK
+echo PUBLIC-TEST-END
+PUBLIC
+    boot "$LOG.public" p.sh PUBLIC-TEST-END
+    grep -a -E "PUBLIC-|curl:|traer:" "$LOG.public" || true
+fi
 
 FAIL=0
 for marker in TOOLS-{TEXT,NAMES,TAR,FIND,SYSTEM}-OK CURL-OK CURL-404-OK \
     SSH-REPLY-hello INSTALL-OK "libcurl/" WEB-HELLO "OpenSSH_" SSH-REPLY-original \
-    TAMPER-REFUSED REMOVE-OK TOOLS-TEST-END; do
+    TAMPER-REFUSED REMOVE-OK REDIRECT-OK RESUME-OK PUT-OK COMPRESSED-OK FORWARD-OK \
+    TOOLS-TEST-END; do
     grep -aqF -- "$marker" "$LOG" || { echo "FAIL: missing '$marker'"; FAIL=1; }
 done
+for marker in KEPT-LIST-OK KEPT-RUN-OK KEPT-REMOVED-OK KEPT-CONFIG-OK REBOOT-TEST-END; do
+    grep -aqF -- "$marker" "$LOG.reboot" || { echo "FAIL: after reboot, missing '$marker'"; FAIL=1; }
+done
+e2fsck -fn "$WORK/disk.img" >"$LOG.fsck" 2>&1 || { echo "FAIL: e2fsck (build/tools.log.fsck)"; FAIL=1; }
 (( FAIL )) && { echo "see build/tools.log"; tail -n 40 "$LOG"; exit 1; }
 echo "PASS: own commands, curl, ssh and installer; original curl and OpenSSH from packages"

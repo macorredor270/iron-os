@@ -6,10 +6,37 @@ use alloc::vec::Vec;
 
 use iron_net::x509::RootStore;
 use iron_nettools::http::{self, Opts};
-use iron_nettools::pkg::{self, Entry, Fs, Kind};
+use iron_nettools::pkg::{self, Entry, Fs, Kind, Layout};
 use iron_rt::sys;
 
-use super::{Output, ROOTS_PATH, error_text, read_all, read_file, read_text, transfer, write_fd};
+use super::{Output, ROOTS_PATH, read_all, read_file, read_text, transfer, write_fd};
+
+#[cfg(target_arch = "x86_64")]
+const FSYNC: usize = 74;
+#[cfg(target_arch = "x86")]
+const FSYNC: usize = 118;
+#[cfg(target_arch = "aarch64")]
+const FSYNC: usize = 82;
+
+fn fsync(path: &str, fd: usize) -> Result<()> {
+    // SAFETY: integer-only syscall.
+    let r = unsafe { sys::syscall1(FSYNC, fd) };
+    at(path, if r < 0 { Err(-r as i64) } else { Ok(()) })
+}
+
+/// Whether a writable disk is mounted at `/mnt` (the kernel reports ext2).
+fn disk_mounted() -> bool {
+    #[cfg(target_arch = "x86")]
+    const STATFS: usize = 99;
+    #[cfg(target_arch = "x86_64")]
+    const STATFS: usize = 137;
+    #[cfg(target_arch = "aarch64")]
+    const STATFS: usize = 43;
+    let mut out = [0usize; 32];
+    // SAFETY: `struct statfs` is at most 120 bytes; the path is NUL-terminated.
+    let r = unsafe { sys::syscall2(STATFS, c"/mnt".as_ptr() as usize, out.as_mut_ptr() as usize) };
+    r == 0 && out[0] == 0xef53
+}
 
 type Result<T> = core::result::Result<T, String>;
 
@@ -50,7 +77,14 @@ impl Fs for Disk {
         let _ = sys::close(fd);
         at(path, written)?;
         // Not the umask's choice.
-        at(path, sys::fchmodat(-100, path, mode))
+        at(path, sys::fchmodat(-100, path, mode))?;
+        self.sync(path)
+    }
+    fn sync(&mut self, path: &str) -> Result<()> {
+        let fd = at(path, sys::openat(-100, path, sys::O_RDONLY, 0))?;
+        let synced = fsync(path, fd);
+        let _ = sys::close(fd);
+        synced
     }
     fn mkdir(&mut self, path: &str) -> Result<()> {
         at(path, sys::mkdirat(-100, path, 0o755))
@@ -120,65 +154,133 @@ fn get(source: &str, limit: usize) -> Result<Vec<u8>> {
         path: None,
         fd: None,
         memory: Some((Vec::new(), limit)),
+        append: false,
     };
     transfer(&o, url, &roots, &mut out).map_err(|e| format!("{source}: {}", e.1))?;
     Ok(out.memory.unwrap_or_default().0)
 }
 
-fn repos(root: &str) -> Vec<String> {
-    read_text(&format!("{root}/etc/iron/repos"))
+/// Where packages, keys and the repository list live.
+struct Place {
+    layout: Layout,
+    disk: bool,
+    root: String,
+}
+
+impl Place {
+    fn new(root: String) -> Self {
+        let disk = root.is_empty() && disk_mounted();
+        Place {
+            layout: Layout::new(&root, disk),
+            disk,
+            root,
+        }
+    }
+
+    /// Configuration directory: on the disk when there is one.
+    fn conf(&self) -> String {
+        match self.disk {
+            true => "/mnt/iron".to_string(),
+            false => format!("{}/etc/iron", self.root),
+        }
+    }
+
+    fn key_dirs(&self) -> Vec<String> {
+        let mut dirs = Vec::from([format!("{}/etc/iron/claves", self.root)]);
+        if self.disk {
+            dirs.push("/mnt/iron/claves".to_string());
+        }
+        dirs
+    }
+
+    /// Keys the user put in `/etc` would vanish at reboot: keep a copy.
+    fn keep_keys(&self) -> Result<()> {
+        if !self.disk {
+            return Ok(());
+        }
+        let from = "/etc/iron/claves";
+        for name in Disk.list(from).unwrap_or_default() {
+            for dir in ["/mnt/iron", "/mnt/iron/claves"] {
+                let _ = sys::mkdirat(-100, dir, 0o755);
+            }
+            let data = Disk.read(&format!("{from}/{name}"))?;
+            replace(&format!("/mnt/iron/claves/{name}"), &data)?;
+        }
+        Ok(())
+    }
+}
+
+/// Temporary file, fsync, rename.
+fn replace(path: &str, data: &[u8]) -> Result<()> {
+    let temp = format!("{path}.tmp");
+    let _ = Disk.unlink(&temp);
+    Disk.create(&temp, data, 0o644)?;
+    Disk.rename(&temp, path)?;
+    Disk.sync(path)
+}
+
+fn repos(at: &Place) -> Vec<String> {
+    read_text(&format!("{}/repos", at.conf()))
         .lines()
         .filter(|l| !l.is_empty())
         .map(String::from)
         .collect()
 }
 
-fn add_repo(root: &str, source: &str) -> Result<()> {
+fn add_repo(at: &Place, source: &str) -> Result<()> {
     if !(source.starts_with("https://") || source.starts_with('/'))
         || source.contains(char::is_whitespace)
     {
         return Err("el repositorio debe ser https:// o un directorio absoluto".to_string());
     }
-    let mut list = repos(root);
+    let mut list = repos(at);
     let source = source.trim_end_matches('/');
     if !list.iter().any(|r| r == source) {
         list.push(source.to_string());
     }
-    for dir in ["/etc", "/etc/iron"] {
-        let _ = sys::mkdirat(-100, &format!("{root}{dir}"), 0o755);
+    for dir in [format!("{}/etc", at.root), at.conf()] {
+        let _ = sys::mkdirat(-100, &dir, 0o755);
     }
-    let path = format!("{root}/etc/iron/repos");
-    let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC;
-    let fd = sys::openat(-100, &path, flags, 0o644).map_err(error_text)?;
-    let written = write_fd(fd, format!("{}\n", list.join("\n")).as_bytes());
-    let _ = sys::close(fd);
-    written.map_err(error_text)
+    replace(
+        &format!("{}/repos", at.conf()),
+        format!("{}\n", list.join("\n")).as_bytes(),
+    )
+}
+
+fn now() -> Option<i64> {
+    sys::clock_gettime(0).ok().map(|t| t.sec as i64)
 }
 
 /// Every entry for this machine in the signed indexes, with its repository.
-fn available(root: &str) -> Result<Vec<(String, Entry)>> {
-    let dir = format!("{root}/etc/iron/claves");
-    let keys: Vec<[u8; 32]> = Disk
-        .list(&dir)
-        .unwrap_or_default()
+fn available(at: &Place, stale_too: bool) -> Result<Vec<(String, Entry)>> {
+    let keys: Vec<[u8; 32]> = at
+        .key_dirs()
         .iter()
-        .filter_map(|n| pkg::parse_public_key(&read_text(&format!("{dir}/{n}"))))
+        .flat_map(|dir| {
+            let names = Disk.list(dir).unwrap_or_default();
+            names.into_iter().map(move |n| format!("{dir}/{n}"))
+        })
+        .filter_map(|path| pkg::parse_public_key(&read_text(&path)))
         .collect();
     if keys.is_empty() {
         return Err("no hay claves de confianza en /etc/iron/claves/".to_string());
     }
-    let repos = repos(root);
+    let repos = repos(at);
     if repos.is_empty() {
         return Err("no hay repositorios (instalar --repo add ...)".to_string());
     }
     let mut all = Vec::new();
     for repo in repos {
-        let index = get(&format!("{repo}/indice"), 1 << 20)?;
+        let text = get(&format!("{repo}/indice"), 1 << 20)?;
         let signature = get(&format!("{repo}/indice.firma"), 64)?;
-        let entries =
-            pkg::parse_index(&index, &signature, &keys).map_err(|e| format!("{repo}: {e}"))?;
+        let index =
+            pkg::parse_index(&text, &signature, &keys).map_err(|e| format!("{repo}: {e}"))?;
+        if !stale_too {
+            pkg::check_fresh(&index, now()).map_err(|e| format!("{repo}: {e}"))?;
+        }
         all.extend(
-            entries
+            index
+                .entries
                 .into_iter()
                 .filter(|e| e.arch == ARCH || e.arch == "any")
                 .map(|e| (repo.clone(), e)),
@@ -198,25 +300,35 @@ fn newest<'a>(all: &'a [(String, Entry)], name: &str) -> Option<&'a (String, Ent
 }
 
 /// Unpacks, checks against the index entry if there is one, and installs.
-fn install(root: &str, packed: &[u8], entry: Option<&Entry>) -> Result<()> {
+fn install(at: &Place, packed: &[u8], entry: Option<&Entry>) -> Result<()> {
     let tar = pkg::unpack(packed)?;
     let (m, data) = pkg::parse_package(&tar, ARCH)?;
-    if entry.is_some_and(|e| e.name != m.name || e.version != m.version) {
+    if entry.is_some_and(|e| e.name != m.name || e.version != m.version || e.needs != m.needs) {
         return Err("el paquete no es el que anuncia el índice".to_string());
     }
-    pkg::install(&mut Disk, root, &m, &data)?;
+    at.keep_keys()?;
+    pkg::install(&mut Disk, &at.layout, &m, &data)?;
     iron_rt::println!("instalado {} {}", m.name, m.version);
     for f in m.files.iter().filter(|f| f.path.starts_with("bin/")) {
-        iron_rt::println!("  {}/{}", pkg::PREFIX, f.path);
+        iron_rt::println!("  {}{}/{}", at.layout.base, at.layout.prefix, f.path);
+    }
+    if !at.disk {
+        iron_rt::println!("sin disco montado: lo instalado se pierde al reiniciar");
     }
     Ok(())
 }
 
-fn from_repo(root: &str, found: &(String, Entry)) -> Result<()> {
-    let (repo, e) = found;
-    let data = get(&format!("{repo}/{}", e.file), e.size.min(pkg::MAX_PACKED))?;
-    pkg::check_download(e, &data)?;
-    install(root, &data, Some(e))
+/// Installs `name` and, first, what it needs.
+fn install_named(at: &Place, all: &[(String, Entry)], name: &str) -> Result<()> {
+    let installed = pkg::installed(&mut Disk, &at.layout)?;
+    let best = |n: &str| newest(all, n).map(|(_, e)| e);
+    for e in pkg::resolve(name, &installed, &best)? {
+        let (repo, _) = newest(all, &e.name).ok_or("índice incoherente")?;
+        let data = get(&format!("{repo}/{}", e.file), e.size.min(pkg::MAX_PACKED))?;
+        pkg::check_download(e, &data)?;
+        install(at, &data, Some(e))?;
+    }
+    Ok(())
 }
 
 pub fn run(args: &[&str]) -> Result<()> {
@@ -229,24 +341,30 @@ pub fn run(args: &[&str]) -> Result<()> {
         args.drain(i..i + 2);
     }
     let unsigned = args.contains(&"--sin-firma");
-    args.retain(|a| *a != "--sin-firma");
+    let stale = args.contains(&"--ignorar-caducidad");
+    args.retain(|a| !matches!(*a, "--sin-firma" | "--ignorar-caducidad"));
+    let at = Place::new(root);
+    pkg::recover(&mut Disk, &at.layout)?;
     match args.as_slice() {
         ["--lista"] => {
-            for m in pkg::installed(&mut Disk, &root)? {
+            for m in pkg::installed(&mut Disk, &at.layout)? {
                 iron_rt::println!("{} {} - {}", m.name, m.version, m.description);
             }
             Ok(())
         }
-        ["--quitar", name] => pkg::remove(&mut Disk, &root, name),
+        ["--quitar", name] => pkg::remove(&mut Disk, &at.layout, name),
         ["--repo", "list"] => {
-            for r in repos(&root) {
+            for r in repos(&at) {
                 iron_rt::println!("{r}");
             }
             Ok(())
         }
-        ["--repo", "add", source] => add_repo(&root, source),
+        ["--repo", "add", source] => {
+            at.keep_keys()?;
+            add_repo(&at, source)
+        }
         ["--buscar", text] => {
-            for (repo, e) in available(&root)?
+            for (repo, e) in available(&at, stale)?
                 .iter()
                 .filter(|(_, e)| e.name.contains(text))
             {
@@ -255,12 +373,10 @@ pub fn run(args: &[&str]) -> Result<()> {
             Ok(())
         }
         ["--actualizar"] => {
-            let all = available(&root)?;
-            for m in pkg::installed(&mut Disk, &root)? {
-                if let Some(found) = newest(&all, &m.name)
-                    && pkg::newer(&found.1.version, &m.version)
-                {
-                    from_repo(&root, found)?;
+            let all = available(&at, stale)?;
+            for m in pkg::installed(&mut Disk, &at.layout)? {
+                if newest(&all, &m.name).is_some_and(|f| pkg::newer(&f.1.version, &m.version)) {
+                    install_named(&at, &all, &m.name)?;
                 }
             }
             Ok(())
@@ -276,13 +392,11 @@ pub fn run(args: &[&str]) -> Result<()> {
             } else {
                 get(file, pkg::MAX_PACKED)?
             };
-            install(&root, &data, None)
+            install(&at, &data, None)
         }
         [name] if pkg::valid_name(name) => {
-            let all = available(&root)?;
-            let found =
-                newest(&all, name).ok_or_else(|| format!("{name}: no está en los repositorios"))?;
-            from_repo(&root, found)
+            let all = available(&at, stale)?;
+            install_named(&at, &all, name)
         }
         _ => Err(USAGE.to_string()),
     }
