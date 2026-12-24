@@ -122,7 +122,8 @@ impl Desktop {
                             ui::fit(&w.title, title_room, false).into_owned()
                         };
                         let width = if taskbar {
-                            TASK_W
+                            // Narrower when many are open.
+                            (each - GAP_S).clamp(32, TASK_W)
                         } else {
                             button(&label) + mark
                         };
@@ -187,7 +188,10 @@ impl Desktop {
             let [left, center, right] = &placed;
             let starts = [
                 rect.x + GAP_M,
-                rect.x + ((rect.w - center.1) / 2).max(left.1 + GAP_L),
+                rect.x
+                    + ((rect.w - center.1) / 2)
+                        .min(rect.w - right.1 - GAP_L - center.1)
+                        .max(left.1 + GAP_L),
                 rect.x + rect.w - right.1 - GAP_S,
             ];
             for ((items, _), start) in placed.iter_mut().zip(starts) {

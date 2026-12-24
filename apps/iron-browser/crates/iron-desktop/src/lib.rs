@@ -916,6 +916,22 @@ mod tests {
     }
 
     #[test]
+    fn dock_icons_keep_clear_of_the_workspaces() {
+        let mut d = Desktop::new(1024, 768);
+        d.set_clock("10:24 UTC");
+        d.set_stats(Some(23), Some(41));
+        for _ in 0..12 {
+            d.open_terminal();
+        }
+        let items = d.bar_items();
+        for (i, a) in items.iter().enumerate() {
+            for b in &items[i + 1..] {
+                assert_eq!(damage::intersect(a.0, b.0), None, "{:?} {:?}", a.1, b.1);
+            }
+        }
+    }
+
+    #[test]
     fn a_clock_tick_damages_only_the_clock() {
         let mut d = Desktop::new(1024, 768);
         d.set_clock("12:00");
