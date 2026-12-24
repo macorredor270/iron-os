@@ -2524,7 +2524,8 @@ impl Engine {
         {
             return Ok(found);
         }
-        match self.heap.find(id, key) {
+        let found = self.heap.lookup(id, key);
+        match found.unwrap_or_else(|| self.heap.find(id, key)) {
             Some((_, Slot::Data(value))) => Ok(value),
             Some((_, Slot::Accessor(Some(getter)))) => {
                 self.call_value(getter, receiver.clone(), Vec::new())
