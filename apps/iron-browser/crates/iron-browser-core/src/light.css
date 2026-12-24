@@ -1,0 +1,14 @@
+html { background: #f8f9fb; color: #1b1e25; color-scheme: light }
+a { color: #a84300 }
+b, .brand h1 { color: #0f1115 }
+.search, .sites a, .files, .images a, .address { background: #fff; border-color: #d2d6dd; color: #1b1e25 }
+.sites a:hover { background: #eaecf0 }
+.search input[name=q] { color: #1b1e25 }
+.files li { border-color: #d2d6dd }
+.files a, .actions a, .images a { color: #1b1e25; border-color: #d2d6dd }
+.files small, .foot { color: #525863 }
+.actions a.primary { color: #14161b; border-color: #ff7a1a }
+.choices a { border-color: #d2d6dd; color: #1b1e25 }
+.choices a.on { border-color: #ff7a1a; background: #ffe8d6; color: #0f1115 }
+.field input { background: #fff; border-color: #d2d6dd; color: #1b1e25 }
+.field input[type=submit] { background: #ff7a1a; border-color: #ff7a1a; color: #14161b }

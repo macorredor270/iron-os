@@ -18,6 +18,8 @@ use iron_net::url::{self, Url};
 use crate::forms::{self, Form, Kind};
 use crate::page_dom::{self, View};
 use crate::scripts::{self, Asked, Input};
+use crate::settings;
+use crate::tabs::SharedPlaces;
 use crate::text::{self, Cell, TextPage};
 
 /// Error text of loaders without networking.
@@ -121,6 +123,21 @@ pub trait Loader {
     }
     /// Drops the fetch or socket `id` of a page that is going away.
     fn cancel(&mut self, _id: u32) {}
+    /// Keeps the ids of what follows apart from those of other tabs. A loader
+    /// that returns `false` cannot, and a tab's scripts stop when it is left.
+    fn scope(&mut self, _tab: u32) -> bool {
+        false
+    }
+    /// What [`Loader::store`] kept in an earlier session.
+    fn stored(&mut self) -> Option<String> {
+        None
+    }
+    fn store(&mut self, _text: &str) {}
+    /// Whether there is a cookie jar that [`Loader::clear_cookies`] empties.
+    fn has_cookies(&mut self) -> bool {
+        false
+    }
+    fn clear_cookies(&mut self) {}
     fn websocket_close(&mut self, _id: u32, _code: u16) {}
     /// `readyState`, `protocol` and the events since the last call, without
     /// blocking.
@@ -745,7 +762,7 @@ pub fn normalize(path: &str) -> String {
     out
 }
 
-fn escape_html(text: &str) -> String {
+pub(crate) fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -760,48 +777,10 @@ fn escape_html(text: &str) -> String {
 }
 
 /// One of the browser's own pages, in its own style.
-fn internal_page(title: &str, body: &str) -> String {
+pub(crate) fn internal_page(title: &str, body: &str) -> String {
     format!(
-        "<!doctype html><title>{title}</title><style>{}</style>{body}",
+        "<!doctype html><title>{title}</title><style id=iron>{}</style>{body}",
         include_str!("internal.css")
-    )
-}
-
-fn home_page() -> String {
-    let mut logo = String::new();
-    for row in text::logo_text() {
-        logo.push_str(&row);
-        logo.push('\n');
-    }
-    let sites = [
-        ("Wikipedia", "https://es.wikipedia.org/", "#4b5563"),
-        ("Brave Search", "https://search.brave.com/", "#e2571a"),
-        ("DuckDuckGo", "https://lite.duckduckgo.com/lite/", "#c2410c"),
-        ("Google", "https://www.google.com/", "#2563eb"),
-    ];
-    let mut tiles = String::new();
-    for (name, href, color) in sites {
-        tiles.push_str(&format!(
-            "<a href='{href}'><span style='background:{color}'>{}</span>{name}</a> ",
-            &name[..1]
-        ));
-    }
-    internal_page(
-        "Inicio",
-        &format!(
-            "<body class=home><pre id=iron-text-logo>{logo}</pre>\
-             <div class=brand><svg width=36 height=44 viewBox='0 0 36 44'>\
-             <path d='M22 0 L2 25 H15 L11 44 L34 17 H20 Z' fill='#ff7a1a'/></svg>\
-             <h1>IRON Browser</h1></div>\
-             <form class=search action='iron://buscar'><svg width=22 height=22 viewBox='0 0 24 24'>\
-             <circle cx=10 cy=10 r=7 fill=none stroke='#8b909a' stroke-width=2.5/>\
-             <path d='M15 15 L22 22' stroke='#8b909a' stroke-width=3/></svg>\
-             <input name=q size=40 placeholder='Busca en la web'> <input type=submit value=Buscar></form>\
-             <div class=sites>{tiles}</div>\
-             <p class=foot><a href='iron://demo'>Página de demostración</a> · \
-             <a href='iron://ayuda'>Ayuda y teclas</a> · versión {}</p></body>",
-            crate::VERSION
-        ),
     )
 }
 
@@ -816,38 +795,71 @@ fn help_page() -> String {
          <li><b>g</b>: dirección, archivo o búsqueda (<b>Esc Esc</b> cancela)</li>\
          <li><b>b</b>: atrás · <b>r</b>: recargar · <b>h</b>: inicio</li>\
          <li><b>q</b> o <b>Ctrl-C</b>: salir</li></ul>\
+         <h2>Ventana gráfica</h2><ul>\
+         <li><b>Ctrl+T</b> pestaña nueva · <b>Ctrl+W</b> cerrar · <b>Ctrl+Mayús+T</b> reabrir</li>\
+         <li><b>Ctrl+Tab</b> / <b>Ctrl+Mayús+Tab</b> y <b>Ctrl+1…9</b>: cambiar de pestaña</li>\
+         <li><b>Ctrl+L</b> dirección · <b>Ctrl+F</b> buscar en la página · <b>F10</b> menú</li>\
+         <li><b>Ctrl +</b> / <b>Ctrl −</b> / <b>Ctrl 0</b>: tamaño de la página</li>\
+         <li><b>Ctrl+D</b> marcador · <b>Ctrl+H</b> historial · <b>Ctrl+Mayús+O</b> marcadores</li></ul>\
          <h2>Direcciones y búsquedas</h2><ul>\
          <li><b>https://…</b>, <b>http://…</b> o un dominio (<b>wikipedia.org</b>)</li>\
          <li>Cualquier otro texto busca en Brave Search; <b>!d texto</b> en DuckDuckGo Lite, \
          <b>!g texto</b> en Google, \
          <b>!b texto</b> en Bing, <b>!w texto</b> en Wikipedia</li>\
          <li><b>/ruta/archivo.html</b>: archivo local (.html como página, el resto como texto)</li>\
-         <li><b>iron://inicio</b>, <b>iron://demo</b>, <b>iron://ayuda</b>: páginas internas</li></ul>\
+         <li><b>iron://ajustes</b>, <b>iron://inicio</b>, <b>iron://demo</b>, <b>iron://ayuda</b>: páginas internas</li></ul>\
          <p><a href='iron://inicio'>Volver al inicio</a></p></body>",
     )
 }
 
 fn offline_page(what: &str) -> String {
-    let body = format!(
-        "<body><h1>Sin conexión a Internet</h1>\
-         <p>Dirección: <b>{}</b></p>\
-         <p>No hay red en este momento. Comprueba el cable o la tarjeta de red y \
-         vuelve a intentarlo.</p>\
-         <p>Mientras tanto puedes abrir archivos locales y las páginas internas.</p>\
-         <p><a href='iron://inicio'>Volver al inicio</a></p></body>",
-        escape_html(what)
-    );
-    internal_page("Sin conexión", &body)
+    problem_page(
+        "Sin conexión",
+        "Sin conexión a Internet",
+        what,
+        "No hay red en este momento. Comprueba el cable o la tarjeta de red y \
+         vuelve a intentarlo. Los archivos locales y las páginas internas siguen disponibles.",
+    )
 }
 
 fn error_page(what: &str, error: &str) -> String {
+    problem_page("Error", "No se puede abrir", what, error)
+}
+
+fn problem_page(title: &str, heading: &str, what: &str, detail: &str) -> String {
+    let what = escape_html(what).replace('\'', "&#39;");
     let body = format!(
-        "<body><h1>No se puede abrir</h1>\
-         <p><b>{}</b></p><p>{}</p><p><a href='iron://inicio'>Volver al inicio</a></p></body>",
-        escape_html(what),
-        escape_html(error)
+        "<body class=problem><h1>{heading}</h1>\
+         <p class=address>Dirección: {what}</p><p>{}</p>\
+         <p class=actions><a class=primary href='{what}'>Reintentar</a> \
+         <a href='iron://inicio'>Ir al inicio</a></p></body>",
+        escape_html(detail)
     );
-    internal_page("Error", &body)
+    internal_page(title, &body)
+}
+
+/// The history or the bookmarks, the latest first.
+fn places_page(title: &str, list: &[(String, String)], empty: &str) -> String {
+    let mut rows = String::new();
+    for (url, name) in list.iter().rev() {
+        let url = escape_html(url).replace('\'', "&#39;");
+        let name = if name.is_empty() {
+            url.clone()
+        } else {
+            escape_html(name)
+        };
+        rows.push_str(&format!(
+            "<li><a href='{url}'>{name} <small>{url}</small></a></li>"
+        ));
+    }
+    if rows.is_empty() {
+        rows = format!("<li>{empty}</li>");
+    }
+    let body = format!(
+        "<body><h1>{title}</h1><ul class=files>{rows}</ul>\
+         <p><a href='iron://inicio'>Volver al inicio</a></p></body>"
+    );
+    internal_page(title, &body)
 }
 
 fn plain_text_page(path: &str, data: &[u8]) -> String {
@@ -1049,6 +1061,8 @@ pub struct Browser {
     html: String,
     pub security: String,
     history: Vec<Visited>,
+    /// What "back" left, the next one last.
+    ahead: Vec<Visited>,
     pub scroll: usize,
     pub focus: Option<usize>,
     /// Address bar contents while typing.
@@ -1095,6 +1109,12 @@ pub struct Browser {
     /// The element an `#anchor` asked to see; the view, which knows where it
     /// is, takes it.
     pub scroll_node: Option<NodeId>,
+    /// History, bookmarks and theme, shared with the other tabs.
+    pub places: SharedPlaces,
+    /// Links with `target=_blank` ask for a tab instead of being followed.
+    pub tabbed: bool,
+    /// The address such a link asked for; the front end takes it.
+    pub new_tab: Option<String>,
 }
 
 impl Browser {
@@ -1124,7 +1144,23 @@ impl Browser {
         loader: &mut dyn Loader,
         images: bool,
     ) -> Self {
+        let places = SharedPlaces::default();
+        Self::with_places((cols, rows), view, start, loader, images, places)
+    }
+
+    /// [`Browser::with_view`] for one more tab of a window.
+    pub(crate) fn with_places(
+        (cols, rows): (usize, usize),
+        view: View,
+        start: &str,
+        loader: &mut dyn Loader,
+        images: bool,
+        places: SharedPlaces,
+    ) -> Self {
         let mut b = Browser {
+            places,
+            tabbed: false,
+            new_tab: None,
             cols: cols.clamp(20, 400),
             rows: rows.clamp(5, 200),
             url: String::new(),
@@ -1139,6 +1175,7 @@ impl Browser {
             html: String::new(),
             security: String::new(),
             history: Vec::new(),
+            ahead: Vec::new(),
             scroll: 0,
             focus: None,
             input: None,
@@ -1248,6 +1285,29 @@ impl Browser {
         self.go_back(loader);
     }
 
+    pub fn can_go_forward(&self) -> bool {
+        !self.ahead.is_empty()
+    }
+
+    /// Undoes [`Browser::back`].
+    pub fn forward(&mut self, loader: &mut dyn Loader) {
+        let Some(v) = self.ahead.pop() else {
+            return;
+        };
+        let left = Visited {
+            url: self.url.clone(),
+            html: core::mem::take(&mut self.html),
+            security: self.security.clone(),
+            scroll: self.scroll,
+            top: self.view.scroll,
+        };
+        self.history.push(left);
+        self.message.clear();
+        self.show(v.url, v.html, v.security, loader, 3);
+        self.scroll = v.scroll.min(self.max_scroll());
+        self.scroll_page(Some(v.top));
+    }
+
     /// Reloads the current address.
     pub fn reload(&mut self, loader: &mut dyn Loader) {
         let url = self.url.clone();
@@ -1265,7 +1325,12 @@ impl Browser {
         hops: usize,
     ) {
         loader.top_level(&url); // the final URL, after redirects
-        let mut dom = match iron_html::parse(&html) {
+        let light = self.places.borrow().light() && html.contains("<style id=iron>");
+        let themed = light.then(|| {
+            let css = include_str!("light.css");
+            format!("{html}<style>{css}</style>")
+        });
+        let mut dom = match iron_html::parse(themed.as_deref().unwrap_or(&html)) {
             Ok(dom) => dom,
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
@@ -1305,6 +1370,10 @@ impl Browser {
         self.images.clear();
         self.pictured = Default::default();
         self.refresh(loader);
+        if !self.security.is_empty() {
+            let title = self.page.title.clone();
+            self.places.borrow_mut().visit(&self.url, &title);
+        }
         self.scroll_page(asked.scroll);
         // With scripts, their `load` scrolls to the address's anchor.
         if self.js.is_none()
@@ -1931,6 +2000,7 @@ impl Browser {
             _ => {}
         }
         if push && !self.url.is_empty() {
+            self.ahead.clear();
             self.history.push(Visited {
                 url: self.url.clone(),
                 html: core::mem::take(&mut self.html),
@@ -1956,10 +2026,45 @@ impl Browser {
                     let query = url::percent_decode(q, true);
                     return self.navigate(Target::Search(query), None, loader, hops);
                 }
+                if let Some(query) = url.strip_prefix("iron://ajustes?") {
+                    // Only the settings page changes settings: no other may
+                    // link or redirect there.
+                    if self.url == settings::PAGE {
+                        if query == "clear=cookies" {
+                            loader.clear_cookies();
+                        }
+                        if query == "clear=history" {
+                            self.history.clear();
+                            self.ahead.clear();
+                        }
+                        let mut places = self.places.borrow_mut();
+                        settings::apply(&mut places, query);
+                        loader.store(&settings::save(&places));
+                    }
+                    // A change is not a step "back" goes through.
+                    if self.history.last().is_some_and(|v| v.url == settings::PAGE) {
+                        self.history.pop();
+                    }
+                    let next = Target::Internal(String::from(settings::PAGE));
+                    return self.navigate(next, None, loader, hops);
+                }
                 let html = match url.as_str() {
-                    "iron://" | "iron://inicio" | "iron://home" => home_page(),
+                    "iron://" | "iron://inicio" | "iron://home" => {
+                        settings::home_page(&self.places.borrow())
+                    }
+                    settings::PAGE => settings::page(&self.places.borrow(), loader.has_cookies()),
                     "iron://ayuda" | "iron://help" => help_page(),
                     "iron://demo" => String::from(crate::SELF_TEST_HTML),
+                    "iron://historial" => places_page(
+                        "Historial",
+                        &self.places.borrow().visited,
+                        "Aún no has visitado ninguna página.",
+                    ),
+                    "iron://marcadores" => places_page(
+                        "Marcadores",
+                        &self.places.borrow().marks,
+                        "Sin marcadores. Pulsa Ctrl+D en una página para guardarla.",
+                    ),
                     _ => error_page(&url, "Página interna desconocida."),
                 };
                 let url = if url == "iron://" || url == "iron://home" {
@@ -2001,7 +2106,11 @@ impl Browser {
                 self.show(url, html, String::from("archivo local"), loader, hops);
             }
             Target::Search(query) => {
-                let target = Target::Network(search_url(&query));
+                let engine = self.places.borrow().settings.engine;
+                // A `!x` prefix in the query wins over the setting.
+                let prefix = settings::ENGINES[engine].2;
+                let prefix = if query.starts_with('!') { "" } else { prefix };
+                let target = Target::Network(search_url(&format!("{prefix}{query}")));
                 self.navigate(target, None, loader, hops);
             }
             Target::Network(url) => {
@@ -2243,7 +2352,23 @@ impl Browser {
         if let Some(name) = href.strip_prefix('#') {
             return self.show_anchor(name);
         }
+        let blank = node.and_then(|n| self.dom.element(n)?.attr("target")) == Some("_blank");
+        if self.tabbed
+            && blank
+            && let Some(address) = self.link_address(href)
+        {
+            self.new_tab = Some(address);
+            return;
+        }
         self.open_link(target, href, loader);
+    }
+
+    /// The address a link of this page leads to, if it can be opened apart.
+    pub(crate) fn link_address(&self, href: &str) -> Option<String> {
+        match resolve_href(&self.link_base(), href) {
+            Target::Network(s) | Target::Internal(s) | Target::File(s) => Some(s),
+            _ => None,
+        }
     }
 
     /// Activates form control `c` of form `f`.
@@ -2386,6 +2511,14 @@ impl Browser {
     fn go_back(&mut self, loader: &mut dyn Loader) {
         match self.history.pop() {
             Some(v) => {
+                let left = Visited {
+                    url: self.url.clone(),
+                    html: core::mem::take(&mut self.html),
+                    security: self.security.clone(),
+                    scroll: self.scroll,
+                    top: self.view.scroll,
+                };
+                self.ahead.push(left);
                 self.message.clear();
                 self.show(v.url, v.html, v.security, loader, 3);
                 self.scroll = v.scroll.min(self.max_scroll());
