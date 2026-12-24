@@ -72,8 +72,8 @@
   var KINDS = ['Buffer', 'Texture', 'Framebuffer', 'Renderbuffer', 'Shader', 'Shader', 'Program', 'VertexArrayObjectOES'];
   var EXTENSIONS = ['ANGLE_instanced_arrays', 'EXT_blend_minmax', 'OES_element_index_uint', 'OES_standard_derivatives',
     'OES_texture_float', 'OES_vertex_array_object'];
-  var LIMITS = { d33: 4096, 851c: 4096, 84e8: 4096, 8869: 16, 8dfb: 256, 8dfc: 16, 8b4d: 32, 8b4c: 16, 8872: 16, 8dfd: 256,
-    d50: 8, 80a8: 0, 80a9: 0, 80aa: 1, 8b9a: 0x1401, 8b9b: 0x1908 };
+  var LIMITS = { 'd33': 4096, '851c': 4096, '84e8': 4096, '8869': 16, '8dfb': 256, '8dfc': 16, '8b4d': 32, '8b4c': 16, '8872': 16, '8dfd': 256,
+    'd50': 8, '80a8': 0, '80a9': 0, '80aa': 1, '8b9a': 0x1401, '8b9b': 0x1908 };
   var limits = {};
   Object.keys(LIMITS).forEach(function (key) { limits[parseInt(key, 16)] = LIMITS[key]; });
 

@@ -1989,6 +1989,81 @@ mod tests {
         assert_eq!(dom.text_content(element_with_id(&dom, "a")), "2");
     }
 
+    /// A lit, textured cube turning under `requestAnimationFrame`, and what a
+    /// canvas with WebGL gives the rest of the page.
+    #[test]
+    fn webgl_draws_a_lit_textured_spinning_cube() {
+        let source = r#"<body><canvas id='c' width='64' height='64'></canvas><p id='a'></p><script>
+var canvas = document.getElementById('c'), gl = canvas.getContext('webgl');
+var out = [canvas.getContext('2d'), canvas.getContext('webgl2'), canvas.getContext('experimental-webgl') === gl];
+function shader(type, source) {
+  var s = gl.createShader(type); gl.shaderSource(s, source); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+var program = gl.createProgram();
+gl.attachShader(program, shader(gl.VERTEX_SHADER, 'attribute vec3 p; attribute vec3 n; uniform float angle;' +
+  'varying vec3 normal; varying vec2 uv;' +
+  'void main() { float c = cos(angle), s = sin(angle); mat3 turn = mat3(c, 0., -s, 0., 1., 0., s, 0., c);' +
+  'normal = turn * n; uv = p.xy + p.zz; vec3 at = turn * p * 0.5; gl_Position = vec4(at.xy, -at.z, 1.); }'));
+gl.attachShader(program, shader(gl.FRAGMENT_SHADER, 'precision mediump float; varying vec3 normal; varying vec2 uv;' +
+  'uniform sampler2D map; void main() { float light = max(normal.z, 0.0);' +
+  'gl_FragColor = vec4(texture2D(map, uv).rgb * light, 1.0); }'));
+gl.linkProgram(program);
+out.push(gl.getProgramParameter(program, gl.LINK_STATUS));
+gl.useProgram(program);
+var positions = [], normals = [], indices = [];
+for (var face = 0; face < 6; face++) {
+  var axis = face >> 1, side = face & 1 ? -1 : 1;
+  [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(function (q) {
+    var v = [0, 0, 0], n = [0, 0, 0];
+    v[axis] = n[axis] = side; v[(axis + 1) % 3] = q[0] * side; v[(axis + 2) % 3] = q[1];
+    positions.push.apply(positions, v); normals.push.apply(normals, n);
+  });
+  [0, 1, 2, 0, 2, 3].forEach(function (i) { indices.push(face * 4 + i); });
+}
+[['p', positions], ['n', normals]].forEach(function (pair) {
+  var at = gl.getAttribLocation(program, pair[0]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pair[1]), gl.STATIC_DRAW);
+  gl.vertexAttribPointer(at, 3, gl.FLOAT, false, 0, 0);
+  gl.enableVertexAttribArray(at);
+});
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+var picture = document.createElement('canvas'); picture.width = picture.height = 2;
+var paint = picture.getContext('2d'); paint.fillStyle = 'rgb(200, 100, 0)'; paint.fillRect(0, 0, 2, 2);
+gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, picture);
+gl.generateMipmap(gl.TEXTURE_2D);
+gl.enable(gl.DEPTH_TEST);
+var frames = 0, pixel = new Uint8Array(4);
+function draw() {
+  gl.clearColor(0, 0, 1, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniform1f(gl.getUniformLocation(program, 'angle'), frames * 0.5);
+  gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
+  gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  out.push(pixel.join(','));
+  if (++frames < 3) return requestAnimationFrame(draw);
+  var copy = document.createElement('canvas').getContext('2d');
+  copy.drawImage(canvas, 0, 0);
+  out.push(copy.getImageData(32, 32, 1, 1).data.join(','), canvas.toDataURL().slice(0, 14),
+    gl.getError(), gl.getParameter(gl.VIEWPORT).join(','), gl.getSupportedExtensions().length);
+  document.getElementById('a').textContent = out.join(' ');
+}
+draw();
+</script></body>"#;
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        // Straight on; turned half a radian; then the side face, lit by sin(1), is in the middle.
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "  true true 200,100,0,255 176,88,0,255 168,84,0,255 168,84,0,255 data:image/png 0 0,0,64,64 6"
+        );
+    }
+
     fn element_with_id(dom: &Document, id: &str) -> NodeId {
         dom.descendants(Document::ROOT)
             .into_iter()
