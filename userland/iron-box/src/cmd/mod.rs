@@ -1,6 +1,7 @@
 //! Tools beyond the original sixteen. They talk to `iron_rt::sys` directly,
 //! which also works on the Linux host, so tests run them on real files.
 
+pub mod files;
 pub mod regex;
 pub mod system;
 pub mod text;

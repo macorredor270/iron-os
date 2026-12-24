@@ -24,6 +24,16 @@ macro_rules! tool_table {
             ("repetir","yes",text::yes,"repite un texto sin fin"), ("alreves","tac",text::tac,"líneas en orden inverso"),
             ("octal","od",text::od,"vuelca en octal o hexadecimal"), ("hexadecimal","hexdump",text::hexdump,"vuelca en hexadecimal"),
             ("cadenas","strings",text::strings,"extrae texto de binarios"), ("base64","base64",text::base64,"codifica en base64"),
+            ("copiar","cp",files::cp,"copia archivos"), ("permisos","chmod",files::chmod,"cambia permisos"),
+            ("propietario","chown",files::chown,"cambia el dueño"), ("encontrar","find",files::find,"busca archivos"),
+            ("ocupado","du",files::du,"espacio usado"), ("nombrebase","basename",files::basename,"nombre sin carpeta"),
+            ("carpetade","dirname",files::dirname,"carpeta de una ruta"), ("rutareal","realpath",files::realpath,"ruta absoluta"),
+            ("leerenlace","readlink",files::readlink,"destino de un enlace"), ("temporal","mktemp",files::mktemp,"crea un temporal"),
+            ("instalar","install",files::install,"copia fijando permisos"), ("trocear","split",files::split,"divide un archivo"),
+            ("recortar","truncate",files::truncate,"cambia el tamaño"), ("volcar","dd",files::dd,"copia por bloques"),
+            ("tipo","file",files::file,"tipo de un archivo"), ("arbol","tree",files::tree,"árbol de carpetas"),
+            ("cual","which",system::which,"ruta de un programa"),
+            ("probar","test",system::test,"evalúa una condición"), ("[","[",system::test,"evalúa una condición"),
             ("ayuda","ayuda",system::ayuda,"esta lista"),
         }
     };

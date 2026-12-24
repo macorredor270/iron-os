@@ -295,3 +295,22 @@ macro_rules! eprintln {
         let _ = writeln!($crate::FdWriter(2), $($arg)*);
     }};
 }
+
+/// The `NAME=value` strings of the environment (empty outside a real start).
+pub fn envs() -> impl Iterator<Item = &'static str> {
+    let argv = ARGV.load(Ordering::Acquire);
+    let mut index = argc() + 1;
+    core::iter::from_fn(move || {
+        if argv.is_null() {
+            return None;
+        }
+        // SAFETY: `envp` follows `argv` and its NULL, and ends with a NULL.
+        let ptr = unsafe { *argv.add(index) };
+        if ptr.is_null() {
+            return None;
+        }
+        index += 1;
+        // SAFETY: NUL-terminated string from the process stack.
+        Some(core::str::from_utf8(unsafe { cstr_bytes(ptr) }).unwrap_or(""))
+    })
+}
