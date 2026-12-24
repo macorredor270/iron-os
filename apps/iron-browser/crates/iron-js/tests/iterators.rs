@@ -6,6 +6,7 @@ fn run(src: &str) -> String {
     let mut e = Engine::new(Limits {
         max_steps: 2_000_000,
         max_memory: 200_000,
+        ..Limits::default()
     });
     match e.eval(&format!("'' + ({src})")) {
         Ok(Value::Str(s)) => s.to_string(),
@@ -18,6 +19,7 @@ fn fails(src: &str) -> bool {
     let mut e = Engine::new(Limits {
         max_steps: 200_000,
         max_memory: 200_000,
+        ..Limits::default()
     });
     e.eval(src).is_err()
 }

@@ -186,7 +186,7 @@ impl Compiler {
             let_slots: Vec::new(),
             has_fields: false,
             evals: Vec::new(),
-            stack: crate::stack_mark(),
+            stack: crate::stack_floor(crate::MAX_NEST_BYTES),
             super_call: false,
             in_field: false,
             eval: false,
@@ -208,8 +208,9 @@ impl Compiler {
         Compiler::compile_with(&program, module.imports, true)
     }
 
-    pub fn compile_program(program: &Program) -> Result<Chunk, JsError> {
-        Compiler::compile_with(program, BTreeMap::new(), has_use_strict(&program.body))
+    pub fn compile_program(program: &Program, stack: usize) -> Result<Chunk, JsError> {
+        let strict = has_use_strict(&program.body);
+        Compiler::compile_in(program, BTreeMap::new(), strict, None, None, stack)
     }
 
     /// The names eval code declares with `var` or a function.
@@ -248,7 +249,8 @@ impl Compiler {
             BTreeMap::new(),
             strict,
             scope,
-            Some((stack, outer_vars)),
+            Some(outer_vars),
+            stack,
         )
     }
 
@@ -257,7 +259,8 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
     ) -> Result<Chunk, JsError> {
-        Compiler::compile_in(program, imports, strict, None, None)
+        let floor = crate::stack_floor(crate::MAX_NEST_BYTES);
+        Compiler::compile_in(program, imports, strict, None, None, floor)
     }
 
     fn compile_in(
@@ -265,9 +268,11 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
         scope: Option<&str>,
-        eval_stack: Option<(usize, bool)>,
+        eval_vars: Option<bool>,
+        stack: usize,
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
+        compiler.stack = stack;
         compiler.imports = imports;
         compiler.source = program.source.clone();
         compiler.evals = program.evals.clone();
@@ -286,9 +291,9 @@ impl Compiler {
         hoisted.sort_unstable();
         compiler.scopes[0].names.insert(String::from("this"), 0);
         let mut declared = hoisted.split_off(1);
-        if !(eval_stack.is_some() && strict) {
+        if !(eval_vars.is_some() && strict) {
             // A function's `eval` has declared them already, see `var_names_of`.
-            let outer_vars = eval_stack.is_some_and(|eval| eval.1);
+            let outer_vars = eval_vars == Some(true);
             for (_, name) in declared.drain(..) {
                 if !outer_vars {
                     let index = compiler.chunk.string(&name);
@@ -303,8 +308,7 @@ impl Compiler {
             compiler.enter_with(true);
         }
         // Eval code keeps what it declares to itself: `let`, and all if strict.
-        compiler.eval = eval_stack.is_some();
-        compiler.stack = eval_stack.map_or(compiler.stack, |eval| eval.0);
+        compiler.eval = eval_vars.is_some();
         for (slot, name) in declared {
             compiler.eval_own.insert(name.clone());
             compiler.scopes[0].names.insert(name, slot);
@@ -429,7 +433,7 @@ impl Compiler {
                 }
             }
             Stmt::For { init, body, .. } => {
-                if let Some(ForInit::Var(declaration)) = init
+                if let Some(ForInit::Var(declaration)) = init.as_deref()
                     && declaration.kind == VarKind::Var
                 {
                     for declarator in &declaration.decls {
@@ -437,7 +441,7 @@ impl Compiler {
                     }
                 }
                 let outer = blocked.len();
-                if let Some(ForInit::Var(d)) = init
+                if let Some(ForInit::Var(d)) = init.as_deref()
                     && d.kind != VarKind::Var
                 {
                     d.decls
@@ -448,7 +452,7 @@ impl Compiler {
                 blocked.truncate(outer);
             }
             Stmt::ForInOf { left, body, .. } => {
-                if let ForInit::Var(declaration) = left
+                if let ForInit::Var(declaration) = &**left
                     && declaration.kind == VarKind::Var
                 {
                     for declarator in &declaration.decls {
@@ -456,7 +460,7 @@ impl Compiler {
                     }
                 }
                 let outer = blocked.len();
-                if let ForInit::Var(d) = left
+                if let ForInit::Var(d) = &**left
                     && d.kind != VarKind::Var
                 {
                     d.decls
@@ -1069,13 +1073,18 @@ impl Compiler {
                 closures,
             } => {
                 let let_head = *closures
-                    && matches!(init, Some(ForInit::Var(declaration)) if declaration.kind != VarKind::Var);
+                    && matches!(init.as_deref(), Some(ForInit::Var(declaration)) if declaration.kind != VarKind::Var);
                 if let_head {
-                    return self.for_let_loop(init, test, update, body);
+                    return self.for_let_loop(
+                        init.as_deref(),
+                        test.as_deref(),
+                        update.as_deref(),
+                        body,
+                    );
                 }
                 self.push_block();
                 if let Some(init) = init {
-                    match init {
+                    match &**init {
                         ForInit::Var(declaration) => self.var_declaration(declaration)?,
                         ForInit::Expr(expr) => {
                             self.expression(expr)?;
@@ -1130,7 +1139,7 @@ impl Compiler {
                 closures,
             } => {
                 if *closures
-                    && let ForInit::Var(declaration) = left
+                    && let ForInit::Var(declaration) = &**left
                     && declaration.kind != VarKind::Var
                 {
                     self.for_in_of_let(declaration, right, *of, body)
@@ -1286,6 +1295,7 @@ impl Compiler {
         }
         let value = self.temporary();
 
+        let abort = of.then(|| self.guard_iterator());
         self.loops.push(LoopContext {
             label: self.pending_label.take(),
             breaks: Vec::new(),
@@ -1329,6 +1339,9 @@ impl Compiler {
         }
         let unreachable = self.chunk.emit_jump(Op::Jump(0));
         self.close_loop(unreachable, false)?;
+        if let Some(abort) = abort {
+            self.unguard_iterator(abort, iter);
+        }
         self.pop_scope();
         Ok(())
     }
@@ -1337,9 +1350,9 @@ impl Compiler {
     /// closures created in the body keep that iteration's value.
     fn for_let_loop(
         &mut self,
-        init: &Option<ForInit>,
-        test: &Option<Expr>,
-        update: &Option<Expr>,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
         body: &Stmt,
     ) -> Result<(), JsError> {
         let spec_index = self.chunk.loop_envs.len() as u32;
@@ -1733,6 +1746,7 @@ impl Compiler {
         let iter = self.temporary();
         self.chunk.push(Op::SetLocal(iter));
         self.chunk.push(Op::Pop);
+        let abort = of.then(|| self.guard_iterator());
         self.loops.push(LoopContext {
             label: self.pending_label.take(),
             breaks: Vec::new(),
@@ -1776,6 +1790,9 @@ impl Compiler {
         }
         self.chunk.emit_loop(step);
         self.close_loop(done, false)?;
+        if let Some(abort) = abort {
+            self.unguard_iterator(abort, iter);
+        }
         self.pop_scope();
         Ok(())
     }
@@ -1918,8 +1935,26 @@ impl Compiler {
         }
     }
 
+    /// A handler around a `for…of`, so that a throw ends its iterator.
+    fn guard_iterator(&mut self) -> usize {
+        self.handler_depth += 1;
+        self.chunk.push(Op::PushHandler(0))
+    }
+
+    /// The end of the loop `guard_iterator` started, where `break` lands too.
+    fn unguard_iterator(&mut self, guard: usize, iter: u16) {
+        self.handler_depth -= 1;
+        self.chunk.push(Op::PopHandler);
+        let over = self.chunk.emit_jump(Op::Jump(0));
+        let target = self.chunk.len() as u32;
+        if let Op::PushHandler(operand) = &mut self.chunk.code[guard] {
+            *operand = target;
+        }
+        self.chunk.push(Op::IterAbort(iter));
+        self.chunk.patch_jump(over);
+    }
+
     /// Ends the iterators of the loops, from `from` inwards, a jump leaves.
-    // shortcut: an exception that leaves the loop does not end its iterator.
     fn close_iterators(&mut self, from: usize) {
         for (slot, layers) in self.loops[from..]
             .iter()
@@ -2157,7 +2192,7 @@ impl Compiler {
     // ------------------------------------------------------------- expressions
 
     fn descend(&self) -> Result<(), JsError> {
-        if self.stack.abs_diff(crate::stack_mark()) > crate::MAX_NEST_BYTES {
+        if crate::stack_mark() < self.stack {
             return Err(JsError::new(crate::TOO_DEEP, 0, 0));
         }
         Ok(())

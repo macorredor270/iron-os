@@ -8,6 +8,7 @@ fn new_engine() -> Engine {
     Engine::new(Limits {
         max_steps: 500_000,
         max_memory: 20_000,
+        ..Limits::default()
     })
 }
 

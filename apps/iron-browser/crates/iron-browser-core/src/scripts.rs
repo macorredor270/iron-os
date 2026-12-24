@@ -1778,6 +1778,10 @@ fn new_page(
     let mut engine = Engine::new(Limits {
         max_steps: 1_000_000_000,
         max_memory: 3_000_000,
+        stack_bytes: loader
+            .as_ref()
+            .and_then(|loader| loader.stack_bytes())
+            .unwrap_or(Limits::default().stack_bytes),
     });
     if let Some(clock) = loader.as_ref().and_then(|loader| loader.wall_clock()) {
         engine.set_clock(clock);
@@ -2023,6 +2027,26 @@ mod tests {
             dom.text_content(element_with_id(&dom, "a")),
             "0 0 0 0,255 0 0 255,0 0 255 255,0 0 0 0,0 255 0 255,255 0 0 255,0 255 255 255,\
              0 0 0 255,0 0 0 0,7,true,false"
+        );
+    }
+
+    #[test]
+    fn a_frame_of_the_same_origin_has_the_natives_and_another_has_nothing() {
+        let source = "<body><p id='a'></p><iframe id='own'></iframe>\
+            <iframe id='far' src='https://other.test/'></iframe>\
+            <iframe id='boxed' sandbox='allow-scripts'></iframe><script>\
+            var w=function(id){return document.getElementById(id).contentWindow};\
+            var o=w('own'),r=[o.Array===Array,o.JSON.stringify([1]),typeof o.fetch,typeof o.setTimeout,o.self===o];\
+            ['far','boxed'].forEach(function(id){var f=w(id);r.push(typeof f.Array,typeof f.document,typeof f.fetch,\
+              typeof f.postMessage,document.getElementById(id).contentDocument)});\
+            document.getElementById('a').textContent=r.join(' ');\
+            </script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "https://page.test/", View::default());
+        let far = " undefined undefined undefined function ";
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            format!("true [1] function function true{far}{far}")
         );
     }
 

@@ -1774,18 +1774,59 @@
   reflect(classes.HTMLImageElement, 'url', 'src');
   reflect(classes.HTMLImageElement, 'text', 'alt srcset sizes crossOrigin useMap loading:loading decoding fetchPriority referrerPolicy name align');
   reflect(classes.HTMLImageElement, 'flag', 'isMap');
+  function sameOriginFrame(frame) {
+    var sandbox = getAttr.call(frame, 'sandbox');
+    if (sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox)) return false;
+    var src = getAttr.call(frame, 'src');
+    if (getAttr.call(frame, 'srcdoc') !== null || !src || /^\s*about:/i.test(src)) return true;
+    try {
+      var url = new w.URL(src, document.baseURI);
+      return url.protocol !== 'data:' && url.protocol === w.location.protocol && url.host === w.location.host;
+    } catch (error) { return false; }
+  }
+  // What pages take from a fresh frame to have natives nobody has patched.
+  // shortcut: there is no second realm, these are the page's own (patches to
+  // them show through); give frames a realm when they run scripts.
+  var FRAME_GLOBALS = ('Array ArrayBuffer Atomics BigInt BigInt64Array BigUint64Array Boolean DataView Date Error EvalError ' +
+    'FinalizationRegistry Float32Array Float64Array Function Int16Array Int32Array Int8Array Intl JSON Map Math Number ' +
+    'Object Promise Proxy RangeError ReferenceError Reflect RegExp Set String Symbol SyntaxError TypeError URIError ' +
+    'Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet AggregateError ' +
+    'decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape eval isFinite isNaN parseFloat parseInt ' +
+    'Infinity NaN undefined console fetch XMLHttpRequest Headers Request Response URL URLSearchParams TextEncoder TextDecoder ' +
+    'AbortController Blob FormData MutationObserver Event CustomEvent EventTarget Node Element HTMLElement ' +
+    'setTimeout clearTimeout setInterval clearInterval requestAnimationFrame cancelAnimationFrame queueMicrotask ' +
+    'getComputedStyle matchMedia atob btoa structuredClone crypto performance navigator localStorage sessionStorage').split(' ');
+  function frameWindow(frame, own) {
+    var window = Object.assign(Object.create(EventTarget.prototype), {
+      parent: w, top: w, opener: null, closed: false, length: 0,
+      postMessage: function () {}, focus: function () {}, blur: function () {}, close: function () {}
+    });
+    window.window = window.self = window.frames = window;
+    if (!own) {
+      window.location = { replace: function () {} };
+      return window;
+    }
+    FRAME_GLOBALS.forEach(function (name) { window[name] = w[name]; });
+    window.globalThis = window;
+    window.document = frame.contentDocument;
+    window.frameElement = frame;
+    window.location = { href: frame.src || 'about:blank' };
+    return window;
+  }
   html('HTMLIFrameElement', 'iframe frame', {
     get contentDocument() {
-      if (!this.isConnected) return null;
+      if (!this.isConnected || !sameOriginFrame(this)) return null;
       return this.$document || (this.$document = newDocument(null, dom.parseDocument('')));
     },
     // shortcut: a frame shows nothing; scripts get an empty document in it.
     get contentWindow() {
       if (!this.isConnected) return null;
-      return this.$window || (this.$window = Object.assign(Object.create(EventTarget.prototype), {
-        document: this.contentDocument, parent: w, top: w, frameElement: this, location: { href: this.src || 'about:blank' },
-        postMessage: function () {}, focus: function () {}, blur: function () {}, close: function () {}
-      }));
+      var own = sameOriginFrame(this);
+      if (!this.$window || this.$own !== own) {
+        this.$own = own;
+        this.$window = frameWindow(this, own);
+      }
+      return this.$window;
     }
   });
   reflect(classes.HTMLIFrameElement, 'url', 'src');

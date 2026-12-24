@@ -247,3 +247,46 @@ fn a_sloppy_eval_var_stays_in_its_function() {
         )
         .unwrap();
 }
+
+#[test]
+fn a_host_with_more_stack_accepts_more_nesting() {
+    let thread = std::thread::Builder::new().stack_size(16 << 20);
+    let run = || {
+        let limits = Limits {
+            stack_bytes: 12 << 20,
+            ..Limits::default()
+        };
+        let source = format!("{}1{}", "(".repeat(1000), ")".repeat(1000));
+        assert!(Engine::new(Limits::default()).eval(&source).is_err());
+        Engine::new(limits).eval(&source).unwrap();
+    };
+    thread.spawn(run).unwrap().join().unwrap();
+}
+
+#[test]
+fn for_of_returns_the_iterator_however_it_is_left() {
+    let source = "
+        var log = [];
+        function it(name, bad) {
+            var i = 0;
+            return { [Symbol.iterator]() { return this; },
+                next() { return { done: i > 2, value: i++ }; },
+                return() { log.push(name); if (bad) throw 'from return'; return {}; } };
+        }
+        try { for (const x of it('throw')) throw 'body'; } catch (e) { log.push(e); }
+        try { for (let x of it('bad', true)) { (() => x); throw 'wins'; } } catch (e) { log.push(e); }
+        for (const x of it('break')) break;
+        (function () { for (var x of it('return')) return x; })();
+        outer: for (var i = 0; i < 2; i++) for (const x of it('continue')) continue outer;
+        for (const x of it('done')) { try { throw 1; } catch (e) {} }
+        try { for (const x of it('outer')) for (const y of it('inner')) throw 'deep'; } catch (e) { log.push(e); }
+        try { for (const x of it('once', true)) break; } catch (e) { log.push(e); }
+        var n = { [Symbol.iterator]() { return this; }, next() { throw 'next'; }, return() { log.push('no'); } };
+        try { for (const x of n) ; } catch (e) { log.push(e); }
+        try { for (const x of it('destructure')) { const { a } = null; } } catch (e) {}
+        var seen = log.join();
+        if (seen !== 'throw,body,bad,wins,break,return,continue,continue,inner,outer,deep,once,from return,next,destructure')
+            throw seen;
+    ";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}
