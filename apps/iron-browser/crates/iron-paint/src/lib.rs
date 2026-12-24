@@ -1784,6 +1784,23 @@ mod corner_tests {
     }
 
     #[test]
+    fn a_negative_z_index_goes_under_a_background_outside_its_context() {
+        let html = "<body style=margin:0><div style=position:relative;background:#0000ff>\
+                    <p style=position:absolute;z-index:-1;width:9px;height:9px;background:#ff0000></p>\
+                    x</div></body>";
+        let doc = iron_html::parse(html).unwrap();
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let styles = iron_css::cascade(&doc, &ua, &[]);
+        let list = build_display_list(&iron_layout::layout(&doc, &styles, 100, 50));
+        let at = |want: Color| {
+            let found =
+                |i: &DisplayItem| matches!(i, DisplayItem::Rect { color, .. } if *color == want);
+            list.iter().position(found)
+        };
+        assert!(at(Color::rgb(255, 0, 0)) < at(Color::rgb(0, 0, 255)));
+    }
+
+    #[test]
     fn rgba_png_keeps_alpha() {
         let png = rgba_png(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
         let back = iron_image::decode(&png).map(|i| i.rgba);
