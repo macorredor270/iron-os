@@ -1427,7 +1427,7 @@ fn word_break_normal_does_not_undo_overflow_wrap() {
 #[test]
 fn a_gradient_takes_stops_in_pixels() {
     let html = "<style>div { background: repeating-linear-gradient(45deg, \
-                black 0 5px, white 5px 10px) }</style><div>a</div>";
+                black 0 0.3125em, white 0.3125em calc(0% + 10px)) }</style><div>a</div>";
     fn first(b: &LayoutBox) -> Option<Gradient> {
         let layers = b.style.layers.as_ref().and_then(|l| l.iter().next());
         match layers.map(|l| l.image) {

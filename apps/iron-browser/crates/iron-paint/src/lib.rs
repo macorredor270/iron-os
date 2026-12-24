@@ -1318,6 +1318,7 @@ mod tests {
             len: 2,
             repeating: false,
             px: 0,
+            offsets: [0; 8],
         };
         let rect = Rect {
             x: 0,
