@@ -2303,7 +2303,9 @@ mod external_tests {
             .into_iter()
             .find(|&node| dom.element(node).and_then(|element| element.id()) == Some("a"))
             .expect("element by id");
-        assert_eq!(dom.text_content(a), "POST:text/plain:x=1:x-test=yes");
+        // Fetch adds `Origin` to every request that is not GET or HEAD.
+        let sent = "POST:text/plain:x=1:x-test=yes,Origin=http://iron.test";
+        assert_eq!(dom.text_content(a), sent);
     }
 
     #[test]
@@ -2324,7 +2326,8 @@ mod external_tests {
             .expect("element by id");
         assert_eq!(
             dom.text_content(a),
-            "PUT:application/x-www-form-urlencoded:y=2:"
+            // A string body is text, and `Origin` goes with any PUT.
+            "PUT:text/plain;charset=UTF-8:y=2:Origin=http://iron.test"
         );
     }
 

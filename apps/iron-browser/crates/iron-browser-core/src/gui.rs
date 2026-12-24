@@ -765,10 +765,10 @@ mod tests {
                 )
             }
         }
-        let mut gui = Gui::new(800, 600, "https://example.test/", &mut Fixed);
+        let mut gui = Gui::new(800, 600, "/www/fixed.html", &mut Fixed);
         gui.handle(Event::Key(Key::End), &mut Fixed);
         assert!(gui.scroll > 0);
         gui.handle(Event::Click(20, CHROME_HEIGHT + 20), &mut Fixed);
-        assert_eq!(gui.browser.url, "https://example.test/next");
+        assert_eq!(gui.browser.url, "file:///next");
     }
 }
