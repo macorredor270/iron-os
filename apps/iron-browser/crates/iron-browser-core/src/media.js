@@ -750,10 +750,10 @@
       Media[name] = Media.prototype[name] = i;
     });
     // What the document itself declares starts once it is read.
-    w.addEventListener('DOMContentLoaded', () => {
+    w.$iron_media_scan = () => {
       w.document.querySelectorAll('video, audio').forEach((el) => {
         if (state(el).network === 0) el.load();
       });
-    });
+    };
   };
 })(this);

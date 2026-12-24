@@ -484,13 +484,16 @@ pub(crate) fn outcome(engine: &mut Engine, buffer: u32, ok: bool) -> Value {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::browser::{Fetched, Loader, Post};
+    use alloc::string::String;
+    use alloc::vec::Vec;
     use iron_media::{Picture, VideoDecoder};
 
     /// A 4x2 picture for every packet, red counting them.
     pub(crate) struct Fake(pub(crate) u8);
 
     impl VideoDecoder for Fake {
-        fn decode(&mut self, _: &[u8]) -> Result<alloc::vec::Vec<Picture>, ()> {
+        fn decode(&mut self, _: &[u8]) -> Result<Vec<Picture>, ()> {
             self.0 = self.0.wrapping_add(1);
             Ok(alloc::vec![Picture {
                 width: 4,
@@ -500,5 +503,99 @@ pub(crate) mod tests {
         }
 
         fn reset(&mut self) {}
+    }
+
+    struct Files;
+
+    impl Loader for Files {
+        fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+            Err(String::from("no files"))
+        }
+        fn fetch(&mut self, url: &str, _: Option<&Post>) -> Result<Fetched, String> {
+            let body: &[u8] = match url.rsplit('/').next() {
+                Some("av.webm") => include_bytes!("../../iron-media/tests/data/av.webm"),
+                Some("video.mp4") => include_bytes!("../../iron-media/tests/data/video.mp4"),
+                _ => return Err(String::from("not found")),
+            };
+            Ok(Fetched {
+                url: String::from(url),
+                status: 200,
+                content_type: String::new(),
+                body: body.to_vec(),
+                security: String::new(),
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    /// The text a page leaves in `<p>` once it has run.
+    fn run(body: &str) -> String {
+        let html = alloc::format!(
+            "<video></video><p></p><script>var log = [], v = document.querySelector('video');\
+             function say(x) {{ log.push(x); document.querySelector('p').textContent = log.join(' ') }}\
+             'loadedmetadata loadeddata canplay play playing waiting seeking seeked ended'.split(' ')\
+             .forEach(n => v.addEventListener(n, () => say(n)));{body}</script>"
+        );
+        let mut dom = iron_html::parse(&html).unwrap();
+        let report = crate::scripts::run_page(&mut dom, "http://iron.test/", &mut Files);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        dom.dump()
+    }
+
+    fn has(dump: &str, text: &str) {
+        assert!(dump.contains(text), "no {text:?} in {dump}");
+    }
+
+    #[test]
+    fn media_source_from_append_to_ended() {
+        let dump = run(
+            "var ms = new MediaSource(); v.src = URL.createObjectURL(ms);\
+             ms.onsourceopen = async () => {\
+               var sb = ms.addSourceBuffer('video/webm; codecs=\"vp09.00.10.08,opus\"');\
+               ['updatestart', 'update', 'updateend'].forEach(n => sb.addEventListener(n, () => say(n)));\
+               sb.onupdateend = () => { sb.onupdateend = null;\
+                 say('buffered=' + sb.buffered.start(0).toFixed(0) + '-' + sb.buffered.end(0).toFixed(0));\
+                 ms.endOfStream(); v.play().then(() => say('resolved')) };\
+               sb.appendBuffer(await (await fetch('av.webm')).arrayBuffer());\
+             };\
+             v.onended = () => { var c = document.createElement('canvas').getContext('2d');\
+               c.drawImage(v, 0, 0);\
+               say('at=' + v.currentTime.toFixed(0) + ' ' + v.videoWidth + 'x' + v.videoHeight\
+                 + ' red=' + (c.getImageData(0, 0, 1, 1).data[0] > 0)) };",
+        );
+        // The order of the specification.
+        has(
+            &dump,
+            "updatestart loadedmetadata update buffered=0-1 updateend",
+        );
+        has(&dump, "loadeddata canplay");
+        has(&dump, "playing");
+        has(&dump, "resolved");
+        has(&dump, "ended at=1 4x2 red=true");
+    }
+
+    #[test]
+    fn a_plain_source_plays_and_seeks() {
+        let dump = run(
+            "v.src = 'video.mp4'; v.requestVideoFrameCallback((t, m) => say('frame=' + m.width));\
+             v.onloadedmetadata = () => say(v.videoWidth + 'x' + v.videoHeight + ' ' + v.duration.toFixed(0));\
+             v.oncanplay = () => { v.oncanplay = null; v.currentTime = 0.7 };\
+             v.onseeked = () => say('now=' + v.currentTime.toFixed(1) + ' ' + v.paused);",
+        );
+        // The fake decoder's size has replaced the declared one already.
+        has(&dump, "loadedmetadata 4x2 1");
+        has(&dump, "frame=4");
+        has(&dump, "seeked now=0.7 true");
+    }
+
+    #[test]
+    fn only_what_can_be_decoded_is_claimed() {
+        let dump = run("var t = MediaSource.isTypeSupported;\
+             say([t('video/webm; codecs=\"vp9\"'), t('video/mp4; codecs=\"avc1.64001f\"'), t('video/mp4'),\
+               t('audio/mp4; codecs=\"mp4a.40.2\"'), t('video/webm; codecs=\"vp09.02.10.10\"')].join());\
+             say(v.canPlayType('video/webm; codecs=vp9') + ',' + v.canPlayType('video/ogg'));\
+             v.src = 'missing.mp4'; v.play().catch(e => say(e.name + ' ' + v.error.code));");
+        has(&dump, "true,false,false,true,false probably,");
+        has(&dump, "NotSupportedError 4");
     }
 }

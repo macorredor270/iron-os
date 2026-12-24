@@ -3700,6 +3700,7 @@
     if (step === 0) return advance('interactive');
     if (step === 1) {
       dispatch(document, new Event('DOMContentLoaded', { bubbles: true }), true);
+      w.$iron_media_scan();
       // Pictures someone may look at are brought before the window's `load`:
       // those with a listener, and all of them on a page with a canvas.
       var draws = !!dom.query.call(document, 'canvas', true);

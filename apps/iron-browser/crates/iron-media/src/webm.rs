@@ -300,7 +300,7 @@ fn lace(flags: u8, rest: &mut &[u8]) -> Result<Vec<usize>, Error> {
             }
         }
         _ => {
-            if rest.len() % count != 0 {
+            if !rest.len().is_multiple_of(count) {
                 return Err(Error);
             }
             return Ok(alloc::vec![rest.len() / count; count]);
