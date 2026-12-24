@@ -1294,7 +1294,9 @@ impl Parser {
                 } else {
                     Expr::Ident(String::from("undefined"))
                 };
-                if !self.at_punct(Punct::Semicolon)
+                // shortcut: `accessor x` (decorators proposal) stays two fields.
+                if !matches!(&key, PropKey::Ident(n) if n == "accessor")
+                    && !self.at_punct(Punct::Semicolon)
                     && !self.at_punct(Punct::RBrace)
                     && !self.peek().nl_before
                 {

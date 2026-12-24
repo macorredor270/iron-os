@@ -2054,6 +2054,46 @@ mod tests {
     }
 
     #[test]
+    fn geometry_follows_every_change_that_can_move_it() {
+        // Each step must give what a page that was never measured before gives.
+        let steps = [
+            "var d=document.createElement('div');d.textContent='x';window.d=d",
+            "d.style.height='50px';d.appendChild(document.createElement('p'))",
+            "a.before(d)",
+            "d.style.height='70px'",
+            "a.parentNode.insertBefore(document.createComment('c'),a)",
+            "d.firstChild.textContent='words'",
+            "d.remove()",
+            "d.style.height='9px';document.createRange().selectNodeContents(d)",
+            "s.textContent='#a{margin-top:30px}'",
+            "a.classList.add('tall')",
+        ];
+        let page = |upto: usize, measure: bool| {
+            let mut source = String::from(
+                "<body><style id=s></style><style>.tall{height:40px}</style><p id=a>a</p><p id=out></p><script>\
+                 var a=document.getElementById('a'),s=document.getElementById('s'),out=document.getElementById('out'),r=[];",
+            );
+            for step in &steps[..upto] {
+                source.push_str(step);
+                source.push(';');
+                if measure {
+                    source.push_str("a.getBoundingClientRect();");
+                }
+            }
+            source.push_str(
+                "var b=a.getBoundingClientRect();out.textContent=b.top+' '+b.height</script></body>",
+            );
+            let mut dom = iron_html::parse(&source).unwrap();
+            let report = run_inline(&mut dom, "iron://test", View::default());
+            assert_eq!(report.ran, 1, "{:?}", report.errors);
+            dom.text_content(element_with_id(&dom, "out"))
+        };
+        for upto in 1..=steps.len() {
+            assert_eq!(page(upto, true), page(upto, false), "step {upto}");
+        }
+    }
+
+    #[test]
     fn what_sites_probe_for_in_urls_attributes_and_storage() {
         let source = "<body><p id='a' data-z='1'></p><script>\
             var a=document.getElementById('a'),r='',p=new URL('http://a/?a=1&b=2&c=3').searchParams;\

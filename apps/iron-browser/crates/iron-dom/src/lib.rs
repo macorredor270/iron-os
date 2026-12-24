@@ -106,6 +106,8 @@ pub struct Document {
     pub quirks: bool,
     /// Counts changes, so what is derived from the tree knows when it is old.
     version: u64,
+    /// See [`Document::shown`].
+    shown: u64,
     /// By node, the shadow tree it belongs to and the one it hosts; 0 is the
     /// page. Only known once the shadow trees are in place.
     trees: Vec<(u32, u32)>,
@@ -129,6 +131,7 @@ impl Document {
             }],
             quirks: false,
             version: 0,
+            shown: 0,
             trees: Vec::new(),
         }
     }
@@ -162,6 +165,27 @@ impl Document {
         self.version
     }
 
+    /// Like [`Document::version`], but only of what styles and boxes can come
+    /// from: a change under the root to something other than a comment.
+    pub fn shown(&self) -> u64 {
+        self.shown
+    }
+
+    /// Records a change of `id` or of what it holds.
+    fn touched(&mut self, id: NodeId) {
+        self.version += 1;
+        if matches!(self.nodes[id.0].kind, NodeKind::Comment(_)) {
+            return;
+        }
+        let mut at = id;
+        while let Some(above) = self.nodes[at.0].parent {
+            at = above;
+        }
+        if at == Document::ROOT {
+            self.shown += 1;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -176,7 +200,7 @@ impl Document {
 
     /// Mutable access, for presentation rewrites (form controls, images).
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
-        self.version += 1;
+        self.touched(id);
         &mut self.nodes[id.0]
     }
 
@@ -197,7 +221,7 @@ impl Document {
 
     /// Appends a new node as the last child of `parent`.
     pub fn append(&mut self, parent: NodeId, kind: NodeKind) -> NodeId {
-        self.version += 1;
+        let comment = matches!(kind, NodeKind::Comment(_));
         let id = NodeId(self.nodes.len());
         self.nodes.push(Node {
             kind,
@@ -205,6 +229,7 @@ impl Document {
             children: Vec::new(),
         });
         self.nodes[parent.0].children.push(id);
+        self.touched(if comment { id } else { parent });
         let tree = self.tree(parent);
         if tree != 0 {
             self.set_tree(id, tree);
@@ -233,7 +258,7 @@ impl Document {
 
     /// Takes `child` out of the tree; it stays allocated.
     pub fn detach(&mut self, child: NodeId) {
-        self.version += 1;
+        self.touched(child);
         if let Some(previous) = self.nodes[child.0].parent.take() {
             self.nodes[previous.0]
                 .children
@@ -250,6 +275,7 @@ impl Document {
             .and_then(|before| children.iter().position(|&node| node == before))
             .unwrap_or(children.len());
         children.insert(at, child);
+        self.touched(child);
     }
 
     pub fn append_element(
@@ -270,7 +296,7 @@ impl Document {
 
     /// Adds attributes to an element (used for repeated `<html>`/`<body>` tags).
     pub fn add_attributes(&mut self, id: NodeId, attributes: Vec<Attribute>) {
-        self.version += 1;
+        self.touched(id);
         if let NodeKind::Element(e) = &mut self.nodes[id.0].kind {
             e.attributes.extend(attributes);
         }
@@ -278,7 +304,7 @@ impl Document {
 
     /// Appends text, merging with a preceding text sibling.
     pub fn append_text(&mut self, parent: NodeId, text: &str) -> NodeId {
-        self.version += 1;
+        self.touched(parent);
         if let Some(&last) = self.nodes[parent.0].children.last()
             && let NodeKind::Text(existing) = &mut self.nodes[last.0].kind
         {
@@ -414,5 +440,33 @@ mod tests {
             doc.dump(),
             "#document\n  <html>\n    <p class=\" a  b \">\n      #text \"Hola mundo\"\n      #comment \"x\"\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::*;
+
+    #[test]
+    fn only_what_the_page_shows_counts_as_a_change() {
+        let mut dom = Document::default();
+        let body = dom.append_element(Document::ROOT, "body", Vec::new());
+        let mut last = dom.shown();
+        let mut changed =
+            |dom: &Document| core::mem::replace(&mut last, dom.shown()) != dom.shown();
+        let loose = dom.create_detached(NodeKind::Text(String::from("a")));
+        let host = dom.create_detached(NodeKind::Text(String::from("b")));
+        dom.node_mut(loose);
+        dom.append(host, NodeKind::Text(String::from("c")));
+        dom.append(body, NodeKind::Comment(String::from("marker")));
+        assert!(!changed(&dom));
+        dom.insert(body, loose);
+        assert!(changed(&dom));
+        dom.node_mut(loose);
+        assert!(changed(&dom));
+        dom.detach(loose);
+        assert!(changed(&dom));
+        dom.detach(loose);
+        assert!(!changed(&dom));
     }
 }
