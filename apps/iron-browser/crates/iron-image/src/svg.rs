@@ -7,11 +7,13 @@
 //!
 //! Not supported: text, filters, masks, clipping paths, patterns, markers.
 
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use crate::math::{atan2, ceil, cos, floor, round, sin, sqrt};
-use crate::{Image, ImageError};
+use crate::{Image, ImageError, Vector};
 
 /// Largest side of a rendered SVG, in pixels.
 const MAX_SIDE: f64 = 2048.0;
@@ -1335,8 +1337,24 @@ pub fn render(data: &[u8], size: Option<(usize, usize)>) -> Result<Image, ImageE
 /// Like [`decode`], but a small drawing gets several pixels per pixel, so that
 /// it can be enlarged.
 pub fn sharp(data: &[u8]) -> Result<Image, ImageError> {
-    draw(data, None, true)
+    let full = draw(data, None, true)?;
+    let (w, h) = full.natural();
+    let longest = w.max(h);
+    if longest <= KEPT_SIDE {
+        return Ok(full);
+    }
+    let small = |n: usize| (n * KEPT_SIDE / longest).max(1);
+    let mut image = draw(data, Some((small(w), small(h))), false)?;
+    image.vector = Some(Rc::new(Vector {
+        source: data.to_vec(),
+        natural: (w, h),
+        last: RefCell::new(None),
+    }));
+    Ok(image)
 }
+
+/// The longest side a drawing is kept at.
+const KEPT_SIDE: usize = 512;
 
 fn draw(data: &[u8], size: Option<(usize, usize)>, dense: bool) -> Result<Image, ImageError> {
     let src = core::str::from_utf8(data).map_err(|_| ImageError::Corrupt)?;
@@ -1352,6 +1370,8 @@ fn draw(data: &[u8], size: Option<(usize, usize)>, dense: bool) -> Result<Image,
         (None, Some(h), None) => (300.0, h),
         (None, None, None) => (300.0, 150.0),
     };
+    // Without a `viewBox` a drawing asked for at another size is still scaled.
+    let vb = vb.or(size.map(|_| (0.0, 0.0, w, h)));
     let (w, h) = match size {
         Some((sw, sh)) => (sw as f64, sh as f64),
         None => (w, h),
@@ -1396,6 +1416,19 @@ pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_drawing_is_kept_small_and_drawn_again_when_shown_larger() {
+        let img =
+            sharp(br#"<svg width="2000" height="1000"><rect width="2000" height="1000"/></svg>"#)
+                .unwrap();
+        assert_eq!(
+            (img.width, img.height, img.natural()),
+            (512, 256, (2000, 1000))
+        );
+        let big = img.vector.unwrap().at(1000, 500).unwrap();
+        assert_eq!((big.width, big.get(999, 499)[3]), (1000, 255));
+    }
 
     fn px(img: &Image, x: usize, y: usize) -> [u8; 4] {
         img.get(x, y)

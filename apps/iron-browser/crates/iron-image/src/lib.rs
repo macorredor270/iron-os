@@ -17,7 +17,9 @@ mod vp8;
 mod vp8_tables;
 pub mod webp;
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 /// Largest image accepted (pixels): 4096 × 4096.
 pub const MAX_PIXELS: usize = 4096 * 4096;
@@ -40,11 +42,41 @@ pub struct Image {
     /// Pixels per pixel of its natural size: more than 1 for small drawings,
     /// which pages like to enlarge.
     pub density: usize,
+    /// A large drawing's source: it is kept small and drawn again when shown
+    /// larger.
+    pub vector: Option<Rc<Vector>>,
+}
+
+/// An SVG too large to keep drawn at its natural size.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Vector {
+    source: Vec<u8>,
+    natural: (usize, usize),
+    last: RefCell<Option<Rc<Image>>>,
+}
+
+impl Vector {
+    /// The drawing at `width`x`height` pixels, remembering the last one.
+    pub fn at(&self, width: usize, height: usize) -> Option<Rc<Image>> {
+        let mut last = self.last.borrow_mut();
+        if let Some(image) = last.as_ref()
+            && (image.width, image.height) == (width, height)
+        {
+            return Some(image.clone());
+        }
+        let size = Some((width, height));
+        let image = Rc::new(svg::render(&self.source, size).ok()?);
+        *last = Some(image.clone());
+        Some(image)
+    }
 }
 
 impl Image {
     /// Width and height in pixels of the page.
     pub fn natural(&self) -> (usize, usize) {
+        if let Some(v) = &self.vector {
+            return v.natural;
+        }
         let side = |n: usize| ((n + self.density / 2) / self.density).max(1);
         (side(self.width), side(self.height))
     }
@@ -55,6 +87,7 @@ impl Image {
             height,
             rgba: alloc::vec![0; width * height * 4],
             density: 1,
+            vector: None,
         }
     }
 
