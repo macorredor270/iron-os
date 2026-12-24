@@ -1016,8 +1016,11 @@
       scrollPage(block === 'end' ? b[1] + b[3] - view[1] : block === 'center' ? b[1] - (view[1] - b[3]) / 2 : b[1]);
     }
     checkVisibility() { return !!dom.rect.call(this) && dom.computed.call(this, 'visibility') === 'visible'; }
-    animate(frames, options) { fillForwards(this, frames, options); return new Animation(this, options); }
-    getAnimations() { return []; }
+    animate(frames, options) { return new Animation(this, frames, options); }
+    getAnimations() {
+      var self = this;
+      return Array.from(running).filter(function (a) { return a.$target === self; });
+    }
     setPointerCapture() {}
     releasePointerCapture() {}
     hasPointerCapture() { return false; }
@@ -1048,32 +1051,148 @@
       default: throw domError('SyntaxError', "'" + where + "' is not a position");
     }
   }
-  // shortcut: nothing moves; an animation is over as soon as it starts, and
-  // `fill` leaves its end state in the element's inline style.
-  function fillForwards(target, frames, options) {
-    var fill = options && options.fill;
-    if ((fill !== 'forwards' && fill !== 'both') || options.iterations === Infinity || !frames || !target.style) return;
-    var last = frames;
-    if (typeof frames.length === 'number') last = frames[frames.length - 1] || {};
-    Object.keys(last).forEach(function (key) {
-      if (key === 'offset' || key === 'easing' || key === 'composite') return;
-      var value = last[key];
-      if (Array.isArray(value)) value = value[value.length - 1];
-      target.style[key] = value;
+  // Animations follow the frame clock, and ask for frames only while one runs.
+  // shortcut: linear easing, and the frame is written to the element's inline
+  // style (restored at the end unless `fill` keeps it).
+  var running = new Set();
+  function keyframes(frames) {
+    if (!frames) return [];
+    if (typeof frames.length === 'number') return Array.from(frames).slice(0, 1024);
+    var out = [];
+    Object.keys(frames).slice(0, 64).forEach(function (key) {
+      var values = [].concat(frames[key]).slice(0, 1024);
+      values.forEach(function (value, i) {
+        var at = values.length < 2 ? 0 : Math.round(i * 1023 / (values.length - 1));
+        (out[at] || (out[at] = {}))[key] = value;
+      });
+    });
+    return out.filter(Boolean);
+  }
+  var NUMBERS = /-?(?:\d+\.?\d*|\.\d+)/g;
+  // Numbers move when both values have the same words around them.
+  function between(from, to, p) {
+    from = String(from); to = String(to);
+    var a = from.match(NUMBERS), b = to.match(NUMBERS), i = 0;
+    if (!a || !b || from.replace(NUMBERS, '#') !== to.replace(NUMBERS, '#')) return p < 0.5 ? from : to;
+    return to.replace(NUMBERS, function (n) {
+      var start = +a[i];
+      i += 1;
+      return String(Math.round((start + (n - start) * p) * 1000) / 1000);
     });
   }
   class Animation extends EventTarget {
-    constructor(target, options) {
+    constructor(target, frames, options) {
       super();
       var self = this;
-      this.effect = { target: target, getTiming: function () { return options || {}; } };
-      this.playState = 'finished'; this.currentTime = 0; this.playbackRate = 1;
+      var timing = typeof options === 'number' ? { duration: options } : options || {};
+      this.$target = target; this.$frames = keyframes(frames);
+      this.$duration = Math.max(0, +timing.duration || 0);
+      this.$delay = +timing.delay || 0;
+      this.$iterations = timing.iterations === undefined ? 1 : Math.max(0, +timing.iterations || 0);
+      this.$direction = timing.direction || 'normal';
+      this.$fill = timing.fill || 'none';
+      this.$saved = {};
+      this.$last = null; this.$tick = null;
+      this.id = timing.id || '';
+      this.effect = { target: target, getTiming: function () { return timing; } };
+      this.currentTime = 0; this.playbackRate = 1;
       this.onfinish = this.oncancel = null;
       this.ready = Promise.resolve(this);
-      this.finished = Promise.resolve(this);
-      later(function () { dispatch(self, new Event('finish')); });
+      this.$promise();
+      this.play();
     }
-    play() {} pause() {} finish() {} cancel() {} reverse() {} commitStyles() {} persist() {} updatePlaybackRate() {}
+    $promise() {
+      var self = this;
+      this.finished = new Promise(function (resolve, reject) { self.$resolve = resolve; self.$reject = reject; });
+      // A cancel nobody listens for is not the page's error.
+      this.finished.catch(function () {});
+    }
+    $end() { return this.$delay + (this.$duration * this.$iterations || 0); }
+    $write(key, value) {
+      var style = this.$target.style;
+      if (!(key in this.$saved)) this.$saved[key] = style[key];
+      style[key] = value;
+    }
+    $restore() {
+      for (var key in this.$saved) this.$target.style[key] = this.$saved[key];
+      this.$saved = {};
+    }
+    $apply(time) {
+      var frames = this.$frames, active = time - this.$delay;
+      if (!this.$target.style || !frames.length) return;
+      if (active < 0 && this.$fill !== 'backwards' && this.$fill !== 'both') return this.$restore();
+      var whole = this.$duration ? Math.max(0, active) / this.$duration : this.$iterations;
+      var done = whole >= this.$iterations;
+      if (done) whole = this.$iterations;
+      var round = Math.floor(whole), p = whole - round;
+      if (done && p === 0 && whole > 0) { round -= 1; p = 1; }
+      var back = this.$direction === 'reverse' || (this.$direction === 'alternate' && round % 2 === 1) ||
+        (this.$direction === 'alternate-reverse' && round % 2 === 0);
+      if (back) p = 1 - p;
+      var n = frames.length;
+      function offset(i) { var o = frames[i].offset; return o === undefined || o === null ? (n < 2 ? 1 : i / (n - 1)) : +o; }
+      var i = 0;
+      while (i < n - 2 && p >= offset(i + 1)) i += 1;
+      var a = frames[i], b = frames[Math.min(i + 1, n - 1)];
+      var span = offset(Math.min(i + 1, n - 1)) - offset(i);
+      var local = span > 0 ? Math.min(1, Math.max(0, (p - offset(i)) / span)) : 1;
+      for (var key in b) {
+        if (key === 'offset' || key === 'easing' || key === 'composite') continue;
+        this.$write(key, key in a ? between(a[key], b[key], local) : b[key]);
+      }
+    }
+    $schedule() {
+      var self = this;
+      if (this.$tick !== null) return;
+      this.$tick = w.requestAnimationFrame(function (now) {
+        self.$tick = null;
+        if (self.$state !== 'running') return;
+        if (self.$last !== null) self.currentTime += (now - self.$last) * self.playbackRate;
+        self.$last = now;
+        var end = self.$end();
+        var over = self.playbackRate < 0 ? self.currentTime <= 0 : self.currentTime >= end;
+        if (over || !self.$target.isConnected) return self.finish();
+        self.$apply(self.currentTime);
+        self.$schedule();
+      });
+    }
+    get playState() { return this.$state; }
+    play() {
+      if (this.$state === 'running') return;
+      if (this.$state === 'finished') { this.currentTime = 0; this.$promise(); }
+      this.$state = 'running'; this.$last = null;
+      running.add(this);
+      this.$apply(this.currentTime);
+      this.$schedule();
+    }
+    pause() { this.$state = 'paused'; this.$apply(this.currentTime); }
+    finish() {
+      if (this.$state === 'finished') return;
+      var self = this, end = this.$end();
+      if (end === Infinity) throw domError('InvalidStateError', 'an endless animation cannot be finished');
+      this.$state = 'finished';
+      this.currentTime = this.playbackRate < 0 ? 0 : end;
+      if (this.$fill === 'forwards' || this.$fill === 'both') this.$apply(this.currentTime);
+      else { this.$restore(); running.delete(this); }
+      this.$resolve(this);
+      later(function () { var e = new Event('finish'); dispatch(self, e); });
+    }
+    cancel() {
+      var self = this;
+      if (this.$state === 'idle') return;
+      this.$restore();
+      running.delete(this);
+      if (this.$state !== 'finished') {
+        this.$reject(domError('AbortError', 'the animation was cancelled'));
+        later(function () { dispatch(self, new Event('cancel')); });
+      }
+      this.$state = 'idle'; this.currentTime = 0;
+      this.$promise();
+    }
+    reverse() { this.playbackRate = -this.playbackRate; this.play(); }
+    updatePlaybackRate(rate) { this.playbackRate = +rate; }
+    commitStyles() { this.$apply(this.currentTime); this.$saved = {}; }
+    persist() {}
   }
 
   // ---- `on…` handlers and shared members ----
@@ -1399,7 +1518,7 @@
     get styleSheets() { return sheetsIn(this); }
     elementFromPoint(x, y) { return document.elementFromPoint(x, y); }
     getSelection() { return selection; }
-    getAnimations() { return []; }
+    getAnimations() { return Array.from(running); }
     $up(event) { return event.composed ? this.host : null; }
   }
   Object.defineProperty(ShadowRoot.prototype, '$opaque', { value: true });
@@ -2903,7 +3022,7 @@
     queryCommandEnabled() { return false; }
     exitFullscreen() { return Promise.reject(new TypeError('not in full screen')); }
     exitPointerLock() {}
-    getAnimations() { return []; }
+    getAnimations() { return Array.from(running); }
     open() { return this; }
     close() {}
     // Written after the running script, or at the end of the page.

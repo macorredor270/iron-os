@@ -931,6 +931,28 @@
     return { text: String(body), type: 'text/plain;charset=UTF-8' };
   }
   var boundaries = 0;
+  function multipart(bytes, boundary) {
+    // One code unit a byte, to search; names and values are decoded after.
+    var text = '';
+    for (var i = 0; i < bytes.length; i += 8192) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    var mark = '--' + boundary, form = new FormData(), at = text.indexOf(mark);
+    function utf8(s) { return new TextDecoder().decode(Uint8Array.from(s, function (c) { return c.charCodeAt(0); })); }
+    while (at >= 0 && text.substr(at + mark.length, 2) !== '--') {
+      var head = at + mark.length + 2, body = text.indexOf('\r\n\r\n', head);
+      var end = body < 0 ? -1 : text.indexOf('\r\n' + mark, body + 4);
+      if (end < 0) throw new TypeError('malformed multipart body');
+      var headers = utf8(text.slice(head, body));
+      var name = /\bname="([^"]*)"/i.exec(headers), file = /\bfilename="([^"]*)"/i.exec(headers);
+      var kind = /^content-type:\s*(.*)$/im.exec(headers);
+      if (!name) throw new TypeError('malformed multipart body');
+      if (file) {
+        form.append(name[1], new File([bytes.slice(body + 4, end)], file[1], { type: kind ? kind[1].trim() : 'text/plain' }));
+      } else form.append(name[1], utf8(text.slice(body + 4, end)));
+      at = end + 2;
+    }
+    if (at < 0) throw new TypeError('malformed multipart body');
+    return form;
+  }
 
   class Body {
     _init(text, stream) { this._body = text; this._stream = stream || null; this._used = false; }
@@ -956,6 +978,8 @@
     }
     formData() {
       var type = this.headers.get('content-type') || '';
+      var boundary = /^multipart\/form-data\s*;.*boundary="?([^";]+)/i.exec(type);
+      if (boundary) return this.bytes().then(function (b) { return multipart(b, boundary[1]); });
       return this.text().then(function (t) {
         if (type.indexOf('application/x-www-form-urlencoded') < 0) throw new TypeError('not a form body');
         var form = new FormData();
