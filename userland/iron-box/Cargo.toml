@@ -21,6 +21,9 @@ path = "src/shell.rs"
 test = false
 bench = false
 
+[profile.dev]
+panic = "abort"
+
 [profile.release]
 panic = "abort"
 opt-level = "z"
