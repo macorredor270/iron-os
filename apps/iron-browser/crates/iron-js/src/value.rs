@@ -1132,6 +1132,12 @@ impl Heap {
             Some(attr) if !attr.configurable || self.is_frozen_array(id) => return false,
             Some(_) => {}
         }
+        // The elements of a typed array cannot be deleted.
+        if let Some(Object::Typed(view)) = self.get(id)
+            && array_index(key).is_some_and(|index| index < view.len)
+        {
+            return false;
+        }
         if let Some(Object::Array(elements)) = self.get_mut(id)
             && let Some(index) = array_index(key)
             && let Some(slot) = elements.get_mut(index)
