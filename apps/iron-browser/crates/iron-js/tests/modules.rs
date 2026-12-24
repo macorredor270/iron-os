@@ -496,3 +496,24 @@ fn strict_code_creates_no_global_by_writing() {
         "'use strict'; var a; a = 1; a = a + 1; globalThis.b = 1; b = 2; if (b !== 2) throw 0";
     Engine::new(Limits::default()).eval(fine).unwrap();
 }
+
+#[test]
+fn statement_positions_and_strict_literals_are_early_errors() {
+    for source in [
+        "if (1) class A {}",
+        "label: let x = 1",
+        "with (o) function f() {}",
+        "'use strict'; with ({}) {}",
+        "'use strict'; 010",
+        "'use strict'; '\\1'",
+        "`\\x1`",
+        "0_1",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+    let fine = "'use strict'; '\\u0041\\0'; `\\u{41}\\x41`; if (0) {} l: for (;0;) ;";
+    Engine::new(Limits::default()).eval(fine).unwrap();
+}
