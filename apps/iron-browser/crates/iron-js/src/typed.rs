@@ -249,6 +249,7 @@ pub(crate) fn bound(
     if number.is_nan() {
         return Ok(0);
     }
+    let number = crate::math::trunc(number);
     let number = if number < 0.0 {
         (len as f64 + number).max(0.0)
     } else {
@@ -794,7 +795,7 @@ fn species(e: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> {
     let constructor = e.read(this, "constructor")?;
     let chosen = match constructor {
         Value::Undefined => return Ok(None),
-        Value::Object(_) => e.read(&constructor, "@@species")?,
+        _ if e.is_object(&constructor) => e.read(&constructor, "@@species")?,
         _ => return Err(type_error("constructor is not an object")),
     };
     let own = KINDS.iter().find(|known| known.0 == kind);
@@ -1147,6 +1148,10 @@ fn shared<const M: usize>(e: &mut Engine, this: Value, args: &[Value]) -> Result
         && let Some(Object::Native { function, .. }) = e.heap().get(id)
     {
         let function = *function;
+        // Its first `length_of` answers with the length the array really has.
+        if let Value::Object(own) = this {
+            e.typed_this = Some(own);
+        }
         return function(e, this, args);
     }
     Err(type_error("missing array method"))

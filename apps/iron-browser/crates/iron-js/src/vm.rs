@@ -371,6 +371,8 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
+    /// The typed array an array method was just called on for.
+    pub(crate) typed_this: Option<ObjId>,
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
@@ -456,6 +458,7 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
+            typed_this: None,
             logs: Vec::new(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
@@ -2977,7 +2980,22 @@ impl Engine {
         else {
             return Err(type_error("not a function"));
         };
-        let (proto, parent, home) = (proto.clone(), env.clone(), *home);
+        let (mut proto, parent, home) = (proto.clone(), env.clone(), *home);
+        if let Some(lazy) = &proto.lazy {
+            let full = match lazy.compiled.get() {
+                Some(full) => full.clone(),
+                None => {
+                    let stack = self.stack_base();
+                    let full = crate::compiler::Compiler::compile_deferred(&proto, lazy, stack)
+                        .map_err(Unwind::Error)?;
+                    lazy.compiled.get_or_init(|| Rc::new(full)).clone()
+                }
+            };
+            if let Some(Object::Function { proto, .. }) = self.heap.get_mut(id) {
+                *proto = full.clone();
+            }
+            proto = full;
+        }
         let chunk = proto.chunk.clone();
         self.charge(CALL_COST)?;
         let mut frame = match self.spare.pop() {

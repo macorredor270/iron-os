@@ -121,7 +121,7 @@ fn is(_: &mut Engine, _: Value, args: &[Value]) -> Res {
 fn from_entries(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     let id = engine.heap_mut().alloc_plain();
     engine.each_value(&argument(args, 0), |engine, pair| {
-        if !matches!(pair, Value::Object(_)) {
+        if !engine.is_object(&pair) {
             return fail("TypeError: Iterator value is not an entry object");
         }
         let key = engine.read(&pair, "0")?;

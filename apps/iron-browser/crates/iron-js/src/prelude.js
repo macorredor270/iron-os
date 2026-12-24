@@ -339,7 +339,8 @@
 
   // ------------------------------------------------------------ bytes, texts
   lazily(5, [[Uint8Array, ['fromBase64', 'fromHex']],
-    [Uint8Array.prototype, ['toBase64', 'toHex']], [RegExp, ['escape']]], {});
+    [Uint8Array.prototype, ['toBase64', 'toHex', 'setFromBase64', 'setFromHex']],
+    [RegExp, ['escape']]], {});
 
   // ----------------------------------------------------------------- regexps
   // The protocol methods are loaded on first use; the native ones they fall
