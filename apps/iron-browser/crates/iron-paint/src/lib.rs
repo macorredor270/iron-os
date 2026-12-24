@@ -287,14 +287,18 @@ fn gradient_at(g: &Gradient, rect: Rect, x: f32, y: f32) -> Color {
 
 fn mix(a: (Color, i32), b: (Color, i32), at: i32) -> Color {
     let span = i64::from(b.1 - a.1).max(1);
+    let t = i64::from(at - a.1);
+    // Premultiplied: a transparent stop lends no colour to the blend.
+    let (wa, wb) = (i64::from(a.0.a) * (span - t), i64::from(b.0.a) * t);
     let channel = |x: u8, y: u8| {
-        (i64::from(x) + (i64::from(y) - i64::from(x)) * i64::from(at - a.1) / span) as u8
+        let sum = i64::from(x) * wa + i64::from(y) * wb;
+        (sum / (wa + wb).max(1)) as u8
     };
     Color {
         r: channel(a.0.r, b.0.r),
         g: channel(a.0.g, b.0.g),
         b: channel(a.0.b, b.0.b),
-        a: channel(a.0.a, b.0.a),
+        a: ((wa + wb) / span) as u8,
     }
 }
 
@@ -1254,6 +1258,24 @@ mod tests {
     use super::*;
 
     const RED: Color = Color::rgb(255, 0, 0);
+
+    #[test]
+    fn a_fade_to_transparent_keeps_its_colour() {
+        let white = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        let clear = Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        };
+        let half = mix((white, 0), (clear, 100), 50);
+        assert_eq!((half.r, half.a), (255, 127));
+    }
 
     #[test]
     fn gradients_follow_their_direction() {
