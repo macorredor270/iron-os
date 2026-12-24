@@ -48,6 +48,7 @@ pub(crate) fn parse_lazy(
     strict: bool,
     stack: usize,
 ) -> Result<Function, JsError> {
+    // The lexer stops where the function does; spans stay those of `source`.
     let mut parser = Parser::over(source.clone(), span.start..span.end)?;
     parser.stack = stack;
     parser.strict = strict;
@@ -176,9 +177,7 @@ impl Parser {
         Parser::over(Rc::from(src), 0..src.len())
     }
 
-    /// A parser for `source` from byte `start` on; it is shared, not copied.
-    /// Reads `span` of `source`: the lexer stops where it ends, and spans stay
-    /// those of `source`, which is shared, not copied.
+    /// A parser for the bytes `span` of `source`; it is shared, not copied.
     fn over(source: Rc<str>, span: Range<usize>) -> Result<Parser, JsError> {
         let upto = &source[..span.end];
         let tokens = crate::lexer::Lexer::starting_at(upto, span.start).tokenize_all()?;

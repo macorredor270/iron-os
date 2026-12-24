@@ -397,6 +397,16 @@ impl Reader<'_> {
                     if body.starts_with(['+', '-']) && crate::zone::parse_offset(body).is_none() {
                         return None;
                     }
+                    // A name is words split by `/`; none starts with a digit.
+                    let name = body.split('/').all(|part| {
+                        part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '.' || c == '_')
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+                    });
+                    if !name && !body.starts_with(['+', '-']) {
+                        return None;
+                    }
                     out.zone = Some(body.to_string());
                 }
                 None => return None,
