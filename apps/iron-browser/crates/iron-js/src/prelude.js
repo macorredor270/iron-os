@@ -20,13 +20,19 @@
   // Parts in `prelude/` that are compiled when one of their names is used.
   var section = global['@@section'], compile = eval, loaded = [];
   delete global['@@section'];
+  // Only what is still there: a name the page deleted stays deleted.
+  function fill(target, members) {
+    Object.keys(members).forEach(function (name) {
+      if (Object.hasOwn(target, name)) add(target, { [name]: members[name] });
+    });
+  }
   function lazily(index, places, extra) {
     function load() {
       if (loaded[index]) return false;
       loaded[index] = true;
       // Helpers are looked up here: some are declared further down.
       compile(section(index))(Object.assign(
-        { add, object, callable, record, step, close }, extra));
+        { add: fill, object, callable, record, step, close }, extra));
       return true;
     }
     places.forEach(function (place) {
