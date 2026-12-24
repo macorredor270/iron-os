@@ -149,3 +149,16 @@ fn species_stack_and_typed_keys() {
     );
     assert_eq!(out, "true,true,true,4,01,false,true,true");
 }
+
+#[test]
+fn holes_and_redefined_species() {
+    let out = text(
+        "var a = [1, , 3], seen = [];
+         a.forEach((x, i) => { seen.push(i + ':' + x); if (i == 0) Array.prototype[1] = 9 });
+         delete Array.prototype[1];
+         function B(n) { return { made: n } }
+         Object.defineProperty(Array, Symbol.species, { configurable: true, get: () => B });
+         [seen.join(), [1, 2].map(x => x).made, [5].indexOf(5)].join()",
+    );
+    assert_eq!(out, "0:1,1:9,2:3,2,0");
+}

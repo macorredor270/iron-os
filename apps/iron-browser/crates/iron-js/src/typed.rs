@@ -967,23 +967,31 @@ pub(crate) fn set_element(
     value: &Value,
     receiver: &Value,
 ) -> Result<Option<bool>, JsError> {
-    if !canonical(e, key)? {
+    if !matches!(
+        key.as_bytes().first(),
+        Some(b'0'..=b'9' | b'-' | b'I' | b'N')
+    ) {
         return Ok(None);
     }
-    let mut found = None;
-    for owner in e.heap().chain(id) {
-        match e.heap().get(owner) {
-            Some(Object::Typed(view)) if view.kind != Kind::View => {
-                found = Some((owner, view.kind));
-                break;
-            }
-            _ if e.heap().find(owner, key).is_some_and(|(at, _)| at == owner) => break,
-            _ => {}
-        }
-    }
+    // Most objects have no typed array in their chain: that is looked at first.
+    let found = e
+        .heap()
+        .chain(id)
+        .find_map(|owner| match e.heap().get(owner) {
+            Some(Object::Typed(view)) if view.kind != Kind::View => Some((owner, view.kind)),
+            _ => None,
+        });
     let Some((owner, kind)) = found else {
         return Ok(None);
     };
+    if crate::value::array_index(key).is_none() && !canonical(e, key)? {
+        return Ok(None);
+    }
+    // An object before the typed array may have the key for itself.
+    let shadowed = e.heap().find(id, key).is_some_and(|(at, _)| at != owner);
+    if shadowed {
+        return Ok(None);
+    }
     let index = crate::value::array_index(key);
     let inside = |e: &Engine| {
         let view = attached_view(e, &Value::Object(owner)).ok()?;

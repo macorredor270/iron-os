@@ -84,7 +84,12 @@ fn item(engine: &mut Engine, this: &Value, index: usize) -> Res {
 
 /// Whether there is no element at `index`, here or up the prototypes: what
 /// most methods skip.
-fn is_hole(engine: &mut Engine, this: &Value, index: usize) -> Result<bool, JsError> {
+fn is_hole(
+    engine: &mut Engine,
+    this: &Value,
+    index: usize,
+    bare: &mut Option<bool>,
+) -> Result<bool, JsError> {
     let Value::Object(id) = this else {
         return Ok(false);
     };
@@ -97,6 +102,14 @@ fn is_hole(engine: &mut Engine, this: &Value, index: usize) -> Result<bool, JsEr
     {
         return Ok(false);
     }
+    // A hole of an array with nothing else needs no lookup of its own.
+    if let Some(Object::Array(items)) = engine.heap().get(*id)
+        && index < items.len()
+        && !engine.heap().has_extras(*id)
+        && *bare.get_or_insert_with(|| engine.heap().bare_prototypes(*id))
+    {
+        return Ok(true);
+    }
     match engine.has(*id, &format!("{index}")) {
         Ok(found) => Ok(!found),
         Err(unwind) => Err(engine.js_error(unwind)),
@@ -105,7 +118,21 @@ fn is_hole(engine: &mut Engine, this: &Value, index: usize) -> Result<bool, JsEr
 
 /// ArraySpeciesCreate: what to build instead of a plain array, if the page asked.
 fn species(engine: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> {
-    if !matches!(this, Value::Object(id) if engine.heap().is_array_or_proxy(*id)) {
+    let &Value::Object(id) = this else {
+        return Ok(None);
+    };
+    let (array, getter) = engine.array_species;
+    let heap = engine.heap();
+    if !heap.is_array_or_proxy(id) {
+        return Ok(None);
+    }
+    // Nothing touched: no own `constructor`, and the two built-in properties.
+    if heap.is_array(id)
+        && !heap.has_extras(id)
+        && heap.prototype(id) == Some(Proto::Array.id())
+        && heap.get_property(Proto::Array.id(), "constructor") == Value::Object(array)
+        && heap.getter(array, "@@species") == Some(Value::Object(getter))
+    {
         return Ok(None);
     }
     let mut chosen = engine.read(this, "constructor")?;
@@ -115,7 +142,7 @@ fn species(engine: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> 
             return Ok(None);
         }
     }
-    let plain = chosen == Value::Undefined || chosen == engine.global_value("Array");
+    let plain = chosen == Value::Undefined || chosen == Value::Object(array);
     Ok((!plain).then_some(chosen))
 }
 
@@ -231,12 +258,15 @@ fn walk(
     let function = callback(engine, args)?;
     let receiver = argument(args, 1);
     let length = length_of(engine, this)?;
+    let mut bare = None;
     for count in 0..length {
         let index = if backwards { length - 1 - count } else { count };
-        if !holes && is_hole(engine, this, index)? {
+        if !holes && is_hole(engine, this, index, &mut bare)? {
             continue;
         }
         let value = item(engine, this, index)?;
+        // The callback may give a prototype an index.
+        bare = None;
         let result = engine.call_function(
             function.clone(),
             receiver.clone(),
@@ -616,6 +646,7 @@ fn find<const LAST: bool, const INDEX: bool>(
 fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let function = callback(engine, args)?;
     let length = length_of(engine, &this)?;
+    let mut bare = None;
     let place = |count: usize| if RIGHT { length - 1 - count } else { count };
     let mut order = (0..length).map(place);
     let mut total = match args.get(1) {
@@ -624,16 +655,17 @@ fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -
             let Some(index) = order.next() else {
                 return fail("TypeError: Reduce of empty array with no initial value");
             };
-            if !is_hole(engine, &this, index)? {
+            if !is_hole(engine, &this, index, &mut bare)? {
                 break item(engine, &this, index)?;
             }
         },
     };
     for index in order {
-        if is_hole(engine, &this, index)? {
+        if is_hole(engine, &this, index, &mut bare)? {
             continue;
         }
         let value = item(engine, &this, index)?;
+        bare = None;
         total = engine.call_function(
             function.clone(),
             Value::Undefined,
@@ -647,8 +679,11 @@ fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let length = length_of(engine, &this)?;
     let start = position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
+    let mut bare = None;
     for index in start..length {
-        if !is_hole(engine, &this, index)? && strict_equals(&item(engine, &this, index)?, &needle) {
+        if !is_hole(engine, &this, index, &mut bare)?
+            && strict_equals(&item(engine, &this, index)?, &needle)
+        {
             return Ok(Value::Number(index as f64));
         }
     }
@@ -668,8 +703,11 @@ fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     };
     let end = end.clamp(0.0, length as f64) as usize;
     let needle = argument(args, 0);
+    let mut bare = None;
     for index in (0..end).rev() {
-        if !is_hole(engine, &this, index)? && strict_equals(&item(engine, &this, index)?, &needle) {
+        if !is_hole(engine, &this, index, &mut bare)?
+            && strict_equals(&item(engine, &this, index)?, &needle)
+        {
             return Ok(Value::Number(index as f64));
         }
     }
@@ -865,6 +903,14 @@ pub(crate) fn install(engine: &mut Engine) {
         .heap_mut()
         .set_hidden_property(id, "@@iterator", values);
     crate::collections::species(engine, "Array");
+    if let Value::Object(array) = engine.global_value("Array")
+        && let Some(Value::Object(getter)) = engine.heap().getter(array, "@@species")
+    {
+        engine.array_species = (array, getter);
+        // Pinned, so their ids are never given to anything else.
+        engine.pin(Value::Object(array));
+        engine.pin(Value::Object(getter));
+    }
 }
 
 const METHODS: &[(&str, NativeFn)] = &[

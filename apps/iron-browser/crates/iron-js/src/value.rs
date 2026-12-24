@@ -1657,6 +1657,26 @@ impl Heap {
         self.extras.contains_key(&id)
     }
 
+    /// Whether no prototype of `id` has an index property: a hole is then absent.
+    pub(crate) fn bare_prototypes(&self, id: ObjId) -> bool {
+        self.chain(id).skip(1).all(|owner| {
+            let (elements, named) = match self.get(owner) {
+                Some(Object::Array(elements)) => (elements.len(), self.extras.get(&owner)),
+                Some(Object::Plain(plain)) if self.primitive_of(owner).is_none() => {
+                    (0, Some(plain))
+                }
+                _ => return false,
+            };
+            elements == 0
+                && named.is_none_or(|object| {
+                    object
+                        .props
+                        .iter()
+                        .all(|(key, _, _)| array_index(key).is_none())
+                })
+        })
+    }
+
     pub fn getter(&self, id: ObjId, key: &str) -> Option<Value> {
         self.fields(id)?.getter(key)
     }
