@@ -2234,19 +2234,36 @@ impl Engine {
                 }
                 return Err(Unwind::Throw(thrown));
             }
-            Op::IterTake(count) => {
+            Op::DestructureOpen => {
                 let source = frame.pop();
-                let iterator = self.make_iter(&source)?;
-                let mut items = Vec::new();
-                while items.len() < count as usize {
-                    match self.iterator_next(iterator)? {
-                        Some(value) => items.push(value),
-                        None => break,
+                let steps = self.destructure_open(source)?;
+                frame.push(steps);
+            }
+            Op::IterStep(at) => {
+                let Value::Object(steps) = frame.pop() else {
+                    return Err(broken("no iterator"));
+                };
+                let value = match self.heap.get(steps) {
+                    Some(Object::Array(elements)) => elements.get(at as usize).map(Value::filled),
+                    _ => self.iterator_step(steps)?,
+                };
+                frame.push(value.unwrap_or(Value::Undefined));
+            }
+            Op::IterRest(at) => {
+                let Value::Object(steps) = frame.pop() else {
+                    return Err(broken("no iterator"));
+                };
+                let items = match self.heap.array_elements(steps) {
+                    Some(mut elements) => elements.split_off(elements.len().min(at as usize)),
+                    None => {
+                        let mut items = Vec::new();
+                        while let Some(value) = self.iterator_step(steps)? {
+                            self.count()?;
+                            items.push(value);
+                        }
+                        items
                     }
-                }
-                if items.len() == count as usize {
-                    self.iterator_close(iterator)?;
-                }
+                };
                 frame.push(Value::Object(self.heap.alloc_array(items)));
             }
 
@@ -3826,9 +3843,7 @@ impl Engine {
         }
         if let Value::Object(id) = source
             && matches!(self.heap.get(*id), Some(Object::Array(_)))
-            && (self.heap.prototype(*id) == Some(Proto::Array.id()) || self.heap.is_arguments(*id))
-            && self.iterates_as_built()
-            && self.keeps_iterator(*id)
+            && self.is_plain_list(*id)
         {
             let state = IterState::Array(*id, 0);
             return Ok(self.heap.alloc(Object::Iterator(state)));
@@ -3942,6 +3957,40 @@ impl Engine {
             *state = IterState::Done;
         }
         Ok(next)
+    }
+
+    /// `iterator_next`, and a `next` that throws is not followed by `return`.
+    fn iterator_step(&mut self, id: ObjId) -> Result<Option<Value>, Unwind> {
+        let next = self.iterator_next(id);
+        if next.is_err() {
+            self.finish_iterator(id);
+        }
+        next
+    }
+
+    fn destructure_open(&mut self, source: Value) -> Result<Value, Unwind> {
+        let lists = Proto::ListIterator.id();
+        if self.heap.get_property(lists, "next") != self.heap.get_property(lists, "$!next") {
+            // A page's own `next` is called, for arrays and all.
+            let iterator = self.open_iterator(&source)?;
+            let next = self.get_property(&iterator, "next")?;
+            let state = IterState::Object(iterator, next);
+            return Ok(Value::Object(self.heap.alloc(Object::Iterator(state))));
+        }
+        if let Value::Object(id) = source
+            && matches!(self.heap.get(id), Some(Object::Array(_)))
+            && self.is_plain_list(id)
+        {
+            return Ok(source);
+        }
+        Ok(Value::Object(self.make_iter(&source)?))
+    }
+
+    /// Whether an array is iterated by the built-in, unchanged.
+    fn is_plain_list(&self, id: ObjId) -> bool {
+        (self.heap.prototype(id) == Some(Proto::Array.id()) || self.heap.is_arguments(id))
+            && self.iterates_as_built()
+            && self.keeps_iterator(id)
     }
 
     /// Tells an iteration that nobody will ask for more.
@@ -4549,6 +4598,9 @@ fn install_core(engine: &mut Engine) {
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
     }
+    let lists = Proto::ListIterator.id();
+    let next = engine.heap.get_property(lists, "next");
+    engine.heap.set_hidden_property(lists, "$!next", next);
     for (proto, tag) in [
         (Proto::Generator, "Generator"),
         (Proto::AsyncGenerator, "AsyncGenerator"),

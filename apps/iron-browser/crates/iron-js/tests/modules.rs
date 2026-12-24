@@ -425,3 +425,24 @@ fn a_loop_body_is_no_declaration() {
     let asi = "while (0) let\nx = 1";
     assert!(Engine::new(Limits::default()).eval(asi).is_ok());
 }
+
+#[test]
+fn array_patterns_step_and_close() {
+    let mut engine = Engine::new(Limits::default());
+    let source = r#"
+        let log = '', it = { [Symbol.iterator]() { return this },
+            next() { log += 'n'; return { value: 1, done: false } },
+            return() { log += 'r'; return {} } };
+        const o = {};
+        [o[(log += 'k', 'a')], , ...[]] = [1, 2];
+        const [x, y] = it;
+        try { const [z = (() => { throw 1 })()] = { [Symbol.iterator]: () => ({
+            next: () => ({ done: false }), return: () => (log += 't', {}) }) }; } catch {}
+        function* g() { const [a = yield] = { [Symbol.iterator]: () => ({
+            next: () => ({ done: false }), return: () => (log += 'g', {}) }) }; }
+        const paused = g(); paused.next(); paused.return();
+        const [first, ...others] = [1, 2, 3];
+        if (log !== 'knnrtg' || o.a !== 1 || first + others.length !== 3) throw new Error(log);
+    "#;
+    engine.eval(source).unwrap();
+}

@@ -142,8 +142,13 @@ pub enum Op {
     /// Name the function on top after the computed key below it, with a prefix
     /// from [`PREFIXES`] (an index, so that an instruction stays small).
     NameFunction(u8),
-    /// `[iterable] -> [array]`: at most `n` items, for `[a, b] = …`.
-    IterTake(u16),
+    /// What an array pattern steps: the array itself while nothing can tell,
+    /// else an iterator.
+    DestructureOpen,
+    /// Pops that and pushes element `n`, or the next value.
+    IterStep(u32),
+    /// The same for a rest element: an array of everything from `n` on.
+    IterRest(u32),
     // ---- fused sequences, see `Chunk::fuse`. Each replaces only the first
     // instruction of its sequence and leaves the rest in place, so jumps into
     // it still work and a value that is not a number takes the plain path.

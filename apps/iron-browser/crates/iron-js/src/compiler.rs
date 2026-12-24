@@ -1589,22 +1589,104 @@ impl Compiler {
 
     // --------------------------------------------------------------- patterns
 
-    /// An array with the items a pattern takes from the iterable in `source`:
-    /// all of them when it ends in a rest element.
-    fn items(&mut self, source: u16, count: usize, rest: bool) -> u16 {
-        let list = self.temporary();
-        if rest {
-            self.chunk.push(Op::NewArray);
-        }
+    /// Starts stepping `source` for an array pattern. `guarded` when what is
+    /// done with an element may throw or pause with the iterator still open:
+    /// the pattern is then a `try` whose `finally` closes it.
+    fn open_pattern(&mut self, source: u16, guarded: bool) -> (u16, Option<(usize, usize)>) {
+        let steps = self.temporary();
         self.chunk.push(Op::GetLocal(source));
-        self.chunk.push(if rest {
-            Op::ArrayPushSpread
-        } else {
-            Op::IterTake(count as u16)
-        });
-        self.chunk.push(Op::SetLocal(list));
+        self.chunk.push(Op::DestructureOpen);
+        self.chunk.push(Op::SetLocal(steps));
         self.chunk.push(Op::Pop);
-        list
+        let guard = guarded.then(|| {
+            self.handler_depth += 2;
+            let finally = self.chunk.push(Op::PushFinally(0));
+            (finally, self.chunk.push(Op::PushHandler(0)))
+        });
+        (steps, guard)
+    }
+
+    /// Element `index` of an array pattern, or its rest, in a temporary.
+    fn step_pattern(&mut self, steps: u16, index: usize, rest: bool) -> u16 {
+        let slot = self.temporary();
+        self.chunk.push(Op::GetLocal(steps));
+        self.chunk.push(if rest {
+            Op::IterRest(index as u32)
+        } else {
+            Op::IterStep(index as u32)
+        });
+        self.chunk.push(Op::SetLocal(slot));
+        self.chunk.push(Op::Pop);
+        slot
+    }
+
+    fn close_pattern(&mut self, (steps, guard): (u16, Option<(usize, usize)>)) {
+        let Some((finally, catch)) = guard else {
+            self.chunk.push(Op::IterClose(0, steps));
+            return;
+        };
+        self.handler_depth -= 2;
+        self.chunk.push(Op::PopHandler);
+        let over = self.chunk.emit_jump(Op::Jump(0));
+        // A throw closes here, where an error from closing is dropped.
+        let target = self.chunk.len() as u32;
+        if let Op::PushHandler(operand) = &mut self.chunk.code[catch] {
+            *operand = target;
+        }
+        self.chunk.push(Op::IterAbort(steps));
+        self.chunk.patch_jump(over);
+        let target = self.chunk.len() as u32;
+        if let Op::PushFinally(operand) = &mut self.chunk.code[finally] {
+            *operand = target;
+        }
+        self.chunk.push(Op::FinallyBegin);
+        self.chunk.push(Op::IterClose(0, steps));
+        self.chunk.push(Op::FinallyComplete);
+    }
+
+    /// Evaluates the object and key of a member target ahead of the value that
+    /// goes there, as the order of evaluation has it.
+    fn reference_first(&mut self, target: &Expr) -> Result<Expr, JsError> {
+        match target {
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } => Ok(Expr::Assign {
+                op: AssignOp::Assign,
+                target: Box::new(self.reference_first(target)?),
+                value: value.clone(),
+            }),
+            Expr::Member {
+                object,
+                property,
+                optional,
+            } if !matches!(**object, Expr::Super) => {
+                let object = self.hold(object)?;
+                let property = match property {
+                    MemberProperty::Computed(key) => {
+                        MemberProperty::Computed(Box::new(self.hold(key)?))
+                    }
+                    named => named.clone(),
+                };
+                Ok(Expr::Member {
+                    object: Box::new(object),
+                    property,
+                    optional: *optional,
+                })
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// `expr`'s value, kept under a name of its own.
+    fn hold(&mut self, expr: &Expr) -> Result<Expr, JsError> {
+        self.expression(expr)?;
+        let name = alloc::format!("@@ref{}", self.chunk.len());
+        let slot = self.declare(&name);
+        self.chunk.push(Op::SetLocal(slot));
+        self.chunk.push(Op::Pop);
+        Ok(Expr::Ident(name))
     }
 
     fn destructure(&mut self, pattern: &Pattern, source: u16) -> Result<(), JsError> {
@@ -1636,41 +1718,29 @@ impl Compiler {
                 self.chunk.patch_jump(end);
             }
             Pattern::Array(elements) => {
-                let rest = matches!(elements.last(), Some(Some(Pattern::Rest(_))));
-                let source = self.items(source, elements.len(), rest);
+                let simple = |e: &Option<Pattern>| matches!(e, None | Some(Pattern::Ident(_)));
+                let open = self.open_pattern(source, !elements.iter().all(simple));
                 for (index, element) in elements.iter().enumerate() {
-                    let element = match element {
-                        Some(element) => element,
-                        None => continue,
-                    };
-                    if let Pattern::Rest(inner) = element {
-                        let slot = self.temporary();
-                        self.chunk.push(Op::GetLocal(source));
-                        self.chunk.push(Op::Dup);
-                        let key = self.chunk.string("slice");
-                        self.chunk.push(Op::Const(key));
-                        self.chunk.push(Op::GetProp);
-                        let index = self.chunk.number(index as f64);
-                        self.chunk.push(Op::Const(index));
-                        self.chunk.push(Op::CallMethod(1));
-                        self.chunk.push(Op::SetLocal(slot));
-                        self.chunk.push(Op::Pop);
-                        self.destructure(inner, slot)?;
-                        continue;
+                    match element {
+                        // An elision still steps.
+                        None => {
+                            self.step_pattern(open.0, index, false);
+                        }
+                        Some(Pattern::Rest(inner)) => {
+                            let slot = self.step_pattern(open.0, index, true);
+                            self.destructure(inner, slot)?;
+                        }
+                        Some(element) => {
+                            let slot = self.step_pattern(open.0, index, false);
+                            self.destructure(element, slot)?;
+                        }
                     }
-                    let slot = self.temporary();
-                    self.chunk.push(Op::GetLocal(source));
-                    let key = self.chunk.number(index as f64);
-                    self.chunk.push(Op::Const(key));
-                    self.chunk.push(Op::GetProp);
-                    self.chunk.push(Op::SetLocal(slot));
-                    self.chunk.push(Op::Pop);
-                    self.destructure(element, slot)?;
                 }
+                self.close_pattern(open);
             }
             Pattern::Object(props) => {
                 // `{} = null` reads nothing but still throws.
-                if props.is_empty() {
+                if matches!(props.first(), None | Some(ObjectPatternProp::Rest(_))) {
                     let key = self.chunk.string("");
                     for op in [Op::GetLocal(source), Op::Const(key), Op::GetProp, Op::Pop] {
                         self.chunk.push(op);
@@ -1834,43 +1904,44 @@ impl Compiler {
             }
             // `[a, b.c] = …` and `({x, y: z = 1} = …)`.
             Expr::Array(elements) => {
-                let rest = matches!(elements.last(), Some(Some(Expr::Spread(_))));
-                let source = self.items(source, elements.len(), rest);
+                let simple = |e: &Option<Expr>| matches!(e, None | Some(Expr::Ident(_)));
+                let open = self.open_pattern(source, !elements.iter().all(simple));
                 for (index, element) in elements.iter().enumerate() {
-                    let Some(element) = element else { continue };
-                    let slot = self.temporary();
-                    self.chunk.push(Op::GetLocal(source));
-                    if let Expr::Spread(rest) = element {
-                        // The rest is `source.slice(index)`.
-                        self.chunk.push(Op::Dup);
-                        let key = self.chunk.string("slice");
-                        self.chunk.push(Op::Const(key));
-                        self.chunk.push(Op::GetProp);
-                        let start = self.chunk.number(index as f64);
-                        self.chunk.push(Op::Const(start));
-                        self.chunk.push(Op::CallMethod(1));
-                        self.chunk.push(Op::SetLocal(slot));
-                        self.chunk.push(Op::Pop);
-                        self.assign_expression(rest, slot)?;
-                    } else {
-                        let key = self.chunk.number(index as f64);
-                        self.chunk.push(Op::Const(key));
-                        self.chunk.push(Op::GetProp);
-                        self.chunk.push(Op::SetLocal(slot));
-                        self.chunk.push(Op::Pop);
-                        self.assign_expression(element, slot)?;
+                    match element {
+                        None => {
+                            self.step_pattern(open.0, index, false);
+                        }
+                        Some(Expr::Spread(rest)) => {
+                            let rest = self.reference_first(rest)?;
+                            let slot = self.step_pattern(open.0, index, true);
+                            self.assign_expression(&rest, slot)?;
+                        }
+                        Some(element) => {
+                            let element = self.reference_first(element)?;
+                            let slot = self.step_pattern(open.0, index, false);
+                            self.assign_expression(&element, slot)?;
+                        }
                     }
                 }
+                self.close_pattern(open);
                 Ok(())
             }
             Expr::Object(props) => {
+                // `({} = null)` reads nothing but still throws.
+                if matches!(props.first(), None | Some(ObjectProp::Spread(_))) {
+                    let key = self.chunk.string("");
+                    for op in [Op::GetLocal(source), Op::Const(key), Op::GetProp, Op::Pop] {
+                        self.chunk.push(op);
+                    }
+                }
                 for prop in props {
                     let slot = self.temporary();
                     self.chunk.push(Op::GetLocal(source));
                     let target = match prop {
                         ObjectProp::KeyValue { key, value } => {
                             self.push_prop_key(key)?;
-                            value.clone()
+                            // The key comes before the target's reference.
+                            self.reference_first(value)?
                         }
                         ObjectProp::Shorthand(name) => {
                             let key = self.chunk.string(name);
