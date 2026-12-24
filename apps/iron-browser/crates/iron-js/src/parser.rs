@@ -48,9 +48,7 @@ pub(crate) fn parse_lazy(
     strict: bool,
     stack: usize,
 ) -> Result<Function, JsError> {
-    // The lexer stops where the function does; spans stay those of `source`.
-    let upto: Rc<str> = Rc::from(&source[..span.end]);
-    let mut parser = Parser::over(upto, span.start)?;
+    let mut parser = Parser::over(source.clone(), span.start..span.end)?;
     parser.stack = stack;
     parser.strict = strict;
     parser.shed = Some(span.start);
@@ -175,12 +173,15 @@ enum Await {
 
 impl Parser {
     pub fn new(src: &str) -> Result<Parser, JsError> {
-        Parser::over(Rc::from(src), 0)
+        Parser::over(Rc::from(src), 0..src.len())
     }
 
     /// A parser for `source` from byte `start` on; it is shared, not copied.
-    fn over(source: Rc<str>, start: usize) -> Result<Parser, JsError> {
-        let tokens = crate::lexer::Lexer::starting_at(&source, start).tokenize_all()?;
+    /// Reads `span` of `source`: the lexer stops where it ends, and spans stay
+    /// those of `source`, which is shared, not copied.
+    fn over(source: Rc<str>, span: Range<usize>) -> Result<Parser, JsError> {
+        let upto = &source[..span.end];
+        let tokens = crate::lexer::Lexer::starting_at(upto, span.start).tokenize_all()?;
         let (mut parens, mut open) = (Vec::new(), Vec::new());
         for (i, token) in tokens.iter().enumerate() {
             match token.kind {
