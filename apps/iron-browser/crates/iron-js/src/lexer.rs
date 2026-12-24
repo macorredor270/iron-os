@@ -1321,7 +1321,7 @@ fn is_whitespace(c: char) -> bool {
 /// tables are not worth their weight here, and rejecting them would break real
 /// pages.
 fn is_ident_start(c: char) -> bool {
-    c == '$' || c == '_' || c.is_ascii_alphabetic() || (c as u32) > 0x7f
+    c == '$' || c == '_' || c.is_ascii_alphabetic() || ((c as u32) > 0x7f && !is_whitespace(c))
 }
 
 fn is_ident_part(c: char) -> bool {
