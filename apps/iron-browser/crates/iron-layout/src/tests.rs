@@ -392,6 +392,17 @@ fn a_text_indent_counts_in_a_shrunk_box() {
     );
 }
 
+#[test]
+fn a_relative_inline_moves_without_its_siblings() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><p style=\"margin: 0\">\
+         <span style=\"position: relative; top: 9px\">uno</span> dos</p></body></html>",
+        300,
+    );
+    let line = &body(&l).children[0].lines[0];
+    assert_eq!(line.fragments[0].rect.y, line.fragments[1].rect.y + 9);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
