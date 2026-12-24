@@ -1069,6 +1069,11 @@ impl Engine {
         }
         if let Value::Object(source) = &value
             && let Value::Number(state) = self.heap.get_property(*source, "$state")
+            // A promise given a `then` of its own is waited for through it.
+            && (self.heap.get_property(*source, "$plain") != Value::Undefined
+                || self
+                    .get_property(&value, "then")
+                    .is_ok_and(|then| then == self.heap.get_property(Proto::Promise.id(), "$then")))
         {
             let settled = self.heap.get_property(*source, "$value");
             if state == 1.0 {
@@ -4559,6 +4564,9 @@ fn install_core(engine: &mut Engine) {
     ];
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
+    }
+    for proto in [Proto::Generator, Proto::AsyncGenerator] {
+        crate::stdlib::set_length(engine, proto.id(), &["next"], 1);
     }
     for (proto, tag) in [
         (Proto::Generator, "Generator"),
