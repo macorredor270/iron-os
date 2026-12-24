@@ -1,7 +1,10 @@
-//! Size-class allocator in front of a general one: allocating or freeing a
-//! block of up to [`SMALL`] bytes pops or pushes a list, whatever the heap's
-//! size. Small blocks carry no header and stay in their class once freed.
+//! Size-class allocator in front of a general one. Each page of 4 KiB holds
+//! blocks of one size, so allocating or freeing up to [`SMALL`] bytes takes a
+//! few steps whatever the heap's size. A page left empty serves any size.
 #![no_std]
+
+mod heap;
+pub use heap::{Heap, Region};
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -9,51 +12,89 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const ALIGN: usize = 16;
-/// Largest block kept in a class; bigger ones go straight to the back end.
-const SMALL: usize = 32 << 10;
-/// Steps of 16 bytes up to 512, then four steps per doubling up to `SMALL`.
-const CLASSES: usize = 32 + 6 * 4;
-/// Blocks up to this size are cut from a shared region.
-const CUT: usize = 1 << 10;
-/// Leaves room for the 16-byte header `iron-rt` puts before each block, so a
-/// region takes four whole pages.
-const REGION: usize = (16 << 10) - 16;
+/// Largest block kept in a page; bigger ones go straight to the back end.
+const SMALL: usize = 512;
+/// One class every 16 bytes.
+const CLASSES: usize = SMALL / ALIGN;
+const PAGE: usize = 4096;
+/// Bytes of a page in use; the rest is room for the back end's own header, so
+/// that chunks can lie one after another.
+const LIMIT: usize = PAGE - ALIGN;
+/// Where a page's blocks start, after its header.
+const FIRST: usize = size_of::<Page>().next_multiple_of(ALIGN);
+
+/// A value used by one thread at a time.
+struct Lock<T> {
+    held: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: `value` is only touched while `held` is set, and its pointers lead to
+// memory that belongs to the allocator, not to a thread.
+unsafe impl<T> Sync for Lock<T> {}
+
+impl<T> Lock<T> {
+    const fn new(value: T) -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline]
+    fn with<O>(&self, work: impl FnOnce(&mut T) -> O) -> O {
+        while self.held.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        // SAFETY: the lock gives exclusive access until it is released.
+        let out = work(unsafe { &mut *self.value.get() });
+        self.held.store(false, Ordering::Release);
+        out
+    }
+}
 
 struct Free {
     next: *mut Free,
 }
 
-struct Lists {
-    free: [*mut Free; CLASSES],
-    /// Unused part of the current region.
-    next: usize,
-    end: usize,
+/// Header at the start of each page.
+struct Page {
+    /// Blocks given back.
+    free: *mut Free,
+    /// Neighbours among the pages of this class with room.
+    next: *mut Page,
+    prev: *mut Page,
+    /// Offset of the first block never handed out.
+    fresh: usize,
+    /// Blocks in use.
+    used: usize,
 }
 
-/// `B` serves the regions and the large blocks. A small block is always handed
-/// out by this allocator, so `B` never sees one freed.
-pub struct SizeClasses<B> {
-    lock: AtomicBool,
-    lists: UnsafeCell<Lists>,
+impl Page {
+    fn is_full(&self, bytes: usize) -> bool {
+        self.free.is_null() && self.fresh + bytes > LIMIT
+    }
+}
+
+struct Pages {
+    /// Pages with room, by class.
+    room: [*mut Page; CLASSES],
+    /// Pages without blocks, linked by `next`.
+    empty: *mut Page,
+}
+
+/// `B` serves the pages, `CHUNK` bytes at a time, and the large blocks. A small
+/// block always comes from a page, so `B` never sees one freed.
+pub struct SizeClasses<B, const CHUNK: usize> {
+    pages: Lock<Pages>,
     back: B,
 }
-
-// SAFETY: `lists` is only touched while `lock` is held.
-unsafe impl<B: Sync> Sync for SizeClasses<B> {}
 
 /// Class of a size in `1..=SMALL` and the bytes its blocks have.
 #[inline]
 fn class(size: usize) -> (usize, usize) {
-    if size <= 512 {
-        let i = (size - 1) / 16;
-        return (i, (i + 1) * 16);
-    }
-    let shift = (size - 1).ilog2() - 2;
-    let step = (size - 1) >> shift;
-    (
-        32 + (shift as usize - 7) * 4 + (step & 3),
-        (step + 1) << shift,
-    )
+    let i = (size - 1) / ALIGN;
+    (i, (i + 1) * ALIGN)
 }
 
 #[inline]
@@ -61,78 +102,60 @@ fn is_small(layout: Layout) -> bool {
     layout.size() <= SMALL && layout.align() <= ALIGN && layout.size() != 0
 }
 
-impl<B: GlobalAlloc> SizeClasses<B> {
+impl<B: GlobalAlloc, const CHUNK: usize> SizeClasses<B, CHUNK> {
     pub const fn new(back: B) -> Self {
+        assert!(CHUNK != 0 && CHUNK.is_multiple_of(PAGE));
         Self {
-            lock: AtomicBool::new(false),
-            lists: UnsafeCell::new(Lists {
-                free: [ptr::null_mut(); CLASSES],
-                next: 0,
-                end: 0,
+            pages: Lock::new(Pages {
+                room: [ptr::null_mut(); CLASSES],
+                empty: ptr::null_mut(),
             }),
             back,
         }
     }
 
-    #[inline]
-    fn locked<T>(&self, work: impl FnOnce(&mut Lists) -> T) -> T {
-        while self.lock.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
-        // SAFETY: the lock gives exclusive access until it is released.
-        let out = work(unsafe { &mut *self.lists.get() });
-        self.lock.store(false, Ordering::Release);
-        out
-    }
-
-    /// A new block for a class whose list is empty.
+    /// Gives class `i`, which has no page with room, an empty one.
     #[cold]
-    fn refill(&self, lists: &mut Lists, bytes: usize) -> *mut u8 {
-        if bytes > CUT {
-            // SAFETY: `bytes` is a non-zero multiple of `ALIGN` below `SMALL`.
-            return unsafe {
+    fn refill(&self, pages: &mut Pages, i: usize) -> *mut Page {
+        if pages.empty.is_null() {
+            // SAFETY: `CHUNK` is a multiple of `PAGE`, a power of two.
+            let chunk = unsafe {
                 self.back
-                    .alloc(Layout::from_size_align_unchecked(bytes, ALIGN))
+                    .alloc(Layout::from_size_align_unchecked(CHUNK - ALIGN, PAGE))
             };
-        }
-        if lists.end - lists.next < bytes {
-            // SAFETY: constant, valid, non-zero layout.
-            let region = unsafe {
-                self.back
-                    .alloc(Layout::from_size_align_unchecked(REGION, ALIGN))
-            };
-            if region.is_null() {
-                return region;
+            if chunk.is_null() {
+                return ptr::null_mut();
             }
-            // What is left of the old region is a multiple of 16 below 1 KiB:
-            // keep it as a block of the largest class it can hold.
-            let mut left = lists.end - lists.next;
-            while left != 0 {
-                let (mut i, mut size) = class(left);
-                if size > left {
-                    i -= 1;
-                    size = 512 + (i - 31) * 128;
+            for at in (0..CHUNK).step_by(PAGE).rev() {
+                // SAFETY: the chunk has an aligned page at `at`, of `LIMIT` bytes.
+                unsafe {
+                    let page = chunk.add(at).cast::<Page>();
+                    (*page).next = pages.empty;
+                    pages.empty = page;
                 }
-                let block = lists.next as *mut Free;
-                // SAFETY: `size` unused bytes of the region start at `next`.
-                unsafe { (*block).next = lists.free[i] };
-                lists.free[i] = block;
-                lists.next += size;
-                left -= size;
             }
-            lists.next = region as usize;
-            lists.end = lists.next + REGION;
         }
-        let block = lists.next as *mut u8;
-        lists.next += bytes;
-        block
+        let page = pages.empty;
+        // SAFETY: pages in `empty` hold no blocks; only their header is used.
+        unsafe {
+            pages.empty = (*page).next;
+            page.write(Page {
+                free: ptr::null_mut(),
+                next: ptr::null_mut(),
+                prev: ptr::null_mut(),
+                fresh: FIRST,
+                used: 0,
+            });
+        }
+        pages.room[i] = page;
+        page
     }
 }
 
-// SAFETY: a small block belongs to one owner at a time (it leaves its list
-// when allocated, enters it when freed), has at least the bytes asked for and
-// is aligned to 16; everything else is the back end's.
-unsafe impl<B: GlobalAlloc> GlobalAlloc for SizeClasses<B> {
+// SAFETY: a small block belongs to one owner at a time (its page hands it out
+// once until it is given back), has at least the bytes asked for and is
+// aligned to 16; everything else is the back end's.
+unsafe impl<B: GlobalAlloc, const CHUNK: usize> GlobalAlloc for SizeClasses<B, CHUNK> {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if !is_small(layout) {
@@ -140,14 +163,36 @@ unsafe impl<B: GlobalAlloc> GlobalAlloc for SizeClasses<B> {
             return unsafe { self.back.alloc(layout) };
         }
         let (i, bytes) = class(layout.size());
-        self.locked(|lists| {
-            let block = lists.free[i];
-            if block.is_null() {
-                return self.refill(lists, bytes);
+        self.pages.with(|pages| {
+            let mut page = pages.room[i];
+            if page.is_null() {
+                page = self.refill(pages, i);
+                if page.is_null() {
+                    return ptr::null_mut();
+                }
             }
-            // SAFETY: blocks in a list are free and start with a `Free`.
-            lists.free[i] = unsafe { (*block).next };
-            block.cast()
+            // SAFETY: pages in `room` are live and have a block left, given
+            // back or fresh; links lead to live pages of the same list.
+            unsafe {
+                let block = (*page).free;
+                let block = if block.is_null() {
+                    let at = (*page).fresh;
+                    (*page).fresh = at + bytes;
+                    page.cast::<u8>().add(at)
+                } else {
+                    (*page).free = (*block).next;
+                    block.cast()
+                };
+                (*page).used += 1;
+                if (*page).is_full(bytes) {
+                    let next = (*page).next;
+                    pages.room[i] = next;
+                    if !next.is_null() {
+                        (*next).prev = ptr::null_mut();
+                    }
+                }
+                block
+            }
         })
     }
 
@@ -157,12 +202,45 @@ unsafe impl<B: GlobalAlloc> GlobalAlloc for SizeClasses<B> {
             // SAFETY: a block of this layout came from the back end.
             return unsafe { self.back.dealloc(block, layout) };
         }
-        let (i, _) = class(layout.size());
-        self.locked(|lists| {
-            let block = block.cast::<Free>();
-            // SAFETY: the caller gives the block back; it has 16 bytes or more.
-            unsafe { (*block).next = lists.free[i] };
-            lists.free[i] = block;
+        let (i, bytes) = class(layout.size());
+        self.pages.with(|pages| {
+            // SAFETY: the caller gives back a block of this class, which has 16
+            // bytes or more and lies in a page that starts at a multiple of
+            // `PAGE`; links lead to live pages of the same list.
+            unsafe {
+                let page = block.sub(block.addr() % PAGE).cast::<Page>();
+                let was_full = (*page).is_full(bytes);
+                let block = block.cast::<Free>();
+                (*block).next = (*page).free;
+                (*page).free = block;
+                (*page).used -= 1;
+                if was_full {
+                    let next = pages.room[i];
+                    (*page).next = next;
+                    (*page).prev = ptr::null_mut();
+                    if !next.is_null() {
+                        (*next).prev = page;
+                    }
+                    pages.room[i] = page;
+                } else if (*page).used == 0 {
+                    let (prev, next) = ((*page).prev, (*page).next);
+                    // The only page with room stays, or a lone block going
+                    // back and forth would set one up each time.
+                    if prev.is_null() && next.is_null() {
+                        return;
+                    }
+                    if prev.is_null() {
+                        pages.room[i] = next;
+                    } else {
+                        (*prev).next = next;
+                    }
+                    if !next.is_null() {
+                        (*next).prev = prev;
+                    }
+                    (*page).next = pages.empty;
+                    pages.empty = page;
+                }
+            }
         });
     }
 
@@ -206,26 +284,135 @@ unsafe impl<B: GlobalAlloc> GlobalAlloc for SizeClasses<B> {
 mod tests {
     extern crate std;
     use super::*;
+    use core::sync::atomic::AtomicUsize;
     use std::alloc::System;
+    use std::collections::BTreeSet;
     use std::vec::Vec;
 
     #[test]
-    fn classes_are_tight_and_in_order() {
-        let mut last = (0, 16);
+    fn classes_are_tight() {
         for size in 1..=SMALL {
             let (i, bytes) = class(size);
-            assert!(i < CLASSES && bytes >= size && bytes % ALIGN == 0);
-            assert!(bytes - size < 16.max(size / 4 + 1), "{size} -> {bytes}");
-            assert!((i, bytes) == last || (i == last.0 + 1 && size == last.1 + 1));
-            last = (i, bytes);
+            assert!(i < CLASSES && bytes >= size && bytes - size < ALIGN);
         }
-        assert_eq!(last, (CLASSES - 1, SMALL));
+    }
+
+    /// Memory freed at one size is used again for another.
+    #[test]
+    fn empty_pages_serve_any_size() {
+        let heap = SizeClasses::<_, 65536>::new(System);
+        let fill = |size: usize| {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            // SAFETY: non-zero layout; each block is freed once with it.
+            let blocks: Vec<_> = (0..(2 << 20) / size)
+                .map(|_| unsafe { heap.alloc(layout) })
+                .collect();
+            let top = blocks
+                .iter()
+                .map(|b| b.addr() / PAGE)
+                .collect::<BTreeSet<_>>();
+            for block in blocks {
+                // SAFETY: as above.
+                unsafe { heap.dealloc(block, layout) };
+            }
+            top
+        };
+        let first = fill(48);
+        assert!(fill(160).difference(&first).count() < first.len() / 8);
     }
 
     /// Every live block keeps its own pattern through a long random run.
     #[test]
     fn blocks_never_overlap() {
-        let heap = SizeClasses::new(System);
+        long_run(&SizeClasses::<_, 65536>::new(System));
+        long_run(&Heap::new(Arena::new()));
+        long_run(&SizeClasses::<_, 65536>::new(Heap::new(Arena::new())));
+    }
+
+    /// A region of its own for a [`Heap`].
+    struct Arena {
+        start: usize,
+        end: AtomicUsize,
+    }
+
+    const ARENA: usize = 256 << 20;
+
+    impl Arena {
+        fn new() -> Self {
+            let bytes = Vec::<u8>::with_capacity(ARENA).leak().as_mut_ptr();
+            // An odd start, as a program's data may end anywhere.
+            let start = bytes.expose_provenance() + 7;
+            Self {
+                start,
+                end: AtomicUsize::new(start),
+            }
+        }
+    }
+
+    impl Region for Arena {
+        fn end(&self, to: usize) -> usize {
+            if (self.start..self.start + ARENA - 7).contains(&to) {
+                self.end.store(to, Ordering::Relaxed);
+            }
+            self.end.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Region for &Arena {
+        fn end(&self, to: usize) -> usize {
+            (*self).end(to)
+        }
+    }
+
+    /// Freed in any order, the blocks become one again and go back.
+    #[test]
+    fn a_heap_gives_back_what_it_took() {
+        let arena = Arena::new();
+        let heap = Heap::new(&arena);
+        let layout = |i: usize| Layout::from_size_align(1 + i * 37 % 9000, 16 << (i % 9)).unwrap();
+        for _ in 0..3 {
+            // SAFETY: non-zero layouts; each block is freed once with its own.
+            unsafe {
+                let blocks: Vec<_> = (0..4000).map(|i| heap.alloc(layout(i))).collect();
+                assert!(arena.end(0) - arena.start > 16 << 20);
+                for i in (0..4000).map(|i| i * 1237 % 4000) {
+                    heap.dealloc(blocks[i], layout(i));
+                }
+            }
+            assert!(arena.end(0) - arena.start <= 136 << 10);
+        }
+        // More than there is: refused, and the heap still works.
+        // SAFETY: as above.
+        unsafe {
+            let huge = Layout::from_size_align(ARENA, 16).unwrap();
+            assert!(heap.alloc(huge).is_null());
+            assert!(!heap.alloc(layout(5)).is_null());
+        }
+    }
+
+    /// A block that grows at the end of the heap is not copied.
+    #[test]
+    fn the_last_block_grows_in_place() {
+        let heap = Heap::new(Arena::new());
+        let layout = |size| Layout::from_size_align(size, 8).unwrap();
+        // SAFETY: the block always has the size of the last call.
+        unsafe {
+            let block = heap.alloc(layout(1000));
+            block.write_bytes(7, 1000);
+            for turn in 1..100 {
+                assert_eq!(
+                    heap.realloc(block, layout(turn * 1000), (turn + 1) * 1000),
+                    block
+                );
+            }
+            assert_eq!(heap.realloc(block, layout(100_000), 500), block);
+            assert!((0..500).all(|i| *block.add(i) == 7));
+            // What it gave up serves the next one.
+            assert_eq!(heap.alloc(layout(900)).addr(), block.addr() + 512 + 16);
+        }
+    }
+
+    fn long_run(heap: &impl GlobalAlloc) {
         let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
         let mut seed = 1u64;
         let mut random = |n: usize| {
