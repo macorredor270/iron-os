@@ -2732,6 +2732,9 @@ impl Parser {
                 }
                 let is_generator = is_generator || (is_async && self.eat_punct(Punct::Star));
                 let key = self.parse_property_key()?;
+                if matches!(&key, PropKey::Ident(name) if name.starts_with("@@#")) {
+                    return Err(self.error("a private name is not allowed here"));
+                }
                 if self.at_punct(Punct::LParen) {
                     let function = self.parse_method_function(is_async, is_generator)?;
                     props.push(ObjectProp::Method {

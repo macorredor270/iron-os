@@ -2019,8 +2019,15 @@ impl Engine {
                     None => alloc::format!("{prefix}{}", key.to_property_key(&self.heap)),
                 };
                 if let Value::Object(id) = function {
-                    self.heap
-                        .define(id, "name", Value::str(&name), Attr::hidden());
+                    self.heap.define(
+                        id,
+                        "name",
+                        Value::str(&name),
+                        Attr {
+                            writable: false,
+                            ..Attr::hidden()
+                        },
+                    );
                 }
                 frame.push(key);
                 frame.push(function);

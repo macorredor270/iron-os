@@ -468,3 +468,13 @@ fn a_function_as_an_if_clause_has_its_own_block() {
     let source = "eval('let f = 1; if (true) function f() {}; if (f !== 1) throw 0')";
     Engine::new(Limits::default()).eval(source).unwrap();
 }
+
+#[test]
+fn computed_method_names_are_read_only_and_objects_have_no_private_names() {
+    let mut engine = Engine::new(Limits::default());
+    let source = "const s = Symbol('s'); const o = { [s]() {} }; \
+        if (Object.getOwnPropertyDescriptor(o[s], 'name').writable) throw 0";
+    engine.eval(source).unwrap();
+    assert!(engine.eval("({ #m() {} })").is_err());
+    assert!(engine.eval("({ *#m() {} })").is_err());
+}
