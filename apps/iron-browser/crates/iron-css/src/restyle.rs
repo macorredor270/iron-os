@@ -37,6 +37,9 @@ struct Has {
     anchor: Option<(u8, String)>,
     /// The names inside.
     names: Names,
+    /// One name of the element the argument ends on: a subtree put in or
+    /// taken out without it changes no match.
+    last: Option<(u8, String)>,
     /// It depends on more than names.
     any: bool,
     /// It looks at siblings, so the subject may come before the change.
@@ -154,6 +157,13 @@ impl Deps {
                             let mut has = Has {
                                 anchor: own.clone(),
                                 names: Names::new(),
+                                last: inner.parts.first().and_then(|(_, c)| {
+                                    let asked = c.attributes.first();
+                                    let asked = asked.and_then(|a| Some((a.name(), a.exact()?)));
+                                    let valued = asked.map(|(n, v)| valued(n, v));
+                                    let classed = !c.ids.is_empty() || !c.classes.is_empty();
+                                    valued.filter(|_| !classed).or_else(|| key(c))
+                                }),
                                 any: sideways,
                                 sideways,
                             };
@@ -364,7 +374,7 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<Vec<b
                 let after: BTreeSet<usize> = elements(new, node).map(|c| c.0).collect();
                 let mut moved = names_under(old, before.difference(&after));
                 moved.extend(names_under(new, after.difference(&before)));
-                let hit = |h: &Has| h.any || !moved.is_disjoint(&h.names);
+                let hit = |h: &Has| h.any || h.last.as_ref().is_none_or(|n| moved.contains(n));
                 if !mark_subjects(new, node, deps, &mut dirty, hit) {
                     return None;
                 }
