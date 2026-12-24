@@ -18,6 +18,7 @@ All notable changes to IRON OS. Dates are UTC.
 - **IRON Browser: máscaras SVG** (`<mask>`, por luz o por transparencia).
 - **IRON Browser: `outline`, `isolation`** y capas para `translate`, `scale` y `rotate`; los espacios junto a código en línea miden lo que deben y las curvas SVG grandes salen lisas.
 - **IRON Browser: `document.all`**, que se hace pasar por `undefined` como pide el estándar. YouTube lo usa para limpiar sus datos; sin él escondía los iconos del menú.
+- **IRON Browser: estilos más rápidos.** Las reglas con `:is()`, `:where()` y `:hover` se descartan antes: en Tailwind, calcular estilos baja a cerca de la mitad.
 - **IRON Browser: texto en SVG** (`<text>` y `<tspan>`, con la letra propia), iconos de fondo con dirección completa (enlaces externos de MDN) y scripts y módulos en `data:`.
 - **IRON Browser: iconos SVG de toda la página** (antes se paraba en el 64) y las cajas absolutas en línea sin posición se quedan en su sitio.
 - **`statx` en las tres arquitecturas.** La glibc de 32 bits lo usa para todo `stat`; sin él, `opendir` fallaba y el programa se cerraba.
