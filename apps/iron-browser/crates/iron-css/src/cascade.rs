@@ -765,17 +765,19 @@ fn cascade_nodes(
     let mut reuse = previous
         .filter(|(_, old)| old.dark_page == out.dark_page && old.quirks == out.quirks)
         .and_then(|(then, old)| Some((old, crate::restyle::dirty(then, doc, &buckets.deps)?)));
-    if let Some((old, dirty)) = &mut reuse {
+    if let Some((old, (_, deep))) = &mut reuse {
         // What is under a container that changed size is styled again.
         for &node in old.sizes.keys().chain(sizes.keys()) {
-            if node < dirty.len() && old.sizes.get(&node) != sizes.get(&node) {
-                dirty[node] = true;
+            if node < deep.len() && old.sizes.get(&node) != sizes.get(&node) {
+                deep[node] = true;
             }
         }
         out.uses_containers = old.uses_containers;
         // May name images no longer used: loading one too many is harmless.
         out.urls = old.urls.clone();
     }
+    // Of each element styled again: whether what it hands down differs.
+    let mut handed = alloc::vec![(false, false); doc.len()];
     // Of each element, with its own.
     let mut names = alloc::vec![Names::default(); doc.len()];
     let mut default = Style::default();
@@ -785,10 +787,13 @@ fn cascade_nodes(
             continue;
         };
         let above = doc.parent(node);
-        if let Some((old, dirty)) = &mut reuse {
+        if let Some((old, (dirty, deep))) = &mut reuse {
             let style = old.styles.get(node.0).and_then(Option::as_ref);
-            dirty[node.0] |= style.is_none() || above.is_some_and(|p| dirty[p.0]);
+            deep[node.0] |= style.is_none() || above.is_some_and(|p| deep[p.0]);
+            let inherits = above.is_some_and(|p| handed[p.0] != (false, false));
             if !dirty[node.0]
+                && !deep[node.0]
+                && !inherits
                 && let Some(style) = style
             {
                 names[node.0] = above
@@ -954,6 +959,11 @@ fn cascade_nodes(
         });
         if element.tag == "html" {
             root_font = style.font_size;
+            // `rem` is measured by the root wherever it is used.
+            if let Some((old, (_, deep))) = &mut reuse {
+                let was = old.styles.get(node.0).and_then(Option::as_ref);
+                deep[node.0] |= was.is_none_or(|w| w.font_size != root_font);
+            }
         }
 
         for (after, list) in [false, true].into_iter().zip(generated) {
@@ -976,6 +986,14 @@ fn cascade_nodes(
             let own = context.style(list, &mut seen);
             note_images(&own, &seen, &mut out.urls);
             out.pseudo.insert((node.0, after), (Rc::new(own), text));
+        }
+        if let Some((old, (_, deep))) = &reuse {
+            let was = old.styles.get(node.0).and_then(Option::as_ref);
+            let new_vars = above.is_some_and(|p| handed[p.0].1)
+                || old.custom.get(node.0).is_none_or(|v| !v.same_own(&vars));
+            let changed = deep[node.0] || was != Some(&style);
+            handed[node.0].0 |= changed;
+            handed[node.0].1 = new_vars;
         }
         out.styles[node.0] = Some(style);
         out.custom[node.0] = vars;
