@@ -131,6 +131,8 @@ pub struct Compiler {
     let_slots: Vec<u16>,
     /// The class being compiled has fields, which its constructor creates.
     has_fields: bool,
+    /// Where the source calls `eval`.
+    evals: Vec<usize>,
     /// Where the stack was at the start.
     stack: usize,
     /// For a direct `eval`: the code around may call `super()`, or is a field
@@ -183,6 +185,7 @@ impl Compiler {
             binds_arguments: false,
             let_slots: Vec::new(),
             has_fields: false,
+            evals: Vec::new(),
             stack: crate::stack_mark(),
             super_call: false,
             in_field: false,
@@ -198,6 +201,7 @@ impl Compiler {
     /// A script whose value is the module's factory function.
     pub fn compile_module(module: crate::parser::Module) -> Result<Chunk, JsError> {
         let program = Program {
+            evals: Vec::new(),
             body: alloc::vec![Stmt::Expr(Expr::Function(Box::new(module.function)))],
             source: module.source,
         };
@@ -266,6 +270,7 @@ impl Compiler {
         let mut compiler = Compiler::new();
         compiler.imports = imports;
         compiler.source = program.source.clone();
+        compiler.evals = program.evals.clone();
         compiler.strict = strict;
         compiler.scopes.push(Scope::function());
         // Slot 0 is `this`, as in a function: at the top level of a classic
@@ -409,8 +414,18 @@ impl Compiler {
                 ..
             } => {
                 self.hoist_vars_stmt(consequent, blocked, nested);
-                if let Some(alternate) = alternate {
-                    self.hoist_vars_stmt(alternate, blocked, nested);
+                let mut rest = alternate.as_deref();
+                while let Some(Stmt::If {
+                    consequent,
+                    alternate,
+                    ..
+                }) = rest
+                {
+                    self.hoist_vars_stmt(consequent, blocked, nested);
+                    rest = alternate.as_deref();
+                }
+                if let Some(last) = rest {
+                    self.hoist_vars_stmt(last, blocked, nested);
                 }
             }
             Stmt::For { init, body, .. } => {
@@ -999,30 +1014,7 @@ impl Compiler {
                 self.chunk.push(Op::Pop);
                 Ok(())
             }
-            Stmt::If {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expression(test)?;
-                let to_else = self.chunk.emit_jump(Op::JumpIfFalse(0));
-                self.chunk.push(Op::Pop);
-                self.statement(consequent)?;
-                match alternate {
-                    Some(alternate) => {
-                        let to_end = self.chunk.emit_jump(Op::Jump(0));
-                        self.chunk.patch_jump(to_else);
-                        self.chunk.push(Op::Pop);
-                        self.statement(alternate)?;
-                        self.chunk.patch_jump(to_end);
-                    }
-                    None => {
-                        self.chunk.patch_jump(to_else);
-                        self.chunk.push(Op::Pop);
-                    }
-                }
-                Ok(())
-            }
+            Stmt::If { .. } => self.if_chain(statement),
             Stmt::While { test, body } => {
                 let start = self.chunk.len();
                 self.expression(test)?;
@@ -2171,6 +2163,87 @@ impl Compiler {
         Ok(())
     }
 
+    fn if_chain(&mut self, mut statement: &Stmt) -> Result<(), JsError> {
+        let mut ends = Vec::new();
+        while let Stmt::If {
+            test,
+            consequent,
+            alternate,
+        } = statement
+        {
+            self.expression(test)?;
+            let to_else = self.chunk.emit_jump(Op::JumpIfFalse(0));
+            self.chunk.push(Op::Pop);
+            self.statement(consequent)?;
+            ends.push(self.chunk.emit_jump(Op::Jump(0)));
+            self.chunk.patch_jump(to_else);
+            self.chunk.push(Op::Pop);
+            match alternate {
+                Some(alternate) => statement = alternate,
+                None => break,
+            }
+        }
+        if !matches!(statement, Stmt::If { .. }) {
+            self.statement(statement)?;
+        }
+        for end in ends {
+            self.chunk.patch_jump(end);
+        }
+        Ok(())
+    }
+
+    fn conditional_chain(&mut self, mut expr: &Expr) -> Result<(), JsError> {
+        let mut ends = Vec::new();
+        while let Expr::Conditional {
+            test,
+            consequent,
+            alternate,
+        } = expr
+        {
+            self.expression(test)?;
+            let to_alternate = self.chunk.emit_jump(Op::JumpIfFalse(0));
+            self.chunk.push(Op::Pop);
+            self.expression(consequent)?;
+            ends.push(self.chunk.emit_jump(Op::Jump(0)));
+            self.chunk.patch_jump(to_alternate);
+            self.chunk.push(Op::Pop);
+            expr = alternate;
+        }
+        self.expression(expr)?;
+        for end in ends {
+            self.chunk.patch_jump(end);
+        }
+        Ok(())
+    }
+
+    fn binary_tail(&mut self, op: BinaryOp, right: &Expr) -> Result<(), JsError> {
+        match op {
+            BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
+                let end = self.chunk.emit_jump(if op == BinaryOp::LogicalAnd {
+                    Op::JumpIfFalse(0)
+                } else {
+                    Op::JumpIfTrue(0)
+                });
+                self.chunk.push(Op::Pop);
+                self.expression(right)?;
+                self.chunk.patch_jump(end);
+            }
+            BinaryOp::Nullish => {
+                let to_right = self.chunk.emit_jump(Op::JumpIfNullish(0));
+                let end = self.chunk.emit_jump(Op::Jump(0));
+                self.chunk.patch_jump(to_right);
+                self.chunk.push(Op::Pop);
+                self.expression(right)?;
+                self.chunk.patch_jump(end);
+            }
+            op => {
+                self.expression(right)?;
+                self.chunk.push(binary_op(op));
+            }
+        }
+        Ok(())
+    }
+
     fn expression(&mut self, expr: &Expr) -> Result<(), JsError> {
         self.descend()?;
         match expr {
@@ -2390,51 +2463,20 @@ impl Compiler {
                 });
             }
             Expr::Update { op, prefix, arg } => self.update(*op, *prefix, arg)?,
-            Expr::Binary { op, left, right } => {
-                self.expression(left)?;
-                match op {
-                    BinaryOp::LogicalAnd => {
-                        let end = self.chunk.emit_jump(Op::JumpIfFalse(0));
-                        self.chunk.push(Op::Pop);
-                        self.expression(right)?;
-                        self.chunk.patch_jump(end);
-                    }
-                    BinaryOp::LogicalOr => {
-                        let end = self.chunk.emit_jump(Op::JumpIfTrue(0));
-                        self.chunk.push(Op::Pop);
-                        self.expression(right)?;
-                        self.chunk.patch_jump(end);
-                    }
-                    BinaryOp::Nullish => {
-                        let to_right = self.chunk.emit_jump(Op::JumpIfNullish(0));
-                        let end = self.chunk.emit_jump(Op::Jump(0));
-                        self.chunk.patch_jump(to_right);
-                        self.chunk.push(Op::Pop);
-                        self.expression(right)?;
-                        self.chunk.patch_jump(end);
-                    }
-                    op => {
-                        self.expression(right)?;
-                        self.chunk.push(binary_op(*op));
-                    }
+            Expr::Binary { .. } => {
+                let mut spine = Vec::new();
+                let mut first = expr;
+                while let Expr::Binary { op, left, right } = first {
+                    spine.push((*op, right));
+                    first = left;
+                }
+                self.expression(first)?;
+                while let Some((op, right)) = spine.pop() {
+                    self.binary_tail(op, right)?;
                 }
             }
             Expr::Assign { op, target, value } => self.assignment(*op, target, value)?,
-            Expr::Conditional {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.expression(test)?;
-                let to_alternate = self.chunk.emit_jump(Op::JumpIfFalse(0));
-                self.chunk.push(Op::Pop);
-                self.expression(consequent)?;
-                let to_end = self.chunk.emit_jump(Op::Jump(0));
-                self.chunk.patch_jump(to_alternate);
-                self.chunk.push(Op::Pop);
-                self.expression(alternate)?;
-                self.chunk.patch_jump(to_end);
-            }
+            Expr::Conditional { .. } => self.conditional_chain(expr)?,
             Expr::Call { callee, args, .. }
                 if matches!(&**callee, Expr::Ident(name) if name == "eval")
                     && (self.scopes.len() > 1 || self.scopes[0].with.is_some() || self.eval)
@@ -3306,10 +3348,7 @@ impl Compiler {
             self.hoist_vars(body, params);
             let sloppy = !self.strict;
             self.strict = strict;
-            // shortcut: any `eval(` in the text costs the function's free names
-            // a lookup, even one that is not a call.
-            let text = self.source.get(function.span.clone());
-            if sloppy && text.is_some_and(|text| text.contains("eval(")) {
+            if sloppy && self.evals.iter().any(|at| function.span.contains(at)) {
                 self.eval_vars()?;
             }
         }

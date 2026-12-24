@@ -50,3 +50,19 @@ fn errors_and_runaway_patterns() {
     assert!(Regex::new("a", "gg").is_err());
     assert!(exec("(a+)+b", "", &"a".repeat(40)).is_none());
 }
+
+#[test]
+fn protocol_legacy_statics_and_string_properties() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let out = engine
+        .eval(
+            "class R extends RegExp { exec(s) { const m = super.exec(s); if (m) m[0] = '<' + m[0] + '>'; return m } }
+             [ 'a1b2'.replace(new R('\\\\d', 'g'), '$&'), /(o)(b)/.test('foobar') && RegExp.$2 + RegExp.leftContext,
+               /^\\p{RGI_Emoji_Flag_Sequence}$/v.test('\\u{1F1EA}\\u{1F1F8}'), 'x'.big() ].join()",
+        )
+        .unwrap();
+    assert_eq!(
+        out.to_js_string(engine.heap()),
+        "a<1>,bfo,true,<big>x</big>"
+    );
+}

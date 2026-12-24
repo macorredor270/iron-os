@@ -71,6 +71,8 @@ pub struct Parser {
     /// Where the stack was at the start, and how long a chain has grown.
     stack: usize,
     links: usize,
+    /// Where each direct `eval(` is.
+    evals: Vec<usize>,
     /// Each `(` token and its `)`, in the order the `(` come.
     parens: Vec<(usize, usize)>,
     /// Set while parsing the init of a `for` head, where `in` is not an
@@ -131,6 +133,7 @@ impl Parser {
         let mut parser = Parser {
             stack: crate::stack_mark(),
             links: 0,
+            evals: Vec::new(),
             parens,
             source: Rc::from(src),
             tokens,
@@ -254,6 +257,7 @@ impl Parser {
         }
         self.check_declarations(&[&body], true)?;
         Ok(Program {
+            evals: core::mem::take(&mut self.evals),
             body,
             source: self.source.clone(),
         })
@@ -755,22 +759,35 @@ impl Parser {
         Ok(decls)
     }
 
+    /// An `else if` chain is read and built in loops, so its length costs no stack.
     fn parse_if(&mut self) -> Result<Stmt, JsError> {
-        self.bump();
-        self.expect_punct(Punct::LParen)?;
-        let test = self.parse_expression()?;
-        self.expect_punct(Punct::RParen)?;
-        let consequent = self.parse_statement()?;
-        let alternate = if self.eat_kw(Keyword::Else) {
-            Some(Box::new(self.parse_statement()?))
-        } else {
-            None
-        };
-        Ok(Stmt::If {
-            test,
-            consequent: Box::new(consequent),
-            alternate,
-        })
+        let mut arms = Vec::new();
+        let mut last = None;
+        loop {
+            self.bump();
+            self.expect_punct(Punct::LParen)?;
+            let test = self.parse_expression()?;
+            self.expect_punct(Punct::RParen)?;
+            arms.push((test, self.parse_statement()?));
+            if arms.len() > crate::MAX_CHAIN {
+                return Err(self.error(crate::TOO_DEEP));
+            }
+            if !self.eat_kw(Keyword::Else) {
+                break;
+            }
+            if !self.at_kw(Keyword::If) {
+                last = Some(self.parse_statement()?);
+                break;
+            }
+        }
+        while let Some((test, consequent)) = arms.pop() {
+            last = Some(Stmt::If {
+                test,
+                consequent: Box::new(consequent),
+                alternate: last.map(Box::new),
+            });
+        }
+        Ok(last.unwrap_or(Stmt::Empty))
     }
 
     /// `for await (x of y)`, rewritten as a loop over `await iterator.next()`.
@@ -1798,6 +1815,10 @@ impl Parser {
             return Ok(arrow);
         }
         let left = self.parse_conditional()?;
+        self.finish_assignment(left)
+    }
+
+    fn finish_assignment(&mut self, left: Expr) -> Result<Expr, JsError> {
         if let Some(op) = self.assign_op() {
             self.bump();
             let value = self.parse_assignment()?;
@@ -1896,19 +1917,41 @@ impl Parser {
         })
     }
 
+    /// `a ? b : c ? d : e` is read and built in loops, like `else if`.
     fn parse_conditional(&mut self) -> Result<Expr, JsError> {
-        let test = self.parse_binary(1)?;
-        if self.eat_punct(Punct::Question) {
+        // The arms are siblings in height: each test starts counting afresh.
+        let before = self.links;
+        let mut last = self.parse_binary(1)?;
+        let mut peak = self.links;
+        let mut arms = Vec::new();
+        while self.eat_punct(Punct::Question) {
+            if arms.len() >= crate::MAX_CHAIN {
+                return Err(self.error(crate::TOO_DEEP));
+            }
+            self.links = before;
             let consequent = self.parse_assignment()?;
             self.expect_punct(Punct::Colon)?;
-            let alternate = self.parse_assignment()?;
-            return Ok(Expr::Conditional {
+            arms.push((last, consequent));
+            if let Some(arrow) = self.try_parse_arrow()? {
+                last = arrow;
+                break;
+            }
+            last = self.parse_binary(1)?;
+            peak = peak.max(self.links);
+            if !self.at_punct(Punct::Question) {
+                last = self.finish_assignment(last)?;
+                break;
+            }
+        }
+        self.links = self.links.max(peak);
+        while let Some((test, consequent)) = arms.pop() {
+            last = Expr::Conditional {
                 test: Box::new(test),
                 consequent: Box::new(consequent),
-                alternate: Box::new(alternate),
-            });
+                alternate: Box::new(last),
+            };
         }
-        Ok(test)
+        Ok(last)
     }
 
     fn binary_op(&self) -> Option<(u8, bool, BinaryOp)> {
@@ -1948,7 +1991,6 @@ impl Parser {
     fn parse_binary(&mut self, min_precedence: u8) -> Result<Expr, JsError> {
         let mut left = self.parse_unary()?;
         while let Some((precedence, right_associative, op)) = self.binary_op() {
-            self.link()?;
             if precedence < min_precedence {
                 break;
             }
@@ -1959,6 +2001,7 @@ impl Parser {
                 precedence + 1
             };
             let right = self.parse_binary(next_minimum)?;
+            self.link()?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
@@ -2043,6 +2086,9 @@ impl Parser {
                     optional: false,
                 };
             } else if self.at_punct(Punct::LParen) {
+                if matches!(&expr, Expr::Ident(name) if name == "eval") {
+                    self.evals.push(self.peek().span.start);
+                }
                 let args = self.parse_arguments()?;
                 expr = Expr::Call {
                     callee: Box::new(expr),
@@ -2106,6 +2152,7 @@ impl Parser {
                 break;
             }
         }
+        self.links -= 1;
         Ok(if chain {
             Expr::Chain(Box::new(expr))
         } else {
@@ -2315,6 +2362,7 @@ impl Parser {
                 break;
             }
         }
+        self.links -= 1;
         let args = if self.at_punct(Punct::LParen) {
             self.parse_arguments()?
         } else {
