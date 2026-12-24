@@ -585,6 +585,15 @@ pub(crate) fn to_big(heap: &crate::value::Heap, input: &Value) -> Result<Big, Js
     }
 }
 
+/// `ToBigInt`: unlike `BigInt()`, it refuses a Number.
+pub(crate) fn to_bigint(engine: &mut Engine, input: &Value) -> Result<Big, JsError> {
+    let primitive = engine.primitive_of(input)?;
+    if let Value::Number(_) = primitive {
+        return Err(JsError::new("TypeError: a BigInt is required", 0, 0));
+    }
+    to_big(engine.heap(), &primitive)
+}
+
 fn argument(args: &[Value], index: usize) -> Value {
     args.get(index).cloned().unwrap_or(Value::Undefined)
 }
@@ -595,7 +604,11 @@ pub(crate) fn constructor(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    to_big(engine.heap(), &argument(args, 0)).map(value)
+    if engine.new_target.is_some() {
+        return Err(JsError::new("TypeError: BigInt is not a constructor", 0, 0));
+    }
+    let primitive = engine.primitive_of(&argument(args, 0))?;
+    to_big(engine.heap(), &primitive).map(value)
 }
 
 /// The low `bits` of `number`, two's complement when `signed`.
@@ -637,9 +650,10 @@ fn as_n(bits: f64, number: Big, signed: bool) -> Result<Big, JsError> {
 fn as_n_native(engine: &mut Engine, args: &[Value], signed: bool) -> Result<Value, JsError> {
     let bits = match argument(args, 0) {
         Value::Undefined => 0.0,
-        other => other.to_number(engine.heap())?,
+        other => crate::math::trunc(engine.number_of(&other)?),
     };
-    let number = to_big(engine.heap(), &argument(args, 1))?;
+    let bits = if bits.is_nan() { 0.0 } else { bits };
+    let number = to_bigint(engine, &argument(args, 1))?;
     as_n(bits, number, signed).map(value)
 }
 

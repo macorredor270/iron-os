@@ -16,6 +16,7 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::JsError;
 use crate::bytecode::FunctionProto;
@@ -148,13 +149,127 @@ impl Attr {
 
 /// Properties past this count get an index; a scan wins below it.
 const INDEXED: usize = 12;
+/// Objects with more properties than this stop sharing their shape.
+const SHARED: usize = 24;
+/// Most ways out of a shared shape: past it, objects are being used as maps.
+const FAN_OUT: usize = 32;
+/// Size of the property cache, a power of two.
+const CACHE: usize = 1024;
 
-/// Own properties, in insertion order.
+/// Never reused (short of four billion changes), so an id names one layout.
+static SHAPE_IDS: AtomicU32 = AtomicU32::new(1);
+
+fn new_shape_id() -> u32 {
+    SHAPE_IDS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The keys of an object and their attributes, in insertion order. Shared by
+/// every object built the same way; a dictionary owns its own.
+#[derive(Debug)]
+struct Shape {
+    /// Changes whenever the keys or attributes do: what the cache checks.
+    id: u32,
+    keys: Vec<(Rc<str>, Attr)>,
+    /// Where each key is in `keys`; empty while the list is short.
+    index: Index,
+    shared: bool,
+    /// Shared shapes with one key more: their last one.
+    next: RefCell<Vec<Rc<Shape>>>,
+}
+
+impl Clone for Shape {
+    fn clone(&self) -> Shape {
+        Shape::new(self.keys.clone(), false)
+    }
+}
+
+impl Shape {
+    fn new(keys: Vec<(Rc<str>, Attr)>, shared: bool) -> Shape {
+        let mut shape = Shape {
+            id: new_shape_id(),
+            keys,
+            index: Index::default(),
+            shared,
+            next: RefCell::default(),
+        };
+        if shape.keys.len() > INDEXED {
+            shape.reindex();
+        }
+        shape
+    }
+
+    fn position(&self, key: &str) -> Option<usize> {
+        if self.index.places.is_empty() {
+            self.keys.iter().position(|(name, _)| &**name == key)
+        } else {
+            self.index.find(key, &self.keys).map(|(_, found)| found)
+        }
+    }
+
+    fn reindex(&mut self) {
+        let size = (self.keys.len() * 4).next_power_of_two();
+        self.index = Index {
+            places: alloc::vec![0; size],
+            used: 0,
+        };
+        for (position, (name, _)) in self.keys.iter().enumerate() {
+            self.index.add(name, position);
+        }
+    }
+
+    /// Adds a key to a shape nobody shares.
+    fn push(&mut self, key: &str, attr: Attr) {
+        self.id = new_shape_id();
+        self.keys.push((Rc::from(key), attr));
+        if self.keys.len() <= INDEXED && self.index.places.is_empty() {
+            return;
+        }
+        // Half of the table stays free, so a search ends soon.
+        if (self.index.used + 1) * 2 > self.index.places.len() {
+            self.reindex();
+        } else {
+            self.index.add(key, self.keys.len() - 1);
+        }
+    }
+
+    /// The shared shape with `key` added, if this one may still grow.
+    fn child(&self, key: &str, attr: Attr) -> Option<Rc<Shape>> {
+        if !self.shared || self.keys.len() >= SHARED {
+            return None;
+        }
+        let mut next = self.next.borrow_mut();
+        let known = next.iter().find(
+            |shape| matches!(shape.keys.last(), Some((name, a)) if &**name == key && *a == attr),
+        );
+        if let Some(shape) = known {
+            return Some(shape.clone());
+        }
+        if next.len() >= FAN_OUT {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(self.keys.len() + 1);
+        keys.extend_from_slice(&self.keys);
+        keys.push((Rc::from(key), attr));
+        let shape = Rc::new(Shape::new(keys, true));
+        next.push(shape.clone());
+        Some(shape)
+    }
+
+    /// Forgets the shapes no object has, nor leads to one that has.
+    fn prune(&self) {
+        self.next.borrow_mut().retain(|shape| {
+            shape.prune();
+            Rc::strong_count(shape) > 1 || !shape.next.borrow().is_empty()
+        });
+    }
+}
+
+/// Own properties, in insertion order: a layout and a value for each key.
 #[derive(Debug, Clone, Default)]
 pub struct Props {
-    list: Vec<(String, Value, Attr)>,
-    /// Where each key is in `list`; empty while the list is short.
-    index: Index,
+    /// `None` until there is a property.
+    shape: Option<Rc<Shape>>,
+    values: Vec<Value>,
 }
 
 /// A hash table of positions, probed one after another: 0 is a free place and
@@ -180,7 +295,7 @@ impl Index {
     }
 
     /// The place of `key` and its position in `list`.
-    fn find(&self, key: &str, list: &[(String, Value, Attr)]) -> Option<(usize, usize)> {
+    fn find(&self, key: &str, list: &[(Rc<str>, Attr)]) -> Option<(usize, usize)> {
         if self.places.is_empty() {
             return None;
         }
@@ -190,7 +305,7 @@ impl Index {
                 GONE => {}
                 found => {
                     let position = found as usize - 1;
-                    if list[position].0 == key {
+                    if &*list[position].0 == key {
                         return Some((place, position));
                     }
                 }
@@ -209,74 +324,113 @@ impl Index {
 }
 
 impl Props {
+    fn id(&self) -> u32 {
+        self.shape.as_ref().map_or(0, |shape| shape.id)
+    }
+
     fn position(&self, key: &str) -> Option<usize> {
-        if self.index.places.is_empty() {
-            self.list.iter().position(|(name, ..)| name == key)
-        } else {
-            self.index.find(key, &self.list).map(|(_, found)| found)
-        }
+        self.shape.as_ref()?.position(key)
     }
 
-    pub fn get(&self, key: &str) -> Option<&(String, Value, Attr)> {
-        self.list.get(self.position(key)?)
+    fn at(&self, position: usize) -> Option<(&Rc<str>, &Value, Attr)> {
+        let (name, attr) = self.shape.as_ref()?.keys.get(position)?;
+        Some((name, self.values.get(position)?, *attr))
     }
 
-    fn get_mut(&mut self, key: &str) -> Option<&mut (String, Value, Attr)> {
+    pub fn get(&self, key: &str) -> Option<(&Rc<str>, &Value, Attr)> {
+        self.at(self.position(key)?)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<(&mut Value, Attr)> {
         let position = self.position(key)?;
-        self.list.get_mut(position)
+        let attr = self.shape.as_ref()?.keys[position].1;
+        Some((&mut self.values[position], attr))
     }
 
-    pub fn iter(&self) -> core::slice::Iter<'_, (String, Value, Attr)> {
-        self.list.iter()
+    pub fn iter(&self) -> impl Iterator<Item = (&Rc<str>, &Value, Attr)> {
+        let keys = self.shape.as_ref().map_or(&[][..], |shape| &shape.keys);
+        keys.iter()
+            .zip(&self.values)
+            .map(|((name, attr), value)| (name, value, *attr))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.list.is_empty()
+        self.values.is_empty()
     }
 
-    /// Adds or replaces a property.
-    pub fn put(&mut self, key: &str, value: Value, attr: Attr) {
-        if let Some(slot) = self.get_mut(key) {
-            (slot.1, slot.2) = (value, attr);
+    /// The shape, made this object's own so that it can change.
+    fn own_shape(&mut self) -> Option<&mut Shape> {
+        let shape = self.shape.as_mut()?;
+        if shape.shared {
+            *shape = Rc::new(Shape::clone(shape));
+        }
+        Some(Rc::make_mut(shape))
+    }
+
+    fn set_attr(&mut self, position: usize, attr: Attr) {
+        if self.at(position).is_some_and(|slot| slot.2 != attr)
+            && let Some(shape) = self.own_shape()
+        {
+            shape.id = new_shape_id();
+            shape.keys[position].1 = attr;
+        }
+    }
+
+    /// Adds or replaces a property; `root` is the heap's empty shape.
+    fn put(&mut self, key: &str, value: Value, attr: Attr, root: &Rc<Shape>) {
+        if let Some(position) = self.position(key) {
+            self.values[position] = value;
+            self.set_attr(position, attr);
             return;
         }
-        self.list.push((String::from(key), value, attr));
-        if self.list.len() <= INDEXED && self.index.places.is_empty() {
-            return;
+        let shape = self.shape.get_or_insert_with(|| root.clone());
+        match shape.child(key, attr) {
+            Some(child) => *shape = child,
+            None => {
+                if let Some(own) = self.own_shape() {
+                    own.push(key, attr);
+                }
+            }
         }
-        // Half of the table stays free, so a search ends soon.
-        if (self.index.used + 1) * 2 > self.index.places.len() {
-            self.reindex();
-        } else {
-            self.index.add(key, self.list.len() - 1);
-        }
+        self.values.push(value);
     }
 
     fn remove(&mut self, key: &str) {
         let Some(position) = self.position(key) else {
             return;
         };
-        // The last one removed (a stack, a cache) needs no new index.
-        let is_last = position + 1 == self.list.len();
-        if is_last && let Some((place, _)) = self.index.find(key, &self.list) {
-            self.index.places[place] = GONE;
-        }
-        self.list.remove(position);
-        if !is_last && !self.index.places.is_empty() {
-            self.reindex();
-        }
-    }
-
-    fn reindex(&mut self) {
-        let size = (self.list.len() * 4).next_power_of_two();
-        self.index = Index {
-            places: alloc::vec![0; size],
-            used: 0,
+        self.values.remove(position);
+        let Some(shape) = self.own_shape() else {
+            return;
         };
-        for (position, (name, ..)) in self.list.iter().enumerate() {
-            self.index.add(name, position);
+        shape.id = new_shape_id();
+        // The last one removed (a stack, a cache) needs no new index.
+        let is_last = position + 1 == shape.keys.len();
+        if is_last && let Some((place, _)) = shape.index.find(key, &shape.keys) {
+            shape.index.places[place] = GONE;
+        }
+        shape.keys.remove(position);
+        if !is_last && !shape.index.places.is_empty() {
+            shape.reindex();
         }
     }
+}
+
+/// Where a property was last found, for objects of one shape and one key.
+#[derive(Debug, Default)]
+struct Cached {
+    /// Kept alive, so that no other text takes its address.
+    key: Option<Text>,
+    shape: u32,
+    /// The prototypes walked to the owner, each with its shape.
+    hops: [(ObjId, u32); 2],
+    depth: u8,
+    slot: u32,
+}
+
+fn cache_place(shape: u32, key: &Text) -> usize {
+    let key = key.as_ptr() as usize;
+    ((shape as usize).wrapping_mul(0x9E37_79B1) ^ (key >> 4)) & (CACHE - 1)
 }
 
 /// Named properties and prototype of any object.
@@ -287,10 +441,38 @@ pub struct PlainObject {
     /// `None` is `null` for a plain object, and the prototype of its kind for
     /// the others.
     pub prototype: Option<ObjId>,
+    /// Apart, as few objects have any.
+    accessors: Option<Box<Accessors>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Accessors {
     /// `get name()` accessors, called when the property is read.
-    pub getters: Vec<(String, Value)>,
+    getters: Vec<(String, Value)>,
     /// `set name(v)` accessors, called when the property is written.
-    pub setters: Vec<(String, Value)>,
+    setters: Vec<(String, Value)>,
+}
+
+impl PlainObject {
+    fn getter(&self, key: &str) -> Option<Value> {
+        accessor(&self.accessors.as_ref()?.getters, key)
+    }
+
+    fn setter(&self, key: &str) -> Option<Value> {
+        accessor(&self.accessors.as_ref()?.setters, key)
+    }
+
+    fn drop_accessor(&mut self, key: &str) {
+        if let Some(accessors) = &mut self.accessors {
+            accessors.getters.retain(|(name, _)| name != key);
+            accessors.setters.retain(|(name, _)| name != key);
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.props.remove(key);
+        self.drop_accessor(key);
+    }
 }
 
 fn accessor(list: &[(String, Value)], key: &str) -> Option<Value> {
@@ -734,6 +916,10 @@ pub struct Heap {
     pub(crate) symbols: BTreeMap<String, ObjId>,
     /// Numbers the collections, for `ScopeEnv::seen`.
     collections: u32,
+    /// The empty shape, where every shared one starts.
+    root: Rc<Shape>,
+    /// An inline cache shared by all sites, by shape and key.
+    cache: Vec<Cached>,
 }
 
 impl Default for Heap {
@@ -754,6 +940,10 @@ impl Heap {
             sealed: Default::default(),
             symbols: BTreeMap::new(),
             collections: 0,
+            root: Rc::new(Shape::new(Vec::new(), true)),
+            cache: core::iter::repeat_with(Cached::default)
+                .take(CACHE)
+                .collect(),
         };
         for id in 0..=ALL {
             heap.alloc(Object::Plain(PlainObject {
@@ -853,14 +1043,16 @@ impl Heap {
                 }
                 marks[index] = true;
                 if let Some(fields) = self.fields(id) {
-                    for (_, value, _) in fields.props.iter() {
+                    for value in &fields.props.values {
                         push(&mut work, value);
                     }
                     // Accessors are values too: a getter left unmarked
                     // would be freed and its slot reused, so reading the
                     // property later would call whatever object took it.
-                    for (_, value) in fields.getters.iter().chain(&fields.setters) {
-                        push(&mut work, value);
+                    if let Some(accessors) = &fields.accessors {
+                        for (_, value) in accessors.getters.iter().chain(&accessors.setters) {
+                            push(&mut work, value);
+                        }
                     }
                     work.extend(fields.prototype);
                 }
@@ -962,6 +1154,7 @@ impl Heap {
         }
         self.extras.retain(|id, _| marks[*id as usize]);
         self.internals.retain(|id, _| marks[*id as usize]);
+        self.root.prune();
         collected
     }
 
@@ -1002,13 +1195,121 @@ impl Heap {
         })
     }
 
+    // ----------------------------------------------------------------- cache
+
+    fn plain(&self, id: ObjId) -> Option<&PlainObject> {
+        match self.get(id)? {
+            Object::Plain(fields) => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// The cached slot of `key` for `receiver`, a plain object.
+    fn cached<'a>(&'a self, receiver: &'a PlainObject, key: &Text) -> Option<(&'a Value, usize)> {
+        let shape = receiver.props.id();
+        let entry = &self.cache[cache_place(shape, key)];
+        if entry.shape != shape || !entry.key.as_ref().is_some_and(|k| Text::ptr_eq(k, key)) {
+            return None;
+        }
+        let mut owner = receiver;
+        for &(id, shape) in &entry.hops[..entry.depth as usize] {
+            if owner.prototype != Some(id) {
+                return None;
+            }
+            owner = self.plain(id)?;
+            if owner.props.id() != shape {
+                return None;
+            }
+        }
+        let value = owner.props.values.get(entry.slot as usize)?;
+        (*value != Value::Tdz).then_some((value, entry.slot as usize))
+    }
+
+    /// Remembers where `key` of a plain object is, if at most two prototypes up.
+    fn remember(&mut self, id: ObjId, key: &Text) -> Option<Value> {
+        let mut owner = self.plain(id)?;
+        let shape = owner.props.id();
+        // A `new String` has properties its shape does not list.
+        if owner.props.position("$prim").is_some() {
+            return None;
+        }
+        let mut hops = [(0, 0); 2];
+        let mut depth = 0;
+        let (slot, value) = loop {
+            if let Some(slot) = owner.props.position(key) {
+                break (slot, owner.props.values[slot].clone());
+            }
+            let next = owner.prototype?;
+            if depth == hops.len() {
+                return None;
+            }
+            owner = self.plain(next)?;
+            hops[depth] = (next, owner.props.id());
+            depth += 1;
+        };
+        if value == Value::Tdz {
+            return None;
+        }
+        self.cache[cache_place(shape, key)] = Cached {
+            key: Some(key.clone()),
+            shape,
+            hops,
+            depth: depth as u8,
+            slot: slot as u32,
+        };
+        Some(value)
+    }
+
+    /// Reads a data property of a plain object or the length of an array, the
+    /// common cases; `None` leaves the read to `[[Get]]`.
+    pub(crate) fn fast_get(&mut self, id: ObjId, key: &Text) -> Option<Value> {
+        match self.get(id)? {
+            Object::Plain(fields) => match self.cached(fields, key) {
+                Some((value, _)) => Some(value.clone()),
+                None => self.remember(id, key),
+            },
+            Object::Array(elements) if &**key == "length" && !self.has_extras(id) => {
+                Some(Value::Number(elements.len() as f64))
+            }
+            _ => None,
+        }
+    }
+
+    /// Writes an own data property of a plain object; false leaves the write
+    /// to `[[Set]]`.
+    pub(crate) fn fast_set(&mut self, id: ObjId, key: &Text, value: &Value) -> bool {
+        let Some(fields) = self.plain(id) else {
+            return false;
+        };
+        let slot = match self.cached(fields, key) {
+            Some((_, slot)) if self.cache[cache_place(fields.props.id(), key)].depth == 0 => slot,
+            _ => {
+                if fields.props.position(key).is_none() || self.remember(id, key).is_none() {
+                    return false;
+                }
+                let Some(slot) = self.plain(id).and_then(|f| f.props.position(key)) else {
+                    return false;
+                };
+                slot
+            }
+        };
+        let Some(Object::Plain(fields)) = self.get_mut(id) else {
+            return false;
+        };
+        let writable = fields.props.at(slot).is_some_and(|p| p.2.writable);
+        if writable {
+            fields.props.values[slot] = value.clone();
+        }
+        writable
+    }
+
     // --------------------------------------------------------- own properties
 
     /// The named properties, whatever the kind of object.
     /// Writes an own, writable data property; false when `[[Set]]` has to
     /// do more than that.
     pub(crate) fn overwrite(&mut self, id: ObjId, key: &str, value: &Value) -> bool {
-        let Some((_, slot, attr)) = self.fields_mut(id).and_then(|f| f.props.get_mut(key)) else {
+        let Some((slot, attr)) = self.fields_mut(id).and_then(|f| f.props.get_mut(key)) else {
             return false;
         };
         let plain = attr.writable && !matches!(slot, Value::Tdz);
@@ -1158,7 +1459,7 @@ impl Heap {
             && let Some((_, value, _)) = fields.props.get(key)
         {
             return Some(match value {
-                Value::Tdz => Slot::Accessor(accessor(&fields.getters, key)),
+                Value::Tdz => Slot::Accessor(fields.getter(key)),
                 value => Slot::Data(value.clone()),
             });
         }
@@ -1209,12 +1510,17 @@ impl Heap {
         }
     }
 
+    /// Whether an array has anything besides its elements, accessors included.
+    pub(crate) fn has_extras(&self, id: ObjId) -> bool {
+        self.extras.contains_key(&id)
+    }
+
     pub fn getter(&self, id: ObjId, key: &str) -> Option<Value> {
-        accessor(&self.fields(id)?.getters, key)
+        self.fields(id)?.getter(key)
     }
 
     pub fn setter(&self, id: ObjId, key: &str) -> Option<Value> {
-        accessor(&self.fields(id)?.setters, key)
+        self.fields(id)?.setter(key)
     }
 
     /// Whether an own property is an accessor, even one without functions.
@@ -1232,14 +1538,26 @@ impl Heap {
         getter: bool,
         attr: Attr,
     ) {
+        // An element that gets an accessor leaves a hole behind.
+        if let Some(Object::Array(elements)) = self.get_mut(id)
+            && let Some(index) = array_index(key).filter(|index| *index < MAX_ARRAY)
+        {
+            if index < elements.len() {
+                elements[index] = Value::Tdz;
+            } else {
+                elements.resize(index + 1, Value::Tdz);
+            }
+        }
+        let root = self.root.clone();
         let Some(fields) = self.fields_mut(id) else {
             return;
         };
-        fields.props.put(key, Value::Tdz, attr);
+        fields.props.put(key, Value::Tdz, attr, &root);
+        let accessors = fields.accessors.get_or_insert_default();
         let list = if getter {
-            &mut fields.getters
+            &mut accessors.getters
         } else {
-            &mut fields.setters
+            &mut accessors.setters
         };
         list.retain(|(name, _)| name != key);
         if function != Value::Undefined {
@@ -1249,13 +1567,40 @@ impl Heap {
 
     /// Creates or replaces an own property, whatever its attributes were.
     pub fn define(&mut self, id: ObjId, key: &str, value: Value, attr: Attr) {
+        let mut value = value;
+        // An element with attributes of its own is kept by name, over a hole.
+        if let Some(Object::Array(elements)) = self.get_mut(id)
+            && let Some(index) = array_index(key).filter(|index| *index < MAX_ARRAY)
+        {
+            if attr == Attr::data() {
+                if let Some(fields) = self.extras.get_mut(&id) {
+                    fields.remove(key);
+                }
+            } else {
+                if index < elements.len() {
+                    elements[index] = Value::Tdz;
+                } else {
+                    elements.resize(index + 1, Value::Tdz);
+                }
+                let root = self.root.clone();
+                let fields = self.extras.entry(id).or_default();
+                fields.drop_accessor(key);
+                fields.props.put(
+                    key,
+                    core::mem::replace(&mut value, Value::Undefined),
+                    attr,
+                    &root,
+                );
+                return;
+            }
+        }
         if self.assign_built_in(id, key, &value) {
             return;
         }
+        let root = self.root.clone();
         if let Some(fields) = self.fields_mut(id) {
-            fields.getters.retain(|(name, _)| name != key);
-            fields.setters.retain(|(name, _)| name != key);
-            fields.props.put(key, value, attr);
+            fields.drop_accessor(key);
+            fields.props.put(key, value, attr, &root);
         }
     }
 
@@ -1270,6 +1615,15 @@ impl Heap {
             Value::Number(number) if *number > 0.0 => *number as usize,
             _ => 0,
         };
+        if key == "length" && self.has_extras(id) && self.shorten(id, number) {
+            return true;
+        }
+        // An element kept by name is written like any other property.
+        if self.extras.get(&id).is_some_and(|fields| {
+            array_index(key).is_some() && fields.props.position(key).is_some()
+        }) {
+            return false;
+        }
         match self.get_mut(id) {
             Some(Object::Array(elements)) => match array_index(key) {
                 Some(index) if index < elements.len() => elements[index] = value.clone(),
@@ -1297,6 +1651,40 @@ impl Heap {
         true
     }
 
+    /// Sets the `length` of an array that keeps some elements by name: they go
+    /// too, down to the last one that may not be deleted.
+    fn shorten(&mut self, id: ObjId, length: usize) -> bool {
+        if !matches!(self.get(id), Some(Object::Array(_))) {
+            return false;
+        }
+        let mut length = length.min(MAX_ARRAY);
+        let Some(fields) = self.extras.get(&id) else {
+            return false;
+        };
+        let mut gone: Vec<(usize, Rc<str>, bool)> = fields
+            .props
+            .iter()
+            .filter_map(|(name, _, attr)| {
+                let index = array_index(name)?;
+                (index >= length).then(|| (index, name.clone(), attr.configurable))
+            })
+            .collect();
+        gone.sort_unstable_by_key(|(index, ..)| core::cmp::Reverse(*index));
+        for (index, name, configurable) in gone {
+            if !configurable {
+                length = index + 1;
+                break;
+            }
+            if let Some(fields) = self.extras.get_mut(&id) {
+                fields.remove(&name);
+            }
+        }
+        if let Some(Object::Array(elements)) = self.get_mut(id) {
+            elements.resize(length, Value::Tdz);
+        }
+        true
+    }
+
     /// Write `object[key] = value`, unless its attributes forbid it.
     pub fn set_property(&mut self, id: ObjId, key: &str, value: Value) {
         if self.sealed.contains(&id)
@@ -1310,15 +1698,16 @@ impl Heap {
             return;
         }
         let fixed = matches!(self.built_in(id, key), Some((_, attr)) if !attr.writable);
+        let root = self.root.clone();
         if let Some(fields) = self.fields_mut(id) {
             match fields.props.get_mut(key) {
-                Some((_, slot, attr)) => {
+                Some((slot, attr)) => {
                     if attr.writable && *slot != Value::Tdz {
                         *slot = value;
                     }
                 }
                 None if fixed => {}
-                None => fields.props.put(key, value, Attr::data()),
+                None => fields.props.put(key, value, Attr::data(), &root),
             }
         }
     }
@@ -1384,12 +1773,12 @@ impl Heap {
 
     /// Change the attributes of an existing own property.
     pub fn set_attributes(&mut self, id: ObjId, key: &str, attr: Attr) -> bool {
-        match self
-            .fields_mut(id)
-            .and_then(|fields| fields.props.get_mut(key))
-        {
-            Some((_, _, slot)) => {
-                *slot = attr;
+        let Some(fields) = self.fields_mut(id) else {
+            return false;
+        };
+        match fields.props.position(key) {
+            Some(position) => {
+                fields.props.set_attr(position, attr);
                 true
             }
             None => false,
@@ -1400,7 +1789,7 @@ impl Heap {
     pub fn attributes(&self, id: ObjId, key: &str) -> Option<Attr> {
         self.fields(id)
             .and_then(|fields| fields.props.get(key))
-            .map(|(_, _, attr)| *attr)
+            .map(|(_, _, attr)| attr)
             .or_else(|| self.built_in(id, key).map(|(_, attr)| attr))
     }
 
@@ -1422,15 +1811,17 @@ impl Heap {
             && let Some(slot) = elements.get_mut(index)
         {
             *slot = Value::Tdz;
+            // An accessor at that index goes with it.
+            if let Some(fields) = self.extras.get_mut(&id) {
+                fields.remove(key);
+            }
         } else {
             let function = matches!(
                 self.get(id),
                 Some(Object::Function { .. } | Object::Native { .. })
             );
             if let Some(fields) = self.fields_mut(id) {
-                fields.props.remove(key);
-                fields.getters.retain(|(name, _)| name != key);
-                fields.setters.retain(|(name, _)| name != key);
+                fields.remove(key);
             }
             if let Some(mark) = Self::gone(key).filter(|_| function) {
                 self.set_hidden_property(id, mark, Value::Bool(true));
@@ -1482,12 +1873,19 @@ impl Heap {
         for (name, ..) in listed {
             match array_index(name) {
                 Some(index) => numbers.push(index),
-                None if hidden && names.contains(name) => {}
-                None => names.push(name.clone()),
+                None if hidden && names.iter().any(|known| *known == **name) => {}
+                None => names.push(name.to_string()),
             }
         }
         if !numbers.is_empty() {
+            // Among the elements, when there are any, in order.
+            let dense = names
+                .iter()
+                .take_while(|name| array_index(name).is_some())
+                .count();
+            numbers.extend(names.drain(..dense).filter_map(|name| array_index(&name)));
             numbers.sort_unstable();
+            numbers.dedup();
             names.splice(0..0, numbers.iter().map(|index| index.to_string()));
         }
         names
@@ -1507,7 +1905,7 @@ impl Heap {
             .props
             .iter()
             .filter(|(name, _, attr)| name.starts_with("@@") && (hidden || attr.enumerable))
-            .map(|(name, ..)| name.clone())
+            .map(|(name, ..)| name.to_string())
             .collect()
     }
 
