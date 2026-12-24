@@ -1470,9 +1470,6 @@ impl Browser {
             }
         }
         let mut backgrounds = Vec::new();
-        // The style sheets' pictures have pixels of their own, so large ones
-        // in the page do not leave the banners and icons out.
-        pixels = 0;
         for src in &css {
             if bytes >= MAX_IMAGE_TOTAL || pixels >= MAX_IMAGE_PIXELS {
                 break;
@@ -1701,8 +1698,8 @@ impl Browser {
         let title = format!(
             "{} ({}×{})",
             url::percent_decode(name, false),
-            image.width,
-            image.height
+            image.natural().0,
+            image.natural().1
         );
         let slot = partitioned(url, url);
         self.image_cache.retain(|(u, _)| *u != slot);

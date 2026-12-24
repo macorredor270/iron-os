@@ -177,6 +177,14 @@ pub(crate) fn picture_fits(engine: &Engine, image: &Rc<Image>) -> bool {
     })
 }
 
+/// The pixels `drawImage` reads: a drawing kept small is drawn again at its
+/// natural size.
+fn readable(image: &Rc<Image>) -> Rc<Image> {
+    let (w, h) = image.natural();
+    let full = image.vector.as_ref().and_then(|v| v.at(w, h));
+    full.unwrap_or_else(|| image.clone())
+}
+
 /// What `drawImage` finds for the element `id` from now on.
 pub(crate) fn set_picture(
     engine: &mut Engine,
@@ -356,7 +364,10 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             let source = source.and_then(|s| {
                 let (image, tainted) = match host.canvases.get(&s.0) {
                     Some(image) => (image.clone(), host.tainted.contains(&s.0)),
-                    None => host.images.get(&s.0).cloned()?,
+                    None => {
+                        let (image, tainted) = host.images.get(&s.0)?;
+                        (readable(image), *tainted)
+                    }
                 };
                 if tainted {
                     host.tainted.insert(id.0);
@@ -444,7 +455,8 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
                 return Value::Null;
             };
             let (w, h) = image.natural();
-            let sizes = [w, h, image.width, image.height].map(|v| v as i32);
+            let pixels = readable(image);
+            let sizes = [w, h, pixels.width, pixels.height].map(|v| v as i32);
             numbers(e, &sizes)
         }
         _ => Value::Null,
@@ -2163,5 +2175,16 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
         "pointer-events" | "cursor" => text("auto"),
         "content" => text("normal"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_large_drawing_is_read_at_its_natural_size() {
+        let svg = br#"<svg width="1000" height="600"/>"#;
+        let kept = super::Rc::new(iron_image::svg::sharp(svg).unwrap());
+        let read = super::readable(&kept);
+        assert_eq!((kept.width, read.width, read.height), (512, 1000, 600));
     }
 }
