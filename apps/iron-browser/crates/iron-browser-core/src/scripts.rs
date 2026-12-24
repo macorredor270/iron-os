@@ -1997,7 +1997,7 @@ mod tests {
             var a=document.getElementById('a'),r='',p=new URL('http://a/?a=1&b=2&c=3').searchParams;\
             p.forEach(function(v,k){p.delete('b');r+=k+v});\
             var q;try{localStorage.setItem('k','x'.repeat(6e6))}catch(e){q=e.name}\
-            a.animate([{opacity:0},{opacity:0.5}],{duration:1,fill:'forwards'});\
+            a.animate([{opacity:0},{opacity:0.5}],{duration:60000,fill:'forwards'});\
             a.textContent=[r,a.attributes['data-z'].value,new URL('http://b\\u00fccher.de').host,\
             URL.parse('x'),q,getComputedStyle(a).opacity,Object(Symbol()) instanceof Symbol].join();</script></body>";
         let mut dom = iron_html::parse(source).unwrap();
@@ -2005,7 +2005,27 @@ mod tests {
         assert_eq!(report.ran, 1, "{:?}", report.errors);
         assert_eq!(
             dom.text_content(element_with_id(&dom, "a")),
-            "a1c3,1,xn--bcher-kva.de,,QuotaExceededError,0.5,true"
+            "a1c3,1,xn--bcher-kva.de,,QuotaExceededError,0,true"
+        );
+    }
+
+    #[test]
+    fn animations_take_time_and_multipart_bodies_are_read() {
+        let source = "<body><p id='a'></p><p id='b' style='opacity:1'></p><script>\
+            var a=document.getElementById('a'),b=document.getElementById('b');\
+            var f=new FormData();f.append('n','\u{e9}');f.append('f',new Blob(['z'],{type:'a/b'}),'x.txt');\
+            var long=b.animate({opacity:[0,0.5]},{duration:60000});\
+            new Response(f).formData().then(function(g){\
+              var x=g.get('f');\
+              return a.animate([{width:'0px'},{width:'10px'}],{duration:40,fill:'forwards'}).finished.then(function(){\
+                a.textContent=[g.get('n'),x.name,x.type,x.size,a.style.width,long.playState,b.getAnimations().length].join();\
+                long.cancel();a.textContent+=','+b.style.opacity;});});</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "\u{e9},x.txt,a/b,1,10px,running,1,1"
         );
     }
 
