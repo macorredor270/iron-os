@@ -1631,11 +1631,29 @@
       if (!this.$context) this.$context = new CanvasRenderingContext2D(this);
       return this.$context;
     },
-    toDataURL: function toDataURL() { return 'data:,'; },
-    toBlob: function toBlob(callback) { later(function () { callback(null); }); }
+    // PNG whatever type is asked for, as the standard allows.
+    toDataURL: function toDataURL() {
+      var bytes = pngOf(this);
+      if (!bytes) return 'data:,';
+      var text = '';
+      for (var i = 0; i < bytes.length; i += 8192) text += String.fromCharCode.apply(null, bytes.slice(i, i + 8192));
+      return 'data:image/png;base64,' + w.btoa(text);
+    },
+    toBlob: function toBlob(callback) {
+      if (typeof callback !== 'function') throw new TypeError('toBlob takes a function.');
+      var bytes = pngOf(this);
+      later(function () { callback(bytes && new w.Blob([new Uint8Array(bytes)], { type: 'image/png' })); });
+    }
   });
   reflect(HTMLCanvasElement, 300, 'width');
   reflect(HTMLCanvasElement, 150, 'height');
+
+  function pngOf(canvas) {
+    canvas.getContext('2d').$check();
+    var bytes = dom.canvas.call(canvas, 'png');
+    if (bytes === false) throw new DOMException('The canvas holds cross-origin pixels.', 'SecurityError');
+    return bytes;
+  }
 
   // Paths are flattened here, in device pixels; Rust only paints polygons.
   var TAU = Math.PI * 2;
@@ -1962,17 +1980,23 @@
       var m = s.m, size = pen * f.px * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
       this.$fill(outline(subs, size, 'round', 'round', 10), this.$paint(style));
     }
-    // shortcut: only a canvas can be drawn; pictures of <img> are not lent to scripts.
     drawImage(image, a, b, c, d, e, f, g, h) {
       this.$check();
-      if (!(image instanceof HTMLCanvasElement)) return;
-      var sx = 0, sy = 0, sw = image.width, sh = image.height, dx = a, dy = b, dw = sw, dh = sh;
+      var nw, nh, kx = 1, ky = 1;
+      if (image instanceof HTMLCanvasElement) { nw = image.width; nh = image.height; }
+      else if (image instanceof HTMLImageElement) {
+        var info = !image.$loading && dom.canvas.call(image, 'source');
+        if (!info) return;
+        nw = info[0]; nh = info[1]; kx = info[2] / nw; ky = info[3] / nh;
+      } else throw new TypeError('drawImage takes an image or a canvas.');
+      var sx = 0, sy = 0, sw = nw, sh = nh, dx = a, dy = b, dw = sw, dh = sh;
       if (arguments.length >= 9) { sx = +a; sy = +b; sw = +c; sh = +d; dx = e; dy = f; dw = g; dh = h; }
       else if (arguments.length >= 5) { dw = c; dh = d; }
       if (!finite([sx, sy, sw, sh, dx, dy, dw, dh]) || !sw || !sh || !dw || !dh) return;
       var back = inverse(mul(this.$s.m, [dw / sw, 0, 0, dh / sh, dx - sx * dw / sw, dy - sy * dh / sh]));
       if (!back) return;
-      var paint = [2].concat(back, Math.min(sx, sx + sw), Math.min(sy, sy + sh), Math.abs(sw), Math.abs(sh)).join(' ');
+      var paint = [2].concat(mul([kx, 0, 0, ky, 0, 0], back), Math.min(sx, sx + sw) * kx, Math.min(sy, sy + sh) * ky,
+        Math.abs(sw) * kx, Math.abs(sh) * ky).join(' ');
       this.$fill(this.$rect(dx, dy, dw, dh), paint, 'nonzero', '', image);
     }
     createImageData(w, h) {
@@ -1988,6 +2012,7 @@
       if (h < 0) { y = +y + +h; h = -h; }
       var out = this.createImageData(w, h);
       var bytes = dom.canvas.call(this.canvas, 'get', [x, y, out.width, out.height].join(' '));
+      if (bytes === false) throw new DOMException('The canvas holds cross-origin pixels.', 'SecurityError');
       if (bytes) out.data.set(bytes);
       return out;
     }
@@ -2580,6 +2605,8 @@
   }
   function changedSource(element, name) {
     var tag = dom.tag.call(element);
+    // A new size empties a canvas at once, drawn on again or not.
+    if (tag === 'canvas' && (name === 'width' || name === 'height') && element.$context) element.$context.$size();
     if (tag === 'script' && name === 'src') runScript(element);
     else if (tag === 'img' && name === 'src') loaded(element);
     else if (((tag === 'link' && name === 'href') || (tag === 'iframe' && name === 'src')) && element.isConnected) loaded(element);
